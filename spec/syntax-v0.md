@@ -55,12 +55,12 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 | `f16 bf16 f32 f64` | IEEE 754, no fast-math (G4) | same |
 | `be_u16 be_u32 le_u16 le_u32 …` | byte-order integers for wire/register layout (N5) | `be.u16` … |
 | `[T; N]` | fixed array | `[T; N]` |
-| `Option<T>` | built-in; `Some(x)`, `None`; read with `if let Some(x) = e { }` | tag slot + value slots |
-| `fn(T, U) -> V` | function pointer (rejected under `cap(gpu)`) | `fnptr` |
+| `Option<T>` | built-in; `Some(x)`, `None`; read with `if let Some(x) = e { }` (not in the v0 frontend yet) | tag slot + value slots |
+| `fn(T, U) -> V` | function pointer (rejected under `cap(gpu)`; not in the v0 frontend yet) | `fnptr` |
 | `Atomic<T>` | atomic cell (globals and shared data) | plain slot, accessed with `atomic.*` |
 | `Volatile<T>` | device register | `ptr<volatile T, private>` |
 | `*T`, `*shared T`, `*global T` | raw pointer with address space (default `private`), `unsafe` only | `ptr<T, space>` |
-| `Box<T>` | heap allocation (needs no `no_heap`) | `heap.alloc` / `heap.free` |
+| `Box<T>` | heap allocation (needs no `no_heap`; not in the v0 frontend yet) | `heap.alloc` / `heap.free` |
 
 Candidate-specific types are in section 6. Generic user types are not in v0; `Atomic`, `Volatile`, `Box`, `Option`, `Rc`, `Arc`, `Weak` are built-ins.
 
@@ -89,6 +89,19 @@ gpu::local_id(0); gpu::workgroup_id(0); gpu::barrier();
 
 Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x as u32` (zext/sext/trunc by type).
 
+**v0 frontend rules** (the frontend that runs programs today is stricter than the full design):
+
+- Integer types are not inferred across statements. `let`/`var` without a type or suffix is `i32` (`var i = 0;` is `i32`); write `var i = 0u32;`. A literal inside an expression takes the type of the other operand (`n + 1`, `a[2]`).
+- Array indexes and `.len()` are `u32`. Both operands of a binary operator, shifts included, must have the same type; convert with `as`.
+- Parameters are read-only; copy one into a `var` to change it.
+- Arrays are not values: `let b = a;` / `var b = a;` on an array and returning an array are rejected. Pass arrays to parameters instead.
+- `.len()` works on local arrays, rows and `[T]` parameters, not on a field (`r.data.len()`); use the array's size.
+- A `global`'s initializer is one scalar literal; there are no array globals.
+- A slice needs both ends: `a[i..n]`.
+- A `var` needs an initializer.
+
+**Not in the v0 frontend** (write the long form instead): `for` loops (use `while`), `const` items (use a literal or a `global`), array list literals such as `[1, 2, 3]` (use `[0u32; N]` and assign elements), compound assignment such as `i += 1` (use `i = i + 1`), byte literals such as `b'G'`, tuples, plain `struct`, `Option`, `Box`, `Rc`, function pointers, `#![panic(..)]`, `#[layout(..)]`, `#[handler(event(..))]`, `f16`/`bf16`, byte-order types (`be_u16` …). Functions that must report "nothing" return a flag or a sentinel value.
+
 ## 6. Ownership (the part RFC-0001 decides)
 
 Shared rules for all candidates: plain types copy; `resource` types move; a moved-from binding cannot be used; a `resource` value is dropped exactly once at end of scope unless moved (RFC-0001 4.1).
@@ -96,7 +109,7 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 ### Candidate A — references with lifetimes
 
 - Types `&T` and `&mut T`. Expressions `&x`, `&mut x`, `*r`.
-- References may be returned and stored in struct fields. Lifetimes are written `&'a T` when the checker cannot infer them.
+- References may be returned and stored in struct fields. Lifetimes are written `&'a T` when the checker cannot infer them. (v0 frontend: no lifetime annotations; only the elision rule below.)
 - Elision: a function with exactly one reference parameter returns references tied to it.
 - Rule: while a `&mut` to a place is live, no other reference to it is used; while a `&` is live, the place is not mutated. **Liveness is non-lexical:** a reference is live from where it is created to its last use.
 - By-value passing of a `resource` moves it (section 3).
@@ -122,7 +135,7 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 ### Candidate C — B plus per-module reference counting
 
 - Everything in B.
-- A module (file) may start with `#![memory(rc)]`. Inside it, `class` types are reference-counted: assignment shares, the last owner drops. Weak references: `Weak<T>`.
+- A module (file) may start with `#![memory(rc)]` (v0 frontend: only inside `mod m { #![memory(rc)] … }`, see below). Inside it, `class` types are reference-counted: assignment shares, the last owner drops. Weak references: `Weak<T>`.
 - A `#![memory(rc)]` module cannot contain `#[cap(no_heap)]` or `#[cap(gpu)]` functions.
 - **Boundary rule:** a function outside an `rc` module may not take, return or store a `class` type. `rc` modules expose only plain, `resource` or built-in types at their boundary.
 - Reference counts are **non-atomic** (`add.wrap` on a count slot). Sharing a `class` value across threads is not allowed in v0.
