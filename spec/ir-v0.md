@@ -101,7 +101,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 
 ### GPU
 
-`gpu.workgroup_id dim`, `gpu.local_id dim`, `gpu.barrier scope`. A `gpu.barrier` must not be reachable under divergent control flow; the verifier rejects it when it can prove divergence (G3).
+`gpu.workgroup_id dim`, `gpu.local_id dim` (dim 0 or 1, `u32`), `gpu.barrier` (workgroup scope in v0; only directly in a `handler(kernel)` function), `gpu.shared_alloc T` (workgroup-shared memory: every invocation of a workgroup gets the same object for the same instruction). A `gpu.barrier` must not be reachable under divergent control flow (G3): the interpreter runs a workgroup's invocations in lockstep phases and reports a runtime error when they do not all reach the same barrier; a static verifier check comes later.
 
 ## 5. Attributes
 
@@ -138,7 +138,7 @@ The interpreter simulates each domain's environment through **hosts**. A host pr
 | `host.embedded` | `@timer_start(u32 period_ms, u32 irq)`, `@wfi()` (sleep until the next tick, run its handler); MMIO with an access log; halts after a set number of ticks | embedded L1, L2 |
 | `host.net` | `@net_accept() -> i32` (-1 when none left), `@net_recv(i32, ptr<u8>, u32 cap) -> u32` (0 at end of stream), `@net_emit(i32, u32 kind, u32 value)`, `@net_reject(i32)`, `@net_close(i32)`. Each connection is a byte stream pre-split into chunks. Bytes the host writes into program memory are not counted as copies. Datagrams, timeouts and cancellation: not yet | server L1, L2; network L1, L2 |
 | `host.android` | Modeled on NativeActivity `native_app_glue` (the program pulls events): `@ui_next_event() -> u32` (create 0, resume 1, touch 2, pause 3, destroy 4), `@ui_acquire_surface() -> i32`, `@ui_fill(i32, u32 color)`, `@ui_release_surface(i32)`; fill log; protocol errors include holding the surface after pause/destroy (A4). C-ABI callback tables (A1): not yet | Android L1, L2 |
-| `host.gpu` | Workgroup scheduler with shared memory, barrier checking | AI/GPU L1, L2 |
+| `host.gpu` | `Machine::launch(kernel, args, groups, size)`: 2-D grid of workgroups; each workgroup's invocations run in lockstep phases between barriers with their own shared memory; barrier divergence is a runtime error (G3). Buffers are passed as pointers made with `Memory::alloc_array`. Address spaces (G2) are not enforced yet | AI/GPU L1, L2 |
 
 Every host records a **trace** (MMIO log, framebuffer log, socket log). Litmus tests compare traces against expected output.
 

@@ -368,6 +368,8 @@ struct Fx<'a> {
     )>,
     ret: Ty,
     unsafe_depth: usize,
+    /// Lowering a `cap(gpu)` function (GPU intrinsics and `shared var` allowed).
+    gpu: bool,
     cand: Candidate,
     /// Lowering the operand of `*r` (or a reborrowed reference argument), where a reference name may be read.
     reading_ref: bool,
@@ -713,6 +715,44 @@ impl Fx<'_> {
                     return Err(err(line, format!("`{op}` cannot be used on {t:?}")));
                 }
                 (Some(self.emit(op_ir, line)), rt)
+            }
+            ExprKind::Call(name, args) if name.starts_with("gpu::") => {
+                if !self.gpu {
+                    return Err(err(
+                        line,
+                        format!("`{name}` is only allowed in `cap(gpu)` functions"),
+                    ));
+                }
+                match (name.as_str(), args.as_slice()) {
+                    (
+                        "gpu::local_id" | "gpu::workgroup_id",
+                        [
+                            Expr {
+                                kind: ExprKind::Int(d @ (0 | 1), None),
+                                ..
+                            },
+                        ],
+                    ) => {
+                        let op = if name == "gpu::local_id" {
+                            Op::GpuLocalId(*d as u8)
+                        } else {
+                            Op::GpuWorkgroupId(*d as u8)
+                        };
+                        (Some(self.emit(op, line)), u32t())
+                    }
+                    ("gpu::barrier", []) => {
+                        self.emit_void(Op::GpuBarrier, line);
+                        (None, Ty::Unit)
+                    }
+                    _ => {
+                        return Err(err(
+                            line,
+                            format!(
+                                "unknown GPU intrinsic `{name}` (local_id(0|1), workgroup_id(0|1), barrier())"
+                            ),
+                        ));
+                    }
+                }
             }
             ExprKind::Call(name, args) if name == "addr_of" => {
                 if self.unsafe_depth == 0 {
@@ -1605,7 +1645,7 @@ impl Fx<'_> {
             Stmt::While { cond, body } => self.acc_expr(cond, name).max(block(body)),
             Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => block(b),
             Stmt::Return(Some(e), _) => self.acc_expr(e, name),
-            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => 0,
+            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Shared { .. } => 0,
         }
     }
 
@@ -2388,6 +2428,17 @@ impl Fx<'_> {
                 self.emit_void(Op::CriticalExit, *line);
             }
             Stmt::Block(body) => self.block(body)?,
+            Stmt::Shared { name, ty, line } => {
+                if !self.gpu {
+                    return Err(err(
+                        *line,
+                        "`shared var` is only allowed in `cap(gpu)` functions",
+                    ));
+                }
+                let t = ir_ty(ty, *line)?;
+                let p = self.emit(Op::GpuSharedAlloc(t.clone()), *line);
+                self.bind(name, Binding::Slot(p, t, true));
+            }
             Stmt::Unsafe(body) => {
                 self.unsafe_depth += 1;
                 let r = self.block(body);
@@ -2773,6 +2824,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             loop_moves: Vec::new(),
             ret: sig.ret.clone(),
             unsafe_depth: 0,
+            gpu: f.attrs.gpu,
             cand,
             reading_ref: false,
             class_ctx: false,

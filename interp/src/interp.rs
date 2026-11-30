@@ -51,6 +51,35 @@ pub trait Host {
     fn mmio_write(&mut self, addr: u64, value: u64);
 }
 
+/// The workgroup an invocation belongs to and its shared memory (one object per `gpu.shared_alloc`).
+struct GpuCtx {
+    local: [u32; 2],
+    group: [u32; 2],
+    shared: HashMap<String, Val>,
+}
+
+/// An executing function frame: current block and instruction, and its values.
+struct Frame<'m> {
+    block: usize,
+    inst: usize,
+    env: HashMap<&'m str, Val>,
+}
+
+impl<'m> Frame<'m> {
+    fn new(f: &'m Func, args: Vec<Val>) -> Self {
+        Frame {
+            block: 0,
+            inst: 0,
+            env: f.params.iter().map(|(n, _)| n.as_str()).zip(args).collect(),
+        }
+    }
+}
+
+enum Stop {
+    Returned(Val),
+    Barrier,
+}
+
 /// Counters reported after every run (spec section 7).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
@@ -147,6 +176,21 @@ impl Memory {
             .ok_or_else(|| "load from uninitialized memory".into())
     }
 
+    /// Allocate an array of `vals` (all of type `elem`) and return a pointer to its first element.
+    /// For hosts and tests that hand buffers to a program.
+    pub fn alloc_array(&mut self, elem: Ty, vals: Vec<Val>) -> Val {
+        let n = vals.len() as u64;
+        let obj = self.alloc(n, None);
+        for (k, v) in vals.into_iter().enumerate() {
+            self.objs[obj].slots[k] = Some(v);
+        }
+        Val::Ptr {
+            loc: Loc::Obj { obj, idx: 0 },
+            volatile: false,
+            pointee: elem,
+        }
+    }
+
     /// Write the slot `off` places after `p`.
     pub fn write(&mut self, p: &Val, off: u64, v: Val) -> Result<(), String> {
         let (o, i) = self.resolve(p, off)?;
@@ -162,6 +206,7 @@ pub struct Machine<'m, H: Host> {
     pub mem: Memory,
     globals: HashMap<String, usize>,
     depth: u64,
+    gpu: Option<GpuCtx>,
 }
 
 fn rt(line: usize, msg: impl Into<String>) -> Fault {
@@ -254,6 +299,7 @@ impl<'m, H: Host> Machine<'m, H> {
             mem: Memory::default(),
             globals: HashMap::new(),
             depth: 0,
+            gpu: None,
         };
         for g in &module.globals {
             let v = match lit_val(&g.ty, g.init, 0) {
@@ -305,30 +351,48 @@ impl<'m, H: Host> Machine<'m, H> {
     }
 
     fn exec(&mut self, f: &'m Func, args: Vec<Val>) -> Result<Val, Fault> {
-        let mut env: HashMap<&str, Val> = HashMap::new();
-        for ((n, _), v) in f.params.iter().zip(args) {
-            env.insert(n.as_str(), v);
+        let mut fr = Frame::new(f, args);
+        match self.run_frame(f, &mut fr, false)? {
+            Stop::Returned(v) => Ok(v),
+            Stop::Barrier => unreachable!("barriers are rejected outside kernel frames"),
         }
-        let mut b = &f.blocks[0];
+    }
+
+    /// Run a frame until it returns, or (for a kernel frame) until it reaches `gpu.barrier`,
+    /// leaving the frame positioned just after the barrier so it can be resumed.
+    fn run_frame(&mut self, f: &'m Func, fr: &mut Frame<'m>, kernel: bool) -> Result<Stop, Fault> {
         loop {
-            for inst in &b.insts {
-                let v = self.step(inst, &env)?;
+            let b = &f.blocks[fr.block];
+            while fr.inst < b.insts.len() {
+                let inst = &b.insts[fr.inst];
+                fr.inst += 1;
+                if matches!(inst.op, Op::GpuBarrier) {
+                    if !kernel {
+                        return Err(rt(
+                            inst.line,
+                            "gpu.barrier is only allowed directly in a kernel",
+                        ));
+                    }
+                    return Ok(Stop::Barrier);
+                }
+                let v = self.step(inst, &fr.env)?;
                 if let Some(d) = &inst.dest {
-                    env.insert(d.as_str(), v);
+                    fr.env.insert(d.as_str(), v);
                 }
             }
             let line = b.term_line;
-            let get = |env: &HashMap<&str, Val>, n: &str| {
+            let env = &fr.env;
+            let get = |n: &str| {
                 env.get(n)
                     .cloned()
                     .ok_or_else(|| rt(line, format!("undefined value `{n}`")))
             };
             let (label, targs) = match &b.term {
-                Term::Ret(None) => return Ok(Val::Unit),
-                Term::Ret(Some(n)) => return get(&env, n),
+                Term::Ret(None) => return Ok(Stop::Returned(Val::Unit)),
+                Term::Ret(Some(n)) => return Ok(Stop::Returned(get(n)?)),
                 Term::Trap => return Err(Fault::Err(Diag::new("trap", line, "trap"))),
                 Term::Br(l, a) => (l, a),
-                Term::CondBr(c, t, e) => match get(&env, c)? {
+                Term::CondBr(c, t, e) => match get(c)? {
                     Val::Bool(true) => (&t.0, &t.1),
                     Val::Bool(false) => (&e.0, &e.1),
                     other => return Err(rt(line, format!("cond_br needs bool, got {other:?}"))),
@@ -337,23 +401,84 @@ impl<'m, H: Host> Machine<'m, H> {
             let next = f
                 .blocks
                 .iter()
-                .find(|x| &x.label == label)
+                .position(|x| &x.label == label)
                 .ok_or_else(|| rt(line, format!("unknown block `^{label}`")))?;
-            if next.params.len() != targs.len() {
+            let nb = &f.blocks[next];
+            if nb.params.len() != targs.len() {
                 return Err(rt(
                     line,
-                    format!("`^{label}` takes {} argument(s)", next.params.len()),
+                    format!("`^{label}` takes {} argument(s)", nb.params.len()),
                 ));
             }
             let vals = targs
                 .iter()
-                .map(|a| get(&env, a))
+                .map(|a| get(a))
                 .collect::<Result<Vec<_>, _>>()?;
-            for ((n, _), v) in next.params.iter().zip(vals) {
-                env.insert(n.as_str(), v);
+            for ((n, _), v) in nb.params.iter().zip(vals) {
+                fr.env.insert(n.as_str(), v);
             }
-            b = next;
+            fr.block = next;
+            fr.inst = 0;
         }
+    }
+
+    /// Launch a `handler(kernel)` function over `groups` workgroups of `size` invocations
+    /// (2-D). Invocations of a workgroup run in lockstep phases between barriers; they must
+    /// all reach the same barrier, or all return (G3).
+    pub fn launch(
+        &mut self,
+        kernel: &str,
+        args: Vec<Val>,
+        groups: [u32; 2],
+        size: [u32; 2],
+    ) -> Result<(), Diag> {
+        let module = self.module;
+        let f = module
+            .func(kernel)
+            .filter(|f| f.attrs.kernel)
+            .ok_or_else(|| Diag::new("runtime", 0, format!("`{kernel}` is not a kernel")))?;
+        let to_diag = |e: Fault| match e {
+            Fault::Err(d) => d,
+            Fault::Halt => Diag::new("runtime", 0, "halt inside a kernel"),
+        };
+        for gy in 0..groups[1] {
+            for gx in 0..groups[0] {
+                self.gpu = Some(GpuCtx {
+                    local: [0, 0],
+                    group: [gx, gy],
+                    shared: HashMap::new(),
+                });
+                let ids: Vec<[u32; 2]> = (0..size[1])
+                    .flat_map(|y| (0..size[0]).map(move |x| [x, y]))
+                    .collect();
+                let mut frames: Vec<Frame<'m>> =
+                    ids.iter().map(|_| Frame::new(f, args.clone())).collect();
+                loop {
+                    let mut at_barrier = Vec::new();
+                    for (id, fr) in ids.iter().zip(frames.iter_mut()) {
+                        self.gpu.as_mut().unwrap().local = *id;
+                        match self.run_frame(f, fr, true).map_err(to_diag)? {
+                            Stop::Barrier => at_barrier.push((fr.block, fr.inst)),
+                            Stop::Returned(_) => {}
+                        }
+                    }
+                    if at_barrier.is_empty() {
+                        break;
+                    }
+                    if at_barrier.len() != frames.len()
+                        || at_barrier.iter().any(|p| *p != at_barrier[0])
+                    {
+                        return Err(Diag::new(
+                            "runtime",
+                            0,
+                            "barrier divergence: not every invocation of the workgroup reached the same barrier (G3)",
+                        ));
+                    }
+                }
+            }
+        }
+        self.gpu = None;
+        Ok(())
     }
 
     fn new_obj(&mut self, t: &Ty) -> Val {
@@ -768,6 +893,40 @@ impl<'m, H: Host> Machine<'m, H> {
                             self.call(&h.name, Vec::new(), line)?;
                         }
                         Val::Unit
+                    }
+                }
+            }
+            Op::GpuLocalId(d) | Op::GpuWorkgroupId(d) => {
+                let g = self
+                    .gpu
+                    .as_ref()
+                    .ok_or_else(|| rt(line, "gpu ids exist only inside a kernel launch"))?;
+                let v = if matches!(inst.op, Op::GpuLocalId(_)) {
+                    g.local[*d as usize]
+                } else {
+                    g.group[*d as usize]
+                };
+                Val::Int {
+                    v: v as u64,
+                    signed: false,
+                    bits: 32,
+                }
+            }
+            Op::GpuBarrier => unreachable!("handled by run_frame"),
+            Op::GpuSharedAlloc(t) => {
+                let key = inst
+                    .dest
+                    .clone()
+                    .ok_or_else(|| rt(line, "gpu.shared_alloc needs a result"))?;
+                if self.gpu.is_none() {
+                    return Err(rt(line, "shared memory exists only inside a kernel launch"));
+                }
+                match self.gpu.as_ref().unwrap().shared.get(&key) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = self.new_obj(t);
+                        self.gpu.as_mut().unwrap().shared.insert(key, p.clone());
+                        p
                     }
                 }
             }

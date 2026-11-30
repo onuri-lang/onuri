@@ -1,0 +1,31 @@
+// AI/GPU L1 (domains/ai-gpu/VALUES.md), stage 0, candidate A.
+// C = A x B for row-major f32 matrices (A is m x k, B is k x n), using 4x4 workgroup tiles in
+// shared memory with barriers. Launched over ceil(n/4) x ceil(m/4) workgroups of 4x4 invocations.
+// Out-of-range tile entries are filled with 0.0, so sizes need not be multiples of the tile.
+
+#[cap(gpu)] #[handler(kernel)]
+fn matmul(a: &[f32], b: &[f32], c: &mut [f32], m: u32, n: u32, k: u32) {
+    shared var ta: [f32; 16];
+    shared var tb: [f32; 16];
+    let tx = gpu::local_id(0);
+    let ty = gpu::local_id(1);
+    let col = gpu::workgroup_id(0) * 4 + tx;
+    let row = gpu::workgroup_id(1) * 4 + ty;
+    var acc = 0.0f32;
+    var t = 0u32;
+    while t < (k + 3) / 4 {
+        let ac = t * 4 + tx;
+        let br = t * 4 + ty;
+        if row < m && ac < k { ta[ty * 4 + tx] = a[row * k + ac]; } else { ta[ty * 4 + tx] = 0.0f32; }
+        if br < k && col < n { tb[ty * 4 + tx] = b[br * n + col]; } else { tb[ty * 4 + tx] = 0.0f32; }
+        gpu::barrier();
+        var i = 0u32;
+        while i < 4 {
+            acc = acc + ta[ty * 4 + i] * tb[i * 4 + tx];
+            i = i + 1;
+        }
+        gpu::barrier();
+        t = t + 1;
+    }
+    if row < m && col < n { c[row * n + col] = acc; }
+}

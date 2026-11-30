@@ -115,6 +115,12 @@ pub enum Stmt {
     Critical(Vec<Stmt>, usize),
     /// A nested `{ … }` scope.
     Block(Vec<Stmt>),
+    /// `shared var name: T;` workgroup-shared memory in a GPU kernel
+    Shared {
+        name: String,
+        ty: TyExpr,
+        line: usize,
+    },
     Unsafe(Vec<Stmt>),
 }
 
@@ -325,6 +331,12 @@ impl P {
                 }
                 "handler" => {
                     let kind = self.ident()?;
+                    if kind == "kernel" {
+                        a.kernel = true;
+                        self.expect(")")?;
+                        self.expect("]")?;
+                        continue;
+                    }
                     if kind != "interrupt" {
                         return Err(self.err(format!(
                             "handler `{kind}` is not supported by the v0 frontend yet"
@@ -550,6 +562,16 @@ impl P {
         }
         if self.eat_kw("loop") {
             return Ok(Stmt::Loop(self.block()?, line));
+        }
+        if self.eat_kw("shared") {
+            if !self.eat_kw("var") {
+                return Err(self.err("expected `var` after `shared`"));
+            }
+            let name = self.ident()?;
+            self.expect(":")?;
+            let ty = self.ty()?;
+            self.expect(";")?;
+            return Ok(Stmt::Shared { name, ty, line });
         }
         if self.eat_kw("critical") {
             return Ok(Stmt::Critical(self.block()?, line));
@@ -812,6 +834,14 @@ impl P {
                         });
                     }
                     _ => {}
+                }
+                if name == "gpu" && self.eat("::") {
+                    let f = self.ident()?;
+                    let args = self.args()?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call(format!("gpu::{f}"), args),
+                        line,
+                    });
                 }
                 if GENERIC_TYPES.contains(&name.as_str()) && self.is("<") {
                     self.expect("<")?;

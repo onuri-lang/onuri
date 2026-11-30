@@ -339,6 +339,21 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             let (f, a) = callee(rest, line)?;
             Op::CallExtern(f, a)
         }
+        ("gpu", Some("local_id" | "workgroup_id")) => {
+            let d = rest
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|d| *d < 2)
+                .ok_or_else(|| err(line, "dimension must be 0 or 1"))?;
+            if suffix == Some("local_id") {
+                Op::GpuLocalId(d)
+            } else {
+                Op::GpuWorkgroupId(d)
+            }
+        }
+        ("gpu", Some("barrier")) => Op::GpuBarrier,
+        ("gpu", Some("shared_alloc")) => Op::GpuSharedAlloc(ty(rest, line)?),
         ("bounds", Some("check")) => {
             let [i, n] = args::<2>(rest, line, name)?;
             Op::BoundsCheck(value(&i, line)?, value(&n, line)?)
@@ -377,6 +392,7 @@ fn attr(s: &str, attrs: &mut Attrs, line: usize) -> R<bool> {
         "cap(no_heap)" => attrs.no_heap = true,
         "cap(gpu)" => attrs.gpu = true,
         "entry" => attrs.entry = true,
+        "handler(kernel)" => attrs.kernel = true,
         _ => {
             if let Some(n) = s
                 .strip_prefix("handler(interrupt(")
