@@ -466,3 +466,244 @@ fn b_sink_views_are_rejected() {
             .contains("not `sink`")
     );
 }
+
+// Resource types: moves and exactly-once drops (RFC-0001 section 4.1, spec/syntax-v0.md 3 and 6).
+
+/// Every destructor run adds the dropped id to `log` as a decimal digit: drops of ids 1, 2, 3 give 123.
+const RES: &str = "
+global var log: u32 = 0;
+global var drops: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32, sent: u32 }
+fn close(sink c: Conn) { log = log * 10 + c.id; drops = drops + 1; }
+fn take(sink c: Conn) { }
+fn peek(c: Conn) -> u32 { return c.id; }
+fn bump(inout c: Conn) { c.sent = c.sent + 1; }
+";
+
+fn res(body: &str) -> u64 {
+    ret_u32(&format!("{RES} #[entry] fn main() -> u32 {{ {body} }}"))
+}
+
+fn res_err(body: &str) -> String {
+    compile_err(&format!("{RES} #[entry] fn main() -> u32 {{ {body} }}"))
+}
+
+#[test]
+fn resources_drop_at_scope_end_latest_first() {
+    // Inner scope drops 2 first; at `return`, 3 then 1 (latest first). Return value is read before drops.
+    let n = res(
+        "let a = Conn { id: 1, sent: 0 }; { let b = Conn { id: 2, sent: 0 }; } let c = Conn { id: 3, sent: 0 }; return drops * 1000 + peek(a);",
+    );
+    assert_eq!(n, 1000 + 1);
+    let n = res(
+        "{ let a = Conn { id: 1, sent: 0 }; { let b = Conn { id: 2, sent: 0 }; } let c = Conn { id: 3, sent: 0 }; } return log;",
+    );
+    assert_eq!(n, 231);
+}
+
+#[test]
+fn sink_moves_and_callee_drops() {
+    // `take` owns it and drops it at its end; main must not drop it again.
+    assert_eq!(
+        res("{ let a = Conn { id: 7, sent: 0 }; take(a); } return log * 10 + drops;"),
+        71
+    );
+    // Moving into a new binding transfers the drop.
+    assert_eq!(
+        res("{ let a = Conn { id: 4, sent: 0 }; let b = a; } return log * 10 + drops;"),
+        41
+    );
+}
+
+#[test]
+fn lending_and_fields() {
+    assert_eq!(
+        res(
+            "var a = Conn { id: 5, sent: 0 }; bump(&a); bump(&a); a.sent = a.sent * 10; return peek(a) * 100 + a.sent;"
+        ),
+        520
+    );
+}
+
+#[test]
+fn early_exits_drop_live_resources() {
+    assert_eq!(
+        res(
+            "var i = 0u32; while i < 3 { let c = Conn { id: i + 1, sent: 0 }; i = i + 1; if i == 2 { continue; } } return log;"
+        ),
+        123
+    );
+    assert_eq!(
+        res("loop { let c = Conn { id: 9, sent: 0 }; break; } return log;"),
+        9
+    );
+    assert_eq!(
+        ret_u32(&format!(
+            "{RES} fn f(x: u32) -> u32 {{ let c = Conn {{ id: 6, sent: 0 }}; if x > 0 {{ return 1; }} return 2; }} #[entry] fn main() -> u32 {{ let r = f(1u32); return log * 10 + r; }}"
+        )),
+        61
+    );
+}
+
+#[test]
+fn moves_in_both_branches_or_after_divergence_are_fine() {
+    assert_eq!(
+        res(
+            "{ let a = Conn { id: 3, sent: 0 }; let x = 1u32; if x > 0 { take(a); } else { take(a); } } return drops;"
+        ),
+        1
+    );
+    assert_eq!(
+        res(
+            "{ let a = Conn { id: 3, sent: 0 }; let x = 1u32; if x > 5 { return 0; } else { take(a); } } return drops;"
+        ),
+        1
+    );
+}
+
+#[test]
+fn ownership_errors() {
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; take(a); return peek(a);").contains("was moved")
+    );
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; let b = a; return a.id;").contains("was moved")
+    );
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; let x = 1u32; if x > 0 { take(a); } return 0;")
+            .contains("only one branch")
+    );
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; loop { take(a); } return 0;")
+            .contains("inside a loop")
+    );
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; take(a); take(a); return 0;")
+            .contains("was moved")
+    );
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; let x = a; let y = a; return 0;")
+            .contains("was moved")
+    );
+    assert!(
+        res_err(
+            "let a = Conn { id: 1, sent: 0 }; let n = a; return 0; }  fn g(c: Conn) { take(c); "
+        )
+        .contains("lent")
+    );
+    assert!(res_err("let a = Conn { id: 1 }; return 0;").contains("missing field `sent`"));
+    assert!(res_err("let a = Conn { id: 1, sent: 0, x: 2 }; return 0;").contains("no field `x`"));
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; a.id = 2; return 0;")
+            .contains("declared with `let`")
+    );
+    assert!(
+        res_err(
+            "var a = Conn { id: 1, sent: 0 }; var b = Conn { id: 2, sent: 0 }; b = a; return 0;"
+        )
+        .contains("cannot assign a resource")
+    );
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; let v = a; return v;").contains("is a resource")
+    );
+    assert!(
+        res_err("var a = Conn { id: 1, sent: 0 }; bump(&a); take(a); bump(&a); return 0;")
+            .contains("was moved")
+    );
+    assert!(
+        compile_err(
+            "#[drop(close)] resource struct C { id: u32 } fn close(c: C) {} #[entry] fn main() {}"
+        )
+        .contains("must be `fn close(sink x: C)`")
+    );
+    assert!(
+        compile_err("resource struct C { id: u32 } fn mk() -> C { } #[entry] fn main() {}")
+            .contains("cannot return")
+    );
+}
+
+#[test]
+fn moved_resource_cannot_overlap_other_arguments() {
+    let src = format!(
+        "{RES} fn two(sink a: Conn, b: Conn) {{ }} #[entry] fn main() {{ let a = Conn {{ id: 1, sent: 0 }}; two(a, a); }}"
+    );
+    let e = compile_err(&src);
+    assert!(e.contains("overlapping") || e.contains("was moved"), "{e}");
+}
+
+// Regression tests from the independent review of resources.
+
+#[test]
+fn moves_before_break_or_continue_are_rejected() {
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; loop { if true { take(a); break; } } return 0;")
+            .contains("inside a loop")
+    );
+    assert!(res_err("let a = Conn { id: 1, sent: 0 }; var i = 0u32; while i < 3 { i = i + 1; if true { take(a); continue; } } return 0;").contains("inside a loop"));
+    // Resources declared inside the loop may still move and break.
+    assert_eq!(
+        res("loop { let c = Conn { id: 2, sent: 0 }; take(c); break; } return log * 10 + drops;"),
+        21
+    );
+}
+
+#[test]
+fn moves_in_short_circuit_and_loop_conditions_are_rejected() {
+    let pre = "fn takeb(sink c: Conn) -> bool { return true; }";
+    let e = |body: &str| {
+        compile_err(&format!(
+            "{RES} {pre} #[entry] fn main() -> u32 {{ {body} }}"
+        ))
+    };
+    assert!(
+        e("let a = Conn { id: 1, sent: 0 }; let f = false; if f && takeb(a) { } return 0;")
+            .contains("right of `&&`")
+    );
+    assert!(
+        e("let a = Conn { id: 1, sent: 0 }; if true || takeb(a) { } return 0;")
+            .contains("right of `||`")
+    );
+    assert!(
+        e("let a = Conn { id: 1, sent: 0 }; while takeb(a) { break; } return 0;")
+            .contains("loop condition")
+    );
+}
+
+#[test]
+fn field_arguments_count_for_overlap() {
+    let pre = "fn two(inout x: u32, inout y: u32) { } fn fs(inout x: u32, sink c: Conn) { } fn fl(inout x: u32, c: Conn) { }";
+    let e = |body: &str| {
+        compile_err(&format!(
+            "{RES} {pre} #[entry] fn main() -> u32 {{ {body} }}"
+        ))
+    };
+    assert!(
+        e("var a = Conn { id: 1, sent: 0 }; two(&a.sent, &a.sent); return 0;")
+            .contains("overlapping")
+    );
+    assert!(
+        e("var a = Conn { id: 1, sent: 0 }; fl(&a.sent, a); return 0;").contains("overlapping")
+    );
+    assert!(
+        e("var a = Conn { id: 1, sent: 0 }; fs(&a.sent, a); return 0;").contains("overlapping")
+    );
+}
+
+#[test]
+fn resources_with_array_fields() {
+    let src = "
+#[drop(free)] resource struct Buf { len: u32, data: [u8; 8], grid: [[u8; 2]; 2] }
+fn free(sink b: Buf) { }
+#[entry] fn main() -> u32 {
+    var b = Buf { len: 3, data: [7u8; 8], grid: [[1u8; 2]; 2] };
+    b.data[2] = 9;
+    return b.len * 1000 + (b.data[2] as u32) * 100 + (b.data[7] as u32) * 10 + (b.grid[1][1] as u32);
+}";
+    assert_eq!(ret_u32(src), 3971);
+    assert!(
+        compile_err(
+            "resource struct B { d: [u8; 2] } #[entry] fn main() { let b = B { d: [0u8; 3] }; }"
+        )
+        .contains("array of 3")
+    );
+}

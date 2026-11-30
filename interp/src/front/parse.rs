@@ -59,6 +59,13 @@ pub enum Item {
         init: Expr,
         line: usize,
     },
+    /// `#[drop(f)] resource struct Name { field: T, … }`
+    Resource {
+        name: String,
+        fields: Vec<(String, TyExpr)>,
+        drop: Option<String>,
+        line: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +98,8 @@ pub enum Stmt {
     Continue(usize),
     Return(Option<Expr>, usize),
     Critical(Vec<Stmt>, usize),
+    /// A nested `{ … }` scope.
+    Block(Vec<Stmt>),
     Unsafe(Vec<Stmt>),
 }
 
@@ -118,6 +127,10 @@ pub enum ExprKind {
     Range(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `&place` at a call site: passes an `inout` argument (candidates B/C)
     Inout(Box<Expr>),
+    /// `e.field`
+    Field(Box<Expr>, String),
+    /// `Name { field: e, … }`
+    StructLit(String, Vec<(String, Expr)>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,7 +270,9 @@ impl P {
         Ok(TyExpr::Named(name))
     }
 
-    fn attrs(&mut self, a: &mut Attrs) -> R<()> {
+    /// Parses attributes; returns the destructor named by `#[drop(f)]`, if any.
+    fn attrs(&mut self, a: &mut Attrs) -> R<Option<String>> {
+        let mut drop = None;
         while self.eat("#[") {
             let name = self.ident()?;
             if name != "entry" {
@@ -277,6 +292,10 @@ impl P {
                     a.bound = Some(self.int()? as u32);
                     self.expect(")")?;
                 }
+                "drop" => {
+                    drop = Some(self.ident()?);
+                    self.expect(")")?;
+                }
                 "handler" => {
                     let kind = self.ident()?;
                     if kind != "interrupt" {
@@ -293,7 +312,7 @@ impl P {
             }
             self.expect("]")?;
         }
-        Ok(())
+        Ok(drop)
     }
 
     fn params(&mut self) -> R<Vec<Param>> {
@@ -331,8 +350,36 @@ impl P {
 
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
-        self.attrs(&mut attrs)?;
+        let drop = self.attrs(&mut attrs)?;
         let line = self.line();
+        if self.eat_kw("resource") {
+            if !self.eat_kw("struct") {
+                return Err(self.err("expected `struct` after `resource`"));
+            }
+            let name = self.ident()?;
+            self.expect("{")?;
+            let mut fields = Vec::new();
+            while !self.eat("}") {
+                let f = self.ident()?;
+                self.expect(":")?;
+                fields.push((f, self.ty()?));
+                if !self.is("}") {
+                    self.expect(",")?;
+                }
+            }
+            return Ok(Item::Resource {
+                name,
+                fields,
+                drop,
+                line,
+            });
+        }
+        if drop.is_some() {
+            return Err(self.err("`#[drop(f)]` belongs on a `resource struct`"));
+        }
+        if self.is_kw("struct") {
+            return Err(self.err("plain `struct` is not supported by the v0 frontend yet"));
+        }
         if self.eat_kw("extern") {
             if !self.eat_kw("fn") {
                 return Err(self.err("expected `fn` after `extern`"));
@@ -417,6 +464,9 @@ impl P {
                 init,
                 line,
             });
+        }
+        if self.is("{") {
+            return Ok(Stmt::Block(self.block()?));
         }
         if self.eat_kw("if") {
             return self.if_rest();
@@ -547,6 +597,13 @@ impl P {
         loop {
             if self.eat(".") {
                 let name = self.ident()?;
+                if !self.is("(") {
+                    e = Expr {
+                        kind: ExprKind::Field(Box::new(e), name),
+                        line,
+                    };
+                    continue;
+                }
                 let args = self.args()?;
                 e = Expr {
                     kind: ExprKind::Method(Box::new(e), name, args),
@@ -676,6 +733,29 @@ impl P {
                     let args = self.args()?;
                     return Ok(Expr {
                         kind: ExprKind::Call(name, args),
+                        line,
+                    });
+                }
+                // `Name { field: e, … }`: only when `{` is followed by `field:` or `}` right away,
+                // so `if ready {` is never read as a struct literal.
+                let is_lit = self.is("{")
+                    && name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && (matches!(self.peek_at(1), Tok::Punct("}"))
+                        || (matches!(self.peek_at(1), Tok::Ident(_))
+                            && matches!(self.peek_at(2), Tok::Punct(":"))));
+                if is_lit {
+                    self.expect("{")?;
+                    let mut fields = Vec::new();
+                    while !self.eat("}") {
+                        let f = self.ident()?;
+                        self.expect(":")?;
+                        fields.push((f, self.expr(0)?));
+                        if !self.is("}") {
+                            self.expect(",")?;
+                        }
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::StructLit(name, fields),
                         line,
                     });
                 }

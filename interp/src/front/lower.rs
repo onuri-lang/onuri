@@ -15,15 +15,39 @@ fn err(line: usize, msg: impl Into<String>) -> Diag {
     Diag::new("type", line, msg)
 }
 
+/// A `resource struct`: its IR type, field names and destructor.
+#[derive(Clone)]
+struct ResInfo {
+    ty: Ty,
+    fields: Vec<String>,
+    drop: Option<String>,
+}
+
+thread_local! {
+    // Resource types of the module being lowered. Set once per `lower` call, so that the free
+    // function `ir_ty` can resolve their names.
+    static RESOURCES: std::cell::RefCell<HashMap<String, ResInfo>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn resource(name: &str) -> Option<ResInfo> {
+    RESOURCES.with(|r| r.borrow().get(name).cloned())
+}
+
 pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
     Ok(match t {
         TyExpr::Unit => Ty::Unit,
-        TyExpr::Named(n) => crate::parse::ty(n, line).map_err(|_| {
-            err(
-                line,
-                format!("type `{n}` is not supported by the v0 frontend yet"),
-            )
-        })?,
+        TyExpr::Named(n) => match crate::parse::ty(n, line) {
+            Ok(t) => t,
+            Err(_) => match resource(n) {
+                Some(info) => info.ty,
+                None => {
+                    return Err(err(
+                        line,
+                        format!("type `{n}` is not supported by the v0 frontend yet"),
+                    ));
+                }
+            },
+        },
         TyExpr::Array(e, n) => Ty::Array(Box::new(ir_ty(e, line)?), *n),
         TyExpr::Ptr(space, inner) => Ty::Ptr {
             volatile: false,
@@ -56,6 +80,8 @@ enum PTy {
     Arr(Ty),
     /// A slice view `[T]`: pointer to the first element plus a u32 length.
     Slice(Ty),
+    /// A resource, passed by pointer: lent for `let`/`inout`, moved for `sink`.
+    Res(Ty),
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +131,10 @@ fn param_sig(p: &Param, line: usize) -> R<PSig> {
             t => PTy::Slice(t),
         },
         t @ TyExpr::Array(..) => PTy::Arr(ir_ty(t, line)?),
-        t => PTy::Val(ir_ty(t, line)?),
+        t => match ir_ty(t, line)? {
+            rt @ Ty::Struct(..) => PTy::Res(rt),
+            t => PTy::Val(t),
+        },
     };
     Ok(PSig { pty, mode: p.mode })
 }
@@ -114,7 +143,10 @@ fn param_sig(p: &Param, line: usize) -> R<PSig> {
 fn root(e: &Expr) -> Option<&str> {
     match &e.kind {
         ExprKind::Var(n) => Some(n),
-        ExprKind::Index(b, _) | ExprKind::Range(b, ..) | ExprKind::Inout(b) => root(b),
+        ExprKind::Index(b, _)
+        | ExprKind::Range(b, ..)
+        | ExprKind::Inout(b)
+        | ExprKind::Field(b, _) => root(b),
         _ => None,
     }
 }
@@ -126,6 +158,14 @@ enum Binding {
     Slot(String, Ty, bool),
     /// A slice parameter: element pointer, element type, length value, assignable.
     Slice(String, Ty, String, bool),
+    /// A resource in memory at `slot`. `owner` is its ownership id when this binding owns it
+    /// (it must be moved or dropped exactly once); `None` when it is lent (`let`/`inout` parameter).
+    Res {
+        slot: String,
+        ty: Ty,
+        mutable: bool,
+        owner: Option<String>,
+    },
 }
 
 struct GlobalInfo {
@@ -142,8 +182,21 @@ struct Fx<'a> {
     insts: Vec<Inst>,
     n: usize,
     scopes: Vec<HashMap<String, Binding>>,
-    /// (continue target, break target, critical depth at loop entry)
-    loops: Vec<(String, String, usize)>,
+    /// Owned resources declared in each scope, in order: (owner id, slot, type name).
+    scope_res: Vec<Vec<(String, String, String)>>,
+    /// Owner ids that have been moved out.
+    moved: std::collections::HashSet<String>,
+    /// Owner id -> source name, for messages.
+    owner_names: HashMap<String, String>,
+    /// The current point is unreachable (after return/break/continue).
+    diverged: bool,
+    /// (continue target, break target, critical depth at loop entry, scope depth at loop entry)
+    loops: Vec<(String, String, usize, usize)>,
+    /// Per open loop: resources open at loop entry and the moved set at loop entry.
+    loop_moves: Vec<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )>,
     ret: Ty,
     unsafe_depth: usize,
     critical_depth: usize,
@@ -254,6 +307,14 @@ impl Fx<'_> {
                         format!("`{n}` is a view; index it or pass it on"),
                     ));
                 }
+                Some(Binding::Res { .. }) => {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{n}` is a resource; move it with `let`, pass it, or read a field"
+                        ),
+                    ));
+                }
                 Some(Binding::Slot(s, t, _)) => (Some(self.emit(Op::Load(s), line)), t),
                 None => {
                     let g = self
@@ -308,7 +369,16 @@ impl Fx<'_> {
                     Term::CondBr(av, (end.clone(), vec![]), (rhs.clone(), vec![]))
                 };
                 self.finish(term, line, rhs);
+                let before = self.moved.clone();
                 let (bv, _) = self.typed(b, &Ty::Bool)?;
+                if self.moved != before {
+                    return Err(err(
+                        line,
+                        format!(
+                            "a resource cannot be moved on the right of `{op}` (it runs only sometimes)"
+                        ),
+                    ));
+                }
                 self.emit_void(Op::Store(slot.clone(), bv), line);
                 self.finish(Term::Br(end.clone(), vec![]), line, end);
                 (Some(self.emit(Op::Load(slot), line)), Ty::Bool)
@@ -387,6 +457,22 @@ impl Fx<'_> {
                     space: Space::Private,
                 };
                 (Some(p), pt)
+            }
+            ExprKind::Field(..) => {
+                let (p, t, _) = self.place(e)?;
+                if matches!(t, Ty::Array(..) | Ty::Struct(..)) {
+                    return Err(err(
+                        line,
+                        "cannot use a whole array or resource field as a value",
+                    ));
+                }
+                (Some(self.emit(Op::Load(p), line)), t)
+            }
+            ExprKind::StructLit(..) => {
+                return Err(err(
+                    line,
+                    "a resource literal can only initialize a `let`/`var` binding",
+                ));
             }
             ExprKind::Index(..) => {
                 let (p, t, _) = self.place(e)?;
@@ -471,6 +557,44 @@ impl Fx<'_> {
                         _ => a,
                     };
                     match &ps.pty {
+                        PTy::Res(t) => {
+                            let ExprKind::Var(n) = &inner.kind else {
+                                return Err(err(a.line, "pass a resource by its name"));
+                            };
+                            let Some(Binding::Res {
+                                slot,
+                                ty,
+                                mutable,
+                                owner,
+                            }) = self.lookup(n)
+                            else {
+                                return Err(err(a.line, format!("`{n}` is not a resource")));
+                            };
+                            self.live(n, &owner, a.line)?;
+                            if &ty != t {
+                                return Err(err(a.line, format!("expected {t:?}, found {ty:?}")));
+                            }
+                            if inout && !mutable {
+                                return Err(err(
+                                    a.line,
+                                    "an `inout` argument must be declared with `var` (or be `inout` itself)",
+                                ));
+                            }
+                            if ps.mode == Mode::Sink {
+                                let Some(o) = owner else {
+                                    return Err(err(
+                                        a.line,
+                                        format!(
+                                            "cannot move `{n}`: it is lent to this function, not owned"
+                                        ),
+                                    ));
+                                };
+                                self.moved.insert(o);
+                            }
+                            vals.push(slot);
+                            // A moved or mutably lent resource must not appear in any other argument.
+                            places.push((n.clone(), inout || ps.mode == Mode::Sink));
+                        }
                         PTy::Val(t) if !inout => vals.push(self.typed(inner, t)?.0),
                         PTy::Val(t) | PTy::Arr(t) => {
                             let (p, pt, m) = self.place(inner)?;
@@ -585,10 +709,16 @@ impl Fx<'_> {
             }
             ExprKind::UnsafeBlock(stmts, e) => {
                 self.unsafe_depth += 1;
-                self.scopes.push(HashMap::new());
+                self.push_scope();
                 self.stmts(stmts)?;
                 let r = self.expr(e, want);
-                self.scopes.pop();
+                if !self.scope_res.last().unwrap().is_empty() {
+                    return Err(err(
+                        line,
+                        "resources cannot be declared inside an `unsafe { … }` value block",
+                    ));
+                }
+                self.pop_scope();
                 self.unsafe_depth -= 1;
                 r?
             }
@@ -665,6 +795,35 @@ impl Fx<'_> {
             }
             _ => Err(err(line, format!("no method `{m}` on {t:?}"))),
         }
+    }
+
+    /// Fill the array of type `t` at `p` from a literal `[[e; M]; N]` whose shape must match `t`.
+    fn fill_array_lit(&mut self, p: &str, e: &Expr, t: &Ty) -> R<()> {
+        let (mut scalar, mut ty, mut total, mut depth) = (e, t, 1u64, 0);
+        while let ExprKind::ArrayRepeat(inner, n) = &scalar.kind {
+            let Ty::Array(et, tn) = ty else {
+                return Err(err(
+                    e.line,
+                    format!("expected {t:?}, found an array literal"),
+                ));
+            };
+            if tn != n {
+                return Err(err(
+                    e.line,
+                    format!("expected {t:?}, found an array of {n}"),
+                ));
+            }
+            (scalar, ty, total, depth) = (inner, et, total * n, depth + 1);
+        }
+        let elem = ty.clone();
+        let (v, _) = self.typed(scalar, &elem)?;
+        let mut first = p.to_string();
+        for _ in 1..depth {
+            let z = self.konst(u32t(), 0, e.line);
+            first = self.emit(Op::ElemAddr(first, z), e.line);
+        }
+        self.fill(&first, &v, total, e.line);
+        Ok(())
     }
 
     /// Store `v` into all `n` elements of the array at `arr` (a counted loop).
@@ -752,8 +911,31 @@ impl Fx<'_> {
         match &e.kind {
             ExprKind::Var(n) => match self.lookup(n) {
                 Some(Binding::Slot(s, t, m)) => Ok((s, t, m)),
+                Some(Binding::Res {
+                    slot,
+                    ty,
+                    mutable,
+                    owner,
+                }) => {
+                    self.live(n, &owner, line)?;
+                    Ok((slot, ty, mutable))
+                }
                 _ => Err(err(line, format!("`{n}` is not a place in memory"))),
             },
+            ExprKind::Field(base, f) => {
+                let (bp, bt, m) = self.place(base)?;
+                let Ty::Struct(name, fts) = &bt else {
+                    return Err(err(line, format!("{bt:?} has no field `{f}`")));
+                };
+                let info = resource(name).expect("struct types come from resource declarations");
+                let k = info
+                    .fields
+                    .iter()
+                    .position(|x| x == f)
+                    .ok_or_else(|| err(line, format!("`{name}` has no field `{f}`")))?;
+                let ft = fts[k].clone();
+                Ok((self.emit(Op::FieldAddr(bp, k as u32), line), ft, m))
+            }
             ExprKind::Index(base, idx) if self.is_slice(base) => {
                 let (sp, et, len, m) = self.view(base)?;
                 let (i, _) = self.typed(idx, &u32t())?;
@@ -793,11 +975,101 @@ impl Fx<'_> {
         Ok((v, got))
     }
 
-    fn block(&mut self, stmts: &[Stmt]) -> R<()> {
+    /// Error if the resource bound to `name` has been moved out.
+    fn live(&self, name: &str, owner: &Option<String>, line: usize) -> R<()> {
+        match owner {
+            Some(o) if self.moved.contains(o) => {
+                Err(err(line, format!("`{name}` was moved and cannot be used")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
-        let r = self.stmts(stmts);
+        self.scope_res.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.scope_res.pop();
+    }
+
+    /// Call the destructor of every live owned resource in scopes `from..`, innermost and latest first.
+    fn emit_drops(&mut self, from: usize, line: usize) {
+        let pending: Vec<(String, String, String)> = self.scope_res[from..]
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev().cloned())
+            .collect();
+        for (owner, slot, tyname) in pending {
+            if self.moved.contains(&owner) {
+                continue;
+            }
+            if let Some(d) = resource(&tyname).and_then(|i| i.drop) {
+                self.emit_void(Op::Call(format!("@{d}"), vec![slot]), line);
+            }
+        }
+    }
+
+    /// Owner ids of resources declared in the scopes that are open right now.
+    fn open_owners(&self) -> std::collections::HashSet<String> {
+        self.scope_res
+            .iter()
+            .flatten()
+            .map(|(o, ..)| o.clone())
+            .collect()
+    }
+
+    fn own(&mut self, name: &str, slot: &str, ty: &Ty, mutable: bool) -> Binding {
+        let owner = self.fresh("res");
+        let Ty::Struct(tyname, _) = ty else {
+            unreachable!()
+        };
+        self.scope_res
+            .last_mut()
+            .unwrap()
+            .push((owner.clone(), slot.to_string(), tyname.clone()));
+        self.owner_names.insert(owner.clone(), name.to_string());
+        Binding::Res {
+            slot: slot.to_string(),
+            ty: ty.clone(),
+            mutable,
+            owner: Some(owner),
+        }
+    }
+
+    fn block(&mut self, stmts: &[Stmt]) -> R<()> {
+        self.push_scope();
+        let r = self.stmts(stmts);
+        if r.is_ok() && !self.diverged {
+            let depth = self.scope_res.len() - 1;
+            self.emit_drops(depth, 0);
+        }
+        self.pop_scope();
         r
+    }
+
+    /// Lower a loop body. Resources declared outside the loop may not be moved inside it
+    /// (the next iteration would use them again).
+    fn loop_body(&mut self, body: &[Stmt], line: usize) -> R<()> {
+        let (outer, before) = (self.open_owners(), self.moved.clone());
+        self.loop_moves.push((outer.clone(), before.clone()));
+        let r = self.block(body);
+        self.loop_moves.pop();
+        r?;
+        if let Some(o) = outer
+            .iter()
+            .find(|o| self.moved.contains(*o) && !before.contains(*o))
+        {
+            return Err(err(
+                line,
+                format!("`{}` is moved inside a loop", self.owner_names[o]),
+            ));
+        }
+        self.moved = before;
+        self.diverged = false;
+        Ok(())
     }
 
     fn stmts(&mut self, stmts: &[Stmt]) -> R<()> {
@@ -817,6 +1089,69 @@ impl Fx<'_> {
                 line,
             } => {
                 let want = ty.as_ref().map(|t| ir_ty(t, *line)).transpose()?;
+                if let ExprKind::StructLit(tyname, inits) = &init.kind {
+                    let info = resource(tyname)
+                        .ok_or_else(|| err(*line, format!("unknown resource type `{tyname}`")))?;
+                    if want.as_ref().is_some_and(|w| *w != info.ty) {
+                        return Err(err(
+                            *line,
+                            format!("expected {:?}, found `{tyname}`", want.unwrap()),
+                        ));
+                    }
+                    let Ty::Struct(_, fts) = &info.ty else {
+                        unreachable!()
+                    };
+                    let fts = fts.clone();
+                    let slot = self.slot(info.ty.clone(), *line);
+                    for (k, f) in info.fields.iter().enumerate() {
+                        let mut found = inits.iter().filter(|(n, _)| n == f);
+                        let Some((_, e)) = found.next() else {
+                            return Err(err(*line, format!("missing field `{f}` of `{tyname}`")));
+                        };
+                        if found.next().is_some() {
+                            return Err(err(*line, format!("field `{f}` is given twice")));
+                        }
+                        let p = self.emit(Op::FieldAddr(slot.clone(), k as u32), *line);
+                        if let ExprKind::ArrayRepeat(..) = &e.kind {
+                            self.fill_array_lit(&p, e, &fts[k])?;
+                        } else {
+                            let (v, _) = self.typed(e, &fts[k])?;
+                            self.emit_void(Op::Store(p, v), *line);
+                        }
+                    }
+                    if let Some((n, _)) = inits.iter().find(|(n, _)| !info.fields.contains(n)) {
+                        return Err(err(*line, format!("`{tyname}` has no field `{n}`")));
+                    }
+                    let b = self.own(name, &slot, &info.ty, *mutable);
+                    self.bind(name, b);
+                    return Ok(());
+                }
+                if let ExprKind::Var(src) = &init.kind
+                    && let Some(Binding::Res {
+                        slot,
+                        ty: rt,
+                        owner,
+                        ..
+                    }) = self.lookup(src)
+                {
+                    self.live(src, &owner, *line)?;
+                    if want.as_ref().is_some_and(|w| *w != rt) {
+                        return Err(err(
+                            *line,
+                            format!("expected {:?}, found {rt:?}", want.unwrap()),
+                        ));
+                    }
+                    let Some(o) = owner else {
+                        return Err(err(
+                            *line,
+                            format!("cannot move `{src}`: it is lent to this function, not owned"),
+                        ));
+                    };
+                    self.moved.insert(o);
+                    let b = self.own(name, &slot, &rt, *mutable);
+                    self.bind(name, b);
+                    return Ok(());
+                }
                 if let ExprKind::ArrayRepeat(..) = &init.kind {
                     // Peel nested `[[e; M]; N]` down to the scalar `e` and its dimensions.
                     let (mut scalar, mut dims) = (init, Vec::new());
@@ -871,7 +1206,7 @@ impl Fx<'_> {
             Stmt::Assign {
                 target:
                     place @ Expr {
-                        kind: ExprKind::Index(..),
+                        kind: ExprKind::Index(..) | ExprKind::Field(..),
                         ..
                     },
                 value,
@@ -905,6 +1240,14 @@ impl Fx<'_> {
                 Some(Binding::Slot(slot, t, true)) => {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(slot, v), *line);
+                }
+                Some(Binding::Res { .. }) => {
+                    return Err(err(
+                        *line,
+                        format!(
+                            "cannot assign a resource to `{target}`; bind a new name with `let`"
+                        ),
+                    ));
                 }
                 Some(Binding::Slot(_, _, false)) | Some(Binding::Slice(..)) => {
                     return Err(err(*line, format!("cannot assign to `{target}`")));
@@ -954,37 +1297,77 @@ impl Fx<'_> {
                     cond.line,
                     t,
                 );
+                let (outer, before) = (self.open_owners(), self.moved.clone());
                 self.block(then)?;
+                let (moved_t, div_t) = (std::mem::replace(&mut self.moved, before), self.diverged);
+                self.diverged = false;
                 self.finish(Term::Br(end.clone(), vec![]), cond.line, e);
                 self.block(els)?;
+                let (moved_e, div_e) = (std::mem::take(&mut self.moved), self.diverged);
                 self.finish(Term::Br(end.clone(), vec![]), cond.line, end);
+                // Join: a branch that left early does not constrain the other.
+                self.moved = match (div_t, div_e) {
+                    (true, _) => moved_e,
+                    (false, true) => moved_t,
+                    (false, false) => {
+                        let differ = outer
+                            .iter()
+                            .find(|o| moved_t.contains(*o) != moved_e.contains(*o));
+                        if let Some(o) = differ {
+                            return Err(err(
+                                cond.line,
+                                format!(
+                                    "`{}` is moved in only one branch; move it in both or in neither",
+                                    self.owner_names[o]
+                                ),
+                            ));
+                        }
+                        moved_t
+                    }
+                };
+                self.diverged = div_t && div_e;
             }
             Stmt::While { cond, body } => {
                 let (head, bodyl, exit) = (self.new_label(), self.new_label(), self.new_label());
                 self.finish(Term::Br(head.clone(), vec![]), cond.line, head.clone());
+                let before = self.moved.clone();
                 let (c, _) = self.typed(cond, &Ty::Bool)?;
+                if self.moved != before {
+                    return Err(err(
+                        cond.line,
+                        "a resource cannot be moved in a loop condition (it runs every iteration)",
+                    ));
+                }
                 self.finish(
                     Term::CondBr(c, (bodyl.clone(), vec![]), (exit.clone(), vec![])),
                     cond.line,
                     bodyl,
                 );
-                self.loops
-                    .push((head.clone(), exit.clone(), self.critical_depth));
-                self.block(body)?;
+                self.loops.push((
+                    head.clone(),
+                    exit.clone(),
+                    self.critical_depth,
+                    self.scope_res.len(),
+                ));
+                self.loop_body(body, cond.line)?;
                 self.loops.pop();
                 self.finish(Term::Br(head, vec![]), cond.line, exit);
             }
             Stmt::Loop(body, line) => {
                 let (head, exit) = (self.new_label(), self.new_label());
                 self.finish(Term::Br(head.clone(), vec![]), *line, head.clone());
-                self.loops
-                    .push((head.clone(), exit.clone(), self.critical_depth));
-                self.block(body)?;
+                self.loops.push((
+                    head.clone(),
+                    exit.clone(),
+                    self.critical_depth,
+                    self.scope_res.len(),
+                ));
+                self.loop_body(body, *line)?;
                 self.loops.pop();
                 self.finish(Term::Br(head, vec![]), *line, exit);
             }
             Stmt::Break(line) | Stmt::Continue(line) => {
-                let (head, exit, depth) = self
+                let (head, exit, depth, scope_depth) = self
                     .loops
                     .last()
                     .cloned()
@@ -995,13 +1378,26 @@ impl Fx<'_> {
                         "`break`/`continue` cannot leave a `critical` block",
                     ));
                 }
+                // Leaving the body early must not hide a move of a resource from outside the loop.
+                if let Some((outer, before)) = self.loop_moves.last()
+                    && let Some(o) = outer
+                        .iter()
+                        .find(|o| self.moved.contains(*o) && !before.contains(*o))
+                {
+                    return Err(err(
+                        *line,
+                        format!("`{}` is moved inside a loop", self.owner_names[o]),
+                    ));
+                }
                 let to = if matches!(s, Stmt::Break(_)) {
                     exit
                 } else {
                     head
                 };
+                self.emit_drops(scope_depth, *line);
                 let dead = self.new_label();
                 self.finish(Term::Br(to, vec![]), *line, dead);
+                self.diverged = true;
             }
             Stmt::Return(v, line) => {
                 if self.critical_depth > 0 {
@@ -1025,8 +1421,10 @@ impl Fx<'_> {
                         Some(self.typed(e, &t)?.0)
                     }
                 };
+                self.emit_drops(0, *line);
                 let dead = self.new_label();
                 self.finish(Term::Ret(r), *line, dead);
+                self.diverged = true;
             }
             Stmt::Critical(body, line) => {
                 // Leaving early (return/break/continue) is rejected above, so exit always runs.
@@ -1037,6 +1435,7 @@ impl Fx<'_> {
                 r?;
                 self.emit_void(Op::CriticalExit, *line);
             }
+            Stmt::Block(body) => self.block(body)?,
             Stmt::Unsafe(body) => {
                 self.unsafe_depth += 1;
                 let r = self.block(body);
@@ -1118,14 +1517,71 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
     for it in items {
         let (name, line) = match it {
             Item::Fn(f) => (&f.name, f.line),
-            Item::Extern { name, line, .. } | Item::Global { name, line, .. } => (name, *line),
+            Item::Extern { name, line, .. }
+            | Item::Global { name, line, .. }
+            | Item::Resource { name, line, .. } => (name, *line),
         };
         if !seen.insert(name.clone()) {
             return Err(err(line, format!("`{name}` is defined more than once")));
         }
     }
+    // Resource types first, so every signature can name them.
+    RESOURCES.with(|r| r.borrow_mut().clear());
+    for it in items {
+        let Item::Resource {
+            name,
+            fields,
+            drop,
+            line,
+        } = it
+        else {
+            continue;
+        };
+        let mut fts = Vec::new();
+        for (f, t) in fields {
+            let t = ir_ty(t, *line)?;
+            if matches!(t, Ty::Struct(..) | Ty::Ptr { .. }) {
+                return Err(err(
+                    *line,
+                    format!("field `{f}`: resources hold plain values or arrays in v0"),
+                ));
+            }
+            fts.push(t);
+        }
+        let info = ResInfo {
+            ty: Ty::Struct(name.clone(), fts),
+            fields: fields.iter().map(|(f, _)| f.clone()).collect(),
+            drop: drop.clone(),
+        };
+        RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
+    }
+    for it in items {
+        let Item::Resource {
+            name,
+            drop: Some(d),
+            line,
+            ..
+        } = it
+        else {
+            continue;
+        };
+        let ok = items.iter().any(|i| {
+            matches!(i, Item::Fn(f) if &f.name == d
+                && f.ret == TyExpr::Unit
+                && f.params.len() == 1
+                && f.params[0].mode == Mode::Sink
+                && f.params[0].ty == TyExpr::Named(name.clone()))
+        });
+        if !ok {
+            return Err(err(
+                *line,
+                format!("destructor `{d}` must be `fn {d}(sink x: {name})`"),
+            ));
+        }
+    }
     for it in items {
         match it {
+            Item::Resource { .. } => {}
             Item::Fn(f) => {
                 let params = f
                     .params
@@ -1133,8 +1589,11 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
                     .map(|p| param_sig(p, f.line))
                     .collect::<R<_>>()?;
                 let ret = ir_ty(&f.ret, f.line)?;
-                if matches!(ret, Ty::Array(..)) {
-                    return Err(err(f.line, "functions cannot return arrays in v0"));
+                if matches!(ret, Ty::Array(..) | Ty::Struct(..)) {
+                    return Err(err(
+                        f.line,
+                        "functions cannot return arrays or resources in v0",
+                    ));
                 }
                 sigs.insert(
                     f.name.clone(),
@@ -1164,6 +1623,12 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
                     .iter()
                     .map(|p| ir_ty(&p.ty, *line))
                     .collect::<R<_>>()?;
+                if ps.iter().any(|t| matches!(t, Ty::Struct(..))) {
+                    return Err(err(
+                        *line,
+                        "extern parameters are plain values or raw pointers",
+                    ));
+                }
                 let ret = ir_ty(ret, *line)?;
                 m.externs.push(ir::Extern {
                     name: format!("@{name}"),
@@ -1225,7 +1690,12 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
             insts: Vec::new(),
             n: 0,
             scopes: vec![HashMap::new()],
+            scope_res: vec![Vec::new()],
+            moved: Default::default(),
+            owner_names: HashMap::new(),
+            diverged: false,
             loops: Vec::new(),
+            loop_moves: Vec::new(),
             ret: sig.ret.clone(),
             unsafe_depth: 0,
             critical_depth: 0,
@@ -1254,9 +1724,33 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
                     params.push((v, ptr_to(et.clone())));
                     params.push((len, u32t()));
                 }
+                PTy::Res(t) => {
+                    // A `sink` parameter is owned (dropped at the end unless moved on), except the
+                    // destructor's own parameter, which is being destroyed right now.
+                    let Ty::Struct(tyname, _) = t else {
+                        unreachable!()
+                    };
+                    let is_own_dtor =
+                        resource(tyname).and_then(|i| i.drop).as_deref() == Some(f.name.as_str());
+                    let b = if ps.mode == Mode::Sink && !is_own_dtor {
+                        fx.own(&p.name, &v, t, false)
+                    } else {
+                        Binding::Res {
+                            slot: v.clone(),
+                            ty: t.clone(),
+                            mutable: inout,
+                            owner: None,
+                        }
+                    };
+                    fx.bind(&p.name, b);
+                    params.push((v, ptr_to(t.clone())));
+                }
             }
         }
         fx.stmts(&f.body)?;
+        if !fx.diverged {
+            fx.emit_drops(0, f.line);
+        }
         // Falling off the end: unit functions return; others trap (no return value on that path).
         let term = if fx.ret == Ty::Unit {
             Term::Ret(None)
