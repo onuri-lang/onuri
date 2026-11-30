@@ -196,7 +196,9 @@ fn root(e: &Expr) -> Option<&str> {
         ExprKind::Index(b, _)
         | ExprKind::Range(b, ..)
         | ExprKind::Inout(b)
-        | ExprKind::Field(b, _) => root(b),
+        | ExprKind::Field(b, _)
+        | ExprKind::Deref(b)
+        | ExprKind::MutBorrow(b) => root(b),
         _ => None,
     }
 }
@@ -250,8 +252,12 @@ struct Fx<'a> {
     ret: Ty,
     unsafe_depth: usize,
     cand: Candidate,
+    /// Lowering the operand of `*r` (or a reborrowed reference argument), where a reference name may be read.
+    reading_ref: bool,
     /// Candidate A: parameters declared with a reference type (they may be passed on without `&`).
     ref_params: std::collections::HashSet<String>,
+    /// Per scope: reference parameter names shadowed in it (restored when it closes).
+    shadowed_refs: Vec<Vec<String>>,
     critical_depth: usize,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
@@ -306,7 +312,30 @@ impl Fx<'_> {
         self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
     fn bind(&mut self, name: &str, b: Binding) {
+        // A new binding shadows any reference parameter of the same name until its scope ends.
+        if self.ref_params.remove(name) {
+            self.shadowed_refs
+                .last_mut()
+                .unwrap()
+                .push(name.to_string());
+        }
         self.scopes.last_mut().unwrap().insert(name.to_string(), b);
+    }
+
+    /// Candidate A: `x` names a reference parameter (in scope, not shadowed).
+    fn is_ref(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Var(n) if self.ref_params.contains(n))
+    }
+
+    /// `*r` is only allowed on a reference parameter `r`.
+    fn deref_target<'e>(&self, x: &'e Expr, line: usize) -> R<&'e Expr> {
+        if self.cand != Candidate::A {
+            return Err(err(line, "candidate B has no references to dereference"));
+        }
+        if !self.is_ref(x) {
+            return Err(err(line, "`*` needs a reference parameter"));
+        }
+        Ok(x)
     }
     fn konst(&mut self, ty: Ty, v: i128, line: usize) -> String {
         self.emit(Op::Const(ty, ir::Lit::Int(v)), line)
@@ -349,6 +378,17 @@ impl Fx<'_> {
                 Some(self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(*b)), line)),
                 Ty::Bool,
             ),
+            ExprKind::Var(n)
+                if self.cand == Candidate::A
+                    && self.ref_params.contains(n)
+                    && !self.reading_ref
+                    && matches!(self.lookup(n), Some(Binding::Value(..) | Binding::Slot(..))) =>
+            {
+                return Err(err(
+                    line,
+                    format!("`{n}` is a reference; read the value with `*{n}`"),
+                ));
+            }
             ExprKind::Var(n) => match self.lookup(n) {
                 Some(Binding::Value(v, t)) => (Some(v), t),
                 Some(Binding::Slot(_, Ty::Array(..), _)) => {
@@ -550,10 +590,11 @@ impl Fx<'_> {
                 ));
             }
             ExprKind::Deref(x) => {
-                if self.cand != Candidate::A {
-                    return Err(err(line, "candidate B has no references to dereference"));
-                }
-                return self.expr(x, want);
+                let x = self.deref_target(x, line)?;
+                self.reading_ref = true;
+                let r = self.expr(x, want);
+                self.reading_ref = false;
+                return r;
             }
             ExprKind::ArrayRepeat(..) => {
                 return Err(err(
@@ -602,6 +643,10 @@ impl Fx<'_> {
                     let inner = self.call_arg(a, ps)?;
                     match &ps.pty {
                         PTy::Res(t) => {
+                            let inner = match &inner.kind {
+                                ExprKind::Deref(x) => self.deref_target(x, a.line)?,
+                                _ => inner,
+                            };
                             let ExprKind::Var(n) = &inner.kind else {
                                 return Err(err(a.line, "pass a resource by its name"));
                             };
@@ -639,7 +684,12 @@ impl Fx<'_> {
                             // A moved or mutably lent resource must not appear in any other argument.
                             places.push((n.clone(), inout || ps.mode == Mode::Sink));
                         }
-                        PTy::Val(t) if !inout => vals.push(self.typed(inner, t)?.0),
+                        PTy::Val(t) if !inout => {
+                            self.reading_ref = ps.by_ref && self.is_ref(inner);
+                            let r = self.typed(inner, t);
+                            self.reading_ref = false;
+                            vals.push(r?.0);
+                        }
                         PTy::Val(t) | PTy::Arr(t) => {
                             let (p, pt, m) = self.place(inner)?;
                             if &pt != t {
@@ -898,13 +948,21 @@ impl Fx<'_> {
     }
 
     fn is_slice(&self, e: &Expr) -> bool {
-        matches!(&e.kind, ExprKind::Var(n) if matches!(self.lookup(n), Some(Binding::Slice(..))))
+        match &e.kind {
+            ExprKind::Deref(x) => self.is_slice(x),
+            ExprKind::Var(n) => matches!(self.lookup(n), Some(Binding::Slice(..))),
+            _ => false,
+        }
     }
 
     /// A view of consecutive elements: element pointer, element type, length, assignable.
     /// Accepts an array place, a slice parameter, or a projection `a[lo..hi]` of either.
     fn view(&mut self, e: &Expr) -> R<(String, Ty, String, bool)> {
         let line = e.line;
+        if let ExprKind::Deref(x) = &e.kind {
+            let x = self.deref_target(x, line)?;
+            return self.view(x);
+        }
         if let ExprKind::Var(n) = &e.kind
             && let Some(Binding::Slice(p, t, len, m)) = self.lookup(n)
         {
@@ -1008,7 +1066,10 @@ impl Fx<'_> {
                     format!("`{n}` is not a place in memory (declare it with `var`)"),
                 )),
             },
-            ExprKind::Deref(x) if self.cand == Candidate::A => self.place(x),
+            ExprKind::Deref(x) => {
+                let x = self.deref_target(x, line)?;
+                self.place(x)
+            }
             ExprKind::Field(base, f) => {
                 let (bp, bt, m) = self.place(base)?;
                 let Ty::Struct(name, fts) = &bt else {
@@ -1073,11 +1134,14 @@ impl Fx<'_> {
     }
 
     fn push_scope(&mut self) {
+        self.shadowed_refs.push(Vec::new());
         self.scopes.push(HashMap::new());
         self.scope_res.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
+        let restored = self.shadowed_refs.pop().unwrap();
+        self.ref_params.extend(restored);
         self.scopes.pop();
         self.scope_res.pop();
     }
@@ -1322,6 +1386,14 @@ impl Fx<'_> {
                     return Err(err(
                         *line,
                         format!("cannot assign a whole array to `{target}`"),
+                    ));
+                }
+                Some(Binding::Slot(..))
+                    if self.cand == Candidate::A && self.ref_params.contains(target) =>
+                {
+                    return Err(err(
+                        *line,
+                        format!("`{target}` is a reference; write through it with `*{target} = …`"),
                     ));
                 }
                 Some(Binding::Slot(slot, t, true)) => {
@@ -1662,7 +1734,10 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
         if !ok {
             return Err(err(
                 *line,
-                format!("destructor `{d}` must be `fn {d}(sink x: {name})`"),
+                match cand {
+                    Candidate::A => format!("destructor `{d}` must be `fn {d}(x: {name})`"),
+                    Candidate::B => format!("destructor `{d}` must be `fn {d}(sink x: {name})`"),
+                },
             ));
         }
     }
@@ -1787,7 +1862,9 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             ret: sig.ret.clone(),
             unsafe_depth: 0,
             cand,
+            reading_ref: false,
             ref_params: Default::default(),
+            shadowed_refs: vec![Vec::new()],
             critical_depth: 0,
             entry_allocs: Vec::new(),
         };
@@ -1796,9 +1873,6 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             // `.` never appears in generated names, so parameters cannot collide with temporaries.
             let v = format!("%arg.{}", p.name);
             let inout = ps.mode == Mode::Inout;
-            if ps.by_ref {
-                fx.ref_params.insert(p.name.clone());
-            }
             match &ps.pty {
                 PTy::Val(t) if !inout => {
                     fx.bind(&p.name, Binding::Value(v.clone(), t.clone()));
@@ -1838,6 +1912,12 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
                     fx.bind(&p.name, b);
                     params.push((v, ptr_to(t.clone())));
                 }
+            }
+        }
+        // Reference parameters are recorded after binding (binding a name clears its ref-ness).
+        for (p, ps) in f.params.iter().zip(&sig.params) {
+            if ps.by_ref {
+                fx.ref_params.insert(p.name.clone());
             }
         }
         fx.stmts(&f.body)?;

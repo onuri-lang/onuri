@@ -145,11 +145,11 @@ pub struct Expr {
     pub line: usize,
 }
 
-/// Reserved words (spec/syntax-v0.md section 2).
+/// Reserved words (spec/syntax-v0.md section 2). `mut` is contextual: only special after `&`.
 pub const KEYWORDS: &[&str] = &[
     "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
     "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
-    "self", "Self", "shared", "Some", "None", "mut",
+    "self", "Self", "shared", "Some", "None",
 ];
 
 const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "Arc", "Weak"];

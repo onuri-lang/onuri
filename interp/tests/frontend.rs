@@ -783,3 +783,98 @@ fn a_rejects_misuse() {
             .contains("no `&mut`")
     );
 }
+
+// Regression tests from the independent review of candidate A parameters.
+
+#[test]
+fn a_deref_counts_for_overlap() {
+    let f = "fn two(a: &mut u32, b: &mut u32) -> u32 { *a = 1u32; *b = 2u32; return *a; } fn tw(a: &mut [u32; 2], b: &[u32; 2]) {}";
+    assert!(
+        err_a(&format!(
+            "{f} fn g(r: &mut u32) -> u32 {{ return two(&mut *r, r); }} #[entry] fn main() {{}}"
+        ))
+        .contains("overlapping")
+    );
+    assert!(
+        err_a(&format!(
+            "{f} fn g(x: &mut [u32; 2]) {{ tw(x, &*x); }} #[entry] fn main() {{}}"
+        ))
+        .contains("overlapping")
+    );
+}
+
+#[test]
+fn a_deref_only_on_reference_parameters() {
+    assert!(
+        err_a("#[entry] fn main() -> u32 { var x = 3u32; return *x; }")
+            .contains("needs a reference parameter")
+    );
+    assert!(
+        err_a("#[entry] fn main() { var y = 5u32; var p: *u32 = unsafe { addr_of(y) }; *p = p; }")
+            .contains("needs a reference parameter")
+    );
+    assert!(
+        err_a("fn f(r: &u32) -> u32 { return **r; } #[entry] fn main() {}")
+            .contains("needs a reference parameter")
+    );
+}
+
+#[test]
+fn a_references_need_explicit_deref() {
+    assert!(err_a("fn f(r: &mut u32) { r = 4u32; } #[entry] fn main() {}").contains("`*r = …`"));
+    assert!(err_a("fn f(r: &mut u32) -> u32 { return r; } #[entry] fn main() {}").contains("`*r`"));
+    assert!(
+        err_a("global var g: u32 = 0; fn f(r: &u32) { g = r; } #[entry] fn main() {}")
+            .contains("`*r`")
+    );
+}
+
+#[test]
+fn a_shadowing_a_reference_parameter() {
+    let src = "fn w(x: &mut u32) { *x = 9u32; } fn f(r: &u32) -> u32 { var r = 1u32; w(r); return r; } #[entry] fn main() {}";
+    assert!(err_a(src).contains("pass `&mut x`"));
+}
+
+#[test]
+fn a_valid_programs_through_deref() {
+    let src = "
+#[drop(close)] resource struct C { id: u32 }
+fn close(c: C) {}
+fn peek(c: &C) -> u32 { return c.id; }
+fn set0(s: &mut [u32]) { (*s)[0] = 3u32; }
+fn via(c: &C) -> u32 { return peek(&*c); }
+#[entry] fn main() -> u32 { var a = [0u32; 2]; set0(&mut a); let c = C { id: 4 }; return a[0] * 10 + via(&c); }";
+    assert_eq!(ret_a(src), 34);
+}
+
+#[test]
+fn b_mut_is_not_reserved() {
+    assert_eq!(
+        ret_u32("#[entry] fn main() -> u32 { let mut = 3u32; return mut; }"),
+        3
+    );
+}
+
+#[test]
+fn a_reference_to_value_parameter_needs_deref() {
+    assert!(err_a("fn v(x: u32) -> u32 { return x; } fn f(r: &u32) -> u32 { return v(r); } #[entry] fn main() {}").contains("`*r`"));
+    // With `*` it is fine.
+    assert_eq!(
+        ret_a(
+            "fn v(x: u32) -> u32 { return x; } fn f(r: &u32) -> u32 { return v(*r); } #[entry] fn main() -> u32 { let n = 4u32; return f(&n); }"
+        ),
+        4
+    );
+}
+
+#[test]
+fn a_shadowing_ends_with_its_scope() {
+    assert!(
+        err_a("fn f(r: &mut u32) { { var r = 1u32; } r = 7u32; } #[entry] fn main() {}")
+            .contains("`*r = …`")
+    );
+    assert!(
+        err_a("fn f(r: &u32) -> u32 { { let r = 1u32; } return r; } #[entry] fn main() {}")
+            .contains("`*r`")
+    );
+}
