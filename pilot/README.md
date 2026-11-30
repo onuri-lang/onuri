@@ -42,7 +42,7 @@ extern fn file_read(h: i32) -> u32;    // the file's value: id * 3 + 1
 extern fn file_close(h: i32);
 ```
 
-`reference/` holds the graders' own check solutions (candidate B). They are not given to agents.
+`reference/` holds the graders' own check solutions (`*.b.onu` for candidate B, `*.rs` for the Rust baseline). They are not given to agents. Rust baseline: `rust/README.md`.
 
 ## What the grader checks automatically
 
