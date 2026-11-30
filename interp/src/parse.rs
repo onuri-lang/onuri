@@ -260,6 +260,13 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             Op::IntToPtr(value(&a, line)?, ty(&t, line)?)
         }
         ("global", Some("addr")) => Op::GlobalAddr(global_name(rest, line)?),
+        ("field", Some("addr")) => {
+            let [p, k] = args::<2>(rest, line, name)?;
+            let k = k
+                .parse::<u32>()
+                .map_err(|_| err(line, format!("bad field index `{k}`")))?;
+            Op::FieldAddr(value(&p, line)?, k)
+        }
         ("elem", Some("addr")) => {
             let [p, i] = args::<2>(rest, line, name)?;
             Op::ElemAddr(value(&p, line)?, value(&i, line)?)

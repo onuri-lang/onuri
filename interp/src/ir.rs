@@ -9,6 +9,8 @@ pub enum Ty {
     Bool,
     Unit,
     Array(Box<Ty>, u64),
+    /// Nominal struct: name and field types (flattened into slots like arrays).
+    Struct(String, Vec<Ty>),
     Ptr {
         volatile: bool,
         pointee: Box<Ty>,
@@ -32,6 +34,7 @@ impl Ty {
             Ty::Bool => 1,
             Ty::Unit => 0,
             Ty::Array(t, n) => t.size() * n,
+            Ty::Struct(_, fs) => fs.iter().map(Ty::size).sum(),
             Ty::Ptr { .. } => 8,
         }
     }
@@ -141,6 +144,8 @@ pub enum Op {
     Trunc(Ty, String),
     IntToPtr(String, Ty),
     ElemAddr(String, String),
+    /// Pointer to field `k` of the struct `%p` points at.
+    FieldAddr(String, u32),
     CopyBytes(String, String, String),
     GlobalAddr(String),
     StackAlloc(Ty),

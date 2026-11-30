@@ -90,6 +90,7 @@ pub struct Memory {
 fn slots(t: &Ty) -> u64 {
     match t {
         Ty::Array(e, n) => slots(e) * n,
+        Ty::Struct(_, fs) => fs.iter().map(slots).sum(),
         _ => 1,
     }
 }
@@ -555,6 +556,31 @@ impl<'m, H: Host> Machine<'m, H> {
                         line,
                         format!(
                             "elem.addr needs a memory pointer and an integer, got {p:?}, {i:?}"
+                        ),
+                    ));
+                }
+            },
+            Op::FieldAddr(p, k) => match get(p)? {
+                Val::Ptr {
+                    loc: Loc::Obj { obj, idx },
+                    volatile,
+                    pointee: Ty::Struct(_, fs),
+                } if (*k as usize) < fs.len() => {
+                    let off: u64 = fs[..*k as usize].iter().map(slots).sum();
+                    Val::Ptr {
+                        loc: Loc::Obj {
+                            obj,
+                            idx: idx + off,
+                        },
+                        volatile,
+                        pointee: fs[*k as usize].clone(),
+                    }
+                }
+                other => {
+                    return Err(rt(
+                        line,
+                        format!(
+                            "field.addr {k} needs a pointer to a struct with that field, got {other:?}"
                         ),
                     ));
                 }

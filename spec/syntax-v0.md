@@ -38,7 +38,13 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 - `#[layout(c)]` / `#[layout(packed)]` on a struct fix its layout (E10, G5, N5).
 - `global var x: T = e;` is a mutable non-atomic global. Accessing it from both interrupt and main context outside `critical { }` is rejected (E8, same rule as IR v0).
 - `mod m { … }` is an inline module (one file still). Used by candidate C.
-- `struct`: plain data, copyable. `resource struct`: non-copyable; moves on assignment or by-value passing; may declare `fn drop(self: sink Self)` (candidate B/C spelling) or `fn drop(self)` (A).
+- `struct`: plain data, copyable (not in the v0 frontend yet). `resource struct`: non-copyable; fields are plain values or arrays.
+  - Destructor: `#[drop(f)] resource struct R { … }` with `fn f(sink x: R)`. Inside `f`, `x` itself is not dropped again.
+  - Construction only as a binding initializer: `let r = R { a: 1, b: 2 };` (every field exactly once).
+  - Moves: `let b = a;` and passing to a `sink` parameter. Use after a move is an error; so is moving in only one branch of an `if`, or moving a resource declared outside a loop inside that loop.
+  - Drops: every owned resource still live at the end of its scope, or at `return`/`break`/`continue` out of its scope, is dropped once, latest first.
+  - v0 limits: resources cannot be returned, assigned over (`b = a`), stored in arrays, globals or other resources, or declared inside an `unsafe { … }` value block.
+- Parameter modes are written before the name: `fn f(inout x: T, sink r: R)`.
 
 ## 4. Types
 
