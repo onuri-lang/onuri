@@ -1,0 +1,53 @@
+# RFC-0001 AI pilot
+
+Measures how well AI agents write correct programs under each memory-model candidate
+(RFC-0001 section 7, step 3; ADR-0001 stop line "core hypothesis").
+
+## Tasks
+
+| Task | What it exercises |
+|---|---|
+| `ring` | state changed by helper functions (a fixed-capacity queue) |
+| `checksum` | read-only views of parts of a buffer, without copying |
+| `handles` | ownership transfer and exactly-once close of a resource |
+| `merge` | reading two inputs while writing a separate output |
+| `maxinc` | finding and changing an element in place |
+
+Each task file in `tasks/` is the complete task text given to an agent.
+
+## Protocol (per task, per candidate A, B, C, plus Rust as reference)
+
+1. A fresh agent gets: `spec/syntax-v0.md` sections 1-5 and 7-8, **only** the section-6 part
+   for its candidate, and the task text. No other code, no other candidates' rules.
+2. It writes one source file. Grade it with `onuri_interp::pilot::grade(task, cand, src, true)`
+   (visible examples plus hidden cases). Record: compiled on first try, all cases passed on
+   first try.
+3. If it failed, give the agent the grader's error text only, up to 3 rounds. Record the
+   number of rounds to success (or failure after 3) and tokens used.
+4. Hidden cases are never shown to the agent.
+
+Decision order and thresholds: RFC-0001 section 7. Results go into the RFC-0001 debate record.
+
+## Host
+
+All tasks use the pilot host (`TaskHost` in `interp/src/host.rs`). Declare these externs as needed:
+
+```
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn file_open(id: u32) -> i32;   // handles task only
+extern fn file_read(h: i32) -> u32;    // the file's value: id * 3 + 1
+extern fn file_close(h: i32);
+```
+
+`reference/` holds the graders' own check solutions (candidate B). They are not given to agents.
+
+## What the grader checks automatically
+
+- Output on 2 visible and 8 hidden cases, compared with the reference in `interp/src/pilot.rs`.
+- `ring`, `checksum`, `merge`, `maxinc`: no heap use. `handles`: every file closed exactly once.
+- `checksum` "without copying": only explicit copy instructions are counted; an element-by-element
+  copy into a second array is not detected. Review such submissions by hand.
+- Requirements about program structure (helper functions, a `resource struct`) are not checked
+  automatically; note deviations in the record.

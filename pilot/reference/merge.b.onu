@@ -1,0 +1,35 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn merge(a: [u32], b: [u32], inout out: [u32]) {
+    var i = 0u32;
+    var j = 0u32;
+    var k = 0u32;
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] <= b[j]) {
+            out[k] = a[i];
+            i = i + 1;
+        } else {
+            out[k] = b[j];
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+}
+
+#[entry]
+fn main() {
+    var a = [0u32; 32];
+    var b = [0u32; 32];
+    var out = [0u32; 64];
+    let na = input(0);
+    var i = 0u32;
+    while i < na { a[i] = input(1 + i); i = i + 1; }
+    let nb = input(1 + na);
+    i = 0;
+    while i < nb { b[i] = input(2 + na + i); i = i + 1; }
+    merge(a[0..na], b[0..nb], &out[0..na + nb]);
+    i = 0;
+    while i < na + nb { output(out[i]); i = i + 1; }
+}
