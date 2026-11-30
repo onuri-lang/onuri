@@ -366,3 +366,71 @@ fn len_of_a_nested_row() {
         23
     );
 }
+
+// Candidate B: parameter modes, views and the overlap rule (spec/syntax-v0.md section 6).
+
+#[test]
+fn b_inout_scalars_and_arrays() {
+    let src = "
+fn bump(inout x: u32) { x = x + 1; }
+fn zero_first(inout a: [u32; 3]) { a[0] = 0; }
+fn total(a: [u32; 3]) -> u32 { return a[0] + a[1] + a[2]; }
+#[entry] fn main() -> u32 {
+    var n = 5u32;
+    bump(&n); bump(&n);
+    var a = [4u32; 3];
+    zero_first(&a);
+    return n * 100 + total(a);
+}";
+    assert_eq!(ret_u32(src), 7 * 100 + 8);
+}
+
+#[test]
+fn b_views_and_projections() {
+    let src = "
+fn fill(inout s: [u8], v: u8) { var i = 0u32; while i < s.len() { s[i] = v; i = i + 1; } }
+fn count(s: [u8], v: u8) -> u32 { var n = 0u32; var i = 0u32; while i < s.len() { if s[i] == v { n = n + 1; } i = i + 1; } return n; }
+fn mid(s: [u8]) -> u32 { return count(s[1..s.len() - 1], 9u8); }
+#[entry] fn main() -> u32 {
+    var b = [0u8; 10];
+    fill(&b[2..7], 9u8);
+    return count(b, 9u8) * 100 + mid(b[2..7]);
+}";
+    // b[2..7] = 9 (5 elements); inside that view, positions 1..4 are 9 (3 elements)
+    assert_eq!(ret_u32(src), 5 * 100 + 3);
+}
+
+#[test]
+fn b_projection_bounds_trap() {
+    let src = "fn count(s: [u8]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { let b = [0u8; 4]; let hi = 5u32; return count(b[1..hi]); }";
+    assert_eq!(run(src).unwrap_err().kind, "trap");
+    let src = "fn count(s: [u8]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { let b = [0u8; 4]; let lo = 3u32; let hi = 2u32; return count(b[lo..hi]); }";
+    assert_eq!(run(src).unwrap_err().kind, "trap");
+}
+
+#[test]
+fn b_rejects_mode_and_view_misuse() {
+    let f = "fn set(inout s: [u8]) { s[0] = 1; } fn read(s: [u8]) -> u8 { return s[0]; } fn two(inout a: [u8], b: [u8]) {}";
+    let bad = |body: &str| compile_err(&format!("{f} #[entry] fn main() {{ {body} }}"));
+    assert!(bad("var b = [0u8; 4]; set(b);").contains("must be written `&place`"));
+    assert!(bad("var b = [0u8; 4]; let x = read(&b);").contains("not `inout`"));
+    assert!(bad("let b = [0u8; 4]; set(&b);").contains("declared with `var`"));
+    assert!(bad("var b = [0u8; 4]; two(&b[0..2], b[2..4]);").contains("overlapping access"));
+    assert!(bad("var b = [0u8; 4]; let v = b[0..2];").contains("only be passed as an argument"));
+    assert!(bad("var b = [0u8; 4]; let r = &b;").contains("not allowed here"));
+    // A `let` view cannot be written, and views cannot be stored.
+    assert!(
+        compile_err("fn w(s: [u8]) { s[0] = 1; } #[entry] fn main() {}")
+            .contains("declared with `let`")
+    );
+    assert!(
+        compile_err("fn w(s: [u8]) { let t = s; } #[entry] fn main() {}").contains("is a view")
+    );
+    assert!(
+        compile_err("#[entry] fn main() { let s: [u8] = [0u8; 2]; }")
+            .contains("only be a parameter type")
+    );
+    assert!(
+        compile_err("fn f() -> [u8; 2] { } #[entry] fn main() {}").contains("cannot return arrays")
+    );
+}
