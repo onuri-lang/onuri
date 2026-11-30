@@ -102,7 +102,7 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 - Slices: `&buf[a..b]`, `&mut buf[a..b]` → `&[T]`, `&mut [T]`.
 - v0 frontend scope and approximations:
   - References are parameters, `let` bindings (`let r = &x;`, `let r = &mut a[1..3];`, `let r = f(&a);`) and return values. They cannot be stored in structs, globals or arrays yet, and are not `var`.
-  - Returning a reference needs exactly one reference parameter, and the result must borrow from it (`return &s[i];`). Returning views (`&[T]`) is not supported yet.
+  - Returning a reference needs exactly one reference parameter, and the result must borrow from it directly (`return &s[i];`; not through a local reborrow such as `let t = s; return &t[0];`). Returning views (`&[T]`) is not supported yet.
   - Liveness is approximated per statement: a reference is live from its `let` to the last statement of the same block that mentions it; a loop or block statement that mentions it counts entirely. Conflicts are checked per statement, so `x = *r + 1` on the last use of `r = &mut x` is rejected (stricter than Rust, never less strict).
   - Scalar references are read with `*r`; arrays, views and resources are indexed or accessed through the reference directly (`r[i]`, `r.f`).
 

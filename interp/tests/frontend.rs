@@ -965,3 +965,56 @@ fn a_returned_references_must_borrow_the_parameter() {
             .contains("declare it with `var`")
     );
 }
+
+// Regression tests from the independent review of the candidate A borrow check.
+
+#[test]
+fn a_returned_reference_cannot_point_at_a_shadowing_local() {
+    assert!(
+        err_a(
+            "fn f(s: &mut u32) -> &mut u32 { var s = 3u32; return &mut s; } #[entry] fn main() {}"
+        )
+        .contains("borrow from the parameter")
+    );
+    assert!(
+        err_a("fn f(s: &[u32]) -> &u32 { let s = [9u32; 3]; return &s[0]; } #[entry] fn main() {}")
+            .contains("borrow from the parameter")
+    );
+    assert!(
+        err_a(
+            "fn f(s: &[u32]) -> &u32 { { let s = [9u32; 3]; return &s[0]; } } #[entry] fn main() {}"
+        )
+        .contains("borrow from the parameter")
+    );
+}
+
+#[test]
+fn a_unsafe_value_blocks_are_borrow_checked() {
+    assert!(err_a("#[entry] fn main() -> u32 { var x = 1u32; let v = unsafe { let r = &x; x = 5u32; *r }; return v; }").contains("changed while"));
+    assert!(err_a("#[entry] fn main() -> u32 { var x = 1u32; let v = unsafe { let r = &mut x; x = 5u32; *r = *r + 10u32; x }; return v; }").contains("still in use"));
+}
+
+#[test]
+fn a_reference_names_end_with_their_scope() {
+    let e = err_a(
+        "#[entry] fn main() -> u32 { var r = 5u32; var x = 1u32; { let r = &mut x; *r = 2u32; } let q = r; *q = 9u32; return 0; }",
+    );
+    assert!(e.contains("needs a reference parameter"), "{e}");
+    assert!(err_a("fn bump(p: &mut u32) { *p = 1u32; } #[entry] fn main() { var r = 5u32; var x = 1u32; { let r = &mut x; } bump(r); }").contains("pass `&mut x`"));
+    assert!(err_a("global var r: u32 = 0; #[entry] fn main() { var x = 1u32; { let r = &mut x; } let q = r; *q = 1u32; }").contains("needs a reference parameter"));
+}
+
+#[test]
+fn a_scalar_shared_arguments_count_for_overlap() {
+    assert!(err_a("fn f(a: &mut u32, b: &u32) -> u32 { *a = 5u32; return *b; } #[entry] fn main() -> u32 { var x = 1u32; return f(&mut x, &x); }").contains("overlapping"));
+    assert!(err_a("fn g(a: &mut [u32; 2], b: &u32) {} #[entry] fn main() { var a = [1u32; 2]; g(&mut a, &a[0]); }").contains("overlapping"));
+}
+
+#[test]
+fn a_rebinding_a_reference_in_the_same_scope_does_not_leak() {
+    let e = err_a(
+        "#[entry] fn main() -> u32 { var r = 5u32; var x = 1u32; var y = 1u32; { let r = &mut x; *r = 2u32; let r = &mut y; *r = 3u32; } let q = r; *q = 9u32; return 0; }",
+    );
+    assert!(e.contains("needs a reference parameter"), "{e}");
+    assert!(err_a("fn bump(p: &mut u32) { *p = 1u32; } #[entry] fn main() { var r = 5u32; var x = 1u32; { let r = &x; let r = &x; } bump(r); }").contains("pass `&mut x`"));
+}

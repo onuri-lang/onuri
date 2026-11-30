@@ -296,6 +296,8 @@ struct Fx<'a> {
     ref_roots: HashMap<String, Vec<String>>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
     shadowed_refs: Vec<Vec<String>>,
+    /// Per scope: reference names bound with `let` in it (no longer references when it closes).
+    scoped_refs: Vec<Vec<String>>,
     critical_depth: usize,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
@@ -351,7 +353,13 @@ impl Fx<'_> {
     }
     fn bind(&mut self, name: &str, b: Binding) {
         // A new binding shadows any reference parameter of the same name until its scope ends.
-        if self.ref_params.remove(name) {
+        // Only a reference from an enclosing scope is restored later; a `let` reference of this
+        // same scope that is bound again just stops being one.
+        let same_scope = self
+            .scoped_refs
+            .last()
+            .is_some_and(|v| v.iter().any(|n| n == name));
+        if self.ref_params.remove(name) && !same_scope {
             self.shadowed_refs
                 .last_mut()
                 .unwrap()
@@ -727,6 +735,9 @@ impl Fx<'_> {
                             let r = self.typed(inner, t);
                             self.reading_ref = false;
                             vals.push(r?.0);
+                            if ps.by_ref {
+                                places.extend(root(inner).map(|r| (r.to_string(), false)));
+                            }
                         }
                         PTy::Val(t) | PTy::Arr(t) => {
                             let (p, pt, m) = self.place(inner)?;
@@ -840,6 +851,11 @@ impl Fx<'_> {
                 (Some(self.emit(op, line)), to)
             }
             ExprKind::UnsafeBlock(stmts, e) => {
+                if self.cand == Candidate::A {
+                    let mut all = stmts.clone();
+                    all.push(Stmt::Expr((**e).clone()));
+                    self.check_borrows(&all)?;
+                }
                 self.unsafe_depth += 1;
                 self.push_scope();
                 self.stmts(stmts)?;
@@ -1059,7 +1075,11 @@ impl Fx<'_> {
     fn ref_binding(&mut self, e: &Expr) -> R<Binding> {
         let line = e.line;
         let (x, m) = match &e.kind {
-            ExprKind::Var(n) => return Ok(self.lookup(n).expect("reference names are bound")),
+            ExprKind::Var(n) => {
+                return self
+                    .lookup(n)
+                    .ok_or_else(|| err(line, format!("`{n}` is not a reference")));
+            }
             ExprKind::Call(f, _) => {
                 let m = self.sigs[f].ret_ref.unwrap();
                 let (p, t) = self.value(e, None)?;
@@ -1125,7 +1145,18 @@ impl Fx<'_> {
         if m && !em {
             return Err(err(e.line, "this function returns `&mut`; return `&mut …`"));
         }
-        if root(x) != Some(src.as_str()) {
+        // By name and by binding: a local that shadows the parameter must not pass.
+        let param = format!("%arg.{src}");
+        let own = match self.lookup(&src) {
+            Some(
+                Binding::Slot(p, ..)
+                | Binding::Slice(p, ..)
+                | Binding::Value(p, _)
+                | Binding::Res { slot: p, .. },
+            ) => p == param,
+            None => false,
+        };
+        if root(x) != Some(src.as_str()) || !own {
             return Err(err(
                 e.line,
                 format!("a returned reference must borrow from the parameter `{src}`"),
@@ -1150,6 +1181,9 @@ impl Fx<'_> {
         Ok(p)
     }
 
+    // ponytail: `ref_roots` is one map per function, so a later shadowing `let r = …` replaces the
+    // roots seen by inner blocks checked afterwards. Safe today because each outer statement is
+    // checked whole; give each block its own map once references can be stored.
     /// Candidate A borrow check for one block, before lowering it. A reference bound with `let`
     /// is live from its statement to the last statement of the block that mentions it (whole
     /// statements; a loop that mentions it counts entirely). While it is live, a statement may not
@@ -1419,12 +1453,16 @@ impl Fx<'_> {
     }
 
     fn push_scope(&mut self) {
+        self.scoped_refs.push(Vec::new());
         self.shadowed_refs.push(Vec::new());
         self.scopes.push(HashMap::new());
         self.scope_res.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
+        for n in self.scoped_refs.pop().unwrap() {
+            self.ref_params.remove(&n);
+        }
         let restored = self.shadowed_refs.pop().unwrap();
         self.ref_params.extend(restored);
         self.scopes.pop();
@@ -1540,6 +1578,7 @@ impl Fx<'_> {
                     let b = self.ref_binding(init)?;
                     self.bind(name, b);
                     self.ref_params.insert(name.clone());
+                    self.scoped_refs.last_mut().unwrap().push(name.clone());
                     return Ok(());
                 }
                 let want = ty.as_ref().map(|t| ir_ty(t, *line)).transpose()?;
@@ -2176,6 +2215,7 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             ret_ref: None,
             ref_roots: HashMap::new(),
             shadowed_refs: vec![Vec::new()],
+            scoped_refs: vec![Vec::new()],
             critical_depth: 0,
             entry_allocs: Vec::new(),
         };
