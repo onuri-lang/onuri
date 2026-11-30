@@ -1,0 +1,542 @@
+//! IR v0 interpreter (spec/ir-v0.md sections 4 and 7).
+
+use std::collections::HashMap;
+
+use crate::Diag;
+use crate::ir::*;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Val {
+    Int {
+        v: u64,
+        signed: bool,
+        bits: u8,
+    },
+    Bool(bool),
+    Unit,
+    Ptr {
+        loc: Loc,
+        volatile: bool,
+        pointee: Ty,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Loc {
+    Cell(usize),
+    Mmio(u64),
+}
+
+/// What a host extern asks the interpreter to do next.
+pub enum Ext {
+    Ret(Val),
+    /// Run these interrupt handlers, then return `unit` to the caller.
+    Interrupts(Vec<u32>),
+    /// End the simulation normally.
+    Halt,
+}
+
+pub trait Host {
+    fn call(&mut self, name: &str, args: &[Val]) -> Result<Ext, String>;
+    fn mmio_read(&mut self, addr: u64, bits: u8) -> u64;
+    fn mmio_write(&mut self, addr: u64, value: u64);
+}
+
+/// Counters reported after every run (spec section 7).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stats {
+    pub heap_ops: u64,
+    pub bounds_checks: u64,
+    pub byte_copies: u64,
+    pub max_call_depth: u64,
+    /// Work the runtime inserted on its own. Must stay 0 (E5, A6).
+    pub runtime_steps: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Returned(Val),
+    Halted,
+}
+
+enum Fault {
+    Halt,
+    Err(Diag),
+}
+
+impl From<Diag> for Fault {
+    fn from(d: Diag) -> Self {
+        Fault::Err(d)
+    }
+}
+
+struct Cell {
+    val: Option<Val>,
+    freed: bool,
+}
+
+pub struct Machine<'m, H: Host> {
+    module: &'m Module,
+    pub host: H,
+    pub stats: Stats,
+    // ponytail: cells are never reclaimed; fine for small stage-0 programs, add frame-scoped stacks when long-running loops allocate.
+    cells: Vec<Cell>,
+    globals: HashMap<String, usize>,
+    depth: u64,
+}
+
+fn rt(line: usize, msg: impl Into<String>) -> Fault {
+    Fault::Err(Diag::new("runtime", line, msg))
+}
+
+fn mask(v: u64, bits: u8) -> u64 {
+    if bits >= 64 {
+        v
+    } else {
+        v & ((1u64 << bits) - 1)
+    }
+}
+
+fn to_i128(v: u64, signed: bool, bits: u8) -> i128 {
+    if signed && bits < 64 && (v >> (bits - 1)) & 1 == 1 {
+        (v as i128) - (1i128 << bits)
+    } else if signed && bits == 64 {
+        v as i64 as i128
+    } else {
+        v as i128
+    }
+}
+
+fn in_range(r: i128, signed: bool, bits: u8) -> bool {
+    if signed {
+        r >= -(1i128 << (bits - 1)) && r < (1i128 << (bits - 1))
+    } else {
+        r >= 0 && r < (1i128 << bits)
+    }
+}
+
+fn lit_val(t: &Ty, l: Lit, line: usize) -> Result<Val, Fault> {
+    match (t, l) {
+        (Ty::Int { signed, bits }, Lit::Int(i)) => {
+            if !in_range(i, *signed, *bits) {
+                return Err(rt(line, format!("literal {i} does not fit {t:?}")));
+            }
+            Ok(Val::Int {
+                v: mask(i as u64, *bits),
+                signed: *signed,
+                bits: *bits,
+            })
+        }
+        (Ty::Bool, Lit::Bool(b)) => Ok(Val::Bool(b)),
+        _ => Err(rt(line, format!("literal {l:?} does not match type {t:?}"))),
+    }
+}
+
+impl<'m, H: Host> Machine<'m, H> {
+    pub fn new(module: &'m Module, host: H) -> Result<Self, Diag> {
+        let mut m = Machine {
+            module,
+            host,
+            stats: Stats::default(),
+            cells: Vec::new(),
+            globals: HashMap::new(),
+            depth: 0,
+        };
+        for g in &module.globals {
+            let v = match lit_val(&g.ty, g.init, 0) {
+                Ok(v) => v,
+                Err(Fault::Err(d)) => return Err(d),
+                Err(Fault::Halt) => unreachable!(),
+            };
+            let idx = m.alloc(Some(v));
+            m.globals.insert(g.name.clone(), idx);
+        }
+        Ok(m)
+    }
+
+    fn alloc(&mut self, val: Option<Val>) -> usize {
+        self.cells.push(Cell { val, freed: false });
+        self.cells.len() - 1
+    }
+
+    /// Run the function marked `entry`.
+    pub fn run_entry(&mut self) -> Result<Outcome, Diag> {
+        let f = self
+            .module
+            .fns
+            .iter()
+            .find(|f| f.attrs.entry)
+            .ok_or_else(|| Diag::new("runtime", 0, "no `entry` function"))?;
+        match self.call(&f.name, Vec::new(), f.line) {
+            Ok(v) => Ok(Outcome::Returned(v)),
+            Err(Fault::Halt) => Ok(Outcome::Halted),
+            Err(Fault::Err(d)) => Err(d),
+        }
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Val>, line: usize) -> Result<Val, Fault> {
+        let module = self.module;
+        let f = module
+            .func(name)
+            .ok_or_else(|| rt(line, format!("unknown function `{name}`")))?;
+        if args.len() != f.params.len() {
+            return Err(rt(
+                line,
+                format!(
+                    "`{name}` takes {} argument(s), got {}",
+                    f.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        self.depth += 1;
+        self.stats.max_call_depth = self.stats.max_call_depth.max(self.depth);
+        let r = self.exec(f, args);
+        self.depth -= 1;
+        r
+    }
+
+    fn exec(&mut self, f: &'m Func, args: Vec<Val>) -> Result<Val, Fault> {
+        let mut env: HashMap<&str, Val> = HashMap::new();
+        for ((n, _), v) in f.params.iter().zip(args) {
+            env.insert(n.as_str(), v);
+        }
+        let mut b = &f.blocks[0];
+        loop {
+            for inst in &b.insts {
+                let v = self.step(inst, &env)?;
+                if let Some(d) = &inst.dest {
+                    env.insert(d.as_str(), v);
+                }
+            }
+            let line = b.term_line;
+            let get = |env: &HashMap<&str, Val>, n: &str| {
+                env.get(n)
+                    .cloned()
+                    .ok_or_else(|| rt(line, format!("undefined value `{n}`")))
+            };
+            let (label, targs) = match &b.term {
+                Term::Ret(None) => return Ok(Val::Unit),
+                Term::Ret(Some(n)) => return get(&env, n),
+                Term::Trap => return Err(Fault::Err(Diag::new("trap", line, "trap"))),
+                Term::Br(l, a) => (l, a),
+                Term::CondBr(c, t, e) => match get(&env, c)? {
+                    Val::Bool(true) => (&t.0, &t.1),
+                    Val::Bool(false) => (&e.0, &e.1),
+                    other => return Err(rt(line, format!("cond_br needs bool, got {other:?}"))),
+                },
+            };
+            let next = f
+                .blocks
+                .iter()
+                .find(|x| &x.label == label)
+                .ok_or_else(|| rt(line, format!("unknown block `^{label}`")))?;
+            if next.params.len() != targs.len() {
+                return Err(rt(
+                    line,
+                    format!("`^{label}` takes {} argument(s)", next.params.len()),
+                ));
+            }
+            let vals = targs
+                .iter()
+                .map(|a| get(&env, a))
+                .collect::<Result<Vec<_>, _>>()?;
+            for ((n, _), v) in next.params.iter().zip(vals) {
+                env.insert(n.as_str(), v);
+            }
+            b = next;
+        }
+    }
+
+    fn cell(&mut self, p: &Val, line: usize, volatile_ok: bool) -> Result<usize, Fault> {
+        match p {
+            Val::Ptr {
+                loc: Loc::Cell(i),
+                volatile,
+                ..
+            } => {
+                if *volatile && !volatile_ok {
+                    return Err(rt(line, "plain access through a volatile pointer (E7)"));
+                }
+                if self.cells[*i].freed {
+                    return Err(rt(line, "use after free"));
+                }
+                Ok(*i)
+            }
+            Val::Ptr {
+                loc: Loc::Mmio(_), ..
+            } => Err(rt(
+                line,
+                "plain access to a device address; use volatile.load/store (E7)",
+            )),
+            other => Err(rt(line, format!("expected a pointer, got {other:?}"))),
+        }
+    }
+
+    fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
+        let line = inst.line;
+        let get = |n: &str| {
+            env.get(n)
+                .cloned()
+                .ok_or_else(|| rt(line, format!("undefined value `{n}`")))
+        };
+        Ok(match &inst.op {
+            Op::Const(t, l) => lit_val(t, *l, line)?,
+            Op::Bin(op, ovf, a, b) => match (get(a)?, get(b)?) {
+                (
+                    Val::Int { v: x, signed, bits },
+                    Val::Int {
+                        v: y,
+                        signed: s2,
+                        bits: b2,
+                    },
+                ) if signed == s2 && bits == b2 => {
+                    let (xi, yi) = (to_i128(x, signed, bits), to_i128(y, signed, bits));
+                    let r = match op {
+                        BinOp::Add => xi + yi,
+                        BinOp::Sub => xi - yi,
+                        BinOp::Mul => match xi.checked_mul(yi) {
+                            Some(r) => r,
+                            None if *ovf == Some(Overflow::Trap) => {
+                                return Err(Fault::Err(Diag::new(
+                                    "trap",
+                                    line,
+                                    "integer overflow",
+                                )));
+                            }
+                            None => x.wrapping_mul(y) as i128,
+                        },
+                        BinOp::And => (x & y) as i128,
+                        BinOp::Or => (x | y) as i128,
+                        BinOp::Xor => (x ^ y) as i128,
+                    };
+                    if *ovf == Some(Overflow::Trap) && !in_range(r, signed, bits) {
+                        return Err(Fault::Err(Diag::new("trap", line, "integer overflow")));
+                    }
+                    Val::Int {
+                        v: mask(r as u64, bits),
+                        signed,
+                        bits,
+                    }
+                }
+                (Val::Bool(x), Val::Bool(y))
+                    if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) =>
+                {
+                    Val::Bool(match op {
+                        BinOp::And => x & y,
+                        BinOp::Or => x | y,
+                        _ => x ^ y,
+                    })
+                }
+                (x, y) => return Err(rt(line, format!("operands do not match: {x:?}, {y:?}"))),
+            },
+            Op::Not(a) => match get(a)? {
+                Val::Bool(b) => Val::Bool(!b),
+                Val::Int { v, signed, bits } => Val::Int {
+                    v: mask(!v, bits),
+                    signed,
+                    bits,
+                },
+                other => return Err(rt(line, format!("`not` needs bool or int, got {other:?}"))),
+            },
+            Op::Cmp(c, a, b) => {
+                let (x, y) = match (get(a)?, get(b)?) {
+                    (
+                        Val::Int { v: x, signed, bits },
+                        Val::Int {
+                            v: y,
+                            signed: s2,
+                            bits: b2,
+                        },
+                    ) if signed == s2 && bits == b2 => {
+                        (to_i128(x, signed, bits), to_i128(y, signed, bits))
+                    }
+                    (Val::Bool(x), Val::Bool(y)) if matches!(c, CmpOp::Eq | CmpOp::Ne) => {
+                        (x as i128, y as i128)
+                    }
+                    (x, y) => return Err(rt(line, format!("cannot compare {x:?} and {y:?}"))),
+                };
+                Val::Bool(match c {
+                    CmpOp::Eq => x == y,
+                    CmpOp::Ne => x != y,
+                    CmpOp::Lt => x < y,
+                    CmpOp::Le => x <= y,
+                    CmpOp::Gt => x > y,
+                    CmpOp::Ge => x >= y,
+                })
+            }
+            Op::Zext(t, a) | Op::Sext(t, a) | Op::Trunc(t, a) => {
+                let Ty::Int { signed, bits } = t else {
+                    return Err(rt(line, "conversion target must be an integer type"));
+                };
+                let src = match get(a)? {
+                    Val::Bool(b) => b as i128,
+                    Val::Int {
+                        v,
+                        signed: s,
+                        bits: b,
+                    } => match &inst.op {
+                        Op::Sext(..) => to_i128(v, s, b),
+                        _ => v as i128,
+                    },
+                    other => return Err(rt(line, format!("cannot convert {other:?}"))),
+                };
+                Val::Int {
+                    v: mask(src as u64, *bits),
+                    signed: *signed,
+                    bits: *bits,
+                }
+            }
+            Op::IntToPtr(a, t) => {
+                let Ty::Ptr {
+                    volatile, pointee, ..
+                } = t
+                else {
+                    return Err(rt(line, "inttoptr target must be a pointer type"));
+                };
+                let Val::Int { v, .. } = get(a)? else {
+                    return Err(rt(line, "inttoptr needs an integer"));
+                };
+                // ponytail: every integer address is a device (MMIO) address in v0; add memory-mapped RAM when a litmus needs it.
+                Val::Ptr {
+                    loc: Loc::Mmio(v),
+                    volatile: *volatile,
+                    pointee: (**pointee).clone(),
+                }
+            }
+            Op::GlobalAddr(g) => {
+                let idx = *self
+                    .globals
+                    .get(g)
+                    .ok_or_else(|| rt(line, format!("unknown global `{g}`")))?;
+                let ty = self
+                    .module
+                    .globals
+                    .iter()
+                    .find(|x| &x.name == g)
+                    .unwrap()
+                    .ty
+                    .clone();
+                Val::Ptr {
+                    loc: Loc::Cell(idx),
+                    volatile: false,
+                    pointee: ty,
+                }
+            }
+            Op::StackAlloc(t) => Val::Ptr {
+                loc: Loc::Cell(self.alloc(None)),
+                volatile: false,
+                pointee: t.clone(),
+            },
+            Op::HeapAlloc(t) => {
+                self.stats.heap_ops += 1;
+                Val::Ptr {
+                    loc: Loc::Cell(self.alloc(None)),
+                    volatile: false,
+                    pointee: t.clone(),
+                }
+            }
+            Op::HeapFree(p) => {
+                self.stats.heap_ops += 1;
+                let i = self.cell(&get(p)?, line, false)?;
+                self.cells[i].freed = true;
+                Val::Unit
+            }
+            Op::Load(p) | Op::AtomicLoad(p) => {
+                let i = self.cell(&get(p)?, line, false)?;
+                self.cells[i]
+                    .val
+                    .clone()
+                    .ok_or_else(|| rt(line, "load from uninitialized memory"))?
+            }
+            Op::Store(p, v) | Op::AtomicStore(p, v) => {
+                let i = self.cell(&get(p)?, line, false)?;
+                self.cells[i].val = Some(get(v)?);
+                Val::Unit
+            }
+            Op::VolatileLoad(p) => match get(p)? {
+                Val::Ptr {
+                    loc: Loc::Mmio(addr),
+                    volatile: true,
+                    pointee: Ty::Int { signed, bits },
+                } => Val::Int {
+                    v: mask(self.host.mmio_read(addr, bits), bits),
+                    signed,
+                    bits,
+                },
+                other => {
+                    return Err(rt(
+                        line,
+                        format!(
+                            "volatile.load needs a volatile integer pointer to a device address, got {other:?}"
+                        ),
+                    ));
+                }
+            },
+            Op::VolatileStore(p, v) => match (get(p)?, get(v)?) {
+                (
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr),
+                        volatile: true,
+                        ..
+                    },
+                    Val::Int { v, .. },
+                ) => {
+                    self.host.mmio_write(addr, v);
+                    Val::Unit
+                }
+                (p, v) => {
+                    return Err(rt(
+                        line,
+                        format!(
+                            "volatile.store needs a volatile device pointer and an integer, got {p:?}, {v:?}"
+                        ),
+                    ));
+                }
+            },
+            Op::CriticalEnter | Op::CriticalExit => Val::Unit,
+            Op::Call(f, a) => {
+                let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
+                self.call(f, args, line)?
+            }
+            Op::CallExtern(f, a) => {
+                let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
+                let name = f.trim_start_matches('@');
+                match self.host.call(name, &args).map_err(|m| rt(line, m))? {
+                    Ext::Ret(v) => v,
+                    Ext::Halt => return Err(Fault::Halt),
+                    Ext::Interrupts(irqs) => {
+                        for irq in irqs {
+                            let h = self
+                                .module
+                                .fns
+                                .iter()
+                                .find(|f| f.attrs.interrupt == Some(irq))
+                                .ok_or_else(|| {
+                                    rt(line, format!("no handler for interrupt {irq}"))
+                                })?;
+                            self.call(&h.name, Vec::new(), line)?;
+                        }
+                        Val::Unit
+                    }
+                }
+            }
+            Op::BoundsCheck(i, n) => {
+                self.stats.bounds_checks += 1;
+                match (get(i)?, get(n)?) {
+                    (Val::Int { v: i, .. }, Val::Int { v: n, .. }) => {
+                        if i >= n {
+                            return Err(Fault::Err(Diag::new(
+                                "trap",
+                                line,
+                                format!("index {i} out of bounds {n}"),
+                            )));
+                        }
+                        Val::Unit
+                    }
+                    _ => return Err(rt(line, "bounds.check needs integers")),
+                }
+            }
+        })
+    }
+}

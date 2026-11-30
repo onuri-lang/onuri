@@ -19,6 +19,13 @@ Whether AI agents write correct Onuri more reliably than they write existing lan
 | `domains/<domain>/VALUES.md` | What each domain needs from the core, with litmus programs |
 | `interp/` | IR reference interpreter (Rust) |
 
+## Try it
+
+```
+cargo test
+cargo run --bin oir -- run litmus/embedded/l1-blink.oir --ticks 6
+```
+
 ## License
 
 Dual-licensed under MIT or Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.

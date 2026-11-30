@@ -26,7 +26,15 @@ block    := ^label "(" block_params ")" ":" inst* terminator
 
 - **SSA with block parameters** (no phi nodes), as in Cranelift and MLIR. Every value is defined once.
 - **Typed.** Every value has a type; the interpreter and the verifier reject mismatches.
-- **Text format** is the source of truth for tests (`*.oir` files).
+- **Text format** is the source of truth for tests (`*.oir` files). Comments start with `;`.
+- Function parameters are in scope in the first block; the first block may omit its parameter list.
+
+### Top-level items
+
+```
+extern fn @name(T, T) -> T          ; host-provided function; may carry cap(...)
+global @name: T = <literal>         ; one static cell
+```
 
 ### Example
 
@@ -58,7 +66,9 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 ## 4. Instructions
 
 ### Arithmetic and logic
-`add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6). `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext sext trunc fcvt bitcast`.
+`add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6); a missing suffix is a parse error. `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext.T sext.T trunc.T fcvt bitcast`.
+
+`%x = const T literal` defines a constant. `inttoptr %a, ptr<...>` makes a pointer from an integer address (`unsafe` in source; in v0 every such address is a device address). `global.addr @g` gives a pointer to a global.
 
 ### Control flow (terminators)
 `br ^block(args)`, `cond_br %c, ^then(args), ^else(args)`, `switch`, `ret`, `unreachable`, `trap` (panic; behavior set by `panic=halt|abort`, E9).
@@ -97,7 +107,7 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 | `cap(no_heap)` | fn, module | No `heap.*`; no calls to functions without `no_heap`; recursion only with `bound(N)` (E1–E3) |
 | `cap(gpu)` | fn | `no_heap` + no recursion, no `call_indirect`, no `trap` unwinding, only `global`/`shared`/`private` pointers (G1) |
 | `cap(ui_thread)` | fn | May be called only from functions with `ui_thread` (A7) |
-| `bound(N)` | fn | Maximum recursion depth, for stack bounds |
+| `bound(N)` | fn | At most N active frames of this function at once, for stack bounds |
 | `entry` | fn | Program entry point |
 | `handler(kind)` | fn | Registered with the host: `interrupt(n)`, `event(name)`, `kernel` |
 | `panic=halt|abort` | module | Panic strategy (E9) |
@@ -112,13 +122,15 @@ Runs on IR. For each function with a `cap(...)` attribute it checks the rules in
 
 It also reports, for `no_heap` functions, a **stack bound** in bytes (E3), or an error naming the unbounded call cycle.
 
+**Shared state (E8).** When any `handler(interrupt(n))` exists, a global reached from both interrupt context (functions reachable from a handler) and main context (functions reachable from `entry`) must be accessed only with `atomic.*` or inside `critical.enter`/`critical.exit`. Any other access is an error.
+
 ## 7. Host interface (interpreter)
 
 The interpreter simulates each domain's environment through **hosts**. A host provides extern functions and drives `handler` functions.
 
 | Host | Provides | Used by |
 |---|---|---|
-| `host.embedded` | Simulated clock and timer interrupts, MMIO regions with an access log | embedded L1, L2 |
+| `host.embedded` | `@timer_start(u32 period_ms, u32 irq)`, `@wfi()` (sleep until the next tick, run its handler); MMIO with an access log; halts after a set number of ticks | embedded L1, L2 |
 | `host.net` | Simulated sockets: byte streams with configurable splits, datagrams, timeouts, cancellation | server L1, L2; network L1, L2 |
 | `host.android` | Event queue (create, resume, touch, pause, destroy), framebuffer log, C-ABI callback table | Android L1, L2 |
 | `host.gpu` | Workgroup scheduler with shared memory, barrier checking | AI/GPU L1, L2 |

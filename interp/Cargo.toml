@@ -1,0 +1,12 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "Onuri IR v0 reference interpreter and capability checker"
+name = "onuri-interp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[[bin]]
+name = "oir"
+path = "src/main.rs"
