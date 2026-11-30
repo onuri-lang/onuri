@@ -81,11 +81,11 @@ pub enum Stmt {
         cond: Expr,
         body: Vec<Stmt>,
     },
-    Loop(Vec<Stmt>),
+    Loop(Vec<Stmt>, usize),
     Break(usize),
     Continue(usize),
     Return(Option<Expr>, usize),
-    Critical(Vec<Stmt>),
+    Critical(Vec<Stmt>, usize),
     Unsafe(Vec<Stmt>),
 }
 
@@ -112,6 +112,13 @@ pub struct Expr {
     pub kind: ExprKind,
     pub line: usize,
 }
+
+/// Reserved words (spec/syntax-v0.md section 2).
+pub const KEYWORDS: &[&str] = &[
+    "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
+    "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
+    "self", "Self", "shared", "Some", "None",
+];
 
 const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "Arc", "Weak"];
 
@@ -165,9 +172,13 @@ impl P {
         }
     }
     fn expect(&mut self, p: &str) -> R<()> {
-        // `>>` closes two generic lists at once.
+        // `>>` closes two generic lists at once; `>=` closes one and leaves `=`.
         if p == ">" && self.is(">>") {
             self.toks[self.pos].tok = Tok::Punct(">");
+            return Ok(());
+        }
+        if p == ">" && self.is(">=") {
+            self.toks[self.pos].tok = Tok::Punct("=");
             return Ok(());
         }
         if self.eat(p) {
@@ -178,6 +189,11 @@ impl P {
     }
     fn ident(&mut self) -> R<String> {
         match self.next() {
+            Tok::Ident(s) if KEYWORDS.contains(&s.as_str()) => Err(Diag::new(
+                "parse",
+                self.toks[self.pos.saturating_sub(1)].line,
+                format!("`{s}` is a reserved keyword"),
+            )),
             Tok::Ident(s) => Ok(s),
             t => Err(Diag::new(
                 "parse",
@@ -387,10 +403,10 @@ impl P {
             });
         }
         if self.eat_kw("loop") {
-            return Ok(Stmt::Loop(self.block()?));
+            return Ok(Stmt::Loop(self.block()?, line));
         }
         if self.eat_kw("critical") {
-            return Ok(Stmt::Critical(self.block()?));
+            return Ok(Stmt::Critical(self.block()?, line));
         }
         if self.is_kw("unsafe") && matches!(self.peek_at(1), Tok::Punct("{")) {
             self.next();
@@ -550,7 +566,7 @@ impl P {
                                 "`unsafe { … }` used as a value must end with an expression",
                             ));
                         }
-                        let save = self.pos;
+                        let (save, snapshot) = (self.pos, self.toks.clone());
                         let e = self.expr(0);
                         if let Ok(e) = e
                             && self.eat("}")
@@ -560,9 +576,14 @@ impl P {
                                 line,
                             });
                         }
+                        // Backtrack fully: `expect` may have split `>>`/`>=` in place.
                         self.pos = save;
+                        self.toks = snapshot;
                         stmts.push(self.stmt()?);
                     }
+                }
+                if KEYWORDS.contains(&name.as_str()) {
+                    return Err(self.err(format!("expected an expression, found keyword `{name}`")));
                 }
                 self.next();
                 match name.as_str() {

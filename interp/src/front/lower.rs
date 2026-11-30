@@ -65,9 +65,13 @@ struct Fx<'a> {
     insts: Vec<Inst>,
     n: usize,
     scopes: Vec<HashMap<String, Binding>>,
-    loops: Vec<(String, String)>,
+    /// (continue target, break target, critical depth at loop entry)
+    loops: Vec<(String, String, usize)>,
     ret: Ty,
     unsafe_depth: usize,
+    critical_depth: usize,
+    /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
+    entry_allocs: Vec<Inst>,
 }
 
 impl Fx<'_> {
@@ -90,6 +94,16 @@ impl Fx<'_> {
             op,
             line,
         });
+    }
+    /// Allocate a call-scoped stack slot in the entry block.
+    fn slot(&mut self, t: Ty, line: usize) -> String {
+        let d = self.fresh("%s");
+        self.entry_allocs.push(Inst {
+            dest: Some(d.clone()),
+            op: Op::StackAlloc(t),
+            line,
+        });
+        d
     }
     fn new_label(&mut self) -> String {
         self.fresh("b")
@@ -175,6 +189,17 @@ impl Fx<'_> {
                 let (v, t) = self.value(a, want)?;
                 (Some(self.emit(Op::Not(v), line)), t)
             }
+            ExprKind::Neg(a) if matches!(a.kind, ExprKind::Int(..)) => {
+                // `-128i8` is one literal, so the minimum value is writable.
+                let ExprKind::Int(v, s) = &a.kind else {
+                    unreachable!()
+                };
+                let lit = Expr {
+                    kind: ExprKind::Int(-v, s.clone()),
+                    line,
+                };
+                return self.expr(&lit, want);
+            }
             ExprKind::Neg(a) => {
                 let (v, t) = self.value(a, want)?;
                 if !matches!(t, Ty::Int { signed: true, .. }) {
@@ -187,7 +212,7 @@ impl Fx<'_> {
                 )
             }
             ExprKind::Bin(op @ ("&&" | "||"), a, b) => {
-                let slot = self.emit(Op::StackAlloc(Ty::Bool), line);
+                let slot = self.slot(Ty::Bool, line);
                 let (av, _) = self.typed(a, &Ty::Bool)?;
                 self.emit_void(Op::Store(slot.clone(), av.clone()), line);
                 let (rhs, end) = (self.new_label(), self.new_label());
@@ -203,9 +228,8 @@ impl Fx<'_> {
                 (Some(self.emit(Op::Load(slot), line)), Ty::Bool)
             }
             ExprKind::Bin(op, a, b) => {
-                // An unsuffixed literal on the left takes its type from the right.
-                let lit_left = matches!(a.kind, ExprKind::Int(_, None))
-                    && !matches!(b.kind, ExprKind::Int(_, None));
+                // An untyped literal expression on the left takes its type from the right.
+                let lit_left = untyped(a) && !untyped(b);
                 let (av, bv, t) = if lit_left {
                     let (bv, t) = self.value(b, want)?;
                     let (av, _) = self.typed(a, &t)?;
@@ -441,7 +465,7 @@ impl Fx<'_> {
                     None => self.value(init, None)?,
                 };
                 if *mutable {
-                    let slot = self.emit(Op::StackAlloc(t.clone()), *line);
+                    let slot = self.slot(t.clone(), *line);
                     self.emit_void(Op::Store(slot.clone(), v), *line);
                     self.bind(name, Binding::Slot(slot, t));
                 } else {
@@ -513,25 +537,33 @@ impl Fx<'_> {
                     cond.line,
                     bodyl,
                 );
-                self.loops.push((head.clone(), exit.clone()));
+                self.loops
+                    .push((head.clone(), exit.clone(), self.critical_depth));
                 self.block(body)?;
                 self.loops.pop();
                 self.finish(Term::Br(head, vec![]), cond.line, exit);
             }
-            Stmt::Loop(body) => {
+            Stmt::Loop(body, line) => {
                 let (head, exit) = (self.new_label(), self.new_label());
-                self.finish(Term::Br(head.clone(), vec![]), 0, head.clone());
-                self.loops.push((head.clone(), exit.clone()));
+                self.finish(Term::Br(head.clone(), vec![]), *line, head.clone());
+                self.loops
+                    .push((head.clone(), exit.clone(), self.critical_depth));
                 self.block(body)?;
                 self.loops.pop();
-                self.finish(Term::Br(head, vec![]), 0, exit);
+                self.finish(Term::Br(head, vec![]), *line, exit);
             }
             Stmt::Break(line) | Stmt::Continue(line) => {
-                let (head, exit) = self
+                let (head, exit, depth) = self
                     .loops
                     .last()
                     .cloned()
                     .ok_or_else(|| err(*line, "`break`/`continue` outside a loop"))?;
+                if depth != self.critical_depth {
+                    return Err(err(
+                        *line,
+                        "`break`/`continue` cannot leave a `critical` block",
+                    ));
+                }
                 let to = if matches!(s, Stmt::Break(_)) {
                     exit
                 } else {
@@ -541,9 +573,22 @@ impl Fx<'_> {
                 self.finish(Term::Br(to, vec![]), *line, dead);
             }
             Stmt::Return(v, line) => {
+                if self.critical_depth > 0 {
+                    return Err(err(*line, "`return` cannot leave a `critical` block"));
+                }
                 let r = match v {
                     None if self.ret == Ty::Unit => None,
                     None => return Err(err(*line, "missing return value")),
+                    Some(e) if self.ret == Ty::Unit => {
+                        let (_, t) = self.expr(e, None)?;
+                        if t != Ty::Unit {
+                            return Err(err(
+                                *line,
+                                format!("this function returns nothing, found {t:?}"),
+                            ));
+                        }
+                        None
+                    }
                     Some(e) => {
                         let t = self.ret.clone();
                         Some(self.typed(e, &t)?.0)
@@ -552,11 +597,14 @@ impl Fx<'_> {
                 let dead = self.new_label();
                 self.finish(Term::Ret(r), *line, dead);
             }
-            Stmt::Critical(body) => {
-                // ponytail: `break`/`return` inside `critical` skips critical.exit; reject or lower properly when a litmus needs it.
-                self.emit_void(Op::CriticalEnter, 0);
-                self.block(body)?;
-                self.emit_void(Op::CriticalExit, 0);
+            Stmt::Critical(body, line) => {
+                // Leaving early (return/break/continue) is rejected above, so exit always runs.
+                self.emit_void(Op::CriticalEnter, *line);
+                self.critical_depth += 1;
+                let r = self.block(body);
+                self.critical_depth -= 1;
+                r?;
+                self.emit_void(Op::CriticalExit, *line);
             }
             Stmt::Unsafe(body) => {
                 self.unsafe_depth += 1;
@@ -569,6 +617,64 @@ impl Fx<'_> {
     }
 }
 
+/// A literal expression with no type of its own (`1`, `-1`, `(1 + 2)`).
+fn untyped(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_, None) => true,
+        ExprKind::Neg(a) | ExprKind::Not(a) => untyped(a),
+        ExprKind::Bin(op, a, b) if !is_cmp(op) && *op != "&&" && *op != "||" => {
+            untyped(a) && untyped(b)
+        }
+        _ => false,
+    }
+}
+
+/// Constant value of a global initializer, checked against the global's type.
+fn const_lit(e: &Expr, t: &Ty) -> R<ir::Lit> {
+    let (v, suffix) = match &e.kind {
+        ExprKind::Bool(b) if *t == Ty::Bool => return Ok(ir::Lit::Bool(*b)),
+        ExprKind::Int(v, s) => (*v, s),
+        ExprKind::Neg(a) => match &a.kind {
+            ExprKind::Int(v, s) => (-*v, s),
+            _ => {
+                return Err(err(
+                    e.line,
+                    "a global needs a literal initializer of its type",
+                ));
+            }
+        },
+        _ => {
+            return Err(err(
+                e.line,
+                "a global needs a literal initializer of its type",
+            ));
+        }
+    };
+    let Ty::Int { signed, bits } = *t else {
+        return Err(err(
+            e.line,
+            "a global needs a literal initializer of its type",
+        ));
+    };
+    if let Some(s) = suffix
+        && crate::parse::ty(s, e.line).ok().as_ref() != Some(t)
+    {
+        return Err(err(
+            e.line,
+            format!("initializer has type `{s}`, global has {t:?}"),
+        ));
+    }
+    let ok = if signed {
+        v >= -(1i128 << (bits - 1)) && v < (1i128 << (bits - 1))
+    } else {
+        v >= 0 && v < (1i128 << bits)
+    };
+    if !ok {
+        return Err(err(e.line, format!("{v} does not fit the global's type")));
+    }
+    Ok(ir::Lit::Int(v))
+}
+
 fn is_cmp(op: &str) -> bool {
     matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
 }
@@ -577,6 +683,16 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
     let mut m = ir::Module::default();
     let mut sigs = HashMap::new();
     let mut globals = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for it in items {
+        let (name, line) = match it {
+            Item::Fn(f) => (&f.name, f.line),
+            Item::Extern { name, line, .. } | Item::Global { name, line, .. } => (name, *line),
+        };
+        if !seen.insert(name.clone()) {
+            return Err(err(line, format!("`{name}` is defined more than once")));
+        }
+    }
     for it in items {
         match it {
             Item::Fn(f) => {
@@ -632,16 +748,7 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
                     TyExpr::Generic(g, t) if g == "Atomic" => (true, ir_ty(t, *line)?),
                     t => (false, ir_ty(t, *line)?),
                 };
-                let lit = match (&init.kind, &inner) {
-                    (ExprKind::Int(v, _), Ty::Int { .. }) => ir::Lit::Int(*v),
-                    (ExprKind::Bool(b), Ty::Bool) => ir::Lit::Bool(*b),
-                    _ => {
-                        return Err(err(
-                            *line,
-                            "a global needs a literal initializer of its type",
-                        ));
-                    }
-                };
+                let lit = const_lit(init, &inner)?;
                 m.globals.push(ir::Global {
                     name: format!("@{name}"),
                     ty: inner.clone(),
@@ -672,10 +779,13 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
             loops: Vec::new(),
             ret: sig.ret.clone(),
             unsafe_depth: 0,
+            critical_depth: 0,
+            entry_allocs: Vec::new(),
         };
         let mut params = Vec::new();
         for (p, t) in f.params.iter().zip(&sig.params) {
-            let v = format!("%{}", p.name);
+            // `.` never appears in generated names, so parameters cannot collide with temporaries.
+            let v = format!("%arg.{}", p.name);
             fx.bind(&p.name, Binding::Value(v.clone(), t.clone()));
             params.push((v, t.clone()));
         }
@@ -688,6 +798,8 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
         };
         let end_line = f.line;
         fx.finish(term, end_line, String::new());
+        let allocs = std::mem::take(&mut fx.entry_allocs);
+        fx.blocks[0].insts.splice(0..0, allocs);
         m.fns.push(ir::Func {
             name: format!("@{}", f.name),
             params,

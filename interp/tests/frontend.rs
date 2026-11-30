@@ -120,3 +120,122 @@ fn main() { loop { wfi(); let c = count; } }";
         .replace("count = count +% 1;", "critical { count = count +% 1; }");
     check(&compile(&fixed).unwrap()).unwrap();
 }
+
+// Regression tests from the independent review of the frontend.
+
+#[test]
+fn parameter_names_do_not_collide_with_temporaries() {
+    let src = "fn f(t1: u32, t2: u32) -> u32 { return t1 + t2 + 1; } #[entry] fn main() -> u32 { return f(40u32, 1u32); }";
+    assert_eq!(ret_u32(src), 42);
+}
+
+#[test]
+fn minimum_signed_literals() {
+    assert_eq!(
+        ret_u32("#[entry] fn main() -> i8 { let x: i8 = -128; return x; }"),
+        0x80
+    );
+    assert_eq!(ret_u32("#[entry] fn main() -> i8 { return -128i8; }"), 0x80);
+    assert!(compile_err("#[entry] fn main() -> i8 { return -129; }").contains("does not fit"));
+}
+
+#[test]
+fn loop_slots_are_allocated_once_per_call() {
+    let src = "#[entry] fn main() -> u32 { var i = 0u32; while i < 1000 && true { var j = i; i = j + 1; } return i; }";
+    let m = compile(src).unwrap();
+    let allocs = m.fns[0]
+        .blocks
+        .iter()
+        .skip(1)
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i.op, onuri_interp::ir::Op::StackAlloc(_)))
+        .count();
+    assert_eq!(allocs, 0, "stack.alloc must only appear in the entry block");
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert!(matches!(
+        vm.run_entry().unwrap(),
+        Outcome::Returned(Val::Int { v: 1000, .. })
+    ));
+}
+
+#[test]
+fn duplicate_items_are_rejected() {
+    assert!(compile_err("fn f() {} fn f() {} #[entry] fn main() {}").contains("more than once"));
+    assert!(
+        compile_err("global g: u8 = 1; fn g() {} #[entry] fn main() {}").contains("more than once")
+    );
+}
+
+#[test]
+fn literal_expressions_on_the_left_take_the_other_side_type() {
+    assert_eq!(
+        ret_u32(
+            "#[entry] fn main() -> u32 { let x = 3u32; if (1 + 2) == x { return 1; } return 0; }"
+        ),
+        1
+    );
+    assert_eq!(
+        ret_u32("#[entry] fn main() -> u32 { let x = 5i64; if -1 < x { return 1; } return 0; }"),
+        1
+    );
+}
+
+#[test]
+fn global_initializers_are_checked() {
+    assert!(
+        compile_err("global g: u8 = 5u32; #[entry] fn main() {}").contains("initializer has type")
+    );
+    assert!(compile_err("global g: u8 = 300; #[entry] fn main() {}").contains("does not fit"));
+    assert_eq!(
+        ret_u32("global g: i8 = -1; #[entry] fn main() -> i8 { return g; }"),
+        0xFF
+    );
+}
+
+#[test]
+fn generic_close_before_equals() {
+    compile("global flag: Atomic<bool>= false; #[entry] fn main() {}").unwrap();
+}
+
+#[test]
+fn keywords_are_reserved() {
+    assert!(compile_err("#[entry] fn main() { let while = 3u32; }").contains("reserved keyword"));
+    assert!(compile_err("#[entry] fn main() -> u32 { return return; }").contains("keyword"));
+}
+
+#[test]
+fn critical_blocks_cannot_be_left_early() {
+    assert!(
+        compile_err("#[entry] fn main() { critical { return; } }")
+            .contains("cannot leave a `critical`")
+    );
+    assert!(
+        compile_err("#[entry] fn main() { loop { critical { break; } } }")
+            .contains("cannot leave a `critical`")
+    );
+    // A loop entirely inside the critical block may break.
+    compile("#[entry] fn main() { critical { loop { break; } } }").unwrap();
+}
+
+#[test]
+fn loop_and_critical_instructions_carry_lines() {
+    let m = compile("#[entry]\nfn main() {\n    critical {\n        loop { break; }\n    }\n}")
+        .unwrap();
+    let lines: Vec<usize> = m.fns[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter().map(|i| i.line).chain([b.term_line]))
+        .collect();
+    assert!(!lines.contains(&0), "{lines:?}");
+}
+
+#[test]
+fn unit_return_of_unit_call() {
+    compile("fn g() {} #[entry] fn main() { return g(); }").unwrap();
+}
+
+#[test]
+fn backtracking_in_unsafe_value_blocks_restores_tokens() {
+    let src = "#[entry] fn main() -> u32 { let x = unsafe { let p = Volatile<u32>::at(16); 7u32 }; return x; }";
+    assert_eq!(ret_u32(src), 7);
+}
