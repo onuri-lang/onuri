@@ -97,11 +97,12 @@ fn lit(s: &str, line: usize) -> R<Lit> {
         "false" => return Ok(Lit::Bool(false)),
         _ => {}
     }
-    if s.contains('.') || s.contains("inf") || s.contains("nan") {
-        return s
-            .parse::<f64>()
-            .map(Lit::Float)
-            .map_err(|_| err(line, format!("bad literal `{s}`")));
+    // Anything that is not an integer but parses as a float (`0.1`, `1e40`, `NaN`, `-inf`).
+    if !s.contains("0x")
+        && s.parse::<i128>().is_err()
+        && let (Ok(d), Ok(f)) = (s.parse::<f64>(), s.parse::<f32>())
+    {
+        return Ok(Lit::Float(d, f));
     }
     let (neg, body) = match s.strip_prefix('-') {
         Some(b) => (true, b),

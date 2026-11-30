@@ -113,11 +113,17 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
             pointee: Box::new(ir_ty(inner, line)?),
             space: *space,
         },
-        TyExpr::Generic(g, inner) if g == "Volatile" => Ty::Ptr {
-            volatile: true,
-            pointee: Box::new(ir_ty(inner, line)?),
-            space: Space::Private,
-        },
+        TyExpr::Generic(g, inner) if g == "Volatile" => {
+            let pointee = ir_ty(inner, line)?;
+            if !matches!(pointee, Ty::Int { .. }) {
+                return Err(err(line, "`Volatile<T>` registers hold integers in v0"));
+            }
+            Ty::Ptr {
+                volatile: true,
+                pointee: Box::new(pointee),
+                space: Space::Private,
+            }
+        }
         TyExpr::Ref(..) => {
             return Err(err(
                 line,
@@ -470,7 +476,7 @@ impl Fx<'_> {
     fn expr(&mut self, e: &Expr, want: Option<&Ty>) -> R<(Option<String>, Ty)> {
         let line = e.line;
         Ok(match &e.kind {
-            ExprKind::Float(v, suffix) => {
+            ExprKind::Float(v, vf, suffix) => {
                 let ty = match (suffix, want) {
                     (Some(s), _) => crate::parse::ty(s, line)
                         .map_err(|_| err(line, format!("bad suffix `{s}`")))?,
@@ -481,7 +487,7 @@ impl Fx<'_> {
                     return Err(err(line, "a literal with a fraction needs a float type"));
                 }
                 (
-                    Some(self.emit(Op::Const(ty.clone(), ir::Lit::Float(*v)), line)),
+                    Some(self.emit(Op::Const(ty.clone(), ir::Lit::Float(*v, *vf)), line)),
                     ty,
                 )
             }
@@ -579,11 +585,11 @@ impl Fx<'_> {
                 (Some(self.emit(Op::Not(v), line)), t)
             }
             ExprKind::Neg(a) if matches!(a.kind, ExprKind::Float(..)) => {
-                let ExprKind::Float(v, s) = &a.kind else {
+                let ExprKind::Float(v, vf, s) = &a.kind else {
                     unreachable!()
                 };
                 let lit = Expr {
-                    kind: ExprKind::Float(-v, s.clone()),
+                    kind: ExprKind::Float(-v, -vf, s.clone()),
                     line,
                 };
                 return self.expr(&lit, want);
@@ -975,11 +981,8 @@ impl Fx<'_> {
                         bits: 64,
                     },
                 )?;
-                let pt = Ty::Ptr {
-                    volatile: true,
-                    pointee: Box::new(ir_ty(inner, line)?),
-                    space: Space::Private,
-                };
+                // Same rules as the `Volatile<T>` type (integer registers only).
+                let pt = ir_ty(&TyExpr::Generic("Volatile".into(), inner.clone()), line)?;
                 (Some(self.emit(Op::IntToPtr(addr, pt.clone()), line)), pt)
             }
             ExprKind::Static(t, f, _) => {
@@ -990,7 +993,7 @@ impl Fx<'_> {
             }
             ExprKind::Cast(a, t) if matches!(ir_ty(t, line), Ok(Ty::Float { .. })) => {
                 let to = ir_ty(t, line)?;
-                if let ExprKind::Float(_, None) = a.kind {
+                if let ExprKind::Float(_, _, None) = a.kind {
                     return self.expr(a, Some(&to));
                 }
                 let (v, from) = self.value(a, None)?;
@@ -2399,7 +2402,7 @@ impl Fx<'_> {
 /// A literal expression with no type of its own (`1`, `-1`, `(1 + 2)`).
 fn untyped(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_, None) | ExprKind::Float(_, None) => true,
+        ExprKind::Int(_, None) | ExprKind::Float(_, _, None) => true,
         ExprKind::Neg(a) | ExprKind::Not(a) => untyped(a),
         ExprKind::Bin(op, a, b) if !is_cmp(op) && *op != "&&" && *op != "||" => {
             untyped(a) && untyped(b)
@@ -2411,33 +2414,29 @@ fn untyped(e: &Expr) -> bool {
 /// Constant value of a global initializer, checked against the global's type.
 fn const_lit(e: &Expr, t: &Ty) -> R<ir::Lit> {
     if let Ty::Float { .. } = t {
-        let v = match &e.kind {
-            ExprKind::Float(v, s)
-                if s.is_none()
-                    || s.as_deref()
-                        .and_then(|s| crate::parse::ty(s, e.line).ok())
-                        .as_ref()
-                        == Some(t) =>
-            {
-                *v
-            }
-            ExprKind::Neg(a) => match &a.kind {
-                ExprKind::Float(v, _) => -*v,
-                _ => {
-                    return Err(err(
-                        e.line,
-                        "a global needs a literal initializer of its type",
-                    ));
-                }
-            },
-            _ => {
-                return Err(err(
-                    e.line,
-                    "a float global needs a float literal like `1.0`",
-                ));
-            }
+        let (lit, neg) = match &e.kind {
+            ExprKind::Neg(a) => (a.as_ref(), true),
+            _ => (e, false),
         };
-        return Ok(ir::Lit::Float(v));
+        let ExprKind::Float(d, f, suffix) = &lit.kind else {
+            return Err(err(
+                e.line,
+                "a float global needs a float literal like `1.0`",
+            ));
+        };
+        if let Some(sfx) = suffix
+            && crate::parse::ty(sfx, e.line).ok().as_ref() != Some(t)
+        {
+            return Err(err(
+                e.line,
+                format!("initializer has type `{sfx}`, global has {t:?}"),
+            ));
+        }
+        return Ok(if neg {
+            ir::Lit::Float(-d, -f)
+        } else {
+            ir::Lit::Float(*d, *f)
+        });
     }
     let (v, suffix) = match &e.kind {
         ExprKind::Bool(b) if *t == Ty::Bool => return Ok(ir::Lit::Bool(*b)),

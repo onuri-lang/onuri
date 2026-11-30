@@ -49,7 +49,8 @@ impl Ty {
 pub enum Lit {
     Int(i128),
     Bool(bool),
-    Float(f64),
+    /// A float literal parsed once for each width (no double rounding): (as f64, as f32).
+    Float(f64, f32),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

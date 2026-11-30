@@ -1315,3 +1315,63 @@ fn float_misuse_is_rejected() {
     // `0..3` is still a range, not a float.
     compile("fn n(s: [u8]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { let a = [0u8; 4]; return n(a[0..3]); }").unwrap();
 }
+
+// Regression tests from the independent review of floats.
+
+fn ret_f(src: &str) -> f64 {
+    match run(src).unwrap() {
+        Outcome::Returned(Val::Float { v, .. }) => v,
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn float_conversions_round_once() {
+    assert_eq!(
+        ret_f("#[entry] fn main() -> f32 { let x = 9007199791611905u64; return x as f32; }"),
+        9007199791611905u64 as f32 as f64
+    );
+    assert_eq!(
+        ret_f("#[entry] fn main() -> f32 { return 1.00000005960464477550f32; }"),
+        "1.00000005960464477550".parse::<f32>().unwrap() as f64
+    );
+    assert_eq!(
+        ret_f("#[entry] fn main() -> f32 { return 340282356779733661637539395458142568447.0f32; }"),
+        f32::MAX as f64
+    );
+    let m = onuri_interp::parse::parse("onuri.ir 0\nentry\nfn @main() -> f32 {\n^entry:\n    %x = const f32 1152921573326323713\n    ret %x\n}\n").unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert_eq!(
+        vm.run_entry().unwrap(),
+        Outcome::Returned(Val::Float {
+            v: 1152921642045800448.0,
+            bits: 32
+        })
+    );
+    for lit in ["1e40", "NaN", "-inf"] {
+        let src = format!(
+            "onuri.ir 0\nentry\nfn @main() -> f64 {{\n^entry:\n    %x = const f64 {lit}\n    ret %x\n}}\n"
+        );
+        onuri_interp::parse::parse(&src).unwrap();
+    }
+}
+
+#[test]
+fn float_volatile_and_global_suffixes_are_rejected() {
+    assert!(
+        compile_err("#[entry] fn main() { let v = unsafe { Volatile<f32>::at(16) }; }")
+            .contains("hold integers")
+    );
+    assert!(
+        compile_err("global g: f32 = -1.5u8; #[entry] fn main() {}")
+            .contains("initializer has type")
+    );
+    assert!(
+        compile_err("global g: f64 = -1.5f32; #[entry] fn main() {}")
+            .contains("initializer has type")
+    );
+    assert_eq!(
+        ret_f("global g: f64 = -1.5; #[entry] fn main() -> f64 { return g; }"),
+        -1.5
+    );
+}

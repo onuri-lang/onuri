@@ -210,6 +210,16 @@ fn round_to(v: f64, bits: u8) -> f64 {
     if bits == 32 { v as f32 as f64 } else { v }
 }
 
+/// Integer to float with one rounding (going through f64 first would round twice for f32).
+fn int_to_float(i: i128, bits: u8) -> f64 {
+    match (bits, i < 0) {
+        (32, true) => (i as i64) as f32 as f64,
+        (32, false) => (i as u64) as f32 as f64,
+        (_, true) => (i as i64) as f64,
+        (_, false) => (i as u64) as f64,
+    }
+}
+
 fn lit_val(t: &Ty, l: Lit, line: usize) -> Result<Val, Fault> {
     match (t, l) {
         (Ty::Int { signed, bits }, Lit::Int(i)) => {
@@ -223,12 +233,12 @@ fn lit_val(t: &Ty, l: Lit, line: usize) -> Result<Val, Fault> {
             })
         }
         (Ty::Bool, Lit::Bool(b)) => Ok(Val::Bool(b)),
-        (Ty::Float { bits }, Lit::Float(f)) => Ok(Val::Float {
-            v: round_to(f, *bits),
+        (Ty::Float { bits }, Lit::Float(d, f)) => Ok(Val::Float {
+            v: if *bits == 32 { f as f64 } else { d },
             bits: *bits,
         }),
         (Ty::Float { bits }, Lit::Int(i)) => Ok(Val::Float {
-            v: round_to(i as f64, *bits),
+            v: int_to_float(i, *bits),
             bits: *bits,
         }),
         _ => Err(rt(line, format!("literal {l:?} does not match type {t:?}"))),
@@ -483,7 +493,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     bits: *bits,
                 },
                 (Ty::Float { bits }, Val::Int { v, signed, bits: b }) => Val::Float {
-                    v: round_to(to_i128(v, signed, b) as f64, *bits),
+                    v: int_to_float(to_i128(v, signed, b), *bits),
                     bits: *bits,
                 },
                 (Ty::Int { signed, bits }, Val::Float { v, .. }) => {

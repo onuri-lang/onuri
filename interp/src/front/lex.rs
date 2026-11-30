@@ -8,7 +8,8 @@ pub enum Tok {
     /// Value and optional type suffix (`500u32`).
     Int(i128, Option<String>),
     /// `1.5`, `2.0f32` (a fraction is required; no exponents in v0)
-    Float(f64, Option<String>),
+    /// (as f64, as f32, suffix): parsed from the text once per width
+    Float(f64, f32, Option<String>),
     /// `b"…"` with `\r \n \t \\ \" \xNN` escapes
     Bytes(Vec<u8>),
     Punct(&'static str),
@@ -138,16 +139,16 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                         p += 1;
                     }
                     let digits = text[start..p].replace('_', "");
-                    let v: f64 = digits
-                        .parse()
-                        .map_err(|_| Diag::new("parse", line, format!("bad number `{digits}`")))?;
+                    let bad = || Diag::new("parse", line, format!("bad number `{digits}`"));
+                    let v: f64 = digits.parse().map_err(|_| bad())?;
+                    let vf: f32 = digits.parse().map_err(|_| bad())?;
                     let sstart = p;
                     while p < b.len() && (b[p] as char).is_ascii_alphanumeric() {
                         p += 1;
                     }
                     let suffix = (p > sstart).then(|| text[sstart..p].to_string());
                     out.push(Token {
-                        tok: Tok::Float(v, suffix),
+                        tok: Tok::Float(v, vf, suffix),
                         line,
                     });
                     continue;

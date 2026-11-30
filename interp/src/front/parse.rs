@@ -136,7 +136,8 @@ pub enum ExprKind {
     UnsafeBlock(Vec<Stmt>, Box<Expr>),
     /// `a[i]`
     Index(Box<Expr>, Box<Expr>),
-    Float(f64, Option<String>),
+    /// (as f64, as f32, suffix)
+    Float(f64, f32, Option<String>),
     /// `b"…"`: an array of bytes (a `let` initializer or a view argument)
     Bytes(Vec<u8>),
     /// `[e; N]`
@@ -728,10 +729,10 @@ impl P {
     fn primary(&mut self) -> R<Expr> {
         let line = self.line();
         match self.peek().clone() {
-            Tok::Float(v, s) => {
+            Tok::Float(v, vf, s) => {
                 self.next();
                 Ok(Expr {
-                    kind: ExprKind::Float(v, s),
+                    kind: ExprKind::Float(v, vf, s),
                     line,
                 })
             }
