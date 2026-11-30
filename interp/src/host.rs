@@ -380,3 +380,101 @@ impl Host for AndroidHost {
 
     fn mmio_write(&mut self, _addr: u64, _value: u64) {}
 }
+
+/// Host for the AI pilot tasks (pilot/README.md): numbers in, numbers out, and simulated files.
+///
+/// Externs:
+/// - `@input_len() -> u32`, `@input(u32 i) -> u32` (out of range is an error), `@output(u32 v)`
+/// - `@file_open(u32 id) -> i32`, `@file_read(i32 h) -> u32` (value `id * 3 + 1`), `@file_close(i32 h)`
+///
+/// `finish` reports files left open; closing twice or using a closed handle is an error.
+pub struct TaskHost {
+    pub input: Vec<u32>,
+    pub output: Vec<u32>,
+    open: HashMap<i32, u32>,
+    next: i32,
+    pub opened: u32,
+    /// Outputs and closes in order: ("out", value) and ("close", file id).
+    pub trace: Vec<(&'static str, u32)>,
+}
+
+impl TaskHost {
+    pub fn new(input: Vec<u32>) -> Self {
+        TaskHost {
+            input,
+            output: Vec::new(),
+            open: HashMap::new(),
+            next: 1,
+            opened: 0,
+            trace: Vec::new(),
+        }
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        if self.open.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("{} file(s) were never closed", self.open.len()))
+        }
+    }
+}
+
+impl Host for TaskHost {
+    fn call(&mut self, name: &str, args: &[Val], _mem: &mut Memory) -> Result<Ext, String> {
+        match (name, args) {
+            ("input_len", []) => Ok(Ext::Ret(u32v(self.input.len() as u64))),
+            ("input", [i]) => {
+                let i = u(i)? as usize;
+                let v = *self.input.get(i).ok_or(format!(
+                    "input({i}) is out of range (len {})",
+                    self.input.len()
+                ))?;
+                Ok(Ext::Ret(u32v(v as u64)))
+            }
+            ("output", [v]) => {
+                let v = u(v)? as u32;
+                self.output.push(v);
+                self.trace.push(("out", v));
+                Ok(Ext::Ret(Val::Unit))
+            }
+            ("file_open", [id]) => {
+                let h = self.next;
+                self.next += 1;
+                self.opened += 1;
+                self.open.insert(h, u(id)? as u32);
+                Ok(Ext::Ret(Val::Int {
+                    v: h as u32 as u64,
+                    signed: true,
+                    bits: 32,
+                }))
+            }
+            ("file_read", [h]) => {
+                let h = conn_id(h)?;
+                let id = self
+                    .open
+                    .get(&h)
+                    .ok_or(format!("file_read on handle {h}, which is not open"))?;
+                Ok(Ext::Ret(u32v(id.wrapping_mul(3).wrapping_add(1) as u64)))
+            }
+            ("file_close", [h]) => {
+                let h = conn_id(h)?;
+                let id = self
+                    .open
+                    .remove(&h)
+                    .ok_or(format!("file_close on handle {h}, which is not open"))?;
+                self.trace.push(("close", id));
+                Ok(Ext::Ret(Val::Unit))
+            }
+            _ => Err(format!(
+                "the pilot host has no extern `{name}` taking {} argument(s)",
+                args.len()
+            )),
+        }
+    }
+
+    fn mmio_read(&mut self, _addr: u64, _bits: u8) -> u64 {
+        0
+    }
+
+    fn mmio_write(&mut self, _addr: u64, _value: u64) {}
+}

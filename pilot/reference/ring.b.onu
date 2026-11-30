@@ -1,0 +1,29 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn push(inout q: [u32; 8], inout head: u32, inout count: u32, v: u32) {
+    if count == 8 { output(4294967295); return; }
+    q[(head + count) % 8] = v;
+    count = count + 1;
+}
+
+fn pop(inout q: [u32; 8], inout head: u32, inout count: u32) {
+    if count == 0 { output(4294967294); return; }
+    output(q[head]);
+    head = (head + 1) % 8;
+    count = count - 1;
+}
+
+#[entry]
+fn main() {
+    var q = [0u32; 8];
+    var head = 0u32;
+    var count = 0u32;
+    var i = 0u32;
+    while i < input_len() {
+        let v = input(i);
+        if v == 0 { pop(&q, &head, &count); } else { push(&q, &head, &count, v); }
+        i = i + 1;
+    }
+}

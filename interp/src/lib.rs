@@ -7,6 +7,7 @@ pub mod host;
 pub mod interp;
 pub mod ir;
 pub mod parse;
+pub mod pilot;
 
 /// A structured diagnostic (CONSTITUTION 4.4). Rendered as one JSON object.
 #[derive(Debug, Clone, PartialEq)]
