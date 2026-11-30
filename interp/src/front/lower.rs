@@ -103,6 +103,40 @@ struct Sig {
     params: Vec<PSig>,
     ret: Ty,
     ext: bool,
+    /// Candidate A: the function returns a reference (`Some(mutable)`), tied by elision to its
+    /// single reference parameter. `ret` is then the pointer type.
+    ret_ref: Option<bool>,
+}
+
+/// Check a candidate A reference return type and give its IR type (a pointer).
+/// v0 elision: exactly one reference parameter, which the result borrows from.
+fn ref_return(f: &FnDecl, params: &[PSig], m: bool, inner: &TyExpr, cand: Candidate) -> R<Ty> {
+    if cand != Candidate::A {
+        return Err(err(f.line, "candidate B has no reference types"));
+    }
+    if matches!(inner, TyExpr::Slice(_)) {
+        return Err(err(
+            f.line,
+            "returning a view `&[T]` is not supported in v0",
+        ));
+    }
+    let refs: Vec<&PSig> = params.iter().filter(|p| p.by_ref).collect();
+    let [src] = refs.as_slice() else {
+        return Err(err(
+            f.line,
+            "a function returning a reference needs exactly one reference parameter in v0",
+        ));
+    };
+    if matches!(src.pty, PTy::Val(_)) && src.mode == Mode::Let {
+        return Err(err(
+            f.line,
+            "v0 cannot return a reference borrowed from a `&` scalar parameter",
+        ));
+    }
+    if m && src.mode != Mode::Inout {
+        return Err(err(f.line, "returning `&mut` needs a `&mut` parameter"));
+    }
+    Ok(ptr_to(ir_ty(inner, f.line)?))
 }
 
 fn u32t() -> Ty {
@@ -256,8 +290,14 @@ struct Fx<'a> {
     reading_ref: bool,
     /// Candidate A: parameters declared with a reference type (they may be passed on without `&`).
     ref_params: std::collections::HashSet<String>,
+    /// Candidate A: reference parameter this function's result borrows from, and whether it is `&mut`.
+    ret_ref: Option<(bool, String)>,
+    /// Candidate A: for each reference name, the names it borrows from (transitively).
+    ref_roots: HashMap<String, Vec<String>>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
     shadowed_refs: Vec<Vec<String>>,
+    /// Per scope: reference names bound with `let` in it (no longer references when it closes).
+    scoped_refs: Vec<Vec<String>>,
     critical_depth: usize,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
@@ -313,7 +353,13 @@ impl Fx<'_> {
     }
     fn bind(&mut self, name: &str, b: Binding) {
         // A new binding shadows any reference parameter of the same name until its scope ends.
-        if self.ref_params.remove(name) {
+        // Only a reference from an enclosing scope is restored later; a `let` reference of this
+        // same scope that is bound again just stops being one.
+        let same_scope = self
+            .scoped_refs
+            .last()
+            .is_some_and(|v| v.iter().any(|n| n == name));
+        if self.ref_params.remove(name) && !same_scope {
             self.shadowed_refs
                 .last_mut()
                 .unwrap()
@@ -689,6 +735,9 @@ impl Fx<'_> {
                             let r = self.typed(inner, t);
                             self.reading_ref = false;
                             vals.push(r?.0);
+                            if ps.by_ref {
+                                places.extend(root(inner).map(|r| (r.to_string(), false)));
+                            }
                         }
                         PTy::Val(t) | PTy::Arr(t) => {
                             let (p, pt, m) = self.place(inner)?;
@@ -802,6 +851,11 @@ impl Fx<'_> {
                 (Some(self.emit(op, line)), to)
             }
             ExprKind::UnsafeBlock(stmts, e) => {
+                if self.cand == Candidate::A {
+                    let mut all = stmts.clone();
+                    all.push(Stmt::Expr((**e).clone()));
+                    self.check_borrows(&all)?;
+                }
                 self.unsafe_depth += 1;
                 self.push_scope();
                 self.stmts(stmts)?;
@@ -1007,6 +1061,271 @@ impl Fx<'_> {
         Ok((first, *et, len, m))
     }
 
+    /// Candidate A: does this `let` initializer produce a reference?
+    fn is_ref_init(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Inout(_) | ExprKind::MutBorrow(_) => true,
+            ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_ref.is_some()),
+            ExprKind::Var(n) => self.ref_params.contains(n),
+            _ => false,
+        }
+    }
+
+    /// Candidate A: lower a reference initializer to a binding (no copy of the referent).
+    fn ref_binding(&mut self, e: &Expr) -> R<Binding> {
+        let line = e.line;
+        let (x, m) = match &e.kind {
+            ExprKind::Var(n) => {
+                return self
+                    .lookup(n)
+                    .ok_or_else(|| err(line, format!("`{n}` is not a reference")));
+            }
+            ExprKind::Call(f, _) => {
+                let m = self.sigs[f].ret_ref.unwrap();
+                let (p, t) = self.value(e, None)?;
+                let Ty::Ptr { pointee, .. } = t else {
+                    unreachable!()
+                };
+                return Ok(self.bind_ref_ptr(p, *pointee, m, line));
+            }
+            ExprKind::Inout(x) => (x.as_ref(), false),
+            ExprKind::MutBorrow(x) => (x.as_ref(), true),
+            _ => unreachable!(),
+        };
+        if matches!(x.kind, ExprKind::Range(..)) || self.is_slice(x) {
+            let (p, et, len, vm) = self.view(x)?;
+            if m && !vm {
+                return Err(err(
+                    line,
+                    "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
+                ));
+            }
+            return Ok(Binding::Slice(p, et, len, m));
+        }
+        let (p, t, pm) = self.place(x)?;
+        if m && !pm {
+            return Err(err(
+                line,
+                "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
+            ));
+        }
+        Ok(self.bind_ref_ptr(p, t, m, line))
+    }
+
+    /// A reference to `t` at pointer `p`. A shared scalar reference reads the value once: the
+    /// borrow rules forbid changing it while the reference is in use.
+    fn bind_ref_ptr(&mut self, p: String, t: Ty, m: bool, line: usize) -> Binding {
+        match t {
+            t @ Ty::Struct(..) => Binding::Res {
+                slot: p,
+                ty: t,
+                mutable: m,
+                owner: None,
+            },
+            t @ Ty::Array(..) => Binding::Slot(p, t, m),
+            t if m => Binding::Slot(p, t, true),
+            t => Binding::Value(self.emit(Op::Load(p), line), t),
+        }
+    }
+
+    /// Candidate A: lower `return &…` in a function that returns a reference.
+    fn return_ref(&mut self, e: &Expr) -> R<String> {
+        let (m, src) = self.ret_ref.clone().unwrap();
+        let (x, em) = match &e.kind {
+            ExprKind::Inout(x) => (x.as_ref(), false),
+            ExprKind::MutBorrow(x) => (x.as_ref(), true),
+            ExprKind::Var(n) if *n == src => (e, m),
+            _ => {
+                return Err(err(
+                    e.line,
+                    format!("return a borrow of `{src}`, like `&{src}[i]`"),
+                ));
+            }
+        };
+        if m && !em {
+            return Err(err(e.line, "this function returns `&mut`; return `&mut …`"));
+        }
+        // By name and by binding: a local that shadows the parameter must not pass.
+        let param = format!("%arg.{src}");
+        let own = match self.lookup(&src) {
+            Some(
+                Binding::Slot(p, ..)
+                | Binding::Slice(p, ..)
+                | Binding::Value(p, _)
+                | Binding::Res { slot: p, .. },
+            ) => p == param,
+            None => false,
+        };
+        if root(x) != Some(src.as_str()) || !own {
+            return Err(err(
+                e.line,
+                format!("a returned reference must borrow from the parameter `{src}`"),
+            ));
+        }
+        let Ty::Ptr { pointee, .. } = self.ret.clone() else {
+            unreachable!()
+        };
+        let (p, t, pm) = self.place(x)?;
+        if t != *pointee {
+            return Err(err(
+                e.line,
+                format!("expected a reference to {pointee:?}, found {t:?}"),
+            ));
+        }
+        if m && !pm {
+            return Err(err(
+                e.line,
+                "cannot return `&mut` to something that is not mutable",
+            ));
+        }
+        Ok(p)
+    }
+
+    // ponytail: `ref_roots` is one map per function, so a later shadowing `let r = …` replaces the
+    // roots seen by inner blocks checked afterwards. Safe today because each outer statement is
+    // checked whole; give each block its own map once references can be stored.
+    /// Candidate A borrow check for one block, before lowering it. A reference bound with `let`
+    /// is live from its statement to the last statement of the block that mentions it (whole
+    /// statements; a loop that mentions it counts entirely). While it is live, a statement may not
+    /// use what it borrows from if it is `&mut`, and may not change it if it is `&`.
+    fn check_borrows(&mut self, stmts: &[Stmt]) -> R<()> {
+        for (i, s) in stmts.iter().enumerate() {
+            let Stmt::Let {
+                name, init, line, ..
+            } = s
+            else {
+                continue;
+            };
+            let (base, mutable) = match &init.kind {
+                ExprKind::Inout(x) => (root(x), false),
+                ExprKind::MutBorrow(x) => (root(x), true),
+                ExprKind::Call(f, args)
+                    if self.sigs.get(f).is_some_and(|s| s.ret_ref.is_some()) =>
+                {
+                    let sig = &self.sigs[f];
+                    let k = sig
+                        .params
+                        .iter()
+                        .position(|p| p.by_ref)
+                        .expect("checked by ref_return");
+                    (args.get(k).and_then(root), sig.ret_ref.unwrap())
+                }
+                ExprKind::Var(n) if self.ref_roots.contains_key(n) => (Some(n.as_str()), true),
+                _ => continue,
+            };
+            let Some(base) = base else { continue };
+            let mut roots = vec![base.to_string()];
+            if let Some(more) = self.ref_roots.get(base) {
+                roots.extend(more.iter().cloned());
+            }
+            roots.sort();
+            roots.dedup();
+            self.ref_roots.insert(name.clone(), roots.clone());
+            let last = (i + 1..stmts.len())
+                .rev()
+                .find(|&j| self.acc_stmt(&stmts[j], name) > 0);
+            let Some(last) = last else { continue };
+            for s2 in &stmts[i + 1..=last] {
+                for r in roots.iter().filter(|r| *r != name) {
+                    let a = self.acc_stmt(s2, r);
+                    if mutable && a > 0 {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "`{r}` is used while `{name}` (a `&mut` borrow of it) is still in use"
+                            ),
+                        ));
+                    }
+                    if !mutable && a > 1 {
+                        return Err(err(
+                            *line,
+                            format!("`{r}` is changed while `{name}` borrows it"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How a statement touches `name`: 0 not at all, 1 reads, 2 changes, moves or borrows mutably.
+    fn acc_stmt(&self, s: &Stmt, name: &str) -> u8 {
+        let block = |b: &[Stmt]| b.iter().map(|s| self.acc_stmt(s, name)).max().unwrap_or(0);
+        match s {
+            Stmt::Let { init, .. } => {
+                let moved = matches!(&init.kind, ExprKind::Var(n) if n == name && matches!(self.lookup(n), Some(Binding::Res { .. })));
+                if moved { 2 } else { self.acc_expr(init, name) }
+            }
+            Stmt::Assign { target, value, .. } => {
+                let t = if root(target) == Some(name) {
+                    2
+                } else {
+                    self.acc_expr(target, name)
+                };
+                t.max(self.acc_expr(value, name))
+            }
+            Stmt::Expr(e) => self.acc_expr(e, name),
+            Stmt::If { cond, then, els } => {
+                self.acc_expr(cond, name).max(block(then)).max(block(els))
+            }
+            Stmt::While { cond, body } => self.acc_expr(cond, name).max(block(body)),
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => block(b),
+            Stmt::Return(Some(e), _) => self.acc_expr(e, name),
+            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => 0,
+        }
+    }
+
+    fn acc_expr(&self, e: &Expr, name: &str) -> u8 {
+        let sub = |x: &Expr| self.acc_expr(x, name);
+        let all = |xs: &[Expr]| xs.iter().map(|x| self.acc_expr(x, name)).max().unwrap_or(0);
+        match &e.kind {
+            ExprKind::Var(n) => u8::from(n == name),
+            ExprKind::Int(..) | ExprKind::Bool(_) => 0,
+            ExprKind::MutBorrow(x) => {
+                if root(x) == Some(name) {
+                    2
+                } else {
+                    sub(x)
+                }
+            }
+            ExprKind::Call(f, args) if f == "addr_of" => {
+                if args.iter().any(|a| root(a) == Some(name)) {
+                    2
+                } else {
+                    all(args)
+                }
+            }
+            ExprKind::Call(f, args) => {
+                let mut a = all(args);
+                if let Some(sig) = self.sigs.get(f) {
+                    for (arg, p) in args.iter().zip(&sig.params) {
+                        if root(arg) == Some(name) && p.mode != Mode::Let {
+                            a = 2;
+                        }
+                    }
+                }
+                a
+            }
+            ExprKind::Inout(x)
+            | ExprKind::Deref(x)
+            | ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _) => sub(x),
+            ExprKind::Field(x, _) | ExprKind::ArrayRepeat(x, _) => sub(x),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => sub(a).max(sub(b)),
+            ExprKind::Range(a, b, c) => sub(a).max(sub(b)).max(sub(c)),
+            ExprKind::Method(r, _, args) => sub(r).max(all(args)),
+            ExprKind::Static(_, _, args) => all(args),
+            ExprKind::StructLit(_, fs) => fs.iter().map(|(_, x)| sub(x)).max().unwrap_or(0),
+            ExprKind::UnsafeBlock(stmts, x) => stmts
+                .iter()
+                .map(|s| self.acc_stmt(s, name))
+                .max()
+                .unwrap_or(0)
+                .max(sub(x)),
+        }
+    }
+
     /// Check how one call argument is passed and return the expression for the value or place.
     fn call_arg<'e>(&self, a: &'e Expr, ps: &PSig) -> R<&'e Expr> {
         let inout = ps.mode == Mode::Inout;
@@ -1134,12 +1453,16 @@ impl Fx<'_> {
     }
 
     fn push_scope(&mut self) {
+        self.scoped_refs.push(Vec::new());
         self.shadowed_refs.push(Vec::new());
         self.scopes.push(HashMap::new());
         self.scope_res.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
+        for n in self.scoped_refs.pop().unwrap() {
+            self.ref_params.remove(&n);
+        }
         let restored = self.shadowed_refs.pop().unwrap();
         self.ref_params.extend(restored);
         self.scopes.pop();
@@ -1191,6 +1514,9 @@ impl Fx<'_> {
     }
 
     fn block(&mut self, stmts: &[Stmt]) -> R<()> {
+        if self.cand == Candidate::A {
+            self.check_borrows(stmts)?;
+        }
         self.push_scope();
         let r = self.stmts(stmts);
         if r.is_ok() && !self.diverged {
@@ -1239,6 +1565,22 @@ impl Fx<'_> {
                 init,
                 line,
             } => {
+                if self.cand == Candidate::A && self.is_ref_init(init) {
+                    if *mutable {
+                        return Err(err(*line, "bind references with `let`, not `var`"));
+                    }
+                    if ty.is_some() {
+                        return Err(err(
+                            *line,
+                            "leave out the type of a reference binding in v0",
+                        ));
+                    }
+                    let b = self.ref_binding(init)?;
+                    self.bind(name, b);
+                    self.ref_params.insert(name.clone());
+                    self.scoped_refs.last_mut().unwrap().push(name.clone());
+                    return Ok(());
+                }
                 let want = ty.as_ref().map(|t| ir_ty(t, *line)).transpose()?;
                 if let ExprKind::StructLit(tyname, inits) = &init.kind {
                     let info = resource(tyname)
@@ -1563,6 +1905,7 @@ impl Fx<'_> {
                     return Err(err(*line, "`return` cannot leave a `critical` block"));
                 }
                 let r = match v {
+                    Some(e) if self.ret_ref.is_some() => Some(self.return_ref(e)?),
                     None if self.ret == Ty::Unit => None,
                     None => return Err(err(*line, "missing return value")),
                     Some(e) if self.ret == Ty::Unit => {
@@ -1745,12 +2088,15 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
         match it {
             Item::Resource { .. } => {}
             Item::Fn(f) => {
-                let params = f
+                let params: Vec<PSig> = f
                     .params
                     .iter()
                     .map(|p| param_sig(p, f.line, cand))
                     .collect::<R<_>>()?;
-                let ret = ir_ty(&f.ret, f.line)?;
+                let (ret, ret_ref) = match &f.ret {
+                    TyExpr::Ref(m, inner) => (ref_return(f, &params, *m, inner, cand)?, Some(*m)),
+                    t => (ir_ty(t, f.line)?, None),
+                };
                 if matches!(ret, Ty::Array(..) | Ty::Struct(..)) {
                     return Err(err(
                         f.line,
@@ -1763,6 +2109,7 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
                         params,
                         ret,
                         ext: false,
+                        ret_ref,
                     },
                 );
             }
@@ -1811,6 +2158,7 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
                             .collect(),
                         ret,
                         ext: true,
+                        ret_ref: None,
                     },
                 );
             }
@@ -1864,7 +2212,10 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             cand,
             reading_ref: false,
             ref_params: Default::default(),
+            ret_ref: None,
+            ref_roots: HashMap::new(),
             shadowed_refs: vec![Vec::new()],
+            scoped_refs: vec![Vec::new()],
             critical_depth: 0,
             entry_allocs: Vec::new(),
         };
@@ -1918,7 +2269,14 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
         for (p, ps) in f.params.iter().zip(&sig.params) {
             if ps.by_ref {
                 fx.ref_params.insert(p.name.clone());
+                fx.ref_roots.insert(p.name.clone(), vec![p.name.clone()]);
+                if let Some(m) = sig.ret_ref {
+                    fx.ret_ref = Some((m, p.name.clone()));
+                }
             }
+        }
+        if cand == Candidate::A {
+            fx.check_borrows(&f.body)?;
         }
         fx.stmts(&f.body)?;
         if !fx.diverged {
