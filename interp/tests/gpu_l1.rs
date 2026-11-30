@@ -25,8 +25,8 @@ fn u32v(v: u32) -> Val {
     }
 }
 
-/// Small exactly-representable values, so the reference and the kernel can be compared exactly
-/// (both add the k products in the same order).
+/// Values that are not exactly representable, so a different addition order would show up;
+/// the kernel and the reference add the k products in the same order, so they must match exactly.
 fn matrix(rows: u32, cols: u32, seed: u32) -> Vec<f32> {
     (0..rows * cols)
         .map(|i| ((i * 7 + seed * 13) % 17) as f32 * 0.25 - 2.0)
@@ -59,7 +59,9 @@ fn run(src: &str, cand: Candidate, m: u32, n: u32, k: u32) {
     let pb = vm
         .mem
         .alloc_array(f32t.clone(), b.iter().map(|&x| f32v(x)).collect());
-    let pc = vm.mem.alloc_array(f32t, vec![f32v(-1.0); (m * n) as usize]);
+    let pc = vm
+        .mem
+        .alloc_array(f32t, vec![f32v(f32::NAN); (m * n) as usize]);
     // View parameters lower to (pointer, length).
     let args = vec![
         pa,
@@ -141,7 +143,10 @@ fn gpu_rules_are_enforced() {
         e("fn f() -> u32 { return gpu::local_id(0); } #[entry] fn main() {}")
             .contains("only allowed in `cap(gpu)`")
     );
-    assert!(e("#[cap(gpu)] fn f() { shared var t: [f32; 4]; } fn g() { shared var t: [f32; 4]; } #[entry] fn main() {}").contains("only allowed in `cap(gpu)`"));
+    assert!(
+        e("#[cap(gpu)] fn f() { shared var t: [f32; 4]; } #[entry] fn main() {}")
+            .contains("`#[handler(kernel)]`")
+    );
     assert!(
         e("#[cap(gpu)] fn f() -> u32 { return gpu::local_id(2); } #[entry] fn main() {}")
             .contains("unknown GPU intrinsic")
@@ -149,4 +154,47 @@ fn gpu_rules_are_enforced() {
     // Recursion and heap use are rejected by the capability checker (G1).
     let m = compile_with("#[cap(gpu)] #[bound(4)] fn f(x: u32) -> u32 { if x == 0 { return 0; } return f(x - 1); } #[entry] fn main() {}", Candidate::B).unwrap();
     assert!(check(&m).is_err());
+}
+
+#[test]
+fn launch_misuse_and_state_reset() {
+    let module = compile_with(B, Candidate::B).unwrap();
+    let mut vm = Machine::new(&module, EmbeddedHost::new(0)).unwrap();
+    assert!(
+        vm.launch("@matmul", vec![u32v(1)], [1, 1], [4, 4])
+            .unwrap_err()
+            .msg
+            .contains("argument(s)")
+    );
+    let z = vm
+        .mem
+        .alloc_array(Ty::Float { bits: 32 }, vec![f32v(0.0); 16]);
+    let args = vec![
+        z.clone(),
+        u32v(16),
+        z.clone(),
+        u32v(16),
+        z,
+        u32v(16),
+        u32v(4),
+        u32v(4),
+        u32v(4),
+    ];
+    assert!(
+        vm.launch("@matmul", args, [0, 1], [4, 4])
+            .unwrap_err()
+            .msg
+            .contains("must not be empty")
+    );
+    // After a failing launch, GPU ids are gone again.
+    let src = "#[cap(gpu)] #[handler(kernel)] fn k() { let z = 0u32; let x = 1u32 / z; } #[cap(gpu)] fn id() -> u32 { return gpu::local_id(0); } #[entry] fn main() -> u32 { return id(); }";
+    let m2 = compile_with(src, Candidate::B).unwrap();
+    let mut vm2 = Machine::new(&m2, EmbeddedHost::new(0)).unwrap();
+    assert!(vm2.launch("@k", vec![], [1, 1], [2, 1]).is_err());
+    assert!(
+        vm2.run_entry()
+            .unwrap_err()
+            .msg
+            .contains("only inside a kernel launch")
+    );
 }

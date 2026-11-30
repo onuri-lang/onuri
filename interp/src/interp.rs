@@ -366,6 +366,13 @@ impl<'m, H: Host> Machine<'m, H> {
             while fr.inst < b.insts.len() {
                 let inst = &b.insts[fr.inst];
                 fr.inst += 1;
+                if matches!(inst.op, Op::GpuSharedAlloc(_)) && !kernel {
+                    // Shared objects are keyed by result name, which is unique only within the kernel.
+                    return Err(rt(
+                        inst.line,
+                        "gpu.shared_alloc is only allowed directly in a kernel",
+                    ));
+                }
                 if matches!(inst.op, Op::GpuBarrier) {
                     if !kernel {
                         return Err(rt(
@@ -437,10 +444,44 @@ impl<'m, H: Host> Machine<'m, H> {
             .func(kernel)
             .filter(|f| f.attrs.kernel)
             .ok_or_else(|| Diag::new("runtime", 0, format!("`{kernel}` is not a kernel")))?;
+        if args.len() != f.params.len() {
+            return Err(Diag::new(
+                "runtime",
+                f.line,
+                format!(
+                    "`{kernel}` takes {} argument(s), got {}",
+                    f.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        if groups.contains(&0) || size.contains(&0) {
+            return Err(Diag::new(
+                "runtime",
+                f.line,
+                "the grid and the workgroup size must not be empty",
+            ));
+        }
+        // Always leave GPU state cleared, also when the launch fails.
+        let r = self.launch_groups(f, &args, groups, size);
+        self.gpu = None;
+        r
+    }
+
+    fn launch_groups(
+        &mut self,
+        f: &'m Func,
+        args: &[Val],
+        groups: [u32; 2],
+        size: [u32; 2],
+    ) -> Result<(), Diag> {
         let to_diag = |e: Fault| match e {
             Fault::Err(d) => d,
-            Fault::Halt => Diag::new("runtime", 0, "halt inside a kernel"),
+            Fault::Halt => Diag::new("runtime", f.line, "halt inside a kernel"),
         };
+        // ponytail: invocations run in id order within a phase and workgroups in grid order, so a
+        // data race (no barrier between conflicting accesses) is not detected; randomize or
+        // track per-phase access sets when a litmus needs race detection.
         for gy in 0..groups[1] {
             for gx in 0..groups[0] {
                 self.gpu = Some(GpuCtx {
@@ -452,7 +493,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     .flat_map(|y| (0..size[0]).map(move |x| [x, y]))
                     .collect();
                 let mut frames: Vec<Frame<'m>> =
-                    ids.iter().map(|_| Frame::new(f, args.clone())).collect();
+                    ids.iter().map(|_| Frame::new(f, args.to_vec())).collect();
                 loop {
                     let mut at_barrier = Vec::new();
                     for (id, fr) in ids.iter().zip(frames.iter_mut()) {
@@ -468,16 +509,17 @@ impl<'m, H: Host> Machine<'m, H> {
                     if at_barrier.len() != frames.len()
                         || at_barrier.iter().any(|p| *p != at_barrier[0])
                     {
+                        let (b, k) = at_barrier[0];
+                        let line = f.blocks[b].insts.get(k - 1).map_or(f.line, |i| i.line);
                         return Err(Diag::new(
                             "runtime",
-                            0,
+                            line,
                             "barrier divergence: not every invocation of the workgroup reached the same barrier (G3)",
                         ));
                     }
                 }
             }
         }
-        self.gpu = None;
         Ok(())
     }
 

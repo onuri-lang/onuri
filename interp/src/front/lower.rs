@@ -370,6 +370,8 @@ struct Fx<'a> {
     unsafe_depth: usize,
     /// Lowering a `cap(gpu)` function (GPU intrinsics and `shared var` allowed).
     gpu: bool,
+    /// Lowering a `#[handler(kernel)]` function (`shared var` allowed).
+    kernel: bool,
     cand: Candidate,
     /// Lowering the operand of `*r` (or a reborrowed reference argument), where a reference name may be read.
     reading_ref: bool,
@@ -2429,10 +2431,10 @@ impl Fx<'_> {
             }
             Stmt::Block(body) => self.block(body)?,
             Stmt::Shared { name, ty, line } => {
-                if !self.gpu {
+                if !self.kernel {
                     return Err(err(
                         *line,
-                        "`shared var` is only allowed in `cap(gpu)` functions",
+                        "`shared var` is only allowed in a `#[handler(kernel)]` function",
                     ));
                 }
                 let t = ir_ty(ty, *line)?;
@@ -2825,6 +2827,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ret: sig.ret.clone(),
             unsafe_depth: 0,
             gpu: f.attrs.gpu,
+            kernel: f.attrs.kernel,
             cand,
             reading_ref: false,
             class_ctx: false,
