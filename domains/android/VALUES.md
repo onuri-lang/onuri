@@ -35,7 +35,7 @@ Fill the screen with a color; each touch cycles to the next color; survive pause
 
 | Stage | Pass criteria |
 |---|---|
-| 0 | Simulated event queue (create, resume, touch ×N, pause, resume, destroy); framebuffer log shows correct colors; A1, A3, A4, A6 pass |
+| 0 | Simulated event queue (create, resume, touch ×N, pause, resume, destroy); framebuffer log shows correct colors; A3, A4, A6 pass. The stage-0 host uses the `native_app_glue` pull loop; A1 (C-ABI callback tables) needs function pointers and is checked later |
 | 1+ | DEX-less APK on emulator; frame timing and APK size vs Kotlin baseline recorded |
 
 ### L2 — Background work, UI update
