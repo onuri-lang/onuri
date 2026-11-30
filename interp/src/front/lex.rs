@@ -7,6 +7,8 @@ pub enum Tok {
     Ident(String),
     /// Value and optional type suffix (`500u32`).
     Int(i128, Option<String>),
+    /// `b"…"` with `\r \n \t \\ \" \xNN` escapes
+    Bytes(Vec<u8>),
     Punct(&'static str),
     Eof,
 }
@@ -24,17 +26,84 @@ const PUNCTS: &[&str] = &[
     ",", ";", ":", ".",
 ];
 
+/// Cut a `// comment`, but not a `//` inside a byte string.
+fn strip_comment(raw: &str) -> &str {
+    let b = raw.as_bytes();
+    let (mut i, mut in_bytes) = (0, false);
+    while i < b.len() {
+        if in_bytes {
+            match b[i] {
+                b'\\' => i += 1,
+                b'"' => in_bytes = false,
+                _ => {}
+            }
+        } else if raw[i..].starts_with("b\"") {
+            in_bytes = true;
+            i += 1;
+        } else if raw[i..].starts_with("//") {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
 pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
     let mut out = Vec::new();
     for (i, raw) in src.lines().enumerate() {
         let line = i + 1;
-        let text = raw.split("//").next().unwrap();
+        let text = strip_comment(raw);
         let b = text.as_bytes();
         let mut p = 0;
         while p < b.len() {
             let c = b[p] as char;
             if c.is_whitespace() {
                 p += 1;
+            } else if text[p..].starts_with("b\"") {
+                p += 2;
+                let mut bytes = Vec::new();
+                loop {
+                    let Some(&ch) = b.get(p) else {
+                        return Err(Diag::new("parse", line, "unterminated byte string"));
+                    };
+                    p += 1;
+                    match ch {
+                        b'"' => break,
+                        b'\\' => {
+                            let e = *b.get(p).ok_or_else(|| {
+                                Diag::new("parse", line, "unterminated byte string")
+                            })?;
+                            p += 1;
+                            bytes.push(match e {
+                                b'r' => b'\r',
+                                b'n' => b'\n',
+                                b't' => b'\t',
+                                b'\\' => b'\\',
+                                b'"' => b'"',
+                                b'x' => {
+                                    let h = text
+                                        .get(p..p + 2)
+                                        .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
+                                        .and_then(|h| u8::from_str_radix(h, 16).ok());
+                                    p += 2;
+                                    h.ok_or_else(|| Diag::new("parse", line, "bad `\\x` escape"))?
+                                }
+                                _ => {
+                                    return Err(Diag::new(
+                                        "parse",
+                                        line,
+                                        "unknown escape in byte string",
+                                    ));
+                                }
+                            });
+                        }
+                        _ => bytes.push(ch),
+                    }
+                }
+                out.push(Token {
+                    tok: Tok::Bytes(bytes),
+                    line,
+                });
             } else if c.is_ascii_alphabetic() || c == '_' {
                 let start = p;
                 while p < b.len() && ((b[p] as char).is_ascii_alphanumeric() || b[p] == b'_') {

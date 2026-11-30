@@ -1,0 +1,81 @@
+// Server L1 (domains/server/VALUES.md), stage 0, candidate B.
+// One HTTP/1.x request per connection: `GET /user/{id} HTTP/1.1\r\n` + headers + `\r\n\r\n`.
+// Responses are reported through net_emit(conn, status, id) (JSON bodies need text types, S7/S8, after v0):
+//   no complete header block within 512 bytes -> 400; method not GET -> 405; path not /user/ -> 404;
+//   id not 1..9 digits or bad version -> 400; otherwise 200 with the id.
+
+#[cap(no_heap)] extern fn net_accept() -> i32;
+#[cap(no_heap)] extern fn net_recv(c: i32, buf: *u8, cap: u32) -> u32;
+#[cap(no_heap)] extern fn net_emit(c: i32, kind: u32, value: u32);
+#[cap(no_heap)] extern fn net_close(c: i32);
+
+// Index just after the first "\r\n\r\n" in `s`, or 0.
+#[cap(no_heap)]
+fn header_end(s: [u8]) -> u32 {
+    var i = 3u32;
+    while i < s.len() {
+        if s[i - 3] == 13u8 && s[i - 2] == 10u8 && s[i - 1] == 13u8 && s[i] == 10u8 { return i + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+#[cap(no_heap)]
+fn starts_with(s: [u8], p: [u8]) -> bool {
+    if p.len() > s.len() { return false; }
+    var i = 0u32;
+    while i < p.len() {
+        if s[i] != p[i] { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Read until the header block is complete or the buffer is full. Returns the header end, or 0.
+#[cap(no_heap)]
+fn read_request(c: i32, inout buf: [u8]) -> u32 {
+    var got = 0u32;
+    while got < buf.len() {
+        let r = unsafe { net_recv(c, addr_of(buf[got]), buf.len() - got) };
+        if r == 0 { return 0; }
+        got = got + r;
+        let end = header_end(buf[0..got]);
+        if end > 0 { return end; }
+    }
+    return 0;
+}
+
+#[cap(no_heap)]
+fn respond(c: i32, status: u32, id: u32) {
+    net_emit(c, status, id);
+    net_close(c);
+}
+
+#[cap(no_heap)]
+fn serve(c: i32) {
+    var buf = [0u8; 512];
+    let end = read_request(c, &buf);
+    if end == 0 { respond(c, 400, 0); return; }
+    if !starts_with(buf[0..end], b"GET ") { respond(c, 405, 0); return; }
+    if !starts_with(buf[4..end], b"/user/") { respond(c, 404, 0); return; }
+    var i = 10u32;
+    var id = 0u32;
+    while i < end && i < 19 && buf[i] >= 48u8 && buf[i] <= 57u8 {
+        id = id * 10 + ((buf[i] - 48u8) as u32);
+        i = i + 1;
+    }
+    if i == 10 || !(starts_with(buf[i..end], b" HTTP/1.1\r\n") || starts_with(buf[i..end], b" HTTP/1.0\r\n")) {
+        respond(c, 400, 0);
+        return;
+    }
+    respond(c, 200, id);
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    loop {
+        let c = net_accept();
+        if c == -1 { return; }
+        serve(c);
+    }
+}

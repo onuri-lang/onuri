@@ -197,6 +197,13 @@ fn ref_return(f: &FnDecl, params: &[PSig], m: bool, inner: &TyExpr, cand: Candid
     Ok(ptr_to(ir_ty(inner, f.line)?))
 }
 
+fn u8t() -> Ty {
+    Ty::Int {
+        signed: false,
+        bits: 8,
+    }
+}
+
 fn u32t() -> Ty {
     Ty::Int {
         signed: false,
@@ -717,6 +724,12 @@ impl Fx<'_> {
                 self.reading_ref = false;
                 return r;
             }
+            ExprKind::Bytes(_) => {
+                return Err(err(
+                    line,
+                    "a byte string can only initialize a binding or be passed as a view",
+                ));
+            }
             ExprKind::ArrayRepeat(..) => {
                 return Err(err(
                     line,
@@ -1041,6 +1054,19 @@ impl Fx<'_> {
         }
     }
 
+    /// A stack array holding `bs` (stored byte by byte).
+    fn bytes_array(&mut self, bs: &[u8], line: usize) -> (String, Ty) {
+        let at = Ty::Array(Box::new(u8t()), bs.len() as u64);
+        let slot = self.slot(at.clone(), line);
+        for (k, b) in bs.iter().enumerate() {
+            let i = self.konst(u32t(), k as i128, line);
+            let p = self.emit(Op::ElemAddr(slot.clone(), i), line);
+            let v = self.konst(u8t(), *b as i128, line);
+            self.emit_void(Op::Store(p, v), line);
+        }
+        (slot, at)
+    }
+
     /// Fill the array of type `t` at `p` from a literal `[[e; M]; N]` whose shape must match `t`.
     fn fill_array_lit(&mut self, p: &str, e: &Expr, t: &Ty) -> R<()> {
         let (mut scalar, mut ty, mut total, mut depth) = (e, t, 1u64, 0);
@@ -1112,6 +1138,14 @@ impl Fx<'_> {
         if let ExprKind::Deref(x) = &e.kind {
             let x = self.deref_target(x, line)?;
             return self.view(x);
+        }
+        if let ExprKind::Bytes(bs) = &e.kind {
+            // A read-only view of constant bytes.
+            let (slot, _) = self.bytes_array(bs, line);
+            let zero = self.konst(u32t(), 0, line);
+            let first = self.emit(Op::ElemAddr(slot, zero), line);
+            let len = self.konst(u32t(), bs.len() as i128, line);
+            return Ok((first, u8t(), len, false));
         }
         if let ExprKind::Var(n) = &e.kind
             && let Some(Binding::Slice(p, t, len, m)) = self.lookup(n)
@@ -1513,7 +1547,7 @@ impl Fx<'_> {
         let all = |xs: &[Expr]| xs.iter().map(|x| self.acc_expr(x, name)).max().unwrap_or(0);
         match &e.kind {
             ExprKind::Var(n) => u8::from(n == name),
-            ExprKind::Int(..) | ExprKind::Bool(_) => 0,
+            ExprKind::Int(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => 0,
             ExprKind::MutBorrow(x) => {
                 if root(x) == Some(name) {
                     2
@@ -1934,6 +1968,17 @@ impl Fx<'_> {
                     self.moved.insert(o);
                     let b = self.own(name, &slot, &rt, *mutable);
                     self.bind(name, b);
+                    return Ok(());
+                }
+                if let ExprKind::Bytes(bs) = &init.kind {
+                    let (slot, at) = self.bytes_array(bs, *line);
+                    if want.as_ref().is_some_and(|w| *w != at) {
+                        return Err(err(
+                            *line,
+                            format!("expected {:?}, found {at:?}", want.unwrap()),
+                        ));
+                    }
+                    self.bind(name, Binding::Slot(slot, at, *mutable));
                     return Ok(());
                 }
                 if let ExprKind::ArrayRepeat(..) = &init.kind {

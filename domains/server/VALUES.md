@@ -37,7 +37,7 @@ Parse a request from a byte stream, route `GET /user/{id}`, return a JSON body; 
 
 | Stage | Pass criteria |
 |---|---|
-| 0 | Correct responses on a fixed corpus of 200 valid and malformed requests; S1, S4, S5, S7, S8 checks pass |
+| 0 | Correct responses on a fixed corpus of 200 valid and malformed requests; S1, S4, S5 checks pass. Responses are reported as (status, id) through the host; JSON bodies and S7/S8 wait for text types (spec/syntax-v0.md section 8) |
 | 1+ | Same on Linux x86-64/ARM64 via raw syscalls; throughput and p99 vs Go baseline recorded |
 
 ### L2 — Concurrent connections with timeouts

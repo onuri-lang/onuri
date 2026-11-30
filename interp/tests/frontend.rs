@@ -1225,3 +1225,35 @@ fn c_externs_cannot_take_class_objects() {
         "{e}"
     );
 }
+
+// Byte strings (spec/syntax-v0.md section 2).
+
+#[test]
+fn byte_strings() {
+    let src = r#"
+fn sum(s: [u8]) -> u32 { var t = 0u32; var i = 0u32; while i < s.len() { t = t + (s[i] as u32); i = i + 1; } return t; }
+#[entry] fn main() -> u32 {
+    let a = b"AB\r\n";
+    return sum(b"\x01\x02") * 1000 + (a[0] as u32) + (a[3] as u32) + a.len();
+}"#;
+    assert_eq!(ret_u32(src), 3 * 1000 + 65 + 10 + 4);
+    assert!(
+        compile_err(r#"#[entry] fn main() { let a = b"x"; a[0] = 1u8; }"#)
+            .contains("declared with `let`")
+    );
+    assert!(
+        compile_err(r#"fn w(inout s: [u8]) {} #[entry] fn main() { w(&b"x"); }"#)
+            .contains("declared with `var`")
+    );
+    assert!(compile_err(r#"#[entry] fn main() -> u32 { return b"x"; }"#).contains("byte string"));
+    assert!(compile_err(r#"#[entry] fn main() { let a = b"\q"; }"#).contains("unknown escape"));
+    assert!(compile_err(r#"#[entry] fn main() { let a = b"abc; }"#).contains("unterminated"));
+    // `//` inside a byte string is not a comment; `\x` needs two hex digits.
+    assert_eq!(
+        ret_u32(
+            r#"fn n(s: [u8]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { return n(b"http://x"); } // done"#
+        ),
+        8
+    );
+    assert!(compile_err(r#"#[entry] fn main() { let a = b"\x+1"; }"#).contains("bad `\\x` escape"));
+}

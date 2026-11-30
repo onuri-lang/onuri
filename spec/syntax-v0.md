@@ -15,7 +15,7 @@ One shared grammar. The three RFC-0001 candidates differ **only** in the ownersh
 - Integer literals: decimal, `0x` hex, optional type suffix (`500u32`, `0xFFu8`). Without a suffix the type comes from context; default `i32`.
 - `true`, `false`.
 
-- Byte-string literals: `b"GET "` (type `[u8; N]`).
+- Byte-string literals: `b"GET "` (type `[u8; N]`). Escapes: `\r \n \t \\ \" \xNN` (two hex digits). Other characters are their UTF-8 bytes from the source. `//` inside a byte string is not a comment.
 
 Keywords: `fn extern global let var if else while loop break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None`.
 
