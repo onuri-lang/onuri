@@ -1388,3 +1388,29 @@ fn non_ascii_source_is_an_error_not_a_crash() {
     let e = compile("fn main() { é }").unwrap_err().to_json();
     assert!(e.contains("`é`"), "{e}");
 }
+
+#[test]
+fn spec_long_forms_compile_and_listed_gaps_are_rejected() {
+    // spec/syntax-v0.md section 5, "Not in the v0 frontend": the long forms work...
+    let ok = "extern fn output(v: u32);\nglobal var n: u32 = 8;\n#[entry] fn main() {\n    var a: [u32; 4] = [0u32; 4];\n    var i = 0u32;\n    while i < 4 { a[i] = i; i = i + 1; }\n    output(a[3] + n);\n}";
+    assert!(compile(ok).is_ok(), "{:?}", compile(ok).err());
+    // ...and the listed short forms are rejected, not silently accepted.
+    for bad in [
+        "#[entry] fn main() { for i in 0..3 { } }",
+        "const N: u32 = 8;\n#[entry] fn main() { }",
+        "#[entry] fn main() { let a = [1u32, 2, 3]; }",
+        "#[entry] fn main() { var i = 0u32; i += 1; }",
+        "fn f() -> (u32, u32) { return (1, 2); }\n#[entry] fn main() { }",
+        "struct P { x: u32 }\n#[entry] fn main() { }",
+        "fn f() -> Option<u32> { return None; }\n#[entry] fn main() { }",
+        "#[entry] fn main() { let b = Box::new(5u32); }",
+        // The v0 frontend rules: no inference across statements, read-only parameters,
+        // arrays are not values, scalar-literal globals.
+        "#[entry] fn main() { var a = [0u32; 4]; var i = 0; a[i] = 1; }",
+        "fn f(x: u32) { x = x + 1; }\n#[entry] fn main() { }",
+        "#[entry] fn main() { var a = [1u32; 2]; var b = a; }",
+        "global var g: [u32; 4] = [0u32; 4];\n#[entry] fn main() { }",
+    ] {
+        assert!(compile(bad).is_err(), "accepted: {bad}");
+    }
+}
