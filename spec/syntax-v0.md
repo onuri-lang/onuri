@@ -82,7 +82,7 @@ let led = unsafe { Volatile<u32>::at(0x40020014) };
 led.write(1);            // volatile.store
 flag.load() / flag.store(v)   // atomic, relaxed/system scope in v0
 critical { … }           // critical section (E8)
-// GPU (inside #[cap(gpu)] functions only)
+// GPU: intrinsics inside #[cap(gpu)] functions; `shared var` only in a #[handler(kernel)] function
 shared var tile: [f32; 256];     // workgroup-shared memory
 gpu::local_id(0); gpu::workgroup_id(0); gpu::barrier();
 ```

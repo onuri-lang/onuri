@@ -59,6 +59,8 @@ pub struct Attrs {
     pub gpu: bool,
     pub entry: bool,
     pub interrupt: Option<u32>,
+    /// `handler(kernel)`: launched by the GPU host over a grid of workgroups
+    pub kernel: bool,
     pub bound: Option<u32>,
 }
 
@@ -177,6 +179,13 @@ pub enum Op {
     Call(String, Vec<String>),
     CallExtern(String, Vec<String>),
     BoundsCheck(String, String),
+    /// GPU: this invocation's id within its workgroup / its workgroup's id, in dimension 0 or 1
+    GpuLocalId(u8),
+    GpuWorkgroupId(u8),
+    /// GPU: wait until every invocation of the workgroup reaches this barrier (kernel body only)
+    GpuBarrier,
+    /// GPU: workgroup-shared memory; every invocation of a workgroup gets the same object
+    GpuSharedAlloc(Ty),
     /// Float arithmetic, rounded to the operand width (no fast-math, G4)
     FBin(FOp, String, String),
     FNeg(String),
