@@ -78,7 +78,7 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 | Instruction | Meaning | Capability notes |
 |---|---|---|
 | `stack.alloc T` | Stack slot for the current call | Counted in the stack bound (E3) |
-| `heap.alloc T, %allocator` | Heap allocation through an explicit allocator | **Rejected under `no_heap` and `gpu`** (E1, E2, G1) |
+| `heap.alloc T[, %allocator]` | Heap allocation through an explicit allocator; omitted means the default allocator | **Rejected under `no_heap` and `gpu`** (E1, E2, G1) |
 | `heap.free %p, %allocator` | | Same |
 | `load` / `store` | Normal access; bounds already checked or inside `unsafe` | |
 | `volatile.load` / `volatile.store` | Never reordered, merged or removed (E7) | |
@@ -95,7 +95,7 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 
 ### Calls
 
-`call @f(args)`, `call_indirect %fp(args)` (rejected under `gpu`), `call_extern @name(args)` (FFI, C ABI; requires `unsafe` in source, A1).
+`call @f(args)`, `call_indirect %fp(args)` (rejected under `gpu`), `call_extern @name(args)` (FFI, C ABI; requires `unsafe` in source when it passes raw pointers, A1).
 
 ### GPU
 

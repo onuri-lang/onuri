@@ -1,0 +1,132 @@
+# Onuri surface syntax — v0 (TEMPORARY)
+
+- **Status:** Temporary. This syntax exists only to evaluate RFC-0001 candidates. It is **not** the Onuri syntax; surface syntax is decided last (CONSTITUTION 4.1).
+- **Owner:** `core-language`
+- **Used by:** the v0 frontend (parser → ownership checker A/B/C → IR v0), litmus programs written per candidate, the AI pilot tasks.
+
+## 1. Design rule for v0
+
+One shared grammar. The three RFC-0001 candidates differ **only** in the ownership section (section 6). Everything else is identical, so pilot results measure the memory model, not unrelated syntax.
+
+## 2. Lexical
+
+- Comments: `// …` to end of line.
+- Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Keywords are reserved.
+- Integer literals: decimal, `0x` hex, optional type suffix (`500u32`, `0xFFu8`). Without a suffix the type comes from context; default `i32`.
+- `true`, `false`.
+
+- Byte-string literals: `b"GET "` (type `[u8; N]`).
+
+Keywords: `fn extern global let var if else while loop break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None`.
+
+## 3. Items
+
+```
+#[cap(no_heap)]
+extern fn net_recv(c: i32, buf: *u8, cap: u32) -> u32;
+
+global flag: Atomic<bool> = false;
+
+#[cap(no_heap)] #[entry]
+fn main() { … }
+
+struct Header { len: u16, kind: u8 }          // plain data: copied
+resource struct Conn { id: i32 }              // owned: moved, destroyed once (RFC-0001 4.1)
+```
+
+- Attributes: `#[cap(no_heap)]`, `#[cap(gpu)]`, `#[entry]`, `#[handler(interrupt(N))]`, `#[handler(event(name))]`, `#[handler(kernel)]`, `#[bound(N)]` — same meaning as IR v0 attributes. File/module attributes: `#![panic(halt)]` / `#![panic(abort)]` (E9).
+- `#[layout(c)]` / `#[layout(packed)]` on a struct fix its layout (E10, G5, N5).
+- `global var x: T = e;` is a mutable non-atomic global. Accessing it from both interrupt and main context outside `critical { }` is rejected (E8, same rule as IR v0).
+- `mod m { … }` is an inline module (one file still). Used by candidate C.
+- `struct`: plain data, copyable. `resource struct`: non-copyable; moves on assignment or by-value passing; may declare `fn drop(self: sink Self)` (candidate B/C spelling) or `fn drop(self)` (A).
+
+## 4. Types
+
+| Syntax | Meaning | Lowers to (IR v0) |
+|---|---|---|
+| `i8 … u64`, `bool` | | same |
+| `f16 bf16 f32 f64` | IEEE 754, no fast-math (G4) | same |
+| `be_u16 be_u32 le_u16 le_u32 …` | byte-order integers for wire/register layout (N5) | `be.u16` … |
+| `[T; N]` | fixed array | `[T; N]` |
+| `Option<T>` | built-in; `Some(x)`, `None`; read with `if let Some(x) = e { }` | tag slot + value slots |
+| `fn(T, U) -> V` | function pointer (rejected under `cap(gpu)`) | `fnptr` |
+| `Atomic<T>` | atomic cell (globals and shared data) | plain slot, accessed with `atomic.*` |
+| `Volatile<T>` | device register | `ptr<volatile T, private>` |
+| `*T`, `*shared T`, `*global T` | raw pointer with address space (default `private`), `unsafe` only | `ptr<T, space>` |
+| `Box<T>` | heap allocation (needs no `no_heap`) | `heap.alloc` / `heap.free` |
+
+Candidate-specific types are in section 6. Generic user types are not in v0; `Atomic`, `Volatile`, `Box`, `Option`, `Rc`, `Arc`, `Weak` are built-ins.
+
+## 5. Statements and expressions
+
+```
+let x: u32 = 5;          // immutable binding
+var buf: [u8; 67] = [0u8; 67];   // array repeat literal
+var i = 0u32;            // mutable binding
+i = i + 1;               // `+ - *` trap on overflow; `+% -% *%` wrap (E6); `/ %` trap on zero; `<< >>`
+if a < b { … } else { … }
+while i < n { … }
+loop { … break; }
+return x;
+buf[i]                   // bounds-checked index (traps), lowers to bounds.check + elem.addr
+unsafe { … }             // raw pointers, extern calls that take pointers, Volatile::at, addr_of
+let p: *u8 = unsafe { addr_of(buf[3]) };   // raw pointer to a place (for FFI such as net_recv)
+let led = unsafe { Volatile<u32>::at(0x40020014) };
+led.write(1);            // volatile.store
+flag.load() / flag.store(v)   // atomic, relaxed/system scope in v0
+critical { … }           // critical section (E8)
+// GPU (inside #[cap(gpu)] functions only)
+shared var tile: [f32; 256];     // workgroup-shared memory
+gpu::local_id(0); gpu::workgroup_id(0); gpu::barrier();
+```
+
+Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x as u32` (zext/sext/trunc by type).
+
+## 6. Ownership (the part RFC-0001 decides)
+
+Shared rules for all candidates: plain types copy; `resource` types move; a moved-from binding cannot be used; a `resource` value is dropped exactly once at end of scope unless moved (RFC-0001 4.1).
+
+### Candidate A — references with lifetimes
+
+- Types `&T` and `&mut T`. Expressions `&x`, `&mut x`, `*r`.
+- References may be returned and stored in struct fields. Lifetimes are written `&'a T` when the checker cannot infer them.
+- Elision: a function with exactly one reference parameter returns references tied to it.
+- Rule: while a `&mut` to a place is live, no other reference to it is used; while a `&` is live, the place is not mutated. **Liveness is non-lexical:** a reference is live from where it is created to its last use.
+- By-value passing of a `resource` moves it (section 3).
+- Slices: `&buf[a..b]`, `&mut buf[a..b]` → `&[T]`, `&mut [T]`.
+
+### Candidate B — parameter modes, no reference types
+
+- No reference types. Parameters take a mode: `let` (default, read-only view), `inout` (exclusive mutable view), `sink` (takes ownership).
+- **Only `sink` moves.** Passing a `resource` to a default (`let`) parameter lends it; this overrides the "by-value passing moves" rule of section 3 for B and C.
+- Slice parameters: `[T]` may be a parameter type in `let` or `inout` mode; `.len()` gives its length. `[T]` is not allowed anywhere else (no locals, fields or returns).
+- Call site marks `inout` arguments with `&`: `fill(&buf)`. No other use of `&`.
+- Views cannot be returned or stored. A function returns values only.
+- Projections: `buf[a..b]` may be passed as an argument (`let` or `inout`); it lives only for the call.
+- Rule: within one call, an `inout` argument may not overlap any other argument.
+- Long-lived sharing: `Rc<T>` (library type, `heap`), or arrays with index handles.
+
+### Candidate C — B plus per-module reference counting
+
+- Everything in B.
+- A module (file) may start with `#![memory(rc)]`. Inside it, `class` types are reference-counted: assignment shares, the last owner drops. Weak references: `Weak<T>`.
+- A `#![memory(rc)]` module cannot contain `#[cap(no_heap)]` or `#[cap(gpu)]` functions.
+- **Boundary rule:** a function outside an `rc` module may not take, return or store a `class` type. `rc` modules expose only plain, `resource` or built-in types at their boundary.
+- Reference counts are **non-atomic** (`add.wrap` on a count slot). Sharing a `class` value across threads is not allowed in v0.
+- Modules use `mod m { #![memory(rc)] … }` inside the single file.
+
+## 7. Lowering notes
+
+- Every bounds-checked index lowers to `bounds.check` + `elem.addr` + `load`/`store`; the frontend may drop a check it can prove redundant (N4).
+- Moves of plain-old-data lower to copies of SSA values; moves of `resource` values lower to nothing (ownership is static) plus `drop` at the single destruction point.
+- A `let`/`inout` parameter of array type lowers to a pointer parameter; a `sink` parameter lowers to a pointer whose object the callee now owns.
+- Candidate C's `class` values lower to a heap object with a count slot; increments and decrements are ordinary IR instructions, so the interpreter counts them as visible work (this is exactly what E2/E5 reviewers will measure).
+- A `[T]` slice parameter lowers to two IR parameters: `ptr<T, space>` and `u32` length.
+- `Box<T>` lowers to `heap.alloc T` with the default allocator (IR allocator operand omitted).
+- `/`, `%`, `<<`, `>>` lower to IR `div rem shl shr`; floats and GPU intrinsics lower to the IR's float types and `gpu.*` instructions. (Interpreter support for these follows the GPU host.)
+
+## 8. Not in v0
+
+Generics beyond the built-ins above, traits, closures, more than one file, text strings, async. The pilot tasks are chosen to fit inside v0.
+
+**Deferred from stage 0:** server constraints S7 (text vs bytes) and S8 (typed query/markup boundaries) need a text type and are tested after v0. Server L1 in stage 0 parses bytes and reports responses through `@net_emit`.
