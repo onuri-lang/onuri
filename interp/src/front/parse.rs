@@ -13,6 +13,8 @@ pub enum TyExpr {
     Array(Box<TyExpr>, u64),
     /// `[T]`: a slice view, only as a parameter type (candidates B/C)
     Slice(Box<TyExpr>),
+    /// `&T` / `&mut T` (candidate A)
+    Ref(bool, Box<TyExpr>),
     /// `*T`, `*shared T`, `*global T`
     Ptr(crate::ir::Space, Box<TyExpr>),
     Unit,
@@ -127,6 +129,10 @@ pub enum ExprKind {
     Range(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `&place` at a call site: passes an `inout` argument (candidates B/C)
     Inout(Box<Expr>),
+    /// `&mut place` (candidate A)
+    MutBorrow(Box<Expr>),
+    /// `*r` (candidate A)
+    Deref(Box<Expr>),
     /// `e.field`
     Field(Box<Expr>, String),
     /// `Name { field: e, … }`
@@ -139,7 +145,7 @@ pub struct Expr {
     pub line: usize,
 }
 
-/// Reserved words (spec/syntax-v0.md section 2).
+/// Reserved words (spec/syntax-v0.md section 2). `mut` is contextual: only special after `&`.
 pub const KEYWORDS: &[&str] = &[
     "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
     "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
@@ -236,6 +242,10 @@ impl P {
     }
 
     fn ty(&mut self) -> R<TyExpr> {
+        if self.eat("&") {
+            let m = self.eat_kw("mut");
+            return Ok(TyExpr::Ref(m, Box::new(self.ty()?)));
+        }
         if self.eat("*") {
             let space = if self.eat_kw("shared") {
                 crate::ir::Space::Shared
@@ -576,8 +586,20 @@ impl P {
     fn unary(&mut self) -> R<Expr> {
         let line = self.line();
         if self.eat("&") {
+            if self.eat_kw("mut") {
+                return Ok(Expr {
+                    kind: ExprKind::MutBorrow(Box::new(self.unary()?)),
+                    line,
+                });
+            }
             return Ok(Expr {
                 kind: ExprKind::Inout(Box::new(self.unary()?)),
+                line,
+            });
+        }
+        if self.eat("*") {
+            return Ok(Expr {
+                kind: ExprKind::Deref(Box::new(self.unary()?)),
                 line,
             });
         }

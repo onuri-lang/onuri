@@ -1,6 +1,7 @@
 //! Network L1 litmus (domains/network/VALUES.md): frame parser over split streams, N1/N4 counters.
 
 use onuri_interp::check::check;
+use onuri_interp::front::Candidate;
 use onuri_interp::host::{NetEvent, NetHost};
 use onuri_interp::interp::{Machine, Outcome};
 use onuri_interp::parse::parse;
@@ -176,10 +177,18 @@ fn l1_in_surface_syntax_matches_the_ir_version() {
     // Same corpus as the IR test, compiled from the plain source and the candidate B source.
     l1_source_matches_ir(include_str!("../../litmus/network/l1-frames.onu"));
     l1_source_matches_ir(include_str!("../../litmus/network/l1-frames.b.onu"));
+    l1_source_matches_ir_as(
+        include_str!("../../litmus/network/l1-frames.a.onu"),
+        Candidate::A,
+    );
 }
 
 fn l1_source_matches_ir(file: &str) {
-    let src = onuri_interp::front::compile(file).unwrap();
+    l1_source_matches_ir_as(file, Candidate::B);
+}
+
+fn l1_source_matches_ir_as(file: &str, cand: Candidate) {
+    let src = onuri_interp::front::compile_with(file, cand).unwrap();
     check(&src).unwrap();
     let hand = parse(L1).unwrap();
     let corpus = |seed| {
