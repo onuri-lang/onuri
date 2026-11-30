@@ -1257,3 +1257,61 @@ fn sum(s: [u8]) -> u32 { var t = 0u32; var i = 0u32; while i < s.len() { t = t +
     );
     assert!(compile_err(r#"#[entry] fn main() { let a = b"\x+1"; }"#).contains("bad `\\x` escape"));
 }
+
+// Floats (G4: IEEE 754, no fast-math).
+
+#[test]
+fn floats_round_to_their_width() {
+    // 0.1 + 0.2 == 0.3 holds in f32 but not in f64.
+    let src = "#[entry] fn main() -> u32 {
+        let a = 0.1f32; let b = 0.2f32;
+        let c = 0.1; let d = 0.2;
+        var r = 0u32;
+        if a + b == 0.3f32 { r = r + 1; }
+        if c + d != 0.3 { r = r + 10; }
+        return r;
+    }";
+    assert_eq!(ret_u32(src), 11);
+}
+
+#[test]
+fn float_arithmetic_and_conversions() {
+    let src = "#[entry] fn main() -> i32 {
+        let x = 7 as f32;
+        let y = x / 2.0f32 * -1.5f32;     // -5.25
+        let z = (y - 0.5f32) as i32;        // -5.75 truncates to -5
+        let w = (2.5 as f32) as f64 * 4.0;  // 10.0
+        return z * 100 + (w as i32);
+    }";
+    assert_eq!(ret_u32(src) as u32 as i32, -5 * 100 + 10);
+}
+
+#[test]
+fn nan_compares_unordered_and_does_not_convert() {
+    let src = "#[entry] fn main() -> u32 { let z = 0.0; let n = z / z; var r = 0u32; if n != n { r = 1; } if n < 1.0 || n >= 1.0 { r = 9; } return r; }";
+    assert_eq!(ret_u32(src), 1);
+    let trap = "#[entry] fn main() -> u32 { let z = 0.0; let n = z / z; return n as u32; }";
+    assert_eq!(run(trap).unwrap_err().kind, "trap");
+    let big = "#[entry] fn main() -> u8 { let x = 300.0f32; return x as u8; }";
+    assert_eq!(run(big).unwrap_err().kind, "trap");
+}
+
+#[test]
+fn float_misuse_is_rejected() {
+    assert!(
+        compile_err("#[entry] fn main() { let x = 1.5f32; let y = x * 2; }")
+            .contains("write it with a fraction")
+    );
+    assert!(
+        compile_err("#[entry] fn main() { let x = 1.5f32; let y = x % 2.0f32; }")
+            .contains("cannot be used on floats")
+    );
+    assert!(
+        compile_err("#[entry] fn main() { let x = 1.5f32; let y = 2.0f64; let z = x + y; }")
+            .contains("expected")
+    );
+    assert!(compile_err("#[entry] fn main() { let x: u32 = 1.5; }").contains("expected"));
+    assert!(compile_err("#[entry] fn main() { let x = 1.5u32; }").contains("needs a float type"));
+    // `0..3` is still a range, not a float.
+    compile("fn n(s: [u8]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { let a = [0u8; 4]; return n(a[0..3]); }").unwrap();
+}

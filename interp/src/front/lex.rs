@@ -7,6 +7,8 @@ pub enum Tok {
     Ident(String),
     /// Value and optional type suffix (`500u32`).
     Int(i128, Option<String>),
+    /// `1.5`, `2.0f32` (a fraction is required; no exponents in v0)
+    Float(f64, Option<String>),
     /// `b"…"` with `\r \n \t \\ \" \xNN` escapes
     Bytes(Vec<u8>),
     Punct(&'static str),
@@ -125,6 +127,30 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                         || b[p] == b'_')
                 {
                     p += 1;
+                }
+                // `1.5` is a float; `0..3` is an integer followed by `..`.
+                if !hex
+                    && b.get(p) == Some(&b'.')
+                    && b.get(p + 1).is_some_and(|c| c.is_ascii_digit())
+                {
+                    p += 1;
+                    while p < b.len() && ((b[p] as char).is_ascii_digit() || b[p] == b'_') {
+                        p += 1;
+                    }
+                    let digits = text[start..p].replace('_', "");
+                    let v: f64 = digits
+                        .parse()
+                        .map_err(|_| Diag::new("parse", line, format!("bad number `{digits}`")))?;
+                    let sstart = p;
+                    while p < b.len() && (b[p] as char).is_ascii_alphanumeric() {
+                        p += 1;
+                    }
+                    let suffix = (p > sstart).then(|| text[sstart..p].to_string());
+                    out.push(Token {
+                        tok: Tok::Float(v, suffix),
+                        line,
+                    });
+                    continue;
                 }
                 let digits = text[start..p].replace('_', "");
                 let v = if hex {

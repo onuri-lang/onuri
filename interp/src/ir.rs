@@ -7,6 +7,10 @@ pub enum Ty {
         bits: u8,
     },
     Bool,
+    /// IEEE 754 binary32 / binary64 (f16/bf16 later)
+    Float {
+        bits: u8,
+    },
     Unit,
     Array(Box<Ty>, u64),
     /// Nominal struct: name and field types (flattened into slots like arrays).
@@ -32,6 +36,7 @@ impl Ty {
         match self {
             Ty::Int { bits, .. } => (*bits as u64) / 8,
             Ty::Bool => 1,
+            Ty::Float { bits } => (*bits as u64) / 8,
             Ty::Unit => 0,
             Ty::Array(t, n) => t.size() * n,
             Ty::Struct(_, fs) => fs.iter().map(Ty::size).sum(),
@@ -44,6 +49,7 @@ impl Ty {
 pub enum Lit {
     Int(i128),
     Bool(bool),
+    Float(f64),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -118,6 +124,14 @@ pub enum BinOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Overflow {
     Wrap,
     Trap,
@@ -162,6 +176,11 @@ pub enum Op {
     Call(String, Vec<String>),
     CallExtern(String, Vec<String>),
     BoundsCheck(String, String),
+    /// Float arithmetic, rounded to the operand width (no fast-math, G4)
+    FBin(FOp, String, String),
+    FNeg(String),
+    /// Convert int<->float or float<->float; float->int truncates and traps on NaN or out of range
+    FCvt(Ty, String),
 }
 
 #[derive(Debug, Clone, PartialEq)]

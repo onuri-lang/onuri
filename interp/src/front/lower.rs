@@ -470,6 +470,27 @@ impl Fx<'_> {
     fn expr(&mut self, e: &Expr, want: Option<&Ty>) -> R<(Option<String>, Ty)> {
         let line = e.line;
         Ok(match &e.kind {
+            ExprKind::Float(v, suffix) => {
+                let ty = match (suffix, want) {
+                    (Some(s), _) => crate::parse::ty(s, line)
+                        .map_err(|_| err(line, format!("bad suffix `{s}`")))?,
+                    (None, Some(t @ Ty::Float { .. })) => t.clone(),
+                    _ => Ty::Float { bits: 64 },
+                };
+                if !matches!(ty, Ty::Float { .. }) {
+                    return Err(err(line, "a literal with a fraction needs a float type"));
+                }
+                (
+                    Some(self.emit(Op::Const(ty.clone(), ir::Lit::Float(*v)), line)),
+                    ty,
+                )
+            }
+            ExprKind::Int(_, None) if matches!(want, Some(Ty::Float { .. })) => {
+                return Err(err(
+                    line,
+                    "an integer literal is not a float; write it with a fraction, like `2.0`",
+                ));
+            }
             ExprKind::Int(v, suffix) => {
                 let ty = match (suffix, want) {
                     (Some(s), _) => crate::parse::ty(s, line)
@@ -557,6 +578,16 @@ impl Fx<'_> {
                 let (v, t) = self.value(a, want)?;
                 (Some(self.emit(Op::Not(v), line)), t)
             }
+            ExprKind::Neg(a) if matches!(a.kind, ExprKind::Float(..)) => {
+                let ExprKind::Float(v, s) = &a.kind else {
+                    unreachable!()
+                };
+                let lit = Expr {
+                    kind: ExprKind::Float(-v, s.clone()),
+                    line,
+                };
+                return self.expr(&lit, want);
+            }
             ExprKind::Neg(a) if matches!(a.kind, ExprKind::Int(..)) => {
                 // `-128i8` is one literal, so the minimum value is writable.
                 let ExprKind::Int(v, s) = &a.kind else {
@@ -570,6 +601,9 @@ impl Fx<'_> {
             }
             ExprKind::Neg(a) => {
                 let (v, t) = self.value(a, want)?;
+                if matches!(t, Ty::Float { .. }) {
+                    return Ok((Some(self.emit(Op::FNeg(v), line)), t));
+                }
                 if !matches!(t, Ty::Int { signed: true, .. }) {
                     return Err(err(line, "negation needs a signed integer"));
                 }
@@ -616,6 +650,18 @@ impl Fx<'_> {
                     let (bv, _) = self.typed(b, &t)?;
                     (av, bv, t)
                 };
+                if matches!(t, Ty::Float { .. }) && !is_cmp(op) {
+                    let f = match *op {
+                        "+" => ir::FOp::Add,
+                        "-" => ir::FOp::Sub,
+                        "*" => ir::FOp::Mul,
+                        "/" => ir::FOp::Div,
+                        other => {
+                            return Err(err(line, format!("`{other}` cannot be used on floats")));
+                        }
+                    };
+                    return Ok((Some(self.emit(Op::FBin(f, av, bv), line)), t));
+                }
                 let arith = |b: BinOp, o: Overflow| Op::Bin(b, Some(o), av.clone(), bv.clone());
                 let (op_ir, rt) = match *op {
                     "+" => (arith(BinOp::Add, Overflow::Trap), t.clone()),
@@ -651,8 +697,10 @@ impl Fx<'_> {
                         matches!(t, Ty::Int { .. } | Ty::Bool)
                     }
                     Op::Bin(..) => matches!(t, Ty::Int { .. }),
-                    Op::Cmp(CmpOp::Eq | CmpOp::Ne, ..) => matches!(t, Ty::Int { .. } | Ty::Bool),
-                    Op::Cmp(..) => matches!(t, Ty::Int { .. }),
+                    Op::Cmp(CmpOp::Eq | CmpOp::Ne, ..) => {
+                        matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
+                    }
+                    Op::Cmp(..) => matches!(t, Ty::Int { .. } | Ty::Float { .. }),
                     _ => true,
                 };
                 if !ok {
@@ -940,6 +988,20 @@ impl Fx<'_> {
                     format!("`{t:?}::{f}` is not supported by the v0 frontend yet"),
                 ));
             }
+            ExprKind::Cast(a, t) if matches!(ir_ty(t, line), Ok(Ty::Float { .. })) => {
+                let to = ir_ty(t, line)?;
+                if let ExprKind::Float(_, None) = a.kind {
+                    return self.expr(a, Some(&to));
+                }
+                let (v, from) = self.value(a, None)?;
+                if from == to {
+                    return Ok((Some(v), to));
+                }
+                if !matches!(from, Ty::Int { .. } | Ty::Float { .. }) {
+                    return Err(err(line, format!("cannot cast {from:?} to a float")));
+                }
+                (Some(self.emit(Op::FCvt(to.clone(), v), line)), to)
+            }
             ExprKind::Cast(a, t) => {
                 let to = ir_ty(t, line)?;
                 let Ty::Int { bits: tb, .. } = to else {
@@ -950,6 +1012,8 @@ impl Fx<'_> {
                 }
                 let (v, from) = self.value(a, None)?;
                 let op = match from {
+                    // Truncates toward zero; traps on NaN or out of range.
+                    Ty::Float { .. } => Op::FCvt(to.clone(), v),
                     Ty::Bool => Op::Zext(to.clone(), v),
                     Ty::Int { signed, bits } if bits < tb && signed => Op::Sext(to.clone(), v),
                     Ty::Int { bits, .. } if bits < tb => Op::Zext(to.clone(), v),
@@ -1547,7 +1611,7 @@ impl Fx<'_> {
         let all = |xs: &[Expr]| xs.iter().map(|x| self.acc_expr(x, name)).max().unwrap_or(0);
         match &e.kind {
             ExprKind::Var(n) => u8::from(n == name),
-            ExprKind::Int(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => 0,
+            ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => 0,
             ExprKind::MutBorrow(x) => {
                 if root(x) == Some(name) {
                     2
@@ -2335,7 +2399,7 @@ impl Fx<'_> {
 /// A literal expression with no type of its own (`1`, `-1`, `(1 + 2)`).
 fn untyped(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_, None) => true,
+        ExprKind::Int(_, None) | ExprKind::Float(_, None) => true,
         ExprKind::Neg(a) | ExprKind::Not(a) => untyped(a),
         ExprKind::Bin(op, a, b) if !is_cmp(op) && *op != "&&" && *op != "||" => {
             untyped(a) && untyped(b)
@@ -2346,6 +2410,35 @@ fn untyped(e: &Expr) -> bool {
 
 /// Constant value of a global initializer, checked against the global's type.
 fn const_lit(e: &Expr, t: &Ty) -> R<ir::Lit> {
+    if let Ty::Float { .. } = t {
+        let v = match &e.kind {
+            ExprKind::Float(v, s)
+                if s.is_none()
+                    || s.as_deref()
+                        .and_then(|s| crate::parse::ty(s, e.line).ok())
+                        .as_ref()
+                        == Some(t) =>
+            {
+                *v
+            }
+            ExprKind::Neg(a) => match &a.kind {
+                ExprKind::Float(v, _) => -*v,
+                _ => {
+                    return Err(err(
+                        e.line,
+                        "a global needs a literal initializer of its type",
+                    ));
+                }
+            },
+            _ => {
+                return Err(err(
+                    e.line,
+                    "a float global needs a float literal like `1.0`",
+                ));
+            }
+        };
+        return Ok(ir::Lit::Float(v));
+    }
     let (v, suffix) = match &e.kind {
         ExprKind::Bool(b) if *t == Ty::Bool => return Ok(ir::Lit::Bool(*b)),
         ExprKind::Int(v, s) => (*v, s),
