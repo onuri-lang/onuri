@@ -125,6 +125,12 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                             }
                             None
                         }
+                        Op::ElemAddr(p, _) => {
+                            if let (Some(d), Some(g)) = (&i.dest, addr.get(p.as_str()).copied()) {
+                                addr.insert(d, g);
+                            }
+                            None
+                        }
                         Op::CriticalEnter => {
                             critical = true;
                             None

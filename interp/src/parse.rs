@@ -14,8 +14,8 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
     let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0i32);
     for c in s.chars() {
         match c {
-            '<' | '(' => depth += 1,
-            '>' | ')' => depth -= 1,
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
             _ => {}
         }
         if c == sep && depth == 0 {
@@ -33,6 +33,16 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
 
 pub fn ty(s: &str, line: usize) -> R<Ty> {
     let s = s.trim();
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        let (t, n) = inner
+            .rsplit_once(';')
+            .ok_or_else(|| err(line, format!("array type needs `[T; N]`: {s}")))?;
+        let n = n
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| err(line, format!("bad array length in {s}")))?;
+        return Ok(Ty::Array(Box::new(ty(t, line)?), n));
+    }
     if let Some(inner) = s.strip_prefix("ptr<").and_then(|r| r.strip_suffix('>')) {
         let parts = split_top(inner, ',');
         if parts.len() != 2 {
@@ -246,6 +256,14 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             Op::IntToPtr(value(&a, line)?, ty(&t, line)?)
         }
         ("global", Some("addr")) => Op::GlobalAddr(global_name(rest, line)?),
+        ("elem", Some("addr")) => {
+            let [p, i] = args::<2>(rest, line, name)?;
+            Op::ElemAddr(value(&p, line)?, value(&i, line)?)
+        }
+        ("copy", Some("bytes")) => {
+            let [d, s, n] = args::<3>(rest, line, name)?;
+            Op::CopyBytes(value(&d, line)?, value(&s, line)?, value(&n, line)?)
+        }
         ("stack", Some("alloc")) => Op::StackAlloc(ty(rest, line)?),
         ("heap", Some("alloc")) => {
             // Allocator operand is accepted and ignored in v0.
@@ -358,7 +376,7 @@ pub fn parse(src: &str) -> R<Module> {
 
     for (i, raw) in src.lines().enumerate() {
         let line = i + 1;
-        let s = raw.split(';').next().unwrap().trim();
+        let s = strip_comment(raw).trim();
         if s.is_empty() {
             continue;
         }
@@ -495,6 +513,20 @@ pub fn parse(src: &str) -> R<Module> {
         return Err(err(1, "file must start with `onuri.ir 0`"));
     }
     Ok(m)
+}
+
+/// Comments start with `;` outside `[...]` (array types use `;`).
+fn strip_comment(raw: &str) -> &str {
+    let mut depth = 0i32;
+    for (i, c) in raw.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ';' if depth == 0 => return &raw[..i],
+            _ => {}
+        }
+    }
+    raw
 }
 
 /// `@name(T, T)` -> ("@name", [T, T])

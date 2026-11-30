@@ -1,0 +1,138 @@
+onuri.ir 0
+; Network L1 (domains/network/VALUES.md): parse length-prefixed frames from a TCP stream.
+; Frame: [u16 BE payload length][u8 type][payload], payload at most 64 bytes.
+; Type 1: emit the sum of payload bytes. Type 2: emit the payload length.
+; Oversized, truncated or unknown-type frames: reject and close the connection.
+; Zero-copy (N1): each frame is read straight into one buffer and handlers read it in place.
+
+cap(no_heap)
+extern fn @net_accept() -> i32
+cap(no_heap)
+extern fn @net_recv(i32, ptr<u8, private>, u32) -> u32
+cap(no_heap)
+extern fn @net_emit(i32, u32, u32) -> unit
+cap(no_heap)
+extern fn @net_reject(i32) -> unit
+cap(no_heap)
+extern fn @net_close(i32) -> unit
+
+; Read up to %n bytes into %buf[%start..]. Returns bytes read; fewer than %n means end of stream.
+cap(no_heap)
+fn @read_exact(%c: i32, %buf: ptr<[u8; 67], private>, %start: u32, %n: u32) -> u32 {
+^entry:
+    %zero = const u32 0
+    br ^loop(%zero)
+^loop(%got: u32):
+    %done = ge %got, %n
+    cond_br %done, ^out(%got), ^more(%got)
+^more(%g: u32):
+    %off = add.wrap %start, %g
+    %p = elem.addr %buf, %off
+    %want = sub.wrap %n, %g
+    %r = call_extern @net_recv(%c, %p, %want)
+    %eof = eq %r, %zero
+    %g2 = add.wrap %g, %r
+    cond_br %eof, ^out(%g), ^loop(%g2)
+^out(%res: u32):
+    ret %res
+}
+
+; Sum %n payload bytes starting at %buf[%start], in place.
+cap(no_heap)
+fn @sum(%buf: ptr<[u8; 67], private>, %start: u32, %n: u32) -> u32 {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    br ^loop(%z, %z)
+^loop(%i: u32, %acc: u32):
+    %done = ge %i, %n
+    cond_br %done, ^out(%acc), ^step(%i, %acc)
+^step(%j: u32, %a: u32):
+    %off = add.wrap %start, %j
+    %p = elem.addr %buf, %off
+    %b = load %p
+    %bw = zext.u32 %b
+    %a2 = add.wrap %a, %bw
+    %j2 = add.wrap %j, %one
+    br ^loop(%j2, %a2)
+^out(%r: u32):
+    ret %r
+}
+
+cap(no_heap)
+fn @serve(%c: i32) -> unit {
+^entry:
+    %buf = stack.alloc [u8; 67]
+    %z = const u32 0
+    %one = const u32 1
+    %two = const u32 2
+    %three = const u32 3
+    %max = const u32 64
+    %cap = const u32 68
+    %k256 = const u32 256
+    br ^frame
+^frame:
+    %h = call @read_exact(%c, %buf, %z, %three)
+    %clean = eq %h, %z
+    cond_br %clean, ^close, ^header(%h)
+^header(%hn: u32):
+    %full = eq %hn, %three
+    cond_br %full, ^parse, ^reject
+^parse:
+    %p0 = elem.addr %buf, %z
+    %b0 = load %p0
+    %p1 = elem.addr %buf, %one
+    %b1 = load %p1
+    %p2 = elem.addr %buf, %two
+    %t8 = load %p2
+    %hi = zext.u32 %b0
+    %lo = zext.u32 %b1
+    %hs = mul.wrap %hi, %k256
+    %len = add.wrap %hs, %lo
+    %t = zext.u32 %t8
+    %big = gt %len, %max
+    cond_br %big, ^reject, ^body
+^body:
+    ; One check covers every payload access in the handlers (N4).
+    %end = add.wrap %three, %len
+    bounds.check %end, %cap
+    %got = call @read_exact(%c, %buf, %three, %len)
+    %ok = eq %got, %len
+    cond_br %ok, ^dispatch, ^reject
+^dispatch:
+    %is1 = eq %t, %one
+    cond_br %is1, ^sum, ^not1
+^sum:
+    %s = call @sum(%buf, %three, %len)
+    call_extern @net_emit(%c, %one, %s)
+    br ^frame
+^not1:
+    %is2 = eq %t, %two
+    cond_br %is2, ^length, ^reject
+^length:
+    call_extern @net_emit(%c, %two, %len)
+    br ^frame
+^reject:
+    call_extern @net_reject(%c)
+    br ^close
+^close:
+    call_extern @net_close(%c)
+    ret
+}
+
+cap(no_heap)
+entry
+fn @main() -> unit {
+^entry:
+    %none = const i32 -1
+    br ^next
+^next:
+    %c = call_extern @net_accept()
+    %done = eq %c, %none
+    cond_br %done, ^out, ^go
+^go:
+    call @serve(%c)
+    br ^next
+^out:
+    ret
+}

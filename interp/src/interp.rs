@@ -23,7 +23,11 @@ pub enum Val {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Loc {
-    Cell(usize),
+    /// Slot `idx` of memory object `obj`. Arrays are flattened into slots.
+    Obj {
+        obj: usize,
+        idx: u64,
+    },
     Mmio(u64),
 }
 
@@ -37,7 +41,7 @@ pub enum Ext {
 }
 
 pub trait Host {
-    fn call(&mut self, name: &str, args: &[Val]) -> Result<Ext, String>;
+    fn call(&mut self, name: &str, args: &[Val], mem: &mut Memory) -> Result<Ext, String>;
     fn mmio_read(&mut self, addr: u64, bits: u8) -> u64;
     fn mmio_write(&mut self, addr: u64, value: u64);
 }
@@ -70,17 +74,86 @@ impl From<Diag> for Fault {
     }
 }
 
-struct Cell {
-    val: Option<Val>,
+struct Obj {
+    slots: Vec<Option<Val>>,
     freed: bool,
+}
+
+/// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
+#[derive(Default)]
+pub struct Memory {
+    // ponytail: objects are never reclaimed; fine for small stage-0 programs, add frame-scoped stacks when long-running loops allocate.
+    objs: Vec<Obj>,
+}
+
+/// Number of slots a value of this type occupies (arrays are flattened).
+fn slots(t: &Ty) -> u64 {
+    match t {
+        Ty::Array(e, n) => slots(e) * n,
+        _ => 1,
+    }
+}
+
+impl Memory {
+    fn alloc(&mut self, n: u64, init: Option<Val>) -> usize {
+        self.objs.push(Obj {
+            slots: vec![init; n as usize],
+            freed: false,
+        });
+        self.objs.len() - 1
+    }
+
+    fn resolve(&self, p: &Val, off: u64) -> Result<(usize, usize), String> {
+        match p {
+            Val::Ptr {
+                loc: Loc::Obj { obj, idx },
+                volatile,
+                ..
+            } => {
+                if *volatile {
+                    return Err("plain access through a volatile pointer (E7)".into());
+                }
+                let o = &self.objs[*obj];
+                if o.freed {
+                    return Err("use after free".into());
+                }
+                let i = idx + off;
+                if i >= o.slots.len() as u64 {
+                    return Err(format!(
+                        "out-of-bounds memory access: slot {i} of {}",
+                        o.slots.len()
+                    ));
+                }
+                Ok((*obj, i as usize))
+            }
+            Val::Ptr {
+                loc: Loc::Mmio(_), ..
+            } => Err("plain access to a device address; use volatile.load/store (E7)".into()),
+            other => Err(format!("expected a pointer, got {other:?}")),
+        }
+    }
+
+    /// Read the slot `off` places after `p`.
+    pub fn read(&self, p: &Val, off: u64) -> Result<Val, String> {
+        let (o, i) = self.resolve(p, off)?;
+        self.objs[o].slots[i]
+            .clone()
+            .ok_or_else(|| "load from uninitialized memory".into())
+    }
+
+    /// Write the slot `off` places after `p`.
+    pub fn write(&mut self, p: &Val, off: u64, v: Val) -> Result<(), String> {
+        let (o, i) = self.resolve(p, off)?;
+        self.objs[o].slots[i] = Some(v);
+        Ok(())
+    }
 }
 
 pub struct Machine<'m, H: Host> {
     module: &'m Module,
     pub host: H,
     pub stats: Stats,
-    // ponytail: cells are never reclaimed; fine for small stage-0 programs, add frame-scoped stacks when long-running loops allocate.
-    cells: Vec<Cell>,
+    pub mem: Memory,
     globals: HashMap<String, usize>,
     depth: u64,
 }
@@ -138,7 +211,7 @@ impl<'m, H: Host> Machine<'m, H> {
             module,
             host,
             stats: Stats::default(),
-            cells: Vec::new(),
+            mem: Memory::default(),
             globals: HashMap::new(),
             depth: 0,
         };
@@ -148,15 +221,10 @@ impl<'m, H: Host> Machine<'m, H> {
                 Err(Fault::Err(d)) => return Err(d),
                 Err(Fault::Halt) => unreachable!(),
             };
-            let idx = m.alloc(Some(v));
+            let idx = m.mem.alloc(1, Some(v));
             m.globals.insert(g.name.clone(), idx);
         }
         Ok(m)
-    }
-
-    fn alloc(&mut self, val: Option<Val>) -> usize {
-        self.cells.push(Cell { val, freed: false });
-        self.cells.len() - 1
     }
 
     /// Run the function marked `entry`.
@@ -248,28 +316,14 @@ impl<'m, H: Host> Machine<'m, H> {
         }
     }
 
-    fn cell(&mut self, p: &Val, line: usize, volatile_ok: bool) -> Result<usize, Fault> {
-        match p {
-            Val::Ptr {
-                loc: Loc::Cell(i),
-                volatile,
-                ..
-            } => {
-                if *volatile && !volatile_ok {
-                    return Err(rt(line, "plain access through a volatile pointer (E7)"));
-                }
-                if self.cells[*i].freed {
-                    return Err(rt(line, "use after free"));
-                }
-                Ok(*i)
-            }
-            Val::Ptr {
-                loc: Loc::Mmio(_), ..
-            } => Err(rt(
-                line,
-                "plain access to a device address; use volatile.load/store (E7)",
-            )),
-            other => Err(rt(line, format!("expected a pointer, got {other:?}"))),
+    fn new_obj(&mut self, t: &Ty) -> Val {
+        Val::Ptr {
+            loc: Loc::Obj {
+                obj: self.mem.alloc(slots(t), None),
+                idx: 0,
+            },
+            volatile: false,
+            pointee: t.clone(),
         }
     }
 
@@ -418,40 +472,87 @@ impl<'m, H: Host> Machine<'m, H> {
                     .ty
                     .clone();
                 Val::Ptr {
-                    loc: Loc::Cell(idx),
+                    loc: Loc::Obj { obj: idx, idx: 0 },
                     volatile: false,
                     pointee: ty,
                 }
             }
-            Op::StackAlloc(t) => Val::Ptr {
-                loc: Loc::Cell(self.alloc(None)),
-                volatile: false,
-                pointee: t.clone(),
-            },
+            Op::StackAlloc(t) => self.new_obj(t),
             Op::HeapAlloc(t) => {
                 self.stats.heap_ops += 1;
-                Val::Ptr {
-                    loc: Loc::Cell(self.alloc(None)),
-                    volatile: false,
-                    pointee: t.clone(),
-                }
+                self.new_obj(t)
             }
             Op::HeapFree(p) => {
                 self.stats.heap_ops += 1;
-                let i = self.cell(&get(p)?, line, false)?;
-                self.cells[i].freed = true;
+                let p = get(p)?;
+                let (o, i) = self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?;
+                if i != 0 {
+                    return Err(rt(
+                        line,
+                        "heap.free needs the pointer returned by heap.alloc",
+                    ));
+                }
+                self.mem.objs[o].freed = true;
                 Val::Unit
             }
             Op::Load(p) | Op::AtomicLoad(p) => {
-                let i = self.cell(&get(p)?, line, false)?;
-                self.cells[i]
-                    .val
-                    .clone()
-                    .ok_or_else(|| rt(line, "load from uninitialized memory"))?
+                let p = get(p)?;
+                if let Val::Ptr {
+                    pointee: Ty::Array(..),
+                    ..
+                } = p
+                {
+                    return Err(rt(line, "cannot load a whole array; use elem.addr"));
+                }
+                self.mem.read(&p, 0).map_err(|m| rt(line, m))?
             }
             Op::Store(p, v) | Op::AtomicStore(p, v) => {
-                let i = self.cell(&get(p)?, line, false)?;
-                self.cells[i].val = Some(get(v)?);
+                let (p, v) = (get(p)?, get(v)?);
+                self.mem.write(&p, 0, v).map_err(|m| rt(line, m))?;
+                Val::Unit
+            }
+            Op::ElemAddr(p, i) => match (get(p)?, get(i)?) {
+                (
+                    Val::Ptr {
+                        loc: Loc::Obj { obj, idx },
+                        volatile,
+                        pointee,
+                    },
+                    Val::Int { v: i, .. },
+                ) => {
+                    // Pointer to an array -> pointer to its element; pointer to an element -> pointer further along.
+                    let elem = match pointee {
+                        Ty::Array(e, _) => *e,
+                        t => t,
+                    };
+                    Val::Ptr {
+                        loc: Loc::Obj {
+                            obj,
+                            idx: idx + i * slots(&elem),
+                        },
+                        volatile,
+                        pointee: elem,
+                    }
+                }
+                (p, i) => {
+                    return Err(rt(
+                        line,
+                        format!(
+                            "elem.addr needs a memory pointer and an integer, got {p:?}, {i:?}"
+                        ),
+                    ));
+                }
+            },
+            Op::CopyBytes(d, s, n) => {
+                let (d, s) = (get(d)?, get(s)?);
+                let Val::Int { v: n, .. } = get(n)? else {
+                    return Err(rt(line, "copy.bytes needs an integer count"));
+                };
+                for k in 0..n {
+                    let v = self.mem.read(&s, k).map_err(|m| rt(line, m))?;
+                    self.mem.write(&d, k, v).map_err(|m| rt(line, m))?;
+                }
+                self.stats.byte_copies += n;
                 Val::Unit
             }
             Op::VolatileLoad(p) => match get(p)? {
@@ -502,7 +603,11 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
-                match self.host.call(name, &args).map_err(|m| rt(line, m))? {
+                match self
+                    .host
+                    .call(name, &args, &mut self.mem)
+                    .map_err(|m| rt(line, m))?
+                {
                     Ext::Ret(v) => v,
                     Ext::Halt => return Err(Fault::Halt),
                     Ext::Interrupts(irqs) => {
