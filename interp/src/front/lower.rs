@@ -25,6 +25,11 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
             )
         })?,
         TyExpr::Array(e, n) => Ty::Array(Box::new(ir_ty(e, line)?), *n),
+        TyExpr::Ptr(space, inner) => Ty::Ptr {
+            volatile: false,
+            pointee: Box::new(ir_ty(inner, line)?),
+            space: *space,
+        },
         TyExpr::Generic(g, inner) if g == "Volatile" => Ty::Ptr {
             volatile: true,
             pointee: Box::new(ir_ty(inner, line)?),
@@ -48,7 +53,8 @@ struct Sig {
 #[derive(Clone)]
 enum Binding {
     Value(String, Ty),
-    Slot(String, Ty),
+    /// Stack slot holding the value; the bool is whether it may be assigned.
+    Slot(String, Ty, bool),
 }
 
 struct GlobalInfo {
@@ -168,7 +174,10 @@ impl Fx<'_> {
             ),
             ExprKind::Var(n) => match self.lookup(n) {
                 Some(Binding::Value(v, t)) => (Some(v), t),
-                Some(Binding::Slot(s, t)) => (Some(self.emit(Op::Load(s), line)), t),
+                Some(Binding::Slot(_, Ty::Array(..), _)) => {
+                    return Err(err(line, format!("`{n}` is an array; use `{n}[i]`")));
+                }
+                Some(Binding::Slot(s, t, _)) => (Some(self.emit(Op::Load(s), line)), t),
                 None => {
                     let g = self
                         .globals
@@ -250,6 +259,10 @@ impl Fx<'_> {
                     "&" => (Op::Bin(BinOp::And, None, av, bv), t.clone()),
                     "|" => (Op::Bin(BinOp::Or, None, av, bv), t.clone()),
                     "^" => (Op::Bin(BinOp::Xor, None, av, bv), t.clone()),
+                    "/" => (arith(BinOp::Div, Overflow::Trap), t.clone()),
+                    "%" => (arith(BinOp::Rem, Overflow::Trap), t.clone()),
+                    "<<" => (Op::Bin(BinOp::Shl, None, av, bv), t.clone()),
+                    ">>" => (Op::Bin(BinOp::Shr, None, av, bv), t.clone()),
                     "==" => (Op::Cmp(CmpOp::Eq, av, bv), Ty::Bool),
                     "!=" => (Op::Cmp(CmpOp::Ne, av, bv), Ty::Bool),
                     "<" => (Op::Cmp(CmpOp::Lt, av, bv), Ty::Bool),
@@ -270,6 +283,37 @@ impl Fx<'_> {
                 }
                 (Some(self.emit(op_ir, line)), rt)
             }
+            ExprKind::Call(name, args) if name == "addr_of" => {
+                if self.unsafe_depth == 0 {
+                    return Err(err(line, "`addr_of` needs `unsafe`"));
+                }
+                let [a] = args.as_slice() else {
+                    return Err(err(line, "`addr_of` takes one place"));
+                };
+                let (p, t, _) = self.place(a)?;
+                let pt = Ty::Ptr {
+                    volatile: false,
+                    pointee: Box::new(t),
+                    space: Space::Private,
+                };
+                (Some(p), pt)
+            }
+            ExprKind::Index(..) => {
+                let (p, t, _) = self.place(e)?;
+                if matches!(t, Ty::Array(..)) {
+                    return Err(err(
+                        line,
+                        "cannot use a whole array as a value; index it further",
+                    ));
+                }
+                (Some(self.emit(Op::Load(p), line)), t)
+            }
+            ExprKind::ArrayRepeat(..) => {
+                return Err(err(
+                    line,
+                    "an array literal can only initialize a `let`/`var` binding",
+                ));
+            }
             ExprKind::Call(name, args) => {
                 let sig = self
                     .sigs
@@ -286,6 +330,13 @@ impl Fx<'_> {
                     ));
                 }
                 let (ptys, ret, ext) = (sig.params.clone(), sig.ret.clone(), sig.ext);
+                if ext && self.unsafe_depth == 0 && ptys.iter().any(|t| matches!(t, Ty::Ptr { .. }))
+                {
+                    return Err(err(
+                        line,
+                        format!("calling `{name}` passes a raw pointer and needs `unsafe`"),
+                    ));
+                }
                 let mut vals = Vec::new();
                 for (a, t) in args.iter().zip(&ptys) {
                     vals.push(self.typed(a, t)?.0);
@@ -389,6 +440,15 @@ impl Fx<'_> {
                 )),
             };
         }
+        if let (ExprKind::Var(n), "len", []) = (&recv.kind, m, args)
+            && let Some(Binding::Slot(_, Ty::Array(_, len), _)) = self.lookup(n)
+        {
+            let u32t = Ty::Int {
+                signed: false,
+                bits: 32,
+            };
+            return Ok((Some(self.konst(u32t.clone(), len as i128, line)), u32t));
+        }
         let (p, t) = self.value(recv, None)?;
         match (&t, m, args) {
             (
@@ -418,6 +478,59 @@ impl Fx<'_> {
                 Ok((None, Ty::Unit))
             }
             _ => Err(err(line, format!("no method `{m}` on {t:?}"))),
+        }
+    }
+
+    /// Store `v` into all `n` elements of the array at `arr` (a counted loop).
+    fn fill(&mut self, arr: &str, v: &str, n: u64, line: usize) {
+        let u32t = Ty::Int {
+            signed: false,
+            bits: 32,
+        };
+        let i = self.slot(u32t.clone(), line);
+        let zero = self.konst(u32t.clone(), 0, line);
+        self.emit_void(Op::Store(i.clone(), zero), line);
+        let (head, body, exit) = (self.new_label(), self.new_label(), self.new_label());
+        self.finish(Term::Br(head.clone(), vec![]), line, head.clone());
+        let iv = self.emit(Op::Load(i.clone()), line);
+        let len = self.konst(u32t.clone(), n as i128, line);
+        let more = self.emit(Op::Cmp(CmpOp::Lt, iv.clone(), len), line);
+        self.finish(
+            Term::CondBr(more, (body.clone(), vec![]), (exit.clone(), vec![])),
+            line,
+            body,
+        );
+        let p = self.emit(Op::ElemAddr(arr.to_string(), iv.clone()), line);
+        self.emit_void(Op::Store(p, v.to_string()), line);
+        let one = self.konst(u32t, 1, line);
+        let next = self.emit(Op::Bin(BinOp::Add, Some(Overflow::Wrap), iv, one), line);
+        self.emit_void(Op::Store(i, next), line);
+        self.finish(Term::Br(head, vec![]), line, exit);
+    }
+
+    /// Address of a place (`name` bound to a slot, or `a[i]`): pointer, type, assignable.
+    fn place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(Binding::Slot(s, t, m)) => Ok((s, t, m)),
+                _ => Err(err(line, format!("`{n}` is not a place in memory"))),
+            },
+            ExprKind::Index(base, idx) => {
+                let (bp, bt, m) = self.place(base)?;
+                let Ty::Array(elem, n) = bt else {
+                    return Err(err(line, format!("cannot index {bt:?}")));
+                };
+                let u32t = Ty::Int {
+                    signed: false,
+                    bits: 32,
+                };
+                let (i, _) = self.typed(idx, &u32t)?;
+                let len = self.konst(u32t, n as i128, line);
+                self.emit_void(Op::BoundsCheck(i.clone(), len), line);
+                Ok((self.emit(Op::ElemAddr(bp, i), line), *elem, m))
+            }
+            _ => Err(err(line, "expected a place (a name or `a[i]`)")),
         }
     }
 
@@ -460,6 +573,45 @@ impl Fx<'_> {
                 line,
             } => {
                 let want = ty.as_ref().map(|t| ir_ty(t, *line)).transpose()?;
+                if let ExprKind::ArrayRepeat(..) = &init.kind {
+                    // Peel nested `[[e; M]; N]` down to the scalar `e` and its dimensions.
+                    let (mut scalar, mut dims) = (init, Vec::new());
+                    while let ExprKind::ArrayRepeat(inner, n) = &scalar.kind {
+                        dims.push(*n);
+                        scalar = inner;
+                    }
+                    let mut want_elem = want.clone();
+                    for _ in &dims {
+                        want_elem = match want_elem {
+                            Some(Ty::Array(e, _)) => Some(*e),
+                            _ => None,
+                        };
+                    }
+                    let (v, et) = self.value(scalar, want_elem.as_ref())?;
+                    let at = dims
+                        .iter()
+                        .rev()
+                        .fold(et, |t, n| Ty::Array(Box::new(t), *n));
+                    if let Some(w) = &want
+                        && *w != at
+                    {
+                        return Err(err(*line, format!("expected {w:?}, found {at:?}")));
+                    }
+                    let slot = self.slot(at.clone(), *line);
+                    // Pointer to the first scalar, then fill every scalar slot in order.
+                    let u32t = Ty::Int {
+                        signed: false,
+                        bits: 32,
+                    };
+                    let mut p = slot.clone();
+                    for _ in 1..dims.len() {
+                        let z = self.konst(u32t.clone(), 0, *line);
+                        p = self.emit(Op::ElemAddr(p, z), *line);
+                    }
+                    self.fill(&p, &v, dims.iter().product(), *line);
+                    self.bind(name, Binding::Slot(slot, at, *mutable));
+                    return Ok(());
+                }
                 let (v, t) = match &want {
                     Some(w) => self.typed(init, w)?,
                     None => self.value(init, None)?,
@@ -467,17 +619,46 @@ impl Fx<'_> {
                 if *mutable {
                     let slot = self.slot(t.clone(), *line);
                     self.emit_void(Op::Store(slot.clone(), v), *line);
-                    self.bind(name, Binding::Slot(slot, t));
+                    self.bind(name, Binding::Slot(slot, t, true));
                 } else {
                     self.bind(name, Binding::Value(v, t));
                 }
             }
             Stmt::Assign {
-                target,
+                target:
+                    place @ Expr {
+                        kind: ExprKind::Index(..),
+                        ..
+                    },
+                value,
+                line,
+            } => {
+                let (p, t, m) = self.place(place)?;
+                if !m {
+                    return Err(err(
+                        *line,
+                        "cannot assign into an array declared with `let`; use `var`",
+                    ));
+                }
+                let (v, _) = self.typed(value, &t)?;
+                self.emit_void(Op::Store(p, v), *line);
+            }
+            Stmt::Assign {
+                target:
+                    Expr {
+                        kind: ExprKind::Var(target),
+                        ..
+                    },
                 value,
                 line,
             } => match self.lookup(target) {
-                Some(Binding::Slot(slot, t)) => {
+                Some(Binding::Slot(_, Ty::Array(..), _)) => {
+                    return Err(err(
+                        *line,
+                        format!("cannot assign a whole array to `{target}`"),
+                    ));
+                }
+                Some(Binding::Slot(slot, t, _)) => {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(slot, v), *line);
                 }
@@ -512,6 +693,9 @@ impl Fx<'_> {
                     self.emit_void(Op::Store(p, v), *line);
                 }
             },
+            Stmt::Assign { line, .. } => {
+                return Err(err(*line, "can only assign to a name or `a[i]`"));
+            }
             Stmt::Expr(e) => {
                 self.expr(e, None)?;
             }

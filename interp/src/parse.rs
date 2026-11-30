@@ -214,7 +214,7 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
                 .ok_or_else(|| err(line, "`const` needs `const T literal`"))?;
             Op::Const(ty(t, line)?, lit(l, line)?)
         }
-        ("add" | "sub" | "mul", Some(m)) => {
+        ("add" | "sub" | "mul" | "div" | "rem", Some(m)) => {
             let ovf = match m {
                 "wrap" => Overflow::Wrap,
                 "trap" => Overflow::Trap,
@@ -228,16 +228,20 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             let b = match base {
                 "add" => BinOp::Add,
                 "sub" => BinOp::Sub,
+                "div" => BinOp::Div,
+                "rem" => BinOp::Rem,
                 _ => BinOp::Mul,
             };
             bin(b, Some(ovf))?
         }
-        ("add" | "sub" | "mul", None) => {
+        ("add" | "sub" | "mul" | "div" | "rem", None) => {
             return Err(err(
                 line,
                 format!("`{name}` needs an overflow mode: `{name}.wrap` or `{name}.trap` (E6)"),
             ));
         }
+        ("shl", None) => bin(BinOp::Shl, None)?,
+        ("shr", None) => bin(BinOp::Shr, None)?,
         ("and", None) => bin(BinOp::And, None)?,
         ("or", None) => bin(BinOp::Or, None)?,
         ("xor", None) => bin(BinOp::Xor, None)?,
