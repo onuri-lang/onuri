@@ -136,6 +136,8 @@ pub enum ExprKind {
     UnsafeBlock(Vec<Stmt>, Box<Expr>),
     /// `a[i]`
     Index(Box<Expr>, Box<Expr>),
+    /// `b"…"`: an array of bytes (a `let` initializer or a view argument)
+    Bytes(Vec<u8>),
     /// `[e; N]`
     ArrayRepeat(Box<Expr>, u64),
     /// `a[lo..hi]`, a projection (candidates B/C: only as a call argument)
@@ -725,6 +727,13 @@ impl P {
     fn primary(&mut self) -> R<Expr> {
         let line = self.line();
         match self.peek().clone() {
+            Tok::Bytes(bs) => {
+                self.next();
+                Ok(Expr {
+                    kind: ExprKind::Bytes(bs),
+                    line,
+                })
+            }
             Tok::Int(v, s) => {
                 self.next();
                 Ok(Expr {

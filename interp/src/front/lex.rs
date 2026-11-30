@@ -7,6 +7,8 @@ pub enum Tok {
     Ident(String),
     /// Value and optional type suffix (`500u32`).
     Int(i128, Option<String>),
+    /// `b"…"` with `\r \n \t \\ \" \xNN` escapes
+    Bytes(Vec<u8>),
     Punct(&'static str),
     Eof,
 }
@@ -35,6 +37,50 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
             let c = b[p] as char;
             if c.is_whitespace() {
                 p += 1;
+            } else if text[p..].starts_with("b\"") {
+                p += 2;
+                let mut bytes = Vec::new();
+                loop {
+                    let Some(&ch) = b.get(p) else {
+                        return Err(Diag::new("parse", line, "unterminated byte string"));
+                    };
+                    p += 1;
+                    match ch {
+                        b'"' => break,
+                        b'\\' => {
+                            let e = *b.get(p).ok_or_else(|| {
+                                Diag::new("parse", line, "unterminated byte string")
+                            })?;
+                            p += 1;
+                            bytes.push(match e {
+                                b'r' => b'\r',
+                                b'n' => b'\n',
+                                b't' => b'\t',
+                                b'\\' => b'\\',
+                                b'"' => b'"',
+                                b'x' => {
+                                    let h = text
+                                        .get(p..p + 2)
+                                        .and_then(|h| u8::from_str_radix(h, 16).ok());
+                                    p += 2;
+                                    h.ok_or_else(|| Diag::new("parse", line, "bad `\\x` escape"))?
+                                }
+                                _ => {
+                                    return Err(Diag::new(
+                                        "parse",
+                                        line,
+                                        "unknown escape in byte string",
+                                    ));
+                                }
+                            });
+                        }
+                        _ => bytes.push(ch),
+                    }
+                }
+                out.push(Token {
+                    tok: Tok::Bytes(bytes),
+                    line,
+                });
             } else if c.is_ascii_alphabetic() || c == '_' {
                 let start = p;
                 while p < b.len() && ((b[p] as char).is_ascii_alphanumeric() || b[p] == b'_') {
