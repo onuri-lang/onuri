@@ -878,3 +878,90 @@ fn a_shadowing_ends_with_its_scope() {
             .contains("`*r`")
     );
 }
+
+// Candidate A step 2: references as locals and return values, statement-level borrow checking.
+
+#[test]
+fn a_reference_locals_and_returns() {
+    let src = "
+fn first(s: &[u32]) -> &u32 { return &s[0]; }
+fn slot(a: &mut [u32; 3], i: u32) -> &mut u32 { return &mut a[i]; }
+#[entry] fn main() -> u32 {
+    var a = [5u32; 3];
+    let r = &mut a[1];
+    *r = 7u32;
+    let s = &a;
+    let f = first(&a[1..3]);
+    let t = *f + s[2];
+    let m = slot(&mut a, 2u32);
+    *m = 9u32;
+    let v = &mut a[0..2];
+    v[0] = 1u32;
+    return t * 100 + a[0] * 10 + a[2];
+}";
+    // t = 7 + 5 = 12; then a[2] = 9, a[0] = 1
+    assert_eq!(ret_a(src), 12 * 100 + 10 + 9);
+}
+
+#[test]
+fn a_borrow_conflicts_are_rejected() {
+    let bad = |body: &str| {
+        err_a(&format!(
+            "fn first(s: &[u32]) -> &u32 {{ return &s[0]; }} #[entry] fn main() -> u32 {{ {body} }}"
+        ))
+    };
+    // Using the original while a `&mut` to it is still used later.
+    assert!(
+        bad("var x = 1u32; let r = &mut x; let y = x; *r = 2u32; return y;")
+            .contains("still in use")
+    );
+    // Changing the original while a `&` to it is still used later.
+    assert!(bad("var x = 1u32; let r = &x; x = 2u32; return *r;").contains("changed while"));
+    assert!(
+        bad("var a = [1u32; 2]; let r = &a; a[0] = 3u32; return r[0];").contains("changed while")
+    );
+    // Through a returned reference (borrows from the argument).
+    assert!(
+        bad("var a = [1u32; 2]; let f = first(&a[0..2]); a[0] = 3u32; return *f;")
+            .contains("changed while")
+    );
+    // A reborrow keeps the original borrowed.
+    assert!(
+        bad("var x = 1u32; let r = &mut x; let q = r; x = 5u32; *q = 1u32; return 0;")
+            .contains("still in use")
+    );
+    // Inside a loop body that also uses the reference.
+    assert!(bad("var x = 1u32; let r = &mut x; var i = 0u32; while i < 2 { x = x + 1u32; *r = 0u32; i = i + 1u32; } return 0;").contains("still in use"));
+    // Not live any more: allowed.
+    assert_eq!(
+        ret_a(
+            "#[entry] fn main() -> u32 { var x = 1u32; let r = &mut x; *r = 2u32; x = x + 1u32; return x; }"
+        ),
+        3
+    );
+}
+
+#[test]
+fn a_returned_references_must_borrow_the_parameter() {
+    assert!(
+        err_a("fn f(s: &[u32]) -> &u32 { let x = 1u32; return &x; } #[entry] fn main() {}")
+            .contains("borrow from the parameter")
+    );
+    assert!(
+        err_a("fn f(a: &[u32], b: &[u32]) -> &u32 { return &a[0]; } #[entry] fn main() {}")
+            .contains("exactly one reference parameter")
+    );
+    assert!(
+        err_a("fn f(a: &[u32]) -> &mut u32 { return &mut a[0]; } #[entry] fn main() {}")
+            .contains("needs a `&mut` parameter")
+    );
+    assert!(
+        err_a("fn f(a: &mut [u32]) -> &mut u32 { return &a[0]; } #[entry] fn main() {}")
+            .contains("return `&mut …`")
+    );
+    assert!(err_a("#[entry] fn main() { var x = 1u32; var r = &x; }").contains("with `let`"));
+    assert!(
+        err_a("#[entry] fn main() { let x = 1u32; let r = &mut x; }")
+            .contains("declare it with `var`")
+    );
+}
