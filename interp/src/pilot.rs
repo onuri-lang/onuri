@@ -394,3 +394,129 @@ fn parse_rust_run(text: &str) -> Result<Run, String> {
     }
     Ok(r)
 }
+
+/// The language a pilot agent writes in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lang {
+    Onuri(Candidate),
+    Rust,
+}
+
+impl Lang {
+    pub fn parse(s: &str) -> Option<Lang> {
+        Some(match s {
+            "A" | "a" => Lang::Onuri(Candidate::A),
+            "B" | "b" => Lang::Onuri(Candidate::B),
+            "C" | "c" => Lang::Onuri(Candidate::C),
+            "rust" => Lang::Rust,
+            _ => return None,
+        })
+    }
+}
+
+/// Grade a submission in `lang` (hidden cases included).
+pub fn grade_lang(task: &str, lang: Lang, src: &str) -> Grade {
+    match lang {
+        Lang::Onuri(c) => grade(task, c, src, true),
+        Lang::Rust => grade_rust(task, src, true),
+    }
+}
+
+/// The whole first prompt for a pilot agent (pilot/README.md protocol step 1), built from the
+/// files under the repository root `root`: the language material, then the task text.
+pub fn prompt(task: &str, lang: Lang, root: &std::path::Path) -> std::io::Result<String> {
+    let read = |p: &str| std::fs::read_to_string(root.join(p));
+    let material = match lang {
+        Lang::Rust => {
+            let notes = read("pilot/rust/README.md")?;
+            let start = notes
+                .find("## Notes given to the agent")
+                .expect("notes section");
+            let end = notes[start..]
+                .find("\n## ")
+                .map_or(notes.len(), |e| start + e);
+            notes[start..end]
+                .replacen("## Notes given to the agent", "# Language notes", 1)
+                .trim()
+                .to_string()
+        }
+        Lang::Onuri(c) => format!(
+            "Write it in Onuri v0, described below, using the ownership rules of candidate {c:?} \
+             (section 6).\n\n{}",
+            spec_for(&read("spec/syntax-v0.md")?, c)
+        ),
+    };
+    Ok(format!(
+        "You are writing one program for a programming task.\n\n{material}\n\n---\n\n{}\n---\n\n\
+         Reply with the complete program in a single fenced code block and nothing else.\n",
+        read(&format!("pilot/tasks/{task}.md"))?
+    ))
+}
+
+/// `spec/syntax-v0.md` with section 6 cut down to the shared rules and `cand`'s own rules
+/// (C includes B, which it extends).
+///
+/// Fails closed: panics unless section 6 has exactly the subsections `Candidate A`, `B`, `C`,
+/// so a changed heading can never hand one candidate's agents another candidate's rules.
+fn spec_for(spec: &str, cand: Candidate) -> String {
+    let mut out = String::new();
+    let mut seen = Vec::new();
+    for (k, sec) in spec.split("\n## ").enumerate() {
+        // The title stays; the status preamble below it is for maintainers, not agents.
+        let sec = if k == 0 {
+            sec.lines().next().unwrap_or("").to_string()
+        } else {
+            format!("## {sec}")
+        };
+        if !sec.starts_with("## 6.") {
+            out += &sec;
+            out += "\n";
+            continue;
+        }
+        let keep: &[&str] = match cand {
+            Candidate::A => &["A"],
+            Candidate::B => &["B"],
+            Candidate::C => &["B", "C"],
+        };
+        for (j, sub) in sec.split("\n### ").enumerate() {
+            let name = sub.strip_prefix("Candidate ").and_then(|s| s.get(..1));
+            if j > 0 {
+                seen.push(name.unwrap_or("?").to_string());
+            }
+            if j == 0 || name.is_some_and(|n| keep.contains(&n)) {
+                if j > 0 {
+                    out += "### ";
+                }
+                out += sub.trim_end();
+                out += "\n\n";
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        ["A", "B", "C"],
+        "spec/syntax-v0.md section 6 must have exactly the subsections Candidate A, B, C"
+    );
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "exactly the subsections")]
+    fn spec_split_fails_closed_on_a_renamed_section() {
+        let spec = "# T\n## 6. Ownership\nshared\n### Candidate A\na\n### Candidate B — x\nb\n### Notes\nn\n### Candidate C\nc\n";
+        spec_for(spec, Candidate::A);
+    }
+
+    #[test]
+    fn spec_split_keeps_only_the_candidates_rules() {
+        let spec = "# T\n- **Status:** x\n## 5. E\ne\n## 6. Own\nshared\n### Candidate A\na1\n### Candidate B\nb1\n### Candidate C\nc1\n## 7. L\nl\n";
+        assert_eq!(
+            spec_for(spec, Candidate::C),
+            "# T\n## 5. E\ne\n## 6. Own\nshared\n\n### Candidate B\nb1\n\n### Candidate C\nc1\n\n## 7. L\nl"
+        );
+    }
+}
