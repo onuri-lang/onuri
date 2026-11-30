@@ -263,3 +263,67 @@ fn ordinary_rust_variations_are_accepted() {
         "line numbers moved"
     );
 }
+
+#[test]
+fn prompts_hold_only_their_own_language() {
+    use onuri_interp::front::Candidate::*;
+    use onuri_interp::pilot::{Lang, prompt};
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    let p = |l| prompt("handles", l, root).unwrap();
+    let has = |s: &str, k: &str| s.contains(k);
+    for (lang, yes, no) in [
+        (
+            Lang::Onuri(A),
+            vec!["### Candidate A"],
+            vec!["### Candidate B", "### Candidate C"],
+        ),
+        (
+            Lang::Onuri(B),
+            vec!["### Candidate B"],
+            vec!["### Candidate A", "### Candidate C"],
+        ),
+        (
+            Lang::Onuri(C),
+            vec!["### Candidate B", "### Candidate C"],
+            vec!["### Candidate A"],
+        ),
+        (
+            Lang::Rust,
+            vec!["# Language notes", "host::file_open"],
+            vec!["Candidate", "## 6."],
+        ),
+    ] {
+        let s = p(lang);
+        assert!(
+            has(&s, "# Task: handles") && has(&s, "single fenced code block"),
+            "{lang:?}"
+        );
+        for y in yes {
+            assert!(has(&s, y), "{lang:?} lacks {y}");
+        }
+        for n in no {
+            assert!(!has(&s, n), "{lang:?} has {n}");
+        }
+        assert!(
+            !has(&s, "**Status:**"),
+            "{lang:?} has the maintainers' preamble"
+        );
+        if let Lang::Onuri(c) = lang {
+            assert!(has(&s, &format!("rules of candidate {c:?}")), "{lang:?}");
+            // Every section except the other candidates' rules is kept.
+            for sec in [
+                "## 1.",
+                "## 5.",
+                "## 6.",
+                "Shared rules for all candidates",
+                "## 7.",
+                "## 8.",
+            ] {
+                assert!(has(&s, sec), "{lang:?} lacks {sec}");
+            }
+        } else {
+            // The Rust notes stop before the grader's own section.
+            assert!(!has(&s, "What is checked"));
+        }
+    }
+}

@@ -58,3 +58,15 @@ extern fn file_close(h: i32);
   every candidate, so it does not bias the comparison; review `archive`'s signature by hand.
 - Requirements about program structure (helper functions, a `resource struct`) are not checked
   automatically; note deviations in the record.
+
+## Running it
+
+From the repository root:
+
+```
+cargo run -q --bin pilot -- prompt <task> <A|B|C|rust>          # the agent's first prompt
+cargo run -q --bin pilot -- grade <task> <A|B|C|rust> <file>    # grade a submission
+```
+
+`grade` prints on stdout one JSON line (`compiled`, `ok`, `error`) that may be given to the
+agent as is in a retry round, and on stderr the researchers' data (`passed`, `total`, `detail`).

@@ -1375,3 +1375,16 @@ fn float_volatile_and_global_suffixes_are_rejected() {
         -1.5
     );
 }
+
+#[test]
+fn non_ascii_source_is_an_error_not_a_crash() {
+    for src in [
+        "fn main() { é }",
+        "fn main() { let x = 1; } // café — ok\nfn g() { → }",
+    ] {
+        let e = compile(src).unwrap_err().to_json();
+        assert!(e.contains("unexpected character `"), "{e}");
+    }
+    let e = compile("fn main() { é }").unwrap_err().to_json();
+    assert!(e.contains("`é`"), "{e}");
+}

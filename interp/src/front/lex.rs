@@ -40,10 +40,10 @@ fn strip_comment(raw: &str) -> &str {
                 b'"' => in_bytes = false,
                 _ => {}
             }
-        } else if raw[i..].starts_with("b\"") {
+        } else if b[i..].starts_with(b"b\"") {
             in_bytes = true;
             i += 1;
-        } else if raw[i..].starts_with("//") {
+        } else if b[i..].starts_with(b"//") {
             return &raw[..i];
         }
         i += 1;
@@ -175,7 +175,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     return Err(Diag::new(
                         "parse",
                         line,
-                        format!("unexpected character `{c}`"),
+                        format!(
+                            "unexpected character `{}`",
+                            rest.chars().next().unwrap_or(c)
+                        ),
                     ));
                 };
                 out.push(Token {
