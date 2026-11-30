@@ -174,34 +174,19 @@ pub fn expected(task: &str, input: &[u32]) -> Vec<u32> {
     }
 }
 
-/// Compile `src` under `cand`, run every case, and check outputs and the task's memory rules.
-pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
-    let cs = cases(task, hidden);
-    let total = cs.len();
-    let fail = |compiled, e: String| Grade {
-        compiled,
-        error: Some(e.clone()),
-        detail: Some(e),
-        passed: 0,
-        total,
-    };
-    let m = match compile_with(src, cand) {
-        Ok(m) => m,
-        Err(d) => return fail(false, d.to_json()),
-    };
-    if let Err(ds) = crate::check::check(&m) {
-        return fail(false, ds[0].to_json());
-    }
+/// What one run of a submission produced.
+struct Run {
+    output: Vec<u32>,
+    trace: Vec<(&'static str, u32)>,
+    heap_ops: u64,
+    byte_copies: u64,
+}
+
+/// Run every case through `run` and check outputs and the task's memory rules.
+fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run, String>) -> Grade {
     let (mut passed, mut error, mut detail) = (0, None, None);
     for (k, input) in cs.iter().enumerate() {
-        let mut vm = match Machine::new(&m, TaskHost::new(input.clone())) {
-            Ok(vm) => vm,
-            Err(d) => return fail(true, d.to_json()),
-        };
-        let result = vm
-            .run_entry()
-            .map_err(|d| d.to_json())
-            .and_then(|_| vm.host.finish());
+        let result = run(input);
         let want = expected(task, input);
         // handles: each file must be closed inside `archive`, before the sum after it is output.
         let want_trace: Vec<(&str, u32)> = input
@@ -212,21 +197,21 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
         let runtime = result.is_err();
         let problem = match result {
             Err(e) => Some(e),
-            Ok(()) if vm.host.output != want => Some(format!(
+            Ok(r) if r.output != want => Some(format!(
                 "case {k}: output {:?}, expected {want:?}",
-                vm.host.output
+                r.output
             )),
-            Ok(()) if task == "handles" && vm.host.trace != want_trace => Some(format!(
+            Ok(r) if task == "handles" && r.trace != want_trace => Some(format!(
                 "case {k}: a file was not closed inside `archive` (close/output order {:?})",
-                vm.host.trace
+                r.trace
             )),
-            Ok(()) if task != "handles" && vm.stats.heap_ops > 0 => {
+            Ok(r) if task != "handles" && r.heap_ops > 0 => {
                 Some(format!("case {k}: uses the heap"))
             }
-            Ok(()) if task == "checksum" && vm.stats.byte_copies > 0 => {
+            Ok(r) if task == "checksum" && r.byte_copies > 0 => {
                 Some(format!("case {k}: copies bytes"))
             }
-            Ok(()) => None,
+            Ok(_) => None,
         };
         match problem {
             None => passed += 1,
@@ -252,6 +237,160 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
         error,
         detail,
         passed,
+        total: cs.len(),
+    }
+}
+
+fn not_compiled(total: usize, e: String) -> Grade {
+    Grade {
+        compiled: false,
+        error: Some(e.clone()),
+        detail: Some(e),
+        passed: 0,
         total,
     }
+}
+
+/// Compile `src` under `cand`, run every case, and check outputs and the task's memory rules.
+pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
+    let cs = cases(task, hidden);
+    let m = match compile_with(src, cand) {
+        Ok(m) => m,
+        Err(d) => return not_compiled(cs.len(), d.to_json()),
+    };
+    if let Err(ds) = crate::check::check(&m) {
+        return not_compiled(cs.len(), ds[0].to_json());
+    }
+    tally(task, &cs, |input| {
+        let mut vm = Machine::new(&m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
+        vm.run_entry().map_err(|d| d.to_json())?;
+        vm.host.finish()?;
+        Ok(Run {
+            output: vm.host.output.clone(),
+            trace: vm.host.trace.clone(),
+            heap_ops: vm.stats.heap_ops,
+            byte_copies: vm.stats.byte_copies,
+        })
+    })
+}
+
+/// The runtime module compiled with a Rust submission (pilot/rust/).
+const RUST_PRELUDE: &str = include_str!("../../pilot/rust/prelude.rs");
+
+/// Seconds one run of a Rust submission may take.
+const RUST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Grade a Rust submission (the reference for RFC-0001's comparison): compile it with `rustc`
+/// (`$RUSTC`, default `rustc`) together with the pilot runtime, then run every case. Heap use is
+/// counted by an allocator; copies are not detected (review `checksum` by hand).
+pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
+    use std::process::{Command, Stdio};
+    let cs = cases(task, hidden);
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "onuri-pilot-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    // `#![no_main]` goes on the first line so compiler messages and panics keep the
+    // submission's line numbers; the runtime's C `main` calls the submission's `main`.
+    std::fs::write(dir.join("main.rs"), {
+        // A BOM or a shebang is only allowed at the very start, before `#![no_main]`.
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+        let (first, rest) = match src.split_once('\n') {
+            Some((l, r)) if l.starts_with("#!") && !l.starts_with("#![") => (l, r),
+            _ => ("", src),
+        };
+        let nl = if first.is_empty() { "" } else { "\n" };
+        format!("{first}{nl}#![no_main] {rest}\nmod pilot_rt;\nuse pilot_rt::host;\n")
+    })
+    .expect("write submission");
+    std::fs::write(dir.join("pilot_rt.rs"), RUST_PRELUDE).expect("write runtime");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let out = Command::new(&rustc)
+        .current_dir(&dir)
+        .args([
+            "--edition",
+            "2021",
+            "-A",
+            "warnings",
+            "-o",
+            "main",
+            "main.rs",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run `{rustc}`: {e}"));
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return not_compiled(cs.len(), String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    let (results, errors) = (dir.join("results"), dir.join("stderr"));
+    let g = tally(task, &cs, |input| {
+        let _ = std::fs::remove_file(&results);
+        // Output goes to files, never pipes, so a chatty program cannot block on a full pipe.
+        let err = std::fs::File::create(&errors).map_err(|e| e.to_string())?;
+        let mut child = Command::new(dir.join("main"))
+            .args(input.iter().map(u32::to_string))
+            .env("PILOT_OUT", &results)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(err)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                break s;
+            }
+            if start.elapsed() > RUST_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timed out".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        if !status.success() {
+            let msg = std::fs::read_to_string(&errors).unwrap_or_default();
+            return Err(msg
+                .lines()
+                .rfind(|l| !l.is_empty())
+                .unwrap_or("crashed")
+                .to_string());
+        }
+        // The runtime ends the file with `end` only after `main` returned.
+        match std::fs::read_to_string(&results) {
+            Ok(r) if r.ends_with("\nend\n") => parse_rust_run(&r),
+            _ => Err("the program exited before `main` returned".into()),
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    g
+}
+
+/// The runtime writes `out V` and `close ID` lines in order, then `heap N`.
+fn parse_rust_run(text: &str) -> Result<Run, String> {
+    let mut r = Run {
+        output: Vec::new(),
+        trace: Vec::new(),
+        heap_ops: 0,
+        byte_copies: 0,
+    };
+    for line in text.lines().filter(|l| *l != "end") {
+        let bad = || format!("bad runtime line `{line}`");
+        let (k, v) = line.split_once(' ').ok_or_else(bad)?;
+        let v: u64 = v.parse().map_err(|_| bad())?;
+        match k {
+            "out" => {
+                r.output.push(v as u32);
+                r.trace.push(("out", v as u32));
+            }
+            "close" => r.trace.push(("close", v as u32)),
+            "heap" => r.heap_ops = v,
+            _ => return Err(bad()),
+        }
+    }
+    Ok(r)
 }

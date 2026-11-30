@@ -1,7 +1,7 @@
 //! The pilot graders: reference solutions pass, documented examples match, wrong solutions fail.
 
 use onuri_interp::front::Candidate;
-use onuri_interp::pilot::{TASKS, cases, expected, grade};
+use onuri_interp::pilot::{TASKS, cases, expected, grade, grade_rust};
 
 fn reference(task: &str) -> String {
     std::fs::read_to_string(format!(
@@ -101,4 +101,165 @@ fn wrong_solutions_fail() {
     // Using candidate A's syntax under B fails to compile.
     let g = grade("maxinc", Candidate::A, &reference("maxinc"), true);
     assert!(!g.compiled, "{g:?}");
+}
+
+fn rust_reference(task: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/../pilot/reference/{task}.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+#[test]
+fn rust_references_pass_every_case() {
+    for task in TASKS {
+        let g = grade_rust(task, &rust_reference(task), true);
+        assert!(g.ok(), "{task}: {g:?}");
+        assert!(g.total >= 11, "{task}: {} cases", g.total);
+    }
+}
+
+#[test]
+fn wrong_rust_solutions_fail() {
+    let fails = |task: &str, src: &str, want: &str| {
+        let g = grade_rust(task, src, true);
+        assert!(!g.ok(), "{task}: {g:?}");
+        let d = g.detail.unwrap();
+        assert!(d.contains(want), "{task}: wanted `{want}` in {d}");
+        g.error.unwrap()
+    };
+    // Wrong capacity, shown in full on a visible case.
+    let e = fails(
+        "ring",
+        &rust_reference("ring").replace("q.count == 8", "q.count == 7"),
+        "case 1: output",
+    );
+    assert!(e.contains("case 1"), "{e}");
+    // Heap use is counted.
+    fails(
+        "ring",
+        &rust_reference("ring").replace(
+            "let mut q = Ring",
+            "let v: Vec<u32> = Vec::with_capacity(4); drop(v);\n    let mut q = Ring",
+        ),
+        "uses the heap",
+    );
+    // Lending instead of moving: the file closes after the output.
+    fails(
+        "handles",
+        &rust_reference("handles")
+            .replace("fn archive(_f: File)", "fn archive(_f: &File)")
+            .replace(
+                "archive(f);\n        host::output(sum);",
+                "archive(&f);\n        host::output(sum);\n        drop(f);",
+            ),
+        "not closed inside `archive`",
+    );
+    // A leaked file.
+    fails(
+        "handles",
+        &rust_reference("handles").replace("archive(f);", "std::mem::forget(f);"),
+        "never closed",
+    );
+    // Double close is a runtime error.
+    fails(
+        "handles",
+        &rust_reference("handles").replace(
+            "fn archive(_f: File) {}",
+            "fn archive(f: File) { host::file_close(f.h); }",
+        ),
+        "not open",
+    );
+    // A hidden-case failure does not leak its data.
+    let e = fails(
+        "checksum",
+        &rust_reference("checksum").replace(
+            "host::output(fletcher(&buf[h..n]));",
+            "host::output(if n == 40 { 0 } else { fletcher(&buf[h..n]) });",
+        ),
+        "expected",
+    );
+    assert_eq!(e, "a hidden test case failed (wrong result)");
+    // Panics, printing and timeouts are runtime errors.
+    let e = fails(
+        "merge",
+        &rust_reference("merge").replace(
+            "let na = host::input(0) as usize;",
+            "let na = host::input(0) as usize;\n    if na == 30 { panic!(\"boom\"); }",
+        ),
+        "boom",
+    );
+    assert_eq!(e, "a hidden test case failed (runtime error)");
+    // Leaving `main` early hides the results.
+    fails(
+        "maxinc",
+        &rust_reference("maxinc").replace(
+            "for &v in &a[..len] {",
+            "std::process::exit(0);\n    for &v in &a[..len] {",
+        ),
+        "exited before",
+    );
+    // The results file cannot be written by the submission.
+    fails(
+        "checksum",
+        &rust_reference("checksum").replace(
+            "let mut buf = [0u8; 40];",
+            "let v = vec![1u8]; drop(v);\n    if let Ok(p) = std::env::var(\"PILOT_OUT\") { std::fs::write(p, \"heap 0\\nend\\n\").unwrap(); std::process::exit(0); }\n    let mut buf = [0u8; 40];",
+        ),
+        "uses the heap",
+    );
+    // The heap counter is not reachable from the submission.
+    let g = grade_rust(
+        "ring",
+        &rust_reference("ring").replace(
+            "fn main() {",
+            "fn main() {\n    pilot_rt::HEAP.store(0, std::sync::atomic::Ordering::SeqCst);",
+        ),
+        true,
+    );
+    assert!(!g.compiled, "{g:?}");
+    // Compile errors and a missing main are reported as not compiled.
+    for src in ["fn main( {", "fn helper() {}"] {
+        let g = grade_rust("merge", src, true);
+        assert!(!g.compiled && g.error.is_some(), "{g:?}");
+    }
+}
+
+#[test]
+fn ordinary_rust_variations_are_accepted() {
+    let ring = rust_reference("ring");
+    for src in [
+        ring.replace("fn main() {", "fn main () {"),
+        format!("#![allow(dead_code)]\n//! Ring buffer.\n// Entry point: fn main() below.\n{ring}"),
+        format!("\u{feff}{ring}"),
+        format!("#!/usr/bin/env rust-script\n{ring}"),
+        // Printing is allowed and ignored, even a lot of it.
+        ring.replace(
+            "fn main() {",
+            "fn main() {\n    for i in 0..20000 { println!(\"debug {i}\"); eprintln!(\"e {i}\"); }",
+        ),
+        ring.replace("fn main() {", "fn main() -> Result<(), String> {")
+            .replace(
+                "            host::output(4294967295);\n        }\n    }\n}",
+                "            host::output(4294967295);\n        }\n    }\n    Ok(())\n}",
+            ),
+    ] {
+        let g = grade_rust("ring", &src, true);
+        assert!(g.ok(), "{g:?}\n{src}");
+    }
+    // An error returned from `main` fails the run.
+    let g = grade_rust(
+        "ring",
+        &ring
+            .replace("    }\n}\n", "    }\n    Ok(())\n}\n").replace("fn main() {", "fn main() -> Result<(), String> {\n    if host::input_len() > 0 { return Err(\"no\".into()); }"),
+        true,
+    );
+    assert!(g.compiled && !g.ok(), "{g:?}");
+    // Compiler messages keep the submission's own line numbers.
+    let g = grade_rust("ring", "fn main() {\n    let x: u32 = \"a\";\n}", true);
+    assert!(
+        g.error.unwrap().contains("main.rs:2:"),
+        "line numbers moved"
+    );
 }
