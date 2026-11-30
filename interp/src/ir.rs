@@ -8,6 +8,7 @@ pub enum Ty {
     },
     Bool,
     Unit,
+    Array(Box<Ty>, u64),
     Ptr {
         volatile: bool,
         pointee: Box<Ty>,
@@ -30,6 +31,7 @@ impl Ty {
             Ty::Int { bits, .. } => (*bits as u64) / 8,
             Ty::Bool => 1,
             Ty::Unit => 0,
+            Ty::Array(t, n) => t.size() * n,
             Ty::Ptr { .. } => 8,
         }
     }
@@ -134,6 +136,8 @@ pub enum Op {
     Sext(Ty, String),
     Trunc(Ty, String),
     IntToPtr(String, Ty),
+    ElemAddr(String, String),
+    CopyBytes(String, String, String),
     GlobalAddr(String),
     StackAlloc(Ty),
     HeapAlloc(Ty),

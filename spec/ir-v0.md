@@ -84,7 +84,8 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 | `volatile.load` / `volatile.store` | Never reordered, merged or removed (E7) | |
 | `bounds.check %index, %len` | Traps on failure. Separate instruction so the interpreter can count checks (N4) | |
 | `drop %v` | Runs the destructor chosen by the frontend (RFC-0001 4.1) | |
-| `copy.bytes %dst, %src, %n` | Explicit byte copy. Counted by the interpreter (N1) | |
+| `elem.addr %p, %i` | Pointer to element `%i`. On `ptr<[T; N]>` gives `ptr<T>`; on `ptr<T>` moves `%i` elements further. Does not check bounds; an access outside the object is a memory-safety error in the interpreter | |
+| `copy.bytes %dst, %src, %n` | Explicit copy of `%n` elements. Counted by the interpreter (N1) | |
 
 ### Atomics and synchronization
 
@@ -122,6 +123,8 @@ Runs on IR. For each function with a `cap(...)` attribute it checks the rules in
 
 It also reports, for `no_heap` functions, a **stack bound** in bytes (E3), or an error naming the unbounded call cycle.
 
+**Memory in the interpreter.** Every `stack.alloc`, `heap.alloc` and `global` is one object; arrays are flattened into element slots. Reading an uninitialized slot, reading or writing outside the object, and use after `heap.free` are runtime errors (memory-safety violations, distinct from `bounds.check` traps).
+
 **Shared state (E8).** When any `handler(interrupt(n))` exists, a global reached from both interrupt context (functions reachable from a handler) and main context (functions reachable from `entry`) must be accessed only with `atomic.*` or inside `critical.enter`/`critical.exit`. Any other access is an error.
 
 ## 7. Host interface (interpreter)
@@ -131,7 +134,7 @@ The interpreter simulates each domain's environment through **hosts**. A host pr
 | Host | Provides | Used by |
 |---|---|---|
 | `host.embedded` | `@timer_start(u32 period_ms, u32 irq)`, `@wfi()` (sleep until the next tick, run its handler); MMIO with an access log; halts after a set number of ticks | embedded L1, L2 |
-| `host.net` | Simulated sockets: byte streams with configurable splits, datagrams, timeouts, cancellation | server L1, L2; network L1, L2 |
+| `host.net` | `@net_accept() -> i32` (-1 when none left), `@net_recv(i32, ptr<u8>, u32 cap) -> u32` (0 at end of stream), `@net_emit(i32, u32 kind, u32 value)`, `@net_reject(i32)`, `@net_close(i32)`. Each connection is a byte stream pre-split into chunks. Bytes the host writes into program memory are not counted as copies. Datagrams, timeouts and cancellation: not yet | server L1, L2; network L1, L2 |
 | `host.android` | Event queue (create, resume, touch, pause, destroy), framebuffer log, C-ABI callback table | Android L1, L2 |
 | `host.gpu` | Workgroup scheduler with shared memory, barrier checking | AI/GPU L1, L2 |
 
