@@ -68,6 +68,19 @@ pub enum Item {
         drop: Option<String>,
         line: usize,
     },
+    /// `class Name { field: T, … }` (candidate C, only inside a `#![memory(rc)]` module)
+    Class {
+        name: String,
+        fields: Vec<(String, TyExpr)>,
+        line: usize,
+    },
+    /// `mod name { #![memory(rc)] items }`. Item names stay global in v0.
+    Mod {
+        name: String,
+        rc: bool,
+        items: Vec<Item>,
+        line: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -362,6 +375,49 @@ impl P {
         let mut attrs = Attrs::default();
         let drop = self.attrs(&mut attrs)?;
         let line = self.line();
+        if self.eat_kw("mod") {
+            let name = self.ident()?;
+            self.expect("{")?;
+            let mut rc = false;
+            if self.eat("#![") {
+                let a = self.ident()?;
+                self.expect("(")?;
+                let v = self.ident()?;
+                self.expect(")")?;
+                self.expect("]")?;
+                if a != "memory" || v != "rc" {
+                    return Err(self.err(format!("unknown module attribute `{a}({v})`")));
+                }
+                rc = true;
+            }
+            let mut items = Vec::new();
+            while !self.eat("}") {
+                if matches!(self.peek(), Tok::Eof) {
+                    return Err(self.err("unclosed `mod`"));
+                }
+                items.push(self.item()?);
+            }
+            return Ok(Item::Mod {
+                name,
+                rc,
+                items,
+                line,
+            });
+        }
+        if self.eat_kw("class") {
+            let name = self.ident()?;
+            self.expect("{")?;
+            let mut fields = Vec::new();
+            while !self.eat("}") {
+                let f = self.ident()?;
+                self.expect(":")?;
+                fields.push((f, self.ty()?));
+                if !self.is("}") {
+                    self.expect(",")?;
+                }
+            }
+            return Ok(Item::Class { name, fields, line });
+        }
         if self.eat_kw("resource") {
             if !self.eat_kw("struct") {
                 return Err(self.err("expected `struct` after `resource`"));

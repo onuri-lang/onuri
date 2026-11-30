@@ -14,6 +14,8 @@ pub enum Candidate {
     A,
     /// Parameter modes (`let`, `inout`, `sink`) and views; no reference types.
     B,
+    /// Candidate B plus reference-counted `class` types inside `#![memory(rc)]` modules.
+    C,
 }
 
 /// Lex, parse and lower one source file under candidate B (the default for candidate-neutral code).
