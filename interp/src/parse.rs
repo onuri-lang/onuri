@@ -71,6 +71,8 @@ pub fn ty(s: &str, line: usize) -> R<Ty> {
     Ok(match s {
         "bool" => Ty::Bool,
         "unit" => Ty::Unit,
+        "f32" => Ty::Float { bits: 32 },
+        "f64" => Ty::Float { bits: 64 },
         _ => {
             let (signed, rest) = match s.as_bytes().first() {
                 Some(b'i') => (true, &s[1..]),
@@ -94,6 +96,13 @@ fn lit(s: &str, line: usize) -> R<Lit> {
         "true" => return Ok(Lit::Bool(true)),
         "false" => return Ok(Lit::Bool(false)),
         _ => {}
+    }
+    // Anything that is not an integer but parses as a float (`0.1`, `1e40`, `NaN`, `-inf`).
+    if !s.contains("0x")
+        && s.parse::<i128>().is_err()
+        && let (Ok(d), Ok(f)) = (s.parse::<f64>(), s.parse::<f32>())
+    {
+        return Ok(Lit::Float(d, f));
     }
     let (neg, body) = match s.strip_prefix('-') {
         Some(b) => (true, b),
@@ -246,6 +255,18 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
         ("or", None) => bin(BinOp::Or, None)?,
         ("xor", None) => bin(BinOp::Xor, None)?,
         ("not", None) => Op::Not(value(rest, line)?),
+        ("fadd" | "fsub" | "fmul" | "fdiv", None) => {
+            let [a, b] = args::<2>(rest, line, name)?;
+            let f = match base {
+                "fadd" => FOp::Add,
+                "fsub" => FOp::Sub,
+                "fmul" => FOp::Mul,
+                _ => FOp::Div,
+            };
+            Op::FBin(f, value(&a, line)?, value(&b, line)?)
+        }
+        ("fneg", None) => Op::FNeg(value(rest, line)?),
+        ("fcvt", Some(t)) => Op::FCvt(ty(t, line)?, value(rest, line)?),
         ("eq", None) => cmp(CmpOp::Eq)?,
         ("ne", None) => cmp(CmpOp::Ne)?,
         ("lt", None) => cmp(CmpOp::Lt)?,

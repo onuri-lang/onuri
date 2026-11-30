@@ -68,6 +68,8 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 ### Arithmetic and logic
 `add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6); a missing suffix is a parse error. `div`/`rem` truncate toward zero and always trap on a zero divisor; `MIN / -1` follows the overflow mode. `shl`/`shr` have no suffix: a shift amount not less than the width traps, bits shifted out are dropped, and `shr` is arithmetic for signed types. `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext.T sext.T trunc.T fcvt bitcast`.
 
+Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-nearest-even, no fast-math, G4); `fneg`; comparisons are IEEE (every comparison with NaN is false except `ne`); `fcvt.T` converts int↔float and float↔float, and float→int truncates toward zero and traps on NaN or out of range. Interpreter types: `f32`, `f64` (f16/bf16 later).
+
 `%x = const T literal` defines a constant. `inttoptr %a, ptr<...>` makes a pointer from an integer address (`unsafe` in source; in v0 every such address is a device address). `global.addr @g` gives a pointer to a global.
 
 ### Control flow (terminators)

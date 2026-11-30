@@ -13,6 +13,7 @@ One shared grammar. The three RFC-0001 candidates differ **only** in the ownersh
 - Comments: `// …` to end of line.
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Keywords are reserved.
 - Integer literals: decimal, `0x` hex, optional type suffix (`500u32`, `0xFFu8`). Without a suffix the type comes from context; default `i32`.
+- Float literals need a fraction: `1.5`, `2.0f32` (no exponents in v0). Without a suffix the type comes from context; default `f64`. An integer literal is never a float (`x * 2.0`, not `x * 2`).
 - `true`, `false`.
 
 - Byte-string literals: `b"GET "` (type `[u8; N]`). Escapes: `\r \n \t \\ \" \xNN` (two hex digits). Other characters are their UTF-8 bytes from the source. `//` inside a byte string is not a comment.

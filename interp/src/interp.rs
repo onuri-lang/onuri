@@ -13,6 +13,11 @@ pub enum Val {
         bits: u8,
     },
     Bool(bool),
+    /// Stored as f64; a 32-bit value is always exactly representable as f32.
+    Float {
+        v: f64,
+        bits: u8,
+    },
     Unit,
     Ptr {
         loc: Loc,
@@ -181,11 +186,37 @@ fn to_i128(v: u64, signed: bool, bits: u8) -> i128 {
     }
 }
 
+/// Whether an integral float fits the integer type (checked in f64 against exact bounds).
+fn in_range_f(t: f64, signed: bool, bits: u8) -> bool {
+    let (lo, hi) = if signed {
+        (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1))
+    } else {
+        (0.0, 2f64.powi(bits as i32))
+    };
+    t >= lo && t < hi
+}
+
 fn in_range(r: i128, signed: bool, bits: u8) -> bool {
     if signed {
         r >= -(1i128 << (bits - 1)) && r < (1i128 << (bits - 1))
     } else {
         r >= 0 && r < (1i128 << bits)
+    }
+}
+
+/// Round to the given float width. Computing in f64 and rounding once is exact IEEE for f32
+/// `+ - * /` (f64 has more than 2*24+2 significand bits, so double rounding cannot occur).
+fn round_to(v: f64, bits: u8) -> f64 {
+    if bits == 32 { v as f32 as f64 } else { v }
+}
+
+/// Integer to float with one rounding (going through f64 first would round twice for f32).
+fn int_to_float(i: i128, bits: u8) -> f64 {
+    match (bits, i < 0) {
+        (32, true) => (i as i64) as f32 as f64,
+        (32, false) => (i as u64) as f32 as f64,
+        (_, true) => (i as i64) as f64,
+        (_, false) => (i as u64) as f64,
     }
 }
 
@@ -202,6 +233,14 @@ fn lit_val(t: &Ty, l: Lit, line: usize) -> Result<Val, Fault> {
             })
         }
         (Ty::Bool, Lit::Bool(b)) => Ok(Val::Bool(b)),
+        (Ty::Float { bits }, Lit::Float(d, f)) => Ok(Val::Float {
+            v: if *bits == 32 { f as f64 } else { d },
+            bits: *bits,
+        }),
+        (Ty::Float { bits }, Lit::Int(i)) => Ok(Val::Float {
+            v: int_to_float(i, *bits),
+            bits: *bits,
+        }),
         _ => Err(rt(line, format!("literal {l:?} does not match type {t:?}"))),
     }
 }
@@ -409,6 +448,70 @@ impl<'m, H: Host> Machine<'m, H> {
                     bits,
                 },
                 other => return Err(rt(line, format!("`not` needs bool or int, got {other:?}"))),
+            },
+            Op::Cmp(c, a, b) if matches!(get(a)?, Val::Float { .. }) => match (get(a)?, get(b)?) {
+                (Val::Float { v: x, bits }, Val::Float { v: y, bits: b2 }) if bits == b2 => {
+                    Val::Bool(match c {
+                        // IEEE: every comparison with NaN is false, except `!=`.
+                        CmpOp::Eq => x == y,
+                        CmpOp::Ne => x != y,
+                        CmpOp::Lt => x < y,
+                        CmpOp::Le => x <= y,
+                        CmpOp::Gt => x > y,
+                        CmpOp::Ge => x >= y,
+                    })
+                }
+                (x, y) => return Err(rt(line, format!("cannot compare {x:?} and {y:?}"))),
+            },
+            Op::FBin(f, a, b) => match (get(a)?, get(b)?) {
+                (Val::Float { v: x, bits }, Val::Float { v: y, bits: b2 }) if bits == b2 => {
+                    let r = match f {
+                        FOp::Add => x + y,
+                        FOp::Sub => x - y,
+                        FOp::Mul => x * y,
+                        FOp::Div => x / y,
+                    };
+                    Val::Float {
+                        v: round_to(r, bits),
+                        bits,
+                    }
+                }
+                (x, y) => {
+                    return Err(rt(
+                        line,
+                        format!("float operands do not match: {x:?}, {y:?}"),
+                    ));
+                }
+            },
+            Op::FNeg(a) => match get(a)? {
+                Val::Float { v, bits } => Val::Float { v: -v, bits },
+                other => return Err(rt(line, format!("`fneg` needs a float, got {other:?}"))),
+            },
+            Op::FCvt(t, a) => match (t, get(a)?) {
+                (Ty::Float { bits }, Val::Float { v, .. }) => Val::Float {
+                    v: round_to(v, *bits),
+                    bits: *bits,
+                },
+                (Ty::Float { bits }, Val::Int { v, signed, bits: b }) => Val::Float {
+                    v: int_to_float(to_i128(v, signed, b), *bits),
+                    bits: *bits,
+                },
+                (Ty::Int { signed, bits }, Val::Float { v, .. }) => {
+                    let tv = v.trunc();
+                    if v.is_nan() || !in_range_f(tv, *signed, *bits) {
+                        return Err(Fault::Err(Diag::new(
+                            "trap",
+                            line,
+                            format!("{v} does not fit {t:?}"),
+                        )));
+                    }
+                    Val::Int {
+                        v: mask(tv as i128 as u64, *bits),
+                        signed: *signed,
+                        bits: *bits,
+                    }
+                }
+                (t, v) => return Err(rt(line, format!("cannot convert {v:?} to {t:?}"))),
             },
             Op::Cmp(c, a, b) => {
                 let (x, y) = match (get(a)?, get(b)?) {
