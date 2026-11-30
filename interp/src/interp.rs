@@ -363,6 +363,22 @@ impl<'m, H: Host> Machine<'m, H> {
                         BinOp::And => (x & y) as i128,
                         BinOp::Or => (x | y) as i128,
                         BinOp::Xor => (x ^ y) as i128,
+                        BinOp::Div | BinOp::Rem if yi == 0 => {
+                            return Err(Fault::Err(Diag::new("trap", line, "division by zero")));
+                        }
+                        // Truncates toward zero; MIN / -1 overflows and is handled by the mode below.
+                        BinOp::Div => xi / yi,
+                        BinOp::Rem => xi % yi,
+                        BinOp::Shl | BinOp::Shr if y >= bits as u64 => {
+                            return Err(Fault::Err(Diag::new(
+                                "trap",
+                                line,
+                                format!("shift by {y} is not less than the width {bits}"),
+                            )));
+                        }
+                        // Shifts drop bits shifted out (no overflow check); shr is arithmetic for signed types.
+                        BinOp::Shl => (mask(x << y, bits)) as i128,
+                        BinOp::Shr => xi >> y,
                     };
                     if *ovf == Some(Overflow::Trap) && !in_range(r, signed, bits) {
                         return Err(Fault::Err(Diag::new("trap", line, "integer overflow")));

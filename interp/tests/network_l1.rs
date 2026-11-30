@@ -170,3 +170,37 @@ fn reading_past_the_buffer_is_caught() {
     let d = vm.run_entry().unwrap_err();
     assert!(d.msg.contains("out-of-bounds"), "{d:?}");
 }
+
+#[test]
+fn l1_in_surface_syntax_matches_the_ir_version() {
+    // Same corpus as the IR test, compiled from litmus/network/l1-frames.onu.
+    let src =
+        onuri_interp::front::compile(include_str!("../../litmus/network/l1-frames.onu")).unwrap();
+    check(&src).unwrap();
+    let hand = parse(L1).unwrap();
+    let corpus = |seed| {
+        let mut rng = Lcg(seed);
+        (0..30)
+            .map(|conn| {
+                let end = match conn % 6 {
+                    0 => End::TruncatedHeader,
+                    1 => End::TruncatedPayload,
+                    2 => End::Oversized,
+                    3 => End::UnknownType,
+                    _ => End::Clean,
+                };
+                let n = 3 + rng.next(5) as usize;
+                let c = case(&mut rng, conn, n, end);
+                split(&mut rng, &c.stream, 9)
+            })
+            .collect::<Vec<_>>()
+    };
+    let run = |m| {
+        let mut vm = Machine::new(m, NetHost::new(corpus(7))).unwrap();
+        vm.run_entry().unwrap();
+        assert_eq!(vm.stats.byte_copies, 0);
+        assert_eq!(vm.stats.heap_ops, 0);
+        vm.host.log.clone()
+    };
+    assert_eq!(run(&src), run(&hand));
+}

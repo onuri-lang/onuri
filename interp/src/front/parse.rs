@@ -11,6 +11,8 @@ pub enum TyExpr {
     /// `Atomic<bool>`, `Volatile<u32>`
     Generic(String, Box<TyExpr>),
     Array(Box<TyExpr>, u64),
+    /// `*T`, `*shared T`, `*global T`
+    Ptr(crate::ir::Space, Box<TyExpr>),
     Unit,
 }
 
@@ -67,7 +69,8 @@ pub enum Stmt {
         line: usize,
     },
     Assign {
-        target: String,
+        /// A place: a name or an index expression.
+        target: Expr,
         value: Expr,
         line: usize,
     },
@@ -105,6 +108,10 @@ pub enum ExprKind {
     Cast(Box<Expr>, TyExpr),
     /// `unsafe { stmts; expr }`
     UnsafeBlock(Vec<Stmt>, Box<Expr>),
+    /// `a[i]`
+    Index(Box<Expr>, Box<Expr>),
+    /// `[e; N]`
+    ArrayRepeat(Box<Expr>, u64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +217,16 @@ impl P {
     }
 
     fn ty(&mut self) -> R<TyExpr> {
+        if self.eat("*") {
+            let space = if self.eat_kw("shared") {
+                crate::ir::Space::Shared
+            } else if self.eat_kw("global") {
+                crate::ir::Space::Global
+            } else {
+                crate::ir::Space::Private
+            };
+            return Ok(TyExpr::Ptr(space, Box::new(self.ty()?)));
+        }
         if self.eat("[") {
             let t = self.ty()?;
             self.expect(";")?;
@@ -429,19 +446,16 @@ impl P {
             self.expect(";")?;
             return Ok(Stmt::Return(v, line));
         }
-        if let (Tok::Ident(name), Tok::Punct("=")) = (self.peek().clone(), self.peek_at(1).clone())
-        {
-            self.next();
-            self.next();
+        let e = self.expr(0)?;
+        if self.eat("=") {
             let value = self.expr(0)?;
             self.expect(";")?;
             return Ok(Stmt::Assign {
-                target: name,
+                target: e,
                 value,
                 line,
             });
         }
-        let e = self.expr(0)?;
         self.expect(";")?;
         Ok(Stmt::Expr(e))
     }
@@ -515,14 +529,24 @@ impl P {
             });
         }
         let mut e = self.primary()?;
-        while self.is(".") {
-            self.next();
-            let name = self.ident()?;
-            let args = self.args()?;
-            e = Expr {
-                kind: ExprKind::Method(Box::new(e), name, args),
-                line,
-            };
+        loop {
+            if self.eat(".") {
+                let name = self.ident()?;
+                let args = self.args()?;
+                e = Expr {
+                    kind: ExprKind::Method(Box::new(e), name, args),
+                    line,
+                };
+            } else if self.eat("[") {
+                let i = self.expr(0)?;
+                self.expect("]")?;
+                e = Expr {
+                    kind: ExprKind::Index(Box::new(e), Box::new(i)),
+                    line,
+                };
+            } else {
+                break;
+            }
         }
         Ok(e)
     }
@@ -546,6 +570,17 @@ impl P {
                 self.next();
                 Ok(Expr {
                     kind: ExprKind::Int(v, s),
+                    line,
+                })
+            }
+            Tok::Punct("[") => {
+                self.next();
+                let v = self.expr(0)?;
+                self.expect(";")?;
+                let n = self.int()? as u64;
+                self.expect("]")?;
+                Ok(Expr {
+                    kind: ExprKind::ArrayRepeat(Box::new(v), n),
                     line,
                 })
             }

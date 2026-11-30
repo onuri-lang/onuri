@@ -239,3 +239,130 @@ fn backtracking_in_unsafe_value_blocks_restores_tokens() {
     let src = "#[entry] fn main() -> u32 { let x = unsafe { let p = Volatile<u32>::at(16); 7u32 }; return x; }";
     assert_eq!(ret_u32(src), 7);
 }
+
+#[test]
+fn arrays_index_and_len() {
+    let src = "#[entry] fn main() -> u32 {
+        var a = [0u32; 5];
+        var i = 0u32;
+        while i < a.len() { a[i] = i * i; i = i + 1; }
+        var grid = [[1u8; 3]; 2];
+        grid[1][2] = 7;
+        return a[4] + (grid[1][2] as u32) + (grid[0][0] as u32);
+    }";
+    assert_eq!(ret_u32(src), 16 + 7 + 1);
+}
+
+#[test]
+fn out_of_bounds_index_traps() {
+    let src = "#[entry] fn main() -> u32 { let a = [3u32; 4]; let i = 4u32; return a[i]; }";
+    let d = run(src).unwrap_err();
+    assert_eq!(d.kind, "trap");
+    assert!(d.msg.contains("out of bounds"), "{d:?}");
+}
+
+#[test]
+fn division_and_shifts() {
+    assert_eq!(
+        ret_u32("#[entry] fn main() -> u32 { let a = 17u32; return a / 5 * 100 + a % 5; }"),
+        302
+    );
+    assert_eq!(
+        ret_u32("#[entry] fn main() -> u32 { let a = 1u32; return (a << 4) | (0x80u32 >> 3); }"),
+        16 | 16
+    );
+    assert_eq!(
+        ret_u32("#[entry] fn main() -> i8 { let a = -16i8; return a >> 2; }"),
+        0xFC
+    ); // arithmetic shift: -4
+    assert_eq!(
+        run("#[entry] fn main() -> u32 { let a = 1u32; let z = 0u32; return a / z; }")
+            .unwrap_err()
+            .kind,
+        "trap"
+    );
+    assert_eq!(
+        run("#[entry] fn main() -> u32 { let a = 1u32; let s = 32u32; return a << s; }")
+            .unwrap_err()
+            .kind,
+        "trap"
+    );
+    assert_eq!(
+        run("#[entry] fn main() -> i8 { let a = -128i8; let b = -1i8; return a / b; }")
+            .unwrap_err()
+            .kind,
+        "trap"
+    );
+}
+
+#[test]
+fn rejects_bad_array_use() {
+    assert!(
+        compile_err("#[entry] fn main() { let a = [0u8; 2]; a[0] = 1; }")
+            .contains("declared with `let`")
+    );
+    assert!(
+        compile_err("#[entry] fn main() { let a = [0u8; 2]; let b = a; }").contains("is an array")
+    );
+    assert!(compile_err("#[entry] fn main() { var a = [0u8; 2]; a = 1; }").contains("whole array"));
+    assert!(
+        compile_err("#[entry] fn main() { let x = 1u32; let y = x[0]; }").contains("not a place")
+    );
+    assert!(compile_err("#[entry] fn main() { let a: [u8; 3] = [0u8; 2]; }").contains("expected"));
+    assert!(
+        compile_err("#[entry] fn main() { var a = [0u8; 2]; let p = addr_of(a[0]); }")
+            .contains("needs `unsafe`")
+    );
+    assert!(
+        compile_err("extern fn f(p: *u8); #[entry] fn main() { var a = [0u8; 2]; let p = unsafe { addr_of(a[0]) }; f(p); }")
+            .contains("needs `unsafe`")
+    );
+    assert!(
+        compile_err("#[entry] fn main() { f() = 1; } fn f() -> u32 { return 1; }")
+            .contains("can only assign")
+    );
+}
+
+// Regression tests from the independent review of arrays and operators.
+
+#[test]
+fn addr_of_needs_a_var_place() {
+    assert!(
+        compile_err("#[entry] fn main() { let a = [0u8; 4]; let p = unsafe { addr_of(a[0]) }; }")
+            .contains("declared with `var`")
+    );
+}
+
+#[test]
+fn operators_are_type_checked() {
+    for op in ["/", "%", "<<", ">>", "+", "<"] {
+        let src = format!(
+            "#[entry] fn main() -> bool {{ let a = true; let b = true; return a {op} b; }}"
+        );
+        assert!(compile_err(&src).contains("cannot be used on"), "{op}");
+    }
+    let ptrs = "#[entry] fn main() -> bool { var a = [5u8; 2]; let p = unsafe { addr_of(a[0]) }; let q = unsafe { addr_of(a[1]) }; return p == q; }";
+    assert!(compile_err(ptrs).contains("cannot be used on"));
+    // Bools still support == and &.
+    assert_eq!(
+        ret_u32(
+            "#[entry] fn main() -> u32 { let a = true; if a == (a & true) { return 1; } return 0; }"
+        ),
+        1
+    );
+}
+
+#[test]
+fn volatile_extern_arguments_need_no_unsafe() {
+    compile("extern fn f(p: Volatile<u32>); #[entry] fn main() { let v = unsafe { Volatile<u32>::at(16) }; f(v); }").unwrap();
+}
+
+#[test]
+fn len_of_a_nested_row() {
+    assert_eq!(
+        ret_u32(
+            "#[entry] fn main() -> u32 { var g = [[1u8; 2]; 3]; return g[0].len() * 10 + g.len(); }"
+        ),
+        23
+    );
+}

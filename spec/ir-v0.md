@@ -66,7 +66,7 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 ## 4. Instructions
 
 ### Arithmetic and logic
-`add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6); a missing suffix is a parse error. `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext.T sext.T trunc.T fcvt bitcast`.
+`add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6); a missing suffix is a parse error. `div`/`rem` truncate toward zero and always trap on a zero divisor; `MIN / -1` follows the overflow mode. `shl`/`shr` have no suffix: a shift amount not less than the width traps, bits shifted out are dropped, and `shr` is arithmetic for signed types. `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext.T sext.T trunc.T fcvt bitcast`.
 
 `%x = const T literal` defines a constant. `inttoptr %a, ptr<...>` makes a pointer from an integer address (`unsafe` in source; in v0 every such address is a device address). `global.addr @g` gives a pointer to a global.
 

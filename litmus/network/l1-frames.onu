@@ -1,0 +1,61 @@
+// Network L1 (domains/network/VALUES.md) in surface syntax v0, written without
+// passing the buffer between functions, so it is the same for candidates A, B and C.
+// Frame: [u16 BE payload length][u8 type][payload], payload at most 64 bytes.
+
+#[cap(no_heap)] extern fn net_accept() -> i32;
+#[cap(no_heap)] extern fn net_recv(c: i32, buf: *u8, cap: u32) -> u32;
+#[cap(no_heap)] extern fn net_emit(c: i32, kind: u32, value: u32);
+#[cap(no_heap)] extern fn net_reject(c: i32);
+#[cap(no_heap)] extern fn net_close(c: i32);
+
+#[cap(no_heap)]
+fn serve(c: i32) {
+    var buf = [0u8; 67];
+    loop {
+        var got = 0u32;
+        while got < 3 {
+            let r = unsafe { net_recv(c, addr_of(buf[got]), 3 - got) };
+            if r == 0 { break; }
+            got = got + r;
+        }
+        if got == 0 { net_close(c); return; }
+        if got < 3 { net_reject(c); net_close(c); return; }
+
+        let len = (buf[0] as u32) << 8 | (buf[1] as u32);
+        let kind = buf[2] as u32;
+        if len > 64 { net_reject(c); net_close(c); return; }
+
+        got = 0;
+        while got < len {
+            let r = unsafe { net_recv(c, addr_of(buf[3 + got]), len - got) };
+            if r == 0 { break; }
+            got = got + r;
+        }
+        if got < len { net_reject(c); net_close(c); return; }
+
+        if kind == 1 {
+            var sum = 0u32;
+            var i = 0u32;
+            while i < len {
+                sum = sum + (buf[3 + i] as u32);
+                i = i + 1;
+            }
+            net_emit(c, 1, sum);
+        } else if kind == 2 {
+            net_emit(c, 2, len);
+        } else {
+            net_reject(c);
+            net_close(c);
+            return;
+        }
+    }
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    loop {
+        let c = net_accept();
+        if c == -1 { return; }
+        serve(c);
+    }
+}

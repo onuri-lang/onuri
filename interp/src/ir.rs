@@ -108,6 +108,10 @@ pub enum BinOp {
     And,
     Or,
     Xor,
+    Div,
+    Rem,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
