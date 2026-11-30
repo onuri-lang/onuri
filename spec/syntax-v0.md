@@ -130,6 +130,8 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
   - Item names stay global (no `m::f` paths); modules only mark the `rc` boundary.
   - `class` fields are plain values, arrays or other classes. A class object is created only by a literal in a `let`/`var` initializer, an assignment, a field initializer or a `return`; a call returning a class must be bound the same way (temporaries would leak a share).
   - Parameters of class type borrow the caller's share (no count change); `let b = a`, storing into a field and returning take one more share; scope end, reassignment and `return`/`break`/`continue` give shares back; at zero the object's class fields are released and the object is freed.
+  - Class arguments hold a share for the duration of the call. `inout` class parameters and class values in `extern` signatures are not allowed (objects are shared; pass the object and change its fields).
+  - Assignment order: in `a.b.c = rhs`, the object that receives the write (`a.b`) is chosen before `rhs` runs and is kept alive until the store. If `rhs` replaces `a.b`, the write goes to the replaced object and is not visible through `a.b` afterwards. (Defined and memory-safe; a likely surprise worth measuring in the pilot.)
   - `Weak<T>` is not implemented. Without `Option`, a class field must always hold an object, so cycles cannot be built in v0.
 
 ## 7. Lowering notes

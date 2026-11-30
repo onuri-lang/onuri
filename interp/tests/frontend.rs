@@ -1126,3 +1126,102 @@ fn c_rejects_rule_violations() {
     // Modules and classes are candidate C only.
     assert!(compile_err("mod m { #![memory(rc)] } #[entry] fn main() {}").contains("candidate C"));
 }
+
+// Regression tests from the independent review of candidate C.
+
+#[test]
+fn c_aliased_class_arguments_stay_alive() {
+    let src = format!(
+        "{RC}
+    fn alias(p: Pair, l: Leaf) -> u32 {{ p.a = Leaf {{ v: 9 }}; return l.v; }}
+    #[entry] fn main() -> u32 {{ let p = Pair {{ a: Leaf {{ v: 1 }}, b: Leaf {{ v: 2 }} }}; return alias(p, p.a); }}
+}}"
+    );
+    assert_eq!(run_c(&src), (1, 8));
+}
+
+#[test]
+fn c_call_on_the_right_of_a_field_assignment() {
+    let src = format!(
+        "{RC}
+    fn swapa(p: Pair) -> Leaf {{ p.a = Leaf {{ v: 9 }}; return Leaf {{ v: 3 }}; }}
+    #[entry] fn main() -> u32 {{ let p = Pair {{ a: Leaf {{ v: 1 }}, b: Leaf {{ v: 2 }} }}; p.a = swapa(p); return p.a.v; }}
+}}"
+    );
+    assert_eq!(run_c(&src), (3, 10));
+}
+
+#[test]
+fn c_nested_class_calls_must_be_bound() {
+    let e = |b: &str| err_c(&format!("{RC} #[entry] fn main() -> u32 {{ {b} }} }}"));
+    assert!(e("let x = keep(make(1u32)); return x.v;").contains("bind the result"));
+    assert!(
+        e("let p = Pair { a: keep(make(1u32)), b: make(2u32) }; return 0;")
+            .contains("bind the result")
+    );
+    // Bound step by step it is fine and frees everything.
+    let ok = format!(
+        "{RC} #[entry] fn main() -> u32 {{ let m = make(1u32); let x = keep(m); return x.v; }} }}"
+    );
+    assert_eq!(run_c(&ok), (1, 2));
+}
+
+#[test]
+fn c_arrays_of_classes_are_rejected() {
+    let e = |b: &str| err_c(&format!("{RC} #[entry] fn main() -> u32 {{ {b} }} }}"));
+    assert!(
+        e("var a = Leaf { v: 1 }; let arr = [a; 2]; return 0;").contains("arrays of class objects")
+    );
+    assert!(err_c("mod m { #![memory(rc)] class L { v: u32 } class Bag { xs: [L; 2] } } #[entry] fn main() {}").contains("arrays of class objects"));
+}
+
+#[test]
+fn c_class_values_stay_inside_rc_modules() {
+    let src = format!(
+        "{RC} }} fn outside() -> u32 {{ let x = make(1u32); return x.v; }} #[entry] fn main() {{}}"
+    );
+    assert!(err_c(&src).contains("only be used inside"));
+}
+
+#[test]
+fn c_assignment_target_object_stays_alive() {
+    let src = format!(
+        "{RC}
+    class Tri {{ p: Pair }}
+    fn g(t: Tri) -> Leaf {{ t.p = Pair {{ a: Leaf {{ v: 5 }}, b: Leaf {{ v: 6 }} }}; return Leaf {{ v: 3 }}; }}
+    fn h(t: Tri) -> u32 {{ t.p = Pair {{ a: Leaf {{ v: 5 }}, b: Leaf {{ v: 6 }} }}; return 7; }}
+    #[entry] fn main() -> u32 {{
+        let t = Tri {{ p: Pair {{ a: Leaf {{ v: 1 }}, b: Leaf {{ v: 2 }} }} }};
+        t.p.a = g(t);
+        t.p.a.v = h(t);
+        return t.p.a.v;
+    }}
+}}"
+    );
+    // The writes land in the replaced (held) objects, which are then freed; t.p.a is the newest Leaf{v:5}.
+    let (v, ops) = run_c(&src);
+    assert_eq!(v, 5);
+    // 11 objects: t, its Pair and 2 Leafs; g's Pair, 2 Leafs and Leaf{v:3}; h's Pair and 2 Leafs.
+    assert_eq!(ops, 22, "every allocation is freed exactly once");
+}
+
+#[test]
+fn c_inout_class_parameters_are_rejected() {
+    assert!(
+        err_c(&format!(
+            "{RC} fn setin(inout l: Leaf) {{ }} }} #[entry] fn main() {{}}"
+        ))
+        .contains("`inout` class parameters")
+    );
+}
+
+#[test]
+fn c_externs_cannot_take_class_objects() {
+    let e = err_c(
+        "mod m { #![memory(rc)] class L { v: u32 } extern fn f(l: L); } #[entry] fn main() {}",
+    );
+    assert!(
+        e.contains("extern parameters") || e.contains("only be used inside"),
+        "{e}"
+    );
+}

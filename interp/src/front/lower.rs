@@ -101,7 +101,13 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
                 }
             },
         },
-        TyExpr::Array(e, n) => Ty::Array(Box::new(ir_ty(e, line)?), *n),
+        TyExpr::Array(e, n) => {
+            let et = ir_ty(e, line)?;
+            if class_of(&et).is_some() {
+                return Err(err(line, "arrays of class objects are not supported in v0"));
+            }
+            Ty::Array(Box::new(et), *n)
+        }
         TyExpr::Ptr(space, inner) => Ty::Ptr {
             volatile: false,
             pointee: Box::new(ir_ty(inner, line)?),
@@ -239,6 +245,12 @@ fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
         }
         (Candidate::B | Candidate::C, t) => (t, p.mode, false),
     };
+    if mode == Mode::Inout && matches!(ir_ty(ty, line), Ok(t) if class_of(&t).is_some()) {
+        return Err(err(
+            line,
+            "`inout` class parameters are not supported in v0; class objects are shared, so pass the object and change its fields",
+        ));
+    }
     let p = &Param {
         name: p.name.clone(),
         ty: ty.clone(),
@@ -744,6 +756,12 @@ impl Fx<'_> {
                         format!("calling `{name}` passes a raw pointer and needs `unsafe`"),
                     ));
                 }
+                // Only this call's own result may be bound by the caller; class results of calls in
+                // its arguments would be temporaries.
+                let outer_ctx = std::mem::replace(&mut self.class_ctx, false);
+                // Candidate C: class arguments hold a share for the duration of the call, so the
+                // callee cannot free an object the caller passed (e.g. through an aliased field).
+                let mut held: Vec<(String, String)> = Vec::new();
                 let mut vals = Vec::new();
                 // (root variable, passed as inout) for every argument passed by place.
                 let mut places: Vec<(String, bool)> = Vec::new();
@@ -797,7 +815,12 @@ impl Fx<'_> {
                             self.reading_ref = ps.by_ref && self.is_ref(inner);
                             let r = self.typed(inner, t);
                             self.reading_ref = false;
-                            vals.push(r?.0);
+                            let v = r?.0;
+                            if let Some(cn) = class_of(t) {
+                                self.inc(&v, a.line);
+                                held.push((v.clone(), cn));
+                            }
+                            vals.push(v);
                             if ps.by_ref {
                                 places.extend(root(inner).map(|r| (r.to_string(), false)));
                             }
@@ -852,7 +875,7 @@ impl Fx<'_> {
                         ));
                     }
                 }
-                if class_of(&ret).is_some() && !self.class_ctx {
+                if class_of(&ret).is_some() && !outer_ctx {
                     return Err(err(
                         line,
                         format!("`{name}` returns a class object; bind the result with `let`"),
@@ -863,12 +886,16 @@ impl Fx<'_> {
                 } else {
                     Op::Call(format!("@{name}"), vals)
                 };
-                if ret == Ty::Unit {
+                let result = if ret == Ty::Unit {
                     self.emit_void(op, line);
-                    (None, Ty::Unit)
+                    None
                 } else {
-                    (Some(self.emit(op, line)), ret)
+                    Some(self.emit(op, line))
+                };
+                for (p, cn) in held {
+                    self.release(p, &cn, line);
                 }
+                (result, if ret == Ty::Unit { Ty::Unit } else { ret })
             }
             ExprKind::Method(recv, m, args) => self.method(recv, m, args, line)?,
             ExprKind::Static(TyExpr::Generic(g, inner), f, args)
@@ -1130,6 +1157,15 @@ impl Fx<'_> {
         Ok((first, *et, len, m))
     }
 
+    /// Candidate C: the innermost class object a place lies in (`t.p` for `t.p.a` or `t.p.xs[i]`).
+    fn class_holder<'e>(&self, place: &'e Expr) -> Option<&'e Expr> {
+        match &place.kind {
+            ExprKind::Field(b, _) if self.class_type_of(b).is_some() => Some(b),
+            ExprKind::Field(b, _) | ExprKind::Index(b, _) => self.class_holder(b),
+            _ => None,
+        }
+    }
+
     /// Candidate C: the class an expression evaluates to, if any (without emitting code).
     fn class_type_of(&self, e: &Expr) -> Option<String> {
         match &e.kind {
@@ -1152,6 +1188,12 @@ impl Fx<'_> {
     /// holds one share (a new object or a call result); a borrowed one does not.
     fn class_value(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
         let line = e.line;
+        if !IN_RC.with(|c| c.get()) {
+            return Err(err(
+                line,
+                "class objects can only be used inside a `#![memory(rc)]` module",
+            ));
+        }
         match &e.kind {
             ExprKind::StructLit(n, inits) if class(n).is_some() => {
                 let info = class(n).unwrap();
@@ -1221,8 +1263,19 @@ impl Fx<'_> {
     /// Candidate C: replace the share stored at `at`: take the new share first, then release the old
     /// one (so `a = a` is safe).
     fn assign_class(&mut self, at: &str, cname: &str, value: &Expr, line: usize) -> R<()> {
+        // Evaluate the new value first: a call on the right may itself change what `at` holds.
+        let (q, t, owned) = self.class_value(value)?;
+        if class_of(&t).as_deref() != Some(cname) {
+            return Err(err(
+                value.line,
+                format!("expected class `{cname}`, found {t:?}"),
+            ));
+        }
+        if !owned {
+            self.inc(&q, line);
+        }
         let old = self.emit(Op::Load(at.to_string()), line);
-        self.assign_new_class(at, cname, value)?;
+        self.emit_void(Op::Store(at.to_string(), q), line);
         self.release(old, cname, line);
         Ok(())
     }
@@ -1898,6 +1951,12 @@ impl Fx<'_> {
                         };
                     }
                     let (v, et) = self.value(scalar, want_elem.as_ref())?;
+                    if class_of(&et).is_some() {
+                        return Err(err(
+                            *line,
+                            "arrays of class objects are not supported in v0",
+                        ));
+                    }
                     let at = dims
                         .iter()
                         .rev()
@@ -1943,6 +2002,16 @@ impl Fx<'_> {
                 value,
                 line,
             } => {
+                // Candidate C: hold a share of the class object that contains the target, so a call
+                // on the right cannot free it between computing the address and storing.
+                let holder = match self.class_holder(place) {
+                    Some(obj) => {
+                        let (h, ht, _) = self.class_value(obj)?;
+                        self.inc(&h, *line);
+                        Some((h, class_of(&ht).unwrap()))
+                    }
+                    None => None,
+                };
                 let (p, t, m) = self.place(place)?;
                 if !m {
                     return Err(err(
@@ -1955,6 +2024,9 @@ impl Fx<'_> {
                 } else {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(p, v), *line);
+                }
+                if let Some((h, cn)) = holder {
+                    self.release(h, &cn, *line);
                 }
             }
             Stmt::Assign {
@@ -2481,7 +2553,11 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     .iter()
                     .map(|p| ir_ty(&p.ty, *line))
                     .collect::<R<_>>()?;
-                if ps.iter().any(|t| matches!(t, Ty::Struct(..))) {
+                if ps
+                    .iter()
+                    .any(|t| matches!(t, Ty::Struct(..)) || class_of(t).is_some())
+                    || matches!(ir_ty(ret, *line), Ok(t) if class_of(&t).is_some())
+                {
                     return Err(err(
                         *line,
                         "extern parameters are plain values or raw pointers",
