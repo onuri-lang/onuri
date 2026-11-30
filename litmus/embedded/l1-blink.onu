@@ -1,0 +1,24 @@
+// Embedded L1 (domains/embedded/VALUES.md) in surface syntax v0.
+// No references are involved, so this source is the same for candidates A, B and C.
+
+#[cap(no_heap)]
+extern fn timer_start(period_ms: u32, irq: u32);
+#[cap(no_heap)]
+extern fn wfi();
+
+global flag: Atomic<bool> = false;
+
+#[cap(no_heap)] #[handler(interrupt(1))]
+fn on_tick() {
+    flag.store(!flag.load());
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    let led = unsafe { Volatile<u32>::at(0x40020014) };
+    timer_start(500, 1);
+    loop {
+        wfi();
+        led.write(flag.load() as u32);
+    }
+}

@@ -1,0 +1,619 @@
+//! Parser for surface syntax v0 (spec/syntax-v0.md). Produces the AST below.
+
+use super::lex::{Tok, Token};
+use crate::Diag;
+use crate::ir::Attrs;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TyExpr {
+    /// `u32`, `bool`, `Conn`
+    Named(String),
+    /// `Atomic<bool>`, `Volatile<u32>`
+    Generic(String, Box<TyExpr>),
+    Array(Box<TyExpr>, u64),
+    Unit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Let,
+    Inout,
+    Sink,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub ty: TyExpr,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: TyExpr,
+    pub attrs: Attrs,
+    pub body: Vec<Stmt>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Fn(FnDecl),
+    Extern {
+        name: String,
+        params: Vec<Param>,
+        ret: TyExpr,
+        attrs: Attrs,
+        line: usize,
+    },
+    Global {
+        name: String,
+        mutable: bool,
+        ty: TyExpr,
+        init: Expr,
+        line: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Let {
+        mutable: bool,
+        name: String,
+        ty: Option<TyExpr>,
+        init: Expr,
+        line: usize,
+    },
+    Assign {
+        target: String,
+        value: Expr,
+        line: usize,
+    },
+    Expr(Expr),
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        els: Vec<Stmt>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    Loop(Vec<Stmt>),
+    Break(usize),
+    Continue(usize),
+    Return(Option<Expr>, usize),
+    Critical(Vec<Stmt>),
+    Unsafe(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Int(i128, Option<String>),
+    Bool(bool),
+    Var(String),
+    Bin(&'static str, Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Neg(Box<Expr>),
+    Call(String, Vec<Expr>),
+    /// `recv.name(args)`
+    Method(Box<Expr>, String, Vec<Expr>),
+    /// `Volatile<u32>::at(args)`
+    Static(TyExpr, String, Vec<Expr>),
+    Cast(Box<Expr>, TyExpr),
+    /// `unsafe { stmts; expr }`
+    UnsafeBlock(Vec<Stmt>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub line: usize,
+}
+
+const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "Arc", "Weak"];
+
+struct P {
+    toks: Vec<Token>,
+    pos: usize,
+}
+
+type R<T> = Result<T, Diag>;
+
+impl P {
+    fn peek(&self) -> &Tok {
+        &self.toks[self.pos].tok
+    }
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.pos + n).min(self.toks.len() - 1)].tok
+    }
+    fn line(&self) -> usize {
+        self.toks[self.pos].line
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.toks[self.pos].tok.clone();
+        if self.pos < self.toks.len() - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+    fn err(&self, msg: impl Into<String>) -> Diag {
+        Diag::new("parse", self.line(), msg)
+    }
+    fn is(&self, p: &str) -> bool {
+        matches!(self.peek(), Tok::Punct(x) if *x == p)
+    }
+    fn is_kw(&self, k: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(x) if x == k)
+    }
+    fn eat(&mut self, p: &str) -> bool {
+        if self.is(p) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+    fn eat_kw(&mut self, k: &str) -> bool {
+        if self.is_kw(k) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, p: &str) -> R<()> {
+        // `>>` closes two generic lists at once.
+        if p == ">" && self.is(">>") {
+            self.toks[self.pos].tok = Tok::Punct(">");
+            return Ok(());
+        }
+        if self.eat(p) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected `{p}`, found {:?}", self.peek())))
+        }
+    }
+    fn ident(&mut self) -> R<String> {
+        match self.next() {
+            Tok::Ident(s) => Ok(s),
+            t => Err(Diag::new(
+                "parse",
+                self.toks[self.pos.saturating_sub(1)].line,
+                format!("expected a name, found {t:?}"),
+            )),
+        }
+    }
+    fn int(&mut self) -> R<i128> {
+        match self.next() {
+            Tok::Int(v, None) => Ok(v),
+            t => Err(self.err(format!("expected a number, found {t:?}"))),
+        }
+    }
+
+    fn ty(&mut self) -> R<TyExpr> {
+        if self.eat("[") {
+            let t = self.ty()?;
+            self.expect(";")?;
+            let n = self.int()? as u64;
+            self.expect("]")?;
+            return Ok(TyExpr::Array(Box::new(t), n));
+        }
+        if self.eat("(") {
+            self.expect(")")?;
+            return Ok(TyExpr::Unit);
+        }
+        let name = self.ident()?;
+        if GENERIC_TYPES.contains(&name.as_str()) {
+            self.expect("<")?;
+            let inner = self.ty()?;
+            self.expect(">")?;
+            return Ok(TyExpr::Generic(name, Box::new(inner)));
+        }
+        Ok(TyExpr::Named(name))
+    }
+
+    fn attrs(&mut self, a: &mut Attrs) -> R<()> {
+        while self.eat("#[") {
+            let name = self.ident()?;
+            if name != "entry" {
+                self.expect("(")?;
+            }
+            match name.as_str() {
+                "entry" => a.entry = true,
+                "cap" => {
+                    match self.ident()?.as_str() {
+                        "no_heap" => a.no_heap = true,
+                        "gpu" => a.gpu = true,
+                        c => return Err(self.err(format!("unknown capability `{c}`"))),
+                    }
+                    self.expect(")")?;
+                }
+                "bound" => {
+                    a.bound = Some(self.int()? as u32);
+                    self.expect(")")?;
+                }
+                "handler" => {
+                    let kind = self.ident()?;
+                    if kind != "interrupt" {
+                        return Err(self.err(format!(
+                            "handler `{kind}` is not supported by the v0 frontend yet"
+                        )));
+                    }
+                    self.expect("(")?;
+                    a.interrupt = Some(self.int()? as u32);
+                    self.expect(")")?;
+                    self.expect(")")?;
+                }
+                other => return Err(self.err(format!("unknown attribute `{other}`"))),
+            }
+            self.expect("]")?;
+        }
+        Ok(())
+    }
+
+    fn params(&mut self) -> R<Vec<Param>> {
+        self.expect("(")?;
+        let mut ps = Vec::new();
+        while !self.eat(")") {
+            let mode = if self.eat_kw("inout") {
+                Mode::Inout
+            } else if self.eat_kw("sink") {
+                Mode::Sink
+            } else {
+                Mode::Let
+            };
+            let name = self.ident()?;
+            self.expect(":")?;
+            ps.push(Param {
+                name,
+                ty: self.ty()?,
+                mode,
+            });
+            if !self.is(")") {
+                self.expect(",")?;
+            }
+        }
+        Ok(ps)
+    }
+
+    fn ret(&mut self) -> R<TyExpr> {
+        if self.eat("->") {
+            self.ty()
+        } else {
+            Ok(TyExpr::Unit)
+        }
+    }
+
+    fn item(&mut self) -> R<Item> {
+        let mut attrs = Attrs::default();
+        self.attrs(&mut attrs)?;
+        let line = self.line();
+        if self.eat_kw("extern") {
+            if !self.eat_kw("fn") {
+                return Err(self.err("expected `fn` after `extern`"));
+            }
+            let name = self.ident()?;
+            let params = self.params()?;
+            let ret = self.ret()?;
+            self.expect(";")?;
+            return Ok(Item::Extern {
+                name,
+                params,
+                ret,
+                attrs,
+                line,
+            });
+        }
+        if self.eat_kw("global") {
+            let mutable = self.eat_kw("var");
+            let name = self.ident()?;
+            self.expect(":")?;
+            let ty = self.ty()?;
+            self.expect("=")?;
+            let init = self.expr(0)?;
+            self.expect(";")?;
+            return Ok(Item::Global {
+                name,
+                mutable,
+                ty,
+                init,
+                line,
+            });
+        }
+        if self.eat_kw("fn") {
+            let name = self.ident()?;
+            let params = self.params()?;
+            let ret = self.ret()?;
+            let body = self.block()?;
+            return Ok(Item::Fn(FnDecl {
+                name,
+                params,
+                ret,
+                attrs,
+                body,
+                line,
+            }));
+        }
+        Err(self.err(format!(
+            "expected `fn`, `extern` or `global`, found {:?}",
+            self.peek()
+        )))
+    }
+
+    fn block(&mut self) -> R<Vec<Stmt>> {
+        self.expect("{")?;
+        let mut out = Vec::new();
+        while !self.eat("}") {
+            if matches!(self.peek(), Tok::Eof) {
+                return Err(self.err("unclosed `{`"));
+            }
+            out.push(self.stmt()?);
+        }
+        Ok(out)
+    }
+
+    fn stmt(&mut self) -> R<Stmt> {
+        let line = self.line();
+        if self.is_kw("let") || self.is_kw("var") {
+            let mutable = matches!(self.next(), Tok::Ident(k) if k == "var");
+            let name = self.ident()?;
+            let ty = if self.eat(":") {
+                Some(self.ty()?)
+            } else {
+                None
+            };
+            self.expect("=")?;
+            let init = self.expr(0)?;
+            self.expect(";")?;
+            return Ok(Stmt::Let {
+                mutable,
+                name,
+                ty,
+                init,
+                line,
+            });
+        }
+        if self.eat_kw("if") {
+            return self.if_rest();
+        }
+        if self.eat_kw("while") {
+            let cond = self.expr(0)?;
+            return Ok(Stmt::While {
+                cond,
+                body: self.block()?,
+            });
+        }
+        if self.eat_kw("loop") {
+            return Ok(Stmt::Loop(self.block()?));
+        }
+        if self.eat_kw("critical") {
+            return Ok(Stmt::Critical(self.block()?));
+        }
+        if self.is_kw("unsafe") && matches!(self.peek_at(1), Tok::Punct("{")) {
+            self.next();
+            return Ok(Stmt::Unsafe(self.block()?));
+        }
+        if self.eat_kw("break") {
+            self.expect(";")?;
+            return Ok(Stmt::Break(line));
+        }
+        if self.eat_kw("continue") {
+            self.expect(";")?;
+            return Ok(Stmt::Continue(line));
+        }
+        if self.eat_kw("return") {
+            let v = if self.is(";") {
+                None
+            } else {
+                Some(self.expr(0)?)
+            };
+            self.expect(";")?;
+            return Ok(Stmt::Return(v, line));
+        }
+        if let (Tok::Ident(name), Tok::Punct("=")) = (self.peek().clone(), self.peek_at(1).clone())
+        {
+            self.next();
+            self.next();
+            let value = self.expr(0)?;
+            self.expect(";")?;
+            return Ok(Stmt::Assign {
+                target: name,
+                value,
+                line,
+            });
+        }
+        let e = self.expr(0)?;
+        self.expect(";")?;
+        Ok(Stmt::Expr(e))
+    }
+
+    fn if_rest(&mut self) -> R<Stmt> {
+        let cond = self.expr(0)?;
+        let then = self.block()?;
+        let els = if self.eat_kw("else") {
+            if self.eat_kw("if") {
+                vec![self.if_rest()?]
+            } else {
+                self.block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt::If { cond, then, els })
+    }
+
+    fn expr(&mut self, min: u8) -> R<Expr> {
+        let mut lhs = self.unary()?;
+        loop {
+            let line = self.line();
+            if self.is_kw("as") && 10 >= min {
+                self.next();
+                let t = self.ty()?;
+                lhs = Expr {
+                    kind: ExprKind::Cast(Box::new(lhs), t),
+                    line,
+                };
+                continue;
+            }
+            let Tok::Punct(op) = *self.peek() else { break };
+            let prec = match op {
+                "||" => 1,
+                "&&" => 2,
+                "==" | "!=" | "<" | "<=" | ">" | ">=" => 3,
+                "|" => 4,
+                "^" => 5,
+                "&" => 6,
+                "<<" | ">>" => 7,
+                "+" | "-" | "+%" | "-%" => 8,
+                "*" | "/" | "%" | "*%" => 9,
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            self.next();
+            let rhs = self.expr(prec + 1)?;
+            lhs = Expr {
+                kind: ExprKind::Bin(op, Box::new(lhs), Box::new(rhs)),
+                line,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> R<Expr> {
+        let line = self.line();
+        if self.eat("!") {
+            return Ok(Expr {
+                kind: ExprKind::Not(Box::new(self.unary()?)),
+                line,
+            });
+        }
+        if self.eat("-") {
+            return Ok(Expr {
+                kind: ExprKind::Neg(Box::new(self.unary()?)),
+                line,
+            });
+        }
+        let mut e = self.primary()?;
+        while self.is(".") {
+            self.next();
+            let name = self.ident()?;
+            let args = self.args()?;
+            e = Expr {
+                kind: ExprKind::Method(Box::new(e), name, args),
+                line,
+            };
+        }
+        Ok(e)
+    }
+
+    fn args(&mut self) -> R<Vec<Expr>> {
+        self.expect("(")?;
+        let mut out = Vec::new();
+        while !self.eat(")") {
+            out.push(self.expr(0)?);
+            if !self.is(")") {
+                self.expect(",")?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn primary(&mut self) -> R<Expr> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::Int(v, s) => {
+                self.next();
+                Ok(Expr {
+                    kind: ExprKind::Int(v, s),
+                    line,
+                })
+            }
+            Tok::Punct("(") => {
+                self.next();
+                let e = self.expr(0)?;
+                self.expect(")")?;
+                Ok(e)
+            }
+            Tok::Ident(name) => {
+                if name == "unsafe" {
+                    self.next();
+                    self.expect("{")?;
+                    let mut stmts = Vec::new();
+                    loop {
+                        if self.eat("}") {
+                            return Err(self.err(
+                                "`unsafe { … }` used as a value must end with an expression",
+                            ));
+                        }
+                        let save = self.pos;
+                        let e = self.expr(0);
+                        if let Ok(e) = e
+                            && self.eat("}")
+                        {
+                            return Ok(Expr {
+                                kind: ExprKind::UnsafeBlock(stmts, Box::new(e)),
+                                line,
+                            });
+                        }
+                        self.pos = save;
+                        stmts.push(self.stmt()?);
+                    }
+                }
+                self.next();
+                match name.as_str() {
+                    "true" => {
+                        return Ok(Expr {
+                            kind: ExprKind::Bool(true),
+                            line,
+                        });
+                    }
+                    "false" => {
+                        return Ok(Expr {
+                            kind: ExprKind::Bool(false),
+                            line,
+                        });
+                    }
+                    _ => {}
+                }
+                if GENERIC_TYPES.contains(&name.as_str()) && self.is("<") {
+                    self.expect("<")?;
+                    let inner = self.ty()?;
+                    self.expect(">")?;
+                    self.expect("::")?;
+                    let f = self.ident()?;
+                    let args = self.args()?;
+                    return Ok(Expr {
+                        kind: ExprKind::Static(TyExpr::Generic(name, Box::new(inner)), f, args),
+                        line,
+                    });
+                }
+                if self.is("(") {
+                    let args = self.args()?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call(name, args),
+                        line,
+                    });
+                }
+                Ok(Expr {
+                    kind: ExprKind::Var(name),
+                    line,
+                })
+            }
+            t => Err(self.err(format!("expected an expression, found {t:?}"))),
+        }
+    }
+}
+
+pub fn parse(toks: Vec<Token>) -> R<Vec<Item>> {
+    let mut p = P { toks, pos: 0 };
+    let mut items = Vec::new();
+    while !matches!(p.peek(), Tok::Eof) {
+        items.push(p.item()?);
+    }
+    Ok(items)
+}

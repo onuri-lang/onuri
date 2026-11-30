@@ -1,0 +1,701 @@
+//! Lowering from the surface AST to IR v0 (spec/syntax-v0.md section 7).
+//!
+//! `let` bindings become SSA values; `var` bindings get a stack slot (load/store),
+//! so control flow needs no phi nodes.
+
+use std::collections::HashMap;
+
+use super::parse::*;
+use crate::Diag;
+use crate::ir::{self, BinOp, CmpOp, Inst, Op, Overflow, Space, Term, Ty};
+
+type R<T> = Result<T, Diag>;
+
+fn err(line: usize, msg: impl Into<String>) -> Diag {
+    Diag::new("type", line, msg)
+}
+
+pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
+    Ok(match t {
+        TyExpr::Unit => Ty::Unit,
+        TyExpr::Named(n) => crate::parse::ty(n, line).map_err(|_| {
+            err(
+                line,
+                format!("type `{n}` is not supported by the v0 frontend yet"),
+            )
+        })?,
+        TyExpr::Array(e, n) => Ty::Array(Box::new(ir_ty(e, line)?), *n),
+        TyExpr::Generic(g, inner) if g == "Volatile" => Ty::Ptr {
+            volatile: true,
+            pointee: Box::new(ir_ty(inner, line)?),
+            space: Space::Private,
+        },
+        TyExpr::Generic(g, _) => {
+            return Err(err(
+                line,
+                format!("`{g}<…>` is not supported here by the v0 frontend yet"),
+            ));
+        }
+    })
+}
+
+struct Sig {
+    params: Vec<Ty>,
+    ret: Ty,
+    ext: bool,
+}
+
+#[derive(Clone)]
+enum Binding {
+    Value(String, Ty),
+    Slot(String, Ty),
+}
+
+struct GlobalInfo {
+    atomic: bool,
+    mutable: bool,
+    ty: Ty,
+}
+
+struct Fx<'a> {
+    sigs: &'a HashMap<String, Sig>,
+    globals: &'a HashMap<String, GlobalInfo>,
+    blocks: Vec<ir::Block>,
+    label: String,
+    insts: Vec<Inst>,
+    n: usize,
+    scopes: Vec<HashMap<String, Binding>>,
+    loops: Vec<(String, String)>,
+    ret: Ty,
+    unsafe_depth: usize,
+}
+
+impl Fx<'_> {
+    fn fresh(&mut self, p: &str) -> String {
+        self.n += 1;
+        format!("{p}{}", self.n)
+    }
+    fn emit(&mut self, op: Op, line: usize) -> String {
+        let d = self.fresh("%t");
+        self.insts.push(Inst {
+            dest: Some(d.clone()),
+            op,
+            line,
+        });
+        d
+    }
+    fn emit_void(&mut self, op: Op, line: usize) {
+        self.insts.push(Inst {
+            dest: None,
+            op,
+            line,
+        });
+    }
+    fn new_label(&mut self) -> String {
+        self.fresh("b")
+    }
+    fn finish(&mut self, term: Term, line: usize, next: String) {
+        let insts = std::mem::take(&mut self.insts);
+        let label = std::mem::replace(&mut self.label, next);
+        self.blocks.push(ir::Block {
+            label,
+            params: Vec::new(),
+            insts,
+            term,
+            term_line: line,
+        });
+    }
+    fn lookup(&self, name: &str) -> Option<Binding> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+    }
+    fn bind(&mut self, name: &str, b: Binding) {
+        self.scopes.last_mut().unwrap().insert(name.to_string(), b);
+    }
+    fn konst(&mut self, ty: Ty, v: i128, line: usize) -> String {
+        self.emit(Op::Const(ty, ir::Lit::Int(v)), line)
+    }
+
+    /// Lower an expression. Returns its value (None for unit) and type.
+    fn expr(&mut self, e: &Expr, want: Option<&Ty>) -> R<(Option<String>, Ty)> {
+        let line = e.line;
+        Ok(match &e.kind {
+            ExprKind::Int(v, suffix) => {
+                let ty = match (suffix, want) {
+                    (Some(s), _) => crate::parse::ty(s, line)
+                        .map_err(|_| err(line, format!("bad suffix `{s}`")))?,
+                    (None, Some(t @ Ty::Int { .. })) => t.clone(),
+                    _ => Ty::Int {
+                        signed: true,
+                        bits: 32,
+                    },
+                };
+                let Ty::Int { signed, bits } = ty else {
+                    return Err(err(line, "integer literal needs an integer type"));
+                };
+                let ok = if signed {
+                    *v >= -(1i128 << (bits - 1)) && *v < (1i128 << (bits - 1))
+                } else {
+                    *v >= 0 && *v < (1i128 << bits)
+                };
+                if !ok {
+                    return Err(err(
+                        line,
+                        format!(
+                            "{v} does not fit in {}{bits}",
+                            if signed { "i" } else { "u" }
+                        ),
+                    ));
+                }
+                (Some(self.konst(ty.clone(), *v, line)), ty)
+            }
+            ExprKind::Bool(b) => (
+                Some(self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(*b)), line)),
+                Ty::Bool,
+            ),
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(Binding::Value(v, t)) => (Some(v), t),
+                Some(Binding::Slot(s, t)) => (Some(self.emit(Op::Load(s), line)), t),
+                None => {
+                    let g = self
+                        .globals
+                        .get(n)
+                        .ok_or_else(|| err(line, format!("unknown name `{n}`")))?;
+                    if g.atomic {
+                        return Err(err(
+                            line,
+                            format!("`{n}` is atomic; read it with `{n}.load()`"),
+                        ));
+                    }
+                    let ty = g.ty.clone();
+                    let p = self.emit(Op::GlobalAddr(format!("@{n}")), line);
+                    (Some(self.emit(Op::Load(p), line)), ty)
+                }
+            },
+            ExprKind::Not(a) => {
+                let (v, t) = self.value(a, want)?;
+                (Some(self.emit(Op::Not(v), line)), t)
+            }
+            ExprKind::Neg(a) => {
+                let (v, t) = self.value(a, want)?;
+                if !matches!(t, Ty::Int { signed: true, .. }) {
+                    return Err(err(line, "negation needs a signed integer"));
+                }
+                let z = self.konst(t.clone(), 0, line);
+                (
+                    Some(self.emit(Op::Bin(BinOp::Sub, Some(Overflow::Trap), z, v), line)),
+                    t,
+                )
+            }
+            ExprKind::Bin(op @ ("&&" | "||"), a, b) => {
+                let slot = self.emit(Op::StackAlloc(Ty::Bool), line);
+                let (av, _) = self.typed(a, &Ty::Bool)?;
+                self.emit_void(Op::Store(slot.clone(), av.clone()), line);
+                let (rhs, end) = (self.new_label(), self.new_label());
+                let term = if *op == "&&" {
+                    Term::CondBr(av, (rhs.clone(), vec![]), (end.clone(), vec![]))
+                } else {
+                    Term::CondBr(av, (end.clone(), vec![]), (rhs.clone(), vec![]))
+                };
+                self.finish(term, line, rhs);
+                let (bv, _) = self.typed(b, &Ty::Bool)?;
+                self.emit_void(Op::Store(slot.clone(), bv), line);
+                self.finish(Term::Br(end.clone(), vec![]), line, end);
+                (Some(self.emit(Op::Load(slot), line)), Ty::Bool)
+            }
+            ExprKind::Bin(op, a, b) => {
+                // An unsuffixed literal on the left takes its type from the right.
+                let lit_left = matches!(a.kind, ExprKind::Int(_, None))
+                    && !matches!(b.kind, ExprKind::Int(_, None));
+                let (av, bv, t) = if lit_left {
+                    let (bv, t) = self.value(b, want)?;
+                    let (av, _) = self.typed(a, &t)?;
+                    (av, bv, t)
+                } else {
+                    let (av, t) = self.value(a, if is_cmp(op) { None } else { want })?;
+                    let (bv, _) = self.typed(b, &t)?;
+                    (av, bv, t)
+                };
+                let arith = |b: BinOp, o: Overflow| Op::Bin(b, Some(o), av.clone(), bv.clone());
+                let (op_ir, rt) = match *op {
+                    "+" => (arith(BinOp::Add, Overflow::Trap), t.clone()),
+                    "-" => (arith(BinOp::Sub, Overflow::Trap), t.clone()),
+                    "*" => (arith(BinOp::Mul, Overflow::Trap), t.clone()),
+                    "+%" => (arith(BinOp::Add, Overflow::Wrap), t.clone()),
+                    "-%" => (arith(BinOp::Sub, Overflow::Wrap), t.clone()),
+                    "*%" => (arith(BinOp::Mul, Overflow::Wrap), t.clone()),
+                    "&" => (Op::Bin(BinOp::And, None, av, bv), t.clone()),
+                    "|" => (Op::Bin(BinOp::Or, None, av, bv), t.clone()),
+                    "^" => (Op::Bin(BinOp::Xor, None, av, bv), t.clone()),
+                    "==" => (Op::Cmp(CmpOp::Eq, av, bv), Ty::Bool),
+                    "!=" => (Op::Cmp(CmpOp::Ne, av, bv), Ty::Bool),
+                    "<" => (Op::Cmp(CmpOp::Lt, av, bv), Ty::Bool),
+                    "<=" => (Op::Cmp(CmpOp::Le, av, bv), Ty::Bool),
+                    ">" => (Op::Cmp(CmpOp::Gt, av, bv), Ty::Bool),
+                    ">=" => (Op::Cmp(CmpOp::Ge, av, bv), Ty::Bool),
+                    other => {
+                        return Err(err(
+                            line,
+                            format!("operator `{other}` is not supported by the v0 frontend yet"),
+                        ));
+                    }
+                };
+                if matches!(op_ir, Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, ..))
+                    && !matches!(t, Ty::Int { .. })
+                {
+                    return Err(err(line, format!("`{op}` needs integers")));
+                }
+                (Some(self.emit(op_ir, line)), rt)
+            }
+            ExprKind::Call(name, args) => {
+                let sig = self
+                    .sigs
+                    .get(name)
+                    .ok_or_else(|| err(line, format!("unknown function `{name}`")))?;
+                if sig.params.len() != args.len() {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{name}` takes {} argument(s), got {}",
+                            sig.params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                let (ptys, ret, ext) = (sig.params.clone(), sig.ret.clone(), sig.ext);
+                let mut vals = Vec::new();
+                for (a, t) in args.iter().zip(&ptys) {
+                    vals.push(self.typed(a, t)?.0);
+                }
+                let op = if ext {
+                    Op::CallExtern(format!("@{name}"), vals)
+                } else {
+                    Op::Call(format!("@{name}"), vals)
+                };
+                if ret == Ty::Unit {
+                    self.emit_void(op, line);
+                    (None, Ty::Unit)
+                } else {
+                    (Some(self.emit(op, line)), ret)
+                }
+            }
+            ExprKind::Method(recv, m, args) => self.method(recv, m, args, line)?,
+            ExprKind::Static(TyExpr::Generic(g, inner), f, args)
+                if g == "Volatile" && f == "at" =>
+            {
+                if self.unsafe_depth == 0 {
+                    return Err(err(line, "`Volatile::at` needs `unsafe`"));
+                }
+                let [a] = args.as_slice() else {
+                    return Err(err(line, "`Volatile::at` takes one address"));
+                };
+                let (addr, _) = self.typed(
+                    a,
+                    &Ty::Int {
+                        signed: false,
+                        bits: 64,
+                    },
+                )?;
+                let pt = Ty::Ptr {
+                    volatile: true,
+                    pointee: Box::new(ir_ty(inner, line)?),
+                    space: Space::Private,
+                };
+                (Some(self.emit(Op::IntToPtr(addr, pt.clone()), line)), pt)
+            }
+            ExprKind::Static(t, f, _) => {
+                return Err(err(
+                    line,
+                    format!("`{t:?}::{f}` is not supported by the v0 frontend yet"),
+                ));
+            }
+            ExprKind::Cast(a, t) => {
+                let to = ir_ty(t, line)?;
+                let Ty::Int { bits: tb, .. } = to else {
+                    return Err(err(line, "`as` converts only to integer types in v0"));
+                };
+                if let ExprKind::Int(_, None) = a.kind {
+                    return self.expr(a, Some(&to));
+                }
+                let (v, from) = self.value(a, None)?;
+                let op = match from {
+                    Ty::Bool => Op::Zext(to.clone(), v),
+                    Ty::Int { signed, bits } if bits < tb && signed => Op::Sext(to.clone(), v),
+                    Ty::Int { bits, .. } if bits < tb => Op::Zext(to.clone(), v),
+                    Ty::Int { bits, .. } if bits > tb => Op::Trunc(to.clone(), v),
+                    Ty::Int { .. } => Op::Zext(to.clone(), v),
+                    other => return Err(err(line, format!("cannot cast {other:?} with `as`"))),
+                };
+                (Some(self.emit(op, line)), to)
+            }
+            ExprKind::UnsafeBlock(stmts, e) => {
+                self.unsafe_depth += 1;
+                self.scopes.push(HashMap::new());
+                self.stmts(stmts)?;
+                let r = self.expr(e, want);
+                self.scopes.pop();
+                self.unsafe_depth -= 1;
+                r?
+            }
+        })
+    }
+
+    fn method(
+        &mut self,
+        recv: &Expr,
+        m: &str,
+        args: &[Expr],
+        line: usize,
+    ) -> R<(Option<String>, Ty)> {
+        if let ExprKind::Var(n) = &recv.kind
+            && self.lookup(n).is_none()
+            && let Some(g) = self.globals.get(n).filter(|g| g.atomic)
+        {
+            let ty = g.ty.clone();
+            let p = self.emit(Op::GlobalAddr(format!("@{n}")), line);
+            return match (m, args) {
+                ("load", []) => Ok((Some(self.emit(Op::AtomicLoad(p), line)), ty)),
+                ("store", [v]) => {
+                    let (v, _) = self.typed(v, &ty)?;
+                    self.emit_void(Op::AtomicStore(p, v), line);
+                    Ok((None, Ty::Unit))
+                }
+                _ => Err(err(
+                    line,
+                    format!("atomic `{n}` has `load()` and `store(v)`, not `{m}`"),
+                )),
+            };
+        }
+        let (p, t) = self.value(recv, None)?;
+        match (&t, m, args) {
+            (
+                Ty::Ptr {
+                    volatile: true,
+                    pointee,
+                    ..
+                },
+                "read",
+                [],
+            ) => {
+                let pt = (**pointee).clone();
+                Ok((Some(self.emit(Op::VolatileLoad(p), line)), pt))
+            }
+            (
+                Ty::Ptr {
+                    volatile: true,
+                    pointee,
+                    ..
+                },
+                "write",
+                [v],
+            ) => {
+                let pt = (**pointee).clone();
+                let (v, _) = self.typed(v, &pt)?;
+                self.emit_void(Op::VolatileStore(p, v), line);
+                Ok((None, Ty::Unit))
+            }
+            _ => Err(err(line, format!("no method `{m}` on {t:?}"))),
+        }
+    }
+
+    fn value(&mut self, e: &Expr, want: Option<&Ty>) -> R<(String, Ty)> {
+        match self.expr(e, want)? {
+            (Some(v), t) => Ok((v, t)),
+            (None, _) => Err(err(e.line, "this expression has no value")),
+        }
+    }
+
+    fn typed(&mut self, e: &Expr, t: &Ty) -> R<(String, Ty)> {
+        let (v, got) = self.value(e, Some(t))?;
+        if &got != t {
+            return Err(err(e.line, format!("expected {t:?}, found {got:?}")));
+        }
+        Ok((v, got))
+    }
+
+    fn block(&mut self, stmts: &[Stmt]) -> R<()> {
+        self.scopes.push(HashMap::new());
+        let r = self.stmts(stmts);
+        self.scopes.pop();
+        r
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt]) -> R<()> {
+        for s in stmts {
+            self.stmt(s)?;
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> R<()> {
+        match s {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                init,
+                line,
+            } => {
+                let want = ty.as_ref().map(|t| ir_ty(t, *line)).transpose()?;
+                let (v, t) = match &want {
+                    Some(w) => self.typed(init, w)?,
+                    None => self.value(init, None)?,
+                };
+                if *mutable {
+                    let slot = self.emit(Op::StackAlloc(t.clone()), *line);
+                    self.emit_void(Op::Store(slot.clone(), v), *line);
+                    self.bind(name, Binding::Slot(slot, t));
+                } else {
+                    self.bind(name, Binding::Value(v, t));
+                }
+            }
+            Stmt::Assign {
+                target,
+                value,
+                line,
+            } => match self.lookup(target) {
+                Some(Binding::Slot(slot, t)) => {
+                    let (v, _) = self.typed(value, &t)?;
+                    self.emit_void(Op::Store(slot, v), *line);
+                }
+                Some(Binding::Value(..)) => {
+                    return Err(err(
+                        *line,
+                        format!("cannot assign to `{target}`; declare it with `var`"),
+                    ));
+                }
+                None => {
+                    let g = self
+                        .globals
+                        .get(target)
+                        .ok_or_else(|| err(*line, format!("unknown name `{target}`")))?;
+                    if g.atomic {
+                        return Err(err(
+                            *line,
+                            format!("`{target}` is atomic; write it with `{target}.store(v)`"),
+                        ));
+                    }
+                    if !g.mutable {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "cannot assign to global `{target}`; declare it with `global var`"
+                            ),
+                        ));
+                    }
+                    let t = g.ty.clone();
+                    let (v, _) = self.typed(value, &t)?;
+                    let p = self.emit(Op::GlobalAddr(format!("@{target}")), *line);
+                    self.emit_void(Op::Store(p, v), *line);
+                }
+            },
+            Stmt::Expr(e) => {
+                self.expr(e, None)?;
+            }
+            Stmt::If { cond, then, els } => {
+                let (c, _) = self.typed(cond, &Ty::Bool)?;
+                let (t, e, end) = (self.new_label(), self.new_label(), self.new_label());
+                self.finish(
+                    Term::CondBr(c, (t.clone(), vec![]), (e.clone(), vec![])),
+                    cond.line,
+                    t,
+                );
+                self.block(then)?;
+                self.finish(Term::Br(end.clone(), vec![]), cond.line, e);
+                self.block(els)?;
+                self.finish(Term::Br(end.clone(), vec![]), cond.line, end);
+            }
+            Stmt::While { cond, body } => {
+                let (head, bodyl, exit) = (self.new_label(), self.new_label(), self.new_label());
+                self.finish(Term::Br(head.clone(), vec![]), cond.line, head.clone());
+                let (c, _) = self.typed(cond, &Ty::Bool)?;
+                self.finish(
+                    Term::CondBr(c, (bodyl.clone(), vec![]), (exit.clone(), vec![])),
+                    cond.line,
+                    bodyl,
+                );
+                self.loops.push((head.clone(), exit.clone()));
+                self.block(body)?;
+                self.loops.pop();
+                self.finish(Term::Br(head, vec![]), cond.line, exit);
+            }
+            Stmt::Loop(body) => {
+                let (head, exit) = (self.new_label(), self.new_label());
+                self.finish(Term::Br(head.clone(), vec![]), 0, head.clone());
+                self.loops.push((head.clone(), exit.clone()));
+                self.block(body)?;
+                self.loops.pop();
+                self.finish(Term::Br(head, vec![]), 0, exit);
+            }
+            Stmt::Break(line) | Stmt::Continue(line) => {
+                let (head, exit) = self
+                    .loops
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| err(*line, "`break`/`continue` outside a loop"))?;
+                let to = if matches!(s, Stmt::Break(_)) {
+                    exit
+                } else {
+                    head
+                };
+                let dead = self.new_label();
+                self.finish(Term::Br(to, vec![]), *line, dead);
+            }
+            Stmt::Return(v, line) => {
+                let r = match v {
+                    None if self.ret == Ty::Unit => None,
+                    None => return Err(err(*line, "missing return value")),
+                    Some(e) => {
+                        let t = self.ret.clone();
+                        Some(self.typed(e, &t)?.0)
+                    }
+                };
+                let dead = self.new_label();
+                self.finish(Term::Ret(r), *line, dead);
+            }
+            Stmt::Critical(body) => {
+                // ponytail: `break`/`return` inside `critical` skips critical.exit; reject or lower properly when a litmus needs it.
+                self.emit_void(Op::CriticalEnter, 0);
+                self.block(body)?;
+                self.emit_void(Op::CriticalExit, 0);
+            }
+            Stmt::Unsafe(body) => {
+                self.unsafe_depth += 1;
+                let r = self.block(body);
+                self.unsafe_depth -= 1;
+                r?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_cmp(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
+}
+
+pub fn lower(items: &[Item]) -> R<ir::Module> {
+    let mut m = ir::Module::default();
+    let mut sigs = HashMap::new();
+    let mut globals = HashMap::new();
+    for it in items {
+        match it {
+            Item::Fn(f) => {
+                let params = f
+                    .params
+                    .iter()
+                    .map(|p| ir_ty(&p.ty, f.line))
+                    .collect::<R<_>>()?;
+                sigs.insert(
+                    f.name.clone(),
+                    Sig {
+                        params,
+                        ret: ir_ty(&f.ret, f.line)?,
+                        ext: false,
+                    },
+                );
+            }
+            Item::Extern {
+                name,
+                params,
+                ret,
+                attrs,
+                line,
+            } => {
+                let ps: Vec<Ty> = params
+                    .iter()
+                    .map(|p| ir_ty(&p.ty, *line))
+                    .collect::<R<_>>()?;
+                let ret = ir_ty(ret, *line)?;
+                m.externs.push(ir::Extern {
+                    name: format!("@{name}"),
+                    params: ps.clone(),
+                    ret: ret.clone(),
+                    attrs: attrs.clone(),
+                });
+                sigs.insert(
+                    name.clone(),
+                    Sig {
+                        params: ps,
+                        ret,
+                        ext: true,
+                    },
+                );
+            }
+            Item::Global {
+                name,
+                mutable,
+                ty,
+                init,
+                line,
+            } => {
+                let (atomic, inner) = match ty {
+                    TyExpr::Generic(g, t) if g == "Atomic" => (true, ir_ty(t, *line)?),
+                    t => (false, ir_ty(t, *line)?),
+                };
+                let lit = match (&init.kind, &inner) {
+                    (ExprKind::Int(v, _), Ty::Int { .. }) => ir::Lit::Int(*v),
+                    (ExprKind::Bool(b), Ty::Bool) => ir::Lit::Bool(*b),
+                    _ => {
+                        return Err(err(
+                            *line,
+                            "a global needs a literal initializer of its type",
+                        ));
+                    }
+                };
+                m.globals.push(ir::Global {
+                    name: format!("@{name}"),
+                    ty: inner.clone(),
+                    init: lit,
+                });
+                globals.insert(
+                    name.clone(),
+                    GlobalInfo {
+                        atomic,
+                        mutable: *mutable,
+                        ty: inner,
+                    },
+                );
+            }
+        }
+    }
+    for it in items {
+        let Item::Fn(f) = it else { continue };
+        let sig = &sigs[&f.name];
+        let mut fx = Fx {
+            sigs: &sigs,
+            globals: &globals,
+            blocks: Vec::new(),
+            label: "entry".into(),
+            insts: Vec::new(),
+            n: 0,
+            scopes: vec![HashMap::new()],
+            loops: Vec::new(),
+            ret: sig.ret.clone(),
+            unsafe_depth: 0,
+        };
+        let mut params = Vec::new();
+        for (p, t) in f.params.iter().zip(&sig.params) {
+            let v = format!("%{}", p.name);
+            fx.bind(&p.name, Binding::Value(v.clone(), t.clone()));
+            params.push((v, t.clone()));
+        }
+        fx.stmts(&f.body)?;
+        // Falling off the end: unit functions return; others trap (no return value on that path).
+        let term = if fx.ret == Ty::Unit {
+            Term::Ret(None)
+        } else {
+            Term::Trap
+        };
+        let end_line = f.line;
+        fx.finish(term, end_line, String::new());
+        m.fns.push(ir::Func {
+            name: format!("@{}", f.name),
+            params,
+            ret: sig.ret.clone(),
+            attrs: f.attrs.clone(),
+            blocks: fx.blocks,
+            line: f.line,
+        });
+    }
+    Ok(m)
+}
