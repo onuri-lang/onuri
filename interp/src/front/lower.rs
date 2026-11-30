@@ -143,7 +143,10 @@ fn param_sig(p: &Param, line: usize) -> R<PSig> {
 fn root(e: &Expr) -> Option<&str> {
     match &e.kind {
         ExprKind::Var(n) => Some(n),
-        ExprKind::Index(b, _) | ExprKind::Range(b, ..) | ExprKind::Inout(b) => root(b),
+        ExprKind::Index(b, _)
+        | ExprKind::Range(b, ..)
+        | ExprKind::Inout(b)
+        | ExprKind::Field(b, _) => root(b),
         _ => None,
     }
 }
@@ -189,6 +192,11 @@ struct Fx<'a> {
     diverged: bool,
     /// (continue target, break target, critical depth at loop entry, scope depth at loop entry)
     loops: Vec<(String, String, usize, usize)>,
+    /// Per open loop: resources open at loop entry and the moved set at loop entry.
+    loop_moves: Vec<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )>,
     ret: Ty,
     unsafe_depth: usize,
     critical_depth: usize,
@@ -361,7 +369,16 @@ impl Fx<'_> {
                     Term::CondBr(av, (end.clone(), vec![]), (rhs.clone(), vec![]))
                 };
                 self.finish(term, line, rhs);
+                let before = self.moved.clone();
                 let (bv, _) = self.typed(b, &Ty::Bool)?;
+                if self.moved != before {
+                    return Err(err(
+                        line,
+                        format!(
+                            "a resource cannot be moved on the right of `{op}` (it runs only sometimes)"
+                        ),
+                    ));
+                }
                 self.emit_void(Op::Store(slot.clone(), bv), line);
                 self.finish(Term::Br(end.clone(), vec![]), line, end);
                 (Some(self.emit(Op::Load(slot), line)), Ty::Bool)
@@ -780,6 +797,35 @@ impl Fx<'_> {
         }
     }
 
+    /// Fill the array of type `t` at `p` from a literal `[[e; M]; N]` whose shape must match `t`.
+    fn fill_array_lit(&mut self, p: &str, e: &Expr, t: &Ty) -> R<()> {
+        let (mut scalar, mut ty, mut total, mut depth) = (e, t, 1u64, 0);
+        while let ExprKind::ArrayRepeat(inner, n) = &scalar.kind {
+            let Ty::Array(et, tn) = ty else {
+                return Err(err(
+                    e.line,
+                    format!("expected {t:?}, found an array literal"),
+                ));
+            };
+            if tn != n {
+                return Err(err(
+                    e.line,
+                    format!("expected {t:?}, found an array of {n}"),
+                ));
+            }
+            (scalar, ty, total, depth) = (inner, et, total * n, depth + 1);
+        }
+        let elem = ty.clone();
+        let (v, _) = self.typed(scalar, &elem)?;
+        let mut first = p.to_string();
+        for _ in 1..depth {
+            let z = self.konst(u32t(), 0, e.line);
+            first = self.emit(Op::ElemAddr(first, z), e.line);
+        }
+        self.fill(&first, &v, total, e.line);
+        Ok(())
+    }
+
     /// Store `v` into all `n` elements of the array at `arr` (a counted loop).
     fn fill(&mut self, arr: &str, v: &str, n: u64, line: usize) {
         let u32t = Ty::Int {
@@ -1008,7 +1054,10 @@ impl Fx<'_> {
     /// (the next iteration would use them again).
     fn loop_body(&mut self, body: &[Stmt], line: usize) -> R<()> {
         let (outer, before) = (self.open_owners(), self.moved.clone());
-        self.block(body)?;
+        self.loop_moves.push((outer.clone(), before.clone()));
+        let r = self.block(body);
+        self.loop_moves.pop();
+        r?;
         if let Some(o) = outer
             .iter()
             .find(|o| self.moved.contains(*o) && !before.contains(*o))
@@ -1062,9 +1111,13 @@ impl Fx<'_> {
                         if found.next().is_some() {
                             return Err(err(*line, format!("field `{f}` is given twice")));
                         }
-                        let (v, _) = self.typed(e, &fts[k])?;
                         let p = self.emit(Op::FieldAddr(slot.clone(), k as u32), *line);
-                        self.emit_void(Op::Store(p, v), *line);
+                        if let ExprKind::ArrayRepeat(..) = &e.kind {
+                            self.fill_array_lit(&p, e, &fts[k])?;
+                        } else {
+                            let (v, _) = self.typed(e, &fts[k])?;
+                            self.emit_void(Op::Store(p, v), *line);
+                        }
                     }
                     if let Some((n, _)) = inits.iter().find(|(n, _)| !info.fields.contains(n)) {
                         return Err(err(*line, format!("`{tyname}` has no field `{n}`")));
@@ -1277,7 +1330,14 @@ impl Fx<'_> {
             Stmt::While { cond, body } => {
                 let (head, bodyl, exit) = (self.new_label(), self.new_label(), self.new_label());
                 self.finish(Term::Br(head.clone(), vec![]), cond.line, head.clone());
+                let before = self.moved.clone();
                 let (c, _) = self.typed(cond, &Ty::Bool)?;
+                if self.moved != before {
+                    return Err(err(
+                        cond.line,
+                        "a resource cannot be moved in a loop condition (it runs every iteration)",
+                    ));
+                }
                 self.finish(
                     Term::CondBr(c, (bodyl.clone(), vec![]), (exit.clone(), vec![])),
                     cond.line,
@@ -1316,6 +1376,17 @@ impl Fx<'_> {
                     return Err(err(
                         *line,
                         "`break`/`continue` cannot leave a `critical` block",
+                    ));
+                }
+                // Leaving the body early must not hide a move of a resource from outside the loop.
+                if let Some((outer, before)) = self.loop_moves.last()
+                    && let Some(o) = outer
+                        .iter()
+                        .find(|o| self.moved.contains(*o) && !before.contains(*o))
+                {
+                    return Err(err(
+                        *line,
+                        format!("`{}` is moved inside a loop", self.owner_names[o]),
                     ));
                 }
                 let to = if matches!(s, Stmt::Break(_)) {
@@ -1624,6 +1695,7 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
             owner_names: HashMap::new(),
             diverged: false,
             loops: Vec::new(),
+            loop_moves: Vec::new(),
             ret: sig.ret.clone(),
             unsafe_depth: 0,
             critical_depth: 0,

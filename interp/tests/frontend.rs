@@ -630,3 +630,80 @@ fn moved_resource_cannot_overlap_other_arguments() {
     let e = compile_err(&src);
     assert!(e.contains("overlapping") || e.contains("was moved"), "{e}");
 }
+
+// Regression tests from the independent review of resources.
+
+#[test]
+fn moves_before_break_or_continue_are_rejected() {
+    assert!(
+        res_err("let a = Conn { id: 1, sent: 0 }; loop { if true { take(a); break; } } return 0;")
+            .contains("inside a loop")
+    );
+    assert!(res_err("let a = Conn { id: 1, sent: 0 }; var i = 0u32; while i < 3 { i = i + 1; if true { take(a); continue; } } return 0;").contains("inside a loop"));
+    // Resources declared inside the loop may still move and break.
+    assert_eq!(
+        res("loop { let c = Conn { id: 2, sent: 0 }; take(c); break; } return log * 10 + drops;"),
+        21
+    );
+}
+
+#[test]
+fn moves_in_short_circuit_and_loop_conditions_are_rejected() {
+    let pre = "fn takeb(sink c: Conn) -> bool { return true; }";
+    let e = |body: &str| {
+        compile_err(&format!(
+            "{RES} {pre} #[entry] fn main() -> u32 {{ {body} }}"
+        ))
+    };
+    assert!(
+        e("let a = Conn { id: 1, sent: 0 }; let f = false; if f && takeb(a) { } return 0;")
+            .contains("right of `&&`")
+    );
+    assert!(
+        e("let a = Conn { id: 1, sent: 0 }; if true || takeb(a) { } return 0;")
+            .contains("right of `||`")
+    );
+    assert!(
+        e("let a = Conn { id: 1, sent: 0 }; while takeb(a) { break; } return 0;")
+            .contains("loop condition")
+    );
+}
+
+#[test]
+fn field_arguments_count_for_overlap() {
+    let pre = "fn two(inout x: u32, inout y: u32) { } fn fs(inout x: u32, sink c: Conn) { } fn fl(inout x: u32, c: Conn) { }";
+    let e = |body: &str| {
+        compile_err(&format!(
+            "{RES} {pre} #[entry] fn main() -> u32 {{ {body} }}"
+        ))
+    };
+    assert!(
+        e("var a = Conn { id: 1, sent: 0 }; two(&a.sent, &a.sent); return 0;")
+            .contains("overlapping")
+    );
+    assert!(
+        e("var a = Conn { id: 1, sent: 0 }; fl(&a.sent, a); return 0;").contains("overlapping")
+    );
+    assert!(
+        e("var a = Conn { id: 1, sent: 0 }; fs(&a.sent, a); return 0;").contains("overlapping")
+    );
+}
+
+#[test]
+fn resources_with_array_fields() {
+    let src = "
+#[drop(free)] resource struct Buf { len: u32, data: [u8; 8], grid: [[u8; 2]; 2] }
+fn free(sink b: Buf) { }
+#[entry] fn main() -> u32 {
+    var b = Buf { len: 3, data: [7u8; 8], grid: [[1u8; 2]; 2] };
+    b.data[2] = 9;
+    return b.len * 1000 + (b.data[2] as u32) * 100 + (b.data[7] as u32) * 10 + (b.grid[1][1] as u32);
+}";
+    assert_eq!(ret_u32(src), 3971);
+    assert!(
+        compile_err(
+            "resource struct B { d: [u8; 2] } #[entry] fn main() { let b = B { d: [0u8; 3] }; }"
+        )
+        .contains("array of 3")
+    );
+}
