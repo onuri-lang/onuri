@@ -259,7 +259,30 @@ pub struct AndroidHost {
 }
 
 impl AndroidHost {
+    /// `events` must be a real lifecycle: CREATE first, RESUME/PAUSE alternating, DESTROY last
+    /// (possibly while resumed). Touches may arrive at any time between CREATE and DESTROY.
+    /// An invalid script is a bug in the test, so it panics.
     pub fn new(events: Vec<u32>) -> Self {
+        assert_eq!(
+            events.first(),
+            Some(&event::CREATE),
+            "the script must start with CREATE"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&event::DESTROY),
+            "the script must end with DESTROY"
+        );
+        let mut resumed = false;
+        for (i, e) in events.iter().enumerate().skip(1) {
+            match *e {
+                event::RESUME if !resumed => resumed = true,
+                event::PAUSE if resumed => resumed = false,
+                event::TOUCH => {}
+                event::DESTROY if i == events.len() - 1 => {}
+                other => panic!("invalid lifecycle script: event {other} at position {i}"),
+            }
+        }
         AndroidHost {
             events: events.into(),
             last: None,
@@ -269,6 +292,22 @@ impl AndroidHost {
             fills: Vec::new(),
             released: Vec::new(),
         }
+    }
+}
+
+impl AndroidHost {
+    /// Call after the program returns: every event was consumed and no surface is still held (A4).
+    pub fn finish(&self) -> Result<(), String> {
+        if !self.events.is_empty() {
+            return Err(format!(
+                "the program returned with {} event(s) not handled",
+                self.events.len()
+            ));
+        }
+        if self.surface.is_some() {
+            return Err("the surface is still held at DESTROY (A4)".into());
+        }
+        Ok(())
     }
 }
 

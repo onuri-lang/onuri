@@ -23,6 +23,9 @@ fn run(src: &str, cand: Candidate, events: Vec<u32>) -> Result<AndroidHost, onur
     assert!(matches!(out, Outcome::Returned(_)));
     assert_eq!(vm.stats.heap_ops, 0);
     assert_eq!(vm.stats.runtime_steps, 0); // A6
+    vm.host
+        .finish()
+        .map_err(|m| onuri_interp::Diag::new("host", 0, m))?;
     Ok(vm.host)
 }
 
@@ -66,4 +69,37 @@ fn holding_the_surface_past_pause_is_caught() {
         .err()
         .expect("must fail");
     assert!(e.msg.contains("A4"), "{e:?}");
+}
+
+#[test]
+fn surface_held_at_destroy_is_caught() {
+    let leaky = B.replace("#[drop(release)] resource struct", "resource struct");
+    let e = run(&leaky, Candidate::B, vec![CREATE, RESUME, TOUCH, DESTROY])
+        .err()
+        .expect("must fail");
+    assert!(e.msg.contains("still held at DESTROY"), "{e:?}");
+}
+
+#[test]
+fn returning_before_destroy_is_caught() {
+    // Exiting on PAUSE leaves DESTROY unhandled.
+    let early = B.replace(
+        "} else if ev == 3 {\n                    break;",
+        "} else if ev == 3 {\n                    return;",
+    );
+    assert_ne!(early, B);
+    let e = run(
+        &early,
+        Candidate::B,
+        vec![CREATE, RESUME, TOUCH, PAUSE, DESTROY],
+    )
+    .err()
+    .expect("must fail");
+    assert!(e.msg.contains("not handled"), "{e:?}");
+}
+
+#[test]
+#[should_panic(expected = "invalid lifecycle script")]
+fn invalid_scripts_are_rejected() {
+    AndroidHost::new(vec![CREATE, PAUSE, DESTROY]);
 }
