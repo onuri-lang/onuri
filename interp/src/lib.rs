@@ -2,6 +2,7 @@
 //! Standard library only: no third-party crates (CONSTITUTION 2.1).
 
 pub mod check;
+pub mod front;
 pub mod host;
 pub mod interp;
 pub mod ir;
