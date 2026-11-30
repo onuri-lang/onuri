@@ -11,6 +11,8 @@ pub enum TyExpr {
     /// `Atomic<bool>`, `Volatile<u32>`
     Generic(String, Box<TyExpr>),
     Array(Box<TyExpr>, u64),
+    /// `[T]`: a slice view, only as a parameter type (candidates B/C)
+    Slice(Box<TyExpr>),
     /// `*T`, `*shared T`, `*global T`
     Ptr(crate::ir::Space, Box<TyExpr>),
     Unit,
@@ -112,6 +114,10 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     /// `[e; N]`
     ArrayRepeat(Box<Expr>, u64),
+    /// `a[lo..hi]`, a projection (candidates B/C: only as a call argument)
+    Range(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// `&place` at a call site: passes an `inout` argument (candidates B/C)
+    Inout(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -229,6 +235,9 @@ impl P {
         }
         if self.eat("[") {
             let t = self.ty()?;
+            if self.eat("]") {
+                return Ok(TyExpr::Slice(Box::new(t)));
+            }
             self.expect(";")?;
             let n = self.int()? as u64;
             self.expect("]")?;
@@ -516,6 +525,12 @@ impl P {
 
     fn unary(&mut self) -> R<Expr> {
         let line = self.line();
+        if self.eat("&") {
+            return Ok(Expr {
+                kind: ExprKind::Inout(Box::new(self.unary()?)),
+                line,
+            });
+        }
         if self.eat("!") {
             return Ok(Expr {
                 kind: ExprKind::Not(Box::new(self.unary()?)),
@@ -539,6 +554,15 @@ impl P {
                 };
             } else if self.eat("[") {
                 let i = self.expr(0)?;
+                if self.eat("..") {
+                    let hi = self.expr(0)?;
+                    self.expect("]")?;
+                    e = Expr {
+                        kind: ExprKind::Range(Box::new(e), Box::new(i), Box::new(hi)),
+                        line,
+                    };
+                    continue;
+                }
                 self.expect("]")?;
                 e = Expr {
                     kind: ExprKind::Index(Box::new(e), Box::new(i)),

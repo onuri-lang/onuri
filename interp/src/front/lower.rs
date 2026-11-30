@@ -35,6 +35,9 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
             pointee: Box::new(ir_ty(inner, line)?),
             space: Space::Private,
         },
+        TyExpr::Slice(_) => {
+            return Err(err(line, "a view `[T]` can only be a parameter type"));
+        }
         TyExpr::Generic(g, _) => {
             return Err(err(
                 line,
@@ -44,10 +47,76 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
     })
 }
 
+/// How a parameter is passed (spec/syntax-v0.md section 6, candidate B).
+#[derive(Clone, Debug, PartialEq)]
+enum PTy {
+    /// A scalar (by value for `let`/`sink`, by pointer for `inout`).
+    Val(Ty),
+    /// A fixed array, always passed by pointer (no copy).
+    Arr(Ty),
+    /// A slice view `[T]`: pointer to the first element plus a u32 length.
+    Slice(Ty),
+}
+
+#[derive(Clone, Debug)]
+struct PSig {
+    pty: PTy,
+    mode: Mode,
+}
+
 struct Sig {
-    params: Vec<Ty>,
+    params: Vec<PSig>,
     ret: Ty,
     ext: bool,
+}
+
+fn u32t() -> Ty {
+    Ty::Int {
+        signed: false,
+        bits: 32,
+    }
+}
+
+fn ptr_to(t: Ty) -> Ty {
+    Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(t),
+        space: Space::Private,
+    }
+}
+
+fn param_sig(p: &Param, line: usize) -> R<PSig> {
+    let pty = match &p.ty {
+        TyExpr::Slice(_) if p.mode == Mode::Sink => {
+            return Err(err(
+                line,
+                "a view `[T]` is passed as `let` or `inout`, not `sink`",
+            ));
+        }
+        TyExpr::Slice(e) => match ir_ty(e, line)? {
+            // ponytail: elem.addr on a pointer to an array steps into it, so a view of rows would
+            // address elements, not rows; allow `[[T; N]]` once the IR has an unambiguous row step.
+            Ty::Array(..) => {
+                return Err(err(
+                    line,
+                    "views of arrays of arrays (`[[T; N]]`) are not supported in v0",
+                ));
+            }
+            t => PTy::Slice(t),
+        },
+        t @ TyExpr::Array(..) => PTy::Arr(ir_ty(t, line)?),
+        t => PTy::Val(ir_ty(t, line)?),
+    };
+    Ok(PSig { pty, mode: p.mode })
+}
+
+/// The variable a place or view is rooted in (`buf` for `buf[1..3]`).
+fn root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Var(n) => Some(n),
+        ExprKind::Index(b, _) | ExprKind::Range(b, ..) | ExprKind::Inout(b) => root(b),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -55,6 +124,8 @@ enum Binding {
     Value(String, Ty),
     /// Stack slot holding the value; the bool is whether it may be assigned.
     Slot(String, Ty, bool),
+    /// A slice parameter: element pointer, element type, length value, assignable.
+    Slice(String, Ty, String, bool),
 }
 
 struct GlobalInfo {
@@ -176,6 +247,12 @@ impl Fx<'_> {
                 Some(Binding::Value(v, t)) => (Some(v), t),
                 Some(Binding::Slot(_, Ty::Array(..), _)) => {
                     return Err(err(line, format!("`{n}` is an array; use `{n}[i]`")));
+                }
+                Some(Binding::Slice(..)) => {
+                    return Err(err(
+                        line,
+                        format!("`{n}` is a view; index it or pass it on"),
+                    ));
                 }
                 Some(Binding::Slot(s, t, _)) => (Some(self.emit(Op::Load(s), line)), t),
                 None => {
@@ -321,6 +398,18 @@ impl Fx<'_> {
                 }
                 (Some(self.emit(Op::Load(p), line)), t)
             }
+            ExprKind::Range(..) => {
+                return Err(err(
+                    line,
+                    "a projection `a[lo..hi]` can only be passed as an argument",
+                ));
+            }
+            ExprKind::Inout(..) => {
+                return Err(err(
+                    line,
+                    "`&` marks an `inout` call argument and is not allowed here",
+                ));
+            }
             ExprKind::ArrayRepeat(..) => {
                 return Err(err(
                     line,
@@ -342,16 +431,16 @@ impl Fx<'_> {
                         ),
                     ));
                 }
-                let (ptys, ret, ext) = (sig.params.clone(), sig.ret.clone(), sig.ext);
+                let (psigs, ret, ext) = (sig.params.clone(), sig.ret.clone(), sig.ext);
                 if ext
                     && self.unsafe_depth == 0
-                    && ptys.iter().any(|t| {
+                    && psigs.iter().any(|p| {
                         matches!(
-                            t,
-                            Ty::Ptr {
+                            p.pty,
+                            PTy::Val(Ty::Ptr {
                                 volatile: false,
                                 ..
-                            }
+                            })
                         )
                     })
                 {
@@ -361,8 +450,77 @@ impl Fx<'_> {
                     ));
                 }
                 let mut vals = Vec::new();
-                for (a, t) in args.iter().zip(&ptys) {
-                    vals.push(self.typed(a, t)?.0);
+                // (root variable, passed as inout) for every argument passed by place.
+                let mut places: Vec<(String, bool)> = Vec::new();
+                for (a, ps) in args.iter().zip(&psigs) {
+                    let inout = ps.mode == Mode::Inout;
+                    let inner = match (&a.kind, inout) {
+                        (ExprKind::Inout(x), true) => x.as_ref(),
+                        (ExprKind::Inout(_), false) => {
+                            return Err(err(
+                                a.line,
+                                "`&` marks an `inout` argument, but this parameter is not `inout`",
+                            ));
+                        }
+                        (_, true) => {
+                            return Err(err(
+                                a.line,
+                                "an `inout` argument must be written `&place`",
+                            ));
+                        }
+                        _ => a,
+                    };
+                    match &ps.pty {
+                        PTy::Val(t) if !inout => vals.push(self.typed(inner, t)?.0),
+                        PTy::Val(t) | PTy::Arr(t) => {
+                            let (p, pt, m) = self.place(inner)?;
+                            if &pt != t {
+                                return Err(err(a.line, format!("expected {t:?}, found {pt:?}")));
+                            }
+                            if inout && !m {
+                                return Err(err(
+                                    a.line,
+                                    "an `inout` argument must be declared with `var` (or be `inout` itself)",
+                                ));
+                            }
+                            vals.push(p);
+                            places.extend(root(inner).map(|r| (r.to_string(), inout)));
+                        }
+                        PTy::Slice(et) => {
+                            let (p, t, len, m) = self.view(inner)?;
+                            if &t != et {
+                                return Err(err(
+                                    a.line,
+                                    format!("expected a view of {et:?}, found {t:?}"),
+                                ));
+                            }
+                            if inout && !m {
+                                return Err(err(
+                                    a.line,
+                                    "an `inout` argument must be declared with `var` (or be `inout` itself)",
+                                ));
+                            }
+                            vals.push(p);
+                            vals.push(len);
+                            places.extend(root(inner).map(|r| (r.to_string(), inout)));
+                        }
+                    }
+                }
+                // Candidate B: an `inout` argument may not overlap any other argument.
+                for (k, (r, io)) in places.iter().enumerate() {
+                    if *io
+                        && places
+                            .iter()
+                            .enumerate()
+                            .any(|(j, (r2, _))| j != k && r2 == r)
+                    {
+                        return Err(err(
+                            line,
+                            format!(
+                                "`{r}` is passed as `inout` and as another argument (overlapping access)"
+                            ),
+                        ));
+                    }
                 }
                 let op = if ext {
                     Op::CallExtern(format!("@{name}"), vals)
@@ -463,6 +621,11 @@ impl Fx<'_> {
                 )),
             };
         }
+        if let (ExprKind::Var(n), "len", []) = (&recv.kind, m, args)
+            && let Some(Binding::Slice(_, _, len, _)) = self.lookup(n)
+        {
+            return Ok((Some(len), u32t()));
+        }
         if let (ExprKind::Var(_) | ExprKind::Index(..), "len", []) = (&recv.kind, m, args)
             && let Ok((_, Ty::Array(_, len), _)) = self.place(recv)
         {
@@ -531,6 +694,58 @@ impl Fx<'_> {
         self.finish(Term::Br(head, vec![]), line, exit);
     }
 
+    fn is_slice(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Var(n) if matches!(self.lookup(n), Some(Binding::Slice(..))))
+    }
+
+    /// A view of consecutive elements: element pointer, element type, length, assignable.
+    /// Accepts an array place, a slice parameter, or a projection `a[lo..hi]` of either.
+    fn view(&mut self, e: &Expr) -> R<(String, Ty, String, bool)> {
+        let line = e.line;
+        if let ExprKind::Var(n) = &e.kind
+            && let Some(Binding::Slice(p, t, len, m)) = self.lookup(n)
+        {
+            return Ok((p, t, len, m));
+        }
+        if let ExprKind::Range(base, lo, hi) = &e.kind {
+            let (p, t, len, m) = self.view(base)?;
+            let (lo, _) = self.typed(lo, &u32t())?;
+            let (hi, _) = self.typed(hi, &u32t())?;
+            // lo <= hi <= len, as two strict checks: hi < len + 1 and lo < hi + 1.
+            let one = self.konst(u32t(), 1, line);
+            let len1 = self.emit(
+                Op::Bin(BinOp::Add, Some(Overflow::Trap), len, one.clone()),
+                line,
+            );
+            self.emit_void(Op::BoundsCheck(hi.clone(), len1), line);
+            let hi1 = self.emit(
+                Op::Bin(BinOp::Add, Some(Overflow::Trap), hi.clone(), one),
+                line,
+            );
+            self.emit_void(Op::BoundsCheck(lo.clone(), hi1), line);
+            let start = self.emit(Op::ElemAddr(p, lo.clone()), line);
+            let n = self.emit(Op::Bin(BinOp::Sub, Some(Overflow::Trap), hi, lo), line);
+            return Ok((start, t, n, m));
+        }
+        let (p, t, m) = self.place(e)?;
+        let Ty::Array(et, n) = t else {
+            return Err(err(
+                line,
+                format!("expected an array or a view, found {t:?}"),
+            ));
+        };
+        if matches!(*et, Ty::Array(..)) {
+            return Err(err(
+                line,
+                "views of arrays of arrays are not supported in v0",
+            ));
+        }
+        let zero = self.konst(u32t(), 0, line);
+        let first = self.emit(Op::ElemAddr(p, zero), line);
+        let len = self.konst(u32t(), n as i128, line);
+        Ok((first, *et, len, m))
+    }
+
     /// Address of a place (`name` bound to a slot, or `a[i]`): pointer, type, assignable.
     fn place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
         let line = e.line;
@@ -539,6 +754,12 @@ impl Fx<'_> {
                 Some(Binding::Slot(s, t, m)) => Ok((s, t, m)),
                 _ => Err(err(line, format!("`{n}` is not a place in memory"))),
             },
+            ExprKind::Index(base, idx) if self.is_slice(base) => {
+                let (sp, et, len, m) = self.view(base)?;
+                let (i, _) = self.typed(idx, &u32t())?;
+                self.emit_void(Op::BoundsCheck(i.clone(), len), line);
+                Ok((self.emit(Op::ElemAddr(sp, i), line), et, m))
+            }
             ExprKind::Index(base, idx) => {
                 let (bp, bt, m) = self.place(base)?;
                 let Ty::Array(elem, n) = bt else {
@@ -681,9 +902,12 @@ impl Fx<'_> {
                         format!("cannot assign a whole array to `{target}`"),
                     ));
                 }
-                Some(Binding::Slot(slot, t, _)) => {
+                Some(Binding::Slot(slot, t, true)) => {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(slot, v), *line);
+                }
+                Some(Binding::Slot(_, _, false)) | Some(Binding::Slice(..)) => {
+                    return Err(err(*line, format!("cannot assign to `{target}`")));
                 }
                 Some(Binding::Value(..)) => {
                     return Err(err(
@@ -906,13 +1130,17 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
                 let params = f
                     .params
                     .iter()
-                    .map(|p| ir_ty(&p.ty, f.line))
+                    .map(|p| param_sig(p, f.line))
                     .collect::<R<_>>()?;
+                let ret = ir_ty(&f.ret, f.line)?;
+                if matches!(ret, Ty::Array(..)) {
+                    return Err(err(f.line, "functions cannot return arrays in v0"));
+                }
                 sigs.insert(
                     f.name.clone(),
                     Sig {
                         params,
-                        ret: ir_ty(&f.ret, f.line)?,
+                        ret,
                         ext: false,
                     },
                 );
@@ -924,6 +1152,14 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
                 attrs,
                 line,
             } => {
+                if params.iter().any(|p| {
+                    p.mode != Mode::Let || matches!(p.ty, TyExpr::Slice(_) | TyExpr::Array(..))
+                }) {
+                    return Err(err(
+                        *line,
+                        "extern parameters are plain values or raw pointers",
+                    ));
+                }
                 let ps: Vec<Ty> = params
                     .iter()
                     .map(|p| ir_ty(&p.ty, *line))
@@ -938,7 +1174,13 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
                 sigs.insert(
                     name.clone(),
                     Sig {
-                        params: ps,
+                        params: ps
+                            .into_iter()
+                            .map(|t| PSig {
+                                pty: PTy::Val(t),
+                                mode: Mode::Let,
+                            })
+                            .collect(),
                         ret,
                         ext: true,
                     },
@@ -990,11 +1232,29 @@ pub fn lower(items: &[Item]) -> R<ir::Module> {
             entry_allocs: Vec::new(),
         };
         let mut params = Vec::new();
-        for (p, t) in f.params.iter().zip(&sig.params) {
+        for (p, ps) in f.params.iter().zip(&sig.params) {
             // `.` never appears in generated names, so parameters cannot collide with temporaries.
             let v = format!("%arg.{}", p.name);
-            fx.bind(&p.name, Binding::Value(v.clone(), t.clone()));
-            params.push((v, t.clone()));
+            let inout = ps.mode == Mode::Inout;
+            match &ps.pty {
+                PTy::Val(t) if !inout => {
+                    fx.bind(&p.name, Binding::Value(v.clone(), t.clone()));
+                    params.push((v, t.clone()));
+                }
+                PTy::Val(t) | PTy::Arr(t) => {
+                    fx.bind(&p.name, Binding::Slot(v.clone(), t.clone(), inout));
+                    params.push((v, ptr_to(t.clone())));
+                }
+                PTy::Slice(et) => {
+                    let len = format!("{v}.len");
+                    fx.bind(
+                        &p.name,
+                        Binding::Slice(v.clone(), et.clone(), len.clone(), inout),
+                    );
+                    params.push((v, ptr_to(et.clone())));
+                    params.push((len, u32t()));
+                }
+            }
         }
         fx.stmts(&f.body)?;
         // Falling off the end: unit functions return; others trap (no return value on that path).

@@ -173,9 +173,13 @@ fn reading_past_the_buffer_is_caught() {
 
 #[test]
 fn l1_in_surface_syntax_matches_the_ir_version() {
-    // Same corpus as the IR test, compiled from litmus/network/l1-frames.onu.
-    let src =
-        onuri_interp::front::compile(include_str!("../../litmus/network/l1-frames.onu")).unwrap();
+    // Same corpus as the IR test, compiled from the plain source and the candidate B source.
+    l1_source_matches_ir(include_str!("../../litmus/network/l1-frames.onu"));
+    l1_source_matches_ir(include_str!("../../litmus/network/l1-frames.b.onu"));
+}
+
+fn l1_source_matches_ir(file: &str) {
+    let src = onuri_interp::front::compile(file).unwrap();
     check(&src).unwrap();
     let hand = parse(L1).unwrap();
     let corpus = |seed| {

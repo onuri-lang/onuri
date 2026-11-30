@@ -99,7 +99,8 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 
 - No reference types. Parameters take a mode: `let` (default, read-only view), `inout` (exclusive mutable view), `sink` (takes ownership).
 - **Only `sink` moves.** Passing a `resource` to a default (`let`) parameter lends it; this overrides the "by-value passing moves" rule of section 3 for B and C.
-- Slice parameters: `[T]` may be a parameter type in `let` or `inout` mode; `.len()` gives its length. `[T]` is not allowed anywhere else (no locals, fields or returns).
+- Slice parameters: `[T]` may be a parameter type in `let` or `inout` mode; `.len()` gives its length. `[T]` is not allowed anywhere else (no locals, fields or returns). In v0, `T` may not itself be an array (no views of rows).
+- For plain (non-`resource`) types, `sink` behaves like `let`.
 - Call site marks `inout` arguments with `&`: `fill(&buf)`. No other use of `&`.
 - Views cannot be returned or stored. A function returns values only.
 - Projections: `buf[a..b]` may be passed as an argument (`let` or `inout`); it lives only for the call.
