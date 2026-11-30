@@ -322,3 +322,47 @@ fn rejects_bad_array_use() {
             .contains("can only assign")
     );
 }
+
+// Regression tests from the independent review of arrays and operators.
+
+#[test]
+fn addr_of_needs_a_var_place() {
+    assert!(
+        compile_err("#[entry] fn main() { let a = [0u8; 4]; let p = unsafe { addr_of(a[0]) }; }")
+            .contains("declared with `var`")
+    );
+}
+
+#[test]
+fn operators_are_type_checked() {
+    for op in ["/", "%", "<<", ">>", "+", "<"] {
+        let src = format!(
+            "#[entry] fn main() -> bool {{ let a = true; let b = true; return a {op} b; }}"
+        );
+        assert!(compile_err(&src).contains("cannot be used on"), "{op}");
+    }
+    let ptrs = "#[entry] fn main() -> bool { var a = [5u8; 2]; let p = unsafe { addr_of(a[0]) }; let q = unsafe { addr_of(a[1]) }; return p == q; }";
+    assert!(compile_err(ptrs).contains("cannot be used on"));
+    // Bools still support == and &.
+    assert_eq!(
+        ret_u32(
+            "#[entry] fn main() -> u32 { let a = true; if a == (a & true) { return 1; } return 0; }"
+        ),
+        1
+    );
+}
+
+#[test]
+fn volatile_extern_arguments_need_no_unsafe() {
+    compile("extern fn f(p: Volatile<u32>); #[entry] fn main() { let v = unsafe { Volatile<u32>::at(16) }; f(v); }").unwrap();
+}
+
+#[test]
+fn len_of_a_nested_row() {
+    assert_eq!(
+        ret_u32(
+            "#[entry] fn main() -> u32 { var g = [[1u8; 2]; 3]; return g[0].len() * 10 + g.len(); }"
+        ),
+        23
+    );
+}

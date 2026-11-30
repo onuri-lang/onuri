@@ -276,10 +276,19 @@ impl Fx<'_> {
                         ));
                     }
                 };
-                if matches!(op_ir, Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, ..))
-                    && !matches!(t, Ty::Int { .. })
-                {
-                    return Err(err(line, format!("`{op}` needs integers")));
+                // Operand types: arithmetic and shifts need integers; `& | ^` integers or bools;
+                // ordering needs integers; `== !=` integers or bools (not pointers).
+                let ok = match &op_ir {
+                    Op::Bin(BinOp::And | BinOp::Or | BinOp::Xor, ..) => {
+                        matches!(t, Ty::Int { .. } | Ty::Bool)
+                    }
+                    Op::Bin(..) => matches!(t, Ty::Int { .. }),
+                    Op::Cmp(CmpOp::Eq | CmpOp::Ne, ..) => matches!(t, Ty::Int { .. } | Ty::Bool),
+                    Op::Cmp(..) => matches!(t, Ty::Int { .. }),
+                    _ => true,
+                };
+                if !ok {
+                    return Err(err(line, format!("`{op}` cannot be used on {t:?}")));
                 }
                 (Some(self.emit(op_ir, line)), rt)
             }
@@ -290,7 +299,11 @@ impl Fx<'_> {
                 let [a] = args.as_slice() else {
                     return Err(err(line, "`addr_of` takes one place"));
                 };
-                let (p, t, _) = self.place(a)?;
+                let (p, t, mutable) = self.place(a)?;
+                if !mutable {
+                    // The pointer may be written through (e.g. by a host), so the place must be `var`.
+                    return Err(err(line, "`addr_of` needs a place declared with `var`"));
+                }
                 let pt = Ty::Ptr {
                     volatile: false,
                     pointee: Box::new(t),
@@ -330,7 +343,17 @@ impl Fx<'_> {
                     ));
                 }
                 let (ptys, ret, ext) = (sig.params.clone(), sig.ret.clone(), sig.ext);
-                if ext && self.unsafe_depth == 0 && ptys.iter().any(|t| matches!(t, Ty::Ptr { .. }))
+                if ext
+                    && self.unsafe_depth == 0
+                    && ptys.iter().any(|t| {
+                        matches!(
+                            t,
+                            Ty::Ptr {
+                                volatile: false,
+                                ..
+                            }
+                        )
+                    })
                 {
                     return Err(err(
                         line,
@@ -440,8 +463,8 @@ impl Fx<'_> {
                 )),
             };
         }
-        if let (ExprKind::Var(n), "len", []) = (&recv.kind, m, args)
-            && let Some(Binding::Slot(_, Ty::Array(_, len), _)) = self.lookup(n)
+        if let (ExprKind::Var(_) | ExprKind::Index(..), "len", []) = (&recv.kind, m, args)
+            && let Ok((_, Ty::Array(_, len), _)) = self.place(recv)
         {
             let u32t = Ty::Int {
                 signed: false,
