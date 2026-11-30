@@ -226,3 +226,157 @@ impl Host for NetHost {
 
     fn mmio_write(&mut self, _addr: u64, _value: u64) {}
 }
+
+/// Lifecycle events `host.android` delivers through `@ui_next_event()`.
+pub mod event {
+    pub const CREATE: u32 = 0;
+    pub const RESUME: u32 = 1;
+    pub const TOUCH: u32 = 2;
+    pub const PAUSE: u32 = 3;
+    pub const DESTROY: u32 = 4;
+}
+
+/// Simulated Android app, modeled on NativeActivity's `native_app_glue`: the program runs its own
+/// loop and pulls events. A surface may be held only while resumed.
+///
+/// Externs:
+/// - `@ui_next_event() -> u32`: next lifecycle or input event (`event::*`)
+/// - `@ui_acquire_surface() -> i32`: the window surface (only while resumed and not already held)
+/// - `@ui_fill(i32 surface, u32 color)`: fill the surface (recorded in `fills`)
+/// - `@ui_release_surface(i32 surface)`
+///
+/// Protocol errors are runtime errors, including fetching another event while still holding the
+/// surface after `PAUSE` (A4) or after `DESTROY`.
+pub struct AndroidHost {
+    events: std::collections::VecDeque<u32>,
+    last: Option<u32>,
+    resumed: bool,
+    surface: Option<i32>,
+    next_id: i32,
+    /// (surface, color) for every fill, in order.
+    pub fills: Vec<(i32, u32)>,
+    pub released: Vec<i32>,
+}
+
+impl AndroidHost {
+    /// `events` must be a real lifecycle: CREATE first, RESUME/PAUSE alternating, DESTROY last
+    /// (possibly while resumed). Touches may arrive at any time between CREATE and DESTROY.
+    /// An invalid script is a bug in the test, so it panics.
+    pub fn new(events: Vec<u32>) -> Self {
+        assert_eq!(
+            events.first(),
+            Some(&event::CREATE),
+            "the script must start with CREATE"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&event::DESTROY),
+            "the script must end with DESTROY"
+        );
+        let mut resumed = false;
+        for (i, e) in events.iter().enumerate().skip(1) {
+            match *e {
+                event::RESUME if !resumed => resumed = true,
+                event::PAUSE if resumed => resumed = false,
+                event::TOUCH => {}
+                event::DESTROY if i == events.len() - 1 => {}
+                other => panic!("invalid lifecycle script: event {other} at position {i}"),
+            }
+        }
+        AndroidHost {
+            events: events.into(),
+            last: None,
+            resumed: false,
+            surface: None,
+            next_id: 1,
+            fills: Vec::new(),
+            released: Vec::new(),
+        }
+    }
+}
+
+impl AndroidHost {
+    /// Call after the program returns: every event was consumed and no surface is still held (A4).
+    pub fn finish(&self) -> Result<(), String> {
+        if !self.events.is_empty() {
+            return Err(format!(
+                "the program returned with {} event(s) not handled",
+                self.events.len()
+            ));
+        }
+        if self.surface.is_some() {
+            return Err("the surface is still held at DESTROY (A4)".into());
+        }
+        Ok(())
+    }
+}
+
+impl Host for AndroidHost {
+    fn call(&mut self, name: &str, args: &[Val], _mem: &mut Memory) -> Result<Ext, String> {
+        let i32v = |v: i32| Val::Int {
+            v: v as u32 as u64,
+            signed: true,
+            bits: 32,
+        };
+        match (name, args) {
+            ("ui_next_event", []) => {
+                if self.surface.is_some()
+                    && matches!(self.last, Some(event::PAUSE | event::DESTROY))
+                {
+                    return Err("the surface is still held after PAUSE/DESTROY (A4)".into());
+                }
+                if self.last == Some(event::DESTROY) {
+                    return Err("no events after DESTROY".into());
+                }
+                let e = self.events.pop_front().ok_or("the event script ran out")?;
+                match e {
+                    event::RESUME => self.resumed = true,
+                    event::PAUSE | event::DESTROY => self.resumed = false,
+                    _ => {}
+                }
+                self.last = Some(e);
+                Ok(Ext::Ret(u32v(e as u64)))
+            }
+            ("ui_acquire_surface", []) => {
+                if !self.resumed || self.surface.is_some() {
+                    return Err("ui_acquire_surface needs a resumed app and no surface held".into());
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                self.surface = Some(id);
+                Ok(Ext::Ret(i32v(id)))
+            }
+            ("ui_fill", [s, color]) => {
+                let s = conn_id(s)?;
+                if self.surface != Some(s) || !self.resumed {
+                    return Err(format!(
+                        "ui_fill on surface {s}, which is not held while resumed"
+                    ));
+                }
+                self.fills.push((s, u(color)? as u32));
+                Ok(Ext::Ret(Val::Unit))
+            }
+            ("ui_release_surface", [s]) => {
+                let s = conn_id(s)?;
+                if self.surface != Some(s) {
+                    return Err(format!(
+                        "ui_release_surface on surface {s}, which is not held"
+                    ));
+                }
+                self.surface = None;
+                self.released.push(s);
+                Ok(Ext::Ret(Val::Unit))
+            }
+            _ => Err(format!(
+                "host.android has no extern `{name}` taking {} argument(s)",
+                args.len()
+            )),
+        }
+    }
+
+    fn mmio_read(&mut self, _addr: u64, _bits: u8) -> u64 {
+        0
+    }
+
+    fn mmio_write(&mut self, _addr: u64, _value: u64) {}
+}

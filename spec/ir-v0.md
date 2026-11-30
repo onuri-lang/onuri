@@ -135,7 +135,7 @@ The interpreter simulates each domain's environment through **hosts**. A host pr
 |---|---|---|
 | `host.embedded` | `@timer_start(u32 period_ms, u32 irq)`, `@wfi()` (sleep until the next tick, run its handler); MMIO with an access log; halts after a set number of ticks | embedded L1, L2 |
 | `host.net` | `@net_accept() -> i32` (-1 when none left), `@net_recv(i32, ptr<u8>, u32 cap) -> u32` (0 at end of stream), `@net_emit(i32, u32 kind, u32 value)`, `@net_reject(i32)`, `@net_close(i32)`. Each connection is a byte stream pre-split into chunks. Bytes the host writes into program memory are not counted as copies. Datagrams, timeouts and cancellation: not yet | server L1, L2; network L1, L2 |
-| `host.android` | Event queue (create, resume, touch, pause, destroy), framebuffer log, C-ABI callback table | Android L1, L2 |
+| `host.android` | Modeled on NativeActivity `native_app_glue` (the program pulls events): `@ui_next_event() -> u32` (create 0, resume 1, touch 2, pause 3, destroy 4), `@ui_acquire_surface() -> i32`, `@ui_fill(i32, u32 color)`, `@ui_release_surface(i32)`; fill log; protocol errors include holding the surface after pause/destroy (A4). C-ABI callback tables (A1): not yet | Android L1, L2 |
 | `host.gpu` | Workgroup scheduler with shared memory, barrier checking | AI/GPU L1, L2 |
 
 Every host records a **trace** (MMIO log, framebuffer log, socket log). Litmus tests compare traces against expected output.

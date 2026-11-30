@@ -1,0 +1,41 @@
+// Android L1 (domains/android/VALUES.md), stage 0, candidate A.
+// One screen filled with a color; each touch cycles to the next of 4 colors; survives pause/resume.
+// The surface is a resource bound to the resumed period: leaving the inner loop on PAUSE (or
+// returning on DESTROY) drops it, which releases it (A4).
+
+#[cap(no_heap)] extern fn ui_next_event() -> u32;
+#[cap(no_heap)] extern fn ui_acquire_surface() -> i32;
+#[cap(no_heap)] extern fn ui_fill(s: i32, color: u32);
+#[cap(no_heap)] extern fn ui_release_surface(s: i32);
+
+#[drop(release)] resource struct Surface { id: i32 }
+
+#[cap(no_heap)]
+fn release(s: Surface) { ui_release_surface(s.id); }
+
+#[cap(no_heap)]
+fn draw(s: &Surface, color: u32) { ui_fill(s.id, color); }
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    var color = 0u32;
+    loop {
+        let e = ui_next_event();
+        if e == 4 { return; }
+        if e == 1 {
+            let s = Surface { id: ui_acquire_surface() };
+            draw(&s, color);
+            loop {
+                let ev = ui_next_event();
+                if ev == 2 {
+                    color = (color + 1) % 4;
+                    draw(&s, color);
+                } else if ev == 3 {
+                    break;
+                } else if ev == 4 {
+                    return;
+                }
+            }
+        }
+    }
+}
