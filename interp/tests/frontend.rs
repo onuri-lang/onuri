@@ -1248,4 +1248,12 @@ fn sum(s: [u8]) -> u32 { var t = 0u32; var i = 0u32; while i < s.len() { t = t +
     assert!(compile_err(r#"#[entry] fn main() -> u32 { return b"x"; }"#).contains("byte string"));
     assert!(compile_err(r#"#[entry] fn main() { let a = b"\q"; }"#).contains("unknown escape"));
     assert!(compile_err(r#"#[entry] fn main() { let a = b"abc; }"#).contains("unterminated"));
+    // `//` inside a byte string is not a comment; `\x` needs two hex digits.
+    assert_eq!(
+        ret_u32(
+            r#"fn n(s: [u8]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { return n(b"http://x"); } // done"#
+        ),
+        8
+    );
+    assert!(compile_err(r#"#[entry] fn main() { let a = b"\x+1"; }"#).contains("bad `\\x` escape"));
 }

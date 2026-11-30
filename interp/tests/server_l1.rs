@@ -82,7 +82,14 @@ fn run(file: &str, cand: Candidate) {
     let m = compile_with(file, cand).unwrap();
     check(&m).unwrap();
     let mut rng = Lcg(2026);
-    let reqs: Vec<Vec<u8>> = (0..200).map(|_| request(&mut rng)).collect();
+    let mut reqs: Vec<Vec<u8>> = (0..200).map(|_| request(&mut rng)).collect();
+    // Fixed edge cases: header block ending at 511, 512 and 513 bytes, and a leading-zero id.
+    for total in [511, 512, 513] {
+        let head = b"GET /user/42 HTTP/1.1\r\nX: ".to_vec();
+        let pad = total - head.len() - 4;
+        reqs.push([head, vec![b'a'; pad], b"\r\n\r\n".to_vec()].concat());
+    }
+    reqs.push(b"GET /user/000000007 HTTP/1.0\r\n\r\n".to_vec());
     let expected: Vec<NetEvent> = reqs
         .iter()
         .enumerate()

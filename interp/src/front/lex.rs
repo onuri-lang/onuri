@@ -26,11 +26,33 @@ const PUNCTS: &[&str] = &[
     ",", ";", ":", ".",
 ];
 
+/// Cut a `// comment`, but not a `//` inside a byte string.
+fn strip_comment(raw: &str) -> &str {
+    let b = raw.as_bytes();
+    let (mut i, mut in_bytes) = (0, false);
+    while i < b.len() {
+        if in_bytes {
+            match b[i] {
+                b'\\' => i += 1,
+                b'"' => in_bytes = false,
+                _ => {}
+            }
+        } else if raw[i..].starts_with("b\"") {
+            in_bytes = true;
+            i += 1;
+        } else if raw[i..].starts_with("//") {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
 pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
     let mut out = Vec::new();
     for (i, raw) in src.lines().enumerate() {
         let line = i + 1;
-        let text = raw.split("//").next().unwrap();
+        let text = strip_comment(raw);
         let b = text.as_bytes();
         let mut p = 0;
         while p < b.len() {
@@ -61,6 +83,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                                 b'x' => {
                                     let h = text
                                         .get(p..p + 2)
+                                        .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
                                         .and_then(|h| u8::from_str_radix(h, 16).ok());
                                     p += 2;
                                     h.ok_or_else(|| Diag::new("parse", line, "bad `\\x` escape"))?
