@@ -1,5 +1,5 @@
 //! v0 frontend: temporary surface syntax → IR v0 (spec/syntax-v0.md).
-//! Ownership checking (RFC-0001 candidates A/B/C) is a separate pass, not here yet.
+//! The ownership rules differ per RFC-0001 candidate (spec/syntax-v0.md section 6).
 
 pub mod lex;
 pub mod lower;
@@ -7,7 +7,21 @@ pub mod parse;
 
 use crate::{Diag, ir::Module};
 
-/// Lex, parse and lower one source file.
+/// Which RFC-0001 candidate's ownership rules to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Candidate {
+    /// References with lifetimes (`&T`, `&mut T`).
+    A,
+    /// Parameter modes (`let`, `inout`, `sink`) and views; no reference types.
+    B,
+}
+
+/// Lex, parse and lower one source file under candidate B (the default for candidate-neutral code).
 pub fn compile(src: &str) -> Result<Module, Diag> {
-    lower::lower(&parse::parse(lex::lex(src)?)?)
+    compile_with(src, Candidate::B)
+}
+
+/// Lex, parse and lower one source file under the given candidate's rules.
+pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
+    lower::lower(&parse::parse(lex::lex(src)?)?, cand)
 }
