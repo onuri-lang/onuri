@@ -27,7 +27,7 @@ Each task file in `tasks/` is the complete task text given to an agent.
    number of rounds to success (or failure after 3) and tokens used.
 4. Hidden cases are never shown to the agent.
 
-Decision order and thresholds: RFC-0001 section 7. Results go into the RFC-0001 debate record.
+Decision order and thresholds: RFC-0001 section 7. Results go into the RFC-0001 debate record (section 10). Runs: `results/`.
 
 ## Host
 

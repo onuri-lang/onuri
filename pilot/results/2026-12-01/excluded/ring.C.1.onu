@@ -1,0 +1,46 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Ring { buf: [u32; 8], head: u32, len: u32 }
+
+fn push(inout q: Ring, v: u32) -> bool {
+    if q.len == 8u32 {
+        return false;
+    }
+    q.buf[(q.head + q.len) % 8u32] = v;
+    q.len = q.len + 1u32;
+    return true;
+}
+
+fn pop(inout q: Ring) -> Option<u32> {
+    if q.len == 0u32 {
+        return None;
+    }
+    let v = q.buf[q.head];
+    q.head = (q.head + 1u32) % 8u32;
+    q.len = q.len - 1u32;
+    return Some(v);
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    var q = Ring { buf: [0u32; 8], head: 0u32, len: 0u32 };
+    let n = input_len();
+    var i = 0u32;
+    while i < n {
+        let v = input(i);
+        if v == 0u32 {
+            if let Some(x) = pop(&q) {
+                output(x);
+            } else {
+                output(4294967294u32);
+            }
+        } else {
+            if !push(&q, v) {
+                output(4294967295u32);
+            }
+        }
+        i = i + 1u32;
+    }
+}

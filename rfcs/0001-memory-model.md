@@ -126,3 +126,17 @@ A tracing GC as the default or as an opt-in mode is excluded. It conflicts with 
 - CONSTITUTION 3.2, 4.2, 4.4, 6.3–6.4
 - ADR-0001 (stage 0 graduation criteria and stop lines)
 - Prior art (for `ref/` and `history`): Rust ownership and Rustonomicon; Swift ownership manifesto, `inout` and noncopyable types; Hylo (Val) mutable value semantics; C++11 memory model; Vulkan/SPIR-V memory model scopes; CUDA memory model
+
+## 10. Pilot results
+
+Run 1 (2026-12-01, `pilot/results/2026-12-01/`). First-try success: **A 4/5, B 4/5, C 2/5, Rust 5/5**. Every task was solved within one retry under every candidate.
+
+- **First-try failures.** All five failures had one cause: `#[cap(no_heap)]` on `main` conflicted with extern declarations written without it.
+  - The spec shows the correct form, so these are real failures of the shared capability rule.
+  - They are not ownership failures: they hit C three times and A and B once each (n = 1 per cell).
+  - No submission hit an ownership, borrow or view error.
+- **Rule 2 (first-try success).**
+  - On the raw data, C is 40 points behind A and B.
+  - With the capability failures set aside, A = B = C = 5/5. Section 7 does not provide for that adjustment; that is for the decision-maker.
+  - With 5 tasks, one task is 20 points.
+- **Ceiling effect.** The tasks do not separate the candidates on ownership. A second pilot needs tasks where ownership matters: stored views into buffers, shared or graph data, returned references, resources passed through several owners.

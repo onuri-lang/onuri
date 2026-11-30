@@ -1,0 +1,32 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn file_open(id: u32) -> i32;  // gives a handle
+extern fn file_read(h: i32) -> u32;   // the file's value: id * 3 + 1
+extern fn file_close(h: i32);
+
+#[drop(close_file)]
+resource struct File { h: i32 }
+
+fn close_file(sink f: File) {
+    file_close(f.h);
+}
+
+// Takes ownership; f is dropped (closed) at end of scope, exactly once.
+fn archive(sink f: File) {
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var sum = 0u32;
+    var i = 0u32;
+    while i < n {
+        let id = input(i);
+        let f = File { h: file_open(id) };
+        sum = sum + file_read(f.h);
+        archive(f);
+        output(sum);
+        i = i + 1;
+    }
+}

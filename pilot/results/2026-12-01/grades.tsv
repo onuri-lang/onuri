@@ -1,0 +1,25 @@
+checksum.A.1	{"compiled": true, "ok": true, "error": null}
+checksum.B.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input_len`, which is not `cap(no_heap)`\", \"line\": 20, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+checksum.B.2	{"compiled": true, "ok": true, "error": null}
+checksum.C.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input_len`, which is not `cap(no_heap)`\", \"line\": 20, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+checksum.C.2	{"compiled": true, "ok": true, "error": null}
+checksum.rust.1	{"compiled": true, "ok": true, "error": null}
+handles.A.1	{"compiled": true, "ok": true, "error": null}
+handles.B.1	{"compiled": true, "ok": true, "error": null}
+handles.C.1	{"compiled": true, "ok": true, "error": null}
+handles.rust.1	{"compiled": true, "ok": true, "error": null}
+maxinc.A.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input`, which is not `cap(no_heap)`\", \"line\": 20, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+maxinc.A.2	{"compiled": true, "ok": true, "error": null}
+maxinc.B.1	{"compiled": true, "ok": true, "error": null}
+maxinc.C.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input`, which is not `cap(no_heap)`\", \"line\": 19, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+maxinc.C.2	{"compiled": true, "ok": true, "error": null}
+maxinc.rust.1	{"compiled": true, "ok": true, "error": null}
+merge.A.1	{"compiled": true, "ok": true, "error": null}
+merge.B.1	{"compiled": true, "ok": true, "error": null}
+merge.C.1	{"compiled": true, "ok": true, "error": null}
+merge.rust.1	{"compiled": true, "ok": true, "error": null}
+ring.A.1	{"compiled": true, "ok": true, "error": null}
+ring.B.1	{"compiled": true, "ok": true, "error": null}
+ring.C.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input_len`, which is not `cap(no_heap)`\", \"line\": 31, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+ring.C.2	{"compiled": true, "ok": true, "error": null}
+ring.rust.1	{"compiled": true, "ok": true, "error": null}

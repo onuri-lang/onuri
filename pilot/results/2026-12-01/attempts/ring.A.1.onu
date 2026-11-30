@@ -1,0 +1,43 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// st[0] = head index, st[1] = count
+fn push(q: &mut [u32; 8], st: &mut [u32; 2], v: u32) -> bool {
+    if st[1] == 8u32 {
+        return false;
+    }
+    let idx = (st[0] + st[1]) % 8u32;
+    q[idx] = v;
+    st[1] = st[1] + 1u32;
+    return true;
+}
+
+fn pop(q: &mut [u32; 8], st: &mut [u32; 2]) -> u32 {
+    if st[1] == 0u32 {
+        return 4294967294u32;
+    }
+    let v = q[st[0]];
+    st[0] = (st[0] + 1u32) % 8u32;
+    st[1] = st[1] - 1u32;
+    return v;
+}
+
+#[entry]
+fn main() {
+    var q: [u32; 8] = [0u32; 8];
+    var st: [u32; 2] = [0u32; 2];
+    let n = input_len();
+    var i = 0u32;
+    while i < n {
+        let v = input(i);
+        if v == 0u32 {
+            output(pop(&mut q, &mut st));
+        } else {
+            if !push(&mut q, &mut st, v) {
+                output(4294967295u32);
+            }
+        }
+        i = i + 1u32;
+    }
+}
