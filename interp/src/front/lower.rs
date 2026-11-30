@@ -87,7 +87,23 @@ fn ptr_to(t: Ty) -> Ty {
 
 fn param_sig(p: &Param, line: usize) -> R<PSig> {
     let pty = match &p.ty {
-        TyExpr::Slice(e) => PTy::Slice(ir_ty(e, line)?),
+        TyExpr::Slice(_) if p.mode == Mode::Sink => {
+            return Err(err(
+                line,
+                "a view `[T]` is passed as `let` or `inout`, not `sink`",
+            ));
+        }
+        TyExpr::Slice(e) => match ir_ty(e, line)? {
+            // ponytail: elem.addr on a pointer to an array steps into it, so a view of rows would
+            // address elements, not rows; allow `[[T; N]]` once the IR has an unambiguous row step.
+            Ty::Array(..) => {
+                return Err(err(
+                    line,
+                    "views of arrays of arrays (`[[T; N]]`) are not supported in v0",
+                ));
+            }
+            t => PTy::Slice(t),
+        },
         t @ TyExpr::Array(..) => PTy::Arr(ir_ty(t, line)?),
         t => PTy::Val(ir_ty(t, line)?),
     };
@@ -718,6 +734,12 @@ impl Fx<'_> {
                 format!("expected an array or a view, found {t:?}"),
             ));
         };
+        if matches!(*et, Ty::Array(..)) {
+            return Err(err(
+                line,
+                "views of arrays of arrays are not supported in v0",
+            ));
+        }
         let zero = self.konst(u32t(), 0, line);
         let first = self.emit(Op::ElemAddr(p, zero), line);
         let len = self.konst(u32t(), n as i128, line);

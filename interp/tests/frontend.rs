@@ -434,3 +434,35 @@ fn b_rejects_mode_and_view_misuse() {
         compile_err("fn f() -> [u8; 2] { } #[entry] fn main() {}").contains("cannot return arrays")
     );
 }
+
+// Regression tests from the independent review of candidate B.
+
+#[test]
+fn b_views_of_rows_are_rejected() {
+    assert!(
+        compile_err(
+            "fn get(s: [[u32; 4]], i: u32) -> u32 { return s[i][0]; } #[entry] fn main() {}"
+        )
+        .contains("arrays of arrays")
+    );
+    let src = "fn n(s: [u32]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { var a = [[0u32; 4]; 3]; return n(a[0..1]); }";
+    assert!(
+        compile_err(src).contains("arrays of arrays")
+            || compile_err(src).contains("expected a view")
+    );
+    // A single row is still an ordinary view.
+    assert_eq!(
+        ret_u32(
+            "fn n(s: [u32]) -> u32 { return s.len(); } #[entry] fn main() -> u32 { var a = [[0u32; 4]; 3]; return n(a[1]); }"
+        ),
+        4
+    );
+}
+
+#[test]
+fn b_sink_views_are_rejected() {
+    assert!(
+        compile_err("fn f(sink s: [u32]) -> u32 { return s.len(); } #[entry] fn main() {}")
+            .contains("not `sink`")
+    );
+}
