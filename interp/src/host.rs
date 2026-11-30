@@ -394,6 +394,8 @@ pub struct TaskHost {
     open: HashMap<i32, u32>,
     next: i32,
     pub opened: u32,
+    /// Outputs and closes in order: ("out", value) and ("close", file id).
+    pub trace: Vec<(&'static str, u32)>,
 }
 
 impl TaskHost {
@@ -404,6 +406,7 @@ impl TaskHost {
             open: HashMap::new(),
             next: 1,
             opened: 0,
+            trace: Vec::new(),
         }
     }
 
@@ -429,7 +432,9 @@ impl Host for TaskHost {
                 Ok(Ext::Ret(u32v(v as u64)))
             }
             ("output", [v]) => {
-                self.output.push(u(v)? as u32);
+                let v = u(v)? as u32;
+                self.output.push(v);
+                self.trace.push(("out", v));
                 Ok(Ext::Ret(Val::Unit))
             }
             ("file_open", [id]) => {
@@ -449,13 +454,15 @@ impl Host for TaskHost {
                     .open
                     .get(&h)
                     .ok_or(format!("file_read on handle {h}, which is not open"))?;
-                Ok(Ext::Ret(u32v((id * 3 + 1) as u64)))
+                Ok(Ext::Ret(u32v(id.wrapping_mul(3).wrapping_add(1) as u64)))
             }
             ("file_close", [h]) => {
                 let h = conn_id(h)?;
-                self.open
+                let id = self
+                    .open
                     .remove(&h)
                     .ok_or(format!("file_close on handle {h}, which is not open"))?;
+                self.trace.push(("close", id));
                 Ok(Ext::Ret(Val::Unit))
             }
             _ => Err(format!(

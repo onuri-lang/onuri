@@ -17,11 +17,9 @@ fn main() {
     var i = 0u32;
     while i < input_len() {
         let f = File { h: file_open(input(i)) };
-        let v = file_read(f.h);
-        sum = sum + v;
-        // Candidate B rejects a move in only one branch, so both branches move `f`.
-        if v % 2 == 0 { archive(f); } else { close(f); }
+        sum = sum + file_read(f.h);
+        archive(f);
+        output(sum);
         i = i + 1;
     }
-    output(sum);
 }

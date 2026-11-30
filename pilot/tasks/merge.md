@@ -8,6 +8,14 @@ Write a program with `#[entry] fn main()` that merges two sorted lists.
 - Write a function `merge` that reads the two lists and writes the result into a separate
   output array. Do not use the heap.
 
+Declare the host functions you use exactly like this:
+
+```
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+```
+
 Examples:
 
 | input | output |

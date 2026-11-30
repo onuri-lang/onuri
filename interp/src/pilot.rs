@@ -2,7 +2,8 @@
 //!
 //! Each task reads numbers through `@input`, writes numbers through `@output`, and is checked
 //! against a reference written here, on the visible examples from the task text and on hidden
-//! cases from a fixed seed. Some tasks add memory checks (no copies, no heap, files closed).
+//! cases (fixed edge cases plus cases from a fixed seed). Some tasks add memory checks (no
+//! heap, no explicit copies, files closed in the right place).
 
 use crate::front::{Candidate, compile_with};
 use crate::host::TaskHost;
@@ -10,12 +11,18 @@ use crate::interp::Machine;
 
 pub const TASKS: [&str; 5] = ["ring", "checksum", "handles", "merge", "maxinc"];
 
+/// Number of visible examples per task (the first cases; they appear in the task text).
+const VISIBLE: usize = 2;
+
 /// Result of grading one submission.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grade {
     pub compiled: bool,
-    /// First compile or check error, or the first failing case.
+    /// What the agent may be shown: compile errors in full, visible-case failures in full,
+    /// hidden-case failures without their data.
     pub error: Option<String>,
+    /// Full detail of the first failure, for the researchers only.
+    pub detail: Option<String>,
     pub passed: usize,
     pub total: usize,
 }
@@ -37,7 +44,7 @@ impl Lcg {
     }
 }
 
-/// Visible examples (also printed in the task text) followed by hidden cases.
+/// Visible examples (also printed in the task text), then, if `hidden`, the hidden cases.
 pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
     let mut out: Vec<Vec<u32>> = match task {
         "ring" => vec![vec![5, 6, 0, 0, 0], vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 0]],
@@ -47,38 +54,60 @@ pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
         "maxinc" => vec![vec![3, 4, 9, 9, 2], vec![1, 0, 5]],
         _ => panic!("unknown task `{task}`"),
     };
-    if hidden {
-        let mut rng = Lcg(0x5EED ^ task.len() as u64);
-        for _ in 0..8 {
-            let n = 1 + rng.next(40);
-            let c = match task {
-                "ring" => (0..n)
-                    .map(|_| {
-                        if rng.next(3) == 0 {
-                            0
-                        } else {
-                            1 + rng.next(1000)
-                        }
-                    })
-                    .collect(),
-                "checksum" => (0..n).map(|_| rng.next(256)).collect(),
-                "handles" => (0..rng.next(12)).map(|_| rng.next(100)).collect(),
-                "merge" => {
-                    let (na, nb) = (rng.next(15), rng.next(15));
-                    let mut a: Vec<u32> = (0..na).map(|_| rng.next(50)).collect();
-                    let mut b: Vec<u32> = (0..nb).map(|_| rng.next(50)).collect();
-                    a.sort();
-                    b.sort();
-                    [vec![na], a, vec![nb], b].concat()
-                }
-                _ => {
-                    let len = 1 + rng.next(16);
-                    let vals: Vec<u32> = (0..len).map(|_| rng.next(10)).collect();
-                    [vec![len], vals, vec![rng.next(6)]].concat()
-                }
-            };
-            out.push(c);
-        }
+    if !hidden {
+        return out;
+    }
+    // Edge cases at the limits stated in the task texts.
+    out.extend(match task {
+        "ring" => vec![(1..=40).map(|i| if i % 5 == 0 { 0 } else { i }).collect()],
+        "checksum" => vec![vec![], vec![7], (0..40).map(|i| (i * 37) % 256).collect()],
+        "handles" => vec![vec![]],
+        "merge" => vec![
+            vec![0, 0],
+            vec![3, 1, 2, 3, 0],
+            [
+                vec![30],
+                (0..30).collect(),
+                vec![30],
+                (0..30).map(|x| x * 2).collect(),
+            ]
+            .concat(),
+        ],
+        _ => vec![
+            vec![1, 0, 0],
+            vec![16, 3, 1, 3, 3, 0, 2, 3, 1, 1, 3, 0, 2, 2, 3, 1, 3, 20],
+        ],
+    });
+    let mut rng = Lcg(0x5EED ^ task.len() as u64);
+    for _ in 0..8 {
+        let n = 1 + rng.next(40);
+        out.push(match task {
+            "ring" => (0..n)
+                .map(|_| {
+                    if rng.next(3) == 0 {
+                        0
+                    } else {
+                        1 + rng.next(1000)
+                    }
+                })
+                .collect(),
+            "checksum" => (0..n).map(|_| rng.next(256)).collect(),
+            "handles" => (0..rng.next(12)).map(|_| rng.next(100)).collect(),
+            "merge" => {
+                let (na, nb) = (rng.next(31), rng.next(31));
+                let mut a: Vec<u32> = (0..na).map(|_| rng.next(50)).collect();
+                let mut b: Vec<u32> = (0..nb).map(|_| rng.next(50)).collect();
+                a.sort();
+                b.sort();
+                [vec![na], a, vec![nb], b].concat()
+            }
+            _ => {
+                // Small values so ties at the maximum are common.
+                let len = 1 + rng.next(16);
+                let vals: Vec<u32> = (0..len).map(|_| rng.next(4)).collect();
+                [vec![len], vals, vec![rng.next(21)]].concat()
+            }
+        });
     }
     out
 }
@@ -117,7 +146,14 @@ pub fn expected(task: &str, input: &[u32]) -> Vec<u32> {
                 fletcher(&input[h..]),
             ]
         }
-        "handles" => vec![input.iter().map(|id| id * 3 + 1).sum()],
+        // The running sum after each file (ids stay below 100, so no overflow).
+        "handles" => input
+            .iter()
+            .scan(0u32, |s, id| {
+                *s += id * 3 + 1;
+                Some(*s)
+            })
+            .collect(),
         "merge" => {
             let na = input[0] as usize;
             let mut all = [&input[1..1 + na], &input[2 + na..]].concat();
@@ -128,7 +164,7 @@ pub fn expected(task: &str, input: &[u32]) -> Vec<u32> {
             let len = input[0] as usize;
             let mut a = input[1..1 + len].to_vec();
             for _ in 0..input[1 + len] {
-                let m = *a.iter().max().unwrap();
+                let m = *a.iter().max().expect("len >= 1");
                 let i = a.iter().position(|&x| x == m).unwrap();
                 a[i] += 1;
             }
@@ -142,41 +178,49 @@ pub fn expected(task: &str, input: &[u32]) -> Vec<u32> {
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     let cs = cases(task, hidden);
     let total = cs.len();
-    let fail = |compiled, error: String, passed| Grade {
+    let fail = |compiled, e: String| Grade {
         compiled,
-        error: Some(error),
-        passed,
+        error: Some(e.clone()),
+        detail: Some(e),
+        passed: 0,
         total,
     };
     let m = match compile_with(src, cand) {
         Ok(m) => m,
-        Err(d) => return fail(false, d.to_json(), 0),
+        Err(d) => return fail(false, d.to_json()),
     };
     if let Err(ds) = crate::check::check(&m) {
-        return fail(false, ds[0].to_json(), 0);
+        return fail(false, ds[0].to_json());
     }
-    let mut passed = 0;
-    let mut error = None;
+    let (mut passed, mut error, mut detail) = (0, None, None);
     for (k, input) in cs.iter().enumerate() {
         let mut vm = match Machine::new(&m, TaskHost::new(input.clone())) {
             Ok(vm) => vm,
-            Err(d) => return fail(true, d.to_json(), 0),
+            Err(d) => return fail(true, d.to_json()),
         };
         let result = vm
             .run_entry()
             .map_err(|d| d.to_json())
             .and_then(|_| vm.host.finish());
         let want = expected(task, input);
+        // handles: each file must be closed inside `archive`, before the sum after it is output.
+        let want_trace: Vec<(&str, u32)> = input
+            .iter()
+            .zip(&want)
+            .flat_map(|(id, s)| [("close", *id), ("out", *s)])
+            .collect();
+        let runtime = result.is_err();
         let problem = match result {
             Err(e) => Some(e),
             Ok(()) if vm.host.output != want => Some(format!(
                 "case {k}: output {:?}, expected {want:?}",
                 vm.host.output
             )),
-            Ok(())
-                if matches!(task, "checksum" | "merge" | "maxinc" | "ring")
-                    && vm.stats.heap_ops > 0 =>
-            {
+            Ok(()) if task == "handles" && vm.host.trace != want_trace => Some(format!(
+                "case {k}: a file was not closed inside `archive` (close/output order {:?})",
+                vm.host.trace
+            )),
+            Ok(()) if task != "handles" && vm.stats.heap_ops > 0 => {
                 Some(format!("case {k}: uses the heap"))
             }
             Ok(()) if task == "checksum" && vm.stats.byte_copies > 0 => {
@@ -186,13 +230,27 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
         };
         match problem {
             None => passed += 1,
-            Some(p) if error.is_none() => error = Some(p),
+            Some(p) if error.is_none() => {
+                // Visible cases are in the task text; hidden ones must not leak their data.
+                error = Some(if k < VISIBLE {
+                    p.clone()
+                } else {
+                    let kind = if runtime {
+                        "runtime error"
+                    } else {
+                        "wrong result"
+                    };
+                    format!("a hidden test case failed ({kind})")
+                });
+                detail = Some(p);
+            }
             Some(_) => {}
         }
     }
     Grade {
         compiled: true,
         error,
+        detail,
         passed,
         total,
     }

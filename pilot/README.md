@@ -22,7 +22,8 @@ Each task file in `tasks/` is the complete task text given to an agent.
 2. It writes one source file. Grade it with `onuri_interp::pilot::grade(task, cand, src, true)`
    (visible examples plus hidden cases). Record: compiled on first try, all cases passed on
    first try.
-3. If it failed, give the agent the grader's error text only, up to 3 rounds. Record the
+3. If it failed, give the agent `Grade::error` only (never `Grade::detail`, which may contain
+   hidden cases), up to 3 rounds. Record the
    number of rounds to success (or failure after 3) and tokens used.
 4. Hidden cases are never shown to the agent.
 
@@ -45,9 +46,15 @@ extern fn file_close(h: i32);
 
 ## What the grader checks automatically
 
-- Output on 2 visible and 8 hidden cases, compared with the reference in `interp/src/pilot.rs`.
-- `ring`, `checksum`, `merge`, `maxinc`: no heap use. `handles`: every file closed exactly once.
+- Output on 2 visible cases and 9–11 hidden cases (edge cases at the stated limits plus 8 seeded
+  cases), compared with the reference in `interp/src/pilot.rs`.
+- `ring`, `checksum`, `merge`, `maxinc`: no heap use. `handles`: every file closed exactly once,
+  inside `archive` (the close must come before the output that follows it, which tells taking
+  ownership apart from lending).
 - `checksum` "without copying": only explicit copy instructions are counted; an element-by-element
   copy into a second array is not detected. Review such submissions by hand.
+- `handles` lending loophole: a program that lends the file to `archive` but drops it in an inner
+  block before `output` passes the order check. It needs the same deliberate restructuring under
+  every candidate, so it does not bias the comparison; review `archive`'s signature by hand.
 - Requirements about program structure (helper functions, a `resource struct`) are not checked
   automatically; note deviations in the record.

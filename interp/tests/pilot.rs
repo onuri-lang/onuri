@@ -17,7 +17,7 @@ fn reference_solutions_pass_every_case_under_b_and_c() {
         for cand in [Candidate::B, Candidate::C] {
             let g = grade(task, cand, &reference(task), true);
             assert!(g.ok(), "{task} {cand:?}: {g:?}");
-            assert_eq!(g.total, 10);
+            assert!(g.total >= 11, "{task}: {} cases", g.total);
         }
     }
 }
@@ -54,18 +54,47 @@ fn wrong_solutions_fail() {
         true,
     );
     assert!(g.compiled && !g.ok(), "{g:?}");
-    // Never closing archived files is caught by the host.
-    let leak = reference("handles")
-        .replace(
-            "fn archive(sink f: File) { }",
-            "fn archive(sink f: File) { }\nfn keep() {}",
-        )
-        .replace("#[drop(close)] resource", "resource");
+    // Never closing files is caught by the host.
+    let leak = reference("handles").replace("#[drop(close)] resource", "resource");
     let g = grade("handles", Candidate::B, &leak, true);
     assert!(
-        g.compiled && !g.ok() && g.error.as_deref().unwrap().contains("never closed"),
+        g.compiled && !g.ok() && g.detail.as_deref().unwrap().contains("never closed"),
         "{g:?}"
     );
+    // Lending instead of moving: the file closes after the output, not inside `archive`.
+    let lent = reference("handles").replace("fn archive(sink f: File)", "fn archive(f: File)");
+    let g = grade("handles", Candidate::B, &lent, true);
+    assert!(
+        g.compiled
+            && !g.ok()
+            && g.detail
+                .as_deref()
+                .unwrap()
+                .contains("not closed inside `archive`"),
+        "{g:?}"
+    );
+    // Hidden-case failures do not leak their data; visible ones may.
+    let g = grade(
+        "ring",
+        Candidate::B,
+        &reference("ring").replace("count == 8", "count == 7"),
+        true,
+    );
+    assert!(
+        g.error.as_deref().unwrap().contains("case 1: output"),
+        "{g:?}"
+    );
+    let wrong_hidden = reference("checksum").replace(
+        "output(fletcher(buf[h..n]));",
+        "if n == 40 { output(0); } else { output(fletcher(buf[h..n])); }",
+    );
+    let g = grade("checksum", Candidate::B, &wrong_hidden, true);
+    assert_eq!(
+        g.error.as_deref(),
+        Some("a hidden test case failed (wrong result)"),
+        "{g:?}"
+    );
+    assert!(g.detail.as_deref().unwrap().contains("expected"), "{g:?}");
     // A compile error is reported as not compiled.
     let g = grade("merge", Candidate::B, "fn main( {", true);
     assert!(!g.compiled && g.error.is_some(), "{g:?}");

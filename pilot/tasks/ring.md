@@ -11,6 +11,14 @@ Write a program with `#[entry] fn main()` that processes commands from the input
     and `output(4294967295)` instead.
 - Put the queue operations in helper functions (`push`, `pop`) that change the queue's state.
 
+Declare the host functions you use exactly like this:
+
+```
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+```
+
 Examples:
 
 | input | output |

@@ -8,6 +8,14 @@ Write a program with `#[entry] fn main()` that repeatedly increments the largest
 - Then `output` the `len` numbers in order.
 - Put the "find the largest" step in a helper function. Do not use the heap.
 
+Declare the host functions you use exactly like this:
+
+```
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+```
+
 Examples:
 
 | input | output |
