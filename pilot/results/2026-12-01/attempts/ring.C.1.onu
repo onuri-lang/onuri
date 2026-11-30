@@ -1,0 +1,44 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Returns false if the queue is full.
+fn push(inout q: [u32; 8], inout head: u32, inout cnt: u32, v: u32) -> bool {
+    if cnt == 8u32 {
+        return false;
+    }
+    q[(head + cnt) % 8u32] = v;
+    cnt = cnt + 1u32;
+    return true;
+}
+
+// Returns 4294967294 if the queue is empty.
+fn pop(inout q: [u32; 8], inout head: u32, inout cnt: u32) -> u32 {
+    if cnt == 0u32 {
+        return 4294967294u32;
+    }
+    let v: u32 = q[head];
+    head = (head + 1u32) % 8u32;
+    cnt = cnt - 1u32;
+    return v;
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    var q: [u32; 8] = [0u32; 8];
+    var head = 0u32;
+    var cnt = 0u32;
+    let n: u32 = input_len();
+    var i = 0u32;
+    while i < n {
+        let v: u32 = input(i);
+        if v == 0u32 {
+            output(pop(&q, &head, &cnt));
+        } else {
+            if !push(&q, &head, &cnt, v) {
+                output(4294967295u32);
+            }
+        }
+        i = i + 1u32;
+    }
+}
