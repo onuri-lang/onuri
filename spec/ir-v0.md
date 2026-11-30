@@ -1,0 +1,143 @@
+# Onuri IR — v0 (draft)
+
+- **Status:** Draft
+- **Owner:** `core-runtime`
+- **Audience:** the IR reference interpreter (stage 0), every backend (stage 1+), the capability checker
+
+## 1. Goals and non-goals
+
+**Goals for v0**
+- Run the L1 litmus program of every core domain on the reference interpreter (ADR-0001 graduation criterion 2).
+- Make every memory-relevant action an explicit instruction, so the capability checker can work on IR alone, independent of surface syntax (CONSTITUTION 4.1).
+- Be small: an interpreter fits in a few thousand lines of Rust.
+
+**Non-goals for v0**
+- Optimization, register allocation, machine code.
+- Ownership and lifetimes. These are checked by the frontend; the IR receives explicit `drop` calls (RFC-0001 section 4.1). This keeps the IR stable whichever RFC-0001 candidate wins.
+- A stable binary encoding. v0 has a text format only.
+
+## 2. Structure
+
+```
+module   := { type_def | global | extern_fn | fn }
+fn       := attrs "fn" @name "(" params ")" "->" type "{" block+ "}"
+block    := ^label "(" block_params ")" ":" inst* terminator
+```
+
+- **SSA with block parameters** (no phi nodes), as in Cranelift and MLIR. Every value is defined once.
+- **Typed.** Every value has a type; the interpreter and the verifier reject mismatches.
+- **Text format** is the source of truth for tests (`*.oir` files).
+
+### Example
+
+```
+cap(no_heap)
+fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
+^entry(%led: ptr<volatile u32, private>, %state: bool):
+    %next = not %state
+    %v    = zext.u32 %next
+    volatile.store %led, %v
+    ret %next
+}
+```
+
+## 3. Types
+
+| Type | Notes |
+|---|---|
+| `i8 i16 i32 i64 u8 u16 u32 u64` | Fixed width. Signedness is part of the type |
+| `f16 bf16 f32 f64` | IEEE 754; no fast-math (G4) |
+| `bool` | |
+| `be.u16 be.u32 …`, `le.u16 …` | Byte-order integer types for wire and register layout (N5); `load`/`store` convert to and from the host's byte order automatically |
+| `[T; N]` | Fixed-size array |
+| `struct { … }` with `layout(default|c|packed)` | `c`/`packed` fix layout exactly (E10, G5) |
+| `ptr<T, space>` | Raw pointer. `space` ∈ `private`, `global`, `shared`, `host` (G2). Safe references from the frontend lower to `ptr` after checking |
+| `ptr<volatile T, space>` | Only `volatile.load`/`volatile.store` may access it (E7) |
+| `fnptr<sig>` | Function pointer (rejected under `cap(gpu)`) |
+
+## 4. Instructions
+
+### Arithmetic and logic
+`add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6). `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext sext trunc fcvt bitcast`.
+
+### Control flow (terminators)
+`br ^block(args)`, `cond_br %c, ^then(args), ^else(args)`, `switch`, `ret`, `unreachable`, `trap` (panic; behavior set by `panic=halt|abort`, E9).
+
+### Memory
+
+| Instruction | Meaning | Capability notes |
+|---|---|---|
+| `stack.alloc T` | Stack slot for the current call | Counted in the stack bound (E3) |
+| `heap.alloc T, %allocator` | Heap allocation through an explicit allocator | **Rejected under `no_heap` and `gpu`** (E1, E2, G1) |
+| `heap.free %p, %allocator` | | Same |
+| `load` / `store` | Normal access; bounds already checked or inside `unsafe` | |
+| `volatile.load` / `volatile.store` | Never reordered, merged or removed (E7) | |
+| `bounds.check %index, %len` | Traps on failure. Separate instruction so the interpreter can count checks (N4) | |
+| `drop %v` | Runs the destructor chosen by the frontend (RFC-0001 4.1) | |
+| `copy.bytes %dst, %src, %n` | Explicit byte copy. Counted by the interpreter (N1) | |
+
+### Atomics and synchronization
+
+`atomic.load`, `atomic.store`, `atomic.rmw <op>`, `atomic.cmpxchg`, `fence`, each with an **order** (`relaxed acquire release acq_rel seq_cst`) and a **scope** (`workgroup device system`) (RFC-0001 4.8, G7).
+
+`critical.enter` / `critical.exit`: interrupt-masking section for embedded (E8).
+
+### Calls
+
+`call @f(args)`, `call_indirect %fp(args)` (rejected under `gpu`), `call_extern @name(args)` (FFI, C ABI; requires `unsafe` in source, A1).
+
+### GPU
+
+`gpu.workgroup_id dim`, `gpu.local_id dim`, `gpu.barrier scope`. A `gpu.barrier` must not be reachable under divergent control flow; the verifier rejects it when it can prove divergence (G3).
+
+## 5. Attributes
+
+| Attribute | On | Meaning |
+|---|---|---|
+| `cap(no_heap)` | fn, module | No `heap.*`; no calls to functions without `no_heap`; recursion only with `bound(N)` (E1–E3) |
+| `cap(gpu)` | fn | `no_heap` + no recursion, no `call_indirect`, no `trap` unwinding, only `global`/`shared`/`private` pointers (G1) |
+| `cap(ui_thread)` | fn | May be called only from functions with `ui_thread` (A7) |
+| `bound(N)` | fn | Maximum recursion depth, for stack bounds |
+| `entry` | fn | Program entry point |
+| `handler(kind)` | fn | Registered with the host: `interrupt(n)`, `event(name)`, `kernel` |
+| `panic=halt|abort` | module | Panic strategy (E9) |
+
+## 6. Capability checker (stage 0's novel feature)
+
+Runs on IR. For each function with a `cap(...)` attribute it checks the rules in section 5, transitively through calls. Output is structured (CONSTITUTION 4.4):
+
+```json
+{"error": "capability", "cap": "no_heap", "fn": "@main", "inst": "heap.alloc", "at": "main.oir:14", "via": ["@main", "@log", "@fmt"]}
+```
+
+It also reports, for `no_heap` functions, a **stack bound** in bytes (E3), or an error naming the unbounded call cycle.
+
+## 7. Host interface (interpreter)
+
+The interpreter simulates each domain's environment through **hosts**. A host provides extern functions and drives `handler` functions.
+
+| Host | Provides | Used by |
+|---|---|---|
+| `host.embedded` | Simulated clock and timer interrupts, MMIO regions with an access log | embedded L1, L2 |
+| `host.net` | Simulated sockets: byte streams with configurable splits, datagrams, timeouts, cancellation | server L1, L2; network L1, L2 |
+| `host.android` | Event queue (create, resume, touch, pause, destroy), framebuffer log, C-ABI callback table | Android L1, L2 |
+| `host.gpu` | Workgroup scheduler with shared memory, barrier checking | AI/GPU L1, L2 |
+
+Every host records a **trace** (MMIO log, framebuffer log, socket log). Litmus tests compare traces against expected output.
+
+The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`), bounds checks, max stack depth, and runtime-inserted steps (must be zero, E5/A6).
+
+## 8. Verifier
+
+Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. A verifier error is always a bug in whoever produced the IR.
+
+## 9. Versioning
+
+- This is IR v0. Breaking changes are allowed until IR v1 (design note section 7: repositories split at IR v1).
+- Each `.oir` file starts with `onuri.ir 0`.
+
+## 10. Open questions
+
+- Async: represent `await` as an IR instruction, or lower to state machines in the frontend? (Needed for server L2 and network N2; waits for the async RFC.)
+- Exceptions: v0 has only `trap`. Is recoverable error handling purely frontend (result types)? Likely yes.
+- Do we need `select` / `phi`-like instructions beyond block params? Probably not.
