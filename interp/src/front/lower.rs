@@ -30,6 +30,47 @@ thread_local! {
     static RESOURCES: std::cell::RefCell<HashMap<String, ResInfo>> = std::cell::RefCell::new(HashMap::new());
 }
 
+/// A candidate C `class`: field names and IR types (class-typed fields are class pointers).
+#[derive(Clone)]
+struct ClassInfo {
+    fields: Vec<String>,
+    tys: Vec<Ty>,
+}
+
+thread_local! {
+    static CLASSES: std::cell::RefCell<HashMap<String, ClassInfo>> = std::cell::RefCell::new(HashMap::new());
+    // Lowering code inside a `#![memory(rc)]` module (where class types may be named).
+    static IN_RC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn class(name: &str) -> Option<ClassInfo> {
+    CLASSES.with(|c| c.borrow().get(name).cloned())
+}
+
+/// The IR type of a class value: a pointer to its heap object. The pointee carries only the name
+/// (`class:Name`); the object's full layout is `[count: u32, fields…]` (see `class_object`).
+fn class_ptr(name: &str) -> Ty {
+    ptr_to(Ty::Struct(format!("class:{name}"), Vec::new()))
+}
+
+/// The class name if `t` is a class value type.
+fn class_of(t: &Ty) -> Option<String> {
+    match t {
+        Ty::Ptr { pointee, .. } => match pointee.as_ref() {
+            Ty::Struct(n, _) => n.strip_prefix("class:").map(str::to_string),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn class_object(name: &str) -> Ty {
+    let info = class(name).expect("known class");
+    let mut tys = vec![u32t()];
+    tys.extend(info.tys);
+    Ty::Struct(format!("class:{name}"), tys)
+}
+
 fn resource(name: &str) -> Option<ResInfo> {
     RESOURCES.with(|r| r.borrow().get(name).cloned())
 }
@@ -41,6 +82,17 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
             Ok(t) => t,
             Err(_) => match resource(n) {
                 Some(info) => info.ty,
+                None if class(n).is_some() => {
+                    if !IN_RC.with(|c| c.get()) {
+                        return Err(err(
+                            line,
+                            format!(
+                                "class `{n}` can only be used inside a `#![memory(rc)]` module"
+                            ),
+                        ));
+                    }
+                    class_ptr(n)
+                }
                 None => {
                     return Err(err(
                         line,
@@ -49,7 +101,13 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
                 }
             },
         },
-        TyExpr::Array(e, n) => Ty::Array(Box::new(ir_ty(e, line)?), *n),
+        TyExpr::Array(e, n) => {
+            let et = ir_ty(e, line)?;
+            if class_of(&et).is_some() {
+                return Err(err(line, "arrays of class objects are not supported in v0"));
+            }
+            Ty::Array(Box::new(et), *n)
+        }
         TyExpr::Ptr(space, inner) => Ty::Ptr {
             volatile: false,
             pointee: Box::new(ir_ty(inner, line)?),
@@ -158,7 +216,7 @@ fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
     // Candidate A spells the mode with the type: `&T` is `let`, `&mut T` is `inout`, and a
     // by-value resource is `sink`. Then both candidates share the lowering below.
     let (ty, mode, by_ref) = match (cand, &p.ty) {
-        (Candidate::B, TyExpr::Ref(..)) => {
+        (Candidate::B | Candidate::C, TyExpr::Ref(..)) => {
             return Err(err(
                 line,
                 "candidate B has no reference types; use a `let`/`inout` parameter",
@@ -185,8 +243,14 @@ fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
             let is_res = matches!(ir_ty(t, line), Ok(Ty::Struct(..)));
             (t, if is_res { Mode::Sink } else { Mode::Let }, false)
         }
-        (Candidate::B, t) => (t, p.mode, false),
+        (Candidate::B | Candidate::C, t) => (t, p.mode, false),
     };
+    if mode == Mode::Inout && matches!(ir_ty(ty, line), Ok(t) if class_of(&t).is_some()) {
+        return Err(err(
+            line,
+            "`inout` class parameters are not supported in v0; class objects are shared, so pass the object and change its fields",
+        ));
+    }
     let p = &Param {
         name: p.name.clone(),
         ty: ty.clone(),
@@ -252,6 +316,12 @@ enum Binding {
         mutable: bool,
         owner: Option<String>,
     },
+    /// Candidate C: a local holding one counted share of a class object (`slot` holds the pointer).
+    Class {
+        slot: String,
+        ty: Ty,
+        mutable: bool,
+    },
 }
 
 struct GlobalInfo {
@@ -288,6 +358,8 @@ struct Fx<'a> {
     cand: Candidate,
     /// Lowering the operand of `*r` (or a reborrowed reference argument), where a reference name may be read.
     reading_ref: bool,
+    /// Candidate C: lowering a call whose class result is about to be bound (so it is not leaked).
+    class_ctx: bool,
     /// Candidate A: parameters declared with a reference type (they may be passed on without `&`).
     ref_params: std::collections::HashSet<String>,
     /// Candidate A: reference parameter this function's result borrows from, and whether it is `&mut`.
@@ -445,6 +517,9 @@ impl Fx<'_> {
                         line,
                         format!("`{n}` is a view; index it or pass it on"),
                     ));
+                }
+                Some(Binding::Class { slot, ty, .. }) => {
+                    (Some(self.emit(Op::Load(slot), line)), ty)
                 }
                 Some(Binding::Res { .. }) => {
                     return Err(err(
@@ -610,7 +685,7 @@ impl Fx<'_> {
             ExprKind::StructLit(..) => {
                 return Err(err(
                     line,
-                    "a resource literal can only initialize a `let`/`var` binding",
+                    "a resource or class literal can only initialize a `let`/`var` binding",
                 ));
             }
             ExprKind::Index(..) => {
@@ -681,6 +756,12 @@ impl Fx<'_> {
                         format!("calling `{name}` passes a raw pointer and needs `unsafe`"),
                     ));
                 }
+                // Only this call's own result may be bound by the caller; class results of calls in
+                // its arguments would be temporaries.
+                let outer_ctx = std::mem::replace(&mut self.class_ctx, false);
+                // Candidate C: class arguments hold a share for the duration of the call, so the
+                // callee cannot free an object the caller passed (e.g. through an aliased field).
+                let mut held: Vec<(String, String)> = Vec::new();
                 let mut vals = Vec::new();
                 // (root variable, passed as inout) for every argument passed by place.
                 let mut places: Vec<(String, bool)> = Vec::new();
@@ -734,7 +815,12 @@ impl Fx<'_> {
                             self.reading_ref = ps.by_ref && self.is_ref(inner);
                             let r = self.typed(inner, t);
                             self.reading_ref = false;
-                            vals.push(r?.0);
+                            let v = r?.0;
+                            if let Some(cn) = class_of(t) {
+                                self.inc(&v, a.line);
+                                held.push((v.clone(), cn));
+                            }
+                            vals.push(v);
                             if ps.by_ref {
                                 places.extend(root(inner).map(|r| (r.to_string(), false)));
                             }
@@ -789,17 +875,27 @@ impl Fx<'_> {
                         ));
                     }
                 }
+                if class_of(&ret).is_some() && !outer_ctx {
+                    return Err(err(
+                        line,
+                        format!("`{name}` returns a class object; bind the result with `let`"),
+                    ));
+                }
                 let op = if ext {
                     Op::CallExtern(format!("@{name}"), vals)
                 } else {
                     Op::Call(format!("@{name}"), vals)
                 };
-                if ret == Ty::Unit {
+                let result = if ret == Ty::Unit {
                     self.emit_void(op, line);
-                    (None, Ty::Unit)
+                    None
                 } else {
-                    (Some(self.emit(op, line)), ret)
+                    Some(self.emit(op, line))
+                };
+                for (p, cn) in held {
+                    self.release(p, &cn, line);
                 }
+                (result, if ret == Ty::Unit { Ty::Unit } else { ret })
             }
             ExprKind::Method(recv, m, args) => self.method(recv, m, args, line)?,
             ExprKind::Static(TyExpr::Generic(g, inner), f, args)
@@ -1061,6 +1157,143 @@ impl Fx<'_> {
         Ok((first, *et, len, m))
     }
 
+    /// Candidate C: the innermost class object a place lies in (`t.p` for `t.p.a` or `t.p.xs[i]`).
+    fn class_holder<'e>(&self, place: &'e Expr) -> Option<&'e Expr> {
+        match &place.kind {
+            ExprKind::Field(b, _) if self.class_type_of(b).is_some() => Some(b),
+            ExprKind::Field(b, _) | ExprKind::Index(b, _) => self.class_holder(b),
+            _ => None,
+        }
+    }
+
+    /// Candidate C: the class an expression evaluates to, if any (without emitting code).
+    fn class_type_of(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::StructLit(n, _) if class(n).is_some() => Some(n.clone()),
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(Binding::Class { ty, .. } | Binding::Value(_, ty)) => class_of(&ty),
+                _ => None,
+            },
+            ExprKind::Field(b, f) => {
+                let info = class(&self.class_type_of(b)?)?;
+                let k = info.fields.iter().position(|x| x == f)?;
+                class_of(&info.tys[k])
+            }
+            ExprKind::Call(f, _) => self.sigs.get(f).and_then(|s| class_of(&s.ret)),
+            _ => None,
+        }
+    }
+
+    /// Candidate C: evaluate a class expression to (pointer, type, owned). An owned value already
+    /// holds one share (a new object or a call result); a borrowed one does not.
+    fn class_value(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
+        let line = e.line;
+        if !IN_RC.with(|c| c.get()) {
+            return Err(err(
+                line,
+                "class objects can only be used inside a `#![memory(rc)]` module",
+            ));
+        }
+        match &e.kind {
+            ExprKind::StructLit(n, inits) if class(n).is_some() => {
+                let info = class(n).unwrap();
+                let p = self.emit(Op::HeapAlloc(class_object(n)), line);
+                let count = self.emit(Op::FieldAddr(p.clone(), 0), line);
+                let one = self.konst(u32t(), 1, line);
+                self.emit_void(Op::Store(count, one), line);
+                for (k, f) in info.fields.iter().enumerate() {
+                    let mut found = inits.iter().filter(|(x, _)| x == f);
+                    let Some((_, fe)) = found.next() else {
+                        return Err(err(line, format!("missing field `{f}` of `{n}`")));
+                    };
+                    if found.next().is_some() {
+                        return Err(err(line, format!("field `{f}` is given twice")));
+                    }
+                    let fp = self.emit(Op::FieldAddr(p.clone(), (k + 1) as u32), line);
+                    let ft = info.tys[k].clone();
+                    if let Some(cn) = class_of(&ft) {
+                        self.assign_new_class(&fp, &cn, fe)?;
+                    } else if let ExprKind::ArrayRepeat(..) = &fe.kind {
+                        self.fill_array_lit(&fp, fe, &ft)?;
+                    } else {
+                        let (v, _) = self.typed(fe, &ft)?;
+                        self.emit_void(Op::Store(fp, v), line);
+                    }
+                }
+                if let Some((x, _)) = inits.iter().find(|(x, _)| !info.fields.contains(x)) {
+                    return Err(err(line, format!("`{n}` has no field `{x}`")));
+                }
+                Ok((p, class_ptr(n), true))
+            }
+            ExprKind::Call(..) => {
+                self.class_ctx = true;
+                let r = self.value(e, None);
+                self.class_ctx = false;
+                let (v, t) = r?;
+                Ok((v, t, true))
+            }
+            ExprKind::Var(_) => {
+                let (v, t) = self.value(e, None)?;
+                Ok((v, t, false))
+            }
+            ExprKind::Field(..) => {
+                let (p, t, _) = self.place(e)?;
+                Ok((self.emit(Op::Load(p), line), t, false))
+            }
+            _ => Err(err(line, "expected a class object")),
+        }
+    }
+
+    /// Candidate C: store a share of a class value into a fresh field (no old value to release).
+    fn assign_new_class(&mut self, at: &str, cname: &str, value: &Expr) -> R<()> {
+        let (q, t, owned) = self.class_value(value)?;
+        if class_of(&t).as_deref() != Some(cname) {
+            return Err(err(
+                value.line,
+                format!("expected class `{cname}`, found {t:?}"),
+            ));
+        }
+        if !owned {
+            self.inc(&q, value.line);
+        }
+        self.emit_void(Op::Store(at.to_string(), q), value.line);
+        Ok(())
+    }
+
+    /// Candidate C: replace the share stored at `at`: take the new share first, then release the old
+    /// one (so `a = a` is safe).
+    fn assign_class(&mut self, at: &str, cname: &str, value: &Expr, line: usize) -> R<()> {
+        // Evaluate the new value first: a call on the right may itself change what `at` holds.
+        let (q, t, owned) = self.class_value(value)?;
+        if class_of(&t).as_deref() != Some(cname) {
+            return Err(err(
+                value.line,
+                format!("expected class `{cname}`, found {t:?}"),
+            ));
+        }
+        if !owned {
+            self.inc(&q, line);
+        }
+        let old = self.emit(Op::Load(at.to_string()), line);
+        self.emit_void(Op::Store(at.to_string(), q), line);
+        self.release(old, cname, line);
+        Ok(())
+    }
+
+    /// Candidate C: one more share (a visible, non-atomic count update).
+    fn inc(&mut self, p: &str, line: usize) {
+        let c = self.emit(Op::FieldAddr(p.to_string(), 0), line);
+        let n = self.emit(Op::Load(c.clone()), line);
+        let one = self.konst(u32t(), 1, line);
+        let m = self.emit(Op::Bin(BinOp::Add, Some(Overflow::Wrap), n, one), line);
+        self.emit_void(Op::Store(c, m), line);
+    }
+
+    /// Candidate C: give up one share; the object is freed (and its class fields released) at zero.
+    fn release(&mut self, p: String, cname: &str, line: usize) {
+        self.emit_void(Op::Call(release_fn(cname), vec![p]), line);
+    }
+
     /// Candidate A: does this `let` initializer produce a reference?
     fn is_ref_init(&self, e: &Expr) -> bool {
         match &e.kind {
@@ -1154,7 +1387,7 @@ impl Fx<'_> {
                 | Binding::Value(p, _)
                 | Binding::Res { slot: p, .. },
             ) => p == param,
-            None => false,
+            Some(Binding::Class { .. }) | None => false,
         };
         if root(x) != Some(src.as_str()) || !own {
             return Err(err(
@@ -1330,7 +1563,7 @@ impl Fx<'_> {
     fn call_arg<'e>(&self, a: &'e Expr, ps: &PSig) -> R<&'e Expr> {
         let inout = ps.mode == Mode::Inout;
         match self.cand {
-            Candidate::B => match (&a.kind, inout) {
+            Candidate::B | Candidate::C => match (&a.kind, inout) {
                 (ExprKind::MutBorrow(_), _) => Err(err(
                     a.line,
                     "candidate B has no `&mut`; pass `&x` to an `inout` parameter",
@@ -1388,6 +1621,28 @@ impl Fx<'_> {
             ExprKind::Deref(x) => {
                 let x = self.deref_target(x, line)?;
                 self.place(x)
+            }
+            ExprKind::Field(base, f) if self.class_type_of(base).is_some() => {
+                // Class fields are reached through the object pointer; any share may change them.
+                let cname = self.class_type_of(base).unwrap();
+                let (bp, _, owned) = self.class_value(base)?;
+                if owned {
+                    return Err(err(
+                        line,
+                        "bind the class object with `let` before using its fields",
+                    ));
+                }
+                let info = class(&cname).expect("known class");
+                let k = info
+                    .fields
+                    .iter()
+                    .position(|x| x == f)
+                    .ok_or_else(|| err(line, format!("`{cname}` has no field `{f}`")))?;
+                Ok((
+                    self.emit(Op::FieldAddr(bp, (k + 1) as u32), line),
+                    info.tys[k].clone(),
+                    true,
+                ))
             }
             ExprKind::Field(base, f) => {
                 let (bp, bt, m) = self.place(base)?;
@@ -1480,7 +1735,10 @@ impl Fx<'_> {
             if self.moved.contains(&owner) {
                 continue;
             }
-            if let Some(d) = resource(&tyname).and_then(|i| i.drop) {
+            if let Some(cname) = tyname.strip_prefix("class:") {
+                let p = self.emit(Op::Load(slot), line);
+                self.release(p, cname, line);
+            } else if let Some(d) = resource(&tyname).and_then(|i| i.drop) {
                 self.emit_void(Op::Call(format!("@{d}"), vec![slot]), line);
             }
         }
@@ -1582,6 +1840,39 @@ impl Fx<'_> {
                     return Ok(());
                 }
                 let want = ty.as_ref().map(|t| ir_ty(t, *line)).transpose()?;
+                if let Some(cname) = self.class_type_of(init) {
+                    if want
+                        .as_ref()
+                        .is_some_and(|w| class_of(w).as_deref() != Some(cname.as_str()))
+                    {
+                        return Err(err(
+                            *line,
+                            format!("expected {:?}, found class `{cname}`", want.unwrap()),
+                        ));
+                    }
+                    let (p, t, owned) = self.class_value(init)?;
+                    if !owned {
+                        self.inc(&p, *line);
+                    }
+                    let slot = self.slot(t.clone(), *line);
+                    self.emit_void(Op::Store(slot.clone(), p), *line);
+                    let owner = self.fresh("res");
+                    self.scope_res.last_mut().unwrap().push((
+                        owner.clone(),
+                        slot.clone(),
+                        format!("class:{cname}"),
+                    ));
+                    self.owner_names.insert(owner, name.clone());
+                    self.bind(
+                        name,
+                        Binding::Class {
+                            slot,
+                            ty: t,
+                            mutable: *mutable,
+                        },
+                    );
+                    return Ok(());
+                }
                 if let ExprKind::StructLit(tyname, inits) = &init.kind {
                     let info = resource(tyname)
                         .ok_or_else(|| err(*line, format!("unknown resource type `{tyname}`")))?;
@@ -1660,6 +1951,12 @@ impl Fx<'_> {
                         };
                     }
                     let (v, et) = self.value(scalar, want_elem.as_ref())?;
+                    if class_of(&et).is_some() {
+                        return Err(err(
+                            *line,
+                            "arrays of class objects are not supported in v0",
+                        ));
+                    }
                     let at = dims
                         .iter()
                         .rev()
@@ -1705,6 +2002,16 @@ impl Fx<'_> {
                 value,
                 line,
             } => {
+                // Candidate C: hold a share of the class object that contains the target, so a call
+                // on the right cannot free it between computing the address and storing.
+                let holder = match self.class_holder(place) {
+                    Some(obj) => {
+                        let (h, ht, _) = self.class_value(obj)?;
+                        self.inc(&h, *line);
+                        Some((h, class_of(&ht).unwrap()))
+                    }
+                    None => None,
+                };
                 let (p, t, m) = self.place(place)?;
                 if !m {
                     return Err(err(
@@ -1712,8 +2019,15 @@ impl Fx<'_> {
                         "cannot assign into an array declared with `let`; use `var`",
                     ));
                 }
-                let (v, _) = self.typed(value, &t)?;
-                self.emit_void(Op::Store(p, v), *line);
+                if let Some(cname) = class_of(&t) {
+                    self.assign_class(&p, &cname, value, *line)?;
+                } else {
+                    let (v, _) = self.typed(value, &t)?;
+                    self.emit_void(Op::Store(p, v), *line);
+                }
+                if let Some((h, cn)) = holder {
+                    self.release(h, &cn, *line);
+                }
             }
             Stmt::Assign {
                 target:
@@ -1741,6 +2055,16 @@ impl Fx<'_> {
                 Some(Binding::Slot(slot, t, true)) => {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(slot, v), *line);
+                }
+                Some(Binding::Class { slot, ty, mutable }) => {
+                    if !mutable {
+                        return Err(err(
+                            *line,
+                            format!("cannot assign to `{target}`; declare it with `var`"),
+                        ));
+                    }
+                    let cname = class_of(&ty).unwrap();
+                    self.assign_class(&slot, &cname, value, *line)?;
                 }
                 Some(Binding::Res { .. }) => {
                     return Err(err(
@@ -1906,6 +2230,20 @@ impl Fx<'_> {
                 }
                 let r = match v {
                     Some(e) if self.ret_ref.is_some() => Some(self.return_ref(e)?),
+                    Some(e) if class_of(&self.ret).is_some() => {
+                        // The caller receives one share: take it before this scope's shares are released.
+                        let (p, t, owned) = self.class_value(e)?;
+                        if t != self.ret {
+                            return Err(err(
+                                *line,
+                                format!("expected {:?}, found {t:?}", self.ret),
+                            ));
+                        }
+                        if !owned {
+                            self.inc(&p, *line);
+                        }
+                        Some(p)
+                    }
                     None if self.ret == Ty::Unit => None,
                     None => return Err(err(*line, "missing return value")),
                     Some(e) if self.ret == Ty::Unit => {
@@ -2011,7 +2349,54 @@ fn is_cmp(op: &str) -> bool {
     matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
 }
 
-pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
+/// Flatten modules (item names stay global in v0) and record which functions are in rc modules.
+fn flatten(
+    items: &[Item],
+    rc: bool,
+    cand: Candidate,
+    out: &mut Vec<Item>,
+    rc_fns: &mut std::collections::HashSet<String>,
+) -> R<()> {
+    for it in items {
+        match it {
+            Item::Mod {
+                rc: inner,
+                items,
+                line,
+                ..
+            } => {
+                if cand != Candidate::C {
+                    return Err(err(*line, "modules are part of candidate C in v0"));
+                }
+                flatten(items, rc || *inner, cand, out, rc_fns)?;
+            }
+            Item::Class { line, .. } if !rc => {
+                return Err(err(
+                    *line,
+                    "a `class` must be declared inside a `#![memory(rc)]` module",
+                ));
+            }
+            Item::Fn(f) if rc => {
+                if f.attrs.is_no_heap() {
+                    return Err(err(
+                        f.line,
+                        "a `#![memory(rc)]` module cannot contain `cap(no_heap)` or `cap(gpu)` functions",
+                    ));
+                }
+                rc_fns.insert(f.name.clone());
+                out.push(it.clone());
+            }
+            _ => out.push(it.clone()),
+        }
+    }
+    Ok(())
+}
+
+pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
+    let mut flat = Vec::new();
+    let mut rc_fns = std::collections::HashSet::new();
+    flatten(items_in, false, cand, &mut flat, &mut rc_fns)?;
+    let items = &flat[..];
     let mut m = ir::Module::default();
     let mut sigs = HashMap::new();
     let mut globals = HashMap::new();
@@ -2021,13 +2406,45 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             Item::Fn(f) => (&f.name, f.line),
             Item::Extern { name, line, .. }
             | Item::Global { name, line, .. }
-            | Item::Resource { name, line, .. } => (name, *line),
+            | Item::Resource { name, line, .. }
+            | Item::Class { name, line, .. } => (name, *line),
+            Item::Mod { .. } => unreachable!("flattened"),
         };
         if !seen.insert(name.clone()) {
             return Err(err(line, format!("`{name}` is defined more than once")));
         }
     }
-    // Resource types first, so every signature can name them.
+    // Classes and resources first, so every signature can name them.
+    CLASSES.with(|c| c.borrow_mut().clear());
+    for it in items {
+        if let Item::Class { name, fields, .. } = it {
+            let info = ClassInfo {
+                fields: fields.iter().map(|(f, _)| f.clone()).collect(),
+                tys: Vec::new(),
+            };
+            CLASSES.with(|c| c.borrow_mut().insert(name.clone(), info));
+        }
+    }
+    IN_RC.with(|c| c.set(true));
+    for it in items {
+        let Item::Class { name, fields, line } = it else {
+            continue;
+        };
+        let mut tys = Vec::new();
+        for (f, t) in fields {
+            let t = ir_ty(t, *line)?;
+            if matches!(t, Ty::Struct(..)) || matches!(&t, Ty::Ptr { .. } if class_of(&t).is_none())
+            {
+                return Err(err(
+                    *line,
+                    format!("field `{f}`: class fields are plain values, arrays or classes in v0"),
+                ));
+            }
+            tys.push(t);
+        }
+        CLASSES.with(|c| c.borrow_mut().get_mut(name).unwrap().tys = tys);
+    }
+    IN_RC.with(|c| c.set(false));
     RESOURCES.with(|r| r.borrow_mut().clear());
     for it in items {
         let Item::Resource {
@@ -2079,15 +2496,19 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
                 *line,
                 match cand {
                     Candidate::A => format!("destructor `{d}` must be `fn {d}(x: {name})`"),
-                    Candidate::B => format!("destructor `{d}` must be `fn {d}(sink x: {name})`"),
+                    Candidate::B | Candidate::C => {
+                        format!("destructor `{d}` must be `fn {d}(sink x: {name})`")
+                    }
                 },
             ));
         }
     }
     for it in items {
         match it {
-            Item::Resource { .. } => {}
+            Item::Resource { .. } | Item::Class { .. } => {}
+            Item::Mod { .. } => unreachable!("flattened"),
             Item::Fn(f) => {
+                IN_RC.with(|c| c.set(rc_fns.contains(&f.name)));
                 let params: Vec<PSig> = f
                     .params
                     .iter()
@@ -2132,7 +2553,11 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
                     .iter()
                     .map(|p| ir_ty(&p.ty, *line))
                     .collect::<R<_>>()?;
-                if ps.iter().any(|t| matches!(t, Ty::Struct(..))) {
+                if ps
+                    .iter()
+                    .any(|t| matches!(t, Ty::Struct(..)) || class_of(t).is_some())
+                    || matches!(ir_ty(ret, *line), Ok(t) if class_of(&t).is_some())
+                {
                     return Err(err(
                         *line,
                         "extern parameters are plain values or raw pointers",
@@ -2190,8 +2615,10 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             }
         }
     }
+    IN_RC.with(|c| c.set(false));
     for it in items {
         let Item::Fn(f) = it else { continue };
+        IN_RC.with(|c| c.set(rc_fns.contains(&f.name)));
         let sig = &sigs[&f.name];
         let mut fx = Fx {
             sigs: &sigs,
@@ -2211,6 +2638,7 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             unsafe_depth: 0,
             cand,
             reading_ref: false,
+            class_ctx: false,
             ref_params: Default::default(),
             ret_ref: None,
             ref_roots: HashMap::new(),
@@ -2301,5 +2729,81 @@ pub fn lower(items: &[Item], cand: Candidate) -> R<ir::Module> {
             line: f.line,
         });
     }
+    IN_RC.with(|c| c.set(false));
+    for it in items {
+        if let Item::Class { name, .. } = it {
+            m.fns.push(release_func(name));
+        }
+    }
     Ok(m)
+}
+
+fn release_fn(cname: &str) -> String {
+    // `.` cannot appear in source names, so this cannot collide with user functions.
+    format!("@rc.release.{cname}")
+}
+
+/// `@rc.release.C(p)`: decrement the count; at zero release class fields and free the object.
+fn release_func(cname: &str) -> ir::Func {
+    let info = class(cname).expect("known class");
+    let i = |dest: &str, op: Op| Inst {
+        dest: Some(dest.to_string()),
+        op,
+        line: 0,
+    };
+    let v = |op: Op| Inst {
+        dest: None,
+        op,
+        line: 0,
+    };
+    let p = "%p".to_string();
+    let entry = vec![
+        i("%c", Op::FieldAddr(p.clone(), 0)),
+        i("%n", Op::Load("%c".into())),
+        i("%one", Op::Const(u32t(), ir::Lit::Int(1))),
+        i(
+            "%m",
+            Op::Bin(BinOp::Sub, Some(Overflow::Wrap), "%n".into(), "%one".into()),
+        ),
+        v(Op::Store("%c".into(), "%m".into())),
+        i("%z", Op::Const(u32t(), ir::Lit::Int(0))),
+        i("%dead", Op::Cmp(CmpOp::Eq, "%m".into(), "%z".into())),
+    ];
+    let mut free = Vec::new();
+    for (k, t) in info.tys.iter().enumerate() {
+        if let Some(cn) = class_of(t) {
+            let (fa, q) = (format!("%f{k}"), format!("%q{k}"));
+            free.push(i(&fa, Op::FieldAddr(p.clone(), (k + 1) as u32)));
+            free.push(i(&q, Op::Load(fa)));
+            free.push(v(Op::Call(release_fn(&cn), vec![q])));
+        }
+    }
+    free.push(v(Op::HeapFree(p.clone())));
+    let block = |label: &str, insts, term| ir::Block {
+        label: label.into(),
+        params: Vec::new(),
+        insts,
+        term,
+        term_line: 0,
+    };
+    ir::Func {
+        name: release_fn(cname),
+        params: vec![(p, class_ptr(cname))],
+        ret: Ty::Unit,
+        attrs: ir::Attrs::default(),
+        blocks: vec![
+            block(
+                "entry",
+                entry,
+                Term::CondBr(
+                    "%dead".into(),
+                    ("free".into(), vec![]),
+                    ("done".into(), vec![]),
+                ),
+            ),
+            block("free", free, Term::Ret(None)),
+            block("done", Vec::new(), Term::Ret(None)),
+        ],
+        line: 0,
+    }
 }

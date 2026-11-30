@@ -1018,3 +1018,210 @@ fn a_rebinding_a_reference_in_the_same_scope_does_not_leak() {
     assert!(e.contains("needs a reference parameter"), "{e}");
     assert!(err_a("fn bump(p: &mut u32) { *p = 1u32; } #[entry] fn main() { var r = 5u32; var x = 1u32; { let r = &x; let r = &x; } bump(r); }").contains("pass `&mut x`"));
 }
+
+// Candidate C: reference-counted classes in #![memory(rc)] modules (spec/syntax-v0.md section 6).
+
+fn run_c(src: &str) -> (u64, u64) {
+    let m = onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::C).unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    match vm.run_entry().unwrap() {
+        Outcome::Returned(Val::Int { v, .. }) => (v, vm.stats.heap_ops),
+        o => panic!("{o:?}"),
+    }
+}
+
+fn err_c(src: &str) -> String {
+    onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::C)
+        .unwrap_err()
+        .msg
+}
+
+const RC: &str = "
+mod m {
+    #![memory(rc)]
+    class Leaf { v: u32 }
+    class Pair { a: Leaf, b: Leaf }
+    fn make(v: u32) -> Leaf { return Leaf { v: v }; }
+    fn sum(p: Pair) -> u32 { return p.a.v + p.b.v; }
+    fn keep(l: Leaf) -> Leaf { return l; }
+";
+
+#[test]
+fn c_shares_and_frees_every_object_once() {
+    let src = format!(
+        "{RC}
+    #[entry] fn main() -> u32 {{
+        let x = make(2u32);
+        let y = Leaf {{ v: 3 }};
+        var p = Pair {{ a: x, b: y }};
+        let z = p.a;
+        z.v = 7u32;
+        p.b = make(10u32);
+        let k = keep(y);
+        var i = 0u32;
+        while i < 3 {{ let t = Leaf {{ v: i }}; i = i + 1; }}
+        return sum(p) * 100 + k.v;
+    }}
+}}"
+    );
+    // 7 objects allocated (x, y, p, make(10), 3 in the loop); each freed exactly once.
+    assert_eq!(run_c(&src), (17 * 100 + 3, 14));
+}
+
+#[test]
+fn c_reassignment_releases_the_old_object() {
+    let src = format!(
+        "{RC}
+    #[entry] fn main() -> u32 {{
+        var a = Leaf {{ v: 1 }};
+        a = Leaf {{ v: 2 }};
+        a = a;
+        return a.v;
+    }}
+}}"
+    );
+    assert_eq!(run_c(&src), (2, 4));
+}
+
+#[test]
+fn c_early_exits_release_shares() {
+    let src = format!(
+        "{RC}
+    fn f(n: u32) -> u32 {{ let a = Leaf {{ v: n }}; if n > 1 {{ return a.v; }} return 0; }}
+    #[entry] fn main() -> u32 {{
+        var i = 0u32;
+        loop {{ let t = Leaf {{ v: i }}; i = i + 1; if i == 2 {{ continue; }} if i > 3 {{ break; }} }}
+        return f(5u32) + i;
+    }}
+}}"
+    );
+    // 4 loop objects + 1 in f, all freed: 10 heap operations.
+    assert_eq!(run_c(&src), (9, 10));
+}
+
+#[test]
+fn c_rejects_rule_violations() {
+    assert!(
+        err_c("class C { v: u32 } #[entry] fn main() {}")
+            .contains("inside a `#![memory(rc)]` module")
+    );
+    assert!(
+        err_c("mod m { #![memory(rc)] class C { v: u32 } } fn f(c: C) {} #[entry] fn main() {}")
+            .contains("can only be used inside")
+    );
+    assert!(
+        err_c("mod m { #![memory(rc)] #[cap(no_heap)] fn f() {} } #[entry] fn main() {}")
+            .contains("cannot contain `cap(no_heap)`")
+    );
+    let body = |b: &str| err_c(&format!("{RC} #[entry] fn main() {{ {b} }} }}"));
+    assert!(body("make(1u32);").contains("bind the result"));
+    assert!(
+        body("let s = sum(Pair { a: make(1u32), b: make(2u32) });").contains("only initialize")
+    );
+    assert!(body("let a = Leaf { v: 1 }; a = Leaf { v: 2 };").contains("declare it with `var`"));
+    assert!(
+        body("let a = Leaf { v: 1 }; let b = Leaf { v: 1 }; let e = a == b;")
+            .contains("cannot be used on")
+    );
+    // Modules and classes are candidate C only.
+    assert!(compile_err("mod m { #![memory(rc)] } #[entry] fn main() {}").contains("candidate C"));
+}
+
+// Regression tests from the independent review of candidate C.
+
+#[test]
+fn c_aliased_class_arguments_stay_alive() {
+    let src = format!(
+        "{RC}
+    fn alias(p: Pair, l: Leaf) -> u32 {{ p.a = Leaf {{ v: 9 }}; return l.v; }}
+    #[entry] fn main() -> u32 {{ let p = Pair {{ a: Leaf {{ v: 1 }}, b: Leaf {{ v: 2 }} }}; return alias(p, p.a); }}
+}}"
+    );
+    assert_eq!(run_c(&src), (1, 8));
+}
+
+#[test]
+fn c_call_on_the_right_of_a_field_assignment() {
+    let src = format!(
+        "{RC}
+    fn swapa(p: Pair) -> Leaf {{ p.a = Leaf {{ v: 9 }}; return Leaf {{ v: 3 }}; }}
+    #[entry] fn main() -> u32 {{ let p = Pair {{ a: Leaf {{ v: 1 }}, b: Leaf {{ v: 2 }} }}; p.a = swapa(p); return p.a.v; }}
+}}"
+    );
+    assert_eq!(run_c(&src), (3, 10));
+}
+
+#[test]
+fn c_nested_class_calls_must_be_bound() {
+    let e = |b: &str| err_c(&format!("{RC} #[entry] fn main() -> u32 {{ {b} }} }}"));
+    assert!(e("let x = keep(make(1u32)); return x.v;").contains("bind the result"));
+    assert!(
+        e("let p = Pair { a: keep(make(1u32)), b: make(2u32) }; return 0;")
+            .contains("bind the result")
+    );
+    // Bound step by step it is fine and frees everything.
+    let ok = format!(
+        "{RC} #[entry] fn main() -> u32 {{ let m = make(1u32); let x = keep(m); return x.v; }} }}"
+    );
+    assert_eq!(run_c(&ok), (1, 2));
+}
+
+#[test]
+fn c_arrays_of_classes_are_rejected() {
+    let e = |b: &str| err_c(&format!("{RC} #[entry] fn main() -> u32 {{ {b} }} }}"));
+    assert!(
+        e("var a = Leaf { v: 1 }; let arr = [a; 2]; return 0;").contains("arrays of class objects")
+    );
+    assert!(err_c("mod m { #![memory(rc)] class L { v: u32 } class Bag { xs: [L; 2] } } #[entry] fn main() {}").contains("arrays of class objects"));
+}
+
+#[test]
+fn c_class_values_stay_inside_rc_modules() {
+    let src = format!(
+        "{RC} }} fn outside() -> u32 {{ let x = make(1u32); return x.v; }} #[entry] fn main() {{}}"
+    );
+    assert!(err_c(&src).contains("only be used inside"));
+}
+
+#[test]
+fn c_assignment_target_object_stays_alive() {
+    let src = format!(
+        "{RC}
+    class Tri {{ p: Pair }}
+    fn g(t: Tri) -> Leaf {{ t.p = Pair {{ a: Leaf {{ v: 5 }}, b: Leaf {{ v: 6 }} }}; return Leaf {{ v: 3 }}; }}
+    fn h(t: Tri) -> u32 {{ t.p = Pair {{ a: Leaf {{ v: 5 }}, b: Leaf {{ v: 6 }} }}; return 7; }}
+    #[entry] fn main() -> u32 {{
+        let t = Tri {{ p: Pair {{ a: Leaf {{ v: 1 }}, b: Leaf {{ v: 2 }} }} }};
+        t.p.a = g(t);
+        t.p.a.v = h(t);
+        return t.p.a.v;
+    }}
+}}"
+    );
+    // The writes land in the replaced (held) objects, which are then freed; t.p.a is the newest Leaf{v:5}.
+    let (v, ops) = run_c(&src);
+    assert_eq!(v, 5);
+    // 11 objects: t, its Pair and 2 Leafs; g's Pair, 2 Leafs and Leaf{v:3}; h's Pair and 2 Leafs.
+    assert_eq!(ops, 22, "every allocation is freed exactly once");
+}
+
+#[test]
+fn c_inout_class_parameters_are_rejected() {
+    assert!(
+        err_c(&format!(
+            "{RC} fn setin(inout l: Leaf) {{ }} }} #[entry] fn main() {{}}"
+        ))
+        .contains("`inout` class parameters")
+    );
+}
+
+#[test]
+fn c_externs_cannot_take_class_objects() {
+    let e = err_c(
+        "mod m { #![memory(rc)] class L { v: u32 } extern fn f(l: L); } #[entry] fn main() {}",
+    );
+    assert!(
+        e.contains("extern parameters") || e.contains("only be used inside"),
+        "{e}"
+    );
+}
