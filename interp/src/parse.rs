@@ -1,0 +1,514 @@
+//! Text format parser for `.oir` files (spec/ir-v0.md section 2).
+
+use crate::Diag;
+use crate::ir::*;
+
+type R<T> = Result<T, Diag>;
+
+fn err(line: usize, msg: impl Into<String>) -> Diag {
+    Diag::new("parse", line, msg)
+}
+
+/// Split on `sep` at nesting depth 0 of `<>` and `()`.
+fn split_top(s: &str, sep: char) -> Vec<String> {
+    let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0i32);
+    for c in s.chars() {
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            _ => {}
+        }
+        if c == sep && depth == 0 {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+pub fn ty(s: &str, line: usize) -> R<Ty> {
+    let s = s.trim();
+    if let Some(inner) = s.strip_prefix("ptr<").and_then(|r| r.strip_suffix('>')) {
+        let parts = split_top(inner, ',');
+        if parts.len() != 2 {
+            return Err(err(
+                line,
+                format!("pointer type needs `ptr<T, space>`: {s}"),
+            ));
+        }
+        let (volatile, pointee) = match parts[0].strip_prefix("volatile ") {
+            Some(p) => (true, p),
+            None => (false, parts[0].as_str()),
+        };
+        let space = match parts[1].as_str() {
+            "private" => Space::Private,
+            "global" => Space::Global,
+            "shared" => Space::Shared,
+            "host" => Space::Host,
+            other => return Err(err(line, format!("unknown address space `{other}`"))),
+        };
+        return Ok(Ty::Ptr {
+            volatile,
+            pointee: Box::new(ty(pointee, line)?),
+            space,
+        });
+    }
+    Ok(match s {
+        "bool" => Ty::Bool,
+        "unit" => Ty::Unit,
+        _ => {
+            let (signed, rest) = match s.as_bytes().first() {
+                Some(b'i') => (true, &s[1..]),
+                Some(b'u') => (false, &s[1..]),
+                _ => return Err(err(line, format!("unknown type `{s}`"))),
+            };
+            match rest {
+                "8" | "16" | "32" | "64" => Ty::Int {
+                    signed,
+                    bits: rest.parse().unwrap(),
+                },
+                _ => return Err(err(line, format!("unknown type `{s}`"))),
+            }
+        }
+    })
+}
+
+fn lit(s: &str, line: usize) -> R<Lit> {
+    let s = s.trim();
+    match s {
+        "true" => return Ok(Lit::Bool(true)),
+        "false" => return Ok(Lit::Bool(false)),
+        _ => {}
+    }
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s),
+    };
+    let v = match body.strip_prefix("0x") {
+        Some(h) => i128::from_str_radix(h, 16),
+        None => body.parse::<i128>(),
+    }
+    .map_err(|_| err(line, format!("bad literal `{s}`")))?;
+    Ok(Lit::Int(if neg { -v } else { v }))
+}
+
+fn value(s: &str, line: usize) -> R<String> {
+    let s = s.trim();
+    if s.starts_with('%') && s.len() > 1 {
+        Ok(s.to_string())
+    } else {
+        Err(err(line, format!("expected a value like `%x`, got `{s}`")))
+    }
+}
+
+fn global_name(s: &str, line: usize) -> R<String> {
+    let s = s.trim();
+    if s.starts_with('@') && s.len() > 1 {
+        Ok(s.to_string())
+    } else {
+        Err(err(line, format!("expected a name like `@f`, got `{s}`")))
+    }
+}
+
+/// `@f(%a, %b)` -> ("@f", ["%a", "%b"])
+fn callee(s: &str, line: usize) -> R<(String, Vec<String>)> {
+    let s = s.trim();
+    let open = s
+        .find('(')
+        .ok_or_else(|| err(line, "call needs `@f(args)`"))?;
+    let args_s = s[open + 1..]
+        .strip_suffix(')')
+        .ok_or_else(|| err(line, "missing `)`"))?;
+    let args = split_top(args_s, ',')
+        .iter()
+        .map(|a| value(a, line))
+        .collect::<R<_>>()?;
+    Ok((global_name(&s[..open], line)?, args))
+}
+
+/// `^label(%a, %b)` or `^label`
+fn target(s: &str, line: usize) -> R<(String, Vec<String>)> {
+    let s = s.trim();
+    let name_end = s.find('(').unwrap_or(s.len());
+    let label = s[..name_end]
+        .strip_prefix('^')
+        .ok_or_else(|| err(line, format!("expected a block like `^b`, got `{s}`")))?
+        .to_string();
+    let args = if name_end < s.len() {
+        let inner = s[name_end + 1..]
+            .strip_suffix(')')
+            .ok_or_else(|| err(line, "missing `)`"))?;
+        split_top(inner, ',')
+            .iter()
+            .map(|a| value(a, line))
+            .collect::<R<_>>()?
+    } else {
+        Vec::new()
+    };
+    Ok((label, args))
+}
+
+/// `%a: T, %b: T`
+fn params(s: &str, line: usize) -> R<Vec<(String, Ty)>> {
+    split_top(s, ',')
+        .iter()
+        .map(|p| {
+            let (n, t) = p
+                .split_once(':')
+                .ok_or_else(|| err(line, format!("parameter needs `%x: T`: `{p}`")))?;
+            Ok((value(n, line)?, ty(t, line)?))
+        })
+        .collect()
+}
+
+fn args<const N: usize>(rest: &str, line: usize, op: &str) -> R<[String; N]> {
+    let parts = split_top(rest, ',');
+    parts
+        .try_into()
+        .map_err(|_| err(line, format!("`{op}` takes {N} operand(s)")))
+}
+
+fn check_order_scope(order: &str, scope: &str, line: usize) -> R<()> {
+    if !["relaxed", "acquire", "release", "acq_rel", "seq_cst"].contains(&order) {
+        return Err(err(line, format!("unknown memory order `{order}`")));
+    }
+    if !["workgroup", "device", "system"].contains(&scope) {
+        return Err(err(line, format!("unknown scope `{scope}`")));
+    }
+    Ok(())
+}
+
+fn op(name: &str, rest: &str, line: usize) -> R<Op> {
+    let (base, suffix) = match name.split_once('.') {
+        Some((b, s)) => (b, Some(s)),
+        None => (name, None),
+    };
+    let bin = |b: BinOp, ovf: Option<Overflow>| -> R<Op> {
+        let [a, c] = args::<2>(rest, line, name)?;
+        Ok(Op::Bin(b, ovf, value(&a, line)?, value(&c, line)?))
+    };
+    let cmp = |c: CmpOp| -> R<Op> {
+        let [a, b] = args::<2>(rest, line, name)?;
+        Ok(Op::Cmp(c, value(&a, line)?, value(&b, line)?))
+    };
+    Ok(match (base, suffix) {
+        ("const", None) => {
+            let (t, l) = rest
+                .trim()
+                .split_once(' ')
+                .ok_or_else(|| err(line, "`const` needs `const T literal`"))?;
+            Op::Const(ty(t, line)?, lit(l, line)?)
+        }
+        ("add" | "sub" | "mul", Some(m)) => {
+            let ovf = match m {
+                "wrap" => Overflow::Wrap,
+                "trap" => Overflow::Trap,
+                _ => {
+                    return Err(err(
+                        line,
+                        format!("overflow mode must be `.wrap` or `.trap`: `{name}`"),
+                    ));
+                }
+            };
+            let b = match base {
+                "add" => BinOp::Add,
+                "sub" => BinOp::Sub,
+                _ => BinOp::Mul,
+            };
+            bin(b, Some(ovf))?
+        }
+        ("add" | "sub" | "mul", None) => {
+            return Err(err(
+                line,
+                format!("`{name}` needs an overflow mode: `{name}.wrap` or `{name}.trap` (E6)"),
+            ));
+        }
+        ("and", None) => bin(BinOp::And, None)?,
+        ("or", None) => bin(BinOp::Or, None)?,
+        ("xor", None) => bin(BinOp::Xor, None)?,
+        ("not", None) => Op::Not(value(rest, line)?),
+        ("eq", None) => cmp(CmpOp::Eq)?,
+        ("ne", None) => cmp(CmpOp::Ne)?,
+        ("lt", None) => cmp(CmpOp::Lt)?,
+        ("le", None) => cmp(CmpOp::Le)?,
+        ("gt", None) => cmp(CmpOp::Gt)?,
+        ("ge", None) => cmp(CmpOp::Ge)?,
+        ("zext", Some(t)) => Op::Zext(ty(t, line)?, value(rest, line)?),
+        ("sext", Some(t)) => Op::Sext(ty(t, line)?, value(rest, line)?),
+        ("trunc", Some(t)) => Op::Trunc(ty(t, line)?, value(rest, line)?),
+        ("inttoptr", None) => {
+            let [a, t] = args::<2>(rest, line, name)?;
+            Op::IntToPtr(value(&a, line)?, ty(&t, line)?)
+        }
+        ("global", Some("addr")) => Op::GlobalAddr(global_name(rest, line)?),
+        ("stack", Some("alloc")) => Op::StackAlloc(ty(rest, line)?),
+        ("heap", Some("alloc")) => {
+            // Allocator operand is accepted and ignored in v0.
+            let parts = split_top(rest, ',');
+            Op::HeapAlloc(ty(parts.first().map(String::as_str).unwrap_or(""), line)?)
+        }
+        ("heap", Some("free")) => {
+            let parts = split_top(rest, ',');
+            Op::HeapFree(value(
+                parts.first().map(String::as_str).unwrap_or(""),
+                line,
+            )?)
+        }
+        ("load", None) => Op::Load(value(rest, line)?),
+        ("store", None) => {
+            let [p, v] = args::<2>(rest, line, name)?;
+            Op::Store(value(&p, line)?, value(&v, line)?)
+        }
+        ("volatile", Some("load")) => Op::VolatileLoad(value(rest, line)?),
+        ("volatile", Some("store")) => {
+            let [p, v] = args::<2>(rest, line, name)?;
+            Op::VolatileStore(value(&p, line)?, value(&v, line)?)
+        }
+        ("atomic", Some("load")) => {
+            let [p, o, s] = args::<3>(rest, line, name)?;
+            check_order_scope(&o, &s, line)?;
+            Op::AtomicLoad(value(&p, line)?)
+        }
+        ("atomic", Some("store")) => {
+            let [p, v, o, s] = args::<4>(rest, line, name)?;
+            check_order_scope(&o, &s, line)?;
+            Op::AtomicStore(value(&p, line)?, value(&v, line)?)
+        }
+        ("critical", Some("enter")) => Op::CriticalEnter,
+        ("critical", Some("exit")) => Op::CriticalExit,
+        ("call", None) => {
+            let (f, a) = callee(rest, line)?;
+            Op::Call(f, a)
+        }
+        ("call_extern", None) => {
+            let (f, a) = callee(rest, line)?;
+            Op::CallExtern(f, a)
+        }
+        ("bounds", Some("check")) => {
+            let [i, n] = args::<2>(rest, line, name)?;
+            Op::BoundsCheck(value(&i, line)?, value(&n, line)?)
+        }
+        _ => return Err(err(line, format!("unknown instruction `{name}`"))),
+    })
+}
+
+fn term(name: &str, rest: &str, line: usize) -> R<Option<Term>> {
+    Ok(Some(match name {
+        "br" => {
+            let (l, a) = target(rest, line)?;
+            Term::Br(l, a)
+        }
+        "cond_br" => {
+            let [c, t, e] = args::<3>(rest, line, name)?;
+            Term::CondBr(value(&c, line)?, target(&t, line)?, target(&e, line)?)
+        }
+        "ret" => Term::Ret(if rest.trim().is_empty() {
+            None
+        } else {
+            Some(value(rest, line)?)
+        }),
+        "trap" => Term::Trap,
+        _ => return Ok(None),
+    }))
+}
+
+fn attr(s: &str, attrs: &mut Attrs, line: usize) -> R<bool> {
+    let num = |inner: &str| {
+        inner
+            .parse::<u32>()
+            .map_err(|_| err(line, format!("bad number in `{s}`")))
+    };
+    match s {
+        "cap(no_heap)" => attrs.no_heap = true,
+        "cap(gpu)" => attrs.gpu = true,
+        "entry" => attrs.entry = true,
+        _ => {
+            if let Some(n) = s
+                .strip_prefix("handler(interrupt(")
+                .and_then(|r| r.strip_suffix("))"))
+            {
+                attrs.interrupt = Some(num(n)?);
+            } else if let Some(n) = s.strip_prefix("bound(").and_then(|r| r.strip_suffix(')')) {
+                attrs.bound = Some(num(n)?);
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+struct OpenBlock {
+    label: String,
+    params: Vec<(String, Ty)>,
+    insts: Vec<Inst>,
+}
+
+pub fn parse(src: &str) -> R<Module> {
+    let mut m = Module::default();
+    let mut attrs = Attrs::default();
+    let mut header = false;
+    let mut func: Option<Func> = None;
+    let mut block: Option<OpenBlock> = None;
+
+    for (i, raw) in src.lines().enumerate() {
+        let line = i + 1;
+        let s = raw.split(';').next().unwrap().trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !header {
+            if s != "onuri.ir 0" {
+                return Err(err(line, "file must start with `onuri.ir 0`"));
+            }
+            header = true;
+            continue;
+        }
+
+        if let Some(f) = func.as_mut() {
+            if s == "}" {
+                if block.is_some() {
+                    return Err(err(line, "block has no terminator"));
+                }
+                if f.blocks.is_empty() {
+                    return Err(err(line, "function has no blocks"));
+                }
+                m.fns.push(func.take().unwrap());
+                continue;
+            }
+            if let Some(head) = s.strip_prefix('^') {
+                if block.is_some() {
+                    return Err(err(line, "previous block has no terminator"));
+                }
+                let head = head
+                    .strip_suffix(':')
+                    .ok_or_else(|| err(line, "block label must end with `:`"))?;
+                let (label, ps) = match head.find('(') {
+                    Some(o) => {
+                        let inner = head[o + 1..]
+                            .strip_suffix(')')
+                            .ok_or_else(|| err(line, "missing `)`"))?;
+                        (head[..o].to_string(), params(inner, line)?)
+                    }
+                    None => (head.to_string(), Vec::new()),
+                };
+                block = Some(OpenBlock {
+                    label,
+                    params: ps,
+                    insts: Vec::new(),
+                });
+                continue;
+            }
+            let b = block
+                .as_mut()
+                .ok_or_else(|| err(line, "instruction outside a block"))?;
+            let (dest, body) = match s.split_once('=') {
+                Some((d, rest)) if d.trim().starts_with('%') => {
+                    (Some(value(d, line)?), rest.trim())
+                }
+                _ => (None, s),
+            };
+            let (name, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+            if let Some(t) = term(name, rest, line)? {
+                if dest.is_some() {
+                    return Err(err(line, "a terminator has no result"));
+                }
+                let ob = block.take().unwrap();
+                f.blocks.push(Block {
+                    label: ob.label,
+                    params: ob.params,
+                    insts: ob.insts,
+                    term: t,
+                    term_line: line,
+                });
+            } else {
+                b.insts.push(Inst {
+                    dest,
+                    op: op(name, rest, line)?,
+                    line,
+                });
+            }
+            continue;
+        }
+
+        if attr(s, &mut attrs, line)? {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("extern fn ") {
+            let (sig, ret) = rest
+                .split_once("->")
+                .ok_or_else(|| err(line, "extern needs `-> T`"))?;
+            let (name, ps) = callee_types(sig, line)?;
+            m.externs.push(Extern {
+                name,
+                params: ps,
+                ret: ty(ret, line)?,
+                attrs: std::mem::take(&mut attrs),
+            });
+        } else if let Some(rest) = s.strip_prefix("global ") {
+            let (lhs, init) = rest
+                .split_once('=')
+                .ok_or_else(|| err(line, "global needs `= literal`"))?;
+            let (name, t) = lhs
+                .split_once(':')
+                .ok_or_else(|| err(line, "global needs `@g: T`"))?;
+            m.globals.push(Global {
+                name: global_name(name, line)?,
+                ty: ty(t, line)?,
+                init: lit(init, line)?,
+            });
+        } else if let Some(rest) = s.strip_prefix("fn ") {
+            let rest = rest
+                .strip_suffix('{')
+                .ok_or_else(|| err(line, "function header must end with `{`"))?;
+            let (sig, ret) = rest
+                .split_once("->")
+                .ok_or_else(|| err(line, "function needs `-> T`"))?;
+            let open = sig
+                .find('(')
+                .ok_or_else(|| err(line, "function needs `(params)`"))?;
+            let inner = sig[open + 1..]
+                .trim()
+                .strip_suffix(')')
+                .ok_or_else(|| err(line, "missing `)`"))?;
+            func = Some(Func {
+                name: global_name(&sig[..open], line)?,
+                params: params(inner, line)?,
+                ret: ty(ret, line)?,
+                attrs: std::mem::take(&mut attrs),
+                blocks: Vec::new(),
+                line,
+            });
+        } else {
+            return Err(err(line, format!("unexpected line `{s}`")));
+        }
+    }
+    if func.is_some() {
+        return Err(err(src.lines().count(), "unclosed function"));
+    }
+    if !header {
+        return Err(err(1, "file must start with `onuri.ir 0`"));
+    }
+    Ok(m)
+}
+
+/// `@name(T, T)` -> ("@name", [T, T])
+fn callee_types(s: &str, line: usize) -> R<(String, Vec<Ty>)> {
+    let s = s.trim();
+    let open = s
+        .find('(')
+        .ok_or_else(|| err(line, "extern needs `(types)`"))?;
+    let inner = s[open + 1..]
+        .strip_suffix(')')
+        .ok_or_else(|| err(line, "missing `)`"))?;
+    let ts = split_top(inner, ',')
+        .iter()
+        .map(|t| ty(t, line))
+        .collect::<R<_>>()?;
+    Ok((global_name(&s[..open], line)?, ts))
+}

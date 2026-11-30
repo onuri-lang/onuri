@@ -1,0 +1,40 @@
+onuri.ir 0
+; Embedded L1 (domains/embedded/VALUES.md): a timer interrupt fires every 500 ms
+; and toggles a flag; the main loop writes the flag to an LED register.
+
+cap(no_heap)
+extern fn @timer_start(u32, u32) -> unit
+cap(no_heap)
+extern fn @wfi() -> unit
+
+global @flag: bool = false
+
+cap(no_heap)
+handler(interrupt(1))
+fn @on_tick() -> unit {
+^entry:
+    %p = global.addr @flag
+    %v = atomic.load %p, relaxed, system
+    %n = not %v
+    atomic.store %p, %n, relaxed, system
+    ret
+}
+
+cap(no_heap)
+entry
+fn @main() -> unit {
+^entry:
+    %addr = const u64 0x40020014
+    %led = inttoptr %addr, ptr<volatile u32, private>
+    %period = const u32 500
+    %irq = const u32 1
+    call_extern @timer_start(%period, %irq)
+    br ^loop
+^loop:
+    call_extern @wfi()
+    %p = global.addr @flag
+    %v = atomic.load %p, relaxed, system
+    %w = zext.u32 %v
+    volatile.store %led, %w
+    br ^loop
+}

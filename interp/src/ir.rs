@@ -1,0 +1,176 @@
+//! IR v0 data structures (spec/ir-v0.md sections 2-5).
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+    Int {
+        signed: bool,
+        bits: u8,
+    },
+    Bool,
+    Unit,
+    Ptr {
+        volatile: bool,
+        pointee: Box<Ty>,
+        space: Space,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Space {
+    Private,
+    Global,
+    Shared,
+    Host,
+}
+
+impl Ty {
+    /// Size in bytes, used for stack bounds (E3).
+    pub fn size(&self) -> u64 {
+        match self {
+            Ty::Int { bits, .. } => (*bits as u64) / 8,
+            Ty::Bool => 1,
+            Ty::Unit => 0,
+            Ty::Ptr { .. } => 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lit {
+    Int(i128),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Attrs {
+    pub no_heap: bool,
+    pub gpu: bool,
+    pub entry: bool,
+    pub interrupt: Option<u32>,
+    pub bound: Option<u32>,
+}
+
+impl Attrs {
+    /// `gpu` implies `no_heap` (spec section 5).
+    pub fn is_no_heap(&self) -> bool {
+        self.no_heap || self.gpu
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Extern {
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub attrs: Attrs,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Global {
+    pub name: String,
+    pub ty: Ty,
+    pub init: Lit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Func {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub attrs: Attrs,
+    pub blocks: Vec<Block>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub label: String,
+    pub params: Vec<(String, Ty)>,
+    pub insts: Vec<Inst>,
+    pub term: Term,
+    pub term_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inst {
+    pub dest: Option<String>,
+    pub op: Op,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Overflow {
+    Wrap,
+    Trap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    Const(Ty, Lit),
+    Bin(BinOp, Option<Overflow>, String, String),
+    Not(String),
+    Cmp(CmpOp, String, String),
+    Zext(Ty, String),
+    Sext(Ty, String),
+    Trunc(Ty, String),
+    IntToPtr(String, Ty),
+    GlobalAddr(String),
+    StackAlloc(Ty),
+    HeapAlloc(Ty),
+    HeapFree(String),
+    Load(String),
+    Store(String, String),
+    VolatileLoad(String),
+    VolatileStore(String, String),
+    AtomicLoad(String),
+    AtomicStore(String, String),
+    CriticalEnter,
+    CriticalExit,
+    Call(String, Vec<String>),
+    CallExtern(String, Vec<String>),
+    BoundsCheck(String, String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Term {
+    Br(String, Vec<String>),
+    CondBr(String, (String, Vec<String>), (String, Vec<String>)),
+    Ret(Option<String>),
+    Trap,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Module {
+    pub externs: Vec<Extern>,
+    pub globals: Vec<Global>,
+    pub fns: Vec<Func>,
+}
+
+impl Module {
+    pub fn func(&self, name: &str) -> Option<&Func> {
+        self.fns.iter().find(|f| f.name == name)
+    }
+    pub fn ext(&self, name: &str) -> Option<&Extern> {
+        self.externs.iter().find(|e| e.name == name)
+    }
+}
