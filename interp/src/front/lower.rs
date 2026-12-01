@@ -755,6 +755,9 @@ struct Fx<'a> {
     ref_roots: HashMap<String, Vec<String>>,
     /// Candidate A: whether each reference name in `ref_roots` is a `&mut` borrow.
     ref_mut: HashMap<String, bool>,
+    /// Candidate A: struct type of each resource bound by a literal in a block being checked
+    /// (it is not lowered yet, so `field_type` cannot see it).
+    holder_ty: HashMap<String, Ty>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
     shadowed_refs: Vec<Vec<String>>,
     /// Per scope: reference names bound with `let` in it (no longer references when it closes).
@@ -2755,6 +2758,13 @@ impl Fx<'_> {
                 if res {
                     self.borrow_res.insert(name.clone());
                 }
+                if let ExprKind::StructLit(n, _) = &init.kind
+                    && let Some(info) = resource(n)
+                {
+                    self.holder_ty.insert(name.clone(), info.ty);
+                } else {
+                    self.holder_ty.remove(name);
+                }
             }
         }
         for (i, s) in stmts.iter().enumerate() {
@@ -2764,80 +2774,7 @@ impl Fx<'_> {
             else {
                 continue;
             };
-            let (base, mutable) = match &init.kind {
-                ExprKind::Inout(x) => (self.arg_root(x), false),
-                ExprKind::MutBorrow(x) => (self.arg_root(x), true),
-                ExprKind::Call(f, args)
-                    if self
-                        .sigs
-                        .get(f)
-                        .is_some_and(|s| s.ret_ref.is_some() || s.ret_holds) =>
-                {
-                    // No reference parameter: a `&'static str` that borrows nothing.
-                    let sig = &self.sigs[f];
-                    let k = sig.params.iter().position(|p| p.by_ref);
-                    (
-                        k.and_then(|k| args.get(k)).and_then(|a| self.arg_root(a)),
-                        sig.ret_ref.unwrap_or(false),
-                    )
-                }
-                // Views of text (RFC-0006): `s.as_bytes()`, `s.get(a..b)`, `unsafe { … }`.
-                ExprKind::Method(r, m, _)
-                    if matches!(m.as_str(), "as_bytes" | "to_bytes" | "get")
-                        && self.view_kind(r).is_some() =>
-                {
-                    (self.arg_root(r), false)
-                }
-                ExprKind::UnsafeBlock(st, _) if st.is_empty() => (self.arg_root(init), false),
-                ExprKind::Try(_) if self.view_kind(init).is_some() => (self.arg_root(init), false),
-                ExprKind::Field(..) if self.view_kind(init).is_some() => {
-                    (self.arg_root(init), false)
-                }
-                ExprKind::Var(n) if self.ref_roots.contains_key(n) => (
-                    Some(n.as_str()),
-                    self.ref_mut.get(n).copied().unwrap_or(true),
-                ),
-                ExprKind::Method(r, m, _)
-                    if matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str") =>
-                {
-                    (self.arg_root(r), m == "as_mut_slice")
-                }
-                ExprKind::StructLit(..) => (None, false),
-                _ => (None, false),
-            };
-            // A resource literal that stores views borrows from all of them.
-            let mut bases: Vec<(&str, bool)> = base.map(|b| (b, mutable)).into_iter().collect();
-            if let ExprKind::StructLit(_, inits) = &init.kind {
-                for (fi, (_, x)) in inits.iter().enumerate() {
-                    let b = match &x.kind {
-                        ExprKind::Inout(y) => self.arg_root(y).map(|r| (r, false)),
-                        ExprKind::MutBorrow(y) => self.arg_root(y).map(|r| (r, true)),
-                        ExprKind::Var(n) if self.ref_roots.contains_key(n) => {
-                            Some((n.as_str(), self.ref_mut.get(n).copied().unwrap_or(true)))
-                        }
-                        ExprKind::Call(..) if self.is_ref_init(x) => {
-                            let m = matches!(&x.kind, ExprKind::Call(f, _) if self.sigs[f].ret_ref == Some(true));
-                            self.arg_root(x).map(|r| (r, m))
-                        }
-                        _ => None,
-                    };
-                    // The other field initializers run while this borrow is being stored.
-                    if let Some((r, m)) = b {
-                        for (fj, (_, y)) in inits.iter().enumerate() {
-                            let a = self.acc_expr(y, r);
-                            if fj != fi && ((m && a > 0) || (!m && a > 1)) {
-                                return Err(err(
-                                    *line,
-                                    format!(
-                                        "`{r}` is borrowed by one field of `{name}` and used in a conflicting way by another"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    bases.extend(b);
-                }
-            }
+            let bases = self.borrows(init, name, *line)?;
             // A view that borrows nothing (a text literal, a `&'static str`) is still a pointer
             // SSA value: `keep_across_await` keeps one used after an `await` or rejects it.
             if bases.is_empty() {
@@ -2911,6 +2848,138 @@ impl Fx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Candidate A: the variables that the value of `e` borrows when it is stored in `holder`
+    /// (a `let` reference, or a resource that keeps views), each with whether the borrow is
+    /// `&mut`. This is the one place that knows every form producing a view or reference:
+    /// `&x`, `&mut x`, `&x[a..b]`, reference names, view methods (`as_slice`, `as_str`, …),
+    /// calls returning references or view holders (through any nesting, like `id(&mut v)`),
+    /// view fields, `?`, `unsafe { … }`, and struct / enum literals, whose components borrow
+    /// together and are checked against each other like the arguments of one call.
+    fn borrows<'e>(&self, e: &'e Expr, holder: &str, line: usize) -> R<Vec<(&'e str, bool)>> {
+        let shared = |r: Option<&'e str>| r.map(|r| vec![(r, false)]).unwrap_or_default();
+        Ok(match &e.kind {
+            ExprKind::Inout(x) => shared(self.arg_root(x)),
+            ExprKind::MutBorrow(x) => self
+                .arg_root(x)
+                .map(|r| vec![(r, true)])
+                .unwrap_or_default(),
+            ExprKind::Var(n) if self.ref_roots.contains_key(n) => {
+                vec![(n.as_str(), self.ref_mut.get(n).copied().unwrap_or(true))]
+            }
+            ExprKind::Call(f, args)
+                if self
+                    .sigs
+                    .get(f)
+                    .is_some_and(|s| s.ret_ref.is_some() || s.ret_holds) =>
+            {
+                // No reference parameter: a `&'static str` that borrows nothing.
+                let sig = &self.sigs[f];
+                let Some(a) = sig
+                    .params
+                    .iter()
+                    .position(|p| p.by_ref)
+                    .and_then(|k| args.get(k))
+                else {
+                    return Ok(Vec::new());
+                };
+                let mut bs = self.borrows(a, holder, line)?;
+                if bs.is_empty() {
+                    bs = shared(self.arg_root(a));
+                }
+                // The result is as mutable as the returned reference says.
+                if let Some(m) = sig.ret_ref {
+                    for b in &mut bs {
+                        b.1 = m;
+                    }
+                }
+                bs
+            }
+            ExprKind::Method(r, m, _)
+                if matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str") =>
+            {
+                self.arg_root(r)
+                    .map(|x| vec![(x, m == "as_mut_slice")])
+                    .unwrap_or_default()
+            }
+            // Views of text (RFC-0006): `s.as_bytes()`, `c.to_bytes()`, `s.get(a..b)`.
+            ExprKind::Method(r, m, _)
+                if matches!(m.as_str(), "as_bytes" | "to_bytes" | "get")
+                    && (self.view_kind(r).is_some()
+                        || matches!(&r.kind, ExprKind::Var(n) if self.ref_roots.contains_key(n))) =>
+            {
+                shared(self.arg_root(r))
+            }
+            // A view copied out of a field of a holder (`let t = tok.text;`) is shared.
+            ExprKind::Field(..)
+                if self
+                    .borrow_field_ty(e)
+                    .is_some_and(|t| view_field(&t).is_some()) =>
+            {
+                shared(self.arg_root(e))
+            }
+            ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.borrows(x, holder, line)?,
+            ExprKind::Try(_) if self.view_kind(e).is_some() => shared(self.arg_root(e)),
+            ExprKind::StructLit(_, fs) => {
+                let parts: Vec<&Expr> = fs.iter().map(|(_, x)| x).collect();
+                self.borrows_together(&parts, holder, line)?
+            }
+            ExprKind::Variant(_, _, xs) => {
+                let parts: Vec<&Expr> = xs.iter().collect();
+                self.borrows_together(&parts, holder, line)?
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    /// What the parts of one literal borrow. Each part is evaluated while the borrows of the
+    /// others are being stored, so they may not overlap (the rule for the arguments of a call).
+    fn borrows_together<'e>(
+        &self,
+        parts: &[&'e Expr],
+        holder: &str,
+        line: usize,
+    ) -> R<Vec<(&'e str, bool)>> {
+        let mut out = Vec::new();
+        for (i, x) in parts.iter().enumerate() {
+            let bs = self.borrows(x, holder, line)?;
+            for &(r, m) in &bs {
+                for (j, y) in parts.iter().enumerate() {
+                    let a = self.acc_moved(y, r);
+                    if j != i && ((m && a > 0) || (!m && a > 1)) {
+                        return Err(err(
+                            line,
+                            format!(
+                                "`{r}` is borrowed by one part of `{holder}` and used in a conflicting way by another"
+                            ),
+                        ));
+                    }
+                }
+            }
+            out.extend(bs);
+        }
+        Ok(out)
+    }
+
+    /// `field_type`, also for holders bound by a literal earlier in the block being checked.
+    fn borrow_field_ty(&self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::Var(n) => self
+                .holder_ty
+                .get(n)
+                .cloned()
+                .or_else(|| self.field_type(e)),
+            ExprKind::Deref(x) => self.borrow_field_ty(x),
+            ExprKind::Field(b, f) => {
+                let Ty::Struct(name, fts) = self.borrow_field_ty(b)? else {
+                    return None;
+                };
+                let k = resource(&name)?.fields.iter().position(|x| x == f)?;
+                fts.get(k).cloned()
+            }
+            _ => None,
+        }
     }
 
     /// How a statement touches `name`: 0 not at all, 1 reads, 2 changes, moves or borrows mutably.
@@ -6630,6 +6699,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ret_kind: sig.ret_kind,
             ref_roots: HashMap::new(),
             ref_mut: HashMap::new(),
+            holder_ty: HashMap::new(),
             shadowed_refs: vec![Vec::new()],
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,

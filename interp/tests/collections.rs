@@ -910,3 +910,102 @@ fn a_nested_mut_borrow_conflicts_with_a_live_view() {
     );
     assert_eq!(ret(&src), 207);
 }
+
+const SCAN: &str = "fn g(v: &mut Vec<u32>) -> u32 { for i in 0u32..1000 { v.push(i); } return 0; }
+fn consume(v: Vec<u32>) { }
+fn id(x: &[u32]) -> &[u32] { return x; }
+fn idm(x: &mut [u32]) -> &mut [u32] { return x; }
+resource struct Scan { data: &[u32], at: u32 }
+resource struct MScan { data: &mut [u32], at: u32 }
+resource struct Pair { a: &[u32], b: &[u32] }
+";
+
+/// Review fix (use after free, native silently wrong): a view stored in a struct literal field
+/// borrows its source exactly like `let r = <view>;`, whatever form produces the view, and the
+/// fields of one literal are checked against each other like the arguments of one call. (v0 keeps
+/// view holders out of other resources and enum payloads, so there is nothing nested to test.)
+#[test]
+fn a_view_stored_in_a_literal_borrows_its_source() {
+    for (body, what) in [
+        (
+            "let r = v.as_slice(); consume(v); return r[0];",
+            "`v` is changed while `r` borrows it",
+        ),
+        // The four reported forms.
+        (
+            "let s = Scan { data: v.as_slice(), at: 0 }; let k = g(&mut v); return s.data[0] + k;",
+            "`v` is changed while `s` borrows it",
+        ),
+        (
+            "let s = Scan { data: v.as_slice(), at: g(&mut v) }; return s.data[0];",
+            "used in a conflicting way by another",
+        ),
+        (
+            "let s = Scan { data: v.as_slice(), at: 0 }; consume(v); return s.data[0];",
+            "`v` is changed while `s` borrows it",
+        ),
+        (
+            "let s = Scan { data: v.as_slice(), at: 0 }; v.clear(); v.push(7); return s.data[0];",
+            "`v` is changed while `s` borrows it",
+        ),
+        // The other view-producing forms.
+        (
+            "let s = Scan { data: &v[0..1], at: 0 }; v.clear(); return s.data[0];",
+            "`v` is changed while `s` borrows it",
+        ),
+        (
+            "let s = Scan { data: id(id(v.as_slice())), at: 0 }; v.clear(); return s.data[0];",
+            "`v` is changed while `s` borrows it",
+        ),
+        (
+            "let s = Scan { data: unsafe { v.as_slice() }, at: 0 }; v.clear(); return s.data[0];",
+            "`v` is changed while `s` borrows it",
+        ),
+        (
+            "let r = v.as_slice(); let s = Scan { data: r, at: 0 }; v.clear(); return s.data[0];",
+            "`v` is changed while `s` borrows it",
+        ),
+        (
+            "let s = Scan { data: v.as_slice(), at: 0 }; let t = Scan { data: s.data, at: 1 }; v.clear(); return t.data[0];",
+            "`v` is changed while `t` borrows it",
+        ),
+        (
+            "let s = Scan { data: v.as_slice(), at: 0 }; let d = s.data; v.clear(); return d[0];",
+            "`v` is changed while `d` borrows it",
+        ),
+        (
+            "let m = MScan { data: idm(v.as_mut_slice()), at: 0 }; let n = v.len(); return m.data[0] + n;",
+            "`v` is used while `m` (a `&mut` borrow of it) is still in use",
+        ),
+        (
+            "let p = Pair { a: v.as_slice(), b: idm(v.as_mut_slice()) }; return p.a[0];",
+            "used in a conflicting way by another",
+        ),
+    ] {
+        let src = format!(
+            "{SCAN}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); v.push(42); {body} }}"
+        );
+        let d = err(&src);
+        assert!(d.msg.contains(what), "{body}: {}", d.to_json());
+    }
+    // Ending the holder's use first, or growing first and viewing after, is fine.
+    for (body, want) in [
+        (
+            "let s = Scan { data: v.as_slice(), at: 0 }; let x = s.data[0]; let k = g(&mut v); return x + k + v.len();",
+            42 + 1001,
+        ),
+        (
+            "let k = g(&mut v); let s = Scan { data: v.as_slice(), at: k }; return s.data[1] + s.at;",
+            0,
+        ),
+        (
+            "let p = Pair { a: v.as_slice(), b: id(v.as_slice()) }; return p.a[0] + p.b[0];",
+            84,
+        ),
+    ] {
+        let src = format!(
+            "{SCAN}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); v.push(42); {body} }}"
+        );
+        assert_eq!(ret(&src), want, "{body}");
+    }
+}
