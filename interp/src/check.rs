@@ -59,7 +59,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         let cap = if f.attrs.gpu { "gpu" } else { "no_heap" };
         for i in insts(f) {
             match &i.op {
-                Op::HeapAlloc(_) => {
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) => {
                     errs.push(cap_err(cap, f, i.line, "heap allocation").with("inst", "heap.alloc"))
                 }
                 Op::HeapFree(_) => {
@@ -372,6 +372,7 @@ pub(crate) fn operands(op: &Op) -> Vec<&str> {
         | Op::IntToPtr(a, _)
         | Op::FieldAddr(a, _)
         | Op::HeapFree(a)
+        | Op::HeapAllocN(_, a)
         | Op::Load(a)
         | Op::VolatileLoad(a)
         | Op::AtomicLoad(a)
@@ -1040,7 +1041,7 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
             };
             ptr(&g.ty, space)
         }
-        Op::StackAlloc(t) | Op::HeapAlloc(t) => ptr(t, Space::Private),
+        Op::StackAlloc(t) | Op::HeapAlloc(t) | Op::HeapAllocN(t, _) => ptr(t, Space::Private),
         Op::GpuSharedAlloc(t) => ptr(t, Space::Shared),
         Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) | Op::AtomicAdd { ptr: p, .. } => {
             pointee(p)?.0

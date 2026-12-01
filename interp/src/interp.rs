@@ -45,6 +45,9 @@ pub enum Ext {
     Halt,
 }
 
+/// The seed `@rand_seed` gives in the interpreter (fixed, so a run can be replayed).
+pub const MAP_SEED: u64 = 0x0123_4567_89ab_cdef;
+
 pub trait Host {
     fn call(&mut self, name: &str, args: &[Val], mem: &mut Memory) -> Result<Ext, String>;
     fn mmio_read(&mut self, addr: u64, bits: u8) -> u64;
@@ -885,6 +888,32 @@ impl<'m, H: Host> Machine<'m, H> {
                 self.stats.heap_ops += 1;
                 self.new_obj(t)
             }
+            Op::HeapAllocN(t, n) => {
+                self.stats.heap_ops += 1;
+                let n = match get(n)? {
+                    Val::Int { v, .. } => v,
+                    _ => return Err(rt(line, "heap.alloc_n needs an integer count")),
+                };
+                // The interpreter's heap holds at most 2^28 slots per object: a bigger request
+                // is an allocation failure, which traps (RFC-0007 F3).
+                match slots(t).checked_mul(n).filter(|&k| k <= 1 << 28) {
+                    Some(k) => Val::Ptr {
+                        loc: Loc::Obj {
+                            obj: self.mem.alloc(k, None),
+                            idx: 0,
+                        },
+                        volatile: false,
+                        pointee: t.clone(),
+                    },
+                    None => {
+                        return Err(Fault::Err(Diag::new(
+                            "trap",
+                            line,
+                            "heap.alloc_n: allocation failed",
+                        )));
+                    }
+                }
+            }
             Op::HeapFree(p) => {
                 self.stats.heap_ops += 1;
                 let p = get(p)?;
@@ -1091,6 +1120,15 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
+                if name == "rand_seed" {
+                    // RFC-0007: the `Map` hash seed. Every interpreter host gives the same fixed
+                    // seed, so runs replay exactly; native hosted targets ask the OS.
+                    return Ok(Val::Int {
+                        v: MAP_SEED,
+                        signed: false,
+                        bits: 64,
+                    });
+                }
                 if name == "wfi" && (self.critical > 0 || self.irq_depth > 0) {
                     return Err(rt(
                         line,

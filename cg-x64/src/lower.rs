@@ -306,6 +306,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
             "net_emit" => (vec![i32t, u32t.clone(), u32t], Ty::Unit),
             "net_reject" | "net_close" => (vec![i32t], Ty::Unit),
             "clock_now_ms" => (vec![], u64t.clone()),
+            "rand_seed" => (vec![], u64t.clone()),
             "net_wait" => (vec![ready, u32t.clone(), u64t], u32t),
             "net_try_recv" => (vec![i32t.clone(), buf, u32t], i32t),
             "net_send" => (vec![i32t, buf, u32t.clone()], u32t),
@@ -329,7 +330,22 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         );
     }
     // Internal routines; their names cannot clash with an accepted extern.
-    let mut internal = vec!["heap.alloc", "heap.free", "heap.oom", "dec", "prepend"];
+    let mut internal = vec!["dec", "prepend"];
+    // A module with no heap.* instruction links no allocator (RFC-0007, E1).
+    let heap = m
+        .fns
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| {
+            matches!(
+                i.op,
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapFree(_)
+            )
+        });
+    if heap {
+        internal.extend(["heap.alloc", "heap.free", "heap.oom"]);
+    }
     if cg.rt.keys().any(|n| n.starts_with("net_")) {
         internal.push("net.init");
     }
@@ -760,12 +776,29 @@ impl<'m> Cg<'m> {
             epilogue(self)?;
         }
         self.helpers()?;
-        self.heap()?;
+        if self.rt.contains_key("heap.alloc") {
+            self.heap()?;
+        }
         if self.rt.contains_key("net.init") {
             self.net()?;
         }
         if self.rt.contains_key("clock.raw") {
             self.clock()?;
+        }
+        if let Some(&l) = self.rt.get("rand_seed") {
+            // getrandom(buf, 8, 0): the `Map` hash seed (RFC-0007 4.2). Clobbers RCX, RDX, RSI,
+            // RDI, R11. A failed call keeps the buffer's zero; the seed is then fixed, not unsafe.
+            self.bind(l)?;
+            self.alu_imm(AluOp::Sub, RSP, 16)?;
+            self.imm(RAX, 0)?;
+            self.st(Mem::at(RSP, 0), RAX)?;
+            self.mov(RDI, RSP)?;
+            self.imm(RSI, 8)?;
+            self.imm(RDX, 0)?;
+            self.sys(318)?;
+            self.ld(RAX, Mem::at(RSP, 0))?;
+            self.alu_imm(AluOp::Add, RSP, 16)?;
+            self.e(Inst::Ret)?;
         }
         Ok(())
     }
@@ -1821,6 +1854,14 @@ impl<'m> Cg<'m> {
                 pointee: Box::new(t.clone()),
                 space: onuri_interp::ir::Space::Private,
             },
+            Op::HeapAllocN(t, n) => {
+                int(get(n)?)?;
+                Ty::Ptr {
+                    volatile: false,
+                    pointee: Box::new(t.clone()),
+                    space: onuri_interp::ir::Space::Private,
+                }
+            }
             Op::HeapFree(p) => {
                 pointee(get(p)?)?;
                 Ty::Unit
@@ -2168,6 +2209,31 @@ impl<'m> Cg<'m> {
                     }
                     _ => self.jmp(self.rt["heap.oom"])?,
                 }
+            }
+            Op::HeapAllocN(t, n) => {
+                // n * size, rounded up to 8 and at least 8; a size past 2^46 fails like a
+                // failed mmap (RFC-0007 F3).
+                let sz = size(t).max(1);
+                let ok = self.a.label();
+                self.ld(RDI, fr.at(n)?)?;
+                self.imm(RCX, ((1u64 << 46) / sz) as i64)?;
+                self.alu(AluOp::Cmp, RDI, RCX)?;
+                self.jcc(Cc::A, self.rt["heap.oom"])?;
+                if sz != 1 {
+                    self.imm(RCX, sz as i64)?;
+                    self.e(Inst::Imul {
+                        w: B64,
+                        dst: RDI,
+                        src: Rm::Reg(RCX),
+                    })?;
+                }
+                self.alu_imm(AluOp::Add, RDI, 7)?;
+                self.alu_imm(AluOp::And, RDI, -8)?;
+                self.alu_imm(AluOp::Cmp, RDI, 8)?;
+                self.jcc(Cc::Ae, ok)?;
+                self.imm(RDI, 8)?;
+                self.bind(ok)?;
+                self.call(self.rt["heap.alloc"])?;
             }
             Op::HeapFree(p) => {
                 self.ld(RAX, fr.at(p)?)?;

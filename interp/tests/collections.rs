@@ -1,0 +1,485 @@
+//! RFC-0007: std collections and allocators (ADR-0005: A1 + F3 + R2 + G-b), through the v0
+//! frontend (candidate A).
+
+use onuri_interp::check::check;
+use onuri_interp::front::{Candidate, compile_with};
+use onuri_interp::host::EmbeddedHost;
+use onuri_interp::interp::{Machine, Outcome, Val};
+use onuri_interp::ir::{Module, Op};
+
+fn module(src: &str) -> Module {
+    compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()))
+}
+
+/// Runs `src`: (result, heap operations).
+fn run(src: &str) -> Result<(u64, u64), onuri_interp::Diag> {
+    let m = compile_with(src, Candidate::A)?;
+    check(&m).map_err(|e| e[0].clone())?;
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    match vm.run_entry()? {
+        Outcome::Returned(Val::Int { v, .. }) => Ok((v, vm.stats.heap_ops)),
+        o => panic!("{o:?}"),
+    }
+}
+
+fn ret(src: &str) -> u64 {
+    run(src).unwrap_or_else(|d| panic!("{}", d.to_json())).0
+}
+
+fn err(src: &str) -> onuri_interp::Diag {
+    match compile_with(src, Candidate::A) {
+        Ok(m) => check(&m).unwrap_err()[0].clone(),
+        Err(d) => d,
+    }
+}
+
+fn trap(src: &str) -> String {
+    let d = run(src).unwrap_err();
+    assert_eq!(d.kind, "trap", "{}", d.to_json());
+    d.msg
+}
+
+fn main_u32(body: &str) -> String {
+    format!("#[entry] fn main() -> u32 {{ {body} }}")
+}
+
+#[test]
+fn vec_basics() {
+    assert_eq!(
+        ret(&main_u32(
+            "var v: Vec<u32> = Vec::new();
+             for i in 0u32..10 { v.push(i * i); }
+             let n = v.len();
+             v[2] = 100;
+             var s = 0u32; for x in &v { s += x; }
+             return n * 10000 + s;"
+        )),
+        10 * 10000 + (0..10).map(|i| i * i).sum::<u64>() - 4 + 100
+    );
+}
+
+#[test]
+fn vec_methods() {
+    let src = main_u32(
+        "var v: Vec<u32> = Vec::with_capacity(2);
+         let c0 = v.capacity();
+         for i in 1u32..=6 { v.push(i); }          // 1 2 3 4 5 6
+         v.insert(0, 9);                            // 9 1 2 3 4 5 6
+         let r = v.remove(2);                       // 9 1 3 4 5 6, r = 2
+         let w = v.swap_remove(1);                  // 9 6 3 4 5, w = 1
+         v.truncate(4);                             // 9 6 3 4
+         var got = 0u32;
+         match v.get(3) { Some(x) => { got = x; } None => { } }
+         match v.get(4) { Some(_) => { got = 0; } None => { } }
+         var last = 0u32;
+         if let Some(x) = v.pop() { last = x; }     // 9 6 3
+         for x in &mut v { *x += 1; }               // 10 7 4
+         let t = total(v.as_slice());
+         let n = v.len();
+         v.clear();
+         return c0 * 100000000 + r * 10000000 + w * 1000000 + got * 100000 + last * 10000 + t * 10 + n + v.len();",
+    );
+    let src = format!(
+        "fn total(xs: &[u32]) -> u32 {{ var s = 0u32; for x in xs {{ s += x; }} return s; }}\n{src}"
+    );
+    // `with_capacity(2)` rounds up to the minimum of 4.
+    assert_eq!(
+        ret(&src),
+        4 * 100000000 + 2 * 10000000 + 1000000 + 4 * 100000 + 4 * 10000 + 21 * 10 + 3
+    );
+}
+
+#[test]
+fn vec_index_and_removal_bounds_trap() {
+    assert!(
+        trap(&main_u32(
+            "var v: Vec<u32> = Vec::new(); v.push(1); return v[1];"
+        ))
+        .contains("out of bounds")
+    );
+    assert!(
+        trap(&main_u32(
+            "var v: Vec<u32> = Vec::new(); return v.remove(0);"
+        ))
+        .contains("out of bounds")
+    );
+    // An empty Vec has no buffer, and its view is still fine.
+    assert_eq!(
+        ret(
+            "fn n(xs: &[u8]) -> u32 { return xs.len(); }\n#[entry] fn main() -> u32 { let v: Vec<u8> = Vec::new(); var k = 0u32; for _ in &v { k += 1; } return n(v.as_slice()) + k; }"
+        ),
+        0
+    );
+}
+
+#[test]
+fn allocation_failure_traps_and_try_variants_return_err() {
+    // F3: the plain form traps when the size is past the limit, `try_*` gives `Err`.
+    assert!(
+        !trap(&main_u32(
+            "var v: Vec<u64> = Vec::new(); v.reserve(0x7fffffffu32); return 0;"
+        ))
+        .is_empty()
+    );
+    assert_eq!(
+        ret(&main_u32(
+            "var v: Vec<u64> = Vec::new();
+             var r = 0u32;
+             match v.try_reserve(0x7fffffffu32) { Ok(_) => { r = 1; } Err(_) => { r = 2; } }
+             match v.try_push(5u64) { Ok(_) => { r = r * 10 + 3; } Err(_) => { r = r * 10 + 4; } }
+             let w: Result<Vec<u8>, AllocError> = Vec::try_with_capacity(4);
+             match w { Ok(x) => { r = r * 10 + x.capacity(); } Err(_) => { } }
+             let z: Result<Vec<u64>, AllocError> = Vec::try_with_capacity(0x40000000);
+             match z { Ok(x) => { r = x.len(); } Err(_) => { r = r * 10 + 9; } }
+             return r;"
+        )),
+        2349
+    );
+}
+
+const CONN: &str = "global var log: [u32; 16] = [0u32; 16];
+global var n: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { log[n] = c.id; n = n + 1; }
+fn logged() -> u32 { var r = 0u32; var i = 0u32; while i < n { r = r * 10 + log[i]; i = i + 1; } return r; }
+";
+
+#[test]
+fn resources_drop_exactly_once_in_index_order() {
+    // Dropping the Vec drops the elements left, in index order; popped ones drop where they go.
+    let src = format!(
+        "{CONN}#[entry] fn main() -> u32 {{
+            {{
+                var v: Vec<Conn> = Vec::new();
+                for i in 1u32..6 {{ v.push(Conn {{ id: i }}); }}
+                let p = v.pop();          // 5, dropped at the end of this block
+                let r = v.remove(1);      // 2, moved out
+                consume(r);               // drops 2 now
+                v.truncate(2);            // drops 4
+            }}                            // latest first: p drops 5, then v drops 1 3
+            return logged();
+        }}
+        fn consume(c: Conn) {{ }}"
+    );
+    assert_eq!(ret(&src), 24513);
+    // Map values and fixed collections follow the same order (insertion order).
+    let src = format!(
+        "{CONN}#[entry] fn main() -> u32 {{
+            {{
+                var m: Map<u32, Conn> = Map::new();
+                let _ = m.insert(7, Conn {{ id: 3 }});
+                let _ = m.insert(1, Conn {{ id: 1 }});
+                let old = m.insert(7, Conn {{ id: 2 }});   // replaces 3, which `old` holds
+                var f: FixedVec<Conn, 2> = FixedVec::new();
+                let _ = f.push(Conn {{ id: 4 }});
+                let back = f.push(Conn {{ id: 5 }});
+                let full = f.push(Conn {{ id: 6 }});      // Err(6): the element comes back
+                match full {{ Ok(_) => {{ }} Err(c) => {{ consume(c); }} }}
+                let _ = back;
+                let _ = old;
+            }}
+            return logged();
+        }}
+        fn consume(c: Conn) {{ }}"
+    );
+    // 6 (consumed), then scope end, latest first: old(3), f (4 5), m (2 1).
+    assert_eq!(ret(&src), 634521);
+}
+
+#[test]
+fn map_basics_and_insertion_order() {
+    let body = |new: &str| {
+        main_u32(&format!(
+            "var m: Map<u32, u32> = {new};
+             for i in 0u32..100 {{ let _ = m.insert((i * 37) % 101, i); }}
+             let a = m.insert(37, 1000);
+             var r = 0u32;
+             match a {{ Some(x) => {{ r = x; }} None => {{ r = 999; }} }}
+             match m.get(&37u32) {{ Some(x) => {{ r = r * 10000 + x; }} None => {{ }} }}
+             match m.remove(&0u32) {{ Some(x) => {{ r = r + x; }} None => {{ }} }}
+             match m.remove(&0u32) {{ Some(_) => {{ r = 0; }} None => {{ }} }}
+             if m.contains_key(&74u32) && !m.contains_key(&0u32) {{ r += 7; }}
+             var order = 0u32; var k = 0u32;
+             for e in &m {{ if k < 3 {{ order = order * 1000 + e.key; }} k += 1; }}
+             return r * 0 + order * 0 + r + m.len() * 0 + order + k * 0;"
+        ))
+    };
+    // Insertion order (the last entry moves into the removed key's hole), independent of the seed.
+    let seeded = ret(&body("Map::new()"));
+    assert_eq!(seeded, ret(&body("Map::new_unseeded()")));
+    assert_eq!(seeded, ret(&body("Map::with_capacity(4)")));
+    // a = Some(1) (key 37 was inserted at i = 1), get = 1000, remove(0) = 0; order: 27 (the
+    // last insertion, i = 99, moved into the removed key's slot), 37, 74.
+    assert_eq!(seeded, (10000 + 1000 + 7) + 27037074);
+}
+
+#[test]
+fn map_struct_keys_and_seed() {
+    let src = "struct P { x: i32, y: bool }
+#[entry] fn main() -> u32 {
+    var m: Map<P, u64> = Map::new();
+    let _ = m.insert(P { x: -1, y: true }, 5u64);
+    let _ = m.insert(P { x: -1, y: false }, 6u64);
+    let k = P { x: -1, y: false };
+    match m.get(&k) { Some(v) => { return v as u32; } None => { return 0; } }
+}";
+    assert_eq!(ret(src), 6);
+    let m = module(src);
+    // Seeded by default: the seed comes from the host (`@rand_seed`); the interpreter's is fixed.
+    assert!(m.ext("@rand_seed").is_some());
+    let unseeded = module(&src.replace("Map::new()", "Map::new_unseeded()"));
+    assert!(unseeded.ext("@rand_seed").is_none());
+}
+
+#[test]
+fn fixed_types_need_no_heap() {
+    let src = "#![cap(no_heap)]
+global var q: FixedVec<u32, 4> = FixedVec::new();
+global var t: FixedMap<u16, u32, 3> = FixedMap::new();
+#[entry] fn main() -> u32 {
+    var r = 0u32;
+    critical {
+        for i in 0u32..6 { match q.push(i + 1) { Ok(_) => { } Err(x) => { r += x; } } }
+        let _ = q.pop();
+        q[0] = 7;
+        for x in &q { r = r * 10 + x; }
+    }
+    var local: FixedMap<u16, u32, 3> = FixedMap::new();
+    for k in 0u16..4 {
+        match local.insert(k, k as u32 * 2) {
+            Ok(_) => { }
+            Err(e) => { r = r * 100 + e.key as u32 + e.value; }
+        }
+    }
+    let _ = local.remove(&1u16);
+    for e in &local { r = r * 10 + e.value; }
+    critical { let _ = t.insert(1, 1); r += t.len(); }
+    return r;
+}";
+    let m = module(src);
+    let report = check(&m).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+    // E1: no heap type, no heap operation, no allocator.
+    assert!(
+        !m.fns
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(
+                i.op,
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapFree(_)
+            ))
+    );
+    let (v, heap) = run(src).unwrap();
+    assert_eq!(heap, 0);
+    // pushes: Err(5) + Err(6) = 11; then 7 2 3 -> 11723; FixedMap: Err(3, 6) -> *100 + 9;
+    // after remove(1): 0 4 -> *10 + 0, *10 + 4; then t.len() = 1.
+    assert_eq!(v, ((11723 * 100 + 9) * 10) * 10 + 4 + 1);
+    // E3: a fixed collection counts in the stack bound with its full capacity.
+    let bound = |src: &str| {
+        let m = module(src);
+        check(&m)
+            .unwrap()
+            .stack_bounds
+            .iter()
+            .find(|(f, _)| f == "@main")
+            .unwrap()
+            .1
+    };
+    let small = bound(
+        "#[cap(no_heap)] #[entry] fn main() -> u32 { var v: FixedVec<u64, 1> = FixedVec::new(); let _ = v.push(1u64); return v.len(); }",
+    );
+    let big = bound(
+        "#[cap(no_heap)] #[entry] fn main() -> u32 { var v: FixedVec<u64, 65> = FixedVec::new(); let _ = v.push(1u64); return v.len(); }",
+    );
+    assert!(big >= small + 64 * 8, "{small} {big}");
+    let _ = report;
+}
+
+#[test]
+fn ring_is_shared_with_a_handler_without_critical() {
+    let src = "#![cap(no_heap)]
+global var rx: Ring<u32, 4> = Ring::new();
+global var got: Atomic<u32> = 0;
+#[handler(interrupt(1))] fn tick() { let _ = rx.push(7); }
+#[entry] fn main() -> u32 {
+    var r = 0u32;
+    for i in 0u32..6 { match rx.push(i) { Ok(_) => { } Err(x) => { r += x * 100; } } }
+    r += rx.len() * 10;
+    loop { match rx.pop() { Some(x) => { r += x; } None => { break; } } }
+    got.store(r);
+    return r;
+}";
+    let m = module(src);
+    check(&m).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+    // 4 fit: Err(4) + Err(5) = 900, len 4, popped 0+1+2+3.
+    assert_eq!(ret(src), 900 + 40 + 6);
+    assert!(
+        err("global var r: Ring<u32, 3> = Ring::new();\n#[entry] fn main() -> u32 { return 0; }")
+            .msg
+            .contains("power-of-two")
+    );
+}
+
+#[test]
+fn r2_heap_types_cannot_be_named_under_no_heap_or_gpu() {
+    let cases = [
+        ("Vec<u32>", "fn f(v: &Vec<u32>) -> u32 { return v.len(); }"),
+        ("Vec<u32>", "fn f(v: Vec<u32>) -> u32 { return 0; }"),
+        (
+            "Vec<u32>",
+            "fn f() -> u32 { let v: Vec<u32> = Vec::new(); return v.len(); }",
+        ),
+        ("Vec<u32>", "fn f() -> Vec<u32> { return Vec::new(); }"),
+        (
+            "Map<u32, u32>",
+            "fn f(m: &Map<u32, u32>) -> u32 { return m.len(); }",
+        ),
+        (
+            "Map<u32, u32>",
+            "fn f() -> u32 { var m: Map<u32, u32> = Map::new_unseeded(); let _ = m.insert(1, 2); return 0; }",
+        ),
+        (
+            "FixedVec<Vec<u8>, 4>",
+            "fn f() -> u32 { let v: FixedVec<Vec<u8>, 4> = FixedVec::new(); return v.len(); }",
+        ),
+        ("H", "fn f(h: &H) -> u32 { return h.n; }"),
+    ];
+    for cap in ["no_heap", "gpu"] {
+        for (ty, f) in cases {
+            let src = format!(
+                "struct H {{ v: Vec<u8>, n: u32 }}\n#[cap({cap})] {f}\n#[entry] fn main() -> u32 {{ return 0; }}"
+            );
+            let d = err(&src);
+            assert_eq!(d.kind, "capability", "{cap} {f}: {}", d.to_json());
+            let get = |k: &str| {
+                d.extra
+                    .iter()
+                    .find(|(x, _)| *x == k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap()
+            };
+            assert_eq!(get("type"), ty, "{f}");
+            assert_eq!(get("cap"), cap);
+            let fix = get("fix");
+            assert!(fix.contains("&[") || fix.contains("Fixed"), "{fix}");
+        }
+    }
+    // The boundary type: a slice from `as_slice()` is accepted.
+    let ok = "#[cap(no_heap)] fn count(xs: &[u32]) -> u32 { var n = 0u32; for x in xs { if x > 1 { n += 1; } } return n; }
+#[entry] fn main() -> u32 { var v: Vec<u32> = Vec::new(); v.push(1); v.push(2); v.push(3); return count(v.as_slice()); }";
+    assert_eq!(ret(ok), 2);
+}
+
+#[test]
+fn borrow_rule_a_no_push_while_iterating_or_borrowed() {
+    let d = err(&main_u32(
+        "var v: Vec<u32> = Vec::new(); v.push(1); for x in &v { v.push(x); } return 0;",
+    ));
+    assert!(
+        d.msg.contains("borrowed") && d.msg.contains("`v`"),
+        "{}",
+        d.msg
+    );
+    let d = err(&main_u32(
+        "var m: Map<u32, u32> = Map::new(); for e in &m { let _ = m.insert(e.key, 1); } return 0;",
+    ));
+    assert!(d.msg.contains("borrowed"), "{}", d.msg);
+    let d = err(&main_u32(
+        "var v: Vec<u32> = Vec::new(); v.push(1); let s = v.as_slice(); v.push(2); return s[0];",
+    ));
+    assert!(d.msg.contains("changed while"), "{}", d.msg);
+    let d = err(&main_u32(
+        "var v: Vec<u32> = Vec::new(); for x in &mut v { let n = v.len(); *x = n; } return 0;",
+    ));
+    assert!(d.msg.contains("borrowed with `&mut`"), "{}", d.msg);
+    // A map's entries are not lent mutably (the keys index the table).
+    let d = err(&main_u32(
+        "var m: Map<u32, u32> = Map::new(); for e in &mut m { } return 0;",
+    ));
+    assert!(d.msg.contains("mutably"), "{}", d.msg);
+    // Mutating through an immutable binding.
+    let d = err(&main_u32(
+        "let v: Vec<u32> = Vec::new(); v.push(1); return 0;",
+    ));
+    assert!(d.msg.contains("not mutable"), "{}", d.msg);
+}
+
+#[test]
+fn ignored_results_are_errors() {
+    for stmt in ["v.try_push(1);", "v.try_reserve(4);", "f.push(1);"] {
+        let d = err(&main_u32(&format!(
+            "var v: Vec<u32> = Vec::new(); var f: FixedVec<u32, 2> = FixedVec::new(); {stmt} return 0;"
+        )));
+        assert_eq!(d.kind, "unused_result", "{stmt}: {}", d.to_json());
+    }
+    let d = err(&main_u32(
+        "var v: Vec<u32> = Vec::new(); let r = v.try_push(1); return 0;",
+    ));
+    assert_eq!(d.kind, "unused_result");
+    // `let _ =` and `?` are uses.
+    assert_eq!(
+        ret("fn add(v: &mut Vec<u32>) -> Result<u32, AllocError> { v.try_push(4)?; return Ok(v.len()); }
+#[entry] fn main() -> u32 { var v: Vec<u32> = Vec::new(); let _ = v.try_push(1); match add(&mut v) { Ok(n) => { return n; } Err(_) => { return 0; } } }"),
+        2
+    );
+}
+
+#[test]
+fn key_bound_and_other_rejections() {
+    for (src, want) in [
+        ("let m: Map<f32, u32> = Map::new();", "not `Key`"),
+        (
+            "let m: FixedMap<f64, u32, 4> = FixedMap::new();",
+            "not `Key`",
+        ),
+        ("let m: Map<Q, u32> = Map::new();", "not `Key`"),
+        ("let v = Vec::new();", "write the type"),
+        ("let v: Vec<u32> = Map::new();", "expected Vec<u32>"),
+        (
+            "let v: Vec<u32> = Vec::new_in(Arena);",
+            "allocator set is closed",
+        ),
+        ("let v: Vec<[u8; 4]> = Vec::new();", "arrays"),
+        ("let v: FixedVec<u8, 0> = FixedVec::new();", "at least 1"),
+        ("let s: FixedString<8> = FixedString::new();", "RFC-0006"),
+        (
+            "var v: Vec<u32> = Vec::new(); v.frob();",
+            "no method `frob`",
+        ),
+        (
+            "var v: Map<u32, u32> = Map::new(); let _ = v.get(1u32);",
+            "by reference",
+        ),
+    ] {
+        let d = err(&format!(
+            "struct Q {{ f: f32 }}\n{}",
+            main_u32(&format!("{src} return 0;"))
+        ));
+        assert!(d.msg.contains(want), "{src}: {}", d.to_json());
+    }
+    assert!(
+        err("global var v: Vec<u32> = Vec::new();\n#[entry] fn main() -> u32 { return 0; }")
+            .msg
+            .contains("cannot be a `global`")
+    );
+    assert!(
+        err("struct Vec { a: u32 }\n#[entry] fn main() -> u32 { return 0; }")
+            .msg
+            .contains("std name")
+    );
+    assert!(err("#[entry] fn main() -> u32 { for x in 0u32..3 { } let r: Ring<u32, 4> = Ring::new(); for x in &r { } return 0; }").msg.contains("not iterable"));
+}
+
+#[test]
+fn growth_is_visible_heap_work() {
+    // Doubling from 4: 4 8 16 32 64 128 -> 6 allocations and 5 frees, then the drop frees the last.
+    let (v, heap) = run(&main_u32(
+        "var v: Vec<u32> = Vec::new(); for i in 0u32..100 { v.push(i); } return v[99];",
+    ))
+    .unwrap();
+    assert_eq!(v, 99);
+    assert_eq!(heap, 12);
+    // `with_capacity` up front: one allocation and one free.
+    let (_, heap) = run(&main_u32("var v: Vec<u32> = Vec::with_capacity(100); for i in 0u32..100 { v.push(i); } return v[99];")).unwrap();
+    assert_eq!(heap, 2);
+}

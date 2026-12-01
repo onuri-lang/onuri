@@ -1298,6 +1298,13 @@ fn ty_src(t: &TyExpr) -> String {
             format!("*{s}{}", ty_src(t))
         }
         TyExpr::Result(a, b) => format!("Result<{}, {}>", ty_src(a), ty_src(b)),
+        TyExpr::Std(g, args, n) => {
+            let mut parts: Vec<String> = args.iter().map(ty_src).collect();
+            if let Some(n) = n {
+                parts.push(n.to_string());
+            }
+            format!("{g}<{}>", parts.join(", "))
+        }
         TyExpr::Unit => "()".to_string(),
     }
 }
@@ -1484,6 +1491,7 @@ fn rename_item(it: &mut Item, map: &BTreeMap<String, String>) {
                 ty(a, map);
                 ty(b, map);
             }
+            TyExpr::Std(_, args, _) => args.iter_mut().for_each(|a| ty(a, map)),
             TyExpr::Unit => {}
         }
     }
@@ -1553,6 +1561,7 @@ fn ty_names(t: &TyExpr, out: &mut Vec<String>) {
             ty_names(a, out);
             ty_names(b, out);
         }
+        TyExpr::Std(_, args, _) => args.iter().for_each(|a| ty_names(a, out)),
         TyExpr::Unit => {}
     }
 }
@@ -2069,6 +2078,13 @@ impl Rw<'_> {
             TyExpr::Result(a, b) => {
                 TyExpr::Result(Box::new(self.ty(a, line)?), Box::new(self.ty(b, line)?))
             }
+            TyExpr::Std(g, args, n) => TyExpr::Std(
+                g.clone(),
+                args.iter()
+                    .map(|a| self.ty(a, line))
+                    .collect::<R<_>>()?,
+                *n,
+            ),
             TyExpr::Unit => TyExpr::Unit,
         })
     }

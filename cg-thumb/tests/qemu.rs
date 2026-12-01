@@ -901,6 +901,53 @@ fn one(w: Waker) -> Option<u32> { tk = tk + 1u32; if tk % 2u32 == 1u32 { return 
     return out;
 }"#,
     );
+    // RFC-0007: fixed-capacity collections (no heap), in a global and on the stack.
+    onu(
+        "src_fixed_vec",
+        "#![cap(no_heap)]
+global var q: FixedVec<u32, 4> = FixedVec::new();
+#[drop(close)] resource struct Conn { id: u8 }
+global var drops: u32 = 0;
+fn close(c: Conn) { drops = drops * 10 + (c.id as u32); }
+#[entry] fn main() -> u32 {
+    var r = 0u32;
+    critical {
+        for i in 0u32..6 { match q.push(i * 5) { Ok(_) => { } Err(x) => { r += x; } } }
+        let _ = q.insert(1, 9);
+        let _ = q.remove(0);
+        for x in &mut q { *x += 1; }
+        for x in &q { r = r * 3 + x; }
+    }
+    {
+        var cs: FixedVec<Conn, 3> = FixedVec::new();
+        for i in 1u8..4 { match cs.push(Conn { id: i }) { Ok(_) => { } Err(c) => { let _ = c; } } }
+        let last = cs.swap_remove(0);
+        let _ = last;
+    }
+    return r * 1000 + drops;
+}",
+    );
+    onu(
+        "src_fixed_map_ring",
+        "#![cap(no_heap)]
+global var rx: Ring<u8, 4> = Ring::new();
+struct K { a: u32, b: u32 }
+#[entry] fn main() -> u32 {
+    var m: FixedMap<K, u32, 3> = FixedMap::new();
+    var r = 0u32;
+    for i in 0u32..5 {
+        match m.insert(K { a: i % 4, b: i / 2 }, i) { Ok(_) => { } Err(e) => { r += e.value * 100; } }
+    }
+    let k = K { a: 1, b: 0 };
+    match m.remove(&k) { Some(v) => { r += v * 10; } None => { r += 7; } }
+    if m.contains_key(&k) { r += 1000; }
+    for e in &m { r = r * 4 + e.value; }
+    for i in 0u8..6 { match rx.push(i) { Ok(_) => { } Err(x) => { r += x as u32; } } }
+    r += rx.len() * 100000;
+    loop { match rx.pop() { Some(x) => { r += x as u32 * 1000; } None => { break; } } }
+    return r;
+}",
+    );
     onu(
         "src_short_circuit",
         "#[entry] fn main() -> u32 {
@@ -947,6 +994,9 @@ const PILOT: &[&str] = &[
 const SHARED_SKIP: &[(&str, &str)] = &[
     ("pilot_ema.a", NO_FPU),
     ("x64_atomics.oir", NO_FPU),
+    ("x64_coll_fixed.onu", "no_heap"),
+    ("x64_coll_map.onu", "rand_seed"),
+    ("x64_coll_vec.onu", "no_heap"),
     ("x64_fcvt.oir", NO_FPU),
     ("x64_fcvt_matrix.onu", NO_FPU),
     ("x64_fcvt_u64_high.oir", NO_FPU),
@@ -1558,6 +1608,7 @@ fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         ],
         Op::BoundsCheck(i, _) => vec![name("BoundsCheck"), format!("BoundsCheck.{}", t(i))],
         Op::HeapAlloc(..)
+        | Op::HeapAllocN(..)
         | Op::HeapFree(..)
         | Op::FBin(..)
         | Op::FNeg(..)

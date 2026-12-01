@@ -1,0 +1,26 @@
+// cases: 5 | 0 | 40 | 7 3 1
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007: Vec<T> over the native mmap heap (growth, insert/remove, views, drops).
+fn total(xs: &[u32]) -> u32 { var s = 0u32; for x in xs { s +%= x; } return s; }
+
+#[entry]
+fn main() {
+    var v: Vec<u32> = Vec::new();
+    for i in 0..input(0) { v.push(i * 3 + 1); }
+    if v.len() > 2 { v.insert(1, 99); let r = v.remove(0); output(r); let w = v.swap_remove(0); output(w); }
+    for x in &mut v { *x *= 2; }
+    output(total(v.as_slice()));
+    output(v.len());
+    match v.pop() { Some(x) => { output(x); } None => { output(0xffffffff); } }
+    v.truncate(3);
+    output(v.len());
+    var big: Vec<u64> = Vec::with_capacity(2);
+    var i = 1u32;
+    while i < input_len() { big.push(input(i) as u64 * 0x100000000u64); i += 1; }
+    match big.try_reserve(0x7fffffffu32) { Ok(_) => { output(1); } Err(_) => { output(2); } }
+    var s = 0u64; for x in &big { s += x; }
+    output((s >> 32) as u32);
+}
