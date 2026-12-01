@@ -24,6 +24,9 @@ pub enum Tok {
 pub struct Token {
     pub tok: Tok,
     pub line: usize,
+    /// Byte offsets of the token in the source, `start..end` (`Eof`: the source length).
+    pub start: usize,
+    pub end: usize,
 }
 
 // Longest first, so `+%` wins over `+` and `+%=` over `+%`.
@@ -125,9 +128,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
         let line = i + 1;
         let text = strip_comment(raw);
         let b = text.as_bytes();
+        // `raw` is a subslice of `src`: its byte offset there.
+        let base = raw.as_ptr() as usize - src.as_ptr() as usize;
         let mut p = 0;
         while p < b.len() {
             let c = b[p] as char;
+            let t0 = base + p;
             if c.is_whitespace() {
                 p += 1;
             } else if text[p..].starts_with("b\"") {
@@ -174,6 +180,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                 out.push(Token {
                     tok: Tok::Bytes(bytes),
                     line,
+                    start: t0,
+                    end: base + p,
                 });
             } else if c == '\'' {
                 let start = p + 1;
@@ -187,6 +195,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                 out.push(Token {
                     tok: Tok::Label(text[start..p].to_string()),
                     line,
+                    start: t0,
+                    end: base + p,
                 });
             } else if c == '"' {
                 let (t, end) = text_lit(text, p + 1, line)?;
@@ -194,6 +204,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                 out.push(Token {
                     tok: Tok::Str(t),
                     line,
+                    start: t0,
+                    end: base + p,
                 });
             } else if c.is_ascii_alphabetic() || c == '_' {
                 let start = p;
@@ -203,6 +215,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                 out.push(Token {
                     tok: Tok::Ident(text[start..p].to_string()),
                     line,
+                    start: t0,
+                    end: base + p,
                 });
             } else if c.is_ascii_digit() {
                 let start = p;
@@ -238,6 +252,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     out.push(Token {
                         tok: Tok::Float(v, vf, suffix),
                         line,
+                        start: t0,
+                        end: base + p,
                     });
                     continue;
                 }
@@ -256,6 +272,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                 out.push(Token {
                     tok: Tok::Int(v, suffix),
                     line,
+                    start: t0,
+                    end: base + p,
                 });
             } else {
                 let rest = &text[p..];
@@ -269,11 +287,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                         ),
                     ));
                 };
+                p += pu.len();
                 out.push(Token {
                     tok: Tok::Punct(pu),
                     line,
+                    start: t0,
+                    end: base + p,
                 });
-                p += pu.len();
             }
         }
     }
@@ -281,6 +301,52 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
     out.push(Token {
         tok: Tok::Eof,
         line,
+        start: src.len(),
+        end: src.len(),
     });
     Ok(out)
+}
+
+/// The canonical token dump of `src`, which the Onuri lexer of the compiler litmus
+/// (`litmus/compiler/lexer.onu`, ADR-0004) must reproduce byte for byte. One line per token:
+///
+/// ```text
+/// <line> <start> <end> <kind>[ <payload>]
+/// ```
+///
+/// `start`/`end` are byte offsets into the source. Kinds and payloads:
+/// `ident NAME`, `label NAME` (without the `'`), `punct P`, `int VALUE[ SUFFIX]` (the value in
+/// decimal), `float DIGITS[ SUFFIX]` (the literal's digits without `_`), `bytes HEX` and `str HEX`
+/// (the decoded contents as lowercase hex, no payload when empty), and a final `eof`. A lexical
+/// error replaces the whole dump with the single line `error <line> <message>`.
+pub fn dump(src: &str) -> String {
+    use std::fmt::Write;
+    let toks = match lex(src) {
+        Ok(t) => t,
+        Err(d) => return format!("error {} {}\n", d.line, d.msg),
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut out = String::new();
+    for t in toks {
+        let _ = write!(out, "{} {} {} ", t.line, t.start, t.end);
+        let suffix = |s: &Option<String>| s.as_ref().map(|s| format!(" {s}")).unwrap_or_default();
+        let _ = match &t.tok {
+            Tok::Ident(n) => writeln!(out, "ident {n}"),
+            Tok::Label(n) => writeln!(out, "label {n}"),
+            Tok::Punct(p) => writeln!(out, "punct {p}"),
+            Tok::Int(v, s) => writeln!(out, "int {v}{}", suffix(s)),
+            Tok::Float(v, _, s) => {
+                let lit = &src[t.start..t.end - s.as_ref().map_or(0, String::len)];
+                let digits = lit.replace('_', "");
+                debug_assert_eq!(digits.parse::<f64>().ok(), Some(*v));
+                writeln!(out, "float {digits}{}", suffix(s))
+            }
+            Tok::Bytes(b) if b.is_empty() => writeln!(out, "bytes"),
+            Tok::Bytes(b) => writeln!(out, "bytes {}", hex(b)),
+            Tok::Str(s) if s.is_empty() => writeln!(out, "str"),
+            Tok::Str(s) => writeln!(out, "str {}", hex(s.as_bytes())),
+            Tok::Eof => writeln!(out, "eof"),
+        };
+    }
+    out
 }
