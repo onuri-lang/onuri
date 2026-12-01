@@ -107,7 +107,7 @@ Candidate (a), plus one rule: **tasks exist only inside a `scope` block.**
 - Precedent: Trio nurseries, Kotlin `coroutineScope`, Swift `TaskGroup`, Java `StructuredTaskScope`. The server domain lists this as a preference.
 
 ```
-async fn main_loop(pool: &Pool<[u8; 256], 10000>)   // arena-style: take(&self) hands out disjoint slots {
+async fn main_loop(pool: &Pool<[u8; 256], 10000>) {   // arena-style: take(&self) hands out disjoint slots
     scope(10000) |s| {
         loop {
             let c = await accept();
