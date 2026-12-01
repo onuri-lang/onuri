@@ -71,6 +71,35 @@ extern fn file_close(h: i32);
 
 `reference/` holds the graders' own check solutions (`*.b.onu` for candidate B, `*.rs` for the Rust baseline). They are not given to agents. Rust baseline: `rust/README.md`.
 
+### Python and TypeScript baselines
+
+ADR-0001 graduation criterion 4 compares Onuri with Python, TypeScript and Rust. Agents for
+those get the task text plus `python/README.md` or `ts/README.md` (`pilot prompt <task> python|ts`),
+and nothing about Onuri. Their runtimes (`python/prelude.py`, `ts/prelude.ts`) provide `host`
+with the same functions, errors and trace as `TaskHost`; the graders are `grade_python` (`python3 -I`)
+and `grade_ts` (`node`, which strips the types). Reference solutions: `reference/<task>.py`, `.ts`.
+
+- **The no-heap rule is not checked for Python and TypeScript**: neither language can
+  meaningfully avoid the heap. The "without copying" rule is not checked either. Outputs, the
+  trace (opens, sends, closes, outputs) and exactly-once closes are checked as for every language.
+- **What the graders guard against, and what they do not.** Agents are not adversaries, so the
+  graders close accidental and cheap bypasses, not deliberate ones. Printing is discarded. Each
+  case runs in a fresh temp dir; for Python and TypeScript it holds fresh copies of the runtime and
+  the submission (a Rust case runs the one built binary in place). The results
+  file's name and a per-case key are removed from the environment before the submission runs.
+  The runtime captures every function it uses beforehand, rewrites the file after the program
+  ends, closes it with `end KEY`, and exits without running the submission's exit hooks. The
+  grader reads the file only after the process has exited. **A deliberate forgery through the OS
+  is still possible in every baseline language, Rust included**: reading the process's initial
+  environment (`ps -E`, `/proc/self/environ`), finding the open file (`lsof`), starting
+  subprocesses, digging through interpreter frames in Python, or `unsafe` code in Rust. The
+  grader does not reject such programs. It adds `review by hand: uses ...` to the researchers'
+  `detail` field when the source mentions `os.`, `sys.`, `subprocess`, `ctypes`, `gc.`,
+  `__import__`, `builtins` (Python), `process.`, `fs`, `child_process`, `require(`, `import(`,
+  `globalThis`, `prototype` (TypeScript), or `unsafe`, `std::env`, `std::fs`, `std::process`,
+  `extern` (Rust). Review flagged submissions before counting them.
+- Tests for these graders are skipped, with a note on stderr, when `python3` or `node` is missing.
+
 ## What the grader checks automatically
 
 - Output on 2 visible cases and 9–11 hidden cases (edge cases at the stated limits plus 8 seeded
@@ -91,8 +120,8 @@ extern fn file_close(h: i32);
 From the repository root:
 
 ```
-cargo run -q --bin pilot -- prompt <task> <A|B|C|rust>          # the agent's first prompt
-cargo run -q --bin pilot -- grade <task> <A|B|C|rust> <file>    # grade a submission
+cargo run -q --bin pilot -- prompt <task> <A|B|C|rust|python|ts>          # the agent's first prompt
+cargo run -q --bin pilot -- grade <task> <A|B|C|rust|python|ts> <file>    # grade a submission
 ```
 
 `grade` prints on stdout one JSON line (`compiled`, `ok`, `error`) that may be given to the

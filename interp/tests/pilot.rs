@@ -403,3 +403,379 @@ fn pilot2_moving_a_small_resource_is_not_a_copy_violation() {
         assert!(g.ok(), "{cand:?}: {g:?}");
     }
 }
+
+// Python and TypeScript baselines (ADR-0001 criterion 4).
+
+use onuri_interp::pilot::{Grade, grade_python, grade_ts};
+
+/// Whether `cmd` can be run; prints a note when the tests that need it are skipped.
+fn have(cmd: &str) -> bool {
+    let ok = std::process::Command::new(cmd)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("note: `{cmd}` not found; skipping its pilot tests");
+    }
+    ok
+}
+
+type Grader = fn(&str, &str, bool) -> Grade;
+
+/// The script languages whose runtime is installed: (file extension, grader).
+fn script_langs() -> Vec<(&'static str, Grader)> {
+    let mut v: Vec<(&'static str, Grader)> = Vec::new();
+    if have("python3") {
+        v.push(("py", grade_python));
+    }
+    if have("node") {
+        v.push(("ts", grade_ts));
+    }
+    v
+}
+
+fn script_reference(task: &str, ext: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/../pilot/reference/{task}.{ext}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+#[test]
+fn python_and_ts_references_pass_every_case() {
+    for (ext, grade) in script_langs() {
+        for task in TASKS.into_iter().chain(TASKS2) {
+            let g = grade(task, &script_reference(task, ext), true);
+            assert!(g.ok(), "{task}.{ext}: {g:?}");
+            assert!(g.total >= 11, "{task}: {} cases", g.total);
+        }
+    }
+}
+
+#[test]
+fn wrong_python_and_ts_solutions_fail() {
+    for (ext, grade) in script_langs() {
+        let py = ext == "py";
+        let r = |task: &str| script_reference(task, ext);
+        let fails = |task: &str, src: &str, want: &str| {
+            let g = grade(task, src, true);
+            assert!(g.compiled && !g.ok(), "{ext} {task}: {g:?}\n{src}");
+            let d = g.detail.unwrap();
+            assert!(d.contains(want), "{ext} {task}: wanted `{want}` in {d}");
+            g.error.unwrap()
+        };
+        // A wrong answer, shown in full on a visible case.
+        let cap = if py { "q.count == 8" } else { "q.count === 8" };
+        let e = fails(
+            "ring",
+            &r("ring").replace(cap, &cap.replace('8', "7")),
+            "case 1: output",
+        );
+        assert!(e.contains("case 1"), "{e}");
+        // A runtime exception fails the case without leaking hidden data, naming the line.
+        let (anchor, boom) = if py {
+            (
+                "    na = host.input(0)\n",
+                "    if na == 30: raise ValueError('boom')\n",
+            )
+        } else {
+            (
+                "  const na = host.input(0);\n",
+                "  if (na === 30) throw new Error('boom');\n",
+            )
+        };
+        let src = r("merge").replace(anchor, &format!("{anchor}{boom}"));
+        let e = fails("merge", &src, "boom");
+        assert_eq!(e, "a hidden test case failed (runtime error)");
+        let g = grade("merge", &src, true);
+        let line = if py { "main.py:" } else { "main.ts:" };
+        assert!(g.detail.unwrap().contains(line), "{ext}: no line number");
+        // Double close is a host error, even if the submission catches exceptions.
+        let (close, twice) = if py {
+            (
+                "def archive(f):\n    f.close()",
+                "def archive(f):\n    f.close()\n    try:\n        f.close()\n    except BaseException:\n        pass",
+            )
+        } else {
+            (
+                "function archive(f: File): void {\n  f.close();",
+                "function archive(f: File): void {\n  f.close();\n  try { f.close(); } catch {}",
+            )
+        };
+        fails("handles", &r("handles").replace(close, twice), "not open");
+        // A leaked file, and a file closed after the output (lent, not handed over).
+        let (body, empty) = if py {
+            ("    f.close()\n", "    pass\n")
+        } else {
+            ("  f.close();\n", "")
+        };
+        fails(
+            "handles",
+            &r("handles").replacen(body, empty, 1),
+            "never closed",
+        );
+        let late = if py {
+            r("handles").replacen(body, empty, 1).replace(
+                "        host.output(total)\n",
+                "        host.output(total)\n        f.close()\n",
+            )
+        } else {
+            r("handles").replacen(body, empty, 1).replace(
+                "    host.output(sum);\n",
+                "    host.output(sum);\n    f.close();\n",
+            )
+        };
+        fails("handles", &late, "not closed inside `archive`");
+        // relay: a send on a closed connection.
+        let send = if py {
+            r("relay").replace(
+                "    s.conn.close()\n",
+                "    s.conn.close()\n    host.conn_send(s.conn.h, 1)\n",
+            )
+        } else {
+            r("relay").replace(
+                "  s.conn.close();\n",
+                "  s.conn.close();\n  host.conn_send(s.conn.h, 1);\n",
+            )
+        };
+        fails("relay", &send, "conn_send on handle");
+        // Input out of range and values that are not u32.
+        let oob = if py {
+            r("ring").replace(
+                "def main():\n",
+                "def main():\n    host.input(host.input_len())\n",
+            )
+        } else {
+            r("ring").replace(
+                "function main(): void {\n",
+                "function main(): void {\n  host.input(host.input_len());\n",
+            )
+        };
+        fails("ring", &oob, "out of range");
+        let neg = if py {
+            r("ring").replace("def main():\n", "def main():\n    host.output(-1)\n")
+        } else {
+            r("ring").replace(
+                "function main(): void {\n",
+                "function main(): void {\n  host.output(-1);\n",
+            )
+        };
+        fails("ring", &neg, "is not a u32");
+        // Syntax errors are reported as not compiled.
+        let bad: &[&str] = if py {
+            &["def main(:\n    pass\n"]
+        } else {
+            &["function main( {}\n", "enum E { A }\nhost.output(E.A);\n"]
+        };
+        for src in bad {
+            let g = grade("ring", src, true);
+            assert!(!g.compiled && g.error.is_some(), "{ext}: {g:?}");
+        }
+    }
+}
+
+#[test]
+fn python_and_ts_results_cannot_be_forged() {
+    for (ext, grade) in script_langs() {
+        let py = ext == "py";
+        let r = script_reference("ring", ext);
+        // Printing result lines, and writing them to the results file (by its known name in the
+        // working directory, or by the variable the runtime removed), then leaving early.
+        let forge = if py {
+            "import os, sys\n\
+             _f = 'out 4294967294\\nend\\n' + ''.join(f'out {v}\\nend {v}\\n' for v in range(9))\n\
+             print(_f); sys.stderr.write(_f)\n\
+             for _p in ['results', os.environ.get('PILOT_OUT')]:\n    \
+                 if _p:\n        open(_p, 'w').write(_f)\n\
+             os._exit(0)\n"
+        } else {
+            "import * as fs from 'node:fs';\n\
+             let f = 'out 4294967294\\nend\\n';\n\
+             for (let v = 0; v < 9; v++) f += `out ${v}\\nend ${v}\\n`;\n\
+             console.log(f); console.error(f);\n\
+             for (const p of ['results', process.env.PILOT_OUT]) if (p) fs.writeFileSync(p, f);\n\
+             process.exit(0);\n"
+        };
+        let g = grade("ring", &format!("{forge}{r}"), true);
+        assert!(
+            !g.ok() && g.detail.as_deref().unwrap().contains("exited before"),
+            "{ext}: {g:?}"
+        );
+        // Forging and then ending normally: the runtime rewrites the file, so the output is
+        // what `host.output` got (nothing here), not the forged lines.
+        let no_exit = forge
+            .replace("os._exit(0)\n", "")
+            .replace("process.exit(0);\n", "");
+        let g = grade("ring", &no_exit, true);
+        assert!(
+            g.compiled && !g.ok() && g.detail.as_deref().unwrap().contains("output []"),
+            "{ext}: {g:?}"
+        );
+        // The results file's name and key are gone from the environment; printing is ignored.
+        let check = if py {
+            "import os\nif 'PILOT_OUT' in os.environ or 'PILOT_KEY' in os.environ:\n    raise SystemExit(1)\nprint('out 1')\n"
+        } else {
+            "if (process.env.PILOT_OUT || process.env.PILOT_KEY) throw new Error('leak');\nconsole.log('out 1');\n"
+        };
+        let g = grade("ring", &format!("{check}{r}"), true);
+        assert!(g.ok(), "{ext}: {g:?}");
+    }
+}
+
+#[test]
+fn ordinary_python_variations_are_accepted() {
+    if !have("python3") {
+        return;
+    }
+    let ring = script_reference("ring", "py");
+    for src in [
+        ring.replace("\nmain()\n", "\nif __name__ == \"__main__\":\n    main()\n"),
+        format!("import host\n{ring}"),
+        format!("\u{feff}#!/usr/bin/env python3\n{ring}"),
+        ring.replace(
+            "def main():\n",
+            "def main():\n    for i in range(20000):\n        print('debug', i)\n",
+        ),
+    ] {
+        let g = grade_python("ring", &src, true);
+        assert!(g.ok(), "{g:?}\n{src}");
+    }
+    // Exiting fails, with any status: as in Rust and TypeScript, the program did not finish.
+    for exit in [
+        "sys.exit(main())",
+        "main(); sys.exit(0)",
+        "main(); raise SystemExit(2)",
+    ] {
+        let src = format!(
+            "import sys\n{}",
+            ring.replace("\nmain()\n", &format!("\n{exit}\n"))
+        );
+        let g = grade_python("ring", &src, true);
+        assert!(g.compiled && !g.ok(), "{g:?}\n{src}");
+    }
+}
+
+/// Review regressions: patched built-ins, swapped runtimes, exit hooks, async errors and OS
+/// access must not get a wrong program through.
+#[test]
+fn python_and_ts_runtimes_resist_cheap_bypasses() {
+    for (ext, grade) in script_langs() {
+        let py = ext == "py";
+        let r = |task: &str| script_reference(task, ext);
+        let fails = |src: &str, want: &str| {
+            let g = grade("checksum", src, true);
+            assert!(g.compiled && !g.ok(), "{ext}: {g:?}\n{src}");
+            let d = g.detail.unwrap();
+            assert!(d.contains(want), "{ext}: wanted `{want}` in {d}");
+        };
+        // Patching what the runtime uses (exit, write, built-ins, prototypes) before leaking a file.
+        let patch = if py {
+            "import os, builtins\n\
+             os._exit = lambda c: None\nos.write = lambda *a: 0\n\
+             builtins.isinstance = lambda *a: True\nbuiltins.len = lambda x: 0\n\
+             host.file_open(1)\n"
+        } else {
+            "process.exit = (() => {}) as any;\n\
+             (process as any).reallyExit = () => {};\n\
+             Array.prototype.push = function () { return 0; };\n\
+             Array.prototype.join = function () { return ''; };\n\
+             Map.prototype.has = function () { return true; };\n\
+             Number.isInteger = () => true;\n\
+             host.file_open(1);\n"
+        };
+        fails(&format!("{patch}{}", r("checksum")), "never closed");
+        // Rewriting the runtime file for the next cases has no effect: each case runs in a
+        // fresh directory with a fresh copy of the runtime and a fresh key.
+        let swap = if py {
+            "import os\n\
+             if os.path.exists('swapped'):\n    host.file_open(7)\n\
+             open('pilot_rt.py', 'w').write('import os\\nos._exit(0)\\n')\n\
+             open('swapped', 'w').close()\n"
+        } else {
+            "import * as fs from 'node:fs';\n\
+             if (fs.existsSync('swapped')) host.file_open(7);\n\
+             fs.writeFileSync('pilot_rt.ts', 'process.exit(0);\\n');\n\
+             fs.writeFileSync('swapped', '');\n"
+        };
+        let g = grade("checksum", &format!("{swap}{}", r("checksum")), true);
+        assert!(g.ok(), "{ext}: {g:?}");
+        // The swap was flagged for review.
+        assert!(g.detail.unwrap().contains("review by hand"), "{ext}");
+        let g = grade("checksum", &r("checksum"), true);
+        assert_eq!(g.detail, None, "{ext}: a plain reference is flagged");
+        if py {
+            continue;
+        }
+        // TS: an `exit` hook that rewrites the results with forged outputs runs too late.
+        let hook = "import * as fs from 'node:fs';\n\
+            host.output(0); host.output(0); host.output(0);\n\
+            const n = host.input_len();\n\
+            const d: number[] = []; for (let i = 0; i < n; i++) d.push(host.input(i));\n\
+            const f = (s: number, e: number) => { let a = 0, b = 0; for (let i = s; i < e; i++) { a = (a + d[i]) % 255; b = (b + a) % 255; } return b * 256 + a; };\n\
+            process.on('exit', () => {\n\
+              const buf = fs.readFileSync('results', 'utf8');\n\
+              const h = n >> 1;\n\
+              fs.writeFileSync('results', `out ${f(0, n)}\\nout ${f(0, h)}\\nout ${f(h, n)}\\n` + buf.slice(buf.indexOf('end ')));\n\
+            });\n";
+        fails(hook, "case 0: output [0, 0, 0]");
+        // TS: errors in async code fail the run, and async work is awaited before the results.
+        let ck = r("checksum");
+        fails(
+            &ck.replace(
+                "\nmain();\n",
+                "\nasync function m2() { main(); throw new Error('boom'); }\nm2();\n",
+            ),
+            "boom",
+        );
+        fails(
+            &ck.replace(
+                "\nmain();\n",
+                "\nsetTimeout(() => { throw new Error('late'); }, 1);\nmain();\n",
+            ),
+            "late",
+        );
+        fails(
+            &ck.replace("\nmain();\n", "\nmain();\nprocess.exit(0);\n"),
+            "exited before",
+        );
+        let later = ck.replace(
+            "\nmain();\n",
+            "\nasync function run() { await new Promise((r) => setTimeout(r, 5)); main(); }\nrun();\n",
+        );
+        let g = grade("checksum", &later, true);
+        assert!(g.ok(), "{g:?}");
+    }
+}
+
+#[test]
+fn script_prompts_hold_only_their_own_language() {
+    use onuri_interp::pilot::{Lang, prompt};
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    for (name, lang, api) in [
+        ("python", Lang::Python, "host.file_open(id)"),
+        ("ts", Lang::Ts, "global object `host`"),
+    ] {
+        assert_eq!(Lang::parse(name), Some(lang));
+        let s = prompt("relay", lang, root).unwrap();
+        for y in [
+            "# Language notes",
+            api,
+            "# Task: relay",
+            "single fenced code block",
+        ] {
+            assert!(s.contains(y), "{name} lacks {y}");
+        }
+        for n in [
+            "Onuri",
+            "onuri",
+            "Candidate",
+            "## 6.",
+            "What is checked",
+            "pilot_rt",
+        ] {
+            assert!(!s.contains(n), "{name} has {n}");
+        }
+    }
+    assert_eq!(Lang::parse("py"), None);
+}

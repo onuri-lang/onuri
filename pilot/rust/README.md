@@ -28,4 +28,7 @@ compiles the submission as the crate root with `#![no_main] ` put in front of it
 the runtime module `pilot_rt` (`prelude.rs`) added (after a leading BOM or shebang line); the runtime's C `main` calls the
 submission's `main` (a returned `Err` or a panic fails the case). Heap use while `main` runs is
 counted by a global allocator whose counters the submission cannot reach. Copies are not detected; review `checksum` by
-hand, as for Onuri. A run is stopped after 30 seconds.
+hand, as for Onuri. A run is stopped after 30 seconds. Each case
+runs in a fresh working dir. This is not a sandbox: `unsafe` code or the OS (the initial
+environment, open files) could forge a result; the grader flags such submissions for review
+(see "What the graders guard against" in `../README.md`).

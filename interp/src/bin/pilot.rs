@@ -1,7 +1,7 @@
 //! `pilot` — run the RFC-0001 AI pilot by hand (pilot/README.md).
 //!
-//!   pilot prompt <task> <A|B|C|rust>          the agent's first prompt
-//!   pilot grade <task> <A|B|C|rust> <file>    grade a submission
+//!   pilot prompt <task> <A|B|C|rust|python|ts>          the agent's first prompt
+//!   pilot grade <task> <A|B|C|rust|python|ts> <file>    grade a submission
 //!
 //! `grade` prints on stdout one JSON line that may be shown to the agent as is, and on stderr
 //! one with the researchers' data (case counts include hidden cases). Run from the repository
@@ -29,7 +29,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let usage = || {
         eprintln!(
-            "usage: pilot prompt <task> <A|B|C|rust> | pilot grade <task> <A|B|C|rust> <file>"
+            "usage: pilot prompt <task> <A|B|C|rust|python|ts> | pilot grade <task> <A|B|C|rust|python|ts> <file>"
         );
         ExitCode::from(2)
     };
