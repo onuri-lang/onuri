@@ -32,7 +32,12 @@ Stage 0 criteria are in `docs/adr/0001-stage-0-plan.md`.
 
 | Criterion | Status | Evidence |
 |---|---|---|
+| 1. Memory model ADR accepted, no unresolved core-domain veto | Met | `docs/adr/0003-memory-model.md` (candidate A, provisional; reviews by all 4 core domains, no veto) |
+| 2. Interpreter runs the L1 litmus program of each core domain | Met | `interp/tests/embedded_l1.rs`, `server_l1.rs`, `android_l1.rs`, `gpu_l1.rs`. L2 tracked: embedded and GPU done (`embedded_l2.rs`, `gpu_l2.rs`); server and Android wait for async and threads |
 | 3. Capability check accepts the 4 litmus programs and rejects a violating program per core domain | Met | `interp/tests/graduation_cap.rs` (`cargo test --test graduation_cap`); litmus checked under candidate A (ADR-0003). The heap variants are caught by the "calls a function not marked `no_heap`" rule; a direct `heap.alloc` under `no_heap` is covered at IR level in `embedded_l1.rs` |
+| 4. Benchmark: 20 tasks x 4 languages x 3 runs, recorded | Met | `bench/results/2026-12-01/`: first-try success Onuri (A) 90/90, Python 90/90, TypeScript 90/90, Rust 89/90 (20 public + 10 hidden tasks; ceiling effect noted) |
+
+All four criteria are met. Starting stage 1, and choosing its domain, is Lumina's decision (ADR-0001).
 
 ## License
 
