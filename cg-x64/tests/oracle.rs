@@ -831,3 +831,40 @@ fn native_heap_bad_free_traps() {
     );
     assert_eq!(code, Some(0), "{err}");
 }
+
+/// `large_frame.oir` with 9 nested 1 MiB frames needs more than the usual
+/// soft 8 MiB stack limit: the program raises the soft limit to the hard one
+/// at start. Under a hard 8 MiB limit it runs out of stack and dies by
+/// SIGSEGV on the guard (big frames are probed page by page).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_stack_limit_is_raised_and_enforced() {
+    use std::os::unix::process::ExitStatusExt;
+    let src = std::fs::read_to_string(root().join("cg-x64/tests/oracle/large_frame.oir")).unwrap();
+    let m = onuri_interp::parse::parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let path = std::env::temp_dir().join(format!("cg-x64-stack-{}", std::process::id()));
+    write_exe(&path, &lower(&m).unwrap());
+    let run = |script: &str| {
+        spawn(
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .arg(&path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .wait_with_output()
+        .unwrap()
+    };
+    // Soft 8 MiB; skipped (exit 99) when the hard limit is below 16 MiB.
+    let soft = run(
+        "h=$(ulimit -H -s); [ \"$h\" = unlimited ] || [ \"$h\" -ge 16384 ] || exit 99; \
+         ulimit -S -s 8192 && exec \"$0\" 8",
+    );
+    if soft.status.code() != Some(99) {
+        assert_eq!(soft.status.code(), Some(0), "soft limit: {soft:?}");
+        assert_eq!(String::from_utf8_lossy(&soft.stdout), "36036\n131070\n");
+    }
+    let hard = run("ulimit -s 8192 && exec \"$0\" 8");
+    assert_eq!(hard.status.signal(), Some(11), "hard limit: {hard:?}");
+    std::fs::remove_file(&path).unwrap();
+}

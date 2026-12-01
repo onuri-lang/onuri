@@ -46,8 +46,11 @@
 //!
 //! Not supported (rejected with a `codegen` diagnostic): f32/f64 (no FPU on
 //! Cortex-M3), `heap.*` (embedded is `no_heap`), GPU instructions, atomics
-//! wider or narrower than 32 bits for `atomic.rmw`, and volatile accesses
-//! wider than 32 bits.
+//! wider or narrower than 32 bits for `atomic.rmw`, volatile accesses
+//! wider than 32 bits, `copy.bytes` of mixed-size scalars (a struct or enum
+//! value) with a count that is not a constant, and a function whose frame
+//! is larger than the stack. Recursion deeper than the stack is not
+//! detected: it runs into the globals and then faults.
 
 use std::collections::HashMap;
 
@@ -83,6 +86,8 @@ const STATE_SIZE: u32 = 32;
 /// Globals, the trace-mode GPIO shadow (4 KiB) and the stack share the
 /// first 64 KiB of SRAM: globals get 32 KiB, the stack 28 KiB.
 const MAX_GLOBALS: u32 = 0x8000;
+/// The stack: from [`INITIAL_SP`] down to the GPIO shadow.
+const STACK_BYTES: u32 = INITIAL_SP - (GPIO_SHADOW + 0x1000);
 
 const SYST_CSR: u32 = 0xE000_E010;
 const SYST_RVR: u32 = 0xE000_E014;
@@ -251,6 +256,47 @@ fn ptr_to(t: Ty) -> Ty {
         pointee: Box::new(t),
         space: Space::Private,
     }
+}
+
+/// (offset, size) of every scalar in `t` in memory order: the interpreter's
+/// slots, which `copy.bytes` counts.
+fn scalars(t: &Ty, at: u32, out: &mut Vec<(u32, u32)>) {
+    match t {
+        Ty::Array(e, n) => (0..*n as u32).for_each(|k| scalars(e, at + k * size(e), out)),
+        Ty::Struct(_, fs) => {
+            for (f, o) in fs.iter().zip(field_offsets(fs)) {
+                scalars(f, at + o, out);
+            }
+        }
+        t => out.push((at, size(t))),
+    }
+}
+
+/// Bytes from the start of a `t` to the end of its `k`-th scalar, counting
+/// on into the following `t`s of an array (`copy.bytes` of `k` slots).
+fn slot_span(t: &Ty, k: i128) -> Option<u32> {
+    let mut s = Vec::new();
+    scalars(t, 0, &mut s);
+    if k <= 0 {
+        return Some(0);
+    }
+    let j = u32::try_from(k - 1).ok()?;
+    let n = u32::try_from(s.len()).ok()?;
+    let (off, sz) = *s.get(j.checked_rem(n)? as usize)?;
+    j.checked_div(n)?
+        .checked_mul(size(t))?
+        .checked_add(off + sz)
+}
+
+/// The value of `v` when a `const` instruction of `f` defines it.
+fn const_of(f: &Func, v: &str) -> Option<i128> {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|i| match (&i.dest, &i.op) {
+            (Some(d), Op::Const(_, Lit::Int(k))) if d == v => Some(*k),
+            _ => None,
+        })
 }
 
 /// Size of every scalar in `t`, when they are all the same (what `copy.bytes` counts).
@@ -1539,18 +1585,28 @@ impl<'m> E<'m> {
             }
             Op::CopyBytes(d, s, n) => {
                 let pt = self.ld(fx, d, R0)?;
-                let leaf = pointee(&pt)
-                    .and_then(leaf_size)
-                    .ok_or_else(|| fx.err("copy.bytes needs a pointer to uniform elements"))?;
+                let t = pointee(&pt).ok_or_else(|| fx.err("copy.bytes needs a pointer"))?;
                 self.ld(fx, s, R1)?;
-                self.ld(fx, n, R2)?;
-                self.mov(R3, leaf);
-                self.i(Inst::Mul {
-                    rd: R2,
-                    rn: R2,
-                    rm: R3,
-                    s: false,
-                });
+                if let Some(leaf) = leaf_size(t) {
+                    self.ld(fx, n, R2)?;
+                    self.mov(R3, leaf);
+                    self.i(Inst::Mul {
+                        rd: R2,
+                        rn: R2,
+                        rm: R3,
+                        s: false,
+                    });
+                } else {
+                    // Mixed scalar sizes (a struct or enum value): the count
+                    // is a constant, so copy the bytes up to the end of its
+                    // last scalar, padding included.
+                    let k = const_of(fx.f, n).ok_or_else(|| {
+                        fx.err("copy.bytes of mixed-size elements needs a constant count")
+                    })?;
+                    let bytes =
+                        slot_span(t, k).ok_or_else(|| fx.err("copy.bytes count out of range"))?;
+                    self.mov(R2, bytes);
+                }
                 let copy = self.rt.copy;
                 self.call(copy);
             }
@@ -2266,7 +2322,17 @@ fn frame<'m>(m: &'m Module, f: &'m Func, a: &mut Asm) -> R<F<'m>> {
             no_float(t).map_err(|e| err(inst.line, e))?;
             at = at.next_multiple_of(align(t).max(4));
             allocs.insert(d, at);
-            at += size(t);
+            at = at
+                .checked_add(size(t))
+                .filter(|&end| end <= STACK_BYTES)
+                .ok_or_else(|| {
+                    err(
+                        inst.line,
+                        format!(
+                            "`{d}`: a stack frame over {STACK_BYTES} bytes does not fit the stack"
+                        ),
+                    )
+                })?;
         }
     }
     let mut blocks = HashMap::new();
