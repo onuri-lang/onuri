@@ -3,6 +3,26 @@
 //! a native ELF; outputs and trap behaviour must agree. Elsewhere the
 //! programs are only checked to lower to a well-formed ELF.
 
+/// Writes executables and starts processes under one lock. A child forked by another test
+/// thread while an executable is still open for writing would inherit that descriptor, and
+/// `exec` of the executable would then fail with ETXTBSY ("Text file busy").
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_exe(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn spawn(cmd: &mut std::process::Command) -> std::process::Child {
+    let _g = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn().unwrap()
+}
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -624,7 +644,6 @@ fn rejects_unsupported_programs() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn native_oracle() {
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
 
@@ -633,15 +652,18 @@ fn native_oracle() {
     for p in programs() {
         let path =
             std::env::temp_dir().join(format!("cg-x64-oracle-{}-{}", std::process::id(), p.name));
-        std::fs::write(&path, lower(&p.module).unwrap()).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exe(&path, &lower(&p.module).unwrap());
         for c in &p.cases {
             let (want_out, want_end, _) = interp(&p.module, c);
             let want = (want_out, want_end);
-            let out = Command::new(&path)
-                .args(c.iter().map(u32::to_string))
-                .output()
-                .unwrap();
+            let out = spawn(
+                Command::new(&path)
+                    .args(c.iter().map(u32::to_string))
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped()),
+            )
+            .wait_with_output()
+            .unwrap();
             let end = match (out.status.code(), out.status.signal()) {
                 (Some(0), _) => End::Ok,
                 (Some(2), _) => End::Error,
@@ -677,25 +699,27 @@ fn native_oracle() {
 /// limit, and returns (exit code, signal, stdout lines, stderr).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_native(name: &str, body: &str, limit: bool) -> (Option<i32>, Option<i32>, Vec<u32>, String) {
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     let src = format!(
         "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n"
     );
     let m = onuri_interp::parse::parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
     let path = std::env::temp_dir().join(format!("cg-x64-heap-{}-{name}", std::process::id()));
-    std::fs::write(&path, lower(&m).unwrap()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exe(&path, &lower(&m).unwrap());
     let script = if limit {
         "ulimit -v 65536 && exec \"$0\""
     } else {
         "exec \"$0\""
     };
-    let out = std::process::Command::new("sh")
-        .args(["-c", script])
-        .arg(&path)
-        .output()
-        .unwrap();
+    let out = spawn(
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .arg(&path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .wait_with_output()
+    .unwrap();
     std::fs::remove_file(&path).unwrap();
     let lines = String::from_utf8(out.stdout)
         .unwrap()

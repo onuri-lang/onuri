@@ -3,6 +3,26 @@
 //! for byte, what the native program writes back over real TCP connections
 //! (the `net_emit` wire format is in cg-x64/src/lower.rs).
 
+/// Writes executables and starts processes under one lock. A child forked by another test
+/// thread while an executable is still open for writing would inherit that descriptor, and
+/// `exec` of the executable would then fail with ETXTBSY ("Text file busy").
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_exe(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn spawn(cmd: &mut std::process::Command) -> std::process::Child {
+    let _g = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn().unwrap()
+}
+
 #[path = "../../litmus/server/l1_corpus.rs"]
 mod corpus;
 
@@ -48,7 +68,6 @@ fn server_l1_lowers_and_has_an_expected_response_per_request() {
 fn native_server_l1() {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Child, Command};
     use std::time::Duration;
 
@@ -64,14 +83,13 @@ fn native_server_l1() {
     let want = expected(&conns);
     let m = compile_with(L1, Candidate::A).unwrap();
     let path = std::env::temp_dir().join(format!("cg-x64-server-l1-{}", std::process::id()));
-    std::fs::write(&path, lower(&m).unwrap()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exe(&path, &lower(&m).unwrap());
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
-    let mut server = Kill(Command::new(&path).arg(port.to_string()).spawn().unwrap());
+    let mut server = Kill(spawn(Command::new(&path).arg(port.to_string())));
     let addr = format!("127.0.0.1:{port}");
     let connect = |server: &mut Kill| {
         for _ in 0..400 {
@@ -114,12 +132,12 @@ fn native_server_l1() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn native_server_needs_a_port() {
-    use std::os::unix::fs::PermissionsExt;
     let m = compile_with(L1, Candidate::A).unwrap();
     let path = std::env::temp_dir().join(format!("cg-x64-server-noport-{}", std::process::id()));
-    std::fs::write(&path, lower(&m).unwrap()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let st = std::process::Command::new(&path).status().unwrap();
+    write_exe(&path, &lower(&m).unwrap());
+    let st = spawn(&mut std::process::Command::new(&path))
+        .wait()
+        .unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!(st.code(), Some(2));
 }
