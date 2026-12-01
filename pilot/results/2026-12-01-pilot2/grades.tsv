@@ -1,0 +1,23 @@
+fields.A.1	{"compiled": true, "ok": true, "error": null}
+fields.B.1	{"compiled": true, "ok": true, "error": null}
+fields.C.1	{"compiled": true, "ok": true, "error": null}
+fields.rust.1	{"compiled": true, "ok": true, "error": null}
+relay.A.1	{"compiled": true, "ok": true, "error": null}
+relay.B.1	{"compiled": true, "ok": true, "error": null}
+split.A.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input_len`, which is not `cap(no_heap)`\", \"line\": 17, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+relay.rust.1	{"compiled": true, "ok": true, "error": null}
+relay.C.1	{"compiled": true, "ok": true, "error": null}
+split.A.2	{"compiled": true, "ok": true, "error": null}
+split.rust.1	{"compiled": true, "ok": true, "error": null}
+split.B.1	{"compiled": true, "ok": true, "error": null}
+split.C.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input_len`, which is not `cap(no_heap)`\", \"line\": 18, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+split.C.2	{"compiled": true, "ok": true, "error": null}
+budget.A.1	{"compiled": true, "ok": true, "error": null}
+budget.B.1	{"compiled": true, "ok": true, "error": null}
+budget.C.1	{"compiled": true, "ok": true, "error": null}
+budget.rust.1	{"compiled": true, "ok": true, "error": null}
+cursor.A.1	{"compiled": true, "ok": true, "error": null}
+cursor.B.1	{"compiled": true, "ok": true, "error": null}
+cursor.rust.1	{"compiled": true, "ok": true, "error": null}
+cursor.C.1	{"compiled": false, "ok": false, "error": "{\"error\": \"capability\", \"msg\": \"calls extern `@input_len`, which is not `cap(no_heap)`\", \"line\": 33, \"cap\": \"no_heap\", \"fn\": \"@main\"}"}
+cursor.C.2	{"compiled": true, "ok": true, "error": null}

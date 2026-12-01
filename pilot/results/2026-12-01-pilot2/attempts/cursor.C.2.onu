@@ -1,0 +1,55 @@
+#[cap(no_heap)]
+extern fn input_len() -> u32;
+#[cap(no_heap)]
+extern fn input(i: u32) -> u32;
+#[cap(no_heap)]
+extern fn output(v: u32);
+
+// The reader owns the message (stored once) and the current position.
+resource struct Reader { msg: [u32; 40], len: u32, pos: u32 }
+
+// Gives the next token as a position and length inside r.msg (no copy),
+// and moves past it.
+#[cap(no_heap)]
+fn next(inout r: Reader, inout start: u32, inout n: u32) {
+    let k: u32 = r.msg[r.pos];
+    start = r.pos + 1;
+    n = k;
+    r.pos = r.pos + 1 + k;
+}
+
+#[cap(no_heap)]
+fn done(r: Reader) -> bool {
+    return r.pos >= r.len;
+}
+
+#[cap(no_heap)]
+fn sum(t: [u32]) -> u32 {
+    var s = 0u32;
+    var i = 0u32;
+    while i < t.len() {
+        s = s + t[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    let len: u32 = input_len();
+    var r = Reader { msg: [0u32; 40], len: len, pos: 0u32 };
+    var i = 0u32;
+    while i < len {
+        r.msg[i] = input(i);
+        i = i + 1;
+    }
+    var count = 0u32;
+    var start = 0u32;
+    var n = 0u32;
+    while !done(r) {
+        next(&r, &start, &n);
+        output(sum(r.msg[start..start + n]));
+        count = count + 1;
+    }
+    output(count);
+}

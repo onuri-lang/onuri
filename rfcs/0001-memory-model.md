@@ -140,3 +140,22 @@ Run 1 (2026-12-01, `pilot/results/2026-12-01/`). First-try success: **A 4/5, B 4
   - With the capability failures set aside, A = B = C = 5/5. Section 7 does not provide for that adjustment; that is for the decision-maker.
   - With 5 tasks, one task is 20 points.
 - **Ceiling effect.** The tasks do not separate the candidates on ownership. A second pilot needs tasks where ownership matters: stored views into buffers, shared or graph data, returned references, resources passed through several owners.
+
+Run 2 (2026-12-01, `pilot/results/2026-12-01-pilot2/`): five tasks where the ownership models differ, with the v0 frontend extended so each candidate can use its own idiom (PRs #20–#23). First-try success: **A 4/5, B 5/5, C 3/5, Rust 5/5**. Every task was solved within one retry.
+
+- **Failures.** All three failures had the same cause as in run 1 (`#[cap(no_heap)]` on `main` with externs declared without it). No attempt in either run hit an ownership, borrow, move or view error: 0 of 30 first attempts, 0 of 38 attempts.
+- **Idioms.** By hand review, each candidate used its own idiom:
+  - A returned views and stored one in a reader.
+  - B and C gave back positions.
+  - C shared class objects for `budget`.
+- **Confound left in.** All 8 failures in both runs are the capability annotation. Run 1 had recommended fixing the task texts that provoke it, and that fix was not applied before run 2.
+- **Rule 1 (vetoes)** has not been run.
+- **Rule 2.**
+  - Raw data, run 2: B 100, A 80, C 60. Run 1: A = B = 80, C 40. Pooled (the record's choice; section 7 describes one pilot): B 9/10, A 8/10, C 5/10, Rust 10/10.
+  - Rule 2 alone would favour B, but B's whole lead is the confound: one capability slip.
+  - With capability failures set aside, A = B = C.
+- **Rule 3** (litmus expressibility) is not measured yet. Step 2 is not done: no C or L2 litmus programs exist.
+- **Rule 4** rests on the author's expectations in section 5.
+- **What the pilot shows.** No ownership failure was observed in 30 first attempts. The pilot does not separate the candidates.
+- **Separate finding.** Every failure (8 of 8) was the capability annotation on extern calls, which is a usability problem of the stage-0 capability feature, not of any ownership candidate.
+

@@ -1,0 +1,31 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Adds xs[src .. src+len] into xs[dst .. dst+len]. One &mut view of the whole
+// array, because a &mut and a & view of the same array would conflict in v0.
+fn add_into(xs: &mut [u32], dst: u32, src: u32, len: u32) {
+    var i = 0u32;
+    while i < len {
+        xs[dst + i] = xs[dst + i] + xs[src + i];
+        i = i + 1;
+    }
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    var a: [u32; 32] = [0u32; 32];
+    var i = 0u32;
+    while i < n {
+        a[i] = input(i);
+        i = i + 1;
+    }
+    let half: u32 = n / 2;
+    add_into(&mut a[0..n], 0u32, half, half);
+    i = 0u32;
+    while i < n {
+        output(a[i]);
+        i = i + 1;
+    }
+}
