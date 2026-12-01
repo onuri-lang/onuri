@@ -195,6 +195,8 @@ fn oracle_programs_cover_every_supported_instruction() {
         "CopyBytes",
         "GlobalAddr",
         "StackAlloc",
+        "HeapAlloc",
+        "HeapFree",
         "Load",
         "Store",
         "AtomicLoad",
@@ -241,8 +243,10 @@ fn rejects_unsupported_programs() {
     let wrap = |body: &str| {
         format!("onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}\n")
     };
-    rejects(&wrap("    %p = heap.alloc u32"), "heap");
-    rejects(&wrap("    %p = stack.alloc u32\n    heap.free %p"), "heap");
+    rejects(
+        &wrap("    %x = const u32 1\n    heap.free %x"),
+        "expected a pointer",
+    );
     rejects(
         &wrap(
             "    %a = const u32 4\n    %p = inttoptr %a, ptr<volatile u32, private>\n    %v = volatile.load %p",
@@ -261,13 +265,26 @@ fn rejects_unsupported_programs() {
         "handler",
     );
     rejects(
-        "onuri.ir 0\nextern fn @net_accept() -> i32\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
+        "onuri.ir 0\nextern fn @ui_next_event() -> u32\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "not supported by the native runtime",
     );
     rejects(
         "onuri.ir 0\nextern fn @output(u64) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "wrong signature",
     );
+    for sig in [
+        "@net_accept() -> u32",
+        "@net_recv(i32, ptr<u32, private>, u32) -> u32",
+        "@net_emit(i32, u32) -> unit",
+        "@net_close(u32) -> unit",
+    ] {
+        rejects(
+            &format!(
+                "onuri.ir 0\nextern fn {sig}\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}\n"
+            ),
+            "wrong signature",
+        );
+    }
     rejects(
         "onuri.ir 0\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "no `entry`",
@@ -353,4 +370,37 @@ fn native_oracle() {
         failures.join("\n")
     );
     eprintln!("{runs} native runs agree with the interpreter");
+}
+
+/// Under a 64 MiB address-space limit, 200 live 1 MiB blocks must trap
+/// (allocation failure, RFC-0007 F3) and 200 freed ones must not: freed
+/// blocks are reused.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_heap_reuse_and_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    for (free, want_trap) in [("    heap.free %p\n", false), ("", true)] {
+        let src = format!(
+            "onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n    %z = const u32 0\n    %n = const u32 200\n    %one = const u32 1\n    br ^l(%z)\n^l(%i: u32):\n    %m = lt %i, %n\n    cond_br %m, ^b(%i), ^e\n^b(%j: u32):\n    %p = heap.alloc [u8; 1048576]\n{free}    %j1 = add.wrap %j, %one\n    br ^l(%j1)\n^e:\n    ret\n}}\n"
+        );
+        let m = onuri_interp::parse::parse(&src).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("cg-x64-heap-{}-{want_trap}", std::process::id()));
+        std::fs::write(&path, lower(&m).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let st = Command::new("sh")
+            .args(["-c", "ulimit -v 65536 && exec \"$0\""])
+            .arg(&path)
+            .status()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        if want_trap {
+            assert_eq!(st.signal(), Some(4), "no free: {st}");
+        } else {
+            assert_eq!(st.code(), Some(0), "with free: {st}");
+        }
+    }
 }

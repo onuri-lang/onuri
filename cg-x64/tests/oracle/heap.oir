@@ -1,0 +1,99 @@
+onuri.ir 0
+; heap.alloc and heap.free: allocate, free and reuse, plus one block bigger
+; than the runtime's 1 MiB chunk. Input: rounds, base.
+; Each round fills a = [base + i], b = [3 * a[i]], frees a, allocates c
+; (which takes a's freed block natively), sets c[i] = b[i] + round, prints
+; sum(c), then frees b and c.
+; cases: 0 7 | 1 5 | 5 100 | 40 4294967290
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @fill(%p: ptr<[u32; 16], private>, %k: u32, %x: u32) -> unit {
+^entry:
+    %z = const u32 0
+    %n = const u32 16
+    %one = const u32 1
+    br ^loop(%z)
+^loop(%i: u32):
+    %more = lt %i, %n
+    cond_br %more, ^body(%i), ^done
+^body(%j: u32):
+    %q = elem.addr %p, %j
+    %v0 = mul.wrap %j, %k
+    %v = add.wrap %v0, %x
+    store %q, %v
+    %j1 = add.wrap %j, %one
+    br ^loop(%j1)
+^done:
+    ret
+}
+
+fn @sum(%p: ptr<[u32; 16], private>) -> u32 {
+^entry:
+    %z = const u32 0
+    %n = const u32 16
+    %one = const u32 1
+    br ^loop(%z, %z)
+^loop(%i: u32, %s: u32):
+    %more = lt %i, %n
+    cond_br %more, ^body(%i, %s), ^done(%s)
+^body(%j: u32, %t: u32):
+    %q = elem.addr %p, %j
+    %v = load %q
+    %t1 = add.wrap %t, %v
+    %j1 = add.wrap %j, %one
+    br ^loop(%j1, %t1)
+^done(%r: u32):
+    ret %r
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %three = const u32 3
+    %rounds = call_extern @input(%z)
+    %base = call_extern @input(%one)
+    br ^round(%z)
+^round(%r: u32):
+    %more = lt %r, %rounds
+    cond_br %more, ^body(%r), ^big
+^body(%r1: u32):
+    %a = heap.alloc [u32; 16]
+    %b = heap.alloc [u32; 16]
+    call @fill(%a, %one, %base)
+    %sa = call @sum(%a)
+    %b3 = mul.wrap %base, %three
+    call @fill(%b, %three, %b3)
+    heap.free %a
+    %c = heap.alloc [u32; 16]
+    %b3r = add.wrap %b3, %r1
+    call @fill(%c, %three, %b3r)
+    %sc = call @sum(%c)
+    %sb = call @sum(%b)
+    %d = sub.wrap %sc, %sb
+    call_extern @output(%sa)
+    call_extern @output(%d)
+    heap.free %b
+    heap.free %c
+    %r2 = add.wrap %r1, %one
+    br ^round(%r2)
+^big:
+    %h = heap.alloc [u32; 300000]
+    %last = const u32 299999
+    %q = elem.addr %h, %last
+    store %q, %base
+    %w = load %q
+    call_extern @output(%w)
+    heap.free %h
+    %h2 = heap.alloc u8
+    %small = const u8 42
+    store %h2, %small
+    %w2 = load %h2
+    %w3 = zext.u32 %w2
+    call_extern @output(%w3)
+    heap.free %h2
+    ret
+}
