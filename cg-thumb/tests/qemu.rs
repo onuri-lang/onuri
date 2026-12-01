@@ -8,8 +8,11 @@
 //! Locally every program runs on the `thumb-sim` simulator. The QEMU
 //! comparison, the ground truth, runs when `ONURI_QEMU=1` (the `qemu-thumb`
 //! CI job) and needs `qemu-system-arm`.
+//!
+//! The L1 and L2 litmus tests at the end check the embedded graduation items:
+//! L1's image size and main loop, and L2 (UART receive interrupts into a
+//! ring buffer) on the simulator and QEMU with input fed to UART0.
 
-use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -28,6 +31,7 @@ fn opts() -> Options {
         max_ticks: TICKS as u32,
         cycles_per_ms: 1000,
         input: Vec::new(),
+        uart_rx: 0,
     }
 }
 
@@ -1019,33 +1023,70 @@ fn simulator_matches_the_interpreter() {
 
 /// Runs `qemu-system-arm` on `elf` and returns (stdout, exit status), or None on timeout.
 fn qemu(elf: &std::path::Path) -> Option<(String, i32)> {
+    qemu_rx(elf, &[], 0)
+}
+
+/// Runs an image on QEMU with `rx` fed to UART0 through stdin, at most
+/// `window` bytes ahead of the program's echoes (trace lines [`ECHO`]): the
+/// host sends the next byte only when fewer than `window` are unechoed.
+/// QEMU's UART holds one byte and the chardev waits for it to be read, so no
+/// byte is lost on the way in.
+fn qemu_rx(elf: &std::path::Path, rx: &[u8], window: usize) -> Option<(String, i32)> {
+    use std::io::{BufRead, BufReader, Write};
     let mut child = Command::new("qemu-system-arm")
-        .args(["-M", "mps2-an385", "-nographic", "-semihosting", "-kernel"])
+        .args(["-M", "mps2-an385", "-display", "none", "-monitor", "none"])
+        .args(["-serial", "stdio", "-semihosting", "-kernel"])
         .arg(elf)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .expect("qemu-system-arm must be installed when ONURI_QEMU is set");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in stdout.split(b'\n') {
+            if tx.send(l.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let (mut sent, mut echoed) = (0, 0);
+    let mut feed = |echoed: usize, stdin: &mut std::process::ChildStdin| {
+        while sent < rx.len() && sent - echoed < window {
+            stdin.write_all(&rx[sent..=sent]).unwrap();
+            sent += 1;
+        }
+        stdin.flush().unwrap();
+    };
+    feed(0, &mut stdin);
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut out = String::new();
     loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            let mut out = String::new();
-            child
-                .stdout
-                .take()
-                .unwrap()
-                .read_to_string(&mut out)
-                .unwrap();
-            return Some((out.replace("\r\n", "\n"), st.code().unwrap_or(-1)));
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(l) => {
+                let l = String::from_utf8_lossy(&l).replace('\r', "");
+                if l.starts_with(ECHO) {
+                    echoed += 1;
+                    feed(echoed, &mut stdin);
+                }
+                out += &l;
+                out.push('\n');
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("qemu timed out after {out:?}");
+                return None;
+            }
         }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
+    drop(stdin);
+    let st = child.wait().unwrap();
+    Some((out, st.code().unwrap_or(-1)))
 }
 
 /// One function of 1200 32-bit constants and adds: over 16 KiB of code.
@@ -1128,4 +1169,342 @@ fn qemu_matches_the_interpreter() {
         ps.len() + 1
     );
     assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+// ------------------------------------------------------------ L1 and L2 litmus
+
+const L2: &str = include_str!("../../litmus/embedded/l2-ring.a.onu");
+/// Trace line prefixes: L2 echoes a byte to the UART data register and reports `dropped`.
+const ECHO: &str = "W 40011004 ";
+const STAT: &str = "W 40020000 ";
+
+/// What the spec fixes for an L2 run, whatever the interrupt timing: the
+/// echoed bytes in order and the last `dropped` reported. The run must halt.
+fn l2_result(trace: &str) -> (Vec<u8>, u32) {
+    let hex = |l: &str, p: &str| u32::from_str_radix(&l[p.len()..], 16).unwrap();
+    assert!(trace.ends_with("halt\n"), "{trace}");
+    let echoed = trace
+        .lines()
+        .filter(|l| l.starts_with(ECHO))
+        .map(|l| hex(l, ECHO) as u8)
+        .collect();
+    let dropped = trace
+        .lines()
+        .rev()
+        .find(|l| l.starts_with(STAT))
+        .map_or(0, |l| hex(l, STAT));
+    (echoed, dropped)
+}
+
+fn l2_bytes(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 + i / 256) as u8).collect()
+}
+
+/// The interpreter's L2 run (see `EmbeddedHost::uart`), as an MMIO trace.
+fn l2_interp(rx: &[u8], every: u64, burst: usize, seed: u64) -> (Vec<u8>, u32) {
+    let m = compile_with(L2, Candidate::A).unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::uart(rx.to_vec(), every, burst, seed)).unwrap();
+    assert_eq!(vm.run_entry().unwrap(), Outcome::Halted);
+    let mut trace: String = vm
+        .host
+        .mmio_log
+        .iter()
+        .filter(|e| e.write)
+        .map(|e| format!("W {:08x} {:08x}\n", e.addr, e.value))
+        .collect();
+    trace += "halt\n";
+    l2_result(&trace)
+}
+
+fn l2_image(rx_len: usize) -> Image {
+    let m = compile_with(L2, Candidate::A).unwrap();
+    let o = Options {
+        uart_rx: rx_len as u32,
+        ..opts()
+    };
+    lower(&m, &o).unwrap()
+}
+
+/// `thumb-sim` with UART0 and the interpreter's GPIO-like window (writes logged).
+struct Board {
+    uart: thumb_sim::CmsdkUart,
+    gpio: Vec<(u32, u32)>,
+}
+
+impl thumb_sim::Mmio for Board {
+    fn read(&mut self, addr: u32, size: u32) -> Option<u32> {
+        if (0x4002_0000..0x4002_1000).contains(&addr) {
+            return Some(0);
+        }
+        self.uart.read(addr, size)
+    }
+    fn write(&mut self, addr: u32, size: u32, value: u32) -> bool {
+        if (0x4002_0000..0x4002_1000).contains(&addr) {
+            self.gpio.push((addr, value));
+            return true;
+        }
+        self.uart.write(addr, size, value)
+    }
+}
+
+fn board(elf: &[u8]) -> thumb_sim::Machine<Board> {
+    let uart = thumb_sim::CmsdkUart::uart0();
+    let b = Board {
+        uart,
+        gpio: Vec::new(),
+    };
+    let mut m = thumb_sim::Machine::with_mmio(thumb_sim::Config::default(), b);
+    m.load_elf(elf).unwrap();
+    m
+}
+
+/// [`qemu_rx`] on the simulator: the host feeds `rx` with the same window,
+/// and pends IRQ 0 while the UART's receive line is high (level-sensitive,
+/// so not while its handler runs). Returns the UART0 text of a halted run.
+fn sim_rx(elf: &[u8], rx: &[u8], window: usize) -> Result<String, String> {
+    use thumb_sim::Stop;
+    let mut m = board(elf);
+    let (mut sent, mut echoed, mut seen) = (0, 0, 0);
+    for _ in 0..50_000_000 {
+        let out = &m.mmio.uart.out;
+        if out.len() > seen {
+            seen = out.len();
+            if out[seen - 1] == b'\n' {
+                let start = out[..seen - 1]
+                    .iter()
+                    .rposition(|&c| c == b'\n')
+                    .map_or(0, |i| i + 1);
+                echoed += out[start..].starts_with(ECHO.as_bytes()) as usize;
+            }
+        }
+        if sent < rx.len() && sent - echoed < window && m.mmio.uart.receive(rx[sent]) {
+            sent += 1;
+        }
+        if m.mmio.uart.rx_irq() && m.ipsr != 16 {
+            m.pend_irq(0);
+        }
+        match m.step() {
+            Ok(()) => {}
+            Err(Stop::Breakpoint { imm: 0xAB, .. }) if m.r[0] == 0x18 => {
+                return Ok(String::from_utf8_lossy(&m.mmio.uart.out).into_owned());
+            }
+            Err(stop) => return Err(format!("{stop:?} after {sent} bytes sent")),
+        }
+    }
+    Err("step limit".into())
+}
+
+#[test]
+fn l2_interpreter_reports_what_the_spec_fixes() {
+    // No loss below capacity, whatever the interrupt timing.
+    let rx = l2_bytes(300);
+    for seed in [1, 4] {
+        assert_eq!(l2_interp(&rx, 40, 1, seed), (rx.clone(), 0));
+    }
+    // A burst of 20 into the ring of 8 with main stopped: the newest 12 are dropped.
+    let rx = l2_bytes(20);
+    assert_eq!(l2_interp(&rx, 0, 20, 1), (rx[..8].to_vec(), 12));
+}
+
+/// The overflow policy, for runs whose interrupt timing is not fixed: what
+/// main echoes is the input with some bytes left out, never reordered or
+/// duplicated; the first 8 (a ring's worth) always get in; every byte is
+/// either echoed or counted as dropped.
+fn obeys_overflow_policy(rx: &[u8], (echoed, dropped): &(Vec<u8>, u32)) -> bool {
+    let mut rest = rx.iter();
+    echoed.iter().all(|b| rest.any(|x| x == b))
+        && echoed.starts_with(&rx[..8])
+        && echoed.len() + *dropped as usize == rx.len()
+}
+
+#[test]
+fn overflow_policy_check_rejects_bad_runs() {
+    let rx = l2_bytes(20);
+    let good = (rx[..8].to_vec(), 12);
+    assert!(obeys_overflow_policy(&rx, &good));
+    let mut swapped = good.0.clone();
+    swapped.swap(2, 3);
+    assert!(!obeys_overflow_policy(&rx, &(swapped, 12)), "reordered");
+    assert!(!obeys_overflow_policy(&rx, &(good.0.clone(), 11)), "lost");
+    let dup = [&rx[..8], &rx[7..8]].concat();
+    assert!(!obeys_overflow_policy(&rx, &(dup, 11)), "duplicated");
+}
+
+#[test]
+fn l2_on_the_simulator_matches_the_interpreter() {
+    // Fed one byte at a time, and up to 7 ahead: nothing is lost. (A byte is
+    // echoed before main frees its slot, so 7 unechoed bytes can mean 8 in
+    // the ring; a window of 8 can overflow it, as the next test shows.)
+    for (n, window) in [(64, 1), (300, 7)] {
+        let rx = l2_bytes(n);
+        let img = l2_image(n);
+        let got = l2_result(&sim_rx(&img.elf, &rx, window).unwrap());
+        assert_eq!(got, l2_interp(&rx, 40, 1, 9), "window {window}");
+        assert_eq!(got, (rx, 0));
+    }
+    // All 20 at once: each byte arrives as soon as the previous one is read,
+    // so the handler starves main like the interpreter's 20-interrupt burst.
+    let rx = l2_bytes(20);
+    let got = l2_result(&sim_rx(&l2_image(20).elf, &rx, 20).unwrap());
+    assert_eq!(got, l2_interp(&rx, 0, 20, 1));
+    assert!(obeys_overflow_policy(&rx, &got));
+}
+
+#[test]
+fn l2_window_of_8_can_overflow_the_ring() {
+    // Negative: the host may run 8 ahead only if main frees a slot before it
+    // echoes. It does not, so byte 8 finds the ring full and is dropped.
+    let rx = l2_bytes(300);
+    let got = l2_result(&sim_rx(&l2_image(300).elf, &rx, 8).unwrap());
+    assert_ne!(got, (rx.clone(), 0));
+    assert!(obeys_overflow_policy(&rx, &got), "{got:?}");
+}
+
+#[test]
+fn l2_waits_for_bytes_the_host_never_sends() {
+    // The image expects 5 bytes and gets 4: it sleeps with nothing to wake it.
+    let rx = l2_bytes(4);
+    let err = sim_rx(&l2_image(5).elf, &rx, 1).unwrap_err();
+    assert!(err.starts_with("Asleep"), "{err}");
+    // And with no bytes expected, the first wfi halts with nothing echoed.
+    let out = sim_rx(&l2_image(0).elf, &[], 1).unwrap();
+    assert_eq!(l2_result(&out), (vec![], 0));
+}
+
+#[test]
+fn l2_on_qemu_matches_the_interpreter() {
+    if std::env::var_os("ONURI_QEMU").is_none() {
+        eprintln!("skipped: set ONURI_QEMU=1 to run L2 on QEMU (needs qemu-system-arm)");
+        return;
+    }
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("qemu-thumb");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |n: usize, window: usize| {
+        let rx = l2_bytes(n);
+        let path = dir.join(format!("l2-{n}-{window}.elf"));
+        std::fs::write(&path, l2_image(n).elf).unwrap();
+        let (out, status) = qemu_rx(&path, &rx, window).expect("QEMU run");
+        assert_eq!(status, 0, "{out}");
+        (rx, l2_result(&out))
+    };
+    for (n, window) in [(64, 1), (300, 7)] {
+        let (rx, got) = run(n, window);
+        assert_eq!(got, l2_interp(&rx, 40, 1, 9), "window {window}");
+        assert_eq!(got, (rx, 0));
+    }
+    // All at once: how many bytes QEMU delivers before main runs depends on
+    // its I/O thread, so only the overflow policy is fixed.
+    let (rx, got) = run(20, 20);
+    assert!(obeys_overflow_policy(&rx, &got), "{got:?}");
+    eprintln!(
+        "L2 passes on QEMU (overflow run: {} echoed, {} dropped)",
+        got.0.len(),
+        got.1
+    );
+}
+
+/// Bytes the ELF loads (PT_LOAD file sizes): the image's flash footprint.
+fn loadable_bytes(elf: &[u8]) -> u32 {
+    let (phoff, phnum) = (
+        u32_at(elf, 28) as usize,
+        u16::from_le_bytes([elf[44], elf[45]]),
+    );
+    (0..phnum as usize)
+        .map(|i| phoff + 32 * i)
+        .filter(|&p| u32_at(elf, p) == 1)
+        .map(|p| u32_at(elf, p + 16))
+        .sum()
+}
+
+#[test]
+fn l1_image_is_at_most_4_kib() {
+    for (name, m) in [
+        (
+            "l1-blink.oir",
+            module(&Src::Ir(
+                include_str!("../../litmus/embedded/l1-blink.oir").into(),
+            )),
+        ),
+        (
+            "l1-blink.onu",
+            module(&Src::Onu(include_str!(
+                "../../litmus/embedded/l1-blink.onu"
+            ))),
+        ),
+    ] {
+        let n = loadable_bytes(&lower(&m, &Options::default()).unwrap().elf);
+        eprintln!("{name}: {n} loadable bytes");
+        assert!(n <= 4096, "{name}: {n} bytes");
+    }
+    // The measure sees a big image.
+    let big = lower(&parse(&big_ir()).unwrap(), &opts()).unwrap();
+    assert!(loadable_bytes(&big.elf) > 16 * 1024);
+}
+
+/// Runs L1 on the simulator and counts, for each main-loop iteration, the
+/// thread-mode instructions between `@wfi` returning and the next call to
+/// it, and the LED values written. Fails if one of those instructions lies
+/// outside `@main` (a runtime routine).
+fn l1_loop_steps(o: &Options) -> Result<(Vec<u64>, Vec<u32>), String> {
+    let m = parse(include_str!("../../litmus/embedded/l1-blink.oir")).unwrap();
+    let img = lower(&m, o).unwrap();
+    let main = img.symbol("@main").unwrap();
+    let wfi = img.symbol("wfi").unwrap();
+    let end = img
+        .symbols
+        .iter()
+        .map(|s| s.1)
+        .filter(|&a| a > main)
+        .min()
+        .unwrap_or(u32::MAX);
+    let mut sim = board(&img.elf);
+    let (mut iters, mut in_wfi) = (Vec::new(), false);
+    for _ in 0..1_000_000 {
+        let pc = sim.r[15];
+        if sim.ipsr == 0 {
+            if pc == wfi {
+                in_wfi = true;
+                iters.push(0);
+            } else if (main..end).contains(&pc) {
+                in_wfi = false;
+            } else if !in_wfi && !iters.is_empty() {
+                return Err(format!("main loop runs {pc:#x}, outside @main"));
+            }
+            if !in_wfi && let Some(n) = iters.last_mut() {
+                *n += 1;
+            }
+        }
+        if let Err(stop) = sim.step() {
+            assert!(matches!(
+                stop,
+                thumb_sim::Stop::Breakpoint { imm: 0xAB, .. }
+            ));
+            // The first entry counts startup; the last ends in halt.
+            let leds = sim.mmio.gpio.iter().map(|w| w.1).collect();
+            return Ok((iters[1..iters.len() - 1].to_vec(), leds));
+        }
+    }
+    Err("step limit".into())
+}
+
+#[test]
+fn l1_main_loop_has_no_runtime_steps() {
+    // E5/A6: the loop is the IR's wfi call, flag load, zero-extend and LED
+    // store, and its branch back: nothing the runtime adds. The naive
+    // code generator spends at most 4 instructions per IR instruction (6 in
+    // the loop, counting the call and the branch).
+    let o = Options {
+        max_ticks: 4,
+        cycles_per_ms: 1,
+        ..Options::default()
+    };
+    let (iters, leds) = l1_loop_steps(&o).unwrap();
+    eprintln!("L1 main loop: {iters:?} instructions per iteration");
+    assert_eq!(iters.len(), 3);
+    assert!(iters.iter().all(|&n| n == iters[0] && n <= 24), "{iters:?}");
+    assert_eq!(leds, [1, 0, 1, 0]);
+    // Trace mode adds a runtime routine to every store: the check sees it.
+    let traced = Options { trace: true, ..o };
+    let err = l1_loop_steps(&traced).unwrap_err();
+    assert!(err.contains("outside @main"), "{err}");
 }

@@ -1423,6 +1423,27 @@ fn cmsdk_uart0() {
 }
 
 #[test]
+fn cmsdk_uart0_receive() {
+    let mut u = CmsdkUart::uart0();
+    // Receiver off: the byte is refused.
+    assert!(!u.receive(7));
+    u.write(UART0_BASE + 8, 4, 0b1010); // RXEN, RXINTEN
+    assert!(u.receive(7));
+    assert!(!u.receive(8), "holding register full");
+    assert!(u.rx_irq());
+    assert_eq!(u.read(UART0_BASE + 4, 4), Some(2)); // STATE.RXFULL
+    assert_eq!(u.read(UART0_BASE + 0xC, 4), Some(2));
+    u.write(UART0_BASE + 0xC, 4, 2); // INTCLEAR.RX
+    assert!(!u.rx_irq());
+    assert_eq!(u.read(UART0_BASE, 4), Some(7));
+    assert_eq!(u.read(UART0_BASE, 4), Some(0), "empty after the read");
+    assert_eq!(u.read(UART0_BASE + 4, 4), Some(0));
+    // Without RXINTEN a byte arrives but raises no interrupt.
+    u.write(UART0_BASE + 8, 4, 0b0010);
+    assert!(u.receive(9) && !u.rx_irq());
+}
+
+#[test]
 fn startup_scs_registers() {
     let mut m = machine(&[
         0x7001, // strb r1, [r0]       NVIC_IPR byte (r0 = 0xE000E403)

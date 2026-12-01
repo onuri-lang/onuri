@@ -27,7 +27,11 @@
 //!   tick, whose SysTick handler pends IRQ `irq`, so the program's
 //!   `handler(interrupt(irq))` runs. After `max_ticks` ticks `@wfi` halts.
 //! - `@uart_start(irq)` enables CMSDK UART0 (0x4000_4000) receive
-//!   interrupts and forwards them to IRQ `irq`.
+//!   interrupts and forwards them to IRQ `irq`. Then `@wfi` sleeps until an
+//!   interrupt, returns at once if one came since the previous `@wfi`, and
+//!   halts once [`Options::uart_rx`] bytes have arrived and none came since
+//!   the previous `@wfi` (the interpreter's rule, with the byte count baked in
+//!   because the image cannot see the host's queue).
 //! - With [`Options::trace`], `volatile.store` prints `W <addr> <value>` on
 //!   UART0 and device addresses are remapped: the interpreter's GPIO-like
 //!   window 0x4002_0000..0x4002_1000 goes to byte-addressed RAM
@@ -66,12 +70,15 @@ pub const SIM_UART_DR: u32 = 0x4001_1004;
 /// IRQ vectors in the table (`mps2-an385` has 32 external interrupts).
 pub const IRQS: u32 = 32;
 
-/// Runtime state at [`RAM_BASE`]: tick count, timer on, timer IRQ, UART IRQ, UART on.
+/// Runtime state at [`RAM_BASE`]: tick count, timer on, timer IRQ, UART IRQ, UART on,
+/// bytes received, and whether a receive interrupt came since the previous `@wfi`.
 const TICKS: i32 = 0;
 const TIMER_ON: i32 = 4;
 const TIMER_IRQ: i32 = 8;
 const UART_IRQ: i32 = 12;
 const UART_ON: i32 = 16;
+const RX_COUNT: i32 = 20;
+const RX_SEEN: i32 = 24;
 const STATE_SIZE: u32 = 32;
 /// Globals, the trace-mode GPIO shadow (4 KiB) and the stack share the
 /// first 64 KiB of SRAM: globals get 32 KiB, the stack 28 KiB.
@@ -102,6 +109,9 @@ pub struct Options {
     /// and `@input(u32) -> u32` (baked into the image; an index out of
     /// range traps). `@output(u32)` prints `O <value>` on UART0.
     pub input: Vec<u32>,
+    /// Bytes the host will send to UART0 after `@uart_start`: `@wfi` halts
+    /// once that many have arrived (see the module docs).
+    pub uart_rx: u32,
 }
 
 impl Default for Options {
@@ -111,6 +121,7 @@ impl Default for Options {
             max_ticks: u32::MAX,
             cycles_per_ms: 25_000,
             input: Vec::new(),
+            uart_rx: 0,
         }
     }
 }
@@ -717,13 +728,19 @@ impl<'m> E<'m> {
         self.i(Inst::Bx { rm: Reg::LR });
         self.a.pool();
 
-        // UART0 RX interrupt (IRQ 0): acknowledge and pend the program's IRQ.
+        // UART0 RX interrupt (IRQ 0): acknowledge, count the byte, note it for
+        // `wfi`, and pend the program's IRQ (whose handler reads DATA).
         let uart_rx = self.rt.uart_rx;
         self.a.bind(uart_rx);
         self.mov(R3, UART0);
         self.mov(R2, 2);
         self.i(mem(MemOp::Str, R2, R3, 0xC));
         self.mov(R0, RAM_BASE);
+        self.i(mem(MemOp::Ldr, R1, R0, RX_COUNT));
+        self.i(dp(DpOp::Add, R1, R1, Imm(1), false));
+        self.i(mem(MemOp::Str, R1, R0, RX_COUNT));
+        self.mov(R1, 1);
+        self.i(mem(MemOp::Str, R1, R0, RX_SEEN));
         self.i(mem(MemOp::Ldr, R1, R0, UART_IRQ));
         self.pend(R1);
         self.i(Inst::Bx { rm: Reg::LR });
@@ -761,9 +778,30 @@ impl<'m> E<'m> {
             op2: Imm(0),
         });
         self.a.b(Cond::Eq, timer);
-        // ponytail: with the UART on, wfi just sleeps once; add the interpreter's
-        // "halt when input is exhausted" rule when QEMU tests feed UART input.
+        // UART on, masked so no byte slips between the checks and WFI (which
+        // wakes on a pending interrupt even while masked): return at once if a
+        // byte came since the previous wfi, halt if all `uart_rx` came, else
+        // sleep until the next byte.
+        let seen = self.a.label();
+        self.i(Inst::Cpsid);
+        self.i(mem(MemOp::Ldr, R1, R0, RX_SEEN));
+        self.i(Inst::Cmp {
+            rn: R1,
+            op2: Imm(0),
+        });
+        self.a.b(Cond::Ne, seen);
+        self.i(mem(MemOp::Ldr, R1, R0, RX_COUNT));
+        self.mov(R2, self.o.uart_rx);
+        self.i(Inst::Cmp {
+            rn: R1,
+            op2: Rg(R2),
+        });
+        self.a.b(Cond::Hs, halt);
         self.i(Inst::Wfi);
+        self.a.bind(seen);
+        self.mov(R1, 0);
+        self.i(mem(MemOp::Str, R1, R0, RX_SEEN));
+        self.i(Inst::Cpsie);
         self.i(Inst::Bx { rm: Reg::LR });
         self.a.bind(timer);
         self.i(mem(MemOp::Ldr, R1, R0, TIMER_ON));

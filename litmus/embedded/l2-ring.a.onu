@@ -10,6 +10,8 @@
 //   handler needs `critical` too.
 // Overflow policy: when the ring is full, the handler drops the newest byte and counts it in
 // `dropped`. Capacity is 8 bytes, fixed at compile time. No heap (E1).
+// After each drain, main reports `dropped` on a status register (0x40020000), so a run on
+// hardware shows the count in its MMIO trace.
 
 #[cap(no_heap)]
 extern fn uart_start(irq: u32);
@@ -37,6 +39,7 @@ fn on_rx() {
 #[cap(no_heap)] #[entry]
 fn main() {
     let dr = unsafe { Volatile<u32>::at(0x40011004) };
+    let stat = unsafe { Volatile<u32>::at(0x40020000) };
     uart_start(2);
     loop {
         wfi();
@@ -47,5 +50,6 @@ fn main() {
             dr.write(b as u32);
             tail.store(t +% 1);
         }
+        stat.write(dropped.load());
     }
 }
