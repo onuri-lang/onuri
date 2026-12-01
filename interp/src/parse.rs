@@ -385,6 +385,25 @@ fn term(name: &str, rest: &str, line: usize) -> R<Option<Term>> {
             let [c, t, e] = args::<3>(rest, line, name)?;
             Term::CondBr(value(&c, line)?, target(&t, line)?, target(&e, line)?)
         }
+        "switch" => {
+            let parts = split_top(rest, ',');
+            if parts.len() < 2 {
+                return Err(err(line, "`switch` takes a value and a default block"));
+            }
+            let cases = parts[2..]
+                .iter()
+                .map(|c| {
+                    let (k, t) = c
+                        .split_once(':')
+                        .ok_or_else(|| err(line, format!("expected `k: ^block`, got `{c}`")))?;
+                    match lit(k, line)? {
+                        Lit::Int(k) => Ok((k, target(t, line)?)),
+                        _ => Err(err(line, format!("switch case `{k}` is not an integer"))),
+                    }
+                })
+                .collect::<R<Vec<_>>>()?;
+            Term::Switch(value(&parts[0], line)?, target(&parts[1], line)?, cases)
+        }
         "ret" => Term::Ret(if rest.trim().is_empty() {
             None
         } else {
