@@ -1064,9 +1064,15 @@ impl Fx<'_> {
                     {
                         return Err(err(
                             line,
-                            format!(
-                                "`{r}` is passed as `inout` or moved, and also as another argument (overlapping access)"
-                            ),
+                            if self.cand == Candidate::A {
+                                format!(
+                                    "`{r}` is borrowed with `&mut` or moved, and also used by another argument (overlapping access; a whole array is one place)"
+                                )
+                            } else {
+                                format!(
+                                    "`{r}` is passed as `inout` or moved, and also as another argument (overlapping access; even disjoint ranges of one array count)"
+                                )
+                            },
                         ));
                     }
                 }

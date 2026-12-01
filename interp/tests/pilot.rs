@@ -392,3 +392,14 @@ fn pilot2_wrong_solutions_fail() {
         "pilot2 rust heap"
     );
 }
+
+#[test]
+fn pilot2_moving_a_small_resource_is_not_a_copy_violation() {
+    // Found in review: returning a named start/length resource is a natural B/C answer to
+    // `fields`; it must not fail the "without copying" rule.
+    let src = include_str!("data/fields_b_span.onu");
+    for cand in [Candidate::B, Candidate::C] {
+        let g = grade("fields", cand, src, true);
+        assert!(g.ok(), "{cand:?}: {g:?}");
+    }
+}

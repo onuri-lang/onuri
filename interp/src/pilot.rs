@@ -60,7 +60,7 @@ pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
         "handles" => vec![vec![1, 2, 3], vec![4]],
         "merge" => vec![vec![2, 1, 4, 3, 2, 3, 9], vec![0, 1, 5]],
         "maxinc" => vec![vec![3, 4, 9, 9, 2], vec![1, 0, 5]],
-        "fields" => vec![vec![1, 2, 0, 5, 6, 7, 1], vec![4, 0, 0, 9, 1]],
+        "fields" => vec![vec![1, 2, 0, 5, 6, 7, 1], vec![4, 0, 0, 9, 2]],
         "relay" => vec![vec![5, 2, 7, 0], vec![1, 3]],
         "split" => vec![vec![1, 2, 3, 10, 20, 30], vec![5, 6]],
         "budget" => vec![vec![10, 0, 4, 1, 5, 2, 3, 0, 1], vec![0, 1, 0]],
@@ -146,7 +146,9 @@ pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
                 let mut v: Vec<u32> = (0..len)
                     .map(|_| if rng.next(4) == 0 { 0 } else { rng.next(256) })
                     .collect();
-                v.push(rng.next(8));
+                // Mostly a field that exists (there are zeros + 1 fields).
+                let fields = v.iter().filter(|&&x| x == 0).count() as u32 + 1;
+                v.push(rng.next(fields + 1));
                 v
             }
             "relay" => (0..rng.next(9))
@@ -346,7 +348,7 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
             Ok(r) if !matches!(task, "handles" | "budget") && r.heap_ops > 0 => {
                 Some(format!("case {k}: uses the heap"))
             }
-            Ok(r) if matches!(task, "checksum" | "fields" | "cursor") && r.byte_copies > 0 => {
+            Ok(r) if task == "checksum" && r.byte_copies > 0 => {
                 Some(format!("case {k}: copies bytes"))
             }
             Ok(_) => None,

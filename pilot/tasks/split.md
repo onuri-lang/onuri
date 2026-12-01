@@ -5,8 +5,8 @@ Write a program with `#[entry] fn main()` that folds an array onto itself.
 - Input: `n = input_len()` numbers (`n` even, at most 32, each below 1000).
 - Add the second half of the array into its first half, element by element
   (`a[i] = a[i] + a[n/2 + i]`), **in place**. Then `output` all `n` numbers.
-- Store the numbers once in one array. Write a function `add_into` that adds one sequence of
-  numbers into another sequence of the same length, and use it for the step above. Do not use
+- Store the numbers once in one array. Write a function `add_into` that adds one part of the
+  numbers into another part of the same length, and use it for the step above. Do not use
   the heap.
 
 Declare the host functions you use exactly like this:
