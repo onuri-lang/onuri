@@ -88,7 +88,7 @@ match s {
 if let Some(i) = find(&buf, 9) { … } else { … }
 ```
 
-**Patterns.** A pattern is `_`, a name, or a variant with one pattern per payload (`Tree::Pair(Shape::Circle(r), _)`). A name binds a payload. At the top of an arm, a pattern is a variant or `_`.
+**Patterns.** A pattern is `_`, a name, or a variant with one pattern per payload (`Tree::Pair(Shape::Circle(r), _)`). A name binds a payload, and a name may appear only once in one pattern. At the top of an arm, a pattern is a variant or `_`. An arm that can never run, because the arms before it already match everything it matches, is a compile error.
 
 **Exhaustiveness.** Every value of the scrutinee's type must match some arm. A missing case is a compile error that names one value which is not covered, for example "`Tree::Pair(Shape::Rect(_, _), _)` is not covered". Arms are tried in order; the first that matches runs.
 - Exhaustiveness is checked by the usefulness algorithm (Maranget 2007), as in Rust and OCaml.

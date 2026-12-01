@@ -536,6 +536,8 @@ struct Fx<'a> {
     ret_view: bool,
     /// Candidate A: for each reference name, the names it borrows from (transitively).
     ref_roots: HashMap<String, Vec<String>>,
+    /// Candidate A: whether each reference name in `ref_roots` is a `&mut` borrow.
+    ref_mut: HashMap<String, bool>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
     shadowed_refs: Vec<Vec<String>>,
     /// Per scope: reference names bound with `let` in it (no longer references when it closes).
@@ -1120,8 +1122,13 @@ impl Fx<'_> {
                                 )
                             {
                                 let tmp = self.slot(t.clone(), a.line);
+                                let before = self.moved.clone();
                                 self.move_into(&tmp, inner, t)?;
                                 vals.push(tmp);
+                                // What the temporary moved in may not be lent by another argument.
+                                for o in self.moved.difference(&before) {
+                                    places.push((self.owner_names[o].clone(), true));
+                                }
                                 continue;
                             }
                             if let ExprKind::Field(..) = &inner.kind {
@@ -1956,7 +1963,10 @@ impl Fx<'_> {
                         sig.ret_ref.unwrap(),
                     )
                 }
-                ExprKind::Var(n) if self.ref_roots.contains_key(n) => (Some(n.as_str()), true),
+                ExprKind::Var(n) if self.ref_roots.contains_key(n) => (
+                    Some(n.as_str()),
+                    self.ref_mut.get(n).copied().unwrap_or(true),
+                ),
                 ExprKind::StructLit(..) => (None, false),
                 _ => continue,
             };
@@ -1968,7 +1978,7 @@ impl Fx<'_> {
                         ExprKind::Inout(y) => self.arg_root(y).map(|r| (r, false)),
                         ExprKind::MutBorrow(y) => self.arg_root(y).map(|r| (r, true)),
                         ExprKind::Var(n) if self.ref_roots.contains_key(n) => {
-                            Some((n.as_str(), true))
+                            Some((n.as_str(), self.ref_mut.get(n).copied().unwrap_or(true)))
                         }
                         ExprKind::Call(..) if self.is_ref_init(x) => {
                             let m = matches!(&x.kind, ExprKind::Call(f, _) if self.sigs[f].ret_ref == Some(true));
@@ -2007,6 +2017,7 @@ impl Fx<'_> {
             roots.sort();
             roots.dedup();
             self.ref_roots.insert(name.clone(), roots.clone());
+            self.ref_mut.insert(name.clone(), mutable);
             // A holder with a destructor uses its views again when it is dropped (end of block).
             let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()));
             let last = if dtor {
@@ -2507,8 +2518,27 @@ impl Fx<'_> {
                 format!("`match` needs an enum value, found {}", ty_name(&ty)),
             ));
         }
-        for (p, _) in arms {
+        for (k, (p, _)) in arms.iter().enumerate() {
             self.check_pat(p, &ty, line, true)?;
+            let mut names = Vec::new();
+            pat_names(p, &mut names);
+            names.sort();
+            if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+                return Err(err(
+                    line,
+                    format!("`{}` is bound twice in one pattern", w[0]),
+                ));
+            }
+            let earlier = arms[..k].iter().map(|(q, _)| vec![q]).collect();
+            if !useful(earlier, vec![p], std::slice::from_ref(&ty)) {
+                return Err(err(
+                    line,
+                    format!(
+                        "arm {} of this `match` is unreachable: the arms before it already match everything it matches",
+                        k + 1
+                    ),
+                ));
+            }
         }
         let rows = arms.iter().map(|(p, _)| vec![p]).collect();
         if let Some(w) = missing(rows, std::slice::from_ref(&ty)) {
@@ -3249,6 +3279,14 @@ impl Fx<'_> {
                     self.assign_class(&p, &cname, value, *line)?;
                 } else if matches!(t, Ty::Struct(..)) && is_copy(&t) {
                     self.copy_assign(&p, value, &t)?;
+                } else if matches!(t, Ty::Struct(..)) {
+                    return Err(err(
+                        *line,
+                        format!(
+                            "cannot assign over this {}: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead",
+                            ty_name(&t)
+                        ),
+                    ));
                 } else {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(p, v), *line);
@@ -4120,6 +4158,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ret_ref: None,
             ret_view: sig.ret_view,
             ref_roots: HashMap::new(),
+            ref_mut: HashMap::new(),
             shadowed_refs: vec![Vec::new()],
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
@@ -4184,6 +4223,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             if ps.by_ref {
                 fx.ref_params.insert(p.name.clone());
                 fx.ref_roots.insert(p.name.clone(), vec![p.name.clone()]);
+                fx.ref_mut.insert(p.name.clone(), ps.mode == Mode::Inout);
                 if let Some(m) = sig.ret_ref {
                     fx.ret_ref = Some((m, p.name.clone()));
                 }
@@ -4477,7 +4517,7 @@ static WILD: Pat = Pat::Wild;
 
 /// Exhaustiveness (RFC-0004): a list of values, one per type in `tys`, that no row matches, or
 /// `None` when the rows cover every value. Non-enum columns match only `_` and names.
-fn missing<'a>(rows: Vec<Vec<&'a Pat>>, tys: &[Ty]) -> Option<Vec<String>> {
+fn missing(rows: Vec<Vec<&Pat>>, tys: &[Ty]) -> Option<Vec<String>> {
     let Some((t, rest)) = tys.split_first() else {
         return rows.is_empty().then(Vec::new);
     };
@@ -4493,20 +4533,7 @@ fn missing<'a>(rows: Vec<Vec<&'a Pat>>, tys: &[Ty]) -> Option<Vec<String>> {
         return Some(std::iter::once("_".to_string()).chain(w).collect());
     };
     for (v, ps) in &vs {
-        let mut sub: Vec<Vec<&'a Pat>> = Vec::new();
-        for r in &rows {
-            match r[0] {
-                Pat::Variant(_, x, subs) if x == v => {
-                    sub.push(subs.iter().chain(r[1..].iter().copied()).collect())
-                }
-                Pat::Variant(..) => {}
-                _ => sub.push(
-                    std::iter::repeat_n(&WILD, ps.len())
-                        .chain(r[1..].iter().copied())
-                        .collect(),
-                ),
-            }
-        }
+        let sub = specialize(&rows, v, ps.len());
         let tys2: Vec<Ty> = ps.iter().chain(rest).cloned().collect();
         if let Some(w) = missing(sub, &tys2) {
             let (args, more) = w.split_at(ps.len());
@@ -4525,5 +4552,60 @@ fn pat_names(p: &Pat, out: &mut Vec<String>) {
         Pat::Bind(n) => out.push(n.clone()),
         Pat::Variant(_, _, subs) => subs.iter().for_each(|s| pat_names(s, out)),
         Pat::Wild => {}
+    }
+}
+
+/// The rows that match variant `v` (with `n` payloads), each with its head replaced by the
+/// payload patterns (`_` for a row whose head is `_` or a name).
+fn specialize<'a>(rows: &[Vec<&'a Pat>], v: &str, n: usize) -> Vec<Vec<&'a Pat>> {
+    let mut sub = Vec::new();
+    for r in rows {
+        match r[0] {
+            Pat::Variant(_, x, subs) if x == v => {
+                sub.push(subs.iter().chain(r[1..].iter().copied()).collect())
+            }
+            Pat::Variant(..) => {}
+            _ => sub.push(
+                std::iter::repeat_n(&WILD, n)
+                    .chain(r[1..].iter().copied())
+                    .collect(),
+            ),
+        }
+    }
+    sub
+}
+
+/// Whether the pattern row `q` matches some value that no row in `rows` matches (Maranget's
+/// usefulness). An arm that is not useful against the arms before it is unreachable.
+fn useful<'a>(rows: Vec<Vec<&'a Pat>>, q: Vec<&'a Pat>, tys: &[Ty]) -> bool {
+    let Some((t, rest)) = tys.split_first() else {
+        return rows.is_empty();
+    };
+    let vs = variants_of(t).unwrap_or_default();
+    let spec = |v: &str, ps: &[Ty], qs: Vec<&'a Pat>| {
+        let tys2: Vec<Ty> = ps.iter().chain(rest).cloned().collect();
+        useful(specialize(&rows, v, ps.len()), qs, &tys2)
+    };
+    match q[0] {
+        Pat::Variant(_, v, subs) => {
+            let ps = &vs.iter().find(|(x, _)| x == v).expect("checked pattern").1;
+            spec(v, ps, subs.iter().chain(q[1..].iter().copied()).collect())
+        }
+        _ if !vs.is_empty() && rows.iter().any(|r| matches!(r[0], Pat::Variant(..))) => {
+            vs.iter().any(|(v, ps)| {
+                let qs = std::iter::repeat_n(&WILD, ps.len())
+                    .chain(q[1..].iter().copied())
+                    .collect();
+                spec(v, ps, qs)
+            })
+        }
+        _ => {
+            let sub = rows
+                .iter()
+                .filter(|r| !matches!(r[0], Pat::Variant(..)))
+                .map(|r| r[1..].to_vec())
+                .collect();
+            useful(sub, q[1..].to_vec(), rest)
+        }
     }
 }

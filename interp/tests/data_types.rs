@@ -18,6 +18,7 @@ enum Tree { Leaf(u32), Pair(Shape, Shape) }
 struct Point { x: u32, y: u32 }
 struct Tagged { at: Point, shape: Shape }
 struct Owner { c: Conn, n: u32 }
+struct Holder { o: Option<Conn> }
 fn area(s: Shape) -> u32 {
     match s {
         Shape::Dot => { return 0; }
@@ -34,6 +35,12 @@ fn find(xs: &[u32], v: u32) -> Option<u32> {
     while i < xs.len() { if xs[i] == v { return Some(i); } i = i + 1; }
     return None;
 }
+fn g(r: &Conn, o: Option<Conn>) -> u32 { return r.id; }
+fn gm(r: &mut Conn, o: Option<Conn>) -> u32 { return r.id; }
+fn go(r: &Conn, o: Owner) -> u32 { return r.id; }
+fn gc(r: &Conn, c: Conn) -> u32 { return r.id; }
+fn rg(o: Option<Conn>, r: &Conn) -> u32 { return r.id; }
+fn pass(c: Conn) -> Conn { return c; }
 fn open(id: u32) -> Option<Conn> {
     if id == 0 { return None; }
     return Some(Conn { id: id });
@@ -248,4 +255,58 @@ fn candidates_b_and_c_reject_the_new_forms() {
         let e = compile_with("fn f(x: Option<u32>) {} #[entry] fn main() {}", cand).unwrap_err();
         assert!(e.msg.contains("candidate A only"), "{}", e.msg);
     }
+}
+
+#[test]
+fn a_temporary_argument_cannot_move_what_another_argument_lends() {
+    for call in [
+        "g(&c, Some(c))",
+        "gm(&mut c, Some(c))",
+        "go(&c, Owner { c: c, n: 1 })",
+        "gc(&c, pass(c))",
+    ] {
+        let err = reject(&format!("var c = Conn {{ id: 7 }}; return {call};"));
+        assert!(
+            err.contains("`c` is borrowed with `&mut` or moved"),
+            "{call}: {err}"
+        );
+    }
+    let err = reject("let c = Conn { id: 7 }; return rg(Some(c), &c);");
+    assert!(err.contains("`c` was moved"), "{err}");
+    // Moving into a temporary with nothing else borrowing is fine.
+    assert_eq!(
+        run("let c = Conn { id: 7 }; let d = Conn { id: 2 }; return g(&d, Some(c));"),
+        2
+    );
+}
+
+#[test]
+fn shared_payload_borrow_copied_to_another_name_is_still_shared() {
+    let err = reject(
+        "var s = Shape::Circle(1); match &s { Shape::Circle(r) => { let q = r; s = Shape::Dot; let k = *q; } _ => { } } return 0;",
+    );
+    assert!(err.contains("`s` is changed while `q` borrows it"), "{err}");
+}
+
+#[test]
+fn rejects_duplicate_bindings_and_unreachable_arms() {
+    let err = reject("let s = Shape::Dot; match s { Shape::Rect(w, w) => { } _ => { } } return 0;");
+    assert!(err.contains("`w` is bound twice"), "{err}");
+    let err = reject("let s = Shape::Dot; match s { _ => { } Shape::Dot => { } } return 0;");
+    assert!(err.contains("unreachable"), "{err}");
+    let err = reject(
+        "let t = Tree::Leaf(1); match t { Tree::Pair(_, _) => { } Tree::Leaf(_) => { } Tree::Pair(Shape::Dot, _) => { } } return 0;",
+    );
+    assert!(err.contains("unreachable"), "{err}");
+}
+
+#[test]
+fn assigning_over_a_field_that_needs_a_drop_names_the_rule() {
+    let err = reject("var h = Holder { o: None }; h.o = None; return 0;");
+    assert!(err.contains("needs a drop"), "{err}");
+    // Plain fields of a movable struct are still assignable.
+    assert_eq!(
+        run("var o = Owner { c: Conn { id: 1 }, n: 1 }; o.n = 5; return o.n;"),
+        5
+    );
 }
