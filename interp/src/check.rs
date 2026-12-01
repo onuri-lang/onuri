@@ -662,7 +662,17 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
             (Ty::Struct(_, fs), s) => ptr(fs.get(*k as usize)?, s),
             _ => return None,
         },
-        Op::GlobalAddr(g) => ptr(&m.globals.iter().find(|x| &x.name == g)?.ty, Space::Global),
+        Op::GlobalAddr(g) => {
+            // `rodata` (text literals) is viewed like any other memory, through `private`
+            // pointers: a `&str` may point at a literal or at a validated stack buffer.
+            let g = m.globals.iter().find(|x| &x.name == g)?;
+            let space = if g.bytes.is_some() {
+                Space::Private
+            } else {
+                Space::Global
+            };
+            ptr(&g.ty, space)
+        }
         Op::StackAlloc(t) | Op::HeapAlloc(t) => ptr(t, Space::Private),
         Op::GpuSharedAlloc(t) => ptr(t, Space::Shared),
         Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) | Op::AtomicAdd { ptr: p, .. } => {
