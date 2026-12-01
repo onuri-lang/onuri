@@ -3,8 +3,14 @@
 //! must stay independent of `cg-thumb` so each can check the other.
 //!
 //! Model, and its deliberate limits:
-//! - Flash and RAM at configurable bases; everything else goes to the SCS
-//!   (SysTick, NVIC enable/pending, CCR) or to the host's [`Mmio`].
+//! - One board: QEMU `mps2-an385` (Cortex-M3), the CI target. A writable
+//!   code region (4 MiB SSRAM1 at 0) and RAM (4 MiB SSRAM2/3 at
+//!   0x2000_0000), both at configurable bases. Everything else goes to the
+//!   SCS or to the host's [`Mmio`]; [`CmsdkUart`] models UART0 at
+//!   [`UART0_BASE`].
+//! - SCS: SysTick, NVIC enable/pending, ICSR (VECTACTIVE, VECTPENDING,
+//!   PENDSTSET/CLR), VTOR and CCR have semantics. NVIC_IPR and SHPR are plain
+//!   storage. Any other SCS address is a bus fault.
 //! - Only the main stack, privileged thread mode. All exceptions run at the
 //!   reset priority, so one handler never preempts another and pending ones
 //!   are taken lowest number first.
@@ -17,8 +23,8 @@ pub use decode::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub flash_base: u32,
-    pub flash_size: u32,
+    pub code_base: u32,
+    pub code_size: u32,
     pub ram_base: u32,
     pub ram_size: u32,
     /// CCR.UNALIGN_TRP: fault on unaligned LDR/STR/LDRH/STRH. LDREX/STREX,
@@ -29,15 +35,15 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// The QEMU `lm3s6965evb` memory map, divide-by-zero trap on.
+    /// QEMU `mps2-an385`, with CCR at its reset value (no traps).
     fn default() -> Self {
         Config {
-            flash_base: 0,
-            flash_size: 256 << 10,
+            code_base: 0,
+            code_size: 4 << 20,
             ram_base: 0x2000_0000,
-            ram_size: 64 << 10,
+            ram_size: 4 << 20,
             unaligned_trap: false,
-            div0_trap: true,
+            div0_trap: false,
         }
     }
 }
@@ -56,6 +62,51 @@ impl Mmio for () {
     }
     fn write(&mut self, _: u32, _: u32, _: u32) -> bool {
         false
+    }
+}
+
+/// UART0 of `mps2-an385`.
+pub const UART0_BASE: u32 = 0x4000_4000;
+
+/// A CMSDK APB UART transmitter, as QEMU models it: DATA (+0x0) sends a byte
+/// only when CTRL.TXEN (+0x8, bit 0) is set; STATE (+0x4) never reports
+/// busy; INTSTATUS (+0xC) reads 0; BAUDDIV (+0x10) is storage. No receive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CmsdkUart {
+    pub base: u32,
+    pub ctrl: u32,
+    pub bauddiv: u32,
+    /// Bytes transmitted so far.
+    pub out: Vec<u8>,
+}
+
+impl CmsdkUart {
+    pub fn uart0() -> Self {
+        CmsdkUart {
+            base: UART0_BASE,
+            ..Default::default()
+        }
+    }
+}
+
+impl Mmio for CmsdkUart {
+    fn read(&mut self, addr: u32, _: u32) -> Option<u32> {
+        match addr.wrapping_sub(self.base) {
+            0x0 | 0x4 | 0xC => Some(0),
+            0x8 => Some(self.ctrl),
+            0x10 => Some(self.bauddiv),
+            _ => None,
+        }
+    }
+    fn write(&mut self, addr: u32, _: u32, value: u32) -> bool {
+        match addr.wrapping_sub(self.base) {
+            0x0 if self.ctrl & 1 != 0 => self.out.push(value as u8),
+            0x0 | 0x4 | 0xC => {}
+            0x8 => self.ctrl = value & 0x7F,
+            0x10 => self.bauddiv = value & 0xF_FFFF,
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -78,6 +129,11 @@ pub enum Fault {
     },
 }
 
+/// Why `run` or `step` stopped. On every stop `r[15]` is the address of the
+/// instruction that stopped. Resuming is safe after `Breakpoint` (add 2 to
+/// `r[15]` first), `StepLimit` and `Asleep`. After `Fault` or `Undefined` the
+/// instruction may have partly run (for example a POP that faulted halfway),
+/// so the state is for inspection only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Breakpoint {
@@ -104,7 +160,7 @@ pub enum Stop {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadError {
     BadHeader(&'static str),
-    /// A PT_LOAD segment that is truncated or outside flash and RAM.
+    /// A PT_LOAD segment that is truncated or outside the code region and RAM.
     BadSegment {
         paddr: u32,
     },
@@ -140,7 +196,7 @@ pub struct Machine<M: Mmio = ()> {
     pub steps: u64,
     pub mmio: M,
     cfg: Config,
-    flash: Vec<u8>,
+    code: Vec<u8>,
     ram: Vec<u8>,
     monitor: Option<u32>,
     sleeping: bool,
@@ -151,6 +207,9 @@ pub struct Machine<M: Mmio = ()> {
     st_pending: bool,
     nvic_enabled: u64,
     nvic_pending: u64,
+    vtor: u32,
+    /// NVIC_IPR0-15 (bytes 0..64), then SHPR1-3 (bytes 64..76).
+    priorities: [u8; 76],
 }
 
 impl Machine<()> {
@@ -171,7 +230,7 @@ impl<M: Mmio> Machine<M> {
             ipsr: 0,
             steps: 0,
             mmio,
-            flash: vec![0; cfg.flash_size as usize],
+            code: vec![0; cfg.code_size as usize],
             ram: vec![0; cfg.ram_size as usize],
             cfg,
             monitor: None,
@@ -183,6 +242,8 @@ impl<M: Mmio> Machine<M> {
             st_pending: false,
             nvic_enabled: 0,
             nvic_pending: 0,
+            vtor: cfg.code_base,
+            priorities: [0; 76],
         }
     }
 
@@ -191,9 +252,9 @@ impl<M: Mmio> Machine<M> {
     }
 
     /// Resets the core (not memory): SP and PC come from the vector table
-    /// at the flash base.
+    /// at the code base, where VTOR points after reset.
     pub fn reset(&mut self) -> Result<(), Fault> {
-        let base = self.cfg.flash_base;
+        let base = self.cfg.code_base;
         let sp = self.read(base, 4)?;
         let pc = self.read(base.wrapping_add(4), 4)?;
         if pc & 1 == 0 {
@@ -209,6 +270,7 @@ impl<M: Mmio> Machine<M> {
         (self.st_ctrl, self.st_reload, self.st_current) = (0, 0, 0);
         (self.st_countflag, self.st_pending) = (false, false);
         (self.nvic_enabled, self.nvic_pending) = (0, 0);
+        (self.vtor, self.priorities) = (base, [0; 76]);
         Ok(())
     }
 
@@ -263,10 +325,10 @@ impl<M: Mmio> Machine<M> {
         self.reset().map_err(LoadError::BadVectorTable)
     }
 
-    /// Host write into flash or RAM (flash is writable here, not from code).
+    /// Host write into the code region or RAM.
     pub fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> Result<(), Fault> {
         match self.region(addr, bytes.len() as u32) {
-            Some((mem, _)) => {
+            Some(mem) => {
                 mem.copy_from_slice(bytes);
                 Ok(())
             }
@@ -619,7 +681,7 @@ impl<M: Mmio> Machine<M> {
         for (i, w) in words.into_iter().enumerate() {
             self.store(frame.wrapping_add(4 * i as u32), 4, w, true)?;
         }
-        let vector = self.read(self.cfg.flash_base.wrapping_add(4 * n), 4)?;
+        let vector = self.read(self.vtor.wrapping_add(4 * n), 4)?;
         if vector & 1 == 0 {
             return Err(Fault::InvalidState { target: vector });
         }
@@ -687,25 +749,41 @@ impl<M: Mmio> Machine<M> {
 
     // ---- memory ----
 
-    fn region(&mut self, addr: u32, size: u32) -> Option<(&mut [u8], bool)> {
+    fn region(&mut self, addr: u32, size: u32) -> Option<&mut [u8]> {
         let (a, end) = (addr as u64, addr as u64 + size as u64);
         let c = self.cfg;
-        for (base, mem, writable) in [
-            (c.flash_base, &mut self.flash, false),
-            (c.ram_base, &mut self.ram, true),
-        ] {
+        for (base, mem) in [(c.code_base, &mut self.code), (c.ram_base, &mut self.ram)] {
             let base = base as u64;
             if a >= base && end <= base + mem.len() as u64 {
                 let o = (a - base) as usize;
-                return Some((&mut mem[o..o + size as usize], writable));
+                return Some(&mut mem[o..o + size as usize]);
             }
         }
         None
     }
 
+    /// Plain byte storage: code, RAM and the priority registers.
+    fn backing(&mut self, addr: u32, size: u32) -> Option<&mut [u8]> {
+        if self.region(addr, size).is_some() {
+            return self.region(addr, size);
+        }
+        self.priority_bytes(addr, size)
+    }
+
+    /// Byte-addressable priority registers: NVIC_IPR and SHPR1-3.
+    fn priority_bytes(&mut self, addr: u32, size: u32) -> Option<&mut [u8]> {
+        let (o, size) = (addr as usize, size as usize);
+        let at = match o {
+            0xE000_E400..0xE000_E440 => o - 0xE000_E400,
+            0xE000_ED18..0xE000_ED24 => o - 0xE000_ED18 + 64,
+            _ => return None,
+        };
+        self.priorities.get_mut(at..at + size)
+    }
+
     /// Naturally aligned access of 1, 2 or 4 bytes.
     fn read(&mut self, addr: u32, size: u32) -> Result<u32, Fault> {
-        if let Some((mem, _)) = self.region(addr, size) {
+        if let Some(mem) = self.backing(addr, size) {
             let mut w = [0u8; 4];
             w[..mem.len()].copy_from_slice(mem);
             return Ok(u32::from_le_bytes(w));
@@ -721,10 +799,7 @@ impl<M: Mmio> Machine<M> {
     }
 
     fn write(&mut self, addr: u32, size: u32, value: u32) -> Result<(), Fault> {
-        if let Some((mem, writable)) = self.region(addr, size) {
-            if !writable {
-                return Err(Fault::Bus { addr });
-            }
+        if let Some(mem) = self.backing(addr, size) {
             let n = mem.len();
             mem.copy_from_slice(&value.to_le_bytes()[..n]);
             return Ok(());
@@ -787,6 +862,15 @@ impl<M: Mmio> Machine<M> {
             0xE000_E200 | 0xE000_E204 | 0xE000_E280 | 0xE000_E284 => {
                 (self.nvic_pending >> k) as u32
             }
+            // ICSR: PENDSTSET, ISRPENDING, VECTPENDING, VECTACTIVE.
+            0xE000_ED04 => {
+                let pending = self.pending().unwrap_or(0);
+                (self.st_pending as u32) << 26
+                    | ((pending != 0) as u32) << 22
+                    | pending << 12
+                    | self.ipsr
+            }
+            0xE000_ED08 => self.vtor,
             0xE000_ED14 => {
                 (self.cfg.unaligned_trap as u32) << 3 | (self.cfg.div0_trap as u32) << 4 | 1 << 9
             }
@@ -808,6 +892,15 @@ impl<M: Mmio> Machine<M> {
             0xE000_E180 | 0xE000_E184 => self.nvic_enabled &= !bits,
             0xE000_E200 | 0xE000_E204 => self.nvic_pending |= bits,
             0xE000_E280 | 0xE000_E284 => self.nvic_pending &= !bits,
+            // ICSR: PENDSTSET / PENDSTCLR. PendSV and NMI are not modelled.
+            0xE000_ED04 => {
+                if value & 1 << 26 != 0 {
+                    self.st_pending = true;
+                } else if value & 1 << 25 != 0 {
+                    self.st_pending = false;
+                }
+            }
+            0xE000_ED08 => self.vtor = value & 0xFFFF_FF80,
             0xE000_ED14 => {
                 self.cfg.unaligned_trap = value >> 3 & 1 != 0;
                 self.cfg.div0_trap = value >> 4 & 1 != 0;

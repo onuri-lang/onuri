@@ -23,7 +23,7 @@ fn machine_with(cfg: Config, code: &[u16], vectors: &[(u32, usize)]) -> Machine 
     }
     img.extend(code.iter().flat_map(|h| h.to_le_bytes()));
     let mut m = Machine::new(cfg);
-    m.write_bytes(cfg.flash_base, &img).unwrap();
+    m.write_bytes(cfg.code_base, &img).unwrap();
     m.reset().unwrap();
     m
 }
@@ -395,6 +395,21 @@ fn decodes_reference_encodings() {
             "ldr.w r0, [r1, r2, lsl #2]",
         ),
         (
+            &[0xF851, 0x002E],
+            mem(true, 4, false, 0, 1, Offset::Reg { rm: 14, lsl: 2 }),
+            "ldr.w r0, [r1, lr, lsl #2]",
+        ),
+        (
+            &[0xF10D, 0x0D08],
+            alu(Add, false, 13, 13, imm(8)),
+            "add.w sp, sp, #8",
+        ),
+        (
+            &[0xF2AD, 0x0D04],
+            alu(Sub, false, 13, 13, imm(4)),
+            "subw sp, sp, #4",
+        ),
+        (
             &[0xF851, 0x0B04],
             Insn::Mem {
                 load: true,
@@ -455,6 +470,19 @@ fn rejects_instructions_outside_the_subset() {
         (&[0xF851, 0x1D04], "ldr r1, [r1, #-4]! (writeback to Rt)"),
         (&[0xF840, 0x0E00], "strt r0, [r0]"),
         (&[0xE840, 0x0000], "strex r0, r0, [r0]"),
+        (&[0xF851, 0x002D], "ldr.w r0, [r1, sp, lsl #2]"),
+        (&[0xF851, 0x002F], "ldr.w r0, [r1, pc, lsl #2]"),
+        (&[0xE850, 0x1E00], "ldrex with hw2[11:8] != 1111"),
+        (&[0xFB0D, 0xF002], "mul r0, sp, r2"),
+        (&[0xFB01, 0xFD02], "mul sp, r1, r2"),
+        (&[0xFB90, 0xFDF1], "sdiv sp, r0, r1"),
+        (&[0xFBB0, 0xF0FD], "udiv r0, r0, sp"),
+        (&[0xFA0D, 0xF002], "lsl.w r0, sp, r2"),
+        (&[0xF2C0, 0x0D00], "movt sp, #0"),
+        (&[0xF240, 0x0D00], "movw sp, #0"),
+        (&[0xF100, 0x0D01], "add.w sp, r0, #1"),
+        (&[0xF200, 0x0D01], "addw sp, r0, #1"),
+        (&[0xEBA1, 0x0D02], "sub.w sp, r1, r2"),
     ];
     for (hw, text) in cases {
         let got = decode(hw[0], hw.get(1).copied().unwrap_or(0));
@@ -812,8 +840,13 @@ fn division() {
         0x8000_0000
     );
     assert_eq!(exec(&udiv, &[(1, 0xFFFF_FFFF), (2, 2)]).r[0], 0x7FFF_FFFF);
+    // Regression: CCR.DIV_0_TRP resets to 0, so by default x / 0 = 0.
+    assert!(!Config::default().div0_trap);
+    assert_eq!(exec(&udiv, &[(0, 9), (1, 1), (2, 0)]).r[0], 0);
+    // With the trap enabled through CCR, divide by zero faults.
     let mut m = machine(&udiv);
     m.r[1] = 1;
+    m.write_u32(0xE000_ED14, 1 << 4).unwrap();
     assert_eq!(
         m.run(10),
         Stop::Fault {
@@ -821,12 +854,6 @@ fn division() {
             fault: Fault::DivideByZero
         }
     );
-    // With CCR.DIV_0_TRP cleared the result is 0.
-    let mut m = machine(&sdiv);
-    (m.r[0], m.r[1]) = (9, 1);
-    m.write_u32(0xE000_ED14, 0).unwrap();
-    assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
-    assert_eq!(m.r[0], 0);
 }
 
 const HANDLER_LOOP: &[u16] = &[
@@ -1106,15 +1133,21 @@ fn bus_faults() {
             fault: Fault::Bus { addr: 0x4000_0000 }
         }
     );
-    let mut m = machine(&[0x6001]); // str r1, [r0]: flash is read-only
-    m.r[0] = 0x80;
-    assert_eq!(
-        m.run(10),
-        Stop::Fault {
-            pc: CODE,
-            fault: Fault::Bus { addr: 0x80 }
-        }
-    );
+    // Regression: the mps2-an385 code region is SSRAM, so code may write it.
+    let mut m = exec(&[0x6001, BKPT], &[(0, 0x80), (1, 0xABCD)]); // str r1, [r0]
+    assert_eq!(m.read_u32(0x80), Ok(0xABCD));
+    // Just past the 4 MiB code region and the 4 MiB RAM.
+    for addr in [0x40_0000, 0x2040_0000] {
+        let mut m = machine(&[0x6001]);
+        m.r[0] = addr;
+        assert_eq!(
+            m.run(10),
+            Stop::Fault {
+                pc: CODE,
+                fault: Fault::Bus { addr }
+            }
+        );
+    }
     let mut m = machine(&[0x4700]); // bx r0 into unmapped memory
     m.r[0] = 0x1000_0001;
     assert_eq!(
@@ -1259,10 +1292,10 @@ fn load_elf_rejects_bad_images() {
         m.load_elf(&outside),
         Err(LoadError::BadSegment { paddr: 0x1000_0000 })
     );
-    let overflow = elf(&[(0x2000_FFFC, &[0; 8], 8)]);
+    let overflow = elf(&[(0x203F_FFFC, &[0; 8], 8)]);
     assert_eq!(
         m.load_elf(&overflow),
-        Err(LoadError::BadSegment { paddr: 0x2000_FFFC })
+        Err(LoadError::BadSegment { paddr: 0x203F_FFFC })
     );
 
     let mut arm_state = image(&[BKPT]);
@@ -1316,4 +1349,117 @@ fn random_code_never_panics() {
         m.write_u32(0xE000_E010, 7).unwrap();
         let _ = m.run(500);
     }
+}
+
+#[test]
+fn register_offset_with_lr() {
+    // Regression: m = LR is legal in register-offset loads (LLVM emits it).
+    let m = exec(&[0xF851, 0x002E, BKPT], &[(1, RAM), (14, 1)]);
+    assert_eq!(m.r[0], 0);
+    let mut m = machine(&[0xF851, 0x002E, BKPT]);
+    (m.r[1], m.r[14]) = (RAM, 1);
+    m.write_bytes(RAM + 4, &0x1234u32.to_le_bytes()).unwrap();
+    assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
+    assert_eq!(m.r[0], 0x1234);
+}
+
+#[test]
+fn default_board_is_mps2_an385() {
+    let c = Config::default();
+    assert_eq!((c.code_base, c.code_size), (0, 4 << 20));
+    assert_eq!((c.ram_base, c.ram_size), (0x2000_0000, 4 << 20));
+    assert!(!c.unaligned_trap && !c.div0_trap);
+    // CCR reads its reset value: only STKALIGN.
+    assert_eq!(machine(&[BKPT]).read_u32(0xE000_ED14), Ok(1 << 9));
+}
+
+#[test]
+fn cmsdk_uart0() {
+    let mut m = Machine::with_mmio(Config::default(), CmsdkUart::uart0());
+    let mut img = vec![0u8; CODE as usize];
+    put(&mut img, 0, SP);
+    put(&mut img, 4, CODE | 1);
+    for h in [
+        0x2178u16, // movs r1, #'x': dropped, TX not enabled yet
+        0x7001,    // strb r1, [r0]
+        0x2101,    // movs r1, #1
+        0x6081,    // str r1, [r0, #8]  CTRL.TXEN
+        0x6842,    // ldr r2, [r0, #4]  STATE: not full
+        0x2168,    // movs r1, #'h'
+        0x6001,    // str r1, [r0]
+        0x2169,    // movs r1, #'i'
+        0x7001,    // strb r1, [r0]
+        BKPT,
+    ] {
+        img.extend(h.to_le_bytes());
+    }
+    m.write_bytes(0, &img).unwrap();
+    m.reset().unwrap();
+    m.r[0] = UART0_BASE;
+    assert!(matches!(m.run(20), Stop::Breakpoint { .. }));
+    assert_eq!(m.mmio.out, b"hi");
+    assert_eq!((m.mmio.ctrl, m.r[2]), (1, 0));
+    assert_eq!(
+        m.read_u32(UART0_BASE + 0x20),
+        Err(Fault::Bus {
+            addr: UART0_BASE + 0x20
+        })
+    );
+}
+
+#[test]
+fn startup_scs_registers() {
+    let mut m = machine(&[
+        0x7001, // strb r1, [r0]       NVIC_IPR byte (r0 = 0xE000E403)
+        0x6011, // str r1, [r2]        SHPR3 (r2 = 0xE000ED20)
+        0x681B, // ldr r3, [r3]        ICSR (r3 = 0xE000ED04)
+        BKPT,
+    ]);
+    (m.r[0], m.r[1], m.r[2], m.r[3]) = (0xE000_E403, 0xC0, 0xE000_ED20, 0xE000_ED04);
+    assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
+    assert_eq!(m.read_u32(0xE000_E400), Ok(0xC000_0000));
+    assert_eq!(m.read_u32(0xE000_ED20), Ok(0xC0));
+    assert_eq!(m.r[3], 0, "ICSR in thread mode with nothing pending");
+    assert_eq!(
+        m.read_u32(0xE000_ED08),
+        Ok(0),
+        "VTOR resets to the code base"
+    );
+    assert_eq!(
+        m.read_u32(0xE000_E440),
+        Err(Fault::Bus { addr: 0xE000_E440 })
+    );
+}
+
+#[test]
+fn icsr_and_vtor_semantics() {
+    // Vector table relocated to RAM; the handler reads ICSR then stops.
+    let mut m = machine(&[
+        0xE7FE, // 0: b .
+        0x6808, // 1: handler: ldr r0, [r1]  ICSR
+        BKPT,
+    ]);
+    let table = RAM + 0x400;
+    m.write_bytes(table + 4 * 15, &(at(1) | 1).to_le_bytes())
+        .unwrap();
+    m.write_u32(0xE000_ED08, table).unwrap();
+    m.write_u32(0xE000_ED04, 1 << 26).unwrap(); // PENDSTSET
+    assert_eq!(m.read_u32(0xE000_ED04), Ok(1 << 26 | 1 << 22 | 15 << 12));
+    m.r[1] = 0xE000_ED04;
+    assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
+    assert_eq!(m.r[0], 15, "VECTACTIVE = SysTick, nothing else pending");
+    // PENDSTCLR withdraws a pending SysTick.
+    m.write_u32(0xE000_ED04, 1 << 26).unwrap();
+    m.write_u32(0xE000_ED04, 1 << 25).unwrap();
+    assert_eq!(m.read_u32(0xE000_ED04).map(|v| v >> 26 & 1), Ok(0));
+}
+
+#[test]
+fn resume_after_breakpoint() {
+    let mut m = machine(&[0x2001, BKPT, 0x2102, BKPT]);
+    assert_eq!(m.run(10), Stop::Breakpoint { pc: at(1), imm: 0 });
+    assert_eq!(m.r[15], at(1));
+    m.r[15] += 2;
+    assert_eq!(m.run(10), Stop::Breakpoint { pc: at(3), imm: 0 });
+    assert_eq!((m.r[0], m.r[1]), (1, 2));
 }

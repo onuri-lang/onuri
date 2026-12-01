@@ -1,7 +1,12 @@
 //! Thumb-2 decoder for the ARMv7-M subset (ARMv7-M ARM, DDI 0403E, A5 and A7).
 //!
-//! Anything outside the subset, and every UNPREDICTABLE form we can cheaply
-//! spot, decodes to [`DecodeError`]. The decoder never panics.
+//! Anything outside the subset decodes to [`DecodeError`], and so do these
+//! UNPREDICTABLE forms: PC or SP where an encoding forbids them (MUL, SDIV,
+//! UDIV, MOVW/MOVT, register shifts, register offsets, ADD/SUB with
+//! `rd = SP` and `rn != SP`), writeback onto the transfer register, empty or
+//! SP-containing register lists, LDREX/STREX field misuse and zero
+//! ThumbExpandImm patterns. Other UNPREDICTABLE forms may decode as their
+//! nearest defined behaviour. The decoder never panics.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AluOp {
@@ -447,7 +452,10 @@ fn dp32(op: u32, s: bool, rd: u8, rn: u8, op2: Op2) -> Option<Insn> {
         _ => return None,
     };
     let compare = matches!(op, Tst | Teq | Cmp | Cmn);
-    if (rd == 15 && !compare) || (rn == 15 && !matches!(op, Mov | Mvn)) {
+    if (rd == 15 && !compare)
+        || (rn == 15 && !matches!(op, Mov | Mvn))
+        || (matches!(op, Add | Sub) && rd == 13 && rn != 13)
+    {
         return None;
     }
     alu(op, s, rd, rn, op2)
@@ -461,7 +469,7 @@ fn decode32(a: u32, b: u32) -> Option<Insn> {
     let s = f(a, 4, 4) == 1;
     match f(a, 15, 11) {
         0b11101 => {
-            if a & 0xFFF0 == 0xE850 && rt != 15 && rn != 15 {
+            if a & 0xFFF0 == 0xE850 && f(b, 11, 8) == 0xF && rt != 15 && rn != 15 {
                 return Some(Insn::Ldrex {
                     rt,
                     rn,
@@ -503,11 +511,12 @@ fn decode32(a: u32, b: u32) -> Option<Insn> {
                 return None;
             }
             let imm16 = (f(a, 3, 0) << 12) | imm12;
+            let sp_ok = rd != 13 || rn == 13;
             match f(a, 8, 4) {
-                0b00000 if rn != 15 => alu(AluOp::Add, false, rd, rn, imm(imm12)),
-                0b01010 if rn != 15 => alu(AluOp::Sub, false, rd, rn, imm(imm12)),
-                0b00100 => alu(AluOp::Mov, false, rd, 0, imm(imm16)),
-                0b01100 => Some(Insn::Movt {
+                0b00000 if rn != 15 && sp_ok => alu(AluOp::Add, false, rd, rn, imm(imm12)),
+                0b01010 if rn != 15 && sp_ok => alu(AluOp::Sub, false, rd, rn, imm(imm12)),
+                0b00100 if rd != 13 => alu(AluOp::Mov, false, rd, 0, imm(imm16)),
+                0b01100 if rd != 13 => Some(Insn::Movt {
                     rd,
                     imm: imm16 as u16,
                 }),
@@ -520,7 +529,7 @@ fn decode32(a: u32, b: u32) -> Option<Insn> {
                 return decode_ldst32(a, b);
             }
             let rd = f(b, 11, 8) as u8;
-            if [rd, rn, rm].contains(&15) || b & 0xF000 != 0xF000 {
+            if [rd, rn, rm].iter().any(|&r| r >= 13 && r != 14) || b & 0xF000 != 0xF000 {
                 return None;
             }
             if a & 0xFF80 == 0xFA00 && b & 0xF0 == 0 {
@@ -626,7 +635,7 @@ fn decode_ldst32(a: u32, b: u32) -> Option<Insn> {
             return None; // LDRT/STRT, undefined, UNPREDICTABLE
         }
         (Offset::Imm(f(b, 7, 0)), p, u, w)
-    } else if f(b, 11, 6) == 0 && f(b, 3, 0) < 13 {
+    } else if f(b, 11, 6) == 0 && !matches!(f(b, 3, 0), 13 | 15) {
         let offset = Offset::Reg {
             rm: f(b, 3, 0) as u8,
             lsl: f(b, 5, 4) as u8,
