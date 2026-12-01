@@ -1,10 +1,14 @@
 //! `oir` — check and run Onuri IR v0 files.
 //!
-//!   oir check <file.oir>
-//!   oir run <file.oir> [--ticks N]     (host.embedded)
+//!   oir check <file.oir | file.onu | package-dir>
+//!   oir run <file.oir | file.onu | package-dir> [--ticks N]     (host.embedded)
+//!
+//! A `.onu` file or a package directory (RFC-0008: `main.onu` plus the module tree) goes
+//! through the v0 frontend under candidate A first.
 
 use std::process::ExitCode;
 
+use onuri_interp::front::{Candidate, compile_with, modules::compile_dir};
 use onuri_interp::{check::check, host::EmbeddedHost, interp::Machine, parse::parse};
 
 fn main() -> ExitCode {
@@ -12,25 +16,48 @@ fn main() -> ExitCode {
     let (cmd, path) = match (args.get(1), args.get(2)) {
         (Some(c), Some(p)) => (c.as_str(), p),
         _ => {
-            eprintln!("usage: oir check|run <file.oir> [--ticks N]");
+            eprintln!("usage: oir check|run <file.oir|file.onu|package-dir> [--ticks N]");
             return ExitCode::from(2);
         }
     };
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{path}: {e}");
-            return ExitCode::from(2);
+    let p = std::path::Path::new(path);
+    // A package also names the file of each checker error.
+    let (m, checked) = if p.is_dir() {
+        match compile_dir(p, Candidate::A) {
+            Ok(pkg) => {
+                let r = pkg.check();
+                (pkg.module, r)
+            }
+            Err(d) => {
+                println!("{}", d.to_json());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{path}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let m = if path.ends_with(".onu") {
+            compile_with(&src, Candidate::A)
+        } else {
+            parse(&src)
+        };
+        match m {
+            Ok(m) => {
+                let r = check(&m);
+                (m, r)
+            }
+            Err(d) => {
+                println!("{}", d.to_json());
+                return ExitCode::FAILURE;
+            }
         }
     };
-    let m = match parse(&src) {
-        Ok(m) => m,
-        Err(d) => {
-            println!("{}", d.to_json());
-            return ExitCode::FAILURE;
-        }
-    };
-    match check(&m) {
+    match checked {
         Ok(r) => {
             for (f, b) in &r.stack_bounds {
                 println!("{{\"stack_bound\": \"{f}\", \"bytes\": {b}}}");
