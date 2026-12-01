@@ -210,6 +210,7 @@ fn programs() -> Vec<(String, Src)> {
         ),
     );
     ir("trap_term", main_ir("u32", "  trap"));
+    ir("big_function", big_ir());
     // Calls (AAPCS: register pairs and stack arguments).
     ir(
         "call_many_args",
@@ -696,6 +697,29 @@ fn qemu(elf: &std::path::Path) -> Option<(String, i32)> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// One function of 1200 32-bit constants and adds: over 16 KiB of code.
+fn big_ir() -> String {
+    let mut body = String::from("  %s0 = const u32 0\n");
+    for k in 1..=1200 {
+        body += &format!(
+            "  %c{k} = const u32 {}\n  %s{k} = add.wrap %s{}, %c{k}\n",
+            0x1234_0000u32 + k,
+            k - 1
+        );
+    }
+    body += "  ret %s1200";
+    main_ir("u32", &body)
+}
+
+#[test]
+fn functions_over_16_kib() {
+    let m = parse(&big_ir()).unwrap();
+    let img = lower(&m, &opts()).unwrap();
+    let main = img.symbol("@main").unwrap();
+    assert!(img.elf.len() as u32 - main > 16 * 1024, "{}", img.elf.len());
+    assert_eq!(sim(&img.elf, false), Ok(expected(&m)));
 }
 
 /// A fault that is not a trap: LDREX at an odd address (UNALIGNED UsageFault).

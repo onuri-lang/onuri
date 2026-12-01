@@ -373,7 +373,12 @@ impl<'m> E<'m> {
         if v <= 0xFFFF {
             self.i(Inst::Movw { rd, imm: v as u16 });
         } else {
-            self.a.ldr_lit(rd, v);
+            // MOVW/MOVT instead of a literal pool: no 4 KiB reach limit in long functions.
+            self.i(Inst::Movw { rd, imm: v as u16 });
+            self.i(Inst::Movt {
+                rd,
+                imm: (v >> 16) as u16,
+            });
         }
     }
 
