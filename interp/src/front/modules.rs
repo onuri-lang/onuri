@@ -12,6 +12,7 @@
 //!   module (U3). Items of the root module keep their names; the others become `pkg.a.b.f`
 //!   (section 13 item 6). `#[export("sym")]` functions are named `sym` (section 9.1).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -515,6 +516,17 @@ impl Parsed {
     /// The module's items with every name resolved and renamed to its IR name, using only the
     /// interfaces of the modules it imports.
     pub fn resolve(&self, name: &str, ifaces: &BTreeMap<String, Interface>) -> R<Vec<Item>> {
+        self.rewrite(name, ifaces).map(|r| r.0)
+    }
+
+    /// [`Parsed::resolve`], plus the hints for names not in scope and the IR names of the
+    /// other modules' items that the module names.
+    #[allow(clippy::type_complexity)]
+    fn rewrite(
+        &self,
+        name: &str,
+        ifaces: &BTreeMap<String, Interface>,
+    ) -> R<(Vec<Item>, Vec<Hint>, BTreeSet<String>)> {
         let m = self
             .modules
             .get(name)
@@ -527,6 +539,8 @@ impl Parsed {
             locals: Vec::new(),
             caps: ir::Attrs::default(),
             fn_name: String::new(),
+            hints: RefCell::new(Vec::new()),
+            used: RefCell::new(BTreeSet::new()),
         };
         rw.imports()?;
         if let Some((_, line)) = &m.f.panic
@@ -539,7 +553,8 @@ impl Parsed {
                 "`#![panic(..)]` is allowed only in the module that holds `#[entry]`: one panic strategy per image (RFC-0008 9.4)",
             ));
         }
-        m.f.items.iter().map(|it| rw.item(it)).collect()
+        let items = m.f.items.iter().map(|it| rw.item(it)).collect::<R<_>>()?;
+        Ok((items, rw.hints.take(), rw.used.take()))
     }
 
     /// Builds the interface of module `name` from its resolved items.
@@ -703,6 +718,7 @@ impl Parsed {
         ifaces: &BTreeMap<String, Interface>,
     ) -> R<ir::Module> {
         let m = &self.modules[name];
+        let (_, hints, used) = self.rewrite(name, ifaces)?;
         let mut all = items.to_vec();
         for d in self.closure(name) {
             let i = ifaces.get(&d).ok_or_else(|| {
@@ -713,7 +729,21 @@ impl Parsed {
                     format!("the interface of `{d}` is needed to check `{name}`"),
                 )
             })?;
-            all.extend(i.items.values().map(|x| x.decl.clone()));
+            // Every type (layouts and destructors), but only the functions and globals this
+            // module names: a root item or an export keeps its bare name in IR and must not
+            // become callable from a module that does not import it.
+            let mut drops = BTreeSet::new();
+            for x in i.items.values().map(|x| &x.decl).chain(&i.support) {
+                if let Item::Resource { drop: Some(f), .. } = x {
+                    drops.insert(f.clone());
+                }
+            }
+            for x in i.items.values() {
+                let callable = matches!(x.kind, Kind::Fn | Kind::Global);
+                if !callable || used.contains(&x.ir_name) || drops.contains(&x.ir_name) {
+                    all.push(x.decl.clone());
+                }
+            }
             all.extend(i.support.iter().cloned());
             for s in &i.exports {
                 if let Some((n, l)) = m.table.iter().find(|(_, l)| &l.ir == s) {
@@ -739,7 +769,23 @@ impl Parsed {
             super::check_reserved(&m.f.items).map_err(|d| d.with("file", m.file.clone()))?;
             all.extend(super::text_library());
         }
-        lower::lower(&all, self.cand).map_err(|d| d.with("file", m.file.clone()))
+        lower::lower(&all, self.cand).map_err(|d| {
+            let hint = hints
+                .iter()
+                .filter(|h| d.msg.contains(&format!("`{}`", h.name)))
+                .min_by_key(|h| h.line != d.line);
+            match hint {
+                Some(h) => derr(
+                    "module",
+                    h.line,
+                    &m.file,
+                    format!("`{}` is not in scope in `{}`; import it", h.name, m.name),
+                )
+                .with("candidates", h.cands.clone())
+                .with("cause", src_names(&d.msg)),
+                None => source_diag(d).with("file", m.file.clone()),
+            }
+        })
     }
 
     /// Whole-program checks and code generation: one IR module from every module's items.
@@ -1014,6 +1060,12 @@ fn extern_mismatch(a: &Item, am: &Module, b: &Item, bm: &Module) -> Option<(Stri
     None
 }
 
+/// A diagnostic of the frontend's checks with IR names read as source paths.
+fn source_diag(mut d: Diag) -> Diag {
+    d.msg = src_names(&d.msg);
+    d
+}
+
 /// A type as written in source: IR names of other modules read as paths (`pkg::a::S`).
 fn ty_src(t: &TyExpr) -> String {
     match t {
@@ -1276,6 +1328,20 @@ struct Rw<'a> {
     /// Attributes of the function being resolved.
     caps: ir::Attrs,
     fn_name: String,
+    /// Bare names that resolved to nothing here but are `pub` items of other modules: if
+    /// the module's check then fails on one, the error says which `use` brings it in. A name
+    /// that the check accepts is a built-in (lookup: locals, items, imports, built-ins).
+    hints: RefCell<Vec<Hint>>,
+    /// IR names of the other modules' items this module names.
+    used: RefCell<BTreeSet<String>>,
+}
+
+/// A name that is not in scope, the line, and the `use` lines that would bring it in.
+#[derive(Debug, Clone)]
+struct Hint {
+    name: String,
+    line: usize,
+    cands: String,
 }
 
 impl Rw<'_> {
@@ -1379,6 +1445,7 @@ impl Rw<'_> {
             ));
         };
         if let Some(it) = i.items.get(name) {
+            self.used.borrow_mut().insert(it.ir_name.clone());
             return Ok(Found::Item {
                 kind: it.kind,
                 ir: it.ir_name.clone(),
@@ -1679,15 +1746,14 @@ impl Rw<'_> {
             .filter(|m| m.table.get(n).is_some_and(|l| l.public && l.kind == kind))
             .map(|m| format!("use {}::{n};", m.name))
             .collect();
-        if cands.is_empty() {
-            return Ok(());
-        }
-        Err(self
-            .err(
+        if !cands.is_empty() {
+            self.hints.borrow_mut().push(Hint {
+                name: n.to_string(),
                 line,
-                format!("`{n}` is not in scope in `{}`; import it", self.m.name),
-            )
-            .with("candidates", cands.join(" | ")))
+                cands: cands.join(" | "),
+            });
+        }
+        Ok(())
     }
 
     fn block(&mut self, b: &[Stmt]) -> R<Vec<Stmt>> {

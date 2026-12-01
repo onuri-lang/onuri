@@ -830,3 +830,57 @@ fn extern_and_root_item_of_one_name() {
     ])
     .unwrap_or_else(|d| panic!("{}", d.to_json()));
 }
+
+/// Review of #75: a `pub` item named like a built-in in a module that is not imported does
+/// not hide the built-in. Lookup is locals, items, imports, then built-ins; a module's
+/// check does not depend on modules it does not import.
+#[test]
+fn builtins_are_not_hidden_by_unimported_items() {
+    let main = "fn gen(w: Waker) -> u32 { return w.gen; }\n#[entry]\nfn main() -> u32 {\n    var x = 0u32;\n    let p: *u32 = unsafe { addr_of(x) };\n    return gen(Waker { slot: 0, gen: 5 });\n}";
+    let a = "pub fn addr_of(x: u32) -> u32 { return x; }\npub struct Waker { a: u8 }\npub fn gen() -> u32 { return 1; }";
+    let p = pkg(&[("main.onu", main), ("a.onu", a)]).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(run_u32(&p), 5);
+    // An imported module's items are reached through its name only.
+    let p = pkg(&[
+        (
+            "main.onu",
+            &format!(
+                "use pkg::a;\n{}",
+                main.replace("return gen(", "return a::gen() + gen(")
+            ),
+        ),
+        ("a.onu", a),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(run_u32(&p), 6);
+    // A name that really is missing still says which `use` brings it in.
+    let d = err(&[
+        (
+            "main.onu",
+            "#[entry]\nfn main() -> u32 {\n return triple(2); }",
+        ),
+        ("util.onu", "pub fn triple(x: u32) -> u32 { return x * 3; }"),
+    ]);
+    assert!(d.msg.contains("not in scope"), "{}", d.to_json());
+    assert_eq!(d.line, 3);
+    assert_eq!(field(&d, "candidates"), "use pkg::util::triple;");
+    // Root items are not visible to a module that reaches the root only through another
+    // module: `x` imports `b`, `b` imports the root's `pub fn helper`, and `x` calls
+    // `helper` without importing it.
+    let d = err(&[
+        (
+            "main.onu",
+            "pub fn helper() -> u32 { return 1; }\n#[entry]\nfn main() -> u32 { return 0; }",
+        ),
+        (
+            "b.onu",
+            "use pkg::helper;\npub fn g() -> u32 { return helper(); }",
+        ),
+        (
+            "x.onu",
+            "use pkg::b;\npub fn f() -> u32 {\n return b::g() + helper(); }",
+        ),
+    ]);
+    assert!(d.msg.contains("not in scope"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("x.onu", 3));
+}
