@@ -1,0 +1,59 @@
+// cases: 0 | 1 | 2 | 3 | 4
+// RFC-0006 4.9 boundary APIs (no_heap): UTF-16 <-> UTF-8 round trip of 한글 and a non-BMP
+// character, a lone surrogate, a full destination, and Modified UTF-8 (C0 80, surrogate pairs).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[cap(no_heap)]
+fn report(r: Result<u32, TranscodeError>) -> u32 {
+    match r {
+        Ok(n) => { return n; }
+        Err(e) => {
+            match e.kind {
+                TranscodeErrorKind::Invalid => { return 1000 + e.at; }
+                TranscodeErrorKind::DstFull => { return 2000 + e.at; }
+            }
+        }
+    }
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    let k = input(0);
+    var u = [0u16; 5];
+    u[0] = 0xD55Cu16; u[1] = 0xAE00u16; u[2] = 0xD83Du16; u[3] = 0xDE00u16; u[4] = 0x41u16;
+    if k == 1 { u[3] = 0x41u16; }
+    var b = [0u8; 15];
+    var n = 15u32;
+    if k == 2 { n = 7; }
+    let r = text::utf16_to_utf8(&u, &mut b[0..n]);
+    let m = report(r);
+    output(m);
+    if m < 16 {
+        match text::from_utf8(&b[0..m]) {
+            Ok(t) => {
+                output(t.count_scalars());
+                if t == "한글😀A" { output(1); }
+                var back = [0u16; 5];
+                let w = report(text::utf8_to_utf16(t, &mut back));
+                output(w);
+                var i = 0u32;
+                var same = 1u32;
+                while i < 5 { if back[i] != u[i] { same = 0; } i = i + 1; }
+                output(same);
+            }
+            Err(_) => { output(9); }
+        }
+    }
+    var j = [0u8; 9];
+    j[0] = 0x61u8; j[1] = 0xC0u8; j[2] = 0x80u8;
+    j[3] = 0xEDu8; j[4] = 0xA0u8; j[5] = 0xBDu8; j[6] = 0xEDu8; j[7] = 0xB8u8; j[8] = 0x80u8;
+    if k == 3 { j[6] = 0x41u8; }
+    var d = [0u8; 9];
+    var cap = 9u32;
+    if k == 4 { cap = 3; }
+    let mr = text::from_mutf8(&j, &mut d[0..cap]);
+    output(report(mr));
+    output(d[1] as u32);
+}

@@ -96,6 +96,9 @@ pub struct Global {
     pub name: String,
     pub ty: Ty,
     pub init: Lit,
+    /// `rodata @g: [u8; N] = b"…"`: read-only static bytes (RFC-0006 text literals). When set,
+    /// `ty` is `[u8; N]` with `N` = the byte count, `init` is unused and stores are errors.
+    pub bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -131,7 +131,8 @@ pub struct Image {
     /// ELF32 file for `qemu-system-arm -M mps2-an385 -kernel`.
     pub elf: Vec<u8>,
     /// Address (without the Thumb bit) of every function (`@name`) and of
-    /// the runtime routines (`reset`, `fault`, `systick`, ...).
+    /// the runtime routines (`reset`, `fault`, `systick`, ...); also the
+    /// flash address of every `rodata` global.
     pub symbols: Vec<(String, u32)>,
     /// End address (exclusive, literal pools included) of every function.
     pub ends: Vec<(String, u32)>,
@@ -2318,7 +2319,7 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
     // RAM image: runtime state, then globals.
     let mut init = vec![0u8; STATE_SIZE as usize];
     let mut globals = HashMap::new();
-    for g in &m.globals {
+    for g in m.globals.iter().filter(|g| g.bytes.is_none()) {
         no_float(&g.ty).map_err(|e| cg(0, "", format!("global `{}`: {e}", g.name)))?;
         let at = (init.len() as u32).next_multiple_of(align(&g.ty).max(4));
         init.resize((at + size(&g.ty)) as usize, 0);
@@ -2369,8 +2370,21 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         input_at,
     };
     // The RAM image comes first, so its flash address is known: right after the vector table.
+    // Read-only data (`rodata`, RFC-0006 text literals) follows it and stays in flash: the reset
+    // handler copies only the RAM image.
     let code_at = elf::FLASH_BASE + 4 * (16 + IRQS);
     e.a.data(&init);
+    let (mut rodata, mut rodata_at) = (Vec::new(), Vec::new());
+    for g in &m.globals {
+        if let Some(bs) = &g.bytes {
+            let at = code_at + init.len() as u32 + rodata.len() as u32;
+            e.globals.insert(g.name.as_str(), at);
+            rodata_at.push((g.name.clone(), at));
+            rodata.extend_from_slice(bs);
+        }
+    }
+    rodata.resize(rodata.len().next_multiple_of(4), 0);
+    e.a.data(&rodata);
     e.emit_reset(entry, init.len() as u32, code_at)?;
     e.emit_runtime();
 
@@ -2433,6 +2447,7 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
     let symbols = fn_labels
         .into_iter()
         .filter_map(|(n, l)| code.offset(l).map(|o| (n, code_at + o)))
+        .chain(rodata_at)
         .collect();
     let ends = ends
         .into_iter()

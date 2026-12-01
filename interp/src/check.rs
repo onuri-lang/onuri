@@ -417,6 +417,19 @@ fn verify_err(f: &Func, line: usize, msg: impl Into<String>) -> Diag {
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
     let mut errs = Vec::new();
     for g in &m.globals {
+        let u8t = Ty::Int {
+            signed: false,
+            bits: 8,
+        };
+        if let Some(bs) = &g.bytes
+            && g.ty != Ty::Array(Box::new(u8t), bs.len() as u64)
+        {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("rodata {}: the type must be [u8; {}]", g.name, bs.len()),
+            ));
+        }
         if !g.ty.sized() {
             errs.push(Diag::new(
                 "verify",

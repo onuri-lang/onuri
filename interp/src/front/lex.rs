@@ -12,6 +12,8 @@ pub enum Tok {
     Float(f64, f32, Option<String>),
     /// `b"…"` with `\r \n \t \\ \" \xNN` escapes
     Bytes(Vec<u8>),
+    /// `"…"`: a text literal (RFC-0006 section 4.2), always valid UTF-8
+    Str(String),
     Punct(&'static str),
     /// `'outer`: a loop label (RFC-0009)
     Label(String),
@@ -32,26 +34,89 @@ const PUNCTS: &[&str] = &[
     ",", ";", ":", ".", "?",
 ];
 
-/// Cut a `// comment`, but not a `//` inside a byte string.
+/// Cut a `// comment`, but not a `//` inside a byte string or text literal.
 fn strip_comment(raw: &str) -> &str {
     let b = raw.as_bytes();
-    let (mut i, mut in_bytes) = (0, false);
+    let (mut i, mut in_str) = (0, false);
     while i < b.len() {
-        if in_bytes {
+        if in_str {
             match b[i] {
                 b'\\' => i += 1,
-                b'"' => in_bytes = false,
+                b'"' => in_str = false,
                 _ => {}
             }
-        } else if b[i..].starts_with(b"b\"") {
-            in_bytes = true;
-            i += 1;
+        } else if b[i] == b'"' {
+            in_str = true;
         } else if b[i..].starts_with(b"//") {
             return &raw[..i];
         }
         i += 1;
     }
     raw
+}
+
+/// A text literal starting after its `"` at byte `p` of `text`: the text and the byte after the
+/// closing `"`. Escapes (RFC-0006 section 4.2): `\n \r \t \\ \" \0`, `\u{…}` (a scalar value, no
+/// surrogates) and `\xNN` up to `\x7F`, so no escape can make the text invalid UTF-8.
+fn text_lit(text: &str, mut p: usize, line: usize) -> Result<(String, usize), Diag> {
+    let bad = |m: &str| Diag::new("parse", line, m.to_string());
+    let mut out = String::new();
+    loop {
+        let Some(ch) = text[p..].chars().next() else {
+            return Err(bad("unterminated text literal"));
+        };
+        p += ch.len_utf8();
+        match ch {
+            '"' => return Ok((out, p)),
+            '\\' => {
+                let Some(e) = text[p..].chars().next() else {
+                    return Err(bad("unterminated text literal"));
+                };
+                p += e.len_utf8();
+                out.push(match e {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '\\' => '\\',
+                    '"' => '"',
+                    '0' => '\0',
+                    'x' => {
+                        let v = text
+                            .get(p..p + 2)
+                            .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
+                            .and_then(|h| u8::from_str_radix(h, 16).ok())
+                            .ok_or_else(|| bad("bad `\\x` escape"))?;
+                        p += 2;
+                        if v > 0x7F {
+                            return Err(bad(
+                                "`\\x` in a text literal goes up to `\\x7F`; write other characters with `\\u{…}`",
+                            ));
+                        }
+                        v as char
+                    }
+                    'u' => {
+                        let body = text[p..]
+                            .strip_prefix('{')
+                            .and_then(|r| r.split_once('}'))
+                            .map(|(h, _)| h)
+                            .filter(|h| {
+                                (1..=6).contains(&h.len()) && h.bytes().all(|c| c.is_ascii_hexdigit())
+                            })
+                            .ok_or_else(|| bad("bad `\\u{…}` escape"))?;
+                        p += body.len() + 2;
+                        u32::from_str_radix(body, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or_else(|| {
+                                bad("`\\u{…}` must be a Unicode scalar value (no surrogates, at most 10FFFF)")
+                            })?
+                    }
+                    _ => return Err(bad("unknown escape in text literal")),
+                });
+            }
+            c => out.push(c),
+        }
+    }
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
@@ -121,6 +186,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                 }
                 out.push(Token {
                     tok: Tok::Label(text[start..p].to_string()),
+                    line,
+                });
+            } else if c == '"' {
+                let (t, end) = text_lit(text, p + 1, line)?;
+                p = end;
+                out.push(Token {
+                    tok: Tok::Str(t),
                     line,
                 });
             } else if c.is_ascii_alphabetic() || c == '_' {

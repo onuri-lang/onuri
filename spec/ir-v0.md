@@ -34,7 +34,10 @@ block    := ^label "(" block_params ")" ":" inst* terminator
 ```
 extern fn @name(T, T) -> T          ; host-provided function; may carry cap(...)
 global @name: T = <literal>         ; one static cell; an array global starts with every element = literal
+rodata @name: [u8; N] = b"…"        ; read-only static bytes (RFC-0006 text literals)
 ```
+
+`rodata` holds exactly `N` bytes, written in the text format as printable ASCII other than `" \ ; [ ]`, and any byte as `\xNN`. `global.addr` gives its address like any global. A store into it is a runtime error in the interpreter. The frontend emits one `rodata` per distinct text literal (`@str.0`, `@str.1`, …), so identical literals are merged. cg-thumb keeps it in flash next to the RAM image, which the reset handler copies; rodata is never copied to RAM (E1, embedded condition of RFC-0006). cg-x64 puts it in the data segment, where a stray native store is not caught yet.
 
 ### Example
 
@@ -148,7 +151,7 @@ The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`
 
 ## 8. Verifier
 
-Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 backend): `stack.alloc` only in the entry block; conversion widths (section 4); `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`; an integer `elem.addr` index; every value and global has a type whose size (including the types it points to) fits in 64 bits. A verifier error is always a bug in whoever produced the IR.
+Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 backend): `stack.alloc` only in the entry block; conversion widths (section 4); `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`; an integer `elem.addr` index; a `rodata` type of `[u8; N]` with `N` its byte count; every value and global has a type whose size (including the types it points to) fits in 64 bits. A verifier error is always a bug in whoever produced the IR.
 
 ## 9. Versioning
 

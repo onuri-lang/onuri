@@ -560,6 +560,12 @@ impl<'m> Cg<'m> {
             let mut elems = Vec::new();
             flat(&g.ty, &mut elems);
             let mut bytes = Vec::new();
+            // ponytail: rodata sits in the writable data segment, so a stray native store is not
+            // caught (the interpreter rejects it); map a read-only segment if that ever matters.
+            if let Some(bs) = &g.bytes {
+                elems.clear();
+                bytes.clone_from(bs);
+            }
             for e in elems {
                 let v = lit_bits(e, g.init)
                     .filter(|_| scalar(e))

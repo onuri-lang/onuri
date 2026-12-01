@@ -25,5 +25,39 @@ pub fn compile(src: &str) -> Result<Module, Diag> {
 
 /// Lex, parse and lower one source file under the given candidate's rules.
 pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
-    lower::lower(&parse::parse(lex::lex(src)?)?, cand)
+    let toks = lex::lex(src)?;
+    let uses_text = cand == Candidate::A
+        && toks.iter().any(|t| match &t.tok {
+            lex::Tok::Str(_) => true,
+            lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
+            _ => false,
+        });
+    let mut items = parse::parse(toks)?;
+    if uses_text {
+        items.extend(text_library());
+    }
+    lower::lower(&items, cand)
+}
+
+/// Names that mean a program uses text (RFC-0006), so the text library is linked in.
+const TEXT_NAMES: &[&str] = &[
+    "str",
+    "text",
+    "CStr",
+    "Utf8Error",
+    "TranscodeError",
+    "TranscodeErrorKind",
+    "CStrError",
+];
+
+/// The RFC-0006 text library (`text.onu`, v0 source), with each function renamed `text.f`.
+fn text_library() -> Vec<parse::Item> {
+    let mut items = parse::parse(lex::lex(include_str!("text.onu")).expect("text.onu lexes"))
+        .expect("text.onu parses");
+    for it in &mut items {
+        if let parse::Item::Fn(f) = it {
+            f.name = format!("text.{}", f.name);
+        }
+    }
+    items
 }

@@ -174,7 +174,7 @@ Implemented in `interp/src/front` (tests: `interp/tests/iteration.rs`):
 - Elision (4.4): both guaranteed forms emit no `bounds.check`, checked with the interpreter's counter; seeded programs run with elision and with every elided check forced back in (a test-only switch) give the same results.
 - `for &mut` in a kernel is rejected (4.5).
 
-Not yet: `Vec`/`FixedVec`, `Map`, `as_bytes()` and `chars()` rows of 4.2 (they arrive with RFC-0006/0007), the per-iterator capability tests, the fuzzed server L1 corpus run (L1 has no `for` yet), and the static G3 check. Open items of section 8 stay open.
+Text (with RFC-0006): `for b in s.as_bytes()` and `for c in s.chars()`; `chars()` steps one scalar value at a time and binds it as a `u32` until the `char` type exists; a bare `&str` is `not_iterable`. Not yet: `Vec`/`FixedVec`, `Map` (RFC-0007), the per-iterator capability tests, the fuzzed server L1 corpus run (L1 has no `for` yet), and the static G3 check. Open items of section 8 stay open.
 
 ## 10. References
 
