@@ -1,6 +1,6 @@
 # RFC-0005: Error handling
 
-- **Status:** Draft
+- **Status:** Proposed: no veto, recommendation P1 + C3 + K1 with conditions; awaiting Lumina's decision (round 1 debate, section 8)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory
 - **Depends on:** RFC-0001 (memory model, candidate A by ADR-0003), RFC-0004 (`struct`, `enum`, `Option`/`Result`, `match`)
@@ -60,7 +60,7 @@ fn next_token(src: &[u8], at: u32) -> Result<Token, LexError> { … }
 - `e?` requires `e: Result<T, E1>` in a function returning `Result<U, E2>`.
 - On `Ok(v)` the expression is `v`.
 - On `Err(x)` the function returns `Err(conv(x))` (section 4.3). Every live owned value is dropped exactly as for `return` (RFC-0001 4.1, syntax-v0 section 3 "Drops").
-- `?` in a function that does not return `Result` is an error. `?` on `Option` is deferred (open question 1).
+- `?` in a function that does not return `Result` is an error. `?` on `Option` is deferred (section 9, item 3).
 
 Lowering: tag test, `cond_br`, and on the error branch the same drop sequence and `ret` as an explicit `return`. **No new IR instruction.**
 
@@ -105,7 +105,7 @@ How: the frontend already tracks every `resource` value to its single drop point
 
 Methods that consume without inspection (`unwrap`, `expect`) count as consuming: they panic on `Err`, so the error is not silent.
 
-The ADR-0003 S4 conformance test becomes: `fn f() -> Result<u32, IoError>`; `f();` must fail with `unused_result`; `let _ = f();`, `f()?` and `match f() { … }` must compile.
+The ADR-0003 S4 conformance test becomes: `fn f() -> Result<u32, IoError>`; `f();` must fail with `unused_result`; `let _ = f();`, `f()?` and `match f() { … }` must compile. The same cases are repeated inside a C-ABI callback (Android).
 
 The structured error follows the IR checker's format:
 
@@ -113,7 +113,7 @@ The structured error follows the IR checker's format:
 {"error": "unused_result", "type": "Result<u32, IoError>", "at": "lex.onu:41:5", "fix": "use `?`, `match`, or `let _ =`"}
 ```
 
-**Fallible externs.** An `extern fn` returns IR scalars and cannot return `Result`. The standard library wraps each host call (`host.net`, files) in a function that returns `Result`; code reaches I/O through those wrappers. Whether a raw `extern fn` may carry `#[must_use]` is open question 2.
+**Fallible externs.** An `extern fn` returns IR scalars and cannot return `Result`. The standard library wraps each host call (`host.net`, files) in a function that returns `Result`. Safe code cannot ignore a raw fallible I/O result: either it cannot call the raw extern at all, or the extern is must-use (S4; which of the two is section 9, item 1).
 
 ### 4.5 Panics
 
@@ -150,9 +150,29 @@ Nothing in sections 4.1–4.5 needs the heap:
 
 A compiler reports many errors per run. That is library code, not language: the lexer returns `Result<Token, LexError>`, and the driver pushes each `Err` into a `Vec<Diagnostic>` (RFC-0007) and resynchronizes. Pushing is a consumption, so S4 holds. A `no_heap` tool collects into a `FixedVec<Diagnostic, N>` instead.
 
+### 4.8 Decisions from round 1
+
+Every reviewer accepted these conditions (section 8); they are part of the proposal.
+
+**Exit paths.**
+- `Err` returned from a hosted `main` exits with a non-zero code. `Err` returned from a `no_heap` `#[entry]` takes the panic path.
+- Cancellation and timeouts are reported as `Result` values, never as panics (RFC-0003).
+
+**Traps and panics.**
+- IR `trap` carries a static code (an index to message and location). Backends and the interpreter report it uniformly (section 5).
+- `panic=halt` has a mode with no message text at all: only the trap code is kept, so no message bytes reach the image (E1).
+- The panic hook is `no_heap`, cannot panic, and is counted in the E3 stack bound.
+- On Android, `panic=abort` writes the message and location to logcat.
+- Under `gpu`, panic data (code, location) lives in a typed device address space, and each backend documents how `trap` lowers. Where a backend has no trap (SPIR-V), its fallback is visible in source and in the trace.
+
+**Conformance and litmus.**
+- E9: a conformance test checks that an image contains no unwind tables or landing pads.
+- Server L1 answers every malformed request with 400 and never traps. It uses only the checked forms (`get`, `try_*`), never `unwrap` or a trapping index on input data.
+- A `gpu` conformance suite rejects every construct that RFC-0003, 0005, 0006 and 0007 exclude under `gpu` (shared with those RFCs).
+
 ## 5. What this RFC adds to the IR
 
-Nothing. `?` and conversion are frontend lowering to `switch`/`cond_br`, enum construction, drops and `ret`. Panic is `trap`. Open question 4 asks whether `trap` should carry a code.
+One operand. `?` and conversion are frontend lowering to `switch`/`cond_br`, enum construction, drops and `ret`. Panic is `trap`, which gains a static code operand (section 4.8). That is an IR change through the core lane.
 
 ## 6. Alternatives rejected
 
@@ -171,16 +191,29 @@ Nothing. `?` and conversion are frontend lowering to `switch`/`cond_br`, enum co
 | S5, A4 | `?` runs the same drops as `return` |
 | A1 | nothing unwinds across C ABI |
 
-## 8. Open questions
+## 8. Debate record (round 1, 2026-12-01)
 
-1. **`?` on `Option`.** Allow it in functions returning `Option`? Mixing `Option` and `Result` under `?` should stay an error.
-2. **`#[must_use]` beyond `Result`.** On user types and raw `extern fn`? Should `Option` be must-use? (Recommended: no; absence is not an error.)
-3. **`main` returning `Result`.** Map `Err` to the exit code under `panic=abort` hosts? What does a `no_heap` `#[entry]` do with it?
-4. **Trap code.** Give IR `trap` an optional static operand (message and location index) so backends and the interpreter can report it uniformly? This would be an IR change through the core lane.
-5. **Panic hook.** Syntax and capability of the hook that `panic=halt` calls (it must itself be `no_heap` and must not panic).
-6. **Error context without allocation.** A pattern for adding "while parsing item X" context without strings, e.g. a span stack in the error enum.
+| Domain | Verdict | Recommendation | Main conditions |
+|---|---|---|---|
+| Server | no veto | agrees (P1, C3, K1) | raw I/O externs cannot be ignored (wrappers or must-use); server L1 answers 400 and never traps; `Err` from `main` = non-zero exit; `trap` carries a code; cancellation and timeouts are `Result` |
+| Embedded | no veto | agrees | message-free `panic=halt` mode; panic hook `no_heap`, non-panicking, in the E3 bound; E9 test for no unwind tables; `Err` from `#[entry]` = panic path |
+| Android | no veto | agrees | `panic=abort` writes to logcat; S4 test inside a C-ABI callback |
+| AI/GPU | no veto | agrees | per-backend `trap` lowering, SPIR-V fallback visible; panic data in a typed address space; host/device `Result` layout fixed or forbidden in kernel signatures; per-module wrapping overflow in kernels; `gpu` conformance suite |
 
-## 9. References
+**Moderator summary.** All four domains accept the recommendation with no veto. The conditions refine it without contradicting each other; the ones that need no further choice are now section 4.8. Those that need a choice are in section 9: chiefly how raw externs are kept from being ignored, the shape of the trap code, and the GPU host/device layout and overflow questions. None blocks accepting P1 + C3 + K1.
+
+## 9. Open for decision
+
+1. **Raw fallible externs (S4).** Either safe code cannot call a raw I/O extern at all (only the standard-library wrappers), or the extern carries `#[must_use]`. Server accepts either.
+2. **`#[must_use]` beyond `Result`.** On user types? Should `Option` be must-use? (Recommended: no; absence is not an error.)
+3. **`?` on `Option`.** Allow it in functions returning `Option`? Mixing `Option` and `Result` under `?` should stay an error.
+4. **Trap code shape.** Width of the operand, and whether the message table is per module or per image (affects merging under the message-free `panic=halt` mode).
+5. **Panic hook syntax.** Its properties are fixed (section 4.8); its spelling is not.
+6. **`Result` across host and device (GPU).** A fixed, documented layout, or forbidden in kernel signatures.
+7. **Wrapping overflow per kernel module (GPU).** Kernels may choose wrapping arithmetic per module instead of trapping (E6 default). Decide here or in the GPU RFC.
+8. **Error context without allocation.** A pattern for adding "while parsing item X" context without strings, e.g. a span stack in the error enum.
+
+## 10. References
 
 - `domains/server/VALUES.md` S4, S5 · `domains/embedded/VALUES.md` E1–E5, E9 · `domains/ai-gpu/VALUES.md` G1 · `domains/android/VALUES.md` A1, A4, A6
 - RFC-0001 sections 4 and 8 · ADR-0003 (server condition on S4) · ADR-0004 (core track, compiler litmus) · RFC-0004 · RFC-0007
