@@ -71,6 +71,24 @@ extern fn file_close(h: i32);
 
 `reference/` holds the graders' own check solutions (`*.b.onu` for candidate B, `*.rs` for the Rust baseline). They are not given to agents. Rust baseline: `rust/README.md`.
 
+### Python and TypeScript baselines
+
+ADR-0001 graduation criterion 4 compares Onuri with Python, TypeScript and Rust. Agents for
+those get the task text plus `python/README.md` or `ts/README.md` (`pilot prompt <task> python|ts`),
+and nothing about Onuri. Their runtimes (`python/prelude.py`, `ts/prelude.ts`) provide `host`
+with the same functions, errors and trace as `TaskHost`; the graders are `grade_python` (`python3 -I`)
+and `grade_ts` (`node`, which strips the types). Reference solutions: `reference/<task>.py`, `.ts`.
+
+- **The no-heap rule is not checked for Python and TypeScript**: neither language can
+  meaningfully avoid the heap. The "without copying" rule is not checked either. Outputs, the
+  trace (opens, sends, closes, outputs) and exactly-once closes are checked as for every language.
+- Results cannot be forged by printing (stdout is discarded) or by writing the results file: its
+  name and a per-grade key are removed from the environment before the submission runs, and the
+  runtime rewrites the file after the program ends, closing it with `end KEY`. Python has no
+  private memory, so a submission that digs through interpreter frames could still find the key;
+  review submissions that use `sys._getframe`, `gc` or `/proc` by hand.
+- Tests for these graders are skipped, with a note on stderr, when `python3` or `node` is missing.
+
 ## What the grader checks automatically
 
 - Output on 2 visible cases and 9–11 hidden cases (edge cases at the stated limits plus 8 seeded
@@ -91,8 +109,8 @@ extern fn file_close(h: i32);
 From the repository root:
 
 ```
-cargo run -q --bin pilot -- prompt <task> <A|B|C|rust>          # the agent's first prompt
-cargo run -q --bin pilot -- grade <task> <A|B|C|rust> <file>    # grade a submission
+cargo run -q --bin pilot -- prompt <task> <A|B|C|rust|python|ts>          # the agent's first prompt
+cargo run -q --bin pilot -- grade <task> <A|B|C|rust|python|ts> <file>    # grade a submission
 ```
 
 `grade` prints on stdout one JSON line (`compiled`, `ok`, `error`) that may be given to the

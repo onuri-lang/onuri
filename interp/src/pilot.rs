@@ -417,17 +417,13 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
 /// The runtime module compiled with a Rust submission (pilot/rust/).
 const RUST_PRELUDE: &str = include_str!("../../pilot/rust/prelude.rs");
 
-/// Seconds one run of a Rust submission may take.
+/// Seconds one run of a submission may take.
 // ponytail: generous fixed limit. The first run of a freshly linked binary can be slow on a
 // loaded machine (macOS scans new executables), which made 10 s flaky in parallel test runs.
-const RUST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Grade a Rust submission (the reference for RFC-0001's comparison): compile it with `rustc`
-/// (`$RUSTC`, default `rustc`) together with the pilot runtime, then run every case. Heap use is
-/// counted by an allocator; copies are not detected (review `checksum` by hand).
-pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
-    use std::process::{Command, Stdio};
-    let cs = cases(task, hidden);
+/// A fresh temp dir for one graded submission.
+fn temp_dir() -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "onuri-pilot-{}-{}",
@@ -436,6 +432,16 @@ pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+/// Grade a Rust submission (the reference for RFC-0001's comparison): compile it with `rustc`
+/// (`$RUSTC`, default `rustc`) together with the pilot runtime, then run every case. Heap use is
+/// counted by an allocator; copies are not detected (review `checksum` by hand).
+pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
+    use std::process::{Command, Stdio};
+    let cs = cases(task, hidden);
+    let dir = temp_dir();
     // `#![no_main]` goes on the first line so compiler messages and panics keep the
     // submission's line numbers; the runtime's C `main` calls the submission's `main`.
     std::fs::write(dir.join("main.rs"), {
@@ -469,25 +475,121 @@ pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
         let _ = std::fs::remove_dir_all(&dir);
         return not_compiled(cs.len(), String::from_utf8_lossy(&out.stderr).into_owned());
     }
+    let main = dir.join("main");
+    run_cases(task, &cs, &dir, None, || Command::new(&main))
+}
+
+/// The runtimes for Python and TypeScript submissions (pilot/python/, pilot/ts/).
+const PYTHON_PRELUDE: &str = include_str!("../../pilot/python/prelude.py");
+const TS_PRELUDE: &str = include_str!("../../pilot/ts/prelude.ts");
+
+/// Strips the types from `main.ts` into `main.check.mjs`, which `node --check` then parses.
+const TS_STRIP: &str = "const fs = require('fs'); fs.writeFileSync('main.check.mjs', \
+    require('node:module').stripTypeScriptTypes(fs.readFileSync('main.ts', 'utf8')));";
+
+/// Run `cmd` in `dir` with stdin closed; its stderr if it failed.
+fn check_step(dir: &std::path::Path, cmd: &str, args: &[&str]) -> Result<(), String> {
+    let out = std::process::Command::new(cmd)
+        .current_dir(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run `{cmd}`: {e}"));
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// Grade a Python submission (run with `python3 -I`; Python 3.9 or later). A syntax error counts
+/// as not compiled. The heap and copy rules are not checked: Python cannot avoid the heap.
+pub fn grade_python(task: &str, src: &str, hidden: bool) -> Grade {
+    let cs = cases(task, hidden);
+    let dir = temp_dir();
+    std::fs::write(dir.join("main.py"), src).expect("write submission");
+    std::fs::write(dir.join("pilot_rt.py"), PYTHON_PRELUDE).expect("write runtime");
+    let check = "compile(open('main.py', 'rb').read(), 'main.py', 'exec')";
+    if let Err(e) = check_step(&dir, "python3", &["-I", "-c", check]) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return not_compiled(cs.len(), e);
+    }
+    run_cases(task, &cs, &dir, Some(&key()), || {
+        let mut c = std::process::Command::new("python3");
+        c.args(["-I", "pilot_rt.py"]);
+        c
+    })
+}
+
+/// Grade a TypeScript submission (an ES module run by `node`, v22.18 or later, which strips the
+/// types; no type checking). A syntax error, or TypeScript syntax that cannot just be stripped
+/// (`enum`, `namespace`, parameter properties), counts as not compiled. The heap and copy rules
+/// are not checked: JavaScript cannot avoid the heap.
+pub fn grade_ts(task: &str, src: &str, hidden: bool) -> Grade {
+    let cs = cases(task, hidden);
+    let dir = temp_dir();
+    std::fs::write(dir.join("main.ts"), src).expect("write submission");
+    std::fs::write(dir.join("pilot_rt.ts"), TS_PRELUDE).expect("write runtime");
+    std::fs::write(dir.join("package.json"), "{\"type\": \"module\"}\n").expect("package.json");
+    let checked = check_step(&dir, "node", &["--no-warnings", "-e", TS_STRIP])
+        .and_then(|()| check_step(&dir, "node", &["--check", "main.check.mjs"]));
+    if let Err(e) = checked {
+        let _ = std::fs::remove_dir_all(&dir);
+        return not_compiled(cs.len(), e);
+    }
+    run_cases(task, &cs, &dir, Some(&key()), || {
+        let mut c = std::process::Command::new("node");
+        c.args(["--no-warnings", "pilot_rt.ts"]);
+        c
+    })
+}
+
+/// A fresh secret for the results file's last line, so a submission cannot write a complete
+/// results file itself.
+fn key() -> String {
+    use std::hash::BuildHasher;
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let h = std::collections::hash_map::RandomState::new();
+    format!("{:016x}{:016x}", h.hash_one(t), h.hash_one(!t))
+}
+
+/// Run every case of a built submission: `cmd()` with the input as arguments, in `dir`, the
+/// results file named by `PILOT_OUT` (and the runtime's key in `PILOT_KEY`). The results must
+/// end with `end` (`end KEY` when there is a key), which the runtime writes only after the
+/// program finished. Removes `dir`.
+fn run_cases(
+    task: &str,
+    cs: &[Vec<u32>],
+    dir: &std::path::Path,
+    key: Option<&str>,
+    cmd: impl Fn() -> std::process::Command,
+) -> Grade {
+    use std::process::Stdio;
     let (results, errors) = (dir.join("results"), dir.join("stderr"));
-    let g = tally(task, &cs, |input| {
+    let end = key.map_or("end\n".to_string(), |k| format!("end {k}\n"));
+    let g = tally(task, cs, |input| {
         let _ = std::fs::remove_file(&results);
         // Output goes to files, never pipes, so a chatty program cannot block on a full pipe.
         let err = std::fs::File::create(&errors).map_err(|e| e.to_string())?;
-        let mut child = Command::new(dir.join("main"))
+        let mut c = cmd();
+        c.current_dir(dir)
             .args(input.iter().map(u32::to_string))
             .env("PILOT_OUT", &results)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(err)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .stderr(err);
+        if let Some(k) = key {
+            c.env("PILOT_KEY", k);
+        }
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
         let start = std::time::Instant::now();
         let status = loop {
             if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
                 break s;
             }
-            if start.elapsed() > RUST_TIMEOUT {
+            if start.elapsed() > RUN_TIMEOUT {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("timed out".into());
@@ -502,13 +604,16 @@ pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
                 .unwrap_or("crashed")
                 .to_string());
         }
-        // The runtime ends the file with `end` only after `main` returned.
-        match std::fs::read_to_string(&results) {
-            Ok(r) if r.ends_with("\nend\n") => parse_rust_run(&r),
+        // The Rust runtime always writes a `heap` line before `end`.
+        let text = std::fs::read_to_string(&results).unwrap_or_default();
+        match text.strip_suffix(&end) {
+            Some(body) if body.ends_with('\n') || (key.is_some() && body.is_empty()) => {
+                parse_rust_run(body)
+            }
             _ => Err("the program exited before `main` returned".into()),
         }
     });
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir);
     g
 }
 
@@ -544,6 +649,8 @@ fn parse_rust_run(text: &str) -> Result<Run, String> {
 pub enum Lang {
     Onuri(Candidate),
     Rust,
+    Python,
+    Ts,
 }
 
 impl Lang {
@@ -553,6 +660,8 @@ impl Lang {
             "B" | "b" => Lang::Onuri(Candidate::B),
             "C" | "c" => Lang::Onuri(Candidate::C),
             "rust" => Lang::Rust,
+            "python" => Lang::Python,
+            "ts" => Lang::Ts,
             _ => return None,
         })
     }
@@ -563,6 +672,8 @@ pub fn grade_lang(task: &str, lang: Lang, src: &str) -> Grade {
     match lang {
         Lang::Onuri(c) => grade(task, c, src, true),
         Lang::Rust => grade_rust(task, src, true),
+        Lang::Python => grade_python(task, src, true),
+        Lang::Ts => grade_ts(task, src, true),
     }
 }
 
@@ -570,9 +681,15 @@ pub fn grade_lang(task: &str, lang: Lang, src: &str) -> Grade {
 /// files under the repository root `root`: the language material, then the task text.
 pub fn prompt(task: &str, lang: Lang, root: &std::path::Path) -> std::io::Result<String> {
     let read = |p: &str| std::fs::read_to_string(root.join(p));
+    let notes_file = match lang {
+        Lang::Rust => "pilot/rust/README.md",
+        Lang::Python => "pilot/python/README.md",
+        Lang::Ts => "pilot/ts/README.md",
+        Lang::Onuri(_) => "",
+    };
     let material = match lang {
-        Lang::Rust => {
-            let notes = read("pilot/rust/README.md")?;
+        Lang::Rust | Lang::Python | Lang::Ts => {
+            let notes = read(notes_file)?;
             let start = notes
                 .find("## Notes given to the agent")
                 .expect("notes section");
