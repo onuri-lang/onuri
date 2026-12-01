@@ -338,10 +338,11 @@ fn operands(op: &Op) -> Vec<&str> {
 fn frame(f: &Func) -> u64 {
     insts(f)
         .map(|i| match &i.op {
-            Op::StackAlloc(t) => t.size(),
+            // Verified to have a size.
+            Op::StackAlloc(t) => t.size().unwrap_or(u64::MAX),
             _ => 0,
         })
-        .sum()
+        .fold(0, u64::saturating_add)
 }
 
 fn stack_bound<'a>(
@@ -382,7 +383,11 @@ fn stack_bound<'a>(
         // `bound(N)`: at most N active frames of each function in the cycle. The path already
         // counts each frame once, so add N-1 more rounds of the cycle.
         // ponytail: whole-cycle frame times depth; tighten per call site if bounds get too loose.
-        return Ok(funcs.iter().map(|g| frame(g)).sum::<u64>() * (depth.max(1) as u64 - 1));
+        return Ok(funcs
+            .iter()
+            .map(|g| frame(g))
+            .fold(0, u64::saturating_add)
+            .saturating_mul(depth.max(1) as u64 - 1));
     }
     path.push(&f.name);
     let mut deepest = 0;
@@ -392,7 +397,7 @@ fn stack_bound<'a>(
         }
     }
     path.pop();
-    let b = frame(f) + deepest;
+    let b = frame(f).saturating_add(deepest);
     memo.insert(&f.name, b);
     Ok(b)
 }
@@ -405,8 +410,28 @@ fn verify_err(f: &Func, line: usize, msg: impl Into<String>) -> Diag {
 /// Run by `check`, `Machine::new` and the backends before anything executes.
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
     let mut errs = Vec::new();
+    for g in &m.globals {
+        if !g.ty.sized() {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("global {}: the type's size overflows 64 bits", g.name),
+            ));
+        }
+    }
     for f in &m.fns {
         let ty = value_types(m, f);
+        let mut names: Vec<&&str> = ty.keys().collect();
+        names.sort();
+        for v in names {
+            if !ty[*v].sized() {
+                errs.push(verify_err(
+                    f,
+                    0,
+                    format!("{v}: the type's size overflows 64 bits"),
+                ));
+            }
+        }
         for (b, bl) in f.blocks.iter().enumerate() {
             for i in &bl.insts {
                 match &i.op {

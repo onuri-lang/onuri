@@ -107,3 +107,16 @@ fn call_extern_only_to_externs() {
         "    %x = const u32 1\n    call_extern @output(%x)",
     ));
 }
+
+#[test]
+fn types_whose_size_overflows() {
+    for body in [
+        "    %p = heap.alloc [u64; 2305843009213693952]",
+        "    %p = stack.alloc [[u8; 4294967296]; 4294967296]",
+    ] {
+        rejects(&main_fn(body), "size overflows 64 bits");
+    }
+    // Representable, however large: a run-time allocation failure, not a verify error.
+    accepts(&main_fn("    %p = heap.alloc [u8; 1152921504606846976]"));
+    accepts(&main_fn("    %p = heap.alloc [u64; 2305843009213693951]"));
+}

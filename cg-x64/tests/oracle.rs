@@ -195,6 +195,8 @@ fn oracle_programs_cover_every_supported_instruction() {
         "CopyBytes",
         "GlobalAddr",
         "StackAlloc",
+        "HeapAlloc",
+        "HeapFree",
         "Load",
         "Store",
         "AtomicLoad",
@@ -241,8 +243,23 @@ fn rejects_unsupported_programs() {
     let wrap = |body: &str| {
         format!("onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}\n")
     };
-    rejects(&wrap("    %p = heap.alloc u32"), "heap");
-    rejects(&wrap("    %p = stack.alloc u32\n    heap.free %p"), "heap");
+    rejects(
+        &wrap("    %x = const u32 1\n    heap.free %x"),
+        "expected a pointer",
+    );
+    // Sizes that overflow u64 are verify errors; a huge representable one
+    // lowers (and traps at run time as a failed allocation).
+    rejects(
+        &wrap("    %p = heap.alloc [u64; 2305843009213693952]"),
+        "overflows",
+    );
+    rejects(
+        &wrap("    %p = stack.alloc [[u8; 4294967296]; 4294967296]"),
+        "overflows",
+    );
+    let huge =
+        onuri_interp::parse::parse(&wrap("    %p = heap.alloc [u8; 1152921504606846976]")).unwrap();
+    lower(&huge).unwrap();
     rejects(
         &wrap(
             "    %a = const u32 4\n    %p = inttoptr %a, ptr<volatile u32, private>\n    %v = volatile.load %p",
@@ -261,13 +278,26 @@ fn rejects_unsupported_programs() {
         "handler",
     );
     rejects(
-        "onuri.ir 0\nextern fn @net_accept() -> i32\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
+        "onuri.ir 0\nextern fn @ui_next_event() -> u32\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "not supported by the native runtime",
     );
     rejects(
         "onuri.ir 0\nextern fn @output(u64) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "wrong signature",
     );
+    for sig in [
+        "@net_accept() -> u32",
+        "@net_recv(i32, ptr<u32, private>, u32) -> u32",
+        "@net_emit(i32, u32) -> unit",
+        "@net_close(u32) -> unit",
+    ] {
+        rejects(
+            &format!(
+                "onuri.ir 0\nextern fn {sig}\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}\n"
+            ),
+            "wrong signature",
+        );
+    }
     rejects(
         "onuri.ir 0\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "no `entry`",
@@ -353,4 +383,140 @@ fn native_oracle() {
         failures.join("\n")
     );
     eprintln!("{runs} native runs agree with the interpreter");
+}
+
+/// Lowers IR text `body` (the entry block of `@main`, which may print with
+/// `@output`), runs it natively, optionally under a 64 MiB address-space
+/// limit, and returns (exit code, signal, stdout lines, stderr).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_native(name: &str, body: &str, limit: bool) -> (Option<i32>, Option<i32>, Vec<u32>, String) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    let src = format!(
+        "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n"
+    );
+    let m = onuri_interp::parse::parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let path = std::env::temp_dir().join(format!("cg-x64-heap-{}-{name}", std::process::id()));
+    std::fs::write(&path, lower(&m).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = if limit {
+        "ulimit -v 65536 && exec \"$0\""
+    } else {
+        "exec \"$0\""
+    };
+    let out = std::process::Command::new("sh")
+        .args(["-c", script])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let lines = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    (
+        out.status.code(),
+        out.status.signal(),
+        lines,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// 200 rounds of a 1 MiB block, with or without `heap.free`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rounds(free: &str) -> String {
+    format!(
+        "    %z = const u32 0\n    %n = const u32 200\n    %one = const u32 1\n    br ^l(%z)\n^l(%i: u32):\n    %m = lt %i, %n\n    cond_br %m, ^b(%i), ^e\n^b(%j: u32):\n    %p = heap.alloc [u8; 1048576]\n{free}    %j1 = add.wrap %j, %one\n    br ^l(%j1)\n^e:\n    ret"
+    )
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const OOM: &str = "trap: heap allocation failed";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const BAD_FREE: &str = "trap: heap.free of a pointer not live";
+
+/// Under a 64 MiB address-space limit, 200 freed 1 MiB blocks fit (they are
+/// reused) and 200 live ones fail with the allocation-failure trap
+/// (RFC-0007 F3), as does one block too big for any address space.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_heap_reuse_and_failure() {
+    let ok = run_native("free", &rounds("    heap.free %p\n"), true);
+    assert_eq!((ok.0, ok.1), (Some(0), None), "with free: {ok:?}");
+    for (name, body, limit) in [
+        ("leak", rounds(""), true),
+        (
+            "huge",
+            "    %p = heap.alloc [u8; 1152921504606846976]\n    ret".to_string(),
+            false,
+        ),
+    ] {
+        let (code, sig, _, err) = run_native(name, &body, limit);
+        assert_eq!((code, sig), (None, Some(4)), "{name}: {err}");
+        assert!(err.contains(OOM), "{name}: stderr {err:?}");
+    }
+}
+
+/// First fit skips a free block that is too small and takes a later one:
+/// the blocks come back with the values written before they were freed
+/// (native only: the interpreter rejects reading freed memory).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_heap_first_fit_reuses_blocks() {
+    // Index 2: a free block keeps its free-list link in its first 8 bytes.
+    let body = "    %z = const u32 2
+    %small = heap.alloc [u32; 4]
+    %big = heap.alloc [u32; 64]
+    %s0 = elem.addr %small, %z
+    %b0 = elem.addr %big, %z
+    %v1 = const u32 111
+    %v2 = const u32 222
+    store %s0, %v1
+    store %b0, %v2
+    heap.free %big
+    heap.free %small
+    %c = heap.alloc [u32; 64]
+    %c0 = elem.addr %c, %z
+    %w1 = load %c0
+    call_extern @output(%w1)
+    %d = heap.alloc [u32; 4]
+    %d0 = elem.addr %d, %z
+    %w2 = load %d0
+    call_extern @output(%w2)
+    ret";
+    let (code, _, out, err) = run_native("firstfit", body, false);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, vec![222, 111]);
+}
+
+/// `heap.free` traps on a double free, an interior pointer and a stack pointer.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_heap_bad_free_traps() {
+    for (name, body) in [
+        (
+            "double",
+            "    %p = heap.alloc u64\n    heap.free %p\n    heap.free %p\n    ret",
+        ),
+        (
+            "interior",
+            "    %p = heap.alloc [u64; 4]\n    %i = const u32 1\n    %q = elem.addr %p, %i\n    heap.free %q\n    ret",
+        ),
+        (
+            "stack",
+            "    %p = stack.alloc [u64; 4]\n    heap.free %p\n    ret",
+        ),
+    ] {
+        let (code, sig, _, err) = run_native(name, body, false);
+        assert_eq!((code, sig), (None, Some(4)), "{name}: {err}");
+        assert!(err.contains(BAD_FREE), "{name}: stderr {err:?}");
+    }
+    // A valid free in between still works.
+    let (code, _, _, err) = run_native(
+        "valid",
+        "    %p = heap.alloc u64\n    %q = heap.alloc u64\n    heap.free %p\n    heap.free %q\n    ret",
+        false,
+    );
+    assert_eq!(code, Some(0), "{err}");
 }

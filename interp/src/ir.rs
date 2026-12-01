@@ -31,17 +31,29 @@ pub enum Space {
 }
 
 impl Ty {
-    /// Size in bytes, used for stack bounds (E3).
-    pub fn size(&self) -> u64 {
+    /// Size in bytes, used for stack bounds (E3) and by the backends; `None` when it overflows
+    /// `u64` (the verifier rejects such types).
+    pub fn size(&self) -> Option<u64> {
         match self {
-            Ty::Int { bits, .. } => (*bits as u64) / 8,
-            Ty::Bool => 1,
-            Ty::Float { bits } => (*bits as u64) / 8,
-            Ty::Unit => 0,
-            Ty::Array(t, n) => t.size() * n,
-            Ty::Struct(_, fs) => fs.iter().map(Ty::size).sum(),
-            Ty::Ptr { .. } => 8,
+            Ty::Int { bits, .. } => Some((*bits as u64) / 8),
+            Ty::Bool => Some(1),
+            Ty::Float { bits } => Some((*bits as u64) / 8),
+            Ty::Unit => Some(0),
+            Ty::Array(t, n) => t.size()?.checked_mul(*n),
+            Ty::Struct(_, fs) => fs.iter().try_fold(0u64, |a, f| a.checked_add(f.size()?)),
+            Ty::Ptr { .. } => Some(8),
         }
+    }
+
+    /// Whether this type and every type it points to have a size.
+    pub fn sized(&self) -> bool {
+        self.size().is_some()
+            && match self {
+                Ty::Array(t, _) => t.sized(),
+                Ty::Struct(_, fs) => fs.iter().all(Ty::sized),
+                Ty::Ptr { pointee, .. } => pointee.sized(),
+                _ => true,
+            }
     }
 }
 
