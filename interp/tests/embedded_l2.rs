@@ -178,11 +178,19 @@ fn mut_borrow_of_the_shared_global_is_rejected() {
 }
 
 #[test]
-fn mut_borrow_of_the_shared_global_inside_critical_runs() {
-    // The borrow cannot outlive the `critical` block, so it is allowed there.
+fn mut_borrow_of_the_shared_global_inside_critical_compiles_but_fails_check() {
+    // The frontend allows the borrow inside `critical`: in v0 source the reference cannot
+    // outlive the block. The IR checker cannot see that, so passing the address of a shared
+    // global to a call is an E8 error (spec/ir-v0.md section 6). The program still runs.
     let src = with_push("critical { push(&mut buf, h % 8, b); }");
-    let m = compile_with(&src, Candidate::A).unwrap();
-    check(&m).unwrap();
+    let errs = e8_errors(&src);
+    assert!(
+        !errs.is_empty()
+            && errs
+                .iter()
+                .all(|e| e.contains("(E8)") && e.contains("\"global\": \"@buf\"")),
+        "{errs:?}"
+    );
     let input = bytes(500);
     let vm = run(&src, EmbeddedHost::uart(input.clone(), 40, 1, 7));
     assert_eq!(vm.host.uart_tx(), input);
@@ -237,9 +245,10 @@ fn main() { uart_start(2); loop { cnt[0] = cnt[0] +% 1; wfi(); } }");
     let errs: Vec<String> = check(&m).unwrap_err().iter().map(|d| d.to_json()).collect();
     assert!(
         !errs.is_empty()
-            && errs.iter().all(|e| e.contains("(E8)")
-                && e.contains("\"global\": \"@cnt\"")
-                && e.contains("\"fn\": \"@main\"")),
+            && errs
+                .iter()
+                .all(|e| e.contains("(E8)") && e.contains("\"global\": \"@cnt\""))
+            && errs.iter().any(|e| e.contains("\"fn\": \"@main\"")),
         "{errs:?}"
     );
 }
@@ -336,5 +345,175 @@ fn unbalanced_critical_exit_is_reported() {
             .unwrap_err()
             .msg
             .contains("critical.exit without")
+    );
+}
+
+// Escapes of a shared global's address (PR #30 re-review). Each must be an E8 error.
+
+const IR_H: &str = "onuri.ir 0
+global @g: u32 = 0
+
+handler(interrupt(1))
+fn @h() -> unit {
+^entry:
+    %p = global.addr @g
+    critical.enter
+    %v = load %p
+    %one = const u32 1
+    %w = add.wrap %v, %one
+    store %p, %w
+    critical.exit
+    ret
+}
+";
+
+fn ir_e8(name: &str, rest: &str) {
+    let m = onuri_interp::parse::parse(&format!("{IR_H}{rest}")).unwrap();
+    let errs = check(&m).expect_err(name);
+    assert!(
+        errs.iter().any(|d| d.msg.contains("(E8)")),
+        "{name}: {errs:?}"
+    );
+}
+
+#[test]
+fn returned_address_is_rejected() {
+    ir_e8(
+        "ret",
+        "
+fn @addr() -> ptr<u32, global> {
+^entry:
+    %p = global.addr @g
+    ret %p
+}
+entry
+fn @main() -> unit {
+^entry:
+    %q = call @addr()
+    %z = const u32 7
+    store %q, %z
+    ret
+}
+",
+    );
+}
+
+#[test]
+fn address_spilled_inside_critical_is_rejected() {
+    ir_e8(
+        "spill",
+        "
+entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc ptr<u32, global>
+    critical.enter
+    %p = global.addr @g
+    store %s, %p
+    critical.exit
+    %q = load %s
+    %z = const u32 7
+    store %q, %z
+    ret
+}
+",
+    );
+}
+
+#[test]
+fn address_passed_to_a_call_inside_critical_is_rejected() {
+    ir_e8(
+        "identity call",
+        "
+fn @id(%x: ptr<u32, global>) -> ptr<u32, global> {
+^entry(%x: ptr<u32, global>):
+    ret %x
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = global.addr @g
+    critical.enter
+    %q = call @id(%p)
+    critical.exit
+    %z = const u32 7
+    store %q, %z
+    ret
+}
+",
+    );
+}
+
+#[test]
+fn handler_reaching_the_global_through_a_returned_address_is_rejected() {
+    let m = onuri_interp::parse::parse(
+        "onuri.ir 0
+global @g: u32 = 0
+fn @addr() -> ptr<u32, global> {
+^entry:
+    %p = global.addr @g
+    ret %p
+}
+handler(interrupt(1))
+fn @h() -> unit {
+^entry:
+    %q = call @addr()
+    %z = const u32 1
+    store %q, %z
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = global.addr @g
+    %z = const u32 2
+    store %p, %z
+    ret
+}
+",
+    )
+    .unwrap();
+    assert!(
+        check(&m)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.msg.contains("(E8)"))
+    );
+}
+
+#[test]
+fn address_as_a_block_argument_is_rejected() {
+    ir_e8(
+        "block argument",
+        "
+entry
+fn @main() -> unit {
+^entry:
+    critical.enter
+    %p = global.addr @g
+    critical.exit
+    br ^next(%p)
+^next(%q: ptr<u32, global>):
+    ret
+}
+",
+    );
+}
+
+#[test]
+fn shared_helper_is_rejected_even_when_called_inside_critical() {
+    // Known limit (spec/ir-v0.md section 6): each function starts at critical depth 0.
+    let src = "
+#[cap(no_heap)] extern fn uart_start(irq: u32);
+global var buf: [u8; 8] = [0u8; 8];
+#[cap(no_heap)] fn put(v: u8) { buf[0] = v; }
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() { critical { put(1u8); } }
+#[cap(no_heap)] #[entry]
+fn main() { uart_start(2); critical { put(2u8); } }";
+    let errs = e8_errors(src);
+    assert!(
+        !errs.is_empty() && errs.iter().all(|e| e.contains("\"fn\": \"@put\"")),
+        "{errs:?}"
     );
 }

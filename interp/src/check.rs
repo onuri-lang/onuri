@@ -157,8 +157,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                         break;
                     }
                 }
-                // A use outside `critical` that is not an atomic access is a plain access: a load,
-                // a store, or passing the address on (to a call, which may keep it).
+                // A use outside `critical` that is not an atomic access is a plain access.
                 for (b, k, j) in
                     f.blocks.iter().enumerate().flat_map(|(b, bl)| {
                         bl.insts.iter().enumerate().map(move |(k, j)| (b, k, j))
@@ -174,15 +173,33 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                     let non_atomic = uses
                         .enumerate()
                         .any(|(n, x)| n > 0 || Some(x) != atomic_ptr);
-                    if non_atomic
-                        && !matches!(j.op, Op::ElemAddr(..) | Op::FieldAddr(..))
-                        && depth[b][k] == 0
+                    // The address escapes (stored as a value or passed to a call): plain even
+                    // inside `critical`, since it may be used after the section ends.
+                    let escapes = match &j.op {
+                        Op::Store(_, v) | Op::AtomicStore(_, v) | Op::VolatileStore(_, v) => {
+                            derived.contains(v.as_str())
+                        }
+                        Op::Call(_, a) | Op::CallExtern(_, a) => {
+                            a.iter().any(|x| derived.contains(x.as_str()))
+                        }
+                        _ => false,
+                    };
+                    if escapes
+                        || (non_atomic
+                            && !matches!(j.op, Op::ElemAddr(..) | Op::FieldAddr(..))
+                            && depth[b][k] == 0)
                     {
                         plain.push((g, f, j.line));
                     }
                 }
-                // A block argument loses track of the address: count it as plain.
+                // Returning the address or passing it as a block argument loses track of it:
+                // count it as plain.
                 for bl in &f.blocks {
+                    if let Term::Ret(Some(v)) = &bl.term
+                        && derived.contains(v.as_str())
+                    {
+                        plain.push((g, f, bl.term_line));
+                    }
                     let args: Vec<&String> = match &bl.term {
                         Term::Br(_, a) => a.iter().collect(),
                         Term::CondBr(_, (_, a), (_, b)) => a.iter().chain(b).collect(),
