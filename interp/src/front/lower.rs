@@ -76,6 +76,31 @@ fn class_object(name: &str) -> Ty {
     Ty::Struct(format!("class:{name}"), tys)
 }
 
+/// Candidate A: the IR type of a view stored in a resource field (`&[T]` / `&mut [T]`): element
+/// pointer and length. The names cannot be source names.
+fn view_field_ty(m: bool, et: Ty) -> Ty {
+    Ty::Struct(
+        if m { "&mut[]" } else { "&[]" }.to_string(),
+        vec![ptr_to(et), u32t()],
+    )
+}
+
+/// For a stored-view type: (mutable, element type).
+fn view_field(t: &Ty) -> Option<(bool, Ty)> {
+    match t {
+        Ty::Struct(n, fs) if n == "&[]" || n == "&mut[]" => match &fs[0] {
+            Ty::Ptr { pointee, .. } => Some((n == "&mut[]", (**pointee).clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a resource type holds a view (directly).
+fn holds_view(t: &Ty) -> bool {
+    matches!(t, Ty::Struct(_, fs) if fs.iter().any(|f| view_field(f).is_some()))
+}
+
 fn resource(name: &str) -> Option<ResInfo> {
     RESOURCES.with(|r| r.borrow().get(name).cloned())
 }
@@ -788,6 +813,12 @@ impl Fx<'_> {
             }
             ExprKind::Field(..) => {
                 let (p, t, _) = self.place(e)?;
+                if view_field(&t).is_some() {
+                    return Err(err(
+                        line,
+                        "use a stored view through its field: `r.f[i]`, `r.f.len()` or `&r.f[a..b]`",
+                    ));
+                }
                 if matches!(t, Ty::Struct(..)) {
                     return Err(err(
                         line,
@@ -1195,7 +1226,7 @@ impl Fx<'_> {
         {
             return Ok((Some(len), u32t()));
         }
-        if let (ExprKind::Call(..), "len", []) = (&recv.kind, m, args)
+        if let (ExprKind::Call(..) | ExprKind::Field(..), "len", []) = (&recv.kind, m, args)
             && self.is_slice(recv)
         {
             let (_, _, len, _) = self.view(recv)?;
@@ -1316,6 +1347,7 @@ impl Fx<'_> {
             ExprKind::Deref(x) => self.is_slice(x),
             ExprKind::Var(n) => matches!(self.lookup(n), Some(Binding::Slice(..))),
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_view),
+            ExprKind::Field(..) => self.field_type(e).is_some_and(|t| view_field(&t).is_some()),
             _ => false,
         }
     }
@@ -1340,6 +1372,17 @@ impl Fx<'_> {
             && let Some(Binding::Slice(p, t, len, m)) = self.lookup(n)
         {
             return Ok((p, t, len, m));
+        }
+        if let ExprKind::Field(..) = &e.kind
+            && self.is_slice(e)
+        {
+            let (fp, t, pm) = self.place(e)?;
+            let (fm, et) = view_field(&t).expect("checked by is_slice");
+            let a = self.emit(Op::FieldAddr(fp.clone(), 0), line);
+            let p = self.emit(Op::Load(a), line);
+            let b = self.emit(Op::FieldAddr(fp, 1), line);
+            let len = self.emit(Op::Load(b), line);
+            return Ok((p, et, len, fm && pm));
         }
         if let ExprKind::Call(f, _) = &e.kind
             && self.sigs.get(f).is_some_and(|s| s.ret_view)
@@ -1677,7 +1720,8 @@ impl Fx<'_> {
 
     // ponytail: `ref_roots` is one map per function, so a later shadowing `let r = …` replaces the
     // roots seen by inner blocks checked afterwards. Safe today because each outer statement is
-    // checked whole; give each block its own map once references can be stored.
+    // checked whole (stored views included: a holder's roots come from its own literal); give each
+    // block its own map if a holder can ever be rebound to new views.
     /// Candidate A borrow check for one block, before lowering it. A reference bound with `let`
     /// is live from its statement to the last statement of the block that mentions it (whole
     /// statements; a loop that mentions it counts entirely). While it is live, a statement may not
@@ -1725,20 +1769,69 @@ impl Fx<'_> {
                     )
                 }
                 ExprKind::Var(n) if self.ref_roots.contains_key(n) => (Some(n.as_str()), true),
+                ExprKind::StructLit(..) => (None, false),
                 _ => continue,
             };
-            let Some(base) = base else { continue };
-            let mut roots = vec![base.to_string()];
-            if let Some(more) = self.ref_roots.get(base) {
-                roots.extend(more.iter().cloned());
+            // A resource literal that stores views borrows from all of them.
+            let mut bases: Vec<(&str, bool)> = base.map(|b| (b, mutable)).into_iter().collect();
+            if let ExprKind::StructLit(_, inits) = &init.kind {
+                for (fi, (_, x)) in inits.iter().enumerate() {
+                    let b = match &x.kind {
+                        ExprKind::Inout(y) => self.arg_root(y).map(|r| (r, false)),
+                        ExprKind::MutBorrow(y) => self.arg_root(y).map(|r| (r, true)),
+                        ExprKind::Var(n) if self.ref_roots.contains_key(n) => {
+                            Some((n.as_str(), true))
+                        }
+                        ExprKind::Call(..) if self.is_ref_init(x) => {
+                            let m = matches!(&x.kind, ExprKind::Call(f, _) if self.sigs[f].ret_ref == Some(true));
+                            self.arg_root(x).map(|r| (r, m))
+                        }
+                        _ => None,
+                    };
+                    // The other field initializers run while this borrow is being stored.
+                    if let Some((r, m)) = b {
+                        for (fj, (_, y)) in inits.iter().enumerate() {
+                            let a = self.acc_expr(y, r);
+                            if fj != fi && ((m && a > 0) || (!m && a > 1)) {
+                                return Err(err(
+                                    *line,
+                                    format!(
+                                        "`{r}` is borrowed by one field of `{name}` and used in a conflicting way by another"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    bases.extend(b);
+                }
+            }
+            if bases.is_empty() {
+                continue;
+            }
+            let mutable = bases.iter().any(|(_, m)| *m);
+            let mut roots = Vec::new();
+            for (b, _) in &bases {
+                roots.push(b.to_string());
+                if let Some(more) = self.ref_roots.get(*b) {
+                    roots.extend(more.iter().cloned());
+                }
             }
             roots.sort();
             roots.dedup();
             self.ref_roots.insert(name.clone(), roots.clone());
-            let last = (i + 1..stmts.len())
-                .rev()
-                .find(|&j| self.acc_stmt(&stmts[j], name) > 0);
+            // A holder with a destructor uses its views again when it is dropped (end of block).
+            let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()));
+            let last = if dtor {
+                Some(stmts.len() - 1)
+            } else {
+                (i + 1..stmts.len())
+                    .rev()
+                    .find(|&j| self.acc_stmt(&stmts[j], name) > 0)
+            };
             let Some(last) = last else { continue };
+            if last <= i {
+                continue;
+            }
             for s2 in &stmts[i + 1..=last] {
                 for r in roots.iter().filter(|r| *r != name) {
                     let a = self.acc_stmt(s2, r);
@@ -2122,6 +2215,7 @@ impl Fx<'_> {
             }
             let p = self.emit(Op::FieldAddr(dst.to_string(), k as u32), line);
             match (&e.kind, &fts[k]) {
+                (_, t) if view_field(t).is_some() => self.store_view(&p, e, t)?,
                 (_, t @ Ty::Struct(..)) => self.move_into(&p, e, t)?,
                 (ExprKind::ArrayRepeat(..), t) => self.fill_array_lit(&p, e, t)?,
                 (_, t) => {
@@ -2131,6 +2225,67 @@ impl Fx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Candidate A: store the view `e` (`&x[a..b]`, `&mut x`, a view name or a call returning a
+    /// view) into the stored-view field at `dst` of type `t`.
+    fn store_view(&mut self, dst: &str, e: &Expr, t: &Ty) -> R<()> {
+        let line = e.line;
+        let (fm, fet) = view_field(t).expect("a view field");
+        let (inner, m) = match &e.kind {
+            ExprKind::Inout(x) => (x.as_ref(), false),
+            ExprKind::MutBorrow(x) => (x.as_ref(), true),
+            ExprKind::Var(n) if self.ref_params.contains(n) && self.is_slice(e) => {
+                let m = matches!(self.lookup(n), Some(Binding::Slice(_, _, _, true)));
+                (e, m)
+            }
+            ExprKind::Call(f, _) if self.sigs.get(f).is_some_and(|s| s.ret_view) => {
+                (e, self.sigs[f].ret_ref == Some(true))
+            }
+            _ => {
+                return Err(err(
+                    line,
+                    "a view field takes a borrow, like `&buf` or `&buf[a..b]`",
+                ));
+            }
+        };
+        let (p, et, len, vm) = self.view(inner)?;
+        if et != fet {
+            return Err(err(
+                line,
+                format!("expected a view of {fet:?}, found a view of {et:?}"),
+            ));
+        }
+        if fm && !(m && vm) {
+            return Err(err(
+                line,
+                "this field is `&mut [T]`; store `&mut …` of something mutable",
+            ));
+        }
+        let a = self.emit(Op::FieldAddr(dst.to_string(), 0), line);
+        self.emit_void(Op::Store(a, p), line);
+        let b = self.emit(Op::FieldAddr(dst.to_string(), 1), line);
+        self.emit_void(Op::Store(b, len), line);
+        Ok(())
+    }
+
+    /// The type of a field access chain, without lowering it (for deciding how to treat it).
+    fn field_type(&self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::Var(n) => match self.lookup(n)? {
+                Binding::Res { ty, .. } | Binding::Slot(_, ty, _) => Some(ty),
+                _ => None,
+            },
+            ExprKind::Deref(x) => self.field_type(x),
+            ExprKind::Field(b, f) => {
+                let Ty::Struct(name, fts) = self.field_type(b)? else {
+                    return None;
+                };
+                let k = resource(&name)?.fields.iter().position(|x| x == f)?;
+                fts.get(k).cloned()
+            }
+            _ => None,
+        }
     }
 
     /// Move the resource value `e` of type `ty` into the memory at `dst`: build a literal there,
@@ -2950,10 +3105,32 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         };
         let mut nested = false;
         for (f, t) in fields {
-            let t = ir_ty(t, *line)?;
+            let t = match t {
+                TyExpr::Ref(m, inner) if cand == Candidate::A => match inner.as_ref() {
+                    TyExpr::Slice(et) => view_field_ty(*m, ir_ty(et, *line)?),
+                    _ => {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "field `{f}`: a resource field can hold a view `&[T]` in v0, not other references"
+                            ),
+                        ));
+                    }
+                },
+                t => ir_ty(t, *line)?,
+            };
             match &t {
+                _ if view_field(&t).is_some() => {}
                 Ty::Struct(n, _) => {
                     let inner = resource(n).expect("registered inner first");
+                    if holds_view(&inner.ty) {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "field `{f}`: a resource that holds a view cannot be stored in another resource in v0"
+                            ),
+                        ));
+                    }
                     nested |= inner.glue.is_some();
                     glue_no_heap &= inner.glue_no_heap;
                 }
@@ -3035,6 +3212,12 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 };
                 if matches!(ret, Ty::Array(..)) {
                     return Err(err(f.line, "functions cannot return arrays in v0"));
+                }
+                if holds_view(&ret) {
+                    return Err(err(
+                        f.line,
+                        "a resource that holds a view cannot be returned in v0",
+                    ));
                 }
                 if matches!(ret, Ty::Struct(..))
                     && (f.attrs.entry || f.attrs.interrupt.is_some() || f.attrs.kernel)

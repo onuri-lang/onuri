@@ -1796,3 +1796,154 @@ fn a_nested_and_sliced_view_calls_keep_their_borrow() {
 fn compile_a(src: &str) -> Result<onuri_interp::ir::Module, onuri_interp::Diag> {
     onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::A)
 }
+
+// Candidate A: views stored in resource fields.
+
+const READER: &str = "
+resource struct Reader { buf: &[u32], pos: u32 }
+fn done(r: &Reader) -> bool { return r.pos >= r.buf.len(); }
+fn next(r: &mut Reader) -> &[u32] {
+    let n = r.buf[r.pos];
+    let start = r.pos + 1;
+    r.pos = start + n;
+    return &r.buf[start..start + n];
+}
+fn sum(v: &[u32]) -> u32 { var s = 0u32; var i = 0u32; while i < v.len() { s = s + v[i]; i = i + 1; } return s; }
+resource struct Writer { out: &mut [u32], n: u32 }
+fn put(w: &mut Writer, v: u32) { w.out[w.n] = v; w.n = w.n + 1; }
+";
+
+/// Message 2 [3 4] 1 [5] 0 [] 3 [1 1 1]: token sums 7 5 0 3.
+const MSG: &str = "var m = [0u32; 10]; m[0] = 2; m[1] = 3; m[2] = 4; m[3] = 1; m[4] = 5; m[6] = 3; m[7] = 1; m[8] = 1; m[9] = 1;";
+
+fn reader_a(body: &str) -> Result<onuri_interp::ir::Module, onuri_interp::Diag> {
+    compile_a(&format!(
+        "{READER} #[entry] fn main() -> u32 {{ {MSG} {body} }}"
+    ))
+}
+
+#[test]
+fn a_views_stored_in_resources() {
+    let run = |body: &str| {
+        let m = reader_a(body).unwrap();
+        let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+        match vm.run_entry().unwrap() {
+            Outcome::Returned(Val::Int { v, .. }) => v,
+            o => panic!("{o:?}"),
+        }
+    };
+    assert_eq!(
+        run(
+            "var r = Reader { buf: &m, pos: 0 }; var acc = 0u32; while !done(&r) { let t = next(&mut r); acc = acc * 10 + sum(t); } return acc;"
+        ),
+        7503
+    );
+    assert_eq!(
+        run("let r = Reader { buf: &m[1..3], pos: 0 }; return r.buf.len() * 10 + r.buf[1];"),
+        24
+    );
+    // A mutable stored view writes through to its array.
+    assert_eq!(
+        run(
+            "var o = [0u32; 3]; { var w = Writer { out: &mut o, n: 0 }; put(&mut w, 8); put(&mut w, 9); } return o[0] * 10 + o[1];"
+        ),
+        89
+    );
+    // After the reader's last use, the array may change again.
+    assert_eq!(
+        run("let r = Reader { buf: &m, pos: 0 }; let n = r.buf[0]; m[0] = 7; return n + m[0];"),
+        9
+    );
+}
+
+#[test]
+fn a_stored_view_borrow_errors() {
+    for body in [
+        // The array changes while the reader that borrows it is still used.
+        "let r = Reader { buf: &m, pos: 0 }; m[0] = 1; return r.buf[0];",
+        // A view returned from the reader keeps the array borrowed too.
+        "var r = Reader { buf: &m, pos: 0 }; let t = next(&mut r); m[1] = 0; return sum(t);",
+        // Two writers on one array.
+        "var w = Writer { out: &mut m, n: 0 }; var v = Writer { out: &mut m, n: 0 }; put(&mut w, 1); put(&mut v, 2); return 0;",
+        // `&mut` field from a shared borrow.
+        "var w = Writer { out: &m, n: 0 }; return 0;",
+        // Writing through a shared stored view.
+        "let r = Reader { buf: &m, pos: 0 }; r.buf[0] = 1; return 0;",
+    ] {
+        assert!(reader_a(body).is_err(), "accepted: {body}");
+    }
+    assert!(
+        compile_a(&format!("{READER} fn mk(b: &[u32]) -> Reader {{ return Reader {{ buf: b, pos: 0 }}; }} #[entry] fn main() {{}}"))
+            .unwrap_err().msg.contains("cannot be returned")
+    );
+    assert!(
+        compile_a(&format!(
+            "{READER} resource struct Box2 {{ r: Reader }} #[entry] fn main() {{}}"
+        ))
+        .unwrap_err()
+        .msg
+        .contains("another resource")
+    );
+    assert!(
+        compile_a("resource struct P { p: &u32 } #[entry] fn main() {}")
+            .unwrap_err()
+            .msg
+            .contains("view")
+    );
+    // B and C have no reference types.
+    assert!(
+        compile_err("resource struct R { b: &[u32] } #[entry] fn main() {}").contains("reference")
+    );
+}
+
+// Regression tests from the independent review of stored views.
+
+#[test]
+fn a_stored_views_in_one_literal_do_not_conflict() {
+    let pre = "resource struct RW { a: &[u32], b: &mut [u32] }
+resource struct WW { a: &mut [u32], b: &mut [u32] }
+fn bump(v: &mut [u32]) -> u32 { v[0] = 50; return 1; }";
+    for body in [
+        "var x = RW { a: &m, b: &mut m }; return 0;",
+        "var x = WW { a: &mut m, b: &mut m }; return 0;",
+        "let r = Reader { buf: &m, pos: bump(&mut m) }; return r.buf[0];",
+        "var w = Writer { out: &mut m, n: m[0] }; return 0;",
+    ] {
+        assert!(
+            compile_a(&format!(
+                "{READER} {pre} #[entry] fn main() -> u32 {{ {MSG} {body} }}"
+            ))
+            .is_err(),
+            "accepted: {body}"
+        );
+    }
+    assert!(
+        compile_a(&format!(
+            "{READER} {pre} #[entry] fn main() -> u32 {{ {MSG} var o = [0u32; 2]; var x = RW {{ a: &m, b: &mut o }}; return 0; }}"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_holder_with_a_destructor_borrows_until_dropped() {
+    let pre = "global var G: u32 = 0;
+#[drop(fin)] resource struct D { buf: &[u32] }
+fn fin(x: D) { G = x.buf[0]; }
+fn get() -> u32 { return G; }
+resource struct S { a: [u32; 4] }
+fn eat(s: S) {}";
+    let src =
+        |body: &str| format!("{pre} #[entry] fn main() -> u32 {{ var m = [1u32; 4]; {body} }}");
+    assert!(compile_a(&src("{ let d = D { buf: &m }; m[0] = 42; } return get();")).is_err());
+    assert!(
+        compile_a(&src(
+            "{ let s = S { a: [3u32; 4] }; let d = D { buf: &s.a }; eat(s); } return get();"
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        ret_a(&src("{ let d = D { buf: &m }; } m[0] = 42; return get();")),
+        1
+    );
+}
