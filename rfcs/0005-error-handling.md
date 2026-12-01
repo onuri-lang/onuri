@@ -1,6 +1,6 @@
 # RFC-0005: Error handling
 
-- **Status:** Decided (ADR-0005, 2026-12-01)
+- **Status:** Decided (ADR-0005, 2026-12-01); partly implemented in the v0 frontend (section 11)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory
 - **Depends on:** RFC-0001 (memory model, candidate A by ADR-0003), RFC-0004 (`struct`, `enum`, `Option`/`Result`, `match`)
@@ -219,3 +219,20 @@ One operand. `?` and conversion are frontend lowering to `switch`/`cond_br`, enu
 - RFC-0001 sections 4 and 8 · ADR-0003 (server condition on S4) · ADR-0004 (core track, compiler litmus) · RFC-0004 · RFC-0007
 - spec/ir-v0.md (`trap`, `panic=halt|abort`) · spec/syntax-v0.md sections 3, 5
 - Prior art: Rust `Result`, `?`, `#[must_use]`, `panic=abort`; `thiserror` `#[from]`; Swift `throws`/`try`; Zig error unions and `try`
+
+## 11. Implementation record (v0 frontend, candidate A)
+
+**Implemented.**
+- P1: postfix `?` on `Result` (section 4.2), with the same drops as `return`. Lowers to a tag load, `cond_br`, copies and `ret`; no new IR instruction. Operand: a name, a field or a call. v0 rejects `?` after a move earlier in the same statement (`take(c, f()?)`): the early return would skip the call or literal that owns the moved value.
+- C3: `#[from]` on enum variants (section 4.3). A `#[from]` variant needs exactly one payload; two `#[from]` variants with the same payload type are rejected at the enum (ambiguous). `?` with differing error types and no matching `#[from]` variant is rejected; no chains.
+- S4 (section 4.4): `unused_result` for expression statements, unused bindings (end of scope, early `return`/`break`/`continue`/`?`, overwrite, used on only some paths), struct and enum values that hold a `Result`, and must-use payloads bound by `match`. Error JSON: `{"error": "unused_result", "msg": …, "line": …, "fix": "use `?`, `match`, or `let _ =`"}`. Writing a place, borrowing (`&r`) and reading a non-must-use part (`p.a`) are not uses; matching by reference is. By-value `Result` parameters carry the obligation into the callee; copies of must-use extern results carry it to the new binding; assigning over a `Result` part is rejected. v0 approximation, stricter than the RFC: a use inside a loop body does not count after the loop.
+- Section 4.8, `Err` from `#[entry]`: `#[entry] fn main() -> Result<T, E>` (scalar or unit `T`) becomes `@main.body` plus an `@main` that returns the `Ok` payload or runs `trap 1`. IR v0 has no exit status, so the hosted non-zero exit is the `panic=abort` trap; under `no_heap` it is the `panic=halt` path.
+- Section 4.8 / item 4, trap code: `trap N` with an optional `u32` operand. The interpreter reports it in the `code` field of the `trap` error; cg-x64 and cg-thumb accept it and trap as for a plain `trap`.
+
+**Open items settled here (ADR-0005: toward the conservative option).**
+1. Raw fallible externs: `#[must_use]` on `extern fn`. A call whose result is not used is `unused_result`, like a `Result`. v0 has no standard library to hold wrappers; making raw externs private to std wrappers can come with RFC-0008 privacy.
+2. `#[must_use]` beyond `Result`: only on externs; `Option` is not must-use.
+3. `?` on `Option`: not allowed (deferred); it is an error that points to `match`.
+4. Trap code: a `u32`, per module. `0`/absent means no code. Message tables are not emitted yet.
+
+**Not yet.** `panic("msg")`, `unwrap`/`expect`, the panic hook, message tables and the message-free `panic=halt` mode, logcat output, the E9 no-unwind-tables image test, GPU items 6 and 7, and C-ABI callback tables (the S4 callback test uses an interrupt handler body in their place). `Ok(())` cannot be written in v0 (no unit expression), so `Result<(), E>` is only usable as a type.

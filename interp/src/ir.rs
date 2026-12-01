@@ -225,7 +225,8 @@ pub enum Term {
         Vec<(i128, (String, Vec<String>))>,
     ),
     Ret(Option<String>),
-    Trap,
+    /// `trap` or `trap N`: panic with an optional static `u32` code (RFC-0005 section 4.8).
+    Trap(Option<u32>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

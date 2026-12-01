@@ -370,7 +370,7 @@ fn term_key(t: &Term) -> &'static str {
         Term::CondBr(..) => "CondBr",
         Term::Ret(None) => "Ret",
         Term::Ret(Some(_)) => "Ret.value",
-        Term::Trap => "Trap",
+        Term::Trap(_) => "Trap",
         Term::Switch(..) => "Switch",
     }
 }

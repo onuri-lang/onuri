@@ -73,7 +73,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 `%x = const T literal` defines a constant. `inttoptr %a, ptr<...>` makes a pointer from an integer address (`unsafe` in source; in v0 every such address is a device address). `global.addr @g` gives a pointer to a global.
 
 ### Control flow (terminators)
-`br ^block(args)`, `cond_br %c, ^then(args), ^else(args)`, `switch`, `ret`, `unreachable`, `trap` (panic; behavior set by `panic=halt|abort`, E9).
+`br ^block(args)`, `cond_br %c, ^then(args), ^else(args)`, `switch`, `ret`, `unreachable`, `trap` / `trap N` (panic; behavior set by `panic=halt|abort`, E9). `N` is an optional static `u32` code (RFC-0005 section 4.8), per module; a plain `trap` and `trap 0` have none. The interpreter reports it as the `code` field of its `trap` error. The v0 frontend uses code 1 for an `Err` returned from `#[entry]`. Backends accept the code and trap as for a plain `trap`; message tables and the message-free `panic=halt` mode come later.
 
 `switch %v, ^default(args), k1: ^b1(args), k2: ^b2(args)` jumps to the case whose integer literal equals `%v`, else to the default. `%v` must be an integer, and the verifier rejects a case literal outside `%v`'s type and a case value that appears twice.
 
@@ -158,5 +158,5 @@ Before running, the interpreter verifies: SSA well-formedness, types, terminator
 ## 10. Open questions
 
 - Async: decided by RFC-0003 (ADR-0005, candidate a2): the frontend lowers `await` to state machines; IR v0 gets no async instruction.
-- Exceptions: v0 has only `trap`. Is recoverable error handling purely frontend (result types)? Likely yes.
+- Exceptions: answered by RFC-0005. Recoverable errors are `Result` values lowered by the frontend; panics are `trap` with an optional code.
 - Do we need `select` / `phi`-like instructions beyond block params? Probably not.

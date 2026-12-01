@@ -32,6 +32,8 @@ struct ResInfo {
     /// For an `enum` (RFC-0004): variant names and payload types. Its IR type is a `u32` tag slot
     /// followed by the payload slots of every variant in order.
     variants: Option<Vec<(String, Vec<Ty>)>>,
+    /// For an `enum`: variants marked `#[from]` (RFC-0005 C3).
+    from: Vec<String>,
 }
 
 thread_local! {
@@ -59,6 +61,29 @@ fn is_copy(t: &Ty) -> bool {
         Ty::Ptr { .. } => false,
         _ => true,
     }
+}
+
+/// A `Result`, or a struct or enum that holds one: a value that must be used (RFC-0005 S4).
+fn must_use(t: &Ty) -> bool {
+    match t {
+        Ty::Struct(_, slots) => is_result(t) || slots.iter().any(must_use),
+        Ty::Array(e, _) => must_use(e),
+        _ => false,
+    }
+}
+
+fn is_result(t: &Ty) -> bool {
+    matches!(t, Ty::Struct(n, _) if n.starts_with("Result<"))
+}
+
+/// The `unused_result` error (RFC-0005 section 4.4).
+fn unused(line: usize, what: &str) -> Diag {
+    Diag::new(
+        "unused_result",
+        line,
+        format!("{what} is never used; a `Result` must be used"),
+    )
+    .with("fix", "use `?`, `match`, or `let _ =`")
 }
 
 /// The variants of an enum type.
@@ -102,7 +127,7 @@ fn check_member(t: &Ty, what: &str, line: usize) -> R<()> {
 }
 
 /// Register an enum (user or built-in instance) and give its IR type.
-fn register_enum(name: &str, variants: Vec<(String, Vec<Ty>)>) -> Ty {
+fn register_enum(name: &str, variants: Vec<(String, Vec<Ty>)>, from: Vec<String>) -> Ty {
     let mut slots = vec![u32t()];
     let (mut copy, mut glue, mut no_heap) = (true, false, true);
     for t in variants.iter().flat_map(|(_, ps)| ps) {
@@ -124,6 +149,7 @@ fn register_enum(name: &str, variants: Vec<(String, Vec<Ty>)>) -> Ty {
         glue_no_heap: no_heap,
         copy,
         variants: Some(variants),
+        from,
     };
     RESOURCES.with(|r| r.borrow_mut().insert(name.to_string(), info));
     ty
@@ -153,7 +179,7 @@ fn builtin_enum(g: &str, args: &[&TyExpr], line: usize) -> R<Ty> {
             ("Err".into(), vec![ts[1].clone()]),
         ]
     };
-    Ok(register_enum(&name, vs))
+    Ok(register_enum(&name, vs, Vec::new()))
 }
 
 thread_local! {
@@ -332,6 +358,8 @@ struct Sig {
     /// Candidate A: the reference returned is a view `&[T]`: `ret` is the element pointer and the
     /// length goes through a hidden last argument (`ptr<u32>`).
     ret_view: bool,
+    /// A `#[must_use]` extern (RFC-0005 S4).
+    must_use: bool,
 }
 
 /// Check a candidate A reference return type and give its IR type (a pointer).
@@ -566,6 +594,14 @@ struct Fx<'a> {
     global_elem: bool,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
+    /// RFC-0005 S4: owner ids that must be used before they go out of scope -> (what, line).
+    must: HashMap<String, (String, usize)>,
+    /// Owner ids in `must` that are used on every path so far.
+    used: HashSet<String>,
+    /// Owner ids of must-use scalars (results of `#[must_use]` externs), by SSA value or slot.
+    val_owner: HashMap<String, String>,
+    /// The moved set when the statement being lowered started (`?` may not follow a move in it).
+    stmt_moved: HashSet<String>,
 }
 
 impl Fx<'_> {
@@ -1137,6 +1173,7 @@ impl Fx<'_> {
                                     ExprKind::StructLit(..)
                                         | ExprKind::Variant(..)
                                         | ExprKind::Call(..)
+                                        | ExprKind::Try(..)
                                 )
                             {
                                 let tmp = self.slot(t.clone(), a.line);
@@ -1322,6 +1359,7 @@ impl Fx<'_> {
                 (result, if ret == Ty::Unit { Ty::Unit } else { ret })
             }
             ExprKind::Method(recv, m, args) => self.method(recv, m, args, line)?,
+            ExprKind::Try(x) => self.lower_try(x, line)?,
             ExprKind::Static(TyExpr::Generic(g, inner), f, args)
                 if g == "Volatile" && f == "at" =>
             {
@@ -2175,6 +2213,7 @@ impl Fx<'_> {
                 .map(|x| self.acc_moved(x, name))
                 .max()
                 .unwrap_or(0),
+            ExprKind::Try(x) => self.acc_moved(x, name),
             ExprKind::UnsafeBlock(stmts, x) => stmts
                 .iter()
                 .map(|s| self.acc_stmt(s, name))
@@ -2430,8 +2469,9 @@ impl Fx<'_> {
         self.scope_res.pop();
     }
 
-    /// Call the destructor of every live owned resource in scopes `from..`, innermost and latest first.
-    fn emit_drops(&mut self, from: usize, line: usize) {
+    /// Call the destructor of every live owned resource in scopes `from..`, innermost and latest
+    /// first. A must-use value that would be dropped unused is an error instead (RFC-0005 S4).
+    fn emit_drops(&mut self, from: usize, line: usize) -> R<()> {
         let pending: Vec<(String, String, String)> = self.scope_res[from..]
             .iter()
             .rev()
@@ -2441,6 +2481,11 @@ impl Fx<'_> {
             if self.moved.contains(&owner) {
                 continue;
             }
+            if let Some((what, at)) = self.must.get(&owner)
+                && !self.used.contains(&owner)
+            {
+                return Err(unused(*at, what));
+            }
             if let Some(cname) = tyname.strip_prefix("class:") {
                 let p = self.emit(Op::Load(slot), line);
                 self.release(p, cname, line);
@@ -2448,6 +2493,7 @@ impl Fx<'_> {
                 self.emit_void(Op::Call(g, vec![slot]), line);
             }
         }
+        Ok(())
     }
 
     /// Owner ids of resources declared in the scopes that are open right now.
@@ -2603,6 +2649,8 @@ impl Fx<'_> {
         }
         let end = self.new_label();
         let (outer, before) = (self.open_owners(), self.moved.clone());
+        let used_before = self.used.clone();
+        let mut used_outs: Vec<HashSet<String>> = Vec::new();
         let mut outs: Vec<HashSet<String>> = Vec::new();
         for (pat, body) in arms {
             let fail = self.new_label();
@@ -2633,18 +2681,20 @@ impl Fx<'_> {
             self.block(body)?;
             if !self.diverged {
                 let depth = self.scope_res.len() - 1;
-                self.emit_drops(depth, line);
+                self.emit_drops(depth, line)?;
             }
             self.pop_scope();
             let m = std::mem::replace(&mut self.moved, before.clone());
+            let u = std::mem::replace(&mut self.used, used_before.clone());
             if !self.diverged {
                 outs.push(m);
+                used_outs.push(u);
             }
             self.diverged = false;
             self.finish(Term::Br(end.clone(), vec![]), line, fail);
         }
         // Unreachable: the arms are exhaustive.
-        self.finish(Term::Trap, line, end);
+        self.finish(Term::Trap(None), line, end);
         let Some(first) = outs.first().cloned() else {
             self.diverged = true;
             return Ok(());
@@ -2662,6 +2712,11 @@ impl Fx<'_> {
             ));
         }
         self.moved = first;
+        // RFC-0005 S4: used after the `match` only if used in every arm that goes on.
+        self.used = used_outs
+            .into_iter()
+            .reduce(|a, b| a.intersection(&b).cloned().collect())
+            .unwrap();
         Ok(())
     }
 
@@ -2774,6 +2829,8 @@ impl Fx<'_> {
                     self.emit_void(Op::CopyBytes(s.clone(), pp, c), line);
                     if matches!(t, Ty::Array(..)) {
                         Binding::Slot(s, t.clone(), false)
+                    } else if must_use(t) {
+                        self.own(n, &s, t, false)
                     } else {
                         Binding::Res {
                             slot: s,
@@ -2785,6 +2842,12 @@ impl Fx<'_> {
                 }
                 (None, _) => Binding::Value(self.emit(Op::Load(pp), line), t.clone()),
             };
+            // RFC-0005 S4: a must-use payload taken out of the value must be used in turn.
+            if let Binding::Res { owner: Some(o), .. } = &b
+                && must_use(t)
+            {
+                self.must.insert(o.clone(), (format!("`{n}`"), line));
+            }
             self.bind(n, b);
         }
         Ok(())
@@ -2989,7 +3052,7 @@ impl Fx<'_> {
                 }
                 self.construct(dst, n, inits, line)
             }
-            ExprKind::Call(..) => {
+            ExprKind::Call(..) | ExprKind::Try(..) => {
                 self.res_dest = Some(dst.to_string());
                 let r = self.expr(e, None);
                 self.res_dest = None;
@@ -3051,16 +3114,339 @@ impl Fx<'_> {
         }
     }
 
+    /// The type of the operand of `?`, before lowering it.
+    fn try_operand_ty(&self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::Call(f, _) => self.sigs.get(f).map(|s| s.ret.clone()),
+            _ => self.field_type(e),
+        }
+    }
+
+    /// The type `e?` gives (the `Ok` payload), before lowering it.
+    fn try_ty(&self, e: &Expr) -> Option<Ty> {
+        let t = self.try_operand_ty(e)?;
+        is_result(&t).then(|| variants_of(&t).unwrap()[0].1[0].clone())
+    }
+
+    /// `e?` (RFC-0005 P1 + C3): on `Err(x)` return `Err(x)`, or `Err(E2::V(x))` through the one
+    /// `#[from]` variant of the function's error enum that takes `x`'s type, after the same drops
+    /// as `return`; on `Ok(v)` give `v`. Lowers to a tag test, `cond_br`, copies and `ret`.
+    fn lower_try(&mut self, inner: &Expr, line: usize) -> R<(Option<String>, Ty)> {
+        let dest = self.res_dest.take();
+        if self.critical_depth > 0 {
+            return Err(err(line, "`?` cannot leave a `critical` block"));
+        }
+        // The early return would skip the call or literal that owns what was moved into it.
+        if let Some(o) = self.moved.difference(&self.stmt_moved).next() {
+            return Err(err(
+                line,
+                format!(
+                    "`?` cannot follow the move of `{}` in the same statement in v0 (the early return would leak it); bind the `?` result with `let` first",
+                    self.owner_names[o]
+                ),
+            ));
+        }
+        let ty = self
+            .try_operand_ty(inner)
+            .ok_or_else(|| err(line, "`?` takes a name, a field or a call"))?;
+        if !is_result(&ty) {
+            return Err(err(
+                line,
+                if matches!(&ty, Ty::Struct(n, _) if n.starts_with("Option<")) {
+                    "`?` on `Option` is not in v0 (RFC-0005 section 9, item 3); use `match`".into()
+                } else {
+                    format!("`?` needs a `Result`, found {}", ty_name(&ty))
+                },
+            ));
+        }
+        if !is_result(&self.ret) {
+            return Err(err(
+                line,
+                format!(
+                    "`?` returns `Err` early, so the function must return `Result<_, _>`, not {}",
+                    ty_name(&self.ret)
+                ),
+            ));
+        }
+        let (vs, rvs) = (variants_of(&ty).unwrap(), variants_of(&self.ret).unwrap());
+        let (t_ok, e1, e2) = (vs[0].1[0].clone(), vs[1].1[0].clone(), rvs[1].1[0].clone());
+        // C3: the same error type, or exactly one `#[from]` variant of E2 that takes E1.
+        let wrap = if e1 == e2 {
+            None
+        } else {
+            let Ty::Struct(e2n, _) = &e2 else {
+                return Err(err(
+                    line,
+                    format!(
+                        "`?` cannot convert {} to {}: they differ and {} is not an enum with a `#[from]` variant",
+                        ty_name(&e1),
+                        ty_name(&e2),
+                        ty_name(&e2)
+                    ),
+                ));
+            };
+            let info = resource(e2n).unwrap();
+            let evs = info.variants.clone().unwrap_or_default();
+            let k = evs
+                .iter()
+                .position(|(v, ps)| info.from.contains(v) && ps.as_slice() == [e1.clone()])
+                .ok_or_else(|| {
+                    err(
+                        line,
+                        format!(
+                            "`?` cannot convert {} to {}: add a `#[from]` variant `{}::V({})`",
+                            ty_name(&e1),
+                            ty_name(&e2),
+                            ty_name(&e2),
+                            ty_name(&e1)
+                        ),
+                    )
+                })?;
+            Some((k, evs))
+        };
+        // The operand: a call result in a temporary, or a name or field (consumed).
+        let sp = match &inner.kind {
+            ExprKind::Call(..) => {
+                let tmp = self.slot(ty.clone(), line);
+                self.move_into(&tmp, inner, &ty)?;
+                tmp
+            }
+            ExprKind::Var(n) => {
+                let Some(Binding::Res { slot, owner, .. }) = self.lookup(n) else {
+                    return Err(err(line, format!("`{n}` is not a `Result`")));
+                };
+                self.live(n, &owner, line)?;
+                if !is_copy(&ty) {
+                    let Some(o) = owner else {
+                        return Err(err(
+                            line,
+                            format!("cannot move `{n}`: it is lent to this function"),
+                        ));
+                    };
+                    self.moved.insert(o);
+                }
+                slot
+            }
+            _ => {
+                let (p, _, _) = self.place(inner)?;
+                if !is_copy(&ty) {
+                    return Err(err(
+                        line,
+                        "cannot move a value out of a field or reference in v0; use `match` on `&…`",
+                    ));
+                }
+                p
+            }
+        };
+        let tp = self.emit(Op::FieldAddr(sp.clone(), 0), line);
+        let tag = self.emit(Op::Load(tp), line);
+        let zero = self.konst(u32t(), 0, line);
+        let is_ok = self.emit(Op::Cmp(CmpOp::Eq, tag, zero), line);
+        let (okl, errl) = (self.new_label(), self.new_label());
+        self.finish(
+            Term::CondBr(is_ok, (okl.clone(), vec![]), (errl.clone(), vec![])),
+            line,
+            errl,
+        );
+        // Err: build the result in the caller's memory, drop as for `return`, return.
+        let out = "%ret.out".to_string();
+        let src = self.emit(Op::FieldAddr(sp.clone(), payload_offset(&vs, 1)), line);
+        let rt = self.emit(Op::FieldAddr(out.clone(), 0), line);
+        let one = self.konst(u32t(), 1, line);
+        self.emit_void(Op::Store(rt, one), line);
+        let mut dst = self.emit(Op::FieldAddr(out, payload_offset(&rvs, 1)), line);
+        if let Some((k, evs)) = wrap {
+            let et = self.emit(Op::FieldAddr(dst.clone(), 0), line);
+            let kv = self.konst(u32t(), k as i128, line);
+            self.emit_void(Op::Store(et, kv), line);
+            dst = self.emit(Op::FieldAddr(dst, payload_offset(&evs, k)), line);
+        }
+        self.copy_val(&dst, &src, &e1, line);
+        let (moved, used) = (self.moved.clone(), self.used.clone());
+        self.emit_drops(0, line)?;
+        (self.moved, self.used) = (moved, used);
+        self.finish(Term::Ret(None), line, okl);
+        // Ok: the payload.
+        let src = self.emit(Op::FieldAddr(sp, 1), line);
+        Ok(match &t_ok {
+            Ty::Unit => (None, Ty::Unit),
+            Ty::Struct(..) => {
+                let Some(d) = dest else {
+                    return Err(err(
+                        line,
+                        format!("`?` gives a {} here; bind it with `let`", ty_name(&t_ok)),
+                    ));
+                };
+                self.copy_val(&d, &src, &t_ok, line);
+                (None, t_ok)
+            }
+            _ => (Some(self.emit(Op::Load(src), line)), t_ok),
+        })
+    }
+
+    /// Copy one value of type `t` from `src` to `dst` (both pointers).
+    fn copy_val(&mut self, dst: &str, src: &str, t: &Ty, line: usize) {
+        if matches!(t, Ty::Struct(..) | Ty::Array(..)) {
+            let k = self.konst(u32t(), crate::interp::slots(t) as i128, line);
+            self.emit_void(Op::CopyBytes(dst.to_string(), src.to_string(), k), line);
+        } else if *t != Ty::Unit {
+            let v = self.emit(Op::Load(src.to_string()), line);
+            self.emit_void(Op::Store(dst.to_string(), v), line);
+        }
+    }
+
+    /// RFC-0005 S4: what a value of expression `e` is, when it must be used.
+    fn expr_must_use(&self, e: &Expr) -> Option<String> {
+        let t = match &e.kind {
+            ExprKind::Call(f, _) => {
+                let s = self.sigs.get(f)?;
+                if s.must_use {
+                    return Some(format!("the result of `#[must_use]` extern `{f}`"));
+                }
+                s.ret.clone()
+            }
+            ExprKind::Variant(None, v, _) if v == "Ok" || v == "Err" => {
+                return Some(format!("this `{v}(…)`"));
+            }
+            ExprKind::Variant(Some(n), ..) => resource(n)?.ty,
+            ExprKind::Try(x) => self.try_ty(x)?,
+            _ => self.field_type(e)?,
+        };
+        must_use(&t).then(|| format!("a value of type {}", ty_name(&t)))
+    }
+
+    /// RFC-0005 S4: every name an expression reads counts as used (matched, propagated,
+    /// returned, passed, stored or copied).
+    fn mark_used(&mut self, e: &Expr) {
+        let mut names = Vec::new();
+        self.use_names(e, &mut names);
+        for n in names {
+            let o = match self.lookup(&n) {
+                Some(Binding::Res { owner: Some(o), .. }) => Some(o),
+                Some(Binding::Value(v, _) | Binding::Slot(v, ..)) => {
+                    self.val_owner.get(&v).cloned()
+                }
+                _ => None,
+            };
+            if let Some(o) = o {
+                self.used.insert(o);
+            }
+        }
+    }
+
+    /// RFC-0005 S4: the names whose must-use value `e` uses. Reading a part of a struct that is
+    /// not itself must-use (`p.a`) is not a use, and neither is borrowing (`&r`, `&mut r`); the
+    /// index expressions inside them are still read.
+    fn use_names(&self, e: &Expr, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Field(..) => {
+                if self.field_type(e).is_some_and(|t| must_use(&t)) {
+                    out.extend(root(e).map(str::to_string));
+                }
+                self.index_names(e, out);
+            }
+            ExprKind::Inout(x) | ExprKind::MutBorrow(x) => self.index_names(x, out),
+            ExprKind::Var(n) => out.push(n.clone()),
+            ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => {}
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => {
+                self.use_names(a, out);
+                self.use_names(b, out);
+            }
+            ExprKind::Range(a, b, c) => {
+                self.use_names(a, out);
+                self.use_names(b, out);
+                self.use_names(c, out);
+            }
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::Deref(x)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::UnsafeBlock(_, x) => self.use_names(x, out),
+            ExprKind::Method(r, _, xs) => {
+                self.use_names(r, out);
+                xs.iter().for_each(|x| self.use_names(x, out));
+            }
+            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
+                xs.iter().for_each(|x| self.use_names(x, out))
+            }
+            ExprKind::StructLit(_, fs) => fs.iter().for_each(|(_, x)| self.use_names(x, out)),
+        }
+    }
+
+    /// The names read by the index expressions of a place (`a[i].f` reads `i`).
+    fn index_names(&self, e: &Expr, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Index(a, i) => {
+                self.use_names(i, out);
+                self.index_names(a, out);
+            }
+            ExprKind::Range(a, lo, hi) => {
+                self.use_names(lo, out);
+                self.use_names(hi, out);
+                self.index_names(a, out);
+            }
+            ExprKind::Field(x, _) | ExprKind::Deref(x) => self.index_names(x, out),
+            _ => {}
+        }
+    }
+
+    /// RFC-0005 S4: `e` is a must-use scalar: a `#[must_use]` extern's result, or a copy of one.
+    fn scalar_must_use(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.must_use),
+            ExprKind::Var(n) => matches!(self.lookup(n),
+                Some(Binding::Value(v, _) | Binding::Slot(v, ..)) if self.val_owner.contains_key(&v)),
+            _ => false,
+        }
+    }
+
+    /// Track the must-use scalar stored at `v` (named `name`) in the current scope.
+    fn oblige_scalar(&mut self, name: &str, v: String, line: usize) {
+        let o = self.fresh("res");
+        self.scope_res
+            .last_mut()
+            .unwrap()
+            .push((o.clone(), v.clone(), "must_use".into()));
+        self.owner_names.insert(o.clone(), name.to_string());
+        self.val_owner.insert(v, o.clone());
+        self.must.insert(o, (format!("`{name}`"), line));
+    }
+
+    /// RFC-0005 S4: after `let name = init;`, a must-use binding is an obligation. `scalar` is
+    /// whether `init` was a must-use scalar (decided before the binding could shadow it).
+    fn oblige(&mut self, name: &str, scalar: bool, line: usize) {
+        if name == "_" {
+            return;
+        }
+        let what = format!("`{name}`");
+        match self.lookup(name) {
+            Some(Binding::Res {
+                owner: Some(o), ty, ..
+            }) if must_use(&ty) => {
+                self.must.insert(o, (what, line));
+            }
+            Some(Binding::Value(v, _) | Binding::Slot(v, ..)) if scalar => {
+                self.oblige_scalar(name, v, line);
+            }
+            _ => {}
+        }
+    }
+
     fn block(&mut self, stmts: &[Stmt]) -> R<()> {
         if self.cand == Candidate::A {
             self.check_borrows(stmts)?;
         }
         self.push_scope();
         let r = self.stmts(stmts);
-        if r.is_ok() && !self.diverged {
-            let depth = self.scope_res.len() - 1;
-            self.emit_drops(depth, 0);
-        }
+        let r = match r {
+            Ok(()) if !self.diverged => {
+                let depth = self.scope_res.len() - 1;
+                self.emit_drops(depth, 0)
+            }
+            r => r,
+        };
         self.pop_scope();
         r
     }
@@ -3069,6 +3455,7 @@ impl Fx<'_> {
     /// (the next iteration would use them again).
     fn loop_body(&mut self, body: &[Stmt], line: usize) -> R<()> {
         let (outer, before) = (self.open_owners(), self.moved.clone());
+        let used_before = self.used.clone();
         self.loop_moves.push((outer.clone(), before.clone()));
         let r = self.block(body);
         self.loop_moves.pop();
@@ -3087,6 +3474,8 @@ impl Fx<'_> {
             ));
         }
         self.moved = before;
+        // The body may run zero times (or leave before a use): uses inside it do not count after.
+        self.used = used_before;
         self.diverged = false;
         Ok(())
     }
@@ -3345,6 +3734,110 @@ impl Fx<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
+        // RFC-0005 S4: names this statement reads are used (nested blocks mark their own).
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e), _)
+            | Stmt::If { cond: e, .. }
+            | Stmt::While { cond: e, .. } => self.mark_used(e),
+            // Matching counts as a use, by value or by reference.
+            Stmt::Match { scrut, .. } => match &scrut.kind {
+                ExprKind::Inout(x) | ExprKind::MutBorrow(x) => self.mark_used(x),
+                _ => self.mark_used(scrut),
+            },
+            // `p op= v` reads `p` as well as `v`.
+            Stmt::OpAssign { target, value, .. } => {
+                self.mark_used(target);
+                self.mark_used(value);
+            }
+            Stmt::For { iter, end, .. } => {
+                self.mark_used(iter);
+                if let Some((e, _)) = end {
+                    self.mark_used(e);
+                }
+            }
+            // Writing a place is not a use of it.
+            Stmt::Assign { target, value, .. } => {
+                self.mark_used(value);
+                let mut names = Vec::new();
+                self.index_names(target, &mut names);
+                for n in names {
+                    self.mark_used(&Expr {
+                        kind: ExprKind::Var(n),
+                        line: target.line,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Stmt::Assign {
+            target:
+                t @ Expr {
+                    kind: ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Deref(..),
+                    ..
+                },
+            line,
+            ..
+        } = s
+            && self.field_type(t).is_some_and(|t| must_use(&t))
+        {
+            return Err(err(
+                *line,
+                "cannot assign over a `Result` part in v0: the old value would be dropped unused (RFC-0005 S4)",
+            ));
+        }
+        if let Stmt::Expr(e) = s
+            && let Some(what) = self.expr_must_use(e)
+        {
+            return Err(unused(e.line, &what));
+        }
+        // Overwriting an unused must-use value drops it unused; the new value is not used yet.
+        if let Stmt::Assign {
+            target: Expr {
+                kind: ExprKind::Var(t),
+                ..
+            },
+            line,
+            ..
+        } = s
+        {
+            let o = match self.lookup(t) {
+                Some(Binding::Res { owner: Some(o), .. }) => Some(o),
+                Some(Binding::Slot(v, ..)) => self.val_owner.get(&v).cloned(),
+                _ => None,
+            };
+            if let Some(o) = o
+                && let Some((what, _)) = self.must.get(&o)
+            {
+                if !self.used.contains(&o) {
+                    return Err(unused(*line, what));
+                }
+                self.stmt_inner(s)?;
+                self.used.remove(&o);
+                return Ok(());
+            }
+            // A must-use scalar copied into a plain `var` carries its obligation along.
+            if let (Some(Binding::Slot(v, ..)), Stmt::Assign { value, .. }) = (self.lookup(t), s)
+                && self.scalar_must_use(value)
+            {
+                self.stmt_inner(s)?;
+                self.oblige_scalar(t, v, *line);
+                return Ok(());
+            }
+        }
+        let scalar = matches!(s, Stmt::Let { init, .. } if self.scalar_must_use(init));
+        let outer = std::mem::replace(&mut self.stmt_moved, self.moved.clone());
+        let r = self.stmt_inner(s);
+        self.stmt_moved = outer;
+        r?;
+        if let Stmt::Let { name, line, .. } = s {
+            self.oblige(name, scalar, *line);
+        }
+        Ok(())
+    }
+
+    fn stmt_inner(&mut self, s: &Stmt) -> R<()> {
         match s {
             Stmt::Let {
                 mutable,
@@ -3437,6 +3930,7 @@ impl Fx<'_> {
                     ExprKind::Field(..) | ExprKind::Deref(..) => self
                         .field_type(init)
                         .filter(|t| matches!(t, Ty::Struct(..)) && view_field(t).is_none()),
+                    ExprKind::Try(x) => self.try_ty(x).filter(|t| matches!(t, Ty::Struct(..))),
                     ExprKind::Var(n) => match self.lookup(n) {
                         Some(Binding::Res { ty, .. }) if is_copy(&ty) => Some(ty),
                         _ => None,
@@ -3698,13 +4192,22 @@ impl Fx<'_> {
                     t,
                 );
                 let (outer, before) = (self.open_owners(), self.moved.clone());
+                let used_before = self.used.clone();
                 self.block(then)?;
                 let (moved_t, div_t) = (std::mem::replace(&mut self.moved, before), self.diverged);
+                let used_t = std::mem::replace(&mut self.used, used_before);
                 self.diverged = false;
                 self.finish(Term::Br(end.clone(), vec![]), cond.line, e);
                 self.block(els)?;
                 let (moved_e, div_e) = (std::mem::take(&mut self.moved), self.diverged);
+                let used_e = std::mem::take(&mut self.used);
                 self.finish(Term::Br(end.clone(), vec![]), cond.line, end);
+                // RFC-0005 S4: used after the `if` only if used on every path that goes on.
+                self.used = match (div_t, div_e) {
+                    (true, _) => used_e,
+                    (false, true) => used_t,
+                    (false, false) => used_t.intersection(&used_e).cloned().collect(),
+                };
                 // Join: a branch that left early does not constrain the other.
                 self.moved = match (div_t, div_e) {
                     (true, _) => moved_e,
@@ -3830,7 +4333,7 @@ impl Fx<'_> {
                 } else {
                     head
                 };
-                self.emit_drops(scope_depth, *line);
+                self.emit_drops(scope_depth, *line)?;
                 let dead = self.new_label();
                 self.finish(Term::Br(to, vec![]), *line, dead);
                 self.diverged = true;
@@ -3879,7 +4382,7 @@ impl Fx<'_> {
                         Some(self.typed(e, &t)?.0)
                     }
                 };
-                self.emit_drops(0, *line);
+                self.emit_drops(0, *line)?;
                 self.moved = moved_before;
                 let dead = self.new_label();
                 self.finish(Term::Ret(r), *line, dead);
@@ -4199,6 +4702,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 glue_no_heap: no_heap,
                 copy,
                 variants: None,
+                from: Vec::new(),
             };
             RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
             continue;
@@ -4206,6 +4710,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         if let Item::Enum {
             name,
             variants,
+            from,
             line,
         } = it
         {
@@ -4226,7 +4731,31 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 }
                 vs.push((v.clone(), ts));
             }
-            register_enum(name, vs);
+            // RFC-0005 C3: a `#[from]` variant has one payload, and no two take the same type.
+            for (k, f) in from.iter().enumerate() {
+                let Some((_, ts)) = vs.iter().find(|(v, _)| v == f) else {
+                    return Err(err(*line, "`#[from]` must come right before a variant"));
+                };
+                let [t] = ts.as_slice() else {
+                    return Err(err(
+                        *line,
+                        format!("`#[from]` variant `{name}::{f}` must have exactly one payload"),
+                    ));
+                };
+                if let Some(g) = from[..k].iter().find(|g| {
+                    vs.iter()
+                        .any(|(v, ps)| v == *g && ps.as_slice() == [t.clone()])
+                }) {
+                    return Err(err(
+                        *line,
+                        format!(
+                            "ambiguous `#[from]`: `{name}::{g}` and `{name}::{f}` both take {}",
+                            ty_name(t)
+                        ),
+                    ));
+                }
+            }
+            register_enum(name, vs, from.clone());
             continue;
         }
         let Item::Resource {
@@ -4304,6 +4833,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             glue_no_heap,
             copy: false,
             variants: None,
+            from: Vec::new(),
         };
         RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
     }
@@ -4371,7 +4901,15 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         "a resource that holds a view cannot be returned in v0",
                     ));
                 }
+                // RFC-0005: `#[entry]` may return `Result<T, E>` with a scalar or unit `T`.
+                let entry_result = f.attrs.entry
+                    && is_result(&ret)
+                    && !matches!(
+                        variants_of(&ret).unwrap()[0].1[0],
+                        Ty::Struct(..) | Ty::Array(..)
+                    );
                 if matches!(ret, Ty::Struct(..))
+                    && !entry_result
                     && (f.attrs.entry || f.attrs.interrupt.is_some() || f.attrs.kernel)
                 {
                     return Err(err(
@@ -4387,6 +4925,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         ext: false,
                         ret_ref,
                         ret_view: matches!(&f.ret, TyExpr::Ref(_, i) if matches!(**i, TyExpr::Slice(_))),
+                        must_use: false,
                     },
                 );
             }
@@ -4395,6 +4934,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 params,
                 ret,
                 attrs,
+                must_use,
                 line,
             } => {
                 if params.iter().any(|p| {
@@ -4441,6 +4981,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         ext: true,
                         ret_ref: None,
                         ret_view: false,
+                        must_use: *must_use,
                     },
                 );
             }
@@ -4521,6 +5062,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             critical_depth: 0,
             global_elem: false,
             entry_allocs: Vec::new(),
+            must: HashMap::new(),
+            used: HashSet::new(),
+            val_owner: HashMap::new(),
+            stmt_moved: HashSet::new(),
         };
         let mut params = Vec::new();
         for (p, ps) in f.params.iter().zip(&sig.params) {
@@ -4554,7 +5099,14 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     let is_own_dtor =
                         resource(tyname).and_then(|i| i.drop).as_deref() == Some(f.name.as_str());
                     let b = if ps.mode == Mode::Sink && !is_own_dtor {
-                        fx.own(&p.name, &v, t, false)
+                        let b = fx.own(&p.name, &v, t, false);
+                        // RFC-0005 S4: a by-value `Result` parameter must be used, like a `let`.
+                        if let Binding::Res { owner: Some(o), .. } = &b
+                            && must_use(t)
+                        {
+                            fx.must.insert(o.clone(), (format!("`{}`", p.name), f.line));
+                        }
+                        b
                     } else {
                         Binding::Res {
                             slot: v.clone(),
@@ -4591,19 +5143,19 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
         fx.stmts(&f.body)?;
         if !fx.diverged {
-            fx.emit_drops(0, f.line);
+            fx.emit_drops(0, f.line)?;
         }
         // Falling off the end: unit functions return; others trap (no return value on that path).
         let term = if fx.ret == Ty::Unit {
             Term::Ret(None)
         } else {
-            Term::Trap
+            Term::Trap(None)
         };
         let end_line = f.line;
         fx.finish(term, end_line, String::new());
         let allocs = std::mem::take(&mut fx.entry_allocs);
         fx.blocks[0].insts.splice(0..0, allocs);
-        m.fns.push(ir::Func {
+        let mut func = ir::Func {
             name: format!("@{}", f.name),
             params,
             ret: match sig.ret {
@@ -4613,7 +5165,11 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             attrs: f.attrs.clone(),
             blocks: fx.blocks,
             line: f.line,
-        });
+        };
+        if f.attrs.entry && is_result(&sig.ret) {
+            m.fns.push(entry_wrapper(&mut func, &sig.ret));
+        }
+        m.fns.push(func);
     }
     IN_RC.with(|c| c.set(false));
     for it in items {
@@ -4641,6 +5197,70 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         m.fns.push(enum_glue(&name, &info));
     }
     Ok(m)
+}
+
+/// Trap code for an `Err` returned from `#[entry]` (RFC-0005 section 4.8).
+pub const TRAP_ENTRY_ERR: u32 = 1;
+
+/// RFC-0005: `#[entry] fn main() -> Result<T, E>`. The body becomes `@main.body` (no longer the
+/// entry); the returned `@main` calls it and gives the `Ok` payload, or traps with
+/// [`TRAP_ENTRY_ERR`] on `Err`. Under `panic=abort` (hosted) that is a non-zero exit; under
+/// `panic=halt` (`no_heap`) it is the panic path.
+fn entry_wrapper(body: &mut ir::Func, rt: &Ty) -> ir::Func {
+    let name = body.name.clone();
+    body.name = format!("{name}.body");
+    let mut attrs = body.attrs.clone();
+    body.attrs.entry = false;
+    attrs.bound = None;
+    let t_ok = variants_of(rt).unwrap()[0].1[0].clone();
+    let inst = |d: &str, op| Inst {
+        dest: Some(d.into()),
+        op,
+        line: body.line,
+    };
+    let insts = vec![
+        inst("%r", Op::StackAlloc(rt.clone())),
+        Inst {
+            dest: None,
+            op: Op::Call(body.name.clone(), vec!["%r".into()]),
+            line: body.line,
+        },
+        inst("%tp", Op::FieldAddr("%r".into(), 0)),
+        inst("%tag", Op::Load("%tp".into())),
+        inst("%zero", Op::Const(u32t(), ir::Lit::Int(0))),
+        inst("%ok", Op::Cmp(CmpOp::Eq, "%tag".into(), "%zero".into())),
+    ];
+    let mut ok = Vec::new();
+    let ret = if t_ok == Ty::Unit {
+        None
+    } else {
+        ok.push(inst("%vp", Op::FieldAddr("%r".into(), 1)));
+        ok.push(inst("%v", Op::Load("%vp".into())));
+        Some("%v".to_string())
+    };
+    let block = |label: &str, insts, term| ir::Block {
+        label: label.into(),
+        params: Vec::new(),
+        insts,
+        term,
+        term_line: body.line,
+    };
+    ir::Func {
+        name,
+        params: Vec::new(),
+        ret: t_ok,
+        attrs,
+        blocks: vec![
+            block(
+                "entry",
+                insts,
+                Term::CondBr("%ok".into(), ("ok".into(), vec![]), ("err".into(), vec![])),
+            ),
+            block("ok", ok, Term::Ret(ret)),
+            block("err", Vec::new(), Term::Trap(Some(TRAP_ENTRY_ERR))),
+        ],
+        line: body.line,
+    }
 }
 
 fn ty_names<'a>(t: &'a TyExpr, out: &mut Vec<&'a String>) {

@@ -1,0 +1,21 @@
+onuri.ir 0
+; The trap terminator with a static code (RFC-0005 section 4.8).
+; cases: 0 | 1
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %x = call_extern @input(%z)
+    call_extern @output(%x)
+    %one = const u32 1
+    %is1 = eq %x, %one
+    cond_br %is1, ^boom, ^fine
+^boom:
+    trap 7
+^fine:
+    ret
+}
