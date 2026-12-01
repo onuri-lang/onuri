@@ -52,17 +52,33 @@ fn launch(module: &Module, xs: &[f32]) -> Result<(f32, u64), String> {
     }
 }
 
-/// Float tolerance (stage 0): each value passes through at most log2(WG) tree additions and
-/// then at most one atomic addition per workgroup, so the result is within
-/// (log2(WG) + groups) * eps * sum|x| of the exact sum (first-order rounding bound).
+/// The host's f32 sum in the kernel's order: the scheduler is deterministic (invocations in id
+/// order, workgroups in grid order), so `out[0]` must match it bit for bit. Each workgroup
+/// tree-reduces 64 values (0.0 past n), then the workgroup sums are added in grid order.
+/// This also fixes the stage-0 float tolerance (VALUES.md L2) at zero for the interpreter.
+fn reference(xs: &[f32]) -> f32 {
+    let mut out = 0.0f32;
+    for g in xs.chunks(WG as usize) {
+        let mut s = [0.0f32; WG as usize];
+        s[..g.len()].copy_from_slice(g);
+        let mut stride = WG as usize / 2;
+        while stride > 0 {
+            for l in 0..stride {
+                s[l] += s[l + stride];
+            }
+            stride /= 2;
+        }
+        out += s[0];
+    }
+    out
+}
+
 fn assert_sum(xs: &[f32], got: f32) {
-    let exact: f64 = xs.iter().map(|&x| x as f64).sum();
-    let abs: f64 = xs.iter().map(|&x| (x as f64).abs()).sum();
-    let depth = WG.ilog2() + (xs.len() as u32).div_ceil(WG);
-    let tol = depth as f64 * f32::EPSILON as f64 * abs;
-    assert!(
-        (got as f64 - exact).abs() <= tol,
-        "n={}: got {got}, exact {exact}, tol {tol}",
+    let want = reference(xs);
+    assert_eq!(
+        got.to_bits(),
+        want.to_bits(),
+        "n={}: got {got}, want {want}",
         xs.len()
     );
 }
@@ -97,6 +113,19 @@ fn sums_one_million_values() {
     assert_eq!(heap, 0);
 }
 
+#[test]
+fn a_dropped_input_is_caught() {
+    // Regression: the old tolerance check accepted a sum with one input missing.
+    let src = A.replace("if gid < n {", "if gid < n && gid != 698u32 {");
+    assert_ne!(src, A);
+    let xs = data(1000);
+    let (got, _) = launch(&compiled(&src), &xs).unwrap();
+    assert_ne!(got.to_bits(), reference(&xs).to_bits());
+}
+
+// Known gap: replacing the atomic with a plain `out[0] = out[0] + s[0]` gives the same result,
+// because invocations and workgroups run one after another and races are not detected
+// (spec/ir-v0.md `host.gpu`). Only the IR-shape assertion below catches it.
 #[test]
 fn passes_check_and_declares_device_scope() {
     let m = compiled(A);
@@ -189,7 +218,10 @@ fn atomic_add_misuse_is_rejected() {
     // The target must be mutable: `xs` is `&[f32]`.
     assert!(e("xs[0], s[0], relaxed, device").contains("mutable place"));
     // The value must have the element type.
-    assert!(e("out[0], 1u32, relaxed, device").contains("expected"));
+    assert!(
+        e("out[0], 1u32, relaxed, device")
+            .contains("expected Float { bits: 32 }, found Int { signed: false, bits: 32 }")
+    );
     // Outside `cap(gpu)`.
     assert!(
         compile_with("fn f(o: &mut [u32]) { gpu::atomic_add(o[0], 1u32, relaxed, device); } #[entry] fn main() {}", Candidate::A)
@@ -217,4 +249,12 @@ fn ir_atomic_rmw_add() {
     assert!(p(&ir("add %p, %b, relaxed, cluster")).is_err());
     assert!(p(&ir("add %p, %b, fast, device")).is_err());
     assert!(p(&ir("sub %p, %b, relaxed, device")).is_err());
+    // Same width, different signedness: rejected at run time.
+    let m = p(&ir("add %p, %b, relaxed, device").replace("%b = const u8 10", "%b = const i8 10"))
+        .unwrap();
+    let e = Machine::new(&m, EmbeddedHost::new(0))
+        .unwrap()
+        .run_entry()
+        .unwrap_err();
+    assert!(e.msg.contains("do not match"), "{e:?}");
 }

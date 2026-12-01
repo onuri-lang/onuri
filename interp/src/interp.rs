@@ -822,15 +822,18 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
                 let old = self.mem.read(&p, 0).map_err(|m| rt(line, m))?;
                 let new = match (&old, v) {
-                    (Val::Int { v: x, signed, bits }, Val::Int { v: y, bits: b2, .. })
-                        if *bits == b2 =>
-                    {
+                    (
+                        Val::Int { v: x, signed, bits },
                         Val::Int {
-                            v: mask(x.wrapping_add(y), *bits),
-                            signed: *signed,
-                            bits: *bits,
-                        }
-                    }
+                            v: y,
+                            signed: s2,
+                            bits: b2,
+                        },
+                    ) if *bits == b2 && *signed == s2 => Val::Int {
+                        v: mask(x.wrapping_add(y), *bits),
+                        signed: *signed,
+                        bits: *bits,
+                    },
                     (Val::Float { v: x, bits }, Val::Float { v: y, bits: b2 }) if *bits == b2 => {
                         Val::Float {
                             v: round_to(x + y, *bits),
