@@ -1333,10 +1333,26 @@ impl<'m> Cg<'m> {
                     self.bind(other)?;
                     self.jump(&fr, ea, &eps, elab)?;
                 }
-                Term::Switch(..) => {
-                    return Err(format!(
-                        "line {line}: switch is not supported by cg-x64 yet"
-                    ));
+                Term::Switch(v, (dl, da), cases) => {
+                    // A compare chain, O(cases): a jump table can replace it if dense switches get hot.
+                    // Values are canonical (extended by their type) in 64 bits, so
+                    // each literal is compared as its canonical 64-bit form.
+                    let t = fr.ty(v)?.clone();
+                    self.ld(RAX, fr.at(v)?)?;
+                    for (k, (l, a)) in cases {
+                        let k = lit_bits(&t, Lit::Int(*k)).ok_or_else(|| {
+                            format!("line {line}: case {k} does not fit the switch type")
+                        })?;
+                        let (lab, ps) = target(l)?;
+                        let next = self.a.label();
+                        self.imm(RCX, k)?;
+                        self.alu(AluOp::Cmp, RAX, RCX)?;
+                        self.jcc(Cc::Ne, next)?;
+                        self.jump(&fr, a, &ps, lab)?;
+                        self.bind(next)?;
+                    }
+                    let (lab, ps) = target(dl)?;
+                    self.jump(&fr, da, &ps, lab)?;
                 }
             }
         }

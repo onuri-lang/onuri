@@ -1,0 +1,72 @@
+onuri.ir 0
+; switch on i64 and u64 at their extremes; input is (hi, lo).
+; cases: 0 0 | 0 1 | 2147483648 0 | 2147483647 4294967295 | 4294967295 4294967295 | 4294967295 4294967294 | 1 0 | 0 4294967295 | 2147483648 1 | 5 6
+; random: 30 0 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %hi = call_extern @input(%z)
+    %lo = call_extern @input(%one)
+    %h = zext.u64 %hi
+    %l = zext.u64 %lo
+    %k = const u64 32
+    %hs = shl %h, %k
+    %u = or %hs, %l
+    switch %u, ^ud, 0: ^u0, 18446744073709551615: ^u1, 9223372036854775808: ^u2, 4294967296: ^u3, 4294967295: ^u4
+^u0:
+    %c0 = const u32 10
+    br ^s(%c0)
+^u1:
+    %c1 = const u32 11
+    br ^s(%c1)
+^u2:
+    %c2 = const u32 12
+    br ^s(%c2)
+^u3:
+    %c3 = const u32 13
+    br ^s(%c3)
+^u4:
+    %c4 = const u32 14
+    br ^s(%c4)
+^ud:
+    %c5 = const u32 19
+    br ^s(%c5)
+^s(%r: u32):
+    call_extern @output(%r)
+    %sh = zext.i64 %hi
+    %sl = zext.i64 %lo
+    %sk = const i64 32
+    %shs = shl %sh, %sk
+    %v = or %shs, %sl
+    switch %v, ^id, -9223372036854775808: ^i1, 9223372036854775807: ^i2, -1: ^i3, -2: ^i4, 4294967295: ^i5, 0: ^i6
+^i1:
+    %e1 = const u32 21
+    br ^end(%e1)
+^i2:
+    %e2 = const u32 22
+    br ^end(%e2)
+^i3:
+    %e3 = const u32 23
+    br ^end(%e3)
+^i4:
+    %e4 = const u32 24
+    br ^end(%e4)
+^i5:
+    %e5 = const u32 25
+    br ^end(%e5)
+^i6:
+    %e6 = const u32 26
+    br ^end(%e6)
+^id:
+    %e7 = const u32 29
+    br ^end(%e7)
+^end(%r2: u32):
+    call_extern @output(%r2)
+    ret
+}

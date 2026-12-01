@@ -1,0 +1,61 @@
+onuri.ir 0
+; switch on u32 and i32, including both extremes and the sign boundary.
+; cases: 0 | 1 | 1000 | 2147483647 | 2147483648 | 4294967295 | 4294967294 | 7
+; random: 30 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %x = call_extern @input(%z)
+    switch %x, ^ud, 0: ^u0, 1000: ^u1, 2147483647: ^u2, 2147483648: ^u3, 4294967295: ^u4(%x)
+^u0:
+    %c0 = const u32 10
+    br ^s(%c0)
+^u1:
+    %c1 = const u32 11
+    br ^s(%c1)
+^u2:
+    %c2 = const u32 12
+    br ^s(%c2)
+^u3:
+    %c3 = const u32 13
+    br ^s(%c3)
+^u4(%w: u32):
+    br ^s(%w)
+^ud:
+    %c5 = const u32 19
+    br ^s(%c5)
+^s(%r: u32):
+    call_extern @output(%r)
+    %x64 = zext.u64 %x
+    %y = trunc.i32 %x64
+    switch %y, ^id(%y), -2147483648: ^i1, 2147483647: ^i2, -1: ^i3, -2: ^i4, 0: ^i5
+^i1:
+    %e1 = const u32 21
+    br ^end(%e1)
+^i2:
+    %e2 = const u32 22
+    br ^end(%e2)
+^i3:
+    %e3 = const u32 23
+    br ^end(%e3)
+^i4:
+    %e4 = const u32 24
+    br ^end(%e4)
+^i5:
+    %e5 = const u32 25
+    br ^end(%e5)
+^id(%v: i32):
+    %v64 = sext.i64 %v
+    %k = const i64 3
+    %m = mul.wrap %v64, %k
+    %mu = trunc.u32 %m
+    br ^end(%mu)
+^end(%r2: u32):
+    call_extern @output(%r2)
+    ret
+}
