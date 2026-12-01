@@ -1,0 +1,24 @@
+// cases: 50 | 0 | 300
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007: Map<K, V> (seeded natively from getrandom, fixed in the interpreter): the output
+// is the same because iteration follows insertion order, not the hash.
+struct Pt { x: u16, y: u16 }
+
+#[entry]
+fn main() {
+    let n = input(0);
+    var m: Map<u32, u32> = Map::new();
+    for i in 0..n { let _ = m.insert((i * 7919) % 1009, i); }
+    for i in 0..n { if i % 3 == 0 { let _ = m.remove(&((i * 7919) % 1009)); } }
+    var h = 0u32; var k = 0u32;
+    for e in &m { h = h *% 31 +% e.key +% e.value; k += 1; }
+    output(h); output(k); output(m.len());
+    match m.get(&7919u32) { Some(v) => { output(v); } None => { output(0xffffffff); } }
+    var p: Map<Pt, u32> = Map::new_unseeded();
+    let _ = p.insert(Pt { x: 1, y: 2 }, 12);
+    let _ = p.insert(Pt { x: 2, y: 1 }, 21);
+    let q = Pt { x: 2, y: 1 };
+    match p.get(&q) { Some(v) => { output(v); } None => { output(0); } }
+}

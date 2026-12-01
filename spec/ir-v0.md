@@ -83,7 +83,10 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 |---|---|---|
 | `stack.alloc T` | Stack slot for the current call. Only in the entry block, so each call makes exactly one object per `stack.alloc` | Counted in the stack bound (E3) |
 | `heap.alloc T[, %allocator]` | Heap allocation through an explicit allocator; omitted means the default allocator | **Rejected under `no_heap` and `gpu`** (E1, E2, G1) |
+| `heap.alloc_n T, %n[, %allocator]` | `%n` (any unsigned integer) consecutive `T`s, as `ptr<T>`; the growable buffers of RFC-0007 `Vec`/`Map` | Same as `heap.alloc` |
 | `heap.free %p, %allocator` | | Same |
+
+`heap.alloc` and `heap.alloc_n` **trap on failure** (RFC-0007 F3), including a size that overflows: on x86-64 a size past 2^46 bytes or a failed `mmap`; in the interpreter an object of more than 2^28 slots. `heap.try_alloc` (a pointer plus a success flag) is not in IR v0 yet. A module with no `heap.*` instruction links no allocator (x86-64; E1).
 | `load` / `store` | Normal access; bounds already checked or inside `unsafe` | |
 | `volatile.load` / `volatile.store` | Never reordered, merged or removed (E7) | |
 | `bounds.check %index, %len` | Traps unless `%index < %len`; both operands have the same integer type. Separate instruction so the interpreter can count checks (N4) | |
@@ -143,6 +146,8 @@ The interpreter simulates each domain's environment through **hosts**. A host pr
 | `host.gpu` | `Machine::launch(kernel, args, groups, size)`: 2-D grid of workgroups; each workgroup's invocations run in lockstep phases between barriers with their own shared memory; barrier divergence is a runtime error (G3). Invocations run in id order within a phase and workgroups in grid order, so data races (conflicting accesses without a barrier between them) are not detected yet. `gpu.shared_alloc` and `gpu.barrier` are allowed only directly in the kernel. Buffers are passed as pointers made with `Memory::alloc_array`. Address spaces (G2) are not enforced yet | AI/GPU L1, L2 |
 
 Every host records a **trace** (MMIO log, framebuffer log, socket log). Litmus tests compare traces against expected output.
+
+Every host also gives `@rand_seed() -> u64`, the hash seed of a seeded RFC-0007 `Map`. The interpreter returns a fixed seed (`interp::MAP_SEED`), so runs replay exactly; x86-64 calls `getrandom`. Map output never depends on it (iteration follows insertion order).
 
 The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`), bounds checks, max stack depth, and runtime-inserted steps (must be zero, E5/A6).
 

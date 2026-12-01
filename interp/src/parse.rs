@@ -302,6 +302,16 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             let parts = split_top(rest, ',');
             Op::HeapAlloc(ty(parts.first().map(String::as_str).unwrap_or(""), line)?)
         }
+        ("heap", Some("alloc_n")) => {
+            let parts = split_top(rest, ',');
+            let (Some(t), Some(n)) = (parts.first(), parts.get(1)) else {
+                return Err(err(
+                    line,
+                    "heap.alloc_n needs a type and a count: `heap.alloc_n T, %n`",
+                ));
+            };
+            Op::HeapAllocN(ty(t, line)?, value(n, line)?)
+        }
         ("heap", Some("free")) => {
             let parts = split_top(rest, ',');
             Op::HeapFree(value(

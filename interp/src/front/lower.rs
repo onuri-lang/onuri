@@ -5,6 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[path = "colls.rs"]
+mod colls;
+
 use super::Candidate;
 use super::parse::*;
 use crate::Diag;
@@ -66,6 +69,8 @@ fn is_copy(t: &Ty) -> bool {
 /// A `Result`, or a struct or enum that holds one: a value that must be used (RFC-0005 S4).
 fn must_use(t: &Ty) -> bool {
     match t {
+        // RFC-0007 4.3: `AllocError` stays must-use after it leaves its `Result`.
+        Ty::Struct(n, _) if n == "AllocError" => true,
         Ty::Struct(_, slots) => is_result(t) || slots.iter().any(must_use),
         Ty::Array(e, _) => must_use(e),
         _ => false,
@@ -164,12 +169,17 @@ fn builtin_enum(g: &str, args: &[&TyExpr], line: usize) -> R<Ty> {
     for t in &ts {
         check_member(t, &format!("`{g}` payload"), line)?;
     }
+    Ok(builtin_enum_ty(g, ts))
+}
+
+/// The `Option` (one type) or `Result` (two types) instance of checked payload types.
+fn builtin_enum_ty(g: &str, ts: Vec<Ty>) -> Ty {
     let name = format!(
         "{g}<{}>",
         ts.iter().map(ty_name).collect::<Vec<_>>().join(", ")
     );
     if let Some(i) = resource(&name) {
-        return Ok(i.ty);
+        return i.ty;
     }
     let vs = if g == "Option" {
         vec![("Some".into(), ts), ("None".into(), Vec::new())]
@@ -179,7 +189,7 @@ fn builtin_enum(g: &str, args: &[&TyExpr], line: usize) -> R<Ty> {
             ("Err".into(), vec![ts[1].clone()]),
         ]
     };
-    Ok(register_enum(&name, vs, Vec::new()))
+    register_enum(&name, vs, Vec::new())
 }
 
 thread_local! {
@@ -317,6 +327,7 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
             return Err(err(line, "a view `[T]` can only be a parameter type"));
         }
         TyExpr::Generic(g, inner) if g == "Option" => builtin_enum(g, &[inner], line)?,
+        TyExpr::Std(g, args, n) => colls::std_ty(g, args, *n, line)?,
         TyExpr::Result(a, b) => builtin_enum("Result", &[a, b], line)?,
         TyExpr::Generic(g, _) => {
             return Err(err(
@@ -1174,6 +1185,7 @@ impl Fx<'_> {
                                         | ExprKind::Variant(..)
                                         | ExprKind::Call(..)
                                         | ExprKind::Try(..)
+                                        | ExprKind::Method(..)
                                 )
                             {
                                 let tmp = self.slot(t.clone(), a.line);
@@ -1473,6 +1485,9 @@ impl Fx<'_> {
                 )),
             };
         }
+        if self.coll_of_expr(recv).is_some() {
+            return self.std_method(recv, m, args, line);
+        }
         if let (ExprKind::Var(n), "len", []) = (&recv.kind, m, args)
             && let Some(Binding::Slice(_, _, len, _)) = self.lookup(n)
         {
@@ -1600,6 +1615,9 @@ impl Fx<'_> {
             ExprKind::Var(n) => matches!(self.lookup(n), Some(Binding::Slice(..))),
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_view),
             ExprKind::Field(..) => self.field_type(e).is_some_and(|t| view_field(&t).is_some()),
+            ExprKind::Method(r, m, _) => {
+                matches!(m.as_str(), "as_slice" | "as_mut_slice") && self.coll_of_expr(r).is_some()
+            }
             _ => false,
         }
     }
@@ -1672,7 +1690,36 @@ impl Fx<'_> {
             let n = self.emit(Op::Bin(BinOp::Sub, Some(Overflow::Trap), hi, lo), line);
             return Ok((start, t, n, m));
         }
+        if let ExprKind::Method(r, mn, a) = &e.kind
+            && matches!(mn.as_str(), "as_slice" | "as_mut_slice")
+            && let Some(c) = self.coll_of_expr(r)
+        {
+            if !a.is_empty() {
+                return Err(err(line, format!("`{mn}` takes no arguments")));
+            }
+            if c.kind == colls::Kind::Ring || c.is_map() {
+                return Err(err(line, format!("{} has no `{mn}`; iterate `&m`", c.name)));
+            }
+            let (p, _, pm) = self.place(r)?;
+            let m = mn == "as_mut_slice";
+            if m && !pm {
+                return Err(err(
+                    line,
+                    "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
+                ));
+            }
+            let (first, et, len) = self.coll_view(&p, &c, line);
+            return Ok((first, et, len, m));
+        }
         let (p, t, m) = self.place(e)?;
+        if let Some(c) = colls::coll_of(&t) {
+            if c.kind == colls::Kind::Ring {
+                return Err(err(line, "`Ring` is not iterable; `pop` its elements"));
+            }
+            let (first, et, len) = self.coll_view(&p, &c, line);
+            // A map's keys index its table: its entries are never lent mutably.
+            return Ok((first, et, len, m && !c.is_map()));
+        }
         let Ty::Array(et, n) = t else {
             return Err(err(
                 line,
@@ -1834,6 +1881,7 @@ impl Fx<'_> {
             ExprKind::Inout(_) | ExprKind::MutBorrow(_) => true,
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_ref.is_some()),
             ExprKind::Var(n) => self.ref_params.contains(n),
+            ExprKind::Method(..) => self.is_slice(e),
             _ => false,
         }
     }
@@ -1850,6 +1898,10 @@ impl Fx<'_> {
             ExprKind::Call(f, _) if self.sigs[f].ret_view => {
                 let m = self.sigs[f].ret_ref.unwrap();
                 let (p, et, len, _) = self.view(e)?;
+                return Ok(Binding::Slice(p, et, len, m));
+            }
+            ExprKind::Method(..) => {
+                let (p, et, len, m) = self.view(e)?;
                 return Ok(Binding::Slice(p, et, len, m));
             }
             ExprKind::Call(f, _) => {
@@ -1988,8 +2040,12 @@ impl Fx<'_> {
                         .sigs
                         .get(f)
                         .is_some_and(|g| matches!(g.ret, Ty::Struct(..)) && !is_copy(&g.ret)),
+                    ExprKind::Variant(Some(g), ..) if STD_TYPES.contains(&g.as_str()) => true,
                     ExprKind::Variant(Some(n), ..) => resource(n).is_some_and(|i| !i.copy),
                     ExprKind::Variant(None, ..) => s_ty(s).is_some_and(|t| !is_copy(&t)),
+                    ExprKind::Method(r, m, _) => self
+                        .method_ty(r, m)
+                        .is_some_and(|t| matches!(t, Ty::Struct(..)) && !is_copy(&t)),
                     ExprKind::Var(n) => self.is_res_name(n),
                     _ => false,
                 };
@@ -2026,6 +2082,9 @@ impl Fx<'_> {
                     Some(n.as_str()),
                     self.ref_mut.get(n).copied().unwrap_or(true),
                 ),
+                ExprKind::Method(r, m, _) if matches!(m.as_str(), "as_slice" | "as_mut_slice") => {
+                    (self.arg_root(r), m == "as_mut_slice")
+                }
                 ExprKind::StructLit(..) => (None, false),
                 _ => continue,
             };
@@ -2201,6 +2260,12 @@ impl Fx<'_> {
             ExprKind::Field(x, _) | ExprKind::ArrayRepeat(x, _) => sub(x),
             ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => sub(a).max(sub(b)),
             ExprKind::Range(a, b, c) => sub(a).max(sub(b)).max(sub(c)),
+            // RFC-0007 rule A: a method that changes a collection writes it.
+            ExprKind::Method(r, m, args)
+                if colls::MUTATING.contains(&m.as_str()) && self.arg_root(r) == Some(name) =>
+            {
+                2
+            }
             ExprKind::Method(r, _, args) => sub(r).max(all(args)),
             ExprKind::Static(_, _, args) => all(args),
             ExprKind::StructLit(_, fs) => fs
@@ -2234,6 +2299,9 @@ impl Fx<'_> {
             | ExprKind::Field(b, _)
             | ExprKind::Deref(b)
             | ExprKind::MutBorrow(b) => self.arg_root(b),
+            ExprKind::Method(r, m, _) if matches!(m.as_str(), "as_slice" | "as_mut_slice") => {
+                self.arg_root(r)
+            }
             ExprKind::Call(f, args) => {
                 let sig = self.sigs.get(f).filter(|s| s.ret_ref.is_some())?;
                 let k = sig.params.iter().position(|p| p.by_ref)?;
@@ -2274,6 +2342,12 @@ impl Fx<'_> {
                             .sigs
                             .get(f)
                             .is_some_and(|s| s.ret_view && (s.ret_ref == Some(true) || !m)) =>
+                {
+                    Ok(a)
+                }
+                (ExprKind::Method(_, mn, _), true, m)
+                    if matches!(ps.pty, PTy::Slice(_))
+                        && (mn == "as_mut_slice" || (mn == "as_slice" && !m)) =>
                 {
                     Ok(a)
                 }
@@ -2368,6 +2442,15 @@ impl Fx<'_> {
                     .ok_or_else(|| err(line, format!("`{name}` has no field `{f}`")))?;
                 let ft = fts[k].clone();
                 Ok((self.emit(Op::FieldAddr(bp, k as u32), line), ft, m))
+            }
+            ExprKind::Index(base, idx) if self.coll_of_expr(base).is_some() => {
+                let c = self.coll_of_expr(base).unwrap();
+                let (bp, _, m) = self.place(base)?;
+                let outer = std::mem::replace(&mut self.global_elem, false);
+                let r = self.coll_index(&bp, &c, idx, line);
+                self.global_elem = outer;
+                let (p, t) = r?;
+                Ok((p, t, m))
             }
             ExprKind::Index(base, idx) if self.is_slice(base) => {
                 let (sp, et, len, m) = self.view(base)?;
@@ -2590,6 +2673,12 @@ impl Fx<'_> {
                     ));
                 }
                 (p, t, None, None)
+            }
+            ExprKind::Method(r, m, _) if matches!(self.method_ty(r, m), Some(Ty::Struct(..))) => {
+                let t = self.method_ty(r, m).unwrap();
+                let tmp = self.slot(t.clone(), line);
+                self.move_into(&tmp, scrut, &t)?;
+                (tmp, t, None, None)
             }
             ExprKind::Call(f, _)
                 if self
@@ -3052,7 +3141,10 @@ impl Fx<'_> {
                 }
                 self.construct(dst, n, inits, line)
             }
-            ExprKind::Call(..) | ExprKind::Try(..) => {
+            ExprKind::Variant(Some(g), f, args) if STD_TYPES.contains(&g.as_str()) => {
+                self.std_new(dst, ty, g, f, args, line)
+            }
+            ExprKind::Call(..) | ExprKind::Try(..) | ExprKind::Method(..) => {
                 self.res_dest = Some(dst.to_string());
                 let r = self.expr(e, None);
                 self.res_dest = None;
@@ -3118,6 +3210,7 @@ impl Fx<'_> {
     fn try_operand_ty(&self, e: &Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::Call(f, _) => self.sigs.get(f).map(|s| s.ret.clone()),
+            ExprKind::Method(r, m, _) => self.method_ty(r, m),
             _ => self.field_type(e),
         }
     }
@@ -3206,7 +3299,7 @@ impl Fx<'_> {
         };
         // The operand: a call result in a temporary, or a name or field (consumed).
         let sp = match &inner.kind {
-            ExprKind::Call(..) => {
+            ExprKind::Call(..) | ExprKind::Method(..) => {
                 let tmp = self.slot(ty.clone(), line);
                 self.move_into(&tmp, inner, &ty)?;
                 tmp
@@ -3309,6 +3402,7 @@ impl Fx<'_> {
                 return Some(format!("this `{v}(…)`"));
             }
             ExprKind::Variant(Some(n), ..) => resource(n)?.ty,
+            ExprKind::Method(r, m, _) => self.method_ty(r, m)?,
             ExprKind::Try(x) => self.try_ty(x)?,
             _ => self.field_type(e)?,
         };
@@ -3527,7 +3621,7 @@ impl Fx<'_> {
                     _ => {
                         return Err(err(
                             line,
-                            "not_iterable: `for` iterates a range (`a..b`, `a..=b`) or a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name); use `while` for anything else",
+                            "not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a collection (`&v`, `&mut v`, `&m` for `Vec`, `FixedVec`, `Map`, `FixedMap`); use `while` for anything else",
                         ));
                     }
                 };
@@ -3908,6 +4002,19 @@ impl Fx<'_> {
                         .get(f)
                         .map(|s| s.ret.clone())
                         .filter(|t| matches!(t, Ty::Struct(..))),
+                    ExprKind::Variant(Some(g), ..) if STD_TYPES.contains(&g.as_str()) => {
+                        Some(want.clone().ok_or_else(|| {
+                            err(
+                                *line,
+                                format!(
+                                    "write the type of `{name}`: `let {name}: {g}<…> = {g}::…`"
+                                ),
+                            )
+                        })?)
+                    }
+                    ExprKind::Method(r, m, _) => {
+                        self.method_ty(r, m).filter(|t| matches!(t, Ty::Struct(..)))
+                    }
                     ExprKind::Variant(Some(e), ..) => Some(
                         resource(e)
                             .filter(|i| i.variants.is_some())
@@ -4453,6 +4560,33 @@ fn untyped(e: &Expr) -> bool {
 
 /// A global's initializer: a literal, or for an array `[lit; N]` (nested for more dimensions).
 fn global_init(e: &Expr, t: &Ty) -> R<ir::Lit> {
+    if let Some(c) = colls::coll_of(t) {
+        // RFC-0007 4.5: a fixed collection starts empty at compile time (all slots zero).
+        if c.heap() {
+            return Err(err(
+                e.line,
+                format!(
+                    "{} cannot be a `global`: nothing allocates before `entry` (A6); use a Fixed type",
+                    c.name
+                ),
+            ));
+        }
+        let g = c.name.split('<').next().unwrap();
+        if !matches!(&e.kind, ExprKind::Variant(Some(x), f, a) if x == g && f == "new" && a.is_empty())
+        {
+            return Err(err(
+                e.line,
+                format!("a `global` {} starts empty: `= {g}::new()`", c.name),
+            ));
+        }
+        if !all_ints(t) {
+            return Err(err(
+                e.line,
+                format!("a `global` {} needs integer elements in v0", c.name),
+            ));
+        }
+        return Ok(ir::Lit::Int(0));
+    }
     match (t, &e.kind) {
         (Ty::Array(et, n), ExprKind::ArrayRepeat(x, k)) if k == n => global_init(x, et),
         (Ty::Array(..), _) => Err(err(
@@ -4460,6 +4594,15 @@ fn global_init(e: &Expr, t: &Ty) -> R<ir::Lit> {
             format!("an array global needs a `[literal; N]` initializer of type {t:?}"),
         )),
         _ => const_lit(e, t),
+    }
+}
+
+fn all_ints(t: &Ty) -> bool {
+    match t {
+        Ty::Int { .. } => true,
+        Ty::Array(e, _) => all_ints(e),
+        Ty::Struct(_, fs) => fs.iter().all(all_ints),
+        _ => false,
     }
 }
 
@@ -4604,6 +4747,11 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         if !seen.insert(name.clone()) {
             return Err(err(line, format!("`{name}` is defined more than once")));
         }
+        if STD_TYPES.contains(&name.as_str())
+            || matches!(name.as_str(), "AllocError" | "Entry" | "Heap")
+        {
+            return Err(err(line, format!("`{name}` is a std name (RFC-0007)")));
+        }
         if cand != Candidate::A && matches!(it, Item::Struct { .. } | Item::Enum { .. }) {
             return Err(err(
                 line,
@@ -4644,6 +4792,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     }
     IN_RC.with(|c| c.set(false));
     RESOURCES.with(|r| r.borrow_mut().clear());
+    colls::reset();
     // A resource may hold other resources, so register them inner first; what never becomes
     // ready contains itself.
     let res_names: HashSet<&String> = items
@@ -5166,6 +5315,9 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             blocks: fx.blocks,
             line: f.line,
         };
+        if f.attrs.is_no_heap() {
+            colls::check_r2(&func, &sig.ret)?;
+        }
         if f.attrs.entry && is_result(&sig.ret) {
             m.fns.push(entry_wrapper(&mut func, &sig.ret));
         }
@@ -5196,6 +5348,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     for (name, info) in enums {
         m.fns.push(enum_glue(&name, &info));
     }
+    colls::emit(&mut m);
     Ok(m)
 }
 
@@ -5275,6 +5428,7 @@ fn ty_names<'a>(t: &'a TyExpr, out: &mut Vec<&'a String>) {
             ty_names(a, out);
             ty_names(b, out);
         }
+        TyExpr::Std(_, args, _) => args.iter().for_each(|a| ty_names(a, out)),
         TyExpr::Unit => {}
     }
 }

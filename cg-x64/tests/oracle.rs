@@ -353,6 +353,7 @@ fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         Op::FNeg(a) => vec![name("FNeg"), format!("FNeg.{}", t(a))],
         Op::FCvt(to, a) => vec![name("FCvt"), format!("FCvt.{}.{}", t(a), ty_name(Some(to)))],
         Op::HeapAlloc(..) => vec![name("HeapAlloc")],
+        Op::HeapAllocN(..) => vec![name("HeapAllocN")],
         Op::HeapFree(..) => vec![name("HeapFree")],
         Op::VolatileLoad(..)
         | Op::VolatileStore(..)
@@ -391,6 +392,7 @@ fn supported_keys() -> Vec<String> {
         "GlobalAddr",
         "StackAlloc",
         "HeapAlloc",
+        "HeapAllocN",
         "HeapFree",
         "Load",
         "Store",

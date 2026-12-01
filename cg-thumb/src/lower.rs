@@ -1734,7 +1734,7 @@ impl<'m> E<'m> {
                 self.i(dp(DpOp::Sbc, R12, R1, Rg(R3), true));
                 self.a.b(Cond::Hs, fx.trap);
             }
-            Op::HeapAlloc(_) | Op::HeapFree(_) => {
+            Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapFree(_) => {
                 return Err(fx.err(
                     "heap.alloc/heap.free are not supported: embedded targets are no_heap (E1)",
                 ));
@@ -2106,9 +2106,10 @@ fn value_types<'m>(m: &'m Module, f: &'m Func) -> R<HashMap<&'m str, Ty>> {
                     .iter()
                     .find(|x| &x.name == g)
                     .map(|x| ptr_to(x.ty.clone())),
-                Op::StackAlloc(t) | Op::HeapAlloc(t) | Op::GpuSharedAlloc(t) => {
-                    Some(ptr_to(t.clone()))
-                }
+                Op::StackAlloc(t)
+                | Op::HeapAlloc(t)
+                | Op::HeapAllocN(t, _)
+                | Op::GpuSharedAlloc(t) => Some(ptr_to(t.clone())),
                 Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) => pt(p),
                 Op::AtomicAdd { ptr, .. } => pt(ptr),
                 Op::Call(n, _) => m.func(n).map(|f| f.ret.clone()),

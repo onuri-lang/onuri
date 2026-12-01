@@ -45,6 +45,9 @@ pub enum Ext {
     Halt,
 }
 
+/// The seed `@rand_seed` gives in the interpreter (fixed, so a run can be replayed).
+pub const MAP_SEED: u64 = 0x0123_4567_89ab_cdef;
+
 pub trait Host {
     fn call(&mut self, name: &str, args: &[Val], mem: &mut Memory) -> Result<Ext, String>;
     fn mmio_read(&mut self, addr: u64, bits: u8) -> u64;
@@ -331,12 +334,31 @@ impl<'m, H: Host> Machine<'m, H> {
             while let Ty::Array(e, _) = elem {
                 elem = e;
             }
-            let v = match lit_val(elem, g.init, 0) {
-                Ok(v) => v,
-                Err(Fault::Err(d)) => return Err(d),
+            let lit = |t: &Ty| match lit_val(t, g.init, 0) {
+                Ok(v) => Ok(v),
+                Err(Fault::Err(d)) => Err(d),
                 Err(Fault::Halt) => unreachable!(),
             };
-            let idx = m.mem.alloc(slots(&g.ty), Some(v));
+            let idx = if let Ty::Struct(..) = elem {
+                // A struct global (RFC-0007 fixed collections): every scalar slot takes the literal.
+                fn flat(t: &Ty, out: &mut Vec<Ty>) {
+                    match t {
+                        Ty::Array(e, n) => (0..*n).for_each(|_| flat(e, out)),
+                        Ty::Struct(_, fs) => fs.iter().for_each(|f| flat(f, out)),
+                        t => out.push(t.clone()),
+                    }
+                }
+                let mut tys = Vec::new();
+                flat(&g.ty, &mut tys);
+                let idx = m.mem.alloc(tys.len() as u64, None);
+                for (k, t) in tys.iter().enumerate() {
+                    m.mem.objs[idx].slots[k] = Some(lit(t)?);
+                }
+                idx
+            } else {
+                let v = lit(elem)?;
+                m.mem.alloc(slots(&g.ty), Some(v))
+            };
             m.globals.insert(g.name.clone(), idx);
         }
         Ok(m)
@@ -835,6 +857,32 @@ impl<'m, H: Host> Machine<'m, H> {
                 self.stats.heap_ops += 1;
                 self.new_obj(t)
             }
+            Op::HeapAllocN(t, n) => {
+                self.stats.heap_ops += 1;
+                let n = match get(n)? {
+                    Val::Int { v, .. } => v,
+                    _ => return Err(rt(line, "heap.alloc_n needs an integer count")),
+                };
+                // The interpreter's heap holds at most 2^28 slots per object: a bigger request
+                // is an allocation failure, which traps (RFC-0007 F3).
+                match slots(t).checked_mul(n).filter(|&k| k <= 1 << 28) {
+                    Some(k) => Val::Ptr {
+                        loc: Loc::Obj {
+                            obj: self.mem.alloc(k, None),
+                            idx: 0,
+                        },
+                        volatile: false,
+                        pointee: t.clone(),
+                    },
+                    None => {
+                        return Err(Fault::Err(Diag::new(
+                            "trap",
+                            line,
+                            "heap.alloc_n: allocation failed",
+                        )));
+                    }
+                }
+            }
             Op::HeapFree(p) => {
                 self.stats.heap_ops += 1;
                 let p = get(p)?;
@@ -1041,6 +1089,15 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
+                if name == "rand_seed" {
+                    // RFC-0007: the `Map` hash seed. Every interpreter host gives the same fixed
+                    // seed, so runs replay exactly; native hosted targets ask the OS.
+                    return Ok(Val::Int {
+                        v: MAP_SEED,
+                        signed: false,
+                        bits: 64,
+                    });
+                }
                 if name == "wfi" && (self.critical > 0 || self.irq_depth > 0) {
                     return Err(rt(
                         line,

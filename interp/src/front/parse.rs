@@ -19,6 +19,9 @@ pub enum TyExpr {
     Ptr(crate::ir::Space, Box<TyExpr>),
     /// `Result<T, E>` (built-in; RFC-0004)
     Result(Box<TyExpr>, Box<TyExpr>),
+    /// A std collection (RFC-0007): `Vec<T>`, `Map<K, V>`, `FixedVec<T, N>`,
+    /// `FixedMap<K, V, N>`, `Ring<T, N>`: type arguments and the capacity `N`, if written.
+    Std(String, Vec<TyExpr>, Option<u64>),
     Unit,
 }
 
@@ -244,6 +247,9 @@ const PUNCT_OPS: &[&str] = &[
 
 const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "Arc", "Weak"];
 
+/// The std collections (RFC-0007), the only generic types besides the built-ins above.
+pub const STD_TYPES: &[&str] = &["Vec", "Map", "FixedVec", "FixedMap", "Ring", "FixedString"];
+
 struct P {
     toks: Vec<Token>,
     pos: usize,
@@ -373,6 +379,24 @@ impl P {
             return Ok(TyExpr::Result(Box::new(ok), Box::new(e)));
         }
         let name = self.ident()?;
+        if STD_TYPES.contains(&name.as_str()) {
+            self.expect("<")?;
+            let (mut args, mut n) = (Vec::new(), None);
+            loop {
+                if let Tok::Int(v, None) = self.peek().clone() {
+                    self.next();
+                    n = Some(v as u64);
+                    self.expect(">")?;
+                    break;
+                }
+                args.push(self.ty()?);
+                if !self.eat(",") {
+                    self.expect(">")?;
+                    break;
+                }
+            }
+            return Ok(TyExpr::Std(name, args, n));
+        }
         if GENERIC_TYPES.contains(&name.as_str()) {
             self.expect("<")?;
             let inner = self.ty()?;
