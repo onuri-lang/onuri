@@ -17,14 +17,12 @@ fn @arg(%i: u32) -> u64 {
     %k = const u64 32
     %hs = shl %h, %k
     %v = or %hs, %l
-    %t = trunc.u64 %v
-    ret %t
+    ret %v
 }
 
 ; Outputs the value zextended to 64 bits, high half first.
-fn @out(%x: u64) -> unit {
+fn @out(%v: u64) -> unit {
 ^entry:
-    %v = zext.u64 %x
     %k = const u64 32
     %h = shr %v, %k
     %hi = trunc.u32 %h

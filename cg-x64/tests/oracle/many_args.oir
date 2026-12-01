@@ -9,13 +9,13 @@ fn @mix(%a: u8, %b: i16, %c: u32, %d: i64, %e: bool, %f: f64, %g: u64, %h: i8, %
 ^entry:
     %a1 = zext.u64 %a
     %b1 = sext.i64 %b
-    %b2 = trunc.u64 %b1
+    %b2 = zext.u64 %b1
     %c1 = zext.u64 %c
-    %d1 = trunc.u64 %d
+    %d1 = zext.u64 %d
     %e1 = zext.u64 %e
     %f1 = fcvt.u64 %f
     %h1 = sext.i64 %h
-    %h2 = trunc.u64 %h1
+    %h2 = zext.u64 %h1
     %i1 = fcvt.u64 %i
     %s1 = add.wrap %a1, %b2
     %s2 = add.wrap %s1, %c1

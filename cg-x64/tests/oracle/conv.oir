@@ -24,27 +24,27 @@ fn @main() -> unit {
     %b8 = trunc.u8 %x
     %s8 = trunc.i8 %x
     %s16 = trunc.i16 %x
-    %s32 = trunc.i32 %x
+    %s32 = zext.i32 %x
     %a = sext.u64 %s8
     call @out64(%a)
     %b = zext.u64 %s8
     call @out64(%b)
     %c = sext.i64 %s16
-    %c2 = trunc.u64 %c
+    %c2 = zext.u64 %c
     call @out64(%c2)
     %d = sext.u64 %s32
     call @out64(%d)
     %e = zext.u64 %s32
     call @out64(%e)
     %f = sext.i32 %b8
-    %f2 = trunc.u32 %f
+    %f2 = zext.u32 %f
     call_extern @output(%f2)
     %g = zext.u16 %s8
     %g2 = zext.u32 %g
     call_extern @output(%g2)
     %h = sext.i16 %s8
     %h2 = sext.i32 %h
-    %h3 = trunc.u32 %h2
+    %h3 = zext.u32 %h2
     call_extern @output(%h3)
     %big = zext.u64 %x
     %k = const u64 40
@@ -58,7 +58,7 @@ fn @main() -> unit {
     %bz = zext.u64 %isodd
     call @out64(%bz)
     %bs = sext.i32 %isodd
-    %bs2 = trunc.u32 %bs
+    %bs2 = zext.u32 %bs
     call_extern @output(%bs2)
     ret
 }

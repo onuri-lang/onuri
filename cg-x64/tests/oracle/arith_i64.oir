@@ -17,14 +17,14 @@ fn @arg(%i: u32) -> i64 {
     %k = const u64 32
     %hs = shl %h, %k
     %v = or %hs, %l
-    %t = trunc.i64 %v
+    %t = zext.i64 %v
     ret %t
 }
 
 ; Outputs the value sextended to 64 bits, high half first.
 fn @out(%x: i64) -> unit {
 ^entry:
-    %v = sext.u64 %x
+    %v = zext.u64 %x
     %k = const u64 32
     %h = shr %v, %k
     %hi = trunc.u32 %h

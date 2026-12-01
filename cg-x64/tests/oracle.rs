@@ -287,6 +287,11 @@ fn rejects_unsupported_programs() {
         "cannot load",
     );
     rejects(&wrap("    %x = call @nope()"), "unknown function");
+    // An IR function called through `call_extern` is an error, not a panic.
+    rejects(
+        "onuri.ir 0\nfn @f() -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    call_extern @f()\n    ret\n}\n",
+        "not an extern",
+    );
     // The pilot programs that open files or connections.
     for p in ["quota.a", "relay.a"] {
         let src = std::fs::read_to_string(root().join(format!("pilot/reference/{p}.onu"))).unwrap();

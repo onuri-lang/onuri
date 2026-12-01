@@ -44,7 +44,7 @@ fn @main() -> unit {
     %np = global.addr @neg
     %nv = load %np
     %nw = sext.i32 %nv
-    %nu = trunc.u32 %nw
+    %nu = zext.u32 %nw
     call_extern @output(%nu)
     %t = global.addr @table
     %three = const u32 3

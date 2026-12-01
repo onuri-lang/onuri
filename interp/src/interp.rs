@@ -311,6 +311,7 @@ fn lit_val(t: &Ty, l: Lit, line: usize) -> Result<Val, Fault> {
 
 impl<'m, H: Host> Machine<'m, H> {
     pub fn new(module: &'m Module, host: H) -> Result<Self, Diag> {
+        crate::check::verify(module).map_err(|mut e| e.remove(0))?;
         let mut m = Machine {
             module,
             host,

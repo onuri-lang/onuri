@@ -10,7 +10,7 @@ fn @show(%x: f64) -> unit {
     %k = const f64 1000.0
     %m = fmul %x, %k
     %i = fcvt.i64 %m
-    %u = trunc.u64 %i
+    %u = zext.u64 %i
     %k32 = const u64 32
     %h = shr %u, %k32
     %hi = trunc.u32 %h

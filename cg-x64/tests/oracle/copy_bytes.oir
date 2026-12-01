@@ -10,6 +10,8 @@ fn @main() -> unit {
 ^entry:
     %a = stack.alloc [u16; 4]
     %b = stack.alloc [u16; 4]
+    %x = stack.alloc [u64; 2]
+    %y = stack.alloc [u64; 2]
     %z = const u32 0
     %one = const u32 1
     %four = const u32 4
@@ -51,8 +53,6 @@ fn @main() -> unit {
     %k2 = add.wrap %k1, %one
     br ^dump(%k2)
 ^wide:
-    %x = stack.alloc [u64; 2]
-    %y = stack.alloc [u64; 2]
     %x0 = elem.addr %x, %z
     %x1 = elem.addr %x, %one
     %big = const u64 0x123456789ABCDEF0

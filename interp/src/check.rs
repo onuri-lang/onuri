@@ -48,6 +48,7 @@ fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSe
 }
 
 pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
+    verify(m)?;
     let mut errs = Vec::new();
 
     // Rules for `no_heap` / `gpu` functions (E1, E2, G1).
@@ -394,4 +395,162 @@ fn stack_bound<'a>(
     let b = frame(f) + deepest;
     memo.insert(&f.name, b);
     Ok(b)
+}
+
+fn verify_err(f: &Func, line: usize, msg: impl Into<String>) -> Diag {
+    Diag::new("verify", line, msg).with("fn", f.name.clone())
+}
+
+/// Verifier rules (spec/ir-v0.md section 8) that keep the interpreter and the backends in step.
+/// Run by `check`, `Machine::new` and the backends before anything executes.
+pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
+    let mut errs = Vec::new();
+    for f in &m.fns {
+        let ty = value_types(m, f);
+        for (b, bl) in f.blocks.iter().enumerate() {
+            for i in &bl.insts {
+                match &i.op {
+                    Op::StackAlloc(_) if b > 0 => errs.push(verify_err(
+                        f,
+                        i.line,
+                        "stack.alloc must be in the entry block",
+                    )),
+                    Op::CallExtern(c, _) if m.ext(c).is_none() => errs.push(verify_err(
+                        f,
+                        i.line,
+                        format!("call_extern `{c}`, which is not an extern"),
+                    )),
+                    Op::Zext(t, a) | Op::Sext(t, a) | Op::Trunc(t, a) => {
+                        let (Some(src), Ty::Int { bits: to, .. }) = (ty.get(a.as_str()), t) else {
+                            continue;
+                        };
+                        let Some(from) = width(src) else { continue };
+                        // Same-width `zext` that changes signedness reinterprets the bits (the
+                        // frontend's `as` between same-width integers).
+                        let reinterpret = matches!(src, Ty::Int { .. }) && src != t;
+                        let (name, ok) = match &i.op {
+                            Op::Trunc(..) => ("trunc", from > *to),
+                            Op::Zext(..) => ("zext", from < *to || (from == *to && reinterpret)),
+                            _ => ("sext", from < *to),
+                        };
+                        if !ok {
+                            errs.push(verify_err(
+                                f,
+                                i.line,
+                                format!(
+                                    "{name}.{} from {} ({from} bits): trunc must narrow, zext/sext must widen",
+                                    fmt_ty(t),
+                                    fmt_ty(src)
+                                ),
+                            ));
+                        }
+                    }
+                    Op::BoundsCheck(x, n) => match (ty.get(x.as_str()), ty.get(n.as_str())) {
+                        (Some(a @ Ty::Int { .. }), Some(b)) if a == b => {}
+                        (Some(a), Some(b)) => errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!(
+                                "bounds.check needs two operands of the same integer type, got {} and {}",
+                                fmt_ty(a),
+                                fmt_ty(b)
+                            ),
+                        )),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+fn fmt_ty(t: &Ty) -> String {
+    match t {
+        Ty::Int { signed, bits } => format!("{}{bits}", if *signed { 'i' } else { 'u' }),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Bit width of an integer or bool type.
+fn width(t: &Ty) -> Option<u8> {
+    match t {
+        Ty::Int { bits, .. } => Some(*bits),
+        Ty::Bool => Some(1),
+        _ => None,
+    }
+}
+
+/// Static type of every value whose type can be inferred.
+// ponytail: values whose type cannot be inferred (ill-typed IR) are skipped, not rejected; a full
+// type checker belongs here when section 8's "types" rule is implemented.
+fn value_types<'a>(m: &Module, f: &'a Func) -> HashMap<&'a str, Ty> {
+    let mut ty: HashMap<&str, Ty> = f
+        .params
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.clone()))
+        .collect();
+    for b in &f.blocks {
+        ty.extend(b.params.iter().map(|(n, t)| (n.as_str(), t.clone())));
+    }
+    // Values can be used in blocks listed before their definition: repeat until nothing changes.
+    loop {
+        let mut progress = false;
+        for i in insts(f) {
+            let Some(d) = i.dest.as_deref().filter(|d| !ty.contains_key(d)) else {
+                continue;
+            };
+            if let Some(t) = result_ty(m, &i.op, &ty) {
+                ty.insert(d, t);
+                progress = true;
+            }
+        }
+        if !progress {
+            return ty;
+        }
+    }
+}
+
+fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
+    let ptr = |t: &Ty, space| Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(t.clone()),
+        space,
+    };
+    let pointee = |p: &str| match ty.get(p)? {
+        Ty::Ptr { pointee, space, .. } => Some(((**pointee).clone(), *space)),
+        _ => None,
+    };
+    Some(match op {
+        Op::Const(t, _) | Op::Zext(t, _) | Op::Sext(t, _) | Op::Trunc(t, _) | Op::FCvt(t, _) => {
+            t.clone()
+        }
+        Op::IntToPtr(_, t) => t.clone(),
+        Op::Bin(_, _, a, _) | Op::Not(a) | Op::FBin(_, a, _) | Op::FNeg(a) => {
+            ty.get(a.as_str())?.clone()
+        }
+        Op::Cmp(..) => Ty::Bool,
+        Op::ElemAddr(p, _) => match pointee(p)? {
+            (Ty::Array(e, _), s) => ptr(&e, s),
+            (t, s) => ptr(&t, s),
+        },
+        Op::FieldAddr(p, k) => match pointee(p)? {
+            (Ty::Struct(_, fs), s) => ptr(fs.get(*k as usize)?, s),
+            _ => return None,
+        },
+        Op::GlobalAddr(g) => ptr(&m.globals.iter().find(|x| &x.name == g)?.ty, Space::Global),
+        Op::StackAlloc(t) | Op::HeapAlloc(t) => ptr(t, Space::Private),
+        Op::GpuSharedAlloc(t) => ptr(t, Space::Shared),
+        Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) | Op::AtomicAdd { ptr: p, .. } => {
+            pointee(p)?.0
+        }
+        Op::Call(c, _) => m.func(c)?.ret.clone(),
+        Op::CallExtern(c, _) => m.ext(c)?.ret.clone(),
+        Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) => Ty::Int {
+            signed: false,
+            bits: 32,
+        },
+        _ => return None,
+    })
 }
