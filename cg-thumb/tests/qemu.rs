@@ -1,0 +1,744 @@
+//! Oracle tests: IR and Onuri programs lowered to Thumb-2 must give the
+//! interpreter's result on QEMU `mps2-an385`.
+//!
+//! The output of a run is the UART0 text: one `W <addr> <value>` line per
+//! volatile store, then `ret <value>`, `halt` or `trap`. The interpreter's
+//! result is rendered the same way.
+//!
+//! Locally every program runs on the `thumb-sim` simulator. The QEMU
+//! comparison, the ground truth, runs when `ONURI_QEMU=1` (the `qemu-thumb`
+//! CI job) and needs `qemu-system-arm`.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use cg_thumb::lower::{Image, Options, lower};
+use onuri_interp::front::{Candidate, compile_with};
+use onuri_interp::host::EmbeddedHost;
+use onuri_interp::interp::{Machine, Outcome, Val};
+use onuri_interp::ir::Module;
+use onuri_interp::parse::parse;
+
+const TICKS: u64 = 6;
+
+fn opts() -> Options {
+    Options {
+        trace: true,
+        max_ticks: TICKS as u32,
+        cycles_per_ms: 100,
+    }
+}
+
+/// An IR function `@main() -> T` with the given body, plus extra items.
+fn main_ir(ret: &str, body: &str) -> String {
+    format!("onuri.ir 0\nentry\nfn @main() -> {ret} {{\n^entry:\n{body}\n}}\n")
+}
+
+/// `%r = <op> %a, %b` on two constants of type `t`, returned.
+fn bin(t: &str, op: &str, a: &str, b: &str) -> String {
+    main_ir(
+        t,
+        &format!("  %a = const {t} {a}\n  %b = const {t} {b}\n  %r = {op} %a, %b\n  ret %r"),
+    )
+}
+
+/// `%r = <cmp> %a, %b` on two constants of type `t`, returned as bool.
+fn cmp(t: &str, op: &str, a: &str, b: &str) -> String {
+    main_ir(
+        "bool",
+        &format!("  %a = const {t} {a}\n  %b = const {t} {b}\n  %r = {op} %a, %b\n  ret %r"),
+    )
+}
+
+fn conv(from: &str, v: &str, op: &str, to: &str) -> String {
+    main_ir(
+        to,
+        &format!("  %a = const {from} {v}\n  %r = {op}.{to} %a\n  ret %r"),
+    )
+}
+
+enum Src {
+    Ir(String),
+    Onu(&'static str),
+}
+
+fn programs() -> Vec<(String, Src)> {
+    let mut p: Vec<(String, Src)> = Vec::new();
+    let mut ir = |name: &str, s: String| p.push((name.to_string(), Src::Ir(s)));
+
+    // Arithmetic, wrap and trap.
+    ir("add_wrap_u8", bin("u8", "add.wrap", "200", "100"));
+    ir("add_trap_u8", bin("u8", "add.trap", "200", "100"));
+    ir("add_trap_u8_ok", bin("u8", "add.trap", "200", "55"));
+    ir("add_trap_i32", bin("i32", "add.trap", "0x7fffffff", "1"));
+    ir("add_trap_u32", bin("u32", "add.trap", "0xffffffff", "1"));
+    ir("add_wrap_i32", bin("i32", "add.wrap", "0x7fffffff", "1"));
+    ir("sub_trap_u32", bin("u32", "sub.trap", "0", "1"));
+    ir("sub_trap_i32_ok", bin("i32", "sub.trap", "-5", "7"));
+    ir("sub_trap_i32", bin("i32", "sub.trap", "-2147483648", "1"));
+    ir("sub_wrap_i16", bin("i16", "sub.wrap", "-32768", "1"));
+    ir("sub_trap_i8", bin("i8", "sub.trap", "-100", "100"));
+    ir("mul_trap_i32", bin("i32", "mul.trap", "65536", "65536"));
+    ir("mul_trap_i32_neg", bin("i32", "mul.trap", "-3", "7"));
+    ir(
+        "mul_trap_i32_min",
+        bin("i32", "mul.trap", "-65536", "32768"),
+    );
+    ir("mul_trap_u32_ok", bin("u32", "mul.trap", "1000", "1000"));
+    ir("mul_trap_u32", bin("u32", "mul.trap", "0x10000", "0x10000"));
+    ir("mul_wrap_u32", bin("u32", "mul.wrap", "0x10001", "0x10001"));
+    ir("mul_trap_i8", bin("i8", "mul.trap", "16", "8"));
+    ir("mul_wrap_i8", bin("i8", "mul.wrap", "16", "8"));
+    ir("mul_trap_u16", bin("u16", "mul.trap", "300", "300"));
+    ir("div_i32", bin("i32", "div.trap", "-17", "5"));
+    ir("rem_i32", bin("i32", "rem.trap", "-17", "5"));
+    ir("div_u32", bin("u32", "div.wrap", "0xffffffff", "16"));
+    ir("rem_u8", bin("u8", "rem.wrap", "250", "7"));
+    ir("div_zero", bin("u32", "div.wrap", "1", "0"));
+    ir("rem_zero", bin("i16", "rem.trap", "1", "0"));
+    ir("div_min_trap", bin("i32", "div.trap", "-2147483648", "-1"));
+    ir("div_min_wrap", bin("i32", "div.wrap", "-2147483648", "-1"));
+    ir("rem_min", bin("i32", "rem.trap", "-2147483648", "-1"));
+    ir("div_i8_trap", bin("i8", "div.trap", "-128", "-1"));
+    ir("div_i8_wrap", bin("i8", "div.wrap", "-128", "-1"));
+    // Shifts and logic.
+    ir("shl_u8", bin("u8", "shl", "0xf0", "2"));
+    ir("shr_i16", bin("i16", "shr", "-256", "4"));
+    ir("shr_u32", bin("u32", "shr", "0x80000000", "31"));
+    ir("shl_i32_sign", bin("i32", "shl", "1", "31"));
+    ir("shl_trap", bin("u32", "shl", "1", "32"));
+    ir("shr_trap_neg", bin("i32", "shr", "8", "-1"));
+    ir("shl_trap_u8", bin("u8", "shl", "1", "8"));
+    ir("and_u16", bin("u16", "and", "0xff0f", "0x0ff0"));
+    ir("or_i8", bin("i8", "or", "-128", "1"));
+    ir("xor_u32", bin("u32", "xor", "0xffff0000", "0x0ff00ff0"));
+    ir(
+        "not_ints",
+        main_ir(
+            "u32",
+            "  %a = const u8 0x0f\n  %b = not %a\n  %c = const i16 5\n  %d = not %c\n  %e = zext.u32 %b\n  %f = sext.i32 %d\n  %g = trunc.u32 %f\n  %r = xor %e, %g\n  ret %r",
+        ),
+    );
+    ir(
+        "bools",
+        main_ir(
+            "bool",
+            "  %t = const bool true\n  %f = const bool false\n  %a = and %t, %f\n  %o = or %t, %f\n  %x = xor %t, %o\n  %n = not %x\n  %e = eq %n, %o\n  %r = and %e, %t\n  ret %r",
+        ),
+    );
+    // Compares.
+    ir("lt_i8", cmp("i8", "lt", "-1", "1"));
+    ir("lt_u8", cmp("u8", "lt", "255", "1"));
+    ir("le_i32", cmp("i32", "le", "-5", "-5"));
+    ir("gt_u32", cmp("u32", "gt", "0x80000000", "1"));
+    ir("gt_i32", cmp("i32", "gt", "-2147483648", "1"));
+    ir("ge_u16", cmp("u16", "ge", "1", "2"));
+    ir("ne_bool", cmp("bool", "ne", "true", "false"));
+    ir("eq_i64", cmp("i64", "eq", "0x100000001", "0x100000001"));
+    ir("ne_u64", cmp("u64", "ne", "0x100000001", "0x200000001"));
+    ir("lt_i64", cmp("i64", "lt", "-1", "0x100000000"));
+    ir("lt_u64", cmp("u64", "lt", "0xffffffffffffffff", "1"));
+    ir("le_i64", cmp("i64", "le", "-0x100000000", "-0x100000000"));
+    ir("gt_u64", cmp("u64", "gt", "0x100000000", "0xffffffff"));
+    ir("ge_i64", cmp("i64", "ge", "-2", "-1"));
+    // Conversions.
+    ir("sext_i8", conv("i8", "-1", "sext", "i32"));
+    ir("zext_i8", conv("i8", "-1", "zext", "u32"));
+    ir("trunc_u32", conv("u32", "0x1234", "trunc", "u8"));
+    ir("trunc_to_i8", conv("u32", "0xff", "trunc", "i8"));
+    ir("sext_u8", conv("u8", "0xff", "sext", "i32"));
+    ir("sext_i32_i64", conv("i32", "-7", "sext", "i64"));
+    ir("zext_i32_u64", conv("i32", "-7", "zext", "u64"));
+    ir("trunc_u64", conv("u64", "0x123456789", "trunc", "u16"));
+    ir("zext_bool", conv("bool", "true", "zext", "u8"));
+    // 64-bit arithmetic.
+    ir("add_u64", bin("u64", "add.trap", "0xffffffff", "1"));
+    ir(
+        "add_i64_trap",
+        bin("i64", "add.trap", "0x7fffffffffffffff", "1"),
+    );
+    ir(
+        "add_u64_trap",
+        bin("u64", "add.trap", "0xffffffffffffffff", "1"),
+    );
+    ir("sub_u64_trap", bin("u64", "sub.trap", "0", "1"));
+    ir("sub_i64", bin("i64", "sub.wrap", "0", "0x100000001"));
+    ir(
+        "mul_u64",
+        bin("u64", "mul.wrap", "0x100000001", "0x300000003"),
+    );
+    ir(
+        "logic_u64",
+        bin("u64", "xor", "0xff00000000ff", "0x0ff0000000f0"),
+    );
+    // Control flow.
+    ir(
+        "fib_block_params",
+        main_ir(
+            "u32",
+            "  %a0 = const u32 0\n  %b0 = const u32 1\n  %n0 = const u32 20\n  br ^loop(%a0, %b0, %n0)\n^loop(%a: u32, %b: u32, %n: u32):\n  %z = const u32 0\n  %done = eq %n, %z\n  cond_br %done, ^out(%a), ^step\n^step:\n  %c = add.trap %a, %b\n  %one = const u32 1\n  %m = sub.trap %n, %one\n  br ^loop(%b, %c, %m)\n^out(%r: u32):\n  ret %r",
+        ),
+    );
+    ir(
+        "swap_params",
+        main_ir(
+            "u32",
+            "  %x = const u32 3\n  %y = const u32 5\n  %k = const u32 3\n  br ^l(%x, %y, %k)\n^l(%a: u32, %b: u32, %i: u32):\n  %z = const u32 0\n  %d = eq %i, %z\n  %one = const u32 1\n  %j = sub.wrap %i, %one\n  cond_br %d, ^e, ^l(%b, %a, %j)\n^e:\n  %ten = const u32 10\n  %t = mul.wrap %a, %ten\n  %r = add.wrap %t, %b\n  ret %r",
+        ),
+    );
+    for (name, v) in [
+        ("switch_neg", "-3"),
+        ("switch_hit", "7"),
+        ("switch_default", "8"),
+    ] {
+        ir(
+            name,
+            main_ir(
+                "u32",
+                &format!(
+                    "  %v = const i32 {v}\n  switch %v, ^d, 7: ^a, -3: ^b(%v)\n^a:\n  %x = const u32 70\n  ret %x\n^b(%w: i32):\n  %y = trunc.u32 %w\n  ret %y\n^d:\n  %z = const u32 1\n  ret %z"
+                ),
+            ),
+        );
+    }
+    ir(
+        "switch_u64",
+        main_ir(
+            "u8",
+            "  %v = const u64 0x100000002\n  switch %v, ^d, 2: ^a, 0x100000002: ^b\n^a:\n  %x = const u8 1\n  ret %x\n^b:\n  %y = const u8 2\n  ret %y\n^d:\n  %z = const u8 3\n  ret %z",
+        ),
+    );
+    ir("trap_term", main_ir("u32", "  trap"));
+    // Calls (AAPCS: register pairs and stack arguments).
+    ir(
+        "call_many_args",
+        format!(
+            "{}\nfn @f(%a: u32, %b: u64, %c: u8, %d: i64, %e: i16, %g: u32) -> u64 {{\n^entry:\n  %c64 = zext.u64 %c\n  %e64 = sext.i64 %e\n  %e2 = trunc.u64 %e64\n  %d2 = trunc.u64 %d\n  %a64 = zext.u64 %a\n  %g64 = zext.u64 %g\n  %s1 = add.wrap %b, %c64\n  %s2 = add.wrap %s1, %e2\n  %s3 = add.wrap %s2, %d2\n  %s4 = mul.wrap %s3, %a64\n  %s5 = add.wrap %s4, %g64\n  ret %s5\n}}",
+            main_ir(
+                "u64",
+                "  %a = const u32 3\n  %b = const u64 0x100000000\n  %c = const u8 200\n  %d = const i64 -1\n  %e = const i16 -100\n  %g = const u32 7\n  %r = call @f(%a, %b, %c, %d, %e, %g)\n  ret %r",
+            )
+        ),
+    );
+    ir(
+        "recursion",
+        format!(
+            "{}\nbound(16)\nfn @fact(%n: u32) -> u32 {{\n^entry:\n  %one = const u32 1\n  %le = le %n, %one\n  cond_br %le, ^base, ^rec\n^base:\n  ret %one\n^rec:\n  %m = sub.trap %n, %one\n  %f = call @fact(%m)\n  %r = mul.trap %n, %f\n  ret %r\n}}",
+            main_ir(
+                "u32",
+                "  %n = const u32 10\n  %r = call @fact(%n)\n  ret %r"
+            )
+        ),
+    );
+    ir(
+        "call_unit",
+        format!(
+            "{}\nfn @set(%p: ptr<u32, private>, %v: u32) -> unit {{\n^entry:\n  store %p, %v\n  ret\n}}",
+            main_ir(
+                "u32",
+                "  %p = stack.alloc u32\n  %v = const u32 99\n  call @set(%p, %v)\n  %r = load %p\n  ret %r",
+            )
+        ),
+    );
+    // Memory.
+    let arr = "  %a = stack.alloc [i16; 4]\n  %i0 = const u32 0\n  %i3 = const u32 3\n  %n = const u32 4\n  %x = const i16 -300\n  %p0 = elem.addr %a, %i0\n  store %p0, %x\n  %p3 = elem.addr %a, %i3\n  %y = const i16 12\n  store %p3, %y\n";
+    ir(
+        "array_load_store",
+        main_ir(
+            "i32",
+            &format!(
+                "{arr}  bounds.check %i3, %n\n  %u = load %p0\n  %v = load %p3\n  %s = add.trap %u, %v\n  %r = sext.i32 %s\n  ret %r"
+            ),
+        ),
+    );
+    ir(
+        "bounds_trap",
+        main_ir(
+            "i16",
+            &format!("{arr}  bounds.check %n, %n\n  %u = load %p0\n  ret %u"),
+        ),
+    );
+    ir(
+        "bounds_neg_index",
+        main_ir(
+            "i16",
+            &format!(
+                "{arr}  %m = const i32 -1\n  %l = const i32 4\n  bounds.check %m, %l\n  %u = load %p0\n  ret %u"
+            ),
+        ),
+    );
+    ir(
+        "elem_of_elem",
+        main_ir(
+            "u8",
+            "  %a = stack.alloc [[u8; 3]; 2]\n  %i = const u32 1\n  %j = const u32 2\n  %row = elem.addr %a, %i\n  %c = elem.addr %row, %j\n  %v = const u8 77\n  store %c, %v\n  %f = elem.addr %a, %i\n  %g = elem.addr %f, %j\n  %r = load %g\n  ret %r",
+        ),
+    );
+    ir(
+        "globals",
+        "onuri.ir 0\nglobal @arr: [u32; 4] = 7\nglobal @big: i64 = -2\nglobal @b: bool = true\nglobal @s: i8 = -5\nentry\nfn @main() -> i64 {\n^entry:\n  %p = global.addr @arr\n  %i = const u32 2\n  %e = elem.addr %p, %i\n  %v = load %e\n  %w = add.trap %v, %v\n  store %e, %w\n  %x = load %e\n  %q = global.addr @big\n  %y = load %q\n  %x64 = zext.i64 %x\n  %z = add.trap %y, %x64\n  %sp = global.addr @s\n  %s = load %sp\n  %s64 = sext.i64 %s\n  %t = add.trap %z, %s64\n  %bp = global.addr @b\n  %bv = load %bp\n  %b64 = zext.i64 %bv\n  %r = add.trap %t, %b64\n  ret %r\n}\n"
+            .to_string(),
+    );
+    ir(
+        "copy_bytes",
+        main_ir(
+            "u32",
+            "  %a = stack.alloc [u16; 2]\n  %b = stack.alloc [u16; 2]\n  %i = const u32 0\n  %j = const u32 1\n  %pa = elem.addr %a, %i\n  %pj = elem.addr %a, %j\n  %x = const u16 0xbeef\n  store %pa, %x\n  %y = const u16 0x1234\n  store %pj, %y\n  %n = const u32 2\n  copy.bytes %b, %a, %n\n  %qa = elem.addr %b, %i\n  %qj = elem.addr %b, %j\n  %u = load %qa\n  %v = load %qj\n  %u32 = zext.u32 %u\n  %v32 = zext.u32 %v\n  %s = const u32 16\n  %h = shl %u32, %s\n  %r = or %h, %v32\n  ret %r",
+        ),
+    );
+    // Volatile MMIO (traced), atomics, critical sections.
+    ir(
+        "volatile",
+        main_ir(
+            "u32",
+            "  %a = const u64 0x40020014\n  %p = inttoptr %a, ptr<volatile u32, private>\n  %v = const u32 5\n  volatile.store %p, %v\n  %w = const u32 0x1234\n  volatile.store %p, %w\n  %r = volatile.load %p\n  %b = const u64 0x40020000\n  %q = inttoptr %b, ptr<volatile i8, private>\n  %m = const i8 -2\n  volatile.store %q, %m\n  ret %r",
+        ),
+    );
+    ir(
+        "atomics",
+        "onuri.ir 0\nglobal @n: u32 = 40\nglobal @f: bool = false\nentry\nfn @main() -> u32 {\n^entry:\n  %p = global.addr @n\n  %one = const u32 1\n  %o = atomic.rmw add %p, %one, seq_cst, system\n  %t = const u32 0xffffffff\n  %o2 = atomic.rmw add %p, %t, relaxed, system\n  %v = atomic.load %p, acquire, system\n  %q = global.addr @f\n  %tr = const bool true\n  atomic.store %q, %tr, release, system\n  %b = atomic.load %q, relaxed, system\n  %bz = zext.u32 %b\n  %s = add.trap %o, %o2\n  %s2 = add.trap %s, %v\n  %r = add.trap %s2, %bz\n  ret %r\n}\n"
+            .to_string(),
+    );
+    ir(
+        "critical_nested",
+        format!(
+            "{}\nfn @inner(%p: ptr<u32, private>) -> unit {{\n^entry:\n  critical.enter\n  %v = load %p\n  %one = const u32 1\n  %w = add.trap %v, %one\n  store %p, %w\n  critical.exit\n  ret\n}}",
+            main_ir(
+                "u32",
+                "  %p = stack.alloc u32\n  %z = const u32 0\n  store %p, %z\n  critical.enter\n  call @inner(%p)\n  critical.enter\n  call @inner(%p)\n  critical.exit\n  call @inner(%p)\n  critical.exit\n  call @inner(%p)\n  %r = load %p\n  ret %r",
+            )
+        ),
+    );
+    ir(
+        "l1_blink_ir",
+        include_str!("../../litmus/embedded/l1-blink.oir").to_string(),
+    );
+    ir(
+        "timer_counts",
+        "onuri.ir 0\nextern fn @timer_start(u32, u32) -> unit\nextern fn @wfi() -> unit\nglobal @ticks: u32 = 0\nhandler(interrupt(5))\nfn @tick() -> unit {\n^entry:\n  %p = global.addr @ticks\n  %one = const u32 1\n  %o = atomic.rmw add %p, %one, relaxed, system\n  ret\n}\nentry\nfn @main() -> unit {\n^entry:\n  %per = const u32 10\n  %irq = const u32 5\n  call_extern @timer_start(%per, %irq)\n  %a = const u64 0x40020000\n  %led = inttoptr %a, ptr<volatile u32, private>\n  br ^loop\n^loop:\n  call_extern @wfi()\n  %p = global.addr @ticks\n  %v = atomic.load %p, relaxed, system\n  volatile.store %led, %v\n  br ^loop\n}\n"
+            .to_string(),
+    );
+
+    // Onuri source, candidate A.
+    let mut onu = |name: &str, s: &'static str| p.push((name.to_string(), Src::Onu(s)));
+    onu(
+        "l1_blink_onu",
+        include_str!("../../litmus/embedded/l1-blink.onu"),
+    );
+    onu(
+        "src_loops_calls",
+        "fn sq(x: u32) -> u32 { return x * x; }
+#[entry] fn main() -> u32 {
+    var i = 0u32; var sum = 0u32;
+    while i < 10 { i = i + 1; if i == 5 { continue; } else if i > 8 { break; } sum = sum + sq(i); }
+    return sum;
+}",
+    );
+    onu(
+        "src_casts",
+        "#[entry] fn main() -> u32 { let a = -1i8; let b = a as i32; let c = 300u32 as u8; return (b as u32) +% (c as u32); }",
+    );
+    onu(
+        "src_wrap",
+        "#[entry] fn main() -> u8 { let a = 200u8; return a +% 100; }",
+    );
+    onu(
+        "src_trap",
+        "#[entry] fn main() -> u8 { let a = 200u8; return a + 100; }",
+    );
+    onu(
+        "src_arrays",
+        "#[entry] fn main() -> u32 {
+    var a = [0u32; 5]; var i = 0u32;
+    while i < a.len() { a[i] = i * i; i = i + 1; }
+    var grid = [[1u8; 3]; 2]; grid[1][2] = 7;
+    return a[4] + (grid[1][2] as u32) + (grid[0][0] as u32);
+}",
+    );
+    onu(
+        "src_oob",
+        "#[entry] fn main() -> u32 { let a = [3u32; 4]; let i = 4u32; return a[i]; }",
+    );
+    onu(
+        "src_div_shift",
+        "#[entry] fn main() -> u32 { let a = 17u32; let b = 1u32; return a / 5 * 100 + a % 5 + (b << 4) + (0x80u32 >> 3); }",
+    );
+    onu(
+        "src_i8_div_trap",
+        "#[entry] fn main() -> i8 { let a = -128i8; let b = -1i8; return a / b; }",
+    );
+    onu(
+        "src_i64",
+        "#[entry] fn main() -> i64 { let x = 5i64; var y = -3000000000i64; y = y + x *% 2; if -1 < x { return y; } return 0; }",
+    );
+    onu(
+        "src_references",
+        "fn bump(x: &mut u32) { *x = *x + 1; }
+fn get(x: &u32) -> u32 { return *x; }
+fn zero(a: &mut [u32; 3]) { a[0] = 0; }
+fn total(a: &[u32]) -> u32 { var t = 0u32; var i = 0u32; while i < a.len() { t = t + a[i]; i = i + 1; } return t; }
+fn fill(s: &mut [u32], v: u32) { var i = 0u32; while i < s.len() { s[i] = v; i = i + 1; } }
+fn pass_on(s: &mut [u32]) { fill(s, 2u32); }
+#[entry] fn main() -> u32 {
+    var n = 5u32; bump(&mut n);
+    var a = [4u32; 3]; zero(&mut a); pass_on(&mut a[1..2]);
+    return get(&n) * 100 + total(&a);
+}",
+    );
+    onu(
+        "src_resources",
+        "global var drops: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32, tag: u8, wide: u16 }
+fn close(c: Conn) { drops = drops + 1; }
+fn take(c: Conn) { }
+fn peek(c: &Conn) -> u32 { return c.id + (c.tag as u32) + (c.wide as u32); }
+fn set(c: &mut Conn, v: u32) { c.id = v; c.wide = 1000; }
+#[entry] fn main() -> u32 {
+    var c = Conn { id: 3, tag: 9, wide: 2 };
+    set(&mut c, 8u32);
+    let v = peek(&c);
+    take(c);
+    return v * 10 + drops;
+}",
+    );
+    onu(
+        "src_globals_critical",
+        "global var count: u32 = 5;
+global var hist: [u16; 4] = [1u16; 4];
+fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1; } }
+#[entry] fn main() -> u32 {
+    var i = 0u32;
+    while i < 6 { add(i); i = i + 1; }
+    var r = 0u32;
+    critical { r = count * 1000 + (hist[1] as u32) * 10 + (hist[3] as u32); }
+    return r;
+}",
+    );
+    onu(
+        "src_mmio",
+        "#[entry] fn main() -> u32 {
+    let led = unsafe { Volatile<u32>::at(0x40020008) };
+    var i = 0u32;
+    while i < 4 { led.write(i * 3); i = i + 1; }
+    return led.read();
+}",
+    );
+    onu(
+        "src_short_circuit",
+        "#[entry] fn main() -> u32 {
+    let big = 255u8;
+    if false && big + 1 > 0 { return 1; }
+    if true || big + 1 > 0 { return 2; }
+    return 3;
+}",
+    );
+    p
+}
+
+fn module(src: &Src) -> Module {
+    match src {
+        Src::Ir(s) => parse(s).unwrap_or_else(|d| panic!("{}\n{s}", d.to_json())),
+        Src::Onu(s) => compile_with(s, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json())),
+    }
+}
+
+/// The interpreter's run, rendered as the image prints it: (UART text, exit status).
+fn expected(m: &Module) -> (String, i32) {
+    let mut vm = Machine::new(m, EmbeddedHost::new(TICKS)).unwrap();
+    let r = vm.run_entry();
+    let mut out: String = vm
+        .host
+        .mmio_log
+        .iter()
+        .filter(|e| e.write)
+        .map(|e| format!("W {:08x} {:08x}\n", e.addr, e.value))
+        .collect();
+    let status = match r {
+        Ok(Outcome::Returned(Val::Unit)) => {
+            out += "ret\n";
+            0
+        }
+        Ok(Outcome::Returned(Val::Int { v, bits: 64, .. })) => {
+            out += &format!("ret {v:016x}\n");
+            0
+        }
+        Ok(Outcome::Returned(Val::Int { v, .. })) => {
+            out += &format!("ret {v:08x}\n");
+            0
+        }
+        Ok(Outcome::Returned(Val::Bool(b))) => {
+            out += &format!("ret {:08x}\n", b as u32);
+            0
+        }
+        Ok(Outcome::Halted) => {
+            out += "halt\n";
+            0
+        }
+        Err(d) if d.kind == "trap" => {
+            out += "trap\n";
+            1
+        }
+        other => panic!("unexpected interpreter result {other:?}"),
+    };
+    (out, status)
+}
+
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+/// The vector table: the image's single segment starts at file offset 84 and address 0.
+fn vector(img: &Image, e: usize) -> u32 {
+    u32_at(&img.elf, 84 + 4 * e)
+}
+
+#[test]
+fn programs_cover_the_suite_and_build() {
+    let ps = programs();
+    assert!(ps.len() >= 40, "{} programs", ps.len());
+    let mut traps = 0;
+    for (name, src) in &ps {
+        let m = module(src);
+        let (_, status) = expected(&m);
+        traps += status;
+        let img = lower(&m, &opts()).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        assert_eq!(&img.elf[..4], b"\x7fELF", "{name}");
+        assert_eq!(vector(&img, 0), 0x2001_0000, "{name}: initial SP");
+        assert_eq!(vector(&img, 1), img.symbol("reset").unwrap() | 1, "{name}");
+        assert_eq!(vector(&img, 3), img.symbol("fault").unwrap() | 1, "{name}");
+        assert_eq!(
+            vector(&img, 15),
+            img.symbol("systick").unwrap() | 1,
+            "{name}"
+        );
+        for f in m
+            .fns
+            .iter()
+            .filter_map(|f| f.attrs.interrupt.map(|n| (n, &f.name)))
+        {
+            let at = img.symbol(f.1).unwrap();
+            assert_eq!(vector(&img, 16 + f.0 as usize), at | 1, "{name}: {}", f.1);
+        }
+    }
+    assert!(traps >= 10, "the suite must exercise traps ({traps})");
+}
+
+#[test]
+fn l1_handler_is_irq_1() {
+    let m = parse(include_str!("../../litmus/embedded/l1-blink.oir")).unwrap();
+    let img = lower(&m, &Options::default()).unwrap();
+    assert_eq!(vector(&img, 17), img.symbol("@on_tick").unwrap() | 1);
+    // Unused IRQs and faults go to the trap reporter; IRQ 0 forwards UART0 RX.
+    assert_eq!(vector(&img, 18), img.symbol("fault").unwrap() | 1);
+    assert_eq!(vector(&img, 16), img.symbol("uart_rx").unwrap() | 1);
+    assert_eq!(vector(&img, 7), 0);
+    // Startup code ends in semihosting: the image contains `bkpt 0xab`.
+    assert!(img.elf.windows(2).any(|w| w == [0xab, 0xbe]));
+}
+
+fn lower_err(src: &str) -> String {
+    let m = parse(src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    match lower(&m, &opts()) {
+        Ok(_) => panic!("lowering should fail:\n{src}"),
+        Err(d) => {
+            assert_eq!(d.kind, "codegen");
+            d.msg
+        }
+    }
+}
+
+#[test]
+fn rejects_unsupported_programs() {
+    assert!(lower_err(&bin("f32", "fadd", "1.0", "2.0")).contains("no FPU"));
+    assert!(
+        lower_err(&main_ir(
+            "u32",
+            "  %p = heap.alloc u32\n  %v = load %p\n  ret %v"
+        ))
+        .contains("no_heap")
+    );
+    assert!(lower_err(&bin("u64", "div.wrap", "1", "2")).contains("64-bit Div"));
+    assert!(lower_err(&bin("i64", "mul.trap", "1", "2")).contains("64-bit Mul.trap"));
+    assert!(lower_err(&bin("u64", "shl", "1", "2")).contains("64-bit Shl"));
+    assert!(
+        lower_err(
+            "onuri.ir 0\nextern fn @net_accept() -> i32\nentry\nfn @main() -> i32 {\n^entry:\n  %c = call_extern @net_accept()\n  ret %c\n}\n"
+        )
+        .contains("no implementation on mps2-an385")
+    );
+    let handler = |n: u32, params: &str| {
+        format!(
+            "onuri.ir 0\nhandler(interrupt({n}))\nfn @h({params}) -> unit {{\n^entry:\n  ret\n}}\nentry\nfn @main() -> unit {{\n^entry:\n  ret\n}}\n"
+        )
+    };
+    assert!(lower_err(&handler(32, "")).contains("IRQs 0 to 31"));
+    assert!(lower_err(&handler(3, "%x: u32")).contains("no parameters"));
+    assert!(
+        lower_err(&main_ir(
+            "u8",
+            "  %a = stack.alloc u8\n  %o = const u8 1\n  %r = atomic.rmw add %a, %o, relaxed, system\n  ret %r"
+        ))
+        .contains("32-bit integers only")
+    );
+    assert!(
+        lower_err(&main_ir(
+            "u64",
+            "  %a = const u64 16\n  %p = inttoptr %a, ptr<volatile u64, private>\n  %r = volatile.load %p\n  ret %r"
+        ))
+        .contains("volatile access")
+    );
+    assert!(
+        lower_err("onuri.ir 0\nfn @main() -> unit {\n^entry:\n  ret\n}\n").contains("no `entry`")
+    );
+    // Globals must fit RAM beside the stack.
+    assert!(
+        lower_err(&format!(
+            "onuri.ir 0\nglobal @g: [u32; 10000] = 0\n{}",
+            &main_ir("unit", "  ret")[11..]
+        ))
+        .contains("at most")
+    );
+}
+
+/// The `mps2-an385` peripherals the images touch: UART0 and GPIO0.
+struct Board {
+    uart: thumb_sim::CmsdkUart,
+    gpio: [u32; 1024],
+}
+
+impl thumb_sim::Mmio for Board {
+    fn read(&mut self, addr: u32, size: u32) -> Option<u32> {
+        match addr {
+            0x4001_0000..0x4001_1000 => Some(self.gpio[(addr as usize & 0xFFF) / 4]),
+            _ => self.uart.read(addr, size),
+        }
+    }
+    fn write(&mut self, addr: u32, size: u32, value: u32) -> bool {
+        match addr {
+            0x4001_0000..0x4001_1000 => {
+                self.gpio[(addr as usize & 0xFFF) / 4] = value & 0xFFFF;
+                true
+            }
+            _ => self.uart.write(addr, size, value),
+        }
+    }
+}
+
+/// Runs an image on the simulator: (UART text, exit status) like QEMU. The
+/// simulator stops at `UDF` instead of taking HardFault, so the fault
+/// handler's `trap` line is added here.
+fn sim(elf: &[u8], div0_trap: bool) -> Result<(String, i32), String> {
+    use thumb_sim::{Config, Machine, Stop};
+    let cfg = Config {
+        div0_trap,
+        ..Config::default()
+    };
+    let board = Board {
+        uart: thumb_sim::CmsdkUart::uart0(),
+        gpio: [0; 1024],
+    };
+    let mut m = Machine::with_mmio(cfg, board);
+    m.load_elf(elf).map_err(|e| format!("{e:?}"))?;
+    let stop = m.run(50_000_000);
+    let mut out = String::from_utf8_lossy(&m.mmio.uart.out).into_owned();
+    match stop {
+        Stop::Breakpoint { imm: 0xAB, .. } if m.r[0] == 0x18 => {
+            Ok((out, if m.r[1] == 0x2_0026 { 0 } else { 1 }))
+        }
+        Stop::Undefined { .. } => {
+            out += "trap\n";
+            Ok((out, 1))
+        }
+        other => Err(format!("{other:?} after {out:?}")),
+    }
+}
+
+#[test]
+fn simulator_matches_the_interpreter() {
+    let ps = programs();
+    let mut failed = Vec::new();
+    for (name, src) in &ps {
+        let m = module(src);
+        let want = expected(&m);
+        let img = lower(&m, &opts()).unwrap();
+        // IR div/rem trap on zero with or without CCR.DIV_0_TRP: the code checks.
+        for div0 in [false, true] {
+            let got = sim(&img.elf, div0);
+            if got.as_ref() != Ok(&want) {
+                eprintln!("FAIL {name} (div0_trap {div0}): want {want:?}, got {got:?}");
+                failed.push(name.clone());
+            }
+        }
+    }
+    failed.dedup();
+    eprintln!(
+        "{}/{} programs pass on thumb-sim",
+        ps.len() - failed.len(),
+        ps.len()
+    );
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// Runs `qemu-system-arm` on `elf` and returns (stdout, exit status), or None on timeout.
+fn qemu(elf: &std::path::Path) -> Option<(String, i32)> {
+    let mut child = Command::new("qemu-system-arm")
+        .args(["-M", "mps2-an385", "-nographic", "-semihosting", "-kernel"])
+        .arg(elf)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("qemu-system-arm must be installed when ONURI_QEMU is set");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            let mut out = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            return Some((out.replace("\r\n", "\n"), st.code().unwrap_or(-1)));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn qemu_matches_the_interpreter() {
+    if std::env::var_os("ONURI_QEMU").is_none() {
+        eprintln!("skipped: set ONURI_QEMU=1 to run the QEMU oracle (needs qemu-system-arm)");
+        return;
+    }
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("qemu-thumb");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ps = programs();
+    let mut failed = Vec::new();
+    for (name, src) in &ps {
+        let m = module(src);
+        let want = expected(&m);
+        let img = lower(&m, &opts()).unwrap();
+        let path = dir.join(format!("{name}.elf"));
+        std::fs::write(&path, &img.elf).unwrap();
+        match qemu(&path) {
+            Some(got) if got == want => {}
+            got => {
+                eprintln!("FAIL {name}: want {want:?}, got {got:?}");
+                failed.push(name.clone());
+            }
+        }
+    }
+    eprintln!(
+        "{}/{} programs pass on QEMU",
+        ps.len() - failed.len(),
+        ps.len()
+    );
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
