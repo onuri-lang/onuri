@@ -351,6 +351,8 @@ fn term_key(t: &Term) -> &'static str {
         Term::Ret(None) => "Ret",
         Term::Ret(Some(_)) => "Ret.value",
         Term::Trap => "Trap",
+        // Rejected by cg-x64 for now; no oracle program uses it.
+        Term::Switch(..) => "Switch",
     }
 }
 
