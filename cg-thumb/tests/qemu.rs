@@ -26,7 +26,7 @@ fn opts() -> Options {
     Options {
         trace: true,
         max_ticks: TICKS as u32,
-        cycles_per_ms: 100,
+        cycles_per_ms: 1000,
     }
 }
 
@@ -601,30 +601,6 @@ fn rejects_unsupported_programs() {
     );
 }
 
-/// The `mps2-an385` peripherals the images touch: UART0 and GPIO0.
-struct Board {
-    uart: thumb_sim::CmsdkUart,
-    gpio: [u32; 1024],
-}
-
-impl thumb_sim::Mmio for Board {
-    fn read(&mut self, addr: u32, size: u32) -> Option<u32> {
-        match addr {
-            0x4001_0000..0x4001_1000 => Some(self.gpio[(addr as usize & 0xFFF) / 4]),
-            _ => self.uart.read(addr, size),
-        }
-    }
-    fn write(&mut self, addr: u32, size: u32, value: u32) -> bool {
-        match addr {
-            0x4001_0000..0x4001_1000 => {
-                self.gpio[(addr as usize & 0xFFF) / 4] = value & 0xFFFF;
-                true
-            }
-            _ => self.uart.write(addr, size, value),
-        }
-    }
-}
-
 /// Runs an image on the simulator: (UART text, exit status) like QEMU. The
 /// simulator stops at `UDF` instead of taking HardFault, so the fault
 /// handler's `trap` line is added here.
@@ -634,14 +610,10 @@ fn sim(elf: &[u8], div0_trap: bool) -> Result<(String, i32), String> {
         div0_trap,
         ..Config::default()
     };
-    let board = Board {
-        uart: thumb_sim::CmsdkUart::uart0(),
-        gpio: [0; 1024],
-    };
-    let mut m = Machine::with_mmio(cfg, board);
+    let mut m = Machine::with_mmio(cfg, thumb_sim::CmsdkUart::uart0());
     m.load_elf(elf).map_err(|e| format!("{e:?}"))?;
     let stop = m.run(50_000_000);
-    let mut out = String::from_utf8_lossy(&m.mmio.uart.out).into_owned();
+    let mut out = String::from_utf8_lossy(&m.mmio.out).into_owned();
     match stop {
         Stop::Breakpoint { imm: 0xAB, .. } if m.r[0] == 0x18 => {
             Ok((out, if m.r[1] == 0x2_0026 { 0 } else { 1 }))
