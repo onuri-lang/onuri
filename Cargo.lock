@@ -9,6 +9,9 @@ version = "0.1.0"
 [[package]]
 name = "cg-x64"
 version = "0.1.0"
+dependencies = [
+ "onuri-interp",
+]
 
 [[package]]
 name = "onuri-interp"

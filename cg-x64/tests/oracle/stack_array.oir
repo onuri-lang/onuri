@@ -1,0 +1,58 @@
+onuri.ir 0
+; stack.alloc arrays, elem.addr, load/store and bounds.check (index out of range traps).
+; Input: values; writes them reversed into an [u32; 8], then reads index input[0].
+; cases: 3 10 20 30 | 0 5 | 7 1 2 3 4 5 6 7 8 | 8 1 2 3 4 5 6 7 8 | 2 4294967295 0 1
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %arr = stack.alloc [u32; 8]
+    %len = const u32 8
+    %z = const u32 0
+    %one = const u32 1
+    %n = call_extern @input_len()
+    br ^fill(%z)
+^fill(%i: u32):
+    %more = lt %i, %len
+    cond_br %more, ^put(%i), ^read
+^put(%j: u32):
+    %ip = add.wrap %j, %one
+    %has = lt %ip, %n
+    cond_br %has, ^val(%j, %ip), ^zero(%j)
+^val(%j1: u32, %ip1: u32):
+    %v = call_extern @input(%ip1)
+    %rj = sub.wrap %len, %j1
+    %rj1 = sub.wrap %rj, %one
+    bounds.check %rj1, %len
+    %p = elem.addr %arr, %rj1
+    store %p, %v
+    br ^fill(%ip1)
+^zero(%j2: u32):
+    %rk = sub.wrap %len, %j2
+    %rk1 = sub.wrap %rk, %one
+    %p0 = elem.addr %arr, %rk1
+    store %p0, %z
+    %jn = add.wrap %j2, %one
+    br ^fill(%jn)
+^read:
+    %idx = call_extern @input(%z)
+    bounds.check %idx, %len
+    %q = elem.addr %arr, %idx
+    %w = load %q
+    call_extern @output(%w)
+    br ^dump(%z)
+^dump(%d: u32):
+    %dm = lt %d, %len
+    cond_br %dm, ^dump1(%d), ^end
+^dump1(%d1: u32):
+    %qq = elem.addr %arr, %d1
+    %ww = load %qq
+    call_extern @output(%ww)
+    %d2 = add.wrap %d1, %one
+    br ^dump(%d2)
+^end:
+    ret
+}

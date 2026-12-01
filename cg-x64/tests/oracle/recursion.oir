@@ -1,0 +1,50 @@
+onuri.ir 0
+; Recursive calls: factorial with add.trap/mul.trap (traps past 12!), and Ackermann-style depth.
+; cases: 0 | 1 | 5 | 12 | 13
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @fact(%n: u32) -> u32 {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %base = eq %n, %z
+    cond_br %base, ^b, ^r
+^b:
+    ret %one
+^r:
+    %m = sub.trap %n, %one
+    %f = call @fact(%m)
+    %p = mul.trap %n, %f
+    ret %p
+}
+
+fn @sum_to(%n: u64) -> u64 {
+^entry:
+    %z = const u64 0
+    %one = const u64 1
+    %base = eq %n, %z
+    cond_br %base, ^b, ^r
+^b:
+    ret %z
+^r:
+    %m = sub.wrap %n, %one
+    %s = call @sum_to(%m)
+    %t = add.trap %s, %n
+    ret %t
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %n = call_extern @input(%z)
+    %k = const u64 1000
+    %s = call @sum_to(%k)
+    %s2 = trunc.u32 %s
+    call_extern @output(%s2)
+    %f = call @fact(%n)
+    call_extern @output(%f)
+    ret
+}

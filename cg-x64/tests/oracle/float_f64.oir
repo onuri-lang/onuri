@@ -1,0 +1,58 @@
+onuri.ir 0
+; f64 fadd/fsub/fmul/fdiv/fneg; results scaled and truncated for output. Input: a, b, c (b != 0).
+; cases: 1 2 3 | 10 3 7 | 1000000 7 0 | 0 1 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @show(%x: f64) -> unit {
+^entry:
+    %k = const f64 1000.0
+    %m = fmul %x, %k
+    %i = fcvt.i64 %m
+    %u = trunc.u64 %i
+    %k32 = const u64 32
+    %h = shr %u, %k32
+    %hi = trunc.u32 %h
+    %lo = trunc.u32 %u
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %two = const u32 2
+    %ai = call_extern @input(%z)
+    %bi = call_extern @input(%one)
+    %ci = call_extern @input(%two)
+    %a = fcvt.f64 %ai
+    %b = fcvt.f64 %bi
+    %c = fcvt.f64 %ci
+    %s = fadd %a, %b
+    call @show(%s)
+    %d = fsub %b, %a
+    call @show(%d)
+    %p = fmul %a, %c
+    call @show(%p)
+    %q = fdiv %a, %b
+    call @show(%q)
+    %n = fneg %q
+    call @show(%n)
+    %tenth = const f64 0.1
+    %fifth = const f64 0.2
+    %x = fadd %tenth, %fifth
+    %third = const f64 0.3
+    %same = eq %x, %third
+    %sw = zext.u32 %same
+    call_extern @output(%sw)
+    %r = fdiv %c, %b
+    %r2 = fmul %r, %b
+    %back = eq %r2, %c
+    %bw = zext.u32 %back
+    call_extern @output(%bw)
+    ret
+}

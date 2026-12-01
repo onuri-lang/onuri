@@ -1,0 +1,26 @@
+// cases: 1 1 2 | 2 1 2 3 | 4 | 0
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Candidate A source: checked indexing and checked arithmetic trap natively too.
+fn total(xs: &[u32; 4], upto: u32) -> u32 {
+    var s = 0u32;
+    var i = 0u32;
+    while i <= upto {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+#[entry]
+fn main() {
+    var xs = [0u32; 4];
+    var i = 1u32;
+    while i < input_len() {
+        xs[i - 1] = input(i) * 1000000000;
+        i = i + 1;
+    }
+    output(total(&xs, input(0)));
+}

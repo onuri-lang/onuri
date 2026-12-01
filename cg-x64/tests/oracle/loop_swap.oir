@@ -1,0 +1,42 @@
+onuri.ir 0
+; Block parameters, including a branch that swaps them: Fibonacci mod 2^32 and gcd.
+; cases: 0 1 1 | 10 12 18 | 47 1071 462 | 93 17 5
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %two = const u32 2
+    %n = call_extern @input(%z)
+    %p = call_extern @input(%one)
+    %q = call_extern @input(%two)
+    br ^fib(%z, %one, %n)
+^fib(%a: u32, %b: u32, %k: u32):
+    %done = eq %k, %z
+    cond_br %done, ^gcd_start(%a), ^fib_step(%a, %b, %k)
+^fib_step(%a1: u32, %b1: u32, %k1: u32):
+    %s = add.wrap %a1, %b1
+    %k2 = sub.wrap %k1, %one
+    br ^fib(%b1, %s, %k2)
+^gcd_start(%f: u32):
+    call_extern @output(%f)
+    br ^gcd(%p, %q)
+^gcd(%x: u32, %y: u32):
+    %yz = eq %y, %z
+    cond_br %yz, ^end(%x), ^gcd_step(%x, %y)
+^gcd_step(%x1: u32, %y1: u32):
+    %r = rem.trap %x1, %y1
+    br ^gcd2(%y1, %r)
+^gcd2(%u: u32, %v: u32):
+    ; swap twice to exercise permutations of block arguments
+    br ^swap(%v, %u)
+^swap(%v1: u32, %u1: u32):
+    br ^gcd(%u1, %v1)
+^end(%g: u32):
+    call_extern @output(%g)
+    ret
+}

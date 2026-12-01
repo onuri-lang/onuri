@@ -1,0 +1,88 @@
+onuri.ir 0
+; elem.addr on nested arrays and on element pointers, with u8/i16/u64 elements.
+; cases: 0 | 1 | 2
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %m = stack.alloc [[i16; 3]; 4]
+    %bytes = stack.alloc [u8; 5]
+    %wide = stack.alloc [u64; 3]
+    %z = const u32 0
+    %one = const u32 1
+    %three = const u32 3
+    %four = const u32 4
+    %s = call_extern @input(%z)
+    br ^row(%z)
+^row(%r: u32):
+    %rm = lt %r, %four
+    cond_br %rm, ^rowb(%r), ^filled
+^rowb(%r1: u32):
+    %rp = elem.addr %m, %r1
+    br ^col(%r1, %rp, %z)
+^col(%r2: u32, %rp2: ptr<[i16; 3], private>, %c: u32):
+    %cm = lt %c, %three
+    cond_br %cm, ^colb(%r2, %rp2, %c), ^rownext(%r2)
+^colb(%r3: u32, %rp3: ptr<[i16; 3], private>, %c1: u32):
+    %cp = elem.addr %rp3, %c1
+    %t = mul.wrap %r3, %three
+    %t2 = add.wrap %t, %c1
+    %t3 = trunc.i16 %t2
+    %k = const i16 -100
+    %val = mul.trap %t3, %k
+    store %cp, %val
+    %c2 = add.wrap %c1, %one
+    br ^col(%r3, %rp3, %c2)
+^rownext(%r4: u32):
+    %r5 = add.wrap %r4, %one
+    br ^row(%r5)
+^filled:
+    ; walk the whole matrix as a flat i16 sequence from element [s][0]
+    %row0 = elem.addr %m, %s
+    %e0 = elem.addr %row0, %z
+    %e1 = elem.addr %e0, %one
+    %e4 = elem.addr %e1, %three
+    %v1 = load %e1
+    %v4 = load %e4
+    %w1 = sext.i32 %v1
+    %w4 = sext.i32 %v4
+    %o1 = trunc.u32 %w1
+    %o4 = trunc.u32 %w4
+    call_extern @output(%o1)
+    call_extern @output(%o4)
+    ; bytes: write 250 + i, wrapping
+    %b0 = elem.addr %bytes, %z
+    %bv = const u8 250
+    %bstep = const u8 3
+    store %b0, %bv
+    %b1 = elem.addr %b0, %one
+    %bv1 = add.wrap %bv, %bstep
+    store %b1, %bv1
+    %bl = load %b1
+    %bl2 = zext.u32 %bl
+    call_extern @output(%bl2)
+    %bl0 = load %b0
+    %bl02 = zext.u32 %bl0
+    call_extern @output(%bl02)
+    ; u64 neighbours do not overlap
+    %w0 = elem.addr %wide, %z
+    %wa = elem.addr %wide, %one
+    %big = const u64 0xFFFFFFFF00000001
+    %small = const u64 2
+    store %w0, %big
+    store %wa, %small
+    %rw = load %w0
+    %rwl = trunc.u32 %rw
+    %k32 = const u64 32
+    %rwh = shr %rw, %k32
+    %rwh2 = trunc.u32 %rwh
+    call_extern @output(%rwl)
+    call_extern @output(%rwh2)
+    %rs = load %wa
+    %rs2 = trunc.u32 %rs
+    call_extern @output(%rs2)
+    ret
+}

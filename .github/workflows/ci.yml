@@ -19,4 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo test -p cg-x64 native -- --nocapture
+      # Fail if the filter matched no native test (e.g. a cfg gate broke):
+      # the encoder's native_programs and the lowering's native_oracle.
+      - run: |
+          cargo test -p cg-x64 native -- --nocapture 2>&1 | tee native.log
+          test "$(grep -cE '^test .*native.* \.\.\. ok$' native.log)" -ge 2

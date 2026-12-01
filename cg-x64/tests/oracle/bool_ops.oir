@@ -1,0 +1,45 @@
+onuri.ir 0
+; Bool and/or/xor/not, bool eq/ne and cond_br on them. Input: a, b (0 or 1).
+; cases: 0 0 | 0 1 | 1 0 | 1 1
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @out(%b: bool) -> unit {
+^entry:
+    %u = zext.u32 %b
+    call_extern @output(%u)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %o = const u32 1
+    %x = call_extern @input(%z)
+    %y = call_extern @input(%o)
+    %a = eq %x, %o
+    %b = eq %y, %o
+    %r1 = and %a, %b
+    call @out(%r1)
+    %r2 = or %a, %b
+    call @out(%r2)
+    %r3 = xor %a, %b
+    call @out(%r3)
+    %r4 = not %a
+    call @out(%r4)
+    %r5 = eq %a, %b
+    call @out(%r5)
+    %r6 = ne %a, %b
+    call @out(%r6)
+    cond_br %r3, ^diff, ^same
+^diff:
+    %d = const u32 100
+    call_extern @output(%d)
+    ret
+^same:
+    %s = const u32 200
+    call_extern @output(%s)
+    ret
+}

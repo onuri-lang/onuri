@@ -4,6 +4,7 @@
 pub mod asm;
 pub mod elf;
 pub mod inst;
+pub mod lower;
 
 pub use asm::{Asm, Label};
 pub use inst::{AluOp, Cc, Fp, Inst, Mem, Reg, Rm, ShiftOp, SseOp, UnOp, Width, XRm, Xmm, encode};
