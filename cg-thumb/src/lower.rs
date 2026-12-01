@@ -34,10 +34,15 @@
 //!   UART data register 0x4001_1004 to UART0 DATA (reads only; writes are
 //!   the trace line).
 //!
+//! 64-bit integers live in register pairs. ARMv7-M has no 64-bit divide, so
+//! `div`/`rem` call a shift-subtract routine (`divmod64u`/`divmod64s`) and
+//! `mul.trap` calls `mul64u`/`mul64s`; these runtime routines are emitted
+//! once per image and execute `UDF` themselves on overflow.
+//!
 //! Not supported (rejected with a `codegen` diagnostic): f32/f64 (no FPU on
-//! Cortex-M3), `heap.*` (embedded is `no_heap`), GPU instructions, 64-bit
-//! `mul.trap`/`div`/`rem`/shifts, atomics wider or narrower than 32 bits
-//! for `atomic.rmw`, and volatile accesses wider than 32 bits.
+//! Cortex-M3), `heap.*` (embedded is `no_heap`), GPU instructions, atomics
+//! wider or narrower than 32 bits for `atomic.rmw`, and volatile accesses
+//! wider than 32 bits.
 
 use std::collections::HashMap;
 
@@ -305,6 +310,10 @@ struct Runtime {
     uart_start: Label,
     mmio_st: Label,
     mmio_ld: Label,
+    mul64u: Label,
+    mul64s: Label,
+    divmod64u: Label,
+    divmod64s: Label,
 }
 
 struct E<'m> {
@@ -558,6 +567,10 @@ fn runtime_labels(a: &mut Asm) -> Runtime {
         uart_start: a.label(),
         mmio_st: a.label(),
         mmio_ld: a.label(),
+        mul64u: a.label(),
+        mul64s: a.label(),
+        divmod64u: a.label(),
+        divmod64s: a.label(),
     }
 }
 
@@ -838,6 +851,172 @@ impl<'m> E<'m> {
         self.mov(R0, 0);
         self.i(Inst::Bx { rm: Reg::LR });
         self.a.pool();
+
+        self.emit_i64_runtime();
+    }
+
+    /// `-(lo:hi)` in place.
+    fn neg64(&mut self, lo: Reg, hi_: Reg) {
+        self.i(dp(DpOp::Rsb, lo, lo, Operand::Imm(0), true));
+        self.i(Inst::Mvn {
+            rd: hi_,
+            op2: Operand::Reg(hi_),
+            s: false,
+        });
+        self.i(dp(DpOp::Adc, hi_, hi_, Operand::Imm(0), false));
+    }
+
+    /// `lo:hi = |lo:hi|` (as unsigned; |MIN| is 2^63).
+    fn abs64(&mut self, lo: Reg, hi_: Reg) {
+        let pos = self.a.label();
+        self.i(Inst::Cmp {
+            rn: hi_,
+            op2: Operand::Imm(0),
+        });
+        self.a.b(Cond::Pl, pos);
+        self.neg64(lo, hi_);
+        self.a.bind(pos);
+    }
+
+    /// 64-bit runtime routines. Arguments in r0:r1 and r2:r3, results in
+    /// r0:r1 (and the remainder in r2:r3). Overflow executes `UDF`.
+    fn emit_i64_runtime(&mut self) {
+        use Operand::{Imm, Reg as Rg};
+        let rt = &self.rt;
+        let (mul64u, mul64s, divu, divs) = (rt.mul64u, rt.mul64s, rt.divmod64u, rt.divmod64s);
+        let (r7, lr) = (Reg::R7, Reg::LR);
+        let cmp0 = |e: &mut Self, r: Reg| e.i(Inst::Cmp { rn: r, op2: Imm(0) });
+
+        // mul64u: r0:r1 * r2:r3, trapping unless the product fits in 64 bits.
+        self.a.bind(mul64u);
+        let (small, ovf) = (self.a.label(), self.a.label());
+        self.i(Inst::Push {
+            regs: regs(&[R4, R5, R6, lr]),
+        });
+        cmp0(self, R1);
+        self.a.b(Cond::Eq, small);
+        cmp0(self, R3);
+        self.a.b(Cond::Ne, ovf); // both high words set: >= 2^64
+        self.a.bind(small);
+        self.i(Inst::Umull {
+            rdlo: R4,
+            rdhi: R5,
+            rn: R1,
+            rm: R2,
+        });
+        cmp0(self, R5);
+        self.a.b(Cond::Ne, ovf);
+        self.i(Inst::Umull {
+            rdlo: R6,
+            rdhi: R5,
+            rn: R0,
+            rm: R3,
+        });
+        cmp0(self, R5);
+        self.a.b(Cond::Ne, ovf);
+        self.i(dp(DpOp::Add, R4, R4, Rg(R6), true));
+        self.a.b(Cond::Hs, ovf);
+        self.i(Inst::Umull {
+            rdlo: R0,
+            rdhi: R5,
+            rn: R0,
+            rm: R2,
+        });
+        self.i(dp(DpOp::Add, R1, R5, Rg(R4), true));
+        self.a.b(Cond::Hs, ovf);
+        self.i(Inst::Pop {
+            regs: regs(&[R4, R5, R6, Reg::PC]),
+        });
+        self.a.bind(ovf);
+        self.i(Inst::Udf(0));
+
+        // mul64s: multiply the magnitudes, then the result must fit i64.
+        self.a.bind(mul64s);
+        let (neg, ovf, done) = (self.a.label(), self.a.label(), self.a.label());
+        self.i(Inst::Push {
+            regs: regs(&[R4, R6, r7, lr]),
+        });
+        self.i(dp(DpOp::Eor, r7, R1, Rg(R3), false));
+        self.abs64(R0, R1);
+        self.abs64(R2, R3);
+        self.call(mul64u);
+        cmp0(self, r7);
+        self.a.b(Cond::Mi, neg);
+        cmp0(self, R1); // positive: at most 2^63 - 1
+        self.a.b(Cond::Mi, ovf);
+        self.a.b(Cond::Al, done);
+        self.a.bind(neg); // negative: magnitude at most 2^63
+        self.neg64(R0, R1);
+        cmp0(self, R1);
+        self.a.b(Cond::Mi, done);
+        self.i(dp(DpOp::Orr, R12, R0, Rg(R1), true));
+        self.a.b(Cond::Ne, ovf);
+        self.a.bind(done);
+        self.i(Inst::Pop {
+            regs: regs(&[R4, R6, r7, Reg::PC]),
+        });
+        self.a.bind(ovf);
+        self.i(Inst::Udf(0));
+
+        // divmod64u: r0:r1 / r2:r3 -> quotient r0:r1, remainder r2:r3.
+        // Shift-subtract long division, one quotient bit per round; the
+        // divisor is nonzero (callers check).
+        self.a.bind(divu);
+        let (lp, next) = (self.a.label(), self.a.label());
+        self.i(Inst::Push {
+            regs: regs(&[R4, R5, R6, lr]),
+        });
+        self.mov(R4, 0);
+        self.mov(R5, 0);
+        self.mov(R6, 64);
+        self.a.bind(lp);
+        // rem:n <<= 1. After k rounds rem < 2^k, so it never leaves 64 bits.
+        self.i(dp(DpOp::Add, R0, R0, Rg(R0), true));
+        self.i(dp(DpOp::Adc, R1, R1, Rg(R1), true));
+        self.i(dp(DpOp::Adc, R4, R4, Rg(R4), true));
+        self.i(dp(DpOp::Adc, R5, R5, Rg(R5), false));
+        self.i(Inst::Cmp {
+            rn: R4,
+            op2: Rg(R2),
+        });
+        self.i(dp(DpOp::Sbc, R12, R5, Rg(R3), true));
+        self.a.b(Cond::Lo, next);
+        self.i(dp(DpOp::Sub, R4, R4, Rg(R2), true));
+        self.i(dp(DpOp::Sbc, R5, R5, Rg(R3), false));
+        self.i(dp(DpOp::Orr, R0, R0, Imm(1), false));
+        self.a.bind(next);
+        self.i(dp(DpOp::Sub, R6, R6, Imm(1), true));
+        self.a.b(Cond::Ne, lp);
+        self.movr(R2, R4);
+        self.movr(R3, R5);
+        self.i(Inst::Pop {
+            regs: regs(&[R4, R5, R6, Reg::PC]),
+        });
+
+        // divmod64s: truncating; the quotient takes sign(n) ^ sign(d), the
+        // remainder sign(n). MIN / -1 wraps to MIN (callers trap first in
+        // trap mode).
+        self.a.bind(divs);
+        let (qpos, rpos) = (self.a.label(), self.a.label());
+        self.i(Inst::Push {
+            regs: regs(&[R4, R6, r7, lr]),
+        });
+        self.i(dp(DpOp::Eor, r7, R1, Rg(R3), false));
+        self.movr(R6, R1);
+        self.abs64(R0, R1);
+        self.abs64(R2, R3);
+        self.call(divu);
+        cmp0(self, r7);
+        self.a.b(Cond::Pl, qpos);
+        self.neg64(R0, R1);
+        self.a.bind(qpos);
+        cmp0(self, R6);
+        self.a.b(Cond::Pl, rpos);
+        self.neg64(R2, R3);
+        self.a.bind(rpos);
+        self.i(Inst::Pop {
+            regs: regs(&[R4, R6, r7, Reg::PC]),
+        });
     }
 
     /// Branch to `out` unless `addr` lies in the interpreter's GPIO window. Clobbers r1, r2.
@@ -1485,11 +1664,101 @@ impl<'m> E<'m> {
                     });
                     self.i(dp(DpOp::Add, R1, R1, Rg(R3), false));
                 }
-                _ => {
-                    return Err(fx.err(format!(
-                        "64-bit {op:?}{} is not supported on Thumb yet",
-                        if trap { ".trap" } else { "" }
-                    )));
+                BinOp::Mul => {
+                    let l = if signed {
+                        self.rt.mul64s
+                    } else {
+                        self.rt.mul64u
+                    };
+                    self.call(l);
+                }
+                BinOp::Div | BinOp::Rem => {
+                    self.i(dp(DpOp::Orr, R12, R2, Rg(R3), true));
+                    self.a.b(Cond::Eq, fx.trap);
+                    if op == BinOp::Div && signed && trap {
+                        // MIN / -1 is the only overflow.
+                        let ok = self.a.label();
+                        self.i(dp(DpOp::And, R12, R2, Rg(R3), false));
+                        self.i(Inst::Cmp {
+                            rn: R12,
+                            op2: Imm(u32::MAX),
+                        });
+                        self.a.b(Cond::Ne, ok);
+                        self.i(Inst::Cmp {
+                            rn: R0,
+                            op2: Imm(0),
+                        });
+                        self.a.b(Cond::Ne, ok);
+                        self.i(Inst::Cmp {
+                            rn: R1,
+                            op2: Imm(0x8000_0000),
+                        });
+                        self.a.b(Cond::Eq, fx.trap);
+                        self.a.bind(ok);
+                    }
+                    let l = if signed {
+                        self.rt.divmod64s
+                    } else {
+                        self.rt.divmod64u
+                    };
+                    self.call(l);
+                    if op == BinOp::Rem {
+                        self.movr(R0, R2);
+                        self.movr(R1, R3);
+                    }
+                }
+                BinOp::Shl | BinOp::Shr => {
+                    // Amounts of 64 and up (or negative) trap.
+                    self.i(Inst::Cmp {
+                        rn: R3,
+                        op2: Imm(0),
+                    });
+                    self.a.b(Cond::Ne, fx.trap);
+                    self.i(Inst::Cmp {
+                        rn: R2,
+                        op2: Imm(64),
+                    });
+                    self.a.b(Cond::Hs, fx.trap);
+                    let sh = |e: &mut Self, op, rd, rn, rm| {
+                        e.i(Inst::Shift {
+                            op,
+                            rd,
+                            rn,
+                            rm,
+                            s: false,
+                        })
+                    };
+                    let (small, done) = (self.a.label(), self.a.label());
+                    // r12 = n - 32, r3 = 32 - n. Register shifts by 32 give 0.
+                    self.i(dp(DpOp::Sub, R12, R2, Imm(32), true));
+                    self.a.b(Cond::Mi, small);
+                    if op == BinOp::Shl {
+                        sh(self, ShiftOp::Lsl, R1, R0, R12);
+                        self.mov(R0, 0);
+                    } else if signed {
+                        sh(self, ShiftOp::Asr, R0, R1, R12);
+                        self.mov(R3, 31);
+                        sh(self, ShiftOp::Asr, R1, R1, R3);
+                    } else {
+                        sh(self, ShiftOp::Lsr, R0, R1, R12);
+                        self.mov(R1, 0);
+                    }
+                    self.a.b(Cond::Al, done);
+                    self.a.bind(small);
+                    self.i(dp(DpOp::Rsb, R3, R2, Imm(32), false));
+                    if op == BinOp::Shl {
+                        sh(self, ShiftOp::Lsl, R1, R1, R2);
+                        sh(self, ShiftOp::Lsr, R3, R0, R3);
+                        self.i(dp(DpOp::Orr, R1, R1, Rg(R3), false));
+                        sh(self, ShiftOp::Lsl, R0, R0, R2);
+                    } else {
+                        sh(self, ShiftOp::Lsr, R0, R0, R2);
+                        sh(self, ShiftOp::Lsl, R3, R1, R3);
+                        self.i(dp(DpOp::Orr, R0, R0, Rg(R3), false));
+                        let o = if signed { ShiftOp::Asr } else { ShiftOp::Lsr };
+                        sh(self, o, R1, R1, R2);
+                    }
+                    self.a.bind(done);
                 }
             }
             return Ok(());
@@ -1987,6 +2256,10 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         ("uart_rx", rt.uart_rx),
         ("wfi", rt.wfi),
         ("timer_start", rt.timer_start),
+        ("mul64u", rt.mul64u),
+        ("mul64s", rt.mul64s),
+        ("divmod64u", rt.divmod64u),
+        ("divmod64s", rt.divmod64s),
     ];
     let fn_labels: Vec<(String, Label)> = m
         .fns

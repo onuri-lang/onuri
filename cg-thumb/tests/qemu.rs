@@ -172,6 +172,202 @@ fn programs() -> Vec<(String, Src)> {
         "logic_u64",
         bin("u64", "xor", "0xff00000000ff", "0x0ff0000000f0"),
     );
+    // 64-bit mul.trap, div, rem and shifts at the boundaries.
+    const MIN: &str = "-9223372036854775808";
+    const MAX: &str = "9223372036854775807";
+    for (name, t, op, a, b) in [
+        (
+            "mul_trap_u64_32x32",
+            "u64",
+            "mul.trap",
+            "0xffffffff",
+            "0xffffffff",
+        ),
+        (
+            "mul_trap_u64_max",
+            "u64",
+            "mul.trap",
+            "0x100000001",
+            "0xffffffff",
+        ),
+        (
+            "mul_trap_u64_both_hi",
+            "u64",
+            "mul.trap",
+            "0x100000000",
+            "0x100000000",
+        ),
+        (
+            "mul_trap_u64_cross",
+            "u64",
+            "mul.trap",
+            "0x200000000",
+            "0x80000000",
+        ),
+        (
+            "mul_trap_u64_carry",
+            "u64",
+            "mul.trap",
+            "0x1ffffffff",
+            "0x80000001",
+        ),
+        (
+            "mul_trap_u64_zero",
+            "u64",
+            "mul.trap",
+            "0xffffffffffffffff",
+            "0",
+        ),
+        ("mul_trap_i64_min_neg1", "i64", "mul.trap", MIN, "-1"),
+        ("mul_trap_i64_min_1", "i64", "mul.trap", MIN, "1"),
+        (
+            "mul_trap_i64_to_min",
+            "i64",
+            "mul.trap",
+            "4294967296",
+            "-2147483648",
+        ),
+        (
+            "mul_trap_i64_to_2p63",
+            "i64",
+            "mul.trap",
+            "-4294967296",
+            "-2147483648",
+        ),
+        ("mul_trap_i64_max_2", "i64", "mul.trap", MAX, "2"),
+        (
+            "mul_trap_i64_neg_neg",
+            "i64",
+            "mul.trap",
+            "-3000000000",
+            "-3",
+        ),
+        ("mul_trap_i64_neg_pos", "i64", "mul.trap", "-1", MAX),
+        ("mul_wrap_i64_min", "i64", "mul.wrap", MIN, "-1"),
+        (
+            "div_u64",
+            "u64",
+            "div.wrap",
+            "0xffffffffffffffff",
+            "0x100000001",
+        ),
+        (
+            "rem_u64",
+            "u64",
+            "rem.trap",
+            "0xffffffffffffffff",
+            "0x100000003",
+        ),
+        (
+            "div_u64_big_divisor",
+            "u64",
+            "div.trap",
+            "0xffffffffffffffff",
+            "0x8000000000000001",
+        ),
+        (
+            "rem_u64_big_divisor",
+            "u64",
+            "rem.wrap",
+            "0xffffffffffffffff",
+            "0x8000000000000001",
+        ),
+        (
+            "div_u64_small",
+            "u64",
+            "div.trap",
+            "0x100000000",
+            "0x100000001",
+        ),
+        ("div_u64_zero", "u64", "div.wrap", "1", "0"),
+        ("rem_u64_zero", "u64", "rem.trap", "0x100000000", "0"),
+        ("div_i64_trunc", "i64", "div.trap", "-7", "2"),
+        ("rem_i64_trunc", "i64", "rem.trap", "-7", "2"),
+        ("rem_i64_neg_divisor", "i64", "rem.wrap", "7", "-2"),
+        (
+            "div_i64_both_neg",
+            "i64",
+            "div.wrap",
+            "-4294967297",
+            "-4294967295",
+        ),
+        ("div_i64_min_trap", "i64", "div.trap", MIN, "-1"),
+        ("div_i64_min_wrap", "i64", "div.wrap", MIN, "-1"),
+        ("rem_i64_min", "i64", "rem.trap", MIN, "-1"),
+        ("div_i64_min_2p32", "i64", "div.trap", MIN, "4294967296"),
+        ("div_i64_zero", "i64", "div.trap", MIN, "0"),
+        ("shl_u64_63", "u64", "shl", "1", "63"),
+        ("shl_u64_32", "u64", "shl", "0x180000001", "32"),
+        ("shl_u64_31", "u64", "shl", "0x180000001", "31"),
+        ("shl_u64_33", "u64", "shl", "0x180000001", "33"),
+        ("shl_i64_0", "i64", "shl", "-2", "0"),
+        ("shl_u64_64", "u64", "shl", "1", "64"),
+        ("shl_u64_2p32", "u64", "shl", "1", "0x100000000"),
+        ("shr_i64_min_63", "i64", "shr", MIN, "63"),
+        ("shr_i64_min_31", "i64", "shr", MIN, "31"),
+        ("shr_i64_neg_32", "i64", "shr", "-4294967297", "32"),
+        ("shr_i64_neg1_0", "i64", "shr", "-1", "0"),
+        ("shr_u64_32", "u64", "shr", "0xffffffffffffffff", "32"),
+        ("shr_u64_1", "u64", "shr", "0x100000001", "1"),
+        ("shr_i64_by_neg", "i64", "shr", "8", "-1"),
+        ("shr_u64_64", "u64", "shr", "8", "64"),
+        ("add_i64_carry", "i64", "add.trap", "-1", "1"),
+        ("sub_i64_min_trap", "i64", "sub.trap", MIN, "1"),
+        ("sub_u64_borrow", "u64", "sub.trap", "0x100000000", "1"),
+        (
+            "add_u64_wrap",
+            "u64",
+            "add.wrap",
+            "0xffffffffffffffff",
+            "0x100000001",
+        ),
+    ] {
+        ir(name, bin(t, op, a, b));
+    }
+    ir("lt_i64_min_max", cmp("i64", "lt", MIN, MAX));
+    ir("ge_u64_2p32", cmp("u64", "ge", "0xffffffff", "0x100000000"));
+    ir("sext_i8_i64", conv("i8", "-128", "sext", "i64"));
+    ir("zext_u32_u64", conv("u32", "0xffffffff", "zext", "u64"));
+    ir("trunc_i64_i32", conv("i64", "6442450944", "trunc", "i32"));
+    ir("trunc_i64_i8", conv("i64", MIN, "trunc", "i8"));
+    ir(
+        "call_i64_stack_args",
+        format!(
+            "{}
+fn @f(%a: u32, %b: i64, %c: i64, %d: u32, %e: i64) -> i64 {{
+^entry:
+  %q = div.trap %b, %c
+  %r = rem.trap %e, %c
+  %d64 = zext.i64 %d
+  %s = mul.trap %q, %d64
+  %t = add.trap %s, %r
+  %a64 = zext.i64 %a
+  %u = shl %t, %a64
+  ret %u
+}}",
+            main_ir(
+                "i64",
+                "  %a = const u32 3
+  %b = const i64 -90000000000
+  %c = const i64 7
+  %d = const u32 5
+  %e = const i64 -4294967296
+  %p = stack.alloc i64
+  store %p, %e
+  %e2 = load %p
+  %r = call @f(%a, %b, %c, %d, %e2)
+  ret %r",
+            )
+        ),
+    );
+    ir(
+        "global_u64_divmod",
+        "onuri.ir 0\nglobal @g: u64 = 0xfedcba9876543210\nentry\nfn @main() -> u64 {\n^entry:\n  %p = global.addr @g\n  %v = load %p\n  %ten = const u64 10\n  %q = div.trap %v, %ten\n  %r = rem.trap %v, %ten\n  %s = const u64 60\n  %h = shl %r, %s\n  %x = xor %q, %h\n  store %p, %x\n  %y = load %p\n  ret %y\n}\n"
+            .to_string(),
+    );
+    for (k, prog) in random_i64_programs(0x5eed_0064, 40).into_iter().enumerate() {
+        ir(&format!("rand_i64_{k}"), prog);
+    }
     // Control flow.
     ir(
         "fib_block_params",
@@ -373,6 +569,18 @@ fn programs() -> Vec<(String, Src)> {
         "#[entry] fn main() -> i64 { let x = 5i64; var y = -3000000000i64; y = y + x *% 2; if -1 < x { return y; } return 0; }",
     );
     onu(
+        "src_i64_mul_div",
+        "#[entry] fn main() -> i64 { let a = -3000000000i64; let b = 7i64; let p = a * b; let q = p / 1000000007i64; let r = p % 1000000007i64; return q * 1000 + r; }",
+    );
+    onu(
+        "src_u64_mul_trap",
+        "#[entry] fn main() -> u64 { let a = 0x100000000u64; return a * a; }",
+    );
+    onu(
+        "src_u64_shift_div",
+        "#[entry] fn main() -> u64 { let a = 0xfedcba9876543210u64; let s = 40u64; return (a >> s) + (a << 4u64) / 3u64; }",
+    );
+    onu(
         "src_references",
         "fn bump(x: &mut u32) { *x = *x + 1; }
 fn get(x: &u32) -> u32 { return *x; }
@@ -434,6 +642,87 @@ fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1; } 
 }",
     );
     p
+}
+
+/// Seeded random 64-bit programs: each runs `ops` binary operations on
+/// boundary-biased operands and logs every result's low and high words with
+/// a traced volatile store, so an early trap still compares the prefix.
+fn random_i64_programs(seed: u64, n: usize) -> Vec<String> {
+    let mut x = seed;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    const EDGES: [u64; 12] = [
+        0,
+        1,
+        u64::MAX,
+        1 << 63,
+        (1 << 63) - 1,
+        1 << 32,
+        (1 << 32) + 1,
+        (1 << 32) - 1,
+        1 << 31,
+        2,
+        u64::MAX - 1,
+        0xffff_ffff_0000_0000,
+    ];
+    const OPS: [&str; 18] = [
+        "add.wrap", "add.trap", "sub.wrap", "sub.trap", "mul.wrap", "mul.trap", "div.wrap",
+        "div.trap", "rem.wrap", "rem.trap", "shl", "shr", "and", "or", "xor", "lt", "ge", "eq",
+    ];
+    (0..n)
+        .map(|_| {
+            let signed = next() % 2 == 0;
+            let t = if signed { "i64" } else { "u64" };
+            let lit = |v: u64| {
+                if signed {
+                    (v as i64).to_string()
+                } else {
+                    format!("0x{v:x}")
+                }
+            };
+            let mut body = String::from(
+                "  %pa = const u64 0x40020000\n  %p = inttoptr %pa, ptr<volatile u32, private>\n",
+            );
+            body += &format!("  %s32 = const {t} 32\n");
+            let ops = 8;
+            for k in 0..ops {
+                let op = OPS[(next() % OPS.len() as u64) as usize];
+                let mut pick = |shift: bool| {
+                    let r = next();
+                    match r % 8 {
+                        0..=3 => EDGES[(next() % EDGES.len() as u64) as usize],
+                        4 if shift => r >> 58,
+                        4 | 5 => next() >> (next() % 64),
+                        _ => next(),
+                    }
+                };
+                let (a, b) = (pick(false), pick(op.starts_with("sh")));
+                let b = if op.starts_with("sh") && next() % 4 != 0 {
+                    b % 64
+                } else {
+                    b
+                };
+                body += &format!(
+                    "  %a{k} = const {t} {}\n  %b{k} = const {t} {}\n  %r{k} = {op} %a{k}, %b{k}\n",
+                    lit(a),
+                    lit(b)
+                );
+                if ["lt", "ge", "eq"].contains(&op) {
+                    body += &format!("  %l{k} = zext.u32 %r{k}\n  volatile.store %p, %l{k}\n");
+                } else {
+                    body += &format!(
+                        "  %l{k} = trunc.u32 %r{k}\n  volatile.store %p, %l{k}\n  %h{k} = shr %r{k}, %s32\n  %g{k} = trunc.u32 %h{k}\n  volatile.store %p, %g{k}\n"
+                    );
+                }
+            }
+            body += &format!("  %z = const {t} 1\n  %y = add.wrap %b{}, %z\n  ret %y", ops - 1);
+            main_ir(t, &body)
+        })
+        .collect()
 }
 
 fn module(src: &Src) -> Module {
@@ -558,9 +847,6 @@ fn rejects_unsupported_programs() {
         ))
         .contains("no_heap")
     );
-    assert!(lower_err(&bin("u64", "div.wrap", "1", "2")).contains("64-bit Div"));
-    assert!(lower_err(&bin("i64", "mul.trap", "1", "2")).contains("64-bit Mul.trap"));
-    assert!(lower_err(&bin("u64", "shl", "1", "2")).contains("64-bit Shl"));
     assert!(
         lower_err(
             "onuri.ir 0\nextern fn @net_accept() -> i32\nentry\nfn @main() -> i32 {\n^entry:\n  %c = call_extern @net_accept()\n  ret %c\n}\n"
