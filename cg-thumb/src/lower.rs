@@ -1881,7 +1881,7 @@ impl<'m> E<'m> {
                 self.i(dp(DpOp::Sbc, R12, R1, Rg(R3), true));
                 self.a.b(Cond::Hs, fx.trap);
             }
-            Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapFree(_) => {
+            Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_) => {
                 return Err(fx.err(
                     "heap.alloc/heap.free are not supported: embedded targets are no_heap (E1)",
                 ));
@@ -2228,7 +2228,7 @@ fn value_types<'m>(m: &'m Module, f: &'m Func) -> R<HashMap<&'m str, Ty>> {
                 }
                 Op::FCvt(t, _) | Op::IntToPtr(_, t) => Some(t.clone()),
                 Op::Bin(_, _, a, _) | Op::Not(a) | Op::FBin(_, a, _) | Op::FNeg(a) => get(a),
-                Op::Cmp(..) => Some(Ty::Bool),
+                Op::Cmp(..) | Op::HeapTryAllocN(..) => Some(Ty::Bool),
                 Op::ElemAddr(p, _) => get(p).and_then(|t| match t {
                     Ty::Ptr {
                         volatile,

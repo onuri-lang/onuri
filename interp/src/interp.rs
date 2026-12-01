@@ -251,6 +251,20 @@ pub struct Machine<'m, H: Host> {
     /// Handlers running (interrupts are not nested) and open critical sections (interrupts masked).
     irq_depth: u64,
     critical: u64,
+    /// The most heap slots live at once (`heap.alloc`, `heap.alloc_n`, `heap.try_alloc_n`); past
+    /// it an allocation fails, as an allocator out of memory would. `None`: only the per-object
+    /// limit of 2^28 slots applies. Tests use it to reach RFC-0007's failure paths.
+    pub heap_limit: Option<u64>,
+    heap_live: u64,
+}
+
+/// An allocation failure traps (RFC-0007 F3).
+fn alloc_failed(line: usize, inst: &str) -> Fault {
+    Fault::Err(Diag::new(
+        "trap",
+        line,
+        format!("{inst}: allocation failed"),
+    ))
 }
 
 fn rt(line: usize, msg: impl Into<String>) -> Fault {
@@ -348,6 +362,8 @@ impl<'m, H: Host> Machine<'m, H> {
             atomic_scopes: HashMap::new(),
             irq_depth: 0,
             critical: 0,
+            heap_limit: None,
+            heap_live: 0,
         };
         for g in &module.globals {
             if let Some(bs) = &g.bytes {
@@ -642,6 +658,25 @@ impl<'m, H: Host> Machine<'m, H> {
         r.map(|_| ())
     }
 
+    /// A heap object of `n` consecutive `t`s, or `None` when the allocation fails: more than
+    /// 2^28 slots, or past `heap_limit`.
+    fn heap_obj(&mut self, t: &Ty, n: u64) -> Option<Val> {
+        let k = slots(t).checked_mul(n).filter(|&k| k <= 1 << 28)?;
+        let live = self.heap_live + k;
+        if self.heap_limit.is_some_and(|l| live > l) {
+            return None;
+        }
+        self.heap_live = live;
+        Some(Val::Ptr {
+            loc: Loc::Obj {
+                obj: self.mem.alloc(k, None),
+                idx: 0,
+            },
+            volatile: false,
+            pointee: t.clone(),
+        })
+    }
+
     fn new_obj(&mut self, t: &Ty) -> Val {
         Val::Ptr {
             loc: Loc::Obj {
@@ -886,32 +921,29 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::StackAlloc(t) => self.new_obj(t),
             Op::HeapAlloc(t) => {
                 self.stats.heap_ops += 1;
-                self.new_obj(t)
+                match self.heap_obj(t, 1) {
+                    Some(p) => p,
+                    None => return Err(alloc_failed(line, "heap.alloc")),
+                }
             }
-            Op::HeapAllocN(t, n) => {
+            Op::HeapAllocN(t, n) | Op::HeapTryAllocN(t, n, _) => {
                 self.stats.heap_ops += 1;
                 let n = match get(n)? {
                     Val::Int { v, .. } => v,
                     _ => return Err(rt(line, "heap.alloc_n needs an integer count")),
                 };
-                // The interpreter's heap holds at most 2^28 slots per object: a bigger request
-                // is an allocation failure, which traps (RFC-0007 F3).
-                match slots(t).checked_mul(n).filter(|&k| k <= 1 << 28) {
-                    Some(k) => Val::Ptr {
-                        loc: Loc::Obj {
-                            obj: self.mem.alloc(k, None),
-                            idx: 0,
-                        },
-                        volatile: false,
-                        pointee: t.clone(),
-                    },
-                    None => {
-                        return Err(Fault::Err(Diag::new(
-                            "trap",
-                            line,
-                            "heap.alloc_n: allocation failed",
-                        )));
+                match (self.heap_obj(t, n), &inst.op) {
+                    (Some(p), Op::HeapAllocN(..)) => p,
+                    (None, Op::HeapAllocN(..)) => {
+                        return Err(alloc_failed(line, "heap.alloc_n"));
                     }
+                    (Some(p), Op::HeapTryAllocN(_, _, d)) => {
+                        let d = get(d)?;
+                        self.mem.write(&d, 0, p).map_err(|m| rt(line, m))?;
+                        Val::Bool(true)
+                    }
+                    (None, _) => Val::Bool(false),
+                    (Some(_), _) => unreachable!(),
                 }
             }
             Op::HeapFree(p) => {
@@ -925,6 +957,9 @@ impl<'m, H: Host> Machine<'m, H> {
                     ));
                 }
                 self.mem.objs[o].freed = true;
+                self.heap_live = self
+                    .heap_live
+                    .saturating_sub(self.mem.objs[o].slots.len() as u64);
                 Val::Unit
             }
             Op::Load(p) | Op::AtomicLoad(p) => {

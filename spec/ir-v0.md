@@ -87,15 +87,17 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 | `stack.alloc T` | Stack slot for the current call. Only in the entry block, so each call makes exactly one object per `stack.alloc` | Counted in the stack bound (E3) |
 | `heap.alloc T[, %allocator]` | Heap allocation through an explicit allocator; omitted means the default allocator | **Rejected under `no_heap` and `gpu`** (E1, E2, G1) |
 | `heap.alloc_n T, %n[, %allocator]` | `%n` (any unsigned integer) consecutive `T`s, as `ptr<T>`; the growable buffers of RFC-0007 `Vec`/`Map` | Same as `heap.alloc` |
+| `heap.try_alloc_n T, %n, %dst[, %allocator]` | As `heap.alloc_n`, but gives a `bool`: `true` after storing the new `ptr<T>` to `*%dst` (a `ptr<ptr<T>>`), `false` on failure, writing nothing. RFC-0007 `try_*` | Same as `heap.alloc` |
 | `heap.free %p, %allocator` | | Same |
 
-`heap.alloc` and `heap.alloc_n` **trap on failure** (RFC-0007 F3), including a size that overflows: on x86-64 a size past 2^46 bytes or a failed `mmap`; in the interpreter an object of more than 2^28 slots. `heap.try_alloc` (a pointer plus a success flag) is not in IR v0 yet. A module with no `heap.*` instruction links no allocator (x86-64; E1).
 | `load` / `store` | Normal access; bounds already checked or inside `unsafe` | |
 | `volatile.load` / `volatile.store` | Never reordered, merged or removed (E7) | |
 | `bounds.check %index, %len` | Traps unless `%index < %len`; both operands have the same integer type. Separate instruction so the interpreter can count checks (N4) | |
 | `drop %v` | Runs the destructor chosen by the frontend (RFC-0001 4.1) | |
 | `elem.addr %p, %i` | Pointer to element `%i`. On `ptr<[T; N]>` gives `ptr<T>`; on `ptr<T>` moves `%i` elements further. The index is any integer type and keeps its signedness: a negative signed index moves backwards, an unsigned index never does. Does not check bounds; an access outside the object is a memory-safety error in the interpreter and undefined in native code | |
 | `copy.bytes %dst, %src, %n` | Explicit copy of `%n` elements. Counted by the interpreter (N1). An uninitialized source slot is copied as uninitialized, not read (the inactive payload slots of an enum, RFC-0004); reading it later is still an error | |
+
+**Allocation failure (RFC-0007 F3, section 8 item 5).** `heap.alloc` and `heap.alloc_n` **trap on failure**, including a size that overflows: on x86-64 a size past 2^46 bytes or a failed `mmap`; in the interpreter an object of more than 2^28 slots, or more live heap slots than the run's `heap_limit` (a test setting, off by default). `heap.try_alloc_n` fails in exactly the same cases and gives `false` instead of trapping. The result shape is a flag plus an out-pointer, not a nullable pointer: IR v0 has no null pointer, and a failed `heap.try_alloc_n` produces no pointer value at all. The verifier checks that `%dst` points at `ptr<T>` and counts it as a store (the rodata rule). A module with no `heap.*` instruction links no allocator (x86-64; E1). cg-thumb rejects every `heap.*` instruction (embedded targets are `no_heap`).
 
 ### Atomics and synchronization
 

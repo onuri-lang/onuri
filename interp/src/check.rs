@@ -59,7 +59,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         let cap = if f.attrs.gpu { "gpu" } else { "no_heap" };
         for i in insts(f) {
             match &i.op {
-                Op::HeapAlloc(_) | Op::HeapAllocN(..) => {
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) => {
                     errs.push(cap_err(cap, f, i.line, "heap allocation").with("inst", "heap.alloc"))
                 }
                 Op::HeapFree(_) => {
@@ -364,6 +364,7 @@ pub(crate) fn operands(op: &Op) -> Vec<&str> {
         | Op::AtomicStore(a, b)
         | Op::AtomicAdd { ptr: a, val: b, .. }
         | Op::BoundsCheck(a, b)
+        | Op::HeapTryAllocN(_, a, b)
         | Op::FBin(_, a, b) => vec![a, b],
         Op::Not(a)
         | Op::Zext(_, a)
@@ -551,6 +552,7 @@ fn rodata_stores(m: &Module, f: &Func, errs: &mut Vec<Diag>) {
         | Op::VolatileStore(p, _)
         | Op::AtomicStore(p, _)
         | Op::AtomicAdd { ptr: p, .. }
+        | Op::HeapTryAllocN(_, _, p)
         | Op::CopyBytes(p, _, _) = &i.op
             && ro.contains(p.as_str())
         {
@@ -659,6 +661,21 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                             ));
                         }
                     }
+                    Op::HeapTryAllocN(t, _, d) => match ty.get(d.as_str()) {
+                        Some(Ty::Ptr { pointee, .. })
+                            if matches!(&**pointee, Ty::Ptr { pointee: e, .. } if **e == *t) => {}
+                        None => {}
+                        Some(d) => errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!(
+                                "heap.try_alloc_n {}: the destination must be a pointer to ptr<{}>, got {}",
+                                fmt_ty(t),
+                                fmt_ty(t),
+                                fmt_ty(d)
+                            ),
+                        )),
+                    },
                     Op::ElemAddr(_, x) => match ty.get(x.as_str()) {
                         Some(Ty::Int { .. }) | None => {}
                         Some(t) => errs.push(verify_err(
@@ -1021,7 +1038,7 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
         Op::Bin(_, _, a, _) | Op::Not(a) | Op::FBin(_, a, _) | Op::FNeg(a) => {
             ty.get(a.as_str())?.clone()
         }
-        Op::Cmp(..) => Ty::Bool,
+        Op::Cmp(..) | Op::HeapTryAllocN(..) => Ty::Bool,
         Op::ElemAddr(p, _) => match pointee(p)? {
             (Ty::Array(e, _), s) => ptr(&e, s),
             (t, s) => ptr(&t, s),

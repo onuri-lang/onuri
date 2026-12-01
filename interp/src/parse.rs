@@ -352,6 +352,16 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             };
             Op::HeapAllocN(ty(t, line)?, value(n, line)?)
         }
+        ("heap", Some("try_alloc_n")) => {
+            let parts = split_top(rest, ',');
+            let (Some(t), Some(n), Some(d)) = (parts.first(), parts.get(1), parts.get(2)) else {
+                return Err(err(
+                    line,
+                    "heap.try_alloc_n needs a type, a count and a destination: `heap.try_alloc_n T, %n, %dst`",
+                ));
+            };
+            Op::HeapTryAllocN(ty(t, line)?, value(n, line)?, value(d, line)?)
+        }
         ("heap", Some("free")) => {
             let parts = split_top(rest, ',');
             Op::HeapFree(value(

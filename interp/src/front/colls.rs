@@ -565,6 +565,36 @@ impl B {
             self.void(Op::Store(dst.into(), v));
         }
     }
+    /// A heap buffer of `n` `t`s. When `try_` (an `i1` value) is true, a failed allocation
+    /// returns `false` from the function being built (`heap.try_alloc_n`); otherwise it traps
+    /// (`heap.alloc_n`, F3).
+    fn alloc_buf(&mut self, t: &Ty, n: &str, try_: &str) -> String {
+        let at = self.slot(ptr_to(t.clone()));
+        let (t1, t2, n1, n2, a1, a2) = (
+            t.clone(),
+            t.clone(),
+            n.to_string(),
+            n.to_string(),
+            at.clone(),
+            at.clone(),
+        );
+        self.if_else(
+            try_.into(),
+            move |b| {
+                let ok = b.op(Op::HeapTryAllocN(t1, n1, a1));
+                let bad = b.op(Op::Not(ok));
+                b.if_(bad, |b| {
+                    let no = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(false)));
+                    b.ret(Some(no));
+                });
+            },
+            move |b| {
+                let p = b.op(Op::HeapAllocN(t2, n2));
+                b.void(Op::Store(a2, p));
+            },
+        );
+        self.op(Op::Load(at))
+    }
     fn drop_at(&mut self, p: &str, t: &Ty) {
         if let Some((g, _)) = glue_of(t) {
             self.void(Op::Call(g, vec![p.into()]));
@@ -653,8 +683,8 @@ fn max_cap(t: &Ty) -> i128 {
 }
 
 /// `@Vec<T>.grow(v, need, try) -> bool`: make room for `need` elements (capacity doubles). Too
-/// large: `false` if `try`, else trap. A failed allocation traps either way (F3; `heap.try_alloc`
-/// is not in IR v0 yet).
+/// large or a failed allocation: `false` if `try` (`heap.try_alloc_n`; the vector is unchanged),
+/// else trap (F3).
 fn vec_grow(c: &Coll) -> ir::Func {
     let t = &c.elem;
     let mut b = B::new();
@@ -690,7 +720,7 @@ fn vec_grow(c: &Coll) -> ir::Func {
     let nc2 = nc.clone();
     b.if_(over, move |b| b.void(Op::Store(nc2, maxc)));
     let newc = b.op(Op::Load(nc));
-    let buf = b.op(Op::HeapAllocN(t.clone(), newc.clone()));
+    let buf = b.alloc_buf(t, &newc, "%try");
     let zero = b.u(0);
     let had = b.cmp(CmpOp::Ne, &cap, &zero);
     let (t2, buf2) = (t.clone(), buf.clone());
@@ -1234,13 +1264,14 @@ fn map_rebuild(c: &Coll) -> ir::Func {
     let same = b.cmp(CmpOp::Eq, &old, "%nt");
     let keep = b.op(Op::Not(same));
     b.if_(keep, |b| {
+        // The new table first: on failure (`try`) the map is unchanged.
+        let t = b.alloc_buf(&u32t(), "%nt", "%try");
         let z = b.u(0);
         let had = b.cmp(CmpOp::Ne, &old, &z);
         b.if_(had, |b| {
             let t = b.load_f("%m", 1);
             b.void(Op::HeapFree(t));
         });
-        let t = b.op(Op::HeapAllocN(u32t(), "%nt".into()));
         b.store_f("%m", 1, t);
         b.store_f("%m", 2, "%nt".into());
     });
@@ -1262,10 +1293,16 @@ fn map_rebuild(c: &Coll) -> ir::Func {
         let j1 = b.bin(BinOp::Add, &j, &one);
         b.void(Op::Call(f, vec!["%m".into(), j1, kp]));
     });
+    let tr = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(true)));
+    b.ret(Some(tr));
     b.finish(
         c.f("rebuild"),
-        vec![("%m", ptr_to(c.ty.clone())), ("%nt", u32t())],
-        Ty::Unit,
+        vec![
+            ("%m", ptr_to(c.ty.clone())),
+            ("%nt", u32t()),
+            ("%try", Ty::Bool),
+        ],
+        Ty::Bool,
         false,
     )
 }
@@ -1302,7 +1339,12 @@ fn map_reserve(c: &Coll) -> ir::Func {
         b.void(Op::Store(t.clone(), d));
         b.br(&head, &out);
         let nt = b.op(Op::Load(t));
-        b.void(Op::Call(f, vec!["%m".into(), nt]));
+        let ok = b.op(Op::Call(f, vec!["%m".into(), nt, "%try".into()]));
+        let bad = b.op(Op::Not(ok));
+        b.if_(bad, |b| {
+            let no = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(false)));
+            b.ret(Some(no));
+        });
     });
     let tr = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(true)));
     b.ret(Some(tr));
@@ -1482,8 +1524,10 @@ fn map_get_remove(c: &Coll, remove: bool) -> ir::Func {
         if c.kind == Kind::Map {
             // ponytail: remove rebuilds the whole index, O(len); backward-shift deletion if
             // remove-heavy maps matter.
+            // Same table size: nothing is allocated.
             let t = b.load_f("%m", 2);
-            b.void(Op::Call(c.f("rebuild"), vec!["%m".into(), t]));
+            let no = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(false)));
+            b.op(Op::Call(c.f("rebuild"), vec!["%m".into(), t, no]));
         }
     }
     b.finish(

@@ -137,6 +137,94 @@ fn allocation_failure_traps_and_try_variants_return_err() {
     );
 }
 
+/// Runs `src` with at most `limit` heap slots live, as an allocator that runs out of memory.
+fn run_limited(src: &str, limit: u64) -> Result<u64, onuri_interp::Diag> {
+    let m = module(src);
+    check(&m).map_err(|e| e[0].clone())?;
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    vm.heap_limit = Some(limit);
+    match vm.run_entry()? {
+        Outcome::Returned(Val::Int { v, .. }) => Ok(v),
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn out_of_memory_traps_or_is_reported_by_try() {
+    // F3 on a real allocation failure (`heap.try_alloc_n`), not only the size limit: with 40
+    // slots, a Vec<u32> grows 4 -> 8 -> 16 (live: the 16 and, while copying, the 8: 24) and the
+    // step to 32 fails. `try_push` gives `Err` and leaves the vector as it was.
+    let fill = |push: &str| {
+        main_u32(&format!(
+            "var v: Vec<u32> = Vec::new();
+             var errs = 0u32;
+             for i in 0u32..40 {{ {push} }}
+             var sum = 0u32;
+             for x in &v {{ sum += x; }}
+             return errs * 100000 + v.len() * 1000 + sum;"
+        ))
+    };
+    let tried = fill("match v.try_push(i) { Ok(_) => { } Err(_) => { errs += 1; } }");
+    assert_eq!(
+        run_limited(&tried, 40).unwrap(),
+        24 * 100000 + 16 * 1000 + 120
+    );
+    assert_eq!(ret(&tried), 40 * 1000 + 780);
+    let plain = fill("v.push(i);");
+    let d = run_limited(&plain, 40).unwrap_err();
+    assert_eq!(d.kind, "trap", "{}", d.to_json());
+    assert!(d.msg.contains("allocation failed"), "{}", d.msg);
+    // Map: the entry store or the index table may fail; either way `try_insert` gives `Err`,
+    // drops nothing it was not given, and the map keeps every entry it had.
+    let map = main_u32(
+        "var m: Map<u32, u32> = Map::new_unseeded();
+         var errs = 0u32;
+         for i in 0u32..64 { match m.try_insert(i, i + 1) { Ok(_) => { } Err(_) => { errs += 1; } } }
+         var ok = 0u32;
+         for i in 0u32..64 { match m.get(&i) { Some(v) => { if v == i + 1 { ok += 1; } } None => { } } }
+         if ok != m.len() { return 999999; }
+         return errs * 1000 + m.len();",
+    );
+    let r = run_limited(&map, 100).unwrap();
+    assert!(
+        {
+            let (errs, len) = (r / 1000, r % 1000);
+            errs > 0 && len > 0 && errs + len == 64
+        },
+        "{r}"
+    );
+    assert_eq!(ret(&map), 64);
+}
+
+#[test]
+fn try_alloc_destination_is_checked() {
+    let ir = |dst: &str| {
+        format!(
+            "onuri.ir 0\nentry\nfn @main() -> u32 {{\n^entry:\n    %d = stack.alloc ptr<{dst}, private>\n    %n = const u32 4\n    %ok = heap.try_alloc_n u32, %n, %d\n    %r = zext.u32 %ok\n    ret %r\n}}\n"
+        )
+    };
+    let good = onuri_interp::parse::parse(&ir("u32")).unwrap();
+    check(&good).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+    let mut vm = Machine::new(&good, EmbeddedHost::new(0)).unwrap();
+    assert!(matches!(
+        vm.run_entry(),
+        Ok(Outcome::Returned(Val::Int { v: 1, .. }))
+    ));
+    let mut vm = Machine::new(&good, EmbeddedHost::new(0)).unwrap();
+    vm.heap_limit = Some(3);
+    assert!(matches!(
+        vm.run_entry(),
+        Ok(Outcome::Returned(Val::Int { v: 0, .. }))
+    ));
+    let bad = onuri_interp::parse::parse(&ir("u8")).unwrap();
+    let e = check(&bad).unwrap_err();
+    assert!(e[0].msg.contains("destination"), "{}", e[0].to_json());
+    // Under `no_heap` it is a heap allocation like any other.
+    let nh = onuri_interp::parse::parse(&ir("u32").replace("entry\nfn", "entry\ncap(no_heap)\nfn"))
+        .unwrap();
+    assert_eq!(check(&nh).unwrap_err()[0].kind, "capability");
+}
+
 const CONN: &str = "global var log: [u32; 16] = [0u32; 16];
 global var n: u32 = 0;
 #[drop(close)] resource struct Conn { id: u32 }

@@ -1609,6 +1609,7 @@ fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         Op::BoundsCheck(i, _) => vec![name("BoundsCheck"), format!("BoundsCheck.{}", t(i))],
         Op::HeapAlloc(..)
         | Op::HeapAllocN(..)
+        | Op::HeapTryAllocN(..)
         | Op::HeapFree(..)
         | Op::FBin(..)
         | Op::FNeg(..)
