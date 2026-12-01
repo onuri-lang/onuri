@@ -418,7 +418,9 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
 const RUST_PRELUDE: &str = include_str!("../../pilot/rust/prelude.rs");
 
 /// Seconds one run of a Rust submission may take.
-const RUST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+// ponytail: generous fixed limit. The first run of a freshly linked binary can be slow on a
+// loaded machine (macOS scans new executables), which made 10 s flaky in parallel test runs.
+const RUST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Grade a Rust submission (the reference for RFC-0001's comparison): compile it with `rustc`
 /// (`$RUSTC`, default `rustc`) together with the pilot runtime, then run every case. Heap use is
