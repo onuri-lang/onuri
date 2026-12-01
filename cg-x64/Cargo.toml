@@ -1,0 +1,8 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "Onuri x86-64 encoder, assembler and static ELF64 writer"
+name = "cg-x64"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
