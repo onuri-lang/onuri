@@ -31,7 +31,7 @@ Core domains review every core RFC (embedded, server, Android, AI/GPU). Advisory
 | Human effort | Not fixed. Lumina reviews and decides when available |
 | Money | USD 0. No paid API, no paid services |
 | Compute | One Claude Max (20x) subscription; its session and weekly usage limits are the budget |
-| Parallel agents | Max 3 at once (keeps one session window from being burned by parallel work) |
+| Parallel agents | Max 3 at once (keeps one session window from being burned by parallel work). **Amended 2026-12-01 by Lumina:** no fixed cap during the rest of stage 0; limits will be set again when per-domain backend work starts |
 | CI | GitHub Actions on public repositories (free minutes); self-hosted runner on Lumina's machine when needed |
 
 ### Graduation criteria (all required)
