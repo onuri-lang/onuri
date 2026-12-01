@@ -2,7 +2,7 @@
 
 Onuri (`.onu`) is a general-purpose programming language designed to be written mainly by AI agents and reviewed by humans. Its own compiler is meant to emit native code for every platform, without depending on another language or toolchain.
 
-**Status:** stage 0 — design and the IR reference interpreter. Nothing here is usable yet.
+**Status:** stage 1 — embedded and server backends, core language (docs/adr/0004-stage-1-plan.md). Stage 0 graduated on 2026-12-01. Nothing here is usable yet.
 
 ## What we are testing first
 
@@ -17,7 +17,14 @@ Whether AI agents write correct Onuri more reliably than they write existing lan
 | `rfcs/` | Proposals for core changes |
 | `spec/` | Language and IR specifications |
 | `domains/<domain>/VALUES.md` | What each domain needs from the core, with litmus programs |
-| `interp/` | IR reference interpreter (Rust) |
+| `interp/` | Frontend and IR reference interpreter (Rust) |
+| `cg-x64/` | IR → x86-64 static Linux ELF backend, no libc (server lane) |
+| `cg-thumb/` | IR → ARMv7-M Thumb-2 bare-metal image backend (embedded lane) |
+| `thumb-sim/` | Thumb-2 subset simulator, the local runner for `cg-thumb` |
+| `litmus/` | Litmus programs per domain, and the compiler litmus (`litmus/compiler/lexer.onu`) |
+| `pilot/` | Benchmark tasks, graders and reference solutions |
+| `bench/` | Benchmark results |
+| `docs/status/` | Stage status notes |
 
 ## Try it
 
@@ -26,18 +33,36 @@ cargo test
 cargo run --bin oir -- run litmus/embedded/l1-blink.oir --ticks 6
 ```
 
-## Graduation criteria status
+## Stage 1 graduation criteria status
 
-Stage 0 criteria are in `docs/adr/0001-stage-0-plan.md`.
+Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fcee (#74). QEMU items run only in CI (job `qemu-thumb`; last main run 46740295271).
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| 1. Memory model ADR accepted, no unresolved core-domain veto | Met | `docs/adr/0003-memory-model.md` (candidate A, provisional; reviews by all 4 core domains, no veto) |
-| 2. Interpreter runs the L1 litmus program of each core domain | Met | `interp/tests/embedded_l1.rs`, `server_l1.rs`, `android_l1.rs`, `gpu_l1.rs`. L2 tracked: embedded and GPU done (`embedded_l2.rs`, `gpu_l2.rs`); server and Android wait for async and threads |
-| 3. Capability check accepts the 4 litmus programs and rejects a violating program per core domain | Met | `interp/tests/graduation_cap.rs` (`cargo test --test graduation_cap`); litmus checked under candidate A (ADR-0003). The heap variants are caught by the "calls a function not marked `no_heap`" rule; a direct `heap.alloc` under `no_heap` is covered at IR level in `embedded_l1.rs` |
-| 4. Benchmark: 20 tasks x 4 languages x 3 runs, recorded | Met | `bench/results/2026-12-01/`: first-try success Onuri (A) 90/90, Python 90/90, TypeScript 90/90, Rust 89/90 (20 public + 10 hidden tasks; ceiling effect noted) |
+| **1. Embedded** | **Waiting on Lumina** | Measurable items below pass. How to read the criteria (Cortex-M3 vs M0+/RV32, what "same trace" means for L2, handler timing) is Lumina's decision; not graduated |
+| 1a. L1 and L2 on QEMU, same trace as the interpreter | Partly met | `cg-thumb/tests/qemu.rs`: L1 (`l1_blink_ir`, `l1_blink_onu`) is in the oracle, `qemu_matches_the_interpreter` compares output trace and status. L2: `l2_on_qemu_matches_the_interpreter` (10,000 bytes, plus an overflow run with 8 echoed, 12 dropped). Caveat: L2 compares the echoed bytes and the `dropped` count, not the full trace |
+| 1b. Oracle ≥ 100 programs, every supported instruction, 100% on sim, QEMU and interpreter | Met | `cg-thumb/tests/qemu.rs`: `oracle_has_at_least_100_programs` (331 programs), `oracle_covers_every_supported_instruction`, `simulator_matches_the_interpreter` (1609/1609 images), `qemu_matches_the_interpreter` (1619/1619 on QEMU in CI). #68, #72 |
+| 1c. L1 image ≤ 4 KiB, no runtime steps in the main loop | Met | `l1_image_is_at_most_4_kib` (1760 B `.oir`, 1772 B `.onu`), `l1_main_loop_has_no_runtime_steps` (16 instructions per iteration) |
+| **2. Server** | **Met** | All three items below |
+| 2a. L1 HTTP serves the 204-request corpus over real sockets, same responses as the interpreter | Met | `cg-x64/tests/net.rs`: `native_server_l1` ("204 native responses match the interpreter") |
+| 2b. Oracle ≥ 100 programs, 100% | Met | `cg-x64/tests/oracle.rs`: `oracle_has_at_least_100_programs` (118 programs), `oracle_programs_cover_every_supported_instruction`, `native_oracle` (1971 native runs agree). #52 |
+| 2c. L2 on the interpreter and natively (async RFC decided) | Met | RFC-0003 a2 decided (ADR-0005). Interpreter: `interp/tests/server_l2_async.rs` (`small_l2_passes`, `medium_l2_passes`, source `litmus/server/l2-async.a.onu`, #63). Native: `cg-x64/tests/net.rs` `native_server_l2_async_matches_interpreter`, `native_server_l2_poll_matches_interpreter` |
+| **3. Core** | **Partly met** | |
+| 3a. RFCs (1)–(5) decided, no unresolved veto | Partly met | ADR-0005 decides RFC-0005 (errors), 0006 (text), 0007 (collections), 0008 (modules), no veto. RFC-0004 (data types) is still "Draft": not in ADR-0005, no recorded domain review |
+| 3a'. RFCs implemented | Partly met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`). Open PRs: collections #71, modules #75 |
+| 3b. Compiler litmus: Onuri lexer = Rust lexer on every `.onu`, interpreter and x86-64 | Met | `interp/tests/litmus_lexer.rs`: `lexer_on_the_interpreter_matches_rust`, `lexer_on_x86_64_matches_rust` (203 files, plus lexical-error cases). Float literals are compared as their digit strings. #74 |
+| **4. Benchmark** | **Not met** | 10 stage-1 tasks of 150+ lines authored (`pilot/tasks/`, #69); not run. Ceiling risk: an independent model solved all 10 in Python on the first try (`pilot/README.md`). When to run is Lumina's decision |
 
-All four criteria are met. Starting stage 1, and choosing its domain, is Lumina's decision (ADR-0001).
+## Stage 0 (graduated 2026-12-01)
+
+Criteria are in `docs/adr/0001-stage-0-plan.md`. All four met; Lumina started stage 1 (ADR-0004).
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| 1. Memory model ADR accepted, no core-domain veto | Met | `docs/adr/0003-memory-model.md` (candidate A, provisional) |
+| 2. Interpreter runs each core domain's L1 | Met | `interp/tests/embedded_l1.rs`, `server_l1.rs`, `android_l1.rs`, `gpu_l1.rs` |
+| 3. Capability check accepts the litmus, rejects one violation per domain | Met | `interp/tests/graduation_cap.rs` |
+| 4. Benchmark: 20 tasks x 4 languages x 3 runs | Met | `bench/results/2026-12-01/` (Onuri 90/90, Python 90/90, TS 90/90, Rust 89/90; ceiling effect) |
 
 ## License
 
