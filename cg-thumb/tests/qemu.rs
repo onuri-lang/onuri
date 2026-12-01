@@ -9,6 +9,15 @@
 //! comparison, the ground truth, runs when `ONURI_QEMU=1` (the `qemu-thumb`
 //! CI job) and needs `qemu-system-arm`.
 //!
+//! The oracle (ADR-0004, embedded criterion 1) is the programs written here
+//! plus the shared corpus: the pilot reference programs and cg-x64's oracle
+//! files (cg-x64/tests/oracle), run on the task host with one image per
+//! input. Shared programs cg-thumb rejects (floats, heap, a frame over the
+//! stack) are listed with the reason, and the list is checked. Gates: at
+//! least 100 programs, and every instruction cg-thumb lowers (by operation,
+//! overflow mode, operand type and extern) exercised, with every trap kind
+//! ending at least three programs.
+//!
 //! The L1 and L2 litmus tests at the end check the embedded graduation items
 //! and the stage 1+ criteria of domains/embedded/VALUES.md:
 //! - L1: flash (loadable bytes) at most 4 KiB, RAM (static RAM plus the
@@ -25,6 +34,7 @@
 //!   QEMU's M3 has no working DWT cycle counter (CYCCNT reads 0).
 //! - The L1/L2 modules go through the capability checker (E8) first.
 
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -32,7 +42,7 @@ use cg_thumb::lower::{Image, Options, lower};
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::{EmbeddedHost, TaskHost};
 use onuri_interp::interp::{Machine, Outcome, Val};
-use onuri_interp::ir::Module;
+use onuri_interp::ir::{Func, Module, Op, Space, Term, Ty};
 use onuri_interp::parse::parse;
 
 const TICKS: u64 = 6;
@@ -77,8 +87,8 @@ fn conv(from: &str, v: &str, op: &str, to: &str) -> String {
 
 enum Src {
     Ir(String),
-    /// IR for the interpreter's task host (`input`/`output` externs), with its input.
-    Task(String, Vec<u32>),
+    /// A built module for the task host (the shared corpus), with its input.
+    Built(std::rc::Rc<Module>, Vec<u32>),
     Onu(&'static str),
 }
 
@@ -542,16 +552,78 @@ fn @f(%a: u32, %b: i64, %c: i64, %d: u32, %e: i64) -> i64 {{
         "onuri.ir 0\nextern fn @timer_start(u32, u32) -> unit\nextern fn @wfi() -> unit\nglobal @ticks: u32 = 0\nhandler(interrupt(5))\nfn @tick() -> unit {\n^entry:\n  %p = global.addr @ticks\n  %one = const u32 1\n  %o = atomic.rmw add %p, %one, relaxed, system\n  ret\n}\nentry\nfn @main() -> unit {\n^entry:\n  %per = const u32 10\n  %irq = const u32 5\n  call_extern @timer_start(%per, %irq)\n  %a = const u64 0x40020000\n  %led = inttoptr %a, ptr<volatile u32, private>\n  br ^loop\n^loop:\n  call_extern @wfi()\n  %p = global.addr @ticks\n  %v = atomic.load %p, relaxed, system\n  volatile.store %led, %v\n  br ^loop\n}\n"
             .to_string(),
     );
-
-    for k in [0, 1] {
-        p.push((
-            format!("elem_neg_index_{k}"),
-            Src::Task(
-                include_str!("../../cg-x64/tests/oracle/elem_neg_index.oir").to_string(),
-                vec![k],
-            ),
-        ));
+    // Every conversion the verifier allows, on two values per source type.
+    for (k, prog) in conv_matrix().into_iter().enumerate() {
+        ir(&format!("conv_matrix_{k}"), prog);
     }
+    // Signed atomics, i8/i32 memory, a 64-bit bounds check, `uart_start`
+    // with no input (the first `wfi` halts).
+    ir(
+        "atomics_mem_uart",
+        "onuri.ir 0
+extern fn @uart_start(u32) -> unit
+extern fn @wfi() -> unit
+global @n: i32 = 0
+global @w: u32 = 0
+handler(interrupt(2))
+fn @rx() -> unit {
+^entry:
+  ret
+}
+entry
+fn @main() -> unit {
+^entry:
+  %pa = const u64 0x40020000
+  %led = inttoptr %pa, ptr<volatile u32, private>
+  %g = global.addr @n
+  %five = const i32 5
+  atomic.store %g, %five, release, system
+  %m7 = const i32 -7
+  %old = atomic.rmw add %g, %m7, seq_cst, system
+  %now = atomic.load %g, acquire, system
+  %o32 = zext.u32 %old
+  volatile.store %led, %o32
+  %n32 = zext.u32 %now
+  volatile.store %led, %n32
+  %wg = global.addr @w
+  %big = const u32 0xfffffff0
+  atomic.store %wg, %big, relaxed, system
+  %wv = atomic.load %wg, relaxed, system
+  volatile.store %led, %wv
+  %a = stack.alloc [i8; 4]
+  %i3 = const u32 3
+  %e3 = elem.addr %a, %i3
+  %m = const i8 -100
+  store %e3, %m
+  %l = load %e3
+  %l32 = sext.i32 %l
+  %b = stack.alloc i32
+  %c = const i32 -123456
+  store %b, %c
+  %lb = load %b
+  %s = add.trap %l32, %lb
+  %s32 = zext.u32 %s
+  volatile.store %led, %s32
+  %idx = const u64 0xffffffff
+  %len = const u64 0x100000000
+  bounds.check %idx, %len
+  %irq = const u32 2
+  call_extern @uart_start(%irq)
+  call_extern @wfi()
+  volatile.store %led, %irq
+  ret
+}
+"
+        .to_string(),
+    );
+    ir(
+        "bounds_u64_trap",
+        main_ir(
+            "u32",
+            "  %idx = const u64 0x100000000\n  %len = const u64 0x100000000\n  bounds.check %idx, %len\n  %r = const u32 1\n  ret %r",
+        ),
+    );
+
     // RFC-0005: the trap code operand, `?` with `#[from]`, and `Err` from `#[entry]`.
     p.push(("trap_code".into(), Src::Ir(main_ir("u32", "  trap 7"))));
     // Onuri source, candidate A.
@@ -733,12 +805,244 @@ fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1; } 
     return 3;
 }",
     );
+    p.extend(shared_programs());
     p
+}
+
+// ------------------------------------------------------- shared oracle corpus
+
+/// Pilot reference programs that only use `input_len`/`input`/`output`, as
+/// in cg-x64's oracle.
+const PILOT: &[&str] = &[
+    "automaton.a",
+    "bitrev.a",
+    "budget.a",
+    "budget.b",
+    "checksum.b",
+    "cursor.a",
+    "cursor.b",
+    "ema.a",
+    "fields.a",
+    "fields.b",
+    "fractions.a",
+    "lowerbound.a",
+    "maxinc.b",
+    "merge.b",
+    "ring.b",
+    "rotate.a",
+    "split.a",
+    "split.b",
+    "stable.a",
+    "strip.a",
+    "varint.a",
+];
+
+/// Shared programs (see [`shared_files`]) that cg-thumb rejects, with a
+/// phrase of the rejection (checked by `shared_skips_are_rejected`).
+const SHARED_SKIP: &[(&str, &str)] = &[
+    ("pilot_ema.a", NO_FPU),
+    ("x64_atomics.oir", NO_FPU),
+    ("x64_fcvt.oir", NO_FPU),
+    ("x64_fcvt_matrix.onu", NO_FPU),
+    ("x64_fcvt_u64_high.oir", NO_FPU),
+    ("x64_float_accum.onu", NO_FPU),
+    ("x64_float_cmp.oir", NO_FPU),
+    ("x64_float_cmp_f32.oir", NO_FPU),
+    ("x64_float_f32.oir", NO_FPU),
+    ("x64_float_f64.oir", NO_FPU),
+    ("x64_float_newton.onu", NO_FPU),
+    ("x64_globals.oir", NO_FPU),
+    ("x64_heap.oir", "no_heap"),
+    ("x64_large_frame.oir", "does not fit the stack"),
+    ("x64_many_args.oir", NO_FPU),
+    ("x64_many_args_float.oir", NO_FPU),
+    ("x64_many_args_src.onu", NO_FPU),
+    ("x64_trap_fcvt.onu", NO_FPU),
+];
+const NO_FPU: &str = "no FPU";
+
+/// Inputs of shared programs whose recursion needs more than the 28 KiB
+/// stack (they were written for an 8 MiB one): left out, since on the
+/// target they run the stack into the globals and fault (checked by
+/// `deep_inputs_overflow_the_stack`).
+const DEEP_INPUTS: &[(&str, &[usize])] = &[("x64_deep_recursion.onu", &[2, 3, 4])];
+
+/// Random inputs per shared file, after its listed cases: each input is a
+/// separate image, and every image also runs on QEMU in CI.
+const RANDOM_CASES: usize = 4;
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// `; cases: 1 2 | 3 | ` lists the inputs, one case per `|` group (the
+/// cg-x64 oracle's format).
+fn cases_of(src: &str) -> Vec<Vec<u32>> {
+    src.lines()
+        .find_map(|l| l.strip_prefix("; cases:").or(l.strip_prefix("// cases:")))
+        .map(|c| {
+            c.split('|')
+                .map(|g| g.split_whitespace().map(|n| n.parse().unwrap()).collect())
+                .collect()
+        })
+        .unwrap_or_else(|| vec![vec![]])
+}
+
+/// `; random: N b0 b1 ...` adds N seeded cases; input `i` is below `bi`, or
+/// any u32 (biased towards edge values) when `bi` is 0. The generator and
+/// seed are cg-x64's, so these cases are a prefix of its random cases.
+fn random_cases(name: &str, src: &str) -> Vec<Vec<u32>> {
+    let directive = |l| str::strip_prefix(l, "; random:").or(l.strip_prefix("// random:"));
+    let Some(spec) = src.lines().find_map(directive) else {
+        return vec![];
+    };
+    let nums: Vec<u32> = spec
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let mut x = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
+    let mut next = move || {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
+    };
+    const EDGE: [u32; 8] = [0, 1, 2, 0x7f, 0x80, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+    (0..nums[0])
+        .map(|_| {
+            nums[1..]
+                .iter()
+                .map(|&b| match (b, next() % 4) {
+                    (0, 0) => EDGE[next() as usize % EDGE.len()],
+                    (0, 1) => next() % 300,
+                    (0, 2) => u32::MAX - next() % 300,
+                    (0, _) => next(),
+                    (b, _) => next() % b,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `; struct [i8; 9999] = u8, u64, i16` replaces that placeholder type with
+/// a struct of those fields (the IR text format has no struct types), as in
+/// cg-x64's oracle.
+fn substitute_struct(src: &str, m: &mut Module) {
+    let Some(spec) = src.lines().find_map(|l| l.strip_prefix("; struct ")) else {
+        return;
+    };
+    let (from, fields) = spec.split_once(" = ").unwrap();
+    let from = onuri_interp::parse::ty(from, 0).unwrap();
+    let to = Ty::Struct(
+        "S".into(),
+        fields
+            .split(", ")
+            .map(|f| onuri_interp::parse::ty(f, 0).unwrap())
+            .collect(),
+    );
+    fn sub(t: &mut Ty, from: &Ty, to: &Ty) {
+        if t == from {
+            *t = to.clone();
+        }
+        match t {
+            Ty::Array(e, _) => sub(e, from, to),
+            Ty::Ptr { pointee, .. } => sub(pointee, from, to),
+            Ty::Struct(_, fs) => fs.iter_mut().for_each(|f| sub(f, from, to)),
+            _ => {}
+        }
+    }
+    for f in &mut m.fns {
+        sub(&mut f.ret, &from, &to);
+        let params = f.params.iter_mut().map(|(_, t)| t);
+        let bparams = f
+            .blocks
+            .iter_mut()
+            .flat_map(|b| b.params.iter_mut().map(|(_, t)| t));
+        params.chain(bparams).for_each(|t| sub(t, &from, &to));
+        for b in &mut f.blocks {
+            for i in &mut b.insts {
+                if let Op::StackAlloc(t) = &mut i.op {
+                    sub(t, &from, &to);
+                }
+            }
+        }
+    }
+}
+
+/// The shared programs, skipped ones included: (name, module, inputs).
+/// Pilot programs (`pilot_<task>.<candidate>`) take the pilot's cases; files
+/// of cg-x64's oracle (`x64_<file>`) take their listed cases and their first
+/// [`RANDOM_CASES`] random ones.
+fn shared_files() -> Vec<(String, Module, Vec<Vec<u32>>)> {
+    let mut out = Vec::new();
+    for prog in PILOT {
+        let (task, cand) = prog.split_once('.').unwrap();
+        let cand = match cand {
+            "a" => Candidate::A,
+            "b" => Candidate::B,
+            _ => Candidate::C,
+        };
+        let path = repo_root().join(format!("pilot/reference/{prog}.onu"));
+        let src = std::fs::read_to_string(path).unwrap();
+        let m = compile_with(&src, cand).unwrap_or_else(|d| panic!("{prog}: {}", d.to_json()));
+        out.push((
+            format!("pilot_{prog}"),
+            m,
+            onuri_interp::pilot::cases(task, true),
+        ));
+    }
+    let dir = repo_root().join("cg-x64/tests/oracle");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    for f in files {
+        let src = std::fs::read_to_string(&f).unwrap();
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let mut module = match f.extension().and_then(|e| e.to_str()) {
+            Some("oir") => parse(&src),
+            _ => compile_with(&src, Candidate::A),
+        }
+        .unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        substitute_struct(&src, &mut module);
+        let mut cases = cases_of(&src);
+        cases.extend(random_cases(&name, &src).into_iter().take(RANDOM_CASES));
+        out.push((format!("x64_{name}"), module, cases));
+    }
+    out
+}
+
+/// One task-host image per input of every shared program outside
+/// [`SHARED_SKIP`], named `<program>#<input>`.
+fn shared_programs() -> Vec<(String, Src)> {
+    let mut p = Vec::new();
+    for (name, m, cases) in shared_files() {
+        if SHARED_SKIP.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        let deep = DEEP_INPUTS.iter().find(|(n, _)| *n == name);
+        let m = std::rc::Rc::new(m);
+        for (k, c) in cases.into_iter().enumerate() {
+            if deep.is_some_and(|(_, ks)| ks.contains(&k)) {
+                continue;
+            }
+            p.push((format!("{name}#{k}"), Src::Built(m.clone(), c)));
+        }
+    }
+    p
+}
+
+/// The program an image belongs to: images of one program differ in input only.
+fn program_of(name: &str) -> &str {
+    name.split('#').next().unwrap()
 }
 
 fn input(src: &Src) -> Option<&[u32]> {
     match src {
-        Src::Task(_, i) => Some(i),
+        Src::Built(_, i) => Some(i),
         _ => None,
     }
 }
@@ -748,6 +1052,72 @@ fn opts_for(input: Option<&[u32]>) -> Options {
         input: input.unwrap_or_default().to_vec(),
         ..opts()
     }
+}
+
+/// One program per conversion (`zext`, `sext`, `trunc`) applying it to
+/// every pair of types the verifier allows (a `bool` source counts as 1 bit,
+/// a same-width `zext` only changes signedness), each on a value with the top
+/// bit set and one without. Every result is logged with traced volatile
+/// stores, low word first.
+fn conv_matrix() -> Vec<String> {
+    let tys: Vec<(&str, bool, u32)> = std::iter::once(("bool", false, 1))
+        .chain(INTS.iter().map(|t| {
+            let bits = t[1..].parse().unwrap();
+            (*t, t.starts_with('i'), bits)
+        }))
+        .collect();
+    let values = |t: &str, signed: bool, bits: u32| -> [String; 2] {
+        if t == "bool" {
+            return ["true".into(), "false".into()];
+        }
+        let pats: [u64; 2] = [0xa5c3_9671_e10f_8b2d, 0x5a3c_698e_1ef0_74d2];
+        pats.map(|p| {
+            let v = p >> (64 - bits);
+            if signed {
+                (((v << (64 - bits)) as i64) >> (64 - bits)).to_string()
+            } else {
+                format!("0x{v:x}")
+            }
+        })
+    };
+    ["zext", "sext", "trunc"]
+        .iter()
+        .map(|op| {
+            let mut body = String::from(
+                "  %pa = const u64 0x40020000\n  %p = inttoptr %pa, ptr<volatile u32, private>\n",
+            );
+            let mut k = 0;
+            for &(from, fs, fb) in &tys {
+                for &(to, ts, tb) in &tys[1..] {
+                    let legal = match *op {
+                        "trunc" => from != "bool" && tb < fb,
+                        "zext" => fb < tb || (fb == tb && fs != ts),
+                        _ => fb < tb,
+                    };
+                    if !legal {
+                        continue;
+                    }
+                    for v in values(from, fs, fb) {
+                        body += &format!("  %a{k} = const {from} {v}\n  %r{k} = {op}.{to} %a{k}\n");
+                        let log = match (tb, ts) {
+                            (64, _) => format!(
+                                "  %l{k} = trunc.u32 %r{k}\n  volatile.store %p, %l{k}\n  %s{k} = const {to} 32\n  %h{k} = shr %r{k}, %s{k}\n  %g{k} = trunc.u32 %h{k}\n  volatile.store %p, %g{k}\n"
+                            ),
+                            (32, false) => format!("  volatile.store %p, %r{k}\n"),
+                            (32, true) => {
+                                format!("  %l{k} = zext.u32 %r{k}\n  volatile.store %p, %l{k}\n")
+                            }
+                            _ => format!("  %l{k} = sext.u32 %r{k}\n  volatile.store %p, %l{k}\n"),
+                        };
+                        body += &log;
+                        k += 1;
+                    }
+                }
+            }
+            body += "  ret";
+            main_ir("unit", &body)
+        })
+        .collect()
 }
 
 /// Seeded random 64-bit programs: each runs `ops` binary operations on
@@ -839,13 +1209,26 @@ fn random_i64_programs(seed: u64, n: usize) -> Vec<String> {
 
 fn module(src: &Src) -> Module {
     match src {
-        Src::Ir(s) | Src::Task(s, _) => parse(s).unwrap_or_else(|d| panic!("{}\n{s}", d.to_json())),
+        Src::Ir(s) => parse(s).unwrap_or_else(|d| panic!("{}\n{s}", d.to_json())),
         Src::Onu(s) => compile_with(s, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json())),
+        Src::Built(m, _) => (**m).clone(),
     }
 }
 
 /// The interpreter's run, rendered as the image prints it: (UART text, exit status).
 fn expected(m: &Module, input: Option<&[u32]>) -> (String, i32) {
+    // The interpreter recurses once per IR call: give deep programs room.
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(s, || expected_on_this_thread(m, input))
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+fn expected_on_this_thread(m: &Module, input: Option<&[u32]>) -> (String, i32) {
     let (r, mut out): (_, String) = match input {
         Some(input) => {
             let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).unwrap();
@@ -908,6 +1291,392 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 /// The vector table: the image's single segment starts at file offset 84 and address 0.
 fn vector(img: &Image, e: usize) -> u32 {
     u32_at(&img.elf, 84 + 4 * e)
+}
+
+// ------------------------------------------------------------- coverage gate
+
+/// Each IR value's type, enough to name what an instruction works on.
+fn value_types(m: &Module, f: &Func) -> HashMap<String, Ty> {
+    let mut ty: HashMap<String, Ty> = f.params.iter().cloned().collect();
+    let pointee = |t: Option<&Ty>| match t {
+        Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+        _ => None,
+    };
+    let ptr = |t: Ty| Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(t),
+        space: Space::Private,
+    };
+    // Values may be used before the block that defines them: two passes.
+    for _ in 0..2 {
+        for b in &f.blocks {
+            ty.extend(b.params.iter().cloned());
+            for i in &b.insts {
+                let t = match &i.op {
+                    Op::Const(t, _) | Op::Zext(t, _) | Op::Sext(t, _) | Op::Trunc(t, _) => {
+                        Some(t.clone())
+                    }
+                    Op::IntToPtr(_, t) => Some(t.clone()),
+                    Op::Bin(_, _, a, _) | Op::Not(a) => ty.get(a).cloned(),
+                    Op::AtomicAdd { val, .. } => ty.get(val).cloned(),
+                    Op::Cmp(..) => Some(Ty::Bool),
+                    Op::Load(p) | Op::AtomicLoad(p) | Op::VolatileLoad(p) => pointee(ty.get(p)),
+                    Op::StackAlloc(t) => Some(ptr(t.clone())),
+                    Op::GlobalAddr(g) => m
+                        .globals
+                        .iter()
+                        .find(|x| &x.name == g)
+                        .map(|x| ptr(x.ty.clone())),
+                    Op::ElemAddr(p, _) => match pointee(ty.get(p)) {
+                        Some(Ty::Array(e, _)) => Some(ptr(*e)),
+                        _ => ty.get(p).cloned(),
+                    },
+                    Op::FieldAddr(p, k) => match pointee(ty.get(p)) {
+                        Some(Ty::Struct(_, fs)) => Some(ptr(fs[*k as usize].clone())),
+                        _ => None,
+                    },
+                    Op::Call(g, _) => m.func(g).map(|g| g.ret.clone()),
+                    Op::CallExtern(g, _) => m.ext(g).map(|g| g.ret.clone()),
+                    _ => None,
+                };
+                if let (Some(d), Some(t)) = (&i.dest, t) {
+                    ty.insert(d.clone(), t);
+                }
+            }
+        }
+    }
+    ty
+}
+
+fn ty_name(t: Option<&Ty>) -> String {
+    match t {
+        Some(Ty::Int { signed, bits }) => format!("{}{bits}", if *signed { 'i' } else { 'u' }),
+        Some(Ty::Float { bits }) => format!("f{bits}"),
+        Some(Ty::Bool) => "bool".into(),
+        Some(Ty::Ptr { .. }) => "ptr".into(),
+        Some(Ty::Struct(..)) => "struct".into(),
+        Some(Ty::Array(..)) => "array".into(),
+        Some(Ty::Unit) => "unit".into(),
+        None => "?".into(),
+    }
+}
+
+/// The coverage keys of an instruction: its variant, then the variant with
+/// what the lowering tells apart (operation, overflow mode, operand types,
+/// extern). `None` when cg-thumb rejects it. Exhaustive on purpose: a new
+/// `Op` must be classified here.
+fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
+    let t = |v: &String| ty_name(ty.get(v));
+    let pt = |v: &String| match ty.get(v) {
+        Some(Ty::Ptr { pointee, .. }) => ty_name(Some(pointee)),
+        _ => "?".into(),
+    };
+    let name = |s: &str| s.to_string();
+    Some(match op {
+        Op::Const(c, _) => vec![name("Const"), format!("Const.{}", ty_name(Some(c)))],
+        Op::Bin(o, m, a, _) => {
+            let m = m.map(|m| format!(".{m:?}")).unwrap_or_default();
+            vec![name("Bin"), format!("Bin.{o:?}{m}.{}", t(a))]
+        }
+        Op::Not(a) => vec![name("Not"), format!("Not.{}", t(a))],
+        Op::Cmp(c, a, _) => vec![name("Cmp"), format!("Cmp.{c:?}.{}", t(a))],
+        Op::Zext(to, a) | Op::Sext(to, a) | Op::Trunc(to, a) => {
+            let v = match op {
+                Op::Zext(..) => "Zext",
+                Op::Sext(..) => "Sext",
+                _ => "Trunc",
+            };
+            vec![
+                name(v),
+                format!("{v}.{}", t(a)),
+                format!("{v}.to.{}", ty_name(Some(to))),
+            ]
+        }
+        Op::IntToPtr(..) => vec![name("IntToPtr")],
+        Op::ElemAddr(..) => vec![name("ElemAddr")],
+        Op::FieldAddr(..) => vec![name("FieldAddr")],
+        Op::CopyBytes(d, ..) => {
+            let leaf = |e: &Ty| match e {
+                Ty::Struct(_, fs) => fs
+                    .iter()
+                    .map(|f| ty_name(Some(f)))
+                    .collect::<HashSet<_>>()
+                    .len()
+                    .min(2),
+                _ => 1,
+            };
+            let mixed = match ty.get(d) {
+                Some(Ty::Ptr { pointee, .. }) => leaf(pointee) > 1,
+                _ => false,
+            };
+            let kind = if mixed { "mixed" } else { "uniform" };
+            vec![name("CopyBytes"), format!("CopyBytes.{kind}")]
+        }
+        Op::GlobalAddr(..) => vec![name("GlobalAddr")],
+        Op::StackAlloc(..) => vec![name("StackAlloc")],
+        Op::Load(p) => vec![name("Load"), format!("Load.{}", pt(p))],
+        Op::Store(p, _) => vec![name("Store"), format!("Store.{}", pt(p))],
+        Op::VolatileLoad(p) => vec![name("VolatileLoad"), format!("VolatileLoad.{}", pt(p))],
+        Op::VolatileStore(p, _) => vec![name("VolatileStore"), format!("VolatileStore.{}", pt(p))],
+        Op::AtomicLoad(p) => vec![name("AtomicLoad"), format!("AtomicLoad.{}", pt(p))],
+        Op::AtomicStore(p, _) => vec![name("AtomicStore"), format!("AtomicStore.{}", pt(p))],
+        Op::AtomicAdd { ptr, .. } => vec![name("AtomicAdd"), format!("AtomicAdd.{}", pt(ptr))],
+        Op::CriticalEnter => vec![name("CriticalEnter")],
+        Op::CriticalExit => vec![name("CriticalExit")],
+        Op::Call(..) => vec![name("Call")],
+        Op::CallExtern(e, _) => vec![
+            name("CallExtern"),
+            format!("CallExtern.{}", e.trim_start_matches('@')),
+        ],
+        Op::BoundsCheck(i, _) => vec![name("BoundsCheck"), format!("BoundsCheck.{}", t(i))],
+        Op::HeapAlloc(..)
+        | Op::HeapFree(..)
+        | Op::FBin(..)
+        | Op::FNeg(..)
+        | Op::FCvt(..)
+        | Op::GpuLocalId(..)
+        | Op::GpuWorkgroupId(..)
+        | Op::GpuBarrier
+        | Op::GpuSharedAlloc(..) => return None,
+    })
+}
+
+fn term_keys(t: &Term, ty: &HashMap<String, Ty>) -> Vec<String> {
+    match t {
+        Term::Br(..) => vec!["Br".into()],
+        Term::CondBr(..) => vec!["CondBr".into()],
+        Term::Ret(None) => vec!["Ret".into()],
+        Term::Ret(Some(v)) => vec!["Ret".into(), format!("Ret.{}", ty_name(ty.get(v)))],
+        Term::Trap(None) => vec!["Trap".into()],
+        Term::Trap(Some(_)) => vec!["Trap".into(), "Trap.code".into()],
+        Term::Switch(v, ..) => vec!["Switch".into(), format!("Switch.{}", ty_name(ty.get(v)))],
+    }
+}
+
+const INTS: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+
+/// Every key cg-thumb supports, which some program must exercise.
+fn supported_keys() -> Vec<String> {
+    let mut want: Vec<String> = [
+        "Const",
+        "Bin",
+        "Not",
+        "Cmp",
+        "Zext",
+        "Sext",
+        "Trunc",
+        "IntToPtr",
+        "ElemAddr",
+        "FieldAddr",
+        "CopyBytes",
+        "CopyBytes.uniform",
+        "CopyBytes.mixed",
+        "GlobalAddr",
+        "StackAlloc",
+        "Load",
+        "Store",
+        "VolatileLoad",
+        "VolatileStore",
+        "AtomicLoad",
+        "AtomicStore",
+        "AtomicAdd",
+        "AtomicAdd.u32",
+        "AtomicAdd.i32",
+        "CriticalEnter",
+        "CriticalExit",
+        "Call",
+        "CallExtern",
+        "CallExtern.input_len",
+        "CallExtern.input",
+        "CallExtern.output",
+        "CallExtern.timer_start",
+        "CallExtern.wfi",
+        "CallExtern.uart_start",
+        "BoundsCheck",
+        "BoundsCheck.u32",
+        "BoundsCheck.u64",
+        "Br",
+        "CondBr",
+        "Ret",
+        "Ret.bool",
+        "Ret.ptr",
+        "Trap",
+        "Trap.code",
+        "Switch",
+        "Const.bool",
+        "Not.bool",
+        "Cmp.Eq.bool",
+        "Cmp.Ne.bool",
+        "Bin.And.bool",
+        "Bin.Or.bool",
+        "Bin.Xor.bool",
+        "Load.bool",
+        "Store.bool",
+        "Load.ptr",
+        "Store.ptr",
+        "AtomicLoad.u32",
+        "AtomicStore.u32",
+        "VolatileLoad.u32",
+        "VolatileStore.u8",
+        "VolatileStore.u16",
+        "VolatileStore.u32",
+        "Handler.interrupt",
+    ]
+    .map(String::from)
+    .to_vec();
+    for t in INTS {
+        for o in ["Add", "Sub", "Mul", "Div", "Rem"] {
+            for m in ["Wrap", "Trap"] {
+                want.push(format!("Bin.{o}.{m}.{t}"));
+            }
+        }
+        for o in ["And", "Or", "Xor", "Shl", "Shr"] {
+            want.push(format!("Bin.{o}.{t}"));
+        }
+        for c in ["Eq", "Ne", "Lt", "Le", "Gt", "Ge"] {
+            want.push(format!("Cmp.{c}.{t}"));
+        }
+        for k in [
+            "Const", "Not", "Load", "Store", "Ret", "Switch", "Zext", "Zext.to", "Sext.to",
+        ] {
+            want.push(format!("{k}.{t}"));
+        }
+        // `sext` must widen and `trunc` must narrow (a bool source is 1 bit).
+        if !t.ends_with("64") {
+            want.push(format!("Sext.{t}"));
+            want.push(format!("Trunc.to.{t}"));
+        }
+        if !t.ends_with('8') {
+            want.push(format!("Trunc.{t}"));
+        }
+    }
+    want.extend(["Zext.bool", "Sext.bool"].map(String::from));
+    want
+}
+
+/// What an interpreter trap message says went wrong.
+fn trap_kind(msg: &str) -> &'static str {
+    match msg {
+        "trap" => "trap",
+        "integer overflow" => "overflow",
+        "division by zero" => "divide by zero",
+        m if m.starts_with("shift by") => "shift amount",
+        m if m.contains("out of bounds") => "bounds",
+        m if m.starts_with("trap ") => "trap",
+        m => panic!("unknown trap `{m}`"),
+    }
+}
+
+/// The interpreter's trap message for a run that traps.
+fn trap_msg(m: &Module, input: Option<&[u32]>) -> Option<String> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(s, || {
+                let r = match input {
+                    Some(i) => Machine::new(m, TaskHost::new(i.to_vec()))
+                        .unwrap()
+                        .run_entry(),
+                    None => Machine::new(m, EmbeddedHost::new(TICKS))
+                        .unwrap()
+                        .run_entry(),
+                };
+                match r {
+                    Err(d) if d.kind == "trap" => Some(d.msg),
+                    _ => None,
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+/// Criterion 1 (ADR-0004): at least 100 programs. Images of one program
+/// with different inputs count once.
+#[test]
+fn oracle_has_at_least_100_programs() {
+    let ps = programs();
+    let progs: HashSet<&str> = ps.iter().map(|(n, _)| program_of(n)).collect();
+    eprintln!("{} programs, {} images", progs.len(), ps.len());
+    assert!(progs.len() >= 100, "only {} oracle programs", progs.len());
+}
+
+/// Every instruction and terminator cg-thumb lowers (by operation, overflow
+/// mode, operand type and extern) appears in some oracle program, and
+/// every trap kind ends at least three programs.
+#[test]
+fn oracle_covers_every_supported_instruction() {
+    let ps = programs();
+    let mut seen = HashSet::new();
+    let mut kinds: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (name, src) in &ps {
+        let m = module(src);
+        for f in &m.fns {
+            if f.attrs.interrupt.is_some() {
+                seen.insert("Handler.interrupt".to_string());
+            }
+            let ty = value_types(&m, f);
+            for b in &f.blocks {
+                for i in &b.insts {
+                    let keys = op_keys(&i.op, &ty)
+                        .unwrap_or_else(|| panic!("{name}: unsupported {:?}", i.op));
+                    seen.extend(keys);
+                }
+                seen.extend(term_keys(&b.term, &ty));
+            }
+        }
+        if let Some(msg) = trap_msg(&m, input(src)) {
+            kinds
+                .entry(trap_kind(&msg))
+                .or_default()
+                .insert(program_of(name));
+        }
+    }
+    let missing: Vec<String> = supported_keys()
+        .into_iter()
+        .filter(|k| !seen.contains(k))
+        .collect();
+    assert!(missing.is_empty(), "not covered: {missing:?}");
+    for k in [
+        "overflow",
+        "divide by zero",
+        "shift amount",
+        "bounds",
+        "trap",
+    ] {
+        let n = kinds.get(k).map_or(0, HashSet::len);
+        assert!(n >= 3, "only {n} programs trap by {k}: {:?}", kinds.get(k));
+    }
+}
+
+#[test]
+fn coverage_keys_name_operation_mode_and_type() {
+    let m = parse(&main_ir(
+        "unit",
+        "  %a = const i8 1\n  %b = le %a, %a\n  %c = const i64 1\n  %d = mul.trap %c, %c\n  %e = sext.u64 %a\n  %p = stack.alloc u16\n  %f = load %p\n  ret",
+    ))
+    .unwrap();
+    let ty = value_types(&m, &m.fns[0]);
+    let keys: Vec<_> = m.fns[0].blocks[0]
+        .insts
+        .iter()
+        .flat_map(|i| op_keys(&i.op, &ty).unwrap())
+        .collect();
+    for k in [
+        "Cmp.Le.i8",
+        "Bin.Mul.Trap.i64",
+        "Sext.i8",
+        "Sext.to.u64",
+        "Load.u16",
+    ] {
+        assert!(keys.iter().any(|x| x == k), "{k} not in {keys:?}");
+    }
+    // Instructions cg-thumb rejects have no key; a typo in a key is not covered.
+    assert_eq!(op_keys(&Op::GpuBarrier, &ty), None);
+    assert!(!supported_keys().contains(&"Cmp.Le.f32".to_string()));
+    // An unknown trap message is a test bug, not a silent new kind.
+    assert!(std::panic::catch_unwind(|| trap_kind("bogus")).is_err());
 }
 
 #[test]
@@ -1028,6 +1797,28 @@ fn rejects_unsupported_programs() {
     assert!(
         lower_err("onuri.ir 0\nfn @main() -> unit {\n^entry:\n  ret\n}\n").contains("no `entry`")
     );
+    // A frame must fit the stack (28 KiB).
+    assert!(
+        lower_err(&main_ir("unit", "  %a = stack.alloc [u8; 28673]\n  ret"))
+            .contains("does not fit the stack")
+    );
+    lower(
+        &parse(&main_ir("unit", "  %a = stack.alloc [u8; 28000]\n  ret")).unwrap(),
+        &opts(),
+    )
+    .unwrap();
+    // Copying mixed-size scalars needs a constant count.
+    let src = "; struct [i8; 9999] = u8, u32\n".to_string()
+        + &main_ir(
+            "unit",
+            "  %a = stack.alloc [i8; 9999]\n  %b = stack.alloc [i8; 9999]\n  %z = const u32 0\n  %n = add.wrap %z, %z\n  copy.bytes %a, %b, %n\n  ret",
+        )[11..];
+    let mut m = parse(&format!("onuri.ir 0\n{src}")).unwrap();
+    substitute_struct(&src, &mut m);
+    let Err(e) = lower(&m, &opts()) else {
+        panic!("a mixed copy with a computed count lowered")
+    };
+    assert!(e.msg.contains("needs a constant count"), "{}", e.msg);
     // Globals must fit RAM beside the stack.
     assert!(
         lower_err(&format!(
@@ -1258,21 +2049,39 @@ fn qemu_matches_the_interpreter() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("qemu-thumb");
     std::fs::create_dir_all(&dir).unwrap();
     let ps = programs();
-    let mut failed = Vec::new();
-    for (name, src) in &ps {
-        let m = module(src);
-        let want = expected(&m, input(src));
-        let img = lower(&m, &opts_for(input(src))).unwrap();
-        let path = dir.join(format!("{name}.elf"));
-        std::fs::write(&path, &img.elf).unwrap();
-        match qemu(&path) {
-            Some(got) if got == want => {}
-            got => {
-                eprintln!("FAIL {name}: want {want:?}, got {got:?}");
-                failed.push(name.clone());
-            }
+    let jobs: Vec<_> = ps
+        .iter()
+        .map(|(name, src)| {
+            let m = module(src);
+            let want = expected(&m, input(src));
+            let img = lower(&m, &opts_for(input(src))).unwrap();
+            let path = dir.join(format!("{name}.elf"));
+            std::fs::write(&path, &img.elf).unwrap();
+            (name.clone(), path, want)
+        })
+        .collect();
+    // One QEMU per core: the suite has over a thousand images.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..cores {
+            s.spawn(|| {
+                while let Some((name, path, want)) =
+                    jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    match qemu(path) {
+                        Some(got) if &got == want => {}
+                        got => {
+                            eprintln!("FAIL {name}: want {want:?}, got {got:?}");
+                            failed.lock().unwrap().push(name.clone());
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
+    let mut failed = failed.into_inner().unwrap();
     // The fault handler tells a crash from a trap.
     let path = dir.join("crash.elf");
     std::fs::write(&path, lower(&crash_program(), &opts()).unwrap().elf).unwrap();
@@ -1927,4 +2736,43 @@ fn never(w: Waker) -> Option<u32> { return None; }
     lower(&m, &opts()).unwrap();
     let mut vm = Machine::new(&m, EmbeddedHost::new(1)).unwrap();
     vm.run_entry().unwrap();
+}
+
+/// The inputs in [`DEEP_INPUTS`] run past the bottom of RAM on the simulator.
+#[test]
+fn deep_inputs_overflow_the_stack() {
+    let files = shared_files();
+    for (name, ks) in DEEP_INPUTS {
+        let (_, m, cases) = files.iter().find(|(n, ..)| n == name).unwrap();
+        for &k in *ks {
+            let img = lower(m, &opts_for(Some(&cases[k]))).unwrap();
+            let got = sim(&img.elf, false);
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains("Bus")),
+                "{name}#{k}: {got:?}"
+            );
+        }
+    }
+}
+
+/// The shared files left out are exactly the ones cg-thumb rejects, for the
+/// reason given: a file that starts to lower must join the oracle.
+#[test]
+fn shared_skips_are_rejected() {
+    let files = shared_files();
+    for (name, _) in SHARED_SKIP {
+        assert!(
+            files.iter().any(|(n, ..)| n == name),
+            "{name} is not a shared program"
+        );
+    }
+    for (name, m, _) in &files {
+        let skip = SHARED_SKIP.iter().find(|(n, _)| n == name);
+        match (lower(m, &opts()), skip) {
+            (Ok(_), None) => {}
+            (Err(d), Some((_, why))) => assert!(d.msg.contains(why), "{name}: {}", d.msg),
+            (Ok(_), Some(_)) => panic!("{name} lowers now: remove it from SHARED_SKIP"),
+            (Err(d), None) => panic!("{name}: {}", d.msg),
+        }
+    }
 }
