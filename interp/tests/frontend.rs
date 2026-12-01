@@ -1401,11 +1401,12 @@ fn spec_long_forms_compile_and_listed_gaps_are_rejected() {
         "fn f() -> Option<u32> { return None; }\n#[entry] fn main() { }",
         "#[entry] fn main() { let b = Box::new(5u32); }",
         // The v0 frontend rules: no inference across statements, read-only parameters,
-        // arrays are not values, scalar-literal globals.
+        // arrays are not values, literal globals.
         "#[entry] fn main() { var a = [0u32; 4]; var i = 0; a[i] = 1; }",
         "fn f(x: u32) { x = x + 1; }\n#[entry] fn main() { }",
         "#[entry] fn main() { var a = [1u32; 2]; var b = a; }",
-        "global var g: [u32; 4] = [0u32; 4];\n#[entry] fn main() { }",
+        "global var g: [u32; 4] = [0u32; 4];\n#[entry] fn main() { var b = g; }",
+        "global var g: u32 = 1 + 1;\n#[entry] fn main() { }",
     ] {
         assert!(compile(bad).is_err(), "accepted: {bad}");
     }

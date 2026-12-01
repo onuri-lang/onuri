@@ -424,6 +424,9 @@ struct Fx<'a> {
     /// Per scope: reference names bound with `let` in it (no longer references when it closes).
     scoped_refs: Vec<Vec<String>>,
     critical_depth: usize,
+    /// `place` is resolving the array of an element access (`g[i]` read or written right away),
+    /// so a `global var` array may be named without borrowing it (E8).
+    global_elem: bool,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
 }
@@ -613,6 +616,12 @@ impl Fx<'_> {
                         return Err(err(
                             line,
                             format!("`{n}` is atomic; read it with `{n}.load()`"),
+                        ));
+                    }
+                    if matches!(g.ty, Ty::Array(..)) {
+                        return Err(err(
+                            line,
+                            "cannot use a whole array as a value; index it further",
                         ));
                     }
                     let ty = g.ty.clone();
@@ -870,7 +879,7 @@ impl Fx<'_> {
                 ));
             }
             ExprKind::Index(..) => {
-                let (p, t, _) = self.place(e)?;
+                let (p, t, _) = self.elem_place(e)?;
                 if matches!(t, Ty::Array(..)) {
                     return Err(err(
                         line,
@@ -2070,6 +2079,23 @@ impl Fx<'_> {
                     self.live(n, &owner, line)?;
                     Ok((slot, ty, mutable))
                 }
+                None if self.globals.get(n).is_some_and(|g| !g.atomic) => {
+                    let g = &self.globals[n];
+                    let (ty, m) = (g.ty.clone(), g.mutable);
+                    // A borrow or by-reference argument of a `global var` could be used while an
+                    // interrupt handler changes it; only an element access, `critical` or `unsafe`
+                    // keeps it safe (E8, ADR-0003 embedded condition).
+                    if m && !self.global_elem && self.critical_depth == 0 && self.unsafe_depth == 0
+                    {
+                        return Err(err(
+                            line,
+                            format!(
+                                "`{n}` is a `global var` that an interrupt handler may share; borrow it or pass it by reference only inside `critical {{ }}` (E8)"
+                            ),
+                        ));
+                    }
+                    Ok((self.emit(Op::GlobalAddr(format!("@{n}")), line), ty, m))
+                }
                 _ => Err(err(
                     line,
                     format!("`{n}` is not a place in memory (declare it with `var`)"),
@@ -2130,13 +2156,24 @@ impl Fx<'_> {
                     signed: false,
                     bits: 32,
                 };
-                let (i, _) = self.typed(idx, &u32t)?;
+                let outer = std::mem::replace(&mut self.global_elem, false);
+                let i = self.typed(idx, &u32t);
+                self.global_elem = outer;
+                let (i, _) = i?;
                 let len = self.konst(u32t, n as i128, line);
                 self.emit_void(Op::BoundsCheck(i.clone(), len), line);
                 Ok((self.emit(Op::ElemAddr(bp, i), line), *elem, m))
             }
             _ => Err(err(line, "expected a place (a name or `a[i]`)")),
         }
+    }
+
+    /// `place` for an element read or written at once (`g[i]` may name a `global var` array).
+    fn elem_place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
+        let outer = std::mem::replace(&mut self.global_elem, matches!(e.kind, ExprKind::Index(..)));
+        let r = self.place(e);
+        self.global_elem = outer;
+        r
     }
 
     fn value(&mut self, e: &Expr, want: Option<&Ty>) -> R<(String, Ty)> {
@@ -2627,7 +2664,7 @@ impl Fx<'_> {
                     }
                     None => None,
                 };
-                let (p, t, m) = self.place(place)?;
+                let (p, t, m) = self.elem_place(place)?;
                 if !m {
                     return Err(err(
                         *line,
@@ -2930,6 +2967,18 @@ fn untyped(e: &Expr) -> bool {
             untyped(a) && untyped(b)
         }
         _ => false,
+    }
+}
+
+/// A global's initializer: a literal, or for an array `[lit; N]` (nested for more dimensions).
+fn global_init(e: &Expr, t: &Ty) -> R<ir::Lit> {
+    match (t, &e.kind) {
+        (Ty::Array(et, n), ExprKind::ArrayRepeat(x, k)) if k == n => global_init(x, et),
+        (Ty::Array(..), _) => Err(err(
+            e.line,
+            format!("an array global needs a `[literal; N]` initializer of type {t:?}"),
+        )),
+        _ => const_lit(e, t),
     }
 }
 
@@ -3342,7 +3391,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     TyExpr::Generic(g, t) if g == "Atomic" => (true, ir_ty(t, *line)?),
                     t => (false, ir_ty(t, *line)?),
                 };
-                let lit = const_lit(init, &inner)?;
+                let lit = global_init(init, &inner)?;
                 m.globals.push(ir::Global {
                     name: format!("@{name}"),
                     ty: inner.clone(),
@@ -3394,6 +3443,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             shadowed_refs: vec![Vec::new()],
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
+            global_elem: false,
             entry_allocs: Vec::new(),
         };
         let mut params = Vec::new();

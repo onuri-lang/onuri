@@ -39,6 +39,7 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 - `#![cap(no_heap)]` at the start of the file, or right after `mod m {`, makes every `fn` **and every `extern fn`** in that file or module (nested modules included) `no_heap`. Writing it asserts that the host does not allocate in those externs; an extern is never `no_heap` without an attribute. It cannot apply to a `#![memory(rc)]` module (section 6). The v0 frontend accepts only `#![cap(no_heap)]` at file level (`#![memory(rc)]` stays inside `mod`).
 - `#[layout(c)]` / `#[layout(packed)]` on a struct fix its layout (E10, G5, N5).
 - `global var x: T = e;` is a mutable non-atomic global. Accessing it from both interrupt and main context outside `critical { }` is rejected (E8, same rule as IR v0).
+- Borrowing a `global var` (`&g`, `&mut g`, `&mut g[a..b]`, `&g[i]`) or passing it to a reference or array parameter is allowed only inside `critical { }` or `unsafe`, so no reference to it outlives the section (E8). Reading or writing one element (`g[i]`, `g[i] = v`) is not a borrow. The v0 frontend applies this to every `global var`, whether a handler shares it or not.
 - `mod m { … }` is an inline module (one file still). Used by candidate C.
 - `struct`: plain data, copyable (not in the v0 frontend yet). `resource struct`: non-copyable; fields are plain values, arrays or other resources.
   - Destructor: `#[drop(f)] resource struct R { … }` with `fn f(sink x: R)` in candidates B and C, or `fn f(x: R)` in candidate A (a by-value resource parameter moves). Inside `f`, `x` itself is not dropped again.
@@ -103,7 +104,7 @@ Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x a
 - Parameters are read-only; copy one into a `var` to change it.
 - Arrays are not values: `let b = a;` / `var b = a;` on an array and returning an array are rejected. Pass arrays to parameters instead.
 - `.len()` works on local arrays, rows and `[T]` parameters, not on a field (`r.data.len()`); use the array's size.
-- A `global`'s initializer is one scalar literal; there are no array globals.
+- A `global`'s initializer is one literal of its type. An array global takes `[literal; N]` (`global var buf: [u8; 8] = [0u8; 8];`) and is used element by element (`buf[i]`), never as a whole value.
 - A slice needs both ends: `a[i..n]`.
 - A `var` needs an initializer.
 
