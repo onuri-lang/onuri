@@ -24,11 +24,12 @@ jobs:
       # native_heap_reuse_and_failure, native_heap_first_fit_reuses_blocks
       # and native_heap_bad_free_traps, and native_server_l1 and
       # native_server_needs_a_port (host.net over real sockets), and
-      # native_server_l2_poll_matches_interpreter and
+      # native_server_l2_poll_matches_interpreter,
+      # native_server_l2_async_matches_interpreter (RFC-0003 a2 source) and
       # native_send_on_a_closed_connection_traps (async host.net on epoll).
       - run: |
           cargo test -p cg-x64 native -- --nocapture 2>&1 | tee native.log
-          test "$(grep -cE '^test .*native.* \.\.\. ok$' native.log)" -ge 9
+          test "$(grep -cE '^test .*native.* \.\.\. ok$' native.log)" -ge 10
   qemu-thumb:
     runs-on: ubuntu-latest
     steps:

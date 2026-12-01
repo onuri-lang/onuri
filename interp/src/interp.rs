@@ -135,6 +135,15 @@ pub(crate) fn slots(t: &Ty) -> u64 {
     }
 }
 
+/// The scalar types of one value of `t`, in slot order.
+fn leaf_tys<'t>(t: &'t Ty, out: &mut Vec<&'t Ty>) {
+    match t {
+        Ty::Array(e, n) => (0..*n).for_each(|_| leaf_tys(e, out)),
+        Ty::Struct(_, fs) => fs.iter().for_each(|f| leaf_tys(f, out)),
+        _ => out.push(t),
+    }
+}
+
 impl Memory {
     fn alloc(&mut self, n: u64, init: Option<Val>) -> usize {
         self.objs.push(Obj {
@@ -357,12 +366,27 @@ impl<'m, H: Host> Machine<'m, H> {
             while let Ty::Array(e, _) = elem {
                 elem = e;
             }
-            let v = match lit_val(elem, g.init, 0) {
-                Ok(v) => v,
-                Err(Fault::Err(d)) => return Err(d),
-                Err(Fault::Halt) => unreachable!(),
-            };
-            let idx = m.mem.alloc(slots(&g.ty), Some(v));
+            // A struct element sets every scalar field to the literal; `0` also makes a `bool`
+            // field false (the frontend's task pools, RFC-0003).
+            let mut leaves = Vec::new();
+            leaf_tys(elem, &mut leaves);
+            let mut vals = Vec::new();
+            for t in leaves {
+                let lit = match (t, g.init) {
+                    (Ty::Bool, Lit::Int(0)) if matches!(elem, Ty::Struct(..)) => Lit::Bool(false),
+                    (_, l) => l,
+                };
+                vals.push(match lit_val(t, lit, 0) {
+                    Ok(v) => v,
+                    Err(Fault::Err(d)) => return Err(d),
+                    Err(Fault::Halt) => unreachable!(),
+                });
+            }
+            let n = slots(&g.ty);
+            let idx = m.mem.alloc(n, None);
+            for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
+                *s = Some(vals[k % vals.len()].clone());
+            }
             m.globals.insert(g.name.clone(), idx);
         }
         Ok(m)

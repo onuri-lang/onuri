@@ -1971,3 +1971,27 @@ fn l1_main_loop_has_no_runtime_steps() {
     let err = l1_loop_steps(&after, &o).unwrap_err();
     assert!(err.contains("outside @main"), "{err}");
 }
+
+/// A task pool is a global array of structs initialized from `0`; a `bool` field in it starts
+/// false on every backend (RFC-0003 task state).
+#[test]
+fn struct_global_with_a_bool_field_lowers() {
+    let src = "
+fn never(w: Waker) -> Option<u32> { return None; }
+#[tasks(2)] async fn t(k: u32) {
+    var seen = false;
+    let x = await never();
+    seen = true;
+}
+#[entry] fn main() {
+    t::start(0, 1);
+    let p = t::poll(0, Waker { slot: 0, gen: 1 });
+    t::cancel(0);
+}";
+    let m = compile_with(src, Candidate::A).unwrap();
+    let g = m.globals.iter().find(|g| g.name == "@t.tasks").unwrap();
+    assert!(format!("{:?}", g.ty).contains("Bool"), "{:?}", g.ty);
+    lower(&m, &opts()).unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::new(1)).unwrap();
+    vm.run_entry().unwrap();
+}

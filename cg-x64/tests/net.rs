@@ -177,6 +177,22 @@ fn wait_timeout(child: &mut std::process::Child, secs: u64) -> std::process::Exi
     }
 }
 
+const L2_ASYNC: &str = include_str!("../../litmus/server/l2-async.a.onu");
+
+fn l2_async(cap: u32, maxfd: u32, timeout: u64) -> Module {
+    let src = L2_ASYNC
+        .replace("MAXFD", &maxfd.to_string())
+        .replace("CAP", &cap.to_string())
+        .replace("TIMEOUT", &timeout.to_string());
+    compile_with(&src, Candidate::A).unwrap()
+}
+
+#[test]
+fn l2_async_lowers() {
+    let elf = lower(&l2_async(64, 64, 400)).unwrap();
+    assert_eq!(&elf[..4], b"\x7fELF");
+}
+
 #[test]
 fn l2_poll_lowers() {
     let elf = lower(&poll(64, 64, 400)).unwrap();
@@ -216,22 +232,33 @@ fn @main() -> unit {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn native_server_l2_poll_matches_interpreter() {
+    let sc = Scenario::l2(21, 15, 5);
+    native_l2(&poll(64, 64, sc.timeout_ms), sc, "poll");
+}
+
+/// The same for the source program with `async fn` / `await` (RFC-0003 a2).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_server_l2_async_matches_interpreter() {
+    let sc = Scenario::l2(21, 15, 5);
+    native_l2(&l2_async(64, 64, sc.timeout_ms), sc, "async");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn native_l2(m: &Module, sc: Scenario, name: &str) {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     const TOL: u64 = 60;
-    let sc = Scenario::l2(21, 15, 5);
-    let m = poll(64, 64, sc.timeout_ms);
-
-    let mut vm = Machine::new(&m, AsyncNetHost::new(sc.clone())).unwrap();
+    let mut vm = Machine::new(m, AsyncNetHost::new(sc.clone())).unwrap();
     vm.run_entry().unwrap();
     vm.host.check_criteria_1_to_4(0..=usize::MAX).unwrap();
     let interp: Vec<Vec<u8>> = vm.host.trace.iter().map(|t| t.sent.clone()).collect();
 
-    let path = std::env::temp_dir().join(format!("cg-x64-server-l2-{}", std::process::id()));
-    write_exe(&path, &lower(&m).unwrap());
+    let path = std::env::temp_dir().join(format!("cg-x64-server-l2-{name}-{}", std::process::id()));
+    write_exe(&path, &lower(m).unwrap());
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -274,23 +301,53 @@ fn native_server_l2_poll_matches_interpreter() {
                 let mut s = s0.unwrap_or_else(|| TcpStream::connect(&addr).unwrap());
                 let at = ms(Instant::now());
                 s.set_nodelay(true).unwrap();
-                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                for (t, bytes) in &c.chunks {
-                    sleep_until(at + t);
+                let mut got = Vec::new();
+                let mut b = [0u8; 512];
+                // Some(t) once the server's close (end of stream or a reset) is seen at t ms.
+                let mut closed = None;
+                // Wait for each chunk's time by reading, not sleeping, so a close that comes
+                // before the client's last chunk is timed when it happens, not at that write.
+                'chunks: for (t, bytes) in &c.chunks {
+                    loop {
+                        let now = ms(Instant::now());
+                        if now >= at + t {
+                            break;
+                        }
+                        let left = Duration::from_millis(at + t - now);
+                        s.set_read_timeout(Some(left)).unwrap();
+                        match s.read(&mut b) {
+                            Ok(0) => {
+                                closed = Some(ms(Instant::now()));
+                                break 'chunks;
+                            }
+                            Ok(n) => got.extend_from_slice(&b[..n]),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => {
+                                closed = Some(ms(Instant::now()));
+                                break 'chunks;
+                            }
+                        }
+                    }
                     // The server may already have closed (a reset); then the rest is moot.
                     if s.write_all(bytes).is_err() {
                         break;
                     }
                 }
-                let mut got = Vec::new();
-                let mut b = [0u8; 512];
-                loop {
-                    match s.read(&mut b) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => got.extend_from_slice(&b[..n]),
+                let closed = closed.unwrap_or_else(|| {
+                    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    loop {
+                        match s.read(&mut b) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got.extend_from_slice(&b[..n]),
+                        }
                     }
-                }
-                (at, got, ms(Instant::now()))
+                    ms(Instant::now())
+                });
+                (at, got, closed)
             })
         })
         .collect();
@@ -302,6 +359,8 @@ fn native_server_l2_poll_matches_interpreter() {
         .status()
         .unwrap();
     assert!(st.success());
+    // SIGTERM went out somewhere in shut..=sent (starting `kill` can take a while under load).
+    let sent = ms(Instant::now());
     let results: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
     let status = wait_timeout(&mut server, 20);
     let mut err = String::new();
@@ -324,7 +383,7 @@ fn native_server_l2_poll_matches_interpreter() {
             .last()
             .filter(|(_, b)| b.ends_with(b"\n"))
             .map(|(t, _)| c.arrive_ms + t);
-        if done.is_some_and(|d| d + TOL >= sc.shutdown_ms && d <= shut + TOL) {
+        if done.is_some_and(|d| d + TOL >= sc.shutdown_ms && d <= sent + TOL) {
             let line: Vec<u8> = c.chunks.iter().flat_map(|(_, b)| b.clone()).collect();
             if !got.is_empty() && got != &line {
                 failures.push(format!("connection {i}: partial echo {got:?}"));
@@ -340,10 +399,13 @@ fn native_server_l2_poll_matches_interpreter() {
         }
         if interp[i].is_empty() {
             // The server's accept can precede the client's own timestamp a little.
-            let want = (at + sc.timeout_ms).min(shut);
-            if *closed + 20 < want || *closed > want + TOL {
+            let (want, late) = (
+                (at + sc.timeout_ms).min(shut),
+                (at + sc.timeout_ms).min(sent),
+            );
+            if *closed + 20 < want || *closed > late + TOL {
                 failures.push(format!(
-                    "connection {i}: closed at {closed} ms, want {want} ms (accepted at {at})"
+                    "connection {i}: closed at {closed} ms, want {want}..={late} ms (accepted at {at})"
                 ));
             }
         }
@@ -351,7 +413,7 @@ fn native_server_l2_poll_matches_interpreter() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     let echoed = results.iter().filter(|r| !r.1.is_empty()).count();
     eprintln!(
-        "{} native connections match the interpreter ({echoed} echoed)",
+        "{name}: {} native connections match the interpreter ({echoed} echoed)",
         results.len()
     );
 }

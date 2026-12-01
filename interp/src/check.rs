@@ -25,6 +25,9 @@ fn fix(c: &str, when: &str) -> String {
     )
 }
 
+/// Externs that block the calling thread: never reached from `nonblocking` code.
+const BLOCKING: &[&str] = &["@net_recv", "@net_wait", "@wfi", "@ui_next_event"];
+
 fn insts(f: &Func) -> impl Iterator<Item = &Inst> {
     f.blocks.iter().flat_map(|b| b.insts.iter())
 }
@@ -96,6 +99,43 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                     _ => {}
                 },
                 _ => {}
+            }
+        }
+    }
+
+    // `nonblocking` (RFC-0003 decision 13): nothing reachable may call a blocking extern.
+    for f in m.fns.iter().filter(|f| f.attrs.nonblocking) {
+        let mut via: HashMap<&str, &str> = HashMap::new();
+        let mut stack = vec![f];
+        let mut seen = HashSet::from([f.name.as_str()]);
+        while let Some(g) = stack.pop() {
+            for i in insts(g) {
+                match &i.op {
+                    Op::CallExtern(c, _) if BLOCKING.contains(&c.as_str()) => {
+                        let mut path = vec![g.name.as_str()];
+                        while let Some(p) = via.get(path[0]) {
+                            path.insert(0, p);
+                        }
+                        errs.push(
+                            cap_err(
+                                "nonblocking",
+                                f,
+                                i.line,
+                                format!("calls the blocking extern `{c}` inside async code"),
+                            )
+                            .with("via", format!("{} -> {c}", path.join(" -> "))),
+                        );
+                    }
+                    Op::Call(c, _) => {
+                        if let Some(h) = m.func(c)
+                            && seen.insert(h.name.as_str())
+                        {
+                            via.insert(h.name.as_str(), g.name.as_str());
+                            stack.push(h);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }

@@ -786,3 +786,52 @@ fn scalars(b: &[u8]) -> Result<u32, Utf8Error> { return Ok(text::from_utf8(b)?.c
         run("#[entry] fn main() { var buf = [0u8; 4]; let _ = text::from_utf8(&buf); }").is_ok()
     );
 }
+
+/// RFC-0006 text inside an RFC-0003 a2 `async fn`: a view is a pointer, and a task keeps only
+/// plain values and owned resources across `await`, so a view (even of a static literal, which
+/// borrows nothing) cannot be used after an `await`. Before or after one it works.
+#[test]
+fn text_in_async_fn() {
+    let src = r#"
+global var ticks: u32 = 0u32;
+global var out: u32 = 0u32;
+fn later(w: Waker) -> Option<u32> {
+    ticks = ticks + 1u32;
+    if ticks < 3u32 { return None; }
+    return Some(ticks);
+}
+#[tasks(1)] async fn t(k: u32) {
+    let n0 = "한글 ok".byte_len();
+    let x = await later();
+    let y = await later();
+    let s = "한글 ok";
+    if s == "한글 ok" { out = n0 + x + y + k; }
+    out = out + s.count_scalars();
+}
+#[entry] fn main() -> u32 {
+    t::start(0, 100u32);
+    var done = false;
+    var n = 0u32;
+    while !done { done = t::poll(0, Waker { slot: 0, gen: 1 }); n = n + 1u32; }
+    return out * 10u32 + n;
+}
+"#;
+    // 9 + 3 + 4 + 100 + 5 scalars, done on the third poll.
+    assert_eq!(ret(src), 1213);
+    let leaf = "fn one(w: Waker) -> Option<u32> { return Some(1u32); }\nfn kw() -> &str { return \"fn\"; }\n";
+    for body in [
+        // A literal view, a function returning one, and a copy of one, used after `await`.
+        "let s = \"hi\"; let x = await one(); if s == \"hi\" { out = x; }",
+        "let s = kw(); let x = await one(); out = s.byte_len() + x;",
+        "let s = \"hi\"; let u = s; let x = await one(); out = u.byte_len() + x;",
+        // A view validated from a task local.
+        "var b = [104u8; 4]; let r = text::from_utf8(&b); let x = await one(); match r { Ok(v) => { out = v.byte_len(); } Err(e) => { } }",
+    ] {
+        let e = rejected(&format!(
+            "global var out: u32 = 0u32;\n{leaf}#[tasks(1)] async fn t(k: u32) {{ {body} }}"
+        ));
+        assert!(e.contains("after an `await`"), "{body}: {e}");
+    }
+    let e = rejected("#[tasks(1)] async fn t(s: &str) { }");
+    assert!(e.contains("cannot hold a borrow"), "{e}");
+}

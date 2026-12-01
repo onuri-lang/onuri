@@ -19,7 +19,7 @@ One shared grammar. The three RFC-0001 candidates differ **only** in the ownersh
 - Byte-string literals: `b"GET "` (type `[u8; N]`). Escapes: `\r \n \t \\ \" \xNN` (two hex digits). Other characters are their UTF-8 bytes from the source. `//` inside a byte string is not a comment.
 - Text literals: `"한글 ok\n"` (type `&str`, section 5). `//` inside one is not a comment.
 
-Keywords: `fn extern global let var if else while loop for break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match`. `in` is special only after the `for` variable.
+Keywords: `fn extern global let var if else while loop for break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match async await`. `in` is special only after the `for` variable.
 
 - Loop labels: `'name` (RFC-0009), written before `while`, `loop` or `for` (`'rows: for …`) and after `break`/`continue`.
 
@@ -165,6 +165,16 @@ match CStr::from_bytes_with_nul(&b) { Ok(c) => { c.to_bytes(); } Err(e) => { …
 - An `Option`/`Result` holding a view comes from `text::from_utf8`, `CStr::from_bytes_with_nul`, `s.get(a..b)` or `Some("literal")`. It borrows what its view borrows. It is bound with `let` (not `var`), matched, or passed. It cannot be returned, stored in a field or assigned over in v0. Calling one of these and dropping the result is an error (RFC-0005 S4); `let t = text::from_utf8(&b)?;` binds the view.
 - The text functions are v0 source (`interp/src/front/text.onu`), linked into a program that uses text. `for c in s.chars()` gives scalar values as `u32` (section 5); the `char` type and `decode_at` are not in v0 yet. `String` and formatting wait for RFC-0007.
 
+**Async (RFC-0003 candidate a2; candidate A only; the stage-1 slice that server L2 needs):**
+
+- `#[tasks(N)] async fn f(params) { … }` declares a task type and a pool of N slots for it (a static global `@f.tasks`; no heap). Parameters are plain values or owned resources (a task outlives its caller, so it holds no borrow); it returns nothing. `f(…)` is not a value: calling it directly is an error.
+- Task operations, written like a path: `f::start(slot, args…)` (`f` must be an `async fn` of the file; any other `x::y` is an enum path) moves the arguments into an empty slot (a slot that holds a task traps: it would leak that task); `f::poll(slot, w: Waker) -> bool` runs the task until an `await` that is not ready (`false`) or to its end (`true`; the task has dropped what it held and the slot is empty); `f::cancel(slot)` destroys the task where it stopped: the owned values live there are dropped once, latest first, and the slot is empty (decision 4); `f::state_bytes() -> u32` is the size of one slot. Polling or cancelling an empty slot, or a slot outside the pool, traps. While a task is being polled or cancelled its slot is marked running, so a `poll`, `cancel` or `start` of that slot from inside the poll (the task itself, a leaf future, a destructor) or from a destructor run by the cancel traps too.
+- `Waker` is a built-in plain struct `{ slot: u32, gen: u32 }` (decision 8; the function-pointer part is the task type, implicit while a program has one pool per task type). The executor (ready queue, generations, bounded steps, wakers, timers) is program code: see litmus/server/l2-async.a.onu.
+- `await f(args)` is a statement: `let x = await f(…);` or `await f(…);`. `f` is a leaf future: a plain `fn f(w: Waker, …) -> Option<T>` with plain-value parameters and a scalar `T`. It gives `None` until it is ready, after arranging for `w` to be woken, then `Some(v)`. The arguments are evaluated once; each poll calls `f` again. Awaiting another `async fn` is not in this slice.
+- a2 rule: a reference that is still used after an `await` is an error (a task never borrows its own state across a suspension; keep bytes in a pool slot and pass its index). This includes views that borrow nothing, such as a text literal `let s = "…";` (RFC-0006): a view is a pointer, and a task keeps only plain values and owned resources across `await`. Bind the literal again after the `await`, or keep its length. `await` is not allowed inside a `match` arm, a `for` body, `critical` or `unsafe`.
+- Under `cap(gpu)`, an `async fn`, a `Waker` parameter and a task operation are capability errors (decision 12).
+- Lowering: every local of an `async fn` is a field of its state struct `f.state` (field 0 is the state tag: 0 empty, 1 not started, k + 1 suspended at the k-th `await`). `@f.poll` and `@f.cancel` switch on the tag; they carry `cap(nonblocking)` (decision 13).
+
 ## 6. Ownership (the part RFC-0001 decides)
 
 Shared rules for all candidates: plain types copy; `resource` types move; a moved-from binding cannot be used; a `resource` value is dropped exactly once at end of scope unless moved (RFC-0001 4.1).
@@ -227,6 +237,6 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 
 ## 8. Not in v0
 
-Generics beyond the built-ins above, traits, closures, more than one file, owned text (`String`, RFC-0007), async. The pilot tasks are chosen to fit inside v0.
+Generics beyond the built-ins above, traits, closures, more than one file, owned text (`String`, RFC-0007). The pilot tasks are chosen to fit inside v0.
 
 **Deferred from stage 0:** S8 (typed query/markup boundaries) needs its own RFC. S7 (text vs bytes) is in the v0 frontend through RFC-0006 (section 5). Server L1 in stage 0 parses bytes and reports responses through `@net_emit`.

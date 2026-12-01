@@ -2297,10 +2297,14 @@ fn frame<'m>(m: &'m Module, f: &'m Func, a: &mut Asm) -> R<F<'m>> {
 fn fill(buf: &mut [u8], at: u32, t: &Ty, l: &Lit) -> Result<(), String> {
     match t {
         Ty::Array(e, n) => (0..*n as u32).try_for_each(|k| fill(buf, at + k * size(e), e, l)),
-        Ty::Struct(_, fs) => fs
-            .iter()
-            .zip(field_offsets(fs))
-            .try_for_each(|(f, o)| fill(buf, at + o, f, l)),
+        // `0` also makes a `bool` field of a struct false, as in the interpreter and cg-x64.
+        Ty::Struct(_, fs) => fs.iter().zip(field_offsets(fs)).try_for_each(|(f, o)| {
+            let l = match (f, l) {
+                (Ty::Bool, Lit::Int(0)) => &Lit::Bool(false),
+                _ => l,
+            };
+            fill(buf, at + o, f, l)
+        }),
         t => {
             let (lo, hi_) = lit_words(t, l)?;
             let bytes = (lo as u64 | (hi_ as u64) << 32).to_le_bytes();
