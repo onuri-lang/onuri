@@ -68,9 +68,13 @@ impl Mmio for () {
 /// UART0 of `mps2-an385`.
 pub const UART0_BASE: u32 = 0x4000_4000;
 
-/// A CMSDK APB UART transmitter, as QEMU models it: DATA (+0x0) sends a byte
-/// only when CTRL.TXEN (+0x8, bit 0) is set; STATE (+0x4) never reports
-/// busy; INTSTATUS (+0xC) reads 0; BAUDDIV (+0x10) is storage. No receive.
+/// A CMSDK APB UART, as QEMU models it. Transmit: a DATA (+0x0) write sends
+/// a byte only when CTRL.TXEN (+0x8, bit 0) is set; STATE (+0x4) never
+/// reports TX busy. Receive: [`CmsdkUart::receive`] fills the one-byte
+/// holding register (STATE.RXFULL, bit 1) and, with CTRL.RXINTEN (bit 3),
+/// raises INTSTATUS.RX (+0xC, bit 1) until a write of 1 there clears it; a
+/// DATA read empties the register. The UART has no NVIC link: the host
+/// pends IRQ 0 while [`CmsdkUart::rx_irq`] holds. BAUDDIV (+0x10) is storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CmsdkUart {
     pub base: u32,
@@ -78,6 +82,9 @@ pub struct CmsdkUart {
     pub bauddiv: u32,
     /// Bytes transmitted so far.
     pub out: Vec<u8>,
+    /// The receive holding register.
+    pub rx: Option<u8>,
+    pub intstatus: u32,
 }
 
 impl CmsdkUart {
@@ -87,12 +94,32 @@ impl CmsdkUart {
             ..Default::default()
         }
     }
+
+    /// Delivers `b` if the receiver is enabled (CTRL.RXEN, bit 1) and the
+    /// holding register is empty, as QEMU's flow control does; else false.
+    pub fn receive(&mut self, b: u8) -> bool {
+        if self.ctrl & 2 == 0 || self.rx.is_some() {
+            return false;
+        }
+        self.rx = Some(b);
+        if self.ctrl & 8 != 0 {
+            self.intstatus |= 2;
+        }
+        true
+    }
+
+    /// The receive interrupt line.
+    pub fn rx_irq(&self) -> bool {
+        self.intstatus & 2 != 0
+    }
 }
 
 impl Mmio for CmsdkUart {
     fn read(&mut self, addr: u32, _: u32) -> Option<u32> {
         match addr.wrapping_sub(self.base) {
-            0x0 | 0x4 | 0xC => Some(0),
+            0x0 => Some(self.rx.take().map_or(0, u32::from)),
+            0x4 => Some(if self.rx.is_some() { 2 } else { 0 }),
+            0xC => Some(self.intstatus),
             0x8 => Some(self.ctrl),
             0x10 => Some(self.bauddiv),
             _ => None,
@@ -101,7 +128,8 @@ impl Mmio for CmsdkUart {
     fn write(&mut self, addr: u32, _: u32, value: u32) -> bool {
         match addr.wrapping_sub(self.base) {
             0x0 if self.ctrl & 1 != 0 => self.out.push(value as u8),
-            0x0 | 0x4 | 0xC => {}
+            0x0 | 0x4 => {}
+            0xC => self.intstatus &= !value,
             0x8 => self.ctrl = value & 0x7F,
             0x10 => self.bauddiv = value & 0xF_FFFF,
             _ => return false,
