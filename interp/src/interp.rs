@@ -120,6 +120,8 @@ struct Obj {
     freed: bool,
     /// A `rodata` global: every store into it is an error.
     readonly: bool,
+    /// Returned by `heap.alloc*`: the only objects `heap.free` accepts.
+    heap: bool,
 }
 
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
@@ -153,6 +155,7 @@ impl Memory {
             slots: vec![init; n as usize],
             freed: false,
             readonly: false,
+            heap: false,
         });
         self.objs.len() - 1
     }
@@ -252,11 +255,19 @@ pub struct Machine<'m, H: Host> {
     irq_depth: u64,
     critical: u64,
     /// The most heap slots live at once (`heap.alloc`, `heap.alloc_n`, `heap.try_alloc_n`); past
-    /// it an allocation fails, as an allocator out of memory would. `None`: only the per-object
-    /// limit of 2^28 slots applies. Tests use it to reach RFC-0007's failure paths.
+    /// it an allocation fails, as an allocator out of memory would. `None`: `HEAP_LIVE_SLOTS`.
+    /// Tests lower it to reach RFC-0007's failure paths.
     pub heap_limit: Option<u64>,
     heap_live: u64,
 }
+
+/// The largest heap object the interpreter makes, in slots (one slot per scalar). A slot is a
+/// host value of tens of bytes, so the interpreter's limits sit far below a real allocator's:
+/// a large `try_*` request then gives `false` (RFC-0007 F3) instead of exhausting the host's
+/// memory, and the plain form traps as an allocator out of memory would.
+pub const HEAP_OBJ_SLOTS: u64 = 1 << 22;
+/// The most heap slots live at once when the run sets no `heap_limit`.
+pub const HEAP_LIVE_SLOTS: u64 = 1 << 24;
 
 /// An allocation failure traps (RFC-0007 F3).
 fn alloc_failed(line: usize, inst: &str) -> Fault {
@@ -659,19 +670,18 @@ impl<'m, H: Host> Machine<'m, H> {
     }
 
     /// A heap object of `n` consecutive `t`s, or `None` when the allocation fails: more than
-    /// 2^28 slots, or past `heap_limit`.
+    /// `HEAP_OBJ_SLOTS` slots, or past `heap_limit` (default `HEAP_LIVE_SLOTS`).
     fn heap_obj(&mut self, t: &Ty, n: u64) -> Option<Val> {
-        let k = slots(t).checked_mul(n).filter(|&k| k <= 1 << 28)?;
+        let k = slots(t).checked_mul(n).filter(|&k| k <= HEAP_OBJ_SLOTS)?;
         let live = self.heap_live + k;
-        if self.heap_limit.is_some_and(|l| live > l) {
+        if live > self.heap_limit.unwrap_or(HEAP_LIVE_SLOTS) {
             return None;
         }
         self.heap_live = live;
+        let obj = self.mem.alloc(k, None);
+        self.mem.objs[obj].heap = true;
         Some(Val::Ptr {
-            loc: Loc::Obj {
-                obj: self.mem.alloc(k, None),
-                idx: 0,
-            },
+            loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
             pointee: t.clone(),
         })
@@ -950,10 +960,10 @@ impl<'m, H: Host> Machine<'m, H> {
                 self.stats.heap_ops += 1;
                 let p = get(p)?;
                 let (o, i) = self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?;
-                if i != 0 {
+                if i != 0 || !self.mem.objs[o].heap {
                     return Err(rt(
                         line,
-                        "heap.free needs the pointer returned by heap.alloc",
+                        "heap.free needs the pointer returned by heap.alloc (not a stack, global or interior pointer)",
                     ));
                 }
                 self.mem.objs[o].freed = true;

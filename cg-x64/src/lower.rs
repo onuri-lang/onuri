@@ -90,9 +90,9 @@
 //! block on a free list. Allocation takes the first free block that is big
 //! enough, else bumps a pointer through 1 MiB chunks from `mmap`. A failed
 //! `mmap` traps (RFC-0007 F3), except under `heap.try_alloc_n`, which gets
-//! a null pointer back and gives `false`; `heap.free` traps too `heap.free` of a pointer that is
-//! not live from `heap.alloc` (double free, interior or stack pointer); both
-//! first write a `trap: ...` line to stderr. `cap(no_heap)` is the checker's
+//! a null pointer back and gives `false`. `heap.free` of a pointer that is
+//! not live from `heap.alloc*` (double free, interior or stack pointer)
+//! traps too; both first write a `trap: ...` line to stderr. `cap(no_heap)` is the checker's
 //! job.
 //!
 //! **Not supported** (rejected with an error): `volatile.*`, `inttoptr`,

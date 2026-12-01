@@ -661,6 +661,55 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                             ));
                         }
                     }
+                    Op::HeapAllocN(t, n) | Op::HeapTryAllocN(t, n, _)
+                        if ty
+                            .get(n.as_str())
+                            .is_some_and(|c| !matches!(c, Ty::Int { signed: false, .. })) =>
+                    {
+                        let name = if matches!(i.op, Op::HeapAllocN(..)) {
+                            "heap.alloc_n"
+                        } else {
+                            "heap.try_alloc_n"
+                        };
+                        errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!(
+                                "{name} {}: the count must be an unsigned integer, got {}",
+                                fmt_ty(t),
+                                fmt_ty(&ty[n.as_str()])
+                            ),
+                        ));
+                    }
+                    Op::FieldAddr(p, k) => match ty.get(p.as_str()) {
+                        Some(Ty::Ptr { pointee, .. }) => match &**pointee {
+                            // An empty field list names a struct declared elsewhere (a class
+                            // object): its fields are not known here.
+                            Ty::Struct(_, fs) if fs.is_empty() || (*k as usize) < fs.len() => {}
+                            Ty::Struct(name, fs) => errs.push(verify_err(
+                                f,
+                                i.line,
+                                format!(
+                                    "field.addr {k}: struct {name} has {} field(s)",
+                                    fs.len()
+                                ),
+                            )),
+                            _ => errs.push(verify_err(
+                                f,
+                                i.line,
+                                format!(
+                                    "field.addr needs a pointer to a struct, got {}",
+                                    fmt_ty(&ty[p.as_str()])
+                                ),
+                            )),
+                        },
+                        None => {}
+                        Some(t) => errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!("field.addr needs a pointer to a struct, got {}", fmt_ty(t)),
+                        )),
+                    },
                     Op::HeapTryAllocN(t, _, d) => match ty.get(d.as_str()) {
                         Some(Ty::Ptr { pointee, .. })
                             if matches!(&**pointee, Ty::Ptr { pointee: e, .. } if **e == *t) => {}
@@ -974,10 +1023,30 @@ fn verify_ssa(f: &Func, errs: &mut Vec<Diag>) {
     }
 }
 
+/// A type as IR text writes it (`u32`, `ptr<u8, private>`, `[u32; 4]`); a struct by its name.
 fn fmt_ty(t: &Ty) -> String {
     match t {
         Ty::Int { signed, bits } => format!("{}{bits}", if *signed { 'i' } else { 'u' }),
-        other => format!("{other:?}"),
+        Ty::Bool => "bool".into(),
+        Ty::Float { bits } => format!("f{bits}"),
+        Ty::Unit => "unit".into(),
+        Ty::Array(e, n) => format!("[{}; {n}]", fmt_ty(e)),
+        Ty::Struct(name, _) => format!("struct {name}"),
+        Ty::Ptr {
+            volatile,
+            pointee,
+            space,
+        } => format!(
+            "ptr<{}{}, {}>",
+            if *volatile { "volatile " } else { "" },
+            fmt_ty(pointee),
+            match space {
+                Space::Private => "private",
+                Space::Global => "global",
+                Space::Shared => "shared",
+                Space::Host => "host",
+            }
+        ),
     }
 }
 

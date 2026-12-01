@@ -137,6 +137,35 @@ fn allocation_failure_traps_and_try_variants_return_err() {
     );
 }
 
+/// Review fix: `Map::try_reserve` is typed `Result<(), AllocError>`, and a count so large that
+/// `len + n` would overflow `u32` gives `Err` (the plain form traps) instead of an overflow.
+#[test]
+fn map_try_reserve_reports_failure() {
+    assert_eq!(
+        ret(&main_u32(
+            "var m: Map<u32, u32> = Map::new_unseeded();
+             let _ = m.insert(1, 2);
+             var r = 0u32;
+             match m.try_reserve(0xffffffffu32) { Ok(_) => { r = 1; } Err(_) => { r = 2; } }
+             match m.try_reserve(0x7fffffffu32) { Ok(_) => { r = r * 10 + 1; } Err(_) => { r = r * 10 + 2; } }
+             match m.try_reserve(30) { Ok(_) => { r = r * 10 + 3; } Err(_) => { r = r * 10 + 4; } }
+             let c = m.capacity();
+             match m.get(&1) { Some(v) => { r = r * 10 + v; } None => { } }
+             if c >= 31 { r = r * 10 + 5; }
+             return r;"
+        )),
+        22325
+    );
+    let d = trap(&main_u32(
+        "var m: Map<u32, u32> = Map::new(); let _ = m.insert(1, 2); m.reserve(0xffffffffu32); return 0;",
+    ));
+    assert!(!d.contains("overflow"), "{d}");
+    let d = err(&main_u32(
+        "var m: Map<u32, u32> = Map::new(); m.try_reserve(4); return 0;",
+    ));
+    assert_eq!(d.kind, "unused_result", "{}", d.to_json());
+}
+
 /// Runs `src` with at most `limit` heap slots live, as an allocator that runs out of memory.
 fn run_limited(src: &str, limit: u64) -> Result<u64, onuri_interp::Diag> {
     let m = module(src);
@@ -223,6 +252,66 @@ fn try_alloc_destination_is_checked() {
     let nh = onuri_interp::parse::parse(&ir("u32").replace("entry\nfn", "entry\ncap(no_heap)\nfn"))
         .unwrap();
     assert_eq!(check(&nh).unwrap_err()[0].kind, "capability");
+    // The message names IR types, not Rust debug output.
+    assert!(
+        e[0].msg.contains("ptr<ptr<u8, private>, private>"),
+        "{}",
+        e[0].msg
+    );
+}
+
+fn ir_main(body: &str) -> String {
+    format!("onuri.ir 0\nentry\nfn @main() -> u32 {{\n^entry:\n{body}\n}}\n")
+}
+
+/// Review fixes in the IR: the count of `heap.alloc_n`/`heap.try_alloc_n` is unsigned (an `i8`
+/// -1 was 255 in the interpreter and sign-extended natively), `field.addr` needs a pointer to a
+/// struct with that field, the interpreter frees only what `heap.alloc*` returned, and a huge
+/// `try_alloc_n` gives `false` instead of exhausting the host's memory.
+#[test]
+fn heap_ir_rules_are_verified() {
+    for (n, op) in [
+        ("i8 -1", "%p = heap.alloc_n u32, %n"),
+        ("i32 4", "%ok = heap.try_alloc_n u32, %n, %d"),
+    ] {
+        let m = onuri_interp::parse::parse(&ir_main(&format!(
+            "    %d = stack.alloc ptr<u32, private>\n    %n = const {n}\n    {op}\n    %r = const u32 0\n    ret %r"
+        )))
+        .unwrap();
+        let e = check(&m).unwrap_err();
+        assert!(e[0].msg.contains("unsigned integer"), "{}", e[0].to_json());
+    }
+    for (ty, want) in [
+        ("unit", "pointer to a struct, got ptr<unit, private>"),
+        ("u32", "pointer to a struct, got ptr<u32, private>"),
+    ] {
+        let m = onuri_interp::parse::parse(&ir_main(&format!(
+            "    %s = stack.alloc {ty}\n    %f = field.addr %s, 0\n    %r = const u32 0\n    ret %r"
+        )))
+        .unwrap();
+        let e = check(&m).unwrap_err();
+        assert!(e[0].msg.contains(want), "{}", e[0].to_json());
+    }
+    // `heap.free` of a stack object is a runtime error, not a reset of the live count.
+    let m = onuri_interp::parse::parse(&ir_main(
+        "    %s = stack.alloc u32\n    heap.free %s\n    %r = const u32 0\n    ret %r",
+    ))
+    .unwrap();
+    check(&m).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    let d = vm.run_entry().unwrap_err();
+    assert!(d.msg.contains("heap.free needs"), "{}", d.to_json());
+    // A request past the interpreter's object limit fails cleanly, even with no `heap_limit`.
+    let m = onuri_interp::parse::parse(&ir_main(
+        "    %d = stack.alloc ptr<u64, private>\n    %n = const u32 0x10000000\n    %ok = heap.try_alloc_n u64, %n, %d\n    %r = zext.u32 %ok\n    ret %r",
+    ))
+    .unwrap();
+    check(&m).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert!(matches!(
+        vm.run_entry(),
+        Ok(Outcome::Returned(Val::Int { v: 0, .. }))
+    ));
 }
 
 const CONN: &str = "global var log: [u32; 16] = [0u32; 16];
