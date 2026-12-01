@@ -34,13 +34,38 @@ pub struct Vectors {
     pub irq_count: u32,
 }
 
+/// Most IRQ vectors ARMv7-M allows.
+pub const MAX_IRQS: u32 = 496;
+
+/// Alignment VTOR needs for a table of `16 + irq_count` entries: its size
+/// rounded up to a power of two, at least 128 bytes.
+pub fn table_align(irq_count: u32) -> u32 {
+    (4 * (16 + irq_count.min(MAX_IRQS)))
+        .next_power_of_two()
+        .max(128)
+}
+
 /// Vector table followed by `code`, to be placed at `base`.
+///
+/// `base` must be aligned as [`table_align`] says, so that VTOR can point
+/// at it. The boards we target start with VTOR = 0, so only base 0 (the
+/// default) is usable as a reset image; another base needs a boot stage
+/// that sets VTOR.
 pub fn flash(base: u32, v: &Vectors, code: &Code) -> Result<Vec<u8>, Error> {
-    if !base.is_multiple_of(4) {
+    if v.irq_count > MAX_IRQS {
+        return Err(Error::BadVector(16 + v.irq_count));
+    }
+    if !base.is_multiple_of(table_align(v.irq_count)) {
         return Err(Error::BadImm(base));
     }
     let n = 16 + v.irq_count;
-    let code_at = base + 4 * n;
+    let code_at = base.checked_add(4 * n).ok_or(Error::BadImm(base))?;
+    let end = u32::try_from(code.bytes.len())
+        .ok()
+        .and_then(|len| code_at.checked_add(len));
+    if end.is_none() {
+        return Err(Error::BadImm(base));
+    }
     let addr = |l: Label| {
         code.offset(l)
             .map(|o| (code_at + o) | 1)
@@ -212,6 +237,28 @@ mod tests {
         assert_eq!(
             flash(2, &vectors(reset, fault, vec![]), &code),
             Err(Error::BadImm(2))
+        );
+        // 18 vectors = 72 bytes: VTOR needs 128-byte alignment.
+        assert_eq!(
+            flash(64, &vectors(reset, fault, vec![]), &code),
+            Err(Error::BadImm(64))
+        );
+        let mut big = vectors(reset, fault, vec![]);
+        big.irq_count = 16; // 128-byte table: ends past 4 GiB
+        assert_eq!(
+            flash(0xFFFF_FF80, &big, &code),
+            Err(Error::BadImm(0xFFFF_FF80))
+        );
+        big.irq_count = MAX_IRQS + 1;
+        assert_eq!(flash(0, &big, &code), Err(Error::BadVector(16 + 497)));
+        big.irq_count = MAX_IRQS;
+        assert_eq!(
+            flash(0, &big, &code).unwrap().len(),
+            4 * 512 + code.bytes.len()
+        );
+        assert_eq!(
+            (table_align(2), table_align(48), table_align(49)),
+            (128, 256, 512)
         );
         let mut a = Asm::new();
         let missing = a.label();

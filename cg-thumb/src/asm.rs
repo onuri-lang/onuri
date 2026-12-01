@@ -15,6 +15,7 @@ enum Item {
     Lit(Reg, usize, usize),
     Bind(Label),
     Pool(usize),
+    Data(Vec<u8>),
 }
 
 /// Builds a code blob. Branches to labels start in their 16-bit form and
@@ -76,6 +77,14 @@ impl Asm {
     /// Emits one instruction. Encoding errors are reported by [`Asm::finish`].
     pub fn inst(&mut self, i: Inst) {
         self.items.push(Item::Inst(i));
+    }
+
+    /// Raw bytes, padded with zeros to an even length. Execution must not
+    /// fall through into them.
+    pub fn data(&mut self, bytes: &[u8]) {
+        let mut d = bytes.to_vec();
+        d.resize(d.len().next_multiple_of(2), 0);
+        self.items.push(Item::Data(d));
     }
 
     /// `B<cond> l` (`Cond::Al` for an unconditional branch).
@@ -144,6 +153,7 @@ impl Asm {
         for (k, it) in self.items.iter().enumerate() {
             match it {
                 Item::Inst(_) => bytes.extend(&enc[k]),
+                Item::Data(d) => bytes.extend(d),
                 Item::Pool(p) if !self.pools[*p].is_empty() => {
                     if bytes.len() % 4 != 0 {
                         bytes.extend(inst::encode(&Inst::Nop));
@@ -204,6 +214,7 @@ impl Asm {
                 Item::Inst(_) => enc[k].len() as u32,
                 Item::B(..) | Item::Lit(..) => 2 + 2 * wide[k] as u32,
                 Item::Bl(_) => 4,
+                Item::Data(d) => d.len() as u32,
                 Item::Bind(l) => {
                     lay.labels[l.0] = Some(a);
                     0
@@ -336,6 +347,19 @@ mod tests {
         a.inst(Inst::Bx { rm: Reg::LR });
         let c = a.finish().unwrap();
         assert_eq!(c.bytes, [0x00, 0x48, 0x01, 0xe0, 1, 0, 0, 0, 0x70, 0x47]);
+    }
+
+    #[test]
+    fn raw_data() {
+        let mut a = Asm::new();
+        let after = a.label();
+        a.data(&[1, 2, 3]);
+        a.bind(after);
+        a.ldr_lit(Reg::R0, 9);
+        let c = a.finish().unwrap();
+        // 1, 2, 3 + pad, ldr r0, [pc, #0] at 4 (pool at 8), then the pool.
+        assert_eq!(c.offset(after), Some(4));
+        assert_eq!(c.bytes, [1, 2, 3, 0, 0x00, 0x48, 0x00, 0xbf, 9, 0, 0, 0]);
     }
 
     #[test]
