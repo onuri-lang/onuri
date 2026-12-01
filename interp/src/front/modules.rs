@@ -328,7 +328,10 @@ impl Parsed {
             fn items<'a>(its: &'a [Item], pubs: Option<&[bool]>, out: &mut Vec<(&'a Item, bool)>) {
                 for (i, it) in its.iter().enumerate() {
                     match it {
-                        Item::Mod { items: inner, .. } => items(inner, None, out),
+                        Item::Mod { items: inner, .. } => {
+                            out.push((it, false));
+                            items(inner, None, out);
+                        }
                         _ => out.push((it, pubs.is_some_and(|p| p[i]))),
                     }
                 }
@@ -351,8 +354,26 @@ impl Parsed {
                     | Item::Class { name, line, .. }
                     | Item::Struct { name, line, .. }
                     | Item::Enum { name, line, .. } => (name, *line, Kind::Type),
-                    Item::Mod { .. } => unreachable!("flattened"),
+                    Item::Mod { name, line, .. } => {
+                        if name == "pkg" {
+                            return Err(derr(
+                                "module",
+                                *line,
+                                &m.file,
+                                "`pkg` cannot name a module: it names this package in every path (RFC-0008 I1)",
+                            ));
+                        }
+                        continue;
+                    }
                 };
+                if name == "pkg" {
+                    return Err(derr(
+                        "module",
+                        line,
+                        &m.file,
+                        "`pkg` cannot name an item: it names this package in every path (RFC-0008 I1)",
+                    ));
+                }
                 if tree.contains(&format!("{}::{name}", m.name)) {
                     return Err(derr(
                         "module",
@@ -1395,6 +1416,15 @@ impl Rw<'_> {
                     name: u.path.last().unwrap().clone(),
                 },
             };
+            if u.alias == "pkg" {
+                return Err(self.err(
+                    line,
+                    format!(
+                        "`use {} as pkg`: `pkg` names this package in every path and cannot be an import's name (RFC-0008 I1)",
+                        u.path.join("::")
+                    ),
+                ));
+            }
             if let Some(l) = self.m.table.get(&u.alias) {
                 return Err(self.err(
                     line,

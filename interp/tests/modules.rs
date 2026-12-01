@@ -884,3 +884,25 @@ fn builtins_are_not_hidden_by_unimported_items() {
     assert!(d.msg.contains("not in scope"), "{}", d.to_json());
     assert_eq!((field(&d, "file"), d.line), ("x.onu", 3));
 }
+
+/// Review of #75: `pkg` names the package in every path, so it is not an item or an import.
+#[test]
+fn pkg_is_reserved() {
+    for (main, line) in [
+        ("#[entry]\nfn main() {}\nfn pkg() {}", 3),
+        ("struct pkg { x: u32 }\n#[entry]\nfn main() {}", 1),
+        ("#[entry]\nfn main() {}\nmod m {\n fn pkg() {} }", 4),
+        ("use pkg::a as pkg;\n#[entry]\nfn main() {}", 1),
+        ("use pkg::a::{f as pkg};\n#[entry]\nfn main() {}", 1),
+    ] {
+        let d = err(&[("main.onu", main), ("a.onu", "pub fn f() {}")]);
+        assert!(d.msg.contains("`pkg`"), "{main}: {}", d.to_json());
+        assert_eq!(d.line, line, "{main}: {}", d.to_json());
+    }
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        ("a.onu", "pub global pkg: u32 = 1;"),
+    ]);
+    assert!(d.msg.contains("`pkg` cannot name"), "{}", d.to_json());
+    assert_eq!(field(&d, "file"), "a.onu");
+}
