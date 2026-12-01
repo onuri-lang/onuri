@@ -1,0 +1,37 @@
+// cases: 3 1 2 3 | 0 | 2 7 4294967295 | 5 1 2
+// A resource struct holding a view: a cursor that reads a length-prefixed record.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Scan { data: &[u32], at: u32 }
+
+fn next(s: &mut Scan) -> Option<u32> {
+    if s.at >= s.data.len() { return None; }
+    let v = s.data[s.at];
+    s.at = s.at + 1;
+    return Some(v);
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var buf = [0u32; 8];
+    var i = 0u32;
+    while i < n { buf[i] = input(i); i = i + 1; }
+    var s = Scan { data: &buf[0..n], at: 0 };
+    var total = 0u64;
+    if let Some(len) = next(&mut s) {
+        var k = 0u32;
+        while k < len {
+            match next(&mut s) {
+                Some(v) => { total = total + v as u64; output(v); }
+                None => { output(999); k = len; }
+            }
+            k = k + 1;
+        }
+    }
+    output(total as u32);
+    output((total >> 32) as u32);
+    output(s.at);
+}

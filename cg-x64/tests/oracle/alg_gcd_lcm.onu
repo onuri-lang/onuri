@@ -1,0 +1,25 @@
+// cases: 12 18 | 0 5 | 7 0 | 65536 65537 | 4294967295 4294967294 | 1 1
+// random: 8 0 0
+// gcd by remainders (u32) and lcm with a checked multiply: the lcm of large coprimes overflows u32.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn gcd(a: u32, b: u32) -> u32 {
+    var x = a;
+    var y = b;
+    while y != 0 { let t = x % y; x = y; y = t; }
+    return x;
+}
+
+#[entry]
+fn main() {
+    let a = input(0);
+    let b = input(1);
+    let g = gcd(a, b);
+    output(g);
+    if g != 0 {
+        output((a as u64 / g as u64 * b as u64) as u32);
+        output(a / g * b);
+    }
+}

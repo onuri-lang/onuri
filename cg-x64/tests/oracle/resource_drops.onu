@@ -1,0 +1,38 @@
+// cases: 0 | 1 | 2 | 3
+// Resource destructors run once, latest first, at scope end, on return and on break.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(1000 + c.id); }
+fn peek(c: &Conn) -> u32 { return c.id; }
+
+fn early(k: u32) -> u32 {
+    let a = Conn { id: 1 };
+    if k == 1 { return peek(&a); }
+    let b = Conn { id: 2 };
+    if k == 2 { return peek(&b) + 10; }
+    return 0;
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    {
+        let a = Conn { id: 10 };
+        let b = Conn { id: 11 };
+        output(peek(&a) + peek(&b));
+    }
+    output(early(k));
+    var i = 0u32;
+    while i < 5 {
+        let c = Conn { id: 20 + i };
+        if i == k { break; }
+        i = i + 1;
+    }
+    let moved = Conn { id: 30 };
+    let other = moved;
+    close(other);
+    output(9);
+}

@@ -1,0 +1,26 @@
+// cases: 0 | 1 1 2 3 5 8 | 15 15 15 | 16
+// random: 4 17 17 17 17 17 17 17 17
+// A histogram in a global array, a global running total and a global max; out-of-range buckets trap.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var hist: [u16; 16] = [0u16; 16];
+global var total: u64 = 0;
+global var top: u32 = 0;
+
+fn add(v: u32) {
+    hist[v] = hist[v] + 1;
+    total = total + v as u64;
+    if hist[v] as u32 > top { top = hist[v] as u32; }
+}
+
+#[entry]
+fn main() {
+    var i = 0u32;
+    while i < input_len() { add(input(i)); i = i + 1; }
+    i = 0;
+    while i < 16 { if hist[i] != 0 { output(i * 100 + hist[i] as u32); } i = i + 1; }
+    output(total as u32);
+    output(top);
+}

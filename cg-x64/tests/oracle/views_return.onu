@@ -1,0 +1,47 @@
+// cases: 1 2 0 5 6 7 | 0 0 0 | 3 | 9 0 9 0 9
+// Candidate A views: slices passed to functions, views returned from functions, mutable views
+// written through, and bounds checks on returned views.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn field(rec: &[u32], k: u32) -> &[u32] {
+    var i = 0u32;
+    var start = 0u32;
+    var seen = 0u32;
+    while i < rec.len() {
+        if rec[i] == 0 {
+            if seen == k { return &rec[start..i]; }
+            seen = seen + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if seen == k { return &rec[start..i]; }
+    return &rec[0..0];
+}
+fn sum(v: &[u32]) -> u32 { var s = 0u32; var i = 0u32; while i < v.len() { s = s + v[i]; i = i + 1; } return s; }
+fn tail(v: &mut [u32]) -> &mut [u32] { return &mut v[1..v.len()]; }
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var r = [0u32; 8];
+    var i = 0u32;
+    while i < n { r[i] = input(i); i = i + 1; }
+    let f0 = field(&r[0..n], 0);
+    output(f0.len());
+    output(sum(f0));
+    let f1 = field(&r[0..n], 1);
+    output(f1.len() * 100 + sum(f1));
+    let g = field(field(&r, 1), 0);
+    output(g.len());
+    {
+        let t = tail(tail(&mut r));
+        t[0] = t[0] + 50;
+    }
+    output(r[2]);
+    output(sum(&r[1..4]));
+    // the first field must now have at least two elements
+    output(field(&r[0..n], 0)[1]);
+}

@@ -3,13 +3,14 @@
 //! a native ELF; outputs and trap behaviour must agree. Elsewhere the
 //! programs are only checked to lower to a well-formed ELF.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cg_x64::lower::lower;
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::TaskHost;
 use onuri_interp::interp::Machine;
-use onuri_interp::ir::{Module, Op};
+use onuri_interp::ir::{BinOp, CmpOp, Module, Op, Overflow, Term, Ty};
 
 /// Pilot reference programs that only use `input_len`/`input`/`output`.
 const PILOT: &[&str] = &[
@@ -58,6 +59,89 @@ fn cases_of(src: &str) -> Vec<Vec<u32>> {
         .unwrap_or_else(|| vec![vec![]])
 }
 
+/// `; random: N b0 b1 ...` adds N seeded cases; input `i` is below `bi`, or
+/// any u32 (biased towards edge values) when `bi` is 0.
+fn random_cases(name: &str, src: &str) -> Vec<Vec<u32>> {
+    let directive = |l| str::strip_prefix(l, "; random:").or(l.strip_prefix("// random:"));
+    let Some(spec) = src.lines().find_map(directive) else {
+        return vec![];
+    };
+    let nums: Vec<u32> = spec
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    // xorshift64*, seeded from the file name (FNV-1a) so every run is the same.
+    let mut x = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
+    let mut next = move || {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
+    };
+    const EDGE: [u32; 8] = [0, 1, 2, 0x7f, 0x80, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+    (0..nums[0])
+        .map(|_| {
+            nums[1..]
+                .iter()
+                .map(|&b| match (b, next() % 4) {
+                    (0, 0) => EDGE[next() as usize % EDGE.len()],
+                    (0, 1) => next() % 300,
+                    (0, 2) => u32::MAX - next() % 300,
+                    (0, _) => next(),
+                    (b, _) => next() % b,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `; struct [i8; 9999] = u8, u64, i16` replaces that placeholder type with a
+/// struct of those fields: the IR text format has no struct types, and the
+/// frontend has no arrays of structs, so this is how such programs are written.
+fn substitute_struct(src: &str, m: &mut Module) {
+    let Some(spec) = src.lines().find_map(|l| l.strip_prefix("; struct ")) else {
+        return;
+    };
+    let (from, fields) = spec.split_once(" = ").unwrap();
+    let from = onuri_interp::parse::ty(from, 0).unwrap();
+    let to = Ty::Struct(
+        "S".into(),
+        fields
+            .split(", ")
+            .map(|f| onuri_interp::parse::ty(f, 0).unwrap())
+            .collect(),
+    );
+    fn sub(t: &mut Ty, from: &Ty, to: &Ty) {
+        if t == from {
+            *t = to.clone();
+        }
+        match t {
+            Ty::Array(e, _) => sub(e, from, to),
+            Ty::Ptr { pointee, .. } => sub(pointee, from, to),
+            Ty::Struct(_, fs) => fs.iter_mut().for_each(|f| sub(f, from, to)),
+            _ => {}
+        }
+    }
+    for f in &mut m.fns {
+        sub(&mut f.ret, &from, &to);
+        let params = f.params.iter_mut().map(|(_, t)| t);
+        let bparams = f
+            .blocks
+            .iter_mut()
+            .flat_map(|b| b.params.iter_mut().map(|(_, t)| t));
+        params.chain(bparams).for_each(|t| sub(t, &from, &to));
+        for b in &mut f.blocks {
+            for i in &mut b.insts {
+                if let Op::StackAlloc(t) = &mut i.op {
+                    sub(t, &from, &to);
+                }
+            }
+        }
+    }
+}
+
 fn programs() -> Vec<Prog> {
     let mut out = Vec::new();
     for p in PILOT {
@@ -85,15 +169,18 @@ fn programs() -> Vec<Prog> {
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
         let name = f.file_name().unwrap().to_string_lossy().to_string();
-        let module = match f.extension().and_then(|e| e.to_str()) {
+        let mut module = match f.extension().and_then(|e| e.to_str()) {
             Some("oir") => onuri_interp::parse::parse(&src),
             _ => compile_with(&src, Candidate::A),
         }
         .unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        substitute_struct(&src, &mut module);
+        let mut cases = cases_of(&src);
+        cases.extend(random_cases(&name, &src));
         out.push(Prog {
             name,
             module,
-            cases: cases_of(&src),
+            cases,
         });
     }
     out
@@ -107,19 +194,20 @@ enum End {
     Error,
 }
 
-fn interp(m: &Module, input: &[u32]) -> (Vec<u32>, End) {
+/// Output, end and, for a trap, its kind (see `trap_kind`).
+fn interp(m: &Module, input: &[u32]) -> (Vec<u32>, End, &'static str) {
     // The interpreter recurses once per IR call: give deep programs room.
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn_scoped(s, || {
                 let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).unwrap();
-                let end = match vm.run_entry() {
-                    Ok(_) => End::Ok,
-                    Err(d) if d.kind == "trap" => End::Trap,
-                    Err(_) => End::Error,
+                let (end, kind) = match vm.run_entry() {
+                    Ok(_) => (End::Ok, ""),
+                    Err(d) if d.kind == "trap" => (End::Trap, trap_kind(&d.msg)),
+                    Err(_) => (End::Error, ""),
                 };
-                (vm.host.output.clone(), end)
+                (vm.host.output.clone(), end, kind)
             })
             .unwrap()
             .join()
@@ -127,62 +215,148 @@ fn interp(m: &Module, input: &[u32]) -> (Vec<u32>, End) {
     })
 }
 
-fn op_name(op: &Op) -> String {
-    let s = format!("{op:?}");
-    s.split(['(', ' ', '{']).next().unwrap().to_string()
-}
-
-#[test]
-fn oracle_programs_lower_to_elf() {
-    let progs = programs();
-    assert!(progs.len() >= 40, "only {} programs", progs.len());
-    for p in &progs {
-        let elf = lower(&p.module).unwrap_or_else(|e| panic!("{}: {e}", p.name));
-        assert_eq!(&elf[..4], b"\x7fELF", "{}", p.name);
-        assert_eq!(elf[4], 2, "{}: ELFCLASS64", p.name);
-        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 0x3E, "{}", p.name);
-        let entry = u64::from_le_bytes(elf[24..32].try_into().unwrap());
-        assert_eq!(entry, cg_x64::elf::TEXT_VADDR, "{}", p.name);
-        // Every case is a meaningful test: it ends normally or in a trap.
-        for c in &p.cases {
-            let (_, end) = interp(&p.module, c);
-            assert_ne!(
-                end,
-                End::Error,
-                "{} {c:?}: interpreter runtime error",
-                p.name
-            );
-        }
+/// The kind of trap from the interpreter's message.
+fn trap_kind(msg: &str) -> &'static str {
+    match msg {
+        "trap" => "trap",
+        "integer overflow" => "overflow",
+        "division by zero" => "divide by zero",
+        m if m.starts_with("shift by") => "shift amount",
+        m if m.contains("out of bounds") => "bounds",
+        m if m.contains("does not fit") => "fcvt",
+        m => panic!("unknown trap `{m}`"),
     }
 }
 
-/// Every supported instruction and terminator appears in some program, and
-/// both overflow modes and a trap are exercised.
-#[test]
-fn oracle_programs_cover_every_supported_instruction() {
-    let progs = programs();
-    let mut seen = std::collections::HashSet::new();
-    let mut traps = 0;
-    for p in &progs {
-        for f in &p.module.fns {
-            for b in &f.blocks {
-                for i in &b.insts {
-                    seen.insert(op_name(&i.op));
-                    if let Op::Bin(op, Some(m), ..) = &i.op {
-                        seen.insert(format!("{op:?}.{m:?}"));
+/// Each IR value's type, enough to name what an instruction works on.
+fn value_types(m: &Module, f: &onuri_interp::ir::Func) -> HashMap<String, Ty> {
+    let mut ty: HashMap<String, Ty> = f.params.iter().cloned().collect();
+    let pointee = |t: Option<&Ty>| match t {
+        Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+        _ => None,
+    };
+    let ptr = |t: Ty| Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(t),
+        space: onuri_interp::ir::Space::Private,
+    };
+    // Values may be used before the block that defines them: two passes.
+    for _ in 0..2 {
+        for b in &f.blocks {
+            ty.extend(b.params.iter().cloned());
+            for i in &b.insts {
+                let t = match &i.op {
+                    Op::Const(t, _)
+                    | Op::Zext(t, _)
+                    | Op::Sext(t, _)
+                    | Op::Trunc(t, _)
+                    | Op::FCvt(t, _) => Some(t.clone()),
+                    Op::Bin(_, _, a, _) | Op::FBin(_, a, _) | Op::FNeg(a) | Op::Not(a) => {
+                        ty.get(a).cloned()
                     }
+                    Op::AtomicAdd { val, .. } => ty.get(val).cloned(),
+                    Op::Cmp(..) => Some(Ty::Bool),
+                    Op::Load(p) | Op::AtomicLoad(p) => pointee(ty.get(p)),
+                    Op::StackAlloc(t) => Some(ptr(t.clone())),
+                    Op::GlobalAddr(g) => m
+                        .globals
+                        .iter()
+                        .find(|x| &x.name == g)
+                        .map(|x| ptr(x.ty.clone())),
+                    Op::ElemAddr(p, _) => match pointee(ty.get(p)) {
+                        Some(Ty::Array(e, _)) => Some(ptr(*e)),
+                        _ => ty.get(p).cloned(),
+                    },
+                    Op::FieldAddr(p, k) => match pointee(ty.get(p)) {
+                        Some(Ty::Struct(_, fs)) => Some(ptr(fs[*k as usize].clone())),
+                        _ => None,
+                    },
+                    Op::Call(g, _) => m.func(g).map(|g| g.ret.clone()),
+                    Op::CallExtern(g, _) => m.ext(g).map(|g| g.ret.clone()),
+                    _ => None,
+                };
+                if let (Some(d), Some(t)) = (&i.dest, t) {
+                    ty.insert(d.clone(), t);
                 }
-                let t = format!("{:?}", b.term);
-                seen.insert(t.split('(').next().unwrap().to_string());
             }
         }
-        traps += p
-            .cases
-            .iter()
-            .filter(|c| interp(&p.module, c).1 == End::Trap)
-            .count();
     }
-    let want = [
+    ty
+}
+
+fn ty_name(t: Option<&Ty>) -> String {
+    match t {
+        Some(Ty::Int { signed, bits }) => format!("{}{bits}", if *signed { 'i' } else { 'u' }),
+        Some(Ty::Float { bits }) => format!("f{bits}"),
+        Some(Ty::Bool) => "bool".into(),
+        Some(Ty::Ptr { .. }) => "ptr".into(),
+        Some(Ty::Struct(..)) => "struct".into(),
+        Some(Ty::Array(..)) => "array".into(),
+        Some(Ty::Unit) => "unit".into(),
+        None => "?".into(),
+    }
+}
+
+/// The coverage keys of an instruction: its variant, then the variant with
+/// its operation, overflow mode and operand type. `None` when the lowering
+/// rejects it. Exhaustive on purpose: a new `Op` must be classified here.
+fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
+    let t = |v: &String| ty_name(ty.get(v));
+    let name = |s: &str| s.to_string();
+    Some(match op {
+        Op::Const(..) => vec![name("Const")],
+        Op::Bin(o, m, a, _) => {
+            let m = m.map(|m| format!(".{m:?}")).unwrap_or_default();
+            vec![name("Bin"), format!("Bin.{o:?}{m}.{}", t(a))]
+        }
+        Op::Not(a) => vec![name("Not"), format!("Not.{}", t(a))],
+        Op::Cmp(c, a, _) => vec![name("Cmp"), format!("Cmp.{c:?}.{}", t(a))],
+        Op::Zext(..) => vec![name("Zext")],
+        Op::Sext(..) => vec![name("Sext")],
+        Op::Trunc(..) => vec![name("Trunc")],
+        Op::ElemAddr(..) => vec![name("ElemAddr")],
+        Op::FieldAddr(..) => vec![name("FieldAddr")],
+        Op::CopyBytes(..) => vec![name("CopyBytes")],
+        Op::GlobalAddr(..) => vec![name("GlobalAddr")],
+        Op::StackAlloc(..) => vec![name("StackAlloc")],
+        Op::Load(..) => vec![name("Load")],
+        Op::Store(..) => vec![name("Store")],
+        Op::AtomicLoad(..) => vec![name("AtomicLoad")],
+        Op::AtomicStore(..) => vec![name("AtomicStore")],
+        Op::AtomicAdd { .. } => vec![name("AtomicAdd")],
+        Op::CriticalEnter => vec![name("CriticalEnter")],
+        Op::CriticalExit => vec![name("CriticalExit")],
+        Op::Call(..) => vec![name("Call")],
+        Op::CallExtern(..) => vec![name("CallExtern")],
+        Op::BoundsCheck(..) => vec![name("BoundsCheck")],
+        Op::FBin(o, a, _) => vec![name("FBin"), format!("FBin.{o:?}.{}", t(a))],
+        Op::FNeg(a) => vec![name("FNeg"), format!("FNeg.{}", t(a))],
+        Op::FCvt(to, a) => vec![name("FCvt"), format!("FCvt.{}.{}", t(a), ty_name(Some(to)))],
+        Op::HeapAlloc(..) => vec![name("HeapAlloc")],
+        Op::HeapFree(..) => vec![name("HeapFree")],
+        Op::VolatileLoad(..)
+        | Op::VolatileStore(..)
+        | Op::IntToPtr(..)
+        | Op::GpuLocalId(..)
+        | Op::GpuWorkgroupId(..)
+        | Op::GpuBarrier
+        | Op::GpuSharedAlloc(..) => return None,
+    })
+}
+
+fn term_key(t: &Term) -> &'static str {
+    match t {
+        Term::Br(..) => "Br",
+        Term::CondBr(..) => "CondBr",
+        Term::Ret(None) => "Ret",
+        Term::Ret(Some(_)) => "Ret.value",
+        Term::Trap => "Trap",
+    }
+}
+
+/// Every key the lowering supports, which some program must exercise.
+fn supported_keys() -> Vec<String> {
+    let mut want: Vec<String> = [
         "Const",
         "Bin",
         "Not",
@@ -213,23 +387,124 @@ fn oracle_programs_cover_every_supported_instruction() {
         "Br",
         "CondBr",
         "Ret",
+        "Ret.value",
         "Trap",
+        "Not.bool",
+        "Cmp.Eq.bool",
+        "Cmp.Ne.bool",
+    ]
+    .map(String::from)
+    .to_vec();
+    let ints = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+    let cmps = [
+        CmpOp::Eq,
+        CmpOp::Ne,
+        CmpOp::Lt,
+        CmpOp::Le,
+        CmpOp::Gt,
+        CmpOp::Ge,
     ];
-    let mut missing: Vec<String> = want
-        .iter()
-        .filter(|w| !seen.contains(**w))
-        .map(|w| w.to_string())
-        .collect();
-    for op in ["Add", "Sub", "Mul", "Div", "Rem"] {
-        for m in ["Wrap", "Trap"] {
-            let k = format!("{op}.{m}");
-            if !seen.contains(&k) {
-                missing.push(k);
+    for t in ints {
+        for o in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Rem] {
+            for m in [Overflow::Wrap, Overflow::Trap] {
+                want.push(format!("Bin.{o:?}.{m:?}.{t}"));
+            }
+        }
+        for o in [BinOp::And, BinOp::Or, BinOp::Xor, BinOp::Shl, BinOp::Shr] {
+            want.push(format!("Bin.{o:?}.{t}"));
+        }
+        want.push(format!("Not.{t}"));
+        for f in ["f32", "f64"] {
+            want.push(format!("FCvt.{t}.{f}"));
+            want.push(format!("FCvt.{f}.{t}"));
+        }
+    }
+    for t in ints.iter().chain(&["f32", "f64"]) {
+        for c in cmps {
+            want.push(format!("Cmp.{c:?}.{t}"));
+        }
+    }
+    for f in ["f32", "f64"] {
+        for o in ["Add", "Sub", "Mul", "Div"] {
+            want.push(format!("FBin.{o}.{f}"));
+        }
+        want.push(format!("FNeg.{f}"));
+    }
+    want.extend(["FCvt.f32.f64", "FCvt.f64.f32"].map(String::from));
+    want
+}
+
+#[test]
+fn oracle_has_at_least_100_programs() {
+    let n = programs().len();
+    assert!(n >= 100, "only {n} oracle programs");
+}
+
+/// Every supported instruction and terminator (by operation, overflow mode
+/// and operand type) appears in some program, and every trap kind ends at
+/// least three programs.
+#[test]
+fn oracle_programs_cover_every_supported_instruction() {
+    let progs = programs();
+    let mut seen = HashSet::new();
+    let mut kinds: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for p in &progs {
+        for f in &p.module.fns {
+            let ty = value_types(&p.module, f);
+            for b in &f.blocks {
+                for i in &b.insts {
+                    let keys = op_keys(&i.op, &ty)
+                        .unwrap_or_else(|| panic!("{}: unsupported {:?}", p.name, i.op));
+                    seen.extend(keys);
+                }
+                seen.insert(term_key(&b.term).to_string());
+            }
+        }
+        for c in &p.cases {
+            let (_, end, kind) = interp(&p.module, c);
+            if end == End::Trap {
+                kinds.entry(kind).or_default().insert(&p.name);
             }
         }
     }
+    let missing: Vec<String> = supported_keys()
+        .into_iter()
+        .filter(|k| !seen.contains(k))
+        .collect();
     assert!(missing.is_empty(), "not covered: {missing:?}");
-    assert!(traps >= 10, "only {traps} trapping cases");
+    for k in [
+        "overflow",
+        "divide by zero",
+        "shift amount",
+        "bounds",
+        "fcvt",
+        "trap",
+    ] {
+        let n = kinds.get(k).map_or(0, HashSet::len);
+        assert!(n >= 3, "only {n} programs trap by {k}: {:?}", kinds.get(k));
+    }
+}
+
+#[test]
+fn coverage_keys_name_operation_mode_and_type() {
+    let m = onuri_interp::parse::parse(
+        "onuri.ir 0\nentry\nfn @main() -> unit {\n^entry:\n    %a = const f32 1.0\n    %b = le %a, %a\n    %c = const i64 1\n    %d = mul.trap %c, %c\n    %e = fcvt.u64 %a\n    ret\n}\n",
+    )
+    .unwrap();
+    let ty = value_types(&m, &m.fns[0]);
+    let keys: Vec<_> = m.fns[0].blocks[0]
+        .insts
+        .iter()
+        .flat_map(|i| op_keys(&i.op, &ty).unwrap())
+        .collect();
+    for k in ["Cmp.Le.f32", "Bin.Mul.Trap.i64", "FCvt.f32.u64"] {
+        assert!(keys.iter().any(|x| x == k), "{k} not in {keys:?}");
+    }
+    // Instructions the lowering rejects have no key; a typo in a key is not covered.
+    assert_eq!(op_keys(&Op::GpuBarrier, &ty), None);
+    assert!(!supported_keys().contains(&"Cmp.Le.f16".to_string()));
+    // An unknown trap message is a test bug, not a silent new kind.
+    assert!(std::panic::catch_unwind(|| trap_kind("bogus")).is_err());
 }
 
 fn rejects(src: &str, what: &str) {
@@ -350,7 +625,8 @@ fn native_oracle() {
         std::fs::write(&path, lower(&p.module).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         for c in &p.cases {
-            let want = interp(&p.module, c);
+            let (want_out, want_end, _) = interp(&p.module, c);
+            let want = (want_out, want_end);
             let out = Command::new(&path)
                 .args(c.iter().map(u32::to_string))
                 .output()

@@ -1,0 +1,26 @@
+// cases: 0 | 2 | 10 | 100 | 2048 | 2049
+// random: 4 2050
+// Sieve of Eratosthenes below n (n <= 2048): the count of primes and the largest one.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let n = input(0);
+    var composite = [false; 2048];
+    var count = 0u32;
+    var last = 0u32;
+    var i = 2u32;
+    while i < n {
+        if !composite[i] {
+            count = count + 1;
+            last = i;
+            var j = i * i;
+            while j < n { composite[j] = true; j = j + i; }
+        }
+        i = i + 1;
+    }
+    output(count);
+    output(last);
+}

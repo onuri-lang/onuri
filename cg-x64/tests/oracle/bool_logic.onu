@@ -1,0 +1,28 @@
+// cases: 0 0 | 0 1 | 1 0 | 1 1 | 2 3
+// && and || short-circuit (side effects show which operands ran), ! and bool comparisons.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var calls: u32 = 0;
+
+fn t(v: u32) -> bool { calls = calls * 10 + v; return v % 2 == 1; }
+
+#[entry]
+fn main() {
+    let a = input(0);
+    let b = input(1);
+    if t(a) && t(b) { output(1); } else { output(0); }
+    output(calls);
+    calls = 0;
+    if t(a) || t(b) { output(1); } else { output(0); }
+    output(calls);
+    calls = 0;
+    let x = !(t(a) && !t(b)) || (t(a + 1) == t(b + 1));
+    if x { output(1); } else { output(0); }
+    output(calls);
+    let p = a > b;
+    let q = a == b;
+    if p != q { output(7); }
+    if !p && !q { output(8); }
+}

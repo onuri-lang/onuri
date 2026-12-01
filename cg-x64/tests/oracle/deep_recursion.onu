@@ -1,0 +1,36 @@
+// cases: 0 | 1 | 1000 | 30000 | 50001
+// Deep recursion (50000 frames natively, about 6 MB of the 8 MB default stack), mutual recursion, and a checked sum that overflows deep down.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn sum(n: u32) -> u64 {
+    if n == 0 { return 0; }
+    return sum(n - 1) + n as u64;
+}
+
+fn even(n: u32) -> bool {
+    if n == 0 { return true; }
+    return odd(n - 1);
+}
+
+fn odd(n: u32) -> bool {
+    if n == 0 { return false; }
+    return even(n - 1);
+}
+
+fn tri(n: u32) -> u16 {
+    if n == 0 { return 0; }
+    return tri(n - 1) + n as u16;
+}
+
+#[entry]
+fn main() {
+    let n = input(0);
+    let s = sum(n);
+    output(s as u32);
+    output((s >> 32) as u32);
+    if even(n) { output(1); } else { output(0); }
+    // overflows u16 past n = 361
+    if n <= 1000 { output(tri(n) as u32); }
+}

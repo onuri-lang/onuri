@@ -1,0 +1,110 @@
+onuri.ir 0
+; f32/f64 -> u64 at and above 2^63 (the range cvttss2si cannot reach directly), and u64 -> f32 above 2^63.
+; Input: op, k. The value is 2^63 * (1 + k / 2^23) for f32 (op 0) or 2^63 * (1 + k / 2^52) for f64 (op 1);
+; op 2 gives 2^64 - 2^40 (largest f32 below 2^64); op 3 gives 2^64 (traps); op 4: 2^63 - 2^39 (largest f32 below 2^63); op 5 round-trips k << 32 | k.
+; cases: 0 0 | 0 1 | 0 4194304 | 0 8388607 | 0 8388608 | 1 0 | 1 1 | 1 4503599 | 2 0 | 3 0 | 4 0 | 5 4294967295 | 5 2147483648 | 5 1 | 6 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @out64(%v: u64) -> unit {
+^entry:
+    %k = const u64 32
+    %h = shr %v, %k
+    %hi = trunc.u32 %h
+    %lo = trunc.u32 %v
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %op = call_extern @input(%z)
+    %k = call_extern @input(%one)
+    br ^t0
+^t0:
+    %k0 = const u32 0
+    %c0 = eq %op, %k0
+    cond_br %c0, ^o0, ^t1
+^o0:
+    %kf = fcvt.f32 %k
+    %sc = const f32 1099511627776.0
+    %m = fmul %kf, %sc
+    %base = const f32 9223372036854775808.0
+    %v = fadd %base, %m
+    %r = fcvt.u64 %v
+    call @out64(%r)
+    ret
+^t1:
+    %k1 = const u32 1
+    %c1 = eq %op, %k1
+    cond_br %c1, ^o1, ^t2
+^o1:
+    %kd = fcvt.f64 %k
+    %scd = const f64 2048.0
+    %md = fmul %kd, %scd
+    %based = const f64 9223372036854775808.0
+    %vd = fadd %based, %md
+    %rd = fcvt.u64 %vd
+    call @out64(%rd)
+    ret
+^t2:
+    %k2 = const u32 2
+    %c2 = eq %op, %k2
+    cond_br %c2, ^o2, ^t3
+^o2:
+    %v2 = const f32 18446742974197923840.0
+    %r2 = fcvt.u64 %v2
+    call @out64(%r2)
+    ret
+^t3:
+    %k3 = const u32 3
+    %c3 = eq %op, %k3
+    cond_br %c3, ^o3, ^t4
+^o3:
+    %v3 = const f32 18446744073709551616.0
+    %r3 = fcvt.u64 %v3
+    call @out64(%r3)
+    ret
+^t4:
+    %k4 = const u32 4
+    %c4 = eq %op, %k4
+    cond_br %c4, ^o4, ^t5
+^o4:
+    %v4 = const f32 9223371487098961920.0
+    %r4 = fcvt.u64 %v4
+    call @out64(%r4)
+    %r4s = fcvt.i64 %v4
+    %w4 = zext.u64 %r4s
+    call @out64(%w4)
+    ret
+^t5:
+    %k5 = const u32 5
+    %c5 = eq %op, %k5
+    cond_br %c5, ^o5, ^o6
+^o5:
+    %w = zext.u64 %k
+    %s32 = const u64 32
+    %hi = shl %w, %s32
+    %x = or %hi, %w
+    %xf = fcvt.f32 %x
+    %back = fcvt.u64 %xf
+    call @out64(%back)
+    %xd = fcvt.f64 %x
+    %backd = fcvt.u64 %xd
+    call @out64(%backd)
+    ret
+^o6:
+    ; i64 cannot hold 2^63: fcvt.i64 traps where fcvt.u64 succeeds
+    %v6 = const f32 9223372036854775808.0
+    %r6 = fcvt.u64 %v6
+    call @out64(%r6)
+    %r6s = fcvt.i64 %v6
+    %w6 = zext.u64 %r6s
+    call @out64(%w6)
+    ret
+}

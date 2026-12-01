@@ -1,0 +1,62 @@
+onuri.ir 0
+; Large frames: a 1 MiB array in a recursive function (8 frames deep) and a 256 KiB u16 array; first and last elements are touched.
+; cases: 0 | 1 | 7 | 8
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @big(%n: u32) -> u64 {
+^entry:
+    %a = stack.alloc [u64; 131072]
+    %z = const u32 0
+    %last = const u32 131071
+    %p0 = elem.addr %a, %z
+    %pl = elem.addr %a, %last
+    %w = zext.u64 %n
+    store %p0, %w
+    %k = const u64 1000
+    %wl = mul.wrap %w, %k
+    store %pl, %wl
+    %done = eq %n, %z
+    cond_br %done, ^base, ^rec
+^base:
+    %v0 = load %p0
+    ret %v0
+^rec:
+    %one = const u32 1
+    %m = sub.trap %n, %one
+    %r = call @big(%m)
+    ; this frame's values survive the deeper calls
+    %v1 = load %p0
+    %v2 = load %pl
+    %s1 = add.wrap %r, %v1
+    %s2 = add.wrap %s1, %v2
+    ret %s2
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %h = stack.alloc [u16; 131072]
+    %z = const u32 0
+    %n = call_extern @input(%z)
+    %last = const u32 131071
+    %len = const u32 131072
+    %idx = add.wrap %n, %z
+    bounds.check %idx, %len
+    %hp = elem.addr %h, %idx
+    %hl = elem.addr %h, %last
+    %v = const u16 65535
+    store %hp, %v
+    store %hl, %v
+    %r = call @big(%n)
+    %lo = trunc.u32 %r
+    call_extern @output(%lo)
+    %a = load %hp
+    %b = load %hl
+    %aw = zext.u32 %a
+    %bw = zext.u32 %b
+    %s = add.wrap %aw, %bw
+    call_extern @output(%s)
+    ret
+}

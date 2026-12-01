@@ -1,0 +1,20 @@
+// cases: 0 | 7 | 8 | 15 | 16 | 31 | 32 | 63 | 64 | 4294967295
+// random: 8 70
+// A shift amount not less than the width traps, for << and >> on u8, i16, u32 and i64.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let s = input(0);
+    output((0xFFFFFFFFu32 >> (s & 31)) as u32);
+    output(((0x81u8) << (s as u8 & 7)) as u32);
+    output(((-32768i16) >> (s as i16 & 15)) as u32);
+    let w = (-1i64) << (s as i64 & 63);
+    output((w >> 32) as u32);
+    if s < 64 { output(((1i64 << s as i64) >> 32) as u32); }
+    if s < 32 { output(1u32 << s); }
+    if s < 16 { output((-1i16 >> s as i16) as u32); }
+    output(((0xF0u8) >> s as u8) as u32);
+}

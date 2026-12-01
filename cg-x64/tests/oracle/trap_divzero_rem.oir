@@ -1,0 +1,65 @@
+onuri.ir 0
+; rem.wrap and div.wrap still trap on a zero divisor (only MIN / -1 wraps), for every width.
+; cases: 0 3 | 0 0 | 1 0 | 2 0 | 3 0 | 4 5 | 4 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %op = call_extern @input(%z)
+    %d = call_extern @input(%one)
+    %k = const u32 4000000000
+    %x0 = rem.wrap %k, %d
+    br ^t0(%x0)
+^t0(%x: u32):
+    %k0 = const u32 0
+    %c0 = eq %op, %k0
+    cond_br %c0, ^o0, ^t1
+^o0:
+    %d8 = trunc.i8 %d
+    %a8 = const i8 -128
+    %r8 = div.wrap %a8, %d8
+    %w8 = sext.u32 %r8
+    call_extern @output(%w8)
+    ret
+^t1:
+    %k1 = const u32 1
+    %c1 = eq %op, %k1
+    cond_br %c1, ^o1, ^t2
+^o1:
+    %d64 = zext.u64 %d
+    %a64 = const u64 18446744073709551615
+    %r64 = rem.wrap %a64, %d64
+    %w64 = trunc.u32 %r64
+    call_extern @output(%w64)
+    ret
+^t2:
+    %k2 = const u32 2
+    %c2 = eq %op, %k2
+    cond_br %c2, ^o2, ^t3
+^o2:
+    %d16 = trunc.u16 %d
+    %a16 = const u16 65535
+    %r16 = div.trap %a16, %d16
+    %w16 = zext.u32 %r16
+    call_extern @output(%w16)
+    ret
+^t3:
+    %k3 = const u32 3
+    %c3 = eq %op, %k3
+    cond_br %c3, ^o3, ^o4
+^o3:
+    %di = zext.i64 %d
+    %ai = const i64 -9223372036854775808
+    %ri = rem.wrap %ai, %di
+    %wi = trunc.u32 %ri
+    call_extern @output(%wi)
+    ret
+^o4:
+    call_extern @output(%x)
+    ret
+}

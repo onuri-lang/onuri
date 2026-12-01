@@ -1,0 +1,41 @@
+// cases: 0 1 2 | 1 1 2 | 2 3 4 | 3 0 0 | 4 9 9
+// Nested enums and nested patterns, matched by value and by reference.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum Shape { Dot, Circle(u32), Rect(u32, u32) }
+enum Tree { Leaf(u32), Pair(Shape, Shape), Tagged(u8, Shape) }
+
+fn build(k: u32, a: u32, b: u32) -> Tree {
+    if k == 0 { return Tree::Leaf(a + b); }
+    if k == 1 { return Tree::Pair(Shape::Circle(a), Shape::Rect(a, b)); }
+    if k == 2 { return Tree::Pair(Shape::Rect(a, b), Shape::Dot); }
+    if k == 3 { return Tree::Pair(Shape::Dot, Shape::Dot); }
+    return Tree::Tagged(a as u8, Shape::Circle(b));
+}
+
+fn score(t: Tree) -> u32 {
+    var r = 0u32;
+    match t {
+        Tree::Leaf(n) => { r = n; }
+        Tree::Pair(Shape::Circle(a), Shape::Rect(w, h)) => { r = a * 100 + w * h; }
+        Tree::Pair(Shape::Rect(w, h), _) => { r = 1000 + w * 10 + h; }
+        Tree::Pair(Shape::Dot, Shape::Dot) => { r = 42; }
+        Tree::Pair(_, _) => { r = 7; }
+        Tree::Tagged(t, Shape::Circle(c)) => { r = t as u32 * 1000 + c; }
+        Tree::Tagged(_, _) => { r = 8; }
+    }
+    return r;
+}
+
+#[entry]
+fn main() {
+    let t = build(input(0), input(1), input(2));
+    output(score(t));
+    match &t {
+        Tree::Pair(Shape::Circle(a), _) => { output(*a); }
+        Tree::Leaf(n) => { output(*n + 1); }
+        _ => { output(0); }
+    }
+}

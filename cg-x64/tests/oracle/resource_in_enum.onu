@@ -1,0 +1,49 @@
+// cases: 0 | 1 | 2 | 5
+// Resources held in Option, Result and a user enum: only the live payload is dropped,
+// a payload moved out by match is dropped once by its new owner.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var drops: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(500 + c.id); drops = drops + 1; }
+fn peek(c: &Conn) -> u32 { return c.id; }
+
+enum Slot { Empty, Full(Conn), Pair(Conn, u8) }
+
+fn open(id: u32) -> Option<Conn> {
+    if id == 0 { return None; }
+    return Some(Conn { id: id });
+}
+
+fn connect(id: u32) -> Result<Conn, u32> {
+    if id > 3 { return Err(id); }
+    return Ok(Conn { id: id + 40 });
+}
+
+fn slot(k: u32) -> Slot {
+    if k == 0 { return Slot::Empty; }
+    if k == 1 { return Slot::Full(Conn { id: 60 }); }
+    return Slot::Pair(Conn { id: 70 }, k as u8);
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    { let a = open(k); let b = open(0); }
+    output(drops);
+    let o = open(k + 1);
+    match o { Some(c) => { output(peek(&c)); } None => { output(0); } }
+    output(drops);
+    match connect(k) {
+        Ok(c) => { output(peek(&c)); close(c); }
+        Err(e) => { output(e); }
+    }
+    { let s = slot(k); }
+    let s = slot(k);
+    if let Slot::Pair(c, n) = s { output(peek(&c) + n as u32); }
+    let s2 = slot(k);
+    match &s2 { Slot::Full(c) => { output(peek(c)); } _ => { output(1); } }
+    output(drops);
+}

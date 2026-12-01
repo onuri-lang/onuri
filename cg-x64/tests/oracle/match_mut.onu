@@ -1,0 +1,43 @@
+// cases: 2 | 0 | 4294967290
+// match on &mut changes payloads in place; a copy taken before is unchanged.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum Cell { Empty, One(u32), Two(u16, u64) }
+
+fn bump(c: &mut Cell, k: u32) {
+    match c {
+        Cell::Empty => { }
+        Cell::One(v) => { *v = *v +% k; }
+        Cell::Two(_, b) => { *b = *b + k as u64; }
+    }
+}
+
+fn get(c: &Cell) -> u32 {
+    match c {
+        Cell::Empty => { return 7; }
+        Cell::One(v) => { return *v; }
+        Cell::Two(a, b) => { return *a as u32 + *b as u32; }
+    }
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    var a = Cell::One(10);
+    var b = Cell::Two(65535, 41);
+    var e = Cell::Empty;
+    let old = a;
+    bump(&mut a, k);
+    bump(&mut b, k);
+    bump(&mut e, k);
+    output(get(&a));
+    output(get(&b));
+    output(get(&e));
+    output(get(&old));
+    a = b;
+    bump(&mut a, 1);
+    output(get(&a));
+    output(get(&b));
+}

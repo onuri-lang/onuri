@@ -1,0 +1,33 @@
+// cases: 0 | 1 | 2 | 3
+// Nested resources inside Option and Result: the outer destructor runs, then the inner one; a moved payload drops once.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(100 + c.id); }
+#[drop(shut)] resource struct Sess { conn: Conn, n: u32 }
+fn shut(s: Sess) { output(200 + s.n); }
+fn n_of(s: &Sess) -> u32 { return s.n * 10 + s.conn.id; }
+
+fn start(k: u32) -> Option<Sess> {
+    if k == 0 { return None; }
+    return Some(Sess { conn: Conn { id: k }, n: k + 1 });
+}
+
+fn try_start(k: u32) -> Result<Sess, u32> {
+    if k == 2 { return Err(77); }
+    return Ok(Sess { conn: Conn { id: k + 5 }, n: k });
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    { let a = start(k); if let Some(s) = &a { output(n_of(s)); } }
+    output(1);
+    let b = start(k);
+    match b { Some(s) => { output(n_of(&s)); } None => { output(2); } }
+    output(3);
+    match try_start(k) { Ok(s) => { output(n_of(&s)); } Err(e) => { output(e); } }
+    output(4);
+}

@@ -1,0 +1,32 @@
+// cases: 0 | 1 2 3 | 4294967295 4294967295
+// random: 6 0 0 0 0
+// FNV-1a 64-bit and a xorshift mix over the inputs: wrapping u64 multiply, xor and shifts.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn mix(x: u64) -> u64 {
+    var z = x +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+#[entry]
+fn main() {
+    var h = 0xcbf29ce484222325u64;
+    var m = 0u64;
+    var i = 0u32;
+    while i < input_len() {
+        let v = input(i);
+        var k = 0u32;
+        while k < 4 {
+            h = (h ^ ((v >> (k * 8)) & 0xFF) as u64) *% 0x100000001b3;
+            k = k + 1;
+        }
+        m = m ^ mix(v as u64 +% m);
+        i = i + 1;
+    }
+    output((h >> 32) as u32); output(h as u32);
+    output((m >> 32) as u32); output(m as u32);
+}

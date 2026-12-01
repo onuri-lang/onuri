@@ -1,0 +1,22 @@
+// cases: 7 2 | 4294967289 2 | 7 4294967294 | 4294967289 4294967294 | 2147483648 4294967295 | 128 255
+// random: 12 0 0
+// Signed / and % truncate toward zero (the remainder takes the dividend's sign) for i8, i16, i32 and i64.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let a = input(0);
+    let b = input(1) | 1;
+    output(((a as i8) / (b as i8)) as u32);
+    output(((a as i8) % (b as i8)) as u32);
+    output(((a as i16) / (b as i16)) as u32);
+    output(((a as i16) % (b as i16)) as u32);
+    let x = (a as i32) as i64 * 3;
+    let y = (b as i32) as i64;
+    output((x / y) as u32);
+    output((x % y) as u32);
+    output(((a as i32) % (b as i32)) as u32);
+    output(((a as i32) / (b as i32)) as u32);
+}

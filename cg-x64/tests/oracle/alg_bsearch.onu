@@ -1,0 +1,27 @@
+// cases: 0 | 7 | 8 | 9 | 1000 | 4294967295
+// random: 6 1100
+// Binary search over a sorted array of squares: the lower bound and whether it was found.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn lower_bound(a: &[u32], v: u32) -> u32 {
+    var lo = 0u32;
+    var hi = a.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if a[mid] < v { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+#[entry]
+fn main() {
+    var a = [0u32; 33];
+    var i = 0u32;
+    while i < 33 { a[i] = i * i; i = i + 1; }
+    let v = input(0);
+    let p = lower_bound(&a, v);
+    output(p);
+    if p < 33 && a[p] == v { output(1); } else { output(0); }
+}

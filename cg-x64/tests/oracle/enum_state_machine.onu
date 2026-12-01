@@ -1,0 +1,49 @@
+// cases: 1 2 3 | 0 0 0 | 1 1 1 1 | 2 5 2 5 3 | 9
+// random: 4 4 4 4 4 4 4
+// A tokenizer state machine with an enum state carrying payloads; input 9 is an invalid event.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum State { Idle, Num(u32), Word(u32, u8), Done(u64) }
+
+fn step(s: State, ev: u32) -> State {
+    match s {
+        State::Idle => {
+            if ev == 0 { return State::Idle; }
+            if ev == 1 { return State::Num(1); }
+            return State::Word(ev, 1);
+        }
+        State::Num(n) => {
+            if ev == 1 { return State::Num(n + 1); }
+            return State::Done(n as u64 * 100 + ev as u64);
+        }
+        State::Word(first, len) => {
+            if ev >= 4 { return State::Idle; }
+            return State::Word(first, len + 1);
+        }
+        State::Done(v) => { return State::Done(v * 2); }
+    }
+}
+
+fn code(s: &State) -> u32 {
+    match s {
+        State::Idle => { return 0; }
+        State::Num(n) => { return 1000 + *n; }
+        State::Word(f, l) => { return 2000 + *f * 10 + *l as u32; }
+        State::Done(v) => { return 3000 + *v as u32; }
+    }
+}
+
+#[entry]
+fn main() {
+    var s = State::Idle;
+    var i = 0u32;
+    while i < input_len() {
+        let ev = input(i);
+        if ev > 5 { output(9999); return; }
+        s = step(s, ev);
+        output(code(&s));
+        i = i + 1;
+    }
+}

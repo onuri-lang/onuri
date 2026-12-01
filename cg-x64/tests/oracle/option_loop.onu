@@ -1,0 +1,36 @@
+// cases: 5 3 8 1 | 0 | 4294967295 1 | 7 7 7
+// random: 4 0 0 0 0
+// Option values built and consumed in a loop: a checked sum that becomes None on overflow, and the maximum.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn add(a: Option<u32>, b: u32) -> Option<u32> {
+    match a {
+        None => { return None; }
+        Some(x) => {
+            if x > 4294967295 - b { return None; }
+            return Some(x + b);
+        }
+    }
+}
+
+fn max(a: Option<u32>, b: u32) -> Option<u32> {
+    if let Some(x) = a { if x >= b { return Some(x); } }
+    return Some(b);
+}
+
+#[entry]
+fn main() {
+    var sum: Option<u32> = Some(0);
+    var top: Option<u32> = None;
+    var i = 0u32;
+    while i < input_len() {
+        let v = input(i);
+        sum = add(sum, v);
+        top = max(top, v);
+        i = i + 1;
+    }
+    match sum { Some(s) => { output(s); } None => { output(4294967295); output(0); } }
+    match top { Some(t) => { output(t); } None => { output(12345); } }
+}

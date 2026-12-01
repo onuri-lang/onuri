@@ -1,0 +1,78 @@
+onuri.ir 0
+; shl/shr trap on an amount not less than the width; the native code must not mask the count (x86 masks it to 5 or 6 bits).
+; cases: 0 7 | 0 8 | 1 15 | 1 16 | 2 31 | 2 32 | 3 63 | 3 64 | 4 64 | 4 4294967295 | 5 33
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %op = call_extern @input(%z)
+    %s = call_extern @input(%one)
+    br ^t0
+^t0:
+    %k0 = const u32 0
+    %c0 = eq %op, %k0
+    cond_br %c0, ^o0, ^t1
+^o0:
+    %a0 = const i8 -128
+    %s0 = trunc.i8 %s
+    %r0 = shr %a0, %s0
+    %w0 = sext.u32 %r0
+    call_extern @output(%w0)
+    ret
+^t1:
+    %k1 = const u32 1
+    %c1 = eq %op, %k1
+    cond_br %c1, ^o1, ^t2
+^o1:
+    %a1 = const u16 1
+    %s1 = trunc.u16 %s
+    %r1 = shl %a1, %s1
+    %w1 = zext.u32 %r1
+    call_extern @output(%w1)
+    ret
+^t2:
+    %k2 = const u32 2
+    %c2 = eq %op, %k2
+    cond_br %c2, ^o2, ^t3
+^o2:
+    %a2 = const i32 -2147483648
+    %s2 = zext.i32 %s
+    %r2 = shr %a2, %s2
+    %w2 = zext.u32 %r2
+    call_extern @output(%w2)
+    ret
+^t3:
+    %k3 = const u32 3
+    %c3 = eq %op, %k3
+    cond_br %c3, ^o3, ^t4
+^o3:
+    %a3 = const u64 1
+    %s3 = zext.u64 %s
+    %r3 = shl %a3, %s3
+    %k32 = const u64 32
+    %h3 = shr %r3, %k32
+    %w3 = trunc.u32 %h3
+    call_extern @output(%w3)
+    ret
+^t4:
+    %k4 = const u32 4
+    %c4 = eq %op, %k4
+    cond_br %c4, ^o4, ^o5
+^o4:
+    %a4 = const i64 -1
+    %s4 = zext.i64 %s
+    %r4 = shr %a4, %s4
+    %w4 = trunc.u32 %r4
+    call_extern @output(%w4)
+    ret
+^o5:
+    %a5 = const u32 1
+    %r5 = shl %a5, %s
+    call_extern @output(%r5)
+    ret
+}

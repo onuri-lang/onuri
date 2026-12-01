@@ -1,0 +1,32 @@
+// cases: 0 | 1 | 2 | 3
+// Parses decimal numbers out of byte-string literals (u8 arrays in the data segment), with checked arithmetic.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn parse(s: &[u8]) -> Result<u32, u32> {
+    var v = 0u32;
+    var i = 0u32;
+    while i < s.len() {
+        let c = s[i];
+        if c == 32 { return Ok(v); }
+        if c < 48 || c > 57 { return Err(i); }
+        v = v * 10 + (c - 48) as u32;
+        i = i + 1;
+    }
+    return Ok(v);
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    let a = b"12345 tail";
+    let b = b"4294967295";
+    let c = b"12x4";
+    let d = b"4294967296";
+    var r = parse(&a);
+    if k == 1 { r = parse(&b); }
+    if k == 2 { r = parse(&c); }
+    if k == 3 { r = parse(&d); }
+    match r { Ok(v) => { output(v); } Err(at) => { output(1000000 + at); } }
+}
