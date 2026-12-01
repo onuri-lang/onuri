@@ -1387,6 +1387,43 @@ fn map_reserve(c: &Coll) -> ir::Func {
     )
 }
 
+/// `@Map<K, V>.reserve(m, add, try) -> bool`: room for `add` more entries. Like `Vec::reserve`,
+/// `len + add` is compared against the size limit first, so a huge `add` gives `false` (or the
+/// trap) instead of overflowing `u32`.
+fn map_reserve_add(c: &Coll) -> ir::Func {
+    let sc = c.store();
+    let mut b = B::new();
+    let s = b.fa("%m", 0);
+    let len = b.len(&s);
+    let maxc = b.u(max_cap(&sc.elem));
+    let room = b.bin(BinOp::Sub, &maxc, &len);
+    let big = b.cmp(CmpOp::Gt, "%add", &room);
+    b.if_(big, |b| {
+        let (f, tr) = (b.lbl(), b.lbl());
+        b.cond("%try".into(), &f, &tr, &f);
+        let no = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(false)));
+        b.ret(Some(no));
+        b.label = tr;
+        b.trap();
+    });
+    let need = b.bin(BinOp::Add, &len, "%add");
+    let ok = b.op(Op::Call(
+        c.f("reserve_total"),
+        vec!["%m".into(), need, "%try".into()],
+    ));
+    b.ret(Some(ok));
+    b.finish(
+        c.f("reserve"),
+        vec![
+            ("%m", ptr_to(c.ty.clone())),
+            ("%add", u32t()),
+            ("%try", Ty::Bool),
+        ],
+        Ty::Bool,
+        false,
+    )
+}
+
 /// `insert(k, v, out)`. Map: `out: Option<V>` (the old value), grows (traps on failure).
 /// FixedMap: `out: Result<Option<V>, Entry<K, V>>`, `Err` (the entry given back) when full.
 fn map_insert(c: &Coll) -> ir::Func {
@@ -1631,6 +1668,7 @@ fn generate() -> Vec<ir::Func> {
                         map_place(c),
                         map_rebuild(c),
                         map_reserve(c),
+                        map_reserve_add(c),
                         map_try_insert(c),
                     ]);
                 }
@@ -1851,7 +1889,7 @@ impl Fx<'_> {
             (Kind::FixedMap, "insert") => {
                 builtin_enum_ty("Result", vec![opt(&c.val), c.elem.clone()])
             }
-            (Kind::Vec, "try_push" | "try_reserve") => {
+            (Kind::Vec, "try_push" | "try_reserve") | (Kind::Map, "try_reserve") => {
                 builtin_enum_ty("Result", vec![Ty::Unit, alloc()])
             }
             (Kind::FixedVec | Kind::Ring, "push") | (Kind::FixedVec, "insert") => {
@@ -2293,14 +2331,7 @@ impl Fx<'_> {
                 arity(1)?;
                 let n = u(self, &args[0])?;
                 let try_ = self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(m == "try_reserve")), line);
-                let ok = if c.kind == Kind::Vec {
-                    self.emit(Op::Call(c.f("reserve"), vec![p, n, try_]), line)
-                } else {
-                    let lp = self.emit(Op::FieldAddr(sp, 1), line);
-                    let len = self.emit(Op::Load(lp), line);
-                    let need = self.emit(Op::Bin(BinOp::Add, Some(Overflow::Trap), len, n), line);
-                    self.emit(Op::Call(c.f("reserve_total"), vec![p, need, try_]), line)
-                };
+                let ok = self.emit(Op::Call(c.f("reserve"), vec![p, n, try_]), line);
                 if m == "try_reserve" {
                     let o = out(self);
                     self.alloc_result(&o, ok, line);
