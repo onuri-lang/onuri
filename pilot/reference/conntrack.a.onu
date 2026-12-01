@@ -1,0 +1,191 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn conn_open(id: u32) -> i32;
+extern fn conn_send(h: i32, v: u32);
+extern fn conn_close(h: i32);
+
+// Connection states.
+// 0 CLOSED, 1 SYN_RCVD, 2 ESTABLISHED, 3 CLOSE_WAIT
+
+struct Table {
+    state: [u32; 8],
+    handle: [i32; 8],
+    total: [u32; 8],
+    idle: [u32; 8],
+    bad: [u32; 8],
+    born: [u32; 8],
+    stamp: u32,
+}
+
+struct Counts {
+    opened: u32,
+    timeouts: u32,
+    evicted: u32,
+    violations: u32,
+}
+
+fn is_open(t: &Table, id: u32) -> bool {
+    return t.state[id] != 0;
+}
+
+fn open_count(t: &Table) -> u32 {
+    var n = 0u32;
+    for i in 0u32..8 {
+        if is_open(t, i) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// Closes connection `id`. A CLOSE_WAIT connection sends its total first when `send_total`.
+fn close(t: &mut Table, id: u32, send_total: bool) {
+    if send_total && t.state[id] == 3 {
+        conn_send(t.handle[id], t.total[id]);
+    }
+    conn_close(t.handle[id]);
+    t.state[id] = 0;
+}
+
+// The SYN_RCVD connection opened earliest, if any.
+fn oldest_syn(t: &Table) -> Option<u32> {
+    var found = false;
+    var best = 0u32;
+    var best_born = 0u32;
+    for i in 0u32..8 {
+        if t.state[i] == 1 {
+            if !found || t.born[i] < best_born {
+                found = true;
+                best = i;
+                best_born = t.born[i];
+            }
+        }
+    }
+    if found {
+        return Some(best);
+    }
+    return None;
+}
+
+fn open(t: &mut Table, id: u32) {
+    t.handle[id] = conn_open(id);
+    t.state[id] = 1;
+    t.total[id] = 0;
+    t.idle[id] = 0;
+    t.bad[id] = 0;
+    t.born[id] = t.stamp;
+    t.stamp += 1;
+}
+
+fn tick(t: &mut Table, c: &mut Counts) -> u32 {
+    var closed = 0u32;
+    for i in 0u32..8 {
+        if is_open(t, i) {
+            t.idle[i] += 1;
+            var limit = 2u32;
+            if t.state[i] != 1 {
+                limit = 3;
+            }
+            if t.idle[i] >= limit {
+                close(t, i, true);
+                c.timeouts += 1;
+                closed += 1;
+            }
+        }
+    }
+    return closed;
+}
+
+fn syn(t: &mut Table, c: &mut Counts, id: u32) -> u32 {
+    if open_count(t) == 4 {
+        if let Some(v) = oldest_syn(t) {
+            close(t, v, false);
+            c.evicted += 1;
+        } else {
+            return 2;
+        }
+    }
+    open(t, id);
+    c.opened += 1;
+    return 0;
+}
+
+// Handles an event of kind 1 to 6 on connection `id` (below 8); gives its status.
+fn event(t: &mut Table, c: &mut Counts, kind: u32, id: u32, arg: u32) -> u32 {
+    let st = t.state[id];
+    if st != 0 {
+        t.idle[id] = 0; // any event
+    }
+    if kind == 1 && st == 0 {
+        return syn(t, c, id);
+    }
+    if kind == 2 && st == 1 {
+        t.state[id] = 2;
+        return 0;
+    }
+    if kind == 3 && st == 2 {
+        conn_send(t.handle[id], arg);
+        t.total[id] = t.total[id] +% arg;
+        return 0;
+    }
+    if kind == 4 && st == 2 {
+        t.state[id] = 3;
+        return 0;
+    }
+    if kind == 5 && st == 3 {
+        close(t, id, true);
+        return 0;
+    }
+    if kind == 6 && st != 0 {
+        close(t, id, false);
+        return 0;
+    }
+    // Invalid in this state.
+    if st == 0 {
+        return 1;
+    }
+    t.bad[id] += 1;
+    if t.bad[id] == 3 {
+        close(t, id, false);
+        c.violations += 1;
+        return 3;
+    }
+    return 1;
+}
+
+#[entry]
+fn main() {
+    var t = Table {
+        state: [0u32; 8],
+        handle: [0i32; 8],
+        total: [0u32; 8],
+        idle: [0u32; 8],
+        bad: [0u32; 8],
+        born: [0u32; 8],
+        stamp: 0,
+    };
+    var c = Counts { opened: 0, timeouts: 0, evicted: 0, violations: 0 };
+    let n = input_len() / 3;
+    for e in 0u32..n {
+        let kind = input(e * 3);
+        let id = input(e * 3 + 1);
+        let arg = input(e * 3 + 2);
+        if kind == 7 {
+            output(tick(&mut t, &mut c));
+        } else if kind < 1 || kind > 6 || id >= 8 {
+            output(4);
+        } else {
+            output(event(&mut t, &mut c, kind, id, arg));
+        }
+    }
+    for i in 0u32..8 {
+        if is_open(&t, i) {
+            close(&mut t, i, true);
+        }
+    }
+    output(c.opened);
+    output(c.timeouts);
+    output(c.evicted);
+    output(c.violations);
+}

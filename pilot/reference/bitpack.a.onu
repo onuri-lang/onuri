@@ -1,0 +1,176 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Field kinds, stored per field in `kind`.
+fn unsigned_kind() -> u32 { return 0; }
+fn signed_kind() -> u32 { return 1; }
+fn reserved_kind() -> u32 { return 2; }
+
+enum Problem { OutOfBits(u32), Reserved(u32, u32) }
+
+// Reads bits highest first, byte 0 first.
+struct Reader { pos: u32 }
+
+// Writes bits lowest first, filling each byte from its lowest bit.
+struct Writer { used: u32 }
+
+fn mask(w: u32) -> u64 {
+    return (1u64 << (w as u64)) - 1;
+}
+
+fn read_bits(r: &mut Reader, data: &[u32], w: u32) -> u64 {
+    var v = 0u64;
+    for _ in 0..w {
+        let pos = r.pos;
+        let bit = (data[pos / 8] >> (7 - pos % 8)) & 1;
+        v = (v << 1) | (bit as u64);
+        r.pos = pos + 1;
+    }
+    return v;
+}
+
+fn write_bits(wr: &mut Writer, bytes: &mut [u32], v: u64, w: u32) {
+    for b in 0..w {
+        let used = wr.used;
+        if used % 8 == 0 { bytes[used / 8] = 0; }
+        if ((v >> (b as u64)) & 1) == 1 {
+            bytes[used / 8] = bytes[used / 8] | (1u32 << (used % 8));
+        }
+        wr.used = used + 1;
+    }
+}
+
+// The `w` bits of `v` as a two's-complement number.
+fn to_signed(v: u64, w: u32) -> i64 {
+    if (v >> ((w - 1) as u64)) == 1 {
+        return (v as i64) - (1i64 << (w as i64));
+    }
+    return v as i64;
+}
+
+fn zigzag(d: u64, w: u32) -> u64 {
+    let neg = (d >> ((w - 1) as u64)) & 1;
+    let doubled = d << 1;
+    if neg == 1 { return (doubled ^ mask(w)) & mask(w); }
+    return doubled & mask(w);
+}
+
+// Reads `r` records of the fields into `raw` (record i, field j at i * 8 + j).
+fn decode(kind: &[u32], width: &[u32], r: u32, data: &[u32], raw: &mut [u64]) -> Result<u32, Problem> {
+    let f = kind.len();
+    var total = 0u32;
+    for j in 0..f { total += width[j]; }
+    let bits = data.len() * 8;
+    if bits < r * total { return Err(Problem::OutOfBits(bits / total)); }
+    var rd = Reader { pos: 0 };
+    for i in 0..r {
+        for j in 0..f {
+            raw[i * 8 + j] = read_bits(&mut rd, data, width[j]);
+        }
+    }
+    for i in 0..r {
+        for j in 0..f {
+            if kind[j] == reserved_kind() && raw[i * 8 + j] != 0 {
+                return Err(Problem::Reserved(i, j));
+            }
+        }
+    }
+    return Ok(r);
+}
+
+fn output_ranges(kind: &[u32], width: &[u32], r: u32, raw: &[u64]) {
+    if r == 0 { return; }
+    for j in 0..kind.len() {
+        let w = width[j];
+        if kind[j] == unsigned_kind() {
+            var lo = raw[j];
+            var hi = raw[j];
+            for i in 1..r {
+                let v = raw[i * 8 + j];
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            output(lo as u32);
+            output(hi as u32);
+        } else if kind[j] == signed_kind() {
+            var lo = to_signed(raw[j], w);
+            var hi = lo;
+            for i in 1..r {
+                let v = to_signed(raw[i * 8 + j], w);
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            output(lo as u32);
+            output(hi as u32);
+        }
+    }
+}
+
+// Delta- and zigzag-encodes the records into `bytes`; gives back the number of bytes.
+fn repack(kind: &[u32], width: &[u32], r: u32, raw: &[u64], bytes: &mut [u32]) -> u32 {
+    let f = kind.len();
+    var prev = [0u64; 8];
+    var wr = Writer { used: 0 };
+    for i in 0..r {
+        for k in 0..f {
+            let j = f - 1 - k;
+            if kind[j] != reserved_kind() {
+                let w = width[j];
+                let raw = raw[i * 8 + j];
+                let d = (raw -% prev[j]) & mask(w);
+                var z = d;
+                if kind[j] == signed_kind() { z = zigzag(d, w); }
+                write_bits(&mut wr, bytes, z, w);
+                prev[j] = raw;
+            }
+        }
+    }
+    return (wr.used + 7) / 8;
+}
+
+#[entry]
+fn main() {
+    let f = input(0);
+    var kind = [0u32; 8];
+    var width = [0u32; 8];
+    for j in 0..f {
+        let d = input(1 + j);
+        if d <= 32 {
+            kind[j] = unsigned_kind();
+            width[j] = d;
+        } else if d <= 96 {
+            kind[j] = signed_kind();
+            width[j] = d - 64;
+        } else {
+            kind[j] = reserved_kind();
+            width[j] = d - 128;
+        }
+    }
+    let r = input(1 + f);
+    let start = 2 + f;
+    let nbytes = input_len() - start;
+    var data = [0u32; 160];
+    for i in 0..nbytes { data[i] = input(start + i); }
+
+    var raw = [0u64; 96];
+    match decode(&kind[0..f], &width[0..f], r, &data[0..nbytes], &mut raw) {
+        Ok(_) => { }
+        Err(Problem::OutOfBits(whole)) => {
+            output(4294967295);
+            output(whole);
+            return;
+        }
+        Err(Problem::Reserved(i, j)) => {
+            output(4294967294);
+            output(i);
+            output(j);
+            return;
+        }
+    }
+    output_ranges(&kind[0..f], &width[0..f], r, &raw);
+    var bytes = [0u32; 160];
+    let n = repack(&kind[0..f], &width[0..f], r, &raw, &mut bytes);
+    for i in 0..n { output(bytes[i]); }
+    output(n);
+}

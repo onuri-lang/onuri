@@ -61,7 +61,12 @@ fn task_texts_match_the_graders() {
         .unwrap();
         assert_eq!(t.text, file, "{task}");
         let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
-        for lang in [Lang::Onuri(Candidate::A), Lang::Rust, Lang::Python, Lang::Ts] {
+        for lang in [
+            Lang::Onuri(Candidate::A),
+            Lang::Rust,
+            Lang::Python,
+            Lang::Ts,
+        ] {
             let p = prompt(task, lang, root).unwrap();
             assert!(p.contains(&format!("# Task: {task}")), "{task}");
         }
@@ -91,7 +96,11 @@ fn hidden_cases_are_not_all_alike() {
         let mut outs: Vec<Vec<u32>> = cases(task, true).iter().map(|c| (t.expected)(c)).collect();
         outs.sort();
         outs.dedup();
-        assert!(outs.len() >= 8, "{task}: only {} distinct outputs", outs.len());
+        assert!(
+            outs.len() >= 8,
+            "{task}: only {} distinct outputs",
+            outs.len()
+        );
     }
 }
 

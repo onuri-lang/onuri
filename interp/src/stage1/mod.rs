@@ -7,18 +7,29 @@
 
 use crate::bench::Task;
 
-pub mod stackvm;
-pub mod huffman;
-pub mod conntrack;
 pub mod arena;
+pub mod asm;
+pub mod bitpack;
 pub mod calc;
+pub mod conntrack;
 pub mod hdlc;
+pub mod huffman;
 pub mod ledger;
 pub mod slru;
-pub mod bitpack;
-pub mod asm;
+pub mod stackvm;
 
-pub const NAMES: [&str; 10] = ["stackvm", "huffman", "conntrack", "arena", "calc", "hdlc", "ledger", "slru", "bitpack", "asm"];
+pub const NAMES: [&str; 10] = [
+    "stackvm",
+    "huffman",
+    "conntrack",
+    "arena",
+    "calc",
+    "hdlc",
+    "ledger",
+    "slru",
+    "bitpack",
+    "asm",
+];
 
 pub static TASKS: [&Task; 10] = [
     &stackvm::TASK,

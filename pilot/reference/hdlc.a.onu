@@ -1,0 +1,216 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Why a frame was rejected.
+enum Reject {
+    TooShort,
+    BadEscape,
+    BadFcs(u32),
+    TooLong,
+    OutOfSequence(u32),
+    UnknownStation,
+    NotConnected,
+    BadCommand,
+}
+
+struct Stations {
+    connected: [bool; 8],
+    expected: [u32; 8],
+    bytes: [u32; 8],
+    delivered: u32,
+}
+
+fn crc16(data: &[u32], n: u32) -> u32 {
+    var crc = 0xFFFFu32;
+    var i = 0u32;
+    while i < n {
+        crc = crc ^ (data[i] << 8);
+        var k = 0u32;
+        while k < 8 {
+            if (crc & 0x8000) != 0 {
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
+            } else {
+                crc = (crc << 1) & 0xFFFF;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    return crc;
+}
+
+fn report(r: Reject) {
+    match r {
+        Reject::TooShort => { output(1); }
+        Reject::BadEscape => { output(2); }
+        Reject::BadFcs(crc) => {
+            output(3);
+            output(crc);
+        }
+        Reject::TooLong => { output(4); }
+        Reject::OutOfSequence(expected) => {
+            output(5);
+            output(expected);
+        }
+        Reject::UnknownStation => { output(6); }
+        Reject::NotConnected => { output(7); }
+        Reject::BadCommand => { output(8); }
+    }
+}
+
+// An I-frame: deliver it if the station is connected and the sequence number is the expected one.
+fn i_frame(st: &mut Stations, buf: &[u32], n: u32) -> Result<u32, Reject> {
+    let addr = buf[0];
+    let ctrl = buf[1];
+    if !st.connected[addr] {
+        return Err(Reject::NotConnected);
+    }
+    let ns = (ctrl >> 1) & 7;
+    if ns != st.expected[addr] {
+        return Err(Reject::OutOfSequence(st.expected[addr]));
+    }
+    st.expected[addr] = (st.expected[addr] + 1) % 8;
+    let len = n - 4;
+    var sum = 0u32;
+    var i = 2u32;
+    while i < n - 2 {
+        sum += buf[i];
+        i += 1;
+    }
+    st.bytes[addr] += len;
+    st.delivered += 1;
+    output(0);
+    output(addr);
+    output(len);
+    output(sum);
+    return Ok(len);
+}
+
+fn s_frame(st: &mut Stations, addr: u32) -> Result<u32, Reject> {
+    if !st.connected[addr] {
+        return Err(Reject::NotConnected);
+    }
+    output(0);
+    output(addr);
+    output(st.expected[addr]);
+    return Ok(0);
+}
+
+fn u_frame(st: &mut Stations, addr: u32, ctrl: u32) -> Result<u32, Reject> {
+    let u = ctrl & 0xEF;
+    if u == 0x2F {
+        st.connected[addr] = true;
+        st.expected[addr] = 0;
+        st.bytes[addr] = 0;
+        output(0);
+        output(addr);
+        return Ok(0);
+    }
+    if u == 0x43 {
+        if !st.connected[addr] {
+            return Err(Reject::NotConnected);
+        }
+        st.connected[addr] = false;
+        output(0);
+        output(addr);
+        output(st.bytes[addr]);
+        return Ok(0);
+    }
+    return Err(Reject::BadCommand);
+}
+
+// Check one complete frame of `n` content bytes and act on it.
+fn frame(st: &mut Stations, buf: &[u32], n: u32, bad_escape: bool) -> Result<u32, Reject> {
+    if bad_escape {
+        return Err(Reject::BadEscape);
+    }
+    if n > 32 {
+        return Err(Reject::TooLong);
+    }
+    if n < 4 {
+        return Err(Reject::TooShort);
+    }
+    let crc = crc16(buf, n - 2);
+    let fcs = (buf[n - 2] << 8) | buf[n - 1];
+    if crc != fcs {
+        return Err(Reject::BadFcs(crc));
+    }
+    let addr = buf[0];
+    let ctrl = buf[1];
+    if addr >= 8 {
+        return Err(Reject::UnknownStation);
+    }
+    if (ctrl & 1) == 0 {
+        let len = i_frame(st, buf, n)?;
+        return Ok(len);
+    }
+    if n > 4 {
+        return Err(Reject::BadCommand);
+    }
+    if (ctrl & 3) == 1 {
+        let r = s_frame(st, addr)?;
+        return Ok(r);
+    }
+    let r = u_frame(st, addr, ctrl)?;
+    return Ok(r);
+}
+
+#[entry]
+fn main() {
+    let total = input_len();
+    var st = Stations {
+        connected: [false; 8],
+        expected: [0u32; 8],
+        bytes: [0u32; 8],
+        delivered: 0,
+    };
+    var buf = [0u32; 32];
+    var n = 0u32;
+    var escaped = false;
+    var started = false;
+    var i = 0u32;
+    while i < total {
+        let b = input(i);
+        i += 1;
+        if !started {
+            started = b == 0x7E;
+        } else if b == 0x7E {
+            if escaped || n > 0 {
+                match frame(&mut st, &buf, n, escaped) {
+                    Ok(_) => { }
+                    Err(r) => { report(r); }
+                }
+            }
+            n = 0;
+            escaped = false;
+        } else if escaped {
+            if n < 32 {
+                buf[n] = b ^ 0x20u32;
+            }
+            n += 1;
+            escaped = false;
+        } else if b == 0x7D {
+            escaped = true;
+        } else {
+            if n < 32 {
+                buf[n] = b;
+            }
+            n += 1;
+        }
+    }
+    output(st.delivered);
+    if escaped || n > 0 {
+        output(1);
+    } else {
+        output(0);
+    }
+    var a = 0u32;
+    while a < 8 {
+        if st.connected[a] {
+            output(a);
+            output(st.bytes[a]);
+        }
+        a += 1;
+    }
+}

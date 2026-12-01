@@ -1,0 +1,221 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Why decoding stopped early; the status is the number output.
+enum Stop { NoCode, OutOfBits }
+
+fn status(s: Stop) -> u32 {
+    var v = 0u32;
+    match s {
+        Stop::NoCode => { v = 2; }
+        Stop::OutOfBits => { v = 3; }
+    }
+    return v;
+}
+
+// The position in the bit stream.
+struct Reader { pos: u32, total: u32 }
+
+// Canonical codes (DEFLATE order) for `lens` (lengths up to 16; 0 = no code).
+fn canonical(lens: &[u32], codes: &mut [u32]) {
+    var count = [0u32; 17];
+    for l in lens {
+        if l > 0 { count[l] += 1; }
+    }
+    var next = [0u32; 17];
+    var code = 0u32;
+    for l in 1u32..17 {
+        code = (code + count[l - 1]) << 1;
+        next[l] = code;
+    }
+    for s in 0..lens.len() {
+        let l = lens[s];
+        if l > 0 {
+            codes[s] = next[l];
+            next[l] += 1;
+        } else {
+            codes[s] = 0;
+        }
+    }
+}
+
+fn read_bit(r: &mut Reader, data: &[u32]) -> Result<u32, Stop> {
+    if r.pos >= r.total { return Err(Stop::OutOfBits); }
+    let pos = r.pos;
+    let b = (data[pos / 8] >> (7 - pos % 8)) & 1;
+    r.pos = pos + 1;
+    return Ok(b);
+}
+
+// The symbol whose code is the `k` bits `c`, if any.
+fn symbol_of(lens: &[u32], codes: &[u32], c: u32, k: u32) -> Option<u32> {
+    for s in 0..lens.len() {
+        if lens[s] == k && codes[s] == c { return Some(s); }
+    }
+    return None;
+}
+
+// Whether a longer code starts with the `k` bits `c`.
+fn starts_code(lens: &[u32], codes: &[u32], c: u32, k: u32) -> bool {
+    for s in 0..lens.len() {
+        if lens[s] > k && (codes[s] >> (lens[s] - k)) == c { return true; }
+    }
+    return false;
+}
+
+fn decode(r: &mut Reader, data: &[u32], lens: &[u32], codes: &[u32]) -> Result<u32, Stop> {
+    var c = 0u32;
+    var k = 0u32;
+    loop {
+        let b = read_bit(r, data)?;
+        c = (c << 1) | b;
+        k += 1;
+        if let Some(s) = symbol_of(lens, codes, c, k) { return Ok(s); }
+        if !starts_code(lens, codes, c, k) { return Err(Stop::NoCode); }
+    }
+    return Err(Stop::NoCode);
+}
+
+// Huffman lengths from frequencies. Active nodes are kept in `w`/`id`; leaves have their symbol
+// as id, merged nodes 16, 17, ...; `parent` is indexed by id (99 = none).
+fn huffman_lengths(freq: &[u32], lens: &mut [u32]) {
+    var w = [0u32; 32];
+    var id = [0u32; 32];
+    var parent = [99u32; 32];
+    var m = 0u32;
+    for s in 0..freq.len() {
+        lens[s] = 0;
+        if freq[s] > 0 {
+            w[m] = freq[s];
+            id[m] = s;
+            m += 1;
+        }
+    }
+    if m == 0 { return; }
+    if m == 1 {
+        lens[id[0]] = 1;
+        return;
+    }
+    var next_id = 16u32;
+    while m > 1 {
+        var merged = 0u32;
+        var picks = 0u32;
+        while picks < 2 {
+            var best = 0u32;
+            for j in 1..m {
+                if w[j] < w[best] || (w[j] == w[best] && id[j] < id[best]) { best = j; }
+            }
+            merged += w[best];
+            parent[id[best]] = next_id;
+            // Remove it: move the last active node into its place.
+            w[best] = w[m - 1];
+            id[best] = id[m - 1];
+            m -= 1;
+            picks += 1;
+        }
+        w[m] = merged;
+        id[m] = next_id;
+        m += 1;
+        next_id += 1;
+    }
+    for s in 0..freq.len() {
+        if freq[s] > 0 {
+            var depth = 0u32;
+            var v = s;
+            while parent[v] != 99 {
+                v = parent[v];
+                depth += 1;
+            }
+            lens[s] = depth;
+        }
+    }
+}
+
+struct Writer { used: u32 }
+
+fn write_code(wr: &mut Writer, bytes: &mut [u32], code: u32, len: u32) {
+    var j = len;
+    while j > 0 {
+        j -= 1;
+        let used = wr.used;
+        if used % 8 == 0 { bytes[used / 8] = 0; }
+        if ((code >> j) & 1) == 1 {
+            bytes[used / 8] = bytes[used / 8] | (1u32 << (7 - used % 8));
+        }
+        wr.used = used + 1;
+    }
+}
+
+// Decodes `count` symbols into `out`, writing each one; gives back how many bits were read.
+fn decode_all(data: &[u32], lens: &[u32], codes: &[u32], count: u32, out: &mut [u32]) -> Result<u32, Stop> {
+    var r = Reader { pos: 0, total: data.len() * 8 };
+    for i in 0..count {
+        let s = decode(&mut r, data, lens, codes)?;
+        output(s);
+        out[i] = s;
+    }
+    return Ok(r.pos);
+}
+
+#[entry]
+fn main() {
+    let n = input(0);
+    var lens = [0u32; 16];
+    for s in 0..n { lens[s] = input(1 + s); }
+    let count = input(1 + n);
+    let start = 2 + n;
+    let nbytes = input_len() - start;
+    var data = [0u32; 40];
+    for i in 0..nbytes { data[i] = input(start + i); }
+
+    var kraft = 0u32;
+    for s in 0..n {
+        if lens[s] > 0 { kraft += 1u32 << (7 - lens[s]); }
+    }
+    if kraft > 128 {
+        output(1);
+        return;
+    }
+    if kraft == 0 && count > 0 {
+        output(4);
+        return;
+    }
+
+    var codes = [0u32; 16];
+    canonical(&lens[0..n], &mut codes[0..n]);
+    var decoded = [0u32; 40];
+    var used = 0u32;
+    match decode_all(&data[0..nbytes], &lens[0..n], &codes[0..n], count, &mut decoded) {
+        Ok(p) => { used = p; }
+        Err(e) => {
+            output(status(e));
+            return;
+        }
+    }
+    output(0);
+    output(nbytes * 8 - used);
+
+    var freq = [0u32; 16];
+    for i in 0..count { freq[decoded[i]] += 1; }
+    var fresh = [0u32; 16];
+    huffman_lengths(&freq[0..n], &mut fresh[0..n]);
+    var total = 0u32;
+    for s in 0..n {
+        output(fresh[s]);
+        total += freq[s] * fresh[s];
+    }
+    output(total);
+
+    var fresh_codes = [0u32; 16];
+    canonical(&fresh[0..n], &mut fresh_codes[0..n]);
+    var bytes = [0u32; 64];
+    var wr = Writer { used: 0 };
+    for i in 0..count {
+        let s = decoded[i];
+        write_code(&mut wr, &mut bytes, fresh_codes[s], fresh[s]);
+    }
+    let nout = (wr.used + 7) / 8;
+    for i in 0..nout { output(bytes[i]); }
+    output(nout);
+}

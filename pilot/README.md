@@ -68,13 +68,45 @@ or forbids a library shortcut ("write it yourself; do not use a library function
 the grader cannot check it: such requirements are reviewed by hand, the same way in every
 language.
 
-Only `rotate` forbids the heap, and its text starts the program with `#![cap(no_heap)]`. Every
+Among tasks 1–20 only `rotate` forbids the heap (stage 1 adds `arena` and `slru`), and its text starts the program with `#![cap(no_heap)]`. Every
 pilot failure so far came from a `#[cap(no_heap)]` `main` calling externs declared without the
 attribute; `bench::check_text` fails a text that forbids the heap without such externs.
 
 The 10 hidden tasks are kept out of this repository. They are `bench::Task` values defined in
 another crate and made known to the graders with `bench::register`; after that, `cases`,
 `expected`, `grade_lang` and `prompt` work for them by name.
+
+### Stage-1 tasks (ADR-0004 graduation criterion 4)
+
+The stage-0 run hit a ceiling (`bench/results/2026-12-01/`: every language at about 100% on
+tasks of 10–70 lines). ADR-0004 criterion 4 asks for at least 10 more tasks of 150 lines or more
+that separate the languages. These are defined in `interp/src/stage1/` (one module per task; the
+list is `bench::STAGE1`), with texts in `tasks/` and references in `reference/` as above. The
+same host, graders, `pilot` commands and protocol apply. They are authored and checked, **not yet
+run**: when to run them is a separate decision.
+
+| Task | What it exercises | Onuri (A) | Rust | Python | TS |
+|---|---|---|---|---|---|
+| `stackvm` | an interpreter loop: 31 opcodes, 11 error codes in a fixed check order, step limit | 229 | 210 | 150 | 153 |
+| `huffman` | bit-level: canonical Huffman decoding, then building and applying a new code | 195 | 188 | 127 | 143 |
+| `conntrack` | a protocol state machine over 8 connections: opens, sends and closes checked in order | 173 | 188 | 100 | 118 |
+| `arena` | a fixed-capacity allocator with generational handles; no heap | 246 | 216 | 142 | 180 |
+| `calc` | a parser: precedence, error positions, grammar check before evaluation | 194 | 232 | 140 | 175 |
+| `hdlc` | framing: byte stuffing, CRC-16, sequence numbers, per-station state | 204 | 192 | 102 | 112 |
+| `ledger` | error propagation: nested transactions with a bounded undo log | 200 | 218 | 142 | 155 |
+| `slru` | resource lifetimes: a segmented LRU cache of open files, close order checked; no heap | 205 | 171 | 89 | 105 |
+| `bitpack` | bit-level: schema-driven fields, sign extension, width 32, two bit orders | 156 | 178 | 79 | 106 |
+| `asm` | a two-pass assembler: labels, forward references, bit fields, per-line errors | 216 | 187 | 112 | 139 |
+
+Counts are the references' non-blank, non-comment lines. The 150-line rule is applied to the
+Onuri and Rust references (`interp/tests/stage1.rs` checks it); written naturally, the Python and
+TypeScript references are shorter. Every reference passes every case in its language; each task
+has 17–35 cases (2 visible, hand-written edge cases for every rule and error code, 8 seeded) and
+at least 3 mutations of the Onuri reference that the grader must reject. No task needs text
+(RFC-0006) or collections (RFC-0007); the Onuri references use only what is on `main`.
+
+All 10 are public. Hidden tasks live in the private harness repository, whose README requires an
+ADR for changes; adding stage-1 hidden tasks is left to that decision.
 
 ## Protocol (per task, per candidate A, B, C, plus Rust as reference)
 

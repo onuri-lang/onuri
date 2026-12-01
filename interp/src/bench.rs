@@ -73,9 +73,9 @@ pub fn find(name: &str) -> Option<&'static Task> {
         .chain(crate::stage1::TASKS)
         .find(|t| t.name == name)
         .or_else(|| {
-        let r = REGISTERED.lock().unwrap();
-        r.iter().find(|t| t.name == name).copied()
-    })
+            let r = REGISTERED.lock().unwrap();
+            r.iter().find(|t| t.name == name).copied()
+        })
 }
 
 /// Visible cases, then (if `hidden`) the edge cases and 8 cases from a seed derived from `name`.

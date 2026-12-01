@@ -1,0 +1,228 @@
+#![cap(no_heap)]
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn file_open(id: u32) -> i32;  // gives a handle
+extern fn file_read(h: i32) -> u32;   // the file's value: id * 3 + 1
+extern fn file_close(h: i32);
+
+// A segment is a list of (id, handle) pairs, LRU first. Probation may briefly hold P + 1 files
+// while a demotion settles, so its arrays have room for 5.
+struct Cache {
+    p: u32,
+    q: u32,
+    prob_id: [u32; 5],
+    prob_h: [i32; 5],
+    prob_n: u32,
+    prot_id: [u32; 5],
+    prot_h: [i32; 5],
+    prot_n: u32,
+    evictions: u32,
+}
+
+fn find_probation(c: &Cache, id: u32) -> Option<u32> {
+    for i in 0u32..c.prob_n {
+        if c.prob_id[i] == id {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+fn find_protected(c: &Cache, id: u32) -> Option<u32> {
+    for i in 0u32..c.prot_n {
+        if c.prot_id[i] == id {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+// Removes entry `i` of probation, keeping the order of the others.
+fn remove_probation(c: &mut Cache, i: u32) {
+    var j = i;
+    while j + 1 < c.prob_n {
+        c.prob_id[j] = c.prob_id[j + 1];
+        c.prob_h[j] = c.prob_h[j + 1];
+        j += 1;
+    }
+    c.prob_n -= 1;
+}
+
+fn remove_protected(c: &mut Cache, i: u32) {
+    var j = i;
+    while j + 1 < c.prot_n {
+        c.prot_id[j] = c.prot_id[j + 1];
+        c.prot_h[j] = c.prot_h[j + 1];
+        j += 1;
+    }
+    c.prot_n -= 1;
+}
+
+fn push_probation(c: &mut Cache, id: u32, h: i32) {
+    c.prob_id[c.prob_n] = id;
+    c.prob_h[c.prob_n] = h;
+    c.prob_n += 1;
+}
+
+fn push_protected(c: &mut Cache, id: u32, h: i32) {
+    c.prot_id[c.prot_n] = id;
+    c.prot_h[c.prot_n] = h;
+    c.prot_n += 1;
+}
+
+// Closes the probation LRU file.
+fn evict(c: &mut Cache) {
+    let victim = 0u32; // LRU
+    file_close(c.prob_h[victim]);
+    remove_probation(c, victim);
+    c.evictions += 1;
+}
+
+// Moves the protected LRU file to the probation MRU end; gives the number of files evicted.
+fn demote(c: &mut Cache) -> u32 {
+    let id = c.prot_id[0];
+    let h = c.prot_h[0];
+    remove_protected(c, 0);
+    push_probation(c, id, h);
+    if c.prob_n > c.p {
+        evict(c);
+        return 1;
+    }
+    return 0;
+}
+
+// Moves probation entry `i` to the protected MRU end.
+fn promote(c: &mut Cache, i: u32) {
+    let id = c.prob_id[i];
+    let h = c.prob_h[i];
+    remove_probation(c, i);
+    if c.prot_n == c.q {
+        let _ = demote(c);
+    }
+    push_protected(c, id, h);
+}
+
+// Gets file `id`; gives its handle. Counts a hit (true) or a miss (false) in `hit`.
+fn get(c: &mut Cache, id: u32, hit: &mut bool) -> i32 {
+    if let Some(i) = find_protected(c, id) {
+        let h = c.prot_h[i];
+        remove_protected(c, i);
+        push_protected(c, id, h);
+        *hit = true;
+        return h;
+    }
+    if let Some(i) = find_probation(c, id) {
+        let h = c.prob_h[i];
+        promote(c, i);
+        *hit = true;
+        return h;
+    }
+    if c.prob_n == c.p {
+        evict(c);
+    }
+    let h = file_open(id);
+    push_probation(c, id, h);
+    *hit = false;
+    return h;
+}
+
+fn invalidate(c: &mut Cache, id: u32) -> bool {
+    if let Some(i) = find_probation(c, id) {
+        file_close(c.prob_h[i]);
+        remove_probation(c, i);
+        return true;
+    }
+    if let Some(i) = find_protected(c, id) {
+        file_close(c.prot_h[i]);
+        remove_protected(c, i);
+        return true;
+    }
+    return false;
+}
+
+fn close_all_of_probation(c: &mut Cache) -> u32 {
+    let n = c.prob_n;
+    for i in 0u32..n {
+        file_close(c.prob_h[i]);
+    }
+    c.prob_n = 0;
+    return n;
+}
+
+fn close_all_of_protected(c: &mut Cache) -> u32 {
+    let n = c.prot_n;
+    for i in 0u32..n {
+        file_close(c.prot_h[i]);
+    }
+    c.prot_n = 0;
+    return n;
+}
+
+fn flush(c: &mut Cache) -> u32 {
+    var n = 0u32;
+    n += close_all_of_probation(c);
+    n += close_all_of_protected(c);
+    return n;
+}
+
+#[entry]
+fn main() {
+    var c = Cache {
+        p: input(0),
+        q: input(1),
+        prob_id: [0u32; 5],
+        prob_h: [0i32; 5],
+        prob_n: 0,
+        prot_id: [0u32; 5],
+        prot_h: [0i32; 5],
+        prot_n: 0,
+        evictions: 0,
+    };
+    var hits = 0u32;
+    var misses = 0u32;
+    let n = input_len();
+    for k in 2u32..n {
+        let r = input(k);
+        if r < 100 {
+            var hit = false;
+            let h = get(&mut c, r, &mut hit);
+            if hit {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+            output(file_read(h));
+        } else if r < 200 {
+            if invalidate(&mut c, r - 100) {
+                output(1);
+            } else {
+                output(0);
+            }
+        } else if r == 200 {
+            output(flush(&mut c));
+        } else if r == 201 {
+            output(c.prob_n);
+            output(c.prot_n);
+        } else if r < 400 {
+            c.p = r - 300;
+            var evicted = 0u32;
+            while c.prob_n > c.p {
+                evict(&mut c);
+                evicted += 1;
+            }
+            output(evicted);
+        } else {
+            c.q = r - 400;
+            var evicted = 0u32;
+            while c.prot_n > c.q {
+                evicted += demote(&mut c);
+            }
+            output(evicted);
+        }
+    }
+    let _ = flush(&mut c);
+    output(hits);
+    output(misses);
+    output(c.evictions);
+}
