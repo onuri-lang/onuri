@@ -716,16 +716,22 @@ impl Parsed {
             all.extend(i.items.values().map(|x| x.decl.clone()));
             all.extend(i.support.iter().cloned());
             for s in &i.exports {
-                if m.table.values().any(|l| &l.ir == s) {
+                if let Some((n, l)) = m.table.iter().find(|(_, l)| &l.ir == s) {
+                    let what = if l.kind == Kind::Extern {
+                        "extern fn"
+                    } else {
+                        "item"
+                    };
                     return Err(derr(
                         "module",
-                        0,
+                        l.line,
                         &m.file,
                         format!(
-                            "symbol `{s}` is exported by `{d}` ({}) and also named here (RFC-0008 9.1)",
+                            "symbol `{s}` is exported by `{d}` ({}) and is also the name of the {what} `{n}` here (RFC-0008 9.1)",
                             i.file
                         ),
-                    ));
+                    )
+                    .with("other_file", i.file.clone()));
                 }
             }
         }
@@ -745,7 +751,9 @@ impl Parsed {
         let mut owners: BTreeMap<String, String> = BTreeMap::new();
         let mut entry: Option<&Module> = None;
         let mut irqs: BTreeMap<u32, &Module> = BTreeMap::new();
-        let mut exports: BTreeMap<String, &Module> = BTreeMap::new();
+        let mut exports: BTreeMap<String, (&Module, usize)> = BTreeMap::new();
+        // IR symbols of functions and globals that are not exports: (file, line, kind).
+        let mut symbols: BTreeMap<String, (&Module, usize, &str)> = BTreeMap::new();
         let mut externs: BTreeMap<String, (Item, &Module)> = BTreeMap::new();
         let mut all = Vec::new();
         for (name, items) in &resolved {
@@ -783,7 +791,7 @@ impl Parsed {
                         ));
                     }
                     if let Some(s) = &a.export
-                        && let Some(prev) = exports.insert(s.clone(), m)
+                        && let Some((prev, prev_line)) = exports.insert(s.clone(), (m, f.line))
                     {
                         return Err(derr(
                             "module",
@@ -794,24 +802,37 @@ impl Parsed {
                                 prev.file, m.file
                             ),
                         )
-                        .with("other_file", prev.file.clone()));
+                        .with("other_file", prev.file.clone())
+                        .with("other_line", prev_line.to_string()));
+                    }
+                    if a.export.is_none() {
+                        symbols.insert(f.name.clone(), (m, f.line, "fn"));
                     }
                 }
+                if let Item::Global { name, line, .. } = it {
+                    symbols.insert(name.clone(), (m, *line, "global"));
+                }
                 if let Item::Extern { name: e, line, .. } = it {
-                    let key = zero_lines(it);
                     match externs.get(e) {
-                        Some((prev, pm)) if *prev != key => {
-                            return Err(derr(
-                                "module",
-                                *line,
-                                &m.file,
-                                format!("`extern fn {e}` is declared differently in {} and {}: every declaration of an extern has the same signature and capabilities (RFC-0008 4.3)", pm.file, m.file),
-                            )
-                            .with("other_file", pm.file.clone()));
-                        }
-                        Some(_) => continue,
+                        Some((prev, pm)) => match extern_mismatch(prev, pm, it, m) {
+                            Some((why, fix)) => {
+                                return Err(derr(
+                                    "module",
+                                    *line,
+                                    &m.file,
+                                    format!(
+                                        "`extern fn {e}` is declared differently in {} and {}: {why}. An extern is one program-wide symbol, so every declaration has the same parameter types, return type and capabilities (RFC-0008 4.3)",
+                                        pm.file, m.file
+                                    ),
+                                )
+                                .with("other_file", pm.file.clone())
+                                .with("other_line", extern_line(prev).to_string())
+                                .with("fix", fix));
+                            }
+                            None => continue,
+                        },
                         None => {
-                            externs.insert(e.clone(), (key, m));
+                            externs.insert(e.clone(), (it.clone(), m));
                         }
                     }
                 }
@@ -820,26 +841,49 @@ impl Parsed {
                 }
             }
         }
-        // An exported symbol collides with no other IR-level name (section 9.1).
-        for (s, m) in &exports {
-            let fn_name_clash = resolved.values().any(|items| {
-                let mut flat = Vec::new();
-                flat_items(items, &mut flat);
-                flat.iter().any(|it| match it {
-                    Item::Fn(f) => f.attrs.export.as_deref() != Some(s) && &f.name == s,
-                    Item::Global { name, .. } => name == s,
-                    _ => false,
-                })
-            });
-            if externs.contains_key(s) || fn_name_clash {
+        // An extern names a program-wide symbol, and the root's items keep their names in IR
+        // (RFC-0008 4.2, 4.3): a root `fn input_len` and an `extern fn input_len` elsewhere
+        // would be one symbol.
+        for (e, (decl, em)) in &externs {
+            if let Some((m, line, kind)) = symbols.get(e) {
                 return Err(derr(
                     "module",
-                    0,
+                    extern_line(decl),
+                    &em.file,
+                    format!(
+                        "`extern fn {e}` in {} and `{kind} {e}` in {} (line {line}) are one symbol: externs are not namespaced and items of the root module keep their names (RFC-0008 4.2, 4.3)",
+                        em.file, m.file
+                    ),
+                )
+                .with("other_file", m.file.clone())
+                .with("other_line", line.to_string())
+                .with("fix", format!("rename `{e}` in {}", m.file)));
+            }
+        }
+        // An exported symbol collides with no other IR-level name (section 9.1).
+        for (s, (m, line)) in &exports {
+            let other = if let Some((decl, em)) = externs.get(s) {
+                Some((
+                    format!("`extern fn {s}`"),
+                    em.file.clone(),
+                    extern_line(decl),
+                ))
+            } else {
+                symbols
+                    .get(s)
+                    .map(|(om, l, kind)| (format!("`{kind} {s}`"), om.file.clone(), *l))
+            };
+            if let Some((what, file, l)) = other {
+                return Err(derr(
+                    "module",
+                    *line,
                     &m.file,
                     format!(
-                        "exported symbol `{s}` collides with another item or extern of the program (RFC-0008 9.1)"
+                        "exported symbol `{s}` collides with {what} in {file} (line {l}): an exported symbol is no other item's or extern's name (RFC-0008 9.1)"
                     ),
-                ));
+                )
+                .with("other_file", file)
+                .with("other_line", l.to_string()));
             }
         }
         for m in self.modules.values() {
@@ -875,6 +919,158 @@ impl Parsed {
             owners,
         })
     }
+}
+
+fn extern_line(it: &Item) -> usize {
+    match it {
+        Item::Extern { line, .. } => *line,
+        _ => 0,
+    }
+}
+
+/// How two declarations of one extern differ, and how to fix it; `None` when they agree.
+/// Parameter names do not matter. The capability does: the program has one IR declaration
+/// per extern and the capability checker reads `no_heap` from it, so a declaration that is
+/// `no_heap` only because of its file's `#![cap(no_heap)]` still differs from one that is not.
+fn extern_mismatch(a: &Item, am: &Module, b: &Item, bm: &Module) -> Option<(String, String)> {
+    let (
+        Item::Extern {
+            name,
+            params: pa,
+            ret: ra,
+            attrs: aa,
+            must_use: ua,
+            ..
+        },
+        Item::Extern {
+            params: pb,
+            ret: rb,
+            attrs: ab,
+            must_use: ub,
+            ..
+        },
+    ) = (a, b)
+    else {
+        return None;
+    };
+    let sig = |ps: &[parse::Param], r: &TyExpr| {
+        let ps: Vec<String> = ps
+            .iter()
+            .map(|p| {
+                let mode = match p.mode {
+                    parse::Mode::Let => "",
+                    parse::Mode::Inout => "inout ",
+                    parse::Mode::Sink => "sink ",
+                };
+                format!("{mode}{}", ty_src(&p.ty))
+            })
+            .collect();
+        match r {
+            TyExpr::Unit => format!("({})", ps.join(", ")),
+            r => format!("({}) -> {}", ps.join(", "), ty_src(r)),
+        }
+    };
+    let (sa, sb) = (sig(pa, ra), sig(pb, rb));
+    if sa != sb {
+        return Some((
+            format!("`{sa}` in {}, `{sb}` in {}", am.file, bm.file),
+            format!("declare `extern fn {name}{sa};` in {} as well", bm.file),
+        ));
+    }
+    if aa.is_no_heap() != ab.is_no_heap() {
+        let (yes, no) = if aa.is_no_heap() { (am, bm) } else { (bm, am) };
+        let how = if yes.f.no_heap {
+            "because its file starts with `#![cap(no_heap)]`"
+        } else {
+            "by `#[cap(no_heap)]`"
+        };
+        return Some((
+            format!(
+                "it is `no_heap` in {} ({how}) and not in {}",
+                yes.file, no.file
+            ),
+            format!(
+                "write `#[cap(no_heap)]` on the declaration in {} if the host function never allocates; otherwise call it only from files without `no_heap`",
+                no.file
+            ),
+        ));
+    }
+    if ua != ub {
+        let (yes, no) = if *ua { (am, bm) } else { (bm, am) };
+        return Some((
+            format!("it is `#[must_use]` in {} and not in {}", yes.file, no.file),
+            format!(
+                "write `#[must_use]` on the declaration in {} as well",
+                no.file
+            ),
+        ));
+    }
+    if aa != ab {
+        return Some((
+            "their capabilities differ".to_string(),
+            format!("write the same `#[cap(..)]` attributes on every declaration of `{name}`"),
+        ));
+    }
+    None
+}
+
+/// A type as written in source: IR names of other modules read as paths (`pkg::a::S`).
+fn ty_src(t: &TyExpr) -> String {
+    match t {
+        TyExpr::Named(n) => src_names(n),
+        TyExpr::Generic(g, t) => format!("{g}<{}>", ty_src(t)),
+        TyExpr::Array(t, n) => format!("[{}; {n}]", ty_src(t)),
+        TyExpr::Slice(t) => format!("[{}]", ty_src(t)),
+        TyExpr::Ref(m, t) => format!("&{}{}", if *m { "mut " } else { "" }, ty_src(t)),
+        TyExpr::Ptr(s, t) => {
+            let s = match s {
+                ir::Space::Private => "",
+                ir::Space::Shared => "shared ",
+                ir::Space::Global => "global ",
+                ir::Space::Host => "host ",
+            };
+            format!("*{s}{}", ty_src(t))
+        }
+        TyExpr::Result(a, b) => format!("Result<{}, {}>", ty_src(a), ty_src(b)),
+        TyExpr::Unit => "()".to_string(),
+    }
+}
+
+/// Rewrites IR names of module items in a message to source paths: `pkg.a.S` and `@pkg.a.f`
+/// read `pkg::a::S` and `pkg::a::f`.
+pub fn src_names(msg: &str) -> String {
+    let b = msg.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let ident_start = |i: usize| {
+        b.get(i)
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    };
+    let mut out = String::with_capacity(msg.len());
+    let mut i = 0;
+    while i < b.len() {
+        let starts =
+            msg[i..].starts_with("pkg.") && (i == 0 || !ident(b[i - 1])) && ident_start(i + 4);
+        if !starts {
+            let c = msg[i..].chars().next().expect("in bounds");
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        if out.ends_with('@') {
+            out.pop();
+        }
+        out.push_str("pkg");
+        i += 3;
+        while i < b.len() && b[i] == b'.' && ident_start(i + 1) {
+            out.push_str("::");
+            i += 1;
+            while i < b.len() && ident(b[i]) {
+                out.push(b[i] as char);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 fn has_entry(items: &[Item]) -> bool {

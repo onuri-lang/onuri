@@ -250,7 +250,7 @@ Implemented in `interp/src/front/modules.rs` (spec: syntax-v0 section 3, "Packag
 |---|---|
 | 4.1 no module initializers | Holds: a module is items only; globals keep literal initializers. |
 | 4.2 erased before IR | Done. Items of the root `pkg` keep their names, every other module's items become `pkg.a.b.name` (types too, so drop glue is `@drop.pkg.a.T`), and exports are `sym`. Backends are unchanged except for the export symbol table. |
-| 4.3 externs | Done: never namespaced, never `pub` or imported (each calling file declares its own), and two declarations that differ are an error naming both files. |
+| 4.3 externs | Done: never namespaced, never `pub` or imported (each calling file declares its own), and two declarations that differ are an error naming both files and the part that differs. Parameter names are not compared. Capabilities are, including one inherited from a file's `#![cap(no_heap)]`: an extern is one IR declaration whose `no_heap` the IR checker reads for every caller, so silently merging a `no_heap` and a plain declaration would either let `no_heap` code call an allocating host function or reject `no_heap` callers. The error says where the capability comes from and that `#[cap(no_heap)]` on the other declaration fixes it. An extern may not share its name with an item of the root module (whose IR names are unmangled) or an export. |
 | 4.4 program-wide uniqueness | Done for `#[entry]`, `interrupt(N)` handlers and exported symbols. `event(name)` handlers are not in the v0 frontend. |
 | 4.5 deterministic order | Done: files sorted by path, modules lowered in path order, items in declaration order. |
 | 4.6 no build-time execution | Holds: the build only reads `.onu` files under the package directory. |

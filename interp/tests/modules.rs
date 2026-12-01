@@ -736,3 +736,97 @@ fn no_false_import_cycles() {
     ]);
     assert!(d.msg.contains("import cycle"), "{}", d.to_json());
 }
+
+/// Review of #75: two declarations of one extern agree on parameter types, return type and
+/// capabilities; parameter names do not matter, and a capability that comes from the file's
+/// `#![cap(no_heap)]` is reported as such, with the fix.
+#[test]
+fn extern_declarations_compare_types_and_capabilities() {
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nextern fn output(v: u32);\n#[entry]\nfn main() { f(); output(1); }",
+        ),
+        (
+            "a.onu",
+            "extern fn output(x: u32);\npub fn f() { output(2); }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(p.module.externs.len(), 1);
+    // The type difference reads as source types.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nextern fn output(v: u32);\n#[entry]\nfn main() { f(); output(1); }",
+        ),
+        ("a.onu", "extern fn output(v: *shared u32);\npub fn f() {}"),
+    ]);
+    assert!(
+        d.msg.contains("`(u32)`") && d.msg.contains("`(*shared u32)`"),
+        "{}",
+        d.msg
+    );
+    // Identical text, but one file is `#![cap(no_heap)]`: the message says why.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nextern fn output(v: u32);\n#[entry]\nfn main() { f(); output(1); }",
+        ),
+        (
+            "a.onu",
+            "#![cap(no_heap)]\nextern fn output(v: u32);\npub fn f() { output(2); }",
+        ),
+    ]);
+    assert!(d.msg.contains("`no_heap` in a.onu"), "{}", d.msg);
+    assert!(d.msg.contains("#![cap(no_heap)]"), "{}", d.msg);
+    assert!(field(&d, "fix").contains("`#[cap(no_heap)]` on the declaration in main.onu"));
+    // ... and that fix works.
+    pkg(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\n#[cap(no_heap)]\nextern fn output(v: u32);\n#[entry]\nfn main() { f(); output(1); }",
+        ),
+        (
+            "a.onu",
+            "#![cap(no_heap)]\nextern fn output(v: u32);\npub fn f() { output(2); }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+/// Review of #75: a root item keeps its name in IR and an extern is not namespaced, so a root
+/// `fn input_len` and another module's `extern fn input_len` are one symbol: a module error
+/// naming both files, not a link error without one.
+#[test]
+fn extern_and_root_item_of_one_name() {
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::io::len;\nfn input_len() -> u32 { return 0; }\n#[entry]\nfn main() -> u32 { return len() + input_len(); }",
+        ),
+        (
+            "io.onu",
+            "extern fn input_len() -> u32;\npub fn len() -> u32 { return input_len(); }",
+        ),
+    ]);
+    assert_eq!(d.kind, "module", "{}", d.to_json());
+    assert!(d.msg.contains("one symbol"), "{}", d.msg);
+    assert_eq!((field(&d, "file"), d.line), ("io.onu", 1));
+    assert_eq!(
+        (field(&d, "other_file"), field(&d, "other_line")),
+        ("main.onu", "2")
+    );
+    // A private item of another module is mangled and does not collide.
+    pkg(&[
+        (
+            "main.onu",
+            "use pkg::io::len;\nextern fn input_len() -> u32;\n#[entry]\nfn main() -> u32 { return len() + input_len(); }",
+        ),
+        (
+            "io.onu",
+            "fn input_len() -> u32 { return 0; }\npub fn len() -> u32 { return input_len(); }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
