@@ -141,3 +141,268 @@ fn native_server_needs_a_port() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(st.code(), Some(2));
 }
+
+// --- Async host.net (RFC-0003 section 6): the hand-written event loop of
+// litmus/server/l2-poll.oir on epoll, non-blocking sockets and a signalfd ---
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use onuri_interp::host::{AsyncNetHost, Scenario};
+use onuri_interp::ir::Module;
+use onuri_interp::parse::parse;
+
+const POLL: &str = include_str!("../../litmus/server/l2-poll.oir");
+
+fn poll(maxfd: u32, cap: u32, timeout: u64) -> Module {
+    let src = POLL
+        .replace("MAXFD", &maxfd.to_string())
+        .replace("CAP", &cap.to_string())
+        .replace("TIMEOUT", &timeout.to_string());
+    parse(&src).unwrap()
+}
+
+#[test]
+fn l2_poll_lowers() {
+    let elf = lower(&poll(64, 64, 400)).unwrap();
+    assert_eq!(&elf[..4], b"\x7fELF");
+}
+
+#[test]
+fn async_externs_with_wrong_signatures_are_rejected() {
+    let cases = [
+        "extern fn @net_wait(ptr<i32, private>, u32, u32) -> u32",
+        "extern fn @net_wait(ptr<u32, private>, u32, u64) -> u32",
+        "extern fn @net_try_recv(i32, ptr<u8, private>, u32) -> u32",
+        "extern fn @net_send(i32, ptr<u8, private>, i32) -> u32",
+        "extern fn @net_send(i32, ptr<u8, private>) -> u32",
+        "extern fn @clock_now_ms() -> u32",
+    ];
+    for decl in cases {
+        let src = format!("onuri.ir 0\n{decl}\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}");
+        let e = lower(&parse(&src).unwrap()).unwrap_err();
+        assert!(e.contains("has the wrong signature"), "{decl}: {e}");
+    }
+    let mixed = "onuri.ir 0
+extern fn @net_wait(ptr<i32, private>, u32, u64) -> u32
+extern fn @net_recv(i32, ptr<u8, private>, u32) -> u32
+entry
+fn @main() -> unit {
+^entry:
+    ret
+}";
+    let e = lower(&parse(mixed).unwrap()).unwrap_err();
+    assert!(e.contains("cannot be used with the async"), "{e}");
+}
+
+/// Real-time run of the L2 scenario at 1/5 scale in time (timeout 400 ms,
+/// shutdown 800 ms by SIGTERM) with 30 connections: every connection must see
+/// what it sees on the interpreter, and closes must come on time.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_server_l2_poll_matches_interpreter() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const TOL: u64 = 60;
+    let sc = Scenario::l2(21, 15, 5);
+    let m = poll(64, 64, sc.timeout_ms);
+
+    let mut vm = Machine::new(&m, AsyncNetHost::new(sc.clone())).unwrap();
+    vm.run_entry().unwrap();
+    vm.host.check().unwrap();
+    let interp: Vec<Vec<u8>> = vm.host.trace.iter().map(|t| t.sent.clone()).collect();
+
+    let path = std::env::temp_dir().join(format!("cg-x64-server-l2-{}", std::process::id()));
+    write_exe(&path, &lower(&m).unwrap());
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = spawn(
+        Command::new(&path)
+            .arg(port.to_string())
+            .stderr(Stdio::piped()),
+    );
+    let addr = format!("127.0.0.1:{port}");
+    // Connection 0 arrives at 0 ms and doubles as the probe for the listener.
+    let mut first = None;
+    for _ in 0..400 {
+        if let Ok(s) = TcpStream::connect(&addr) {
+            first = Some(s);
+            break;
+        }
+        assert!(server.try_wait().unwrap().is_none(), "server exited early");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let base = Instant::now();
+    let first = first.expect("server never listened");
+    let ms = move |t: Instant| t.duration_since(base).as_millis() as u64;
+    let sleep_until = move |at: u64| {
+        let now = ms(Instant::now());
+        if at > now {
+            std::thread::sleep(Duration::from_millis(at - now));
+        }
+    };
+    let clients: Vec<_> = sc
+        .conns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let (c, addr) = (c.clone(), addr.clone());
+            let s0 = if i == 0 { first.try_clone().ok() } else { None };
+            std::thread::spawn(move || {
+                sleep_until(c.arrive_ms);
+                let mut s = s0.unwrap_or_else(|| TcpStream::connect(&addr).unwrap());
+                let at = ms(Instant::now());
+                s.set_nodelay(true).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                for (t, bytes) in &c.chunks {
+                    sleep_until(at + t);
+                    // The server may already have closed (a reset); then the rest is moot.
+                    if s.write_all(bytes).is_err() {
+                        break;
+                    }
+                }
+                let mut got = Vec::new();
+                let mut b = [0u8; 512];
+                loop {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&b[..n]),
+                    }
+                }
+                (at, got, ms(Instant::now()))
+            })
+        })
+        .collect();
+    drop(first);
+    sleep_until(sc.shutdown_ms);
+    let shut = ms(Instant::now());
+    let st = Command::new("kill")
+        .args(["-TERM", &server.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let results: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+    let status = server.wait().unwrap();
+    let mut err = String::new();
+    server
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(status.success(), "server: {status}, stderr {err:?}");
+
+    let mut failures = Vec::new();
+    for (i, (at, got, closed)) in results.iter().enumerate() {
+        let c = &sc.conns[i];
+        // A line that completes within TOL of shutdown races the SIGTERM: either outcome,
+        // but never a partial line.
+        let done = c
+            .chunks
+            .last()
+            .filter(|(_, b)| b.ends_with(b"\n"))
+            .map(|(t, _)| c.arrive_ms + t);
+        if done.is_some_and(|d| d + TOL >= sc.shutdown_ms && d <= shut + TOL) {
+            let line: Vec<u8> = c.chunks.iter().flat_map(|(_, b)| b.clone()).collect();
+            if !got.is_empty() && got != &line {
+                failures.push(format!("connection {i}: partial echo {got:?}"));
+            }
+            continue;
+        }
+        if got != &interp[i] {
+            failures.push(format!(
+                "connection {i}: native {:?}, interpreter {:?}",
+                String::from_utf8_lossy(got),
+                String::from_utf8_lossy(&interp[i])
+            ));
+        }
+        if interp[i].is_empty() {
+            // The server's accept can precede the client's own timestamp a little.
+            let want = (at + sc.timeout_ms).min(shut);
+            if *closed + 20 < want || *closed > want + TOL {
+                failures.push(format!(
+                    "connection {i}: closed at {closed} ms, want {want} ms (accepted at {at})"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let echoed = results.iter().filter(|r| !r.1.is_empty()).count();
+    eprintln!(
+        "{} native connections match the interpreter ({echoed} echoed)",
+        results.len()
+    );
+}
+
+/// `net_send` on a closed connection is a protocol error: the process traps.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_send_on_a_closed_connection_traps() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let src = "onuri.ir 0
+extern fn @net_wait(ptr<i32, private>, u32, u64) -> u32
+extern fn @net_accept() -> i32
+extern fn @net_send(i32, ptr<u8, private>, u32) -> u32
+extern fn @net_close(i32) -> unit
+global @ready: [i32; 4] = 0
+global @buf: [u8; 4] = 7
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %four = const u32 4
+    %never = const u64 18446744073709551615
+    %rs = global.addr @ready
+    %r = elem.addr %rs, %z
+    %bs = global.addr @buf
+    %b = elem.addr %bs, %z
+    %n = call_extern @net_wait(%r, %four, %never)
+    %c = call_extern @net_accept()
+    call_extern @net_close(%c)
+    %s = call_extern @net_send(%c, %b, %four)
+    ret
+}";
+    let path = std::env::temp_dir().join(format!("cg-x64-send-closed-{}", std::process::id()));
+    write_exe(&path, &lower(&parse(src).unwrap()).unwrap());
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = spawn(
+        Command::new(&path)
+            .arg(port.to_string())
+            .stderr(Stdio::piped()),
+    );
+    let addr = format!("127.0.0.1:{port}");
+    let mut conn = None;
+    for _ in 0..400 {
+        if let Ok(s) = TcpStream::connect(&addr) {
+            conn = Some(s);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(conn.is_some(), "server never listened");
+    let status = server.wait().unwrap();
+    let mut err = String::new();
+    server
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(status.signal(), Some(4), "SIGILL expected: {status}");
+    assert!(err.contains("host.net protocol error"), "{err:?}");
+}

@@ -45,6 +45,30 @@
 //!   until the peer's end of stream, then `close`. Closing with unread input
 //!   would reset the connection and could destroy the response in flight.
 //!
+//! **Async host.net** (RFC-0003 section 6). A module that declares
+//! `@net_wait`, `@net_try_recv` or `@net_send` gets the async runtime instead,
+//! and may not declare the blocking `@net_recv`. At start it raises the soft
+//! RLIMIT_NOFILE to the hard limit (`setrlimit`), blocks SIGTERM and reads it
+//! through a signalfd, and puts the signalfd (id -2, level-triggered) and a
+//! non-blocking listener (id -1, edge-triggered) in one epoll set.
+//! - `@clock_now_ms() -> u64`: `clock_gettime(CLOCK_MONOTONIC)` in ms since
+//!   the process started.
+//! - `@net_wait(ready, cap, until_ms) -> u32`: one `epoll_wait` of up to
+//!   `min(cap, 64)` events with the timeout `until_ms - now` (0 if passed,
+//!   none if over `i32::MAX`), retried on EINTR; writes each event's id.
+//! - `@net_accept() -> i32`: `accept4(..., SOCK_NONBLOCK)` and adds the
+//!   connection to the epoll set (EPOLLIN, level-triggered, id = fd). -1 when
+//!   none is pending (EAGAIN, or out of fds), -2 after a shutdown event or
+//!   when the listener is unusable.
+//! - `@net_try_recv(c, buf, cap) -> i32`: one `read`; EAGAIN is -1, a reset
+//!   is end of stream (0).
+//! - `@net_send(c, buf, len) -> u32`: `write` until all is sent or an error.
+//! - `@net_close(c)`: a plain `close` (a stalled peer must not hold the loop).
+//! - EBADF in `net_try_recv`, `net_send` or `net_close` (a handle that is not
+//!   open) and a failing `epoll_wait` (`cap` 0) are protocol errors: a
+//!   `trap: host.net protocol error ...` line on stderr, then the trap.
+//! - `@net_emit` is unchanged; counters (conn -1) go nowhere natively.
+//!
 //! **Heap.** `heap.alloc T` takes `max(8, size)` bytes rounded up to 8 behind
 //! a 16-byte header (a liveness tag and the size); `heap.free` pushes the
 //! block on a free list. Allocation takes the first free block that is big
@@ -82,25 +106,36 @@ const R9: Reg = Reg::R9;
 const R10: Reg = Reg::R10;
 
 /// Data segment: input count, pointer to argv[1], heap bump pointer, end of
-/// the bump chunk, free-list head, listening socket, the two constant parts
-/// of a `net_emit` message, then the IR globals.
+/// the bump chunk, free-list head, listening socket, epoll fd, shutdown flag,
+/// clock origin, signalfd, the two constant parts of a `net_emit` message,
+/// the trap messages, then the IR globals.
 const D_LEN: i32 = DATA_VADDR as i32;
 const D_ARGV: i32 = D_LEN + 8;
 const D_CUR: i32 = D_LEN + 16;
 const D_END: i32 = D_LEN + 24;
 const D_FREE: i32 = D_LEN + 32;
 const D_LISTEN: i32 = D_LEN + 40;
-const D_PRE: i32 = D_LEN + 48;
+const D_EPOLL: i32 = D_LEN + 48;
+const D_SHUT: i32 = D_LEN + 56;
+const D_T0: i32 = D_LEN + 64;
+const D_SIGFD: i32 = D_LEN + 72;
+const D_PRE: i32 = D_LEN + 80;
 const D_MID: i32 = D_PRE + EMIT_PRE.len() as i32;
 const D_OOM: i32 = D_MID + EMIT_MID.len() as i32;
 const D_BAD_FREE: i32 = D_OOM + OOM.len() as i32;
+const D_PROTO: i32 = D_BAD_FREE + BAD_FREE.len() as i32;
 const EMIT_PRE: &[u8] = b"HTTP/1.1 ";
 const EMIT_MID: &[u8] = b" \r\nConnection: close\r\n\r\n";
 /// Written to stderr before the heap traps.
 const OOM: &[u8] = b"trap: heap allocation failed\n";
 const BAD_FREE: &[u8] = b"trap: heap.free of a pointer not live from heap.alloc\n";
+/// Written to stderr before a host.net protocol error traps.
+const PROTO: &[u8] = b"trap: host.net protocol error (handle not open, or net_wait failed)\n";
 /// A live block's tag is its address XOR this; a freed block's tag is 0.
 const LIVE: i64 = 0x5A3C_96E1_0F4B_D287u64 as i64;
+const SOCK_NONBLOCK: i32 = 0x800;
+const EPOLLIN: i32 = 1;
+const EPOLLET: i32 = 1 << 31;
 /// Bytes the heap takes from `mmap` at a time (more for a bigger block).
 const CHUNK: i32 = 1 << 20;
 
@@ -239,6 +274,12 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
             pointee: Box::new(int(false, 8)),
             space: onuri_interp::ir::Space::Private,
         };
+        let u64t = int(false, 64);
+        let ready = Ty::Ptr {
+            volatile: false,
+            pointee: Box::new(i32t.clone()),
+            space: onuri_interp::ir::Space::Private,
+        };
         let want = match name {
             "input_len" => (vec![], u32t.clone()),
             "input" => (vec![u32t.clone()], u32t.clone()),
@@ -247,6 +288,10 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
             "net_recv" => (vec![i32t, buf, u32t.clone()], u32t),
             "net_emit" => (vec![i32t, u32t.clone(), u32t], Ty::Unit),
             "net_reject" | "net_close" => (vec![i32t], Ty::Unit),
+            "clock_now_ms" => (vec![], u64t.clone()),
+            "net_wait" => (vec![ready, u32t.clone(), u64t], u32t),
+            "net_try_recv" => (vec![i32t.clone(), buf, u32t], i32t),
+            "net_send" => (vec![i32t, buf, u32t.clone()], u32t),
             _ => {
                 return Err(format!(
                     "extern @{name} is not supported by the native runtime"
@@ -259,10 +304,23 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         let l = cg.a.label();
         cg.rt.insert(name.to_string(), l);
     }
+    let has = |n: &str| cg.rt.contains_key(n);
+    let async_net = has("net_wait") || has("net_try_recv") || has("net_send");
+    if async_net && has("net_recv") {
+        return Err(
+            "extern @net_recv (blocking) cannot be used with the async host.net externs".into(),
+        );
+    }
     // Internal routines; their names cannot clash with an accepted extern.
     let mut internal = vec!["heap.alloc", "heap.free", "heap.oom", "dec", "prepend"];
     if cg.rt.keys().any(|n| n.starts_with("net_")) {
         internal.push("net.init");
+    }
+    if async_net {
+        internal.push("net.async");
+    }
+    if has("clock_now_ms") || has("net_wait") {
+        internal.push("clock.raw");
     }
     for n in internal {
         if !cg.rt.contains_key(n) {
@@ -486,6 +544,7 @@ impl<'m> Cg<'m> {
         data.extend_from_slice(EMIT_MID);
         data.extend_from_slice(OOM);
         data.extend_from_slice(BAD_FREE);
+        data.extend_from_slice(PROTO);
         data.resize(data.len().div_ceil(8) * 8, 0);
         for g in &self.m.globals {
             let mut elems = Vec::new();
@@ -517,6 +576,10 @@ impl<'m> Cg<'m> {
         })?;
         self.st(abs(D_ARGV), RAX)?;
         self.alu_imm(AluOp::And, RSP, -16)?;
+        if let Some(&l) = self.rt.get("clock.raw") {
+            self.call(l)?;
+            self.st(abs(D_T0), RAX)?;
+        }
         if let Some(&l) = self.rt.get("net.init") {
             self.call(l)?;
         }
@@ -616,6 +679,9 @@ impl<'m> Cg<'m> {
         self.heap()?;
         if self.rt.contains_key("net.init") {
             self.net()?;
+        }
+        if self.rt.contains_key("clock.raw") {
+            self.clock()?;
         }
         Ok(())
     }
@@ -854,6 +920,44 @@ impl<'m> Cg<'m> {
         self.imm(RDX, 0)?;
         self.imm(R10, 8)?;
         self.sys(13)?; // rt_sigaction
+        let async_net = self.rt.contains_key("net.async");
+        if async_net {
+            // Raise the soft file limit to the hard one (RLIMIT_NOFILE = 7).
+            self.imm(RDI, 7)?;
+            self.mov(RSI, RSP)?;
+            self.sys(97)?; // getrlimit
+            self.ld(RAX, Mem::at(RSP, 8))?;
+            self.st(Mem::at(RSP, 0), RAX)?;
+            self.imm(RDI, 7)?;
+            self.mov(RSI, RSP)?;
+            self.sys(160)?; // setrlimit; a refusal keeps the old limit
+            // Shutdown is SIGTERM, read as an event: block it, take it through a signalfd.
+            put(self, 0, B64, 1 << 14)?;
+            self.imm(RDI, 0)?;
+            self.mov(RSI, RSP)?;
+            self.imm(RDX, 0)?;
+            self.imm(R10, 8)?;
+            self.sys(14)?; // rt_sigprocmask(SIG_BLOCK, {SIGTERM}, NULL, 8)
+            self.imm(RDI, -1)?;
+            self.mov(RSI, RSP)?;
+            self.imm(RDX, 8)?;
+            self.imm(R10, 0)?;
+            self.sys(289)?; // signalfd4(-1, {SIGTERM}, 8, 0)
+            self.test(RAX)?;
+            self.jcc(Cc::S, fail)?;
+            self.st(abs(D_SIGFD), RAX)?;
+            self.imm(RDI, 0)?;
+            self.sys(291)?; // epoll_create1(0)
+            self.test(RAX)?;
+            self.jcc(Cc::S, fail)?;
+            self.st(abs(D_EPOLL), RAX)?;
+            // The signalfd is never read, so shutdown stays ready (level-triggered).
+            self.ld(RDX, abs(D_SIGFD))?;
+            self.imm(R8, -2)?;
+            self.epoll_add(EPOLLIN)?;
+            self.test(RAX)?;
+            self.jcc(Cc::Ne, fail)?;
+        }
         // The port: argv[1], 1 to 5 decimal digits, at most 65535.
         let (no_arg, top, parsed) = (self.a.label(), self.a.label(), self.a.label());
         self.ld(RCX, abs(D_LEN))?;
@@ -915,9 +1019,16 @@ impl<'m> Cg<'m> {
         put(self, 8, B64, 0)?;
         put(self, 16, B32, 1)?; // the SO_REUSEADDR value
         self.imm(RDI, 2)?;
-        self.imm(RSI, 1)?;
+        self.imm(
+            RSI,
+            if async_net {
+                1 | SOCK_NONBLOCK as i64
+            } else {
+                1
+            },
+        )?;
         self.imm(RDX, 0)?;
-        self.sys(41)?; // socket(AF_INET, SOCK_STREAM, 0)
+        self.sys(41)?; // socket(AF_INET, SOCK_STREAM [| SOCK_NONBLOCK], 0)
         self.test(RAX)?;
         self.jcc(Cc::S, fail)?;
         self.st(abs(D_LISTEN), RAX)?;
@@ -937,15 +1048,27 @@ impl<'m> Cg<'m> {
         self.test(RAX)?;
         self.jcc(Cc::Ne, fail)?;
         self.ld(RDI, abs(D_LISTEN))?;
-        self.imm(RSI, 128)?;
+        self.imm(RSI, if async_net { 4096 } else { 128 })?;
         self.sys(50)?; // listen
         self.test(RAX)?;
         self.jcc(Cc::Ne, fail)?;
+        if async_net {
+            // Edge-triggered, as in the interpreter: `-1` is reported once per batch of new
+            // connections, so a program at its task limit is not woken for nothing.
+            self.ld(RDX, abs(D_LISTEN))?;
+            self.imm(R8, -1)?;
+            self.epoll_add(EPOLLIN | EPOLLET)?;
+            self.test(RAX)?;
+            self.jcc(Cc::Ne, fail)?;
+        }
         epilogue(self)?;
         self.bind(fail)?;
         self.exit(3)?;
 
-        if let Some(&l) = self.rt.get("net_accept") {
+        if async_net {
+            self.net_async()?;
+        }
+        if let Some(&l) = self.rt.get("net_accept").filter(|_| !async_net) {
             let (top, done) = (self.a.label(), self.a.label());
             self.bind(l)?;
             self.bind(top)?;
@@ -1040,7 +1163,7 @@ impl<'m> Cg<'m> {
             self.sys(48)?; // shutdown(fd, SHUT_RDWR)
             self.e(Inst::Ret)?;
         }
-        if let Some(&l) = self.rt.get("net_close") {
+        if let Some(&l) = self.rt.get("net_close").filter(|_| !async_net) {
             let top = self.a.label();
             self.bind(l)?;
             prologue(self, 512)?;
@@ -1064,6 +1187,325 @@ impl<'m> Cg<'m> {
             epilogue(self)?;
         }
         Ok(())
+    }
+
+    /// `epoll_ctl(epfd, EPOLL_CTL_ADD, RDX, &{events, data: R8})`, building the
+    /// 12-byte packed `epoll_event` in the 16 bytes at `[rsp]`.
+    fn epoll_add(&mut self, events: i32) -> R<()> {
+        self.e(Inst::MovImm {
+            w: B32,
+            dst: Rm::Mem(Mem::at(RSP, 0)),
+            imm: events,
+        })?;
+        self.st(Mem::at(RSP, 4), R8)?;
+        self.ld(RDI, abs(D_EPOLL))?;
+        self.imm(RSI, 1)?;
+        self.mov(R10, RSP)?;
+        self.sys(233)
+    }
+
+    /// `clock.raw` (CLOCK_MONOTONIC in ms) and `@clock_now_ms`.
+    fn clock(&mut self) -> R<()> {
+        if let Some(&l) = self.rt.get("clock.raw") {
+            // clock_gettime(CLOCK_MONOTONIC) in ms. Clobbers RCX, RDX, RSI, RDI, R8, R11.
+            self.bind(l)?;
+            self.alu_imm(AluOp::Sub, RSP, 16)?;
+            self.imm(RDI, 1)?;
+            self.mov(RSI, RSP)?;
+            self.sys(228)?;
+            self.ld(RAX, Mem::at(RSP, 0))?;
+            self.imm(RCX, 1000)?;
+            self.e(Inst::Imul {
+                w: B64,
+                dst: RAX,
+                src: Rm::Reg(RCX),
+            })?;
+            self.mov(RCX, RAX)?;
+            self.ld(RAX, Mem::at(RSP, 8))?;
+            self.imm(RDX, 0)?;
+            self.imm(R8, 1_000_000)?;
+            self.e(Inst::Unary {
+                op: UnOp::Div,
+                w: B64,
+                dst: Rm::Reg(R8),
+            })?;
+            self.alu(AluOp::Add, RAX, RCX)?;
+            self.alu_imm(AluOp::Add, RSP, 16)?;
+            self.e(Inst::Ret)?;
+        }
+        if let Some(&l) = self.rt.get("clock_now_ms") {
+            self.bind(l)?;
+            self.call(self.rt["clock.raw"])?;
+            self.e(Inst::AluLoad {
+                op: AluOp::Sub,
+                w: B64,
+                dst: RAX,
+                src: abs(D_T0),
+            })?;
+            self.e(Inst::Ret)?;
+        }
+        Ok(())
+    }
+
+    /// The async host.net externs (RFC-0003 section 6) on non-blocking sockets
+    /// and epoll; see the module comment.
+    fn net_async(&mut self) -> R<()> {
+        let prologue = |cg: &mut Self, frame: i32| -> R<()> {
+            cg.e(Inst::Push(RBP))?;
+            cg.mov(RBP, RSP)?;
+            cg.alu_imm(AluOp::Sub, RSP, frame)
+        };
+        let epilogue = |cg: &mut Self| -> R<()> {
+            cg.mov(RSP, RBP)?;
+            cg.e(Inst::Pop(RBP))?;
+            cg.e(Inst::Ret)
+        };
+        let arg = |i: i32| Mem::at(RBP, 16 + 8 * i);
+        let proto = self.a.label();
+
+        if let Some(&l) = self.rt.get("net_wait") {
+            // epoll_wait into a frame buffer of up to 64 events, then copy each
+            // event's data (the id) to ready[i]. A shutdown event sets D_SHUT.
+            const EV: i32 = -768;
+            let (top, zero, forever, wait, capped, store, done) = (
+                self.a.label(),
+                self.a.label(),
+                self.a.label(),
+                self.a.label(),
+                self.a.label(),
+                self.a.label(),
+                self.a.label(),
+            );
+            self.bind(l)?;
+            prologue(self, 768)?;
+            self.bind(top)?;
+            self.call(self.rt["clock.raw"])?;
+            self.e(Inst::AluLoad {
+                op: AluOp::Sub,
+                w: B64,
+                dst: RAX,
+                src: abs(D_T0),
+            })?;
+            self.ld(R10, arg(2))?;
+            self.alu(AluOp::Cmp, R10, RAX)?;
+            self.jcc(Cc::Be, zero)?;
+            self.alu(AluOp::Sub, R10, RAX)?;
+            self.imm(RAX, i32::MAX as i64)?;
+            self.alu(AluOp::Cmp, R10, RAX)?;
+            self.jcc(Cc::A, forever)?;
+            self.jmp(wait)?;
+            self.bind(zero)?;
+            self.imm(R10, 0)?;
+            self.jmp(wait)?;
+            self.bind(forever)?;
+            self.imm(R10, -1)?;
+            self.bind(wait)?;
+            // maxevents = min(cap, 64); cap 0 fails with EINVAL.
+            self.ld(RDX, arg(1))?;
+            self.imm(RAX, 64)?;
+            self.alu(AluOp::Cmp, RDX, RAX)?;
+            self.jcc(Cc::Be, capped)?;
+            self.mov(RDX, RAX)?;
+            self.bind(capped)?;
+            self.ld(RDI, abs(D_EPOLL))?;
+            self.e(Inst::Lea {
+                dst: RSI,
+                src: Mem::at(RBP, EV),
+            })?;
+            self.sys(232)?; // epoll_wait
+            self.alu_imm(AluOp::Cmp, RAX, -4)?;
+            self.jcc(Cc::E, top)?; // EINTR: wait again for the rest
+            self.test(RAX)?;
+            self.jcc(Cc::S, proto)?;
+            let top2 = self.a.label();
+            self.imm(RCX, 0)?;
+            self.ld(RDI, arg(0))?;
+            self.bind(top2)?;
+            self.alu(AluOp::Cmp, RCX, RAX)?;
+            self.jcc(Cc::Ae, done)?;
+            self.e(Inst::Lea {
+                dst: R8,
+                src: Mem {
+                    base: Some(RCX),
+                    index: Some((RCX, 2)),
+                    disp: 0,
+                },
+            })?;
+            self.e(Inst::Load {
+                w: B32,
+                dst: RDX,
+                src: Mem {
+                    base: Some(RBP),
+                    index: Some((R8, 4)),
+                    disp: EV + 4,
+                },
+            })?;
+            self.e(Inst::AluImm {
+                op: AluOp::Cmp,
+                w: B32,
+                dst: Rm::Reg(RDX),
+                imm: -2,
+            })?;
+            self.jcc(Cc::Ne, store)?;
+            self.e(Inst::MovImm {
+                w: B64,
+                dst: Rm::Mem(abs(D_SHUT)),
+                imm: 1,
+            })?;
+            self.bind(store)?;
+            self.e(Inst::Mov {
+                w: B32,
+                dst: Rm::Mem(Mem {
+                    base: Some(RDI),
+                    index: Some((RCX, 4)),
+                    disp: 0,
+                }),
+                src: RDX,
+            })?;
+            self.alu_imm(AluOp::Add, RCX, 1)?;
+            self.jmp(top2)?;
+            self.bind(done)?;
+            epilogue(self)?;
+        }
+        if let Some(&l) = self.rt.get("net_accept") {
+            let (top, got, none, never) = (
+                self.a.label(),
+                self.a.label(),
+                self.a.label(),
+                self.a.label(),
+            );
+            self.bind(l)?;
+            prologue(self, 32)?;
+            self.e(Inst::AluImm {
+                op: AluOp::Cmp,
+                w: B64,
+                dst: Rm::Mem(abs(D_SHUT)),
+                imm: 0,
+            })?;
+            self.jcc(Cc::Ne, never)?;
+            self.bind(top)?;
+            self.ld(RDI, abs(D_LISTEN))?;
+            self.imm(RSI, 0)?;
+            self.imm(RDX, 0)?;
+            self.imm(R10, SOCK_NONBLOCK as i64)?;
+            self.sys(288)?; // accept4(fd, NULL, NULL, SOCK_NONBLOCK)
+            self.test(RAX)?;
+            self.jcc(Cc::Ns, got)?;
+            self.alu_imm(AluOp::Cmp, RAX, -11)?;
+            self.jcc(Cc::E, none)?; // EAGAIN: none pending now
+            // That connection failed (accept(2)): try the next one.
+            for errno in [1, 4, 64, 71, 92, 95, 100, 101, 103, 112, 113] {
+                self.alu_imm(AluOp::Cmp, RAX, -errno)?;
+                self.jcc(Cc::E, top)?;
+            }
+            // ponytail: out of fds or memory reads as "none now"; the program
+            // retries on its next accept, so it spins until an fd frees.
+            for errno in [12, 23, 24, 105] {
+                self.alu_imm(AluOp::Cmp, RAX, -errno)?;
+                self.jcc(Cc::E, none)?;
+            }
+            self.jmp(never)?; // the listener is unusable
+            self.bind(got)?;
+            self.st(Mem::at(RBP, -8), RAX)?;
+            self.mov(RDX, RAX)?;
+            self.mov(R8, RAX)?;
+            // ponytail: a failed epoll_ctl is ignored; the connection then
+            // never reads as ready and ends at its deadline.
+            self.epoll_add(EPOLLIN)?;
+            self.ld(RAX, Mem::at(RBP, -8))?;
+            epilogue(self)?;
+            self.bind(none)?;
+            self.imm(RAX, -1)?;
+            epilogue(self)?;
+            self.bind(never)?;
+            self.imm(RAX, -2)?;
+            epilogue(self)?;
+        }
+        if let Some(&l) = self.rt.get("net_try_recv") {
+            let (top, done, eof) = (self.a.label(), self.a.label(), self.a.label());
+            self.bind(l)?;
+            prologue(self, 0)?;
+            self.bind(top)?;
+            self.ld(RDI, arg(0))?;
+            self.ld(RSI, arg(1))?;
+            self.ld(RDX, arg(2))?;
+            self.sys(0)?; // read
+            self.test(RAX)?;
+            self.jcc(Cc::Ns, done)?;
+            self.alu_imm(AluOp::Cmp, RAX, -4)?;
+            self.jcc(Cc::E, top)?;
+            self.alu_imm(AluOp::Cmp, RAX, -9)?;
+            self.jcc(Cc::E, proto)?; // EBADF: not open
+            self.alu_imm(AluOp::Cmp, RAX, -11)?;
+            self.jcc(Cc::Ne, eof)?; // a reset or other error ends the stream
+            self.imm(RAX, -1)?;
+            self.jmp(done)?;
+            self.bind(eof)?;
+            self.imm(RAX, 0)?;
+            self.bind(done)?;
+            epilogue(self)?;
+        }
+        if let Some(&l) = self.rt.get("net_send") {
+            // write until all `len` bytes are sent; the count sent is at [rbp - 8].
+            let (top, done) = (self.a.label(), self.a.label());
+            self.bind(l)?;
+            prologue(self, 16)?;
+            self.e(Inst::MovImm {
+                w: B64,
+                dst: Rm::Mem(Mem::at(RBP, -8)),
+                imm: 0,
+            })?;
+            self.bind(top)?;
+            self.ld(RDX, arg(2))?;
+            self.e(Inst::AluLoad {
+                op: AluOp::Sub,
+                w: B64,
+                dst: RDX,
+                src: Mem::at(RBP, -8),
+            })?;
+            self.jcc(Cc::E, done)?;
+            self.ld(RSI, arg(1))?;
+            self.e(Inst::AluLoad {
+                op: AluOp::Add,
+                w: B64,
+                dst: RSI,
+                src: Mem::at(RBP, -8),
+            })?;
+            self.ld(RDI, arg(0))?;
+            self.sys(1)?; // write
+            self.test(RAX)?;
+            let err = self.a.label();
+            self.jcc(Cc::Le, err)?;
+            self.e(Inst::Alu {
+                op: AluOp::Add,
+                w: B64,
+                dst: Rm::Mem(Mem::at(RBP, -8)),
+                src: RAX,
+            })?;
+            self.jmp(top)?;
+            self.bind(err)?;
+            self.alu_imm(AluOp::Cmp, RAX, -4)?;
+            self.jcc(Cc::E, top)?;
+            self.alu_imm(AluOp::Cmp, RAX, -9)?;
+            self.jcc(Cc::E, proto)?; // EBADF: not open
+            // ponytail: EAGAIN (a full socket buffer), EPIPE or a reset return
+            // the count sent so far; L2 lines always fit the buffer.
+            self.bind(done)?;
+            self.ld(RAX, Mem::at(RBP, -8))?;
+            epilogue(self)?;
+        }
+        if let Some(&l) = self.rt.get("net_close") {
+            // A plain close: a stalled peer must not hold the event loop, as a
+            // lingering close would. close also removes the fd from the epoll set.
+            self.bind(l)?;
+            self.ld(RDI, Mem::at(RSP, 8))?;
+            self.sys(3)?;
+            self.alu_imm(AluOp::Cmp, RAX, -9)?;
+            self.jcc(Cc::E, proto)?; // EBADF: closed twice, or never open
+            self.e(Inst::Ret)?;
+        }
+        self.bind(proto)?;
+        self.trap_with(D_PROTO, PROTO.len())
     }
 
     /// Infers the type of every value, rejecting unsupported instructions.
