@@ -1947,3 +1947,103 @@ fn eat(s: S) {}";
         1
     );
 }
+
+// `#![cap(no_heap)]` file/module attribute (spec/syntax-v0.md section 3).
+
+const CHECKSUM: &str = "
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+fn fletcher(d: [u8]) -> u32 {
+    var a = 0u32;
+    var b = 0u32;
+    var i = 0u32;
+    while i < d.len() {
+        a = (a + (d[i] as u32)) % 255;
+        b = (b + a) % 255;
+        i = i + 1;
+    }
+    return b * 256 + a;
+}
+#[cap(no_heap)] #[entry]
+fn main() {
+    var buf: [u8; 40] = [0u8; 40];
+    let n: u32 = input_len();
+    var i = 0u32;
+    while i < n { buf[i] = input(i) as u8; i = i + 1; }
+    output(fletcher(buf[0..n]));
+}";
+
+#[test]
+fn file_cap_no_heap_covers_fns_and_externs() {
+    check(&compile(&format!("#![cap(no_heap)]{CHECKSUM}")).unwrap()).unwrap();
+}
+
+#[test]
+fn missing_no_heap_names_the_fix() {
+    let errs = check(&compile(CHECKSUM).unwrap()).unwrap_err();
+    let d = errs
+        .iter()
+        .find(|d| d.msg.contains("calls extern `@input_len`"))
+        .expect("extern call rejected");
+    assert!(
+        d.msg.contains("mark `input_len` with `#[cap(no_heap)]` if the host does not allocate there, or write `#![cap(no_heap)]` for the whole file"),
+        "{}",
+        d.msg
+    );
+    assert_eq!(
+        d.extra,
+        vec![("cap", "no_heap".into()), ("fn", "@main".into())]
+    );
+    assert!(errs.iter().any(|d| {
+        d.msg.contains("calls `@fletcher`")
+            && d.msg
+                .contains("mark `fletcher` with `#[cap(no_heap)]` if it does not use the heap")
+    }));
+}
+
+#[test]
+fn module_cap_no_heap_stays_in_its_module() {
+    let src = |inner: &str| {
+        format!(
+            "extern fn tick();
+mod m {{ #![cap(no_heap)] extern fn wfi(); #[entry] fn main() {{ wfi(); {inner} }} }}"
+        )
+    };
+    let c = |s: &str| onuri_interp::front::compile_with(s, onuri_interp::front::Candidate::C);
+    check(&c(&src("")).unwrap()).unwrap();
+    // `tick` is outside the module, so it is not `no_heap`.
+    let errs = check(&c(&src("tick();")).unwrap()).unwrap_err();
+    assert!(errs[0].msg.contains("calls extern `@tick`"), "{errs:?}");
+}
+
+#[test]
+fn cap_no_heap_still_rejects_heap_use() {
+    // A file-level `no_heap` cannot hold an `rc` module.
+    let rc = "mod r { #![memory(rc)] class C { v: u32 } }";
+    assert!(
+        err_c(&format!("#![cap(no_heap)] {rc} #[entry] fn main() {{}}"))
+            .contains("cannot be inside a `#![cap(no_heap)]` module")
+    );
+    assert!(
+        err_c("mod r { #![memory(rc)] #![cap(no_heap)] }").contains("cannot be `#![cap(no_heap)]`")
+    );
+    assert!(err_c("#![memory(rc)] #[entry] fn main() {}").contains("file-level"));
+    assert!(err_c("#![cap(gpu)] #[entry] fn main() {}").contains("unknown module attribute"));
+    // A module-level `no_heap` fn calling a fn that allocates is rejected by the checker.
+    let src = "
+mod r { #![memory(rc)] class C { v: u32 } fn mk() -> u32 { let c = C { v: 1u32 }; return c.v; } }
+mod k { #![cap(no_heap)] #[entry] fn main() -> u32 { return mk(); } }";
+    let m = onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::C).unwrap();
+    let errs = check(&m).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.msg.contains("calls `@mk`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn attributes_on_a_mod_are_rejected_not_ignored() {
+    let e = compile_err("#[cap(no_heap)] mod k { fn a() {} } #[entry] fn main() {}");
+    assert!(e.contains("inside a module"), "{e}");
+}

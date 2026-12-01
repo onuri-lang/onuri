@@ -354,6 +354,24 @@ impl P {
         Ok(drop)
     }
 
+    /// Parses `#![memory(rc)]` / `#![cap(no_heap)]`; returns `(rc, no_heap)`.
+    fn inner_attrs(&mut self) -> R<(bool, bool)> {
+        let (mut rc, mut no_heap) = (false, false);
+        while self.eat("#![") {
+            let a = self.ident()?;
+            self.expect("(")?;
+            let v = self.ident()?;
+            self.expect(")")?;
+            self.expect("]")?;
+            match (a.as_str(), v.as_str()) {
+                ("memory", "rc") => rc = true,
+                ("cap", "no_heap") => no_heap = true,
+                _ => return Err(self.err(format!("unknown module attribute `{a}({v})`"))),
+            }
+        }
+        Ok((rc, no_heap))
+    }
+
     fn params(&mut self) -> R<Vec<Param>> {
         self.expect("(")?;
         let mut ps = Vec::new();
@@ -392,19 +410,16 @@ impl P {
         let drop = self.attrs(&mut attrs)?;
         let line = self.line();
         if self.eat_kw("mod") {
+            if attrs != Attrs::default() || drop.is_some() {
+                return Err(
+                    self.err("attributes go inside a module: write `mod m { #![cap(no_heap)] … }`")
+                );
+            }
             let name = self.ident()?;
             self.expect("{")?;
-            let mut rc = false;
-            if self.eat("#![") {
-                let a = self.ident()?;
-                self.expect("(")?;
-                let v = self.ident()?;
-                self.expect(")")?;
-                self.expect("]")?;
-                if a != "memory" || v != "rc" {
-                    return Err(self.err(format!("unknown module attribute `{a}({v})`")));
-                }
-                rc = true;
+            let (rc, no_heap) = self.inner_attrs()?;
+            if rc && no_heap {
+                return Err(self.err("a `#![memory(rc)]` module cannot be `#![cap(no_heap)]`"));
             }
             let mut items = Vec::new();
             while !self.eat("}") {
@@ -412,6 +427,9 @@ impl P {
                     return Err(self.err("unclosed `mod`"));
                 }
                 items.push(self.item()?);
+            }
+            if no_heap {
+                mark_no_heap(&mut items)?;
             }
             return Ok(Item::Mod {
                 name,
@@ -897,9 +915,38 @@ impl P {
 
 pub fn parse(toks: Vec<Token>) -> R<Vec<Item>> {
     let mut p = P { toks, pos: 0 };
+    let (rc, no_heap) = p.inner_attrs()?;
+    if rc {
+        return Err(p.err(
+            "file-level `#![memory(rc)]` is not supported by the v0 frontend; use `mod m { #![memory(rc)] … }`",
+        ));
+    }
     let mut items = Vec::new();
     while !matches!(p.peek(), Tok::Eof) {
         items.push(p.item()?);
     }
+    if no_heap {
+        mark_no_heap(&mut items)?;
+    }
     Ok(items)
+}
+
+/// `#![cap(no_heap)]`: every fn and extern declaration under it is `no_heap`. The programmer
+/// asserts this for the externs too.
+fn mark_no_heap(items: &mut [Item]) -> R<()> {
+    for i in items {
+        match i {
+            Item::Fn(FnDecl { attrs, .. }) | Item::Extern { attrs, .. } => attrs.no_heap = true,
+            Item::Mod { rc: true, line, .. } => {
+                return Err(Diag::new(
+                    "parse",
+                    *line,
+                    "a `#![memory(rc)]` module cannot be inside a `#![cap(no_heap)]` module",
+                ));
+            }
+            Item::Mod { items, .. } => mark_no_heap(items)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }

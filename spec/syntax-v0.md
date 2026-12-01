@@ -36,6 +36,7 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 ```
 
 - Attributes: `#[cap(no_heap)]`, `#[cap(gpu)]`, `#[entry]`, `#[handler(interrupt(N))]`, `#[handler(event(name))]`, `#[handler(kernel)]`, `#[bound(N)]` — same meaning as IR v0 attributes. File/module attributes: `#![panic(halt)]` / `#![panic(abort)]` (E9).
+- `#![cap(no_heap)]` at the start of the file, or right after `mod m {`, makes every `fn` **and every `extern fn`** in that file or module (nested modules included) `no_heap`. Writing it asserts that the host does not allocate in those externs; an extern is never `no_heap` without an attribute. It cannot apply to a `#![memory(rc)]` module (section 6). The v0 frontend accepts only `#![cap(no_heap)]` at file level (`#![memory(rc)]` stays inside `mod`).
 - `#[layout(c)]` / `#[layout(packed)]` on a struct fix its layout (E10, G5, N5).
 - `global var x: T = e;` is a mutable non-atomic global. Accessing it from both interrupt and main context outside `critical { }` is rejected (E8, same rule as IR v0).
 - `mod m { … }` is an inline module (one file still). Used by candidate C.
