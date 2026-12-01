@@ -9,7 +9,8 @@
 //! packed: `Ty::size` bytes, struct fields back to back, no padding.
 //!
 //! **Stack.** At start the program raises the soft RLIMIT_STACK to the hard
-//! limit, so the main stack can grow as far as the system allows. Frames and
+//! limit, as the interpreter (the oracle) has no stack limit. The stack can then
+//! grow up to the gap the kernel left below it at exec time. Frames and
 //! argument areas over a page are allocated with stack probes (one touch per
 //! page), so running out of stack always faults on the guard below the stack
 //! (SIGSEGV) instead of reaching past it into other memory.

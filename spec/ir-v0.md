@@ -144,6 +144,8 @@ The interpreter simulates each domain's environment through **hosts**. A host pr
 
 Every host records a **trace** (MMIO log, framebuffer log, socket log). Litmus tests compare traces against expected output.
 
+**Stack (native).** The interpreter has no stack limit. To stay close to it, cg-x64 programs raise their soft `RLIMIT_STACK` to the hard limit at start (`setrlimit`), as the async runtime does for `RLIMIT_NOFILE`, and allocate frames over one page with stack probes, so running out of stack always faults (SIGSEGV) instead of reaching other memory.
+
 The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`), bounds checks, max stack depth, and runtime-inserted steps (must be zero, E5/A6).
 
 ## 8. Verifier
