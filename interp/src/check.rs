@@ -17,6 +17,14 @@ fn cap_err(cap: &str, f: &Func, line: usize, msg: impl Into<String>) -> Diag {
         .with("fn", f.name.clone())
 }
 
+/// How to fix a call from a `no_heap` function to `c`, which lacks `no_heap`.
+fn fix(c: &str, when: &str) -> String {
+    let n = c.trim_start_matches('@');
+    format!(
+        "mark `{n}` with `#[cap(no_heap)]` if {when}, or write `#![cap(no_heap)]` for the whole file"
+    )
+}
+
 fn insts(f: &Func) -> impl Iterator<Item = &Inst> {
     f.blocks.iter().flat_map(|b| b.insts.iter())
 }
@@ -64,7 +72,10 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                             cap,
                             f,
                             i.line,
-                            format!("calls `{c}`, which is not `cap(no_heap)`"),
+                            format!(
+                                "calls `{c}`, which is not `cap(no_heap)`; {}",
+                                fix(c, "it does not use the heap")
+                            ),
                         )
                         .with("via", format!("{} -> {c}", f.name)),
                     ),
@@ -76,7 +87,10 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                         cap,
                         f,
                         i.line,
-                        format!("calls extern `{c}`, which is not `cap(no_heap)`"),
+                        format!(
+                            "calls extern `{c}`, which is not `cap(no_heap)`; {}",
+                            fix(c, "the host does not allocate there")
+                        ),
                     )),
                     _ => {}
                 },
