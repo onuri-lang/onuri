@@ -9,7 +9,7 @@
 
 use std::process::ExitCode;
 
-use onuri_interp::pilot::{Lang, TASKS, grade_lang, prompt};
+use onuri_interp::pilot::{Lang, TASKS, TASKS2, grade_lang, is_task, prompt};
 
 fn json_str(s: &str) -> String {
     let mut o = String::from("\"");
@@ -39,8 +39,12 @@ fn main() -> ExitCode {
     let Some(lang) = Lang::parse(lang) else {
         return usage();
     };
-    if !TASKS.contains(&task.as_str()) {
-        eprintln!("unknown task `{task}`; tasks: {}", TASKS.join(", "));
+    if !is_task(task) {
+        eprintln!(
+            "unknown task `{task}`; tasks: {}, {}",
+            TASKS.join(", "),
+            TASKS2.join(", ")
+        );
         return ExitCode::from(2);
     }
     match (cmd.as_str(), args.get(4)) {

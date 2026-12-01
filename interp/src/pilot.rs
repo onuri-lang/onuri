@@ -11,6 +11,14 @@ use crate::interp::Machine;
 
 pub const TASKS: [&str; 5] = ["ring", "checksum", "handles", "merge", "maxinc"];
 
+/// Pilot 2: tasks where the ownership models differ (returned and stored views, resources passed
+/// through several owners, aliasing parts of one array, shared state).
+pub const TASKS2: [&str; 5] = ["fields", "relay", "split", "budget", "cursor"];
+
+pub fn is_task(task: &str) -> bool {
+    TASKS.contains(&task) || TASKS2.contains(&task)
+}
+
 /// Number of visible examples per task (the first cases; they appear in the task text).
 const VISIBLE: usize = 2;
 
@@ -52,6 +60,11 @@ pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
         "handles" => vec![vec![1, 2, 3], vec![4]],
         "merge" => vec![vec![2, 1, 4, 3, 2, 3, 9], vec![0, 1, 5]],
         "maxinc" => vec![vec![3, 4, 9, 9, 2], vec![1, 0, 5]],
+        "fields" => vec![vec![1, 2, 0, 5, 6, 7, 1], vec![4, 0, 0, 9, 2]],
+        "relay" => vec![vec![5, 2, 7, 0], vec![1, 3]],
+        "split" => vec![vec![1, 2, 3, 10, 20, 30], vec![5, 6]],
+        "budget" => vec![vec![10, 0, 4, 1, 5, 2, 3, 0, 1], vec![0, 1, 0]],
+        "cursor" => vec![vec![2, 3, 4, 1, 5, 0, 3, 1, 1, 1], vec![1, 9]],
         _ => panic!("unknown task `{task}`"),
     };
     if !hidden {
@@ -73,9 +86,36 @@ pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
             ]
             .concat(),
         ],
-        _ => vec![
+        "maxinc" => vec![
             vec![1, 0, 0],
             vec![16, 3, 1, 3, 3, 0, 2, 3, 1, 1, 3, 0, 2, 2, 3, 1, 3, 20],
+        ],
+        "fields" => vec![
+            vec![0],
+            vec![0, 0, 0, 3],
+            vec![5, 0],
+            vec![5, 1],
+            [
+                (0..40).map(|i| if i % 7 == 6 { 0 } else { 255 }).collect(),
+                vec![5],
+            ]
+            .concat(),
+        ],
+        "relay" => vec![
+            vec![],
+            vec![3, 0],
+            (0..8).flat_map(|i| [90 + i, 10]).collect(),
+        ],
+        "split" => vec![vec![], vec![999; 32]],
+        "budget" => vec![
+            vec![5],
+            [vec![999], (0..20).flat_map(|i| [i % 3, 100 + i]).collect()].concat(),
+        ],
+        _ => vec![
+            vec![],
+            vec![0],
+            [vec![39], vec![999; 39]].concat(),
+            vec![0, 0, 1, 7, 0],
         ],
     });
     let mut rng = Lcg(0x5EED ^ task.len() as u64);
@@ -100,6 +140,38 @@ pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
                 a.sort();
                 b.sort();
                 [vec![na], a, vec![nb], b].concat()
+            }
+            "fields" => {
+                let len = rng.next(41);
+                let mut v: Vec<u32> = (0..len)
+                    .map(|_| if rng.next(4) == 0 { 0 } else { rng.next(256) })
+                    .collect();
+                // Mostly a field that exists (there are zeros + 1 fields).
+                let fields = v.iter().filter(|&&x| x == 0).count() as u32 + 1;
+                v.push(rng.next(fields + 1));
+                v
+            }
+            "relay" => (0..rng.next(9))
+                .flat_map(|_| [rng.next(100), rng.next(11)])
+                .collect(),
+            "split" => (0..2 * rng.next(17)).map(|_| rng.next(1000)).collect(),
+            "budget" => {
+                let mut v = vec![rng.next(1000)];
+                for _ in 0..rng.next(21) {
+                    v.extend([rng.next(3), rng.next(200)]);
+                }
+                v
+            }
+            "cursor" => {
+                let mut v = Vec::new();
+                loop {
+                    let n = rng.next(6);
+                    if v.len() + 1 + n as usize > 40 || rng.next(8) == 0 {
+                        break v;
+                    }
+                    v.push(n);
+                    v.extend((0..n).map(|_| rng.next(1000)));
+                }
             }
             _ => {
                 // Small values so ties at the maximum are common.
@@ -170,7 +242,74 @@ pub fn expected(task: &str, input: &[u32]) -> Vec<u32> {
             }
             a
         }
+        "fields" => {
+            let (k, rec) = input.split_last().expect("k is always given");
+            match rec.split(|&x| x == 0).nth(*k as usize) {
+                Some(f) => vec![f.len() as u32, f.iter().sum()],
+                None => vec![0, 0],
+            }
+        }
+        "relay" => input.chunks(2).map(|p| p[1]).collect(),
+        "split" => {
+            let mut a = input.to_vec();
+            let h = a.len() / 2;
+            for i in 0..h {
+                a[i] += a[h + i];
+            }
+            a
+        }
+        "budget" => {
+            let (mut left, mut granted, mut out) = (input[0], [0u32; 3], Vec::new());
+            for p in input[1..].chunks(2) {
+                let ok = p[1] <= left;
+                if ok {
+                    left -= p[1];
+                    granted[p[0] as usize] += 1;
+                }
+                out.push(ok as u32);
+            }
+            out.extend(granted);
+            out.push(left);
+            out
+        }
+        "cursor" => {
+            let (mut i, mut out) = (0, Vec::new());
+            while i < input.len() {
+                let n = input[i] as usize;
+                out.push(input[i + 1..i + 1 + n].iter().sum());
+                i += 1 + n;
+            }
+            out.push(out.len() as u32);
+            out
+        }
         _ => panic!("unknown task `{task}`"),
+    }
+}
+
+/// The trace a task requires, when it checks more than the outputs.
+fn want_trace(task: &str, input: &[u32], want: &[u32]) -> Option<Vec<(&'static str, u32)>> {
+    match task {
+        // handles: each file must be closed inside `archive`, before the sum after it is output.
+        "handles" => Some(
+            input
+                .iter()
+                .zip(want)
+                .flat_map(|(id, s)| [("close", *id), ("out", *s)])
+                .collect(),
+        ),
+        // relay: open, the sends, then the close inside `finish`, before its result is output.
+        "relay" => Some(
+            input
+                .chunks(2)
+                .flat_map(|p| {
+                    let mut t = vec![("open", p[0])];
+                    t.extend((1..=p[1]).map(|v| ("send", v)));
+                    t.extend([("close", p[0]), ("out", p[1])]);
+                    t
+                })
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -188,12 +327,7 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
     for (k, input) in cs.iter().enumerate() {
         let result = run(input);
         let want = expected(task, input);
-        // handles: each file must be closed inside `archive`, before the sum after it is output.
-        let want_trace: Vec<(&str, u32)> = input
-            .iter()
-            .zip(&want)
-            .flat_map(|(id, s)| [("close", *id), ("out", *s)])
-            .collect();
+        let want_trace = want_trace(task, input, &want);
         let runtime = result.is_err();
         let problem = match result {
             Err(e) => Some(e),
@@ -201,11 +335,17 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
                 "case {k}: output {:?}, expected {want:?}",
                 r.output
             )),
-            Ok(r) if task == "handles" && r.trace != want_trace => Some(format!(
-                "case {k}: a file was not closed inside `archive` (close/output order {:?})",
-                r.trace
-            )),
-            Ok(r) if task != "handles" && r.heap_ops > 0 => {
+            Ok(r) if want_trace.as_ref().is_some_and(|t| *t != r.trace) => Some(match task {
+                "handles" => format!(
+                    "case {k}: a file was not closed inside `archive` (close/output order {:?})",
+                    r.trace
+                ),
+                _ => format!(
+                    "case {k}: the connection was not opened, used and closed inside `finish` in order (trace {:?})",
+                    r.trace
+                ),
+            }),
+            Ok(r) if !matches!(task, "handles" | "budget") && r.heap_ops > 0 => {
                 Some(format!("case {k}: uses the heap"))
             }
             Ok(r) if task == "checksum" && r.byte_copies > 0 => {
@@ -388,6 +528,8 @@ fn parse_rust_run(text: &str) -> Result<Run, String> {
                 r.trace.push(("out", v as u32));
             }
             "close" => r.trace.push(("close", v as u32)),
+            "open" => r.trace.push(("open", v as u32)),
+            "send" => r.trace.push(("send", v as u32)),
             "heap" => r.heap_ops = v,
             _ => return Err(bad()),
         }

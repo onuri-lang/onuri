@@ -1,0 +1,44 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+mod clients {
+    #![memory(rc)]
+
+    class Budget { left: u32 }
+    class Client { budget: Budget, granted: u32 }
+
+    fn request(c: Client, cost: u32) -> u32 {
+        if cost <= c.budget.left {
+            c.budget.left = c.budget.left - cost;
+            c.granted = c.granted + 1;
+            return 1;
+        }
+        return 0;
+    }
+
+    #[entry]
+    fn main() {
+        let b = Budget { left: input(0) };
+        let c0 = Client { budget: b, granted: 0 };
+        let c1 = Client { budget: b, granted: 0 };
+        let c2 = Client { budget: b, granted: 0 };
+        var i = 1u32;
+        while i + 1 < input_len() {
+            let who = input(i);
+            let cost = input(i + 1);
+            if who == 0 {
+                output(request(c0, cost));
+            } else if who == 1 {
+                output(request(c1, cost));
+            } else {
+                output(request(c2, cost));
+            }
+            i = i + 2;
+        }
+        output(c0.granted);
+        output(c1.granted);
+        output(c2.granted);
+        output(b.left);
+    }
+}

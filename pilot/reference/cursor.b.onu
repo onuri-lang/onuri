@@ -1,0 +1,37 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// The reader owns the message (views cannot be stored), and `next` gives the token's place in it.
+resource struct Reader { msg: [u32; 40], len: u32, pos: u32 }
+
+fn done(r: Reader) -> bool { return r.pos >= r.len; }
+
+fn next(inout r: Reader, inout start: u32, inout n: u32) {
+    n = r.msg[r.pos];
+    start = r.pos + 1;
+    r.pos = start + n;
+}
+
+fn sum(v: [u32]) -> u32 {
+    var s = 0u32;
+    var i = 0u32;
+    while i < v.len() { s = s + v[i]; i = i + 1; }
+    return s;
+}
+
+#[entry]
+fn main() {
+    var r = Reader { msg: [0u32; 40], len: input_len(), pos: 0 };
+    var i = 0u32;
+    while i < r.len { r.msg[i] = input(i); i = i + 1; }
+    var count = 0u32;
+    var start = 0u32;
+    var n = 0u32;
+    while !done(r) {
+        next(&r, &start, &n);
+        output(sum(r.msg[start..start + n]));
+        count = count + 1;
+    }
+    output(count);
+}

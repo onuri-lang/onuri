@@ -18,7 +18,7 @@ pub mod host {
     const CAP: usize = 256;
     static INPUT: [AtomicU32; CAP] = [const { AtomicU32::new(0) }; CAP];
     static INPUT_LEN: AtomicUsize = AtomicUsize::new(0);
-    // Trace entries: (kind << 32) | value, kind 0 = out, 1 = close.
+    // Trace entries: (kind << 32) | value, kind 0 = out, 1 = close, 2 = open, 3 = send.
     static TRACE: [AtomicU64; CAP] = [const { AtomicU64::new(0) }; CAP];
     static TRACE_LEN: AtomicUsize = AtomicUsize::new(0);
     // Open files by handle - 1: id + 1, or 0 when not open.
@@ -55,12 +55,12 @@ pub mod host {
             .filter(|&h| OPEN[h].load(SeqCst) != 0)
             .count();
         if open > 0 {
-            fail(&format!("{open} file(s) were never closed"));
+            fail(&format!("{open} file(s) or connection(s) were never closed"));
         }
         let mut s = String::new();
         for t in &TRACE[..TRACE_LEN.load(SeqCst)] {
             let t = t.load(SeqCst);
-            let kind = if t >> 32 == 0 { "out" } else { "close" };
+            let kind = ["out", "close", "open", "send"][(t >> 32) as usize];
             s += &format!("{kind} {}\n", t as u32);
         }
         s
@@ -104,6 +104,23 @@ pub mod host {
     pub fn file_read(h: i32) -> u32 {
         let id = (OPEN[slot(h, "file_read")].load(SeqCst) - 1) as u32;
         id.wrapping_mul(3).wrapping_add(1)
+    }
+
+    /// Opens connection `id` and gives its handle (handles are shared with files).
+    pub fn conn_open(id: u32) -> i32 {
+        record(2, id);
+        file_open(id)
+    }
+
+    pub fn conn_send(h: i32, v: u32) {
+        slot(h, "conn_send");
+        record(3, v);
+    }
+
+    pub fn conn_close(h: i32) {
+        let i = slot(h, "conn_close");
+        let id = (OPEN[i].swap(0, SeqCst) - 1) as u32;
+        record(1, id);
     }
 
     pub fn file_close(h: i32) {

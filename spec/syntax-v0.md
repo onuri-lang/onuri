@@ -114,14 +114,14 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 - Types `&T` and `&mut T`. Expressions `&x`, `&mut x`, `*r`.
 - References may be returned and stored in struct fields. Lifetimes are written `&'a T` when the checker cannot infer them. (v0 frontend: no lifetime annotations; only the elision rule below.)
 - Elision: a function with exactly one reference parameter returns references tied to it.
-- Rule: while a `&mut` to a place is live, no other reference to it is used; while a `&` is live, the place is not mutated. **Liveness is non-lexical:** a reference is live from where it is created to its last use.
+- Rule: while a `&mut` to a place is live, no other reference to it is used; while a `&` is live, the place is not mutated. (v0 frontend: a whole array or resource is one place, so `&mut a[0..2]` and `&a[2..4]` conflict, as in Rust without `split_at_mut`.) **Liveness is non-lexical:** a reference is live from where it is created to its last use.
 - By-value passing of a `resource` moves it (section 3).
 - Slices: `&buf[a..b]`, `&mut buf[a..b]` → `&[T]`, `&mut [T]`.
 - v0 frontend scope and approximations:
   - References are parameters, `let` bindings (`let r = &x;`, `let r = &mut a[1..3];`, `let r = f(&a);`) and return values. They are not `var`, and cannot be stored in globals or arrays.
-  - A `resource struct` field may hold a view: `resource struct Reader { buf: &[u32], pos: u32 }`, built with `Reader { buf: &msg, pos: 0 }` (or `&msg[a..b]`, `&mut …` for a `&mut [T]` field, a view parameter, or a call returning a view). Use it as `r.buf[i]`, `r.buf.len()`, `&r.buf[a..b]`. The value borrows what its views borrow, for as long as it is used. Such a resource cannot be returned or stored in another resource (that needs lifetime annotations, which v0 does not have). Other references in fields (`&T`, `&mut T`) are not supported.
-  - Without lifetime annotations, a view returned from a function is tied to the function's reference argument: `let t = next(&mut r);` keeps `r` borrowed while `t` is used, even if the view really borrows from what `r` holds.
-  - Returning a reference needs exactly one reference parameter, and the result must borrow from it directly (`return &s[i];`; not through a local reborrow such as `let t = s; return &t[0];`). A function may return a view: `fn field(rec: &[u32], k: u32) -> &[u32] { … return &rec[a..b]; }`; the caller binds it with `let`, indexes it, takes `.len()` or passes it on (`sum(field(&r, 1))`), and it borrows what the reference argument borrows.
+  - A `resource struct` field may hold a view: `resource struct Scan { data: &[u8], at: u32 }`, built with `Scan { data: &bytes, at: 0 }` (or `&bytes[a..b]`, `&mut …` for a `&mut [T]` field, a view parameter, or a call returning a view). Use it as `s.data[i]`, `s.data.len()`, `&s.data[a..b]`. The value borrows what its views borrow, for as long as it is used. Such a resource cannot be returned or stored in another resource (that needs lifetime annotations, which v0 does not have). Other references in fields (`&T`, `&mut T`) are not supported.
+  - Without lifetime annotations, a view returned from a function is tied to the function's reference argument: `let w = take(&mut s);` keeps `s` borrowed while `w` is used, even if the view really borrows from what `s` holds.
+  - Returning a reference needs exactly one reference parameter, and the result must borrow from it directly (`return &s[i];`; not through a local reborrow such as `let t = s; return &t[0];`). A function may return a view: `fn tail(xs: &[u8], i: u32) -> &[u8] { … return &xs[i..xs.len()]; }`; the caller binds it with `let`, indexes it, takes `.len()` or passes it on (`count(tail(&b, 2))`), and it borrows what the reference argument borrows.
   - Liveness is approximated per statement: a reference is live from its `let` to the last statement of the same block that mentions it; a loop or block statement that mentions it counts entirely. Conflicts are checked per statement, so `x = *r + 1` on the last use of `r = &mut x` is rejected (stricter than Rust, never less strict).
   - Scalar references are read with `*r`; arrays, views and resources are indexed or accessed through the reference directly (`r[i]`, `r.f`).
 
@@ -132,10 +132,10 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 - Slice parameters: `[T]` may be a parameter type in `let` or `inout` mode; `.len()` gives its length. `[T]` is not allowed anywhere else (no locals, fields or returns). In v0, `T` may not itself be an array (no views of rows).
 - For plain (non-`resource`) types, `sink` behaves like `let`.
 - Call site marks `inout` arguments with `&`: `fill(&buf)`. No other use of `&`.
-- Views cannot be returned or stored. A function returns values only.
+- Views cannot be returned or stored. A function returns values only. To give back part of a buffer, give back its position and length (for example through `inout` parameters or a returned `resource struct` holding them).
 - Projections: `buf[a..b]` may be passed as an argument (`let` or `inout`); it lives only for the call.
-- Rule: within one call, an `inout` argument may not overlap any other argument.
-- Long-lived sharing: `Rc<T>` (library type, `heap`), or arrays with index handles.
+- Rule: within one call, an `inout` argument may not overlap any other argument. (v0 frontend: arguments from the same variable always count as overlapping, even disjoint ranges such as `&a[0..2]` and `a[2..4]`.)
+- Long-lived sharing: `Rc<T>` (library type, `heap`), or arrays with index handles. (v0 frontend: `Rc` is not available; use arrays with index handles, or pass the shared value to each call.)
 
 ### Candidate C — B plus per-module reference counting
 

@@ -1,0 +1,37 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn field(rec: &[u32], k: u32) -> &[u32] {
+    var i = 0u32;
+    var start = 0u32;
+    var seen = 0u32;
+    while i < rec.len() {
+        if rec[i] == 0 {
+            if seen == k { return &rec[start..i]; }
+            seen = seen + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if seen == k { return &rec[start..i]; }
+    return &rec[0..0];
+}
+
+fn sum(v: &[u32]) -> u32 {
+    var s = 0u32;
+    var i = 0u32;
+    while i < v.len() { s = s + v[i]; i = i + 1; }
+    return s;
+}
+
+#[entry]
+fn main() {
+    let n = input_len() - 1;
+    var rec = [0u32; 40];
+    var i = 0u32;
+    while i < n { rec[i] = input(i); i = i + 1; }
+    let f = field(&rec[0..n], input(n));
+    output(f.len());
+    output(sum(f));
+}

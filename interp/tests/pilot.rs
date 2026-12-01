@@ -1,7 +1,7 @@
 //! The pilot graders: reference solutions pass, documented examples match, wrong solutions fail.
 
 use onuri_interp::front::Candidate;
-use onuri_interp::pilot::{TASKS, cases, expected, grade, grade_rust};
+use onuri_interp::pilot::{TASKS, TASKS2, cases, expected, grade, grade_rust};
 
 fn reference(task: &str) -> String {
     std::fs::read_to_string(format!(
@@ -31,7 +31,7 @@ fn task_texts_match_the_graders() {
         ))
         .unwrap()
     };
-    for task in TASKS {
+    for task in TASKS.into_iter().chain(TASKS2) {
         let text = doc(task);
         for input in cases(task, false) {
             let join = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
@@ -325,5 +325,81 @@ fn prompts_hold_only_their_own_language() {
             // The Rust notes stop before the grader's own section.
             assert!(!has(&s, "What is checked"));
         }
+    }
+}
+
+// Pilot 2.
+
+fn reference2(task: &str, cand: &str) -> String {
+    let dir = format!("{}/../pilot/reference", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(format!("{dir}/{task}.{cand}.onu"))
+        .or_else(|_| std::fs::read_to_string(format!("{dir}/{task}.b.onu")))
+        .unwrap()
+}
+
+#[test]
+fn pilot2_references_pass_under_every_candidate_and_rust() {
+    for task in TASKS2 {
+        for (c, cand) in [
+            ("a", Candidate::A),
+            ("b", Candidate::B),
+            ("c", Candidate::C),
+        ] {
+            let g = grade(task, cand, &reference2(task, c), true);
+            assert!(g.ok(), "{task} {cand:?}: {g:?}");
+            assert!(g.total >= 11, "{task}: {} cases", g.total);
+        }
+        let g = grade_rust(task, &rust_reference(task), true);
+        assert!(g.ok(), "{task} rust: {g:?}");
+    }
+    // Candidate C's own budget solution shares one object and uses the heap, which is allowed.
+    assert!(reference2("budget", "c").contains("class Budget"));
+}
+
+#[test]
+fn pilot2_wrong_solutions_fail() {
+    let fails = |task: &str, cand: Candidate, src: &str, want: &str| {
+        let g = grade(task, cand, src, true);
+        assert!(g.compiled && !g.ok(), "{task}: {g:?}");
+        let d = g.detail.unwrap();
+        assert!(d.contains(want), "{task}: wanted `{want}` in {d}");
+    };
+    // relay: lending the session to `finish` closes the connection after the output.
+    let lent =
+        reference2("relay", "b").replace("fn finish(sink s: Session)", "fn finish(s: Session)");
+    fails("relay", Candidate::B, &lent, "inside `finish`");
+    // relay: sending one value too few.
+    let short = reference2("relay", "b").replace("while v <= count", "while v < count");
+    fails("relay", Candidate::B, &short, "case 0");
+    // budget: granting when the cost equals the budget is required.
+    let strict = reference2("budget", "b").replace("if cost <= left", "if cost < left");
+    fails("budget", Candidate::B, &strict, "case 0");
+    // split and cursor: off-by-one mistakes.
+    let half = reference2("split", "b").replace("n / 2, n / 2", "n / 2, n / 2 - 1");
+    let g = grade("split", Candidate::B, &half, true);
+    assert!(!g.ok(), "{g:?}");
+    let skip = reference2("cursor", "a").replace("r.pos = start + n;", "r.pos = start + n + 1;");
+    let g = grade("cursor", Candidate::A, &skip, true);
+    assert!(!g.ok(), "{g:?}");
+    // fields: the heap check applies (Rust).
+    let heap = rust_reference("fields").replace(
+        "host::output(f.iter().sum());",
+        "host::output(f.to_vec().iter().sum());",
+    );
+    let g = grade_rust("fields", &heap, true);
+    assert!(
+        !g.ok() && g.detail.unwrap().contains("heap"),
+        "pilot2 rust heap"
+    );
+}
+
+#[test]
+fn pilot2_moving_a_small_resource_is_not_a_copy_violation() {
+    // Found in review: returning a named start/length resource is a natural B/C answer to
+    // `fields`; it must not fail the "without copying" rule.
+    let src = include_str!("data/fields_b_span.onu");
+    for cand in [Candidate::B, Candidate::C] {
+        let g = grade("fields", cand, src, true);
+        assert!(g.ok(), "{cand:?}: {g:?}");
     }
 }

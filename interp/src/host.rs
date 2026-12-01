@@ -386,6 +386,7 @@ impl Host for AndroidHost {
 /// Externs:
 /// - `@input_len() -> u32`, `@input(u32 i) -> u32` (out of range is an error), `@output(u32 v)`
 /// - `@file_open(u32 id) -> i32`, `@file_read(i32 h) -> u32` (value `id * 3 + 1`), `@file_close(i32 h)`
+/// - `@conn_open(u32 id) -> i32`, `@conn_send(i32 h, u32 v)`, `@conn_close(i32 h)` (pilot 2 `relay`)
 ///
 /// `finish` reports files left open; closing twice or using a closed handle is an error.
 pub struct TaskHost {
@@ -394,7 +395,8 @@ pub struct TaskHost {
     open: HashMap<i32, u32>,
     next: i32,
     pub opened: u32,
-    /// Outputs and closes in order: ("out", value) and ("close", file id).
+    /// Outputs, opens, sends and closes in order: ("out", value), ("close", file or connection
+    /// id), ("open", connection id), ("send", value). Files and connections share one handle table.
     pub trace: Vec<(&'static str, u32)>,
 }
 
@@ -414,7 +416,10 @@ impl TaskHost {
         if self.open.is_empty() {
             Ok(())
         } else {
-            Err(format!("{} file(s) were never closed", self.open.len()))
+            Err(format!(
+                "{} file(s) or connection(s) were never closed",
+                self.open.len()
+            ))
         }
     }
 }
@@ -437,6 +442,36 @@ impl Host for TaskHost {
                 self.trace.push(("out", v));
                 Ok(Ext::Ret(Val::Unit))
             }
+            ("conn_open", [id]) => {
+                let id = u(id)? as u32;
+                self.trace.push(("open", id));
+                let h = self.next;
+                self.next += 1;
+                self.opened += 1;
+                self.open.insert(h, id);
+                Ok(Ext::Ret(Val::Int {
+                    v: h as u32 as u64,
+                    signed: true,
+                    bits: 32,
+                }))
+            }
+            ("conn_send", [h, v]) => {
+                let h = conn_id(h)?;
+                if !self.open.contains_key(&h) {
+                    return Err(format!("conn_send on handle {h}, which is not open"));
+                }
+                self.trace.push(("send", u(v)? as u32));
+                Ok(Ext::Ret(Val::Unit))
+            }
+            ("file_close" | "conn_close", [h]) => {
+                let h = conn_id(h)?;
+                let id = self
+                    .open
+                    .remove(&h)
+                    .ok_or(format!("{name} on handle {h}, which is not open"))?;
+                self.trace.push(("close", id));
+                Ok(Ext::Ret(Val::Unit))
+            }
             ("file_open", [id]) => {
                 let h = self.next;
                 self.next += 1;
@@ -455,15 +490,6 @@ impl Host for TaskHost {
                     .get(&h)
                     .ok_or(format!("file_read on handle {h}, which is not open"))?;
                 Ok(Ext::Ret(u32v(id.wrapping_mul(3).wrapping_add(1) as u64)))
-            }
-            ("file_close", [h]) => {
-                let h = conn_id(h)?;
-                let id = self
-                    .open
-                    .remove(&h)
-                    .ok_or(format!("file_close on handle {h}, which is not open"))?;
-                self.trace.push(("close", id));
-                Ok(Ext::Ret(Val::Unit))
             }
             _ => Err(format!(
                 "the pilot host has no extern `{name}` taking {} argument(s)",
