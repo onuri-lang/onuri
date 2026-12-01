@@ -560,8 +560,7 @@ impl<'m> Cg<'m> {
             let mut elems = Vec::new();
             flat(&g.ty, &mut elems);
             let mut bytes = Vec::new();
-            // ponytail: rodata sits in the writable data segment, so a stray native store is not
-            // caught (the interpreter rejects it); map a read-only segment if that ever matters.
+            // rodata sits in the writable data segment; the IR verifier rejects stores into it.
             if let Some(bs) = &g.bytes {
                 elems.clear();
                 bytes.clone_from(bs);

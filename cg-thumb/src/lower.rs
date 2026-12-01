@@ -2371,7 +2371,8 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
     };
     // The RAM image comes first, so its flash address is known: right after the vector table.
     // Read-only data (`rodata`, RFC-0006 text literals) follows it and stays in flash: the reset
-    // handler copies only the RAM image.
+    // handler copies only the RAM image. mps2-an385 flash is writable SSRAM, so the IR verifier
+    // (no store into rodata) is what keeps it read-only.
     let code_at = elf::FLASH_BASE + 4 * (16 + IRQS);
     e.a.data(&init);
     let (mut rodata, mut rodata_at) = (Vec::new(), Vec::new());

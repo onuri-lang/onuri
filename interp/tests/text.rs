@@ -669,32 +669,57 @@ fn text_is_candidate_a_only_and_unsized() {
 }
 
 #[test]
-fn rodata_is_read_only_in_the_interpreter() {
-    let m = onuri_interp::parse::parse(
-        r#"onuri.ir 0
-rodata @s: [u8; 3] = b"a\x00b"
-entry
-fn @main() -> u8 {
-^entry:
-    %p = global.addr @s
-    %i = const u32 2
-    %e = elem.addr %p, %i
-    %v = load %e
-    %z = const u8 7
-    store %e, %z
-    ret %v
-}
-"#,
-    )
-    .unwrap();
+fn rodata_stores_are_rejected_by_the_verifier() {
+    // The verifier is the guard: no backend faults on such a store (on mps2-an385, flash at
+    // address 0 is writable SSRAM).
+    let prog = |body: &str| {
+        format!(
+            "onuri.ir 0\nrodata @s: [u8; 3] = b\"a\\x00b\"\nentry\nfn @main() -> u8 {{\n^entry:\n  %p = global.addr @s\n  %i = const u32 2\n  %e = elem.addr %p, %i\n{body}\n  %v = load %e\n  ret %v\n}}\n"
+        )
+    };
+    let m = onuri_interp::parse::parse(&prog("")).unwrap();
     assert_eq!(m.globals[0].bytes.as_deref(), Some(&b"a\x00b"[..]));
     let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
-    let e = vm.run_entry().unwrap_err();
-    assert!(e.msg.contains("read-only"), "{}", e.msg);
+    assert_eq!(
+        vm.run_entry().unwrap(),
+        Outcome::Returned(Val::Int {
+            v: b'b' as u64,
+            signed: false,
+            bits: 8
+        })
+    );
+    for body in [
+        "  %z = const u8 7\n  store %e, %z",
+        "  %z = const u8 7\n  atomic.store %e, %z, relaxed, system",
+        "  %z = const u8 7\n  %o = atomic.rmw add %e, %z, relaxed, system",
+        "  %t = stack.alloc [u8; 3]\n  %n = const u32 1\n  copy.bytes %p, %t, %n",
+    ] {
+        let m = onuri_interp::parse::parse(&prog(body)).unwrap();
+        let e = onuri_interp::check::verify(&m).unwrap_err();
+        assert!(e[0].msg.contains("read-only"), "{body}: {}", e[0].msg);
+        assert!(Machine::new(&m, EmbeddedHost::new(0)).is_err(), "{body}");
+    }
+    // Reading from rodata into other memory is fine.
+    let ok = prog("  %t = stack.alloc [u8; 3]\n  %n = const u32 1\n  copy.bytes %t, %p, %n");
+    onuri_interp::check::verify(&onuri_interp::parse::parse(&ok).unwrap()).unwrap();
     // The type must match the bytes.
     let bad = onuri_interp::parse::parse("onuri.ir 0\nrodata @s: [u8; 2] = b\"abc\"\n").unwrap();
     assert!(onuri_interp::check::verify(&bad).is_err());
     assert!(onuri_interp::parse::parse("onuri.ir 0\nrodata @s: [u8; 1] = b\";\"\n").is_err());
+}
+
+#[test]
+fn text_library_names_are_reserved() {
+    for item in [
+        "struct Utf8Error { a: u32 }",
+        "struct TranscodeError { a: u32 }",
+        "enum TranscodeErrorKind { A }",
+        "enum CStrError { A }",
+        "fn text() { }",
+    ] {
+        let e = rejected(&format!("{item} #[entry] fn main() {{ let s = \"x\"; }}"));
+        assert!(e.contains("reserved by the text library"), "{item}: {e}");
+    }
 }
 
 #[test]

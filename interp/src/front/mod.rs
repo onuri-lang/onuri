@@ -34,6 +34,7 @@ pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
         });
     let mut items = parse::parse(toks)?;
     if uses_text {
+        check_reserved(&items)?;
         items.extend(text_library());
     }
     lower::lower(&items, cand)
@@ -49,6 +50,42 @@ const TEXT_NAMES: &[&str] = &[
     "TranscodeErrorKind",
     "CStrError",
 ];
+
+/// Names the text library defines; a program that uses text cannot define them itself.
+const TEXT_RESERVED: &[&str] = &[
+    "text",
+    "Utf8Error",
+    "TranscodeError",
+    "TranscodeErrorKind",
+    "CStrError",
+];
+
+fn check_reserved(items: &[parse::Item]) -> Result<(), Diag> {
+    use parse::Item;
+    for it in items {
+        let (name, line) = match it {
+            Item::Fn(f) => (&f.name, f.line),
+            Item::Mod { items, .. } => {
+                check_reserved(items)?;
+                continue;
+            }
+            Item::Extern { name, line, .. }
+            | Item::Global { name, line, .. }
+            | Item::Resource { name, line, .. }
+            | Item::Class { name, line, .. }
+            | Item::Struct { name, line, .. }
+            | Item::Enum { name, line, .. } => (name, *line),
+        };
+        if TEXT_RESERVED.contains(&name.as_str()) {
+            return Err(Diag::new(
+                "type",
+                line,
+                format!("`{name}` is reserved by the text library (RFC-0006); choose another name"),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// The RFC-0006 text library (`text.onu`, v0 source), with each function renamed `text.f`.
 fn text_library() -> Vec<parse::Item> {

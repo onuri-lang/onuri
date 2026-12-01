@@ -408,6 +408,42 @@ fn stack_bound<'a>(
     Ok(b)
 }
 
+/// A store, `copy.bytes` destination or atomic through a pointer derived (by `elem.addr` /
+/// `field.addr`) from `global.addr` of a `rodata` global. This is the guard for read-only data:
+/// no backend faults on such a store (mps2-an385 flash at address 0 is writable SSRAM).
+// ponytail: follows pointers within a function, not through block arguments or calls; the
+// frontend never passes a literal's address on in a writable form.
+fn rodata_stores(m: &Module, f: &Func, errs: &mut Vec<Diag>) {
+    let mut ro: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+    loop {
+        let n = ro.len();
+        for i in insts() {
+            let derived = match &i.op {
+                Op::GlobalAddr(g) => m.globals.iter().any(|x| &x.name == g && x.bytes.is_some()),
+                Op::ElemAddr(p, _) | Op::FieldAddr(p, _) => ro.contains(p.as_str()),
+                _ => false,
+            };
+            if derived && let Some(d) = &i.dest {
+                ro.insert(d);
+            }
+        }
+        if ro.len() == n {
+            break;
+        }
+    }
+    for i in insts() {
+        if let Op::Store(p, _)
+        | Op::AtomicStore(p, _)
+        | Op::AtomicAdd { ptr: p, .. }
+        | Op::CopyBytes(p, _, _) = &i.op
+            && ro.contains(p.as_str())
+        {
+            errs.push(verify_err(f, i.line, "write to read-only data (rodata)"));
+        }
+    }
+}
+
 fn verify_err(f: &Func, line: usize, msg: impl Into<String>) -> Diag {
     Diag::new("verify", line, msg).with("fn", f.name.clone())
 }
@@ -439,6 +475,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         }
     }
     for f in &m.fns {
+        rodata_stores(m, f, &mut errs);
         let ty = value_types(m, f);
         let mut names: Vec<&&str> = ty.keys().collect();
         names.sort();
