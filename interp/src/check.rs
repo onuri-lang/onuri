@@ -500,6 +500,40 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                     _ => {}
                 }
             }
+            if let Term::Switch(v, _, cases) = &bl.term {
+                let line = bl.term_line;
+                match ty.get(v.as_str()) {
+                    Some(t @ Ty::Int { signed, bits }) => {
+                        let (lo, hi) = if *signed {
+                            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+                        } else {
+                            (0, (1i128 << bits) - 1)
+                        };
+                        for (k, (c, _)) in cases.iter().enumerate() {
+                            if !(lo..=hi).contains(c) {
+                                errs.push(verify_err(
+                                    f,
+                                    line,
+                                    format!("switch case {c} does not fit {}", fmt_ty(t)),
+                                ));
+                            }
+                            if cases[..k].iter().any(|d| d.0 == *c) {
+                                errs.push(verify_err(
+                                    f,
+                                    line,
+                                    format!("switch case {c} appears twice"),
+                                ));
+                            }
+                        }
+                    }
+                    Some(t) => errs.push(verify_err(
+                        f,
+                        line,
+                        format!("switch needs an integer value, got {}", fmt_ty(t)),
+                    )),
+                    None => {}
+                }
+            }
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }

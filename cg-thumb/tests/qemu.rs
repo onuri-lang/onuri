@@ -117,7 +117,7 @@ fn programs() -> Vec<(String, Src)> {
         "not_ints",
         main_ir(
             "u32",
-            "  %a = const u8 0x0f\n  %b = not %a\n  %c = const i16 5\n  %d = not %c\n  %e = zext.u32 %b\n  %f = sext.i32 %d\n  %g = trunc.u32 %f\n  %r = xor %e, %g\n  ret %r",
+            "  %a = const u8 0x0f\n  %b = not %a\n  %c = const i16 5\n  %d = not %c\n  %e = zext.u32 %b\n  %f = sext.i32 %d\n  %g = zext.u32 %f\n  %r = xor %e, %g\n  ret %r",
         ),
     );
     ir(
@@ -197,7 +197,7 @@ fn programs() -> Vec<(String, Src)> {
             main_ir(
                 "u32",
                 &format!(
-                    "  %v = const i32 {v}\n  switch %v, ^d, 7: ^a, -3: ^b(%v)\n^a:\n  %x = const u32 70\n  ret %x\n^b(%w: i32):\n  %y = trunc.u32 %w\n  ret %y\n^d:\n  %z = const u32 1\n  ret %z"
+                    "  %v = const i32 {v}\n  switch %v, ^d, 7: ^a, -3: ^b(%v)\n^a:\n  %x = const u32 70\n  ret %x\n^b(%w: i32):\n  %y = zext.u32 %w\n  ret %y\n^d:\n  %z = const u32 1\n  ret %z"
                 ),
             ),
         );
@@ -214,7 +214,7 @@ fn programs() -> Vec<(String, Src)> {
     ir(
         "call_many_args",
         format!(
-            "{}\nfn @f(%a: u32, %b: u64, %c: u8, %d: i64, %e: i16, %g: u32) -> u64 {{\n^entry:\n  %c64 = zext.u64 %c\n  %e64 = sext.i64 %e\n  %e2 = trunc.u64 %e64\n  %d2 = trunc.u64 %d\n  %a64 = zext.u64 %a\n  %g64 = zext.u64 %g\n  %s1 = add.wrap %b, %c64\n  %s2 = add.wrap %s1, %e2\n  %s3 = add.wrap %s2, %d2\n  %s4 = mul.wrap %s3, %a64\n  %s5 = add.wrap %s4, %g64\n  ret %s5\n}}",
+            "{}\nfn @f(%a: u32, %b: u64, %c: u8, %d: i64, %e: i16, %g: u32) -> u64 {{\n^entry:\n  %c64 = zext.u64 %c\n  %e64 = sext.i64 %e\n  %e2 = zext.u64 %e64\n  %d2 = zext.u64 %d\n  %a64 = zext.u64 %a\n  %g64 = zext.u64 %g\n  %s1 = add.wrap %b, %c64\n  %s2 = add.wrap %s1, %e2\n  %s3 = add.wrap %s2, %d2\n  %s4 = mul.wrap %s3, %a64\n  %s5 = add.wrap %s4, %g64\n  ret %s5\n}}",
             main_ir(
                 "u64",
                 "  %a = const u32 3\n  %b = const u64 0x100000000\n  %c = const u8 200\n  %d = const i64 -1\n  %e = const i16 -100\n  %g = const u32 7\n  %r = call @f(%a, %b, %c, %d, %e, %g)\n  ret %r",
@@ -293,6 +293,13 @@ fn programs() -> Vec<(String, Src)> {
         main_ir(
             "u32",
             "  %a = const u64 0x40020014\n  %p = inttoptr %a, ptr<volatile u32, private>\n  %v = const u32 5\n  volatile.store %p, %v\n  %w = const u32 0x1234\n  volatile.store %p, %w\n  %r = volatile.load %p\n  %b = const u64 0x40020000\n  %q = inttoptr %b, ptr<volatile i8, private>\n  %m = const i8 -2\n  volatile.store %q, %m\n  ret %r",
+        ),
+    );
+    ir(
+        "volatile_bytes",
+        main_ir(
+            "u32",
+            "  %a = const u64 0x40020100\n  %p = inttoptr %a, ptr<volatile u8, private>\n  %b = const u64 0x40020101\n  %q = inttoptr %b, ptr<volatile u8, private>\n  %c = const u64 0x40020102\n  %h = inttoptr %c, ptr<volatile u16, private>\n  %x = const u8 5\n  volatile.store %p, %x\n  %y = const u8 7\n  volatile.store %q, %y\n  %z = const u16 0xbeef\n  volatile.store %h, %z\n  %u = volatile.load %p\n  %v = volatile.load %q\n  %w = volatile.load %h\n  %u32 = zext.u32 %u\n  %v32 = zext.u32 %v\n  %w32 = zext.u32 %w\n  %k = const u32 8\n  %s = shl %v32, %k\n  %t = or %u32, %s\n  %k2 = const u32 16\n  %s2 = shl %w32, %k2\n  %r = or %t, %s2\n  ret %r",
         ),
     );
     ir(
@@ -542,7 +549,7 @@ fn lower_err(src: &str) -> String {
     match lower(&m, &opts()) {
         Ok(_) => panic!("lowering should fail:\n{src}"),
         Err(d) => {
-            assert_eq!(d.kind, "codegen");
+            assert!(matches!(d.kind, "codegen" | "verify"), "{d:?}");
             d.msg
         }
     }
@@ -587,6 +594,14 @@ fn rejects_unsupported_programs() {
             "  %a = const u64 16\n  %p = inttoptr %a, ptr<volatile u64, private>\n  %r = volatile.load %p\n  ret %r"
         ))
         .contains("volatile access")
+    );
+    // The IR verifier runs first.
+    assert!(
+        lower_err(&main_ir(
+            "unit",
+            "  %v = const u32 0xffffffff\n  switch %v, ^d, -1: ^d\n^d:\n  ret"
+        ))
+        .contains("does not fit u32")
     );
     assert!(
         lower_err("onuri.ir 0\nfn @main() -> unit {\n^entry:\n  ret\n}\n").contains("no `entry`")
@@ -646,8 +661,8 @@ fn simulator_matches_the_interpreter() {
     failed.dedup();
     eprintln!(
         "{}/{} programs pass on thumb-sim",
-        ps.len() - failed.len(),
-        ps.len()
+        ps.len() + 1 - failed.len(),
+        ps.len() + 1
     );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
@@ -683,6 +698,25 @@ fn qemu(elf: &std::path::Path) -> Option<(String, i32)> {
     }
 }
 
+/// A fault that is not a trap: LDREX at an odd address (UNALIGNED UsageFault).
+fn crash_program() -> Module {
+    parse(&main_ir(
+        "u32",
+        "  %a = const u64 0x20000101\n  %p = inttoptr %a, ptr<u32, private>\n  %o = const u32 1\n  %r = atomic.rmw add %p, %o, relaxed, system\n  ret %r",
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_crash_is_not_a_trap_on_the_simulator() {
+    let img = lower(&crash_program(), &opts()).unwrap();
+    let got = sim(&img.elf, false);
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("Unaligned")),
+        "{got:?}"
+    );
+}
+
 #[test]
 fn qemu_matches_the_interpreter() {
     if std::env::var_os("ONURI_QEMU").is_none() {
@@ -707,10 +741,18 @@ fn qemu_matches_the_interpreter() {
             }
         }
     }
+    // The fault handler tells a crash from a trap.
+    let path = dir.join("crash.elf");
+    std::fs::write(&path, lower(&crash_program(), &opts()).unwrap().elf).unwrap();
+    let got = qemu(&path);
+    if got != Some(("crash\n".to_string(), 1)) {
+        eprintln!("FAIL crash: got {got:?}");
+        failed.push("crash".into());
+    }
     eprintln!(
         "{}/{} programs pass on QEMU",
-        ps.len() - failed.len(),
-        ps.len()
+        ps.len() + 1 - failed.len(),
+        ps.len() + 1
     );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }

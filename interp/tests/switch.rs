@@ -37,3 +37,27 @@ fn switch_rejects_bad_syntax() {
         assert!(parse(&src).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn verify_rejects_bad_switches() {
+    let errs = |v: &str, cases: &str| {
+        let src = format!(
+            "onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n  %v = const {v}\n  switch %v, ^d{cases}\n^a:\n  ret\n^d:\n  ret\n}}\n"
+        );
+        match onuri_interp::check::verify(&parse(&src).unwrap()) {
+            Ok(()) => String::new(),
+            Err(e) => e
+                .iter()
+                .map(|d| d.msg.clone())
+                .collect::<Vec<_>>()
+                .join("; "),
+        }
+    };
+    assert!(errs("u32 0xffffffff", ", -1: ^a").contains("does not fit u32"));
+    assert!(errs("u8 1", ", 256: ^a").contains("does not fit u8"));
+    assert!(errs("i8 1", ", -129: ^a").contains("does not fit i8"));
+    assert!(errs("bool true", ", 1: ^a").contains("needs an integer"));
+    assert!(errs("i32 1", ", 1: ^a, 1: ^d").contains("appears twice"));
+    assert_eq!(errs("i8 1", ", -128: ^a, 127: ^d"), "");
+    assert_eq!(errs("u64 1", ", 0xffffffffffffffff: ^a"), "");
+}

@@ -75,7 +75,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 ### Control flow (terminators)
 `br ^block(args)`, `cond_br %c, ^then(args), ^else(args)`, `switch`, `ret`, `unreachable`, `trap` (panic; behavior set by `panic=halt|abort`, E9).
 
-`switch %v, ^default(args), k1: ^b1(args), k2: ^b2(args)` jumps to the first case whose integer literal equals `%v` (compared as a value of `%v`'s type), else to the default.
+`switch %v, ^default(args), k1: ^b1(args), k2: ^b2(args)` jumps to the case whose integer literal equals `%v`, else to the default. `%v` must be an integer, and the verifier rejects a case literal outside `%v`'s type and a case value that appears twice.
 
 ### Memory
 

@@ -12,7 +12,8 @@
 //!
 //! Traps (`trap`, overflow in `.trap` arithmetic, division by zero, a shift
 //! by the width or more, a failed `bounds.check`) execute `UDF`, which
-//! escalates to HardFault; the fault handler prints `trap` on UART0 and ends
+//! escalates to HardFault; the fault handler checks that the faulting
+//! instruction is UDF (any other fault prints `crash`), prints `trap` on UART0 and ends
 //! the run through semihosting `SYS_EXIT` with a failure status.
 //!
 //! Image layout (`elf::FLASH_BASE` = 0): vector table with 32 IRQs, then
@@ -29,8 +30,8 @@
 //!   interrupts and forwards them to IRQ `irq`.
 //! - With [`Options::trace`], `volatile.store` prints `W <addr> <value>` on
 //!   UART0 and device addresses are remapped: the interpreter's GPIO-like
-//!   window 0x4002_0000..0x4002_1000 goes to a register file in RAM
-//!   ([`GPIO_SHADOW`]; reads give the last value written) and its
+//!   window 0x4002_0000..0x4002_1000 goes to byte-addressed RAM
+//!   ([`GPIO_SHADOW`]; reads give the bytes last written) and its
 //!   UART data register 0x4001_1004 to UART0 DATA (reads only; writes are
 //!   the trace line).
 //!
@@ -638,10 +639,32 @@ impl<'m> E<'m> {
         self.i(Inst::Bkpt(0xAB));
         self.a.b(Cond::Al, exit);
 
-        // Every fault (UDF escalates to HardFault): report and stop.
+        // Every fault ends here. A trap is UDF (escalated to HardFault): the
+        // stacked PC (MSP + 24; only the main stack is used) points at a
+        // 0xDExx halfword. Anything else is a crash, reported as such.
         self.a.bind(fault);
+        let crash = self.a.label();
         self.i(Inst::Cpsid);
+        self.i(mem(MemOp::Ldr, R0, SP, 24));
+        self.i(mem(MemOp::Ldrh, R0, R0, 0));
+        self.mov(R1, 8);
+        self.i(Inst::Shift {
+            op: ShiftOp::Lsr,
+            rd: R0,
+            rn: R0,
+            rm: R1,
+            s: false,
+        });
+        self.i(Inst::Cmp {
+            rn: R0,
+            op2: Imm(0xDE),
+        });
+        self.a.b(Cond::Ne, crash);
         self.puts("trap\n");
+        self.mov(R1, EXIT_TRAP);
+        self.a.b(Cond::Al, exit);
+        self.a.bind(crash);
+        self.puts("crash\n");
         self.mov(R1, EXIT_TRAP);
         self.a.b(Cond::Al, exit);
         self.a.pool();
@@ -772,15 +795,16 @@ impl<'m> E<'m> {
         self.i(Inst::Bx { rm: Reg::LR });
         self.a.pool();
 
-        // mmio_st(r0 addr, r1 value): trace line, then the mapped device write.
+        // mmio_st(r0 addr, r1 value, r2 size): trace line, then the mapped device write.
         let l = self.rt.mmio_st;
         self.a.bind(l);
         let skip = self.a.label();
         self.i(Inst::Push {
-            regs: regs(&[R4, R5, R6, Reg::LR]),
+            regs: regs(&[R4, R5, R6, Reg::R7, Reg::R8, Reg::LR]),
         });
         self.movr(R4, R0);
         self.movr(R5, R1);
+        self.movr(Reg::R7, R2);
         self.i(Inst::MrsPrimask { rd: R6 });
         self.i(Inst::Cpsid);
         self.puts("W ");
@@ -792,37 +816,22 @@ impl<'m> E<'m> {
         self.puts("\n");
         self.in_gpio(R4, skip);
         self.shadow(R4);
-        self.i(Inst::Mem {
-            op: MemOp::Str,
-            rt: R5,
-            addr: Addr::Reg {
-                rn: R1,
-                rm: R2,
-                shift: 0,
-            },
-        });
+        self.sized(Reg::R7, R5, false);
         self.a.bind(skip);
         self.i(Inst::MsrPrimask { rn: R6 });
         self.i(Inst::Pop {
-            regs: regs(&[R4, R5, R6, Reg::PC]),
+            regs: regs(&[R4, R5, R6, Reg::R7, Reg::R8, Reg::PC]),
         });
         self.a.pool();
 
-        // mmio_ld(r0 addr) -> r0: mapped device read, 0 for unmapped addresses.
+        // mmio_ld(r0 addr, r1 size) -> r0: mapped device read, 0 for unmapped addresses.
         let l = self.rt.mmio_ld;
         self.a.bind(l);
         let (not_gpio, zero) = (self.a.label(), self.a.label());
+        self.movr(R3, R1);
         self.in_gpio(R0, not_gpio);
         self.shadow(R0);
-        self.i(Inst::Mem {
-            op: MemOp::Ldr,
-            rt: R0,
-            addr: Addr::Reg {
-                rn: R1,
-                rm: R2,
-                shift: 0,
-            },
-        });
+        self.sized(R3, R0, true);
         self.i(Inst::Bx { rm: Reg::LR });
         self.a.bind(not_gpio);
         self.mov(R1, SIM_UART_DR);
@@ -859,11 +868,50 @@ impl<'m> E<'m> {
         self.i(mem(MemOp::Str, R3, R2, 0));
     }
 
-    /// r1 = GPIO_SHADOW, r2 = word offset of `addr` in the window.
+    /// r1 = GPIO_SHADOW, r2 = byte offset of `addr` in the window.
     fn shadow(&mut self, addr: Reg) {
-        self.mov(R1, 0xFFC);
+        self.mov(R1, 0xFFF);
         self.i(dp(DpOp::And, R2, addr, Operand::Reg(R1), false));
         self.mov(R1, GPIO_SHADOW);
+    }
+
+    /// Load or store `rt` at `[r1, r2]` with the access size in `size` (1, 2 or 4).
+    fn sized(&mut self, size: Reg, rt: Reg, load: bool) {
+        let (two, four, done) = (self.a.label(), self.a.label(), self.a.label());
+        let at = |e: &mut Self, op| {
+            e.i(Inst::Mem {
+                op,
+                rt,
+                addr: Addr::Reg {
+                    rn: R1,
+                    rm: R2,
+                    shift: 0,
+                },
+            })
+        };
+        let ops = if load {
+            [MemOp::Ldrb, MemOp::Ldrh, MemOp::Ldr]
+        } else {
+            [MemOp::Strb, MemOp::Strh, MemOp::Str]
+        };
+        self.i(Inst::Cmp {
+            rn: size,
+            op2: Operand::Imm(1),
+        });
+        self.a.b(Cond::Ne, two);
+        at(self, ops[0]);
+        self.a.b(Cond::Al, done);
+        self.a.bind(two);
+        self.i(Inst::Cmp {
+            rn: size,
+            op2: Operand::Imm(2),
+        });
+        self.a.b(Cond::Ne, four);
+        at(self, ops[1]);
+        self.a.b(Cond::Al, done);
+        self.a.bind(four);
+        at(self, ops[2]);
+        self.a.bind(done);
     }
 
     /// NVIC: set the bit for IRQ `irq` in the register at `base`. Clobbers r2, r3.
@@ -1280,6 +1328,7 @@ impl<'m> E<'m> {
                 let pt = self.ld(fx, p, R0)?;
                 let t = self.volatile_ty(fx, &pt)?;
                 if self.o.trace {
+                    self.mov(R1, size(&t));
                     let l = self.rt.mmio_ld;
                     self.call(l);
                     self.raw(R0, &t);
@@ -1295,6 +1344,7 @@ impl<'m> E<'m> {
                 let vt = self.ld(fx, v, R1)?;
                 if self.o.trace {
                     self.raw(R1, &vt);
+                    self.mov(R2, size(&t));
                     let l = self.rt.mmio_st;
                     self.call(l);
                 } else {
@@ -1895,6 +1945,7 @@ fn fill(buf: &mut [u8], at: u32, t: &Ty, l: &Lit) -> Result<(), String> {
 
 /// Lower a whole module to a bare-metal image.
 pub fn lower(m: &Module, o: &Options) -> R<Image> {
+    onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
     // RAM image: runtime state, then globals.
     let mut init = vec![0u8; STATE_SIZE as usize];
     let mut globals = HashMap::new();
