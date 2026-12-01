@@ -1207,3 +1207,76 @@ fn extern_fix_and_path_diagnostics() {
     );
     assert!(!d.to_json().contains("candidates"), "{}", d.to_json());
 }
+
+/// Third review of #75: lowering supplies the built-in `Waker` only when no item of the
+/// program has that name. A root type keeps its bare name in IR, so a module that does not
+/// import it was checked against the built-in (`slot: u32`) but ran with the root's struct
+/// (W3: check passed, then an overflow trap; W1: a link error without a file). A root type
+/// cannot take the name; a submodule's type and a single file's type still can.
+#[test]
+fn root_type_cannot_take_a_builtin_type_name() {
+    let app_w1 = "use pkg::k;\nextern fn output(v: u32);\n#[entry]\nfn main() { let w = Waker { slot: 300, gen: 1 }; output(w.slot + k()); }";
+    let main_w1 = "pub struct Waker { slot: u8, gen: u64 }\npub fn k() -> u32 { return 1; }";
+    let app_w3 = "use pkg::k;\nextern fn output(v: u32);\n#[entry]\nfn main() { let w = Waker { slot: 200, gen: 1 }; let s = w.slot + 100; output(k()); output(s as u32); }";
+    let main_w3 = "\npub struct Waker { gen: u64, slot: u8 }\npub fn k() -> u32 { return 1; }";
+    for (main, app, line) in [(main_w1, app_w1, 1), (main_w3, app_w3, 2)] {
+        let d = err(&[("main.onu", main), ("app.onu", app)]);
+        assert_eq!(d.kind, "module", "{}", d.to_json());
+        assert!(
+            d.msg.contains("`Waker` is the name of a built-in type"),
+            "{}",
+            d.msg
+        );
+        assert_eq!((field(&d, "file"), d.line), ("main.onu", line));
+        assert_eq!(field(&d, "builtins"), "Waker");
+    }
+    // A private root type or an enum is rejected as well.
+    for t in ["struct Waker { a: u8 }", "enum Waker { A }"] {
+        let d = err(&[(
+            "main.onu",
+            &format!("{t}\n#[entry]\nfn main() -> u32 {{ return 0; }}"),
+        )]);
+        assert!(d.msg.contains("built-in type"), "{t}: {}", d.to_json());
+    }
+    // A submodule's `Waker` is mangled: the bare name elsewhere is still the built-in.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a;\nextern fn output(v: u32);\n#[entry]\nfn main() { let w = Waker { slot: 300, gen: 7 }; output(w.slot + w.gen + a::k()); }",
+        ),
+        (
+            "a.onu",
+            "pub struct Waker { slot: u8 }\npub fn k() -> u32 { let w = Waker { slot: 2 }; return w.slot as u32; }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    p.check().unwrap_or_else(|ds| panic!("{}", ds[0].to_json()));
+    assert_eq!(outputs(&p.module, &[]), vec![309]);
+    // A single file has one namespace: its own `Waker` replaces the built-in for both the
+    // check and the run, so it stays allowed.
+    let m = compile_with(
+        "extern fn output(v: u32);\nstruct Waker { slot: u8 }\n#[entry]\nfn main() { let w = Waker { slot: 200 }; output(w.slot as u32); }",
+        Candidate::A,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(outputs(&m, &[]), vec![200]);
+}
+
+/// Third review of #75: a pattern or path that names an unimported root enum (`E::B`) gets
+/// the "not in scope; import it" hint like a bare `E`.
+#[test]
+fn unimported_enum_path_gets_the_import_hint() {
+    let d = err(&[
+        (
+            "main.onu",
+            "pub enum E { A, B(u32) }\npub fn mke() -> E { return E::B(6); }",
+        ),
+        (
+            "app.onu",
+            "use pkg::mke;\nextern fn output(v: u32);\n#[entry]\nfn main() { match mke() { E::B(v) => { output(v); } E::A => { output(0); } } }",
+        ),
+    ]);
+    assert!(d.msg.contains("`E` is not in scope"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("app.onu", 4));
+    assert_eq!(field(&d, "candidates"), "use pkg::E;");
+}

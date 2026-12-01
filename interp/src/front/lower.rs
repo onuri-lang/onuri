@@ -346,6 +346,12 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 /// these names as the built-in, so no function, extern or exported symbol may take the name.
 pub const BUILTIN_FNS: &[&str] = &["addr_of"];
 
+/// Built-in types a program may define itself: lowering supplies one only when no item of
+/// the program has its name. In a package the root's items keep bare IR names, so a root
+/// type of such a name would replace the built-in in every module at link while each
+/// module's own check still sees the built-in; `modules` rejects such a root type.
+pub const BUILTIN_TYPES: &[&str] = &["Waker"];
+
 /// Whether a call of `name` is lowered as a built-in rather than a call of an item.
 pub fn is_builtin_call(name: &str) -> bool {
     BUILTIN_FNS.contains(&name) || name.starts_with("gpu::") || TEXT_BUILTINS.contains(&name)
@@ -5621,7 +5627,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     // `Waker` (RFC-0003 decision 8): a task's slot and the slot's generation, a plain struct.
     // The function-pointer part is the task type, and v0 programs have one task type per
     // pool, so it is implicit (a closed target set of one; decision 10).
-    if !seen.contains("Waker") {
+    if !seen.contains(BUILTIN_TYPES[0]) {
         let info = ResInfo {
             ty: waker_ty(),
             fields: vec!["slot".into(), "gen".into()],

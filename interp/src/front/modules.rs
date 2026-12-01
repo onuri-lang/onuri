@@ -535,6 +535,19 @@ impl Parsed {
                     )
                     .with("builtins", lower::BUILTIN_FNS.join(", ")));
                 }
+                // Likewise a root type named like a built-in type that a program may define:
+                // every other module would check against the built-in but run with this type.
+                if root && kind == Kind::Type && lower::BUILTIN_TYPES.contains(&name.as_str()) {
+                    return Err(derr(
+                        "module",
+                        line,
+                        &m.file,
+                        format!(
+                            "`{name}` is the name of a built-in type: in a package the root module's types keep bare names, so other modules would check against the built-in but run with this type; choose another name or define it in a submodule"
+                        ),
+                    )
+                    .with("builtins", lower::BUILTIN_TYPES.join(", ")));
+                }
                 add(
                     name,
                     Local {
@@ -936,7 +949,7 @@ impl Parsed {
         lower::lower(&all, self.cand).map_err(|d| {
             let hint = hints
                 .iter()
-                .filter(|h| d.msg.contains(&format!("`{}`", h.name)))
+                .filter(|h| mentions(&d.msg, &h.name))
                 .min_by_key(|h| h.line != d.line);
             match hint {
                 Some(h) => derr(
@@ -1588,6 +1601,17 @@ struct Rw<'a> {
     hints: RefCell<Vec<Hint>>,
     /// IR names of the other modules' items this module names.
     used: RefCell<BTreeSet<String>>,
+}
+
+/// Whether `msg` mentions the bare name `name` as a whole path head: `` `E` ``, `` `E::B` ``
+/// and `` `E { .. }` `` do; `` `pkg::E` `` (another module's item) and `` `Ex` `` do not.
+fn mentions(msg: &str, name: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    msg.match_indices(name).any(|(i, _)| {
+        let before = msg[..i].chars().next_back();
+        let after = msg[i + name.len()..].chars().next();
+        !before.is_some_and(|c| ident(c) || c == ':' || c == '.') && !after.is_some_and(ident)
+    })
 }
 
 /// A name that is not in scope, the line, and the `use` lines that would bring it in.
