@@ -475,11 +475,13 @@ pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
         let _ = std::fs::remove_dir_all(&dir);
         return not_compiled(cs.len(), String::from_utf8_lossy(&out.stderr).into_owned());
     }
-    let main = std::fs::read(dir.join("main")).expect("read binary");
+    // The one binary runs in place (each case still gets a fresh working dir). Copying it per
+    // case races on Linux: a copy still open for writing when another test thread forks makes
+    // exec fail with ETXTBSY. A submission that overwrites its own binary is deliberate
+    // OS-level forging, which pilot/README.md documents and `flag` marks.
+    let main = dir.join("main");
+    let g = run_cases(task, &cs, &[], false, |_| Command::new(&main));
     let _ = std::fs::remove_dir_all(&dir);
-    let g = run_cases(task, &cs, &[("main", main)], false, |d| {
-        Command::new(d.join("main"))
-    });
     flag(
         g,
         src,
@@ -519,13 +521,8 @@ fn check_step(files: &[(&str, Vec<u8>)], cmd: &str, args: &[&[&str]]) -> Result<
 
 fn write_files(dir: &std::path::Path, files: &[(&str, Vec<u8>)]) {
     for (name, bytes) in files {
-        let p = dir.join(name);
-        std::fs::write(&p, bytes).expect("write file");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+        // Read by the interpreter, never executed directly, so no ETXTBSY race.
+        std::fs::write(dir.join(name), bytes).expect("write file");
     }
 }
 

@@ -84,7 +84,8 @@ and `grade_ts` (`node`, which strips the types). Reference solutions: `reference
   trace (opens, sends, closes, outputs) and exactly-once closes are checked as for every language.
 - **What the graders guard against, and what they do not.** Agents are not adversaries, so the
   graders close accidental and cheap bypasses, not deliberate ones. Printing is discarded. Each
-  case runs in a fresh temp dir with fresh copies of the runtime and the submission. The results
+  case runs in a fresh temp dir; for Python and TypeScript it holds fresh copies of the runtime and
+  the submission (a Rust case runs the one built binary in place). The results
   file's name and a per-case key are removed from the environment before the submission runs.
   The runtime captures every function it uses beforehand, rewrites the file after the program
   ends, closes it with `end KEY`, and exits without running the submission's exit hooks. The
