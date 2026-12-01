@@ -200,24 +200,57 @@ fn is_ident(s: &str) -> bool {
 }
 
 /// Reads every `.onu` file under `root`, as `(path relative to root with '/', source)`,
-/// sorted by path (RFC-0008 4.5: deterministic order).
+/// sorted by path (RFC-0008 4.5: deterministic order). Symbolic links are never followed: a
+/// package is the files under its directory (4.6), and a link could leave the directory or
+/// loop. A link that would be a module (a `.onu` file or a directory) is an error; any other
+/// link is ignored.
 pub fn load_dir(root: &Path) -> R<Vec<(String, String)>> {
+    fn rel_of(root: &Path, p: &Path) -> String {
+        p.strip_prefix(root)
+            .expect("under root")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) -> R<()> {
         let rd = std::fs::read_dir(dir)
             .map_err(|e| Diag::new("module", 0, format!("cannot read {}: {e}", dir.display())))?;
-        let mut paths: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        paths.sort();
-        for p in paths {
-            if p.is_dir() {
+        let mut entries = Vec::new();
+        for e in rd {
+            let e = e.map_err(|e| {
+                Diag::new("module", 0, format!("cannot read {}: {e}", dir.display()))
+            })?;
+            let ft = e.file_type().map_err(|er| {
+                Diag::new(
+                    "module",
+                    0,
+                    format!("cannot read {}: {er}", e.path().display()),
+                )
+            })?;
+            entries.push((e.path(), ft));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (p, ft) in entries {
+            let onu = p.extension().is_some_and(|e| e == "onu");
+            if ft.is_symlink() {
+                // Only to say what the link is; never read through it.
+                let is_dir = std::fs::metadata(&p).is_ok_and(|m| m.is_dir());
+                if onu || is_dir {
+                    let rel = rel_of(root, &p);
+                    return Err(Diag::new(
+                        "module",
+                        0,
+                        format!(
+                            "`{rel}` is a symbolic link: a package's modules are the files and directories under its directory, and links are not followed (RFC-0008 4.6); copy the file or move it into the package"
+                        ),
+                    )
+                    .with("file", rel));
+                }
+            } else if ft.is_dir() {
                 walk(root, &p, out)?;
-            } else if p.extension().is_some_and(|e| e == "onu") {
-                let rel = p
-                    .strip_prefix(root)
-                    .expect("under root")
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
+            } else if ft.is_file() && onu {
+                let rel = rel_of(root, &p);
                 let src = std::fs::read_to_string(&p)
                     .map_err(|e| Diag::new("module", 0, format!("cannot read {rel}: {e}")))?;
                 out.push((rel, src));

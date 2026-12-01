@@ -998,3 +998,41 @@ fn export_rules_and_source_names_in_diagnostics() {
         d.msg
     );
 }
+
+/// Review of #75: `load_dir` never follows symbolic links, so a package cannot read files
+/// outside its directory or loop.
+#[cfg(unix)]
+#[test]
+fn load_dir_does_not_follow_symlinks() {
+    use onuri_interp::front::modules::load_dir;
+    use std::os::unix::fs::symlink;
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("modules_symlinks");
+    let _ = std::fs::remove_dir_all(&base);
+    let pkg_dir = base.join("pkg");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(pkg_dir.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(pkg_dir.join("main.onu"), "#[entry]\nfn main() {}").unwrap();
+    std::fs::write(pkg_dir.join("sub/a.onu"), "pub fn f() {}").unwrap();
+    std::fs::write(outside.join("secret.onu"), "pub fn s() {}").unwrap();
+    // A plain package loads.
+    let files = load_dir(&pkg_dir).unwrap();
+    let names: Vec<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(names, ["main.onu", "sub/a.onu"]);
+    // A link to a directory (here a loop back to the root) is an error, not a walk.
+    symlink(&pkg_dir, pkg_dir.join("sub/loop")).unwrap();
+    let d = load_dir(&pkg_dir).unwrap_err();
+    assert!(d.msg.contains("symbolic link"), "{}", d.to_json());
+    assert_eq!(field(&d, "file"), "sub/loop");
+    std::fs::remove_file(pkg_dir.join("sub/loop")).unwrap();
+    // A linked `.onu` file outside the package is an error too.
+    symlink(outside.join("secret.onu"), pkg_dir.join("secret.onu")).unwrap();
+    let d = compile_dir(&pkg_dir, Candidate::A).unwrap_err();
+    assert!(d.msg.contains("symbolic link"), "{}", d.to_json());
+    assert_eq!(field(&d, "file"), "secret.onu");
+    std::fs::remove_file(pkg_dir.join("secret.onu")).unwrap();
+    // Any other link is ignored.
+    symlink(outside.join("notes.txt"), pkg_dir.join("notes.txt")).unwrap();
+    assert_eq!(load_dir(&pkg_dir).unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&base);
+}

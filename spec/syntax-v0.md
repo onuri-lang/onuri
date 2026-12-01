@@ -79,7 +79,7 @@ fn helper() { }                          // private to this file
 pub fn run() -> u32 { return pkg::backend::x64::emit(1); }   // a full path needs no `use`
 ```
 
-- A file is a module; the directory tree is the module tree. File and directory names are identifiers. Single-file programs (`front::compile_with`) are unchanged: `pub` is accepted and changes nothing, and `use` is an error there.
+- A file is a module; the directory tree is the module tree. File and directory names are identifiers. Single-file programs (`front::compile_with`) are unchanged: `pub` is accepted and changes nothing, and `use` is an error there. The build reads only regular `.onu` files under the package directory and never follows a symbolic link; a link that would be a module (a `.onu` file or a directory) is an error.
 - Paths are absolute: a `use` starts with `pkg::`; there is no `super`, `self::`, glob or `pub use`. In code, a path starts with an item, an imported name or `pkg`: `m::f(x)`, `m::E::V(p)` (also in patterns), `m::T` in types, `pkg::a::G`. A struct literal names an imported type: `use pkg::a::P;` then `P { … }`.
 - Items (`fn`, `struct`, `resource struct`, `enum`, `global`) are private unless `pub`. Enum variants are as visible as their enum. Using a private item from another module is an error that names its file and asks for `pub`. A `pub` function or global may not name a private type of its module; a `pub` type may contain one (its layout is part of the interface).
 - One namespace per module: two items with one name, an import that collides with an item, and an item with the name of a child module are errors. Bare names resolve as: local bindings, items of the module, imports, then built-ins. Names repeat freely across modules.
