@@ -1333,6 +1333,11 @@ impl<'m> Cg<'m> {
                     self.bind(other)?;
                     self.jump(&fr, ea, &eps, elab)?;
                 }
+                Term::Switch(..) => {
+                    return Err(format!(
+                        "line {line}: switch is not supported by cg-x64 yet"
+                    ));
+                }
             }
         }
         Ok(())
