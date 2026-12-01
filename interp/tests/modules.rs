@@ -637,3 +637,102 @@ fn separate_checking_by_interface() {
         "an interface change does change the dependent's result"
     );
 }
+
+fn run_u32(p: &Package) -> u64 {
+    let mut vm = Machine::new(&p.module, TaskHost::new(vec![])).unwrap();
+    match vm.run_entry().unwrap() {
+        Outcome::Returned(Val::Int { v, .. }) => v,
+        o => panic!("{o:?}"),
+    }
+}
+
+/// Review of #75: dependencies come from what a path names, not from its longest module
+/// prefix, so a `use` group, a submodule import and a typo make no false cycle.
+#[test]
+fn no_false_import_cycles() {
+    // (n1) `use pkg::{a, b};` imports two modules, not the root.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::x;\n#[entry]\nfn main() -> u32 { return x::sum(); }",
+        ),
+        (
+            "x.onu",
+            "use pkg::{a, b};\npub fn sum() -> u32 { return a::one() + b::two(); }",
+        ),
+        ("a.onu", "pub fn one() -> u32 { return 1; }"),
+        ("b.onu", "pub fn two() -> u32 { return 2; }"),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(run_u32(&p), 3);
+    // (n4) `use pkg::a::{b}` names the submodule `a/b.onu`, not `a.onu`.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a;\n#[entry]\nfn main() -> u32 { return a::f(); }",
+        ),
+        (
+            "a.onu",
+            "use pkg::x;\npub fn f() -> u32 { return x::g() + 1; }",
+        ),
+        (
+            "x.onu",
+            "use pkg::a::{b};\npub fn g() -> u32 { return b::h(); }",
+        ),
+        ("a/b.onu", "pub fn h() -> u32 { return 40; }"),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(run_u32(&p), 41);
+    // A full path to a submodule item in code is the same.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a;\n#[entry]\nfn main() -> u32 { return a::f(); }",
+        ),
+        ("a.onu", "use pkg::x;\npub fn f() -> u32 { return x::g(); }"),
+        ("x.onu", "pub fn g() -> u32 { return pkg::a::b::h(); }"),
+        ("a/b.onu", "pub fn h() -> u32 { return 7; }"),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(run_u32(&p), 7);
+    // (ty1, ty2) A misspelt module is "no module" with candidates, never a cycle through the
+    // root.
+    let lexer = ("lexer.onu", "pub fn next() -> u32 { return 1; }");
+    for (x, line) in [
+        (
+            "use pkg::lexr;\npub fn g() -> u32 { return lexr::next(); }",
+            1,
+        ),
+        (
+            "use pkg::lexr::next;\npub fn g() -> u32 { return next(); }",
+            1,
+        ),
+        ("pub fn g() -> u32 {\n return pkg::lexr::next(); }", 2),
+    ] {
+        let d = err(&[
+            (
+                "main.onu",
+                "use pkg::x;\n#[entry]\nfn main() -> u32 { return x::g(); }",
+            ),
+            ("x.onu", x),
+            lexer,
+        ]);
+        assert!(d.msg.contains("no module `pkg::lexr`"), "{}", d.to_json());
+        assert!(!d.msg.contains("cycle"), "{}", d.to_json());
+        assert_eq!((field(&d, "file"), d.line), ("x.onu", line));
+        assert!(
+            field(&d, "candidates").contains("pkg::lexer"),
+            "{}",
+            d.to_json()
+        );
+    }
+    // A real cycle through the root is still one.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::x;\npub fn r() {}\n#[entry]\nfn main() { x::g(); }",
+        ),
+        ("x.onu", "use pkg::r;\npub fn g() { r(); }"),
+    ]);
+    assert!(d.msg.contains("import cycle"), "{}", d.to_json());
+}

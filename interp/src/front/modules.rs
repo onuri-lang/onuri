@@ -253,7 +253,7 @@ impl Parsed {
             }
         }
         tree.insert("pkg".to_string());
-        let mut raw_deps: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+        let mut raw_deps: BTreeMap<String, Vec<(Vec<String>, usize)>> = BTreeMap::new();
         for (file, src) in files {
             let rel = file.strip_suffix(".onu").unwrap_or(file);
             let mut path = vec!["pkg".to_string()];
@@ -277,15 +277,17 @@ impl Parsed {
             let uses_text = super::uses_text(&toks, cand);
             let written = paths(&toks);
             let f = parse::parse_file(toks).map_err(|d| d.with("file", file.clone()))?;
-            // `pkg::…` paths, and paths through a module alias (`use pkg::a; … a::b::f()`).
-            let mut deps = Vec::new();
+            // What the module names: every `use` path (groups expanded), then `pkg::…` paths in
+            // code and paths through an imported name (`use pkg::a; … a::b::f()`).
+            let mut deps: Vec<(Vec<String>, usize)> =
+                f.uses.iter().map(|u| (u.path.clone(), u.line)).collect();
             for (p, line) in written {
                 if p[0] == "pkg" {
-                    deps.push((join(&p), line));
+                    deps.push((p, line));
                 } else if let Some(u) = f.uses.iter().find(|u| u.alias == p[0]) {
                     let mut full = u.path.clone();
                     full.extend(p[1..].iter().cloned());
-                    deps.push((join(&full), line));
+                    deps.push((full, line));
                 }
             }
             raw_deps.insert(join(&path), deps);
@@ -302,22 +304,6 @@ impl Parsed {
                     uses_text,
                 },
             );
-        }
-        // Dependencies: the longest module prefix of each `pkg::…` path.
-        for m in modules.values_mut() {
-            let mut deps = BTreeMap::new();
-            for (p, line) in raw_deps.remove(&m.name).unwrap_or_default() {
-                let segs: Vec<String> = p.split("::").map(str::to_string).collect();
-                let mut k = segs.len();
-                while k > 1 && !tree.contains(&join(&segs[..k])) {
-                    k -= 1;
-                }
-                let d = join(&segs[..k]);
-                if d != m.name {
-                    deps.entry(d).or_insert(line);
-                }
-            }
-            m.deps = deps;
         }
         // Item tables.
         for m in modules.values_mut() {
@@ -427,6 +413,31 @@ impl Parsed {
                 )?;
             }
             m.table = table;
+        }
+        // Dependencies, from what each path really names: the module a path walks to, or the
+        // module of the item it ends in. A path that names neither (a typo) adds no dependency:
+        // resolving it reports "no module" with candidates.
+        let tables: BTreeMap<String, BTreeSet<String>> = modules
+            .iter()
+            .map(|(n, m)| (n.clone(), m.table.keys().cloned().collect()))
+            .collect();
+        for m in modules.values_mut() {
+            let mut deps = BTreeMap::new();
+            for (segs, line) in raw_deps.remove(&m.name).unwrap_or_default() {
+                if segs.first().map(String::as_str) != Some("pkg") {
+                    continue;
+                }
+                let mut k = 1;
+                while k < segs.len() && tree.contains(&join(&segs[..=k])) {
+                    k += 1;
+                }
+                let d = join(&segs[..k]);
+                let names_item = || tables.get(&d).is_some_and(|t| t.contains(&segs[k]));
+                if (k == segs.len() || names_item()) && d != m.name && tables.contains_key(&d) {
+                    deps.entry(d).or_insert(line);
+                }
+            }
+            m.deps = deps;
         }
         Ok(Parsed {
             modules,
@@ -896,12 +907,36 @@ fn item_name(it: &Item) -> Option<&str> {
     }
 }
 
+/// Edit distance between two names (for candidates).
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
 /// `a::b…` paths written in a file, with their lines.
 fn paths(toks: &[lex::Token]) -> Vec<(Vec<String>, usize)> {
     use lex::Tok;
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
+        // `use` lines are taken from the parsed, expanded paths: `use pkg::{a, b};` written
+        // as tokens would look like a path to `pkg` itself.
+        if matches!(&toks[i].tok, Tok::Ident(k) if k == "use") {
+            while i < toks.len() && !matches!(toks[i].tok, Tok::Punct(";")) {
+                i += 1;
+            }
+            continue;
+        }
         if let Tok::Ident(first) = &toks[i].tok
             && matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Punct("::")))
         {
@@ -1130,10 +1165,18 @@ impl Rw<'_> {
                 None => Err(self.unresolved(module, name, line)),
             };
         }
+        // Which names exist is read from the item tables (names only, never bodies), so a typo
+        // or a module this one does not depend on is reported as unresolved, not as a missing
+        // interface.
+        if !self
+            .p
+            .modules
+            .get(module)
+            .is_some_and(|m| m.table.contains_key(name))
+        {
+            return Err(self.unresolved(module, name, line));
+        }
         let Some(i) = self.ifaces.get(module) else {
-            if !self.p.modules.contains_key(module) {
-                return Err(self.unresolved(module, name, line));
-            }
             return Err(self.err(
                 line,
                 format!("the interface of `{module}` is needed to resolve `{module}::{name}`"),
@@ -1166,25 +1209,49 @@ impl Rw<'_> {
         Err(self.unresolved(module, name, line))
     }
 
-    /// "No item" with the nearest candidates by path (RFC-0008 7).
+    /// Modules and `pub` items whose name is `name` or close to it, nearest first (RFC-0008
+    /// 7: "the nearest candidates by path"). Reads names only.
+    fn candidates(&self, name: &str) -> Vec<String> {
+        let mut c: Vec<(usize, String)> = Vec::new();
+        let max = if name.len() <= 3 { 1 } else { 2 };
+        for t in &self.p.tree {
+            let last = t.rsplit("::").next().unwrap_or(t);
+            let d = distance(last, name);
+            if t != "pkg" && d <= max {
+                c.push((d, t.clone()));
+            }
+        }
+        for m in self.p.modules.values() {
+            for (n, l) in &m.table {
+                let d = distance(n, name);
+                if d <= max && (l.public || m.name == self.m.name) && l.kind != Kind::Extern {
+                    c.push((d, format!("{}::{n}", m.name)));
+                }
+            }
+        }
+        c.sort();
+        c.dedup();
+        c.into_iter().map(|(_, p)| p).take(8).collect()
+    }
+
+    /// "No item" (and, since items and modules share one namespace, "no module") with the
+    /// nearest candidates by path (RFC-0008 7).
     fn unresolved(&self, module: &str, name: &str, line: usize) -> Diag {
-        let mut cands: Vec<String> = self
-            .p
-            .modules
-            .values()
-            .filter(|m| m.table.get(name).is_some_and(|l| l.public))
-            .map(|m| format!("{}::{name}", m.name))
-            .collect();
-        if let Some(i) = self.ifaces.get(module) {
-            cands.extend(i.items.keys().map(|n| format!("{module}::{n}")));
+        let msg = if self.p.modules.contains_key(module) {
+            format!("no module `{module}::{name}` and no item `{name}` in `{module}`")
+        } else {
+            format!("no module `{module}::{name}`: `{module}` is a directory, not a file")
+        };
+        self.with_candidates(self.err(line, msg), name)
+    }
+
+    fn with_candidates(&self, d: Diag, name: &str) -> Diag {
+        let cands = self.candidates(name);
+        if cands.is_empty() {
+            d
+        } else {
+            d.with("candidates", cands.join(", "))
         }
-        cands.dedup();
-        cands.truncate(8);
-        let mut d = self.err(line, format!("no item `{name}` in `{module}`"));
-        if !cands.is_empty() {
-            d = d.with("candidates", cands.join(", "));
-        }
-        d
     }
 
     /// Walks `rest` down from module `base`: child modules, then at most one item.
@@ -1206,7 +1273,8 @@ impl Rw<'_> {
         if i + 1 == rest.len() {
             return self.lookup(&join(&cur), &rest[i], line);
         }
-        Err(self.err(line, format!("no module `{}::{}`", join(&cur), rest[i])))
+        let d = self.err(line, format!("no module `{}::{}`", join(&cur), rest[i]));
+        Err(self.with_candidates(d, &rest[i]))
     }
 
     /// Resolves a path (`x`, `m::x`, `pkg::a::x`, `pkg::a`); `None` when its first segment is
