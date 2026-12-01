@@ -89,7 +89,10 @@ critical { … }           // critical section (E8)
 // GPU: intrinsics inside #[cap(gpu)] functions; `shared var` only in a #[handler(kernel)] function
 shared var tile: [f32; 256];     // workgroup-shared memory
 gpu::local_id(0); gpu::workgroup_id(0); gpu::barrier();
+gpu::atomic_add(out[0], v, relaxed, device);   // atomic add, gives the old value
 ```
+
+`gpu::atomic_add(place, v, order, scope)` (`cap(gpu)` only) lowers to IR `atomic.rmw add`. `place` is a mutable integer or float place: an element of a `&mut [T]` buffer (`inout` in B and C), a `var` or a `shared var`. `v` has the place's type. Order (`relaxed acquire release acq_rel seq_cst`) and scope (`workgroup device system`) must both be written (G7). It is the only read-modify-write atomic in v0.
 
 Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x as u32` (zext/sext/trunc by type).
 

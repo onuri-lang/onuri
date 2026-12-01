@@ -782,11 +782,44 @@ impl Fx<'_> {
                         self.emit_void(Op::GpuBarrier, line);
                         (None, Ty::Unit)
                     }
+                    ("gpu::atomic_add", [place, v, order, scope]) => {
+                        let word = |e: &Expr, ok: &[&str], what: &str| match &e.kind {
+                            ExprKind::Var(w) if ok.contains(&w.as_str()) => Ok(w.clone()),
+                            _ => Err(err(e.line, format!("expected a {what}: {}", ok.join(", ")))),
+                        };
+                        let order = word(
+                            order,
+                            &["relaxed", "acquire", "release", "acq_rel", "seq_cst"],
+                            "memory order",
+                        )?;
+                        let scope = word(scope, &["workgroup", "device", "system"], "scope")?;
+                        let (ptr, t, mutable) = self.place(place)?;
+                        if !mutable {
+                            return Err(err(
+                                line,
+                                "`gpu::atomic_add` needs a mutable place (a `&mut` buffer element, `var` or `shared var`)",
+                            ));
+                        }
+                        if !matches!(t, Ty::Int { .. } | Ty::Float { .. }) {
+                            return Err(err(
+                                line,
+                                format!("`gpu::atomic_add` needs an integer or float, found {t:?}"),
+                            ));
+                        }
+                        let (val, _) = self.typed(v, &t)?;
+                        let op = Op::AtomicAdd {
+                            ptr,
+                            val,
+                            order,
+                            scope,
+                        };
+                        (Some(self.emit(op, line)), t)
+                    }
                     _ => {
                         return Err(err(
                             line,
                             format!(
-                                "unknown GPU intrinsic `{name}` (local_id(0|1), workgroup_id(0|1), barrier())"
+                                "unknown GPU intrinsic `{name}` (local_id(0|1), workgroup_id(0|1), barrier(), atomic_add(place, v, order, scope))"
                             ),
                         ));
                     }

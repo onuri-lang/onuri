@@ -154,7 +154,9 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                             None
                         }
                         Op::Load(p) | Op::Store(p, _) => Some((p, !critical)),
-                        Op::AtomicLoad(p) | Op::AtomicStore(p, _) => Some((p, false)),
+                        Op::AtomicLoad(p)
+                        | Op::AtomicStore(p, _)
+                        | Op::AtomicAdd { ptr: p, .. } => Some((p, false)),
                         _ => None,
                     };
                     if let Some((p, is_plain)) = ptr
