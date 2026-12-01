@@ -840,6 +840,10 @@ fn kw() -> &str {{ return \"fn\"; }}
         "let s = \"hi\"; let b = s.as_bytes(); var i = 0u32; while i < 2u32 { let x = await one(); out = out + b.len() + x; i = i + 1u32; }",
         // A view validated from a task local.
         "var b = [104u8; 4]; let r = text::from_utf8(&b); let x = await one(); match r { Ok(v) => { out = v.byte_len(); } Err(e) => { } }",
+        // Unreachable straight through (after `return` or `break`), but its resume block is
+        // reachable from the task's entry switch.
+        "let s = \"ab\"; out = 7u32; return; let x = await one(); out = s.byte_len() + x;",
+        "let s = \"ab\"; while true { out = 3u32; break; let x = await one(); out = s.byte_len() + x; }",
     ] {
         let e = rejected(&prog(body));
         assert!(e.contains("after an `await`"), "{body}: {e}");

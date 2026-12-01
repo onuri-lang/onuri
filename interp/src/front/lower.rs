@@ -6629,9 +6629,13 @@ fn check_suspend_live(blocks: &[ir::Block], names: &HashMap<String, String>) -> 
     };
     let (straight, full) = (defined_in(true), defined_in(false));
     for (i, b) in blocks.iter().enumerate() {
-        let (Some(st), Some(fu)) = (&straight[i], &full[i]) else {
+        let Some(fu) = &full[i] else {
             continue;
         };
+        // Not reached straight through (code after a `return` or `break`) but reached from a
+        // resume block: every value defined before it counts as defined straight through, so a
+        // use the full graph does not define is one a suspension loses.
+        let st = straight[i].as_ref();
         let term_uses: Vec<&str> = match &b.term {
             Term::Br(_, a) => a.iter().map(String::as_str).collect(),
             Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c.as_str())
@@ -6656,15 +6660,19 @@ fn check_suspend_live(blocks: &[ir::Block], names: &HashMap<String, String>) -> 
         // A value defined in this block is defined before its uses here (SSA order).
         let here = defs(b);
         for (ops, line) in uses {
-            let Some(v) = ops
-                .into_iter()
-                .find(|v| !here.contains(v) && st.contains(v) && !fu.contains(v))
-            else {
+            let Some(v) = ops.into_iter().find(|v| {
+                !here.contains(v) && st.is_none_or(|st| st.contains(v)) && !fu.contains(v)
+            }) else {
                 continue;
             };
             let what = names
                 .get(v)
                 .map_or("a value".to_string(), |n| format!("`{n}`"));
+            let kind = if names.contains_key(v) {
+                "is a reference or view and is"
+            } else {
+                "is"
+            };
             let from = blocks
                 .iter()
                 .flat_map(|b| &b.insts)
@@ -6674,7 +6682,7 @@ fn check_suspend_live(blocks: &[ir::Block], names: &HashMap<String, String>) -> 
             return Err(err(
                 line,
                 format!(
-                    "{what}{from} is a reference or view and is still in use after an `await`; a task keeps only plain values and owned resources across `await` (RFC-0003 a2), even a view of a text literal. Bind it again after the `await`, or keep the length or an index instead"
+                    "{what}{from} {kind} still in use after an `await`; a task keeps only plain values and owned resources across `await` (RFC-0003 a2), even a view of a text literal. Bind it again after the `await`, or keep the length or an index instead"
                 ),
             )
             .with("rule", "a2_borrow_across_await"));
