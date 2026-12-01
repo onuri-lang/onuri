@@ -409,7 +409,10 @@ fn term(name: &str, rest: &str, line: usize) -> R<Option<Term>> {
         } else {
             Some(value(rest, line)?)
         }),
-        "trap" => Term::Trap,
+        "trap" if rest.trim().is_empty() || rest.trim() == "0" => Term::Trap(None),
+        "trap" => Term::Trap(Some(rest.trim().parse::<u32>().map_err(|_| {
+            err(line, format!("trap code `{}` is not a u32", rest.trim()))
+        })?)),
         _ => return Ok(None),
     }))
 }

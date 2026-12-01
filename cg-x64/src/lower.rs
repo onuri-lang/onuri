@@ -1839,7 +1839,7 @@ impl<'m> Cg<'m> {
                 ))
             };
             match &b.term {
-                Term::Trap => self.jmp(self.trap)?,
+                Term::Trap(_) => self.jmp(self.trap)?,
                 Term::Ret(v) => {
                     if let Some(v) = v {
                         self.ld(RAX, fr.at(v)?)?;

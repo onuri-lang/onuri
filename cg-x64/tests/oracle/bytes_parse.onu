@@ -24,9 +24,10 @@ fn main() {
     let b = b"4294967295";
     let c = b"12x4";
     let d = b"4294967296";
+    // Overwriting an unused Result is `unused_result` (RFC-0005 S4): discard it first.
     var r = parse(&a);
-    if k == 1 { r = parse(&b); }
-    if k == 2 { r = parse(&c); }
-    if k == 3 { r = parse(&d); }
+    if k == 1 { let _ = r; r = parse(&b); }
+    if k == 2 { let _ = r; r = parse(&c); }
+    if k == 3 { let _ = r; r = parse(&d); }
     match r { Ok(v) => { output(v); } Err(at) => { output(1000000 + at); } }
 }

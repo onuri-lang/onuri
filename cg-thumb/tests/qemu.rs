@@ -552,8 +552,26 @@ fn @f(%a: u32, %b: i64, %c: i64, %d: u32, %e: i64) -> i64 {{
             ),
         ));
     }
+    // RFC-0005: the trap code operand, `?` with `#[from]`, and `Err` from `#[entry]`.
+    p.push(("trap_code".into(), Src::Ir(main_ir("u32", "  trap 7"))));
     // Onuri source, candidate A.
     let mut onu = |name: &str, s: &'static str| p.push((name.to_string(), Src::Onu(s)));
+    onu(
+        "src_entry_err",
+        "#![cap(no_heap)]
+enum E { Bad(u32) }
+fn check(x: u32) -> Result<u32, E> { if x == 0 { return Err(E::Bad(x)); } return Ok(x + 1); }
+#[entry] fn main() -> Result<u32, E> { let a = check(4)?; let b = check(0)?; return Ok(a + b); }",
+    );
+    onu(
+        "src_entry_ok",
+        "#![cap(no_heap)]
+enum E { Bad(u32) }
+enum F { #[from] Wrap(E), Other }
+fn check(x: u32) -> Result<u32, E> { if x == 0 { return Err(E::Bad(x)); } return Ok(x + 1); }
+fn two(x: u32) -> Result<u32, F> { let a = check(x)?; return Ok(a * 2); }
+#[entry] fn main() -> Result<u32, F> { let a = two(4)?; return Ok(a); }",
+    );
     onu(
         "l1_blink_onu",
         include_str!("../../litmus/embedded/l1-blink.onu"),

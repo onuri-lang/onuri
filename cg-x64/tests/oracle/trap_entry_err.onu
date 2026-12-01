@@ -1,0 +1,19 @@
+// cases: 0 | 5
+// RFC-0005: `Err` returned from `#[entry]` traps (code 1); `Ok` returns normally.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum E { Bad(u32) }
+fn check(x: u32) -> Result<u32, E> {
+    if x == 0 { return Err(E::Bad(x)); }
+    return Ok(x + 1);
+}
+
+#[entry]
+fn main() -> Result<u32, E> {
+    output(1);
+    let v = check(input(0))?;
+    output(v);
+    return Ok(v);
+}

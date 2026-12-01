@@ -432,7 +432,13 @@ impl<'m, H: Host> Machine<'m, H> {
             let (label, targs) = match &b.term {
                 Term::Ret(None) => return Ok(Stop::Returned(Val::Unit)),
                 Term::Ret(Some(n)) => return Ok(Stop::Returned(get(n)?)),
-                Term::Trap => return Err(Fault::Err(Diag::new("trap", line, "trap"))),
+                Term::Trap(code) => {
+                    let d = Diag::new("trap", line, "trap");
+                    return Err(Fault::Err(match code {
+                        Some(c) if *c != 0 => d.with("code", c.to_string()),
+                        _ => d,
+                    }));
+                }
                 Term::Br(l, a) => (l, a),
                 Term::Switch(v, d, cases) => match get(v)? {
                     Val::Int { v, signed, bits } => {

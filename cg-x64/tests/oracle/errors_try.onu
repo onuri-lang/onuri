@@ -1,0 +1,48 @@
+// cases: 4 3 | 1 3 | 2 3 | 200 3 | 4 0 | 0 0
+// RFC-0005: postfix `?`, `#[from]` conversion through two layers, drops on the early return.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var log: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { log = log * 10 + c.id; }
+enum IoError { Closed, Short(u32) }
+enum LexError { Unterminated(u32), BadByte(u32, u8) }
+enum ParseError { #[from] Lex(LexError), Unexpected(u32) }
+enum DriverError { #[from] Parse(ParseError), #[from] Io(IoError) }
+struct Token { kind: u32, at: u32 }
+
+fn f(x: u32) -> Result<u32, IoError> {
+    if x == 0 { return Err(IoError::Short(7)); }
+    return Ok(x * 2);
+}
+fn lex(at: u32) -> Result<Token, LexError> {
+    if at == 1 { return Err(LexError::BadByte(1, 9u8)); }
+    if at == 2 { return Err(LexError::Unterminated(2)); }
+    return Ok(Token { kind: 5, at: at });
+}
+fn parse(at: u32) -> Result<u32, ParseError> {
+    let c = Conn { id: 3 };
+    let t = lex(at)?;
+    if t.at > 100 { return Err(ParseError::Unexpected(t.at)); }
+    return Ok(t.kind * 100 + t.at);
+}
+fn drive(at: u32, x: u32) -> Result<u32, DriverError> {
+    let a = parse(at)?;
+    let b = f(x)?;
+    return Ok(a + b);
+}
+
+#[entry]
+fn main() {
+    match drive(input(0), input(1)) {
+        Ok(v) => { output(v); }
+        Err(DriverError::Parse(ParseError::Lex(LexError::BadByte(a, b)))) => { output(9000 + a * 10 + b as u32); }
+        Err(DriverError::Parse(ParseError::Lex(LexError::Unterminated(a)))) => { output(8000 + a); }
+        Err(DriverError::Parse(ParseError::Unexpected(a))) => { output(7000 + a); }
+        Err(DriverError::Io(IoError::Short(n))) => { output(6000 + n); }
+        Err(DriverError::Io(IoError::Closed)) => { output(5000); }
+    }
+    output(log);
+}

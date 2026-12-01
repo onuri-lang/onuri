@@ -1342,7 +1342,7 @@ impl<'m> E<'m> {
                 }
                 self.a.b(Cond::Al, fx.ret);
             }
-            Term::Trap => self.a.b(Cond::Al, fx.trap),
+            Term::Trap(_) => self.a.b(Cond::Al, fx.trap),
         }
         Ok(())
     }

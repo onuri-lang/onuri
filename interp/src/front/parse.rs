@@ -54,6 +54,8 @@ pub enum Item {
         params: Vec<Param>,
         ret: TyExpr,
         attrs: Attrs,
+        /// `#[must_use]`: a call whose result is never used is `unused_result` (RFC-0005 S4).
+        must_use: bool,
         line: usize,
     },
     Global {
@@ -86,6 +88,8 @@ pub enum Item {
     Enum {
         name: String,
         variants: Vec<(String, Vec<TyExpr>)>,
+        /// Variants marked `#[from]` (RFC-0005 C3): `?` wraps an error into them.
+        from: Vec<String>,
         line: usize,
     },
     /// `mod name { #![memory(rc)] items }`. Item names stay global in v0.
@@ -210,6 +214,8 @@ pub enum ExprKind {
     StructLit(String, Vec<(String, Expr)>),
     /// `E::V(args)`, or `Some(e)` / `None` / `Ok(e)` / `Err(e)` with no enum name
     Variant(Option<String>, String, Vec<Expr>),
+    /// `e?` (RFC-0005): the `Ok` payload, or return the (converted) `Err` early
+    Try(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,16 +382,18 @@ impl P {
         Ok(TyExpr::Named(name))
     }
 
-    /// Parses attributes; returns the destructor named by `#[drop(f)]`, if any.
-    fn attrs(&mut self, a: &mut Attrs) -> R<Option<String>> {
-        let mut drop = None;
+    /// Parses attributes; returns the destructor named by `#[drop(f)]`, if any, and whether
+    /// `#[must_use]` was written.
+    fn attrs(&mut self, a: &mut Attrs) -> R<(Option<String>, bool)> {
+        let (mut drop, mut must_use) = (None, false);
         while self.eat("#[") {
             let name = self.ident()?;
-            if name != "entry" {
+            if name != "entry" && name != "must_use" {
                 self.expect("(")?;
             }
             match name.as_str() {
                 "entry" => a.entry = true,
+                "must_use" => must_use = true,
                 "cap" => {
                     match self.ident()?.as_str() {
                         "no_heap" => a.no_heap = true,
@@ -424,7 +432,7 @@ impl P {
             }
             self.expect("]")?;
         }
-        Ok(drop)
+        Ok((drop, must_use))
     }
 
     /// Parses `#![memory(rc)]` / `#![cap(no_heap)]`; returns `(rc, no_heap)`.
@@ -480,8 +488,11 @@ impl P {
 
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
-        let drop = self.attrs(&mut attrs)?;
+        let (drop, must_use) = self.attrs(&mut attrs)?;
         let line = self.line();
+        if must_use && !self.is_kw("extern") {
+            return Err(self.err("`#[must_use]` belongs on an `extern fn` in v0"));
+        }
         if self.eat_kw("mod") {
             if attrs != Attrs::default() || drop.is_some() {
                 return Err(
@@ -567,8 +578,18 @@ impl P {
         if self.eat_kw("enum") {
             let name = self.ident()?;
             self.expect("{")?;
-            let mut variants = Vec::new();
+            let (mut variants, mut from) = (Vec::new(), Vec::new());
             while !self.eat("}") {
+                if self.eat("#[") {
+                    if !self.eat_kw("from") {
+                        return Err(self.err("the only variant attribute is `#[from]`"));
+                    }
+                    self.expect("]")?;
+                    from.push(match self.peek() {
+                        Tok::Ident(v) => v.clone(),
+                        _ => String::new(),
+                    });
+                }
                 let v = self.ident()?;
                 let mut tys = Vec::new();
                 if self.eat("(") {
@@ -587,6 +608,7 @@ impl P {
             return Ok(Item::Enum {
                 name,
                 variants,
+                from,
                 line,
             });
         }
@@ -603,6 +625,7 @@ impl P {
                 params,
                 ret,
                 attrs,
+                must_use,
                 line,
             });
         }
@@ -956,6 +979,11 @@ impl P {
                 let args = self.args()?;
                 e = Expr {
                     kind: ExprKind::Method(Box::new(e), name, args),
+                    line,
+                };
+            } else if self.eat("?") {
+                e = Expr {
+                    kind: ExprKind::Try(Box::new(e)),
                     line,
                 };
             } else if self.eat("[") {
