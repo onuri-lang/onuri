@@ -252,6 +252,8 @@ const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "A
 struct P {
     toks: Vec<Token>,
     pos: usize,
+    /// Names declared with `async fn` anywhere in the file: `name::op(…)` is a task operation.
+    tasks: std::collections::HashSet<String>,
 }
 
 type R<T> = Result<T, Diag>;
@@ -1150,9 +1152,8 @@ impl P {
                     }
                     _ => {}
                 }
-                // `gpu::f(…)`, and the task operations `serve::start(…)` of an `async fn`
-                // (lower case, so never an enum variant).
-                if name.starts_with(|c: char| c.is_ascii_lowercase()) && self.eat("::") {
+                // `gpu::f(…)`, and the task operations `serve::start(…)` of an `async fn`.
+                if (name == "gpu" || self.tasks.contains(&name)) && self.eat("::") {
                     let f = self.ident()?;
                     let args = self.args()?;
                     return Ok(Expr {
@@ -1225,7 +1226,20 @@ impl P {
 }
 
 pub fn parse(toks: Vec<Token>) -> R<Vec<Item>> {
-    let mut p = P { toks, pos: 0 };
+    let tasks = toks
+        .windows(3)
+        .filter_map(|w| match (&w[0].tok, &w[1].tok, &w[2].tok) {
+            (Tok::Ident(a), Tok::Ident(f), Tok::Ident(n)) if a == "async" && f == "fn" => {
+                Some(n.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut p = P {
+        toks,
+        pos: 0,
+        tasks,
+    };
     let (rc, no_heap) = p.inner_attrs()?;
     if rc {
         return Err(p.err(

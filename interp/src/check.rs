@@ -26,7 +26,7 @@ fn fix(c: &str, when: &str) -> String {
 }
 
 /// Externs that block the calling thread: never reached from `nonblocking` code.
-const BLOCKING: &[&str] = &["@net_recv", "@wfi"];
+const BLOCKING: &[&str] = &["@net_recv", "@net_wait", "@wfi", "@ui_next_event"];
 
 fn insts(f: &Func) -> impl Iterator<Item = &Inst> {
     f.blocks.iter().flat_map(|b| b.insts.iter())

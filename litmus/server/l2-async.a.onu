@@ -20,7 +20,7 @@
 #[cap(no_heap)] extern fn net_wait(ready: *i32, cap: u32, until: u64) -> u32;
 #[cap(no_heap)] extern fn net_accept() -> i32;
 #[cap(no_heap)] extern fn net_try_recv(c: i32, buf: *u8, cap: u32) -> i32;
-#[cap(no_heap)] extern fn net_send(c: i32, buf: *u8, len: u32) -> u32;
+#[must_use] #[cap(no_heap)] extern fn net_send(c: i32, buf: *u8, len: u32) -> u32;
 #[cap(no_heap)] extern fn net_close(c: i32);
 #[cap(no_heap)] extern fn net_emit(c: i32, kind: u32, value: u32);
 

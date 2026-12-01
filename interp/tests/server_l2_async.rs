@@ -5,7 +5,7 @@ use onuri_interp::check::check;
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::{AsyncNetHost, NetEvent, Scenario};
 use onuri_interp::interp::Machine;
-use onuri_interp::ir::Module;
+use onuri_interp::ir::{Module, Ty};
 
 const L2: &str = include_str!("../../litmus/server/l2-async.a.onu");
 
@@ -21,14 +21,37 @@ fn l2(cap: u32, maxfd: u32, timeout: u64) -> Module {
     m
 }
 
-fn run(m: &Module, sc: Scenario) -> AsyncNetHost {
+fn try_run(m: &Module, sc: Scenario) -> Result<AsyncNetHost, String> {
     let mut vm = Machine::new(m, AsyncNetHost::new(sc)).unwrap();
-    vm.run_entry().unwrap();
-    vm.host
+    vm.run_entry().map_err(|d| d.msg)?;
+    Ok(vm.host)
 }
 
-/// The program's counters: (peak live tasks, bytes per suspended task, stale wakes).
-fn counters(h: &AsyncNetHost) -> (u32, u32, u32) {
+fn run(m: &Module, sc: Scenario) -> AsyncNetHost {
+    try_run(m, sc).unwrap()
+}
+
+/// What the L2 gate measured: peak live tasks, bytes per suspended task, stale wakes.
+#[derive(Debug)]
+struct Gate {
+    peak: usize,
+    bytes: u32,
+    stale: u32,
+}
+
+/// The whole server L2 gate (RFC-0003 section 6) for a run of `per_wave` connections per wave.
+/// What the host can see, it measures itself: criteria 1-4, with the peak of open handles in
+/// 90-100% of `per_wave` (each live task owns one handle) and every handle closed at the end.
+/// What only the program knows is checked against what the host and the frontend know:
+/// - the program's peak equals the host's;
+/// - 0 tasks are live at the end;
+/// - bytes per suspended task are one `serve.state` (the size the frontend lowered) plus its
+///   256-byte buffer slot;
+/// - criterion 5: every reuse of a slot fires the previous task's waker once, and each is a
+///   no-op. With the executor's free stack, the slots used are the peak, so the stale wakes
+///   are the accepts beyond it.
+fn gate(m: &Module, h: &AsyncNetHost, per_wave: usize) -> Result<Gate, String> {
+    h.check_criteria_1_to_4(per_wave.div_ceil(10) * 9..=per_wave)?;
     let mut c = [None; 6];
     for e in &h.log {
         if let NetEvent::Emit {
@@ -37,40 +60,75 @@ fn counters(h: &AsyncNetHost) -> (u32, u32, u32) {
             value,
         } = *e
         {
-            assert!(
-                c[kind as usize].replace(value).is_none(),
-                "kind {kind} twice"
-            );
+            let slot = c
+                .get_mut(kind as usize)
+                .ok_or(format!("counter kind {kind}"))?;
+            if slot.replace(value).is_some() {
+                return Err(format!("counter kind {kind} reported twice"));
+            }
         }
     }
-    assert_eq!(c[4], Some(0), "tasks live at the end");
-    assert_eq!(c[5], None, "a send was short");
-    (c[1].unwrap(), c[2].unwrap(), c[3].unwrap())
-}
-
-/// Peak live tasks, and stale wakes: every reuse of a slot fires the previous task's waker
-/// once, and each is a no-op. With the executor's free stack, the slots used are the peak, so
-/// the reuses are the connections beyond it.
-fn check_counters(h: &AsyncNetHost, per_wave: u32) -> (u32, u32) {
-    let (peak, bytes, stale) = counters(h);
-    // Every live task owns one open handle, so the host sees the same peak.
-    assert_eq!(h.peak_open, peak as usize, "peak of open handles");
-    assert!(peak <= per_wave && peak * 10 >= per_wave * 9, "peak {peak}");
-    assert_eq!(stale, 2 * per_wave - peak, "stale wakes");
-    assert!(bytes > 256, "bytes per task {bytes}");
-    (peak, bytes)
+    if c[5].is_some() {
+        return Err("a send was short".into());
+    }
+    let [_, Some(peak), Some(bytes), Some(stale), Some(live), _] = c else {
+        return Err(format!("missing counters: {c:?}"));
+    };
+    if peak as usize != h.peak_open {
+        return Err(format!("program peak {peak}, host peak {}", h.peak_open));
+    }
+    if live != 0 {
+        return Err(format!("{live} task(s) live at the end"));
+    }
+    let state = m
+        .globals
+        .iter()
+        .find(|g| g.name == "@serve.tasks")
+        .map(|g| match &g.ty {
+            Ty::Array(e, _) => e.size().unwrap(),
+            t => panic!("task pool {t:?}"),
+        })
+        .unwrap();
+    if bytes as u64 != state + 256 {
+        return Err(format!("bytes per task {bytes}, state is {state} + 256"));
+    }
+    let accepted = h.trace.iter().filter(|t| t.accept_ms.is_some()).count();
+    if stale as usize != accepted - h.peak_open {
+        return Err(format!(
+            "stale wakes {stale}, want {} reuses",
+            accepted - h.peak_open
+        ));
+    }
+    Ok(Gate {
+        peak: h.peak_open,
+        bytes,
+        stale,
+    })
 }
 
 #[test]
 fn small_l2_passes() {
-    let h = run(&l2(100, 128, 2000), Scenario::l2(7, 50, 1));
-    h.check_criteria_1_to_4(0..=usize::MAX).unwrap();
+    let m = l2(100, 128, 2000);
+    let h = run(&m, Scenario::l2(7, 50, 1));
+    let g = gate(&m, &h, 50).unwrap();
     assert_eq!(h.now_ms, 4000, "the program ends at shutdown");
-    assert_eq!(h.open_handles(), 0);
-    let (peak, bytes) = check_counters(&h, 50);
     let echoed = h.trace.iter().filter(|t| !t.sent.is_empty()).count();
     assert!(echoed > 30 && echoed <= 50, "echoed {echoed}");
-    eprintln!("peak {peak}, {bytes} bytes per suspended task, {echoed} echoed");
+    eprintln!(
+        "peak {}, {} bytes per suspended task, {} stale wakes, {echoed} echoed",
+        g.peak, g.bytes, g.stale
+    );
+}
+
+/// 2,000 connections through 1,000 slots, in every CI run (the full scale is `full_l2`).
+#[test]
+fn medium_l2_passes() {
+    let m = l2(1000, 1100, 2000);
+    let g = gate(&m, &run(&m, Scenario::l2(5, 1000, 1)), 1000).unwrap();
+    eprintln!(
+        "peak {}, {} bytes, {} stale wakes",
+        g.peak, g.bytes, g.stale
+    );
 }
 
 #[test]
@@ -78,8 +136,7 @@ fn slots_and_handles_are_reused_and_runs_are_deterministic() {
     // 40 connections through 20 slots and a 24-entry handle table.
     let m = l2(20, 24, 2000);
     let a = run(&m, Scenario::l2(3, 20, 1));
-    a.check_criteria_1_to_4(0..=usize::MAX).unwrap();
-    check_counters(&a, 20);
+    gate(&m, &a, 20).unwrap();
     let b = run(&m, Scenario::l2(3, 20, 1));
     assert_eq!(a.trace, b.trace);
 }
@@ -87,44 +144,68 @@ fn slots_and_handles_are_reused_and_runs_are_deterministic() {
 #[test]
 fn scaled_scenario_passes() {
     let sc = Scenario::l2(9, 20, 10);
-    let h = run(&l2(40, 64, sc.timeout_ms), sc);
-    h.check_criteria_1_to_4(0..=usize::MAX).unwrap();
+    let m = l2(40, 64, sc.timeout_ms);
+    let h = run(&m, sc);
+    gate(&m, &h, 20).unwrap();
     assert_eq!(h.now_ms, 400);
 }
 
 #[test]
 fn a_2001_ms_deadline_fails_criterion_2() {
-    let h = run(&l2(100, 128, 2001), Scenario::l2(7, 50, 1));
-    let e = h.check_criteria_1_to_4(0..=usize::MAX).unwrap_err();
+    let m = l2(100, 128, 2001);
+    let e = gate(&m, &run(&m, Scenario::l2(7, 50, 1)), 50).unwrap_err();
     assert!(e.contains("must be closed at"), "{e}");
 }
 
-/// Without the generation check, the previous task's waker reaches the task now in its slot.
+/// Wrong executors and wrong reports must fail the gate.
 #[test]
-fn the_generation_check_is_what_makes_stale_wakers_no_ops() {
-    let check = "if !task_live[w.slot] || task_gen[w.slot] != w.gen { return false; }";
-    assert!(L2.contains(check));
-    let src = l2_src(100, 128, 2000).replace(check, "if !task_live[w.slot] { return false; }");
-    let m = compile_with(&src, Candidate::A).unwrap();
-    let h = run(&m, Scenario::l2(7, 50, 1));
-    assert_eq!(
-        counters(&h).2,
-        0,
-        "every stale waker woke the slot's new task"
-    );
+fn the_gate_catches_broken_programs() {
+    let mutations = [
+        // no generation check: the previous task's waker reaches the slot's new task
+        (
+            "if !task_live[w.slot] || task_gen[w.slot] != w.gen { return false; }",
+            "if !task_live[w.slot] { return false; }",
+        ),
+        // the stale wakers are never fired
+        ("if old.gen > 0 && !wake(old) { stale = stale + 1; }", ""),
+        // a made-up state size
+        ("serve::state_bytes() + 256", "100000"),
+        // a slot is never given back
+        (
+            "    free_slots[n_free] = s;\n    n_free = n_free + 1;\n",
+            "",
+        ),
+        // a task cancelled without being destroyed (its connection is never closed)
+        ("            serve::cancel(s);\n", ""),
+    ];
+    for (from, to) in mutations {
+        assert!(L2.contains(from), "{from}");
+        let src = l2_src(20, 24, 2000).replace(from, to);
+        let m = compile_with(&src, Candidate::A).unwrap();
+        let r = try_run(&m, Scenario::l2(3, 20, 1)).and_then(|h| gate(&m, &h, 20));
+        assert!(r.is_err(), "not caught: {from:?} -> {to:?}: {r:?}");
+    }
+}
+
+/// S4 (L2 negative variant): ignoring the result of `net_send` does not compile.
+#[test]
+fn ignoring_the_send_result_is_a_compile_error() {
+    let from = "                if sent != i + 1 { net_emit(-1, 5, 1); }\n";
+    assert!(L2.contains(from));
+    let d = compile_with(&l2_src(20, 24, 2000).replace(from, ""), Candidate::A).unwrap_err();
+    assert_eq!(d.kind, "unused_result", "{d:?}");
 }
 
 /// RFC-0003 section 6 at full scale: 20,000 connections through 10,000 slots.
 #[test]
 #[ignore = "full scale; run with --release -- --ignored"]
 fn full_l2() {
-    let h = run(&l2(10000, 10240, 2000), Scenario::l2(1, 10000, 1));
-    h.check_criteria_1_to_4(9000..=10000).unwrap();
-    let (peak, bytes) = check_counters(&h, 10000);
+    let m = l2(10000, 10240, 2000);
+    let h = run(&m, Scenario::l2(1, 10000, 1));
+    let g = gate(&m, &h, 10000).unwrap();
     eprintln!(
-        "peak live tasks {peak}, {bytes} bytes per suspended task, stale wakes {}, final virtual time {} ms",
-        20000 - peak,
-        h.now_ms
+        "peak {}, {} bytes per suspended task, {} stale wakes, final virtual time {} ms",
+        g.peak, g.bytes, g.stale, h.now_ms
     );
 }
 
@@ -363,4 +444,90 @@ fn f() {{ t(1); }}"
         .unwrap_err()
         .msg;
     assert!(e.contains("#[tasks(N)]"), "{e}");
+}
+
+/// While a task runs, its slot is marked running: a task operation on that slot from inside the
+/// poll (the task itself, a leaf future, a destructor) traps instead of destroying state that is
+/// in use (a double close) or replacing it (a lost task).
+#[test]
+fn task_operations_on_a_running_slot_trap() {
+    let prog = |leaf_body: &str, task_body: &str, dtor_extra: &str| {
+        format!(
+            "
+#[cap(no_heap)] extern fn net_wait(ready: *i32, cap: u32, until: u64) -> u32;
+#[cap(no_heap)] extern fn net_accept() -> i32;
+#[cap(no_heap)] extern fn net_close(c: i32);
+#[drop(close)] resource struct Conn {{ fd: i32 }}
+#[cap(no_heap)] fn close(c: Conn) {{ {dtor_extra} net_close(c.fd); }}
+#[cap(no_heap)] fn leaf(w: Waker) -> Option<u32> {{ {leaf_body} return None; }}
+#[cap(no_heap)] #[tasks(2)]
+async fn t(c: Conn, k: u32) {{
+    {task_body}
+    let x = await leaf();
+}}
+#[cap(no_heap)] #[entry]
+fn main() {{
+    var ready = [0i32; 4];
+    let got = unsafe {{ net_wait(addr_of(ready[0]), 4, 18446744073709551615u64) }};
+    let c = Conn {{ fd: net_accept() }};
+    t::start(0, c, 5);
+    let p = t::poll(0, Waker {{ slot: 0, gen: 1 }});
+    t::cancel(0);
+}}"
+        )
+    };
+    let cases = [
+        // a leaf cancels its own task, which the executor cancels again later
+        prog("t::cancel(w.slot);", "", ""),
+        // the task cancels itself (it would close `c` twice)
+        prog("", "t::cancel(0);", ""),
+        // the task cancels itself and starts a new task in its slot
+        prog(
+            "",
+            "t::cancel(0); let d = Conn { fd: 9 }; t::start(0, d, 1);",
+            "",
+        ),
+        // the task polls itself
+        prog("", "let q = t::poll(0, Waker { slot: 0, gen: 1 });", ""),
+        // a destructor run by the task's own return touches the running slot
+        prog("return Some(1u32);", "", "t::cancel(0);"),
+    ];
+    for src in cases {
+        let m = compile_with(&src, Candidate::A).unwrap();
+        let mut vm = Machine::new(&m, AsyncNetHost::new(Scenario::l2(1, 1, 1))).unwrap();
+        let d = vm.run_entry().unwrap_err();
+        assert_eq!(d.kind, "trap", "{src}: {d:?}");
+    }
+}
+
+#[test]
+fn net_wait_in_async_code_is_a_capability_error() {
+    let src = "#[cap(no_heap)] extern fn net_wait(ready: *i32, cap: u32, until: u64) -> u32;
+fn leaf(w: Waker) -> Option<u32> {
+    var r = [0i32; 4];
+    let n = unsafe { net_wait(addr_of(r[0]), 4, 5u64) };
+    return Some(n);
+}
+#[tasks(1)] async fn t(k: u32) { let x = await leaf(); }";
+    let errs = check(&compile_with(src, Candidate::A).unwrap()).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|d| d.extra.contains(&("cap", "nonblocking".into())) && d.msg.contains("net_wait")),
+        "{errs:?}"
+    );
+}
+
+/// `name::op(…)` is a task operation only when `name` is an `async fn`; otherwise it is an enum
+/// path, whatever the case of the enum's name.
+#[test]
+fn lowercase_enum_paths_still_parse() {
+    let src = "enum color { Red, Green(u32) }
+#[tasks(1)] async fn t(k: u32) { }
+#[entry] fn main() -> u32 {
+    let c = color::Green(3);
+    match c { color::Red => { return 0; } color::Green(v) => { return v; } }
+}";
+    let m = compile_with(src, Candidate::A).unwrap();
+    let mut vm = Machine::new(&m, onuri_interp::host::EmbeddedHost::new(0)).unwrap();
+    vm.run_entry().unwrap();
 }

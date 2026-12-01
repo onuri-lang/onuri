@@ -3517,6 +3517,9 @@ impl Fx<'_> {
     fn scalar_must_use(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.must_use),
+            // `unsafe { f(…) }`: the value of the block is the call's (externs that take raw
+            // pointers need `unsafe`).
+            ExprKind::UnsafeBlock(stmts, x) if stmts.is_empty() => self.scalar_must_use(x),
             ExprKind::Var(n) => matches!(self.lookup(n),
                 Some(Binding::Value(v, _) | Binding::Slot(v, ..)) if self.val_owner.contains_key(&v)),
             _ => false,
@@ -5615,6 +5618,19 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             let names: Vec<String> = cx.states.iter().map(|(l, _)| l.clone()).collect();
             let mut entry = task_entry(&f.name, n, &names, f.line);
             entry.insts.splice(5..5, allocs);
+            // While the task runs, its slot is marked running: a `poll`, `cancel` or `start` of
+            // the same slot reached from inside it (a leaf, a destructor, the task itself)
+            // traps instead of destroying state that is in use.
+            entry.insts.push(inst(
+                "%task.running",
+                Op::Const(u32t(), ir::Lit::Int(TASK_RUNNING as i128)),
+                f.line,
+            ));
+            entry.insts.push(inst(
+                "",
+                Op::Store("%task.tag".into(), "%task.running".into()),
+                f.line,
+            ));
             fx.blocks.insert(0, entry);
             fx.blocks.push(trap_block(f.line));
             let attrs = ir::Attrs {
@@ -5751,6 +5767,10 @@ fn entry_wrapper(body: &mut ir::Func, rt: &Ty) -> ir::Func {
         line: body.line,
     }
 }
+
+/// State tag of a task slot while its poll runs. No state has this tag, so every task
+/// operation on the slot traps.
+const TASK_RUNNING: u32 = u32::MAX;
 
 fn inst(dest: &str, op: Op, line: usize) -> Inst {
     Inst {
