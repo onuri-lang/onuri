@@ -1,6 +1,6 @@
 # Onuri Constitution
 
-**Status:** Draft 0.1 · **Owner:** Lumina · **Applies to:** every human and agent contributing to Onuri.
+**Status:** Draft 0.2 (2026-12-01: 3.1 amended to "at most two domains at a time", RFC-0002 / ADR-0004) · **Owner:** Lumina · **Applies to:** every human and agent contributing to Onuri.
 
 This document is the highest-ranking rule in the project. When any other document, instruction, issue, or agent prompt conflicts with it, this document wins.
 
@@ -30,7 +30,7 @@ This document is the highest-ranking rule in the project. When any other documen
 
 ## Article 3. Staged growth
 
-3.1 **One domain at a time.** A new domain starts implementation only after the previous one meets its graduation criteria.
+3.1 **At most two domains at a time.** A domain starts implementation only when the stage that opens it says so. Each open domain has its own graduation criteria, and a third domain opens only after one of the open domains has met its criteria. *(v0.2, 2026-12-01, RFC-0002 / ADR-0004: was "One domain at a time".)*
 
 3.2 **One novel feature at a time.** A feature unique to Onuri enters the language only after the previous one has passed its litmus programs and its AI success-rate measurement.
 

@@ -12,6 +12,7 @@ The first Onuri compiler must be written in an existing language until Onuri can
 
 1. **The bootstrap compiler and the IR reference interpreter are written in Rust.**
 2. **Self-hosting happens after 1.0**, once syntax and IR are frozen. Before that, every language change would also force a compiler rewrite.
+   **Amended 2026-12-01 (RFC-0002, ADR-0004):** self-hosting is progressive. From stage 2, compiler components move to Onuri one at a time. Each moved component must produce output identical to the Rust one on the oracle suite. The full procedure below applies once every component has moved; no version is fixed for it.
 3. **Self-hosting procedure:**
    - stage1: the Onuri compiler, written in Onuri, compiled by the Rust compiler
    - stage2: stage1 compiles itself
