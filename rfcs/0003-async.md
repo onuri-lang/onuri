@@ -1,6 +1,6 @@
 # RFC-0003: Async
 
-- **Status:** Proposed: finalists a2 and b; awaiting Lumina's decision (round 1 debate, section 8)
+- **Status:** Decided (ADR-0005, 2026-12-01) — candidate a2
 - **Author:** server lane (stage 1, ADR-0004)
 - **Reviewers:** core domains (embedded, server, Android, AI/GPU) with veto; advisory network domain with opinion (N2). Major decision (CONSTITUTION 6.3)
 - **Decides:** how Onuri code waits for I/O and timers without one OS thread per wait, how waiting work is cancelled, and what the IR sees of it
