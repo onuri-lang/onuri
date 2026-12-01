@@ -1,0 +1,69 @@
+onuri.ir 0
+; Calls with nine arguments of mixed types, and nested calls.
+; cases: 1 2 | 4000000000 7 | 0 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @mix(%a: u8, %b: i16, %c: u32, %d: i64, %e: bool, %f: f64, %g: u64, %h: i8, %i: f32) -> u64 {
+^entry:
+    %a1 = zext.u64 %a
+    %b1 = sext.i64 %b
+    %b2 = trunc.u64 %b1
+    %c1 = zext.u64 %c
+    %d1 = trunc.u64 %d
+    %e1 = zext.u64 %e
+    %f1 = fcvt.u64 %f
+    %h1 = sext.i64 %h
+    %h2 = trunc.u64 %h1
+    %i1 = fcvt.u64 %i
+    %s1 = add.wrap %a1, %b2
+    %s2 = add.wrap %s1, %c1
+    %s3 = add.wrap %s2, %d1
+    %s4 = add.wrap %s3, %e1
+    %s5 = add.wrap %s4, %f1
+    %s6 = add.wrap %s5, %g
+    %s7 = add.wrap %s6, %h2
+    %s8 = add.wrap %s7, %i1
+    ret %s8
+}
+
+fn @pick(%x: u32, %y: u32, %first: bool) -> u32 {
+^entry:
+    cond_br %first, ^a, ^b
+^a:
+    ret %x
+^b:
+    ret %y
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %x = call_extern @input(%z)
+    %y = call_extern @input(%one)
+    %a = trunc.u8 %x
+    %b = const i16 -300
+    %d = const i64 -5000000000
+    %e = const bool true
+    %f = const f64 2.75
+    %g = const u64 18000000000000000000
+    %h = const i8 -7
+    %i = const f32 9.5
+    %r = call @mix(%a, %b, %y, %d, %e, %f, %g, %h, %i)
+    %k = const u64 32
+    %rh = shr %r, %k
+    %hi = trunc.u32 %rh
+    %lo = trunc.u32 %r
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    %t = const bool true
+    %ff = const bool false
+    %p1 = call @pick(%x, %y, %t)
+    %p2 = call @pick(%x, %y, %ff)
+    %p3 = call @pick(%p2, %p1, %t)
+    call_extern @output(%p3)
+    ret
+}

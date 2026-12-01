@@ -30,8 +30,15 @@ pub fn write_exec(text: &[u8], data: &[u8], entry: u64) -> Result<Vec<u8>, Error
     if TEXT_VADDR + text.len() as u64 > DATA_VADDR {
         return Err(Error("text overlaps the data segment"));
     }
-    // (type, flags, offset, vaddr, size)
-    let mut phdrs = vec![(1u32, 5u32, TEXT_OFFSET, TEXT_VADDR, text.len() as u64)];
+    // (type, flags, offset, vaddr, size). The text segment loads from file
+    // offset 0 so the ELF and program headers are mapped too (AT_PHDR).
+    let mut phdrs = vec![(
+        1u32,
+        5u32,
+        0,
+        TEXT_VADDR - TEXT_OFFSET,
+        TEXT_OFFSET + text.len() as u64,
+    )];
     if !data.is_empty() {
         phdrs.push((1, 6, data_off, DATA_VADDR, data.len() as u64));
     }
@@ -47,7 +54,7 @@ pub fn write_exec(text: &[u8], data: &[u8], entry: u64) -> Result<Vec<u8>, Error
     f.extend_from_slice(&(EHDR as u64).to_le_bytes()); // e_phoff
     f.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
     f.extend_from_slice(&0u32.to_le_bytes()); // e_flags
-    for v in [EHDR, PHDR, phdrs.len(), 64, 0, 0] {
+    for v in [EHDR, PHDR, phdrs.len(), 0, 0, 0] {
         // ehsize, phentsize, phnum, shentsize, shnum, shstrndx
         f.extend_from_slice(&(v as u16).to_le_bytes());
     }
@@ -109,7 +116,8 @@ mod tests {
                 u64_at(&f, p + 40),
             )
         };
-        assert_eq!(ph(0), (1, 5, TEXT_OFFSET, TEXT_VADDR, 4, 4));
+        assert_eq!(ph(0), (1, 5, 0, TEXT_VADDR - TEXT_OFFSET, 0x1004, 0x1004));
+        assert_eq!(u16_at(&f, 58), 0); // e_shentsize: no section headers
         assert_eq!(ph(1), (1, 6, 0x2000, DATA_VADDR, 2, 2));
         assert_eq!(ph(2).0, 0x6474_E551);
         for i in 0..2 {

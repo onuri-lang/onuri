@@ -1,0 +1,71 @@
+onuri.ir 0
+; atomic.load/store/rmw add on globals and stack slots (u8, u32, i64, f32, f64), inside a critical section.
+; cases: 1 | 200 | 4294967295
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+global @hits: u32 = 0
+global @small: u8 = 250
+global @total: f64 = 0.25
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %x = call_extern @input(%z)
+    %h = global.addr @hits
+    critical.enter
+    %old = atomic.rmw add %h, %x, seq_cst, system
+    %old2 = atomic.rmw add %h, %x, relaxed, device
+    critical.exit
+    call_extern @output(%old)
+    call_extern @output(%old2)
+    %now = atomic.load %h, acquire, system
+    call_extern @output(%now)
+    %s = global.addr @small
+    %x8 = trunc.u8 %x
+    %so = atomic.rmw add %s, %x8, acq_rel, system
+    %so2 = zext.u32 %so
+    call_extern @output(%so2)
+    %sn = atomic.load %s, seq_cst, system
+    %sn2 = zext.u32 %sn
+    call_extern @output(%sn2)
+    %l = stack.alloc i64
+    %init = const i64 -10
+    atomic.store %l, %init, release, system
+    %xs = zext.i64 %x
+    %lo = atomic.rmw add %l, %xs, seq_cst, workgroup
+    %ln = atomic.load %l, seq_cst, system
+    %lo2 = trunc.u32 %lo
+    %ln2 = trunc.u32 %ln
+    call_extern @output(%lo2)
+    call_extern @output(%ln2)
+    %t = global.addr @total
+    %xf = fcvt.f64 %x
+    %to = atomic.rmw add %t, %xf, seq_cst, system
+    %tn = atomic.load %t, seq_cst, system
+    %four = const f64 4.0
+    %to4 = fmul %to, %four
+    %tn4 = fmul %tn, %four
+    %to5 = fcvt.u64 %to4
+    %tn5 = fcvt.u64 %tn4
+    %to6 = trunc.u32 %to5
+    %tn6 = trunc.u32 %tn5
+    call_extern @output(%to6)
+    call_extern @output(%tn6)
+    %g = stack.alloc f32
+    %gi = const f32 0.1
+    atomic.store %g, %gi, seq_cst, system
+    %gx = fcvt.f32 %x
+    %go = atomic.rmw add %g, %gx, seq_cst, system
+    %gn = atomic.load %g, seq_cst, system
+    %big = const f32 1000.0
+    %gn2 = fmul %gn, %big
+    %gn3 = fcvt.u32 %gn2
+    call_extern @output(%gn3)
+    %go2 = fmul %go, %big
+    %go3 = fcvt.u32 %go2
+    call_extern @output(%go3)
+    ret
+}

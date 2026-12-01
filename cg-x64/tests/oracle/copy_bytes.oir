@@ -1,0 +1,78 @@
+onuri.ir 0
+; copy.bytes counts elements: u16 and u64 arrays, a partial copy and an overlapping forward copy.
+; cases: 1 2 3 4 | 65535 0 65534 7 | 9 9 9 9
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc [u16; 4]
+    %b = stack.alloc [u16; 4]
+    %z = const u32 0
+    %one = const u32 1
+    %four = const u32 4
+    br ^fill(%z)
+^fill(%i: u32):
+    %m = lt %i, %four
+    cond_br %m, ^put(%i), ^copy
+^put(%j: u32):
+    %v = call_extern @input(%j)
+    %v16 = trunc.u16 %v
+    %p = elem.addr %a, %j
+    store %p, %v16
+    %zero = const u16 0
+    %q = elem.addr %b, %j
+    store %q, %zero
+    %j1 = add.wrap %j, %one
+    br ^fill(%j1)
+^copy:
+    %three = const u32 3
+    %b1 = elem.addr %b, %one
+    %a0 = elem.addr %a, %z
+    copy.bytes %b1, %a0, %three
+    ; overlapping: a[1..4] = a[0..3], element by element going forward
+    %a1 = elem.addr %a, %one
+    copy.bytes %a1, %a0, %three
+    br ^dump(%z)
+^dump(%k: u32):
+    %dm = lt %k, %four
+    cond_br %dm, ^out(%k), ^wide
+^out(%k1: u32):
+    %pa = elem.addr %a, %k1
+    %va = load %pa
+    %wa = zext.u32 %va
+    call_extern @output(%wa)
+    %pb = elem.addr %b, %k1
+    %vb = load %pb
+    %wb = zext.u32 %vb
+    call_extern @output(%wb)
+    %k2 = add.wrap %k1, %one
+    br ^dump(%k2)
+^wide:
+    %x = stack.alloc [u64; 2]
+    %y = stack.alloc [u64; 2]
+    %x0 = elem.addr %x, %z
+    %x1 = elem.addr %x, %one
+    %big = const u64 0x123456789ABCDEF0
+    %v0 = call_extern @input(%z)
+    %v0w = zext.u64 %v0
+    store %x0, %big
+    store %x1, %v0w
+    %two = const u32 2
+    copy.bytes %y, %x, %two
+    %y0 = elem.addr %y, %z
+    %y1 = elem.addr %y, %one
+    %r0 = load %y0
+    %r1 = load %y1
+    %k32 = const u64 32
+    %r0h = shr %r0, %k32
+    %o0 = trunc.u32 %r0h
+    %o1 = trunc.u32 %r0
+    %o2 = trunc.u32 %r1
+    call_extern @output(%o0)
+    call_extern @output(%o1)
+    call_extern @output(%o2)
+    ret
+}

@@ -1,0 +1,223 @@
+onuri.ir 0
+; fcvt int <-> float in every direction; float -> int traps on NaN and out of range.
+; Input: op, x. op 0..3 convert x to f64 and back through i8/u16/i64/u64; 4..7 scale first.
+; cases: 0 5 | 0 127 | 0 128 | 1 65535 | 1 70000 | 2 4294967295 | 3 4294967295 | 4 3 | 5 3 | 6 0 | 7 0 | 8 0 | 9 0 | 10 0 | 11 0 | 12 0 | 13 0 | 14 0 | 15 0 | 16 0 | 17 0 | 18 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @out64(%v: u64) -> unit {
+^entry:
+    %k = const u64 32
+    %h = shr %v, %k
+    %hi = trunc.u32 %h
+    %lo = trunc.u32 %v
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %op = call_extern @input(%z)
+    %x = call_extern @input(%one)
+    %xf = fcvt.f64 %x
+    br ^t0
+^t0:
+    %k0 = const u32 0
+    %c0 = eq %op, %k0
+    cond_br %c0, ^o0, ^t1
+^o0:
+    %r0 = fcvt.i8 %xf
+    %w0 = sext.u64 %r0
+    call @out64(%w0)
+    ret
+^t1:
+    %k1 = const u32 1
+    %c1 = eq %op, %k1
+    cond_br %c1, ^o1, ^t2
+^o1:
+    %r1 = fcvt.u16 %xf
+    %w1 = zext.u64 %r1
+    call @out64(%w1)
+    ret
+^t2:
+    %k2 = const u32 2
+    %c2 = eq %op, %k2
+    cond_br %c2, ^o2, ^t3
+^o2:
+    %big = const f64 -4294967296.5
+    %m2 = fmul %xf, %big
+    %r2 = fcvt.i64 %m2
+    %w2 = trunc.u64 %r2
+    call @out64(%w2)
+    ret
+^t3:
+    %k3 = const u32 3
+    %c3 = eq %op, %k3
+    cond_br %c3, ^o3, ^t4
+^o3:
+    %sc = const f64 4294967296.0
+    %m3 = fmul %xf, %sc
+    %r3 = fcvt.u64 %m3
+    call @out64(%r3)
+    ret
+^t4:
+    %k4 = const u32 4
+    %c4 = eq %op, %k4
+    cond_br %c4, ^o4, ^t5
+^o4:
+    ; negative fractions truncate toward zero
+    %h4 = const f64 -0.9
+    %m4 = fmul %xf, %h4
+    %r4 = fcvt.i32 %m4
+    %w4 = sext.u64 %r4
+    call @out64(%w4)
+    ret
+^t5:
+    %k5 = const u32 5
+    %c5 = eq %op, %k5
+    cond_br %c5, ^o5, ^t6
+^o5:
+    %h5 = const f64 -0.3
+    %m5 = fmul %xf, %h5
+    %r5 = fcvt.u8 %m5
+    %w5 = zext.u64 %r5
+    call @out64(%w5)
+    ret
+^t6:
+    %k6 = const u32 6
+    %c6 = eq %op, %k6
+    cond_br %c6, ^o6, ^t7
+^o6:
+    %n6 = const f64 NaN
+    %r6 = fcvt.i32 %n6
+    %w6 = sext.u64 %r6
+    call @out64(%w6)
+    ret
+^t7:
+    %k7 = const u32 7
+    %c7 = eq %op, %k7
+    cond_br %c7, ^o7, ^t8
+^o7:
+    %n7 = const f64 -9223372036854775808.0
+    %r7 = fcvt.i64 %n7
+    %w7 = trunc.u64 %r7
+    call @out64(%w7)
+    ret
+^t8:
+    %k8 = const u32 8
+    %c8 = eq %op, %k8
+    cond_br %c8, ^o8, ^t9
+^o8:
+    %n8 = const f64 9223372036854775808.0
+    %r8 = fcvt.i64 %n8
+    %w8 = trunc.u64 %r8
+    call @out64(%w8)
+    ret
+^t9:
+    %k9 = const u32 9
+    %c9 = eq %op, %k9
+    cond_br %c9, ^o9, ^t10
+^o9:
+    %n9 = const f64 18446744073709549568.0
+    %r9 = fcvt.u64 %n9
+    call @out64(%r9)
+    ret
+^t10:
+    %k10 = const u32 10
+    %c10 = eq %op, %k10
+    cond_br %c10, ^o10, ^t11
+^o10:
+    %n10 = const f64 18446744073709551616.0
+    %r10 = fcvt.u64 %n10
+    call @out64(%r10)
+    ret
+^t11:
+    %k11 = const u32 11
+    %c11 = eq %op, %k11
+    cond_br %c11, ^o11, ^t12
+^o11:
+    %n11 = const f32 -1.0
+    %r11 = fcvt.u64 %n11
+    call @out64(%r11)
+    ret
+^t12:
+    %k12 = const u32 12
+    %c12 = eq %op, %k12
+    cond_br %c12, ^o12, ^t13
+^o12:
+    %n12 = const u64 18446744073709551615
+    %r12 = fcvt.f64 %n12
+    %s12 = const f64 2.0
+    %d12 = fdiv %r12, %s12
+    %b12 = fcvt.u64 %d12
+    call @out64(%b12)
+    ret
+^t13:
+    %k13 = const u32 13
+    %c13 = eq %op, %k13
+    cond_br %c13, ^o13, ^t14
+^o13:
+    ; u64 -> f32 must round once: 2^63 + 2^39 + 1 rounds up to 2^63 + 2^40
+    %n13 = const u64 9223372586610589697
+    %r13 = fcvt.f32 %n13
+    %s13 = const f32 1099511627776.0
+    %d13 = fdiv %r13, %s13
+    %b13 = fcvt.u64 %d13
+    call @out64(%b13)
+    ret
+^t14:
+    %k14 = const u32 14
+    %c14 = eq %op, %k14
+    cond_br %c14, ^o14, ^t15
+^o14:
+    %n14 = const i64 -9007199254740993
+    %r14 = fcvt.f64 %n14
+    %b14 = fcvt.i64 %r14
+    %w14 = trunc.u64 %b14
+    call @out64(%w14)
+    ret
+^t15:
+    %k15 = const u32 15
+    %c15 = eq %op, %k15
+    cond_br %c15, ^o15, ^t16
+^o15:
+    %n15 = const f32 inf
+    %r15 = fcvt.i64 %n15
+    %w15 = trunc.u64 %r15
+    call @out64(%w15)
+    ret
+^t16:
+    %k16 = const u32 16
+    %c16 = eq %op, %k16
+    cond_br %c16, ^o16, ^t17
+^o16:
+    %n16 = const f32 -2147483648.0
+    %r16 = fcvt.i32 %n16
+    %w16 = sext.u64 %r16
+    call @out64(%w16)
+    ret
+^t17:
+    %k17 = const u32 17
+    %c17 = eq %op, %k17
+    cond_br %c17, ^o17, ^t18
+^o17:
+    %n17 = const f32 4294967296.0
+    %r17 = fcvt.u32 %n17
+    %w17 = zext.u64 %r17
+    call @out64(%w17)
+    ret
+^t18:
+    %n18 = const i8 -128
+    %r18 = fcvt.f32 %n18
+    %h18 = const f32 0.5
+    %m18 = fmul %r18, %h18
+    %b18 = fcvt.i16 %m18
+    %w18 = sext.u64 %b18
+    call @out64(%w18)
+    ret
+}

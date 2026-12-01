@@ -1,0 +1,51 @@
+onuri.ir 0
+; f32 arithmetic rounds to single precision (differs from f64); f32 <-> f64 conversions.
+; cases: 1 3 | 16777216 1 | 7 10
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %ai = call_extern @input(%z)
+    %bi = call_extern @input(%one)
+    %a = fcvt.f32 %ai
+    %b = fcvt.f32 %bi
+    %s = fadd %a, %b
+    %su = fcvt.u32 %s
+    call_extern @output(%su)
+    %q = fdiv %a, %b
+    %q64 = fcvt.f64 %q
+    %a64 = fcvt.f64 %ai
+    %b64 = fcvt.f64 %bi
+    %q2 = fdiv %a64, %b64
+    %same = eq %q64, %q2
+    %sw = zext.u32 %same
+    call_extern @output(%sw)
+    %back = fcvt.f32 %q2
+    %eq32 = eq %back, %q
+    %ew = zext.u32 %eq32
+    call_extern @output(%ew)
+    %k = const f32 1e6
+    %m = fmul %q, %k
+    %mu = fcvt.u32 %m
+    call_extern @output(%mu)
+    %n = fneg %m
+    %ni = fcvt.i32 %n
+    %nu = trunc.u32 %ni
+    call_extern @output(%nu)
+    %d = fsub %a, %b
+    %d2 = fmul %d, %d
+    %du = fcvt.u32 %d2
+    call_extern @output(%du)
+    %tiny = const f32 1e-30
+    %t2 = fmul %tiny, %tiny
+    %tz = const f32 0.0
+    %under = eq %t2, %tz
+    %uw = zext.u32 %under
+    call_extern @output(%uw)
+    ret
+}

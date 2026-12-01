@@ -1,0 +1,64 @@
+onuri.ir 0
+; zext, sext and trunc between widths, from bools too. Input: x.
+; cases: 0 | 1 | 127 | 128 | 255 | 32767 | 32768 | 65535 | 2147483647 | 2147483648 | 4294967295
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @out64(%v: u64) -> unit {
+^entry:
+    %k = const u64 32
+    %h = shr %v, %k
+    %hi = trunc.u32 %h
+    %lo = trunc.u32 %v
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %x = call_extern @input(%z)
+    %b8 = trunc.u8 %x
+    %s8 = trunc.i8 %x
+    %s16 = trunc.i16 %x
+    %s32 = trunc.i32 %x
+    %a = sext.u64 %s8
+    call @out64(%a)
+    %b = zext.u64 %s8
+    call @out64(%b)
+    %c = sext.i64 %s16
+    %c2 = trunc.u64 %c
+    call @out64(%c2)
+    %d = sext.u64 %s32
+    call @out64(%d)
+    %e = zext.u64 %s32
+    call @out64(%e)
+    %f = sext.i32 %b8
+    %f2 = trunc.u32 %f
+    call_extern @output(%f2)
+    %g = zext.u16 %s8
+    %g2 = zext.u32 %g
+    call_extern @output(%g2)
+    %h = sext.i16 %s8
+    %h2 = sext.i32 %h
+    %h3 = trunc.u32 %h2
+    call_extern @output(%h3)
+    %big = zext.u64 %x
+    %k = const u64 40
+    %sh = shl %big, %k
+    %t = trunc.u16 %sh
+    %t2 = zext.u32 %t
+    call_extern @output(%t2)
+    %one = const u32 1
+    %odd = and %x, %one
+    %isodd = eq %odd, %one
+    %bz = zext.u64 %isodd
+    call @out64(%bz)
+    %bs = sext.i32 %isodd
+    %bs2 = trunc.u32 %bs
+    call_extern @output(%bs2)
+    ret
+}

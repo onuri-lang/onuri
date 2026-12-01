@@ -171,7 +171,9 @@ pub enum Inst {
         dst: Reg,
         src: Mem,
     },
-    /// `mov r/m, imm` (64-bit: imm32 sign-extended)
+    /// `mov r/m, imm`. At 64 bits the imm32 is sign-extended, so it can
+    /// only encode -2^31..2^31: an address at or above 0x8000_0000 must use
+    /// `MovAbs` (casting it to i32 would silently produce a negative value).
     MovImm {
         w: Width,
         dst: Rm,
@@ -322,6 +324,12 @@ pub enum Inst {
         fp: Fp,
         w: Width,
         dst: Reg,
+        src: XRm,
+    },
+    /// `cvtss2sd` (from F32) or `cvtsd2ss` (from F64) `xmm, xmm/m`
+    Cvts2s {
+        from: Fp,
+        dst: Xmm,
         src: XRm,
     },
     Syscall,
@@ -702,6 +710,15 @@ pub fn encode(inst: &Inst, out: &mut Vec<u8>) -> Result<(), Error> {
                 x_rm(src),
             )
         }
+        Cvts2s { from, dst, ref src } => emit(
+            out,
+            &[sse_pfx(from)],
+            false,
+            false,
+            &[0x0F, 0x5A],
+            dst.0,
+            x_rm(src),
+        ),
         Syscall => {
             out.extend_from_slice(&[0x0F, 0x05]);
             Ok(())
@@ -1384,6 +1401,23 @@ mod tests {
                     src: XRm::Xmm(x(11)),
                 },
                 &[0xF2, 0x45, 0x0F, 0x2C, 0xD3],
+            ),
+            // cvtss2sd xmm0, xmm1 / cvtsd2ss xmm9, qword [rbp-8]
+            (
+                Inst::Cvts2s {
+                    from: Fp::F32,
+                    dst: x(0),
+                    src: XRm::Xmm(x(1)),
+                },
+                &[0xF3, 0x0F, 0x5A, 0xC1],
+            ),
+            (
+                Inst::Cvts2s {
+                    from: Fp::F64,
+                    dst: x(9),
+                    src: XRm::Mem(Mem::at(G::RBP, -8)),
+                },
+                &[0xF2, 0x44, 0x0F, 0x5A, 0x4D, 0xF8],
             ),
             (Inst::Syscall, &[0x0F, 0x05]),
             (Inst::Ud2, &[0x0F, 0x0B]),

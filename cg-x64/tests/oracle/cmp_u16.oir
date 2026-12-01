@@ -1,0 +1,64 @@
+onuri.ir 0
+; u16 comparisons. Input: unused, a (hi, lo), b (hi, lo).
+; cases: 0 0 0 0 0 | 0 0 1 0 2 | 0 0 2 0 1 | 0 0 0 0 65535 | 0 0 65535 0 0 | 0 0 65535 0 65535 | 0 0 0 0 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+; Reads input(%i) as the high and input(%i + 1) as the low 32 bits.
+fn @arg(%i: u32) -> u16 {
+^entry:
+    %hi = call_extern @input(%i)
+    %one = const u32 1
+    %j = add.wrap %i, %one
+    %lo = call_extern @input(%j)
+    %h = zext.u64 %hi
+    %l = zext.u64 %lo
+    %k = const u64 32
+    %hs = shl %h, %k
+    %v = or %hs, %l
+    %t = trunc.u16 %v
+    ret %t
+}
+
+; Outputs the value zextended to 64 bits, high half first.
+fn @out(%x: u16) -> unit {
+^entry:
+    %v = zext.u64 %x
+    %k = const u64 32
+    %h = shr %v, %k
+    %hi = trunc.u32 %h
+    %lo = trunc.u32 %v
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %c1 = const u32 1
+    %c3 = const u32 3
+    %a = call @arg(%c1)
+    %b = call @arg(%c3)
+    %r0 = eq %a, %b
+    %u0 = zext.u32 %r0
+    call_extern @output(%u0)
+    %r1 = ne %a, %b
+    %u1 = zext.u32 %r1
+    call_extern @output(%u1)
+    %r2 = lt %a, %b
+    %u2 = zext.u32 %r2
+    call_extern @output(%u2)
+    %r3 = le %a, %b
+    %u3 = zext.u32 %r3
+    call_extern @output(%u3)
+    %r4 = gt %a, %b
+    %u4 = zext.u32 %r4
+    call_extern @output(%u4)
+    %r5 = ge %a, %b
+    %u5 = zext.u32 %r5
+    call_extern @output(%u5)
+    ret
+}

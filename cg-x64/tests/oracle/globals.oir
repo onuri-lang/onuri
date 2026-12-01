@@ -1,0 +1,79 @@
+onuri.ir 0
+; Globals in the data segment: initial values, arrays, updates seen across calls.
+; cases: 0 | 3 | 1 2 3 4 5
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+global @count: u32 = 7
+global @neg: i8 = -3
+global @table: [u16; 4] = 513
+global @half: f64 = 0.5
+global @flag: bool = true
+global @wide: [i64; 2] = -2
+
+fn @bump(%by: u32) -> u32 {
+^entry:
+    %p = global.addr @count
+    %v = load %p
+    %w = add.wrap %v, %by
+    store %p, %w
+    ret %w
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %n = call_extern @input_len()
+    br ^loop(%z)
+^loop(%i: u32):
+    %more = lt %i, %n
+    cond_br %more, ^body(%i), ^end
+^body(%j: u32):
+    %v = call_extern @input(%j)
+    %r = call @bump(%v)
+    call_extern @output(%r)
+    %j1 = add.wrap %j, %one
+    br ^loop(%j1)
+^end:
+    %c = global.addr @count
+    %cv = load %c
+    call_extern @output(%cv)
+    %np = global.addr @neg
+    %nv = load %np
+    %nw = sext.i32 %nv
+    %nu = trunc.u32 %nw
+    call_extern @output(%nu)
+    %t = global.addr @table
+    %three = const u32 3
+    %t3 = elem.addr %t, %three
+    %tv = load %t3
+    %tw = zext.u32 %tv
+    call_extern @output(%tw)
+    %t0 = elem.addr %t, %z
+    %nine = const u16 9
+    store %t0, %nine
+    %t0v = load %t0
+    %t3v = load %t3
+    %sum = add.trap %t0v, %t3v
+    %sumw = zext.u32 %sum
+    call_extern @output(%sumw)
+    %h = global.addr @half
+    %hv = load %h
+    %ten = const f64 10.0
+    %hm = fmul %hv, %ten
+    %hu = fcvt.u32 %hm
+    call_extern @output(%hu)
+    %f = global.addr @flag
+    %fv = load %f
+    %fu = zext.u32 %fv
+    call_extern @output(%fu)
+    %w = global.addr @wide
+    %w1 = elem.addr %w, %one
+    %wv = load %w1
+    %wu = trunc.u32 %wv
+    call_extern @output(%wu)
+    ret
+}

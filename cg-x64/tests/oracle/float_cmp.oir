@@ -1,0 +1,73 @@
+onuri.ir 0
+; IEEE comparisons for f64 and f32, with NaN, infinities and signed zeros. Input: a, b, d (b / d makes NaN or inf).
+; cases: 1 2 1 | 2 1 1 | 3 3 1 | 0 0 0 | 5 1 0 | 5 0 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @cmp64(%a: f64, %b: f64) -> unit {
+^entry:
+    %r0 = eq %a, %b
+    %r1 = ne %a, %b
+    %r2 = lt %a, %b
+    %r3 = le %a, %b
+    %r4 = gt %a, %b
+    %r5 = ge %a, %b
+    %u0 = zext.u32 %r0
+    %u1 = zext.u32 %r1
+    %u2 = zext.u32 %r2
+    %u3 = zext.u32 %r3
+    %u4 = zext.u32 %r4
+    %u5 = zext.u32 %r5
+    call_extern @output(%u0)
+    call_extern @output(%u1)
+    call_extern @output(%u2)
+    call_extern @output(%u3)
+    call_extern @output(%u4)
+    call_extern @output(%u5)
+    ret
+}
+
+fn @cmp32(%a: f32, %b: f32) -> unit {
+^entry:
+    %r0 = eq %a, %b
+    %r1 = ne %a, %b
+    %r2 = lt %a, %b
+    %r5 = ge %a, %b
+    %u0 = zext.u32 %r0
+    %u1 = zext.u32 %r1
+    %u2 = zext.u32 %r2
+    %u5 = zext.u32 %r5
+    call_extern @output(%u0)
+    call_extern @output(%u1)
+    call_extern @output(%u2)
+    call_extern @output(%u5)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %two = const u32 2
+    %ai = call_extern @input(%z)
+    %bi = call_extern @input(%one)
+    %di = call_extern @input(%two)
+    %a = fcvt.f64 %ai
+    %b0 = fcvt.f64 %bi
+    %d = fcvt.f64 %di
+    %b = fdiv %b0, %d
+    call @cmp64(%a, %b)
+    call @cmp64(%b, %a)
+    call @cmp64(%b, %b)
+    %a32 = fcvt.f32 %a
+    %b32 = fcvt.f32 %b
+    call @cmp32(%a32, %b32)
+    %pz = const f64 0.0
+    %nz = fneg %pz
+    call @cmp64(%pz, %nz)
+    %nan = const f64 NaN
+    call @cmp64(%nan, %a)
+    ret
+}
