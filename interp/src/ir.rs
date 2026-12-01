@@ -217,6 +217,13 @@ pub enum Op {
 pub enum Term {
     Br(String, Vec<String>),
     CondBr(String, (String, Vec<String>), (String, Vec<String>)),
+    /// `switch %v, ^default(args), k: ^b(args), ...`: jumps to the case whose integer
+    /// literal equals `%v`, else to the default.
+    Switch(
+        String,
+        (String, Vec<String>),
+        Vec<(i128, (String, Vec<String>))>,
+    ),
     Ret(Option<String>),
     Trap,
 }

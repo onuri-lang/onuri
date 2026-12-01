@@ -1,0 +1,2114 @@
+//! IR v0 to a bare-metal ARMv7-M image for QEMU `mps2-an385` (Cortex-M3).
+//!
+//! A deliberately simple code generator: every SSA value lives in an 8-byte
+//! stack slot, each instruction loads its operands into r0-r3, computes, and
+//! stores the result back. Calls between Onuri functions follow AAPCS
+//! (arguments in r0-r3 then the stack, 64-bit values in even register pairs,
+//! results in r0 or r0:r1). Generated code only uses r0-r3, r12 and LR, so
+//! it never has to save callee-saved registers beyond the frame push.
+//!
+//! Values of 8 and 16 bits are kept normalized in their 32-bit slot:
+//! sign-extended for signed types, zero-extended otherwise. Booleans are 0/1.
+//!
+//! Traps (`trap`, overflow in `.trap` arithmetic, division by zero, a shift
+//! by the width or more, a failed `bounds.check`) execute `UDF`, which
+//! escalates to HardFault; the fault handler checks that the faulting
+//! instruction is UDF (any other fault prints `crash`), prints `trap` on UART0 and ends
+//! the run through semihosting `SYS_EXIT` with a failure status.
+//!
+//! Image layout (`elf::FLASH_BASE` = 0): vector table with 32 IRQs, then
+//! the initial RAM image (runtime state and globals, copied to
+//! [`RAM_BASE`] by the reset handler), then the runtime routines, then the
+//! functions. The stack starts at `elf::INITIAL_SP`.
+//!
+//! Host mapping (spec/ir-v0.md section 7, `host.embedded`):
+//! - `@timer_start(period_ms, irq)` programs SysTick. SysTick runs only
+//!   inside `@wfi`, like the interpreter's clock: each `@wfi` waits for one
+//!   tick, whose SysTick handler pends IRQ `irq`, so the program's
+//!   `handler(interrupt(irq))` runs. After `max_ticks` ticks `@wfi` halts.
+//! - `@uart_start(irq)` enables CMSDK UART0 (0x4000_4000) receive
+//!   interrupts and forwards them to IRQ `irq`.
+//! - With [`Options::trace`], `volatile.store` prints `W <addr> <value>` on
+//!   UART0 and device addresses are remapped: the interpreter's GPIO-like
+//!   window 0x4002_0000..0x4002_1000 goes to byte-addressed RAM
+//!   ([`GPIO_SHADOW`]; reads give the bytes last written) and its
+//!   UART data register 0x4001_1004 to UART0 DATA (reads only; writes are
+//!   the trace line).
+//!
+//! Not supported (rejected with a `codegen` diagnostic): f32/f64 (no FPU on
+//! Cortex-M3), `heap.*` (embedded is `no_heap`), GPU instructions, 64-bit
+//! `mul.trap`/`div`/`rem`/shifts, atomics wider or narrower than 32 bits
+//! for `atomic.rmw`, and volatile accesses wider than 32 bits.
+
+use std::collections::HashMap;
+
+use onuri_interp::Diag;
+use onuri_interp::ir::{BinOp, CmpOp, Func, Lit, Module, Op, Overflow, Space, Term, Ty};
+
+use crate::elf::{self, INITIAL_SP, Vectors};
+use crate::{Addr, Asm, Cond, DpOp, Inst, Label, MemOp, Operand, Reg, ShiftOp};
+
+/// Start of RAM: runtime state, then globals.
+pub const RAM_BASE: u32 = 0x2000_0000;
+/// CMSDK UART0 on `mps2-an385`.
+pub const UART0: u32 = 0x4000_4000;
+/// RAM that stands in for the interpreter's GPIO-like window in trace mode
+/// (one word per word address; QEMU's `mps2-an385` GPIOs are not modelled).
+pub const GPIO_SHADOW: u32 = RAM_BASE + MAX_GLOBALS;
+/// The interpreter's GPIO-like device window (4 KiB) and UART data register.
+pub const SIM_GPIO: u32 = 0x4002_0000;
+pub const SIM_UART_DR: u32 = 0x4001_1004;
+/// IRQ vectors in the table (`mps2-an385` has 32 external interrupts).
+pub const IRQS: u32 = 32;
+
+/// Runtime state at [`RAM_BASE`]: tick count, timer on, timer IRQ, UART IRQ, UART on.
+const TICKS: i32 = 0;
+const TIMER_ON: i32 = 4;
+const TIMER_IRQ: i32 = 8;
+const UART_IRQ: i32 = 12;
+const UART_ON: i32 = 16;
+const STATE_SIZE: u32 = 32;
+/// Globals, the trace-mode GPIO shadow (4 KiB) and the stack share the
+/// first 64 KiB of SRAM: globals get 32 KiB, the stack 28 KiB.
+const MAX_GLOBALS: u32 = 0x8000;
+
+const SYST_CSR: u32 = 0xE000_E010;
+const SYST_RVR: u32 = 0xE000_E014;
+const SYST_CVR: u32 = 0xE000_E018;
+const ICSR: u32 = 0xE000_ED04;
+const NVIC_ISER: u32 = 0xE000_E100;
+const NVIC_ISPR: u32 = 0xE000_E200;
+/// Semihosting `SYS_EXIT` reasons: QEMU exits 0 for the first, 1 otherwise.
+const EXIT_OK: u32 = 0x2_0026;
+const EXIT_TRAP: u32 = 0x2_0023;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Log every `volatile.store` on UART0 and remap the interpreter's
+    /// device addresses (see the module docs). Off: volatile accesses go
+    /// straight to the address in the program.
+    pub trace: bool,
+    /// `@wfi` halts once this many timer ticks have happened.
+    pub max_ticks: u32,
+    /// SysTick cycles per millisecond of `@timer_start` period. The real
+    /// board runs at 25 MHz (25 000); tests shrink it to run fast.
+    pub cycles_per_ms: u32,
+    /// Words for the interpreter's task-host externs `@input_len() -> u32`
+    /// and `@input(u32) -> u32` (baked into the image; an index out of
+    /// range traps). `@output(u32)` prints `O <value>` on UART0.
+    pub input: Vec<u32>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            trace: false,
+            max_ticks: u32::MAX,
+            cycles_per_ms: 25_000,
+            input: Vec::new(),
+        }
+    }
+}
+
+/// A finished image.
+pub struct Image {
+    /// ELF32 file for `qemu-system-arm -M mps2-an385 -kernel`.
+    pub elf: Vec<u8>,
+    /// Address (without the Thumb bit) of every function (`@name`) and of
+    /// the runtime routines (`reset`, `fault`, `systick`, ...).
+    pub symbols: Vec<(String, u32)>,
+}
+
+impl Image {
+    pub fn symbol(&self, name: &str) -> Option<u32> {
+        self.symbols.iter().find(|s| s.0 == name).map(|s| s.1)
+    }
+}
+
+const R0: Reg = Reg::R0;
+const R1: Reg = Reg::R1;
+const R2: Reg = Reg::R2;
+const R3: Reg = Reg::R3;
+const R4: Reg = Reg::R4;
+const R5: Reg = Reg::R5;
+const R6: Reg = Reg::R6;
+const R12: Reg = Reg::R12;
+const SP: Reg = Reg::SP;
+
+type R<T> = Result<T, Diag>;
+
+fn cg(line: usize, f: &str, msg: impl Into<String>) -> Diag {
+    let d = Diag::new("codegen", line, msg);
+    if f.is_empty() { d } else { d.with("fn", f) }
+}
+
+// ---------------------------------------------------------------- types
+
+fn no_float(t: &Ty) -> Result<(), String> {
+    match t {
+        Ty::Float { .. } => Err(
+            "f32/f64 are not supported: the Cortex-M3 has no FPU and cg-thumb has no soft-float yet"
+                .into(),
+        ),
+        Ty::Array(e, _) => no_float(e),
+        Ty::Struct(_, fs) => fs.iter().try_for_each(no_float),
+        Ty::Ptr { pointee, .. } => no_float(pointee),
+        _ => Ok(()),
+    }
+}
+
+fn align(t: &Ty) -> u32 {
+    match t {
+        Ty::Int { bits, .. } => *bits as u32 / 8,
+        Ty::Float { bits } => *bits as u32 / 8,
+        Ty::Bool | Ty::Unit => 1,
+        Ty::Ptr { .. } => 4,
+        Ty::Array(e, _) => align(e),
+        Ty::Struct(_, fs) => fs.iter().map(align).max().unwrap_or(1),
+    }
+}
+
+/// Size in target memory (natural alignment, pointers are 4 bytes).
+fn size(t: &Ty) -> u32 {
+    match t {
+        Ty::Int { bits, .. } | Ty::Float { bits } => *bits as u32 / 8,
+        Ty::Bool => 1,
+        Ty::Unit => 0,
+        Ty::Ptr { .. } => 4,
+        Ty::Array(e, n) => size(e) * *n as u32,
+        Ty::Struct(_, fs) => {
+            let end = field_offsets(fs).last().map_or(0, |&o| o) + fs.last().map_or(0, size);
+            end.next_multiple_of(align(t))
+        }
+    }
+}
+
+fn field_offsets(fs: &[Ty]) -> Vec<u32> {
+    let mut at = 0u32;
+    fs.iter()
+        .map(|f| {
+            at = at.next_multiple_of(align(f));
+            let o = at;
+            at += size(f);
+            o
+        })
+        .collect()
+}
+
+/// Words a value of this type takes in registers (0 for unit).
+fn words(t: &Ty) -> Result<u32, String> {
+    no_float(t)?;
+    match t {
+        Ty::Unit => Ok(0),
+        Ty::Int { bits: 64, .. } => Ok(2),
+        Ty::Int { .. } | Ty::Bool | Ty::Ptr { .. } => Ok(1),
+        _ => Err(format!("a value of type {t:?} cannot live in registers")),
+    }
+}
+
+/// (signed, bits) of a scalar; bool and pointers act as unsigned 32-bit words.
+fn int(t: &Ty) -> (bool, u8) {
+    match t {
+        Ty::Int { signed, bits } => (*signed, *bits),
+        _ => (false, 32),
+    }
+}
+
+fn pointee(t: &Ty) -> Option<&Ty> {
+    match t {
+        Ty::Ptr { pointee, .. } => Some(pointee),
+        _ => None,
+    }
+}
+
+fn ptr_to(t: Ty) -> Ty {
+    Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(t),
+        space: Space::Private,
+    }
+}
+
+/// Size of every scalar in `t`, when they are all the same (what `copy.bytes` counts).
+fn leaf_size(t: &Ty) -> Option<u32> {
+    match t {
+        Ty::Array(e, _) => leaf_size(e),
+        Ty::Struct(_, fs) => {
+            let s: Vec<_> = fs.iter().map(leaf_size).collect::<Option<_>>()?;
+            s.windows(2)
+                .all(|w| w[0] == w[1])
+                .then(|| s.first().copied())?
+        }
+        t => Some(size(t)),
+    }
+}
+
+/// The literal as (low word, high word), normalized for the type.
+fn lit_words(t: &Ty, l: &Lit) -> Result<(u32, u32), String> {
+    match (t, l) {
+        (Ty::Bool, Lit::Bool(b)) => Ok((*b as u32, 0)),
+        (Ty::Int { signed, bits }, Lit::Int(i)) => {
+            let v = *i as u64;
+            Ok(match bits {
+                64 => (v as u32, (v >> 32) as u32),
+                32 => (v as u32, 0),
+                b => {
+                    let sh = 32 - *b as u32;
+                    let x = (v as u32) << sh;
+                    (
+                        if *signed {
+                            ((x as i32) >> sh) as u32
+                        } else {
+                            x >> sh
+                        },
+                        0,
+                    )
+                }
+            })
+        }
+        _ => Err(format!("literal {l:?} does not fit type {t:?}")),
+    }
+}
+
+/// AAPCS locations: `Ok(reg)` for r0-r3 (first of a pair for 64-bit), `Err(offset)` on the stack.
+fn aapcs(tys: &[Ty]) -> Result<(Vec<Result<u8, u32>>, u32), String> {
+    let (mut ncrn, mut nsaa) = (0u8, 0u32);
+    let mut out = Vec::new();
+    for t in tys {
+        let w = words(t)?;
+        if w == 2 {
+            ncrn = ncrn.next_multiple_of(2);
+        }
+        if w == 0 {
+            out.push(Ok(0));
+        } else if ncrn as u32 + w <= 4 {
+            out.push(Ok(ncrn));
+            ncrn += w as u8;
+        } else {
+            ncrn = 4;
+            nsaa = nsaa.next_multiple_of(4 * w);
+            out.push(Err(nsaa));
+            nsaa += 4 * w;
+        }
+    }
+    Ok((out, nsaa.next_multiple_of(8)))
+}
+
+// ---------------------------------------------------------------- emitter
+
+struct Runtime {
+    putc: Label,
+    puthex: Label,
+    copy: Label,
+    exit: Label,
+    fault: Label,
+    halt: Label,
+    reset: Label,
+    systick: Label,
+    uart_rx: Label,
+    timer_start: Label,
+    wfi: Label,
+    uart_start: Label,
+    mmio_st: Label,
+    mmio_ld: Label,
+}
+
+struct E<'m> {
+    a: Asm,
+    m: &'m Module,
+    o: &'m Options,
+    fns: HashMap<&'m str, Label>,
+    globals: HashMap<&'m str, u32>,
+    rt: Runtime,
+    /// RAM address of `Options::input`.
+    input_at: u32,
+}
+
+/// Per-function state.
+struct F<'m> {
+    f: &'m Func,
+    slots: HashMap<&'m str, (u32, Ty)>,
+    blocks: HashMap<&'m str, Label>,
+    allocs: HashMap<&'m str, u32>,
+    frame: u32,
+    tmp: u32,
+    crit: u32,
+    depth: Vec<Vec<u32>>,
+    ret: Label,
+    trap: Label,
+    line: usize,
+}
+
+impl F<'_> {
+    fn err(&self, msg: impl Into<String>) -> Diag {
+        cg(self.line, &self.f.name, msg)
+    }
+    fn slot(&self, v: &str) -> R<(u32, Ty)> {
+        self.slots
+            .get(v)
+            .cloned()
+            .ok_or_else(|| self.err(format!("undefined value `{v}`")))
+    }
+    fn ty(&self, v: &str) -> R<Ty> {
+        Ok(self.slot(v)?.1)
+    }
+}
+
+fn dp(op: DpOp, rd: Reg, rn: Reg, op2: Operand, s: bool) -> Inst {
+    Inst::Dp { op, rd, rn, op2, s }
+}
+fn mem(op: MemOp, rt: Reg, rn: Reg, off: i32) -> Inst {
+    Inst::Mem {
+        op,
+        rt,
+        addr: Addr::Imm { rn, off },
+    }
+}
+fn regs(rs: &[Reg]) -> u16 {
+    rs.iter().fold(0, |m, r| m | 1 << r.0)
+}
+fn hi(r: Reg) -> Reg {
+    Reg(r.0 + 1)
+}
+
+impl<'m> E<'m> {
+    fn i(&mut self, i: Inst) {
+        self.a.inst(i);
+    }
+
+    fn mov(&mut self, rd: Reg, v: u32) {
+        if v <= 0xFFFF {
+            self.i(Inst::Movw { rd, imm: v as u16 });
+        } else {
+            // MOVW/MOVT instead of a literal pool: no 4 KiB reach limit in long functions.
+            self.i(Inst::Movw { rd, imm: v as u16 });
+            self.i(Inst::Movt {
+                rd,
+                imm: (v >> 16) as u16,
+            });
+        }
+    }
+
+    fn movr(&mut self, rd: Reg, rm: Reg) {
+        self.i(Inst::Mov {
+            rd,
+            op2: Operand::Reg(rm),
+            s: false,
+        });
+    }
+
+    fn call(&mut self, l: Label) {
+        self.a.bl(l);
+    }
+
+    fn puts(&mut self, s: &str) {
+        for c in s.bytes() {
+            self.mov(R0, c as u32);
+            let l = self.rt.putc;
+            self.call(l);
+        }
+    }
+
+    /// `rd = rn + v` (rd may equal rn; uses r12 for large `v`).
+    fn add_imm(&mut self, rd: Reg, rn: Reg, v: u32) {
+        if v < 4096 {
+            if v != 0 || rd != rn {
+                self.i(dp(DpOp::Add, rd, rn, Operand::Imm(v), false));
+            }
+        } else {
+            self.mov(R12, v);
+            self.i(dp(DpOp::Add, rd, rn, Operand::Reg(R12), false));
+        }
+    }
+
+    /// Load or store `rt` at `[sp, #off]`.
+    fn sp_mem(&mut self, op: MemOp, rt: Reg, off: u32) {
+        if off < 4096 {
+            self.i(mem(op, rt, SP, off as i32));
+        } else {
+            self.add_imm(R12, SP, off);
+            self.i(mem(op, rt, R12, 0));
+        }
+    }
+
+    /// Sign- or zero-extend `r` from its low `bits` (no-op for 32 and up).
+    fn ext(&mut self, r: Reg, bits: u8, signed: bool) {
+        if bits >= 32 {
+            return;
+        }
+        let sh = Reg::R12;
+        self.mov(sh, 32 - bits as u32);
+        self.i(Inst::Shift {
+            op: ShiftOp::Lsl,
+            rd: r,
+            rn: r,
+            rm: sh,
+            s: false,
+        });
+        let op = if signed { ShiftOp::Asr } else { ShiftOp::Lsr };
+        self.i(Inst::Shift {
+            op,
+            rd: r,
+            rn: r,
+            rm: sh,
+            s: false,
+        });
+    }
+
+    /// Normalize `r` for type `t`.
+    fn norm(&mut self, r: Reg, t: &Ty) {
+        if let Ty::Int { signed, bits } = t {
+            self.ext(r, *bits, *signed);
+        }
+    }
+
+    /// The raw bit pattern of `r` (zero-extended from the type's width).
+    fn raw(&mut self, r: Reg, t: &Ty) {
+        if let Ty::Int { bits, .. } = t {
+            self.ext(r, *bits, false);
+        }
+    }
+
+    fn ld(&mut self, fx: &F, v: &str, r: Reg) -> R<Ty> {
+        let (off, t) = fx.slot(v)?;
+        let w = words(&t).map_err(|m| fx.err(m))?;
+        for k in 0..w {
+            self.sp_mem(MemOp::Ldr, Reg(r.0 + k as u8), off + 4 * k);
+        }
+        Ok(t)
+    }
+
+    fn st(&mut self, fx: &F, v: &str, r: Reg) -> R<()> {
+        let (off, t) = fx.slot(v)?;
+        let w = words(&t).map_err(|m| fx.err(m))?;
+        for k in 0..w {
+            self.sp_mem(MemOp::Str, Reg(r.0 + k as u8), off + 4 * k);
+        }
+        Ok(())
+    }
+
+    /// Load the scalar `t` at `[rn]` into `rt` (and `rt+1`), normalized.
+    fn load(&mut self, fx: &F, t: &Ty, rt: Reg, rn: Reg) -> R<()> {
+        let op = match t {
+            Ty::Bool => MemOp::Ldrb,
+            Ty::Ptr { .. } => MemOp::Ldr,
+            Ty::Int { bits: 64, .. } => {
+                self.i(mem(MemOp::Ldr, hi(rt), rn, 4));
+                MemOp::Ldr
+            }
+            Ty::Int { signed, bits } => match (bits, signed) {
+                (8, true) => MemOp::Ldrsb,
+                (8, false) => MemOp::Ldrb,
+                (16, true) => MemOp::Ldrsh,
+                (16, false) => MemOp::Ldrh,
+                _ => MemOp::Ldr,
+            },
+            t => return Err(fx.err(format!("cannot load a value of type {t:?}"))),
+        };
+        self.i(mem(op, rt, rn, 0));
+        Ok(())
+    }
+
+    fn store(&mut self, fx: &F, t: &Ty, rt: Reg, rn: Reg) -> R<()> {
+        let op = match size(t) {
+            1 if matches!(t, Ty::Bool | Ty::Int { .. }) => MemOp::Strb,
+            2 => MemOp::Strh,
+            4 => MemOp::Str,
+            8 if matches!(t, Ty::Int { .. }) => {
+                self.i(mem(MemOp::Str, hi(rt), rn, 4));
+                MemOp::Str
+            }
+            _ => return Err(fx.err(format!("cannot store a value of type {t:?}"))),
+        };
+        self.i(mem(op, rt, rn, 0));
+        Ok(())
+    }
+
+    /// r0 = 1 if `cond` holds on the current flags, else 0.
+    fn set_bool(&mut self, cond: Cond) {
+        let done = self.a.label();
+        self.i(Inst::Mov {
+            rd: R0,
+            op2: Operand::Imm(1),
+            s: false,
+        });
+        self.a.b(cond, done);
+        self.i(Inst::Mov {
+            rd: R0,
+            op2: Operand::Imm(0),
+            s: false,
+        });
+        self.a.bind(done);
+    }
+
+    /// Trap unless r0 already holds a normalized value of type `t`.
+    fn fits(&mut self, fx: &F, t: &Ty) {
+        self.movr(R2, R0);
+        self.norm(R2, t);
+        self.i(Inst::Cmp {
+            rn: R0,
+            op2: Operand::Reg(R2),
+        });
+        self.a.b(Cond::Ne, fx.trap);
+    }
+
+    // ------------------------------------------------------------ runtime
+}
+
+fn runtime_labels(a: &mut Asm) -> Runtime {
+    Runtime {
+        putc: a.label(),
+        puthex: a.label(),
+        copy: a.label(),
+        exit: a.label(),
+        fault: a.label(),
+        halt: a.label(),
+        reset: a.label(),
+        systick: a.label(),
+        uart_rx: a.label(),
+        timer_start: a.label(),
+        wfi: a.label(),
+        uart_start: a.label(),
+        mmio_st: a.label(),
+        mmio_ld: a.label(),
+    }
+}
+
+impl<'m> E<'m> {
+    fn emit_runtime(&mut self) {
+        let rt = &self.rt;
+        let (putc, puthex, copy, exit, fault, halt) =
+            (rt.putc, rt.puthex, rt.copy, rt.exit, rt.fault, rt.halt);
+        use Operand::{Imm, Reg as Rg};
+
+        // putc(r0): wait until UART0 TX is not full, then send.
+        self.a.bind(putc);
+        let wait = self.a.label();
+        self.mov(R1, UART0);
+        self.a.bind(wait);
+        self.i(mem(MemOp::Ldr, R2, R1, 4));
+        self.i(dp(DpOp::And, R2, R2, Imm(1), true));
+        self.a.b(Cond::Ne, wait);
+        self.i(mem(MemOp::Str, R0, R1, 0));
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.pool();
+
+        // puthex(r0): eight lowercase hex digits.
+        self.a.bind(puthex);
+        let (lp, digit, put) = (self.a.label(), self.a.label(), self.a.label());
+        self.i(Inst::Push {
+            regs: regs(&[R4, R5, R6, Reg::LR]),
+        });
+        self.movr(R4, R0);
+        self.mov(R5, 28);
+        self.a.bind(lp);
+        self.i(Inst::Shift {
+            op: ShiftOp::Lsr,
+            rd: R0,
+            rn: R4,
+            rm: R5,
+            s: false,
+        });
+        self.i(dp(DpOp::And, R0, R0, Imm(15), false));
+        self.i(Inst::Cmp {
+            rn: R0,
+            op2: Imm(10),
+        });
+        self.a.b(Cond::Lo, digit);
+        self.i(dp(DpOp::Add, R0, R0, Imm(b'a' as u32 - 10), false));
+        self.a.b(Cond::Al, put);
+        self.a.bind(digit);
+        self.i(dp(DpOp::Add, R0, R0, Imm(b'0' as u32), false));
+        self.a.bind(put);
+        self.call(putc);
+        self.i(dp(DpOp::Sub, R5, R5, Imm(4), true));
+        self.a.b(Cond::Pl, lp);
+        self.i(Inst::Pop {
+            regs: regs(&[R4, R5, R6, Reg::PC]),
+        });
+
+        // copy(r0 dst, r1 src, r2 bytes): forward byte copy.
+        self.a.bind(copy);
+        let (lp, done) = (self.a.label(), self.a.label());
+        self.a.bind(lp);
+        self.i(Inst::Cmp {
+            rn: R2,
+            op2: Imm(0),
+        });
+        self.a.b(Cond::Eq, done);
+        self.i(mem(MemOp::Ldrb, R3, R1, 0));
+        self.i(mem(MemOp::Strb, R3, R0, 0));
+        self.i(dp(DpOp::Add, R0, R0, Imm(1), false));
+        self.i(dp(DpOp::Add, R1, R1, Imm(1), false));
+        self.i(dp(DpOp::Sub, R2, R2, Imm(1), false));
+        self.a.b(Cond::Al, lp);
+        self.a.bind(done);
+        self.i(Inst::Bx { rm: Reg::LR });
+
+        // exit(r1 reason): semihosting SYS_EXIT.
+        self.a.bind(exit);
+        self.mov(R0, 0x18);
+        self.i(Inst::Bkpt(0xAB));
+        self.a.b(Cond::Al, exit);
+
+        // Every fault ends here. A trap is UDF (escalated to HardFault): the
+        // stacked PC (MSP + 24; only the main stack is used) points at a
+        // 0xDExx halfword. Anything else is a crash, reported as such.
+        self.a.bind(fault);
+        let crash = self.a.label();
+        self.i(Inst::Cpsid);
+        self.i(mem(MemOp::Ldr, R0, SP, 24));
+        self.i(mem(MemOp::Ldrh, R0, R0, 0));
+        self.mov(R1, 8);
+        self.i(Inst::Shift {
+            op: ShiftOp::Lsr,
+            rd: R0,
+            rn: R0,
+            rm: R1,
+            s: false,
+        });
+        self.i(Inst::Cmp {
+            rn: R0,
+            op2: Imm(0xDE),
+        });
+        self.a.b(Cond::Ne, crash);
+        self.puts("trap\n");
+        self.mov(R1, EXIT_TRAP);
+        self.a.b(Cond::Al, exit);
+        self.a.bind(crash);
+        self.puts("crash\n");
+        self.mov(R1, EXIT_TRAP);
+        self.a.b(Cond::Al, exit);
+        self.a.pool();
+
+        self.a.bind(halt);
+        self.i(Inst::Cpsid);
+        self.puts("halt\n");
+        self.mov(R1, EXIT_OK);
+        self.a.b(Cond::Al, exit);
+        self.a.pool();
+
+        // SysTick: stop the timer, count the tick, pend the program's IRQ.
+        let systick = self.rt.systick;
+        self.a.bind(systick);
+        self.mov(R0, SYST_CSR);
+        self.mov(R1, 0);
+        self.i(mem(MemOp::Str, R1, R0, 0));
+        self.clear_systick_pending();
+        self.mov(R0, RAM_BASE);
+        self.i(mem(MemOp::Ldr, R1, R0, TICKS));
+        self.i(dp(DpOp::Add, R1, R1, Imm(1), false));
+        self.i(mem(MemOp::Str, R1, R0, TICKS));
+        self.i(mem(MemOp::Ldr, R1, R0, TIMER_IRQ));
+        self.pend(R1);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.pool();
+
+        // UART0 RX interrupt (IRQ 0): acknowledge and pend the program's IRQ.
+        let uart_rx = self.rt.uart_rx;
+        self.a.bind(uart_rx);
+        self.mov(R3, UART0);
+        self.mov(R2, 2);
+        self.i(mem(MemOp::Str, R2, R3, 0xC));
+        self.mov(R0, RAM_BASE);
+        self.i(mem(MemOp::Ldr, R1, R0, UART_IRQ));
+        self.pend(R1);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.pool();
+
+        // timer_start(r0 period_ms, r1 irq)
+        let l = self.rt.timer_start;
+        self.a.bind(l);
+        self.mov(R2, self.o.cycles_per_ms);
+        self.i(Inst::Mul {
+            rd: R0,
+            rn: R0,
+            rm: R2,
+            s: false,
+        });
+        self.i(dp(DpOp::Sub, R0, R0, Imm(1), false));
+        self.mov(R2, SYST_RVR);
+        self.i(mem(MemOp::Str, R0, R2, 0));
+        self.mov(R2, RAM_BASE);
+        self.i(mem(MemOp::Str, R1, R2, TIMER_IRQ));
+        self.mov(R3, 1);
+        self.i(mem(MemOp::Str, R3, R2, TIMER_ON));
+        self.enable(R1);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.pool();
+
+        // wfi(): one timer tick (its handlers run), or halt.
+        let l = self.rt.wfi;
+        self.a.bind(l);
+        let (timer, lp, done) = (self.a.label(), self.a.label(), self.a.label());
+        self.mov(R0, RAM_BASE);
+        self.i(mem(MemOp::Ldr, R1, R0, UART_ON));
+        self.i(Inst::Cmp {
+            rn: R1,
+            op2: Imm(0),
+        });
+        self.a.b(Cond::Eq, timer);
+        // ponytail: with the UART on, wfi just sleeps once; add the interpreter's
+        // "halt when input is exhausted" rule when QEMU tests feed UART input.
+        self.i(Inst::Wfi);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.bind(timer);
+        self.i(mem(MemOp::Ldr, R1, R0, TIMER_ON));
+        self.i(Inst::Cmp {
+            rn: R1,
+            op2: Imm(0),
+        });
+        self.a.b(Cond::Eq, halt);
+        self.i(mem(MemOp::Ldr, R1, R0, TICKS));
+        self.mov(R2, self.o.max_ticks);
+        self.i(Inst::Cmp {
+            rn: R1,
+            op2: Rg(R2),
+        });
+        self.a.b(Cond::Hs, halt);
+        // Mask, start SysTick, and sleep until the tick count moves: WFI wakes
+        // on a pending interrupt even while masked, so no tick is missed.
+        self.i(Inst::Cpsid);
+        self.mov(R2, SYST_CVR);
+        self.i(mem(MemOp::Str, R2, R2, 0));
+        self.mov(R2, SYST_CSR);
+        self.mov(R3, 7);
+        self.i(mem(MemOp::Str, R3, R2, 0));
+        self.a.bind(lp);
+        self.i(mem(MemOp::Ldr, R2, R0, TICKS));
+        self.i(Inst::Cmp {
+            rn: R2,
+            op2: Rg(R1),
+        });
+        self.a.b(Cond::Ne, done);
+        self.i(Inst::Wfi);
+        self.i(Inst::Cpsie);
+        self.i(Inst::Nop);
+        self.i(Inst::Cpsid);
+        self.a.b(Cond::Al, lp);
+        self.a.bind(done);
+        self.i(Inst::Cpsie);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.pool();
+
+        // uart_start(r0 irq)
+        let l = self.rt.uart_start;
+        self.a.bind(l);
+        self.mov(R1, RAM_BASE);
+        self.i(mem(MemOp::Str, R0, R1, UART_IRQ));
+        self.mov(R2, 1);
+        self.i(mem(MemOp::Str, R2, R1, UART_ON));
+        self.mov(R1, UART0);
+        self.mov(R2, 0b1011); // TX enable, RX enable, RX interrupt enable
+        self.i(mem(MemOp::Str, R2, R1, 8));
+        self.enable(R0);
+        self.mov(R0, 0); // UART0 RX is IRQ 0
+        self.enable(R0);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.pool();
+
+        // mmio_st(r0 addr, r1 value, r2 size): trace line, then the mapped device write.
+        let l = self.rt.mmio_st;
+        self.a.bind(l);
+        let skip = self.a.label();
+        self.i(Inst::Push {
+            regs: regs(&[R4, R5, R6, Reg::R7, Reg::R8, Reg::LR]),
+        });
+        self.movr(R4, R0);
+        self.movr(R5, R1);
+        self.movr(Reg::R7, R2);
+        self.i(Inst::MrsPrimask { rd: R6 });
+        self.i(Inst::Cpsid);
+        self.puts("W ");
+        self.movr(R0, R4);
+        self.call(puthex);
+        self.puts(" ");
+        self.movr(R0, R5);
+        self.call(puthex);
+        self.puts("\n");
+        self.in_gpio(R4, skip);
+        self.shadow(R4);
+        self.sized(Reg::R7, R5, false);
+        self.a.bind(skip);
+        self.i(Inst::MsrPrimask { rn: R6 });
+        self.i(Inst::Pop {
+            regs: regs(&[R4, R5, R6, Reg::R7, Reg::R8, Reg::PC]),
+        });
+        self.a.pool();
+
+        // mmio_ld(r0 addr, r1 size) -> r0: mapped device read, 0 for unmapped addresses.
+        let l = self.rt.mmio_ld;
+        self.a.bind(l);
+        let (not_gpio, zero) = (self.a.label(), self.a.label());
+        self.movr(R3, R1);
+        self.in_gpio(R0, not_gpio);
+        self.shadow(R0);
+        self.sized(R3, R0, true);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.bind(not_gpio);
+        self.mov(R1, SIM_UART_DR);
+        self.i(Inst::Cmp {
+            rn: R0,
+            op2: Rg(R1),
+        });
+        self.a.b(Cond::Ne, zero);
+        self.mov(R1, UART0);
+        self.i(mem(MemOp::Ldr, R0, R1, 0));
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.bind(zero);
+        self.mov(R0, 0);
+        self.i(Inst::Bx { rm: Reg::LR });
+        self.a.pool();
+    }
+
+    /// Branch to `out` unless `addr` lies in the interpreter's GPIO window. Clobbers r1, r2.
+    fn in_gpio(&mut self, addr: Reg, out: Label) {
+        self.mov(R1, !0xFFF);
+        self.i(dp(DpOp::And, R2, addr, Operand::Reg(R1), false));
+        self.mov(R1, SIM_GPIO);
+        self.i(Inst::Cmp {
+            rn: R2,
+            op2: Operand::Reg(R1),
+        });
+        self.a.b(Cond::Ne, out);
+    }
+
+    /// ICSR.PENDSTCLR: drop a SysTick that fired again before the timer stopped. Clobbers r2, r3.
+    fn clear_systick_pending(&mut self) {
+        self.mov(R2, ICSR);
+        self.mov(R3, 1 << 25);
+        self.i(mem(MemOp::Str, R3, R2, 0));
+    }
+
+    /// r1 = GPIO_SHADOW, r2 = byte offset of `addr` in the window.
+    fn shadow(&mut self, addr: Reg) {
+        self.mov(R1, 0xFFF);
+        self.i(dp(DpOp::And, R2, addr, Operand::Reg(R1), false));
+        self.mov(R1, GPIO_SHADOW);
+    }
+
+    /// Load or store `rt` at `[r1, r2]` with the access size in `size` (1, 2 or 4).
+    fn sized(&mut self, size: Reg, rt: Reg, load: bool) {
+        let (two, four, done) = (self.a.label(), self.a.label(), self.a.label());
+        let at = |e: &mut Self, op| {
+            e.i(Inst::Mem {
+                op,
+                rt,
+                addr: Addr::Reg {
+                    rn: R1,
+                    rm: R2,
+                    shift: 0,
+                },
+            })
+        };
+        let ops = if load {
+            [MemOp::Ldrb, MemOp::Ldrh, MemOp::Ldr]
+        } else {
+            [MemOp::Strb, MemOp::Strh, MemOp::Str]
+        };
+        self.i(Inst::Cmp {
+            rn: size,
+            op2: Operand::Imm(1),
+        });
+        self.a.b(Cond::Ne, two);
+        at(self, ops[0]);
+        self.a.b(Cond::Al, done);
+        self.a.bind(two);
+        self.i(Inst::Cmp {
+            rn: size,
+            op2: Operand::Imm(2),
+        });
+        self.a.b(Cond::Ne, four);
+        at(self, ops[1]);
+        self.a.b(Cond::Al, done);
+        self.a.bind(four);
+        at(self, ops[2]);
+        self.a.bind(done);
+    }
+
+    /// NVIC: set the bit for IRQ `irq` in the register at `base`. Clobbers r2, r3.
+    fn nvic(&mut self, base: u32, irq: Reg) {
+        self.mov(R3, 1);
+        self.i(Inst::Shift {
+            op: ShiftOp::Lsl,
+            rd: R3,
+            rn: R3,
+            rm: irq,
+            s: false,
+        });
+        self.mov(R2, base);
+        self.i(mem(MemOp::Str, R3, R2, 0));
+    }
+    fn pend(&mut self, irq: Reg) {
+        self.nvic(NVIC_ISPR, irq);
+    }
+    fn enable(&mut self, irq: Reg) {
+        self.nvic(NVIC_ISER, irq);
+    }
+
+    fn emit_reset(&mut self, entry: &Func, data_len: u32, data_at: u32) -> R<()> {
+        let reset = self.rt.reset;
+        self.a.bind(reset);
+        self.mov(R0, RAM_BASE);
+        self.mov(R1, data_at);
+        self.mov(R2, data_len);
+        let copy = self.rt.copy;
+        self.call(copy);
+        self.mov(R1, UART0);
+        self.mov(R0, 16);
+        self.i(mem(MemOp::Str, R0, R1, 0x10)); // BAUDDIV
+        self.mov(R0, 1);
+        self.i(mem(MemOp::Str, R0, R1, 8)); // CTRL: TX enable
+        let f = self.fns[entry.name.as_str()];
+        self.call(f);
+        let w = words(&entry.ret).map_err(|m| cg(entry.line, &entry.name, m))?;
+        self.raw(R0, &entry.ret);
+        self.movr(R4, R0);
+        self.movr(R5, R1);
+        self.puts(if w == 0 { "ret" } else { "ret " });
+        let puthex = self.rt.puthex;
+        if w == 2 {
+            self.movr(R0, R5);
+            self.call(puthex);
+        }
+        if w > 0 {
+            self.movr(R0, R4);
+            self.call(puthex);
+        }
+        self.puts("\n");
+        self.mov(R1, EXIT_OK);
+        let exit = self.rt.exit;
+        self.a.b(Cond::Al, exit);
+        self.a.pool();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ functions
+
+    fn func(&mut self, f: &'m Func) -> R<()> {
+        let mut fx = frame(self.m, f, &mut self.a)?;
+        let label = self.fns[f.name.as_str()];
+        self.a.bind(label);
+        self.i(Inst::Push {
+            regs: regs(&[R4, Reg::LR]),
+        });
+        self.sp_adjust(DpOp::Sub, fx.frame);
+        // Incoming arguments into their slots.
+        let tys: Vec<Ty> = f.params.iter().map(|p| p.1.clone()).collect();
+        let (locs, _) = aapcs(&tys).map_err(|m| fx.err(m))?;
+        for ((name, t), loc) in f.params.iter().zip(locs) {
+            let w = words(t).map_err(|m| fx.err(m))?;
+            match loc {
+                Ok(r) => self.st(&fx, name, Reg(r))?,
+                Err(o) => {
+                    for k in 0..w {
+                        self.sp_mem(MemOp::Ldr, R0, fx.frame + 8 + o + 4 * k);
+                        self.sp_mem(MemOp::Str, R0, fx.slot(name)?.0 + 4 * k);
+                    }
+                }
+            }
+        }
+        for (b, bl) in f.blocks.iter().enumerate() {
+            let l = fx.blocks[bl.label.as_str()];
+            self.a.bind(l);
+            for (k, inst) in bl.insts.iter().enumerate() {
+                fx.line = inst.line;
+                self.inst(&fx, inst, fx.depth[b][k])?;
+            }
+            fx.line = bl.term_line;
+            self.term(&fx, &bl.term)?;
+            self.a.pool();
+        }
+        self.a.bind(fx.ret);
+        self.sp_adjust(DpOp::Add, fx.frame);
+        self.i(Inst::Pop {
+            regs: regs(&[R4, Reg::PC]),
+        });
+        self.a.bind(fx.trap);
+        self.i(Inst::Udf(0));
+        self.a.pool();
+        Ok(())
+    }
+
+    fn sp_adjust(&mut self, op: DpOp, n: u32) {
+        if n == 0 {
+            return;
+        }
+        if n < 4096 {
+            self.i(dp(op, SP, SP, Operand::Imm(n), false));
+        } else {
+            self.mov(R12, n);
+            self.i(dp(op, SP, SP, Operand::Reg(R12), false));
+        }
+    }
+
+    /// Copy `args` into the parameters of block `to`, then jump there.
+    fn jump(&mut self, fx: &F, to: &str, args: &[String]) -> R<()> {
+        let bl =
+            fx.f.blocks
+                .iter()
+                .find(|b| b.label == to)
+                .ok_or_else(|| fx.err(format!("unknown block `^{to}`")))?;
+        if bl.params.len() != args.len() {
+            return Err(fx.err(format!("`^{to}` takes {} argument(s)", bl.params.len())));
+        }
+        // Parallel copy through the scratch area: a block may pass its own parameters.
+        for (k, a) in args.iter().enumerate() {
+            let w = words(&self.ld(fx, a, R0)?).map_err(|m| fx.err(m))?;
+            for j in 0..w {
+                self.sp_mem(MemOp::Str, Reg(j as u8), fx.tmp + 8 * k as u32 + 4 * j);
+            }
+        }
+        for (k, (p, _)) in bl.params.iter().enumerate() {
+            let w = words(&fx.ty(p)?).map_err(|m| fx.err(m))?;
+            for j in 0..w {
+                self.sp_mem(MemOp::Ldr, Reg(j as u8), fx.tmp + 8 * k as u32 + 4 * j);
+            }
+            self.st(fx, p, R0)?;
+        }
+        self.a.b(Cond::Al, fx.blocks[to]);
+        Ok(())
+    }
+
+    fn term(&mut self, fx: &F, t: &Term) -> R<()> {
+        match t {
+            Term::Br(l, a) => self.jump(fx, l, a)?,
+            Term::CondBr(c, (tl, ta), (el, ea)) => {
+                let other = self.a.label();
+                self.ld(fx, c, R0)?;
+                self.i(Inst::Cmp {
+                    rn: R0,
+                    op2: Operand::Imm(0),
+                });
+                self.a.b(Cond::Eq, other);
+                self.jump(fx, tl, ta)?;
+                self.a.bind(other);
+                self.jump(fx, el, ea)?;
+            }
+            Term::Switch(v, (dl, da), cases) => {
+                let t = fx.ty(v)?;
+                for (k, (l, a)) in cases {
+                    let next = self.a.label();
+                    let (lo, hi_) = lit_words(&t, &Lit::Int(*k)).map_err(|m| fx.err(m))?;
+                    self.ld(fx, v, R0)?;
+                    self.mov(R2, lo);
+                    self.i(Inst::Cmp {
+                        rn: R0,
+                        op2: Operand::Reg(R2),
+                    });
+                    self.a.b(Cond::Ne, next);
+                    if words(&t) == Ok(2) {
+                        self.mov(R2, hi_);
+                        self.i(Inst::Cmp {
+                            rn: R1,
+                            op2: Operand::Reg(R2),
+                        });
+                        self.a.b(Cond::Ne, next);
+                    }
+                    self.jump(fx, l, a)?;
+                    self.a.bind(next);
+                }
+                self.jump(fx, dl, da)?;
+            }
+            Term::Ret(v) => {
+                if let Some(v) = v {
+                    self.ld(fx, v, R0)?;
+                }
+                self.a.b(Cond::Al, fx.ret);
+            }
+            Term::Trap => self.a.b(Cond::Al, fx.trap),
+        }
+        Ok(())
+    }
+
+    /// Marshal `args` for a call with parameter types `tys` (AAPCS) and branch to `l`.
+    fn call_with(&mut self, fx: &F, l: Label, tys: &[Ty], args: &[String]) -> R<()> {
+        if tys.len() != args.len() {
+            return Err(fx.err(format!(
+                "call takes {} argument(s), got {}",
+                tys.len(),
+                args.len()
+            )));
+        }
+        let (locs, _) = aapcs(tys).map_err(|m| fx.err(m))?;
+        for (a, loc) in args.iter().zip(&locs) {
+            if let Err(o) = loc {
+                let w = words(&self.ld(fx, a, R0)?).map_err(|m| fx.err(m))?;
+                for k in 0..w {
+                    self.sp_mem(MemOp::Str, Reg(k as u8), o + 4 * k);
+                }
+            }
+        }
+        for (a, loc) in args.iter().zip(&locs) {
+            if let Ok(r) = loc {
+                self.ld(fx, a, Reg(*r))?;
+            }
+        }
+        self.call(l);
+        Ok(())
+    }
+
+    fn inst(&mut self, fx: &F, inst: &onuri_interp::ir::Inst, depth: u32) -> R<()> {
+        use Operand::{Imm, Reg as Rg};
+        let dest = inst.dest.as_deref();
+        let store = |e: &mut Self, r: Reg| match dest {
+            Some(d) => e.st(fx, d, r),
+            None => Ok(()),
+        };
+        match &inst.op {
+            Op::Const(t, l) => {
+                let (lo, hi_) = lit_words(t, l).map_err(|m| fx.err(m))?;
+                self.mov(R0, lo);
+                self.mov(R1, hi_);
+                store(self, R0)?;
+            }
+            Op::Bin(op, ovf, a, b) => {
+                self.bin(fx, *op, *ovf, a, b)?;
+                store(self, R0)?;
+            }
+            Op::Not(a) => {
+                let t = self.ld(fx, a, R0)?;
+                if t == Ty::Bool {
+                    self.i(dp(DpOp::Eor, R0, R0, Imm(1), false));
+                } else {
+                    for r in [R0, R1].iter().take(words(&t).unwrap_or(1) as usize) {
+                        self.i(Inst::Mvn {
+                            rd: *r,
+                            op2: Rg(*r),
+                            s: false,
+                        });
+                    }
+                    self.norm(R0, &t);
+                }
+                store(self, R0)?;
+            }
+            Op::Cmp(c, a, b) => {
+                let t = self.ld(fx, a, R0)?;
+                self.ld(fx, b, R2)?;
+                let (signed, bits) = int(&t);
+                let cond = |lt: bool| match (lt, signed) {
+                    (true, true) => Cond::Lt,
+                    (true, false) => Cond::Lo,
+                    (false, true) => Cond::Ge,
+                    (false, false) => Cond::Hs,
+                };
+                let cc = if bits == 64 {
+                    match c {
+                        CmpOp::Eq | CmpOp::Ne => {
+                            self.i(dp(DpOp::Eor, R0, R0, Rg(R2), false));
+                            self.i(dp(DpOp::Eor, R1, R1, Rg(R3), false));
+                            self.i(dp(DpOp::Orr, R0, R0, Rg(R1), true));
+                            if *c == CmpOp::Eq { Cond::Eq } else { Cond::Ne }
+                        }
+                        CmpOp::Lt | CmpOp::Ge => {
+                            self.i(Inst::Cmp {
+                                rn: R0,
+                                op2: Rg(R2),
+                            });
+                            self.i(dp(DpOp::Sbc, R12, R1, Rg(R3), true));
+                            cond(*c == CmpOp::Lt)
+                        }
+                        CmpOp::Gt | CmpOp::Le => {
+                            self.i(Inst::Cmp {
+                                rn: R2,
+                                op2: Rg(R0),
+                            });
+                            self.i(dp(DpOp::Sbc, R12, R3, Rg(R1), true));
+                            cond(*c == CmpOp::Gt)
+                        }
+                    }
+                } else {
+                    self.i(Inst::Cmp {
+                        rn: R0,
+                        op2: Rg(R2),
+                    });
+                    match (c, signed) {
+                        (CmpOp::Eq, _) => Cond::Eq,
+                        (CmpOp::Ne, _) => Cond::Ne,
+                        (CmpOp::Lt, _) => cond(true),
+                        (CmpOp::Ge, _) => cond(false),
+                        (CmpOp::Gt, true) => Cond::Gt,
+                        (CmpOp::Gt, false) => Cond::Hi,
+                        (CmpOp::Le, true) => Cond::Le,
+                        (CmpOp::Le, false) => Cond::Ls,
+                    }
+                };
+                self.set_bool(cc);
+                store(self, R0)?;
+            }
+            Op::Zext(t, a) | Op::Sext(t, a) | Op::Trunc(t, a) => {
+                let Ty::Int { .. } = t else {
+                    return Err(fx.err("conversion target must be an integer type"));
+                };
+                let s = self.ld(fx, a, R0)?;
+                let (ssigned, sbits) = int(&s);
+                if sbits < 64 {
+                    if matches!(inst.op, Op::Sext(..)) && ssigned {
+                        self.mov(R12, 31);
+                        self.i(Inst::Shift {
+                            op: ShiftOp::Asr,
+                            rd: R1,
+                            rn: R0,
+                            rm: R12,
+                            s: false,
+                        });
+                    } else {
+                        if !matches!(inst.op, Op::Sext(..)) {
+                            self.raw(R0, &s);
+                        }
+                        self.mov(R1, 0);
+                    }
+                }
+                self.norm(R0, t);
+                store(self, R0)?;
+            }
+            Op::IntToPtr(a, _) => {
+                self.ld(fx, a, R0)?;
+                store(self, R0)?;
+            }
+            Op::GlobalAddr(g) => {
+                let addr = *self
+                    .globals
+                    .get(g.as_str())
+                    .ok_or_else(|| fx.err(format!("unknown global `{g}`")))?;
+                self.mov(R0, addr);
+                store(self, R0)?;
+            }
+            Op::StackAlloc(_) => {
+                let d = dest.ok_or_else(|| fx.err("stack.alloc needs a result"))?;
+                self.add_imm(R0, SP, fx.allocs[d]);
+                store(self, R0)?;
+            }
+            Op::ElemAddr(p, i) => {
+                let pt = self.ld(fx, p, R0)?;
+                // The slot holds the index normalized (sign-extended if signed, zero-extended
+                // if unsigned), as the elem.addr rule needs; a 64-bit index uses its low word.
+                self.ld(fx, i, R1)?;
+                let elem = match pointee(&pt) {
+                    Some(Ty::Array(e, _)) => e,
+                    Some(t) => t,
+                    None => return Err(fx.err("elem.addr needs a pointer")),
+                };
+                self.mov(R2, size(elem));
+                self.i(Inst::Mul {
+                    rd: R1,
+                    rn: R1,
+                    rm: R2,
+                    s: false,
+                });
+                self.i(dp(DpOp::Add, R0, R0, Rg(R1), false));
+                store(self, R0)?;
+            }
+            Op::FieldAddr(p, k) => {
+                let pt = self.ld(fx, p, R0)?;
+                let Some(Ty::Struct(_, fs)) = pointee(&pt) else {
+                    return Err(fx.err("field.addr needs a pointer to a struct"));
+                };
+                let off = *field_offsets(fs)
+                    .get(*k as usize)
+                    .ok_or_else(|| fx.err(format!("no field {k}")))?;
+                self.add_imm(R0, R0, off);
+                store(self, R0)?;
+            }
+            Op::CopyBytes(d, s, n) => {
+                let pt = self.ld(fx, d, R0)?;
+                let leaf = pointee(&pt)
+                    .and_then(leaf_size)
+                    .ok_or_else(|| fx.err("copy.bytes needs a pointer to uniform elements"))?;
+                self.ld(fx, s, R1)?;
+                self.ld(fx, n, R2)?;
+                self.mov(R3, leaf);
+                self.i(Inst::Mul {
+                    rd: R2,
+                    rn: R2,
+                    rm: R3,
+                    s: false,
+                });
+                let copy = self.rt.copy;
+                self.call(copy);
+            }
+            Op::Load(p) => {
+                let pt = self.ld(fx, p, R0)?;
+                let t = pointee(&pt).ok_or_else(|| fx.err("load needs a pointer"))?;
+                self.load(fx, t, R0, R0)?;
+                store(self, R0)?;
+            }
+            Op::Store(p, v) => {
+                self.ld(fx, p, R0)?;
+                let t = self.ld(fx, v, R1)?;
+                self.store(fx, &t, R1, R0)?;
+            }
+            Op::VolatileLoad(p) => {
+                let pt = self.ld(fx, p, R0)?;
+                let t = self.volatile_ty(fx, &pt)?;
+                if self.o.trace {
+                    self.mov(R1, size(&t));
+                    let l = self.rt.mmio_ld;
+                    self.call(l);
+                    self.raw(R0, &t);
+                    self.norm(R0, &t);
+                } else {
+                    self.load(fx, &t, R0, R0)?;
+                }
+                store(self, R0)?;
+            }
+            Op::VolatileStore(p, v) => {
+                let pt = self.ld(fx, p, R0)?;
+                let t = self.volatile_ty(fx, &pt)?;
+                let vt = self.ld(fx, v, R1)?;
+                if self.o.trace {
+                    self.raw(R1, &vt);
+                    self.mov(R2, size(&t));
+                    let l = self.rt.mmio_st;
+                    self.call(l);
+                } else {
+                    self.store(fx, &t, R1, R0)?;
+                }
+            }
+            Op::AtomicLoad(p) => {
+                let pt = self.ld(fx, p, R0)?;
+                let t = self.atomic_ty(fx, &pt)?;
+                self.i(Inst::Dmb);
+                self.load(fx, &t, R0, R0)?;
+                self.i(Inst::Dmb);
+                store(self, R0)?;
+            }
+            Op::AtomicStore(p, v) => {
+                let pt = self.ld(fx, p, R0)?;
+                let t = self.atomic_ty(fx, &pt)?;
+                self.ld(fx, v, R1)?;
+                self.i(Inst::Dmb);
+                self.store(fx, &t, R1, R0)?;
+                self.i(Inst::Dmb);
+            }
+            Op::AtomicAdd { ptr, val, .. } => {
+                let pt = self.ld(fx, ptr, R0)?;
+                let t = self.atomic_ty(fx, &pt)?;
+                if !matches!(t, Ty::Int { bits: 32, .. }) {
+                    return Err(fx.err(format!(
+                        "atomic.rmw add on {t:?} is not supported yet (32-bit integers only)"
+                    )));
+                }
+                self.ld(fx, val, R1)?;
+                let retry = self.a.label();
+                self.i(Inst::Dmb);
+                self.a.bind(retry);
+                self.i(Inst::Ldrex {
+                    rt: R2,
+                    rn: R0,
+                    offset: 0,
+                });
+                self.i(dp(DpOp::Add, R3, R2, Rg(R1), false));
+                self.i(Inst::Strex {
+                    rd: R12,
+                    rt: R3,
+                    rn: R0,
+                    offset: 0,
+                });
+                self.i(Inst::Cmp {
+                    rn: R12,
+                    op2: Imm(0),
+                });
+                self.a.b(Cond::Ne, retry);
+                self.i(Inst::Dmb);
+                store(self, R2)?;
+            }
+            Op::CriticalEnter => {
+                self.i(Inst::MrsPrimask { rd: R0 });
+                self.sp_mem(MemOp::Str, R0, fx.crit + 4 * depth);
+                self.i(Inst::Cpsid);
+            }
+            Op::CriticalExit => {
+                let d = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| fx.err("critical.exit without critical.enter"))?;
+                self.sp_mem(MemOp::Ldr, R0, fx.crit + 4 * d);
+                self.i(Inst::MsrPrimask { rn: R0 });
+            }
+            Op::Call(name, args) => {
+                let f = self
+                    .m
+                    .func(name)
+                    .ok_or_else(|| fx.err(format!("unknown function `{name}`")))?;
+                let tys: Vec<Ty> = f.params.iter().map(|p| p.1.clone()).collect();
+                let l = self.fns[f.name.as_str()];
+                self.call_with(fx, l, &tys, args)?;
+                store(self, R0)?;
+            }
+            Op::CallExtern(name, args) => {
+                let e = self
+                    .m
+                    .ext(name)
+                    .ok_or_else(|| fx.err(format!("unknown extern `{name}`")))?;
+                let n = self.o.input.len() as u32;
+                let l = match name.trim_start_matches('@') {
+                    "input_len" => {
+                        self.mov(R0, n);
+                        return store(self, R0);
+                    }
+                    "input" => {
+                        let [a] = args.as_slice() else {
+                            return Err(fx.err("input takes one argument"));
+                        };
+                        self.ld(fx, a, R0)?;
+                        self.mov(R1, n);
+                        self.i(Inst::Cmp {
+                            rn: R0,
+                            op2: Rg(R1),
+                        });
+                        self.a.b(Cond::Hs, fx.trap);
+                        self.mov(R1, self.input_at);
+                        self.i(Inst::Mem {
+                            op: MemOp::Ldr,
+                            rt: R0,
+                            addr: Addr::Reg {
+                                rn: R1,
+                                rm: R0,
+                                shift: 2,
+                            },
+                        });
+                        return store(self, R0);
+                    }
+                    "output" => {
+                        let [a] = args.as_slice() else {
+                            return Err(fx.err("output takes one argument"));
+                        };
+                        self.puts("O ");
+                        self.ld(fx, a, R0)?;
+                        let l = self.rt.puthex;
+                        self.call(l);
+                        self.puts("\n");
+                        return Ok(());
+                    }
+                    "timer_start" => self.rt.timer_start,
+                    "wfi" => self.rt.wfi,
+                    "uart_start" => self.rt.uart_start,
+                    n => {
+                        return Err(fx.err(format!(
+                            "extern `{n}` has no implementation on mps2-an385 (host.embedded provides timer_start, wfi, uart_start; the test host input_len, input, output)"
+                        )));
+                    }
+                };
+                self.call_with(fx, l, &e.params, args)?;
+                store(self, R0)?;
+            }
+            Op::BoundsCheck(i, n) => {
+                let it = self.ld(fx, i, R0)?;
+                let nt = self.ld(fx, n, R2)?;
+                for (r, t) in [(R0, &it), (R2, &nt)] {
+                    if int(t).1 < 64 {
+                        self.raw(r, t);
+                        self.mov(hi(r), 0);
+                    }
+                }
+                self.i(Inst::Cmp {
+                    rn: R0,
+                    op2: Rg(R2),
+                });
+                self.i(dp(DpOp::Sbc, R12, R1, Rg(R3), true));
+                self.a.b(Cond::Hs, fx.trap);
+            }
+            Op::HeapAlloc(_) | Op::HeapFree(_) => {
+                return Err(fx.err(
+                    "heap.alloc/heap.free are not supported: embedded targets are no_heap (E1)",
+                ));
+            }
+            Op::FBin(..) | Op::FNeg(_) | Op::FCvt(..) => {
+                return Err(fx.err(
+                    "f32/f64 are not supported: the Cortex-M3 has no FPU and cg-thumb has no soft-float yet",
+                ));
+            }
+            Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
+                return Err(fx.err("GPU instructions have no meaning on Cortex-M"));
+            }
+        }
+        Ok(())
+    }
+
+    fn volatile_ty(&self, fx: &F, pt: &Ty) -> R<Ty> {
+        match pointee(pt) {
+            Some(t @ (Ty::Int { .. } | Ty::Bool)) if size(t) <= 4 => Ok(t.clone()),
+            t => Err(fx.err(format!(
+                "volatile access to {t:?} is not supported (8 to 32-bit integers only)"
+            ))),
+        }
+    }
+
+    fn atomic_ty(&self, fx: &F, pt: &Ty) -> R<Ty> {
+        match pointee(pt) {
+            Some(t @ (Ty::Int { .. } | Ty::Bool | Ty::Ptr { .. })) if size(t) <= 4 => Ok(t.clone()),
+            t => Err(fx.err(format!(
+                "atomic access to {t:?} is not supported (up to 32 bits)"
+            ))),
+        }
+    }
+
+    fn bin(&mut self, fx: &F, op: BinOp, ovf: Option<Overflow>, a: &str, b: &str) -> R<()> {
+        use Operand::{Imm, Reg as Rg};
+        let t = self.ld(fx, a, R0)?;
+        self.ld(fx, b, R2)?;
+        let (signed, bits) = int(&t);
+        let trap = ovf == Some(Overflow::Trap);
+        if bits == 64 {
+            let pair = |e: &mut Self, lo: DpOp, hi_: DpOp, s: bool| {
+                e.i(dp(lo, R0, R0, Rg(R2), s));
+                e.i(dp(hi_, R1, R1, Rg(R3), s));
+            };
+            match op {
+                BinOp::Add | BinOp::Sub => {
+                    let (lo, h) = if op == BinOp::Add {
+                        (DpOp::Add, DpOp::Adc)
+                    } else {
+                        (DpOp::Sub, DpOp::Sbc)
+                    };
+                    self.i(dp(lo, R0, R0, Rg(R2), true));
+                    self.i(dp(h, R1, R1, Rg(R3), trap));
+                    if trap {
+                        self.a.b(ovf_cond(op, signed), fx.trap);
+                    }
+                }
+                BinOp::And => pair(self, DpOp::And, DpOp::And, false),
+                BinOp::Or => pair(self, DpOp::Orr, DpOp::Orr, false),
+                BinOp::Xor => pair(self, DpOp::Eor, DpOp::Eor, false),
+                BinOp::Mul if !trap => {
+                    let mul = |rd, rn, rm| Inst::Mul {
+                        rd,
+                        rn,
+                        rm,
+                        s: false,
+                    };
+                    self.i(mul(R1, R1, R2));
+                    self.i(mul(R3, R0, R3));
+                    self.i(dp(DpOp::Add, R1, R1, Rg(R3), false));
+                    self.i(Inst::Umull {
+                        rdlo: R0,
+                        rdhi: R3,
+                        rn: R0,
+                        rm: R2,
+                    });
+                    self.i(dp(DpOp::Add, R1, R1, Rg(R3), false));
+                }
+                _ => {
+                    return Err(fx.err(format!(
+                        "64-bit {op:?}{} is not supported on Thumb yet",
+                        if trap { ".trap" } else { "" }
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        // 32 bits and narrower: a in r0, b in r2.
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let o = if op == BinOp::Add {
+                    DpOp::Add
+                } else {
+                    DpOp::Sub
+                };
+                self.i(dp(o, R0, R0, Rg(R2), trap && bits == 32));
+                if trap && bits == 32 {
+                    self.a.b(ovf_cond(op, signed), fx.trap);
+                } else if trap {
+                    self.fits(fx, &t);
+                }
+            }
+            BinOp::Mul if trap && bits == 32 => {
+                let (rdlo, rdhi) = (R0, R1);
+                if signed {
+                    self.i(Inst::Smull {
+                        rdlo,
+                        rdhi,
+                        rn: R0,
+                        rm: R2,
+                    });
+                    self.mov(R12, 31);
+                    self.i(Inst::Shift {
+                        op: ShiftOp::Asr,
+                        rd: R3,
+                        rn: R0,
+                        rm: R12,
+                        s: false,
+                    });
+                    self.i(Inst::Cmp {
+                        rn: R1,
+                        op2: Rg(R3),
+                    });
+                } else {
+                    self.i(Inst::Umull {
+                        rdlo,
+                        rdhi,
+                        rn: R0,
+                        rm: R2,
+                    });
+                    self.i(Inst::Cmp {
+                        rn: R1,
+                        op2: Imm(0),
+                    });
+                }
+                self.a.b(Cond::Ne, fx.trap);
+            }
+            BinOp::Mul => {
+                self.i(Inst::Mul {
+                    rd: R0,
+                    rn: R0,
+                    rm: R2,
+                    s: false,
+                });
+                if trap {
+                    self.fits(fx, &t);
+                }
+            }
+            BinOp::Div | BinOp::Rem => {
+                self.i(Inst::Cmp {
+                    rn: R2,
+                    op2: Imm(0),
+                });
+                self.a.b(Cond::Eq, fx.trap);
+                self.movr(R3, R0);
+                let (rd, rn, rm) = (R0, R0, R2);
+                self.i(if signed {
+                    Inst::Sdiv { rd, rn, rm }
+                } else {
+                    Inst::Udiv { rd, rn, rm }
+                });
+                if op == BinOp::Div && signed && trap && bits == 32 {
+                    // MIN / -1 is the only overflow; SDIV gives MIN for it.
+                    let ok = self.a.label();
+                    self.i(Inst::Cmp {
+                        rn: R2,
+                        op2: Imm(u32::MAX),
+                    });
+                    self.a.b(Cond::Ne, ok);
+                    self.i(Inst::Cmp {
+                        rn: R3,
+                        op2: Imm(0x8000_0000),
+                    });
+                    self.a.b(Cond::Eq, fx.trap);
+                    self.a.bind(ok);
+                }
+                if op == BinOp::Rem {
+                    self.i(Inst::Mul {
+                        rd: R0,
+                        rn: R0,
+                        rm: R2,
+                        s: false,
+                    });
+                    self.i(dp(DpOp::Sub, R0, R3, Rg(R0), false));
+                } else if trap {
+                    self.fits(fx, &t);
+                }
+            }
+            BinOp::Shl | BinOp::Shr => {
+                self.i(Inst::Cmp {
+                    rn: R2,
+                    op2: Imm(bits as u32),
+                });
+                self.a.b(Cond::Hs, fx.trap);
+                let s = match (op, signed) {
+                    (BinOp::Shl, _) => ShiftOp::Lsl,
+                    (_, true) => ShiftOp::Asr,
+                    _ => ShiftOp::Lsr,
+                };
+                self.i(Inst::Shift {
+                    op: s,
+                    rd: R0,
+                    rn: R0,
+                    rm: R2,
+                    s: false,
+                });
+            }
+            BinOp::And => self.i(dp(DpOp::And, R0, R0, Rg(R2), false)),
+            BinOp::Or => self.i(dp(DpOp::Orr, R0, R0, Rg(R2), false)),
+            BinOp::Xor => self.i(dp(DpOp::Eor, R0, R0, Rg(R2), false)),
+        }
+        // Wrapping results (and trap results already checked) back to normal form.
+        self.norm(R0, &t);
+        Ok(())
+    }
+}
+
+fn ovf_cond(op: BinOp, signed: bool) -> Cond {
+    match (signed, op) {
+        (true, _) => Cond::Vs,
+        (false, BinOp::Add) => Cond::Hs,
+        _ => Cond::Lo,
+    }
+}
+
+// ---------------------------------------------------------------- analysis
+
+/// Type of every value in `f`.
+fn value_types<'m>(m: &'m Module, f: &'m Func) -> R<HashMap<&'m str, Ty>> {
+    let mut ty: HashMap<&str, Ty> = HashMap::new();
+    for (n, t) in f
+        .params
+        .iter()
+        .chain(f.blocks.iter().flat_map(|b| &b.params))
+    {
+        ty.insert(n, t.clone());
+    }
+    let unit = Ty::Unit;
+    loop {
+        let mut changed = false;
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            let Some(d) = inst.dest.as_deref() else {
+                continue;
+            };
+            if ty.contains_key(d) {
+                continue;
+            }
+            let get = |v: &str| ty.get(v).cloned();
+            let pt = |v: &str| get(v).and_then(|t| pointee(&t).cloned());
+            let t = match &inst.op {
+                Op::Const(t, _) | Op::Zext(t, _) | Op::Sext(t, _) | Op::Trunc(t, _) => {
+                    Some(t.clone())
+                }
+                Op::FCvt(t, _) | Op::IntToPtr(_, t) => Some(t.clone()),
+                Op::Bin(_, _, a, _) | Op::Not(a) | Op::FBin(_, a, _) | Op::FNeg(a) => get(a),
+                Op::Cmp(..) => Some(Ty::Bool),
+                Op::ElemAddr(p, _) => get(p).and_then(|t| match t {
+                    Ty::Ptr {
+                        volatile,
+                        pointee,
+                        space,
+                    } => Some(Ty::Ptr {
+                        volatile,
+                        pointee: match *pointee {
+                            Ty::Array(e, _) => e,
+                            t => Box::new(t),
+                        },
+                        space,
+                    }),
+                    _ => None,
+                }),
+                Op::FieldAddr(p, k) => match pt(p) {
+                    Some(Ty::Struct(_, fs)) => fs.get(*k as usize).cloned().map(ptr_to),
+                    _ => None,
+                },
+                Op::GlobalAddr(g) => m
+                    .globals
+                    .iter()
+                    .find(|x| &x.name == g)
+                    .map(|x| ptr_to(x.ty.clone())),
+                Op::StackAlloc(t) | Op::HeapAlloc(t) | Op::GpuSharedAlloc(t) => {
+                    Some(ptr_to(t.clone()))
+                }
+                Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) => pt(p),
+                Op::AtomicAdd { ptr, .. } => pt(ptr),
+                Op::Call(n, _) => m.func(n).map(|f| f.ret.clone()),
+                Op::CallExtern(n, _) => m.ext(n).map(|e| e.ret.clone()),
+                Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) => Some(Ty::Int {
+                    signed: false,
+                    bits: 32,
+                }),
+                _ => Some(unit.clone()),
+            };
+            if let Some(t) = t {
+                ty.insert(d, t);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(d) = inst.dest.as_deref()
+            && !ty.contains_key(d)
+        {
+            return Err(cg(
+                inst.line,
+                &f.name,
+                format!("cannot find the type of `{d}`"),
+            ));
+        }
+    }
+    Ok(ty)
+}
+
+/// Critical-section depth before each instruction, `[block][inst]`, and the maximum.
+fn critical_depths(f: &Func) -> R<(Vec<Vec<u32>>, u32)> {
+    let mut at: Vec<Option<u32>> = vec![None; f.blocks.len()];
+    let mut out = vec![Vec::new(); f.blocks.len()];
+    let mut max = 0;
+    let mut work = vec![0];
+    if f.blocks.is_empty() {
+        return Err(cg(f.line, &f.name, "function has no blocks"));
+    }
+    at[0] = Some(0);
+    while let Some(b) = work.pop() {
+        let bl = &f.blocks[b];
+        let mut d = at[b].unwrap();
+        out[b].clear();
+        for i in &bl.insts {
+            out[b].push(d);
+            match i.op {
+                Op::CriticalEnter => {
+                    d += 1;
+                    max = max.max(d);
+                }
+                Op::CriticalExit if d == 0 => {
+                    return Err(cg(i.line, &f.name, "critical.exit without critical.enter"));
+                }
+                Op::CriticalExit => d -= 1,
+                _ => {}
+            }
+        }
+        let targets: Vec<&String> = match &bl.term {
+            Term::Br(l, _) => vec![l],
+            Term::CondBr(_, (a, _), (b, _)) => vec![a, b],
+            Term::Switch(_, (d, _), cases) => std::iter::once(d)
+                .chain(cases.iter().map(|c| &c.1.0))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for l in targets {
+            let t = f
+                .blocks
+                .iter()
+                .position(|x| &x.label == l)
+                .ok_or_else(|| cg(bl.term_line, &f.name, format!("unknown block `^{l}`")))?;
+            match at[t] {
+                None => {
+                    at[t] = Some(d);
+                    work.push(t);
+                }
+                Some(x) if x != d => {
+                    return Err(cg(
+                        bl.term_line,
+                        &f.name,
+                        "paths join at different critical-section depths",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    // Unreachable blocks: depth 0.
+    for (b, bl) in f.blocks.iter().enumerate() {
+        if at[b].is_none() {
+            out[b] = vec![0; bl.insts.len()];
+        }
+    }
+    Ok((out, max))
+}
+
+/// Frame layout, from SP up: outgoing stack arguments, value slots (8 bytes
+/// each), block-argument scratch, saved PRIMASK per critical depth,
+/// `stack.alloc` objects. Then the pushed r4 and LR, then incoming stack arguments.
+fn frame<'m>(m: &'m Module, f: &'m Func, a: &mut Asm) -> R<F<'m>> {
+    let err = |line: usize, msg: String| cg(line, &f.name, msg);
+    let types = value_types(m, f)?;
+    let mut out = 0;
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        let tys: Vec<Ty> = match &inst.op {
+            Op::Call(n, _) => m
+                .func(n)
+                .map(|f| f.params.iter().map(|p| p.1.clone()).collect())
+                .unwrap_or_default(),
+            Op::CallExtern(n, _) => m.ext(n).map(|e| e.params.clone()).unwrap_or_default(),
+            _ => continue,
+        };
+        out = out.max(aapcs(&tys).map_err(|e| err(inst.line, e))?.1);
+    }
+    let mut at = out;
+    let mut slots = HashMap::new();
+    let names = f
+        .params
+        .iter()
+        .map(|p| (p.0.as_str(), f.line))
+        .chain(f.blocks.iter().flat_map(|b| {
+            b.params.iter().map(|p| (p.0.as_str(), f.line)).chain(
+                b.insts
+                    .iter()
+                    .filter_map(|i| i.dest.as_deref().map(|d| (d, i.line))),
+            )
+        }));
+    for (n, line) in names {
+        if slots.contains_key(n) {
+            continue;
+        }
+        let t = types[n].clone();
+        words(&t).map_err(|e| err(line, format!("`{n}`: {e}")))?;
+        slots.insert(n, (at, t));
+        at += 8;
+    }
+    let tmp = at;
+    at += 8 * f
+        .blocks
+        .iter()
+        .map(|b| b.params.len() as u32)
+        .max()
+        .unwrap_or(0);
+    let (depth, max) = critical_depths(f)?;
+    let crit = at;
+    at += 4 * max;
+    let mut allocs = HashMap::new();
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let (Op::StackAlloc(t), Some(d)) = (&inst.op, inst.dest.as_deref()) {
+            no_float(t).map_err(|e| err(inst.line, e))?;
+            at = at.next_multiple_of(align(t).max(4));
+            allocs.insert(d, at);
+            at += size(t);
+        }
+    }
+    let mut blocks = HashMap::new();
+    for b in &f.blocks {
+        if blocks.insert(b.label.as_str(), a.label()).is_some() {
+            return Err(err(
+                b.term_line,
+                format!("block `^{}` defined twice", b.label),
+            ));
+        }
+    }
+    Ok(F {
+        f,
+        slots,
+        blocks,
+        allocs,
+        frame: at.next_multiple_of(8),
+        tmp,
+        crit,
+        depth,
+        ret: a.label(),
+        trap: a.label(),
+        line: f.line,
+    })
+}
+
+/// Write the initial value of a global of type `t` (every scalar = `l`) at `buf[at..]`.
+fn fill(buf: &mut [u8], at: u32, t: &Ty, l: &Lit) -> Result<(), String> {
+    match t {
+        Ty::Array(e, n) => (0..*n as u32).try_for_each(|k| fill(buf, at + k * size(e), e, l)),
+        Ty::Struct(_, fs) => fs
+            .iter()
+            .zip(field_offsets(fs))
+            .try_for_each(|(f, o)| fill(buf, at + o, f, l)),
+        t => {
+            let (lo, hi_) = lit_words(t, l)?;
+            let bytes = (lo as u64 | (hi_ as u64) << 32).to_le_bytes();
+            let n = size(t) as usize;
+            buf[at as usize..at as usize + n].copy_from_slice(&bytes[..n]);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- entry point
+
+/// Lower a whole module to a bare-metal image.
+pub fn lower(m: &Module, o: &Options) -> R<Image> {
+    onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
+    // RAM image: runtime state, then globals.
+    let mut init = vec![0u8; STATE_SIZE as usize];
+    let mut globals = HashMap::new();
+    for g in &m.globals {
+        no_float(&g.ty).map_err(|e| cg(0, "", format!("global `{}`: {e}", g.name)))?;
+        let at = (init.len() as u32).next_multiple_of(align(&g.ty).max(4));
+        init.resize((at + size(&g.ty)) as usize, 0);
+        fill(&mut init, at, &g.ty, &g.init)
+            .map_err(|e| cg(0, "", format!("global `{}`: {e}", g.name)))?;
+        globals.insert(g.name.as_str(), RAM_BASE + at);
+    }
+    if init.len() as u32 > MAX_GLOBALS {
+        return Err(cg(
+            0,
+            "",
+            format!(
+                "globals take {} bytes; at most {MAX_GLOBALS} fit",
+                init.len()
+            ),
+        ));
+    }
+    init.resize(init.len().next_multiple_of(4), 0);
+    let input_at = RAM_BASE + init.len() as u32;
+    init.extend(o.input.iter().flat_map(|w| w.to_le_bytes()));
+    if init.len() as u32 > MAX_GLOBALS {
+        return Err(cg(0, "", "globals and input do not fit in RAM"));
+    }
+
+    let entry = m
+        .fns
+        .iter()
+        .find(|f| f.attrs.entry)
+        .ok_or_else(|| cg(0, "", "no `entry` function"))?;
+    if !entry.params.is_empty() {
+        return Err(cg(
+            entry.line,
+            &entry.name,
+            "the entry function takes no parameters",
+        ));
+    }
+
+    let mut a = Asm::new();
+    let rt = runtime_labels(&mut a);
+    let fns = m.fns.iter().map(|f| (f.name.as_str(), a.label())).collect();
+    let mut e = E {
+        a,
+        m,
+        o,
+        fns,
+        globals,
+        rt,
+        input_at,
+    };
+    // The RAM image comes first, so its flash address is known: right after the vector table.
+    let code_at = elf::FLASH_BASE + 4 * (16 + IRQS);
+    e.a.data(&init);
+    e.emit_reset(entry, init.len() as u32, code_at)?;
+    e.emit_runtime();
+
+    let mut handlers = vec![(15, e.rt.systick)];
+    for f in &m.fns {
+        e.func(f)?;
+        if let Some(n) = f.attrs.interrupt {
+            let bad = |msg: String| Err(cg(f.line, &f.name, msg));
+            if n >= IRQS {
+                return bad(format!(
+                    "interrupt({n}): mps2-an385 has IRQs 0 to {}",
+                    IRQS - 1
+                ));
+            }
+            if !f.params.is_empty() || f.ret != Ty::Unit {
+                return bad("an interrupt handler takes no parameters and returns unit".into());
+            }
+            if handlers.iter().any(|h| h.0 == 16 + n) {
+                return bad(format!("two handlers for interrupt({n})"));
+            }
+            handlers.push((16 + n, e.fns[f.name.as_str()]));
+        }
+    }
+    if !handlers.iter().any(|h| h.0 == 16) {
+        handlers.push((16, e.rt.uart_rx));
+    }
+    let v = Vectors {
+        initial_sp: INITIAL_SP,
+        reset: e.rt.reset,
+        default: e.rt.fault,
+        handlers,
+        irq_count: IRQS,
+    };
+    let asm_err = |er: crate::Error| cg(0, "", format!("assembler: {er}"));
+    let rt = &e.rt;
+    let named = [
+        ("reset", rt.reset),
+        ("fault", rt.fault),
+        ("systick", rt.systick),
+        ("uart_rx", rt.uart_rx),
+        ("wfi", rt.wfi),
+        ("timer_start", rt.timer_start),
+    ];
+    let fn_labels: Vec<(String, Label)> = m
+        .fns
+        .iter()
+        .map(|f| (f.name.clone(), e.fns[f.name.as_str()]))
+        .chain(named.iter().map(|(n, l)| (n.to_string(), *l)))
+        .collect();
+    let code = e.a.finish().map_err(asm_err)?;
+    let elf = elf::write(elf::FLASH_BASE, &v, &code).map_err(asm_err)?;
+    let symbols = fn_labels
+        .into_iter()
+        .filter_map(|(n, l)| code.offset(l).map(|o| (n, code_at + o)))
+        .collect();
+    Ok(Image { elf, symbols })
+}

@@ -80,6 +80,14 @@ pub enum Insn {
         rn: u8,
         rm: u8,
     },
+    /// UMULL/SMULL: `rdhi:rdlo = rn * rm` (64-bit product).
+    MulLong {
+        signed: bool,
+        rdlo: u8,
+        rdhi: u8,
+        rn: u8,
+        rm: u8,
+    },
     Div {
         signed: bool,
         rd: u8,
@@ -529,6 +537,17 @@ fn decode32(a: u32, b: u32) -> Option<Insn> {
                 return decode_ldst32(a, b);
             }
             let rd = f(b, 11, 8) as u8;
+            if matches!(a & 0xFFF0, 0xFB80 | 0xFBA0) && b & 0xF0 == 0 {
+                let (rdlo, rdhi) = (f(b, 15, 12) as u8, rd);
+                let bad = [rdlo, rdhi, rn, rm].iter().any(|&r| r >= 13);
+                return (!bad && rdlo != rdhi).then_some(Insn::MulLong {
+                    signed: a & 0xFFF0 == 0xFB80,
+                    rdlo,
+                    rdhi,
+                    rn,
+                    rm,
+                });
+            }
             if [rd, rn, rm].iter().any(|&r| r >= 13 && r != 14) || b & 0xF000 != 0xF000 {
                 return None;
             }

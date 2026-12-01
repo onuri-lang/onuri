@@ -476,6 +476,8 @@ fn rejects_instructions_outside_the_subset() {
         (&[0xFB0D, 0xF002], "mul r0, sp, r2"),
         (&[0xFB01, 0xFD02], "mul sp, r1, r2"),
         (&[0xFB90, 0xFDF1], "sdiv sp, r0, r1"),
+        (&[0xFBA2, 0x1103], "umull r1, r1, r2, r3 (RdLo == RdHi)"),
+        (&[0xFB82, 0xD103], "smull sp, r1, r2, r3"),
         (&[0xFBB0, 0xF0FD], "udiv r0, r0, sp"),
         (&[0xFA0D, 0xF002], "lsl.w r0, sp, r2"),
         (&[0xF2C0, 0x0D00], "movt sp, #0"),
@@ -828,6 +830,19 @@ fn push_pop_and_nested_call() {
         &[(4, 0x44)],
     );
     assert_eq!((m.r[4], m.r[13], m.r[15]), (0x44, SP, at(2)));
+}
+
+#[test]
+fn long_multiply() {
+    let umull = [0xFBA2, 0x0103, BKPT]; // umull r0, r1, r2, r3
+    let smull = [0xFB82, 0x0103, BKPT]; // smull r0, r1, r2, r3
+    let m = exec(&umull, &[(2, 0xFFFF_FFFF), (3, 0xFFFF_FFFF)]);
+    assert_eq!((m.r[0], m.r[1]), (1, 0xFFFF_FFFE));
+    let m = exec(&smull, &[(2, -3i32 as u32), (3, 0x4000_0000)]);
+    assert_eq!((m.r[0], m.r[1]), (0x4000_0000, 0xFFFF_FFFF));
+    // RdLo may equal Rn.
+    let m = exec(&[0xFB80, 0x0201, BKPT], &[(0, 0x10000), (1, 0x10000)]); // smull r0, r2, r0, r1
+    assert_eq!((m.r[0], m.r[2]), (0, 1));
 }
 
 #[test]

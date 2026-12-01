@@ -205,6 +205,9 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                     let args: Vec<&String> = match &bl.term {
                         Term::Br(_, a) => a.iter().collect(),
                         Term::CondBr(_, (_, a), (_, b)) => a.iter().chain(b).collect(),
+                        Term::Switch(_, (_, a), cases) => {
+                            a.iter().chain(cases.iter().flat_map(|c| &c.1.1)).collect()
+                        }
                         _ => Vec::new(),
                     };
                     if args.iter().any(|a| derived.contains(a.as_str())) {
@@ -264,6 +267,9 @@ fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
         let targets: Vec<&String> = match &bl.term {
             Term::Br(l, _) => vec![l],
             Term::CondBr(_, (a, _), (b, _)) => vec![a, b],
+            Term::Switch(_, (d, _), cases) => std::iter::once(d)
+                .chain(cases.iter().map(|c| &c.1.0))
+                .collect(),
             _ => Vec::new(),
         };
         for l in targets {
@@ -492,6 +498,40 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                         _ => {}
                     },
                     _ => {}
+                }
+            }
+            if let Term::Switch(v, _, cases) = &bl.term {
+                let line = bl.term_line;
+                match ty.get(v.as_str()) {
+                    Some(t @ Ty::Int { signed, bits }) => {
+                        let (lo, hi) = if *signed {
+                            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+                        } else {
+                            (0, (1i128 << bits) - 1)
+                        };
+                        for (k, (c, _)) in cases.iter().enumerate() {
+                            if !(lo..=hi).contains(c) {
+                                errs.push(verify_err(
+                                    f,
+                                    line,
+                                    format!("switch case {c} does not fit {}", fmt_ty(t)),
+                                ));
+                            }
+                            if cases[..k].iter().any(|d| d.0 == *c) {
+                                errs.push(verify_err(
+                                    f,
+                                    line,
+                                    format!("switch case {c} appears twice"),
+                                ));
+                            }
+                        }
+                    }
+                    Some(t) => errs.push(verify_err(
+                        f,
+                        line,
+                        format!("switch needs an integer value, got {}", fmt_ty(t)),
+                    )),
+                    None => {}
                 }
             }
         }

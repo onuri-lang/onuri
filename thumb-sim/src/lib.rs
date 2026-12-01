@@ -485,6 +485,22 @@ impl<M: Mmio> Machine<M> {
                     self.set_nz(v);
                 }
             }
+            Insn::MulLong {
+                signed,
+                rdlo,
+                rdhi,
+                rn,
+                rm,
+            } => {
+                let (a, b) = (self.reg(rn, pc), self.reg(rm, pc));
+                let v = if signed {
+                    (a as i32 as i64).wrapping_mul(b as i32 as i64) as u64
+                } else {
+                    a as u64 * b as u64
+                };
+                self.set_reg(rdlo, v as u32);
+                self.set_reg(rdhi, (v >> 32) as u32);
+            }
             Insn::Div { signed, rd, rn, rm } => {
                 let (a, b) = (self.reg(rn, pc), self.reg(rm, pc));
                 let v = if b == 0 {
