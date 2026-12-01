@@ -868,3 +868,56 @@ fn native_stack_limit_is_raised_and_enforced() {
     assert_eq!(hard.status.signal(), Some(11), "hard limit: {hard:?}");
     std::fs::remove_file(&path).unwrap();
 }
+
+/// RFC-0008: a package of several modules (interp/tests/modules/calc) lowers to one image;
+/// its exported function keeps its symbol in the ELF symbol table.
+#[test]
+fn package_keeps_exported_symbols() {
+    let dir = root().join("interp/tests/modules/calc");
+    let p = onuri_interp::front::modules::compile_dir(&dir, Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let elf = lower(&p.module).unwrap();
+    let syms = cg_x64::elf::symbols(&elf);
+    assert_eq!(syms.len(), 1, "{syms:?}");
+    assert_eq!(syms[0].0, "onuri_mix");
+}
+
+/// The same package run natively matches the interpreter on every case of its root file.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn package_matches_the_interpreter_natively() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let dir = root().join("interp/tests/modules/calc");
+    let p = onuri_interp::front::modules::compile_dir(&dir, Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let path = std::env::temp_dir().join(format!("cg-x64-package-{}", std::process::id()));
+    write_exe(&path, &lower(&p.module).unwrap());
+    let cases = cases_of(&std::fs::read_to_string(dir.join("main.onu")).unwrap());
+    assert!(cases.len() >= 4);
+    for c in &cases {
+        let (want_out, want_end, _) = interp(&p.module, c);
+        assert_eq!(want_end, End::Ok);
+        let out = spawn(
+            Command::new(&path)
+                .args(c.iter().map(u32::to_string))
+                .stdout(std::process::Stdio::piped()),
+        )
+        .wait_with_output()
+        .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{c:?}: {:?}",
+            out.status.signal()
+        );
+        let got: Vec<u32> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect();
+        assert_eq!(got, want_out, "{c:?}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}

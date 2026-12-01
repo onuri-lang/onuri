@@ -77,6 +77,9 @@ pub struct Attrs {
     /// `cap(nonblocking)` (RFC-0003 decision 13): reaches no blocking extern. The frontend
     /// puts it on the state machines it generates for `async fn`s.
     pub nonblocking: bool,
+    /// `export("sym")` (RFC-0008 9.1): a platform finds this function by the symbol `sym`,
+    /// which is also its IR name (`@sym`); never mangled, unique in the program.
+    pub export: Option<String>,
 }
 
 impl Attrs {

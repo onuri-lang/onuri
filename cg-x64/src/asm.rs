@@ -67,6 +67,11 @@ impl Asm {
         Ok(())
     }
 
+    /// The offset a bound label stands for.
+    pub fn bound(&self, l: Label) -> Option<usize> {
+        self.labels.get(l.0).copied().flatten()
+    }
+
     /// Patches every rel32 and returns the code.
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
         for &(at, l) in &self.fixups {

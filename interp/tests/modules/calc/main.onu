@@ -1,0 +1,23 @@
+// cases: 3 1000000 4 1000001 5 | 7 | 1000001 9 | 4294967295 1000000 2 1000001 3
+// The package root (`pkg`): reads words, evaluates them, prints the value and checksums.
+use pkg::eval::run;
+use pkg::backend::enc::{mix, SEED};
+use pkg::backend::enc as encoder;
+
+extern fn input_len() -> u32;
+extern fn output(v: u32);
+
+// `no_heap` calling `no_heap` code of another module: allowed by its interface.
+#[cap(no_heap)]
+fn checksum(v: u32) -> u32 {
+    return mix(SEED, v);
+}
+
+#[entry]
+fn main() {
+    let v = run(input_len());
+    output(v);
+    output(checksum(v));
+    output(encoder::mix(1, 2));
+    output(pkg::backend::enc::mix(3, 4));
+}

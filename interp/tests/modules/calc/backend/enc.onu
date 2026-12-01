@@ -1,0 +1,14 @@
+#![cap(no_heap)]
+// pkg::backend::enc: a `no_heap` checksum, like the Thumb encoder of RFC-0008 section 2.
+
+pub global SEED: u32 = 7;
+
+fn rotl(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n));
+}
+
+// A platform finds it by this symbol (RFC-0008 9.1); Onuri code still calls it `mix`.
+#[export("onuri_mix")]
+pub fn mix(h: u32, v: u32) -> u32 {
+    return rotl(h ^ v, 5) *% 31;
+}

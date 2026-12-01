@@ -237,7 +237,7 @@ pub const KEYWORDS: &[&str] = &[
     "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
     "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
     "self", "Self", "shared", "Some", "None", "Ok", "Err", "enum", "match", "for", "async",
-    "await",
+    "await", "pub", "use",
 ];
 
 /// Variants of the built-in `Option` and `Result`, written without an enum name.
@@ -258,6 +258,8 @@ struct P {
     pos: usize,
     /// Names declared with `async fn` anywhere in the file: `name::op(…)` is a task operation.
     tasks: std::collections::HashSet<String>,
+    /// Whether the item just parsed was written `pub`.
+    last_pub: bool,
 }
 
 type R<T> = Result<T, Diag>;
@@ -390,6 +392,11 @@ impl P {
             self.expect(">")?;
             return Ok(TyExpr::Generic(name, Box::new(inner)));
         }
+        // `m::T`, `pkg::a::T` (RFC-0008): the resolver maps the path to the item.
+        let mut name = name;
+        while self.eat("::") {
+            name = format!("{name}::{}", self.ident()?);
+        }
         Ok(TyExpr::Named(name))
     }
 
@@ -411,6 +418,13 @@ impl P {
                         "gpu" => a.gpu = true,
                         c => return Err(self.err(format!("unknown capability `{c}`"))),
                     }
+                    self.expect(")")?;
+                }
+                "export" => {
+                    let Tok::Str(sym) = self.next() else {
+                        return Err(self.err("write the symbol as a string: `#[export(\"sym\")]`"));
+                    };
+                    a.export = Some(sym);
                     self.expect(")")?;
                 }
                 "bound" => {
@@ -451,7 +465,13 @@ impl P {
     }
 
     /// Parses `#![memory(rc)]` / `#![cap(no_heap)]`; returns `(rc, no_heap)`.
+    /// `#![panic(..)]` is only accepted at file level (see [`P::file_attrs`]).
     fn inner_attrs(&mut self) -> R<(bool, bool)> {
+        if self.is("#![") && matches!(self.peek_at(1), Tok::Ident(a) if a == "panic") {
+            return Err(self.err(
+                "`#![panic(..)]` belongs at the start of the file that holds `#[entry]` (RFC-0008 9.4)",
+            ));
+        }
         let (mut rc, mut no_heap) = (false, false);
         while self.eat("#![") {
             let a = self.ident()?;
@@ -504,7 +524,18 @@ impl P {
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
         let (drop, must_use, tasks) = self.attrs(&mut attrs)?;
+        self.last_pub = self.eat_kw("pub");
         let line = self.line();
+        if self.is_kw("use") {
+            return Err(self.err(if self.last_pub {
+                "`pub use` re-exports are not in v0 (RFC-0008 5.2)"
+            } else {
+                "`use` goes at file level, before the items it serves"
+            }));
+        }
+        if attrs.export.is_some() && !self.is_kw("fn") {
+            return Err(self.err("`#[export(\"sym\")]` belongs on a `pub fn` (RFC-0008 9.1)"));
+        }
         if must_use && !self.is_kw("extern") {
             return Err(self.err("`#[must_use]` belongs on an `extern fn` in v0"));
         }
@@ -909,7 +940,14 @@ impl P {
                 if !self.eat("::") {
                     return Ok(Pat::Bind(name));
                 }
-                (Some(name), self.ident()?)
+                // `E::V`, or a path to the enum: `m::E::V`, `pkg::m::E::V` (RFC-0008).
+                let mut q = name;
+                let mut v = self.ident()?;
+                while self.eat("::") {
+                    q = format!("{q}::{v}");
+                    v = self.ident()?;
+                }
+                (Some(q), v)
             }
         };
         let mut subs = Vec::new();
@@ -1191,7 +1229,14 @@ impl P {
                     });
                 }
                 if self.eat("::") {
-                    let v = self.ident()?;
+                    // `E::V`, or a path (RFC-0008): `m::f(…)`, `m::E::V`, `pkg::m::G`. The
+                    // qualifier keeps every segment but the last, joined by `::`.
+                    let mut name = name;
+                    let mut v = self.ident()?;
+                    while self.eat("::") {
+                        name = format!("{name}::{v}");
+                        v = self.ident()?;
+                    }
                     let args = if self.is("(") {
                         self.args()?
                     } else {
@@ -1254,7 +1299,43 @@ impl P {
     }
 }
 
+/// `use pkg::a::b;`, `use pkg::a::b as c;` or one name of `use pkg::a::{b, c as d};`
+/// (RFC-0008 I1): the absolute path and the name it binds in the importing module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Use {
+    pub path: Vec<String>,
+    pub alias: String,
+    pub line: usize,
+}
+
+/// One parsed source file (RFC-0008: a file is a module).
+#[derive(Debug, Clone, PartialEq)]
+pub struct File {
+    pub items: Vec<Item>,
+    /// Whether each item of `items` was written `pub`.
+    pub pubs: Vec<bool>,
+    pub uses: Vec<Use>,
+    /// `#![cap(no_heap)]` at the start of the file.
+    pub no_heap: bool,
+    /// `#![panic(halt)]` / `#![panic(abort)]` and its line (RFC-0008 9.4).
+    pub panic: Option<(String, usize)>,
+}
+
+/// Parses a single-file program: `pub` is accepted and changes nothing; `use` needs a package.
 pub fn parse(toks: Vec<Token>) -> R<Vec<Item>> {
+    let f = parse_file(toks)?;
+    if let Some(u) = f.uses.first() {
+        return Err(Diag::new(
+            "parse",
+            u.line,
+            "`use` imports from other files of a package: compile the package directory (RFC-0008)",
+        ));
+    }
+    Ok(f.items)
+}
+
+/// Parses one file of a package (RFC-0008): file attributes, `use` lines, then items.
+pub fn parse_file(toks: Vec<Token>) -> R<File> {
     let tasks = toks
         .windows(3)
         .filter_map(|w| match (&w[0].tok, &w[1].tok, &w[2].tok) {
@@ -1268,21 +1349,99 @@ pub fn parse(toks: Vec<Token>) -> R<Vec<Item>> {
         toks,
         pos: 0,
         tasks,
+        last_pub: false,
     };
+    let mut panic = None;
+    while p.is("#![") && matches!(p.peek_at(1), Tok::Ident(a) if a == "panic") {
+        let line = p.line();
+        p.next();
+        p.next();
+        p.expect("(")?;
+        let v = p.ident()?;
+        if v != "halt" && v != "abort" {
+            return Err(p.err(format!(
+                "unknown panic strategy `{v}`: write `halt` or `abort`"
+            )));
+        }
+        p.expect(")")?;
+        p.expect("]")?;
+        if panic.is_some() {
+            return Err(Diag::new("parse", line, "`#![panic(..)]` is written twice"));
+        }
+        panic = Some((v, line));
+    }
     let (rc, no_heap) = p.inner_attrs()?;
     if rc {
         return Err(p.err(
             "file-level `#![memory(rc)]` is not supported by the v0 frontend; use `mod m { #![memory(rc)] … }`",
         ));
     }
-    let mut items = Vec::new();
+    let mut uses = Vec::new();
+    while p.eat_kw("use") {
+        let line = p.line();
+        let mut path = vec![p.ident()?];
+        let mut group = None;
+        while p.eat("::") {
+            if p.eat("{") {
+                let mut names = Vec::new();
+                while !p.eat("}") {
+                    let n = p.ident()?;
+                    let alias = if p.eat_kw("as") {
+                        p.ident()?
+                    } else {
+                        n.clone()
+                    };
+                    names.push((n, alias));
+                    if !p.is("}") {
+                        p.expect(",")?;
+                    }
+                }
+                if names.is_empty() {
+                    return Err(Diag::new("parse", line, "empty `use` group"));
+                }
+                group = Some(names);
+                break;
+            }
+            path.push(p.ident()?);
+        }
+        match group {
+            Some(names) => {
+                for (n, alias) in names {
+                    let mut full = path.clone();
+                    full.push(n);
+                    uses.push(Use {
+                        path: full,
+                        alias,
+                        line,
+                    });
+                }
+            }
+            None => {
+                let alias = if p.eat_kw("as") {
+                    p.ident()?
+                } else {
+                    path.last().unwrap().clone()
+                };
+                uses.push(Use { path, alias, line });
+            }
+        }
+        p.expect(";")?;
+    }
+    let (mut items, mut pubs) = (Vec::new(), Vec::new());
     while !matches!(p.peek(), Tok::Eof) {
         items.push(p.item()?);
+        pubs.push(p.last_pub);
     }
     if no_heap {
         mark_no_heap(&mut items)?;
     }
-    Ok(items)
+    Ok(File {
+        items,
+        pubs,
+        uses,
+        no_heap,
+        panic,
+    })
 }
 
 /// `#![cap(no_heap)]`: every fn and extern declaration under it is `no_heap`. The programmer

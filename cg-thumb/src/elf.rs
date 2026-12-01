@@ -129,6 +129,89 @@ pub fn write(base: u32, v: &Vectors, code: &Code) -> Result<Vec<u8>, Error> {
     Ok(o)
 }
 
+/// [`write`] plus a symbol table naming each `(symbol, address)` as a global
+/// Thumb function (RFC-0008 9.1: exports keep their symbol). The sections
+/// (`.text`, `.symtab`, `.strtab`, `.shstrtab`) follow the segment and are
+/// not loaded.
+pub fn write_with_symbols(
+    base: u32,
+    v: &Vectors,
+    code: &Code,
+    syms: &[(String, u32)],
+) -> Result<Vec<u8>, Error> {
+    let mut o = write(base, v, code)?;
+    if syms.is_empty() {
+        return Ok(o);
+    }
+    let text_off = EHSIZE + PHENTSIZE;
+    let text_size = o.len() as u32 - text_off;
+    let w32 = |o: &mut Vec<u8>, x: u32| o.extend(x.to_le_bytes());
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 16]; // the null symbol
+    for (name, addr) in syms {
+        w32(&mut symtab, strtab.len() as u32);
+        strtab.extend(name.as_bytes());
+        strtab.push(0);
+        w32(&mut symtab, addr | 1); // a Thumb function
+        w32(&mut symtab, 0);
+        symtab.extend([0x12, 0]); // STB_GLOBAL, STT_FUNC; STV_DEFAULT
+        symtab.extend(1u16.to_le_bytes()); // .text
+    }
+    let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    let pad4 = |o: &mut Vec<u8>| o.resize(o.len().div_ceil(4) * 4, 0);
+    pad4(&mut o);
+    let symtab_off = o.len() as u32;
+    o.extend(&symtab);
+    let strtab_off = o.len() as u32;
+    o.extend(&strtab);
+    let shstr_off = o.len() as u32;
+    o.extend(shstrtab);
+    pad4(&mut o);
+    let shoff = o.len() as u32;
+    // name, type, flags, addr, offset, size, link, info, align, entsize
+    let shdrs: [[u32; 10]; 5] = [
+        [0; 10],
+        [1, 1, 6, base, text_off, text_size, 0, 0, 4, 0],
+        [7, 2, 0, 0, symtab_off, symtab.len() as u32, 3, 1, 4, 16],
+        [15, 3, 0, 0, strtab_off, strtab.len() as u32, 0, 0, 1, 0],
+        [23, 3, 0, 0, shstr_off, shstrtab.len() as u32, 0, 0, 1, 0],
+    ];
+    for sh in shdrs {
+        for x in sh {
+            w32(&mut o, x);
+        }
+    }
+    o[32..36].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+    o[48..50].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
+    o[50..52].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx
+    Ok(o)
+}
+
+/// The global function symbols of an ELF32 file: (name, value).
+pub fn symbols(f: &[u8]) -> Vec<(String, u32)> {
+    let u16_at = |at: usize| u16::from_le_bytes([f[at], f[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap()) as usize;
+    let (shoff, shnum) = (u32_at(32), u16_at(48));
+    let sh = |i: usize| shoff + 40 * i;
+    let mut out = Vec::new();
+    for i in 0..shnum {
+        if u32_at(sh(i) + 4) != 2 {
+            continue; // not SHT_SYMTAB
+        }
+        let (off, size) = (u32_at(sh(i) + 16), u32_at(sh(i) + 20));
+        let str_off = u32_at(sh(u32_at(sh(i) + 24)) + 16);
+        for s in (off..off + size).step_by(16).skip(1) {
+            let name = &f[str_off + u32_at(s)..];
+            let end = name.iter().position(|&b| b == 0).unwrap();
+            out.push((
+                String::from_utf8_lossy(&name[..end]).into_owned(),
+                u32_at(s + 4) as u32,
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

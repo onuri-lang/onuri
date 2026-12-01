@@ -2072,6 +2072,27 @@ fn sim_machine(
     }
 }
 
+/// RFC-0008: a package of several modules (interp/tests/modules/calc, with a `no_heap`
+/// module) runs on the simulator like the interpreter, one image per input, and its
+/// exported function keeps its symbol in the ELF symbol table.
+#[test]
+fn package_runs_on_the_simulator() {
+    let dir = repo_root().join("interp/tests/modules/calc");
+    let p = onuri_interp::front::modules::compile_dir(&dir, Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let cases = cases_of(&std::fs::read_to_string(dir.join("main.onu")).unwrap());
+    assert!(cases.len() >= 4);
+    for c in &cases {
+        let want = expected(&p.module, Some(c));
+        assert_eq!(want.1, 0);
+        let img = lower(&p.module, &opts_for(Some(c))).unwrap();
+        assert_eq!(sim(&img.elf, false), Ok(want), "{c:?}");
+        let syms = cg_thumb::elf::symbols(&img.elf);
+        let at = img.symbol("@onuri_mix").unwrap();
+        assert_eq!(syms, vec![("onuri_mix".to_string(), at | 1)]);
+    }
+}
+
 #[test]
 fn simulator_matches_the_interpreter() {
     let ps = programs();

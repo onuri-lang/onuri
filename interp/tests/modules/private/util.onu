@@ -1,0 +1,3 @@
+pub fn double(x: u32) -> u32 { return helper(x) + helper(x); }
+
+fn helper(x: u32) -> u32 { return x; }

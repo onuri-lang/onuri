@@ -1,0 +1,25 @@
+// pkg::eval: evaluates `a op b op c …` left to right, with no precedence.
+use pkg::lexer;
+use pkg::lexer::Tok;
+
+// Same name as `pkg::lexer::next`: names repeat freely across modules.
+fn next(op: u32, acc: u32, n: u32) -> u32 {
+    if op == 0 { return acc +% n; }
+    return acc *% n;
+}
+
+pub fn run(len: u32) -> u32 {
+    var l = lexer::new(len);
+    var acc = 0u32;
+    var op = 0u32;
+    loop {
+        let t = lexer::next(&mut l);
+        match t {
+            Tok::Num(n) => { acc = next(op, acc, n); }
+            lexer::Tok::Add => { op = 0; }
+            pkg::lexer::Tok::Mul => { op = 1; }
+            Tok::End => { break; }
+        }
+    }
+    return acc;
+}

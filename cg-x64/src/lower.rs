@@ -103,7 +103,7 @@ use std::collections::HashMap;
 
 use onuri_interp::ir::{BinOp, CmpOp, FOp, Func, Lit, Module, Op, Overflow, Term, Ty};
 
-use crate::elf::{DATA_VADDR, write_exec};
+use crate::elf::{DATA_VADDR, write_exec_with_symbols};
 use crate::inst::Width::*;
 use crate::inst::{AluOp, Cc, Fp, Inst, Mem, Reg, Rm, ShiftOp, SseOp, UnOp, Width, XRm, Xmm};
 use crate::{Asm, Label};
@@ -361,8 +361,17 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
     for f in &m.fns {
         cg.func(f).map_err(|e| format!("{}: {e}", f.name))?;
     }
+    // RFC-0008 9.1: an exported function keeps its symbol in the image.
+    let exports: Vec<(String, u64)> = m
+        .fns
+        .iter()
+        .filter_map(|f| {
+            let sym = f.attrs.export.as_ref()?;
+            Some((sym.clone(), cg.a.bound(cg.fns[&f.name])? as u64))
+        })
+        .collect();
     let text = cg.a.finish().map_err(|e| e.0.to_string())?;
-    write_exec(&text, &data, 0).map_err(|e| e.0.to_string())
+    write_exec_with_symbols(&text, &data, 0, &exports).map_err(|e| e.0.to_string())
 }
 
 struct Cg<'m> {
