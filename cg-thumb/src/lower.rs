@@ -93,6 +93,10 @@ pub struct Options {
     /// SysTick cycles per millisecond of `@timer_start` period. The real
     /// board runs at 25 MHz (25 000); tests shrink it to run fast.
     pub cycles_per_ms: u32,
+    /// Words for the interpreter's task-host externs `@input_len() -> u32`
+    /// and `@input(u32) -> u32` (baked into the image; an index out of
+    /// range traps). `@output(u32)` prints `O <value>` on UART0.
+    pub input: Vec<u32>,
 }
 
 impl Default for Options {
@@ -101,6 +105,7 @@ impl Default for Options {
             trace: false,
             max_ticks: u32::MAX,
             cycles_per_ms: 25_000,
+            input: Vec::new(),
         }
     }
 }
@@ -315,6 +320,8 @@ struct E<'m> {
     fns: HashMap<&'m str, Label>,
     globals: HashMap<&'m str, u32>,
     rt: Runtime,
+    /// RAM address of `Options::input`.
+    input_at: u32,
 }
 
 /// Per-function state.
@@ -1274,6 +1281,8 @@ impl<'m> E<'m> {
             }
             Op::ElemAddr(p, i) => {
                 let pt = self.ld(fx, p, R0)?;
+                // The slot holds the index normalized (sign-extended if signed, zero-extended
+                // if unsigned), as the elem.addr rule needs; a 64-bit index uses its low word.
                 self.ld(fx, i, R1)?;
                 let elem = match pointee(&pt) {
                     Some(Ty::Array(e, _)) => e,
@@ -1431,13 +1440,52 @@ impl<'m> E<'m> {
                     .m
                     .ext(name)
                     .ok_or_else(|| fx.err(format!("unknown extern `{name}`")))?;
+                let n = self.o.input.len() as u32;
                 let l = match name.trim_start_matches('@') {
+                    "input_len" => {
+                        self.mov(R0, n);
+                        return store(self, R0);
+                    }
+                    "input" => {
+                        let [a] = args.as_slice() else {
+                            return Err(fx.err("input takes one argument"));
+                        };
+                        self.ld(fx, a, R0)?;
+                        self.mov(R1, n);
+                        self.i(Inst::Cmp {
+                            rn: R0,
+                            op2: Rg(R1),
+                        });
+                        self.a.b(Cond::Hs, fx.trap);
+                        self.mov(R1, self.input_at);
+                        self.i(Inst::Mem {
+                            op: MemOp::Ldr,
+                            rt: R0,
+                            addr: Addr::Reg {
+                                rn: R1,
+                                rm: R0,
+                                shift: 2,
+                            },
+                        });
+                        return store(self, R0);
+                    }
+                    "output" => {
+                        let [a] = args.as_slice() else {
+                            return Err(fx.err("output takes one argument"));
+                        };
+                        self.puts("O ");
+                        self.ld(fx, a, R0)?;
+                        let l = self.rt.puthex;
+                        self.call(l);
+                        self.puts("\n");
+                        return Ok(());
+                    }
                     "timer_start" => self.rt.timer_start,
                     "wfi" => self.rt.wfi,
                     "uart_start" => self.rt.uart_start,
                     n => {
                         return Err(fx.err(format!(
-                            "extern `{n}` has no implementation on mps2-an385 (host.embedded provides timer_start, wfi, uart_start)"
+                            "extern `{n}` has no implementation on mps2-an385 (host.embedded provides timer_start, wfi, uart_start; the test host input_len, input, output)"
                         )));
                     }
                 };
@@ -1973,6 +2021,11 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         ));
     }
     init.resize(init.len().next_multiple_of(4), 0);
+    let input_at = RAM_BASE + init.len() as u32;
+    init.extend(o.input.iter().flat_map(|w| w.to_le_bytes()));
+    if init.len() as u32 > MAX_GLOBALS {
+        return Err(cg(0, "", "globals and input do not fit in RAM"));
+    }
 
     let entry = m
         .fns
@@ -1997,6 +2050,7 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         fns,
         globals,
         rt,
+        input_at,
     };
     // The RAM image comes first, so its flash address is known: right after the vector table.
     let code_at = elf::FLASH_BASE + 4 * (16 + IRQS);

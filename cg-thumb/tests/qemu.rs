@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use cg_thumb::lower::{Image, Options, lower};
 use onuri_interp::front::{Candidate, compile_with};
-use onuri_interp::host::EmbeddedHost;
+use onuri_interp::host::{EmbeddedHost, TaskHost};
 use onuri_interp::interp::{Machine, Outcome, Val};
 use onuri_interp::ir::Module;
 use onuri_interp::parse::parse;
@@ -27,6 +27,7 @@ fn opts() -> Options {
         trace: true,
         max_ticks: TICKS as u32,
         cycles_per_ms: 1000,
+        input: Vec::new(),
     }
 }
 
@@ -60,6 +61,8 @@ fn conv(from: &str, v: &str, op: &str, to: &str) -> String {
 
 enum Src {
     Ir(String),
+    /// IR for the interpreter's task host (`input`/`output` externs), with its input.
+    Task(String, Vec<u32>),
     Onu(&'static str),
 }
 
@@ -328,6 +331,15 @@ fn programs() -> Vec<(String, Src)> {
             .to_string(),
     );
 
+    for k in [0, 1] {
+        p.push((
+            format!("elem_neg_index_{k}"),
+            Src::Task(
+                include_str!("../../cg-x64/tests/oracle/elem_neg_index.oir").to_string(),
+                vec![k],
+            ),
+        ));
+    }
     // Onuri source, candidate A.
     let mut onu = |name: &str, s: &'static str| p.push((name.to_string(), Src::Onu(s)));
     onu(
@@ -444,24 +456,54 @@ fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1; } 
     p
 }
 
+fn input(src: &Src) -> Option<&[u32]> {
+    match src {
+        Src::Task(_, i) => Some(i),
+        _ => None,
+    }
+}
+
+fn opts_for(input: Option<&[u32]>) -> Options {
+    Options {
+        input: input.unwrap_or_default().to_vec(),
+        ..opts()
+    }
+}
+
 fn module(src: &Src) -> Module {
     match src {
-        Src::Ir(s) => parse(s).unwrap_or_else(|d| panic!("{}\n{s}", d.to_json())),
+        Src::Ir(s) | Src::Task(s, _) => parse(s).unwrap_or_else(|d| panic!("{}\n{s}", d.to_json())),
         Src::Onu(s) => compile_with(s, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json())),
     }
 }
 
 /// The interpreter's run, rendered as the image prints it: (UART text, exit status).
-fn expected(m: &Module) -> (String, i32) {
-    let mut vm = Machine::new(m, EmbeddedHost::new(TICKS)).unwrap();
-    let r = vm.run_entry();
-    let mut out: String = vm
-        .host
-        .mmio_log
-        .iter()
-        .filter(|e| e.write)
-        .map(|e| format!("W {:08x} {:08x}\n", e.addr, e.value))
-        .collect();
+fn expected(m: &Module, input: Option<&[u32]>) -> (String, i32) {
+    let (r, mut out): (_, String) = match input {
+        Some(input) => {
+            let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).unwrap();
+            let r = vm.run_entry();
+            let out = vm
+                .host
+                .output
+                .iter()
+                .map(|v| format!("O {v:08x}\n"))
+                .collect();
+            (r, out)
+        }
+        None => {
+            let mut vm = Machine::new(m, EmbeddedHost::new(TICKS)).unwrap();
+            let r = vm.run_entry();
+            let out = vm
+                .host
+                .mmio_log
+                .iter()
+                .filter(|e| e.write)
+                .map(|e| format!("W {:08x} {:08x}\n", e.addr, e.value))
+                .collect();
+            (r, out)
+        }
+    };
     let status = match r {
         Ok(Outcome::Returned(Val::Unit)) => {
             out += "ret\n";
@@ -508,9 +550,10 @@ fn programs_cover_the_suite_and_build() {
     let mut traps = 0;
     for (name, src) in &ps {
         let m = module(src);
-        let (_, status) = expected(&m);
+        let (_, status) = expected(&m, input(src));
         traps += status;
-        let img = lower(&m, &opts()).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        let img =
+            lower(&m, &opts_for(input(src))).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
         assert_eq!(&img.elf[..4], b"\x7fELF", "{name}");
         assert_eq!(vector(&img, 0), 0x2001_0000, "{name}: initial SP");
         assert_eq!(vector(&img, 1), img.symbol("reset").unwrap() | 1, "{name}");
@@ -530,6 +573,20 @@ fn programs_cover_the_suite_and_build() {
         }
     }
     assert!(traps >= 10, "the suite must exercise traps ({traps})");
+}
+
+#[test]
+fn elem_neg_index_outputs() {
+    let m = parse(include_str!("../../cg-x64/tests/oracle/elem_neg_index.oir")).unwrap();
+    for (k, want) in [
+        (0, [30, 0, 20, 40, 10, 7, 10]),
+        (1, [31, 1, 21, 31, 11, 7, 11]),
+    ] {
+        let lines: String = want.iter().map(|v| format!("O {v:08x}\n")).collect();
+        assert_eq!(expected(&m, Some(&[k])), (lines + "ret\n", 0));
+        let img = lower(&m, &opts_for(Some(&[k]))).unwrap();
+        assert_eq!(sim(&img.elf, false), Ok(expected(&m, Some(&[k]))));
+    }
 }
 
 #[test]
@@ -648,8 +705,8 @@ fn simulator_matches_the_interpreter() {
     let mut failed = Vec::new();
     for (name, src) in &ps {
         let m = module(src);
-        let want = expected(&m);
-        let img = lower(&m, &opts()).unwrap();
+        let want = expected(&m, input(src));
+        let img = lower(&m, &opts_for(input(src))).unwrap();
         // IR div/rem trap on zero with or without CCR.DIV_0_TRP: the code checks.
         for div0 in [false, true] {
             let got = sim(&img.elf, div0);
@@ -662,8 +719,8 @@ fn simulator_matches_the_interpreter() {
     failed.dedup();
     eprintln!(
         "{}/{} programs pass on thumb-sim",
-        ps.len() + 1 - failed.len(),
-        ps.len() + 1
+        ps.len() - failed.len(),
+        ps.len()
     );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
@@ -719,7 +776,7 @@ fn functions_over_16_kib() {
     let img = lower(&m, &opts()).unwrap();
     let main = img.symbol("@main").unwrap();
     assert!(img.elf.len() as u32 - main > 16 * 1024, "{}", img.elf.len());
-    assert_eq!(sim(&img.elf, false), Ok(expected(&m)));
+    assert_eq!(sim(&img.elf, false), Ok(expected(&m, None)));
 }
 
 /// A fault that is not a trap: LDREX at an odd address (UNALIGNED UsageFault).
@@ -753,8 +810,8 @@ fn qemu_matches_the_interpreter() {
     let mut failed = Vec::new();
     for (name, src) in &ps {
         let m = module(src);
-        let want = expected(&m);
-        let img = lower(&m, &opts()).unwrap();
+        let want = expected(&m, input(src));
+        let img = lower(&m, &opts_for(input(src))).unwrap();
         let path = dir.join(format!("{name}.elf"));
         std::fs::write(&path, &img.elf).unwrap();
         match qemu(&path) {
