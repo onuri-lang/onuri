@@ -616,10 +616,6 @@ fn ownership_errors() {
         )
         .contains("must be `fn close(sink x: C)`")
     );
-    assert!(
-        compile_err("resource struct C { id: u32 } fn mk() -> C { } #[entry] fn main() {}")
-            .contains("cannot return")
-    );
 }
 
 #[test]
@@ -1413,4 +1409,182 @@ fn spec_long_forms_compile_and_listed_gaps_are_rejected() {
     ] {
         assert!(compile(bad).is_err(), "accepted: {bad}");
     }
+}
+
+// Resources returned from functions and held in other resources.
+
+const OWNERS: &str = "
+fn open(id: u32) -> Conn { return Conn { id: id, sent: 0 }; }
+fn open_local(id: u32) -> Conn { let c = Conn { id: id, sent: 0 }; return c; }
+fn open_via(id: u32) -> Conn { return open_local(id); }
+fn pass(sink c: Conn) -> Conn { return c; }
+fn pick(sink a: Conn, sink b: Conn, first: bool) -> Conn { if first { return a; } return b; }
+#[drop(shut)] resource struct Sess { conn: Conn, n: u32 }
+fn shut(sink s: Sess) { log = log * 10 + 9; }
+resource struct Pair { a: Conn, b: Conn }
+";
+
+fn own(body: &str) -> u64 {
+    ret_u32(&format!(
+        "{RES} {OWNERS} #[entry] fn main() -> u32 {{ {body} }}"
+    ))
+}
+
+fn own_err(body: &str) -> String {
+    compile_err(&format!(
+        "{RES} {OWNERS} #[entry] fn main() -> u32 {{ {body} }}"
+    ))
+}
+
+#[test]
+fn returned_resources_are_dropped_once_by_the_receiver() {
+    assert_eq!(
+        own("{ var a = open(5); bump(&a); } return log * 10 + drops;"),
+        51
+    );
+    assert_eq!(
+        own("{ let a = open_local(6); } return log * 10 + drops;"),
+        61
+    );
+    assert_eq!(own("{ let a = open_via(7); } return log * 10 + drops;"), 71);
+    assert_eq!(
+        own("{ let a = open(8); var b = pass(a); bump(&b); } return log * 10 + drops;"),
+        81
+    );
+    // The callee drops the one it does not return; the caller drops the returned one later.
+    assert_eq!(
+        own("{ let x = open(1); let y = open(2); let z = pick(x, y, true); } return log;"),
+        21
+    );
+    assert_eq!(
+        own("{ let x = open(1); let y = open(2); let z = pick(x, y, false); } return log;"),
+        12
+    );
+    // Fields survive the move.
+    assert_eq!(
+        own("var a = open(3); bump(&a); let b = pass(a); return b.sent;"),
+        1
+    );
+}
+
+#[test]
+fn nested_resources_drop_outer_destructor_then_fields() {
+    assert_eq!(
+        own("{ let c = open(3); let s = Sess { conn: c, n: 0 }; } return log * 10 + drops;"),
+        931
+    );
+    assert_eq!(
+        own("{ var s = Sess { conn: open(4), n: 1 }; bump(&s.conn); peek(s.conn); } return log;"),
+        94
+    );
+    assert_eq!(
+        own("{ let p = Pair { a: open(1), b: Conn { id: 2, sent: 0 } }; } return log;"),
+        12
+    );
+    // Moving the outer value moves its fields with it.
+    assert_eq!(
+        own("{ let s = Sess { conn: open(5), n: 0 }; let t = s; } return log * 10 + drops;"),
+        951
+    );
+    assert_eq!(
+        own("let s = Sess { conn: open(5), n: 2 }; return s.conn.id + s.n;"),
+        7
+    );
+}
+
+#[test]
+fn resource_ownership_errors_for_returns_and_fields() {
+    assert!(
+        own_err("let s = Sess { conn: open(1), n: 0 }; let c = s.conn; return 0;")
+            .contains("out of a field")
+    );
+    assert!(
+        own_err("let s = Sess { conn: open(1), n: 0 }; take(s.conn); return 0;")
+            .contains("out of a field")
+    );
+    assert!(
+        own_err("let c = open(1); let s = Sess { conn: c, n: 0 }; return peek(c);")
+            .contains("was moved")
+    );
+    assert!(own_err("open(1); return 0;").contains("bind the result"));
+    assert!(own_err("return peek(open(1));").contains("by its name"));
+    assert!(
+        own_err("let c = open(1); while true { let s = Sess { conn: c, n: 0 }; } return 0;")
+            .contains("inside a loop")
+    );
+    assert!(
+        compile_err(&format!(
+            "{RES} fn f(c: Conn) -> Conn {{ return c; }} #[entry] fn main() {{}}"
+        ))
+        .contains("lent")
+    );
+    assert!(
+        compile_err(&format!(
+            "{RES} fn f(c: Conn) -> Conn {{ return; }} #[entry] fn main() {{}}"
+        ))
+        .contains("missing return")
+    );
+    assert!(
+        compile_err("resource struct R { r: R } #[entry] fn main() {}").contains("contains itself")
+    );
+    assert!(
+        compile_err("resource struct A { b: B } resource struct B { a: A } #[entry] fn main() {}")
+            .contains("contains itself")
+    );
+    assert!(
+        compile_err(&format!(
+            "{RES} resource struct L {{ cs: [Conn; 2] }} #[entry] fn main() {{}}"
+        ))
+        .contains("arrays")
+    );
+    // Inner resources may be declared after the outer one.
+    assert_eq!(
+        ret_u32(
+            "resource struct O { i: I } resource struct I { v: u32 } #[entry] fn main() -> u32 { let o = O { i: I { v: 3 } }; return o.i.v; }"
+        ),
+        3
+    );
+}
+
+#[test]
+fn nested_drop_glue_keeps_no_heap() {
+    let src = |cap: &str| {
+        format!(
+            "extern fn note(v: u32);
+#[drop(close)] resource struct F {{ id: u32 }}
+{cap} fn close(sink f: F) {{ note(f.id); }}
+resource struct W {{ f: F }}
+#[cap(no_heap)] fn make(id: u32) -> W {{ return W {{ f: F {{ id: id }} }}; }}
+#[cap(no_heap)] #[entry] fn main() {{ let w = make(1); }}"
+        )
+    };
+    let ok =
+        compile(&src("#[cap(no_heap)]").replace("extern fn", "#[cap(no_heap)] extern fn")).unwrap();
+    check(&ok).unwrap();
+    let bad = compile(&src("").replace("extern fn", "#[cap(no_heap)] extern fn")).unwrap();
+    assert!(check(&bad).is_err());
+}
+
+#[test]
+fn a_returns_and_nests_resources() {
+    let src = "
+global var log: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { log = log * 10 + c.id; }
+resource struct Sess { conn: Conn }
+fn open(id: u32) -> Conn { return Conn { id: id }; }
+fn pass(c: Conn) -> Conn { return c; }
+fn peek(c: &Conn) -> u32 { return c.id; }
+#[entry] fn main() -> u32 {
+    { let a = open(2); let b = pass(a); let s = Sess { conn: b }; log = log * 10 + peek(&s.conn); }
+    return log;
+}";
+    assert_eq!(ret_a(src), 22);
+    assert!(
+        err_a(&src.replace(
+            "let s = Sess { conn: b };",
+            "let s = Sess { conn: b }; peek(&b);"
+        ))
+        .contains("was moved")
+    );
 }
