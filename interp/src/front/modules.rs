@@ -31,6 +31,30 @@ pub enum Kind {
     Extern,
 }
 
+/// Symbols an `#[export("sym")]` may not use: names the backends' runtimes define in every
+/// image. `cg-x64/src/lower.rs`: the entry point `_start` and the internal routines `dec`
+/// and `prepend` (its other internal labels contain a `.` and cannot be C identifiers).
+/// `cg-thumb/src/lower.rs`: the vector-table routines `reset`, `fault`, `systick`,
+/// `uart_rx`, the host routines `wfi`, `timer_start`, `uart_start` and the 64-bit helpers.
+/// A host extern (`input`, `output`, `net_recv`, …) is defined only when the program declares
+/// it, and an export may not collide with a declared extern anyway.
+pub const RESERVED_SYMBOLS: &[&str] = &[
+    "_start",
+    "dec",
+    "prepend",
+    "reset",
+    "fault",
+    "systick",
+    "uart_rx",
+    "wfi",
+    "timer_start",
+    "uart_start",
+    "mul64u",
+    "mul64s",
+    "divmod64u",
+    "divmod64s",
+];
+
 /// One `pub` item as its importers see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfaceItem {
@@ -117,9 +141,9 @@ impl Package {
                     match f.and_then(|f| self.file_of(&f)) {
                         Some(file) => {
                             let file = file.to_string();
-                            d.with("file", file)
+                            source_diag(d).with("file", file)
                         }
-                        None => d,
+                        None => source_diag(d),
                     }
                 })
                 .collect()
@@ -420,6 +444,17 @@ impl Parsed {
                             &m.file,
                             format!("export symbol `{sym}` is not a C identifier"),
                         ));
+                    }
+                    if RESERVED_SYMBOLS.contains(&sym.as_str()) {
+                        return Err(derr(
+                            "module",
+                            line,
+                            &m.file,
+                            format!(
+                                "export symbol `{sym}` is reserved: the runtime or a backend defines it (RFC-0008 9.1); choose another symbol"
+                            ),
+                        )
+                        .with("reserved", RESERVED_SYMBOLS.join(", ")));
                     }
                     ir_name = sym.clone();
                 }
@@ -978,7 +1013,7 @@ impl Parsed {
         if self.modules.values().any(|m| m.uses_text) {
             all.extend(super::text_library());
         }
-        let module = lower::lower(&all, self.cand)?;
+        let module = lower::lower(&all, self.cand).map_err(source_diag)?;
         Ok(Package {
             module,
             interfaces,
@@ -1309,8 +1344,9 @@ fn c_abi(f: &FnDecl, file: &str) -> R<()> {
                 f.line,
                 file,
                 format!(
-                    "exported `{}` takes or returns {t:?}: an export uses C-ABI types only (integers, floats, bool, raw pointers; RFC-0008 9.1)",
-                    f.attrs.export.as_deref().unwrap_or(&f.name)
+                    "exported `{}` takes or returns `{}`: an export uses C-ABI types only (integers, floats, bool, raw pointers; RFC-0008 9.1)",
+                    f.attrs.export.as_deref().unwrap_or(&f.name),
+                    ty_src(t)
                 ),
             ));
         }
@@ -1334,6 +1370,8 @@ enum Found {
         ir: String,
         /// `pkg::a`
         module: String,
+        /// The item's name in its module.
+        name: String,
         /// The function's attributes, for capability checks across modules.
         attrs: Option<ir::Attrs>,
     },
@@ -1452,6 +1490,7 @@ impl Rw<'_> {
                     kind: l.kind,
                     ir: l.ir.clone(),
                     module: module.to_string(),
+                    name: name.to_string(),
                     attrs: None,
                 }),
                 None => Err(self.unresolved(module, name, line)),
@@ -1480,6 +1519,7 @@ impl Rw<'_> {
                 kind: it.kind,
                 ir: it.ir_name.clone(),
                 module: module.to_string(),
+                name: name.to_string(),
                 attrs: match &it.decl {
                     Item::Fn(f) => Some(f.attrs.clone()),
                     _ => None,
@@ -1585,6 +1625,7 @@ impl Rw<'_> {
                 kind: l.kind,
                 ir: l.ir.clone(),
                 module: self.m.name.clone(),
+                name: first.to_string(),
                 attrs: None,
             }));
         }
@@ -1937,7 +1978,7 @@ impl Rw<'_> {
     fn cross_call(&self, f: &Found, line: usize) -> R<()> {
         let Found::Item {
             module,
-            ir,
+            name,
             attrs: Some(a),
             ..
         } = f
@@ -1972,13 +2013,13 @@ impl Rw<'_> {
             "capability",
             line,
             format!(
-                "`{}` is `{cap}` but calls `{ir}` from {file}, which is not (RFC-0008 9.2)",
+                "`{}` is `{cap}` but calls `{module}::{name}` from {file}, which is not (RFC-0008 9.2)",
                 self.fn_name
             ),
         )
         .with("cap", cap)
         .with("fn", self.fn_name.clone())
-        .with("callee", ir.clone())
+        .with("callee", format!("{module}::{name}"))
         .with("callee_file", file.to_string())
         .with("fix", fix)
         .with("file", self.m.file.clone()))

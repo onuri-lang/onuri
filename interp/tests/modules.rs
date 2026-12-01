@@ -906,3 +906,95 @@ fn pkg_is_reserved() {
     assert!(d.msg.contains("`pkg` cannot name"), "{}", d.to_json());
     assert_eq!(field(&d, "file"), "a.onu");
 }
+
+/// Review of #75: runtime symbols are reserved for exports, export collisions carry real
+/// lines, and diagnostics print source types and paths, not Rust `Debug` or IR names.
+#[test]
+fn export_rules_and_source_names_in_diagnostics() {
+    for sym in ["_start", "systick", "divmod64u", "dec"] {
+        let d = err(&[
+            ("main.onu", "#[entry]\nfn main() {}"),
+            ("a.onu", &format!("\n#[export(\"{sym}\")]\npub fn f() {{}}")),
+        ]);
+        assert!(d.msg.contains("reserved"), "{sym}: {}", d.to_json());
+        assert_eq!((field(&d, "file"), d.line), ("a.onu", 3));
+    }
+    // Collisions: the line of the export and of the other declaration.
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        ("a.onu", "\n#[export(\"Java_App_init\")]\npub fn init() {}"),
+        ("b.onu", "#[export(\"Java_App_init\")]\npub fn start() {}"),
+    ]);
+    assert_eq!((field(&d, "file"), d.line), ("b.onu", 2));
+    assert_eq!(
+        (field(&d, "other_file"), field(&d, "other_line")),
+        ("a.onu", "3")
+    );
+    let d = err(&[
+        (
+            "main.onu",
+            "#[entry]\nfn main() {}\nextern fn output(v: u32);",
+        ),
+        ("a.onu", "\n\n#[export(\"output\")]\npub fn f(v: u32) {}"),
+    ]);
+    assert!(
+        d.msg.contains("collides with `extern fn output`"),
+        "{}",
+        d.msg
+    );
+    assert_eq!((field(&d, "file"), d.line), ("a.onu", 4));
+    assert_eq!(
+        (field(&d, "other_file"), field(&d, "other_line")),
+        ("main.onu", "3")
+    );
+    // Found while checking the importing module: the line of its colliding item.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\n#[entry]\nfn main() { f(); helper(); }\nfn helper() {}",
+        ),
+        ("a.onu", "#[export(\"helper\")]\npub fn f() {}"),
+    ]);
+    assert!(d.msg.contains("helper"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("main.onu", 4));
+    // C-ABI errors print the type as written.
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        (
+            "a.onu",
+            "pub struct P { x: u32 }\n#[export(\"sym\")]\npub fn f(p: P) {}",
+        ),
+    ]);
+    assert!(d.msg.contains("`pkg::a::P`"), "{}", d.msg);
+    assert!(!d.msg.contains("Named"), "{}", d.msg);
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        ("a.onu", "#[export(\"sym\")]\npub fn f(p: &u32) {}"),
+    ]);
+    assert!(d.msg.contains("`&u32`"), "{}", d.msg);
+    // A capability error names the callee by path.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::alloc;\n#[cap(no_heap)]\nfn g() { alloc(); }\n#[entry]\nfn main() { g(); }",
+        ),
+        ("a.onu", "pub fn alloc() {}"),
+    ]);
+    assert!(d.msg.contains("calls `pkg::a::alloc`"), "{}", d.msg);
+    // A type error in a dependent names the type by path, not by IR name.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::mk;\n#[entry]\nfn main() -> u32 { let x: u32 = mk(); return x; }",
+        ),
+        (
+            "a.onu",
+            "pub struct S { x: u32 }\npub fn mk() -> S { return S { x: 1 }; }",
+        ),
+    ]);
+    assert!(
+        !d.msg.contains("pkg.a") && d.msg.contains("pkg::a::S"),
+        "{}",
+        d.msg
+    );
+}
