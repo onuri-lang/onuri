@@ -1,7 +1,8 @@
 //! Bare-metal image: vector table + code, as flat bytes or an ELF32 file.
 //!
 //! Default memory map: QEMU `mps2-an385` (Cortex-M3). Code runs from
-//! SSRAM1 at 0x0000_0000 and the stack sits in SSRAM2 at 0x2000_0000.
+//! SSRAM1 at 0x0000_0000 and the stack sits at the bottom of SSRAM2 at
+//! 0x2000_0000 (see `lower` for the RAM layout).
 //! [`FLASH_BASE`] and [`INITIAL_SP`] also fit `lm3s6965evb` (flash at 0,
 //! 64 KiB SRAM at 0x2000_0000), so the same image runs on both boards:
 //!
@@ -17,8 +18,9 @@ use crate::{Code, Error, Label};
 
 /// Load address of the image (vector table at reset, VTOR = 0).
 pub const FLASH_BASE: u32 = 0x0000_0000;
-/// Top of the first 64 KiB of SRAM.
-pub const INITIAL_SP: u32 = 0x2001_0000;
+/// Top of the stack: 28 KiB above the start of SRAM, which is the stack
+/// limit (`lower::RAM_BASE`); the globals sit above it.
+pub const INITIAL_SP: u32 = 0x2000_7000;
 
 /// Vector table contents.
 #[derive(Clone, Debug)]

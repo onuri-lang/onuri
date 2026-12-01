@@ -5,7 +5,8 @@
 //! volatile store, then `ret <value>`, `halt` or `trap`. The interpreter's
 //! result is rendered the same way.
 //!
-//! Locally every program runs on the `thumb-sim` simulator. The QEMU
+//! Locally every program runs on the `thumb-sim` simulator, with faults
+//! vectored to the image's HardFault handler as on QEMU. The QEMU
 //! comparison, the ground truth, runs when `ONURI_QEMU=1` (the `qemu-thumb`
 //! CI job) and needs `qemu-system-arm`.
 //!
@@ -13,10 +14,13 @@
 //! plus the shared corpus: the pilot reference programs and cg-x64's oracle
 //! files (cg-x64/tests/oracle), run on the task host with one image per
 //! input. Shared programs cg-thumb rejects (floats, heap, a frame over the
-//! stack) are listed with the reason, and the list is checked. Gates: at
-//! least 100 programs, and every instruction cg-thumb lowers (by operation,
-//! overflow mode, operand type and extern) exercised, with every trap kind
-//! ending at least three programs.
+//! stack) are listed with the reason, and the list is checked. Inputs that
+//! recurse deeper than the stack must instead end in `stack overflow` (the
+//! MPU stack guard), on the simulator and on QEMU. Gates: at least 100
+//! programs, and every instruction cg-thumb lowers (by operation, overflow
+//! mode, operand type and extern; the types an access takes come from the
+//! lowering itself) exercised, with every trap kind ending at least three
+//! programs.
 //!
 //! The L1 and L2 litmus tests at the end check the embedded graduation items
 //! and the stage 1+ criteria of domains/embedded/VALUES.md:
@@ -533,6 +537,49 @@ fn @f(%a: u32, %b: i64, %c: i64, %d: u32, %e: i64) -> i64 {{
         "onuri.ir 0\nglobal @n: u32 = 40\nglobal @f: bool = false\nentry\nfn @main() -> u32 {\n^entry:\n  %p = global.addr @n\n  %one = const u32 1\n  %o = atomic.rmw add %p, %one, seq_cst, system\n  %t = const u32 0xffffffff\n  %o2 = atomic.rmw add %p, %t, relaxed, system\n  %v = atomic.load %p, acquire, system\n  %q = global.addr @f\n  %tr = const bool true\n  atomic.store %q, %tr, release, system\n  %b = atomic.load %q, relaxed, system\n  %bz = zext.u32 %b\n  %s = add.trap %o, %o2\n  %s2 = add.trap %s, %v\n  %r = add.trap %s2, %bz\n  ret %r\n}\n"
             .to_string(),
     );
+    // Signed volatile accesses: each value read back, sign-extended.
+    ir(
+        "volatile_signed",
+        main_ir(
+            "i32",
+            "  %a = const u64 0x40020200\n  %p8 = inttoptr %a, ptr<volatile i8, private>\n  %b = const u64 0x40020202\n  %p16 = inttoptr %b, ptr<volatile i16, private>\n  %c = const u64 0x40020204\n  %p32 = inttoptr %c, ptr<volatile i32, private>\n  %x = const i8 -3\n  volatile.store %p8, %x\n  %y = const i16 -300\n  volatile.store %p16, %y\n  %z = const i32 -70000\n  volatile.store %p32, %z\n  %u = volatile.load %p8\n  %v = volatile.load %p16\n  %w = volatile.load %p32\n  %u32 = sext.i32 %u\n  %v32 = sext.i32 %v\n  %s1 = add.trap %u32, %v32\n  %r = add.trap %s1, %w\n  ret %r",
+        ),
+    );
+    // Atomic load/store of every narrow width and of a pointer.
+    ir(
+        "atomics_narrow_ptr",
+        "onuri.ir 0\nglobal @a: u8 = 0\nglobal @b: u16 = 0\nglobal @c: i8 = 0\nglobal @d: i16 = 0\nentry\nfn @main() -> i32 {\n^entry:\n  %pa = global.addr @a\n  %x = const u8 250\n  atomic.store %pa, %x, release, system\n  %la = atomic.load %pa, acquire, system\n  %pb = global.addr @b\n  %y = const u16 60000\n  atomic.store %pb, %y, seq_cst, system\n  %lb = atomic.load %pb, seq_cst, system\n  %pc = global.addr @c\n  %z = const i8 -5\n  atomic.store %pc, %z, relaxed, system\n  %lc = atomic.load %pc, relaxed, system\n  %pd = global.addr @d\n  %w = const i16 -1000\n  atomic.store %pd, %w, release, system\n  %ld = atomic.load %pd, acquire, system\n  %slot = stack.alloc ptr<u16, private>\n  atomic.store %slot, %pb, release, system\n  %pp = atomic.load %slot, acquire, system\n  %lp = load %pp\n  %a32 = zext.i32 %la\n  %b32 = zext.i32 %lb\n  %c32 = sext.i32 %lc\n  %d32 = sext.i32 %ld\n  %p32 = zext.i32 %lp\n  %s1 = add.trap %a32, %b32\n  %s2 = add.trap %s1, %c32\n  %s3 = add.trap %s2, %d32\n  %r = add.trap %s3, %p32\n  ret %r\n}\n"
+            .to_string(),
+    );
+    // `bounds.check` at every index width: in range, then out of range.
+    let widths = [
+        ("i8", "3", "4", "-1"),
+        ("i16", "299", "300", "-300"),
+        ("i64", "0x7fffffff", "0x100000000", "-1"),
+        ("u8", "254", "255", "255"),
+        ("u16", "0", "1", "1"),
+    ];
+    let mut ok = String::new();
+    for (k, (t, i, n, _)) in widths.iter().enumerate() {
+        ok += &format!(
+            "  %i{k} = const {t} {i}\n  %n{k} = const {t} {n}\n  bounds.check %i{k}, %n{k}\n"
+        );
+    }
+    ir(
+        "bounds_widths",
+        main_ir("u32", &(ok + "  %r = const u32 1\n  ret %r")),
+    );
+    for (t, _, n, bad) in widths {
+        ir(
+            &format!("bounds_trap_{t}"),
+            main_ir(
+                "u32",
+                &format!(
+                    "  %i = const {t} {bad}\n  %n = const {t} {n}\n  bounds.check %i, %n\n  %r = const u32 1\n  ret %r"
+                ),
+            ),
+        );
+    }
     ir(
         "critical_nested",
         format!(
@@ -862,10 +909,41 @@ const SHARED_SKIP: &[(&str, &str)] = &[
 const NO_FPU: &str = "no FPU";
 
 /// Inputs of shared programs whose recursion needs more than the 28 KiB
-/// stack (they were written for an 8 MiB one): left out, since on the
-/// target they run the stack into the globals and fault (checked by
-/// `deep_inputs_overflow_the_stack`).
-const DEEP_INPUTS: &[(&str, &[usize])] = &[("x64_deep_recursion.onu", &[2, 3, 4])];
+/// stack (they were written for an 8 MiB one): left out of the interpreter
+/// comparison. On the target they must hit the stack guard and end in the
+/// fault handler's `stack overflow` report, with the globals untouched
+/// (`deep_inputs_overflow_the_stack`; QEMU runs them in
+/// `qemu_matches_the_interpreter`). `recursion.oir` sums to 1000
+/// recursively before reading its input (about 64 KiB of stack), so every
+/// input overflows.
+const DEEP_INPUTS: &[(&str, &[usize])] = &[
+    ("x64_deep_recursion.onu", &[2, 3, 4]),
+    ("x64_recursion.oir", &[0, 1, 2, 3, 4]),
+];
+
+/// What a run that overflows the stack prints, and its exit status.
+fn stack_overflow() -> (String, i32) {
+    ("stack overflow\n".to_string(), 1)
+}
+
+/// Recursion without a base case, beside initialized globals.
+fn down_program() -> Module {
+    parse("onuri.ir 0\nglobal @g: [u32; 64] = 0xa5a5a5a5\nglobal @n: u32 = 7\nfn @down(%n: u32) -> u32 {\n^entry:\n  %one = const u32 1\n  %m = add.wrap %n, %one\n  %r = call @down(%m)\n  ret %r\n}\nentry\nfn @main() -> u32 {\n^entry:\n  %z = const u32 0\n  %r = call @down(%z)\n  ret %r\n}\n").unwrap()
+}
+
+/// One image per input in [`DEEP_INPUTS`]: (name, module, input).
+fn deep_programs() -> Vec<(String, Module, Vec<u32>)> {
+    let files = shared_files();
+    let mut out = Vec::new();
+    for (name, ks) in DEEP_INPUTS {
+        let (_, m, cases) = files.iter().find(|(n, ..)| n == name).unwrap();
+        assert_eq!(ks.len(), ks.iter().collect::<HashSet<_>>().len());
+        for &k in *ks {
+            out.push((format!("{name}#{k}"), m.clone(), cases[k].clone()));
+        }
+    }
+    out
+}
 
 /// Random inputs per shared file, after its listed cases: each input is a
 /// separate image, and every image also runs on QEMU in CI.
@@ -1396,17 +1474,9 @@ fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         Op::ElemAddr(..) => vec![name("ElemAddr")],
         Op::FieldAddr(..) => vec![name("FieldAddr")],
         Op::CopyBytes(d, ..) => {
-            let leaf = |e: &Ty| match e {
-                Ty::Struct(_, fs) => fs
-                    .iter()
-                    .map(|f| ty_name(Some(f)))
-                    .collect::<HashSet<_>>()
-                    .len()
-                    .min(2),
-                _ => 1,
-            };
+            // The lowering's own rule: mixed when the scalars differ in size.
             let mixed = match ty.get(d) {
-                Some(Ty::Ptr { pointee, .. }) => leaf(pointee) > 1,
+                Some(Ty::Ptr { pointee, .. }) => cg_thumb::lower::leaf_size(pointee).is_none(),
                 _ => false,
             };
             let kind = if mixed { "mixed" } else { "uniform" };
@@ -1455,6 +1525,15 @@ fn term_keys(t: &Term, ty: &HashMap<String, Ty>) -> Vec<String> {
 
 const INTS: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
 
+/// Every scalar IR type, to ask the lowering which ones an access takes.
+fn scalar_types() -> Vec<Ty> {
+    let more = ["bool", "f32", "f64", "ptr<u32, private>"];
+    INTS.iter()
+        .chain(&more)
+        .map(|t| onuri_interp::parse::ty(t, 0).unwrap())
+        .collect()
+}
+
 /// Every key cg-thumb supports, which some program must exercise.
 fn supported_keys() -> Vec<String> {
     let mut want: Vec<String> = [
@@ -1480,8 +1559,6 @@ fn supported_keys() -> Vec<String> {
         "AtomicLoad",
         "AtomicStore",
         "AtomicAdd",
-        "AtomicAdd.u32",
-        "AtomicAdd.i32",
         "CriticalEnter",
         "CriticalExit",
         "Call",
@@ -1493,8 +1570,6 @@ fn supported_keys() -> Vec<String> {
         "CallExtern.wfi",
         "CallExtern.uart_start",
         "BoundsCheck",
-        "BoundsCheck.u32",
-        "BoundsCheck.u64",
         "Br",
         "CondBr",
         "Ret",
@@ -1514,17 +1589,29 @@ fn supported_keys() -> Vec<String> {
         "Store.bool",
         "Load.ptr",
         "Store.ptr",
-        "AtomicLoad.u32",
-        "AtomicStore.u32",
-        "VolatileLoad.u32",
-        "VolatileStore.u8",
-        "VolatileStore.u16",
-        "VolatileStore.u32",
         "Handler.interrupt",
     ]
     .map(String::from)
     .to_vec();
+    // Memory-access keys per type, from what the lowering accepts.
+    use cg_thumb::lower::{atomic_rmw_supported, atomic_supported, volatile_supported};
+    type Accepts = fn(&Ty) -> bool;
+    let accepts: [(&[&str], Accepts); 3] = [
+        (&["VolatileLoad", "VolatileStore"], volatile_supported),
+        (&["AtomicLoad", "AtomicStore"], atomic_supported),
+        (&["AtomicAdd"], atomic_rmw_supported),
+    ];
+    for t in scalar_types() {
+        for (ops, ok) in accepts {
+            if ok(&t) {
+                want.extend(ops.iter().map(|o| format!("{o}.{}", ty_name(Some(&t)))));
+            }
+        }
+    }
     for t in INTS {
+        // `bounds.check` takes any integer width: narrow ones are widened
+        // to 64 bits, 64-bit ones compared as register pairs.
+        want.push(format!("BoundsCheck.{t}"));
         for o in ["Add", "Sub", "Mul", "Div", "Rem"] {
             for m in ["Wrap", "Trap"] {
                 want.push(format!("Bin.{o}.{m}.{t}"));
@@ -1675,6 +1762,39 @@ fn coverage_keys_name_operation_mode_and_type() {
     // Instructions cg-thumb rejects have no key; a typo in a key is not covered.
     assert_eq!(op_keys(&Op::GpuBarrier, &ty), None);
     assert!(!supported_keys().contains(&"Cmp.Le.f32".to_string()));
+    // Access keys follow what the lowering takes.
+    let keys = supported_keys();
+    for k in [
+        "AtomicLoad.ptr",
+        "AtomicStore.i8",
+        "VolatileLoad.i16",
+        "BoundsCheck.u8",
+    ] {
+        assert!(keys.iter().any(|x| x == k), "{k}");
+    }
+    for k in [
+        "VolatileLoad.bool",
+        "VolatileStore.u64",
+        "AtomicLoad.i64",
+        "AtomicAdd.u8",
+    ] {
+        assert!(!keys.iter().any(|x| x == k), "{k}");
+    }
+    // A copy is mixed when its scalars differ in size, as the lowering decides.
+    let copy = |fs: &[&str]| {
+        let fs = fs.iter().map(|f| onuri_interp::parse::ty(f, 0).unwrap());
+        let s = Ty::Struct("S".into(), fs.collect());
+        let p = Ty::Ptr {
+            volatile: false,
+            pointee: Box::new(s),
+            space: Space::Private,
+        };
+        let ty = HashMap::from([("%d".to_string(), p)]);
+        let op = Op::CopyBytes("%d".into(), "%d".into(), "%n".into());
+        op_keys(&op, &ty).unwrap()[1].clone()
+    };
+    assert_eq!(copy(&["u32", "i32"]), "CopyBytes.uniform");
+    assert_eq!(copy(&["u8", "u32"]), "CopyBytes.mixed");
     // An unknown trap message is a test bug, not a silent new kind.
     assert!(std::panic::catch_unwind(|| trap_kind("bogus")).is_err());
 }
@@ -1691,7 +1811,7 @@ fn programs_cover_the_suite_and_build() {
         let img =
             lower(&m, &opts_for(input(src))).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
         assert_eq!(&img.elf[..4], b"\x7fELF", "{name}");
-        assert_eq!(vector(&img, 0), 0x2001_0000, "{name}: initial SP");
+        assert_eq!(vector(&img, 0), 0x2000_7000, "{name}: initial SP");
         assert_eq!(vector(&img, 1), img.symbol("reset").unwrap() | 1, "{name}");
         assert_eq!(vector(&img, 3), img.symbol("fault").unwrap() | 1, "{name}");
         assert_eq!(
@@ -1786,6 +1906,14 @@ fn rejects_unsupported_programs() {
         ))
         .contains("volatile access")
     );
+    // No volatile bool (the interpreter has none either).
+    assert!(
+        lower_err(&main_ir(
+            "unit",
+            "  %a = const u64 0x40020000\n  %p = inttoptr %a, ptr<volatile bool, private>\n  %t = const bool true\n  volatile.store %p, %t\n  ret"
+        ))
+        .contains("8 to 32-bit integers only")
+    );
     // The IR verifier runs first.
     assert!(
         lower_err(&main_ir(
@@ -1807,6 +1935,23 @@ fn rejects_unsupported_programs() {
         &opts(),
     )
     .unwrap();
+    // The whole frame counts: the value slot of %a (8 bytes) and the pushed
+    // r4/LR (8 bytes) on top of the object, exactly 28 KiB here...
+    lower(
+        &parse(&main_ir("unit", "  %a = stack.alloc [u8; 28656]\n  ret")).unwrap(),
+        &opts(),
+    )
+    .unwrap();
+    // ...and 8 bytes over here.
+    assert!(
+        lower_err(&main_ir("unit", "  %a = stack.alloc [u8; 28664]\n  ret"))
+            .contains("does not fit the stack")
+    );
+    // A function without `stack.alloc` is checked too: 3600 value slots.
+    let body: String = (0..3600)
+        .map(|k| format!("  %v{k} = const u32 {k}\n"))
+        .collect();
+    assert!(lower_err(&main_ir("unit", &(body + "  ret"))).contains("does not fit the stack"));
     // Copying mixed-size scalars needs a constant count.
     let src = "; struct [i8; 9999] = u8, u32\n".to_string()
         + &main_ir(
@@ -1829,26 +1974,32 @@ fn rejects_unsupported_programs() {
     );
 }
 
-/// Runs an image on the simulator: (UART text, exit status) like QEMU. The
-/// simulator stops at `UDF` instead of taking HardFault, so the fault
-/// handler's `trap` line is added here.
+/// Runs an image on the simulator: (UART text, exit status) like QEMU.
+/// Faults and `UDF` enter the image's HardFault handler, as on QEMU, so
+/// its `trap`, `crash` and `stack overflow` reports are the image's own.
 fn sim(elf: &[u8], div0_trap: bool) -> Result<(String, i32), String> {
+    sim_machine(elf, div0_trap).map(|(out, _)| out)
+}
+
+/// [`sim`], also returning the machine as it stopped.
+fn sim_machine(
+    elf: &[u8],
+    div0_trap: bool,
+) -> Result<((String, i32), thumb_sim::Machine<thumb_sim::CmsdkUart>), String> {
     use thumb_sim::{Config, Machine, Stop};
     let cfg = Config {
         div0_trap,
+        vector_faults: true,
         ..Config::default()
     };
     let mut m = Machine::with_mmio(cfg, thumb_sim::CmsdkUart::uart0());
     m.load_elf(elf).map_err(|e| format!("{e:?}"))?;
     let stop = m.run(50_000_000);
-    let mut out = String::from_utf8_lossy(&m.mmio.out).into_owned();
+    let out = String::from_utf8_lossy(&m.mmio.out).into_owned();
     match stop {
         Stop::Breakpoint { imm: 0xAB, .. } if m.r[0] == 0x18 => {
-            Ok((out, if m.r[1] == 0x2_0026 { 0 } else { 1 }))
-        }
-        Stop::Undefined { .. } => {
-            out += "trap\n";
-            Ok((out, 1))
+            let status = if m.r[1] == 0x2_0026 { 0 } else { 1 };
+            Ok(((out, status), m))
         }
         other => Err(format!("{other:?} after {out:?}")),
     }
@@ -2033,11 +2184,7 @@ fn crash_program() -> Module {
 #[test]
 fn a_crash_is_not_a_trap_on_the_simulator() {
     let img = lower(&crash_program(), &opts()).unwrap();
-    let got = sim(&img.elf, false);
-    assert!(
-        got.as_ref().is_err_and(|e| e.contains("Unaligned")),
-        "{got:?}"
-    );
+    assert_eq!(sim(&img.elf, false), Ok(("crash\n".to_string(), 1)));
 }
 
 #[test]
@@ -2049,17 +2196,27 @@ fn qemu_matches_the_interpreter() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("qemu-thumb");
     std::fs::create_dir_all(&dir).unwrap();
     let ps = programs();
-    let jobs: Vec<_> = ps
+    let write = |name: &str, img: Image| {
+        let path = dir.join(format!("{name}.elf"));
+        std::fs::write(&path, &img.elf).unwrap();
+        path
+    };
+    let mut jobs: Vec<_> = ps
         .iter()
         .map(|(name, src)| {
             let m = module(src);
             let want = expected(&m, input(src));
             let img = lower(&m, &opts_for(input(src))).unwrap();
-            let path = dir.join(format!("{name}.elf"));
-            std::fs::write(&path, &img.elf).unwrap();
-            (name.clone(), path, want)
+            (name.clone(), write(name, img), want)
         })
         .collect();
+    // Stack overflows must hit the MPU guard and report, on QEMU too.
+    for (name, m, input) in deep_programs() {
+        let img = lower(&m, &opts_for(Some(&input))).unwrap();
+        jobs.push((name.clone(), write(&name, img), stack_overflow()));
+    }
+    let img = lower(&down_program(), &opts()).unwrap();
+    jobs.push(("down".into(), write("down", img), stack_overflow()));
     // One QEMU per core: the suite has over a thousand images.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
@@ -2092,8 +2249,8 @@ fn qemu_matches_the_interpreter() {
     }
     eprintln!(
         "{}/{} programs pass on QEMU",
-        ps.len() + 1 - failed.len(),
-        ps.len() + 1
+        jobs.len() + 1 - failed.len(),
+        jobs.len() + 1
     );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
@@ -2738,21 +2895,70 @@ fn never(w: Waker) -> Option<u32> { return None; }
     vm.run_entry().unwrap();
 }
 
-/// The inputs in [`DEEP_INPUTS`] run past the bottom of RAM on the simulator.
+/// RAM above the stack (runtime state, globals, input words, GPIO shadow) as words.
+fn data_ram<M: thumb_sim::Mmio>(m: &mut thumb_sim::Machine<M>) -> Vec<u32> {
+    use cg_thumb::lower::{DATA_BASE, RAM_BASE};
+    (DATA_BASE..RAM_BASE + 0x1_0000)
+        .step_by(4)
+        .map(|a| m.read_u32(a).unwrap())
+        .collect()
+}
+
+/// Runs `img` on the simulator expecting a stack overflow: the run ends in
+/// the fault handler's report, SP is below RAM (the guard faulted), and RAM
+/// above the stack is as it was when `@main` started.
+fn assert_overflows(name: &str, img: &Image) {
+    let mut start =
+        thumb_sim::Machine::with_mmio(thumb_sim::Config::default(), thumb_sim::CmsdkUart::uart0());
+    start.load_elf(&img.elf).unwrap();
+    let main = img.symbol("@main").unwrap();
+    while start.r[15] != main {
+        start.step().unwrap();
+    }
+    let before = data_ram(&mut start);
+    // It is the MPU guard that stops the stack, not the simulator's bus
+    // fault (on QEMU, mps2-an385's "RESERVED" range below RAM ignores writes).
+    let guard = start.run(50_000_000);
+    let below = cg_thumb::lower::RAM_BASE - cg_thumb::lower::STACK_BYTES;
+    assert!(
+        matches!(guard, thumb_sim::Stop::Fault { fault: thumb_sim::Fault::MemManage { addr }, .. }
+            if (below..cg_thumb::lower::RAM_BASE).contains(&addr)),
+        "{name}: {guard:?}"
+    );
+    for div0 in [false, true] {
+        let (got, mut m) = sim_machine(&img.elf, div0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(got, stack_overflow(), "{name}");
+        assert_eq!(m.ipsr, 3, "{name}: ends in HardFault");
+        assert!(
+            m.r[13] < cg_thumb::lower::RAM_BASE,
+            "{name}: SP {:#x}",
+            m.r[13]
+        );
+        assert!(
+            data_ram(&mut m) == before,
+            "{name}: RAM above the stack changed"
+        );
+    }
+}
+
+/// The inputs in [`DEEP_INPUTS`] overflow the stack: a deterministic report,
+/// nothing above the stack overwritten.
 #[test]
 fn deep_inputs_overflow_the_stack() {
-    let files = shared_files();
-    for (name, ks) in DEEP_INPUTS {
-        let (_, m, cases) = files.iter().find(|(n, ..)| n == name).unwrap();
-        for &k in *ks {
-            let img = lower(m, &opts_for(Some(&cases[k]))).unwrap();
-            let got = sim(&img.elf, false);
-            assert!(
-                got.as_ref().is_err_and(|e| e.contains("Bus")),
-                "{name}#{k}: {got:?}"
-            );
-        }
+    for (name, m, input) in deep_programs() {
+        assert_overflows(&name, &lower(&m, &opts_for(Some(&input))).unwrap());
     }
+}
+
+/// Unbounded recursion next to globals (not `no_heap`, so the capability
+/// checker's stack bound does not apply): the guard catches it before the
+/// globals change, with and without trace mode. (Overflow while stacking
+/// an exception frame is covered by thumb-sim's own tests.)
+#[test]
+fn recursion_cannot_reach_the_globals() {
+    let m = down_program();
+    assert_overflows("down", &lower(&m, &opts()).unwrap());
+    assert_overflows("down (no trace)", &lower(&m, &Options::default()).unwrap());
 }
 
 /// The shared files left out are exactly the ones cg-thumb rejects, for the

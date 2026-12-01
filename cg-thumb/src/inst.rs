@@ -239,6 +239,10 @@ pub enum Inst {
     },
     /// `DMB SY`.
     Dmb,
+    /// `DSB SY`.
+    Dsb,
+    /// `ISB SY`.
+    Isb,
     /// `CPSID i` (mask interrupts, PRIMASK = 1).
     Cpsid,
     /// `CPSIE i` (unmask interrupts, PRIMASK = 0).
@@ -365,6 +369,8 @@ pub fn try_encode(i: &Inst) -> Result<Vec<u8>, Error> {
             w(0xE840 | r(rn), r(rt) << 12 | r(rd) << 8 | excl_off(offset)?)
         }
         Dmb => w(0xF3BF, 0x8F5F),
+        Dsb => w(0xF3BF, 0x8F4F),
+        Isb => w(0xF3BF, 0x8F6F),
         Cpsid => h(0xB672),
         Cpsie => h(0xB662),
         MrsPrimask { rd } => w(0xF3EF, 0x8010 | r(gp(&[rd])?) << 8),
@@ -911,6 +917,8 @@ mod tests {
             (Inst::Ldrex { rt: R0, rn: R1, offset: 1020 }, "e851 0fff", "ldrex r0, [r1, #1020]"),
             (Inst::Strex { rd: R2, rt: R0, rn: R1, offset: 4 }, "e841 0201", "strex r2, r0, [r1, #4]"),
             (Inst::Dmb, "f3bf 8f5f", "dmb sy"),
+            (Inst::Dsb, "f3bf 8f4f", "dsb sy"),
+            (Inst::Isb, "f3bf 8f6f", "isb sy"),
             (Inst::Cpsid, "b672", "cpsid i"),
             (Inst::Cpsie, "b662", "cpsie i"),
             (Inst::MrsPrimask { rd: R0 }, "f3ef 8010", "mrs r0, primask"),

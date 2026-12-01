@@ -7,15 +7,24 @@
 //!   code region (4 MiB SSRAM1 at 0) and RAM (4 MiB SSRAM2/3 at
 //!   0x2000_0000), both at configurable bases. Everything else goes to the
 //!   SCS or to the host's [`Mmio`]; [`CmsdkUart`] models UART0 at
-//!   [`UART0_BASE`].
+//!   [`UART0_BASE`]. An address nothing answers is a bus fault (QEMU maps
+//!   some of those ranges as "unimplemented" devices that ignore writes).
 //! - SCS: SysTick, NVIC enable/pending, ICSR (VECTACTIVE, VECTPENDING,
-//!   PENDSTSET/CLR), VTOR and CCR have semantics. NVIC_IPR and SHPR are plain
-//!   storage. Any other SCS address is a bus fault.
+//!   PENDSTSET/CLR), VTOR, CCR and the MPU have semantics. NVIC_IPR and
+//!   SHPR are plain storage. Any other SCS address is a bus fault.
+//! - MPU (PMSAv7, 8 regions, privileged access only): CTRL (ENABLE,
+//!   HFNMIENA, PRIVDEFENA), RNR, RBAR and RASR (SIZE, SRD, AP, ENABLE; XN
+//!   and the memory attributes are storage). Region checks apply to every
+//!   core access except in HardFault with HFNMIENA clear; a violation is
+//!   [`Fault::MemManage`].
 //! - Only the main stack, privileged thread mode. All exceptions run at the
 //!   reset priority, so one handler never preempts another and pending ones
 //!   are taken lowest number first.
-//! - Faults (bus, alignment, divide by zero, bad state) stop the machine
-//!   instead of vectoring to a fault handler.
+//! - Faults (bus, MPU, alignment, divide by zero, bad state) and UDF stop the
+//!   machine, unless [`Config::vector_faults`] is set: then they enter
+//!   HardFault as QEMU does (every configurable fault escalates; a failed
+//!   stacking write is dropped and SP moves anyway), and only a fault in
+//!   HardFault itself (lockup) stops the machine.
 //! - One instruction is one SysTick clock.
 
 mod decode;
@@ -32,6 +41,8 @@ pub struct Config {
     pub unaligned_trap: bool,
     /// CCR.DIV_0_TRP: fault on SDIV/UDIV by zero (otherwise the result is 0).
     pub div0_trap: bool,
+    /// Take HardFault on a fault or UDF instead of stopping (see the crate docs).
+    pub vector_faults: bool,
 }
 
 impl Default for Config {
@@ -44,6 +55,7 @@ impl Default for Config {
             ram_size: 4 << 20,
             unaligned_trap: false,
             div0_trap: false,
+            vector_faults: false,
         }
     }
 }
@@ -147,6 +159,10 @@ pub enum Fault {
     Bus {
         addr: u32,
     },
+    /// An MPU violation (MemManage).
+    MemManage {
+        addr: u32,
+    },
     DivideByZero,
     /// Interworking branch to an even address (UsageFault INVSTATE).
     InvalidState {
@@ -238,6 +254,55 @@ pub struct Machine<M: Mmio = ()> {
     vtor: u32,
     /// NVIC_IPR0-15 (bytes 0..64), then SHPR1-3 (bytes 64..76).
     priorities: [u8; 76],
+    mpu: Mpu,
+}
+
+const MPU_REGIONS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Mpu {
+    ctrl: u32,
+    rnr: u32,
+    rbar: [u32; MPU_REGIONS],
+    rasr: [u32; MPU_REGIONS],
+}
+
+impl Mpu {
+    /// Whether a privileged access to `addr` is allowed (`write` for stores).
+    /// `hard_fault`: the core runs at HardFault priority.
+    fn allows(&self, addr: u32, write: bool, hard_fault: bool) -> bool {
+        if self.ctrl & 1 == 0 || (hard_fault && self.ctrl & 2 == 0) {
+            return true;
+        }
+        // The PPB (SCS included) always uses the default map.
+        if (0xE000_0000..0xE010_0000).contains(&addr) {
+            return true;
+        }
+        let hit = (0..MPU_REGIONS).rev().find(|&n| {
+            let rasr = self.rasr[n];
+            let bits = (rasr >> 1 & 0x1F) + 1;
+            if rasr & 1 == 0 || bits < 5 {
+                return false;
+            }
+            let size = 1u64 << bits;
+            let base = self.rbar[n] as u64 & !(size - 1);
+            let a = addr as u64;
+            if a < base || a >= base + size {
+                return false;
+            }
+            // Subregions (eighths) exist from 256 bytes up.
+            let sub = ((a - base) / (size / 8)) as u32;
+            bits < 8 || rasr >> (8 + sub) & 1 == 0
+        });
+        match hit {
+            None => self.ctrl & 4 != 0,
+            Some(n) => match self.rasr[n] >> 24 & 7 {
+                1..=3 => true,
+                5..=7 => !write,
+                _ => false,
+            },
+        }
+    }
 }
 
 impl Machine<()> {
@@ -272,6 +337,7 @@ impl<M: Mmio> Machine<M> {
             nvic_pending: 0,
             vtor: cfg.code_base,
             priorities: [0; 76],
+            mpu: Mpu::default(),
         }
     }
 
@@ -299,6 +365,7 @@ impl<M: Mmio> Machine<M> {
         (self.st_countflag, self.st_pending) = (false, false);
         (self.nvic_enabled, self.nvic_pending) = (0, 0);
         (self.vtor, self.priorities) = (base, [0; 76]);
+        self.mpu = Mpu::default();
         Ok(())
     }
 
@@ -411,11 +478,25 @@ impl<M: Mmio> Machine<M> {
                 return Err(Stop::Asleep { pc });
             }
         }
-        let result = match self.pending() {
+        let (result, entry) = match self.pending() {
             Some(n) if !self.primask && self.ipsr == 0 => {
-                self.enter_exception(n).map_err(Trap::from)
+                (self.enter_exception(n).map_err(Trap::from), true)
             }
-            _ => self.execute(pc),
+            _ => (self.execute(pc), false),
+        };
+        let result = match result {
+            Err(Trap::Udf(_) | Trap::Fault(_)) if self.cfg.vector_faults && self.ipsr != 3 => {
+                // HardFault (MemManage, BusFault and UsageFault are disabled,
+                // so they escalate). The stacked PC is the faulting
+                // instruction. A failed exception entry has already moved SP
+                // over its (partly written) frame: no second frame, as in QEMU.
+                self.r[15] = pc;
+                if !entry {
+                    let _ = self.push_frame();
+                }
+                self.vector_to(3).map_err(Trap::from)
+            }
+            r => r,
         };
         // On a stop, PC points at the instruction that stopped (resume past a
         // BKPT by adding 2 to `r[15]`).
@@ -716,25 +797,38 @@ impl<M: Mmio> Machine<M> {
     }
 
     fn enter_exception(&mut self, n: u32) -> Result<(), Fault> {
+        self.push_frame()?;
+        self.vector_to(n)
+    }
+
+    /// Stacks the exception frame (return address `r[15]`) and moves SP to
+    /// it, even when a write fails (QEMU's behaviour; the first failure is
+    /// returned and the later words are not written).
+    fn push_frame(&mut self) -> Result<(), Fault> {
         let sp = self.r[13];
         let realign = sp & 4 != 0;
         let frame = sp.wrapping_sub(0x20) & !4;
         let xpsr = self.xpsr() | (realign as u32) << 9;
         let r = self.r;
         let words = [r[0], r[1], r[2], r[3], r[12], r[14], r[15], xpsr];
+        self.r[13] = frame;
         for (i, w) in words.into_iter().enumerate() {
             self.store(frame.wrapping_add(4 * i as u32), 4, w, true)?;
         }
+        Ok(())
+    }
+
+    /// Enters the handler of exception `n` (the frame is already stacked).
+    fn vector_to(&mut self, n: u32) -> Result<(), Fault> {
         let vector = self.read(self.vtor.wrapping_add(4 * n), 4)?;
         if vector & 1 == 0 {
             return Err(Fault::InvalidState { target: vector });
         }
         if n == 15 {
             self.st_pending = false;
-        } else {
+        } else if n >= 16 {
             self.nvic_pending &= !(1 << (n - 16));
         }
-        self.r[13] = frame;
         self.r[14] = if self.ipsr == 0 {
             0xFFFF_FFF9
         } else {
@@ -827,6 +921,9 @@ impl<M: Mmio> Machine<M> {
 
     /// Naturally aligned access of 1, 2 or 4 bytes.
     fn read(&mut self, addr: u32, size: u32) -> Result<u32, Fault> {
+        if !self.mpu.allows(addr, false, self.ipsr == 3) {
+            return Err(Fault::MemManage { addr });
+        }
         if let Some(mem) = self.backing(addr, size) {
             let mut w = [0u8; 4];
             w[..mem.len()].copy_from_slice(mem);
@@ -843,6 +940,9 @@ impl<M: Mmio> Machine<M> {
     }
 
     fn write(&mut self, addr: u32, size: u32, value: u32) -> Result<(), Fault> {
+        if !self.mpu.allows(addr, true, self.ipsr == 3) {
+            return Err(Fault::MemManage { addr });
+        }
         if let Some(mem) = self.backing(addr, size) {
             let n = mem.len();
             mem.copy_from_slice(&value.to_le_bytes()[..n]);
@@ -918,6 +1018,12 @@ impl<M: Mmio> Machine<M> {
             0xE000_ED14 => {
                 (self.cfg.unaligned_trap as u32) << 3 | (self.cfg.div0_trap as u32) << 4 | 1 << 9
             }
+            // MPU_TYPE: DREGION = 8, unified.
+            0xE000_ED90 => (MPU_REGIONS as u32) << 8,
+            0xE000_ED94 => self.mpu.ctrl,
+            0xE000_ED98 => self.mpu.rnr,
+            0xE000_ED9C => self.mpu.rbar[self.mpu.rnr as usize] | self.mpu.rnr,
+            0xE000_EDA0 => self.mpu.rasr[self.mpu.rnr as usize],
             _ => return Err(Fault::Bus { addr }),
         })
     }
@@ -949,6 +1055,19 @@ impl<M: Mmio> Machine<M> {
                 self.cfg.unaligned_trap = value >> 3 & 1 != 0;
                 self.cfg.div0_trap = value >> 4 & 1 != 0;
             }
+            0xE000_ED94 => self.mpu.ctrl = value & 7,
+            0xE000_ED98 => self.mpu.rnr = value % MPU_REGIONS as u32,
+            0xE000_ED9C => {
+                if value & 0x10 != 0 {
+                    if value & 0xF >= MPU_REGIONS as u32 {
+                        return Err(Fault::Bus { addr });
+                    }
+                    self.mpu.rnr = value & 0xF;
+                }
+                self.mpu.rbar[self.mpu.rnr as usize] = value & !0x1F;
+            }
+            // XN, AP, TEX/S/C/B, SRD, SIZE, ENABLE.
+            0xE000_EDA0 => self.mpu.rasr[self.mpu.rnr as usize] = value & 0x173F_FF3F,
             _ => return Err(Fault::Bus { addr }),
         }
         Ok(())
