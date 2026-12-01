@@ -156,10 +156,11 @@ impl Memory {
                 if o.freed {
                     return Err("use after free".into());
                 }
-                let i = idx + off;
+                let i = idx.wrapping_add(off);
                 if i >= o.slots.len() as u64 {
                     return Err(format!(
-                        "out-of-bounds memory access: slot {i} of {}",
+                        "out-of-bounds memory access: slot {} of {}",
+                        i as i64,
                         o.slots.len()
                     ));
                 }
@@ -901,17 +902,21 @@ impl<'m, H: Host> Machine<'m, H> {
                         volatile,
                         pointee,
                     },
-                    Val::Int { v: i, .. },
+                    Val::Int { v, signed, bits },
                 ) => {
                     // Pointer to an array -> pointer to its element; pointer to an element -> pointer further along.
                     let elem = match pointee {
                         Ty::Array(e, _) => *e,
                         t => t,
                     };
+                    // The index keeps its type's sign: a negative signed index moves backwards.
+                    // Two's-complement wrapping, so a pointer may leave the object and come
+                    // back; only an access outside the object is an error (`resolve`).
+                    let i = to_i128(v, signed, bits) as u64;
                     Val::Ptr {
                         loc: Loc::Obj {
                             obj,
-                            idx: idx + i * slots(&elem),
+                            idx: idx.wrapping_add(i.wrapping_mul(slots(&elem))),
                         },
                         volatile,
                         pointee: elem,

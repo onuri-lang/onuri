@@ -1401,6 +1401,8 @@ impl<'m> Cg<'m> {
                     t => size(t),
                 };
                 self.ld(RAX, fr.at(p)?)?;
+                // The index is canonical (sign- or zero-extended by its type), so a
+                // negative signed index moves backwards, as in the interpreter.
                 self.ld(RCX, fr.at(i)?)?;
                 if e != 1 {
                     self.imm(RDX, e as i64)?;

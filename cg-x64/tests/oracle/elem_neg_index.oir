@@ -1,0 +1,82 @@
+onuri.ir 0
+; elem.addr with negative signed indexes (i8, i32, i64) moves backwards from an
+; interior pointer; a pointer may step outside the object if it comes back before
+; any access. Unsigned indexes never move backwards.
+; cases: 0 | 1
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc [u32; 6]
+    %w = stack.alloc [u64; 4]
+    %z = const u32 0
+    %s = call_extern @input(%z)
+    br ^fill(%z)
+^fill(%k: u32):
+    %six = const u32 6
+    %more = lt %k, %six
+    cond_br %more, ^fillb(%k), ^done
+^fillb(%k1: u32):
+    %p = elem.addr %a, %k1
+    %ten = const u32 10
+    %v = mul.wrap %k1, %ten
+    %v2 = add.wrap %v, %s
+    store %p, %v2
+    %one = const u32 1
+    %k2 = add.wrap %k1, %one
+    br ^fill(%k2)
+^done:
+    %five = const u32 5
+    %last = elem.addr %a, %five
+    ; i32 -2 from slot 5 -> slot 3
+    %m2 = const i32 -2
+    %p3 = elem.addr %last, %m2
+    %v3 = load %p3
+    call_extern @output(%v3)
+    ; i8 -5 from slot 5 -> slot 0
+    %m5 = const i8 -5
+    %p0 = elem.addr %last, %m5
+    %v0 = load %p0
+    call_extern @output(%v0)
+    ; i64 -1 from slot 3 -> slot 2
+    %m1 = const i64 -1
+    %p2 = elem.addr %p3, %m1
+    %v2b = load %p2
+    call_extern @output(%v2b)
+    ; i32 index from the input: -(s+1) from slot 5
+    %si = zext.i32 %s
+    %neg1 = const i32 -1
+    %ni = sub.wrap %neg1, %si
+    %pd = elem.addr %last, %ni
+    %vd = load %pd
+    call_extern @output(%vd)
+    ; step out before the start (-3 from slot 0) and back (+4) -> slot 1
+    %m3 = const i32 -3
+    %out = elem.addr %p0, %m3
+    %p4 = const i32 4
+    %back = elem.addr %out, %p4
+    %vb = load %back
+    call_extern @output(%vb)
+    ; u64 elements: i16 -3 from slot 3 -> slot 0
+    %w0 = elem.addr %w, %z
+    %big = const u64 0xFFFFFFFF00000007
+    store %w0, %big
+    %three = const u32 3
+    %w3 = elem.addr %w, %three
+    %m3h = const i16 -3
+    %wb = elem.addr %w3, %m3h
+    %wv = load %wb
+    %wl = trunc.u32 %wv
+    call_extern @output(%wl)
+    ; unsigned u8 255 is +255, not -1: 255 - 254 lands on slot 1 of the u32 array
+    %u = const u8 255
+    %far = elem.addr %p0, %u
+    %bk = const i16 -254
+    %near = elem.addr %far, %bk
+    %vn = load %near
+    call_extern @output(%vn)
+    ret
+}

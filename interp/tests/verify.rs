@@ -120,3 +120,50 @@ fn types_whose_size_overflows() {
     accepts(&main_fn("    %p = heap.alloc [u8; 1152921504606846976]"));
     accepts(&main_fn("    %p = heap.alloc [u64; 2305843009213693951]"));
 }
+
+#[test]
+fn elem_addr_index_must_be_an_integer() {
+    let ea = |t: &str, lit: &str| {
+        main_fn(&format!(
+            "    %p = stack.alloc [u32; 4]\n    %i = const {t} {lit}\n    %q = elem.addr %p, %i"
+        ))
+    };
+    rejects(&ea("bool", "true"), "elem.addr index must be an integer");
+    rejects(&ea("f32", "1.0"), "elem.addr index must be an integer");
+    accepts(&ea("i8", "-1"));
+    accepts(&ea("u64", "1"));
+}
+
+/// Runs `main_fn(body)`; the runtime error message, if any.
+fn run_err(body: &str) -> Option<String> {
+    let m = parse(&main_fn(body)).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    vm.run_entry().err().map(|d| d.msg)
+}
+
+/// spec/ir-v0.md section 4: a negative signed index moves backwards; leaving the object is an
+/// error only on access.
+#[test]
+fn elem_addr_signed_index_moves_backwards() {
+    let at = |idx: &str, rest: &str| {
+        format!(
+            "    %p = stack.alloc [u32; 4]\n    %k = const u32 2\n    %mid = elem.addr %p, %k\n    %i = const {idx}\n    %q = elem.addr %mid, %i\n{rest}"
+        )
+    };
+    let load =
+        "    %x = const u32 7\n    store %q, %x\n    %v = load %q\n    call_extern @output(%v)";
+    // Within the object.
+    for idx in ["i32 -2", "i8 -1", "i64 -2", "i16 1"] {
+        assert_eq!(run_err(&at(idx, load)), None, "{idx}");
+    }
+    // Leaves the object backwards (i32 -3 from slot 2) or forwards (u32 0xFFFFFFFF is never -1).
+    for idx in ["i32 -3", "i64 -100", "i8 -128", "u32 0xFFFFFFFF", "i32 2"] {
+        let e = run_err(&at(idx, load)).unwrap_or_else(|| panic!("{idx}: no error"));
+        assert!(e.contains("out-of-bounds memory access"), "{idx}: {e}");
+    }
+    // The message shows the negative slot.
+    let e = run_err(&at("i32 -3", load)).unwrap();
+    assert!(e.contains("slot -1 of 4"), "{e}");
+    // Forming an out-of-object pointer is not itself an error.
+    assert_eq!(run_err(&at("i64 -100", "")), None);
+}

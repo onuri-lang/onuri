@@ -470,6 +470,14 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                             ));
                         }
                     }
+                    Op::ElemAddr(_, x) => match ty.get(x.as_str()) {
+                        Some(Ty::Int { .. }) | None => {}
+                        Some(t) => errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!("elem.addr index must be an integer, got {}", fmt_ty(t)),
+                        )),
+                    },
                     Op::BoundsCheck(x, n) => match (ty.get(x.as_str()), ty.get(n.as_str())) {
                         (Some(a @ Ty::Int { .. }), Some(b)) if a == b => {}
                         (Some(a), Some(b)) => errs.push(verify_err(
