@@ -56,7 +56,7 @@ fn accepts_the_four_litmus_programs() {
 // Embedded (E1, E2): the timer interrupt logs each tick through an allocating helper.
 // Candidate A has no heap construct, so the variant uses candidate C's reference-counted class.
 #[test]
-fn embedded_rejects_heap_use_from_the_interrupt_handler() {
+fn embedded_rejects_an_interrupt_handler_calling_an_unmarked_allocating_fn() {
     let src = edit(
         EMBEDDED,
         "    flag.store(!flag.load());\n",
@@ -102,7 +102,7 @@ fn gpu_rejects_recursion_in_a_kernel() {
 
 // AI/GPU (G1): the kernel calls a helper that allocates (candidate C class, as for embedded).
 #[test]
-fn gpu_rejects_heap_use_in_a_kernel() {
+fn gpu_rejects_a_kernel_calling_an_unmarked_allocating_fn() {
     let src = edit(
         GPU_B,
         "    var acc = 0.0f32;\n",

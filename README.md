@@ -32,7 +32,7 @@ Stage 0 criteria are in `docs/adr/0001-stage-0-plan.md`.
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| 3. Capability check accepts the 4 litmus programs and rejects a violating program per core domain | Met | `interp/tests/graduation_cap.rs` (`cargo test --test graduation_cap`) |
+| 3. Capability check accepts the 4 litmus programs and rejects a violating program per core domain | Met | `interp/tests/graduation_cap.rs` (`cargo test --test graduation_cap`); litmus checked under candidate A (ADR-0003). The heap variants are caught by the "calls a function not marked `no_heap`" rule; a direct `heap.alloc` under `no_heap` is covered at IR level in `embedded_l1.rs` |
 
 ## License
 
