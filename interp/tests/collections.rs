@@ -661,3 +661,82 @@ fn growth_is_visible_heap_work() {
     let (_, heap) = run(&main_u32("var v: Vec<u32> = Vec::with_capacity(100); for i in 0u32..100 { v.push(i); } return v[99];")).unwrap();
     assert_eq!(heap, 2);
 }
+
+const GROW: &str = "fn g(v: &mut Vec<u32>) -> u32 { for i in 0u32..100 { v.push(i); } return 7; }
+resource struct S { v: Vec<u32> }
+fn gs(s: &mut S) -> u32 { return g(&mut s.v); }
+fn rs(a: &[u32], b: u32) -> u32 { return a.len() + b; }
+";
+
+/// Review fix (use after free): the right side of `=` and `op=` runs before the place's address
+/// is computed (Rust's order), so a call that grows the `Vec` cannot leave it dangling.
+#[test]
+fn assignment_evaluates_the_right_side_before_the_place() {
+    let cases = [
+        (
+            "v[0] = g(&mut v); return v[0] * 1000 + v.len();",
+            7 * 1000 + 102,
+        ),
+        (
+            "v[0] += g(&mut v); return v[0] * 1000 + v.len();",
+            8 * 1000 + 102,
+        ),
+        (
+            "v[1] = v.len(); v[1] *= g(&mut v); return v[1] * 1000 + v.len();",
+            14 * 1000 + 102,
+        ),
+    ];
+    for (body, want) in cases {
+        let src = format!(
+            "{GROW}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); v.push(1); v.push(1); {body} }}"
+        );
+        assert_eq!(ret(&src), want, "{body}");
+    }
+    let src = format!(
+        "{GROW}#[entry] fn main() -> u32 {{ var s = S {{ v: Vec::new() }}; s.v.push(1); s.v.push(1);
+            s.v[0] = g(&mut s.v); let a = s.v[0];
+            s.v[1] = gs(&mut s); s.v[1] += gs(&mut s);
+            return a * 100000 + s.v[1] * 1000 + s.v.len(); }}"
+    );
+    assert_eq!(ret(&src), 7 * 100000 + 14 * 1000 + 302);
+    // Fixed arrays and plain places keep their meaning.
+    assert_eq!(
+        ret(&main_u32(
+            "var a = [1u32; 3]; a[1] = 2; a[2] = 3; var i = 0u32; a[i] = 5; a[1] += a[0]; a[2] -= 1; return a[0] * 100 + a[1] * 10 + a[2];"
+        )),
+        572
+    );
+}
+
+/// Review fix: a later argument (or a method argument, or an index) may not change a collection
+/// that an earlier argument or the receiver already points into, wherever the `&mut` sits.
+#[test]
+fn a_nested_mut_borrow_conflicts_with_a_live_view() {
+    for (body, what) in [
+        (
+            "return rs(v.as_slice(), g(&mut v));",
+            "changed by a later one",
+        ),
+        (
+            "return rs(v.as_slice(), 1 + g(&mut v));",
+            "changed by a later one",
+        ),
+        ("v.push(g(&mut v)); return 0;", "receiver"),
+        (
+            "var w: Vec<u32> = Vec::new(); w.push(0); return w[g(&mut w)];",
+            "the index changes",
+        ),
+    ] {
+        let src = format!(
+            "{GROW}fn h(w: &mut Vec<Vec<u32>>) -> u32 {{ w.push(Vec::new()); return 0; }}
+#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); v.push(1); {body} }}"
+        );
+        let d = err(&src);
+        assert!(d.msg.contains(what), "{body}: {}", d.to_json());
+    }
+    // Growing first and viewing after is fine.
+    let src = format!(
+        "{GROW}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); let k = g(&mut v); return rs(v.as_slice(), k) + v.len(); }}"
+    );
+    assert_eq!(ret(&src), 207);
+}

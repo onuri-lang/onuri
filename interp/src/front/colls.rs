@@ -2105,6 +2105,18 @@ impl Fx<'_> {
                 format!("bind the view (`let s = v.{m}();`), pass it, or iterate it"),
             ));
         }
+        // The receiver's address is computed before the arguments: an argument that changes
+        // what the receiver lives in (`vv[0].push(g(&mut vv))`) would leave it dangling.
+        if let Some(r) = self.arg_root(recv)
+            && let Some(a) = args.iter().find(|a| self.acc_expr(a, r) > 1)
+        {
+            return Err(err(
+                a.line,
+                format!(
+                    "`{r}` is the receiver of `{m}` and changed by its argument (overlapping access); bind the argument with `let` first"
+                ),
+            ));
+        }
         let rt = self.method_ty(recv, m).unwrap();
         // Ring: lowered inline with atomics, so a handler and main code can share a `global var`.
         let (p, pm) = if c.kind == Kind::Ring {

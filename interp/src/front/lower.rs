@@ -1495,7 +1495,10 @@ impl Fx<'_> {
                 let mut vals = Vec::new();
                 // (root variable, passed as inout) for every argument passed by place.
                 let mut places: Vec<(String, bool)> = Vec::new();
+                // Where each argument's entries in `places` start.
+                let mut starts: Vec<usize> = Vec::new();
                 for (a, ps) in args.iter().zip(&psigs) {
+                    starts.push(places.len());
                     let inout = ps.mode == Mode::Inout;
                     let inner = self.call_arg(a, ps)?;
                     match &ps.pty {
@@ -1658,6 +1661,21 @@ impl Fx<'_> {
                                     "`{r}` is passed as `inout` or moved, and also as another argument (overlapping access; even disjoint ranges of one array count)"
                                 )
                             },
+                        ));
+                    }
+                }
+                // A later argument must not change what an earlier one lends (a view or `&v[i]`
+                // into a `Vec` it grows, a field it moves out), wherever inside that argument
+                // the `&mut`, the move or the mutating method sits: the earlier pointer would
+                // dangle when the call runs.
+                for (k, (r, _)) in places.iter().enumerate() {
+                    let ak = starts.iter().rposition(|&s| s <= k).unwrap_or(0);
+                    if let Some(b) = args.iter().skip(ak + 1).find(|b| self.acc_expr(b, r) > 1) {
+                        return Err(err(
+                            b.line,
+                            format!(
+                                "`{r}` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first"
+                            ),
                         ));
                     }
                 }
@@ -3234,6 +3252,17 @@ impl Fx<'_> {
             }
             ExprKind::Index(base, idx) if self.coll_of_expr(base).is_some() => {
                 let c = self.coll_of_expr(base).unwrap();
+                // The base's address comes first: the index must not change what it lives in.
+                if let Some(r) = self.arg_root(base)
+                    && self.acc_expr(idx, r) > 1
+                {
+                    return Err(err(
+                        idx.line,
+                        format!(
+                            "the index changes `{r}`, which it indexes into; bind the index with `let` first"
+                        ),
+                    ));
+                }
                 let (bp, _, m) = self.place(base)?;
                 let outer = std::mem::replace(&mut self.global_elem, false);
                 let r = self.coll_index(&bp, &c, idx, line);
@@ -3960,6 +3989,80 @@ impl Fx<'_> {
         }
     }
 
+    /// For a place whose address is computed before `value` is evaluated: reject a `value` that
+    /// changes (grows, clears, lends `&mut`) a collection the place reaches into, since the
+    /// address would then point into a freed buffer.
+    fn assign_order(&self, place: &Expr, value: &Expr) -> R<()> {
+        let mut e = place;
+        loop {
+            match &e.kind {
+                ExprKind::Index(b, _) if self.coll_of_expr(b).is_some() || self.is_slice(b) => {
+                    if let Some(r) = self.arg_root(b)
+                        && self.acc_expr(value, r) > 1
+                    {
+                        return Err(err(
+                            value.line,
+                            format!(
+                                "the right side changes `{r}`, which the place on the left reaches into; bind the right side with `let` first"
+                            ),
+                        ));
+                    }
+                    e = b;
+                }
+                ExprKind::Index(b, _) | ExprKind::Field(b, _) | ExprKind::Deref(b) => e = b,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// The type of the place `e` (what `place` would give), without lowering it. `None` when it
+    /// cannot be told up front; assignment then computes the place first (see `assign_order`).
+    fn place_ty(&self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(Binding::Slot(_, t, _) | Binding::Res { ty: t, .. }) => Some(t),
+                Some(_) => None,
+                None => self
+                    .globals
+                    .get(n)
+                    .filter(|g| !g.atomic)
+                    .map(|g| g.ty.clone()),
+            },
+            ExprKind::Deref(x) => self.place_ty(x),
+            ExprKind::Field(b, f) if self.class_type_of(b).is_some() => {
+                let info = class(&self.class_type_of(b)?)?;
+                let k = info.fields.iter().position(|x| x == f)?;
+                Some(info.tys[k].clone())
+            }
+            ExprKind::Field(b, f) => {
+                let Ty::Struct(name, fts) = self.place_ty(b)? else {
+                    return None;
+                };
+                let k = resource(&name)?.fields.iter().position(|x| x == f)?;
+                fts.get(k).cloned()
+            }
+            ExprKind::Index(b, _) => {
+                if let Some(c) = self.coll_of_expr(b) {
+                    return matches!(c.kind, colls::Kind::Vec | colls::Kind::FixedVec)
+                        .then_some(c.elem);
+                }
+                if let ExprKind::Var(n) = &b.kind
+                    && let Some(Binding::Slice(_, et, _, _, VKind::Elems)) = self.lookup(n)
+                {
+                    return Some(et);
+                }
+                match self.place_ty(b)? {
+                    Ty::Array(et, _) => Some(*et),
+                    t => match view_field(&t)? {
+                        (_, et, VKind::Elems) => Some(et),
+                        _ => None,
+                    },
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Move the resource value `e` of type `ty` into the memory at `dst`: build a literal there,
     /// let a call write its result there, or copy an owned binding there and mark it moved.
     fn move_into(&mut self, dst: &str, e: &Expr, ty: &Ty) -> R<()> {
@@ -4665,6 +4768,30 @@ impl Fx<'_> {
             }
             None => None,
         };
+        let scalar = |t: &Ty| -> R<()> {
+            if !matches!(t, Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) {
+                return Err(err(line, format!("`{op}=` cannot be used on {t:?}")));
+            }
+            Ok(())
+        };
+        // As for `=`: the right side first, then the place (syntax-v0 section 5), so a call on
+        // the right that grows the collection cannot leave the address dangling.
+        let rhs = match self.place_ty(target) {
+            Some(t) if holder.is_none() => {
+                scalar(&t)?;
+                let (v, _) = self.typed(value, &t)?;
+                // `#rhs` cannot be written in source either.
+                self.bind("#rhs", Binding::Value(v, t.clone()));
+                Some(Expr {
+                    kind: ExprKind::Var("#rhs".into()),
+                    line,
+                })
+            }
+            _ => {
+                self.assign_order(target, value)?;
+                None
+            }
+        };
         let (p, t, m) = self.elem_place(target)?;
         if !m {
             return Err(err(
@@ -4672,17 +4799,22 @@ impl Fx<'_> {
                 "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
             ));
         }
-        if !matches!(t, Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) {
-            return Err(err(line, format!("`{op}=` cannot be used on {t:?}")));
-        }
+        scalar(&t)?;
         let cur = self.emit(Op::Load(p.clone()), line);
         // `#cur` cannot be written in source, so it names the loaded value safely.
         self.bind("#cur", Binding::Value(cur, t.clone()));
+        let lhs = Expr {
+            kind: ExprKind::Var("#cur".into()),
+            line,
+        };
         let (v, _) = self.typed(
-            &bin(Expr {
-                kind: ExprKind::Var("#cur".into()),
-                line,
-            }),
+            &match rhs {
+                Some(r) => Expr {
+                    kind: ExprKind::Bin(op, Box::new(lhs), Box::new(r)),
+                    line,
+                },
+                None => bin(lhs),
+            },
             &t,
         )?;
         self.emit_void(Op::Store(p, v), line);
@@ -5212,6 +5344,46 @@ impl Fx<'_> {
                     }
                     None => None,
                 };
+                let not_assignable = |t: &Ty| -> R<()> {
+                    if holds_view(t) && variants_of(t).is_some() {
+                        return Err(err(
+                            *line,
+                            "v0 does not assign over a value holding a view; bind a new one with `let`",
+                        ));
+                    }
+                    if matches!(t, Ty::Struct(..)) && !is_copy(t) && class_of(t).is_none() {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "cannot assign over this {}: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead",
+                                ty_name(t)
+                            ),
+                        ));
+                    }
+                    Ok(())
+                };
+                // Evaluation order (syntax-v0 section 5, Rust's order): the right side first, then
+                // the place. A call on the right may grow the collection the place points into,
+                // so the place's address must be computed after it.
+                // Candidate C places inside a class object keep v0's order (place first): the
+                // object is held above and never moves, and the store lands in it.
+                let pre = match self.place_ty(place) {
+                    Some(t) if class_of(&t).is_none() && holder.is_none() => {
+                        not_assignable(&t)?;
+                        let v = if matches!(t, Ty::Struct(..)) {
+                            let tmp = self.slot(t.clone(), value.line);
+                            self.move_into(&tmp, value, &t)?;
+                            tmp
+                        } else {
+                            self.typed(value, &t)?.0
+                        };
+                        Some((v, t))
+                    }
+                    _ => {
+                        self.assign_order(place, value)?;
+                        None
+                    }
+                };
                 let (p, t, m) = self.elem_place(place)?;
                 if !m {
                     return Err(err(
@@ -5219,24 +5391,22 @@ impl Fx<'_> {
                         "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
                     ));
                 }
-                if holds_view(&t) && variants_of(&t).is_some() {
-                    return Err(err(
-                        *line,
-                        "v0 does not assign over a value holding a view; bind a new one with `let`",
-                    ));
-                }
-                if let Some(cname) = class_of(&t) {
+                not_assignable(&t)?;
+                if let Some((v, pt)) = pre {
+                    if pt != t {
+                        return Err(err(*line, format!("expected {pt:?}, found {t:?}")));
+                    }
+                    if matches!(t, Ty::Struct(..)) {
+                        let k = self.konst(u32t(), crate::interp::slots(&t) as i128, *line);
+                        self.emit_void(Op::CopyBytes(p, v, k), *line);
+                    } else {
+                        self.emit_void(Op::Store(p, v), *line);
+                    }
+                } else if let Some(cname) = class_of(&t) {
+                    // The new share is taken before the old one is released (`assign_class`).
                     self.assign_class(&p, &cname, value, *line)?;
-                } else if matches!(t, Ty::Struct(..)) && is_copy(&t) {
-                    self.copy_assign(&p, value, &t)?;
                 } else if matches!(t, Ty::Struct(..)) {
-                    return Err(err(
-                        *line,
-                        format!(
-                            "cannot assign over this {}: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead",
-                            ty_name(&t)
-                        ),
-                    ));
+                    self.copy_assign(&p, value, &t)?;
                 } else {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(p, v), *line);
