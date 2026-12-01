@@ -8,6 +8,13 @@
 //! region of the frame (re-executing it reuses the region). Memory layout is
 //! packed: `Ty::size` bytes, struct fields back to back, no padding.
 //!
+//! **Stack.** At start the program raises the soft RLIMIT_STACK to the hard
+//! limit, as the interpreter (the oracle) has no stack limit. The stack can then
+//! grow up to the gap the kernel left below it at exec time. Frames and
+//! argument areas over a page are allocated with stack probes (one touch per
+//! page), so running out of stack always faults on the guard below the stack
+//! (SIGSEGV) instead of reaching past it into other memory.
+//!
 //! **Calls (private convention).** The caller reserves `8 * n` bytes (rounded
 //! up to 16), stores argument `i` at `[rsp + 8i]` and calls; the callee sees it
 //! at `[rbp + 16 + 8i]`. The result comes back in RAX (floats as bits). No
@@ -452,6 +459,37 @@ impl<'m> Cg<'m> {
             imm,
         })
     }
+    /// `sub rsp, n` with stack probes: past one page it moves down a page at
+    /// a time and touches each page, then the last one (clobbers RCX). An
+    /// unprobed big frame could step over the guard gap below the stack into
+    /// another mapping; probed, an overflow always faults on the guard.
+    fn sub_rsp(&mut self, n: i32) -> R<()> {
+        const PAGE: i32 = 4096;
+        if n <= PAGE {
+            return self.alu_imm(AluOp::Sub, RSP, n);
+        }
+        let probe = |cg: &mut Self| {
+            cg.e(Inst::AluImm {
+                op: AluOp::Or,
+                w: B64,
+                dst: Rm::Mem(Mem::at(RSP, 0)),
+                imm: 0,
+            })
+        };
+        let top = self.a.label();
+        self.imm(RCX, (n / PAGE).into())?;
+        self.bind(top)?;
+        self.alu_imm(AluOp::Sub, RSP, PAGE)?;
+        probe(self)?;
+        self.alu_imm(AluOp::Sub, RCX, 1)?;
+        self.jcc(Cc::Ne, top)?;
+        if n % PAGE != 0 {
+            self.alu_imm(AluOp::Sub, RSP, n % PAGE)?;
+            probe(self)?;
+        }
+        Ok(())
+    }
+
     fn exit(&mut self, code: i32) -> R<()> {
         self.e(Inst::MovImm {
             w: B32,
@@ -583,7 +621,8 @@ impl<'m> Cg<'m> {
         Ok(data)
     }
 
-    /// `_start`: record argc - 1 and &argv[1], call the entry function, exit(0).
+    /// `_start`: record argc - 1 and &argv[1], raise the soft stack limit,
+    /// call the entry function, exit(0).
     fn start(&mut self, entry: Label) -> R<()> {
         self.ld(RAX, Mem::at(RSP, 0))?;
         self.alu_imm(AluOp::Sub, RAX, 1)?;
@@ -594,6 +633,19 @@ impl<'m> Cg<'m> {
         })?;
         self.st(abs(D_ARGV), RAX)?;
         self.alu_imm(AluOp::And, RSP, -16)?;
+        // Raise the soft stack limit to the hard one (RLIMIT_STACK = 3): the
+        // kernel checks it whenever the main stack grows, so deep recursion
+        // and big frames are not cut short by the default soft 8 MiB.
+        self.alu_imm(AluOp::Sub, RSP, 16)?;
+        self.imm(RDI, 3)?;
+        self.mov(RSI, RSP)?;
+        self.sys(97)?; // getrlimit
+        self.ld(RAX, Mem::at(RSP, 8))?;
+        self.st(Mem::at(RSP, 0), RAX)?;
+        self.imm(RDI, 3)?;
+        self.mov(RSI, RSP)?;
+        self.sys(160)?; // setrlimit; a refusal keeps the old limit
+        self.alu_imm(AluOp::Add, RSP, 16)?;
         if let Some(&l) = self.rt.get("clock.raw") {
             self.call(l)?;
             self.st(abs(D_T0), RAX)?;
@@ -1822,7 +1874,7 @@ impl<'m> Cg<'m> {
         self.bind(self.fns[&f.name])?;
         self.e(Inst::Push(RBP))?;
         self.mov(RBP, RSP)?;
-        self.alu_imm(AluOp::Sub, RSP, size)?;
+        self.sub_rsp(size)?;
         for (bi, b) in f.blocks.iter().enumerate() {
             self.bind(labels[b.label.as_str()])?;
             for (ii, i) in b.insts.iter().enumerate() {
@@ -2124,7 +2176,7 @@ impl<'m> Cg<'m> {
     fn call_with(&mut self, fr: &Frame, args: &[String], l: Label) -> R<()> {
         let space = (8 * args.len() as i32 + 15) / 16 * 16;
         if space > 0 {
-            self.alu_imm(AluOp::Sub, RSP, space)?;
+            self.sub_rsp(space)?;
         }
         for (i, a) in args.iter().enumerate() {
             self.ld(RAX, fr.at(a)?)?;
