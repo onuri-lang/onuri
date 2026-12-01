@@ -6,7 +6,8 @@ onuri.ir 0
 ;
 ; Each line from a connection is echoed through its first `\n`, then the connection is
 ; closed; a connection that has no line TIMEOUT ms after accept, or at shutdown, is closed
-; with nothing sent. Task state lives in tables indexed by handle; deadlines go into a ring
+; with nothing sent (the deadline is exclusive: a line completing at the deadline instant is
+; cancelled). Task state lives in tables indexed by handle; deadlines go into a ring
 ; in accept order, which is sorted because every deadline is accept + TIMEOUT. Entries of
 ; tasks that already ended are told apart by a generation per handle.
 ;
@@ -296,6 +297,10 @@ fn @main() -> unit {
     br ^waitfor(%d)
 ^waitfor(%until: u64):
     %n = call_extern @net_wait(%r0, %k64, %until)
+    ; Tie rule: deadlines expire before reads, so a line that completes at its deadline
+    ; instant is cancelled, not echoed.
+    %woke = call_extern @clock_now_ms()
+    call @expire(%woke)
     br ^ev(%z)
 ^ev(%i: u32):
     %more = lt %i, %n

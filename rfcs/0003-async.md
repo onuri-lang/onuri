@@ -228,9 +228,9 @@ Today `host.net` has no time, no "would block" and no cancellation. L2 needs:
 | Extern | Meaning | Native mapping |
 |---|---|---|
 | `@clock_now_ms() -> u64` | Virtual monotonic clock, in ms. It starts at 0 and moves only inside `@net_wait`. | `clock_gettime(CLOCK_MONOTONIC)` |
-| `@net_wait(ptr<i32> ready, u32 cap, u64 until_ms) -> u32` | Moves the clock to the earliest of `until_ms` and the next host event. Writes up to `cap` ids that are ready (readable, `-1` for "accept pending", or `-2` for "shutdown requested") and returns their count, which is 0 when `until_ms` was reached. This is the executor's only blocking call. | `epoll_wait` with a timeout |
+| `@net_wait(ptr<i32> ready, u32 cap, u64 until_ms) -> u32` | Moves the clock to the earliest of `until_ms` and the next host event. Writes up to `cap` ids that are ready (readable, `-1` for "accept pending", or `-2` for "shutdown requested") and returns their count, which is 0 when `until_ms` was reached. `-1` is edge-triggered: **on `-1`, accept until `net_accept` returns -1** (see "Implementation decisions" below). This is the executor's only blocking call. | `epoll_wait` with a timeout |
 | `@net_accept() -> i32` | Changed: `-1` means no connection pending now, `-2` means no more connections ever (always so after shutdown). | `accept4(..., SOCK_NONBLOCK)` |
-| `@net_try_recv(i32, ptr<u8>, u32 cap) -> i32` | `n > 0` bytes, `0` at end of stream, `-1` would block | `recv` with `EAGAIN` |
+| `@net_try_recv(i32, ptr<u8>, u32 cap) -> i32` | `n > 0` bytes, `0` at end of stream, `-1` would block. `cap` 0 is a protocol error | `recv` with `EAGAIN` |
 | `@net_send(i32, ptr<u8>, u32 len) -> u32` | Bytes sent. In L2 it always sends all of them. | `send` |
 | `@net_close(i32)` | Unchanged. A second close, or any use after close, is a protocol error. | `close` |
 
@@ -241,6 +241,12 @@ The host also has to provide:
 - **No cancellation extern.** Cancellation is program-side (decision 4). The host only observes its effect, the close and its time. A host-side "peer reset" is not part of L2.
 
 Existing L1 programs keep working: `net_recv` stays, as a blocking read that never sees the clock.
+
+**Implementation decisions** (ADR-0005 rule for open items: settled in the implementing PR, server lane, PR #60):
+- **Accept readiness is edge-triggered.** `-1` is reported once per batch of new connections. The program must accept until `net_accept` returns -1. A level-triggered `-1` would wake a program at its task limit again and again; in the interpreter that freezes the virtual clock. The native runtime keeps the backlog pending after EMFILE/ENFILE/ENOMEM/ENOBUFS (it reports `-1` again within 10 ms until accept drains the backlog), so no connection is stranded. `-2` and readable ids stay level-triggered.
+- **Tie rule.** The deadline is exclusive: a line that completes at the instant of its deadline, or of shutdown, is cancelled, not echoed. A loop expires deadlines before it reads.
+- **`net_send`** returns `len` natively too: on a full socket buffer the runtime waits for writability and goes on. A smaller count means the peer is gone and must be handled as a failed send.
+- **`net_close` with unread input** sends RST natively (the kernel does so), so that peer sees a reset rather than end of stream. The interpreter records only the close.
 
 ### Embedded L2-async and Android L2 (round 1 requirements)
 

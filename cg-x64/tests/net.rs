@@ -160,6 +160,23 @@ fn poll(maxfd: u32, cap: u32, timeout: u64) -> Module {
     parse(&src).unwrap()
 }
 
+/// Waits for the server to exit; a hung event loop fails the test instead of hanging it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn wait_timeout(child: &mut std::process::Child, secs: u64) -> std::process::ExitStatus {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            return st;
+        }
+        if std::time::Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the server did not exit within {secs} s (a hung event loop?)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn l2_poll_lowers() {
     let elf = lower(&poll(64, 64, 400)).unwrap();
@@ -210,7 +227,7 @@ fn native_server_l2_poll_matches_interpreter() {
 
     let mut vm = Machine::new(&m, AsyncNetHost::new(sc.clone())).unwrap();
     vm.run_entry().unwrap();
-    vm.host.check().unwrap();
+    vm.host.check_criteria_1_to_4(0..=usize::MAX).unwrap();
     let interp: Vec<Vec<u8>> = vm.host.trace.iter().map(|t| t.sent.clone()).collect();
 
     let path = std::env::temp_dir().join(format!("cg-x64-server-l2-{}", std::process::id()));
@@ -286,7 +303,7 @@ fn native_server_l2_poll_matches_interpreter() {
         .unwrap();
     assert!(st.success());
     let results: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
-    let status = server.wait().unwrap();
+    let status = wait_timeout(&mut server, 20);
     let mut err = String::new();
     server
         .stderr
@@ -394,7 +411,7 @@ fn @main() -> unit {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(conn.is_some(), "server never listened");
-    let status = server.wait().unwrap();
+    let status = wait_timeout(&mut server, 20);
     let mut err = String::new();
     server
         .stderr

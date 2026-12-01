@@ -388,8 +388,9 @@ impl Scenario {
     }
 
     /// For connection `i` accepted at `accept_ms`: `Some((line, t))` when its line (through the
-    /// first `\n`) is complete at `t`, before both its deadline and shutdown, so it must be
-    /// echoed; `None` when it must be closed with no bytes at `close_at(accept_ms)`.
+    /// first `\n`) is complete at `t`, strictly before both its deadline and shutdown, so it
+    /// must be echoed (tie rule: a line that completes at the deadline or shutdown instant is
+    /// cancelled, because a program expires deadlines before it reads); `None` when it must be closed with no bytes at `close_at(accept_ms)`.
     pub fn echo(&self, i: usize, accept_ms: u64) -> Option<(Vec<u8>, u64)> {
         let mut line = Vec::new();
         for (t, bytes) in &self.conns[i].chunks {
@@ -441,7 +442,8 @@ struct OpenConn {
 ///   `-1` was last reported: accept until `-1`), readable handles ascending (level-triggered); returns their count (0: `until_ms` reached).
 /// - `@net_accept() -> i32`: a handle (lowest free number, like an fd), `-1` when none is
 ///   pending now, `-2` when none ever will be (always so from shutdown on)
-/// - `@net_try_recv(i32, ptr<u8>, u32 cap) -> i32`: bytes taken, or `-1` (would block)
+/// - `@net_try_recv(i32, ptr<u8>, u32 cap) -> i32`: bytes taken, or `-1` (would block); `cap`
+///   must be > 0
 /// - `@net_send(i32, ptr<u8>, u32 len) -> u32`: always sends all `len` bytes
 /// - `@net_close(i32)`, `@net_emit(i32, u32 kind, u32 value)` (counters use conn `-1`)
 ///
@@ -451,6 +453,13 @@ pub struct AsyncNetHost {
     pub now_ms: u64,
     pub trace: Vec<ConnTrace>,
     pub log: Vec<NetEvent>,
+    /// Most handles open at once, as the host saw it (criterion 4).
+    pub peak_open: usize,
+    /// `net_wait` calls allowed in a row while the clock does not move. A correct loop takes
+    /// an event on every such call; one that keeps waiting after shutdown (`-2` stays ready)
+    /// would spin forever, so it fails here instead.
+    pub stall_limit: u32,
+    stalls: u32,
     /// Connections accepted, connections that have arrived, and arrived when `-1` was last
     /// reported.
     next: usize,
@@ -472,6 +481,9 @@ impl AsyncNetHost {
             sc,
             now_ms: 0,
             log: Vec::new(),
+            peak_open: 0,
+            stall_limit: 100_000,
+            stalls: 0,
             next: 0,
             arrived: 0,
             reported: 0,
@@ -554,11 +566,26 @@ impl AsyncNetHost {
         self.open.len()
     }
 
-    /// Server L2 pass criteria 1-3 (RFC-0003 section 6) on the trace, exactly: every
-    /// connection was accepted at its arrival and closed once; it received its line if the line
-    /// was complete before its deadline and shutdown, and otherwise no bytes and a close at
-    /// exactly min(accept + timeout, shutdown); no handle is left open.
-    pub fn check(&self) -> Result<(), String> {
+    /// Server L2 pass criteria 1-4 (RFC-0003 section 6) from what the host saw, exactly:
+    /// every connection was accepted at its arrival and closed once; it received its line if
+    /// the line was complete strictly before its deadline and shutdown (a line completing at
+    /// the deadline instant is cancelled), and otherwise no bytes and a close at exactly
+    /// min(accept + timeout, shutdown); no handle is left open; and the peak of open handles,
+    /// measured by the host, is in `peak` (full scale: 9,000..=10,000).
+    ///
+    /// Not the whole L2 gate. TODO(async frontend PR): criterion 5 (stale wakes: wakers are
+    /// program values the host cannot see), bytes per suspended task, 0 tasks live at the end
+    /// and OS threads used are reported by the program and must be checked there.
+    pub fn check_criteria_1_to_4(
+        &self,
+        peak: std::ops::RangeInclusive<usize>,
+    ) -> Result<(), String> {
+        if !peak.contains(&self.peak_open) {
+            return Err(format!(
+                "criterion 4: peak of open handles {} is outside {peak:?}",
+                self.peak_open
+            ));
+        }
         if !self.open.is_empty() {
             return Err(format!("{} handle(s) left open", self.open.len()));
         }
@@ -645,10 +672,23 @@ impl Host for AsyncNetHost {
                     return Err("net_wait with cap 0".into());
                 }
                 self.advance();
+                let before = self.now_ms;
                 if self.ready().is_empty() && until > self.now_ms {
                     // Shutdown is always a next event, so this never waits forever.
                     self.now_ms = self.next_event().min(until);
                     self.advance();
+                }
+                self.stalls = if self.now_ms == before {
+                    self.stalls + 1
+                } else {
+                    0
+                };
+                if self.stalls > self.stall_limit {
+                    return Err(format!(
+                        "net_wait called {} times at {} ms without the clock moving: the program \
+                         is not taking its events (after shutdown, cancel every task and return)",
+                        self.stalls, self.now_ms
+                    ));
                 }
                 let ready = self.ready();
                 if ready.contains(&-1) {
@@ -692,12 +732,16 @@ impl Host for AsyncNetHost {
                     },
                 );
                 self.trace[idx].accept_ms = Some(self.now_ms);
+                self.peak_open = self.peak_open.max(self.open.len());
                 self.advance();
                 ok(i32v(h))
             }
             ("net_try_recv", [c, buf, cap]) => {
                 byte_ptr(buf, &u8t, name)?;
                 let cap = typed(cap, false, 32, name)? as usize;
+                if cap == 0 {
+                    return Err("net_try_recv with cap 0 (0 would read as end of stream)".into());
+                }
                 let (h, conn) = self.conn(c, name)?;
                 if conn.taken == conn.arrived {
                     return ok(i32v(-1));

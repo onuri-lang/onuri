@@ -2,7 +2,7 @@
 //! loop litmus/server/l2-poll.oir on the server L2 scenario: exact virtual-clock timing,
 //! two waves, slot reuse, shutdown, and protocol errors.
 
-use onuri_interp::host::{AsyncNetHost, NetEvent, Scenario};
+use onuri_interp::host::{AsyncNetHost, ConnScript, NetEvent, Scenario};
 use onuri_interp::interp::Machine;
 use onuri_interp::ir::Module;
 use onuri_interp::parse::parse;
@@ -23,6 +23,11 @@ fn run(m: &Module, sc: Scenario) -> AsyncNetHost {
     vm.host
 }
 
+/// Criteria 1-3, with no bound on the peak (criterion 4 is a full-scale bound).
+fn check(h: &AsyncNetHost) -> Result<(), String> {
+    h.check_criteria_1_to_4(0..=usize::MAX)
+}
+
 fn peak(h: &AsyncNetHost) -> u32 {
     match h.log.as_slice() {
         [
@@ -40,7 +45,9 @@ fn peak(h: &AsyncNetHost) -> u32 {
 fn small_l2_scenario_has_exact_timing() {
     let sc = Scenario::l2(7, 50, 1);
     let h = run(&poll(128, 100, 2000), sc);
-    h.check().unwrap();
+    // The host's own count of open handles agrees with the program's task count.
+    h.check_criteria_1_to_4(peak(&h) as usize..=peak(&h) as usize)
+        .unwrap();
     assert_eq!(h.now_ms, 4000, "the program ends at shutdown");
     assert_eq!(h.open_handles(), 0);
     let echoed = (0..100).filter(|&i| !h.trace[i].sent.is_empty()).count();
@@ -61,7 +68,7 @@ fn handles_are_reused_by_the_second_wave() {
     // 40 connections through a 24-entry handle table: the program's `bounds.check` traps
     // unless the second wave gets the first wave's handles back (lowest free first).
     let h = run(&poll(24, 24, 2000), Scenario::l2(3, 20, 1));
-    h.check().unwrap();
+    check(&h).unwrap();
 }
 
 #[test]
@@ -88,7 +95,7 @@ fn a_full_task_table_delays_accepts_without_spinning() {
         );
     }
     assert!(
-        h.check().is_err(),
+        check(&h).is_err(),
         "late accepts break the arrival-time accept of criterion 2"
     );
 }
@@ -96,7 +103,7 @@ fn a_full_task_table_delays_accepts_without_spinning() {
 #[test]
 fn a_2001_ms_deadline_fails_criterion_2() {
     let h = run(&poll(128, 100, 2001), Scenario::l2(7, 50, 1));
-    let e = h.check().unwrap_err();
+    let e = check(&h).unwrap_err();
     assert!(e.contains("must be closed at"), "{e}");
 }
 
@@ -106,7 +113,7 @@ fn scaled_scenario_keeps_the_ratios() {
     assert_eq!((sc.timeout_ms, sc.shutdown_ms), (200, 400));
     assert_eq!(sc.conns[20].arrive_ms, 260);
     let h = run(&poll(64, 40, sc.timeout_ms), sc);
-    h.check().unwrap();
+    check(&h).unwrap();
     assert_eq!(h.now_ms, 400);
 }
 
@@ -115,10 +122,57 @@ fn scaled_scenario_keeps_the_ratios() {
 #[ignore = "full scale; run with --release -- --ignored"]
 fn full_l2_scenario() {
     let h = run(&poll(10240, 10000, 2000), Scenario::l2(1, 10000, 1));
-    h.check().unwrap();
+    h.check_criteria_1_to_4(9000..=10000).unwrap();
     let p = peak(&h);
     assert!((9000..=10000).contains(&p), "peak {p}");
     eprintln!("peak live tasks {p}, final virtual time {} ms", h.now_ms);
+}
+
+#[test]
+fn criterion_4_uses_the_host_peak() {
+    let h = run(&poll(128, 100, 2000), Scenario::l2(7, 50, 1));
+    let e = h.check_criteria_1_to_4(9000..=10000).unwrap_err();
+    assert!(e.contains("criterion 4"), "{e}");
+}
+
+#[test]
+fn a_line_completing_at_the_deadline_is_cancelled() {
+    // Tie rule: the deadline is exclusive. The loop expires deadlines before it reads, and
+    // the check expects the same.
+    let sc = Scenario {
+        conns: vec![ConnScript {
+            arrive_ms: 0,
+            chunks: vec![(2000, b"hi\n".to_vec())],
+        }],
+        shutdown_ms: 4000,
+        timeout_ms: 2000,
+    };
+    let h = run(&poll(16, 16, 2000), sc);
+    check(&h).unwrap();
+    assert!(h.trace[0].sent.is_empty());
+    assert_eq!(h.trace[0].close_ms, Some(2000));
+}
+
+#[test]
+fn a_loop_that_keeps_waiting_after_shutdown_fails_instead_of_hanging() {
+    let src = format!(
+        "{EXTERNS}
+entry
+fn @main() -> unit {{
+^entry:
+    %z = const u32 0
+    %four = const u32 4
+    %never = const u64 18446744073709551615
+    %rs = global.addr @ready
+    %r = elem.addr %rs, %z
+    br ^loop
+^loop:
+    %n = call_extern @net_wait(%r, %four, %never)
+    br ^loop
+}}"
+    );
+    let e = run_err(&src);
+    assert!(e.contains("without the clock moving"), "{e}");
 }
 
 // --- Protocol and signature errors ---
@@ -227,6 +281,14 @@ fn wrong_signatures_are_rejected() {
         let e = run_err(&src);
         assert!(e.contains(want), "{decl}: {e}");
     }
+}
+
+#[test]
+fn net_try_recv_needs_room_for_one_byte() {
+    let e = run_err(&after_close(
+        "    %t = call_extern @net_try_recv(%c, %b, %z)",
+    ));
+    assert!(e.contains("net_try_recv with cap 0"), "{e}");
 }
 
 #[test]

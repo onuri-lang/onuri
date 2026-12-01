@@ -58,12 +58,21 @@
 //!   none if over `i32::MAX`), retried on EINTR; writes each event's id.
 //! - `@net_accept() -> i32`: `accept4(..., SOCK_NONBLOCK)` and adds the
 //!   connection to the epoll set (EPOLLIN, level-triggered, id = fd). -1 when
-//!   none is pending (EAGAIN, or out of fds), -2 after a shutdown event or
+//!   none is pending now (EAGAIN, or out of fds), -2 after a shutdown event or
 //!   when the listener is unusable.
 //! - `@net_try_recv(c, buf, cap) -> i32`: one `read`; EAGAIN is -1, a reset
 //!   is end of stream (0).
-//! - `@net_send(c, buf, len) -> u32`: `write` until all is sent or an error.
+//! - `@net_try_recv` with `cap` 0 is a protocol error (0 means end of stream).
+//! - `@net_send(c, buf, len) -> u32`: `write` until all is sent; on EAGAIN it
+//!   polls for writability and goes on, so it returns `len` as on the
+//!   interpreter. A smaller count means the peer is gone (EPIPE, a reset); the
+//!   program must treat it as a failed send.
 //! - `@net_close(c)`: a plain `close` (a stalled peer must not hold the loop).
+//!   Input the program has not read makes the kernel send RST instead of FIN,
+//!   so such a peer sees a reset rather than end of stream.
+//! - Accept starved of fds or memory (EMFILE, ENFILE, ENOMEM, ENOBUFS) returns
+//!   -1 and marks the backlog pending: until an accept drains it (EAGAIN),
+//!   `net_wait` sleeps at most 10 ms and reports -1 again.
 //! - EBADF in `net_try_recv`, `net_send` or `net_close` (a handle that is not
 //!   open) and a failing `epoll_wait` (`cap` 0) are protocol errors: a
 //!   `trap: host.net protocol error ...` line on stderr, then the trap.
@@ -107,7 +116,7 @@ const R10: Reg = Reg::R10;
 
 /// Data segment: input count, pointer to argv[1], heap bump pointer, end of
 /// the bump chunk, free-list head, listening socket, epoll fd, shutdown flag,
-/// clock origin, signalfd, the two constant parts of a `net_emit` message,
+/// clock origin, signalfd, accept-retry flag, the two constant parts of a `net_emit` message,
 /// the trap messages, then the IR globals.
 const D_LEN: i32 = DATA_VADDR as i32;
 const D_ARGV: i32 = D_LEN + 8;
@@ -119,7 +128,8 @@ const D_EPOLL: i32 = D_LEN + 48;
 const D_SHUT: i32 = D_LEN + 56;
 const D_T0: i32 = D_LEN + 64;
 const D_SIGFD: i32 = D_LEN + 72;
-const D_PRE: i32 = D_LEN + 80;
+const D_PEND: i32 = D_LEN + 80;
+const D_PRE: i32 = D_LEN + 88;
 const D_MID: i32 = D_PRE + EMIT_PRE.len() as i32;
 const D_OOM: i32 = D_MID + EMIT_MID.len() as i32;
 const D_BAD_FREE: i32 = D_OOM + OOM.len() as i32;
@@ -1300,6 +1310,20 @@ impl<'m> Cg<'m> {
             self.bind(forever)?;
             self.imm(R10, -1)?;
             self.bind(wait)?;
+            // While accept is starved of fds (D_PEND), wake within 10 ms and report
+            // -1 again, so the backlog is retried instead of stranded.
+            let unstarved = self.a.label();
+            self.e(Inst::AluImm {
+                op: AluOp::Cmp,
+                w: B64,
+                dst: Rm::Mem(abs(D_PEND)),
+                imm: 0,
+            })?;
+            self.jcc(Cc::E, unstarved)?;
+            self.alu_imm(AluOp::Cmp, R10, 10)?;
+            self.jcc(Cc::Be, unstarved)?;
+            self.imm(R10, 10)?;
+            self.bind(unstarved)?;
             // maxevents = min(cap, 64); cap 0 fails with EINVAL.
             self.ld(RDX, arg(1))?;
             self.imm(RAX, 64)?;
@@ -1365,6 +1389,32 @@ impl<'m> Cg<'m> {
             self.alu_imm(AluOp::Add, RCX, 1)?;
             self.jmp(top2)?;
             self.bind(done)?;
+            let out = self.a.label();
+            self.e(Inst::AluImm {
+                op: AluOp::Cmp,
+                w: B64,
+                dst: Rm::Mem(abs(D_PEND)),
+                imm: 0,
+            })?;
+            self.jcc(Cc::E, out)?;
+            self.e(Inst::AluLoad {
+                op: AluOp::Cmp,
+                w: B64,
+                dst: RAX,
+                src: arg(1),
+            })?;
+            self.jcc(Cc::Ae, out)?;
+            self.e(Inst::MovImm {
+                w: B32,
+                dst: Rm::Mem(Mem {
+                    base: Some(RDI),
+                    index: Some((RAX, 4)),
+                    disp: 0,
+                }),
+                imm: -1,
+            })?;
+            self.alu_imm(AluOp::Add, RAX, 1)?;
+            self.bind(out)?;
             epilogue(self)?;
         }
         if let Some(&l) = self.rt.get("net_accept") {
@@ -1391,20 +1441,36 @@ impl<'m> Cg<'m> {
             self.sys(288)?; // accept4(fd, NULL, NULL, SOCK_NONBLOCK)
             self.test(RAX)?;
             self.jcc(Cc::Ns, got)?;
+            let (drained, starved) = (self.a.label(), self.a.label());
             self.alu_imm(AluOp::Cmp, RAX, -11)?;
-            self.jcc(Cc::E, none)?; // EAGAIN: none pending now
+            self.jcc(Cc::E, drained)?; // EAGAIN: none pending now
             // That connection failed (accept(2)): try the next one.
             for errno in [1, 4, 64, 71, 92, 95, 100, 101, 103, 112, 113] {
                 self.alu_imm(AluOp::Cmp, RAX, -errno)?;
                 self.jcc(Cc::E, top)?;
             }
-            // ponytail: out of fds or memory reads as "none now"; the program
-            // retries on its next accept, so it spins until an fd frees.
+            // Out of fds or memory: "none now", but the backlog stays pending
+            // (D_PEND) until accept drains it, since the edge-triggered listener
+            // would not report it again.
             for errno in [12, 23, 24, 105] {
                 self.alu_imm(AluOp::Cmp, RAX, -errno)?;
-                self.jcc(Cc::E, none)?;
+                self.jcc(Cc::E, starved)?;
             }
             self.jmp(never)?; // the listener is unusable
+            self.bind(drained)?;
+            self.e(Inst::MovImm {
+                w: B64,
+                dst: Rm::Mem(abs(D_PEND)),
+                imm: 0,
+            })?;
+            self.jmp(none)?;
+            self.bind(starved)?;
+            self.e(Inst::MovImm {
+                w: B64,
+                dst: Rm::Mem(abs(D_PEND)),
+                imm: 1,
+            })?;
+            self.jmp(none)?;
             self.bind(got)?;
             self.st(Mem::at(RBP, -8), RAX)?;
             self.mov(RDX, RAX)?;
@@ -1425,6 +1491,13 @@ impl<'m> Cg<'m> {
             let (top, done, eof) = (self.a.label(), self.a.label(), self.a.label());
             self.bind(l)?;
             prologue(self, 0)?;
+            self.e(Inst::AluImm {
+                op: AluOp::Cmp,
+                w: B64,
+                dst: Rm::Mem(arg(2)),
+                imm: 0,
+            })?;
+            self.jcc(Cc::E, proto)?; // cap 0 would read as end of stream
             self.bind(top)?;
             self.ld(RDI, arg(0))?;
             self.ld(RSI, arg(1))?;
@@ -1488,8 +1561,30 @@ impl<'m> Cg<'m> {
             self.jcc(Cc::E, top)?;
             self.alu_imm(AluOp::Cmp, RAX, -9)?;
             self.jcc(Cc::E, proto)?; // EBADF: not open
-            // ponytail: EAGAIN (a full socket buffer), EPIPE or a reset return
-            // the count sent so far; L2 lines always fit the buffer.
+            // EAGAIN (a full socket buffer): poll(fd, POLLOUT, 1000 ms) and write
+            // the rest, so the write completes as on the interpreter.
+            // ponytail: this blocks the whole loop while one peer does not read.
+            self.alu_imm(AluOp::Cmp, RAX, -11)?;
+            self.jcc(Cc::Ne, done)?; // EPIPE, a reset: the peer is gone
+            self.ld(RAX, arg(0))?;
+            self.e(Inst::Mov {
+                w: B32,
+                dst: Rm::Mem(Mem::at(RBP, -16)),
+                src: RAX,
+            })?;
+            self.e(Inst::MovImm {
+                w: B32,
+                dst: Rm::Mem(Mem::at(RBP, -12)),
+                imm: 4, // events POLLOUT, revents 0
+            })?;
+            self.e(Inst::Lea {
+                dst: RDI,
+                src: Mem::at(RBP, -16),
+            })?;
+            self.imm(RSI, 1)?;
+            self.imm(RDX, 1000)?;
+            self.sys(7)?; // poll
+            self.jmp(top)?;
             self.bind(done)?;
             self.ld(RAX, Mem::at(RBP, -8))?;
             epilogue(self)?;
