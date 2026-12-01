@@ -1,14 +1,14 @@
 # RFC-0008: Modules and multiple files
 
-- **Status:** Draft
+- **Status:** Proposed: no veto, recommendation F1 + I1 + V1 + U2 + P1 with conditions; awaiting Lumina's decision (round 1 debate, section 10)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory; security (CONSTITUTION 6.6)
-- **Depends on:** RFC-0001 (candidate A by ADR-0003), RFC-0004 (`E::V` paths), RFC-0005 (`panic` per module), RFC-0007 (std-only generics), PR #28 (`#![cap(no_heap)]`)
+- **Depends on:** RFC-0001 (candidate A by ADR-0003), RFC-0004 (`E::V` paths), RFC-0005 (panic strategy, narrowed here to one per image), RFC-0007 (std-only generics), PR #28 (`#![cap(no_heap)]`)
 - **Decides:** how files map to modules, imports and paths, visibility, the compilation unit, name resolution, and the minimum a package needs in stage 1
 
 ## 1. Summary
 
-**One file is one module.** The directory tree under a package root is the module tree, with no declarations needed. Inline `mod m { … }` stays as a child module inside a file. Items are **private to their module by default**; `pub` makes them visible to the whole package. Every path is absolute: it starts at `pkg` (this package), `std`, or a dependency's name. `use` imports a named item or module; there are no globs and no relative paths. Imports between modules form a **DAG** (no cycles), so each module can be checked against its imports' interfaces only. Stage 1 still lowers the whole program to one IR module: modules are erased into mangled names before IR (CONSTITUTION 4.5). A package is a directory with a root file, `std` is implicit, and there is no manifest until a second package exists.
+**One file is one module.** The directory tree under a package root is the module tree, with no declarations needed. Inline `mod m { … }` stays as a child module inside a file. Items are **private to their module by default**; `pub` makes them visible to the whole package. Every path is absolute: it starts at `pkg` (this package), `std`, or a dependency's name. `use` imports a named item or module; there are no globs and no relative paths. Imports between modules form a **DAG** (no cycles), so each module can be checked against its imports' interfaces only. Stage 1 still lowers the whole program to one IR module: modules are erased into mangled names before IR (CONSTITUTION 4.5). An item that a platform must find by name (a JNI or NativeActivity function, a GPU kernel) uses an **export form**, `#[export("sym")]`, which is never mangled and is unique across the program. A package is a directory with a root file, `std` is implicit, and there is no manifest until a second package exists.
 
 ## 2. Motivation
 
@@ -52,9 +52,9 @@ What it needs from modules, in order:
 These follow from section 3. Challenge only with a hard-constraint violation.
 
 1. **No module initialization code.** A module contains only items. Globals keep literal initializers (syntax-v0 §5). *(E1, E5, A6)*
-2. **Modules are erased before IR.** An item lowers to an IR name derived from its module path (for example `@lexer.next`; the exact mangling must fit IR v0's name syntax). IR v0 is unchanged. *(4.5)*
+2. **Modules are erased before IR.** An item lowers to an IR name derived from its module path (for example `@lexer.next`; the exact mangling must fit IR v0's name syntax). An exported item keeps its declared symbol instead (section 9.1). *(4.5)*
 3. **Externs are not namespaced.** `extern fn` names the host or platform symbol, which is global. Two declarations of the same extern anywhere in a program must have identical signatures and capabilities, or it is an error. *(E7, host model, IR v0 §6)*
-4. **Program-wide uniqueness stays where the platform requires it:** exactly one `#[entry]`; one handler per `interrupt(N)` and per `event(name)`.
+4. **Program-wide uniqueness stays where the platform requires it:** exactly one `#[entry]`; one handler per `interrupt(N)` and per `event(name)`; one item per exported symbol (section 9.1).
 5. **Deterministic order.** Modules are lowered in path order and items in declaration order.
 6. **No build-time execution and no network access** during a build.
 
@@ -98,20 +98,20 @@ These follow from section 3. Challenge only with a hard-constraint violation.
 | **U2** | module = unit of checking; imports form a DAG; a module is checked against its imports' **interfaces** only | incremental and parallel by construction; checking order is the import order; a compiler's stages are already a DAG | mutually recursive types must share a module |
 | U3 | whole program = one unit, no interfaces | simplest to build today | does not scale; no incremental story |
 
-**Recommendation: U2 for semantics, U3 for code generation in stage 1.** A module's interface is: its `pub` items' signatures and capabilities, the layout of every type a `pub` item exposes (private fields included, since sizes leak), and its `pub` globals. A change that keeps the interface unchanged rechecks only that module. Code generation stays whole-program into one IR module, which also covers RFC-0007's std-only monomorphized generics. Separate code generation per module waits for a backend that needs it.
+**Recommendation: U2 for semantics, U3 for code generation in stage 1.** A module's interface is: its `pub` items' signatures and capabilities, the layout of every type a `pub` item exposes (private fields included, since sizes leak), and its `pub` globals, plus the round-1 additions in section 9.2. A change that keeps the interface unchanged rechecks only that module. Code generation stays whole-program into one IR module, which also covers RFC-0007's std-only monomorphized generics. Separate code generation per module waits for a backend that needs it.
 
 ## 6. Interaction with existing rules
 
 - **Inline `mod m { … }`** stays: it is a child module of its file (`pkg::file::m`). Single-file programs (litmus, pilot and benchmark tasks) need it. Its names stop being global: outside code writes `m::f` or `use pkg::file::m::f`. Two litmus files use `mod` today; both are candidate-C records (`#![memory(rc)]`), and the migration is mechanical. Candidate C's rule "a module (file) may start with `#![memory(rc)]`" now means exactly that, and inline `mod` keeps working.
-- **`#![cap(no_heap)]` (PR #28)** keeps its meaning: it applies to every `fn` and `extern fn` in its file or inline module, nested inline modules included. It does **not** flow into other files (directory children); each file says its own, so one file is enough to read its rules. Calling an imported function from `no_heap` code checks the callee's capability from its module's interface. The error names the callee's file and the attribute to add, the fix the pilot failures needed (RFC-0001 §10). `#![cap(gpu)]` and `#![panic(..)]` are module attributes under the same rule.
-- **Panic strategy.** RFC-0005 K1 allows `panic=halt|abort` per module. One image may mix them, but a call from a `halt` module into an `abort` module keeps the callee's strategy. *(Open question 3.)*
-- **Domain extensions (CONSTITUTION 4.6).** An extension (queries, circuits, shells) is imported like a module (`use std::ext::sql`) and is active only in the module that imports it. It never applies package-wide, so a file shows every extension it uses. The extension mechanism itself is a later RFC; this RFC only reserves the attachment point and the per-module scope.
+- **`#![cap(no_heap)]` (PR #28)** keeps its meaning: it applies to every `fn` and `extern fn` in its file or inline module, nested inline modules included. It does **not** flow into other files (directory children); each file says its own, so one file is enough to read its rules. Calling an imported function from `no_heap` code checks the callee's capability from its module's interface. The error names the callee's file and the attribute to add, the fix the pilot failures needed (RFC-0001 §10). `#![cap(gpu)]` is a module attribute under the same rule; `#![panic(..)]` is allowed only in the `#[entry]` module (section 9.4).
+- **Panic strategy.** One strategy per image, set by the module that holds `#[entry]` (section 9.4).
+- **Domain extensions (CONSTITUTION 4.6).** An extension (queries, circuits, shells) is imported like a module (`use std::ext::sql`) and is active only in the module that imports it. It never applies package-wide or to modules that import the importing module, so a file shows every extension it uses (S8; negative test in section 11). The extension mechanism itself is a later RFC; this RFC only reserves the attachment point and the per-module scope.
 
 ## 7. Name resolution and uniqueness
 
 - **One namespace per module.** Types, functions, globals and child modules share it. Two items with the same name in one module are an error, and so is an import that collides with a local item. There is no shadowing between items.
 - **Lookup of a bare name:** local bindings, then items of the current module, then `use` imports, then the prelude. A path `a::b::c` resolves `a` the same way, then walks down. `E::V` (RFC-0004) is a path into enum `E`.
-- **Across modules, names repeat freely:** `lexer::next` and `parser::next` coexist. Uniqueness is now per module path, except for section 4 items 3–4.
+- **Across modules, names repeat freely:** `lexer::next` and `parser::next` coexist. Uniqueness is now per module path, except for section 4 items 3–4 and exported symbols (section 9.1).
 - **Structured errors (4.4):** an unresolved name reports the nearest candidates by path, and a private item reports its module and that it needs `pub`.
 
 ## 8. Packages and dependencies
@@ -128,39 +128,113 @@ These follow from section 3. Challenge only with a hard-constraint violation.
 - foreign code enters only through `extern fn` to platform interfaces;
 - the dependency graph between packages is a DAG, like the module graph.
 
-## 9. How this RFC is decided
+## 9. Decisions from round 1
 
-1. A round-1 debate of the core domains on sections 4–8. A veto must name a hard constraint (6.4).
+Every reviewer accepted these conditions (section 10); they are part of the proposal.
+
+### 9.1 Export form
+
+Android (JNI, NativeActivity callbacks, A1) and GPU (kernel entry points) need functions that a platform finds by a fixed symbol name. Mangled module paths cannot serve, so there is one export form:
+
+```
+// pkg::android::glue
+#[export("ANativeActivity_onCreate")]
+pub fn on_create(activity: *u8, state: *u8, size: u32) { … }
+```
+
+- **Not mangled.** The IR name and the object-file symbol are exactly `sym`. It does not depend on the module path: moving the file does not change the symbol.
+- **Unique across the whole program.** Two exports of one symbol, in any modules, are an error naming both files. A symbol may also not be both exported and declared as an `extern fn`, and may not collide with a mangled name.
+- **Checked across modules.** Exports are part of the module interface (section 9.2), so a collision is found when the importing module is checked, not at link time.
+- **Signature.** C-ABI types only (IR scalars and raw pointers). Panics cannot cross it, since nothing unwinds (RFC-0005 K1, A1).
+- **GPU kernels.** A `#![cap(gpu)]` kernel entry uses the same form; its symbol is the name the host passes to the launch API.
+- **Roots.** An exported item is never removed as unused (section 9.5).
+- **IR.** A function attribute `export("sym")` (IR v0 section 5). That is an IR change through the core lane.
+
+The spelling is provisional (`#[export("sym")]` or Rust-style `extern "C" fn`; section 13, item 1). The meaning above is fixed. Android notes that if this form is still missing when C-ABI callbacks arrive, that becomes an A1 veto.
+
+### 9.2 What a module interface records
+
+Section 5.4 lists signatures, capabilities, layouts and `pub` globals. Round 1 adds:
+
+- **Capabilities and address spaces** are part of every `pub` function's interface (E1–E3, G1, G2). A pointer or view parameter carries its address space, and a mismatch across modules is a type error.
+- **Fallibility.** Which `pub` functions return `Result`, so an ignored imported fallible call is `unused_result` (S4, RFC-0005 4.4).
+- **Exports** (section 9.1).
+- **Generics are checked after instantiation.** A standard-library generic (RFC-0007 G-b) is checked for capabilities once per instantiation, in the module that instantiates it, so `Vec<T>` used from `no_heap` code is rejected there with the caller's file named.
+- **Capability errors across modules.** A call from `gpu` code into an imported non-`gpu` function gets the same error as `no_heap`: it names the callee's file and the attribute to add. Indirect allocation through a chain of modules (A→B→C) is reported with the whole chain, like the IR checker's `via` list.
+
+Capabilities stay per file (section 6); there is no package-level `no_heap`.
+
+### 9.3 `pub global var`
+
+- **E8.** A `global var` that an interrupt handler touches needs `critical` in every module that accesses it, not only its own. Code generation is whole-program (U3), so the IR E8 check (IR v0 section 6) already sees every access; this RFC only requires that the frontend error names the accessing file.
+- **S1.** Mutable shared state must not leak silently across modules. Two options remain (section 13, item 2): forbid `pub global var` (only `Atomic` and immutable `pub global` may be `pub`), or record in the interface which contexts touch each `pub` global. **Recommended: forbid**, since it needs no new interface data and a module can still offer `pub fn` accessors.
+
+### 9.4 Panic strategy
+
+One panic strategy per image. Only the module that holds `#[entry]` may carry `#![panic(halt|abort)]`; the attribute anywhere else is an error. This narrows RFC-0005 K1 ("per module"): a callee can no longer behave differently from its caller, and the message-free `panic=halt` mode (RFC-0005 4.8) applies to the whole image. On bare metal, `abort` is either an error or a synonym for `halt` (section 13, item 3).
+
+### 9.5 Image size
+
+- **Unused items are removed, guaranteed.** Every item not reachable from `#[entry]`, a handler or an export is absent from the image. A conformance test checks that embedded L1 stays at or under 4 KiB.
+- **The standard library is split into modules** (`std::net`, `std::text`, `std::collections`, the grapheme tables) and only the modules a program uses are compiled. A litmus program that uses none of them checks this.
+
+## 10. Debate record (round 1, 2026-12-01)
+
+Paper reviews only: the v0 frontend has no multi-file modules yet, so no litmus program ran.
+
+| Domain | Verdict | Recommendation | Main conditions |
+|---|---|---|---|
+| Server | no veto | agrees (F1, I1, V1, U2, P1) | S4: interface records fallible functions, negative test across modules; S1: no `pub global var`, or contexts recorded in the interface; S8: extensions per module; std split into modules, only used ones compiled |
+| Embedded | no veto | agrees | capabilities in the interface; std generics checked after instantiation; A→B→C allocation test; one panic strategy per image set by `#[entry]`; E8 for `pub global var` across modules; guaranteed dead-item removal (L1 ≤ 4 KiB); capabilities per file |
+| Android | no veto | agrees | unmangled export form, unique program-wide, independent of the module path, checked across modules; its absence when C-ABI callbacks arrive becomes an A1 veto |
+| AI/GPU | no veto | agrees | address spaces in interface signatures (G2); unmangled kernel entry points (the same export rule); `gpu` → non-`gpu` import error like `no_heap` |
+
+**Moderator summary.** No domain vetoes and all four accept the recommendation. The one condition two domains share is the export form: Android and GPU both need symbols that skip mangling, and it is now section 9.1. The other conditions add data to the module interface or tests to section 11 without contradicting each other; they are sections 9.2–9.5. Server's three open-question answers (one panic strategy per image, tests may reach private items, in-memory interfaces) match embedded's conditions where they overlap. What is left for Lumina is spelling and policy, none of which blocks accepting F1 + I1 + V1 + U2 + P1.
+
+## 11. How this RFC is decided
+
+1. A round-1 debate of the core domains on sections 4–8 (done; section 10). A veto must name a hard constraint (6.4).
 2. Litmus before acceptance: the compiler layout of section 2, cut down to `main.onu`, `lexer.onu` and a `no_heap` module, runs on the interpreter with the same trace as the same program flattened into one file, plus negative tests:
    - an import cycle;
    - a private item used from another module;
    - an item-name collision;
    - an extern declared twice with different signatures;
-   - a `no_heap` call into a module without `no_heap`.
+   - a `no_heap` call into a module without `no_heap`, and indirect allocation through A→B→C;
+   - a `gpu` call into an imported non-`gpu` function;
+   - an address-space mismatch across a module boundary;
+   - an ignored imported fallible call (S4);
+   - two exports of one symbol in different modules;
+   - an extension used in a module that does not import it;
+   - `#![panic(..)]` outside the `#[entry]` module;
+   - a handler-shared `global var` accessed outside `critical` from another module (E8).
 3. Lumina decides. Implementation follows in the v0 frontend (candidate A only).
 
-## 10. Domain requirements
+## 12. Domain requirements
 
 | Domain | Needs from modules |
 |---|---|
-| Embedded (veto) | §4.1 no initializers; dead-item elimination for the 4 KiB L1; per-file `no_heap`; handler uniqueness per image |
-| Server (veto) | incremental checking (U2); std split into modules (net, text, collections) that are compiled only when used |
-| Android, AI/GPU (veto when reopened) | A6 no runtime init; host and `#![cap(gpu)]` kernel code in separate modules of one package |
+| Embedded (veto) | §4.1 no initializers; guaranteed dead-item elimination for the 4 KiB L1; per-file `no_heap`; handler uniqueness per image; one panic strategy per image; E8 across modules |
+| Server (veto) | incremental checking (U2); std split into modules (net, text, collections) that are compiled only when used; S4 across modules; no silent shared `pub global var` (S1); extensions per module (S8) |
+| Android (veto) | A6 no runtime init; unmangled exports for JNI and NativeActivity (A1) |
+| AI/GPU (veto) | host and `#![cap(gpu)]` kernel code in separate modules of one package; unmangled kernel entry points; address spaces in interfaces (G2) |
 | Network (advisory) | none beyond server's |
 | Security (6.6) | no build-time code execution; dependencies by local path only |
 
-## 11. Open questions
+## 13. Open for decision
 
-1. **Inline `mod` vs one way (4.3).** Two ways to make a module (file, inline). Keep both, or limit inline `mod` to single-file programs?
-2. **"Third-party libraries" in 2.1.** Does an Onuri source package written by someone else count? This RFC assumes it is allowed when vendored as source and built by the Onuri toolchain. Lumina to confirm.
-3. **Panic strategy per module vs per image** (RFC-0005 K1): must one image use a single strategy?
-4. **Package-level capability.** Should an embedded package declare `no_heap` once, or does each file keep saying it?
-5. **Mangling.** The IR name form for module paths (`@a.b.f`) and whether IR v0's name syntax already admits it.
-6. **Re-exports and V2.** When std grows, does it need `pub use` and `pub(pkg)`?
-7. **Tests.** Where test modules live and how they see private items, deferred until a test RFC.
-8. **Interface files.** Whether U2 interfaces are ever written to disk (separate compilation), or stay in memory.
+1. **Export spelling.** `#[export("sym")]` on a `pub fn`, or Rust-style `extern "C" fn` with `#[no_mangle]`-like naming. The meaning is fixed (section 9.1).
+2. **`pub global var` (S1).** Forbid it (recommended; section 9.3), or record in the interface which contexts touch each `pub` global.
+3. **`abort` on bare metal.** An error, or a synonym for `halt` (section 9.4)?
+4. **Inline `mod` vs one way (4.3).** Two ways to make a module (file, inline). Keep both, or limit inline `mod` to single-file programs?
+5. **"Third-party libraries" in 2.1.** Does an Onuri source package written by someone else count? This RFC assumes it is allowed when vendored as source and built by the Onuri toolchain. Lumina to confirm.
+6. **Mangling.** The IR name form for module paths (`@a.b.f`) and whether IR v0's name syntax already admits it.
+7. **Re-exports and V2.** When std grows, does it need `pub use` and `pub(pkg)`?
+8. **Tests.** Where test modules live and how they see private items. Server: tests may reach private items. Deferred until a test RFC.
+9. **Interface files.** Whether U2 interfaces are ever written to disk (separate compilation). Server: in memory is fine for stage 1.
 
-## 12. References
+Answered in round 1: one panic strategy per image (section 9.4); capabilities stay per file, with no package-level `no_heap` (section 9.2).
+
+## 14. References
 
 - ADR-0004@e1ef940 (core item 5, graduation criterion 3) · RFC-0002@e1ef940 §3 · ADR-0003@e1ef940
 - CONSTITUTION@e1ef940 2.1, 4.3–4.6, 6.4, 6.6 · spec/syntax-v0.md@e1ef940 §3, §6 C · spec/ir-v0.md@e1ef940 §2
