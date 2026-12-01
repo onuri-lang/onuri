@@ -148,8 +148,14 @@ Run 2 (2026-12-01, `pilot/results/2026-12-01-pilot2/`): five tasks where the own
   - A returned views and stored one in a reader.
   - B and C gave back positions.
   - C shared class objects for `budget`.
-- **Rule 2, raw data, runs 1+2 (10 tasks).** B 9/10, A 8/10, C 5/10, Rust 10/10. B leads A by exactly 10 points, which is not "under 10", so on the raw data B wins.
-- **Rule 2 with the capability failures set aside.** A = B = C = 10/10, then rule 3 is a tie, and rule 4 (novelty budget) gives A.
-- **Which reading applies is open.** Section 7 does not say which reading to use. One task is 10 points, so B's lead is one capability slip.
+- **Confound left in.** All 8 failures in both runs are the capability annotation. Run 1 had recommended fixing the task texts that provoke it, and that fix was not applied before run 2.
+- **Rule 1 (vetoes)** has not been run.
+- **Rule 2.**
+  - Raw data, run 2: B 100, A 80, C 60. Run 1: A = B = 80, C 40. Pooled (the record's choice; section 7 describes one pilot): B 9/10, A 8/10, C 5/10, Rust 10/10.
+  - Rule 2 alone would favour B, but B's whole lead is the confound: one capability slip.
+  - With capability failures set aside, A = B = C.
+- **Rule 3** (litmus expressibility) is not measured yet. Step 2 is not done: no C or L2 litmus programs exist.
+- **Rule 4** rests on the author's expectations in section 5.
+- **What the pilot shows.** No ownership failure was observed in 30 first attempts. The pilot does not separate the candidates.
 - **Separate finding.** Every failure (8 of 8) was the capability annotation on extern calls, which is a usability problem of the stage-0 capability feature, not of any ownership candidate.
 

@@ -46,40 +46,47 @@ Yes. The structure requirements were all met.
 
 | Task | A | B | C | Rust |
 |---|---|---|---|---|
-| fields | `field` returns `&[u32]` | `field` gives start/len through `inout` | same as B | returns `&[u32]` |
+| fields | `field` returns `&[u32]` | `field` gives start/len through `inout` (and returns a found flag) | same as B | returns `Option<&[u32]>` |
 | relay | `connect` returns `Conn`; `Session` holds it; `finish(s: Session)` | same, with `sink` | same as B | same with `Drop` |
-| split | one `&mut [u32]` plus offsets | one `inout [u32]` plus offsets | same as B | `split_at_mut`, two slices |
+| split | one `&mut [u32]` plus offsets | one `inout [u32]` plus offsets | same as B (passes `&a[0..n]`) | `split_at_mut`, two slices |
 | budget | `&mut Client`, `&mut u32` budget per call | `inout` per call | `class Budget` shared by three `class Client`s (rc module) | `&mut` per call |
 | cursor | `Reader { data: &[u32], at }`, `next` returns `&[u32]` | `Reader` owns the message, `next` gives start/len | same as B (no classes) | `Reader<'a>`, `next -> &'a [u32]` |
 
 Observations:
-- **split:** every Onuri agent avoided the overlapping-views trap on the first try. The v0 spec states the rule explicitly (PR #23). Rust used `split_at_mut`.
-- **cursor A:** the agent used the field names of the spec's stored-view example (`data`, `at`). The spec's examples steer agents strongly, so every candidate's section needs equally concrete examples (PR #23 added one sentence for B).
-- **budget C:** this is the only task where C's own feature (shared class objects) was used, and it worked on the first try.
-- **cursor C:** the agent did not reach for classes; it used the B idiom.
+- **The spec gives each candidate a near-template for its idiom.** A has a stored-view example (`Scan { data: &[u8], at: u32 }`, renamed from the pilot names in PR #23); the cursor A agent used its field names (`data`, `at`). B has "give back its position and length (for example through `inout` parameters…)", and every B/C `fields` and `cursor` program did exactly that. So "each used its own idiom" says the specs were followed; it is weak evidence about the models themselves.
+- **split:** every Onuri agent avoided passing two views of one array; the v0 spec states that rule explicitly (PR #23). Rust used `split_at_mut`.
+- **C's classes:** they could be used only in `budget`, the one task that allows the heap (an `rc` module cannot contain `no_heap` code), and were used there on the first try. `cursor` C using the B idiom was forced by the rules, not a choice.
 
-## Tokens per attempt
+## Tokens per agent run
 
-| | A | B | C | Rust |
+Total tokens the harness reported for each sub-agent run. They are dominated by the prompt (the Onuri spec is about 5k tokens longer than the Rust notes). A retry is a separate run of the same agent; whether its figure includes the first run's context is not known.
+
+| Task | A | B | C | Rust |
 |---|---|---|---|---|
-| first attempts (5 tasks) | 40.9k–41.8k | 40.2k–41.2k | 40.0k–42.0k | 35.6k–36.1k |
-| retries | 41.5k (split) | – | 41.7k (split), 42.8k (cursor) | – |
-
-These are sub-agent totals and are dominated by the prompt: the Onuri spec is about 5k tokens longer than the Rust notes. The differences between candidates are within 2k.
+| fields | 41,174 | 40,915 | 39,988 | 35,841 |
+| relay | 41,702 | 41,111 | 42,049 | 36,067 |
+| split | 40,880 + retry 41,467 | 40,192 | 41,008 + retry 41,713 | 35,590 |
+| budget | 41,283 | 40,626 | 41,701 | 35,996 |
+| cursor | 41,804 | 41,177 | 41,582 + retry 42,823 | 35,947 |
 
 ## Reading
 
-- **Rule 2 (first-try success), raw data:**
-  - run 2: B 100, A 80, C 60.
-  - runs 1+2 (10 tasks): B 9/10 = 90, A 8/10 = 80, C 5/10 = 50, Rust 10/10.
-  - B leads A by exactly 10 points. RFC section 7 says the higher one wins "unless the gap is under 10 points", so on the raw data **B** wins.
-- **The failures are not ownership failures.** All 8 failures in both runs are the same shared capability mistake. It hit C 5 times, A twice and B once, and it is not part of any candidate's ownership rules. With those set aside, A = B = C = 10/10:
-  - rule 3 (litmus expressibility) is a tie;
-  - rule 4 (novelty budget) then gives **A**.
-  - Section 7 does not say which reading to use. Choosing one is the decision-maker's call.
-- **Sample size:** 10 tasks, one attempt per cell. One failure is 10 points, so the B–A gap is one capability slip.
-- **What run 2 adds:** even on tasks built to separate the models, agents wrote correct ownership code under every candidate on the first try. The v0 frontend limits are written in the spec, and the agents followed them. On this evidence, the ownership model is not what makes agents fail; the capability annotation is.
-- **Separate finding (not RFC-0001):** the `cap(no_heap)` rule on extern calls caused every failure in 38 Onuri attempts (8 of 8). It is a usability problem for the stage-0 capability feature itself. Options include:
-  - making extern declarations inherit the caller's capability by default;
+- **A known confound was left in.** Run 1's record recommended fixing the task texts so that they stop provoking the capability mistake, either by declaring the externs with `#[cap(no_heap)]` or by dropping "do not use the heap". That fix was **not** applied before run 2:
+  - `fields`, `relay`, `split` and `cursor` still say "do not use the heap" and give the externs without the attribute;
+  - `budget`, the only task allowing the heap, had no failures.
+  - All 8 failures in both runs are this artifact. It is a defect of the task texts and of the shared capability rule, not of any ownership candidate.
+- **Rule 1 (vetoes)** has not been run: the core-domain experts have not reviewed the candidates.
+- **Rule 2 (first-try success):**
+  - Run 2 alone: B 100, A 80, C 60.
+  - Run 1 alone: A = B = 80, C 40.
+  - Section 7 describes one 5-task pilot. Pooling the two runs is this record's choice; pooled, B is 9/10, A 8/10, C 5/10, Rust 10/10.
+  - **On the raw data, rule 2 alone would favour B.** But B's whole lead is the confound above: one capability slip, and one task is 20 points per run or 10 pooled.
+  - With the capability failures set aside, A = B = C.
+  - Which reading applies is not settled by section 7.
+- **Rule 3 (litmus expressibility) has not been measured.** Section 7 step 2 (each core expert writes L1 and L2 litmus programs per candidate) is not done: `litmus/` has only L1 programs, mostly A/B, with no C versions and no L2.
+- **Rule 4 (novelty budget)** rests on the author's expectations in section 5 (A 0, B likely 1, C 1–2), which the RFC itself says are "to be confirmed by litmus results".
+- **What the pilot does show.** No ownership failure was observed in 30 first attempts (one model, n = 1 per cell). That held on tasks chosen so the models differ, with specs that give each candidate a near-template for its idiom. The pilot does not separate the candidates; the decision rests on rules 1, 3 and 4, which still need the steps above, or on Lumina's call.
+- **Separate finding (not RFC-0001).** The `cap(no_heap)` rule on extern calls caused every failure (8 of 8) in 38 Onuri attempts. It is a usability problem for the stage-0 capability feature itself. Options:
+  - extern declarations inherit the caller's capability by default;
   - a clearer error ("mark the extern `#[cap(no_heap)]`");
-  - showing the attribute in task texts.
+  - task texts that show the attribute.
