@@ -1,6 +1,6 @@
 //! Simulated hosts (spec/ir-v0.md section 7). Stage 0 has `host.embedded`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::interp::{Ext, Host, Memory, Val};
 
@@ -12,11 +12,20 @@ pub struct MmioEvent {
     pub value: u64,
 }
 
-/// Simulated microcontroller: one periodic timer interrupt and MMIO with an access log.
+/// UART data register: a read takes the next received byte (0 if none), a write transmits.
+pub const UART_DR: u64 = 0x4001_1004;
+
+/// Simulated microcontroller: one periodic timer interrupt, a UART receiver, and MMIO with an
+/// access log.
 ///
-/// Externs: `@timer_start(u32 period_ms, u32 irq) -> unit`, `@wfi() -> unit`.
-/// `wfi` advances the clock to the next tick and runs the timer's handler.
-/// The run halts after `max_ticks` ticks.
+/// Externs: `@timer_start(u32 period_ms, u32 irq) -> unit`, `@uart_start(u32 irq) -> unit`,
+/// `@wfi() -> unit`.
+/// - Timer only: `wfi` advances the clock to the next tick and runs the timer's handler.
+///   The run halts after `max_ticks` ticks.
+/// - After `uart_start`: each byte in `rx` raises one receive interrupt. `wfi` takes up to
+///   `rx_burst` of them back to back. Outside handlers and `critical`, an interrupt is also
+///   taken before a main-context instruction with probability 1/`rx_every` (0: only in `wfi`).
+///   `wfi` halts once `rx` is empty and no interrupt came since the previous `wfi`.
 pub struct EmbeddedHost {
     pub now_ms: u64,
     pub max_ticks: u64,
@@ -24,6 +33,14 @@ pub struct EmbeddedHost {
     pub mmio_log: Vec<MmioEvent>,
     timer: Option<(u64, u32)>,
     regs: HashMap<u64, u64>,
+    pub rx: VecDeque<u8>,
+    pub rx_every: u64,
+    pub rx_burst: usize,
+    /// Receive interrupts taken at a random point (not in `wfi`).
+    pub random_irqs: u64,
+    uart: Option<u32>,
+    irq_since_wfi: bool,
+    rng: u64,
 }
 
 impl EmbeddedHost {
@@ -35,7 +52,34 @@ impl EmbeddedHost {
             mmio_log: Vec::new(),
             timer: None,
             regs: HashMap::new(),
+            rx: VecDeque::new(),
+            rx_every: 0,
+            rx_burst: 1,
+            random_irqs: 0,
+            uart: None,
+            irq_since_wfi: false,
+            rng: 0,
         }
+    }
+
+    /// A UART that will receive `rx`; interrupt timing as described on the type, from `seed`.
+    pub fn uart(rx: Vec<u8>, rx_every: u64, rx_burst: usize, seed: u64) -> Self {
+        EmbeddedHost {
+            rx: rx.into(),
+            rx_every,
+            rx_burst: rx_burst.max(1),
+            rng: seed | 1,
+            ..EmbeddedHost::new(0)
+        }
+    }
+
+    /// Bytes written to the UART data register, in order.
+    pub fn uart_tx(&self) -> Vec<u8> {
+        self.mmio_log
+            .iter()
+            .filter(|e| e.write && e.addr == UART_DR)
+            .map(|e| e.value as u8)
+            .collect()
     }
 }
 
@@ -57,6 +101,23 @@ impl Host for EmbeddedHost {
                 self.timer = Some((period, u(irq)? as u32));
                 Ok(Ext::Ret(Val::Unit))
             }
+            ("uart_start", [irq]) => {
+                self.uart = Some(u(irq)? as u32);
+                Ok(Ext::Ret(Val::Unit))
+            }
+            ("wfi", []) if self.uart.is_some() => {
+                let irq = self.uart.unwrap();
+                let took = std::mem::replace(&mut self.irq_since_wfi, false);
+                if !self.rx.is_empty() {
+                    let n = self.rx_burst.min(self.rx.len());
+                    Ok(Ext::Interrupts(vec![irq; n]))
+                } else if took {
+                    // The main loop may not have seen the last byte yet: let it run once more.
+                    Ok(Ext::Ret(Val::Unit))
+                } else {
+                    Ok(Ext::Halt)
+                }
+            }
             ("wfi", []) => {
                 let Some((period, irq)) = self.timer else {
                     return Ok(Ext::Halt);
@@ -75,8 +136,29 @@ impl Host for EmbeddedHost {
         }
     }
 
+    fn poll_irq(&mut self) -> Option<u32> {
+        let irq = self.uart?;
+        if self.rx.is_empty() || self.rx_every == 0 {
+            return None;
+        }
+        // xorshift64: deterministic for a seed.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        if !self.rng.is_multiple_of(self.rx_every) {
+            return None;
+        }
+        self.random_irqs += 1;
+        self.irq_since_wfi = true;
+        Some(irq)
+    }
+
     fn mmio_read(&mut self, addr: u64, _bits: u8) -> u64 {
-        let v = *self.regs.get(&addr).unwrap_or(&0);
+        let v = if addr == UART_DR && self.uart.is_some() {
+            self.rx.pop_front().map_or(0, u64::from)
+        } else {
+            *self.regs.get(&addr).unwrap_or(&0)
+        };
         self.mmio_log.push(MmioEvent {
             t_ms: self.now_ms,
             write: false,

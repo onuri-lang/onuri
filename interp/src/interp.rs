@@ -49,6 +49,10 @@ pub trait Host {
     fn call(&mut self, name: &str, args: &[Val], mem: &mut Memory) -> Result<Ext, String>;
     fn mmio_read(&mut self, addr: u64, bits: u8) -> u64;
     fn mmio_write(&mut self, addr: u64, value: u64);
+    /// Asked before each main-context instruction outside `critical`: an interrupt to take now.
+    fn poll_irq(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 /// The workgroup an invocation belongs to and its shared memory (one object per `gpu.shared_alloc`).
@@ -210,6 +214,9 @@ pub struct Machine<'m, H: Host> {
     /// Per launch: for each slot updated by an atomic, the first workgroup that did so and
     /// whether any atomic on it used `workgroup` scope (G7).
     atomic_scopes: HashMap<(usize, usize), ([u32; 2], bool)>,
+    /// Handlers running (interrupts are not nested) and open critical sections (interrupts masked).
+    irq_depth: u64,
+    critical: u64,
 }
 
 fn rt(line: usize, msg: impl Into<String>) -> Fault {
@@ -304,14 +311,21 @@ impl<'m, H: Host> Machine<'m, H> {
             depth: 0,
             gpu: None,
             atomic_scopes: HashMap::new(),
+            irq_depth: 0,
+            critical: 0,
         };
         for g in &module.globals {
-            let v = match lit_val(&g.ty, g.init, 0) {
+            // An array global starts with every element set to the literal.
+            let mut elem = &g.ty;
+            while let Ty::Array(e, _) = elem {
+                elem = e;
+            }
+            let v = match lit_val(elem, g.init, 0) {
                 Ok(v) => v,
                 Err(Fault::Err(d)) => return Err(d),
                 Err(Fault::Halt) => unreachable!(),
             };
-            let idx = m.mem.alloc(1, Some(v));
+            let idx = m.mem.alloc(slots(&g.ty), Some(v));
             m.globals.insert(g.name.clone(), idx);
         }
         Ok(m)
@@ -385,6 +399,12 @@ impl<'m, H: Host> Machine<'m, H> {
                         ));
                     }
                     return Ok(Stop::Barrier);
+                }
+                if self.irq_depth == 0
+                    && self.critical == 0
+                    && let Some(irq) = self.host.poll_irq()
+                {
+                    self.interrupt(irq, inst.line)?;
                 }
                 let v = self.step(inst, &fr.env)?;
                 if let Some(d) = &inst.dest {
@@ -526,6 +546,20 @@ impl<'m, H: Host> Machine<'m, H> {
             }
         }
         Ok(())
+    }
+
+    /// Run the handler for `irq` to completion.
+    fn interrupt(&mut self, irq: u32, line: usize) -> Result<(), Fault> {
+        let h = self
+            .module
+            .fns
+            .iter()
+            .find(|f| f.attrs.interrupt == Some(irq))
+            .ok_or_else(|| rt(line, format!("no handler for interrupt {irq}")))?;
+        self.irq_depth += 1;
+        let r = self.call(&h.name, Vec::new(), line);
+        self.irq_depth -= 1;
+        r.map(|_| ())
     }
 
     fn new_obj(&mut self, t: &Ty) -> Val {
@@ -959,7 +993,17 @@ impl<'m, H: Host> Machine<'m, H> {
                     ));
                 }
             },
-            Op::CriticalEnter | Op::CriticalExit => Val::Unit,
+            Op::CriticalEnter => {
+                self.critical += 1;
+                Val::Unit
+            }
+            Op::CriticalExit => {
+                if self.critical == 0 {
+                    return Err(rt(line, "critical.exit without critical.enter"));
+                }
+                self.critical -= 1;
+                Val::Unit
+            }
             Op::Call(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 self.call(f, args, line)?
@@ -967,6 +1011,12 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
+                if name == "wfi" && (self.critical > 0 || self.irq_depth > 0) {
+                    return Err(rt(
+                        line,
+                        "`wfi` inside a critical section or an interrupt handler would deadlock or nest handlers",
+                    ));
+                }
                 match self
                     .host
                     .call(name, &args, &mut self.mem)
@@ -976,15 +1026,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Ext::Halt => return Err(Fault::Halt),
                     Ext::Interrupts(irqs) => {
                         for irq in irqs {
-                            let h = self
-                                .module
-                                .fns
-                                .iter()
-                                .find(|f| f.attrs.interrupt == Some(irq))
-                                .ok_or_else(|| {
-                                    rt(line, format!("no handler for interrupt {irq}"))
-                                })?;
-                            self.call(&h.name, Vec::new(), line)?;
+                            self.interrupt(irq, line)?;
                         }
                         Val::Unit
                     }

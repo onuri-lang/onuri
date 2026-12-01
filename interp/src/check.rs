@@ -127,47 +127,87 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
             if !in_irq && !in_main {
                 continue;
             }
-            for b in &f.blocks {
-                // ponytail: global pointers are tracked only within one function and critical sections only within one block; add dataflow when a litmus needs it.
-                let mut addr: HashMap<&str, &str> = HashMap::new();
-                let mut critical = false;
-                for i in &b.insts {
-                    let ptr = match &i.op {
-                        Op::GlobalAddr(g) => {
-                            if let Some(d) = &i.dest {
-                                addr.insert(d, g);
-                            }
-                            None
+            let depth = match critical_depths(f) {
+                Ok(d) => d,
+                Err(d) => {
+                    errs.push(d);
+                    continue;
+                }
+            };
+            for i in insts(f) {
+                let (Op::GlobalAddr(g), Some(p)) = (&i.op, &i.dest) else {
+                    continue;
+                };
+                let e = touched.entry(g).or_default();
+                e.0 |= in_irq;
+                e.1 |= in_main;
+                // Every value derived from the address (element and field addresses).
+                let mut derived: HashSet<&str> = HashSet::from([p.as_str()]);
+                loop {
+                    let n = derived.len();
+                    for j in insts(f) {
+                        if let (Op::ElemAddr(x, _) | Op::FieldAddr(x, _), Some(d)) =
+                            (&j.op, &j.dest)
+                            && derived.contains(x.as_str())
+                        {
+                            derived.insert(d);
                         }
-                        Op::ElemAddr(p, _) => {
-                            if let (Some(d), Some(g)) = (&i.dest, addr.get(p.as_str()).copied()) {
-                                addr.insert(d, g);
-                            }
-                            None
-                        }
-                        Op::CriticalEnter => {
-                            critical = true;
-                            None
-                        }
-                        Op::CriticalExit => {
-                            critical = false;
-                            None
-                        }
-                        Op::Load(p) | Op::Store(p, _) => Some((p, !critical)),
-                        Op::AtomicLoad(p)
-                        | Op::AtomicStore(p, _)
-                        | Op::AtomicAdd { ptr: p, .. } => Some((p, false)),
+                    }
+                    if derived.len() == n {
+                        break;
+                    }
+                }
+                // A use outside `critical` that is not an atomic access is a plain access.
+                for (b, k, j) in
+                    f.blocks.iter().enumerate().flat_map(|(b, bl)| {
+                        bl.insts.iter().enumerate().map(move |(k, j)| (b, k, j))
+                    })
+                {
+                    let atomic_ptr = match &j.op {
+                        Op::AtomicLoad(x)
+                        | Op::AtomicStore(x, _)
+                        | Op::AtomicAdd { ptr: x, .. } => Some(x.as_str()),
                         _ => None,
                     };
-                    if let Some((p, is_plain)) = ptr
-                        && let Some(g) = addr.get(p.as_str())
-                    {
-                        let e = touched.entry(g).or_default();
-                        e.0 |= in_irq;
-                        e.1 |= in_main;
-                        if is_plain {
-                            plain.push((g, f, i.line));
+                    let uses = operands(&j.op).into_iter().filter(|x| derived.contains(x));
+                    let non_atomic = uses
+                        .enumerate()
+                        .any(|(n, x)| n > 0 || Some(x) != atomic_ptr);
+                    // The address escapes (stored as a value or passed to a call): plain even
+                    // inside `critical`, since it may be used after the section ends.
+                    let escapes = match &j.op {
+                        Op::Store(_, v)
+                        | Op::AtomicStore(_, v)
+                        | Op::AtomicAdd { val: v, .. }
+                        | Op::VolatileStore(_, v) => derived.contains(v.as_str()),
+                        Op::Call(_, a) | Op::CallExtern(_, a) => {
+                            a.iter().any(|x| derived.contains(x.as_str()))
                         }
+                        _ => false,
+                    };
+                    if escapes
+                        || (non_atomic
+                            && !matches!(j.op, Op::ElemAddr(..) | Op::FieldAddr(..))
+                            && depth[b][k] == 0)
+                    {
+                        plain.push((g, f, j.line));
+                    }
+                }
+                // Returning the address or passing it as a block argument loses track of it:
+                // count it as plain.
+                for bl in &f.blocks {
+                    if let Term::Ret(Some(v)) = &bl.term
+                        && derived.contains(v.as_str())
+                    {
+                        plain.push((g, f, bl.term_line));
+                    }
+                    let args: Vec<&String> = match &bl.term {
+                        Term::Br(_, a) => a.iter().collect(),
+                        Term::CondBr(_, (_, a), (_, b)) => a.iter().chain(b).collect(),
+                        _ => Vec::new(),
+                    };
+                    if args.iter().any(|a| derived.contains(a.as_str())) {
+                        plain.push((g, f, bl.term_line));
                     }
                 }
             }
@@ -187,6 +227,110 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         Ok(report)
     } else {
         Err(errs)
+    }
+}
+
+/// Critical-section depth before each instruction, `[block][inst]`, along the control flow.
+/// Paths that join with different depths, and an exit without an enter, are errors.
+fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
+    let mut at_entry: Vec<Option<u32>> = vec![None; f.blocks.len()];
+    let mut out = vec![Vec::new(); f.blocks.len()];
+    let mut work = vec![0];
+    if f.blocks.is_empty() {
+        return Ok(out);
+    }
+    at_entry[0] = Some(0);
+    while let Some(b) = work.pop() {
+        let bl = &f.blocks[b];
+        let mut d = at_entry[b].unwrap();
+        out[b].clear();
+        for i in &bl.insts {
+            out[b].push(d);
+            match i.op {
+                Op::CriticalEnter => d += 1,
+                Op::CriticalExit if d == 0 => {
+                    return Err(Diag::new(
+                        "verify",
+                        i.line,
+                        "critical.exit without critical.enter",
+                    )
+                    .with("fn", f.name.clone()));
+                }
+                Op::CriticalExit => d -= 1,
+                _ => {}
+            }
+        }
+        let targets: Vec<&String> = match &bl.term {
+            Term::Br(l, _) => vec![l],
+            Term::CondBr(_, (a, _), (b, _)) => vec![a, b],
+            _ => Vec::new(),
+        };
+        for l in targets {
+            let Some(t) = f.blocks.iter().position(|x| &x.label == l) else {
+                continue;
+            };
+            match at_entry[t] {
+                None => {
+                    at_entry[t] = Some(d);
+                    work.push(t);
+                }
+                Some(e) if e != d => {
+                    return Err(Diag::new(
+                        "verify",
+                        bl.term_line,
+                        format!("critical-section depth differs on paths into `^{l}`"),
+                    )
+                    .with("fn", f.name.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    // Unreachable blocks: treat as outside any critical section.
+    for (b, bl) in f.blocks.iter().enumerate() {
+        if at_entry[b].is_none() {
+            out[b] = vec![0; bl.insts.len()];
+        }
+    }
+    Ok(out)
+}
+
+/// The values an instruction reads.
+fn operands(op: &Op) -> Vec<&str> {
+    match op {
+        Op::Bin(_, _, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::ElemAddr(a, b)
+        | Op::Store(a, b)
+        | Op::VolatileStore(a, b)
+        | Op::AtomicStore(a, b)
+        | Op::AtomicAdd { ptr: a, val: b, .. }
+        | Op::BoundsCheck(a, b)
+        | Op::FBin(_, a, b) => vec![a, b],
+        Op::Not(a)
+        | Op::Zext(_, a)
+        | Op::Sext(_, a)
+        | Op::Trunc(_, a)
+        | Op::IntToPtr(a, _)
+        | Op::FieldAddr(a, _)
+        | Op::HeapFree(a)
+        | Op::Load(a)
+        | Op::VolatileLoad(a)
+        | Op::AtomicLoad(a)
+        | Op::FNeg(a)
+        | Op::FCvt(_, a) => vec![a],
+        Op::CopyBytes(a, b, c) => vec![a, b, c],
+        Op::Call(_, a) | Op::CallExtern(_, a) => a.iter().map(String::as_str).collect(),
+        Op::Const(..)
+        | Op::GlobalAddr(_)
+        | Op::StackAlloc(_)
+        | Op::HeapAlloc(_)
+        | Op::CriticalEnter
+        | Op::CriticalExit
+        | Op::GpuLocalId(_)
+        | Op::GpuWorkgroupId(_)
+        | Op::GpuBarrier
+        | Op::GpuSharedAlloc(_) => vec![],
     }
 }
 

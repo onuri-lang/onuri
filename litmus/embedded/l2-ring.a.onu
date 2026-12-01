@@ -1,0 +1,51 @@
+// Embedded L2 (domains/embedded/VALUES.md) under candidate A (docs/adr/0003-memory-model.md).
+// A UART receive interrupt pushes bytes into a fixed-size ring buffer; the main loop pops
+// them and echoes each one to the UART data register.
+//
+// Single producer (the handler), single consumer (main):
+// - `head` is written only by the handler and `tail` only by main. Both are Atomic and
+//   free-running (wrapping); `head -% tail` is the number of bytes in the ring.
+// - The slots are a plain `global var`, so every access to them is inside `critical { }` (E8).
+//   The E8 rule does not know that producer and consumer never touch the same slot, so the
+//   handler needs `critical` too.
+// Overflow policy: when the ring is full, the handler drops the newest byte and counts it in
+// `dropped`. Capacity is 8 bytes, fixed at compile time. No heap (E1).
+
+#[cap(no_heap)]
+extern fn uart_start(irq: u32);
+#[cap(no_heap)]
+extern fn wfi();
+
+global var buf: [u8; 8] = [0u8; 8];
+global head: Atomic<u32> = 0u32;
+global tail: Atomic<u32> = 0u32;
+global dropped: Atomic<u32> = 0u32;
+
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() {
+    let dr = unsafe { Volatile<u32>::at(0x40011004) };
+    let b = dr.read() as u8;
+    let h = head.load();
+    if h -% tail.load() == 8 {
+        dropped.store(dropped.load() +% 1);
+    } else {
+        critical { buf[h % 8] = b; }
+        head.store(h +% 1);
+    }
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    let dr = unsafe { Volatile<u32>::at(0x40011004) };
+    uart_start(2);
+    loop {
+        wfi();
+        while tail.load() != head.load() {
+            let t = tail.load();
+            var b = 0u8;
+            critical { b = buf[t % 8]; }
+            dr.write(b as u32);
+            tail.store(t +% 1);
+        }
+    }
+}
