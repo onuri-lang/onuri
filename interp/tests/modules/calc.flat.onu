@@ -53,8 +53,8 @@ fn rotl(x: u32, n: u32) -> u32 {
     return (x << n) | (x >> (32 - n));
 }
 
-#[cap(no_heap)]
-fn mix(h: u32, v: u32) -> u32 {
+#[cap(no_heap)] #[export("onuri_mix")]
+pub fn mix(h: u32, v: u32) -> u32 {
     return rotl(h ^ v, 5) *% 31;
 }
 

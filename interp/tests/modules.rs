@@ -67,6 +67,9 @@ fn package_runs_like_the_flattened_file() {
         assert_eq!(outputs(&p.module, c), outputs(&flat, c), "{c:?}");
     }
     assert_eq!(outputs(&p.module, CASES[0])[0], 35);
+    assert!(p.module.func("@onuri_mix").is_some());
+    assert_eq!(p.file_of("@pkg.lexer.classify"), Some("lexer.onu"));
+    assert_eq!(p.file_of("@drop.pkg.lexer.Lexer"), Some("lexer.onu"));
 }
 
 #[test]

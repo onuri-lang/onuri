@@ -2616,7 +2616,17 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         .chain(named.iter().map(|(n, l)| (n.to_string(), *l)))
         .collect();
     let code = e.a.finish().map_err(asm_err)?;
-    let elf = elf::write(elf::FLASH_BASE, &v, &code).map_err(asm_err)?;
+    // RFC-0008 9.1: an exported function keeps its symbol in the image.
+    let exports: Vec<(String, u32)> = m
+        .fns
+        .iter()
+        .filter_map(|f| {
+            let sym = f.attrs.export.as_ref()?;
+            let at = code.offset(e.fns[f.name.as_str()])?;
+            Some((sym.clone(), code_at + at))
+        })
+        .collect();
+    let elf = elf::write_with_symbols(elf::FLASH_BASE, &v, &code, &exports).map_err(asm_err)?;
     let symbols = fn_labels
         .into_iter()
         .filter_map(|(n, l)| code.offset(l).map(|o| (n, code_at + o)))
