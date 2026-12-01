@@ -241,3 +241,33 @@ Answered in round 1: one panic strategy per image (section 9.4); capabilities st
 - RFC-0001@e1ef940 4.3, §10 · RFC-0004@e1ef940 · RFC-0005@e1ef940 K1 · RFC-0006@e1ef940 L2 · RFC-0007@e1ef940 G-b
 - `domains/*/VALUES.md`@e1ef940 (E1, E3, E5, E9; S preferences; A6; G1)
 - Prior art: Rust modules and crates (2018 path changes); Go packages (no import cycles, export data); Zig `@import`; OCaml `.mli` interfaces; Swift modules
+
+## 15. Implementation status (v0 frontend)
+
+Implemented in `interp/src/front/modules.rs` (spec: syntax-v0 section 3, "Packages and modules"; IR: ir-v0 section 5, `export("sym")`). Tests: `interp/tests/modules.rs` with fixtures in `interp/tests/modules/`; `package_keeps_exported_symbols` and `package_matches_the_interpreter_natively` in `cg-x64/tests/oracle.rs`; `package_runs_on_the_simulator` in `cg-thumb/tests/qemu.rs`.
+
+| Section | Status |
+|---|---|
+| 4.1 no module initializers | Holds: a module is items only; globals keep literal initializers. |
+| 4.2 erased before IR | Done. Items of the root `pkg` keep their names, every other module's items become `pkg.a.b.name` (types too, so drop glue is `@drop.pkg.a.T`), and exports are `sym`. Backends are unchanged except for the export symbol table. |
+| 4.3 externs | Done: never namespaced, never `pub` or imported (each calling file declares its own), and two declarations that differ are an error naming both files. |
+| 4.4 program-wide uniqueness | Done for `#[entry]`, `interrupt(N)` handlers and exported symbols. `event(name)` handlers are not in the v0 frontend. |
+| 4.5 deterministic order | Done: files sorted by path, modules lowered in path order, items in declaration order. |
+| 4.6 no build-time execution | Holds: the build only reads `.onu` files under the package directory. |
+| 5.1 F1 | Done: `main.onu` or `lib.onu` is `pkg`, `a/b.onu` is `pkg::a::b`, and a directory without a file of its name is a path segment. File and directory names must be identifiers. |
+| 5.2 I1 | Done: `use pkg::a::b;`, `as`, and `use pkg::a::{x, y as z};` (a group is the same as one `use` per name; added for shorter import lists). Paths in code: `m::f(…)`, `m::E::V` (patterns too), `m::T`, `pkg::a::x`. No globs, `super`, `self::` or `pub use`. |
+| 5.3 V1 | Done for items: private unless `pub`; enum variants follow their enum; a `pub` fn or global naming a private type is an error naming the type. **Deferred:** private struct fields (fields are still visible to every module that can name the type). |
+| 5.4 U2 + U3 | Done in memory (item 9): modules are resolved and checked in import order against `Interface` records, then the whole tree is lowered into one IR module. A test changes a dependency's body (including into one that fails its own check) and shows the interface and the dependent's check result unchanged, and that a signature change does change it. Interfaces are not written to disk and nothing is cached between builds yet. |
+| 6 inline `mod` | **Unchanged:** inline `mod` items still share their file's namespace, as in v0 (candidate C only). |
+| 6 `#![cap(no_heap)]` | Done: per file, never flowing into other files. A `no_heap` or `gpu` function calling an imported function needs the capability in the callee's interface; the error names the callee's file and the attribute to add. A→B→C is reported at the first edge that breaks it. `#![cap(gpu)]` as a file attribute does not exist in the v0 parser (only `#[cap(gpu)]` on functions). |
+| 6 extensions (S8) | Not applicable yet: no extension mechanism exists. |
+| 7 resolution | Done: one namespace per module (items, imports, child modules), lookup locals → items → imports → built-ins, unresolved imports list candidates by path, a bare name that another module offers says which `use` brings it in, and private access names the defining file and the fix. |
+| 8 packages and dependencies | **Deferred (recorded, not decided):** only the package directory is compiled; there is no `--dep name=path`, no other package and no manifest. `use std::…` is an error: std is not split into modules, and its types stay built in. |
+| 9.1 export form | Done with the spelling `#[export("sym")]` on a `pub fn` (item 1, as recommended): IR attribute `export("sym")` with IR name `@sym`, checked by the verifier; C-ABI signature (integers, floats, `bool`, raw pointers); unique across the program (two exports of one symbol name both files) and colliding with no extern, function or global name. cg-x64 and cg-thumb put each export in the ELF `.symtab` (Thumb bit set on Thumb). GPU kernel entry points via exports are not exercised: the GPU backend does not exist yet. |
+| 9.2 interface contents | Done: `pub` signatures with capabilities and pointer address spaces (an address-space mismatch across modules is a type error in the caller's file), `Result` returns (an ignored imported fallible call is `unused_result` in the caller's file), full type layouts with the private types and destructors they need, `pub` globals, exports, and the names of private items (for diagnostics). Built-in generics (`Atomic<T>`, `Volatile<T>`, `Option<T>`, `Result<T, E>`) are checked per instantiation in the instantiating module, as before. |
+| 9.3 `pub global var` | Forbidden (item 2, as recommended). E8 across modules is checked by the IR checker on the whole program; `Package::check` names the file of each error's function. |
+| 9.4 panic strategy | Done in the frontend: `#![panic(halt|abort)]` is accepted only in the file that holds `#[entry]` and recorded as `Package::panic`. Nothing lowers it yet (IR v0's module attribute is not implemented by the interpreter or backends). Item 3 (`abort` on bare metal) stays open. |
+| 9.5 image size | **Deferred:** the frontend does not yet remove unreachable user items, and std is not split into modules. The IR `export` attribute marks the roots it will have to keep. |
+| 11 litmus | `interp/tests/modules/calc` (root, `lexer`, `eval`, a `no_heap` `backend::enc`) gives the same outputs as `calc.flat.onu`, the same program in one file, on the interpreter, natively on x86-64 and on thumb-sim. Negative tests cover every case in section 11 except the extension case (no mechanism yet). |
+
+Open items settled here toward the conservative option (ADR-0005): item 1 `#[export("sym")]`; item 2 forbid `pub global var`; item 6 mangling `pkg.a.b.f` with the root's items unmangled (IR v0 names already admit dots); item 9 interfaces in memory. Items 3, 4, 5, 7 and 8 are unchanged.

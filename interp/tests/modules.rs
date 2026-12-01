@@ -389,6 +389,21 @@ fn ignored_imported_fallible_call_is_unused_result() {
 }
 
 #[test]
+fn address_space_mismatch_across_modules() {
+    // The interface keeps a pointer parameter's address space (RFC-0008 9.2, G2).
+    let lib = "pub fn first(p: *shared u32) -> u32 { return 0; }";
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::gpu_buf::first;\n#[entry]\nfn main() -> u32 {\n    var x = 0u32;\n    let p: *u32 = unsafe { addr_of(x) };\n    return first(p);\n}",
+        ),
+        ("gpu_buf.onu", lib),
+    ]);
+    assert_eq!(d.kind, "type", "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("main.onu", 6));
+}
+
+#[test]
 fn extern_declared_twice_must_agree() {
     let d = err(&[
         (

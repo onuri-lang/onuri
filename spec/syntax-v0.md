@@ -19,7 +19,7 @@ One shared grammar. The three RFC-0001 candidates differ **only** in the ownersh
 - Byte-string literals: `b"GET "` (type `[u8; N]`). Escapes: `\r \n \t \\ \" \xNN` (two hex digits). Other characters are their UTF-8 bytes from the source. `//` inside a byte string is not a comment.
 - Text literals: `"한글 ok\n"` (type `&str`, section 5). `//` inside one is not a comment.
 
-Keywords: `fn extern global let var if else while loop for break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match async await`. `in` is special only after the `for` variable.
+Keywords: `fn extern global let var if else while loop for break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match async await pub use`. `in` is special only after the `for` variable.
 
 - Loop labels: `'name` (RFC-0009), written before `while`, `loop` or `for` (`'rows: for …`) and after `break`/`continue`.
 
@@ -45,6 +45,7 @@ enum Shape { Dot, Circle(u32), Rect(u32, u32) }   // tagged union (RFC-0004)
 - `global var x: T = e;` is a mutable non-atomic global. Accessing it from both interrupt and main context outside `critical { }` is rejected (E8, same rule as IR v0).
 - Borrowing a `global var` (`&g`, `&mut g`, `&mut g[a..b]`, `&g[i]`) or passing it to a reference or array parameter is allowed only inside `critical { }` or `unsafe`, so no reference to it outlives the section (E8). Reading or writing one element (`g[i]`, `g[i] = v`) is not a borrow. The v0 frontend applies this to every `global var`, whether a handler shares it or not. If a handler does share the global, the IR checker also rejects a borrow inside `critical`, because the address escapes into a call (IR v0 section 6).
 - `mod m { … }` is an inline module (one file still). Used by candidate C.
+- Attribute `#[export("sym")]` on a `pub fn` (RFC-0008 9.1): its IR name and image symbol are exactly `sym` (a C identifier), never mangled; the signature uses C-ABI types only (integers, floats, `bool`, raw pointers). File attribute `#![panic(halt)]` / `#![panic(abort)]` comes first in the file and is allowed only in the file that holds `#[entry]` (one panic strategy per image, RFC-0008 9.4).
 - `struct` (RFC-0004; candidate A only in the v0 frontend): fields are plain values, arrays of them, structs, enums or resources. It is **copyable** when every field is copyable; otherwise it is **movable** and follows the move, drop and field rules of `resource struct` below, without a destructor of its own (dropping it drops its fields in declaration order). Built with a literal like a resource; read and assign fields (`p.x`, `p.x = 1`). A copyable struct is also assigned whole (`p = q;`, `p = Point { x: p.y, y: p.x };`) and copied out of a field (`let a = t.at;`).
 - `enum E { A, B(T, U) }` (RFC-0004; candidate A only): payloads follow the struct field rules; at least one variant; copyable when every payload is. Built with `E::B(x, y)` / `E::A` wherever a struct literal may appear, and also as a by-value argument (`area(Shape::Circle(2))`). Dropping a movable enum drops the active variant's payloads. Recursive enums are rejected (no `Box` yet).
 - `resource struct`: non-copyable; fields are plain values, arrays or other resources (structs and enums included).
@@ -57,6 +58,38 @@ enum Shape { Dot, Circle(u32), Rect(u32, u32) }   // tagged union (RFC-0004)
   - A move into a field or out of a function copies the value's memory; it is counted as an explicit copy (`copy.bytes`) when the source was a named binding.
   - v0 limits: resources cannot be assigned over (`b = a`), moved out of a field, stored in arrays or globals, or declared inside an `unsafe { … }` value block. Structs and enums cannot be stored in arrays or globals either.
 - Candidates B and C write parameter modes before the name: `fn f(inout x: T, sink r: R)`. Candidate A has no modes (section 6).
+
+### Packages and modules (RFC-0008)
+
+```
+onuric/                 the package directory; `oir check onuric/`, `front::modules::compile_dir`
+  main.onu              `pkg` (a library has `lib.onu` instead; exactly one of the two)
+  lexer.onu             `pkg::lexer`
+  backend/x64.onu       `pkg::backend::x64`; `backend/` with no `backend.onu` is only a path segment
+```
+
+```
+#![cap(no_heap)]                         // file attributes first
+use pkg::lexer;                          // a module: `lexer::next(&mut l)`, `lexer::Tok::Num(n)`
+use pkg::lexer::{Tok, next as lex_next}; // items, optionally renamed
+use pkg::backend::x64 as x64;
+
+pub struct Node { kind: u32 }            // `pub`: visible to the whole package
+fn helper() { }                          // private to this file
+pub fn run() -> u32 { return pkg::backend::x64::emit(1); }   // a full path needs no `use`
+```
+
+- A file is a module; the directory tree is the module tree. File and directory names are identifiers. Single-file programs (`front::compile_with`) are unchanged: `pub` is accepted and changes nothing, and `use` is an error there.
+- Paths are absolute: a `use` starts with `pkg::`; there is no `super`, `self::`, glob or `pub use`. In code, a path starts with an item, an imported name or `pkg`: `m::f(x)`, `m::E::V(p)` (also in patterns), `m::T` in types, `pkg::a::G`. A struct literal names an imported type: `use pkg::a::P;` then `P { … }`.
+- Items (`fn`, `struct`, `resource struct`, `enum`, `global`) are private unless `pub`. Enum variants are as visible as their enum. Using a private item from another module is an error that names its file and asks for `pub`. A `pub` function or global may not name a private type of its module; a `pub` type may contain one (its layout is part of the interface).
+- One namespace per module: two items with one name, an import that collides with an item, and an item with the name of a child module are errors. Bare names resolve as: local bindings, items of the module, imports, then built-ins. Names repeat freely across modules.
+- `extern fn` is never `pub` and never imported: each file that calls an extern declares it, and every declaration of one extern has the same signature and attributes.
+- `pub global var` is an error (RFC-0008 9.3): a module offers `pub fn` accessors, an immutable `pub global` or an `Atomic` one.
+- Imports form a DAG; a cycle is an error naming every module and file in it. Each module is checked against the **interfaces** of the modules it imports: `pub` signatures with capabilities and address spaces, `Result` returns, type layouts, `pub` globals and exports.
+- `#![cap(no_heap)]` covers its own file only. A `no_heap` (or `gpu`) function calling another module's function needs the callee's capability in that module's interface; the error names the callee's file and the attribute to add.
+- Program-wide: one `#[entry]`, one handler per `interrupt(N)`, one function per exported symbol, and an exported symbol is no other item's or extern's name.
+- Lowering: the whole package is one IR module. Items of `pkg` keep their names (`@main`); the others become `@pkg.a.b.name` (types `pkg.a.b.T`); exports are `@sym`. Modules are lowered in path order. Diagnostics carry `"file"` (relative to the package root) with the line.
+- v0 limits: inline `mod m { … }` items still share their file's namespace (candidate C only); struct fields are not yet private to their module; `pub async fn` cannot cross modules; `std` is not split into modules (`use std::…` is an error) and there are no other packages (`--dep`).
 
 ## 4. Types
 
@@ -237,6 +270,6 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 
 ## 8. Not in v0
 
-Generics beyond the built-ins above, traits, closures, more than one file, owned text (`String`, RFC-0007). The pilot tasks are chosen to fit inside v0.
+Generics beyond the built-ins above, traits, closures, owned text (`String`, RFC-0007), dependencies on other packages (RFC-0008 section 8). The pilot tasks are chosen to fit inside v0.
 
 **Deferred from stage 0:** S8 (typed query/markup boundaries) needs its own RFC. S7 (text vs bytes) is in the v0 frontend through RFC-0006 (section 5). Server L1 in stage 0 parses bytes and reports responses through `@net_emit`.
