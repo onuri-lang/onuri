@@ -1,0 +1,30 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn fletcher16(d: &[u8]) -> u32 {
+    var a = 0u32;
+    var b = 0u32;
+    var i = 0u32;
+    while i < d.len() {
+        a = (a + (d[i] as u32)) % 255;
+        b = (b + a) % 255;
+        i = i + 1;
+    }
+    return b * 256 + a;
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    var buf: [u8; 40] = [0u8; 40];
+    var i = 0u32;
+    while i < n {
+        buf[i] = input(i) as u8;
+        i = i + 1;
+    }
+    let half: u32 = n / 2;
+    output(fletcher16(&buf[0..n]));
+    output(fletcher16(&buf[0..half]));
+    output(fletcher16(&buf[half..n]));
+}

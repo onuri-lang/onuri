@@ -1,0 +1,43 @@
+#![cap(no_heap)]
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Reader { data: &[u32], at: u32 }
+
+fn done(r: &Reader) -> bool {
+    return r.at >= r.data.len();
+}
+
+fn next(r: &mut Reader) -> &[u32] {
+    let start = r.at + 1;
+    let end = start + r.data[r.at];
+    r.at = end;
+    return &r.data[start..end];
+}
+
+#[entry]
+fn main() {
+    var msg: [u32; 40] = [0u32; 40];
+    let n = input_len();
+    var i = 0u32;
+    while i < n {
+        msg[i] = input(i);
+        i = i + 1;
+    }
+    var r = Reader { data: &msg[0..n], at: 0u32 };
+    var count = 0u32;
+    while !done(&r) {
+        let t = next(&mut r);
+        var s = 0u32;
+        var j = 0u32;
+        while j < t.len() {
+            s = s + t[j];
+            j = j + 1;
+        }
+        output(s);
+        count = count + 1;
+    }
+    output(count);
+}

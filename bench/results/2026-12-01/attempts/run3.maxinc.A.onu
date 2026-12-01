@@ -1,0 +1,38 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn find_max(xs: &[u32]) -> u32 {
+    var best = 0u32;
+    var i = 1u32;
+    while i < xs.len() {
+        if xs[i] > xs[best] {
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input(0);
+    var buf: [u32; 16] = [0u32; 16];
+    var i = 0u32;
+    while i < n {
+        buf[i] = input(i + 1);
+        i = i + 1;
+    }
+    let k: u32 = input(n + 1);
+    var j = 0u32;
+    while j < k {
+        let m: u32 = find_max(&buf[0..n]);
+        buf[m] = buf[m] + 1;
+        j = j + 1;
+    }
+    i = 0u32;
+    while i < n {
+        output(buf[i]);
+        i = i + 1;
+    }
+}

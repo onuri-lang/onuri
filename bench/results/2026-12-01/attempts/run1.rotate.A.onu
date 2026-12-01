@@ -1,0 +1,36 @@
+#![cap(no_heap)]
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn reverse(xs: &mut [u32]) {
+    var i = 0u32;
+    var j = xs.len();
+    while i + 1 < j {
+        j = j - 1;
+        let t: u32 = xs[i];
+        xs[i] = xs[j];
+        xs[j] = t;
+        i = i + 1;
+    }
+}
+
+#[entry]
+fn main() {
+    let k: u32 = input(0);
+    let n: u32 = input_len() - 1;
+    var buf: [u32; 40] = [0u32; 40];
+    var i = 0u32;
+    while i < n {
+        buf[i] = input(i + 1);
+        i = i + 1;
+    }
+    reverse(&mut buf[0..k]);
+    reverse(&mut buf[k..n]);
+    reverse(&mut buf[0..n]);
+    i = 0u32;
+    while i < n {
+        output(buf[i]);
+        i = i + 1;
+    }
+}

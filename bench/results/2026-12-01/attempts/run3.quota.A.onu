@@ -1,0 +1,41 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn file_open(id: u32) -> i32;  // gives a handle
+extern fn file_read(h: i32) -> u32;   // the file's value: id * 3 + 1
+extern fn file_close(h: i32);
+
+#[drop(close)]
+resource struct File { h: i32 }
+
+fn close(f: File) {
+    file_close(f.h);
+}
+
+// Reads the file's value; the file is moved in and closed (dropped) on return.
+fn read_and_close(f: File) -> u32 {
+    let v = file_read(f.h);
+    return v;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    let lim = input(n - 1);
+    var total = 0u32;
+    var count = 0u32;
+    var i = 0u32;
+    while i < n - 1 {
+        let f = File { h: file_open(input(i)) };
+        let v = read_and_close(f);
+        if total + v <= lim {
+            total = total + v;
+            count = count + 1;
+            output(total);
+        } else {
+            break;
+        }
+        i = i + 1;
+    }
+    output(count);
+}

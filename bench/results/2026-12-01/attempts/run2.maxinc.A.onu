@@ -1,0 +1,41 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Index of the largest element (first one on ties).
+fn find_max(a: &[u32]) -> u32 {
+    var best = 0u32;
+    var i = 1u32;
+    while i < a.len() {
+        if a[i] > a[best] {
+            best = i;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+#[entry]
+fn main() {
+    let len = input(0);
+    var a: [u32; 16] = [0u32; 16];
+    var i = 0u32;
+    while i < len {
+        a[i] = input(i + 1);
+        i = i + 1;
+    }
+    let k = input(len + 1);
+    if len > 0 {
+        var j = 0u32;
+        while j < k {
+            let m = find_max(&a[0..len]);
+            a[m] = a[m] + 1;
+            j = j + 1;
+        }
+    }
+    i = 0;
+    while i < len {
+        output(a[i]);
+        i = i + 1;
+    }
+}

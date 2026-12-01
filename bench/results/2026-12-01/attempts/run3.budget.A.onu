@@ -1,0 +1,48 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Budget { left: u32 }
+resource struct Client { granted: u32 }
+
+fn request(c: &mut Client, b: &mut Budget, cost: u32) -> u32 {
+    if cost <= b.left {
+        b.left = b.left - cost;
+        c.granted = c.granted + 1;
+        return 1u32;
+    }
+    return 0u32;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    if n == 0 {
+        return;
+    }
+    var budget = Budget { left: input(0) };
+    var c0 = Client { granted: 0u32 };
+    var c1 = Client { granted: 0u32 };
+    var c2 = Client { granted: 0u32 };
+    var i = 1u32;
+    while i + 1 < n {
+        let who = input(i);
+        let cost = input(i + 1);
+        var r = 0u32;
+        if who == 0 {
+            r = request(&mut c0, &mut budget, cost);
+        } else {
+            if who == 1 {
+                r = request(&mut c1, &mut budget, cost);
+            } else {
+                r = request(&mut c2, &mut budget, cost);
+            }
+        }
+        output(r);
+        i = i + 2;
+    }
+    output(c0.granted);
+    output(c1.granted);
+    output(c2.granted);
+    output(budget.left);
+}
