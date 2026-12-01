@@ -1,6 +1,6 @@
 # RFC-0009: Loops and iteration
 
-- **Status:** Proposed: no veto, recommendation P2 + C2 with conditions; awaiting Lumina's decision (round 1 debate, section 7)
+- **Status:** Decided (ADR-0005, 2026-12-01)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory
 - **Depends on:** RFC-0001 (candidate A, ADR-0003), RFC-0004 (`Option`, `match`), RFC-0006 (text), RFC-0007 (collections, generics G-b)

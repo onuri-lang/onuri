@@ -1,6 +1,6 @@
 # RFC-0007: Collections and allocators
 
-- **Status:** Proposed: no veto, recommendation A1 + F3 + R2 + G-b with conditions; awaiting Lumina's decision (round 1 debate, section 7)
+- **Status:** Decided (ADR-0005, 2026-12-01)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory
 - **Depends on:** RFC-0001 (4.2, 4.3; candidate A by ADR-0003), RFC-0004 (`Option`/`Result`), RFC-0005 (errors, panics), RFC-0006 (text)

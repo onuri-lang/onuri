@@ -1,6 +1,6 @@
 # RFC-0005: Error handling
 
-- **Status:** Proposed: no veto, recommendation P1 + C3 + K1 with conditions; awaiting Lumina's decision (round 1 debate, section 8)
+- **Status:** Decided (ADR-0005, 2026-12-01)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory
 - **Depends on:** RFC-0001 (memory model, candidate A by ADR-0003), RFC-0004 (`struct`, `enum`, `Option`/`Result`, `match`)

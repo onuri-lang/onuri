@@ -1,6 +1,6 @@
 # RFC-0008: Modules and multiple files
 
-- **Status:** Proposed: no veto, recommendation F1 + I1 + V1 + U2 + P1 with conditions; awaiting Lumina's decision (round 1 debate, section 10)
+- **Status:** Decided (ADR-0005, 2026-12-01)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory; security (CONSTITUTION 6.6)
 - **Depends on:** RFC-0001 (candidate A by ADR-0003), RFC-0004 (`E::V` paths), RFC-0005 (panic strategy, narrowed here to one per image), RFC-0007 (std-only generics), PR #28 (`#![cap(no_heap)]`)
