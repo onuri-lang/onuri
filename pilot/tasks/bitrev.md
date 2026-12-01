@@ -7,6 +7,8 @@ Write a program with `#[entry] fn main()` that inspects the bits of numbers.
   - how many bits of `x` are 1;
   - `x` with its 32 bits in reverse order (bit 0 becomes bit 31, bit 31 becomes bit 0);
   - the position of the lowest 1 bit of `x` (bit 0 is the lowest), or 32 if `x` is 0.
+- Compute each of them with your own loop over the bits (write it yourself; do not use a library
+  function for this).
 
 Declare the host functions you use exactly like this:
 

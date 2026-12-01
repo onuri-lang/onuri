@@ -150,3 +150,146 @@ fn tasks_defined_outside_the_crate_are_graded_by_name() {
     let p = prompt("test-outside-double", Lang::Rust, root).unwrap();
     assert!(p.contains("# Task: double"));
 }
+
+/// Whether `c` is within the limits the task text states (and the runtimes' 256-number cap).
+fn within_text(task: &str, c: &[u32]) -> bool {
+    let all_below = |v: &[u32], n: u32| v.iter().all(|&x| x < n);
+    c.len() <= 256
+        && match task {
+            "varint" => {
+                // At most 40 bytes, numbers of at most 5 bytes, the last byte ends a number.
+                let mut run = 0;
+                c.len() <= 40
+                    && all_below(c, 256)
+                    && c.iter().all(|&b| {
+                        run = if b < 128 { 0 } else { run + 1 };
+                        run < 5
+                    })
+                    && c.last().is_none_or(|&b| b < 128)
+                    && varint_fits(c)
+            }
+            "strip" => c.len() <= 40 && all_below(c, 128),
+            "stable" => {
+                let n = c[0] as usize;
+                n <= 20 && c.len() == 1 + 2 * n && all_below(c, 1000)
+            }
+            "lowerbound" => {
+                let n = c[0] as usize;
+                n <= 30
+                    && c.len() > n
+                    && c.len() - 1 - n <= 10
+                    && c[1..1 + n].is_sorted()
+                    && all_below(c, 1000)
+            }
+            "fractions" => {
+                c.len().is_multiple_of(2)
+                    && c.len() <= 20
+                    && c.chunks(2).all(|p| p[0] < 100 && (1..=12).contains(&p[1]))
+            }
+            "ema" => (1..=20).contains(&c.len()) && all_below(c, 1000),
+            "quota" => {
+                let (ids, l) = c.split_at(c.len() - 1);
+                ids.len() <= 12 && all_below(ids, 100) && l[0] < 1000
+            }
+            "automaton" => {
+                c[0] <= 255 && c[1] <= 20 && (3..=34).contains(&c.len()) && all_below(&c[2..], 2)
+            }
+            "bitrev" => c.len() <= 20,
+            "rotate" => {
+                (2..=41).contains(&c.len()) && c[0] < c.len() as u32 - 1 && all_below(c, 1000)
+            }
+            _ => panic!("no bounds for {task}"),
+        }
+}
+
+/// Every number of a LEB128 message fits in `u32`.
+fn varint_fits(c: &[u32]) -> bool {
+    let (mut v, mut shift) = (0u64, 0);
+    for &b in c {
+        v |= ((b & 127) as u64) << shift;
+        shift += 7;
+        if v > u32::MAX as u64 {
+            return false;
+        }
+        if b < 128 {
+            (v, shift) = (0, 0);
+        }
+    }
+    true
+}
+
+#[test]
+fn every_case_is_within_the_limits_of_its_text() {
+    for task in BENCH {
+        for (k, c) in onuri_interp::pilot::cases(task, true).iter().enumerate() {
+            assert!(
+                within_text(task, c),
+                "{task} case {k} is out of bounds: {c:?}"
+            );
+        }
+    }
+    // The checks are not vacuous.
+    assert!(!within_text("strip", &[97; 41]));
+    assert!(!within_text("varint", &[255, 255, 255, 255, 16]));
+    assert!(!within_text("rotate", &[1, 5]));
+}
+
+/// Whether `cmd` can be run; prints a note when the tests that need it are skipped.
+fn have(cmd: &str) -> bool {
+    let ok = std::process::Command::new(cmd)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("note: `{cmd}` not found; skipping its benchmark tests");
+    }
+    ok
+}
+
+#[test]
+fn python_and_ts_references_pass_every_case() {
+    for (ext, lang) in [("py", Lang::Python), ("ts", Lang::Ts)] {
+        if !have(if ext == "py" { "python3" } else { "node" }) {
+            continue;
+        }
+        for task in BENCH {
+            let g = grade_lang(task, lang, &reference(&format!("{task}.{ext}")));
+            assert!(g.ok(), "{task}.{ext}: {g:?}");
+            assert!(g.total >= 11, "{task}: {} cases", g.total);
+        }
+        // A wrong answer and an early stop without closing fail too.
+        let src = reference(&format!("bitrev.{ext}")).replace("31 - b", "30 - b");
+        assert!(!grade_lang("bitrev", lang, &src).ok(), "{ext}");
+        let src = reference(&format!("quota.{ext}"));
+        let leak = if ext == "py" {
+            src.replace(
+                "        f.close()\n        if",
+                "        if total + v <= limit:\n            f.close()\n        if",
+            )
+        } else {
+            src.replace(
+                "    f.close();\n    if",
+                "    if (total + v <= limit) f.close();\n    if",
+            )
+        };
+        assert_ne!(leak, src);
+        fails("quota", lang, &leak, "never closed");
+    }
+}
+
+#[test]
+fn baseline_notes_say_to_omit_cap_attributes() {
+    // `rotate` starts with `#![cap(no_heap)]`; a Rust program that copies it does not compile,
+    // so every baseline's notes tell the agent to leave it out.
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+    for lang in [Lang::Rust, Lang::Python, Lang::Ts] {
+        let p = prompt("rotate", lang, root).unwrap();
+        assert!(
+            p.contains("`#![cap(no_heap)]` or any `#[cap(...)]` attribute: omit it."),
+            "{lang:?}"
+        );
+    }
+    let copied = format!("#![cap(no_heap)]\n{}", reference("rotate.rs"));
+    let g = grade_rust("rotate", &copied, true);
+    assert!(!g.compiled, "{g:?}");
+}

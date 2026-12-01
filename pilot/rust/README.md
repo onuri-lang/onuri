@@ -14,6 +14,7 @@ text says:
   module `host` with the same names and types: `host::input_len()`, `host::input(i)`,
   `host::output(v)`, `host::file_open(id)`, `host::file_read(h)`, `host::file_close(h)`,
   `host::conn_open(id)`, `host::conn_send(h, v)`, `host::conn_close(h)`.
+- `#![cap(no_heap)]` or any `#[cap(...)]` attribute: omit it.
 - `resource struct` with a destructor: a struct that implements `Drop`.
 - "do not use the heap": no allocation at all while `main` runs (no `Vec`, `Box`, `String`,
   `format!`, ...).

@@ -47,7 +47,7 @@ reviewed by hand.
 Criterion 4 needs 20 public tasks plus 10 hidden ones. Tasks 1–10 are the two pilot sets above;
 tasks 11–20 are ordinary programs that fit v0, not chosen to separate the ownership models. They
 are defined in `interp/src/bench.rs` (the list `BENCH`), with texts in `tasks/` and the graders'
-solutions in `reference/` (`<task>.a.onu` for candidate A, `<task>.rs`). The same host, grader and
+solutions in `reference/` (`<task>.a.onu` for candidate A, `<task>.rs`, `<task>.py`, `<task>.ts`). The same host, grader and
 `pilot` commands apply.
 
 | Task | What it exercises |
@@ -62,6 +62,11 @@ solutions in `reference/` (`<task>.a.onu` for candidate A, `<task>.rs`). The sam
 | `automaton` | a small simulation (a 1D cellular automaton) |
 | `bitrev` | bit manipulation |
 | `rotate` | in-place work on views of one array; no heap |
+
+Library functions are allowed unless the task says otherwise. Where a text requires a structure
+or forbids a library shortcut ("write it yourself; do not use a library function for this"),
+the grader cannot check it: such requirements are reviewed by hand, the same way in every
+language.
 
 Only `rotate` forbids the heap, and its text starts the program with `#![cap(no_heap)]`. Every
 pilot failure so far came from a `#[cap(no_heap)]` `main` calling externs declared without the

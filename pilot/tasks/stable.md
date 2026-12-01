@@ -3,9 +3,10 @@
 Write a program with `#[entry] fn main()` that sorts records by key.
 
 - Input: `n`, then `n` pairs `key value` (`n` at most 20; all numbers below 1000).
-- `output` the values ordered by key, smallest key first. Pairs with equal keys keep their
-  input order. Then `output` the number of different keys.
-- Write a function `sort` that sorts the pairs in place.
+- `output` the values ordered by key, smallest key first. Pairs with equal keys keep their input
+  order. Then `output` the number of different keys.
+- Write a function `sort` that sorts the pairs in place (write it yourself; do not use a library
+  function for this).
 
 Declare the host functions you use exactly like this:
 

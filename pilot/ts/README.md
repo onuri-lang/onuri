@@ -22,6 +22,10 @@ constructor parameter properties (`constructor(public x: number)`). Where the ta
   `host.conn_open(id)`, `host.conn_send(h, v)`, `host.conn_close(h)`. All values are `number`;
   `u32` values must be integers from 0 to 4294967295 and `i32` handles are the numbers the host
   gave you.
+- `#![cap(no_heap)]` or any `#[cap(...)]` attribute: omit it.
+- `u32`, `u64`, `i32` and `f64`: `number` (integers are exact up to 2^53; `bigint` is also
+  allowed). The bit operators `& | ^ ~ << >>` work on signed 32-bit integers: `x >>> 0` turns
+  the result back into a `u32`, and `>>>` is the unsigned right shift.
 - `resource struct` with a destructor: a class with a method that closes the resource; make sure
   it is called exactly once, at the point the task requires.
 - "do not use the heap" and "without copying": write the program the natural way for

@@ -2,13 +2,13 @@
 
 Write a program with `#[entry] fn main()` that answers queries on a sorted list.
 
-- Input: `n`, then `n` numbers in ascending order (repeats allowed), then the queries: all
-  the remaining numbers. `n` is at most 30, there are at most 10 queries, and all numbers are
-  below 1000.
-- For each query `q`, in order, `output` two numbers: the position of the first number that
-  is at least `q` (`n` if there is none; positions start at 0), and how many numbers equal `q`.
-- Write a function `lower_bound` that finds the first position with binary search, and use it
-  for both answers.
+- Input: `n`, then `n` numbers in ascending order (repeats allowed), then the queries: all the
+  remaining numbers. `n` is at most 30, there are at most 10 queries, and all numbers are below
+  1000.
+- For each query `q`, in order, `output` two numbers: the position of the first number that is
+  at least `q` (`n` if there is none; positions start at 0), and how many numbers equal `q`.
+- Write a function `lower_bound` that finds the first position with binary search (write it
+  yourself; do not use a library function for this), and use it for both answers.
 
 Declare the host functions you use exactly like this:
 

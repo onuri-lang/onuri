@@ -1,5 +1,14 @@
+// Insertion sort by key; equal keys keep their order.
 fn sort(pairs: &mut [(u32, u32)]) {
-    pairs.sort_by_key(|p| p.0); // stable
+    for i in 1..pairs.len() {
+        let p = pairs[i];
+        let mut j = i;
+        while j > 0 && pairs[j - 1].0 > p.0 {
+            pairs[j] = pairs[j - 1];
+            j -= 1;
+        }
+        pairs[j] = p;
+    }
 }
 
 fn main() {

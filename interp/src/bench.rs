@@ -111,7 +111,13 @@ pub fn check_text(t: &Task) -> Result<(), String> {
             ));
         }
     }
-    let says_no_heap = t.text.to_lowercase().contains("do not use the heap");
+    let words = t
+        .text
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let says_no_heap = words.contains("do not use the heap");
     if says_no_heap != t.no_heap {
         return Err(format!(
             "{}: the text {} the heap but the grader {} it",
@@ -657,6 +663,9 @@ mod tests {
         let no_heap: &'static str = no_heap.leak();
         assert!(check_text(&fake(no_heap, false)).is_err());
         assert!(check_text(&fake(rows, true)).is_err());
+        // A rule wrapped across lines still counts.
+        let wrapped = format!("{rows}and do not use\n  the heap.\n");
+        assert!(check_text(&fake(wrapped.leak(), false)).is_err());
         // The pilot confound: forbidding the heap with externs not marked no_heap.
         let bad = format!(
             "{no_heap}```\n#[cap(no_heap)] extern fn input_len() -> u32;\nextern fn output(v: u32);\n```\n"
