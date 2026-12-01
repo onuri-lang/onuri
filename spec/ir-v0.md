@@ -86,7 +86,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 | `volatile.load` / `volatile.store` | Never reordered, merged or removed (E7) | |
 | `bounds.check %index, %len` | Traps unless `%index < %len`; both operands have the same integer type. Separate instruction so the interpreter can count checks (N4) | |
 | `drop %v` | Runs the destructor chosen by the frontend (RFC-0001 4.1) | |
-| `elem.addr %p, %i` | Pointer to element `%i`. On `ptr<[T; N]>` gives `ptr<T>`; on `ptr<T>` moves `%i` elements further. Does not check bounds; an access outside the object is a memory-safety error in the interpreter | |
+| `elem.addr %p, %i` | Pointer to element `%i`. On `ptr<[T; N]>` gives `ptr<T>`; on `ptr<T>` moves `%i` elements further. The index is any integer type and keeps its signedness: a negative signed index moves backwards, an unsigned index never does. Does not check bounds; an access outside the object is a memory-safety error in the interpreter and undefined in native code | |
 | `copy.bytes %dst, %src, %n` | Explicit copy of `%n` elements. Counted by the interpreter (N1). An uninitialized source slot is copied as uninitialized, not read (the inactive payload slots of an enum, RFC-0004); reading it later is still an error | |
 
 ### Atomics and synchronization
@@ -146,7 +146,7 @@ The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`
 
 ## 8. Verifier
 
-Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 backend): `stack.alloc` only in the entry block; conversion widths (section 4); `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`; every value and global has a type whose size (including the types it points to) fits in 64 bits. A verifier error is always a bug in whoever produced the IR.
+Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 backend): `stack.alloc` only in the entry block; conversion widths (section 4); `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`; an integer `elem.addr` index; every value and global has a type whose size (including the types it points to) fits in 64 bits. A verifier error is always a bug in whoever produced the IR.
 
 ## 9. Versioning
 
