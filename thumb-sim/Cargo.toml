@@ -1,0 +1,8 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "ARMv7-M Thumb-2 subset simulator: the local runner for the embedded backend"
+name = "thumb-sim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
