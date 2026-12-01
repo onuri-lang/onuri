@@ -26,8 +26,10 @@ machine words, or reports its errors.
   into operands, and each operand loses its spaces at the start and end. The operand count
   must match exactly. Operands:
   - a register `rN`: exactly `r` and one digit `0`–`7`;
-  - an immediate `imm`: either only decimal digits (leading zeros allowed), or a name, which
-    means that label's value; the value must be at most 255;
+  - an immediate `imm`: either only decimal digits (a digit string of any length, leading zeros
+    allowed; its value is the decimal number it writes, even when that is far above what a `u32`
+    holds), or a name, which means that label's value; the value must be at most 255, else
+    error 3;
   - a label `lab`: a name.
 
   | Instruction | Word |

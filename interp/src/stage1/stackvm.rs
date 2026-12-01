@@ -39,6 +39,7 @@ fn cases(hidden: bool) -> Vec<Vec<u32>> {
     // Outputs 0, 1, 2, ... forever: stops at the output limit.
     let count = [1, 0, 8, 19, 1, 1, 3, 12, 2];
     let pushes: Vec<u32> = (0..17).flat_map(|i| [1, i]).collect();
+    let full: Vec<u32> = (0..16).flat_map(|i| [1, i]).collect();
     build(
         "stackvm",
         hidden,
@@ -73,6 +74,10 @@ fn cases(hidden: bool) -> Vec<Vec<u32>> {
                 prog(&[1, 9, 1, 0, 7, 0], &[]),
                 prog(&[13, 0, 0], &[]),
                 prog(&[1, 0, 14, 0, 1, 2, 13, 9, 0, 1, 3, 0], &[]),
+                // The 1000th instruction jumps out of range: the pc check (5) comes first.
+                prog(&[20, 8, 2, 1, 1, 4, 8, 14, 3, 12, 99], &[249]),
+                // PICK on a full stack overflows.
+                prog(&[&full[..], &[28, 0, 0]].concat(), &[]),
             ]
         },
         random_program,

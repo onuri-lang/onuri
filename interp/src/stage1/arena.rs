@@ -83,6 +83,12 @@ fn cases(hidden: bool) -> Vec<Vec<u32>> {
                 // A missing argument stops it too.
                 vec![1, 8, 3, 0, 2],
                 vec![5, 6, 2, 0, 3, 0, 0, 0, 4, 1, 0, 8, 2, 7, 3, 0],
+                // A RESIZE that moves counts the block's own cells as taken (new start 5, not 0).
+                vec![1, 2, 1, 2, 1, 1, 2, 0, 7, 1, 3],
+                // Growing in place zeroes the new cells, even ones that held an old value.
+                vec![1, 4, 3, 0, 3, 9, 7, 0, 3, 7, 0, 4, 4, 0, 3],
+                // COMPACT goes in start-address order, not slot order (the RESIZE gives 0).
+                vec![1, 2, 1, 2, 2, 0, 1, 3, 5, 7, 1, 2],
             ]
         },
         seeded,

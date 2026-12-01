@@ -101,9 +101,23 @@ run**: when to run them is a separate decision.
 Counts are the references' non-blank, non-comment lines. The 150-line rule is applied to the
 Onuri and Rust references (`interp/tests/stage1.rs` checks it); written naturally, the Python and
 TypeScript references are shorter. Every reference passes every case in its language; each task
-has 17–35 cases (2 visible, hand-written edge cases for every rule and error code, 8 seeded) and
+has 17–37 cases (2 visible, hand-written edge cases for every rule and error code, 8 seeded) and
 at least 3 mutations of the Onuri reference that the grader must reject. No task needs text
 (RFC-0006) or collections (RFC-0007); the Onuri references use only what is on `main`.
+
+Caveats for reading results of these tasks:
+
+- **Size per language.** The Python references are 79–150 lines and the TypeScript ones 105–180;
+  the 150-line rule applies to the Onuri and Rust references only. "Tasks of 150 lines or more"
+  means that, not that every language needs 150 lines.
+- **TypeScript traps.** `bitpack`, `stackvm` and `calc` use full `u32` values and shifts by up to
+  32 or more. In TypeScript, `<<`, `>>` and `|` work on signed 32-bit values and take the shift
+  count modulo 32 (`x << 32` is `x`), so TS solutions need `>>> 0` and explicit width checks. A
+  failure there is a real language cost, but it is a TS-specific one; report it as such.
+- **Ceiling risk.** Before these tasks were run, an independent model solved all 10 in Python on
+  the first try from the texts alone. Separation of the languages is therefore **not yet
+  demonstrated**: results must not claim that the languages separate on the strength of these
+  tasks alone, and a ceiling (every language near 100%) is a likely outcome to plan for.
 
 All 10 are public. Hidden tasks live in the private harness repository, whose README requires an
 ADR for changes; adding stage-1 hidden tasks is left to that decision.

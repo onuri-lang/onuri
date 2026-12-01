@@ -109,6 +109,15 @@ fn cases(hidden: bool) -> Vec<Vec<u32>> {
                     v.extend([7, 10, 2, 11, 10, 4, 11, 7, 10, 4, 11]);
                     v
                 },
+                {
+                    // A full log: TRANSFER checks the recipient's cap (3) before log room (5).
+                    let mut v = vec![1, 0, 1, 1, 2, 1, 1_000_000, 2, 0, 5, 6];
+                    v.extend((0..16).flat_map(|_| [3, 0, 0]));
+                    v.extend([4, 0, 1, 5]);
+                    v
+                },
+                // A zero amount that succeeds still changes the account (one log entry).
+                vec![1, 0, 6, 2, 0, 0, 11],
                 vec![
                     1, 3, 2, 3, 10, 6, 2, 3, 1, 2, 3, 2, 6, 3, 3, 4, 5, 3, 3, 3, 9, 5, 3, 1, 3, 2,
                     3, 6, 8, 11, 8, 9, 3, 7,

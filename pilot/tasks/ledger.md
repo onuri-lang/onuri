@@ -36,6 +36,9 @@ If the opcode is not one of these, or the input ends before all of the operation
 Each operation outputs `0` when it succeeds, or one error code and changes nothing. The checks are
 made in the order listed; the first failing one gives the error.
 
+An amount `x` can be any `u32`, from 0 up to 4294967295. A new balance is the exact sum, without
+wrapping around: for example a `DEPOSIT` of 4294967295 into any account fails with error 3.
+
 - `OPEN a`: `a` below 8 and the account closed, else 1. Opens it with balance 0.
 - `DEPOSIT a x`: `a` valid, else 1; the new balance at most 1000000, else 3. Adds `x`.
 - `WITHDRAW a x`: `a` valid, else 1; `x` at most the balance, else 2. Subtracts `x`.
@@ -59,7 +62,9 @@ Undoing works through an undo log of at most 16 entries, shared by all open tran
 
 - While at least one transaction is open, every change of one account (opened, closed, balance
   changed) adds one entry to the log before it happens: the account, whether it was open, and its
-  old balance. A transfer changes 2 accounts; a fee changes each account charged.
+  old balance. A transfer changes 2 accounts; a fee changes each account charged. This holds
+  also when the amount is 0: an operation that succeeds counts as a change of every account it
+  names or charges.
 - An operation that would need more entries than the log has free fails with error 5. This check
   comes after all the other checks of that operation. Without an open transaction nothing is
   logged and error 5 cannot happen.
