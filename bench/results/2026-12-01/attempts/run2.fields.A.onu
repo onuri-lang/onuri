@@ -1,0 +1,46 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Returns a view of field k inside rec; an empty view if there is no field k.
+fn field(rec: &[u32], k: u32) -> &[u32] {
+    let n = rec.len();
+    var f = 0u32;
+    var start = 0u32;
+    var i = 0u32;
+    while i < n {
+        if rec[i] == 0 {
+            if f == k {
+                return &rec[start..i];
+            }
+            f = f + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if f == k {
+        return &rec[start..n];
+    }
+    return &rec[0..0];
+}
+
+#[entry]
+fn main() {
+    var rec: [u32; 40] = [0u32; 40];
+    let n = input_len() - 1;
+    var i = 0u32;
+    while i < n {
+        rec[i] = input(i);
+        i = i + 1;
+    }
+    let k = input(n);
+    let f = field(&rec[0..n], k);
+    var sum = 0u32;
+    var j = 0u32;
+    while j < f.len() {
+        sum = sum + f[j];
+        j = j + 1;
+    }
+    output(f.len());
+    output(sum);
+}

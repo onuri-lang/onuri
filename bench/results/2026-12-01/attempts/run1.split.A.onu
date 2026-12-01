@@ -1,0 +1,32 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Adds a[src+i] into a[dst+i] for i in 0..len.
+// One &mut to the whole array: v0 treats the array as one place, so
+// disjoint &mut/& slices of it would conflict.
+fn add_into(a: &mut [u32], dst: u32, src: u32, len: u32) {
+    var i = 0u32;
+    while i < len {
+        a[dst + i] = a[dst + i] + a[src + i];
+        i = i + 1;
+    }
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    var a: [u32; 32] = [0u32; 32];
+    var i = 0u32;
+    while i < n {
+        a[i] = input(i);
+        i = i + 1;
+    }
+    let h: u32 = n / 2;
+    add_into(&mut a[0..n], 0, h, h);
+    i = 0u32;
+    while i < n {
+        output(a[i]);
+        i = i + 1;
+    }
+}

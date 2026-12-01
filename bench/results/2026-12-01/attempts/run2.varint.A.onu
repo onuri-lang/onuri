@@ -1,0 +1,34 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Decodes the LEB128 number starting at *pos and moves *pos past it.
+fn decode(pos: &mut u32) -> u32 {
+    var p = *pos;
+    var result = 0u32;
+    var shift = 0u32;
+    loop {
+        let b = input(p);
+        p = p + 1;
+        result = result | ((b & 127) << shift);
+        if b < 128 {
+            break;
+        }
+        shift = shift + 7;
+    }
+    *pos = p;
+    return result;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var pos = 0u32;
+    var count = 0u32;
+    while pos < n {
+        let v = decode(&mut pos);
+        output(v);
+        count = count + 1;
+    }
+    output(count);
+}

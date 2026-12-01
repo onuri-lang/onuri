@@ -1,0 +1,58 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Stable insertion sort of pairs (keys[i], vals[i]) for i < n, by key.
+fn sort(keys: &mut [u32], vals: &mut [u32], n: u32) {
+    var i = 1u32;
+    while i < n {
+        let k: u32 = keys[i];
+        let v: u32 = vals[i];
+        var j = i;
+        loop {
+            if j == 0u32 {
+                break;
+            }
+            if keys[j - 1u32] <= k {
+                break;
+            }
+            keys[j] = keys[j - 1u32];
+            vals[j] = vals[j - 1u32];
+            j = j - 1u32;
+        }
+        keys[j] = k;
+        vals[j] = v;
+        i = i + 1u32;
+    }
+}
+
+#[entry]
+fn main() {
+    var keys: [u32; 20] = [0u32; 20];
+    var vals: [u32; 20] = [0u32; 20];
+    var n = 0u32;
+    if input_len() > 0u32 {
+        n = input(0u32);
+    }
+    var i = 0u32;
+    while i < n {
+        keys[i] = input(1u32 + 2u32 * i);
+        vals[i] = input(2u32 + 2u32 * i);
+        i = i + 1u32;
+    }
+    sort(&mut keys, &mut vals, n);
+    var distinct = 0u32;
+    i = 0u32;
+    while i < n {
+        output(vals[i]);
+        if i == 0u32 {
+            distinct = distinct + 1u32;
+        } else {
+            if keys[i] != keys[i - 1u32] {
+                distinct = distinct + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    output(distinct);
+}

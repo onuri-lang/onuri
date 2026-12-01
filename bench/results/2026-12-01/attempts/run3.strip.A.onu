@@ -1,0 +1,56 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// states: 0 code, 1 code after '/', 2 line comment, 3 block comment, 4 block comment after '*'
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    var state = 0u32;
+    var count = 0u32;
+    var i = 0u32;
+    while i < n {
+        let c: u32 = input(i);
+        if state == 0u32 {
+            if c == 47u32 {
+                state = 1u32;
+            } else {
+                output(c);
+                count = count + 1u32;
+            }
+        } else if state == 1u32 {
+            if c == 47u32 {
+                state = 2u32;
+            } else if c == 42u32 {
+                state = 3u32;
+            } else {
+                output(47u32);
+                output(c);
+                count = count + 2u32;
+                state = 0u32;
+            }
+        } else if state == 2u32 {
+            if c == 10u32 {
+                output(c);
+                count = count + 1u32;
+                state = 0u32;
+            }
+        } else if state == 3u32 {
+            if c == 42u32 {
+                state = 4u32;
+            }
+        } else {
+            if c == 47u32 {
+                state = 0u32;
+            } else if c != 42u32 {
+                state = 3u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    if state == 1u32 {
+        output(47u32);
+        count = count + 1u32;
+    }
+    output(count);
+}

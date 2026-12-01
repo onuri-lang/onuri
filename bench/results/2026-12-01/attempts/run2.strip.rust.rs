@@ -1,0 +1,70 @@
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Code,
+    Slash,
+    Line,
+    Block,
+    BlockStar,
+}
+
+fn main() {
+    let n = host::input_len();
+    let mut count: u32 = 0;
+    let mut state = State::Code;
+    let mut emit = |v: u32| {
+        host::output(v);
+        count += 1;
+    };
+    for i in 0..n {
+        let c = host::input(i);
+        state = match state {
+            State::Code => {
+                if c == 47 {
+                    State::Slash
+                } else {
+                    emit(c);
+                    State::Code
+                }
+            }
+            State::Slash => {
+                if c == 47 {
+                    State::Line
+                } else if c == 42 {
+                    State::Block
+                } else {
+                    emit(47);
+                    emit(c);
+                    State::Code
+                }
+            }
+            State::Line => {
+                if c == 10 {
+                    emit(c);
+                    State::Code
+                } else {
+                    State::Line
+                }
+            }
+            State::Block => {
+                if c == 42 {
+                    State::BlockStar
+                } else {
+                    State::Block
+                }
+            }
+            State::BlockStar => {
+                if c == 47 {
+                    State::Code
+                } else if c == 42 {
+                    State::BlockStar
+                } else {
+                    State::Block
+                }
+            }
+        };
+    }
+    if state == State::Slash {
+        emit(47);
+    }
+    host::output(count);
+}

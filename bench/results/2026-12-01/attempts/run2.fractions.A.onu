@@ -1,0 +1,34 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn gcd(a: u64, b: u64) -> u64 {
+    var x: u64 = a;
+    var y: u64 = b;
+    while y != 0 {
+        let t: u64 = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    var num: u64 = 0u64;
+    var den: u64 = 1u64;
+    var i = 0u32;
+    while i + 1 < n {
+        let a: u64 = input(i) as u64;
+        let b: u64 = input(i + 1) as u64;
+        num = num * b + a * den;
+        den = den * b;
+        let g: u64 = gcd(num, den);
+        num = num / g;
+        den = den / g;
+        i = i + 2;
+    }
+    output(num as u32);
+    output(den as u32);
+}
