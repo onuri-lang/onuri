@@ -26,6 +26,14 @@ cargo test
 cargo run --bin oir -- run litmus/embedded/l1-blink.oir --ticks 6
 ```
 
+## Graduation criteria status
+
+Stage 0 criteria are in `docs/adr/0001-stage-0-plan.md`.
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| 3. Capability check accepts the 4 litmus programs and rejects a violating program per core domain | Met | `interp/tests/graduation_cap.rs` (`cargo test --test graduation_cap`) |
+
 ## License
 
 Dual-licensed under MIT or Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.
