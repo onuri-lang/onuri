@@ -1009,3 +1009,228 @@ fn a_view_stored_in_a_literal_borrows_its_source() {
         assert_eq!(ret(&src), want, "{body}");
     }
 }
+
+const SAME: &str = "fn eat(t: FixedString<8>) { }
+fn g(v: &mut Vec<u32>) { for i in 0u32..1000 { v.push(i); } }
+resource struct Scan { data: &[u32], at: u32 }
+";
+
+/// Review fix (use after free, native silently wrong): the borrow check runs before a block is
+/// lowered, so it knows the type of every name bound earlier in the same block (a reference to an
+/// element, a holder moved or lent, a `Result` holding a view) and of inline text; where a type
+/// cannot be told it borrows everything the initializer mentions, never nothing.
+#[test]
+fn names_of_the_same_block_are_typed_for_the_borrow_check() {
+    let vv = "var vv: Vec<FixedString<8>> = Vec::new(); var t: FixedString<8> = FixedString::new(); let _ = t.push_str(\"ab\"); vv.push(t); let e = &vv[0];";
+    let grow_vv = "for i in 0u32..1000 { vv.push(FixedString::new()); }";
+    let v = "var v: Vec<u32> = Vec::new(); v.push(42);";
+    let t = "var t: FixedString<8> = FixedString::new(); let _ = t.push_str(\"ab\");";
+    for (body, what) in [
+        // c08, c12: a view of an element's text, through a reference bound just before.
+        (
+            format!("{vv} let b = e.as_str().as_bytes(); {grow_vv} return b[0] as u32;"),
+            "`vv` is changed while `b` borrows it",
+        ),
+        (
+            format!(
+                "{vv} let b = e.as_str().get(0..1); {grow_vv} match b {{ Some(s) => {{ return s.as_bytes()[0] as u32; }} None => {{ return 0; }} }}"
+            ),
+            "`vv` is changed while `b` borrows it",
+        ),
+        // c15, c16: a view field read from a moved holder, and through a reference to one.
+        (
+            format!(
+                "{v} let s = Scan {{ data: v.as_slice(), at: 0 }}; let s2 = s; let d = s2.data; g(&mut v); return d[0];"
+            ),
+            "`v` is changed while `d` borrows it",
+        ),
+        (
+            format!(
+                "{v} let s = Scan {{ data: v.as_slice(), at: 0 }}; let p = &s; let d = p.data; g(&mut v); return d[0];"
+            ),
+            "`v` is changed while `d` borrows it",
+        ),
+        // c01, c03, c07: inline text changed or moved while a view of it is in use.
+        (
+            format!(
+                "{t} let b = t.as_str().as_bytes(); t.clear(); let _ = t.push_str(\"zz\"); return b[0] as u32;"
+            ),
+            "`t` is changed while `b` borrows it",
+        ),
+        (
+            format!(
+                "{t} let b = t.as_str().get(0..1); t.clear(); let _ = t.push_str(\"zz\"); match b {{ Some(s) => {{ return s.as_bytes()[0] as u32; }} None => {{ return 0; }} }}"
+            ),
+            "`t` is changed while `b` borrows it",
+        ),
+        (
+            format!("{t} let b = t.as_str().as_bytes(); eat(t); return b[0] as u32;"),
+            "`t` is changed while `b` borrows it",
+        ),
+    ] {
+        let src = format!("{SAME}#[entry] fn main() -> u32 {{ {body} }}");
+        let d = err(&src);
+        assert!(d.msg.contains(what), "{body}: {}", d.to_json());
+    }
+    // c13: `?` on a view holder bound in the same block.
+    let d = err(&format!(
+        "{SAME}fn f() -> Result<u32, Utf8Error> {{ var v: Vec<u8> = Vec::new(); v.push(97u8); let r = text::from_utf8(v.as_slice()); let s = r?; for i in 0u32..1000 {{ v.push(98u8); }} return Ok(s.as_bytes()[0] as u32); }}
+#[entry] fn main() -> u32 {{ match f() {{ Ok(x) => {{ return x; }} Err(_) => {{ return 9; }} }} }}"
+    ));
+    assert!(
+        d.msg.contains("`v` is changed while `s` borrows it"),
+        "{}",
+        d.to_json()
+    );
+    // d05: a later `let` of the same name is a new binding, not a use of the first ...
+    assert_eq!(
+        ret(&format!(
+            "{SAME}#[entry] fn main() -> u32 {{ {v} let r = v.as_slice(); let x = r[0]; g(&mut v); let r = v.as_slice(); return x * 10000 + r.len(); }}"
+        )),
+        42 * 10000 + 1001
+    );
+    // ... but its initializer still uses the first.
+    let d = err(&format!(
+        "{SAME}#[entry] fn main() -> u32 {{ {v} let r = v.as_slice(); g(&mut v); let r = r[0]; return r; }}"
+    ));
+    assert!(
+        d.msg.contains("`v` is changed while `r` borrows it"),
+        "{}",
+        d.to_json()
+    );
+}
+
+/// Every view-producing form, bound every way (in the same block, a nested block or a branch,
+/// through an alias, a holder, a reference to a holder or a moved holder), against every action
+/// that invalidates it (grow, clear, move, `&mut` call), placed in the same block, a nested block,
+/// a branch or a loop: each must be rejected, and the same program without the action must run
+/// (or be one the language rejects anyway).
+#[test]
+fn every_view_binding_is_checked_against_every_invalidation() {
+    const PRE: &str = "fn id(x: &[u32]) -> &[u32] { return x; }
+fn eatv(v: Vec<u32>) { }
+fn growv(v: &mut Vec<u32>) { for i in 0u32..1000 { v.push(i); } }
+fn eatt(t: FixedString<8>) { }
+fn growt(t: &mut FixedString<8>) { t.clear(); let _ = t.push_str(\"zz\"); }
+fn eatvv(v: Vec<FixedString<8>>) { }
+fn growvv(v: &mut Vec<FixedString<8>>) { for i in 0u32..100 { v.push(FixedString::new()); } }
+resource struct HS { d: &[u32] }
+resource struct HB { d: &[u8] }
+resource struct HT { d: &str }
+";
+    struct Owner {
+        setup: &'static str,
+        /// (view expression, its use with `X` for the view, holder type, value of the use)
+        views: &'static [(&'static str, &'static str, &'static str, u64)],
+        acts: &'static [&'static str],
+    }
+    let owners = [
+        Owner {
+            setup: "var v: Vec<u32> = Vec::new(); v.push(42);",
+            views: &[
+                ("v.as_slice()", "X[0]", "HS", 42),
+                ("&v[0..1]", "X[0]", "HS", 42),
+                ("id(v.as_slice())", "X[0]", "HS", 42),
+                ("unsafe { v.as_slice() }", "X[0]", "HS", 42),
+            ],
+            acts: &[
+                "for i in 0u32..1000 { v.push(i); }",
+                "v.clear();",
+                "eatv(v);",
+                "growv(&mut v);",
+            ],
+        },
+        Owner {
+            setup: "var t: FixedString<8> = FixedString::new(); let _ = t.push_str(\"ab\");",
+            views: &[
+                ("t.as_str().as_bytes()", "X[0] as u32", "HB", 97),
+                ("t.as_str()", "X.byte_len()", "HT", 2),
+            ],
+            acts: &[
+                "let _ = t.push_str(\"zz\");",
+                "t.clear();",
+                "eatt(t);",
+                "growt(&mut t);",
+            ],
+        },
+        Owner {
+            setup: "var vv: Vec<FixedString<8>> = Vec::new(); var t0: FixedString<8> = FixedString::new(); let _ = t0.push_str(\"ab\"); vv.push(t0); let e = &vv[0];",
+            views: &[
+                ("e.as_str().as_bytes()", "X[0] as u32", "HB", 97),
+                ("e.as_str()", "X.byte_len()", "HT", 2),
+            ],
+            acts: &[
+                "for i in 0u32..100 { vv.push(FixedString::new()); }",
+                "vv.clear();",
+                "eatvv(vv);",
+                "growvv(&mut vv);",
+            ],
+        },
+    ];
+    // (binding statements with `V` for the view and `H` for the holder type, the name to use)
+    let binds = [
+        ("let x = V;", "x"),
+        ("let y = V; let x = y;", "x"),
+        ("let h = H { d: V };", "h.d"),
+        ("let h = H { d: V }; let x = h.d;", "x"),
+        ("let h = H { d: V }; let p = &h; let x = p.d;", "x"),
+        ("let h = H { d: V }; let h2 = h; let x = h2.d;", "x"),
+        (
+            "let h = H { d: V }; let h2 = h; let p = &h2; let x = p.d;",
+            "x",
+        ),
+    ];
+    // Where the binding, the action and the use sit (`B`, `A`, `U`).
+    let places = [
+        "B A return U;",
+        "var r = 0u32; { B A r = U; } return r;",
+        "var r = 0u32; if r == 0 { B A r = U; } return r;",
+        "B { A } return U;",
+        "B if U > 0 { A } return U;",
+        "B for k in 0u32..1 { A } return U;",
+    ];
+    let mut failures = Vec::new();
+    let mut n = 0;
+    for o in &owners {
+        for &(view, use_, holder, want) in o.views {
+            for (bind, name) in binds {
+                let b = bind.replace('V', view).replace('H', holder);
+                let u = use_.replace('X', name);
+                for place in places {
+                    let prog = |act: &str| {
+                        let body = place.replace('B', &b).replace('A', act).replace('U', &u);
+                        format!("{PRE}#[entry] fn main() -> u32 {{ {} {body} }}", o.setup)
+                    };
+                    match run(&prog("")) {
+                        Ok((got, _)) if got == want => {}
+                        // A form the language does not take there (`unsafe { … }` in a field).
+                        Err(d) if d.msg.contains("a view field takes a borrow") => continue,
+                        r => failures.push(format!(
+                            "accepted variant: {}: {:?}",
+                            prog(""),
+                            r.map(|x| x.0).map_err(|d| d.to_json())
+                        )),
+                    }
+                    for act in o.acts {
+                        n += 1;
+                        let src = prog(act);
+                        let rejected = match compile_with(&src, Candidate::A) {
+                            Ok(m) => check(&m).is_err(),
+                            Err(_) => true,
+                        };
+                        if !rejected {
+                            failures.push(format!("accepted: {src}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {n}:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(n > 1000, "{n}");
+}
