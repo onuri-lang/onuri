@@ -432,6 +432,16 @@ impl<'m, H: Host> Machine<'m, H> {
                 Term::Ret(Some(n)) => return Ok(Stop::Returned(get(n)?)),
                 Term::Trap => return Err(Fault::Err(Diag::new("trap", line, "trap"))),
                 Term::Br(l, a) => (l, a),
+                Term::Switch(v, d, cases) => match get(v)? {
+                    Val::Int { v, signed, bits } => {
+                        let x = to_i128(v, signed, bits);
+                        let (l, a) = cases.iter().find(|c| c.0 == x).map_or(d, |c| &c.1);
+                        (l, a)
+                    }
+                    other => {
+                        return Err(rt(line, format!("switch needs an integer, got {other:?}")));
+                    }
+                },
                 Term::CondBr(c, t, e) => match get(c)? {
                     Val::Bool(true) => (&t.0, &t.1),
                     Val::Bool(false) => (&e.0, &e.1),
