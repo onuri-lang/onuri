@@ -13,3 +13,7 @@ version = "0.1.0"
 [[package]]
 name = "onuri-interp"
 version = "0.1.0"
+
+[[package]]
+name = "thumb-sim"
+version = "0.1.0"
