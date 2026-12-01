@@ -17,6 +17,8 @@ pub enum TyExpr {
     Ref(bool, Box<TyExpr>),
     /// `*T`, `*shared T`, `*global T`
     Ptr(crate::ir::Space, Box<TyExpr>),
+    /// `Result<T, E>` (built-in; RFC-0004)
+    Result(Box<TyExpr>, Box<TyExpr>),
     Unit,
 }
 
@@ -74,6 +76,18 @@ pub enum Item {
         fields: Vec<(String, TyExpr)>,
         line: usize,
     },
+    /// `struct Name { field: T, … }`: plain data (RFC-0004), candidate A only
+    Struct {
+        name: String,
+        fields: Vec<(String, TyExpr)>,
+        line: usize,
+    },
+    /// `enum Name { A, B(T, U), … }` (RFC-0004), candidate A only
+    Enum {
+        name: String,
+        variants: Vec<(String, Vec<TyExpr>)>,
+        line: usize,
+    },
     /// `mod name { #![memory(rc)] items }`. Item names stay global in v0.
     Mod {
         name: String,
@@ -122,6 +136,21 @@ pub enum Stmt {
         line: usize,
     },
     Unsafe(Vec<Stmt>),
+    /// `match e { pat => { … } … }`; `if let pat = e { … } else { … }` is a match with a `_` arm.
+    Match {
+        scrut: Expr,
+        arms: Vec<(Pat, Vec<Stmt>)>,
+        line: usize,
+    },
+}
+
+/// A `match` pattern (RFC-0004).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pat {
+    Wild,
+    Bind(String),
+    /// `E::V(p, …)`, or `Some(p)` / `None` / `Ok(p)` / `Err(p)` with no enum name
+    Variant(Option<String>, String, Vec<Pat>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +189,8 @@ pub enum ExprKind {
     Field(Box<Expr>, String),
     /// `Name { field: e, … }`
     StructLit(String, Vec<(String, Expr)>),
+    /// `E::V(args)`, or `Some(e)` / `None` / `Ok(e)` / `Err(e)` with no enum name
+    Variant(Option<String>, String, Vec<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,8 +203,11 @@ pub struct Expr {
 pub const KEYWORDS: &[&str] = &[
     "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
     "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
-    "self", "Self", "shared", "Some", "None",
+    "self", "Self", "shared", "Some", "None", "Ok", "Err", "enum", "match",
 ];
+
+/// Variants of the built-in `Option` and `Result`, written without an enum name.
+pub const BUILTIN_VARIANTS: &[&str] = &["Some", "None", "Ok", "Err"];
 
 const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "Arc", "Weak"];
 
@@ -292,6 +326,14 @@ impl P {
         if self.eat("(") {
             self.expect(")")?;
             return Ok(TyExpr::Unit);
+        }
+        if self.eat_kw("Result") {
+            self.expect("<")?;
+            let ok = self.ty()?;
+            self.expect(",")?;
+            let e = self.ty()?;
+            self.expect(">")?;
+            return Ok(TyExpr::Result(Box::new(ok), Box::new(e)));
         }
         let name = self.ident()?;
         if GENERIC_TYPES.contains(&name.as_str()) {
@@ -477,8 +519,45 @@ impl P {
         if drop.is_some() {
             return Err(self.err("`#[drop(f)]` belongs on a `resource struct`"));
         }
-        if self.is_kw("struct") {
-            return Err(self.err("plain `struct` is not supported by the v0 frontend yet"));
+        if self.eat_kw("struct") {
+            let name = self.ident()?;
+            self.expect("{")?;
+            let mut fields = Vec::new();
+            while !self.eat("}") {
+                let f = self.ident()?;
+                self.expect(":")?;
+                fields.push((f, self.ty()?));
+                if !self.is("}") {
+                    self.expect(",")?;
+                }
+            }
+            return Ok(Item::Struct { name, fields, line });
+        }
+        if self.eat_kw("enum") {
+            let name = self.ident()?;
+            self.expect("{")?;
+            let mut variants = Vec::new();
+            while !self.eat("}") {
+                let v = self.ident()?;
+                let mut tys = Vec::new();
+                if self.eat("(") {
+                    while !self.eat(")") {
+                        tys.push(self.ty()?);
+                        if !self.is(")") {
+                            self.expect(",")?;
+                        }
+                    }
+                }
+                variants.push((v, tys));
+                if !self.is("}") {
+                    self.expect(",")?;
+                }
+            }
+            return Ok(Item::Enum {
+                name,
+                variants,
+                line,
+            });
         }
         if self.eat_kw("extern") {
             if !self.eat_kw("fn") {
@@ -594,6 +673,18 @@ impl P {
         if self.eat_kw("critical") {
             return Ok(Stmt::Critical(self.block()?, line));
         }
+        if self.eat_kw("match") {
+            let scrut = self.expr(0)?;
+            self.expect("{")?;
+            let mut arms = Vec::new();
+            while !self.eat("}") {
+                let p = self.pat()?;
+                self.expect("=>")?;
+                arms.push((p, self.block()?));
+                self.eat(",");
+            }
+            return Ok(Stmt::Match { scrut, arms, line });
+        }
         if self.is_kw("unsafe") && matches!(self.peek_at(1), Tok::Punct("{")) {
             self.next();
             return Ok(Stmt::Unsafe(self.block()?));
@@ -630,6 +721,14 @@ impl P {
     }
 
     fn if_rest(&mut self) -> R<Stmt> {
+        let line = self.line();
+        let pat = if self.eat_kw("let") {
+            let p = self.pat()?;
+            self.expect("=")?;
+            Some(p)
+        } else {
+            None
+        };
         let cond = self.expr(0)?;
         let then = self.block()?;
         let els = if self.eat_kw("else") {
@@ -641,7 +740,44 @@ impl P {
         } else {
             Vec::new()
         };
-        Ok(Stmt::If { cond, then, els })
+        Ok(match pat {
+            Some(p) => Stmt::Match {
+                scrut: cond,
+                arms: vec![(p, then), (Pat::Wild, els)],
+                line,
+            },
+            None => Stmt::If { cond, then, els },
+        })
+    }
+
+    /// `_`, a name, `E::V(p, …)`, `Some(p)`, `None`, `Ok(p)`, `Err(p)`.
+    fn pat(&mut self) -> R<Pat> {
+        if self.eat_kw("_") {
+            return Ok(Pat::Wild);
+        }
+        let (q, v) = match self.peek().clone() {
+            Tok::Ident(b) if BUILTIN_VARIANTS.contains(&b.as_str()) => {
+                self.next();
+                (None, b)
+            }
+            _ => {
+                let name = self.ident()?;
+                if !self.eat("::") {
+                    return Ok(Pat::Bind(name));
+                }
+                (Some(name), self.ident()?)
+            }
+        };
+        let mut subs = Vec::new();
+        if self.eat("(") {
+            while !self.eat(")") {
+                subs.push(self.pat()?);
+                if !self.is(")") {
+                    self.expect(",")?;
+                }
+            }
+        }
+        Ok(Pat::Variant(q, v, subs))
     }
 
     fn expr(&mut self, min: u8) -> R<Expr> {
@@ -834,6 +970,18 @@ impl P {
                         stmts.push(self.stmt()?);
                     }
                 }
+                if BUILTIN_VARIANTS.contains(&name.as_str()) {
+                    self.next();
+                    let args = if self.is("(") {
+                        self.args()?
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Variant(None, name, args),
+                        line,
+                    });
+                }
                 if KEYWORDS.contains(&name.as_str()) {
                     return Err(self.err(format!("expected an expression, found keyword `{name}`")));
                 }
@@ -858,6 +1006,18 @@ impl P {
                     let args = self.args()?;
                     return Ok(Expr {
                         kind: ExprKind::Call(format!("gpu::{f}"), args),
+                        line,
+                    });
+                }
+                if self.eat("::") {
+                    let v = self.ident()?;
+                    let args = if self.is("(") {
+                        self.args()?
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Variant(Some(name), v, args),
                         line,
                     });
                 }

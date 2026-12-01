@@ -87,7 +87,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 | `bounds.check %index, %len` | Traps on failure. Separate instruction so the interpreter can count checks (N4) | |
 | `drop %v` | Runs the destructor chosen by the frontend (RFC-0001 4.1) | |
 | `elem.addr %p, %i` | Pointer to element `%i`. On `ptr<[T; N]>` gives `ptr<T>`; on `ptr<T>` moves `%i` elements further. Does not check bounds; an access outside the object is a memory-safety error in the interpreter | |
-| `copy.bytes %dst, %src, %n` | Explicit copy of `%n` elements. Counted by the interpreter (N1) | |
+| `copy.bytes %dst, %src, %n` | Explicit copy of `%n` elements. Counted by the interpreter (N1). An uninitialized source slot is copied as uninitialized, not read (the inactive payload slots of an enum, RFC-0004); reading it later is still an error | |
 
 ### Atomics and synchronization
 

@@ -18,7 +18,7 @@ One shared grammar. The three RFC-0001 candidates differ **only** in the ownersh
 
 - Byte-string literals: `b"GET "` (type `[u8; N]`). Escapes: `\r \n \t \\ \" \xNN` (two hex digits). Other characters are their UTF-8 bytes from the source. `//` inside a byte string is not a comment.
 
-Keywords: `fn extern global let var if else while loop break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None`.
+Keywords: `fn extern global let var if else while loop break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match`.
 
 ## 3. Items
 
@@ -33,6 +33,7 @@ fn main() { … }
 
 struct Header { len: u16, kind: u8 }          // plain data: copied
 resource struct Conn { id: i32 }              // owned: moved, destroyed once (RFC-0001 4.1)
+enum Shape { Dot, Circle(u32), Rect(u32, u32) }   // tagged union (RFC-0004)
 ```
 
 - Attributes: `#[cap(no_heap)]`, `#[cap(gpu)]`, `#[entry]`, `#[handler(interrupt(N))]`, `#[handler(event(name))]`, `#[handler(kernel)]`, `#[bound(N)]` — same meaning as IR v0 attributes. File/module attributes: `#![panic(halt)]` / `#![panic(abort)]` (E9).
@@ -41,7 +42,9 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 - `global var x: T = e;` is a mutable non-atomic global. Accessing it from both interrupt and main context outside `critical { }` is rejected (E8, same rule as IR v0).
 - Borrowing a `global var` (`&g`, `&mut g`, `&mut g[a..b]`, `&g[i]`) or passing it to a reference or array parameter is allowed only inside `critical { }` or `unsafe`, so no reference to it outlives the section (E8). Reading or writing one element (`g[i]`, `g[i] = v`) is not a borrow. The v0 frontend applies this to every `global var`, whether a handler shares it or not. If a handler does share the global, the IR checker also rejects a borrow inside `critical`, because the address escapes into a call (IR v0 section 6).
 - `mod m { … }` is an inline module (one file still). Used by candidate C.
-- `struct`: plain data, copyable (not in the v0 frontend yet). `resource struct`: non-copyable; fields are plain values, arrays or other resources.
+- `struct` (RFC-0004; candidate A only in the v0 frontend): fields are plain values, arrays of them, structs, enums or resources. It is **copyable** when every field is copyable; otherwise it is **movable** and follows the move, drop and field rules of `resource struct` below, without a destructor of its own (dropping it drops its fields in declaration order). Built with a literal like a resource; read and assign fields (`p.x`, `p.x = 1`). A copyable struct is also assigned whole (`p = q;`, `p = Point { x: p.y, y: p.x };`) and copied out of a field (`let a = t.at;`).
+- `enum E { A, B(T, U) }` (RFC-0004; candidate A only): payloads follow the struct field rules; at least one variant; copyable when every payload is. Built with `E::B(x, y)` / `E::A` wherever a struct literal may appear, and also as a by-value argument (`area(Shape::Circle(2))`). Dropping a movable enum drops the active variant's payloads. Recursive enums are rejected (no `Box` yet).
+- `resource struct`: non-copyable; fields are plain values, arrays or other resources (structs and enums included).
   - Destructor: `#[drop(f)] resource struct R { … }` with `fn f(sink x: R)` in candidates B and C, or `fn f(x: R)` in candidate A (a by-value resource parameter moves). Inside `f`, `x` itself is not dropped again.
   - Construction only as a binding initializer: `let r = R { a: 1, b: 2 };` (every field exactly once).
   - Moves: `let b = a;` and passing to a `sink` parameter (B, C) or a by-value parameter (A). Use after a move is an error; so is moving in only one branch of an `if`, or moving a resource declared outside a loop inside that loop.
@@ -49,7 +52,7 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
   - Returning: a function may return a resource (`fn open(id: u32) -> File`). `return` takes a literal, a call that returns one, or an owned name (which is moved). The caller binds the result with `let`/`var` or puts it straight into a field; a call whose resource result is not bound is an error.
   - Nesting: a resource field may hold another resource: `resource struct Session { conn: Conn, n: u32 }`. The field is filled by a literal, a call or an owned name (moved in). Destroying the outer value runs its destructor first, then destroys its resource fields in declaration order. A resource field can be lent (`peek(s.conn)`, `bump(&s.conn)`), but not moved out.
   - A move into a field or out of a function copies the value's memory; it is counted as an explicit copy (`copy.bytes`) when the source was a named binding.
-  - v0 limits: resources cannot be assigned over (`b = a`), moved out of a field, stored in arrays or globals, or declared inside an `unsafe { … }` value block.
+  - v0 limits: resources cannot be assigned over (`b = a`), moved out of a field, stored in arrays or globals, or declared inside an `unsafe { … }` value block. Structs and enums cannot be stored in arrays or globals either.
 - Candidates B and C write parameter modes before the name: `fn f(inout x: T, sink r: R)`. Candidate A has no modes (section 6).
 
 ## 4. Types
@@ -60,14 +63,15 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 | `f16 bf16 f32 f64` | IEEE 754, no fast-math (G4) | same |
 | `be_u16 be_u32 le_u16 le_u32 …` | byte-order integers for wire/register layout (N5) | `be.u16` … |
 | `[T; N]` | fixed array | `[T; N]` |
-| `Option<T>` | built-in; `Some(x)`, `None`; read with `if let Some(x) = e { }` (not in the v0 frontend yet) | tag slot + value slots |
+| `Option<T>` | built-in enum (RFC-0004): `Some(x)`, `None`; read with `match` or `if let Some(x) = e { }` | `u32` tag slot + payload slots |
+| `Result<T, E>` | built-in enum (RFC-0004): `Ok(v)`, `Err(e)` | `u32` tag slot + payload slots |
 | `fn(T, U) -> V` | function pointer (rejected under `cap(gpu)`; not in the v0 frontend yet) | `fnptr` |
 | `Atomic<T>` | atomic cell (globals and shared data); `T` is a scalar | plain slot, accessed with `atomic.*` |
 | `Volatile<T>` | device register | `ptr<volatile T, private>` |
 | `*T`, `*shared T`, `*global T` | raw pointer with address space (default `private`), `unsafe` only | `ptr<T, space>` |
 | `Box<T>` | heap allocation (needs no `no_heap`; not in the v0 frontend yet) | `heap.alloc` / `heap.free` |
 
-Candidate-specific types are in section 6. Generic user types are not in v0; `Atomic`, `Volatile`, `Box`, `Option`, `Rc`, `Arc`, `Weak` are built-ins.
+Candidate-specific types are in section 6. Generic user types are not in v0; `Atomic`, `Volatile`, `Box`, `Option`, `Result`, `Rc`, `Arc`, `Weak` are built-ins. `Some`/`None`/`Ok`/`Err` take their type from context (a `let` type, parameter, field or return type): `let x: Option<u32> = None;`, not `let x = None;`.
 
 ## 5. Statements and expressions
 
@@ -91,7 +95,16 @@ critical { … }           // critical section (E8)
 shared var tile: [f32; 256];     // workgroup-shared memory
 gpu::local_id(0); gpu::workgroup_id(0); gpu::barrier();
 gpu::atomic_add(out[0], v, relaxed, device);   // atomic add, gives the old value
+match s {                // a statement; arms are blocks; must be exhaustive (RFC-0004)
+    Shape::Dot => { … }
+    Shape::Circle(r) => { … }
+    Shape::Rect(w, _) => { … }
+}
+match &mut s { Shape::Circle(r) => { *r = 2; } _ => { } }   // bindings borrow the payloads
+if let Some(i) = find(&buf, 9) { … } else { … }             // `match` with one arm and `_`
 ```
+
+`match` (candidate A only): patterns are `_`, a name, or a variant with one pattern per payload, nested (`Tree::Pair(Shape::Circle(r), _)`); an arm starts with a variant or `_`. A non-exhaustive match is an error that names a missing value. The scrutinee is a name, a field, `&place`, `&mut place`, a reference name or a call. By value, copyable payloads are copied and a movable scrutinee is consumed: its payloads move into the bindings (dropped at the arm end unless moved on), a `_` arm drops the whole value, and `_` may not stand for a movable payload inside a variant (bind it, or match by reference). Through `&` / `&mut`, bindings are references (`*r`) under section 6 A's rules, live while the arm uses them. A movable value in a field or behind a reference is matched by reference only.
 
 `gpu::atomic_add(place, v, order, scope)` (`cap(gpu)` only) lowers to IR `atomic.rmw add`. `place` is a mutable integer or float place: an element of a `&mut [T]` buffer (`inout` in B and C), a `var` or a `shared var`. `v` has the place's type. Order (`relaxed acquire release acq_rel seq_cst`) and scope (`workgroup device system`) must both be written (G7). It is the only read-modify-write atomic in v0.
 
@@ -108,7 +121,7 @@ Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x a
 - A slice needs both ends: `a[i..n]`.
 - A `var` needs an initializer.
 
-**Not in the v0 frontend** (write the long form instead): `for` loops (use `while`), `const` items (use a literal or a `global`), array list literals such as `[1, 2, 3]` (use `[0u32; N]` and assign elements), compound assignment such as `i += 1` (use `i = i + 1`), byte literals such as `b'G'`, tuples, plain `struct`, `Option`, `Box`, `Rc`, function pointers, `#![panic(..)]`, `#[layout(..)]`, `#[handler(event(..))]`, `f16`/`bf16`, byte-order types (`be_u16` …). Functions that must report "nothing" return a flag or a sentinel value.
+**Not in the v0 frontend** (write the long form instead): `for` loops (use `while`), `const` items (use a literal or a `global`), array list literals such as `[1, 2, 3]` (use `[0u32; N]` and assign elements), compound assignment such as `i += 1` (use `i = i + 1`), byte literals such as `b'G'`, tuples, `match`/`if` as expressions, literal and struct patterns, `Box`, `Rc`, function pointers, `#![panic(..)]`, `#[layout(..)]`, `#[handler(event(..))]`, `f16`/`bf16`, byte-order types (`be_u16` …). Functions that may report "nothing" or a failure return `Option<T>` or `Result<T, E>`.
 
 ## 6. Ownership (the part RFC-0001 decides)
 
@@ -163,6 +176,7 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 - Every bounds-checked index lowers to `bounds.check` + `elem.addr` + `load`/`store`; the frontend may drop a check it can prove redundant (N4).
 - Moves of plain-old-data lower to copies of SSA values; moves of `resource` values lower to nothing (ownership is static) plus `drop` at the single destruction point.
 - A `let`/`inout` parameter of array type lowers to a pointer parameter; a `sink` parameter lowers to a pointer whose object the callee now owns.
+- A plain struct lowers like a `resource struct` (IR `struct`, passed by pointer, returned through the caller's slot); a copy is one `copy.bytes`. An enum lowers to an IR `struct` of a `u32` tag (variant index) and then the payload slots of every variant in order (no overlap: IR v0 has no union); `match` loads the tag and compares, outside in. A movable enum's drop is `@drop.E`, which switches on the tag.
 - Candidate C's `class` values lower to a heap object with a count slot; increments and decrements are ordinary IR instructions, so the interpreter counts them as visible work (this is exactly what E2/E5 reviewers will measure).
 - A `[T]` slice parameter lowers to two IR parameters: `ptr<T, space>` and `u32` length.
 - `Box<T>` lowers to `heap.alloc T` with the default allocator (IR allocator operand omitted).

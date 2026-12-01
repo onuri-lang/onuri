@@ -195,6 +195,15 @@ impl Memory {
         }
     }
 
+    /// Copy the slot `off` places after `src` to the same place after `dst`. An uninitialized
+    /// slot stays uninitialized (the inactive payload slots of an enum value, RFC-0004).
+    fn copy_slot(&mut self, dst: &Val, src: &Val, off: u64) -> Result<(), String> {
+        let (so, si) = self.resolve(src, off)?;
+        let (d, di) = self.resolve(dst, off)?;
+        self.objs[d].slots[di] = self.objs[so].slots[si].clone();
+        Ok(())
+    }
+
     /// Write the slot `off` places after `p`.
     pub fn write(&mut self, p: &Val, off: u64, v: Val) -> Result<(), String> {
         let (o, i) = self.resolve(p, off)?;
@@ -947,8 +956,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     return Err(rt(line, "copy.bytes needs an integer count"));
                 };
                 for k in 0..n {
-                    let v = self.mem.read(&s, k).map_err(|m| rt(line, m))?;
-                    self.mem.write(&d, k, v).map_err(|m| rt(line, m))?;
+                    self.mem.copy_slot(&d, &s, k).map_err(|m| rt(line, m))?;
                 }
                 self.stats.byte_copies += n;
                 Val::Unit
