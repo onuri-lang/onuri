@@ -818,20 +818,37 @@ fn later(w: Waker) -> Option<u32> {
 "#;
     // 9 + 3 + 4 + 100 + 5 scalars, done on the third poll.
     assert_eq!(ret(src), 1213);
-    let leaf = "fn one(w: Waker) -> Option<u32> { return Some(1u32); }\nfn kw() -> &str { return \"fn\"; }\n";
+    // A leaf that really suspends: `None` on every other poll, so each `await` resumes.
+    let prog = |body: &str| {
+        format!(
+            "global var out: u32 = 0u32;
+global var tk: u32 = 0u32;
+fn one(w: Waker) -> Option<u32> {{ tk = tk + 1u32; if tk % 2u32 == 1u32 {{ return None; }} return Some(1u32); }}
+fn kw() -> &str {{ return \"fn\"; }}
+#[tasks(1)] async fn t(k: u32) {{ {body} }}
+#[entry] fn main() -> u32 {{ t::start(0, 1u32); var d = false; while !d {{ d = t::poll(0, Waker {{ slot: 0, gen: 1 }}); }} return out; }}"
+        )
+    };
     for body in [
         // A literal view, a function returning one, and a copy of one, used after `await`.
         "let s = \"hi\"; let x = await one(); if s == \"hi\" { out = x; }",
         "let s = kw(); let x = await one(); out = s.byte_len() + x;",
         "let s = \"hi\"; let u = s; let x = await one(); out = u.byte_len() + x;",
+        // Views derived from a literal, a copy of one, and a use after an `await` in a loop.
+        "let s = \"hi\"; let b = s.as_bytes(); let x = await one(); out = b.len() + x;",
+        "let s = \"hi\"; let b = s.as_bytes(); let c = b; let x = await one(); out = c.len() + x;",
+        "let s = \"hi\"; let b = s.as_bytes(); var i = 0u32; while i < 2u32 { let x = await one(); out = out + b.len() + x; i = i + 1u32; }",
         // A view validated from a task local.
         "var b = [104u8; 4]; let r = text::from_utf8(&b); let x = await one(); match r { Ok(v) => { out = v.byte_len(); } Err(e) => { } }",
     ] {
-        let e = rejected(&format!(
-            "global var out: u32 = 0u32;\n{leaf}#[tasks(1)] async fn t(k: u32) {{ {body} }}"
-        ));
+        let e = rejected(&prog(body));
         assert!(e.contains("after an `await`"), "{body}: {e}");
     }
+    // A view bound again after the `await` (shadowing, also inside an `if`) is fine.
+    let body = "let s = \"a\"; let x = await one(); let s = \"bbb\"; out = s.byte_len() + x;";
+    assert_eq!(ret(&prog(body)), 4);
+    let body = "let s = \"a\"; let x = await one(); if x == 1u32 { let s = \"bbbb\"; out = s.byte_len() + x; }";
+    assert_eq!(ret(&prog(body)), 5);
     let e = rejected("#[tasks(1)] async fn t(s: &str) { }");
     assert!(e.contains("cannot hold a borrow"), "{e}");
 }

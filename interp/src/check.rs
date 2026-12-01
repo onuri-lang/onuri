@@ -354,7 +354,7 @@ fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
 }
 
 /// The values an instruction reads.
-fn operands(op: &Op) -> Vec<&str> {
+pub(crate) fn operands(op: &Op) -> Vec<&str> {
     match op {
         Op::Bin(_, _, a, b)
         | Op::Cmp(_, a, b)
