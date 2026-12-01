@@ -253,10 +253,6 @@ fn ssa_values_are_defined_once() {
     );
     // The entry block may restate the function's parameters (spec section 2's example).
     accepts(&whole_fn("^entry(%p: u32):\n    ret %p"));
-    rejects(
-        &whole_fn("^entry(%p: u64):\n    ret %p"),
-        "`%p` is defined more than once",
-    );
     // A block parameter may not reuse a function parameter's name.
     rejects(
         &whole_fn("^entry:\n    br ^b(%p)\n^b(%p: u32):\n    ret %p"),
@@ -285,4 +281,39 @@ fn ssa_unreachable_blocks() {
     accepts(&f("%d", "%a"));
     rejects(&f("%nope", "%a"), "undefined value");
     rejects(&f("%a", "%d"), NOT_DOMINATED);
+}
+
+const ENTRY_PARAMS: &str =
+    "the entry block's parameters must be absent or exactly the function's parameters";
+
+/// The entry block's parameters are absent or exactly the function's: same names, types, order.
+#[test]
+fn ssa_entry_block_restates_params_exactly() {
+    let two = |entry: &str| {
+        format!(
+            "onuri.ir 0\nfn @f(%p: u32, %q: u32) -> u32 {{\n^entry{entry}:\n    ret %p\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    %x = const u32 1\n    %r = call @f(%x, %x)\n    ret\n}}\n"
+        )
+    };
+    accepts(&two(""));
+    accepts(&two("(%p: u32, %q: u32)"));
+    // Reordered, partial, repeated, retyped or renamed.
+    rejects(&two("(%q: u32, %p: u32)"), ENTRY_PARAMS);
+    rejects(&two("(%p: u32)"), ENTRY_PARAMS);
+    rejects(&two("(%p: u32, %q: u32, %q: u32)"), ENTRY_PARAMS);
+    rejects(&two("(%p: u32, %q: u64)"), ENTRY_PARAMS);
+    rejects(&two("(%p: u32, %r: u32)"), ENTRY_PARAMS);
+    rejects(
+        &whole_fn("^entry(%p: u32, %p: u32):\n    ret %p"),
+        ENTRY_PARAMS,
+    );
+    rejects(&whole_fn("^entry(%p: u64):\n    ret %p"), ENTRY_PARAMS);
+}
+
+/// Two blocks with one label: the interpreter jumps to the first, so the verifier must not check
+/// a different graph. Here the first `^j` uses `%x`, defined on only one path into it; the
+/// verifier used to check the second `^j` and accept the program, which then failed at run time.
+#[test]
+fn duplicate_block_labels() {
+    let dup = "onuri.ir 0\nextern fn @output(u32) -> unit\nfn @f(%p: u32) -> u32 {\n^entry:\n    %z = const u32 0\n    %c = eq %p, %z\n    cond_br %c, ^a, ^b\n^a:\n    %x = const u32 1\n    br ^j\n^b:\n    br ^j\n^j:\n    ret %x\n^j:\n    ret %p\n}\nentry\nfn @main() -> unit {\n^entry:\n    %x = const u32 1\n    %r = call @f(%x)\n    call_extern @output(%r)\n    ret\n}\n";
+    rejects(dup, "block `^j` is defined more than once");
 }

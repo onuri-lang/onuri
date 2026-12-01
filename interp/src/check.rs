@@ -697,13 +697,42 @@ fn idoms(f: &Func) -> Vec<Option<usize>> {
 
 /// SSA well-formedness (spec/ir-v0.md section 8): every value is defined once, and every use
 /// (instruction operand, terminator operand, block argument) is dominated by its definition.
-/// Function parameters are defined everywhere (an entry-block parameter with the same name and
-/// type restates one); a block's parameters at its entry. A use in a
+/// Function parameters are defined everywhere (the entry block's parameters, when present, must
+/// restate them exactly); a block's parameters at its entry. A use in a
 /// block unreachable from the entry block never executes: it only has to name a value the
 /// function defines somewhere. A definition in an unreachable block dominates nothing reachable.
+/// Block labels must be unique, so the control-flow graph checked is the one that runs.
 fn verify_ssa(f: &Func, errs: &mut Vec<Diag>) {
     if f.blocks.is_empty() {
         return;
+    }
+    // The interpreter jumps to the first block with a label: with a duplicate, the graph checked
+    // below would not be the one that runs, so stop here.
+    let mut labels = HashSet::new();
+    let mut dup = false;
+    for bl in &f.blocks {
+        if !labels.insert(bl.label.as_str()) {
+            dup = true;
+            errs.push(verify_err(
+                f,
+                bl.insts.first().map_or(bl.term_line, |i| i.line),
+                format!("block `^{}` is defined more than once", bl.label),
+            ));
+        }
+    }
+    if dup {
+        return;
+    }
+    // The entry block's parameters are absent or exactly the function's (same names, types and
+    // order; section 2's example): the same values, not new definitions.
+    let entry = &f.blocks[0];
+    let restated = entry.params.is_empty() || entry.params == f.params;
+    if !restated {
+        errs.push(verify_err(
+            f,
+            entry.insts.first().map_or(entry.term_line, |i| i.line),
+            "the entry block's parameters must be absent or exactly the function's parameters",
+        ));
     }
     // Where each value is defined: `None` for a function parameter, else the block and the
     // position in it (0 = block entry, k + 1 = after instruction k).
@@ -718,9 +747,10 @@ fn verify_ssa(f: &Func, errs: &mut Vec<Diag>) {
         defs.extend(
             bl.params
                 .iter()
-                // The entry block may restate the function's parameters (section 2's example):
-                // the same values, not new definitions.
-                .filter(|p| b > 0 || !f.params.contains(p))
+                // Restated entry parameters are not definitions. A mismatched entry block is
+                // reported above: skip its parameters named like a function parameter rather
+                // than report them again as redefinitions.
+                .filter(|(n, _)| b > 0 || !(restated || f.params.iter().any(|(m, _)| m == n)))
                 .map(|(n, _)| (n.as_str(), Some((b, 0)), line)),
         );
         for (k, i) in bl.insts.iter().enumerate() {
