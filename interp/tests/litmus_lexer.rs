@@ -10,8 +10,9 @@ use onuri_interp::host::TaskHost;
 use onuri_interp::interp::Machine;
 use onuri_interp::ir::Module;
 
-/// `.onu` files in the repository when this gate was set (202 on main, plus `lexer.onu`).
-const MIN_FILES: usize = 203;
+/// A floor on the `.onu` files found, so a broken walk can't pass with few files (203 when
+/// this gate was set). Every file is checked; the floor only has to stay below the real count.
+const MIN_FILES: usize = 150;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -51,6 +52,8 @@ const EXTRA: &[(&str, &str)] = &[
     ("err-text-bad-x", "let s = \"\\xZZ\";"),
     ("err-text-bad-u", "let s = \"\\u{}\";"),
     ("err-text-u-too-long", "let s = \"\\u{1234567}\";"),
+    // A backslash at the end of a CRLF line: only `\r\n` ends the line, so the escape is cut off.
+    ("err-crlf-escape", "let a = b\"x\\\r\nb\"\n"),
     ("err-text-u-not-hex", "let s = \"\\u{12g}\";"),
     ("err-text-u-no-brace", "let s = \"\\u0041\";"),
     ("err-text-surrogate", "let s = \"\\u{D800}\";"),

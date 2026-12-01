@@ -623,6 +623,8 @@ fn lex(s: &[u8], emit: bool, e: &mut LexError) -> bool {
 #[entry]
 fn main() {
     let n = input_len();
+    // Inputs are capped at 64 KiB; a longer file traps on the index (the largest in the repo is
+    // this one, about 18 KB).
     var buf = [0u8; 65536];
     var i = 0u32;
     while i < n {
