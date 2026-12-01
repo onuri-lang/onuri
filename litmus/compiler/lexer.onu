@@ -1,0 +1,652 @@
+// Compiler litmus (ADR-0004, graduation criterion 3): a lexer for the Onuri v0 source syntax
+// (spec/syntax-v0.md section 2), written in Onuri, candidate A.
+//
+// Input: the source file's bytes, one per `input(i)`. Output: the canonical token dump of
+// `onuri_interp::front::lex::dump`, one byte per `output(v)`:
+//
+//     <line> <start> <end> <kind>[ <payload>]
+//
+// with kinds `ident`, `label`, `punct`, `int`, `float`, `bytes`, `str` and a final `eof`, or the
+// single line `error <line> <message>` on a lexical error. It must match the Rust lexer
+// (interp/src/front/lex.rs) on every `.onu` file in the repository: interp/tests/litmus_lexer.rs.
+//
+// Like the Rust lexer it works line by line: `\n` or `\r\n` ends a line, `//` outside a string
+// starts a comment, and a token never spans lines.
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// The first lexical error: its line, which message (`say_error`) and, for the messages that
+// quote the source, the quoted bytes `a..b`.
+struct LexError { line: u32, code: u32, a: u32, b: u32 }
+
+// ---- output ----
+
+fn put(c: u32) {
+    output(c);
+}
+
+fn put_text(t: &str) {
+    let b = t.as_bytes();
+    var i = 0u32;
+    while i < b.len() {
+        output(b[i] as u32);
+        i = i + 1;
+    }
+}
+
+fn put_num(v: u32) {
+    var d = [0u8; 10];
+    var n = 0u32;
+    var x = v;
+    loop {
+        d[n] = (x % 10) as u8;
+        n = n + 1;
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    while n > 0 {
+        n = n - 1;
+        put(48 + d[n] as u32);
+    }
+}
+
+fn put_hex(b: u8) {
+    let digits = "0123456789abcdef".as_bytes();
+    put(digits[(b >> 4) as u32] as u32);
+    put(digits[(b & 15) as u32] as u32);
+}
+
+// The bytes `s[a..b]`, without `_` when `skip_underscore`.
+fn put_range(s: &[u8], a: u32, b: u32, skip_underscore: bool) {
+    var i = a;
+    while i < b {
+        if !(skip_underscore && s[i] == 95) {
+            put(s[i] as u32);
+        }
+        i = i + 1;
+    }
+}
+
+// `<line> <start> <end> ` before a token's kind.
+fn put_head(line: u32, start: u32, end: u32) {
+    put_num(line);
+    put(32);
+    put_num(start);
+    put(32);
+    put_num(end);
+    put(32);
+}
+
+fn say_error(s: &[u8], e: &LexError) {
+    put_text("error ");
+    put_num(e.line);
+    put(32);
+    let c = e.code;
+    if c == 1 { put_text("unterminated byte string"); }
+    if c == 2 { put_text("bad `\\x` escape"); }
+    if c == 3 { put_text("unknown escape in byte string"); }
+    if c == 4 { put_text("expected a label name after `'`"); }
+    if c == 5 { put_text("unterminated text literal"); }
+    if c == 6 {
+        put_text("`\\x` in a text literal goes up to `\\x7F`; write other characters with `\\u{…}`");
+    }
+    if c == 7 { put_text("bad `\\u{…}` escape"); }
+    if c == 8 {
+        put_text("`\\u{…}` must be a Unicode scalar value (no surrogates, at most 10FFFF)");
+    }
+    if c == 9 { put_text("unknown escape in text literal"); }
+    if c == 10 {
+        put_text("bad number `");
+        put_range(s, e.a, e.b, true);
+        put(96);
+    }
+    if c == 11 {
+        put_text("unexpected character `");
+        put_range(s, e.a, e.b, false);
+        put(96);
+    }
+    put(10);
+}
+
+// ---- character classes ----
+
+fn is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn is_word(c: u8) -> bool {
+    return is_alpha(c) || is_digit(c) || c == 95;
+}
+
+fn is_alnum(c: u8) -> bool {
+    return is_alpha(c) || is_digit(c);
+}
+
+fn is_hex(c: u8) -> bool {
+    return is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+fn hex_val(c: u8) -> u32 {
+    if is_digit(c) { return (c - 48) as u32; }
+    if c >= 97 { return (c - 87) as u32; }
+    return (c - 55) as u32;
+}
+
+// Rust's `char::is_whitespace` on an ASCII byte (a token always starts on a character boundary,
+// and no lead byte of a longer UTF-8 sequence is whitespace).
+fn is_space(c: u8) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+// The length of the UTF-8 sequence that starts with `c` (the source is valid UTF-8).
+fn utf8_len(c: u8) -> u32 {
+    if c < 0x80 { return 1; }
+    if c < 0xE0 { return 2; }
+    if c < 0xF0 { return 3; }
+    return 4;
+}
+
+fn fail(e: &mut LexError, line: u32, code: u32, a: u32, b: u32) {
+    e.line = line;
+    e.code = code;
+    e.a = a;
+    e.b = b;
+}
+
+// ---- comments ----
+
+// Where the line `s[ls..le]` ends once a `// comment` is cut, skipping `//` inside a string.
+fn strip_comment(s: &[u8], ls: u32, le: u32) -> u32 {
+    var i = ls;
+    var in_str = false;
+    while i < le {
+        let c = s[i];
+        if in_str {
+            if c == 92 {
+                i = i + 1;
+            } else if c == 34 {
+                in_str = false;
+            }
+        } else if c == 34 {
+            in_str = true;
+        } else if c == 47 && i + 1 < le && s[i + 1] == 47 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return le;
+}
+
+// ---- literals ----
+
+// Two hex digits at `s[p..p + 2]` within the line, or 256.
+fn two_hex(s: &[u8], p: u32, le: u32) -> u32 {
+    if p + 2 > le || !is_hex(s[p]) || !is_hex(s[p + 1]) {
+        return 256;
+    }
+    return hex_val(s[p]) * 16 + hex_val(s[p + 1]);
+}
+
+// The body of `b"…"` from `p` (after the opening quote): the byte after the closing quote, or 0
+// with `e` set. With `emit`, writes the decoded bytes as hex.
+fn byte_string(s: &[u8], p0: u32, le: u32, line: u32, emit: bool, e: &mut LexError) -> u32 {
+    var p = p0;
+    loop {
+        if p >= le {
+            fail(e, line, 1, 0, 0);
+            return 0;
+        }
+        let ch = s[p];
+        p = p + 1;
+        if ch == 34 {
+            return p;
+        }
+        var v = ch as u32;
+        if ch == 92 {
+            if p >= le {
+                fail(e, line, 1, 0, 0);
+                return 0;
+            }
+            let x = s[p];
+            p = p + 1;
+            if x == 114 {
+                v = 13;
+            } else if x == 110 {
+                v = 10;
+            } else if x == 116 {
+                v = 9;
+            } else if x == 92 || x == 34 {
+                v = x as u32;
+            } else if x == 120 {
+                v = two_hex(s, p, le);
+                p = p + 2;
+                if v > 255 {
+                    fail(e, line, 2, 0, 0);
+                    return 0;
+                }
+            } else {
+                fail(e, line, 3, 0, 0);
+                return 0;
+            }
+        }
+        if emit {
+            put_hex(v as u8);
+        }
+    }
+}
+
+// Writes scalar value `v` as UTF-8 hex bytes.
+fn put_utf8(v: u32) {
+    if v < 0x80 {
+        put_hex(v as u8);
+    } else if v < 0x800 {
+        put_hex((0xC0 | (v >> 6)) as u8);
+        put_hex((0x80 | (v & 63)) as u8);
+    } else if v < 0x10000 {
+        put_hex((0xE0 | (v >> 12)) as u8);
+        put_hex((0x80 | ((v >> 6) & 63)) as u8);
+        put_hex((0x80 | (v & 63)) as u8);
+    } else {
+        put_hex((0xF0 | (v >> 18)) as u8);
+        put_hex((0x80 | ((v >> 12) & 63)) as u8);
+        put_hex((0x80 | ((v >> 6) & 63)) as u8);
+        put_hex((0x80 | (v & 63)) as u8);
+    }
+}
+
+// The body of a text literal `"…"` (RFC-0006 section 4.2) from `p0`, like `byte_string`.
+fn text_literal(s: &[u8], p0: u32, le: u32, line: u32, emit: bool, e: &mut LexError) -> u32 {
+    var p = p0;
+    loop {
+        if p >= le {
+            fail(e, line, 5, 0, 0);
+            return 0;
+        }
+        let ch = s[p];
+        p = p + 1;
+        if ch == 34 {
+            return p;
+        }
+        if ch != 92 {
+            // Other characters are their UTF-8 bytes; no continuation byte is `"` or `\`.
+            if emit {
+                put_hex(ch);
+            }
+            continue;
+        }
+        if p >= le {
+            fail(e, line, 5, 0, 0);
+            return 0;
+        }
+        let x = s[p];
+        p = p + 1;
+        var v = 0u32;
+        if x == 110 {
+            v = 10;
+        } else if x == 114 {
+            v = 13;
+        } else if x == 116 {
+            v = 9;
+        } else if x == 92 || x == 34 {
+            v = x as u32;
+        } else if x == 48 {
+            v = 0;
+        } else if x == 120 {
+            v = two_hex(s, p, le);
+            p = p + 2;
+            if v > 255 {
+                fail(e, line, 2, 0, 0);
+                return 0;
+            }
+            if v > 0x7F {
+                fail(e, line, 6, 0, 0);
+                return 0;
+            }
+        } else if x == 117 {
+            // `\u{H…}`: up to the first `}` on the line, 1 to 6 hex digits.
+            if p >= le || s[p] != 123 {
+                fail(e, line, 7, 0, 0);
+                return 0;
+            }
+            var q = p + 1;
+            while q < le && s[q] != 125 {
+                q = q + 1;
+            }
+            let n = q - (p + 1);
+            if q >= le || n < 1 || n > 6 {
+                fail(e, line, 7, 0, 0);
+                return 0;
+            }
+            var k = p + 1;
+            while k < q {
+                if !is_hex(s[k]) {
+                    fail(e, line, 7, 0, 0);
+                    return 0;
+                }
+                v = v * 16 + hex_val(s[k]);
+                k = k + 1;
+            }
+            if (v >= 0xD800 && v <= 0xDFFF) || v > 0x10FFFF {
+                fail(e, line, 8, 0, 0);
+                return 0;
+            }
+            p = q + 1;
+        } else {
+            fail(e, line, 9, 0, 0);
+            return 0;
+        }
+        if emit {
+            put_utf8(v);
+        }
+    }
+}
+
+// ---- numbers ----
+
+// Whether the integer digits `s[a..b]` (`_` ignored; hex digits when `hex`) fit an `i128`, as
+// Rust's `i128::from_str_radix` requires. Leading zeros are allowed; no digits do not fit.
+fn int_fits(s: &[u8], a: u32, b: u32, hex: bool) -> bool {
+    let max = "170141183460469231731687303715884105727".as_bytes();
+    var i = a;
+    var any = false;
+    while i < b && (s[i] == 48 || s[i] == 95) {
+        any = any || s[i] == 48;
+        i = i + 1;
+    }
+    var sig = 0u32;
+    var first = 0u8;
+    // -1: below the maximum so far, 0: equal, 1: above (decimal, 39 digits).
+    var cmp = 0i32;
+    var k = i;
+    while k < b {
+        let c = s[k];
+        if c != 95 {
+            if sig == 0 { first = c; }
+            if !hex && sig < 39 && cmp == 0 {
+                if c < max[sig] { cmp = -1; }
+                if c > max[sig] { cmp = 1; }
+            }
+            sig = sig + 1;
+        }
+        k = k + 1;
+    }
+    if sig == 0 { return any; }
+    if hex {
+        return sig < 32 || (sig == 32 && hex_val(first) < 8);
+    }
+    return sig < 39 || (sig == 39 && cmp <= 0);
+}
+
+// Writes the value of the integer digits `s[a..b]` in decimal (they fit an `i128`).
+fn put_int(s: &[u8], a: u32, b: u32, hex: bool) {
+    // Little-endian decimal digits of the value; an i128 has at most 39.
+    var d = [0u8; 40];
+    var n = 1u32;
+    var i = a;
+    while i < b {
+        let c = s[i];
+        if c != 95 {
+            var carry = hex_val(c);
+            var base = 10u32;
+            if hex { base = 16; }
+            var k = 0u32;
+            while k < n {
+                let x = (d[k] as u32) * base + carry;
+                d[k] = (x % 10) as u8;
+                carry = x / 10;
+                k = k + 1;
+            }
+            while carry > 0 {
+                d[n] = (carry % 10) as u8;
+                carry = carry / 10;
+                n = n + 1;
+            }
+        }
+        i = i + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        put(48 + d[n] as u32);
+    }
+}
+
+// The end of the alphanumeric suffix (`u32`, `f32`) that starts at `p`.
+fn suffix_end(s: &[u8], p0: u32, le: u32) -> u32 {
+    var p = p0;
+    while p < le && is_alnum(s[p]) {
+        p = p + 1;
+    }
+    return p;
+}
+
+// ` SUFFIX` when there is one, then the line end.
+fn put_suffix(s: &[u8], a: u32, b: u32) {
+    if b > a {
+        put(32);
+        put_range(s, a, b, false);
+    }
+    put(10);
+}
+
+// ---- punctuation ----
+
+// Whether `s[p..]` within the line starts with one of the space-separated `w`-byte entries of
+// `list`.
+fn starts_with_any(s: &[u8], p: u32, le: u32, list: &str, w: u32) -> bool {
+    if p + w > le {
+        return false;
+    }
+    let l = list.as_bytes();
+    var i = 0u32;
+    while i + w <= l.len() {
+        var k = 0u32;
+        while k < w && s[p + k] == l[i + k] {
+            k = k + 1;
+        }
+        if k == w {
+            return true;
+        }
+        i = i + w + 1;
+    }
+    return false;
+}
+
+// The length of the punctuation token at `p`, longest first (`+%=` before `+%` before `+`), or 0.
+fn punct_len(s: &[u8], p: u32, le: u32) -> u32 {
+    if starts_with_any(s, p, le, "+%= -%= *%= <<= >>= ..= #![", 3) {
+        return 3;
+    }
+    if starts_with_any(s, p, le, "+= -= *= /= %= &= |= ^= -> => == != <= >= && || +% -% *% :: #[ << >> ..", 2) {
+        return 2;
+    }
+    if starts_with_any(s, p, le, "+ - * / % = < > ! & | ^ ( ) { } [ ] , ; : . ?", 1) {
+        return 1;
+    }
+    return 0;
+}
+
+// ---- the lexer ----
+
+// Lexes the line `s[ls..le]` (comment already cut). With `emit`, writes its tokens; on an error
+// sets `e` and returns false.
+fn lex_line(s: &[u8], ls: u32, le: u32, line: u32, emit: bool, e: &mut LexError) -> bool {
+    var p = ls;
+    while p < le {
+        let c = s[p];
+        let t0 = p;
+        if is_space(c) {
+            p = p + 1;
+        } else if c == 98 && p + 1 < le && s[p + 1] == 34 {
+            let end = byte_string(s, p + 2, le, line, false, e);
+            if end == 0 { return false; }
+            if emit {
+                put_head(line, t0, end);
+                put_text("bytes");
+                if end > p + 3 {
+                    put(32);
+                    let _ = byte_string(s, p + 2, le, line, true, e);
+                }
+                put(10);
+            }
+            p = end;
+        } else if c == 39 {
+            p = p + 1;
+            while p < le && is_word(s[p]) {
+                p = p + 1;
+            }
+            if p == t0 + 1 {
+                fail(e, line, 4, 0, 0);
+                return false;
+            }
+            if emit {
+                put_head(line, t0, p);
+                put_text("label ");
+                put_range(s, t0 + 1, p, false);
+                put(10);
+            }
+        } else if c == 34 {
+            let end = text_literal(s, p + 1, le, line, false, e);
+            if end == 0 { return false; }
+            if emit {
+                put_head(line, t0, end);
+                put_text("str");
+                if end > p + 2 {
+                    put(32);
+                    let _ = text_literal(s, p + 1, le, line, true, e);
+                }
+                put(10);
+            }
+            p = end;
+        } else if is_alpha(c) || c == 95 {
+            while p < le && is_word(s[p]) {
+                p = p + 1;
+            }
+            if emit {
+                put_head(line, t0, p);
+                put_text("ident ");
+                put_range(s, t0, p, false);
+                put(10);
+            }
+        } else if is_digit(c) {
+            let hex = c == 48 && p + 1 < le && s[p + 1] == 120;
+            if hex {
+                p = p + 2;
+            }
+            while p < le && ((hex && is_hex(s[p])) || is_digit(s[p]) || s[p] == 95) {
+                p = p + 1;
+            }
+            // `1.5` is a float; `0..3` is an integer followed by `..`.
+            if !hex && p + 1 < le && s[p] == 46 && is_digit(s[p + 1]) {
+                p = p + 1;
+                while p < le && (is_digit(s[p]) || s[p] == 95) {
+                    p = p + 1;
+                }
+                let se = suffix_end(s, p, le);
+                if emit {
+                    put_head(line, t0, se);
+                    put_text("float ");
+                    put_range(s, t0, p, true);
+                    put_suffix(s, p, se);
+                }
+                p = se;
+                continue;
+            }
+            var da = t0;
+            if hex { da = t0 + 2; }
+            if !int_fits(s, da, p, hex) {
+                fail(e, line, 10, t0, p);
+                return false;
+            }
+            let se = suffix_end(s, p, le);
+            if emit {
+                put_head(line, t0, se);
+                put_text("int ");
+                put_int(s, da, p, hex);
+                put_suffix(s, p, se);
+            }
+            p = se;
+        } else {
+            let n = punct_len(s, p, le);
+            if n == 0 {
+                fail(e, line, 11, p, p + utf8_len(c));
+                return false;
+            }
+            p = p + n;
+            if emit {
+                put_head(line, t0, p);
+                put_text("punct ");
+                put_range(s, t0, p, false);
+                put(10);
+            }
+        }
+    }
+    return true;
+}
+
+// Lexes the whole source; see `lex_line`.
+fn lex(s: &[u8], emit: bool, e: &mut LexError) -> bool {
+    let n = s.len();
+    var pos = 0u32;
+    var line = 0u32;
+    while pos < n {
+        line = line + 1;
+        var eol = pos;
+        while eol < n && s[eol] != 10 {
+            eol = eol + 1;
+        }
+        // `\r\n` ends a line as `\n` does; a lone `\r` is whitespace.
+        var le = eol;
+        if eol < n && le > pos && s[le - 1] == 13 {
+            le = le - 1;
+        }
+        if !lex_line(s, pos, strip_comment(s, pos, le), line, emit, e) {
+            return false;
+        }
+        pos = eol;
+        if eol < n { pos = eol + 1; }
+    }
+    if emit {
+        if line == 0 { line = 1; }
+        put_head(line, n, n);
+        put_text("eof");
+        put(10);
+    }
+    return true;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    // Inputs are capped at 64 KiB; a longer file traps on the index (the largest in the repo is
+    // this one, about 18 KB).
+    var buf = [0u8; 65536];
+    var i = 0u32;
+    while i < n {
+        buf[i] = input(i) as u8;
+        i = i + 1;
+    }
+    let bytes = &buf[0..n];
+    match text::from_utf8(bytes) {
+        Ok(src) => {
+            let s = src.as_bytes();
+            var e = LexError { line: 0, code: 0, a: 0, b: 0 };
+            // Validate first, so an error replaces the whole dump as in the Rust lexer.
+            if lex(s, false, &mut e) {
+                let _ = lex(s, true, &mut e);
+            } else {
+                say_error(s, &e);
+            }
+        }
+        Err(u) => {
+            put_text("error 0 source is not valid UTF-8 at byte ");
+            put_num(u.valid_up_to);
+            put(10);
+        }
+    }
+}

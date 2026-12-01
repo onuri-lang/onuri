@@ -20,6 +20,9 @@ dependencies = [
 [[package]]
 name = "onuri-interp"
 version = "0.1.0"
+dependencies = [
+ "cg-x64",
+]
 
 [[package]]
 name = "thumb-sim"

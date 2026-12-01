@@ -10,3 +10,7 @@ edition = "2024"
 [[bin]]
 name = "oir"
 path = "src/main.rs"
+
+[dev-dependencies]
+# The compiler litmus (tests/litmus_lexer.rs) also runs natively through the x86-64 backend.
+cg-x64 = { path = "../cg-x64" }
