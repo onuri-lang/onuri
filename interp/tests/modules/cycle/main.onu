@@ -1,0 +1,5 @@
+// Imports form a DAG: pkg -> pkg::a -> pkg::b -> pkg::a is rejected.
+use pkg::a::f;
+
+#[entry]
+fn main() -> u32 { return f(1); }

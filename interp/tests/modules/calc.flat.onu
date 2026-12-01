@@ -1,0 +1,73 @@
+// The `calc/` package flattened into one file by hand (RFC-0008 section 11: the package must
+// give the same trace). Names that repeat across modules get a prefix here.
+enum Tok { Num(u32), Add, Mul, End }
+
+struct Lexer { pos: u32, len: u32 }
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global SEED: u32 = 7;
+
+fn lexer_new(len: u32) -> Lexer {
+    return Lexer { pos: 0, len: len };
+}
+
+fn classify(w: u32) -> Tok {
+    if w == 1000000 { return Tok::Add; }
+    if w == 1000001 { return Tok::Mul; }
+    return Tok::Num(w);
+}
+
+fn lexer_next(l: &mut Lexer) -> Tok {
+    if l.pos >= l.len { return Tok::End; }
+    let w = input(l.pos);
+    l.pos = l.pos + 1;
+    return classify(w);
+}
+
+fn eval_next(op: u32, acc: u32, n: u32) -> u32 {
+    if op == 0 { return acc +% n; }
+    return acc *% n;
+}
+
+fn run(len: u32) -> u32 {
+    var l = lexer_new(len);
+    var acc = 0u32;
+    var op = 0u32;
+    loop {
+        let t = lexer_next(&mut l);
+        match t {
+            Tok::Num(n) => { acc = eval_next(op, acc, n); }
+            Tok::Add => { op = 0; }
+            Tok::Mul => { op = 1; }
+            Tok::End => { break; }
+        }
+    }
+    return acc;
+}
+
+#[cap(no_heap)]
+fn rotl(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n));
+}
+
+#[cap(no_heap)]
+fn mix(h: u32, v: u32) -> u32 {
+    return rotl(h ^ v, 5) *% 31;
+}
+
+#[cap(no_heap)]
+fn checksum(v: u32) -> u32 {
+    return mix(SEED, v);
+}
+
+#[entry]
+fn main() {
+    let v = run(input_len());
+    output(v);
+    output(checksum(v));
+    output(mix(1, 2));
+    output(mix(3, 4));
+}

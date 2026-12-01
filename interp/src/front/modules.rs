@@ -1,0 +1,1785 @@
+//! Modules and multiple files (RFC-0008, decided by ADR-0005: F1 + I1 + V1 + U2 + P1).
+//!
+//! - A package is a directory. Its root file `main.onu` (a program) or `lib.onu` (a library) is
+//!   the module `pkg`; every other `.onu` file is a module named by its path
+//!   (`backend/x64.onu` is `pkg::backend::x64`). A directory without a file of its name is
+//!   only a path segment.
+//! - `use pkg::a::b;`, `use pkg::a::b as c;`, `use pkg::a::{x, y as z};`: absolute paths only.
+//!   Items are private to their file unless `pub`.
+//! - Imports form a DAG. Each module is resolved and checked against the **interfaces** of the
+//!   modules it imports ([`Interface`]): never their bodies (U2). Code generation stays
+//!   whole-program: every module's items are renamed to their IR names and lowered as one IR
+//!   module (U3). Items of the root module keep their names; the others become `pkg.a.b.f`
+//!   (section 13 item 6). `#[export("sym")]` functions are named `sym` (section 9.1).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use super::parse::{self, Expr, ExprKind, FnDecl, Item, Pat, Stmt, TyExpr};
+use super::{Candidate, lex, lower};
+use crate::{Diag, ir};
+
+type R<T> = Result<T, Diag>;
+
+/// What an item is, for name resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Fn,
+    Type,
+    Global,
+    Extern,
+}
+
+/// One `pub` item as its importers see it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfaceItem {
+    pub kind: Kind,
+    /// The IR-level name: `pkg.a.f`, the root's own name, or an exported symbol.
+    pub ir_name: String,
+    /// The declaration without its body: a function's signature and capabilities (its body
+    /// is `loop { }`), a type's full layout, a global's type and literal. Lines are 0, so
+    /// moving code inside the file does not change the interface.
+    pub decl: Item,
+}
+
+/// What a module offers to the modules that import it (RFC-0008 sections 5.4 and 9.2):
+/// `pub` signatures with their capabilities and `Result` returns (fallibility), the layout of
+/// every type a `pub` item exposes, `pub` globals and exported symbols. A dependent module is
+/// resolved and checked against this and nothing else, so a change that keeps a module's
+/// interface equal cannot change its dependents' check results.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Interface {
+    /// `pkg::a::b`
+    pub module: String,
+    /// The file, relative to the package root (`a/b.onu`).
+    pub file: String,
+    pub items: BTreeMap<String, IfaceItem>,
+    /// Private declarations the `pub` ones need: a private type that a `pub` type contains,
+    /// and the destructor of a `pub` resource.
+    pub support: Vec<Item>,
+    /// Names of the private items, so that using one reports "needs `pub`".
+    pub private: BTreeSet<String>,
+    /// `#[export("sym")]` symbols defined by the module.
+    pub exports: BTreeSet<String>,
+}
+
+/// A compiled package: one IR module plus what diagnostics need to name files.
+#[derive(Debug, Clone)]
+pub struct Package {
+    pub module: ir::Module,
+    /// Every module's interface, by module path.
+    pub interfaces: BTreeMap<String, Interface>,
+    /// `#![panic(..)]` of the entry module: the image's one panic strategy (section 9.4).
+    pub panic: Option<String>,
+    /// IR item names (without `@`) and the file that declares each.
+    owners: BTreeMap<String, String>,
+}
+
+impl Package {
+    /// The file that declares an IR function (`@pkg.a.f`, its `@drop.…` glue, an async
+    /// function's `.poll`/`.start`, …), if it came from the package.
+    pub fn file_of(&self, ir_fn: &str) -> Option<&str> {
+        let n = ir_fn.trim_start_matches('@');
+        if let Some(f) = self.owners.get(n) {
+            return Some(f);
+        }
+        for pre in ["drop.", "rc.release."] {
+            if let Some(f) = n.strip_prefix(pre).and_then(|t| self.owners.get(t)) {
+                return Some(f);
+            }
+        }
+        // Generated `name.suffix` functions.
+        let mut best: Option<(&String, &String)> = None;
+        for (k, f) in &self.owners {
+            if n.len() > k.len()
+                && n.starts_with(k.as_str())
+                && n.as_bytes()[k.len()] == b'.'
+                && best.is_none_or(|(b, _)| k.len() > b.len())
+            {
+                best = Some((k, f));
+            }
+        }
+        best.map(|(_, f)| f.as_str())
+    }
+
+    /// Runs the IR capability checker on the whole program (E8 and `no_heap` reachability see
+    /// every module) and names the file of each error's function.
+    pub fn check(&self) -> Result<crate::check::Report, Vec<Diag>> {
+        crate::check::check(&self.module).map_err(|ds| {
+            ds.into_iter()
+                .map(|d| {
+                    let f = d
+                        .extra
+                        .iter()
+                        .find(|(k, _)| *k == "fn")
+                        .map(|(_, v)| v.clone());
+                    match f.and_then(|f| self.file_of(&f)) {
+                        Some(file) => {
+                            let file = file.to_string();
+                            d.with("file", file)
+                        }
+                        None => d,
+                    }
+                })
+                .collect()
+        })
+    }
+}
+
+/// One source file of a package.
+#[derive(Debug, Clone)]
+struct Module {
+    path: Vec<String>,
+    /// `pkg::a::b`
+    name: String,
+    file: String,
+    f: parse::File,
+    /// The module's own items (inline `mod` items included: in v0 they share the file's
+    /// namespace).
+    table: BTreeMap<String, Local>,
+    /// Modules this one names (`use`, or a `pkg::…` path anywhere), with a line for errors.
+    deps: BTreeMap<String, usize>,
+    /// Whether the file uses text (RFC-0006), so the text library is linked in.
+    uses_text: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Local {
+    kind: Kind,
+    ir: String,
+    public: bool,
+    line: usize,
+}
+
+/// A parsed package: its module tree, before any checking.
+#[derive(Debug, Clone)]
+pub struct Parsed {
+    modules: BTreeMap<String, Module>,
+    /// Every module path, directory-only segments included.
+    tree: BTreeSet<String>,
+    cand: Candidate,
+}
+
+fn join(p: &[String]) -> String {
+    p.join("::")
+}
+
+fn derr(kind: &'static str, line: usize, file: &str, msg: impl Into<String>) -> Diag {
+    Diag::new(kind, line, msg).with("file", file.to_string())
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Reads every `.onu` file under `root`, as `(path relative to root with '/', source)`,
+/// sorted by path (RFC-0008 4.5: deterministic order).
+pub fn load_dir(root: &Path) -> R<Vec<(String, String)>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) -> R<()> {
+        let rd = std::fs::read_dir(dir)
+            .map_err(|e| Diag::new("module", 0, format!("cannot read {}: {e}", dir.display())))?;
+        let mut paths: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                walk(root, &p, out)?;
+            } else if p.extension().is_some_and(|e| e == "onu") {
+                let rel = p
+                    .strip_prefix(root)
+                    .expect("under root")
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let src = std::fs::read_to_string(&p)
+                    .map_err(|e| Diag::new("module", 0, format!("cannot read {rel}: {e}")))?;
+                out.push((rel, src));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+/// Compiles the package in directory `root` (RFC-0008).
+pub fn compile_dir(root: &Path, cand: Candidate) -> R<Package> {
+    compile_package(&load_dir(root)?, cand)
+}
+
+/// Compiles a package given as `(relative path, source)` files: checks every module against
+/// its imports' interfaces in import order, then lowers the whole tree into one IR module.
+pub fn compile_package(files: &[(String, String)], cand: Candidate) -> R<Package> {
+    let p = Parsed::new(files, cand)?;
+    let mut ifaces = BTreeMap::new();
+    let mut resolved = BTreeMap::new();
+    for name in p.order()? {
+        let items = p.resolve(&name, &ifaces)?;
+        let iface = p.interface_of(&name, &items)?;
+        p.check_items(&name, &items, &ifaces)?;
+        ifaces.insert(name.clone(), iface);
+        resolved.insert(name, items);
+    }
+    p.link(resolved, ifaces)
+}
+
+impl Parsed {
+    /// Parses every file and builds the module tree and each module's item table.
+    pub fn new(files: &[(String, String)], cand: Candidate) -> R<Parsed> {
+        let mut tree = BTreeSet::new();
+        let mut modules = BTreeMap::new();
+        let roots: Vec<_> = files
+            .iter()
+            .filter(|(f, _)| f == "main.onu" || f == "lib.onu")
+            .collect();
+        match roots.len() {
+            0 => {
+                return Err(Diag::new(
+                    "module",
+                    0,
+                    "a package needs a root file: `main.onu` (a program) or `lib.onu` (a library)",
+                ));
+            }
+            1 => {}
+            _ => {
+                return Err(Diag::new(
+                    "module",
+                    0,
+                    "a package has one root file: `main.onu` or `lib.onu`, not both",
+                ));
+            }
+        }
+        tree.insert("pkg".to_string());
+        let mut raw_deps: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+        for (file, src) in files {
+            let rel = file.strip_suffix(".onu").unwrap_or(file);
+            let mut path = vec!["pkg".to_string()];
+            if file != "main.onu" && file != "lib.onu" {
+                for seg in rel.split('/') {
+                    if !is_ident(seg) || parse::KEYWORDS.contains(&seg) || seg == "pkg" {
+                        return Err(Diag::new(
+                            "module",
+                            0,
+                            format!(
+                                "`{file}`: `{seg}` cannot name a module; file and directory names are identifiers"
+                            ),
+                        )
+                        .with("file", file.clone()));
+                    }
+                    path.push(seg.to_string());
+                    tree.insert(join(&path));
+                }
+            }
+            let toks = lex::lex(src).map_err(|d| d.with("file", file.clone()))?;
+            let uses_text = super::uses_text(&toks, cand);
+            let written = paths(&toks);
+            let f = parse::parse_file(toks).map_err(|d| d.with("file", file.clone()))?;
+            // `pkg::…` paths, and paths through a module alias (`use pkg::a; … a::b::f()`).
+            let mut deps = Vec::new();
+            for (p, line) in written {
+                if p[0] == "pkg" {
+                    deps.push((join(&p), line));
+                } else if let Some(u) = f.uses.iter().find(|u| u.alias == p[0]) {
+                    let mut full = u.path.clone();
+                    full.extend(p[1..].iter().cloned());
+                    deps.push((join(&full), line));
+                }
+            }
+            raw_deps.insert(join(&path), deps);
+            let name = join(&path);
+            modules.insert(
+                name.clone(),
+                Module {
+                    path,
+                    name,
+                    file: file.clone(),
+                    f,
+                    table: BTreeMap::new(),
+                    deps: BTreeMap::new(),
+                    uses_text,
+                },
+            );
+        }
+        // Dependencies: the longest module prefix of each `pkg::…` path.
+        for m in modules.values_mut() {
+            let mut deps = BTreeMap::new();
+            for (p, line) in raw_deps.remove(&m.name).unwrap_or_default() {
+                let segs: Vec<String> = p.split("::").map(str::to_string).collect();
+                let mut k = segs.len();
+                while k > 1 && !tree.contains(&join(&segs[..k])) {
+                    k -= 1;
+                }
+                let d = join(&segs[..k]);
+                if d != m.name {
+                    deps.entry(d).or_insert(line);
+                }
+            }
+            m.deps = deps;
+        }
+        // Item tables.
+        for m in modules.values_mut() {
+            let root = m.path.len() == 1;
+            let mut table: BTreeMap<String, Local> = BTreeMap::new();
+            let mut add = |name: &str, l: Local, file: &str| -> R<()> {
+                if let Some(prev) = table.get(name) {
+                    return Err(derr(
+                        "module",
+                        l.line,
+                        file,
+                        format!(
+                            "`{name}` is defined more than once in this module (first at line {})",
+                            prev.line
+                        ),
+                    ));
+                }
+                table.insert(name.to_string(), l);
+                Ok(())
+            };
+            fn items<'a>(its: &'a [Item], pubs: Option<&[bool]>, out: &mut Vec<(&'a Item, bool)>) {
+                for (i, it) in its.iter().enumerate() {
+                    match it {
+                        Item::Mod { items: inner, .. } => items(inner, None, out),
+                        _ => out.push((it, pubs.is_some_and(|p| p[i]))),
+                    }
+                }
+            }
+            let mut flat = Vec::new();
+            items(&m.f.items, Some(&m.f.pubs), &mut flat);
+            let mangle = |n: &str| {
+                if root {
+                    n.to_string()
+                } else {
+                    format!("{}.{n}", m.path.join("."))
+                }
+            };
+            for (it, public) in flat {
+                let (name, line, kind) = match it {
+                    Item::Fn(f) => (&f.name, f.line, Kind::Fn),
+                    Item::Extern { name, line, .. } => (name, *line, Kind::Extern),
+                    Item::Global { name, line, .. } => (name, *line, Kind::Global),
+                    Item::Resource { name, line, .. }
+                    | Item::Class { name, line, .. }
+                    | Item::Struct { name, line, .. }
+                    | Item::Enum { name, line, .. } => (name, *line, Kind::Type),
+                    Item::Mod { .. } => unreachable!("flattened"),
+                };
+                if tree.contains(&format!("{}::{name}", m.name)) {
+                    return Err(derr(
+                        "module",
+                        line,
+                        &m.file,
+                        format!(
+                            "`{name}` is both an item and a child module of `{}`: items and modules share one namespace (RFC-0008 7)",
+                            m.name
+                        ),
+                    ));
+                }
+                if kind == Kind::Extern && public {
+                    return Err(derr(
+                        "module",
+                        line,
+                        &m.file,
+                        format!(
+                            "`extern fn {name}` cannot be `pub`: externs are not namespaced; each module that calls it declares it (RFC-0008 4.3)"
+                        ),
+                    ));
+                }
+                let mut ir_name = if kind == Kind::Extern {
+                    name.clone()
+                } else {
+                    mangle(name)
+                };
+                if let Item::Fn(f) = it
+                    && let Some(sym) = &f.attrs.export
+                {
+                    if !public {
+                        return Err(derr(
+                            "module",
+                            line,
+                            &m.file,
+                            format!(
+                                "`#[export(\"{sym}\")]` belongs on a `pub fn`: write `pub fn {name}`"
+                            ),
+                        ));
+                    }
+                    if !is_ident(sym) {
+                        return Err(derr(
+                            "module",
+                            line,
+                            &m.file,
+                            format!("export symbol `{sym}` is not a C identifier"),
+                        ));
+                    }
+                    ir_name = sym.clone();
+                }
+                add(
+                    name,
+                    Local {
+                        kind,
+                        ir: ir_name,
+                        public,
+                        line,
+                    },
+                    &m.file,
+                )?;
+            }
+            m.table = table;
+        }
+        Ok(Parsed {
+            modules,
+            tree,
+            cand,
+        })
+    }
+
+    /// Module paths in an order where every module comes after the modules it imports; an
+    /// import cycle is an error (RFC-0008 U2).
+    pub fn order(&self) -> R<Vec<String>> {
+        fn visit(
+            p: &Parsed,
+            n: &str,
+            stack: &mut Vec<String>,
+            done: &mut BTreeSet<String>,
+            out: &mut Vec<String>,
+        ) -> R<()> {
+            if done.contains(n) {
+                return Ok(());
+            }
+            if let Some(i) = stack.iter().position(|s| s == n) {
+                let mut cyc: Vec<String> = stack[i..].to_vec();
+                cyc.push(n.to_string());
+                let m = &p.modules[&stack[i]];
+                let next = &cyc[1];
+                let shown: Vec<String> = cyc
+                    .iter()
+                    .map(|c| format!("{c} ({})", p.modules[c].file))
+                    .collect();
+                return Err(derr(
+                    "module",
+                    m.deps[next],
+                    &m.file,
+                    format!(
+                        "import cycle: {}; imports must form a DAG (RFC-0008 U2): move the shared items into a module both import",
+                        shown.join(" -> ")
+                    ),
+                )
+                .with("via", cyc.join(" -> ")));
+            }
+            let Some(m) = p.modules.get(n) else {
+                return Ok(()); // a directory-only segment: no items, no imports
+            };
+            stack.push(n.to_string());
+            for d in m.deps.keys() {
+                visit(p, d, stack, done, out)?;
+            }
+            stack.pop();
+            done.insert(n.to_string());
+            out.push(n.to_string());
+            Ok(())
+        }
+        let (mut stack, mut done, mut out) = (Vec::new(), BTreeSet::new(), Vec::new());
+        for n in self.modules.keys() {
+            visit(self, n, &mut stack, &mut done, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// The modules `name` depends on, directly or not (files only).
+    fn closure(&self, name: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<String> = self.modules[name].deps.keys().cloned().collect();
+        while let Some(d) = work.pop() {
+            if let Some(m) = self.modules.get(&d)
+                && seen.insert(d.clone())
+            {
+                work.extend(m.deps.keys().cloned());
+            }
+        }
+        seen
+    }
+
+    /// The module's items with every name resolved and renamed to its IR name, using only the
+    /// interfaces of the modules it imports.
+    pub fn resolve(&self, name: &str, ifaces: &BTreeMap<String, Interface>) -> R<Vec<Item>> {
+        let m = self
+            .modules
+            .get(name)
+            .ok_or_else(|| Diag::new("module", 0, format!("no module `{name}`")))?;
+        let mut rw = Rw {
+            p: self,
+            m,
+            ifaces,
+            imports: BTreeMap::new(),
+            locals: Vec::new(),
+            caps: ir::Attrs::default(),
+            fn_name: String::new(),
+        };
+        rw.imports()?;
+        if let Some((_, line)) = &m.f.panic
+            && !has_entry(&m.f.items)
+        {
+            return Err(derr(
+                "module",
+                *line,
+                &m.file,
+                "`#![panic(..)]` is allowed only in the module that holds `#[entry]`: one panic strategy per image (RFC-0008 9.4)",
+            ));
+        }
+        m.f.items.iter().map(|it| rw.item(it)).collect()
+    }
+
+    /// Builds the interface of module `name` from its resolved items.
+    pub fn interface_of(&self, name: &str, items: &[Item]) -> R<Interface> {
+        let m = &self.modules[name];
+        let mut flat = Vec::new();
+        flat_items(items, &mut flat);
+        let by_ir: BTreeMap<&str, (&String, &Local)> = m
+            .table
+            .iter()
+            .map(|(n, l)| (l.ir.as_str(), (n, l)))
+            .collect();
+        let private_ty = |ir: &str| {
+            by_ir
+                .get(ir)
+                .filter(|(_, l)| l.kind == Kind::Type && !l.public)
+                .map(|(n, _)| (*n).clone())
+        };
+        let find = |ir: &str| {
+            flat.iter().copied().find(|it| match it {
+                Item::Fn(f) => f.name == ir,
+                Item::Resource { name, .. }
+                | Item::Class { name, .. }
+                | Item::Struct { name, .. }
+                | Item::Enum { name, .. } => name == ir,
+                _ => false,
+            })
+        };
+        let mut iface = Interface {
+            module: m.name.clone(),
+            file: m.file.clone(),
+            items: BTreeMap::new(),
+            support: Vec::new(),
+            private: BTreeSet::new(),
+            exports: BTreeSet::new(),
+        };
+        let mut need: Vec<String> = Vec::new();
+        for (src, l) in &m.table {
+            if l.kind == Kind::Extern {
+                continue;
+            }
+            if !l.public {
+                iface.private.insert(src.clone());
+                continue;
+            }
+            let it = flat
+                .iter()
+                .copied()
+                .find(|it| item_name(it) == Some(l.ir.as_str()))
+                .expect("table matches the items");
+            let mut tys = Vec::new();
+            let decl = match it {
+                Item::Fn(f) => {
+                    if f.tasks.is_some() {
+                        return Err(derr(
+                            "module",
+                            l.line,
+                            &m.file,
+                            format!(
+                                "`pub async fn {src}`: async functions cannot cross modules in v0; offer a `pub fn` that starts it"
+                            ),
+                        ));
+                    }
+                    f.params.iter().for_each(|p| ty_names(&p.ty, &mut tys));
+                    ty_names(&f.ret, &mut tys);
+                    if let Some(s) = &f.attrs.export {
+                        iface.exports.insert(s.clone());
+                        c_abi(f, &m.file)?;
+                    }
+                    Item::Fn(stub(f))
+                }
+                Item::Global {
+                    mutable: true,
+                    line,
+                    ..
+                } => {
+                    return Err(derr(
+                        "module",
+                        *line,
+                        &m.file,
+                        format!(
+                            "`pub global var {src}`: mutable globals cannot be `pub` (RFC-0008 9.3, S1); keep it private and offer `pub fn` accessors, or use an `Atomic` `pub global`"
+                        ),
+                    ));
+                }
+                Item::Global { ty, .. } => {
+                    ty_names(ty, &mut tys);
+                    zero_lines(it)
+                }
+                _ => {
+                    need.push(l.ir.clone());
+                    zero_lines(it)
+                }
+            };
+            for t in tys {
+                if let Some(n) = private_ty(&t) {
+                    return Err(derr(
+                        "module",
+                        l.line,
+                        &m.file,
+                        format!("`pub` item `{src}` exposes the private type `{n}` in its signature (RFC-0008 5.3)"),
+                    )
+                    .with("type", n.clone())
+                    .with("fix", format!("mark `{n}` `pub`")));
+                }
+            }
+            iface.items.insert(
+                src.clone(),
+                IfaceItem {
+                    kind: l.kind,
+                    ir_name: l.ir.clone(),
+                    decl,
+                },
+            );
+        }
+        // Private types and destructors that `pub` types need (their layout leaks).
+        let mut seen: BTreeSet<String> = need.iter().cloned().collect();
+        while let Some(t) = need.pop() {
+            let Some(it) = find(&t) else { continue };
+            let mut tys = Vec::new();
+            match it {
+                Item::Resource { fields, drop, .. } => {
+                    fields.iter().for_each(|(_, t)| ty_names(t, &mut tys));
+                    if let Some(d) = drop
+                        && seen.insert(d.clone())
+                        && let Some(Item::Fn(f)) = find(d)
+                        && !iface.items.values().any(|i| &i.ir_name == d)
+                    {
+                        iface.support.push(Item::Fn(stub(f)));
+                    }
+                }
+                Item::Struct { fields, .. } | Item::Class { fields, .. } => {
+                    fields.iter().for_each(|(_, t)| ty_names(t, &mut tys));
+                }
+                Item::Enum { variants, .. } => {
+                    variants
+                        .iter()
+                        .flat_map(|v| &v.1)
+                        .for_each(|t| ty_names(t, &mut tys));
+                }
+                _ => {}
+            }
+            for t in tys {
+                if private_ty(&t).is_some() && seen.insert(t.clone()) {
+                    iface.support.push(zero_lines(find(&t).expect("own type")));
+                    need.push(t);
+                }
+            }
+        }
+        Ok(iface)
+    }
+
+    /// Checks module `name` (its resolved `items`) against the interfaces of the modules it
+    /// imports, directly or not: the frontend's type, ownership and capability rules run on
+    /// its bodies plus body-less declarations of everything it can name. Returns the IR of
+    /// that check (the dependencies' functions are stubs).
+    pub fn check_items(
+        &self,
+        name: &str,
+        items: &[Item],
+        ifaces: &BTreeMap<String, Interface>,
+    ) -> R<ir::Module> {
+        let m = &self.modules[name];
+        let mut all = items.to_vec();
+        for d in self.closure(name) {
+            let i = ifaces.get(&d).ok_or_else(|| {
+                derr(
+                    "module",
+                    0,
+                    &m.file,
+                    format!("the interface of `{d}` is needed to check `{name}`"),
+                )
+            })?;
+            all.extend(i.items.values().map(|x| x.decl.clone()));
+            all.extend(i.support.iter().cloned());
+            for s in &i.exports {
+                if m.table.values().any(|l| &l.ir == s) {
+                    return Err(derr(
+                        "module",
+                        0,
+                        &m.file,
+                        format!(
+                            "symbol `{s}` is exported by `{d}` ({}) and also named here (RFC-0008 9.1)",
+                            i.file
+                        ),
+                    ));
+                }
+            }
+        }
+        if self.modules.values().any(|m| m.uses_text) {
+            super::check_reserved(&m.f.items).map_err(|d| d.with("file", m.file.clone()))?;
+            all.extend(super::text_library());
+        }
+        lower::lower(&all, self.cand).map_err(|d| d.with("file", m.file.clone()))
+    }
+
+    /// Whole-program checks and code generation: one IR module from every module's items.
+    fn link(
+        &self,
+        resolved: BTreeMap<String, Vec<Item>>,
+        interfaces: BTreeMap<String, Interface>,
+    ) -> R<Package> {
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        let mut entry: Option<&Module> = None;
+        let mut irqs: BTreeMap<u32, &Module> = BTreeMap::new();
+        let mut exports: BTreeMap<String, &Module> = BTreeMap::new();
+        let mut externs: BTreeMap<String, (Item, &Module)> = BTreeMap::new();
+        let mut all = Vec::new();
+        for (name, items) in &resolved {
+            let m = &self.modules[name];
+            let mut flat = Vec::new();
+            flat_items(items, &mut flat);
+            for it in flat {
+                if let Item::Fn(f) = it {
+                    let a = &f.attrs;
+                    if a.entry {
+                        if let Some(e) = entry {
+                            return Err(derr(
+                                "module",
+                                f.line,
+                                &m.file,
+                                format!(
+                                    "a second `#[entry]`: the program's entry is already in {} (RFC-0008 4.4)",
+                                    e.file
+                                ),
+                            ));
+                        }
+                        entry = Some(m);
+                    }
+                    if let Some(n) = a.interrupt
+                        && let Some(prev) = irqs.insert(n, m)
+                    {
+                        return Err(derr(
+                            "module",
+                            f.line,
+                            &m.file,
+                            format!(
+                                "a second handler for interrupt {n}: the first is in {} (RFC-0008 4.4)",
+                                prev.file
+                            ),
+                        ));
+                    }
+                    if let Some(s) = &a.export
+                        && let Some(prev) = exports.insert(s.clone(), m)
+                    {
+                        return Err(derr(
+                            "module",
+                            f.line,
+                            &m.file,
+                            format!(
+                                "symbol `{s}` is exported twice: in {} and in {} (RFC-0008 9.1)",
+                                prev.file, m.file
+                            ),
+                        )
+                        .with("other_file", prev.file.clone()));
+                    }
+                }
+                if let Item::Extern { name: e, line, .. } = it {
+                    let key = zero_lines(it);
+                    match externs.get(e) {
+                        Some((prev, pm)) if *prev != key => {
+                            return Err(derr(
+                                "module",
+                                *line,
+                                &m.file,
+                                format!("`extern fn {e}` is declared differently in {} and {}: every declaration of an extern has the same signature and capabilities (RFC-0008 4.3)", pm.file, m.file),
+                            )
+                            .with("other_file", pm.file.clone()));
+                        }
+                        Some(_) => continue,
+                        None => {
+                            externs.insert(e.clone(), (key, m));
+                        }
+                    }
+                }
+                if let Some(n) = item_name(it) {
+                    owners.insert(n.to_string(), m.file.clone());
+                }
+            }
+        }
+        // An exported symbol collides with no other IR-level name (section 9.1).
+        for (s, m) in &exports {
+            let fn_name_clash = resolved.values().any(|items| {
+                let mut flat = Vec::new();
+                flat_items(items, &mut flat);
+                flat.iter().any(|it| match it {
+                    Item::Fn(f) => f.attrs.export.as_deref() != Some(s) && &f.name == s,
+                    Item::Global { name, .. } => name == s,
+                    _ => false,
+                })
+            });
+            if externs.contains_key(s) || fn_name_clash {
+                return Err(derr(
+                    "module",
+                    0,
+                    &m.file,
+                    format!(
+                        "exported symbol `{s}` collides with another item or extern of the program (RFC-0008 9.1)"
+                    ),
+                ));
+            }
+        }
+        for m in self.modules.values() {
+            if let Some((_, line)) = &m.f.panic
+                && entry.is_none_or(|e| e.name != m.name)
+            {
+                return Err(derr(
+                    "module",
+                    *line,
+                    &m.file,
+                    "`#![panic(..)]` is allowed only in the module that holds `#[entry]`: one panic strategy per image (RFC-0008 9.4)",
+                ));
+            }
+        }
+        let panic = entry.and_then(|e| e.f.panic.as_ref().map(|p| p.0.clone()));
+        let mut seen_ext = BTreeSet::new();
+        for items in resolved.into_values() {
+            for it in items {
+                match &it {
+                    Item::Extern { name, .. } if !seen_ext.insert(name.clone()) => {}
+                    _ => all.push(it),
+                }
+            }
+        }
+        if self.modules.values().any(|m| m.uses_text) {
+            all.extend(super::text_library());
+        }
+        let module = lower::lower(&all, self.cand)?;
+        Ok(Package {
+            module,
+            interfaces,
+            panic,
+            owners,
+        })
+    }
+}
+
+fn has_entry(items: &[Item]) -> bool {
+    items.iter().any(|it| match it {
+        Item::Fn(f) => f.attrs.entry,
+        Item::Mod { items, .. } => has_entry(items),
+        _ => false,
+    })
+}
+
+fn flat_items<'a>(items: &'a [Item], out: &mut Vec<&'a Item>) {
+    for it in items {
+        match it {
+            Item::Mod { items, .. } => flat_items(items, out),
+            _ => out.push(it),
+        }
+    }
+}
+
+fn item_name(it: &Item) -> Option<&str> {
+    match it {
+        Item::Fn(f) => Some(&f.name),
+        Item::Extern { name, .. }
+        | Item::Global { name, .. }
+        | Item::Resource { name, .. }
+        | Item::Class { name, .. }
+        | Item::Struct { name, .. }
+        | Item::Enum { name, .. } => Some(name),
+        Item::Mod { .. } => None,
+    }
+}
+
+/// `a::b…` paths written in a file, with their lines.
+fn paths(toks: &[lex::Token]) -> Vec<(Vec<String>, usize)> {
+    use lex::Tok;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if let Tok::Ident(first) = &toks[i].tok
+            && matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Punct("::")))
+        {
+            let line = toks[i].line;
+            let mut path = vec![first.clone()];
+            let mut j = i + 1;
+            while matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Punct("::"))) {
+                match toks.get(j + 1).map(|t| &t.tok) {
+                    Some(Tok::Ident(s)) => {
+                        path.push(s.clone());
+                        j += 2;
+                    }
+                    _ => break,
+                }
+            }
+            out.push((path, line));
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A function's interface form: its signature and attributes, body `loop { }`, line 0.
+fn stub(f: &FnDecl) -> FnDecl {
+    FnDecl {
+        name: f.name.clone(),
+        params: f.params.clone(),
+        ret: f.ret.clone(),
+        attrs: f.attrs.clone(),
+        body: vec![Stmt::Loop(Vec::new(), 0)],
+        line: 0,
+        tasks: None,
+    }
+}
+
+fn zero_lines(it: &Item) -> Item {
+    let mut it = it.clone();
+    match &mut it {
+        Item::Fn(f) => {
+            *f = stub(f);
+        }
+        Item::Extern { line, .. }
+        | Item::Global { line, .. }
+        | Item::Resource { line, .. }
+        | Item::Class { line, .. }
+        | Item::Struct { line, .. }
+        | Item::Enum { line, .. }
+        | Item::Mod { line, .. } => *line = 0,
+    }
+    if let Item::Global { init, .. } = &mut it {
+        init.line = 0;
+    }
+    it
+}
+
+/// The named types a type mentions.
+fn ty_names(t: &TyExpr, out: &mut Vec<String>) {
+    match t {
+        TyExpr::Named(n) => out.push(n.clone()),
+        TyExpr::Generic(_, t)
+        | TyExpr::Array(t, _)
+        | TyExpr::Slice(t)
+        | TyExpr::Ref(_, t)
+        | TyExpr::Ptr(_, t) => ty_names(t, out),
+        TyExpr::Result(a, b) => {
+            ty_names(a, out);
+            ty_names(b, out);
+        }
+        TyExpr::Unit => {}
+    }
+}
+
+/// An exported function's signature uses C-ABI types only: IR scalars and raw pointers
+/// (RFC-0008 9.1).
+fn c_abi(f: &FnDecl, file: &str) -> R<()> {
+    fn scalar(t: &TyExpr) -> bool {
+        match t {
+            TyExpr::Named(n) => matches!(
+                n.as_str(),
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "bool"
+                    | "f32"
+                    | "f64"
+            ),
+            TyExpr::Ptr(..) | TyExpr::Unit => true,
+            _ => false,
+        }
+    }
+    for t in f.params.iter().map(|p| &p.ty).chain([&f.ret]) {
+        if !scalar(t) {
+            return Err(derr(
+                "module",
+                f.line,
+                file,
+                format!(
+                    "exported `{}` takes or returns {t:?}: an export uses C-ABI types only (integers, floats, bool, raw pointers; RFC-0008 9.1)",
+                    f.attrs.export.as_deref().unwrap_or(&f.name)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What an import names.
+#[derive(Debug, Clone)]
+enum Target {
+    Module(Vec<String>),
+    Item { module: String, name: String },
+}
+
+/// What a path resolves to.
+#[derive(Debug, Clone)]
+enum Found {
+    Module(Vec<String>),
+    Item {
+        kind: Kind,
+        ir: String,
+        /// `pkg::a`
+        module: String,
+        /// The function's attributes, for capability checks across modules.
+        attrs: Option<ir::Attrs>,
+    },
+}
+
+/// Resolves and renames one module's items.
+struct Rw<'a> {
+    p: &'a Parsed,
+    m: &'a Module,
+    ifaces: &'a BTreeMap<String, Interface>,
+    imports: BTreeMap<String, (Target, usize)>,
+    locals: Vec<Vec<String>>,
+    /// Attributes of the function being resolved.
+    caps: ir::Attrs,
+    fn_name: String,
+}
+
+impl Rw<'_> {
+    fn err(&self, line: usize, msg: impl Into<String>) -> Diag {
+        derr("module", line, &self.m.file, msg)
+    }
+
+    fn imports(&mut self) -> R<()> {
+        for u in &self.m.f.uses {
+            let line = u.line;
+            match u.path[0].as_str() {
+                "pkg" => {}
+                "std" => {
+                    return Err(self.err(
+                        line,
+                        "`std` is not split into modules in v0: its types and functions are in scope without `use` (RFC-0008 9.5 deferred)",
+                    ));
+                }
+                _ => {
+                    return Err(self.err(
+                        line,
+                        format!(
+                            "`use {}`: paths are absolute; start with `pkg::` (RFC-0008 I1)",
+                            u.path.join("::")
+                        ),
+                    ));
+                }
+            }
+            if u.path.len() == 1 {
+                return Err(self.err(line, "`use pkg;` imports nothing: name a module or item"));
+            }
+            let target = match self.walk(&u.path[..1], &u.path[1..], line)? {
+                Found::Module(p) => {
+                    if join(&p) == self.m.name {
+                        return Err(self.err(line, "a module cannot import itself"));
+                    }
+                    Target::Module(p)
+                }
+                Found::Item { module, .. } if module == self.m.name => {
+                    return Err(self.err(
+                        line,
+                        format!(
+                            "`use {}` names an item of this module; write `{}` directly",
+                            u.path.join("::"),
+                            u.path.last().unwrap()
+                        ),
+                    ));
+                }
+                Found::Item { module, .. } => Target::Item {
+                    module,
+                    name: u.path.last().unwrap().clone(),
+                },
+            };
+            if let Some(l) = self.m.table.get(&u.alias) {
+                return Err(self.err(
+                    line,
+                    format!(
+                        "import `{}` collides with the item `{}` defined at line {} (RFC-0008 7: no shadowing between items)",
+                        u.alias, u.alias, l.line
+                    ),
+                ));
+            }
+            if let Some((_, prev)) = self.imports.insert(u.alias.clone(), (target, line)) {
+                return Err(self.err(
+                    line,
+                    format!("`{}` is imported twice (first at line {prev})", u.alias),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The item `name` of module `module`, as seen from this module.
+    fn lookup(&self, module: &str, name: &str, line: usize) -> R<Found> {
+        if module == self.m.name {
+            return match self.m.table.get(name) {
+                Some(l) => Ok(Found::Item {
+                    kind: l.kind,
+                    ir: l.ir.clone(),
+                    module: module.to_string(),
+                    attrs: None,
+                }),
+                None => Err(self.unresolved(module, name, line)),
+            };
+        }
+        let Some(i) = self.ifaces.get(module) else {
+            if !self.p.modules.contains_key(module) {
+                return Err(self.unresolved(module, name, line));
+            }
+            return Err(self.err(
+                line,
+                format!("the interface of `{module}` is needed to resolve `{module}::{name}`"),
+            ));
+        };
+        if let Some(it) = i.items.get(name) {
+            return Ok(Found::Item {
+                kind: it.kind,
+                ir: it.ir_name.clone(),
+                module: module.to_string(),
+                attrs: match &it.decl {
+                    Item::Fn(f) => Some(f.attrs.clone()),
+                    _ => None,
+                },
+            });
+        }
+        if i.private.contains(name) {
+            return Err(self
+                .err(
+                    line,
+                    format!(
+                        "`{module}::{name}` is private to its module ({}); mark it `pub` to use it from `{}` (RFC-0008 V1)",
+                        i.file, self.m.name
+                    ),
+                )
+                .with("item", format!("{module}::{name}"))
+                .with("defined_in", i.file.clone())
+                .with("fix", format!("write `pub` before `{name}` in {}", i.file)));
+        }
+        Err(self.unresolved(module, name, line))
+    }
+
+    /// "No item" with the nearest candidates by path (RFC-0008 7).
+    fn unresolved(&self, module: &str, name: &str, line: usize) -> Diag {
+        let mut cands: Vec<String> = self
+            .p
+            .modules
+            .values()
+            .filter(|m| m.table.get(name).is_some_and(|l| l.public))
+            .map(|m| format!("{}::{name}", m.name))
+            .collect();
+        if let Some(i) = self.ifaces.get(module) {
+            cands.extend(i.items.keys().map(|n| format!("{module}::{n}")));
+        }
+        cands.dedup();
+        cands.truncate(8);
+        let mut d = self.err(line, format!("no item `{name}` in `{module}`"));
+        if !cands.is_empty() {
+            d = d.with("candidates", cands.join(", "));
+        }
+        d
+    }
+
+    /// Walks `rest` down from module `base`: child modules, then at most one item.
+    fn walk(&self, base: &[String], rest: &[String], line: usize) -> R<Found> {
+        let mut cur = base.to_vec();
+        let mut i = 0;
+        while i < rest.len() {
+            let mut next = cur.clone();
+            next.push(rest[i].clone());
+            if !self.p.tree.contains(&join(&next)) {
+                break;
+            }
+            cur = next;
+            i += 1;
+        }
+        if i == rest.len() {
+            return Ok(Found::Module(cur));
+        }
+        if i + 1 == rest.len() {
+            return self.lookup(&join(&cur), &rest[i], line);
+        }
+        Err(self.err(line, format!("no module `{}::{}`", join(&cur), rest[i])))
+    }
+
+    /// Resolves a path (`x`, `m::x`, `pkg::a::x`, `pkg::a`); `None` when its first segment is
+    /// not an item, import or `pkg` (a local, a built-in, a std type).
+    fn resolve(&self, segs: &[String], line: usize) -> R<Option<Found>> {
+        let first = segs[0].as_str();
+        if first == "pkg" {
+            return self.walk(&segs[..1], &segs[1..], line).map(Some);
+        }
+        if let Some(l) = self.m.table.get(first) {
+            if segs.len() > 1 {
+                return Ok(None);
+            }
+            return Ok(Some(Found::Item {
+                kind: l.kind,
+                ir: l.ir.clone(),
+                module: self.m.name.clone(),
+                attrs: None,
+            }));
+        }
+        match self.imports.get(first) {
+            Some((Target::Module(p), _)) => self.walk(p, &segs[1..], line).map(Some),
+            Some((Target::Item { module, name }, _)) if segs.len() == 1 => {
+                self.lookup(module, name, line).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn is_local(&self, n: &str) -> bool {
+        self.locals.iter().any(|s| s.iter().any(|x| x == n))
+    }
+    fn bind(&mut self, n: &str) {
+        if let Some(s) = self.locals.last_mut() {
+            s.push(n.to_string());
+        }
+    }
+
+    fn item(&mut self, it: &Item) -> R<Item> {
+        let ir_of = |n: &str| {
+            self.m
+                .table
+                .get(n)
+                .map(|l| l.ir.clone())
+                .unwrap_or_default()
+        };
+        Ok(match it {
+            Item::Fn(f) => {
+                let mut g = f.clone();
+                g.name = ir_of(&f.name);
+                self.caps = f.attrs.clone();
+                self.fn_name = f.name.clone();
+                self.locals = vec![f.params.iter().map(|p| p.name.clone()).collect()];
+                for p in &mut g.params {
+                    p.ty = self.ty(&p.ty, f.line)?;
+                }
+                g.ret = self.ty(&f.ret, f.line)?;
+                g.body = self.block(&f.body)?;
+                self.locals.clear();
+                Item::Fn(g)
+            }
+            Item::Extern {
+                name,
+                params,
+                ret,
+                attrs,
+                must_use,
+                line,
+            } => {
+                let mut ps = params.clone();
+                for p in &mut ps {
+                    p.ty = self.ty(&p.ty, *line)?;
+                }
+                Item::Extern {
+                    name: name.clone(),
+                    params: ps,
+                    ret: self.ty(ret, *line)?,
+                    attrs: attrs.clone(),
+                    must_use: *must_use,
+                    line: *line,
+                }
+            }
+            Item::Global {
+                name,
+                mutable,
+                ty,
+                init,
+                line,
+            } => Item::Global {
+                name: ir_of(name),
+                mutable: *mutable,
+                ty: self.ty(ty, *line)?,
+                init: init.clone(),
+                line: *line,
+            },
+            Item::Resource {
+                name,
+                fields,
+                drop,
+                line,
+            } => Item::Resource {
+                name: ir_of(name),
+                fields: self.fields(fields, *line)?,
+                drop: drop.as_ref().map(|d| match self.m.table.get(d) {
+                    Some(l) if l.kind == Kind::Fn => l.ir.clone(),
+                    _ => d.clone(),
+                }),
+                line: *line,
+            },
+            Item::Class { name, fields, line } => Item::Class {
+                name: ir_of(name),
+                fields: self.fields(fields, *line)?,
+                line: *line,
+            },
+            Item::Struct { name, fields, line } => Item::Struct {
+                name: ir_of(name),
+                fields: self.fields(fields, *line)?,
+                line: *line,
+            },
+            Item::Enum {
+                name,
+                variants,
+                from,
+                line,
+            } => {
+                let mut vs = Vec::new();
+                for (v, tys) in variants {
+                    let tys = tys
+                        .iter()
+                        .map(|t| self.ty(t, *line))
+                        .collect::<R<Vec<_>>>()?;
+                    vs.push((v.clone(), tys));
+                }
+                Item::Enum {
+                    name: ir_of(name),
+                    variants: vs,
+                    from: from.clone(),
+                    line: *line,
+                }
+            }
+            Item::Mod {
+                name,
+                rc,
+                items,
+                line,
+            } => Item::Mod {
+                name: name.clone(),
+                rc: *rc,
+                items: items.iter().map(|i| self.item(i)).collect::<R<_>>()?,
+                line: *line,
+            },
+        })
+    }
+
+    fn fields(&self, fs: &[(String, TyExpr)], line: usize) -> R<Vec<(String, TyExpr)>> {
+        fs.iter()
+            .map(|(n, t)| Ok((n.clone(), self.ty(t, line)?)))
+            .collect()
+    }
+
+    fn ty(&self, t: &TyExpr, line: usize) -> R<TyExpr> {
+        Ok(match t {
+            TyExpr::Named(n) => {
+                let segs: Vec<String> = n.split("::").map(str::to_string).collect();
+                match self.resolve(&segs, line)? {
+                    Some(Found::Item {
+                        kind: Kind::Type,
+                        ir,
+                        ..
+                    }) => TyExpr::Named(ir),
+                    Some(_) => {
+                        return Err(self.err(line, format!("`{n}` is not a type")));
+                    }
+                    None if segs.len() > 1 => {
+                        return Err(self.err(line, format!("cannot resolve the type `{n}`")));
+                    }
+                    None => {
+                        self.not_imported(n, Kind::Type, line)?;
+                        t.clone()
+                    }
+                }
+            }
+            TyExpr::Generic(g, inner) => {
+                TyExpr::Generic(g.clone(), Box::new(self.ty(inner, line)?))
+            }
+            TyExpr::Array(e, n) => TyExpr::Array(Box::new(self.ty(e, line)?), *n),
+            TyExpr::Slice(e) => TyExpr::Slice(Box::new(self.ty(e, line)?)),
+            TyExpr::Ref(m, e) => TyExpr::Ref(*m, Box::new(self.ty(e, line)?)),
+            TyExpr::Ptr(s, e) => TyExpr::Ptr(*s, Box::new(self.ty(e, line)?)),
+            TyExpr::Result(a, b) => {
+                TyExpr::Result(Box::new(self.ty(a, line)?), Box::new(self.ty(b, line)?))
+            }
+            TyExpr::Unit => TyExpr::Unit,
+        })
+    }
+
+    /// A bare name that is not in scope but is a `pub` item of another module: say which
+    /// `use` brings it in.
+    fn not_imported(&self, n: &str, kind: Kind, line: usize) -> R<()> {
+        // Names only (never bodies) of the other modules, for the hint.
+        let cands: Vec<String> = self
+            .p
+            .modules
+            .values()
+            .filter(|m| m.name != self.m.name)
+            .filter(|m| m.table.get(n).is_some_and(|l| l.public && l.kind == kind))
+            .map(|m| format!("use {}::{n};", m.name))
+            .collect();
+        if cands.is_empty() {
+            return Ok(());
+        }
+        Err(self
+            .err(
+                line,
+                format!("`{n}` is not in scope in `{}`; import it", self.m.name),
+            )
+            .with("candidates", cands.join(" | ")))
+    }
+
+    fn block(&mut self, b: &[Stmt]) -> R<Vec<Stmt>> {
+        self.locals.push(Vec::new());
+        let r = b.iter().map(|s| self.stmt(s)).collect();
+        self.locals.pop();
+        r
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> R<Stmt> {
+        Ok(match s {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                init,
+                line,
+            } => {
+                let ty = ty.as_ref().map(|t| self.ty(t, *line)).transpose()?;
+                let init = self.expr(init)?;
+                self.bind(name);
+                Stmt::Let {
+                    mutable: *mutable,
+                    name: name.clone(),
+                    ty,
+                    init,
+                    line: *line,
+                }
+            }
+            Stmt::Assign {
+                target,
+                value,
+                line,
+            } => Stmt::Assign {
+                target: self.expr(target)?,
+                value: self.expr(value)?,
+                line: *line,
+            },
+            Stmt::OpAssign {
+                op,
+                target,
+                value,
+                line,
+            } => Stmt::OpAssign {
+                op,
+                target: self.expr(target)?,
+                value: self.expr(value)?,
+                line: *line,
+            },
+            Stmt::Expr(e) => Stmt::Expr(self.expr(e)?),
+            Stmt::If { cond, then, els } => Stmt::If {
+                cond: self.expr(cond)?,
+                then: self.block(then)?,
+                els: self.block(els)?,
+            },
+            Stmt::While { cond, body } => Stmt::While {
+                cond: self.expr(cond)?,
+                body: self.block(body)?,
+            },
+            Stmt::Loop(b, l) => Stmt::Loop(self.block(b)?, *l),
+            Stmt::For {
+                var,
+                iter,
+                end,
+                body,
+                line,
+            } => {
+                let iter = self.expr(iter)?;
+                let end = match end {
+                    Some((e, incl)) => Some((self.expr(e)?, *incl)),
+                    None => None,
+                };
+                self.locals.push(vec![var.clone()]);
+                let body = self.block(body);
+                self.locals.pop();
+                Stmt::For {
+                    var: var.clone(),
+                    iter,
+                    end,
+                    body: body?,
+                    line: *line,
+                }
+            }
+            Stmt::Labeled(l, s) => Stmt::Labeled(l.clone(), Box::new(self.stmt(s)?)),
+            Stmt::Break(..) | Stmt::Continue(..) => s.clone(),
+            Stmt::Return(e, l) => Stmt::Return(e.as_ref().map(|e| self.expr(e)).transpose()?, *l),
+            Stmt::Critical(b, l) => Stmt::Critical(self.block(b)?, *l),
+            Stmt::Block(b) => Stmt::Block(self.block(b)?),
+            Stmt::Shared { name, ty, line } => {
+                let ty = self.ty(ty, *line)?;
+                self.bind(name);
+                Stmt::Shared {
+                    name: name.clone(),
+                    ty,
+                    line: *line,
+                }
+            }
+            Stmt::Unsafe(b) => Stmt::Unsafe(self.block(b)?),
+            Stmt::Match { scrut, arms, line } => {
+                let scrut = self.expr(scrut)?;
+                let mut out = Vec::new();
+                for (p, body) in arms {
+                    self.locals.push(Vec::new());
+                    let r = self.pat(p, *line).and_then(|p| Ok((p, self.block(body)?)));
+                    self.locals.pop();
+                    out.push(r?);
+                }
+                Stmt::Match {
+                    scrut,
+                    arms: out,
+                    line: *line,
+                }
+            }
+        })
+    }
+
+    fn pat(&mut self, p: &Pat, line: usize) -> R<Pat> {
+        Ok(match p {
+            Pat::Wild => Pat::Wild,
+            Pat::Bind(n) => {
+                self.bind(n);
+                Pat::Bind(n.clone())
+            }
+            Pat::Variant(q, v, subs) => {
+                let q = match q {
+                    Some(q) => Some(self.enum_path(q, line)?),
+                    None => None,
+                };
+                let subs = subs.iter().map(|s| self.pat(s, line)).collect::<R<_>>()?;
+                Pat::Variant(q, v.clone(), subs)
+            }
+        })
+    }
+
+    /// The qualifier of `E::V`: an enum, by name or path.
+    fn enum_path(&self, q: &str, line: usize) -> R<String> {
+        let segs: Vec<String> = q.split("::").map(str::to_string).collect();
+        Ok(match self.resolve(&segs, line)? {
+            Some(Found::Item {
+                kind: Kind::Type,
+                ir,
+                ..
+            }) => ir,
+            Some(_) => return Err(self.err(line, format!("`{q}` is not an enum"))),
+            None => q.to_string(),
+        })
+    }
+
+    /// A call into another module from `no_heap` or `gpu` code needs the callee's capability,
+    /// read from its module's interface (RFC-0008 6, 9.2).
+    fn cross_call(&self, f: &Found, line: usize) -> R<()> {
+        let Found::Item {
+            module,
+            ir,
+            attrs: Some(a),
+            ..
+        } = f
+        else {
+            return Ok(());
+        };
+        if *module == self.m.name {
+            return Ok(());
+        }
+        let file = self
+            .ifaces
+            .get(module)
+            .map(|i| i.file.as_str())
+            .unwrap_or("?");
+        let (cap, missing, fix) = if self.caps.gpu && !a.gpu {
+            ("gpu", true, format!("mark it `#[cap(gpu)]` in {file}"))
+        } else if self.caps.is_no_heap() && !a.is_no_heap() {
+            (
+                "no_heap",
+                true,
+                format!(
+                    "add `#![cap(no_heap)]` at the start of {file} (or `#[cap(no_heap)]` on the function)"
+                ),
+            )
+        } else {
+            ("", false, String::new())
+        };
+        if !missing {
+            return Ok(());
+        }
+        Err(Diag::new(
+            "capability",
+            line,
+            format!(
+                "`{}` is `{cap}` but calls `{ir}` from {file}, which is not (RFC-0008 9.2)",
+                self.fn_name
+            ),
+        )
+        .with("cap", cap)
+        .with("fn", self.fn_name.clone())
+        .with("callee", ir.clone())
+        .with("callee_file", file.to_string())
+        .with("fix", fix)
+        .with("file", self.m.file.clone()))
+    }
+
+    fn exprs(&mut self, es: &[Expr]) -> R<Vec<Expr>> {
+        es.iter().map(|e| self.expr(e)).collect()
+    }
+
+    fn expr(&mut self, e: &Expr) -> R<Expr> {
+        let line = e.line;
+        let b = |s: &mut Self, x: &Expr| s.expr(x).map(Box::new);
+        let kind = match &e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Float(..)
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_) => e.kind.clone(),
+            ExprKind::Var(n) => {
+                if self.is_local(n) {
+                    e.kind.clone()
+                } else {
+                    match self.resolve(std::slice::from_ref(n), line)? {
+                        Some(Found::Item {
+                            kind: Kind::Global,
+                            ir,
+                            ..
+                        }) => ExprKind::Var(ir),
+                        Some(_) => e.kind.clone(),
+                        None => {
+                            self.not_imported(n, Kind::Global, line)?;
+                            e.kind.clone()
+                        }
+                    }
+                }
+            }
+            ExprKind::Bin(op, a, c) => ExprKind::Bin(op, b(self, a)?, b(self, c)?),
+            ExprKind::Not(a) => ExprKind::Not(b(self, a)?),
+            ExprKind::Neg(a) => ExprKind::Neg(b(self, a)?),
+            ExprKind::Call(name, args) => {
+                let args = self.exprs(args)?;
+                if let Some((t, op)) = name.split_once("::") {
+                    // `task::start(…)` of an `async fn` of this module; `gpu::…` intrinsics.
+                    let t = match self.m.table.get(t) {
+                        Some(l) if l.kind == Kind::Fn => l.ir.clone(),
+                        _ => t.to_string(),
+                    };
+                    ExprKind::Call(format!("{t}::{op}"), args)
+                } else if name.contains('.') {
+                    ExprKind::Call(name.clone(), args)
+                } else {
+                    match self.resolve(std::slice::from_ref(name), line)? {
+                        Some(
+                            f @ Found::Item {
+                                kind: Kind::Fn | Kind::Extern,
+                                ..
+                            },
+                        ) => {
+                            self.cross_call(&f, line)?;
+                            let Found::Item { ir, .. } = f else {
+                                unreachable!()
+                            };
+                            ExprKind::Call(ir, args)
+                        }
+                        Some(_) => ExprKind::Call(name.clone(), args),
+                        None => {
+                            self.not_imported(name, Kind::Fn, line)?;
+                            ExprKind::Call(name.clone(), args)
+                        }
+                    }
+                }
+            }
+            ExprKind::Method(r, n, args) => {
+                ExprKind::Method(b(self, r)?, n.clone(), self.exprs(args)?)
+            }
+            ExprKind::Static(t, f, args) => {
+                ExprKind::Static(self.ty(t, line)?, f.clone(), self.exprs(args)?)
+            }
+            ExprKind::Cast(a, t) => ExprKind::Cast(b(self, a)?, self.ty(t, line)?),
+            ExprKind::UnsafeBlock(stmts, x) => {
+                self.locals.push(Vec::new());
+                let r = stmts
+                    .iter()
+                    .map(|s| self.stmt(s))
+                    .collect::<R<Vec<_>>>()
+                    .and_then(|ss| Ok((ss, b(self, x)?)));
+                self.locals.pop();
+                let (ss, x) = r?;
+                ExprKind::UnsafeBlock(ss, x)
+            }
+            ExprKind::Index(a, i) => ExprKind::Index(b(self, a)?, b(self, i)?),
+            ExprKind::Span(a, c) => ExprKind::Span(b(self, a)?, b(self, c)?),
+            ExprKind::ArrayRepeat(a, n) => ExprKind::ArrayRepeat(b(self, a)?, *n),
+            ExprKind::Range(a, lo, hi) => ExprKind::Range(b(self, a)?, b(self, lo)?, b(self, hi)?),
+            ExprKind::Inout(a) => ExprKind::Inout(b(self, a)?),
+            ExprKind::MutBorrow(a) => ExprKind::MutBorrow(b(self, a)?),
+            ExprKind::Deref(a) => ExprKind::Deref(b(self, a)?),
+            ExprKind::Field(a, f) => ExprKind::Field(b(self, a)?, f.clone()),
+            ExprKind::StructLit(n, fs) => {
+                let segs: Vec<String> = n.split("::").map(str::to_string).collect();
+                let name = match self.resolve(&segs, line)? {
+                    Some(Found::Item {
+                        kind: Kind::Type,
+                        ir,
+                        ..
+                    }) => ir,
+                    _ => {
+                        self.not_imported(n, Kind::Type, line)?;
+                        n.clone()
+                    }
+                };
+                let mut out = Vec::new();
+                for (f, x) in fs {
+                    out.push((f.clone(), self.expr(x)?));
+                }
+                ExprKind::StructLit(name, out)
+            }
+            ExprKind::Variant(None, v, args) => {
+                ExprKind::Variant(None, v.clone(), self.exprs(args)?)
+            }
+            ExprKind::Variant(Some(q), v, args) => {
+                let args = self.exprs(args)?;
+                let segs: Vec<String> = q.split("::").map(str::to_string).collect();
+                match self.resolve(&segs, line)? {
+                    Some(Found::Item {
+                        kind: Kind::Type,
+                        ir,
+                        ..
+                    }) => ExprKind::Variant(Some(ir), v.clone(), args),
+                    Some(Found::Module(p)) => match self.walk(&p, std::slice::from_ref(v), line)? {
+                        f @ Found::Item {
+                            kind: Kind::Fn | Kind::Extern,
+                            ..
+                        } => {
+                            self.cross_call(&f, line)?;
+                            let Found::Item { ir, .. } = f else {
+                                unreachable!()
+                            };
+                            ExprKind::Call(ir, args)
+                        }
+                        Found::Item {
+                            kind: Kind::Global,
+                            ir,
+                            ..
+                        } if args.is_empty() => ExprKind::Var(ir),
+                        _ => {
+                            return Err(self.err(
+                                line,
+                                format!("`{q}::{v}` is not a function, global or enum variant"),
+                            ));
+                        }
+                    },
+                    Some(_) => {
+                        return Err(self.err(line, format!("`{q}` is not an enum or module")));
+                    }
+                    None => ExprKind::Variant(Some(q.clone()), v.clone(), args),
+                }
+            }
+            ExprKind::Try(a) => ExprKind::Try(b(self, a)?),
+            ExprKind::Await(a) => ExprKind::Await(b(self, a)?),
+        };
+        Ok(Expr { kind, line })
+    }
+}

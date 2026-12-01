@@ -1,0 +1,621 @@
+//! RFC-0008 modules: packages of several files, imports, visibility, separate checking
+//! against interfaces, exports and per-module capabilities.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use onuri_interp::Diag;
+use onuri_interp::front::modules::{Package, Parsed, compile_dir, compile_package};
+use onuri_interp::front::{Candidate, compile_with};
+use onuri_interp::host::TaskHost;
+use onuri_interp::interp::{Machine, Outcome, Val};
+use onuri_interp::ir::Module;
+
+fn dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/modules")
+        .join(name)
+}
+
+fn outputs(m: &Module, input: &[u32]) -> Vec<u32> {
+    let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).unwrap();
+    vm.run_entry().unwrap();
+    vm.host.output.clone()
+}
+
+/// Compiles an in-memory package.
+fn pkg(files: &[(&str, &str)]) -> Result<Package, Diag> {
+    let files: Vec<(String, String)> = files
+        .iter()
+        .map(|(f, s)| (f.to_string(), s.to_string()))
+        .collect();
+    compile_package(&files, Candidate::A)
+}
+
+fn err(files: &[(&str, &str)]) -> Diag {
+    match pkg(files) {
+        Ok(_) => panic!("expected an error"),
+        Err(d) => d,
+    }
+}
+
+fn field<'d>(d: &'d Diag, k: &str) -> &'d str {
+    d.extra
+        .iter()
+        .find(|(x, _)| *x == k)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_else(|| panic!("no `{k}` in {}", d.to_json()))
+}
+
+const CASES: &[&[u32]] = &[
+    &[3, 1000000, 4, 1000001, 5],
+    &[7],
+    &[1000001, 9],
+    &[4294967295, 1000000, 2, 1000001, 3],
+];
+
+#[test]
+fn package_runs_like_the_flattened_file() {
+    let p = compile_dir(&dir("calc"), Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    p.check().unwrap_or_else(|ds| panic!("{}", ds[0].to_json()));
+    let flat = compile_with(
+        &std::fs::read_to_string(dir("calc.flat.onu")).unwrap(),
+        Candidate::A,
+    )
+    .unwrap();
+    for c in CASES {
+        assert_eq!(outputs(&p.module, c), outputs(&flat, c), "{c:?}");
+    }
+    assert_eq!(outputs(&p.module, CASES[0])[0], 35);
+}
+
+#[test]
+fn import_cycle_is_rejected_with_the_files() {
+    let d = compile_dir(&dir("cycle"), Candidate::A).unwrap_err();
+    assert_eq!(d.kind, "module");
+    assert!(d.msg.contains("import cycle"), "{}", d.to_json());
+    assert!(
+        d.msg.contains("a.onu") && d.msg.contains("b.onu"),
+        "{}",
+        d.msg
+    );
+    assert!(["a.onu", "b.onu"].contains(&field(&d, "file")));
+    assert_eq!(d.line, 1);
+}
+
+#[test]
+fn private_item_needs_pub() {
+    let d = compile_dir(&dir("private"), Candidate::A).unwrap_err();
+    assert!(d.msg.contains("is private"), "{}", d.to_json());
+    assert_eq!(field(&d, "file"), "main.onu");
+    assert_eq!(field(&d, "defined_in"), "util.onu");
+    assert_eq!(d.line, 2);
+    // Through a module path too, and from a body.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::util;\n#[entry]\nfn main() -> u32 {\n return util::helper(2); }",
+        ),
+        ("util.onu", "fn helper(x: u32) -> u32 { return x; }"),
+    ]);
+    assert!(d.msg.contains("is private"), "{}", d.to_json());
+    assert_eq!(d.line, 4);
+}
+
+#[test]
+fn names_are_per_module() {
+    // Two private `f`s and two `pub fn g`s in different modules coexist.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a;\nuse pkg::b;\nfn f() -> u32 { return 100; }\n#[entry]\nfn main() -> u32 { return a::g() + b::g() + f(); }",
+        ),
+        (
+            "a.onu",
+            "fn f() -> u32 { return 1; }\npub fn g() -> u32 { return f(); }",
+        ),
+        (
+            "b.onu",
+            "fn f() -> u32 { return 20; }\npub fn g() -> u32 { return f(); }",
+        ),
+    ])
+    .unwrap();
+    let names: Vec<&str> = p.module.fns.iter().map(|f| f.name.as_str()).collect();
+    for n in [
+        "@f", "@main", "@pkg.a.f", "@pkg.a.g", "@pkg.b.f", "@pkg.b.g",
+    ] {
+        assert!(names.contains(&n), "{names:?}");
+    }
+    let mut vm = Machine::new(&p.module, TaskHost::new(vec![])).unwrap();
+    match vm.run_entry().unwrap() {
+        Outcome::Returned(Val::Int { v, .. }) => assert_eq!(v, 121),
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn duplicate_and_colliding_names() {
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        ("a.onu", "fn f() {}\nstruct f { x: u32 }"),
+    ]);
+    assert!(d.msg.contains("defined more than once"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("a.onu", 2));
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nfn f() {}\n#[entry]\nfn main() {}",
+        ),
+        ("a.onu", "pub fn f() {}"),
+    ]);
+    assert!(d.msg.contains("collides with the item"), "{}", d.to_json());
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nuse pkg::b::f;\n#[entry]\nfn main() {}",
+        ),
+        ("a.onu", "pub fn f() {}"),
+        ("b.onu", "pub fn f() {}"),
+    ]);
+    assert!(d.msg.contains("imported twice"), "{}", d.to_json());
+    // An item and a child module of the same name.
+    let d = err(&[
+        ("main.onu", "fn net() {}\n#[entry]\nfn main() {}"),
+        ("net/tcp.onu", "pub fn f() {}"),
+    ]);
+    assert!(d.msg.contains("child module"), "{}", d.to_json());
+}
+
+#[test]
+fn unknown_imports_name_candidates() {
+    let d = err(&[
+        ("main.onu", "use pkg::util::dobule;\n#[entry]\nfn main() {}"),
+        ("util.onu", "pub fn double() {}"),
+    ]);
+    assert!(
+        d.msg.contains("no item `dobule` in `pkg::util`"),
+        "{}",
+        d.to_json()
+    );
+    assert!(field(&d, "candidates").contains("pkg::util::double"));
+    let d = err(&[("main.onu", "use pkg::nowhere::x;\n#[entry]\nfn main() {}")]);
+    assert!(
+        d.msg.contains("no module `pkg::nowhere`"),
+        "{}",
+        d.to_json()
+    );
+    let d = err(&[("main.onu", "use util::x;\n#[entry]\nfn main() {}")]);
+    assert!(d.msg.contains("absolute"), "{}", d.to_json());
+    // Not imported: the error says which `use` brings it in.
+    let d = err(&[
+        (
+            "main.onu",
+            "#[entry]\nfn main() -> u32 { return double(2); }",
+        ),
+        ("util.onu", "pub fn double(x: u32) -> u32 { return x * 2; }"),
+    ]);
+    assert!(d.msg.contains("not in scope"), "{}", d.to_json());
+    assert_eq!(field(&d, "candidates"), "use pkg::util::double;");
+}
+
+#[test]
+fn directory_segments_and_nested_modules() {
+    // `backend` has no file: it is only a path segment, and `backend::x64::pick` walks it.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::backend;\n#[entry]\nfn main() -> u32 { let r = backend::x64::pick(3); return backend::thumb::id(r); }",
+        ),
+        (
+            "backend/x64.onu",
+            "pub enum Reg { Rax, Rcx(u32) }\npub fn pick(n: u32) -> Reg { return Reg::Rcx(n); }",
+        ),
+        (
+            "backend/thumb.onu",
+            "use pkg::backend::x64::Reg;\npub fn id(r: Reg) -> u32 { match r { Reg::Rax => { return 0; } Reg::Rcx(n) => { return n; } } }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert!(p.module.func("@pkg.backend.x64.pick").is_some());
+}
+
+#[test]
+fn pub_global_var_is_rejected() {
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::N;\n#[entry]\nfn main() -> u32 { return N; }",
+        ),
+        ("a.onu", "\npub global var N: u32 = 1;"),
+    ]);
+    assert!(d.msg.contains("pub global var"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("a.onu", 2));
+    // Immutable and atomic `pub global`s are fine.
+    pkg(&[
+        (
+            "main.onu",
+            "use pkg::a::{N, HITS};\n#[entry]\nfn main() -> u32 { HITS.store(N); return HITS.load(); }",
+        ),
+        (
+            "a.onu",
+            "pub global N: u32 = 5;\npub global HITS: Atomic<u32> = 0;",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+#[test]
+fn pub_fn_cannot_expose_a_private_type() {
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        (
+            "a.onu",
+            "struct Secret { x: u32 }\npub fn get() -> Secret { return Secret { x: 1 }; }",
+        ),
+    ]);
+    assert!(d.msg.contains("private type `Secret`"), "{}", d.to_json());
+    // A private type inside a pub type is part of the layout: allowed, and in the interface.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a::{Outer, make};\n#[entry]\nfn main() -> u32 { let o = make(); return size(o); }\nfn size(o: Outer) -> u32 { return 1; }",
+        ),
+        (
+            "a.onu",
+            "struct Inner { x: u32 }\npub struct Outer { i: Inner }\npub fn make() -> Outer { return Outer { i: Inner { x: 1 } }; }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(p.interfaces["pkg::a"].support.len(), 1);
+}
+
+#[test]
+fn capabilities_cross_module_boundaries() {
+    // A `no_heap` module calls a function of a module without `no_heap`: rejected, naming
+    // the callee's file and the attribute to add. The check reads the callee's interface,
+    // not its body (candidate A has no heap construct without RFC-0007 collections), so the
+    // callees here only touch a stack array.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::fw;\n#[entry]\nfn main() { fw::tick(); }",
+        ),
+        (
+            "fw.onu",
+            "#![cap(no_heap)]\nuse pkg::alloc::grow;\npub fn tick() {\n    grow();\n}",
+        ),
+        (
+            "alloc.onu",
+            "pub fn grow() { var a: [u32; 4] = [0; 4]; a[0] = 1; }",
+        ),
+    ]);
+    assert_eq!(d.kind, "capability", "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("fw.onu", 4));
+    assert_eq!(field(&d, "callee_file"), "alloc.onu");
+    assert!(field(&d, "fix").contains("#![cap(no_heap)]"));
+    // A -> B -> C: A and B are `no_heap`, C is not. The error is at B's call into C.
+    let d = err(&[
+        (
+            "main.onu",
+            "#![cap(no_heap)]\nuse pkg::b::mid;\n#[entry]\nfn main() { mid(); }",
+        ),
+        (
+            "b.onu",
+            "#![cap(no_heap)]\nuse pkg::c::alloc_one;\npub fn mid() { alloc_one(); }",
+        ),
+        (
+            "c.onu",
+            "pub fn alloc_one() { var a: [u32; 4] = [0; 4]; a[0] = 1; }",
+        ),
+    ]);
+    assert_eq!(
+        (d.kind, field(&d, "file")),
+        ("capability", "b.onu"),
+        "{}",
+        d.to_json()
+    );
+    assert_eq!(field(&d, "callee_file"), "c.onu");
+    // When B is not `no_heap`, A's call into B is the one rejected.
+    let d = err(&[
+        (
+            "main.onu",
+            "#![cap(no_heap)]\nuse pkg::b::mid;\n#[entry]\nfn main() { mid(); }",
+        ),
+        (
+            "b.onu",
+            "use pkg::c::alloc_one;\npub fn mid() { alloc_one(); }",
+        ),
+        (
+            "c.onu",
+            "pub fn alloc_one() { var a: [u32; 4] = [0; 4]; a[0] = 1; }",
+        ),
+    ]);
+    assert_eq!(
+        (field(&d, "file"), field(&d, "callee_file")),
+        ("main.onu", "b.onu")
+    );
+    // `#![cap(no_heap)]` does not flow into other files: c stays without `no_heap`.
+    let p = pkg(&[
+        ("main.onu", "#![cap(no_heap)]\n#[entry]\nfn main() {}"),
+        (
+            "c.onu",
+            "pub fn alloc_one() { var a: [u32; 4] = [0; 4]; a[0] = 1; }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let f = |n: &str| p.module.fns.iter().find(|f| f.name == n).unwrap();
+    assert!(f("@main").attrs.no_heap);
+    assert!(!f("@pkg.c.alloc_one").attrs.no_heap);
+    // A `gpu` function calling an imported non-`gpu` one.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::k::helper;\n#[cap(gpu)]\nfn kern(x: u32) -> u32 { return helper(x); }\n#[entry]\nfn main() {}",
+        ),
+        (
+            "k.onu",
+            "#![cap(no_heap)]\npub fn helper(x: u32) -> u32 { return x; }",
+        ),
+    ]);
+    assert_eq!(
+        (d.kind, field(&d, "cap")),
+        ("capability", "gpu"),
+        "{}",
+        d.to_json()
+    );
+}
+
+#[test]
+fn ignored_imported_fallible_call_is_unused_result() {
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::io::write;\n#[entry]\nfn main() {\n    write(1);\n}",
+        ),
+        (
+            "io.onu",
+            "pub enum IoError { Full }\npub fn write(x: u32) -> Result<u32, IoError> { if x > 9 { return Err(IoError::Full); } return Ok(x); }",
+        ),
+    ]);
+    assert!(
+        d.msg.contains("unused") || d.kind == "unused_result",
+        "{}",
+        d.to_json()
+    );
+    assert_eq!((field(&d, "file"), d.line), ("main.onu", 4));
+}
+
+#[test]
+fn extern_declared_twice_must_agree() {
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nextern fn output(v: u32);\n#[entry]\nfn main() { f(); output(1); }",
+        ),
+        (
+            "a.onu",
+            "extern fn output(v: u64);\npub fn f() { output(2); }",
+        ),
+    ]);
+    assert!(d.msg.contains("declared differently"), "{}", d.to_json());
+    // The same declaration in two files is one extern.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nextern fn output(v: u32);\n#[entry]\nfn main() { f(); output(1); }",
+        ),
+        (
+            "a.onu",
+            "extern fn output(v: u32);\npub fn f() { output(2); }",
+        ),
+    ])
+    .unwrap();
+    assert_eq!(p.module.externs.len(), 1);
+}
+
+#[test]
+fn exports_keep_their_symbol() {
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::android::glue::on_create;\n#[entry]\nfn main() -> u32 { return on_create(2); }",
+        ),
+        (
+            "android/glue.onu",
+            "#[export(\"ANativeActivity_onCreate\")]\npub fn on_create(x: u32) -> u32 { return x + 1; }",
+        ),
+    ])
+    .unwrap();
+    let f = p
+        .module
+        .func("@ANativeActivity_onCreate")
+        .expect("unmangled");
+    assert_eq!(f.attrs.export.as_deref(), Some("ANativeActivity_onCreate"));
+    assert_eq!(
+        p.file_of("@ANativeActivity_onCreate"),
+        Some("android/glue.onu")
+    );
+    // A single file may export too.
+    let m = compile_with(
+        "#[export(\"kernel_entry\")]\npub fn k(x: u32) -> u32 { return x; }\n#[entry]\nfn main() -> u32 { return k(4); }",
+        Candidate::A,
+    )
+    .unwrap();
+    assert!(m.func("@kernel_entry").is_some());
+}
+
+#[test]
+fn export_collisions_are_rejected() {
+    // Two exports of one symbol in different modules: both files named.
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        ("a.onu", "#[export(\"Java_App_init\")]\npub fn init() {}"),
+        ("b.onu", "#[export(\"Java_App_init\")]\npub fn start() {}"),
+    ]);
+    assert!(d.msg.contains("exported twice"), "{}", d.to_json());
+    assert!(d.msg.contains("a.onu") && d.msg.contains("b.onu"));
+    // An export that names an extern or another item.
+    let d = err(&[
+        (
+            "main.onu",
+            "extern fn output(v: u32);\n#[entry]\nfn main() {}",
+        ),
+        ("a.onu", "#[export(\"output\")]\npub fn f(v: u32) {}"),
+    ]);
+    assert!(d.msg.contains("collides"), "{}", d.to_json());
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nfn helper() {}\n#[entry]\nfn main() { f(); helper(); }",
+        ),
+        ("a.onu", "#[export(\"helper\")]\npub fn f() {}"),
+    ]);
+    assert!(d.msg.contains("helper"), "{}", d.to_json());
+    // Private exports and non-C-ABI signatures.
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        ("a.onu", "#[export(\"sym\")]\nfn f() {}"),
+    ]);
+    assert!(d.msg.contains("pub fn"), "{}", d.to_json());
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        (
+            "a.onu",
+            "pub struct P { x: u32 }\n#[export(\"sym\")]\npub fn f(p: P) {}",
+        ),
+    ]);
+    assert!(d.msg.contains("C-ABI"), "{}", d.to_json());
+}
+
+#[test]
+fn one_panic_strategy_per_image() {
+    let d = err(&[
+        (
+            "main.onu",
+            "#![panic(halt)]\nuse pkg::a::f;\n#[entry]\nfn main() { f(); }",
+        ),
+        ("a.onu", "#![panic(abort)]\npub fn f() {}"),
+    ]);
+    assert!(
+        d.msg.contains("one panic strategy per image"),
+        "{}",
+        d.to_json()
+    );
+    assert_eq!((field(&d, "file"), d.line), ("a.onu", 1));
+    let p = pkg(&[
+        (
+            "main.onu",
+            "#![panic(halt)]\nuse pkg::a::f;\n#[entry]\nfn main() { f(); }",
+        ),
+        ("a.onu", "pub fn f() {}"),
+    ])
+    .unwrap();
+    assert_eq!(p.panic.as_deref(), Some("halt"));
+}
+
+#[test]
+fn program_wide_uniqueness() {
+    let d = err(&[
+        ("main.onu", "#[entry]\nfn main() {}"),
+        ("a.onu", "#[entry]\nfn start() {}"),
+    ]);
+    assert!(d.msg.contains("second `#[entry]`"), "{}", d.to_json());
+    let d = err(&[
+        (
+            "main.onu",
+            "#[handler(interrupt(3))]\nfn isr() {}\n#[entry]\nfn main() {}",
+        ),
+        ("a.onu", "#[handler(interrupt(3))]\nfn isr() {}"),
+    ]);
+    assert!(d.msg.contains("interrupt 3"), "{}", d.to_json());
+}
+
+#[test]
+fn e8_across_modules_names_the_file() {
+    // `count` is touched by the interrupt handler in the root and by main code through
+    // `dev::bump`, outside `critical`: the whole-program check (U3) sees both.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::dev;\n#[handler(interrupt(3))]\nfn isr() { dev::bump(); }\n#[entry]\nfn main() { dev::bump(); }",
+        ),
+        (
+            "dev.onu",
+            "global var count: u32 = 0;\npub fn bump() { count = count + 1; }",
+        ),
+    ])
+    .unwrap();
+    let ds = p.check().unwrap_err();
+    let d = ds.iter().find(|d| d.msg.contains("E8")).expect("E8");
+    assert_eq!(field(d, "file"), "dev.onu");
+}
+
+#[test]
+fn package_root_rules() {
+    let d = err(&[("a.onu", "pub fn f() {}")]);
+    assert!(d.msg.contains("root file"), "{}", d.to_json());
+    let d = err(&[("main.onu", "#[entry]\nfn main() {}"), ("lib.onu", "")]);
+    assert!(d.msg.contains("not both"), "{}", d.to_json());
+    let d = err(&[("main.onu", "#[entry]\nfn main() {}"), ("my-mod.onu", "")]);
+    assert!(d.msg.contains("cannot name a module"), "{}", d.to_json());
+    // A single-file program cannot `use`.
+    let d = compile_with("use pkg::a::f;\n#[entry]\nfn main() {}", Candidate::A).unwrap_err();
+    assert!(d.msg.contains("package"), "{}", d.to_json());
+}
+
+/// RFC-0008 U2: a module is checked against its imports' interfaces only.
+#[test]
+fn separate_checking_by_interface() {
+    let main = "use pkg::util::{double, Pair};\n#[entry]\nfn main() -> u32 { let p = Pair { a: 1, b: 2 }; return double(p.a + p.b); }";
+    let util_v1 = "pub struct Pair { a: u32, b: u32 }\nfn helper(x: u32) -> u32 { return x + x; }\npub fn double(x: u32) -> u32 { return helper(x); }";
+    // Same interface: the body changed, lines moved, a private helper was rewritten.
+    let util_v2 = "pub struct Pair { a: u32, b: u32 }\n\n// moved down\nfn helper(x: u32) -> u32 { return x * 2; }\npub fn double(x: u32) -> u32 {\n    let y = helper(x);\n    return y;\n}";
+    // Same interface again, but the body does not even type-check.
+    let util_bad = "pub struct Pair { a: u32, b: u32 }\nfn helper(x: u32) -> u32 { return x; }\npub fn double(x: u32) -> u32 { return true; }";
+    // A different interface: `double` now takes a u64.
+    let util_v3 = "pub struct Pair { a: u32, b: u32 }\nfn helper(x: u32) -> u32 { return x; }\npub fn double(x: u64) -> u32 { return 0; }";
+
+    let check_root = |util: &str| {
+        let files = vec![
+            ("main.onu".to_string(), main.to_string()),
+            ("util.onu".to_string(), util.to_string()),
+        ];
+        let p = Parsed::new(&files, Candidate::A).unwrap();
+        assert_eq!(p.order().unwrap(), ["pkg::util", "pkg"]);
+        let items = p.resolve("pkg::util", &BTreeMap::new()).unwrap();
+        let iface = p.interface_of("pkg::util", &items).unwrap();
+        let util_check = p
+            .check_items("pkg::util", &items, &BTreeMap::new())
+            .map(|_| ());
+        let ifaces = BTreeMap::from([("pkg::util".to_string(), iface.clone())]);
+        // The root is resolved and checked with the interface map only.
+        let root = p
+            .resolve("pkg", &ifaces)
+            .and_then(|items| p.check_items("pkg", &items, &ifaces));
+        (iface, util_check, root)
+    };
+    let (i1, c1, r1) = check_root(util_v1);
+    let (i2, c2, r2) = check_root(util_v2);
+    let (ib, cb, rb) = check_root(util_bad);
+    let (i3, _, r3) = check_root(util_v3);
+    assert!(c1.is_ok() && c2.is_ok());
+    assert!(cb.is_err(), "the broken body fails its own module's check");
+    assert_eq!(i1, i2);
+    assert_eq!(i1, ib);
+    let r1 = r1.unwrap();
+    assert_eq!(
+        r1,
+        r2.unwrap(),
+        "same interface, same result for the dependent"
+    );
+    assert_eq!(
+        r1,
+        rb.unwrap(),
+        "the dependent's check never reads the body"
+    );
+    assert_ne!(i1, i3);
+    assert!(
+        r3.is_err(),
+        "an interface change does change the dependent's result"
+    );
+}

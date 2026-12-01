@@ -3,6 +3,7 @@
 
 pub mod lex;
 pub mod lower;
+pub mod modules;
 pub mod parse;
 
 use crate::{Diag, ir::Module};
@@ -26,18 +27,41 @@ pub fn compile(src: &str) -> Result<Module, Diag> {
 /// Lex, parse and lower one source file under the given candidate's rules.
 pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
     let toks = lex::lex(src)?;
-    let uses_text = cand == Candidate::A
-        && toks.iter().any(|t| match &t.tok {
-            lex::Tok::Str(_) => true,
-            lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
-            _ => false,
-        });
+    // An `#[export("sym")]` function is renamed, with every call to it: resolve the file as
+    // a one-module package (RFC-0008 9.1).
+    if toks.windows(2).any(|w| {
+        matches!((&w[0].tok, &w[1].tok), (lex::Tok::Ident(e), lex::Tok::Punct("(")) if e == "export")
+    }) {
+        let files = [("main.onu".to_string(), src.to_string())];
+        return modules::compile_package(&files, cand)
+            .map(|p| p.module)
+            .map_err(|mut d| {
+                d.extra.retain(|(k, _)| *k != "file");
+                d
+            });
+    }
+    let uses_text = uses_text(&toks, cand);
     let mut items = parse::parse(toks)?;
     if uses_text {
         check_reserved(&items)?;
         items.extend(text_library());
     }
     lower::lower(&items, cand)
+}
+
+/// Whether a file uses text (RFC-0006), so the text library is linked in. The symbol of an
+/// `#[export("sym")]` is not text.
+fn uses_text(toks: &[lex::Token], cand: Candidate) -> bool {
+    cand == Candidate::A
+        && toks.iter().enumerate().any(|(i, t)| match &t.tok {
+            lex::Tok::Str(_) => {
+                !(i >= 2
+                    && matches!(&toks[i - 1].tok, lex::Tok::Punct("("))
+                    && matches!(&toks[i - 2].tok, lex::Tok::Ident(e) if e == "export"))
+            }
+            lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
+            _ => false,
+        })
 }
 
 /// Names that mean a program uses text (RFC-0006), so the text library is linked in.

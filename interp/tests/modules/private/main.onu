@@ -1,0 +1,5 @@
+// `helper` is private to pkg::util: using it from the root is an error.
+use pkg::util::helper;
+
+#[entry]
+fn main() -> u32 { return helper(2); }
