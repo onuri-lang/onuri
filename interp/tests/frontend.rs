@@ -1392,10 +1392,8 @@ fn spec_long_forms_compile_and_listed_gaps_are_rejected() {
     assert!(compile(ok).is_ok(), "{:?}", compile(ok).err());
     // ...and the listed short forms are rejected, not silently accepted.
     for bad in [
-        "#[entry] fn main() { for i in 0..3 { } }",
         "const N: u32 = 8;\n#[entry] fn main() { }",
         "#[entry] fn main() { let a = [1u32, 2, 3]; }",
-        "#[entry] fn main() { var i = 0u32; i += 1; }",
         "fn f() -> (u32, u32) { return (1, 2); }\n#[entry] fn main() { }",
         "struct P { x: u32 }\n#[entry] fn main() { }",
         "fn f() -> Option<u32> { return None; }\n#[entry] fn main() { }",

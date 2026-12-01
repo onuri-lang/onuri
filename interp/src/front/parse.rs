@@ -123,8 +123,27 @@ pub enum Stmt {
         body: Vec<Stmt>,
     },
     Loop(Vec<Stmt>, usize),
-    Break(usize),
-    Continue(usize),
+    /// `for var in iter { … }`; with `end`, `iter` is the start of `iter..end` (`..=` when the
+    /// bool is true). RFC-0009.
+    For {
+        var: String,
+        iter: Expr,
+        end: Option<(Expr, bool)>,
+        body: Vec<Stmt>,
+        line: usize,
+    },
+    /// `'label: <loop>`: a `while`, `loop` or `for` that `break 'label` / `continue 'label` name.
+    Labeled(String, Box<Stmt>),
+    /// `break;` / `break 'label;`
+    Break(Option<String>, usize),
+    Continue(Option<String>, usize),
+    /// `place op= value` (RFC-0009 C2): `op` is the binary operator (`+`, `+%`, `<<`, …).
+    OpAssign {
+        op: &'static str,
+        target: Expr,
+        value: Expr,
+        line: usize,
+    },
     Return(Option<Expr>, usize),
     Critical(Vec<Stmt>, usize),
     /// A nested `{ … }` scope.
@@ -203,11 +222,19 @@ pub struct Expr {
 pub const KEYWORDS: &[&str] = &[
     "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
     "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
-    "self", "Self", "shared", "Some", "None", "Ok", "Err", "enum", "match",
+    "self", "Self", "shared", "Some", "None", "Ok", "Err", "enum", "match", "for",
 ];
 
 /// Variants of the built-in `Option` and `Result`, written without an enum name.
 pub const BUILTIN_VARIANTS: &[&str] = &["Some", "None", "Ok", "Err"];
+
+/// Compound assignment operators (RFC-0009 C2) and the binary operators they apply.
+const COMPOUND: &[&str] = &[
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "+%=", "-%=", "*%=",
+];
+const PUNCT_OPS: &[&str] = &[
+    "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "+%", "-%", "*%",
+];
 
 const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "Arc", "Weak"];
 
@@ -264,6 +291,10 @@ impl P {
         // `>>` closes two generic lists at once; `>=` closes one and leaves `=`.
         if p == ">" && self.is(">>") {
             self.toks[self.pos].tok = Tok::Punct(">");
+            return Ok(());
+        }
+        if p == ">" && self.is(">>=") {
+            self.toks[self.pos].tok = Tok::Punct(">=");
             return Ok(());
         }
         if p == ">" && self.is(">=") {
@@ -660,6 +691,36 @@ impl P {
         if self.eat_kw("loop") {
             return Ok(Stmt::Loop(self.block()?, line));
         }
+        if self.eat_kw("for") {
+            let var = self.ident()?;
+            if !self.eat_kw("in") {
+                return Err(self.err("expected `in` after the `for` variable"));
+            }
+            let iter = self.expr(0)?;
+            let end = if self.eat("..") {
+                Some((self.expr(0)?, false))
+            } else if self.eat("..=") {
+                Some((self.expr(0)?, true))
+            } else {
+                None
+            };
+            let body = self.block()?;
+            return Ok(Stmt::For {
+                var,
+                iter,
+                end,
+                body,
+                line,
+            });
+        }
+        if let Tok::Label(l) = self.peek().clone() {
+            self.next();
+            self.expect(":")?;
+            if !(self.is_kw("while") || self.is_kw("loop") || self.is_kw("for")) {
+                return Err(self.err(format!("label `'{l}` must be followed by a loop")));
+            }
+            return Ok(Stmt::Labeled(l, Box::new(self.stmt()?)));
+        }
         if self.eat_kw("shared") {
             if !self.eat_kw("var") {
                 return Err(self.err("expected `var` after `shared`"));
@@ -690,12 +751,14 @@ impl P {
             return Ok(Stmt::Unsafe(self.block()?));
         }
         if self.eat_kw("break") {
+            let l = self.label();
             self.expect(";")?;
-            return Ok(Stmt::Break(line));
+            return Ok(Stmt::Break(l, line));
         }
         if self.eat_kw("continue") {
+            let l = self.label();
             self.expect(";")?;
-            return Ok(Stmt::Continue(line));
+            return Ok(Stmt::Continue(l, line));
         }
         if self.eat_kw("return") {
             let v = if self.is(";") {
@@ -716,8 +779,36 @@ impl P {
                 line,
             });
         }
+        if let Tok::Punct(p) = *self.peek()
+            && let Some(op) = p.strip_suffix('=').filter(|_| COMPOUND.contains(&p))
+        {
+            self.next();
+            let value = self.expr(0)?;
+            self.expect(";")?;
+            let op = PUNCT_OPS
+                .iter()
+                .copied()
+                .find(|o| *o == op)
+                .expect("listed");
+            return Ok(Stmt::OpAssign {
+                op,
+                target: e,
+                value,
+                line,
+            });
+        }
         self.expect(";")?;
         Ok(Stmt::Expr(e))
+    }
+
+    fn label(&mut self) -> Option<String> {
+        match self.peek().clone() {
+            Tok::Label(l) => {
+                self.next();
+                Some(l)
+            }
+            _ => None,
+        }
     }
 
     fn if_rest(&mut self) -> R<Stmt> {

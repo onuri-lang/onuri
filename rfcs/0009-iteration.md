@@ -1,6 +1,6 @@
 # RFC-0009: Loops and iteration
 
-- **Status:** Decided (ADR-0005, 2026-12-01)
+- **Status:** Decided (ADR-0005, 2026-12-01); ranges, views, labels, compound assignment and elision implemented (section 9)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory
 - **Depends on:** RFC-0001 (candidate A, ADR-0003), RFC-0004 (`Option`, `match`), RFC-0006 (text), RFC-0007 (collections, generics G-b)
@@ -163,7 +163,20 @@ Paper reviews only: the v0 frontend has no `for` yet, so no litmus program ran.
 
 Answered in round 1: copyable elements are bound by copy (section 4.2); `a..=b` is in now (section 4.2); labeled `break` and `continue` are in (section 4.1); no `Vec` elision guarantee in stage 1 (section 4.4).
 
-## 9. References
+## 9. Implementation status (v0 frontend, candidate A)
+
+Implemented in `interp/src/front` (tests: `interp/tests/iteration.rs`):
+
+- `for` over `a..b` and `a..=b` (any integer type; `0..=255u8` runs 256 times), and over views `&arr`, `&mut arr`, `&arr[a..b]`, `&[T]` / `&mut [T]` names; copyable elements by copy, `&mut` elements as `&mut T` for one iteration. `not_iterable` error for anything else.
+- Labeled `break` / `continue` on `for`, `while` and `loop`; an unknown or repeated label is an error.
+- Compound assignment C2, statements only, with the place evaluated once; rejected on `Atomic` / `Volatile`; a read plus a write for E8.
+- Borrowing (4.3): the loop's borrow lasts for the whole loop.
+- Elision (4.4): both guaranteed forms emit no `bounds.check`, checked with the interpreter's counter; seeded programs run with elision and with every elided check forced back in (a test-only switch) give the same results.
+- `for &mut` in a kernel is rejected (4.5).
+
+Not yet: `Vec`/`FixedVec`, `Map`, `as_bytes()` and `chars()` rows of 4.2 (they arrive with RFC-0006/0007), the per-iterator capability tests, the fuzzed server L1 corpus run (L1 has no `for` yet), and the static G3 check. Open items of section 8 stay open.
+
+## 10. References
 
 - `domains/embedded/VALUES.md` E1–E3, E5, E6 · `domains/server/VALUES.md` S1 · `domains/ai-gpu/VALUES.md` G1, G3 · `domains/android/VALUES.md` A6 · `domains/network/VALUES.md` N4
 - RFC-0001 4.5 · ADR-0003 (candidate A, kernel-aliasing condition) · ADR-0004 (core track, compiler litmus) · RFC-0004 · RFC-0006 4.6 · RFC-0007 4.2, 4.4 (R2), 4.6 (G-b), 8.7

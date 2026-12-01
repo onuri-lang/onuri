@@ -668,6 +668,44 @@ fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1; } 
     return led.read();
 }",
     );
+    // RFC-0009: `for`, labels and compound assignment.
+    onu(
+        "src_for_ranges",
+        "#[entry] fn main() -> u32 {
+    var s = 0u32; var n = 0u32;
+    for i in 3u32..40 { if i % 3 == 0 { continue; } s += i; }
+    for x in 0u8..=255 { n += 1; n ^= x as u32; }
+    var w = 200u8; for _ in 0u32..=5 { w *%= 3; w +%= 1; }
+    return s * 1000 + n + (w as u32);
+}",
+    );
+    onu(
+        "src_for_views",
+        "fn total(xs: &[u32]) -> u32 { var t = 0u32; for x in xs { t += x; } return t; }
+#[entry] fn main() -> u32 {
+    var a = [0u32; 8];
+    for i in 0..a.len() { a[i] = i * 7 + 1; }
+    for x in &mut a[2..6] { *x <<= 2; }
+    var m = 0u32; for x in &a { if x > m { m = x; } }
+    return total(&a) * 1000 + m;
+}",
+    );
+    onu(
+        "src_for_labels",
+        "#[entry] fn main() -> u32 {
+    var hits = 0u32;
+    'rows: for r in 0u32..10 {
+        for c in 0u32..10 {
+            if c > r { continue 'rows; }
+            if r * c > 30 { break 'rows; }
+            hits += 1;
+        }
+    }
+    var k = 0u64;
+    'outer: loop { var j = 0u64; while j < 5 { j += 1; k += j; if k > 50 { break 'outer; } if j == 3 { continue 'outer; } } }
+    return hits * 1000 + (k as u32);
+}",
+    );
     onu(
         "src_short_circuit",
         "#[entry] fn main() -> u32 {

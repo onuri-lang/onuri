@@ -1,0 +1,28 @@
+// cases: 0 0 | 0 255 | 250 255 | 7 3 | 5 5 | 1000 1010
+// random: 6 300 300
+// RFC-0009: half-open and inclusive ranges, `continue`, and compound assignment.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let a = input(0);
+    let b = input(1);
+    var sum = 0u32;
+    var odd = 0u32;
+    for i in a..b {
+        sum += i;
+        if i % 2 == 0 { continue; }
+        odd += 1;
+    }
+    output(sum);
+    output(odd);
+    // `..=` up to the type's limit stops without overflowing.
+    var n = 0u32;
+    for x in (a as u8)..=255 { n += 1; n ^= x as u32; }
+    output(n);
+    var w = 7u8;
+    for _ in 0u32..=b { w *%= 3; w +%= 1; }
+    output(w as u32);
+}
