@@ -477,6 +477,11 @@ fn attr(s: &str, attrs: &mut Attrs, line: usize) -> R<bool> {
                 attrs.interrupt = Some(num(n)?);
             } else if let Some(n) = s.strip_prefix("bound(").and_then(|r| r.strip_suffix(')')) {
                 attrs.bound = Some(num(n)?);
+            } else if let Some(sym) = s
+                .strip_prefix("export(\"")
+                .and_then(|r| r.strip_suffix("\")"))
+            {
+                attrs.export = Some(sym.to_string());
             } else {
                 return Ok(false);
             }

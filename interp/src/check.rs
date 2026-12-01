@@ -550,6 +550,23 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         }
     }
     for f in &m.fns {
+        if let Some(sym) = &f.attrs.export {
+            // RFC-0008 9.1: the IR name is the symbol, and no extern declares it.
+            if f.name.strip_prefix('@') != Some(sym.as_str()) {
+                errs.push(verify_err(
+                    f,
+                    f.line,
+                    format!("export(\"{sym}\") must be the function's own name `@{sym}`"),
+                ));
+            }
+            if m.externs.iter().any(|e| e.name == f.name) {
+                errs.push(verify_err(
+                    f,
+                    f.line,
+                    format!("`@{sym}` is both exported and declared as an extern"),
+                ));
+            }
+        }
         rodata_stores(m, f, &mut errs);
         verify_ssa(f, &mut errs);
         let ty = value_types(m, f);
