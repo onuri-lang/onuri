@@ -1588,3 +1588,60 @@ fn peek(c: &Conn) -> u32 { return c.id; }
         .contains("was moved")
     );
 }
+
+// Regression tests from the independent review of returned and nested resources.
+
+#[test]
+fn nested_destructor_cannot_be_called_directly() {
+    assert!(
+        own_err("{ let s = Sess { conn: open(1), n: 0 }; shut(s); } return 0;")
+            .contains("destructor")
+    );
+    // A destructor of a flat resource may still be called (it consumes the value once).
+    assert_eq!(
+        res("{ let a = Conn { id: 3, sent: 0 }; close(a); } return log * 10 + drops;"),
+        31
+    );
+}
+
+#[test]
+fn resource_returns_need_an_internal_caller() {
+    assert!(
+        compile_err(&format!(
+            "{RES} extern fn mk() -> Conn; #[entry] fn main() {{}}"
+        ))
+        .contains("extern")
+    );
+    assert!(
+        compile_err(&format!(
+            "{RES} {OWNERS} #[entry] fn main() -> Conn {{ return open(1); }}"
+        ))
+        .contains("cannot return resources")
+    );
+}
+
+#[test]
+fn a_rejects_moving_a_borrowed_resource() {
+    let pre = "
+global var log: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { log = log * 10 + c.id; }
+resource struct Sess { conn: Conn }
+fn open(id: u32) -> Conn { return Conn { id: id }; }
+fn peek(c: &Conn) -> u32 { return c.id; }";
+    for body in [
+        "let c = open(1); let r = &c; let s = Sess { conn: c }; return peek(r);",
+        "let s = Sess { conn: open(1) }; let r = &s.conn; let t = s; return peek(r);",
+        "let c = open(1); let r = &c; { let d = c; } return log * 10 + peek(r);",
+    ] {
+        let e = err_a(&format!("{pre} #[entry] fn main() -> u32 {{ {body} }}"));
+        assert!(e.contains("borrows"), "{body}: {e}");
+    }
+    // Moving after the last use of the borrow is fine.
+    assert_eq!(
+        ret_a(&format!(
+            "{pre} #[entry] fn main() -> u32 {{ let c = open(4); let r = &c; let v = peek(r); let s = Sess {{ conn: c }}; return v; }}"
+        )),
+        4
+    );
+}

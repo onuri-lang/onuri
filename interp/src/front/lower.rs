@@ -384,6 +384,8 @@ struct Fx<'a> {
     class_ctx: bool,
     /// Memory that the resource result of the call being lowered is written into.
     res_dest: Option<String>,
+    /// Candidate A: names known to hold resources while borrows are checked (a bare use moves them).
+    borrow_res: HashSet<String>,
     /// Candidate A: parameters declared with a reference type (they may be passed on without `&`).
     ref_params: std::collections::HashSet<String>,
     /// Candidate A: reference parameter this function's result borrows from, and whether it is `&mut`.
@@ -844,6 +846,21 @@ impl Fx<'_> {
             }
             ExprKind::Call(name, args) => {
                 let dest = self.res_dest.take();
+                // Calling a destructor directly would skip destroying the value's resource fields.
+                let skips_fields = RESOURCES.with(|r| {
+                    r.borrow().iter().any(|(rn, i)| {
+                        i.drop.as_deref() == Some(name.as_str())
+                            && i.glue.as_deref() == Some(format!("@drop.{rn}").as_str())
+                    })
+                });
+                if skips_fields {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{name}` is a destructor of a resource with resource fields; let the value go out of scope instead of calling it"
+                        ),
+                    ));
+                }
                 let sig = self
                     .sigs
                     .get(name)
@@ -1015,7 +1032,7 @@ impl Fx<'_> {
                         return Err(err(
                             line,
                             format!(
-                                "`{r}` is passed as `inout` and as another argument (overlapping access)"
+                                "`{r}` is passed as `inout` or moved, and also as another argument (overlapping access)"
                             ),
                         ));
                     }
@@ -1611,6 +1628,23 @@ impl Fx<'_> {
     /// statements; a loop that mentions it counts entirely). While it is live, a statement may not
     /// use what it borrows from if it is `&mut`, and may not change it if it is `&`.
     fn check_borrows(&mut self, stmts: &[Stmt]) -> R<()> {
+        // Resource bindings of this block are not lowered yet: find them from their initializers.
+        for s in stmts {
+            if let Stmt::Let { name, init, .. } = s {
+                let res = match &init.kind {
+                    ExprKind::StructLit(n, _) => resource(n).is_some(),
+                    ExprKind::Call(f, _) => self
+                        .sigs
+                        .get(f)
+                        .is_some_and(|g| matches!(g.ret, Ty::Struct(..))),
+                    ExprKind::Var(n) => self.is_res_name(n),
+                    _ => false,
+                };
+                if res {
+                    self.borrow_res.insert(name.clone());
+                }
+            }
+        }
         for (i, s) in stmts.iter().enumerate() {
             let Stmt::Let {
                 name, init, line, ..
@@ -1674,10 +1708,7 @@ impl Fx<'_> {
     fn acc_stmt(&self, s: &Stmt, name: &str) -> u8 {
         let block = |b: &[Stmt]| b.iter().map(|s| self.acc_stmt(s, name)).max().unwrap_or(0);
         match s {
-            Stmt::Let { init, .. } => {
-                let moved = matches!(&init.kind, ExprKind::Var(n) if n == name && matches!(self.lookup(n), Some(Binding::Res { .. })));
-                if moved { 2 } else { self.acc_expr(init, name) }
-            }
+            Stmt::Let { init, .. } => self.acc_moved(init, name),
             Stmt::Assign { target, value, .. } => {
                 let t = if root(target) == Some(name) {
                     2
@@ -1692,8 +1723,21 @@ impl Fx<'_> {
             }
             Stmt::While { cond, body } => self.acc_expr(cond, name).max(block(body)),
             Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => block(b),
-            Stmt::Return(Some(e), _) => self.acc_expr(e, name),
+            Stmt::Return(Some(e), _) => self.acc_moved(e, name),
             Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Shared { .. } => 0,
+        }
+    }
+
+    /// Whether `n` holds a resource (bound already, or found by `check_borrows`).
+    fn is_res_name(&self, n: &str) -> bool {
+        self.borrow_res.contains(n) || matches!(self.lookup(n), Some(Binding::Res { .. }))
+    }
+
+    /// Like `acc_expr` for an expression in a place that moves a bare resource name.
+    fn acc_moved(&self, e: &Expr, name: &str) -> u8 {
+        match &e.kind {
+            ExprKind::Var(n) if n == name && self.is_res_name(n) => 2,
+            _ => self.acc_expr(e, name),
         }
     }
 
@@ -1738,7 +1782,11 @@ impl Fx<'_> {
             ExprKind::Range(a, b, c) => sub(a).max(sub(b)).max(sub(c)),
             ExprKind::Method(r, _, args) => sub(r).max(all(args)),
             ExprKind::Static(_, _, args) => all(args),
-            ExprKind::StructLit(_, fs) => fs.iter().map(|(_, x)| sub(x)).max().unwrap_or(0),
+            ExprKind::StructLit(_, fs) => fs
+                .iter()
+                .map(|(_, x)| self.acc_moved(x, name))
+                .max()
+                .unwrap_or(0),
             ExprKind::UnsafeBlock(stmts, x) => stmts
                 .iter()
                 .map(|s| self.acc_stmt(s, name))
@@ -2900,6 +2948,14 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 if matches!(ret, Ty::Array(..)) {
                     return Err(err(f.line, "functions cannot return arrays in v0"));
                 }
+                if matches!(ret, Ty::Struct(..))
+                    && (f.attrs.entry || f.attrs.interrupt.is_some() || f.attrs.kernel)
+                {
+                    return Err(err(
+                        f.line,
+                        "entry and handler functions cannot return resources",
+                    ));
+                }
                 sigs.insert(
                     f.name.clone(),
                     Sig {
@@ -2932,7 +2988,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 if ps
                     .iter()
                     .any(|t| matches!(t, Ty::Struct(..)) || class_of(t).is_some())
-                    || matches!(ir_ty(ret, *line), Ok(t) if class_of(&t).is_some())
+                    || matches!(ir_ty(ret, *line), Ok(t) if class_of(&t).is_some() || matches!(t, Ty::Struct(..)))
                 {
                     return Err(err(
                         *line,
@@ -3018,6 +3074,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             reading_ref: false,
             class_ctx: false,
             res_dest: None,
+            borrow_res: HashSet::new(),
             ref_params: Default::default(),
             ret_ref: None,
             ref_roots: HashMap::new(),
