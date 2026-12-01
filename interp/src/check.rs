@@ -176,9 +176,10 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                     // The address escapes (stored as a value or passed to a call): plain even
                     // inside `critical`, since it may be used after the section ends.
                     let escapes = match &j.op {
-                        Op::Store(_, v) | Op::AtomicStore(_, v) | Op::VolatileStore(_, v) => {
-                            derived.contains(v.as_str())
-                        }
+                        Op::Store(_, v)
+                        | Op::AtomicStore(_, v)
+                        | Op::AtomicAdd { val: v, .. }
+                        | Op::VolatileStore(_, v) => derived.contains(v.as_str()),
                         Op::Call(_, a) | Op::CallExtern(_, a) => {
                             a.iter().any(|x| derived.contains(x.as_str()))
                         }

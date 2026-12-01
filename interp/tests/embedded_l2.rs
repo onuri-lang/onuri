@@ -517,3 +517,48 @@ fn main() { uart_start(2); critical { put(2u8); } }";
         "{errs:?}"
     );
 }
+
+#[test]
+fn atomic_rmw_add_is_an_atomic_access_even_on_a_derived_address() {
+    // `atomic.rmw add` on an element of a shared global array, outside critical: not plain.
+    let prog = |main_op: &str| {
+        format!(
+            "onuri.ir 0
+global @c: [u32; 2] = 0
+
+handler(interrupt(1))
+fn @h() -> unit {{
+^entry:
+    %p = global.addr @c
+    %i = const u32 1
+    %e = elem.addr %p, %i
+    %one = const u32 1
+    %old = atomic.rmw add %e, %one, relaxed, system
+    ret
+}}
+
+entry
+fn @main() -> unit {{
+^entry:
+    %p = global.addr @c
+    %i = const u32 1
+    %e = elem.addr %p, %i
+    %one = const u32 1
+    {main_op}
+    ret
+}}
+"
+        )
+    };
+    let ok = onuri_interp::parse::parse(&prog("%old = atomic.rmw add %e, %one, relaxed, system"))
+        .unwrap();
+    check(&ok).unwrap();
+    // The same element written with a plain store is still an E8 error.
+    let bad = onuri_interp::parse::parse(&prog("store %e, %one")).unwrap();
+    assert!(
+        check(&bad)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.msg.contains("(E8)"))
+    );
+}
