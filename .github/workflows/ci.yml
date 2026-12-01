@@ -12,3 +12,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+  native-x64:
+    # Runs the cg-x64 tests that execute generated ELF binaries; they are
+    # compiled only on Linux x86-64.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test -p cg-x64 native -- --nocapture
