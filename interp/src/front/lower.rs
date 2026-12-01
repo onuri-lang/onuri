@@ -1353,6 +1353,9 @@ impl Fx<'_> {
                     return self.expr(a, Some(&to));
                 }
                 let (v, from) = self.value(a, None)?;
+                if from == to {
+                    return Ok((Some(v), to));
+                }
                 let op = match from {
                     // Truncates toward zero; traps on NaN or out of range.
                     Ty::Float { .. } => Op::FCvt(to.clone(), v),

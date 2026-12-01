@@ -52,7 +52,7 @@ fn @main() -> unit {
     %big = const f64 -4294967296.5
     %m2 = fmul %xf, %big
     %r2 = fcvt.i64 %m2
-    %w2 = trunc.u64 %r2
+    %w2 = zext.u64 %r2
     call @out64(%w2)
     ret
 ^t3:
@@ -105,7 +105,7 @@ fn @main() -> unit {
 ^o7:
     %n7 = const f64 -9223372036854775808.0
     %r7 = fcvt.i64 %n7
-    %w7 = trunc.u64 %r7
+    %w7 = zext.u64 %r7
     call @out64(%w7)
     ret
 ^t8:
@@ -115,7 +115,7 @@ fn @main() -> unit {
 ^o8:
     %n8 = const f64 9223372036854775808.0
     %r8 = fcvt.i64 %n8
-    %w8 = trunc.u64 %r8
+    %w8 = zext.u64 %r8
     call @out64(%w8)
     ret
 ^t9:
@@ -178,7 +178,7 @@ fn @main() -> unit {
     %n14 = const i64 -9007199254740993
     %r14 = fcvt.f64 %n14
     %b14 = fcvt.i64 %r14
-    %w14 = trunc.u64 %b14
+    %w14 = zext.u64 %b14
     call @out64(%w14)
     ret
 ^t15:
@@ -188,7 +188,7 @@ fn @main() -> unit {
 ^o15:
     %n15 = const f32 inf
     %r15 = fcvt.i64 %n15
-    %w15 = trunc.u64 %r15
+    %w15 = zext.u64 %r15
     call @out64(%w15)
     ret
 ^t16:

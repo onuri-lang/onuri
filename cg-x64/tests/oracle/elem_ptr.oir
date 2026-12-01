@@ -49,8 +49,8 @@ fn @main() -> unit {
     %v4 = load %e4
     %w1 = sext.i32 %v1
     %w4 = sext.i32 %v4
-    %o1 = trunc.u32 %w1
-    %o4 = trunc.u32 %w4
+    %o1 = zext.u32 %w1
+    %o4 = zext.u32 %w4
     call_extern @output(%o1)
     call_extern @output(%o4)
     ; bytes: write 250 + i, wrapping

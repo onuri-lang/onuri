@@ -66,7 +66,7 @@ fn @toggle(%led: ptr<volatile u32, private>, %state: bool) -> bool {
 ## 4. Instructions
 
 ### Arithmetic and logic
-`add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6); a missing suffix is a parse error. `div`/`rem` truncate toward zero and always trap on a zero divisor; `MIN / -1` follows the overflow mode. `shl`/`shr` have no suffix: a shift amount not less than the width traps, bits shifted out are dropped, and `shr` is arithmetic for signed types. `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext.T sext.T trunc.T fcvt bitcast`.
+`add sub mul div rem` with an overflow mode suffix: `.wrap` or `.trap` (E6); a missing suffix is a parse error. `div`/`rem` truncate toward zero and always trap on a zero divisor; `MIN / -1` follows the overflow mode. `shl`/`shr` have no suffix: a shift amount not less than the width traps, bits shifted out are dropped, and `shr` is arithmetic for signed types. `and or xor not shl shr`, comparisons `eq ne lt le gt ge`, conversions `zext.T sext.T trunc.T fcvt bitcast`. `trunc.T` must narrow and `zext.T`/`sext.T` must widen (a `bool` source counts as 1 bit); the one exception is a same-width `zext.T` that only changes signedness, which reinterprets the bits. `zext` fills the new high bits with zeros. `sext` extends by the *source type's* signedness: it is a value-preserving widen, so for an unsigned or `bool` source it equals `zext`.
 
 Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-nearest-even, no fast-math, G4); `fneg`; comparisons are IEEE (every comparison with NaN is false except `ne`); `fcvt.T` converts int↔float and float↔float, and float→int truncates toward zero and traps on NaN or out of range. Interpreter types: `f32`, `f64` (f16/bf16 later).
 
@@ -79,12 +79,12 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 
 | Instruction | Meaning | Capability notes |
 |---|---|---|
-| `stack.alloc T` | Stack slot for the current call | Counted in the stack bound (E3) |
+| `stack.alloc T` | Stack slot for the current call. Only in the entry block, so each call makes exactly one object per `stack.alloc` | Counted in the stack bound (E3) |
 | `heap.alloc T[, %allocator]` | Heap allocation through an explicit allocator; omitted means the default allocator | **Rejected under `no_heap` and `gpu`** (E1, E2, G1) |
 | `heap.free %p, %allocator` | | Same |
 | `load` / `store` | Normal access; bounds already checked or inside `unsafe` | |
 | `volatile.load` / `volatile.store` | Never reordered, merged or removed (E7) | |
-| `bounds.check %index, %len` | Traps on failure. Separate instruction so the interpreter can count checks (N4) | |
+| `bounds.check %index, %len` | Traps unless `%index < %len`; both operands have the same integer type. Separate instruction so the interpreter can count checks (N4) | |
 | `drop %v` | Runs the destructor chosen by the frontend (RFC-0001 4.1) | |
 | `elem.addr %p, %i` | Pointer to element `%i`. On `ptr<[T; N]>` gives `ptr<T>`; on `ptr<T>` moves `%i` elements further. Does not check bounds; an access outside the object is a memory-safety error in the interpreter | |
 | `copy.bytes %dst, %src, %n` | Explicit copy of `%n` elements. Counted by the interpreter (N1). An uninitialized source slot is copied as uninitialized, not read (the inactive payload slots of an enum, RFC-0004); reading it later is still an error | |
@@ -97,7 +97,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 
 ### Calls
 
-`call @f(args)`, `call_indirect %fp(args)` (rejected under `gpu`), `call_extern @name(args)` (FFI, C ABI; requires `unsafe` in source when it passes raw pointers, A1).
+`call @f(args)`, `call_indirect %fp(args)` (rejected under `gpu`), `call_extern @name(args)` (FFI, C ABI; requires `unsafe` in source when it passes raw pointers, A1). `@name` must be an `extern fn`, never an IR function.
 
 ### GPU
 
@@ -146,7 +146,7 @@ The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`
 
 ## 8. Verifier
 
-Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. A verifier error is always a bug in whoever produced the IR.
+Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 backend): `stack.alloc` only in the entry block; conversion widths (section 4); `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`. A verifier error is always a bug in whoever produced the IR.
 
 ## 9. Versioning
 

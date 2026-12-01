@@ -140,9 +140,14 @@ fn l1_parses_500_frames_split_and_malformed_with_zero_copies() {
 #[test]
 fn copying_the_payload_is_counted() {
     // A handler that copies the payload out first must show up in the copy counter (N1).
-    let src = L1.replace(
+    let src = L1
+        .replace(
+            "    %buf = stack.alloc [u8; 67]",
+            "    %buf = stack.alloc [u8; 67]\n    %tmp = stack.alloc [u8; 67]",
+        )
+        .replace(
         "    %s = call @sum(%buf, %three, %len)",
-        "    %tmp = stack.alloc [u8; 67]\n    %dst = elem.addr %tmp, %three\n    %src = elem.addr %buf, %three\n    copy.bytes %dst, %src, %len\n    %s = call @sum(%tmp, %three, %len)",
+        "    %dst = elem.addr %tmp, %three\n    %src = elem.addr %buf, %three\n    copy.bytes %dst, %src, %len\n    %s = call @sum(%tmp, %three, %len)",
     );
     let m = parse(&src).unwrap();
     let conns = vec![vec![frame(1, &[1, 2, 3, 4])]];

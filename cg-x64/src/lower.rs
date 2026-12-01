@@ -150,6 +150,7 @@ fn lit_bits(t: &Ty, l: Lit) -> Option<i64> {
 
 /// Lowers `m` to a static Linux x86-64 executable.
 pub fn lower(m: &Module) -> R<Vec<u8>> {
+    onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
     let mut a = Asm::new();
     let trap = a.label();
     let mut cg = Cg {
@@ -947,8 +948,10 @@ impl<'m> Cg<'m> {
                 self.call_with(fr, args, l)?;
             }
             Op::CallExtern(f, args) => {
-                let l = self.rt[f.trim_start_matches('@')];
-                let e = self.m.ext(f).expect("checked in result_ty");
+                let (Some(&l), Some(e)) = (self.rt.get(f.trim_start_matches('@')), self.m.ext(f))
+                else {
+                    return Err(format!("call_extern {f}: not an extern"));
+                };
                 if e.params.len() != args.len() {
                     return Err(format!("{f} takes {} argument(s)", e.params.len()));
                 }

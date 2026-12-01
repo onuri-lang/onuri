@@ -35,7 +35,7 @@ fn @main() -> unit {
     call_extern @output(%mu)
     %n = fneg %m
     %ni = fcvt.i32 %n
-    %nu = trunc.u32 %ni
+    %nu = zext.u32 %ni
     call_extern @output(%nu)
     %d = fsub %a, %b
     %d2 = fmul %d, %d
