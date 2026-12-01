@@ -1,6 +1,6 @@
 # RFC-0001: Memory model
 
-- **Status:** Draft (not yet opened for debate)
+- **Status:** Decided: candidate A, provisional (ADR-0003, 2026-12-01)
 - **Author:** `core-runtime` (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server, Android, AI/GPU) with veto; advisory domains with opinion: network (N1–N6) and the other advisory groups once defined (major decision, CONSTITUTION 6.3)
 - **Decides:** how memory is owned, freed, shared, and accessed concurrently
