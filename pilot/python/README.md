@@ -11,7 +11,7 @@ Write the program in Python 3.9 (standard library only), in one file. Where the 
 
 - `#[entry] fn main()`: write a function `main()` and call it at the end of the file (plain
   top-level code or `if __name__ == "__main__": main()` also work). The program ends when the
-  file has run.
+  file has run; do not call `sys.exit` or `os._exit` (exiting counts as not finishing).
 - the `extern fn` block: do not declare anything. The host functions are already provided in a
   module `host` with the same names, which is available without an import (`import host` also
   works): `host.input_len()`, `host.input(i)`, `host.output(v)`, `host.file_open(id)`,
@@ -34,6 +34,8 @@ The same cases, outputs and trace (opens, sends, closes, outputs) as the Onuri g
 (`interp/src/pilot.rs`). The grader writes the submission to `main.py`, first compiles it
 (a syntax error counts as not compiled), then runs `python3 -I pilot_rt.py <input>` for each case
 in a temp dir with stdin closed and output to files. `pilot_rt.py` (`prelude.py`) sets up `host`,
-runs `main.py` as `__main__` and writes the results. An uncaught exception, `sys.exit` with a
-non-zero status, or a host error fails the case. The heap and copy rules are not checked. A run
+runs `main.py` as `__main__` and writes the results. An uncaught exception, `sys.exit` (with any
+status, as leaving early in Rust or TypeScript), or a host error fails the case. Each case runs in
+a fresh temp dir with a fresh key; the runtime binds what it uses before the submission runs. This
+is not a sandbox: see "What the graders guard against" in `../README.md`. The heap and copy rules are not checked. A run
 is stopped after 30 seconds.

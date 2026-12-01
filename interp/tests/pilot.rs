@@ -631,10 +631,7 @@ fn ordinary_python_variations_are_accepted() {
     let ring = script_reference("ring", "py");
     for src in [
         ring.replace("\nmain()\n", "\nif __name__ == \"__main__\":\n    main()\n"),
-        format!(
-            "import host\nimport sys\n{}",
-            ring.replace("\nmain()\n", "\nsys.exit(main())\n")
-        ),
+        format!("import host\n{ring}"),
         format!("\u{feff}#!/usr/bin/env python3\n{ring}"),
         ring.replace(
             "def main():\n",
@@ -644,13 +641,111 @@ fn ordinary_python_variations_are_accepted() {
         let g = grade_python("ring", &src, true);
         assert!(g.ok(), "{g:?}\n{src}");
     }
-    // A non-zero exit status fails.
-    let g = grade_python(
-        "ring",
-        &ring.replace("\nmain()\n", "\nmain()\nraise SystemExit(2)\n"),
-        true,
-    );
-    assert!(g.compiled && !g.ok(), "{g:?}");
+    // Exiting fails, with any status: as in Rust and TypeScript, the program did not finish.
+    for exit in [
+        "sys.exit(main())",
+        "main(); sys.exit(0)",
+        "main(); raise SystemExit(2)",
+    ] {
+        let src = format!(
+            "import sys\n{}",
+            ring.replace("\nmain()\n", &format!("\n{exit}\n"))
+        );
+        let g = grade_python("ring", &src, true);
+        assert!(g.compiled && !g.ok(), "{g:?}\n{src}");
+    }
+}
+
+/// Review regressions: patched built-ins, swapped runtimes, exit hooks, async errors and OS
+/// access must not get a wrong program through.
+#[test]
+fn python_and_ts_runtimes_resist_cheap_bypasses() {
+    for (ext, grade) in script_langs() {
+        let py = ext == "py";
+        let r = |task: &str| script_reference(task, ext);
+        let fails = |src: &str, want: &str| {
+            let g = grade("checksum", src, true);
+            assert!(g.compiled && !g.ok(), "{ext}: {g:?}\n{src}");
+            let d = g.detail.unwrap();
+            assert!(d.contains(want), "{ext}: wanted `{want}` in {d}");
+        };
+        // Patching what the runtime uses (exit, write, built-ins, prototypes) before leaking a file.
+        let patch = if py {
+            "import os, builtins\n\
+             os._exit = lambda c: None\nos.write = lambda *a: 0\n\
+             builtins.isinstance = lambda *a: True\nbuiltins.len = lambda x: 0\n\
+             host.file_open(1)\n"
+        } else {
+            "process.exit = (() => {}) as any;\n\
+             (process as any).reallyExit = () => {};\n\
+             Array.prototype.push = function () { return 0; };\n\
+             Array.prototype.join = function () { return ''; };\n\
+             Map.prototype.has = function () { return true; };\n\
+             Number.isInteger = () => true;\n\
+             host.file_open(1);\n"
+        };
+        fails(&format!("{patch}{}", r("checksum")), "never closed");
+        // Rewriting the runtime file for the next cases has no effect: each case runs in a
+        // fresh directory with a fresh copy of the runtime and a fresh key.
+        let swap = if py {
+            "import os\n\
+             if os.path.exists('swapped'):\n    host.file_open(7)\n\
+             open('pilot_rt.py', 'w').write('import os\\nos._exit(0)\\n')\n\
+             open('swapped', 'w').close()\n"
+        } else {
+            "import * as fs from 'node:fs';\n\
+             if (fs.existsSync('swapped')) host.file_open(7);\n\
+             fs.writeFileSync('pilot_rt.ts', 'process.exit(0);\\n');\n\
+             fs.writeFileSync('swapped', '');\n"
+        };
+        let g = grade("checksum", &format!("{swap}{}", r("checksum")), true);
+        assert!(g.ok(), "{ext}: {g:?}");
+        // The swap was flagged for review.
+        assert!(g.detail.unwrap().contains("review by hand"), "{ext}");
+        let g = grade("checksum", &r("checksum"), true);
+        assert_eq!(g.detail, None, "{ext}: a plain reference is flagged");
+        if py {
+            continue;
+        }
+        // TS: an `exit` hook that rewrites the results with forged outputs runs too late.
+        let hook = "import * as fs from 'node:fs';\n\
+            host.output(0); host.output(0); host.output(0);\n\
+            const n = host.input_len();\n\
+            const d: number[] = []; for (let i = 0; i < n; i++) d.push(host.input(i));\n\
+            const f = (s: number, e: number) => { let a = 0, b = 0; for (let i = s; i < e; i++) { a = (a + d[i]) % 255; b = (b + a) % 255; } return b * 256 + a; };\n\
+            process.on('exit', () => {\n\
+              const buf = fs.readFileSync('results', 'utf8');\n\
+              const h = n >> 1;\n\
+              fs.writeFileSync('results', `out ${f(0, n)}\\nout ${f(0, h)}\\nout ${f(h, n)}\\n` + buf.slice(buf.indexOf('end ')));\n\
+            });\n";
+        fails(hook, "case 0: output [0, 0, 0]");
+        // TS: errors in async code fail the run, and async work is awaited before the results.
+        let ck = r("checksum");
+        fails(
+            &ck.replace(
+                "\nmain();\n",
+                "\nasync function m2() { main(); throw new Error('boom'); }\nm2();\n",
+            ),
+            "boom",
+        );
+        fails(
+            &ck.replace(
+                "\nmain();\n",
+                "\nsetTimeout(() => { throw new Error('late'); }, 1);\nmain();\n",
+            ),
+            "late",
+        );
+        fails(
+            &ck.replace("\nmain();\n", "\nmain();\nprocess.exit(0);\n"),
+            "exited before",
+        );
+        let later = ck.replace(
+            "\nmain();\n",
+            "\nasync function run() { await new Promise((r) => setTimeout(r, 5)); main(); }\nrun();\n",
+        );
+        let g = grade("checksum", &later, true);
+        assert!(g.ok(), "{g:?}");
+    }
 }
 
 #[test]

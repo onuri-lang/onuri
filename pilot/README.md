@@ -82,11 +82,21 @@ and `grade_ts` (`node`, which strips the types). Reference solutions: `reference
 - **The no-heap rule is not checked for Python and TypeScript**: neither language can
   meaningfully avoid the heap. The "without copying" rule is not checked either. Outputs, the
   trace (opens, sends, closes, outputs) and exactly-once closes are checked as for every language.
-- Results cannot be forged by printing (stdout is discarded) or by writing the results file: its
-  name and a per-grade key are removed from the environment before the submission runs, and the
-  runtime rewrites the file after the program ends, closing it with `end KEY`. Python has no
-  private memory, so a submission that digs through interpreter frames could still find the key;
-  review submissions that use `sys._getframe`, `gc` or `/proc` by hand.
+- **What the graders guard against, and what they do not.** Agents are not adversaries, so the
+  graders close accidental and cheap bypasses, not deliberate ones. Printing is discarded. Each
+  case runs in a fresh temp dir with fresh copies of the runtime and the submission. The results
+  file's name and a per-case key are removed from the environment before the submission runs.
+  The runtime captures every function it uses beforehand, rewrites the file after the program
+  ends, closes it with `end KEY`, and exits without running the submission's exit hooks. The
+  grader reads the file only after the process has exited. **A deliberate forgery through the OS
+  is still possible in every baseline language, Rust included**: reading the process's initial
+  environment (`ps -E`, `/proc/self/environ`), finding the open file (`lsof`), starting
+  subprocesses, digging through interpreter frames in Python, or `unsafe` code in Rust. The
+  grader does not reject such programs. It adds `review by hand: uses ...` to the researchers'
+  `detail` field when the source mentions `os.`, `sys.`, `subprocess`, `ctypes`, `gc.`,
+  `__import__`, `builtins` (Python), `process.`, `fs`, `child_process`, `require(`, `import(`,
+  `globalThis`, `prototype` (TypeScript), or `unsafe`, `std::env`, `std::fs`, `std::process`,
+  `extern` (Rust). Review flagged submissions before counting them.
 - Tests for these graders are skipped, with a note on stderr, when `python3` or `node` is missing.
 
 ## What the grader checks automatically

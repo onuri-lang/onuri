@@ -14,7 +14,8 @@ TypeScript syntax that can simply be erased is allowed: no `enum`, no `namespace
 constructor parameter properties (`constructor(public x: number)`). Where the task text says:
 
 - `#[entry] fn main()`: write a function `main()` and call it at the end of the file. The
-  program must be synchronous: it ends when the file has run (do not call `process.exit`).
+  program ends when nothing is left to run (an `async` main is fine); do not call
+  `process.exit` (exiting counts as not finishing).
 - the `extern fn` block: do not declare or import anything. The host functions are already
   provided in a global object `host` with the same names: `host.input_len()`, `host.input(i)`,
   `host.output(v)`, `host.file_open(id)`, `host.file_read(h)`, `host.file_close(h)`,
@@ -37,5 +38,9 @@ The same cases, outputs and trace (opens, sends, closes, outputs) as the Onuri g
 with `"type": "module"`, first strips its types and checks the syntax (an error, or TypeScript
 syntax that cannot be erased, counts as not compiled), then runs `node pilot_rt.ts <input>` for
 each case in a temp dir with stdin closed and output to files. `pilot_rt.ts` (`prelude.ts`) sets
-up `host`, imports `main.ts` and writes the results. An uncaught exception or a host error fails
-the case. The heap and copy rules are not checked. A run is stopped after 30 seconds.
+up `host`, imports `main.ts` and writes the results. The results are written once the event loop
+is empty. An uncaught exception (also in async code or an unhandled promise rejection),
+`process.exit`, or a host error fails the case. Each case runs in a fresh temp dir with a fresh
+key; the runtime captures what it uses before the submission runs and exits through Node's
+internal `process.reallyExit`, so `exit` listeners cannot rewrite the results. This is not a
+sandbox: see "What the graders guard against" in `../README.md`. The heap and copy rules are not checked. A run is stopped after 30 seconds.
