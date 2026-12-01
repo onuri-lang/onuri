@@ -1691,10 +1691,21 @@ impl<'m> Cg<'m> {
                     .globals
                     .get(g)
                     .ok_or_else(|| format!("unknown global {g}"))?;
+                // `rodata` (text literals) is reached through `private` pointers, like a stack
+                // buffer: a `&str` field holds either (spec/ir-v0.md section 2, `rodata`).
+                let rodata = self
+                    .m
+                    .globals
+                    .iter()
+                    .any(|x| &x.name == g && x.bytes.is_some());
                 Ty::Ptr {
                     volatile: false,
                     pointee: Box::new(t.clone()),
-                    space: onuri_interp::ir::Space::Global,
+                    space: if rodata {
+                        onuri_interp::ir::Space::Private
+                    } else {
+                        onuri_interp::ir::Space::Global
+                    },
                 }
             }
             Op::StackAlloc(t) => Ty::Ptr {
