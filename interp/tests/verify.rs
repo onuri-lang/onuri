@@ -167,3 +167,49 @@ fn elem_addr_signed_index_moves_backwards() {
     // Forming an out-of-object pointer is not itself an error.
     assert_eq!(run_err(&at("i64 -100", "")), None);
 }
+
+/// spec/ir-v0.md section 2 (`rodata`): no store through a pointer derived from a `rodata`
+/// global, including one that reaches a block parameter. Reads are fine, and so are stores into
+/// ordinary memory through the same paths.
+#[test]
+fn rodata_stores_through_block_arguments() {
+    let prog = |body: &str| {
+        format!(
+            "onuri.ir 0\nrodata @s: [u8; 3] = b\"abc\"\nglobal @g: [u8; 3] = 0\nentry\nfn @main() -> unit {{\n^entry:\n    %r = global.addr @s\n    %w = stack.alloc [u8; 3]\n    %i = const u32 1\n    %z = const u8 7\n    %c = const bool true\n{body}\n    ret\n}}\n"
+        )
+    };
+    let what = "write to read-only data (rodata)";
+    // The rodata address, or an element of it, passed on through `br`, `cond_br` and `switch`.
+    rejects(
+        &prog(
+            "    br ^b(%r)\n^b(%p: ptr<[u8; 3], private>):\n    %e = elem.addr %p, %i\n    store %e, %z",
+        ),
+        what,
+    );
+    rejects(
+        &prog(
+            "    %e = elem.addr %r, %i\n    br ^b(%e)\n^b(%p: ptr<u8, private>):\n    br ^c(%p)\n^c(%q: ptr<u8, private>):\n    store %q, %z",
+        ),
+        what,
+    );
+    // A parameter fed rodata on one path and a stack buffer on the other is read-only.
+    rejects(
+        &prog(
+            "    cond_br %c, ^b(%r), ^b(%w)\n^b(%p: ptr<[u8; 3], private>):\n    %e = elem.addr %p, %i\n    store %e, %z",
+        ),
+        what,
+    );
+    rejects(
+        &prog(
+            "    %e = elem.addr %r, %i\n    switch %i, ^b(%e), 2: ^b(%e)\n^b(%p: ptr<u8, private>):\n    %t = stack.alloc [u8; 3]\n    copy.bytes %p, %t, %i",
+        ),
+        what,
+    );
+    // Reading rodata through a block parameter, and writing stack or global memory the same way.
+    accepts(&prog(
+        "    br ^b(%r)\n^b(%p: ptr<[u8; 3], private>):\n    %e = elem.addr %p, %i\n    %v = load %e\n    %t = elem.addr %w, %i\n    store %t, %v",
+    ));
+    accepts(&prog(
+        "    %g0 = global.addr @g\n    cond_br %c, ^b(%w), ^b(%w)\n^b(%p: ptr<[u8; 3], private>):\n    %e = elem.addr %p, %i\n    store %e, %z\n    %ge = elem.addr %g0, %i\n    store %ge, %z\n    %re = elem.addr %r, %i\n    copy.bytes %e, %re, %i",
+    ));
+}
