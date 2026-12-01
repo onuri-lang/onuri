@@ -351,7 +351,6 @@ fn term_key(t: &Term) -> &'static str {
         Term::Ret(None) => "Ret",
         Term::Ret(Some(_)) => "Ret.value",
         Term::Trap => "Trap",
-        // Rejected by cg-x64 for now; no oracle program uses it.
         Term::Switch(..) => "Switch",
     }
 }
@@ -391,6 +390,7 @@ fn supported_keys() -> Vec<String> {
         "Ret",
         "Ret.value",
         "Trap",
+        "Switch",
         "Not.bool",
         "Cmp.Eq.bool",
         "Cmp.Ne.bool",
@@ -584,6 +584,15 @@ fn rejects_unsupported_programs() {
         "no parameters",
     );
     rejects(&wrap("    %x = const u8 256"), "does not fit");
+    let switch = |v: &str, cases: &str| {
+        format!(
+            "onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n    %v = const {v}\n    switch %v, ^d{cases}\n^a:\n    ret\n^d:\n    ret\n}}\n"
+        )
+    };
+    rejects(&switch("i8 1", ", 128: ^a"), "does not fit");
+    rejects(&switch("u8 1", ", -1: ^a"), "does not fit");
+    rejects(&switch("u32 1", ", 1: ^a, 1: ^a"), "appears twice");
+    rejects(&switch("bool true", ", 1: ^a"), "switch");
     rejects(&wrap("    %x = add.wrap %nope, %nope"), "undefined value");
     rejects(
         &wrap("    %a = const u32 1\n    %b = const u64 1\n    %x = add.wrap %a, %b"),

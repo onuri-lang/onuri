@@ -1,0 +1,91 @@
+onuri.ir 0
+; switch on u8, i8, u16 and i16: the input is truncated to each type, so the
+; canonical (zero- or sign-extended) value must match the literal.
+; cases: 0 | 1 | 127 | 128 | 255 | 256 | 383 | 4294967168 | 4294967295 | 4294967294 | 65535 | 32767 | 32768 | 4294934528 | 99
+; random: 30 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %x = call_extern @input(%z)
+    %a = trunc.u8 %x
+    switch %a, ^ud(%a), 0: ^u0, 127: ^u127, 128: ^u128, 255: ^u255(%a)
+^u0:
+    %c0 = const u32 10
+    br ^s8(%c0)
+^u127:
+    %c1 = const u32 11
+    br ^s8(%c1)
+^u128:
+    %c2 = const u32 12
+    br ^s8(%c2)
+^u255(%w: u8):
+    %w32 = zext.u32 %w
+    br ^s8(%w32)
+^ud(%d: u8):
+    %d32 = zext.u32 %d
+    %k = const u32 1000
+    %dd = add.wrap %d32, %k
+    br ^s8(%dd)
+^s8(%r: u32):
+    call_extern @output(%r)
+    %b = trunc.i8 %x
+    switch %b, ^id, -128: ^im, -1: ^in1, 0: ^i0, 127: ^ix
+^im:
+    %e0 = const u32 20
+    br ^s16(%e0)
+^in1:
+    %e1 = const u32 21
+    br ^s16(%e1)
+^i0:
+    %e2 = const u32 22
+    br ^s16(%e2)
+^ix:
+    %e3 = const u32 23
+    br ^s16(%e3)
+^id:
+    %e4 = const u32 29
+    br ^s16(%e4)
+^s16(%r2: u32):
+    call_extern @output(%r2)
+    %c = trunc.u16 %x
+    switch %c, ^vd, 65535: ^v1, 32768: ^v2, 255: ^v3
+^v1:
+    %f1 = const u32 31
+    br ^t16(%f1)
+^v2:
+    %f2 = const u32 32
+    br ^t16(%f2)
+^v3:
+    %f3 = const u32 33
+    br ^t16(%f3)
+^vd:
+    %f4 = const u32 39
+    br ^t16(%f4)
+^t16(%r3: u32):
+    call_extern @output(%r3)
+    %h = trunc.i16 %x
+    switch %h, ^hd, -32768: ^h1, 32767: ^h2, -1: ^h3, -128: ^h4
+^h1:
+    %g1 = const u32 41
+    br ^end(%g1)
+^h2:
+    %g2 = const u32 42
+    br ^end(%g2)
+^h3:
+    %g3 = const u32 43
+    br ^end(%g3)
+^h4:
+    %g4 = const u32 44
+    br ^end(%g4)
+^hd:
+    %g5 = const u32 49
+    br ^end(%g5)
+^end(%r4: u32):
+    call_extern @output(%r4)
+    ret
+}

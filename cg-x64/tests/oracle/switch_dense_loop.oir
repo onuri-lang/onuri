@@ -1,0 +1,107 @@
+onuri.ir 0
+; A switch inside a loop: a dense range 0..=15 plus sparse cases, with block
+; arguments on cases and on the default. Input: n (iterations), seed.
+; cases: 0 0 | 1 0 | 20 0 | 40 7 | 100 12345 | 64 4294967295
+; random: 20 200 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %n = call_extern @input(%z)
+    %s = call_extern @input(%one)
+    br ^loop(%z, %s)
+^loop(%i: u32, %acc: u32):
+    %done = eq %i, %n
+    cond_br %done, ^end(%acc), ^body(%i, %acc)
+^body(%j: u32, %a: u32):
+    %m = const u32 20
+    %t = rem.trap %j, %m
+    %t2 = add.wrap %t, %a
+    %q = const u32 7
+    %key = rem.trap %t2, %q
+    %sum = add.wrap %t, %key
+    switch %t, ^dflt(%j, %a), 0: ^c0, 1: ^c1, 2: ^c2, 3: ^c3, 4: ^c4, 5: ^c5, 6: ^c6, 7: ^c7, 8: ^c8, 9: ^c9, 10: ^c10, 11: ^c11, 12: ^c12, 13: ^c13, 14: ^c14, 15: ^c15, 100: ^c100(%a), 1000: ^c100(%j)
+^c0:
+    %k0 = const u32 5
+    %x0 = add.wrap %a, %k0
+    br ^next(%j, %x0)
+^c1:
+    %k1 = const u32 36
+    %x1 = add.wrap %a, %k1
+    br ^next(%j, %x1)
+^c2:
+    %k2 = const u32 129
+    %x2 = add.wrap %a, %k2
+    br ^next(%j, %x2)
+^c3:
+    %k3 = const u32 284
+    %x3 = add.wrap %a, %k3
+    br ^next(%j, %x3)
+^c4:
+    %k4 = const u32 501
+    %x4 = add.wrap %a, %k4
+    br ^next(%j, %x4)
+^c5:
+    %k5 = const u32 780
+    %x5 = add.wrap %a, %k5
+    br ^next(%j, %x5)
+^c6:
+    %k6 = const u32 1121
+    %x6 = add.wrap %a, %k6
+    br ^next(%j, %x6)
+^c7:
+    %k7 = const u32 1524
+    %x7 = add.wrap %a, %k7
+    br ^next(%j, %x7)
+^c8:
+    %k8 = const u32 1989
+    %x8 = add.wrap %a, %k8
+    br ^next(%j, %x8)
+^c9:
+    %k9 = const u32 2516
+    %x9 = add.wrap %a, %k9
+    br ^next(%j, %x9)
+^c10:
+    %k10 = const u32 3105
+    %x10 = add.wrap %a, %k10
+    br ^next(%j, %x10)
+^c11:
+    %k11 = const u32 3756
+    %x11 = add.wrap %a, %k11
+    br ^next(%j, %x11)
+^c12:
+    %k12 = const u32 4469
+    %x12 = add.wrap %a, %k12
+    br ^next(%j, %x12)
+^c13:
+    %k13 = const u32 5244
+    %x13 = add.wrap %a, %k13
+    br ^next(%j, %x13)
+^c14:
+    %k14 = const u32 6081
+    %x14 = add.wrap %a, %k14
+    br ^next(%j, %x14)
+^c15:
+    %k15 = const u32 6980
+    %x15 = add.wrap %a, %k15
+    br ^next(%j, %x15)
+^c100(%w: u32):
+    br ^next(%j, %w)
+^dflt(%dj: u32, %da: u32):
+    %k3 = const u32 3
+    %dm = mul.wrap %da, %k3
+    %dx = xor %dm, %dj
+    br ^next(%dj, %dx)
+^next(%nj: u32, %na: u32):
+    call_extern @output(%na)
+    %ni = add.wrap %nj, %one
+    br ^loop(%ni, %na)
+^end(%r: u32):
+    call_extern @output(%r)
+    ret
+}
