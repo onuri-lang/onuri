@@ -1720,7 +1720,8 @@ impl Fx<'_> {
 
     // ponytail: `ref_roots` is one map per function, so a later shadowing `let r = …` replaces the
     // roots seen by inner blocks checked afterwards. Safe today because each outer statement is
-    // checked whole; give each block its own map once references can be stored.
+    // checked whole (stored views included: a holder's roots come from its own literal); give each
+    // block its own map if a holder can ever be rebound to new views.
     /// Candidate A borrow check for one block, before lowering it. A reference bound with `let`
     /// is live from its statement to the last statement of the block that mentions it (whole
     /// statements; a loop that mentions it counts entirely). While it is live, a statement may not
@@ -1774,7 +1775,7 @@ impl Fx<'_> {
             // A resource literal that stores views borrows from all of them.
             let mut bases: Vec<(&str, bool)> = base.map(|b| (b, mutable)).into_iter().collect();
             if let ExprKind::StructLit(_, inits) = &init.kind {
-                for (_, x) in inits {
+                for (fi, (_, x)) in inits.iter().enumerate() {
                     let b = match &x.kind {
                         ExprKind::Inout(y) => self.arg_root(y).map(|r| (r, false)),
                         ExprKind::MutBorrow(y) => self.arg_root(y).map(|r| (r, true)),
@@ -1787,6 +1788,20 @@ impl Fx<'_> {
                         }
                         _ => None,
                     };
+                    // The other field initializers run while this borrow is being stored.
+                    if let Some((r, m)) = b {
+                        for (fj, (_, y)) in inits.iter().enumerate() {
+                            let a = self.acc_expr(y, r);
+                            if fj != fi && ((m && a > 0) || (!m && a > 1)) {
+                                return Err(err(
+                                    *line,
+                                    format!(
+                                        "`{r}` is borrowed by one field of `{name}` and used in a conflicting way by another"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     bases.extend(b);
                 }
             }
@@ -1804,10 +1819,19 @@ impl Fx<'_> {
             roots.sort();
             roots.dedup();
             self.ref_roots.insert(name.clone(), roots.clone());
-            let last = (i + 1..stmts.len())
-                .rev()
-                .find(|&j| self.acc_stmt(&stmts[j], name) > 0);
+            // A holder with a destructor uses its views again when it is dropped (end of block).
+            let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()));
+            let last = if dtor {
+                Some(stmts.len() - 1)
+            } else {
+                (i + 1..stmts.len())
+                    .rev()
+                    .find(|&j| self.acc_stmt(&stmts[j], name) > 0)
+            };
             let Some(last) = last else { continue };
+            if last <= i {
+                continue;
+            }
             for s2 in &stmts[i + 1..=last] {
                 for r in roots.iter().filter(|r| *r != name) {
                     let a = self.acc_stmt(s2, r);

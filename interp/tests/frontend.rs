@@ -1895,3 +1895,55 @@ fn a_stored_view_borrow_errors() {
         compile_err("resource struct R { b: &[u32] } #[entry] fn main() {}").contains("reference")
     );
 }
+
+// Regression tests from the independent review of stored views.
+
+#[test]
+fn a_stored_views_in_one_literal_do_not_conflict() {
+    let pre = "resource struct RW { a: &[u32], b: &mut [u32] }
+resource struct WW { a: &mut [u32], b: &mut [u32] }
+fn bump(v: &mut [u32]) -> u32 { v[0] = 50; return 1; }";
+    for body in [
+        "var x = RW { a: &m, b: &mut m }; return 0;",
+        "var x = WW { a: &mut m, b: &mut m }; return 0;",
+        "let r = Reader { buf: &m, pos: bump(&mut m) }; return r.buf[0];",
+        "var w = Writer { out: &mut m, n: m[0] }; return 0;",
+    ] {
+        assert!(
+            compile_a(&format!(
+                "{READER} {pre} #[entry] fn main() -> u32 {{ {MSG} {body} }}"
+            ))
+            .is_err(),
+            "accepted: {body}"
+        );
+    }
+    assert!(
+        compile_a(&format!(
+            "{READER} {pre} #[entry] fn main() -> u32 {{ {MSG} var o = [0u32; 2]; var x = RW {{ a: &m, b: &mut o }}; return 0; }}"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_holder_with_a_destructor_borrows_until_dropped() {
+    let pre = "global var G: u32 = 0;
+#[drop(fin)] resource struct D { buf: &[u32] }
+fn fin(x: D) { G = x.buf[0]; }
+fn get() -> u32 { return G; }
+resource struct S { a: [u32; 4] }
+fn eat(s: S) {}";
+    let src =
+        |body: &str| format!("{pre} #[entry] fn main() -> u32 {{ var m = [1u32; 4]; {body} }}");
+    assert!(compile_a(&src("{ let d = D { buf: &m }; m[0] = 42; } return get();")).is_err());
+    assert!(
+        compile_a(&src(
+            "{ let s = S { a: [3u32; 4] }; let d = D { buf: &s.a }; eat(s); } return get();"
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        ret_a(&src("{ let d = D { buf: &m }; } m[0] = 42; return get();")),
+        1
+    );
+}
