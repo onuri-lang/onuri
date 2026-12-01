@@ -320,6 +320,76 @@ fn map_struct_keys_and_seed() {
 }
 
 #[test]
+fn fixed_string_is_bounded_text() {
+    // RFC-0007 4.5 `FixedString<N>` over RFC-0006 text: `push_str` takes `&str` only, gives
+    // `Err` (writing nothing) when full, and `as_str()` is a shared `&str` view.
+    assert_eq!(
+        ret(&main_u32(
+            r#"var s: FixedString<8> = FixedString::new();
+             var r = 0u32;
+             match s.push_str("한글") { Ok(_) => { } Err(_) => { r += 1000; } }
+             match s.push_str("abc") { Ok(_) => { r += 2000; } Err(_) => { } }
+             let _ = s.push_str("ab");
+             if s.as_str() == "한글ab" { r += 100; }
+             r += s.byte_len() * 10 + s.as_str().count_scalars();
+             r += s.capacity() * 10000;
+             return r;"#
+        )),
+        80000 + 100 + 84
+    );
+    let global = r#"#![cap(no_heap)]
+global var g: FixedString<16> = FixedString::new();
+fn n(t: &str) -> u32 { return t.byte_len(); }
+#[entry] fn main() -> u32 {
+    var r = 0u32;
+    critical {
+        let _ = g.push_str("a😀");
+        for c in g.as_str().chars() { r += c; }
+        r += n(g.as_str()) * 1000000;
+        g.clear();
+        r += g.byte_len();
+    }
+    return r;
+}"#;
+    assert_eq!(ret(global), 5 * 1000000 + 97 + 0x1F600);
+    let no_heap = module(global);
+    assert!(
+        no_heap
+            .fns
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .all(|i| !matches!(
+                i.op,
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..)
+            ))
+    );
+    for (body, want) in [
+        ("return s.len();", "byte_len"),
+        ("return s[0] as u32;", "cannot be indexed"),
+        (
+            "let b = [0u8; 2]; let _ = s.push_str(&b); return 0;",
+            "takes text",
+        ),
+        ("let x = s.as_slice(); return 0;", "use `as_str()`"),
+        ("for c in &s { } return 0;", "is text"),
+        (
+            "let v = s.as_str(); let _ = s.push_str(\"x\"); return v.byte_len();",
+            "borrows",
+        ),
+    ] {
+        let d = err(&main_u32(&format!(
+            "var s: FixedString<8> = FixedString::new(); {body}"
+        )));
+        assert!(d.msg.contains(want), "{body}: {}", d.to_json());
+    }
+    let d = err(&main_u32(
+        "var s: FixedString<8> = FixedString::new(); s.push_str(\"x\"); return 0;",
+    ));
+    assert_eq!(d.kind, "unused_result");
+}
+
+#[test]
 fn fixed_types_need_no_heap() {
     let src = "#![cap(no_heap)]
 global var q: FixedVec<u32, 4> = FixedVec::new();
@@ -452,6 +522,23 @@ fn r2_heap_types_cannot_be_named_under_no_heap_or_gpu() {
             assert!(fix.contains("&[") || fix.contains("Fixed"), "{fix}");
         }
     }
+    // A `#![cap(no_heap)]` module names no heap type even in a type it declares and never uses.
+    for (decl, ty) in [
+        ("struct H { v: Vec<u8> }", "Vec"),
+        ("enum E { A, B(Map<u32, u32>) }", "Map"),
+        ("struct F { v: FixedVec<Vec<u8>, 2> }", "Vec"),
+        ("struct B { b: Box<u32> }", "Box"),
+    ] {
+        let d = err(&format!(
+            "#![cap(no_heap)]\n{decl}\n#[entry] fn main() -> u32 {{ return 0; }}"
+        ));
+        assert_eq!(d.kind, "capability", "{decl}: {}", d.to_json());
+        assert!(
+            d.extra.iter().any(|(k, v)| *k == "type" && v == ty),
+            "{}",
+            d.to_json()
+        );
+    }
     // The boundary type: a slice from `as_slice()` is accepted.
     let ok = "#[cap(no_heap)] fn count(xs: &[u32]) -> u32 { var n = 0u32; for x in xs { if x > 1 { n += 1; } } return n; }
 #[entry] fn main() -> u32 { var v: Vec<u32> = Vec::new(); v.push(1); v.push(2); v.push(3); return count(v.as_slice()); }";
@@ -529,7 +616,10 @@ fn key_bound_and_other_rejections() {
         ),
         ("let v: Vec<[u8; 4]> = Vec::new();", "arrays"),
         ("let v: FixedVec<u8, 0> = FixedVec::new();", "at least 1"),
-        ("let s: FixedString<8> = FixedString::new();", "RFC-0006"),
+        (
+            "let s: FixedString<u8, 8> = FixedString::new();",
+            "FixedString<N>",
+        ),
         (
             "var v: Vec<u32> = Vec::new(); v.frob();",
             "no method `frob`",

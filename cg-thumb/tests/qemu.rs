@@ -949,6 +949,22 @@ struct K { a: u32, b: u32 }
 }",
     );
     onu(
+        "src_fixed_string",
+        r#"#![cap(no_heap)]
+global var line: FixedString<8> = FixedString::new();
+#[entry] fn main() -> u32 {
+    var r = 0u32;
+    critical {
+        for _ in 0u32..4 { match line.push_str("한a") { Ok(_) => { r += 1; } Err(_) => { r += 10; } } }
+        for c in line.as_str().chars() { r = r *% 31 +% c; }
+        if line.as_str() == "한a한a" { r += 7; }
+        r += line.byte_len() * 1000000;
+        line.clear();
+    }
+    return r;
+}"#,
+    );
+    onu(
         "src_short_circuit",
         "#[entry] fn main() -> u32 {
     let big = 255u8;
@@ -2030,6 +2046,30 @@ fn rejects_unsupported_programs() {
         ))
         .contains("no_heap")
     );
+    // RFC-0007: every heap.* form, and a source program using `Vec`/`Map` (embedded targets
+    // are `no_heap`; under `#![cap(no_heap)]` the frontend already rejects the type name, R2).
+    for body in [
+        "  %n = const u32 4\n  %p = heap.alloc_n u32, %n\n  %v = load %p\n  ret %v",
+        "  %d = stack.alloc ptr<u32, private>\n  %n = const u32 4\n  %ok = heap.try_alloc_n u32, %n, %d\n  %v = zext.u32 %ok\n  ret %v",
+    ] {
+        assert!(
+            lower_err(&main_ir("u32", body)).contains("no_heap"),
+            "{body}"
+        );
+    }
+    for coll in [
+        "Vec<u32> = Vec::new()",
+        "Map<u32, u32> = Map::new_unseeded()",
+    ] {
+        let src = format!("#[entry] fn main() -> u32 {{ var v: {coll}; return v.len(); }}");
+        let m = compile_with(&src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let d = lower(&m, &opts())
+            .err()
+            .expect("a heap program does not lower");
+        assert!(d.msg.contains("no_heap"), "{coll}: {}", d.msg);
+        let d = compile_with(&format!("#![cap(no_heap)]\n{src}"), Candidate::A).unwrap_err();
+        assert_eq!(d.kind, "capability", "{coll}");
+    }
     assert!(
         lower_err(
             "onuri.ir 0\nextern fn @net_accept() -> i32\nentry\nfn @main() -> i32 {\n^entry:\n  %c = call_extern @net_accept()\n  ret %c\n}\n"

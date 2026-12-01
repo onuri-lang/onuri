@@ -1482,8 +1482,53 @@ fn mark_no_heap(items: &mut [Item]) -> R<()> {
                 ));
             }
             Item::Mod { items, .. } => mark_no_heap(items)?,
+            // RFC-0007 R2: a `no_heap` module names no heap type, not even in a type it declares.
+            Item::Struct { fields, line, .. } | Item::Resource { fields, line, .. } => {
+                for (_, t) in fields.iter() {
+                    no_heap_ty(t, *line)?;
+                }
+            }
+            Item::Enum { variants, line, .. } => {
+                for t in variants.iter().flat_map(|v| &v.1) {
+                    no_heap_ty(t, *line)?;
+                }
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// A heap type written in `t` (RFC-0007 4.4: `Vec`, `Map`, `Box`, also as a type argument).
+fn heap_named(t: &TyExpr) -> Option<&str> {
+    match t {
+        TyExpr::Std(n, _, _) if matches!(n.as_str(), "Vec" | "Map") => Some(n),
+        TyExpr::Generic(n, _) if n == "Box" => Some(n),
+        TyExpr::Named(n) if n == "String" => Some(n),
+        TyExpr::Std(_, args, _) => args.iter().find_map(heap_named),
+        TyExpr::Generic(_, t)
+        | TyExpr::Array(t, _)
+        | TyExpr::Slice(t)
+        | TyExpr::Ref(_, t)
+        | TyExpr::Ptr(_, t) => heap_named(t),
+        TyExpr::Result(a, b) => heap_named(a).or_else(|| heap_named(b)),
+        TyExpr::Named(_) | TyExpr::Unit => None,
+    }
+}
+
+fn no_heap_ty(t: &TyExpr, line: usize) -> R<()> {
+    match heap_named(t) {
+        Some(h) => Err(Diag::new(
+            "capability",
+            line,
+            format!("a `#![cap(no_heap)]` module cannot name the heap type `{h}` (RFC-0007 R2)"),
+        )
+        .with("cap", "no_heap")
+        .with("type", h)
+        .with(
+            "fix",
+            "use a fixed-capacity type (`FixedVec`, `FixedMap`, `FixedString`)",
+        )),
+        None => Ok(()),
+    }
 }

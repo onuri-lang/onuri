@@ -24,6 +24,8 @@ pub(super) enum Kind {
     FixedVec,
     FixedMap,
     Ring,
+    /// `FixedString<N>`: a `FixedVec<u8, N>` layout that always holds valid UTF-8 (RFC-0006).
+    FixedString,
 }
 
 /// One collection instance.
@@ -237,10 +239,35 @@ pub(super) fn std_ty(g: &str, args: &[TyExpr], n: Option<u64>, line: usize) -> R
             add(Kind::Ring, &name, &ty, t, Ty::Unit, Ty::Unit, n, None, true);
             Ok(ty)
         }
-        "FixedString" => Err(err(
-            line,
-            "`FixedString<N>` needs RFC-0006's `str`, which the v0 frontend does not have yet",
-        )),
+        "FixedString" => {
+            want(0, true, "FixedString<N>")?;
+            let n = n.unwrap();
+            if n > 1 << 31 {
+                return Err(err(line, "`FixedString<N>` holds at most 2^31 bytes"));
+            }
+            let name = format!("FixedString<{n}>");
+            let u8t = Ty::Int {
+                signed: false,
+                bits: 8,
+            };
+            builtin_enum_ty("Result", vec![Ty::Unit, Ty::Unit]);
+            let ty = Ty::Struct(
+                name.clone(),
+                vec![Ty::Array(Box::new(u8t.clone()), n), u32t()],
+            );
+            add(
+                Kind::FixedString,
+                &name,
+                &ty,
+                &u8t,
+                Ty::Unit,
+                Ty::Unit,
+                n,
+                None,
+                true,
+            );
+            Ok(ty)
+        }
         _ => unreachable!("listed in STD_TYPES"),
     }
 }
@@ -1619,10 +1646,49 @@ fn generate() -> Vec<ir::Func> {
                     out.push(drop_glue(&en, &info));
                 }
             }
+            Kind::FixedString => out.push(push_str(c)),
             Kind::Ring => {}
         }
     }
     out
+}
+
+/// `@FixedString<N>.push_str(s, p, n) -> bool`: append the `n` bytes of text at `p`, or `false`
+/// (nothing written) when they do not fit. Text in, text out: the UTF-8 invariant holds.
+fn push_str(c: &Coll) -> ir::Func {
+    let mut b = B::new();
+    let len = b.len("%s");
+    let cap = b.u(c.n as i128);
+    let room = b.bin(BinOp::Sub, &cap, &len);
+    let full = b.cmp(CmpOp::Gt, "%n", &room);
+    b.if_(full, |b| {
+        let no = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(false)));
+        b.ret(Some(no));
+    });
+    let z = b.u(0);
+    let c2 = c.clone();
+    let len2 = len.clone();
+    b.range(&z, "%n", false, move |b, j| {
+        let src = b.op(Op::ElemAddr("%p".into(), j.clone()));
+        let at = b.bin(BinOp::Add, &len2, &j);
+        let dst = b.elem(&c2, "%s", &at);
+        let v = b.op(Op::Load(src));
+        b.void(Op::Store(dst, v));
+    });
+    let end = b.bin(BinOp::Add, &len, "%n");
+    b.store_f("%s", 1, end);
+    let tr = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(true)));
+    b.ret(Some(tr));
+    b.finish(
+        c.f("push_str"),
+        vec![
+            ("%s", ptr_to(c.ty.clone())),
+            ("%p", ptr_to(c.elem.clone())),
+            ("%n", u32t()),
+        ],
+        Ty::Bool,
+        true,
+    )
 }
 
 /// Add the generated functions that the module calls (transitively), and `@rand_seed` if a
@@ -1753,6 +1819,7 @@ pub(super) const MUTATING: &[&str] = &[
     "reserve",
     "try_reserve",
     "as_mut_slice",
+    "push_str",
 ];
 
 impl Fx<'_> {
@@ -1775,7 +1842,8 @@ impl Fx<'_> {
         let opt = |t: &Ty| builtin_enum_ty("Option", vec![t.clone()]);
         let alloc = || resource("AllocError").unwrap().ty;
         Some(match (c.kind, m) {
-            (_, "len" | "capacity") => u32t(),
+            (Kind::FixedString, "push_str") => builtin_enum_ty("Result", vec![Ty::Unit, Ty::Unit]),
+            (Kind::FixedString, "byte_len") | (_, "len" | "capacity") => u32t(),
             (Kind::Map | Kind::FixedMap, "contains_key") => Ty::Bool,
             (Kind::Map | Kind::FixedMap, "get" | "remove") => opt(&c.val),
             (Kind::Map, "insert") => opt(&c.val),
@@ -1835,6 +1903,7 @@ impl Fx<'_> {
             "FixedVec" => Kind::FixedVec,
             "FixedMap" => Kind::FixedMap,
             "Ring" => Kind::Ring,
+            "FixedString" => Kind::FixedString,
             _ => return Err(err(line, format!("`{g}::{f}` is not a constructor"))),
         };
         if kind != c.kind {
@@ -1857,7 +1926,9 @@ impl Fx<'_> {
             (Kind::Vec, "try_with_capacity", [n]) if result => (Some(n), true),
             (Kind::Map, "new_unseeded", []) => (None, false),
             (Kind::Map, "with_capacity_unseeded", [n]) => (Some(n), false),
-            (Kind::FixedVec | Kind::FixedMap | Kind::Ring, "new", []) => (None, false),
+            (Kind::FixedVec | Kind::FixedMap | Kind::Ring | Kind::FixedString, "new", []) => {
+                (None, false)
+            }
             _ => {
                 let forms = match kind {
                     Kind::Vec => {
@@ -1892,7 +1963,7 @@ impl Fx<'_> {
                 store(self, dst, 1, &z);
                 store(self, dst, 2, &z);
             }
-            Kind::FixedVec => store(self, dst, 1, &z),
+            Kind::FixedVec | Kind::FixedString => store(self, dst, 1, &z),
             Kind::FixedMap => {
                 let s = self.emit(Op::FieldAddr(dst.into(), 0), line);
                 store(self, &s, 1, &z);
@@ -1996,6 +2067,12 @@ impl Fx<'_> {
         idx: &Expr,
         line: usize,
     ) -> R<(String, Ty)> {
+        if c.kind == Kind::FixedString {
+            return Err(err(
+                line,
+                "text cannot be indexed: a byte is not a character; use `s.as_str().as_bytes()[i]` (RFC-0006)",
+            ));
+        }
         if !matches!(c.kind, Kind::Vec | Kind::FixedVec) {
             return Err(err(line, format!("cannot index {}; use `get(&k)`", c.name)));
         }
@@ -2022,7 +2099,7 @@ impl Fx<'_> {
     ) -> R<(Option<String>, Ty)> {
         let dest = self.res_dest.take();
         let c = self.coll_of_expr(recv).expect("checked by the caller");
-        if matches!(m, "as_slice" | "as_mut_slice") {
+        if matches!(m, "as_slice" | "as_mut_slice" | "as_str") {
             return Err(err(
                 line,
                 format!("bind the view (`let s = v.{m}();`), pass it, or iterate it"),
@@ -2087,6 +2164,37 @@ impl Fx<'_> {
         let sp = store.clone().unwrap_or_else(|| p.clone());
         let mut val = None;
         match (c.kind, m) {
+            // RFC-0006 L2: text has no bare `len()`.
+            (Kind::FixedString, "len") => {
+                return Err(err(
+                    line,
+                    "text has no `len()`: use `byte_len()` (or `as_str().count_scalars()`) (RFC-0006 L2)",
+                ));
+            }
+            (Kind::FixedString, "byte_len") => {
+                arity(0)?;
+                let lp = self.emit(Op::FieldAddr(sp, 1), line);
+                val = Some(self.emit(Op::Load(lp), line));
+            }
+            (Kind::FixedString, "clear") => {
+                arity(0)?;
+                let z = self.konst(u32t(), 0, line);
+                let lp = self.emit(Op::FieldAddr(sp, 1), line);
+                self.emit_void(Op::Store(lp, z), line);
+            }
+            (Kind::FixedString, "push_str") => {
+                arity(1)?;
+                let (sp2, _, n, _, k) = self.view(&args[0])?;
+                if k != super::VKind::Str {
+                    return Err(err(
+                        line,
+                        "`push_str` takes text (`&str`); bytes become text through `text::from_utf8`",
+                    ));
+                }
+                let ok = self.emit(Op::Call(c.f("push_str"), vec![p, sp2, n]), line);
+                let o = out(self);
+                self.alloc_result(&o, ok, line);
+            }
             (_, "len") => {
                 arity(0)?;
                 let lp = self.emit(Op::FieldAddr(sp, 1), line);
@@ -2229,6 +2337,7 @@ impl Fx<'_> {
                     }
                     Kind::FixedMap => "len, capacity, insert, get, contains_key, remove",
                     Kind::Ring => "len, push, pop",
+                    Kind::FixedString => "byte_len, capacity, push_str, clear, as_str",
                 };
                 return Err(err(
                     line,

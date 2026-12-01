@@ -2130,13 +2130,18 @@ impl Fx<'_> {
             ExprKind::Range(b, ..) => self.view_kind(b),
             ExprKind::Field(..) => Some(view_field(&self.field_type(e)?)?.2),
             ExprKind::Call(f, _) => self.sigs.get(f).filter(|s| s.ret_view).map(|s| s.ret_kind),
-            // RFC-0007: `v.as_slice()` / `v.as_mut_slice()` of a `Vec` or `FixedVec`.
+            // RFC-0007: `v.as_slice()` / `v.as_mut_slice()` of a `Vec` or `FixedVec`, and
+            // `s.as_str()` of a `FixedString`.
             ExprKind::Method(r, m, a)
                 if a.is_empty()
-                    && matches!(m.as_str(), "as_slice" | "as_mut_slice")
+                    && matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str")
                     && self.coll_of_expr(r).is_some() =>
             {
-                Some(VKind::Elems)
+                Some(if m == "as_str" {
+                    VKind::Str
+                } else {
+                    VKind::Elems
+                })
             }
             ExprKind::Method(r, m, a) if a.is_empty() => match (self.view_kind(r)?, m.as_str()) {
                 (VKind::Str, "as_bytes") | (VKind::CStr, "to_bytes") => Some(VKind::Elems),
@@ -2300,14 +2305,34 @@ impl Fx<'_> {
             return Ok((start, t, n, m, k));
         }
         if let ExprKind::Method(r, mn, a) = &e.kind
-            && matches!(mn.as_str(), "as_slice" | "as_mut_slice")
+            && matches!(mn.as_str(), "as_slice" | "as_mut_slice" | "as_str")
             && let Some(c) = self.coll_of_expr(r)
         {
             if !a.is_empty() {
                 return Err(err(line, format!("`{mn}` takes no arguments")));
             }
+            let text = c.kind == colls::Kind::FixedString;
+            if text != (mn == "as_str") {
+                return Err(err(
+                    line,
+                    if text {
+                        format!(
+                            "{} has no `{mn}`; use `as_str()` (RFC-0006: text is not bytes)",
+                            c.name
+                        )
+                    } else {
+                        format!("{} has no `{mn}`", c.name)
+                    },
+                ));
+            }
             if c.kind == colls::Kind::Ring || c.is_map() {
                 return Err(err(line, format!("{} has no `{mn}`; iterate `&m`", c.name)));
+            }
+            if text {
+                // A shared, read-only view: safe code never gets `&mut str` bytes (S7).
+                let (p, _, _) = self.place(r)?;
+                let (first, et, len) = self.coll_view(&p, &c, line);
+                return Ok((first, et, len, false, VKind::Str));
             }
             let (p, _, pm) = self.place(r)?;
             let m = mn == "as_mut_slice";
@@ -2324,6 +2349,15 @@ impl Fx<'_> {
         if let Some(c) = colls::coll_of(&t) {
             if c.kind == colls::Kind::Ring {
                 return Err(err(line, "`Ring` is not iterable; `pop` its elements"));
+            }
+            if c.kind == colls::Kind::FixedString {
+                return Err(err(
+                    line,
+                    format!(
+                        "{} is text: iterate `s.as_str().chars()` or `s.as_str().as_bytes()`",
+                        c.name
+                    ),
+                ));
             }
             let (first, et, len) = self.coll_view(&p, &c, line);
             // A map's keys index its table: its entries are never lent mutably.
@@ -2737,7 +2771,9 @@ impl Fx<'_> {
                     Some(n.as_str()),
                     self.ref_mut.get(n).copied().unwrap_or(true),
                 ),
-                ExprKind::Method(r, m, _) if matches!(m.as_str(), "as_slice" | "as_mut_slice") => {
+                ExprKind::Method(r, m, _)
+                    if matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str") =>
+                {
                     (self.arg_root(r), m == "as_mut_slice")
                 }
                 ExprKind::StructLit(..) => (None, false),
@@ -3029,7 +3065,9 @@ impl Fx<'_> {
             | ExprKind::Field(b, _)
             | ExprKind::Deref(b)
             | ExprKind::MutBorrow(b) => self.arg_root(b),
-            ExprKind::Method(r, m, _) if matches!(m.as_str(), "as_slice" | "as_mut_slice") => {
+            ExprKind::Method(r, m, _)
+                if matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str") =>
+            {
                 self.arg_root(r)
             }
             ExprKind::Call(f, args) => {
