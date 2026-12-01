@@ -1,0 +1,21 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Adds a[src..src+n] into a[dst..dst+n]. The two parts are in one array, so it takes the array
+// once (an `inout` argument may not overlap another argument).
+fn add_into(inout a: [u32], dst: u32, src: u32, n: u32) {
+    var i = 0u32;
+    while i < n { a[dst + i] = a[dst + i] + a[src + i]; i = i + 1; }
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var a = [0u32; 32];
+    var i = 0u32;
+    while i < n { a[i] = input(i); i = i + 1; }
+    add_into(&a[0..n], 0, n / 2, n / 2);
+    i = 0;
+    while i < n { output(a[i]); i = i + 1; }
+}

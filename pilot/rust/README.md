@@ -12,7 +12,8 @@ text says:
 - `#[entry] fn main()`: write a normal `fn main()`.
 - the `extern fn` block: do not declare anything. The host functions are already provided in a
   module `host` with the same names and types: `host::input_len()`, `host::input(i)`,
-  `host::output(v)`, `host::file_open(id)`, `host::file_read(h)`, `host::file_close(h)`.
+  `host::output(v)`, `host::file_open(id)`, `host::file_read(h)`, `host::file_close(h)`,
+  `host::conn_open(id)`, `host::conn_send(h, v)`, `host::conn_close(h)`.
 - `resource struct` with a destructor: a struct that implements `Drop`.
 - "do not use the heap": no allocation at all while `main` runs (no `Vec`, `Box`, `String`,
   `format!`, ...).

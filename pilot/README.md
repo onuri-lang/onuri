@@ -15,6 +15,30 @@ Measures how well AI agents write correct programs under each memory-model candi
 
 Each task file in `tasks/` is the complete task text given to an agent.
 
+### Pilot 2 (tasks where the ownership models differ)
+
+Pilot 1 did not separate the candidates: no submission hit an ownership error
+(`results/2026-12-01/`). Pilot 2 uses tasks where the natural solution depends on how
+references work. The same protocol, host and graders apply; the task list is `TASKS2` in
+`interp/src/pilot.rs`.
+
+| Task | What it exercises | How the candidates differ |
+|---|---|---|
+| `fields` | a function that gives back part of a buffer without copying | A returns a view; B/C return a position and length |
+| `relay` | a resource passed through several owners (returned, stored in another resource, consumed) | the same in all candidates (shared rules) |
+| `split` | changing one part of an array from another part of it | no candidate can pass two overlapping views; all restructure (Rust uses `split_at_mut`) |
+| `budget` | several values sharing one mutable object | A/B pass the shared budget to each call; C can share a class object (heap allowed) |
+| `cursor` | a value that keeps a view of a buffer and hands out parts of it | A stores a view in the reader; B/C keep the buffer or positions in it |
+
+Every task is solved under every candidate and in Rust by the graders' own solutions in
+`reference/` (`<task>.a.onu`, `<task>.b.onu` (B and C), `<task>.c.onu` where C differs, `<task>.rs`).
+
+Automatic checks added for pilot 2: no heap except in `budget`; `relay` must open, send and close
+each connection in order, with the close inside `finish` (before its result is output); `fields`
+and `cursor` "without copying" counts explicit copies only (review by hand, as for `checksum`).
+Structure requirements (a `field` function, a `Session` holding the connection, a `Reader`) are
+reviewed by hand.
+
 ## Protocol (per task, per candidate A, B, C, plus Rust as reference)
 
 1. A fresh agent gets: `spec/syntax-v0.md` sections 1-5 and 7-8, **only** the section-6 part

@@ -1,0 +1,36 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn conn_open(id: u32) -> i32;
+extern fn conn_send(h: i32, v: u32);
+extern fn conn_close(h: i32);
+
+#[drop(hang_up)] resource struct Conn { h: i32 }
+fn hang_up(sink c: Conn) { conn_close(c.h); }
+
+resource struct Session { conn: Conn, sent: u32 }
+
+fn connect(id: u32) -> Conn { return Conn { h: conn_open(id) }; }
+
+fn serve(inout s: Session, count: u32) {
+    var v = 1u32;
+    while v <= count {
+        conn_send(s.conn.h, v);
+        s.sent = s.sent + 1;
+        v = v + 1;
+    }
+}
+
+fn finish(sink s: Session) -> u32 { return s.sent; }
+
+#[entry]
+fn main() {
+    var i = 0u32;
+    while i + 1 < input_len() {
+        let c = connect(input(i));
+        var s = Session { conn: c, sent: 0 };
+        serve(&s, input(i + 1));
+        output(finish(s));
+        i = i + 2;
+    }
+}

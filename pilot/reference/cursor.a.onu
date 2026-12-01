@@ -1,0 +1,37 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Reader { msg: &[u32], pos: u32 }
+
+fn done(r: &Reader) -> bool { return r.pos >= r.msg.len(); }
+
+fn next(r: &mut Reader) -> &[u32] {
+    let n = r.msg[r.pos];
+    let start = r.pos + 1;
+    r.pos = start + n;
+    return &r.msg[start..start + n];
+}
+
+fn sum(v: &[u32]) -> u32 {
+    var s = 0u32;
+    var i = 0u32;
+    while i < v.len() { s = s + v[i]; i = i + 1; }
+    return s;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var msg = [0u32; 40];
+    var i = 0u32;
+    while i < n { msg[i] = input(i); i = i + 1; }
+    var r = Reader { msg: &msg[0..n], pos: 0 };
+    var count = 0u32;
+    while !done(&r) {
+        let t = next(&mut r);
+        output(sum(t));
+        count = count + 1;
+    }
+    output(count);
+}
