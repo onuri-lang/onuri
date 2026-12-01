@@ -1,6 +1,6 @@
 # RFC-0007: Collections and allocators
 
-- **Status:** Draft
+- **Status:** Proposed: no veto, recommendation A1 + F3 + R2 + G-b with conditions; awaiting Lumina's decision (round 1 debate, section 7)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains (embedded, server; Android and AI/GPU when they reopen) with veto; network advisory
 - **Depends on:** RFC-0001 (4.2, 4.3; candidate A by ADR-0003), RFC-0004 (`Option`/`Result`), RFC-0005 (errors, panics), RFC-0006 (text)
@@ -23,7 +23,7 @@ ADR-0004's core track needs "collections with explicit allocators (`Vec`, `Map`)
 
 Nothing else is required for the lexer litmus or for moving the Thumb-2 encoder and IR parser to Onuri in stage 2 (ADR-0004). Sets are `Map<K, ()>`; queues and ordered maps wait for a user.
 
-Determinism matters more than usual: the litmus compares output with the Rust lexer byte for byte, and moved components must match the Rust ones on the oracle suite (RFC-0002 3.2). So map iteration order must not depend on a random seed.
+Determinism matters more than usual: the litmus compares output with the Rust lexer byte for byte, and moved components must match the Rust ones on the oracle suite (RFC-0002 3.2). So map iteration order must not depend on the hash seed.
 
 ## 3. Requirements
 
@@ -61,7 +61,11 @@ let nodes = Vec::new_in(arena);      // explicit allocator
 
 Visibility (E2) holds because allocation can happen only through a value whose **type** is a heap type, and every heap type is listed in the standard library and rejected by `no_heap`. Which calls can allocate is documented per method (`push`, `reserve`, `insert`, `clone`).
 
-In stage 1 the allocator set is **closed**: `Heap` (the default; on x86-64 the `mmap`-based allocator of the server lane, in the interpreter `heap.alloc`) and, if the compiler work needs it, `Arena` (a bump allocator freed all at once; open question 2). User-defined allocators need either traits or function pointers in a fixed table; they wait for a later RFC. `Heap` is a zero-sized handle, so `Vec<T>` costs pointer, length and capacity only.
+In stage 1 the allocator set is **closed**: `Heap` (the default; on x86-64 the `mmap`-based allocator of the server lane, on Android bionic `malloc`, in the interpreter `heap.alloc`) and, if stage 1 ships it, `Arena` (a bump allocator freed all at once; section 8, item 2).
+
+- `Heap` is thread-safe. It initializes lazily on first use, so nothing runs before `entry` or `onCreate` (A6).
+- `Arena` is non-sendable (RFC-0001 4.7) and resets in O(1), so a per-frame arena (Android) costs one pointer store per frame.
+- A program that names no heap type links no allocator: embedded and Android L1 report 0 `heap.*` operations. User-defined allocators need either traits or function pointers in a fixed table; they wait for a later RFC. `Heap` is a zero-sized handle, so `Vec<T>` costs pointer, length and capacity only.
 
 ### 4.2 `Vec<T>` and `Map<K, V>`
 
@@ -70,11 +74,17 @@ In stage 1 the allocator set is **closed**: `Heap` (the default; on x86-64 the `
 `Map<K, V>`: hash map that **iterates in insertion order** (like Python's `dict` or Rust's `indexmap`): a dense `Vec` of entries plus an index table. `new`, `with_capacity`, `len`, `get(&K) -> Option<&V>`, `get_mut`, `insert(K, V) -> Option<V>`, `remove(&K) -> Option<V>` (moves the last entry into the hole, so order changes only on remove), `entry_at(i) -> Option<(&K, &V)>`-style positional access (tuples are RFC-0004's call; a two-field struct otherwise).
 
 - Insertion order makes output deterministic with no sorting and gives index access that `while` loops can use before an iterator protocol exists.
-- Hashing is a fixed, unseeded function (open question 4 covers servers facing untrusted keys).
+- **Hashing is seeded by default.** `Map::new()` uses a keyed hash (SipHash-1-3 or similar) with a per-map seed, so untrusted keys cannot force collisions (hash flooding). Output stays deterministic, because iteration follows insertion order, not the hash.
+- `Map::new_unseeded()` (and `with_capacity_unseeded`) uses a fixed key, so probe counts and timings are reproducible for benchmarks and the oracle suite. It is greppable, so a server reviewer can find every use.
+- `Key` excludes floats (`f16`, `bf16`, `f32`, `f64`) and any type containing one.
 
-**Ownership (candidate A).** A collection is a `resource`: moved, not copied; dropping it drops its elements in index order, then frees its buffer. `&v[i]` borrows `v`, so `v.push(x)` while that borrow is live is rejected by the existing aliasing rule. This is how candidate A rules out iterator and reference invalidation at compile time, with no new rule. `clone` exists only when `T` is plain data (open question 5).
+**Ownership (candidate A).** A collection is a `resource`: moved, not copied; dropping it drops its elements in index order, then frees its buffer. `&v[i]` borrows `v`, so `v.push(x)` while that borrow is live is rejected by the existing aliasing rule. This is how candidate A rules out iterator and reference invalidation at compile time, with no new rule. `clone` exists only when `T` is plain data (section 8, item 6).
 
 **Growth.** When full, capacity doubles. The reallocation copy shows up in the interpreter as `copy.bytes` and `heap.*` operations, so it is visible, countable work (E5, S6). Code that must not reallocate calls `with_capacity`/`reserve` first, or uses a fixed type.
+
+**Documented costs.** Every method documents its worst-case cost; every method that can grow also documents its p99 growth spike (the reallocation copy at the largest expected size). *(S6, A2)*
+
+**Raw parts.** An `unsafe fn slice::from_raw_parts(ptr, len) -> &[T]` (and the `mut` form) exists for C-ABI boundaries such as NDK buffers. It is the only way to make a slice from a pointer.
 
 ### 4.3 Allocation failure
 
@@ -86,9 +96,9 @@ In stage 1 the allocator set is **closed**: `Heap` (the default; on x86-64 the `
 | F2 | every allocating operation returns `Result<_, AllocError>` | nothing hidden | `push(x)?` everywhere; agents will write `let _ =` to quiet it |
 | F3 | both: plain operations trap; `try_push`, `try_reserve`, `try_insert`, `try_with_capacity` return `Result<(), AllocError>` | the common path stays short; code that must recover can | two forms of each operation (a mild cost against CONSTITUTION 4.3) |
 
-**Recommendation: F3.** A trap here is an ordinary panic (RFC-0005 4.5): `panic=abort` on servers, `panic=halt` on embedded (which never reaches it, because heap types are rejected). Size overflow (`n * size_of::<T>()` over the address range) is the same failure. `AllocError` is a plain, empty struct: reporting it allocates nothing.
+**Recommendation: F3.** A trap here is an ordinary panic (RFC-0005 4.5): `panic=abort` on servers, `panic=halt` on embedded (which never reaches it, because heap types are rejected). Size overflow (`n * size_of::<T>()` over the address range) is the same failure. `AllocError` is a plain, empty struct: reporting it allocates nothing. `AllocError` is itself must-use, so it cannot be dropped silently even after it leaves its `Result`.
 
-IR v0 does not say what `heap.alloc` does on failure. This RFC proposes: **`heap.alloc` traps on failure**, and a later `heap.try_alloc` returns a pointer plus a success flag. Both are IR changes for the core lane (open question 1).
+IR v0 does not say what `heap.alloc` does on failure. This RFC proposes: **`heap.alloc` traps on failure**, and a later `heap.try_alloc` returns a pointer plus a success flag. Both are IR changes for the core lane (section 8, item 5).
 
 ### 4.4 Rejection under `no_heap` and `gpu`
 
@@ -107,7 +117,9 @@ The **heap types** are `Vec`, `Map`, `String`, `Box` and any type that contains 
 {"error": "capability", "cap": "no_heap", "fn": "count_idents", "type": "Vec<Token>", "at": "lex.onu:88:17", "fix": "take `&[Token]` and pass `v.as_slice()`"}
 ```
 
-Conformance tests (one per heap type, plus negative cases): each of `Vec`, `Map`, `String`, `Box` as a parameter, local, field and type argument is rejected under `no_heap` and `gpu`; `&[T]` from `as_slice()` is accepted.
+Under `gpu` the hint names a slice with its address space (RFC-0006 section 4.10), for example "take `&global [f32]`" in whatever spelling RFC-0006 section 8 chooses.
+
+Conformance tests (one per heap type, plus negative cases): each of `Vec`, `Map`, `String`, `Box` as a parameter, local, field and type argument is rejected under `no_heap` and `gpu`; `&[T]` from `as_slice()` is accepted. The `gpu` cases are part of the `gpu` conformance suite shared with RFC-0003, 0005 and 0006.
 
 ### 4.5 Fixed-capacity alternatives
 
@@ -120,7 +132,11 @@ Conformance tests (one per heap type, plus negative cases): each of `Vec`, `Map`
 - Being full is an expected condition here, not a bug, so these return `Result` (must-use, RFC-0005 4.4) instead of trapping.
 - They live wherever their owner lives (stack, `global`, a field), have a size known at compile time and count in the E3 bound. No allocator, no runtime (E1, E4, A6).
 - The method names match `Vec`/`Map` wherever the semantics match, so moving code between heap and `no_heap` changes types, not logic.
-- They cover N3 (pools of reusable buffers) and the embedded L2 ring buffer's storage. A `Ring<T, N>` type is open question 3.
+- They cover N3 (pools of reusable buffers) and the embedded L2 ring buffer's storage.
+- `FixedVec::new()` and `FixedMap::new()` are usable as compile-time initializers of a `global`.
+- Their layout is fixed and documented (inline array, then `u32` length; for `FixedMap` the table layout too), so the same value can be shared with a device or a C caller (GPU).
+- `FixedMap` operations have a bounded worst case: at most `N` probes, documented per method (embedded).
+- **`Ring<T, N>` ships in stage 1:** a single-producer, single-consumer ring for the embedded L2 and network pools. Interrupt safety comes from `Atomic` indices, so a handler can push and main code can pop (E8).
 
 ### 4.6 Generics
 
@@ -139,6 +155,7 @@ Collections need type parameters (`T`, `K`, `V`) and, for fixed types, a constan
 - Generic bodies may only move, store, borrow and drop values of a parameter type. They cannot call methods on `T`, because there are no traits. A generic `fn` or type is type-checked once, generically, then monomorphized per instantiation (errors point at the library, never into an expanded copy).
 - `K: Key` is a **closed, compiler-known bound**, not a user trait: it holds for integers, `bool`, `char`, `&str`, `String`, `&[u8]`, and plain structs/enums whose fields are all `Key`. The compiler derives hash and equality structurally. `Map` and `FixedMap` require it.
 - Capabilities are checked per instantiation (R2 makes a type a heap type if any argument is).
+- Type arguments may be any sized type, including `f16`, `bf16` and SIMD vector types; constant arguments (`N`) are allowed wherever a type is generic (GPU).
 - Monomorphization has no runtime cost and no dynamic dispatch, so it is valid under `gpu` (G1).
 - **Novelty budget.** None of G-a, G-b, G-c is new to the world, so none spends CONSTITUTION 3.2/4.2 budget; the stage-0 capability check stays the one novel feature. G-b is chosen for size, not novelty.
 - Opening generics to user code (and adding traits) is a later RFC, decided by the stage-1 benchmark (ADR-0004 criterion 4) and the compiler work's need for, e.g., a generic arena or interner.
@@ -159,17 +176,28 @@ Collections need type parameters (`T`, `K`, `V`) and, for fixed types, a constan
 | S1 | bounds-checked indexing; candidate A forbids mutation while borrowed |
 | N3 | `FixedVec`/`FixedMap` pools; `clear` keeps capacity |
 
-## 7. Open questions
+## 7. Debate record (round 1, 2026-12-01)
 
-1. **IR allocation failure.** Confirm "`heap.alloc` traps"; define `heap.try_alloc`'s result shape.
-2. **Arenas.** Ship `Arena` in stage 1 (RFC-0001 open question)? Under candidate A a collection in an arena borrows it (`Vec<'a, T>`-like); does that lifetime cost agents first-try success?
-3. **`Ring<T, N>`.** Standard ring buffer for embedded L2 and network pools, with interrupt-safety left to `critical`/atomics?
-4. **Hash flooding.** Servers keying maps on untrusted input need a seeded hash. A `Map::new_seeded(seed)` keeps the default deterministic; is that enough?
-5. **`clone` for resource elements.** Without traits, `Vec<T>::clone` works for plain `T` only. Acceptable for stage 1?
-6. **Iteration.** An iterator protocol and `for` are needed by `Vec`, `Map` and text (RFC-0006 4.6). Separate RFC; positional access covers stage 1.
-7. **Allocator sharing across threads.** `Heap` must be thread-safe for servers; does an `Arena` get the non-sendable property (RFC-0001 4.7)?
+| Domain | Verdict | Recommendation | Main conditions |
+|---|---|---|---|
+| Server | no veto | agrees (A1, F3, R2, G-b) | strongest condition: `Map::new()` seeded by default, insertion order kept, `new_unseeded()` for benchmarks; `Heap` thread-safe; `Arena` non-sendable; `AllocError` must-use; p99 growth spike documented |
+| Embedded | no veto | agrees | no heap type named → no allocator linked (0 `heap.*`); `FixedVec`/`FixedMap::new()` as global initializers; bounded `FixedMap` worst case; `Ring<T, N>` (SPSC) in stage 1; preference: one code body for all `N` |
+| Android | no veto | agrees | `Heap` = bionic `malloc`, lazy and thread-safe; unsafe slice-from-raw-parts; worst-case cost per method; O(1) per-frame `Arena` reset |
+| AI/GPU | no veto | agrees | `Vec` must not take the name G4 vector types need (`Simd<T, N>` or `f32x4`); R2 hint names an address-space slice; fixed `FixedVec`/`FixedMap` layout; f16, bf16, vectors and const `N` as arguments; `Key` excludes floats |
 
-## 8. References
+**Moderator summary.** No domain vetoes and all agree with the recommendation. The server's hash-flooding condition reverses the draft's unseeded default; it does not cost determinism, because output order comes from insertion order, and `new_unseeded()` keeps benchmarks reproducible. That and the other compatible conditions are folded into sections 4.1–4.6. Two points need a decision: the name clash between the growable `Vec` and GPU vector types, and embedded's preference for one code body across all `N`, which pulls against plain monomorphization.
+
+## 8. Open for decision
+
+1. **`Vec` and SIMD vector names (GPU, G4).** No name may mean both the growable array and a SIMD/shader vector. Options: (a) keep `Vec<T>` for the growable array and name vector types `Simd<T, N>`, with `f32x4`-style aliases (Rust, Zig precedent; what the GPU review proposes); (b) rename the growable array (for example `List<T>`) and leave `vecN`-style names to G4 (GLSL, WGSL precedent). (a) keeps agents' Rust habits; (b) keeps shader authors' habits.
+2. **Arenas.** Ship `Arena` in stage 1 (RFC-0001 open question)? Its properties are fixed (section 4.1). Under candidate A a collection in an arena borrows it (`Vec<'a, T>`-like); does that lifetime cost agents first-try success?
+3. **One code body across `N` (embedded preference).** Compile `FixedVec<T, N>` methods once per `T`, with `N` passed as a value, instead of once per `(T, N)`. Smaller images; costs a constant that is no longer known at compile time in the hot path.
+4. **Seed source.** Where `Map::new()` gets its seed: a host entropy call on hosted targets, and in the interpreter a per-run seed written to the trace so a failing run can be replayed. Whether `FixedMap` is seeded too (it is mostly embedded, with bounded probes).
+5. **IR allocation failure.** Confirm "`heap.alloc` traps"; define `heap.try_alloc`'s result shape.
+6. **`clone` for resource elements.** Without traits, `Vec<T>::clone` works for plain `T` only. Acceptable for stage 1?
+7. **Iteration.** An iterator protocol and `for` are needed by `Vec`, `Map` and text (RFC-0006 4.6). Separate RFC; positional access covers stage 1.
+
+## 9. References
 
 - `domains/embedded/VALUES.md` E1–E5 · `domains/server/VALUES.md` S1, S5, S6 · `domains/ai-gpu/VALUES.md` G1 · `domains/android/VALUES.md` A2, A6 · `domains/network/VALUES.md` N3
 - RFC-0001 sections 4 and 8 · ADR-0003 · ADR-0004 (core track, compiler litmus) · RFC-0002 3.2 · RFC-0004 · RFC-0005 · RFC-0006

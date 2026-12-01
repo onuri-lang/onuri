@@ -1,6 +1,6 @@
 # RFC-0003: Async
 
-- **Status:** Draft
+- **Status:** Proposed: finalists a2 and b; awaiting Lumina's decision (round 1 debate, section 8)
 - **Author:** server lane (stage 1, ADR-0004)
 - **Reviewers:** core domains (embedded, server, Android, AI/GPU) with veto; advisory network domain with opinion (N2). Major decision (CONSTITUTION 6.3)
 - **Decides:** how Onuri code waits for I/O and timers without one OS thread per wait, how waiting work is cancelled, and what the IR sees of it
@@ -15,6 +15,11 @@ This RFC fixes the parts of async that every core domain already agrees on (sect
 - **(c)** no language async: explicit state machines over a library poll loop.
 
 It answers the open question of spec/ir-v0.md section 10: **`await` is lowered in the frontend, and IR v0 gets no async instruction** (section 4, decision 5). It also defines the server **L2 litmus** and the `host.net` additions needed to run it (section 6).
+
+**After round 1 (section 8).** No domain vetoed any candidate. The finalists are **a2** and **b**; a1 and c are dropped. The conditions every reviewer accepts are now decisions 8–16 of section 4. The trade-off left for Lumina:
+
+- **a2** spends no novelty budget and is the smallest language. It loses the local-buffer-across-`await` pattern (Embassy style): buffers come from a pool or a `BufView`, which costs static RAM on embedded.
+- **b** gives S3 and A4 by structure (no task outlives its scope) and keeps the local-buffer pattern by borrowing from the parent. It spends the novelty budget and has open soundness items: `pool.take()` handing out `&mut` from `&self`, the behaviour when every slot is full, and `forget` of a stored future (section 9).
 
 ## 2. Motivation
 
@@ -59,7 +64,19 @@ These hold for every candidate. Reviewers may challenge them only with a hard-co
    - state sizes are plain struct sizes, so the stack/static bound (E3) and `cap(no_heap)` keep working on IR alone;
    - the interpreter stays the oracle with no new instructions.
 6. **Interrupt handlers stay synchronous.** A handler never resumes a task. It signals one through `Atomic` or `critical` state (E8 check of spec/ir-v0.md section 6), and main-context code resumes the task.
-7. **Thread-safety properties apply to tasks.** A task that holds a non-sendable value (for example the UI-thread token of A7) cannot be moved to another thread. Stage 1 executors are single-threaded.
+7. **Thread-safety properties apply to tasks.** A task that holds a non-sendable value (for example the UI-thread token of A7) cannot be moved to another thread. Stage 1 executors are single-threaded. The frontend computes sendability for every generated state struct from the values live in it; Android L2 has a negative variant for it (section 6). *(A7)*
+
+Decisions 8–16 were added after round 1 (section 8). Every reviewer accepted them; they hold for both finalists.
+
+8. **Waker shape.** A waker is a function pointer, a slot index and a generation counter. Waking is an atomic store. A wake whose generation no longer matches the slot (the task ended and the slot was reused) is a no-op. *(server, embedded, GPU)*
+9. **Bounded executor step.** The executor offers `run_one()`, `run_ready(max)` and `run_until(deadline)`. There is no unbounded `run_ready()`. *(A2)*
+10. **Closed indirect calls.** Every `call_indirect` target set is closed and known at compile time; otherwise the call is rejected under `no_heap`. This keeps the `no_heap`, stack-bound and E8 analyses sound. Interrupt handlers do not reach any `call_indirect`. *(embedded; its announced veto if unresolved)*
+11. **No recursion in `async fn`.** A recursive `async fn` is a compile error, since its state would have no fixed size. *(E1, E3)*
+12. **No async under `gpu`.** The frontend rejects every async construct (`async fn`, `await`, scope, executor types) under `cap(gpu)` as a capability error. Host-side awaits on GPU work are library code. The cases are part of the `gpu` conformance suite shared with RFC-0005, 0006 and 0007. *(GPU)*
+13. **`cap(nonblocking)`.** Async functions are checked under a `nonblocking` capability, an extension of the stage-0 capability check (no new novel feature). It rejects blocking calls (`net_recv`, `wfi`, `block_on`) inside async code and inside a cancellation path. *(server, embedded)*
+14. **Cancel points and graceful cancel.** Every `await` is a cancel point. Cancellation is synchronous: it finishes before the call that requested it returns, so an Android surface is released before the callback returns (A4). Graceful cancel is library code in two phases: a signal, then a hard cancel at a deadline. *(server, Android)*
+15. **`forget` cannot skip cleanup.** Safe code cannot `forget` or leak a `resource` (or, under b, a scope). The S5 negative variant of L2 is a compile error. *(S5)*
+16. **`BufView` is defined here**, minimally: a pool slot index, the slot's generation and a byte range. It is not refcounted; the pool owns the bytes, and a view whose generation is stale is rejected when used. *(server, N2)*
 
 ## 5. Candidates
 
@@ -89,9 +106,9 @@ async fn serve(c: Conn, buf: &mut [u8; 256]) {
 
 **Cancellation (S3).** Dropping a future cancels it. The generated drop for the current state drops what is live there: in the sketch, `c` (so `net_close` runs) and the end of the borrow of `buf`. `timeout` drops the inner future when the deadline passes. Risk: any `await` is a cancel point, so code that leaves a half-updated invariant across an `await` is "cancel-unsafe" (a known Rust problem).
 
-**`no_heap` (embedded).** Futures are sized values. `Executor<N>` stores N task slots in a `global` or on the stack; `cap(no_heap)` accepts it. Task types are erased by a function pointer per slot (`call_indirect`, allowed outside `gpu`). An interrupt handler sets an `Atomic` ready bit; `wfi` + one executor step is the main loop. Example: an embedded L2 variant where `await uart.read_byte()` replaces the polling pop.
+**`no_heap` (embedded).** Futures are sized values. `Executor<N>` stores N task slots in a `global` or on the stack; `cap(no_heap)` accepts it. Task types are erased by a function pointer per slot (`call_indirect`, allowed outside `gpu`, with a closed target set: decision 10). An interrupt handler sets an `Atomic` ready bit; `wfi` + one executor step is the main loop (how that step avoids lost wakeups is open, section 9). Example: an embedded L2 variant where `await uart.read_byte()` replaces the polling pop.
 
-**Android.** No heap, and no executor thread: on each host event, `onCreate`/touch code calls `executor.run_ready()` on the UI thread, then returns to the host loop (A3). Background work posts a result through a channel whose UI end holds the non-sendable UI token (A7).
+**Android.** No heap, and no executor thread: on each host event, `onCreate`/touch code calls `executor.run_ready(max)` on the UI thread, then returns to the host loop (A2, A3; decision 9). Background work posts a result through a channel whose UI end holds the non-sendable UI token (A7). The waker is a C-ABI function that calls `ALooper_wake`, with no thread and no heap. The UI channel and UI token belong to the Android domain extension (CONSTITUTION 4.6), not the standard library.
 
 **IR.** Nothing new: structs or enums for states, `switch`, `call_indirect`, `drop`, atomics.
 
@@ -103,7 +120,7 @@ Candidate (a), plus one rule: **tasks exist only inside a `scope` block.**
 
 - `scope(cap) |s| { ... }` is a block. `s.spawn(fut)` starts a child in one of `cap` slots, which belong to the scope.
 - The block does not end until every child has ended. Leaving the block early, by `return`, `break`, error, timeout or the parent's own cancellation, **cancels all children** (decision 4), latest first.
-- There is no free-standing `spawn`. The executor is still library code, but only scopes may hand it tasks. Slot return to the pool on task end is omitted from the sketch.
+- There is no free-standing `spawn`. The executor is still library code, but only scopes may hand it tasks. Slot return to the pool on task end is omitted from the sketch, and so is what `pool.take()` does when every slot is taken; both are open soundness items (section 9).
 - Precedent: Trio nurseries, Kotlin `coroutineScope`, Swift `TaskGroup`, Java `StructuredTaskScope`. The server domain lists this as a preference.
 
 ```
@@ -165,38 +182,44 @@ async fn main_loop(pool: &Pool<[u8; 256], 10000>) {   // arena-style: take(&self
 
 ## 6. Server L2 litmus, concretely
 
-domains/server/VALUES.md: "Accept connections, each with a 2-second read timeout, echo one line, close", with S2 and S3 checked. ADR-0004: one `await`, a 2 s timeout, half the connections cancelled.
+domains/server/VALUES.md: "Accept connections, each with a 2-second read timeout, echo one line, close", with S2 and S3 checked. ADR-0004: one `await`, a 2 s timeout, half the connections cancelled. Round 1 added slot reuse, a shutdown cancel, S4 on `send`, a stale-waker check and bytes per task (server review).
 
 ### Program
 
 - Accept every connection. For each one, read bytes until the first `\n`, with a **deadline of 2000 ms after accept** (virtual clock).
-- If the line is complete before the deadline, send it back byte for byte, including `\n`, then close.
+- If the line is complete before the deadline, send it back byte for byte, including `\n`, then close. `send` returns a `Result` (RFC-0005); the handler must use it (S4).
 - If the deadline passes first, cancel the read and close without sending.
+- The program has **10,000 task slots**. When all are taken it stops accepting until a slot frees; it never drops a pending connection.
+- On **shutdown** (section "What `host.net` must add"), the program stops accepting and cancels every live task at once.
 - The handler source has **exactly one `await`** (the read with timeout). It may run more than once when a line arrives in several chunks.
-- At the cancel point the handler holds its partial line in a buffer, as a borrow (a1/b), a pool slot (a2/b) or a `BufView` (c). So cancellation runs while a view of in-flight data is live, which is what ADR-0003 asks to test.
+- At the cancel point the handler holds its partial line in a buffer: a pool slot or a `BufView` (a2), or a borrow of the parent's buffer (b). So cancellation runs while a view of in-flight data is live, which is what ADR-0003 asks to test.
 - `Conn` is a `resource` whose destructor calls `net_close` (ADR-0003 server condition, S5). No explicit `net_close` call appears in the handler.
 
 ### Scenario (fixed, seeded)
 
-- 10,000 connections, ids 0–9999, all arriving in the first 500 ms.
-- **Even ids (5,000) complete:** a line of 1–200 bytes, split into 1–4 chunks, the last chunk arriving 0–1500 ms after accept.
-- **Odd ids (5,000) are cancelled by the timeout:** they send 1–3 chunks of a line with no `\n`, then stall. Some stall at 0 bytes, so a cancelled task may hold an empty buffer.
+- **20,000 connections in two waves, at most 10,000 live.** Ids 0–9999 arrive in 0–500 ms. Ids 10000–19999 arrive in 2600–3100 ms, after every first-wave connection has closed, so every slot is reused at least once.
+- **Even ids complete:** a line of 1–200 bytes, split into 1–4 chunks, the last chunk arriving 0–1500 ms after accept.
+- **Odd ids are cancelled by the timeout:** they send 1–3 chunks of a line with no `\n`, then stall. Some stall at 0 bytes, so a cancelled task may hold an empty buffer.
+- **Shutdown at 4000 ms.** Every connection still open then (second-wave odd ids, and second-wave even ids whose line is not yet complete) is cancelled by the shutdown, not by its timeout.
 - A send never blocks in L2 (the host accepts every byte), so the only wait is the read.
 
 ### Pass criteria (stage 1, interpreter)
 
-1. **Echo.** Each even connection receives exactly its line, then is closed.
-2. **Timeout (S3).** Each odd connection gets no bytes and is closed at exactly accept + 2000 ms on the virtual clock. A close after the deadline counts as a failure, and so does a close before it.
+1. **Echo.** Each connection whose line completes before both its deadline and shutdown receives exactly its line, then is closed.
+2. **Timeout and shutdown (S3).** Every other connection gets no bytes and is closed at exactly min(accept + 2000 ms, 4000 ms) on the virtual clock. A close after that time counts as a failure, and so does a close before it.
 3. **No leaks (S3, S5).** Every accepted handle is closed exactly once. At the end, 0 handles are open and 0 tasks are live. An operation on a closed handle is a host protocol error.
-4. **Scale (S2).** The interpreter reports peak live tasks ≥ 9,000 with one OS thread, and the bytes of state per suspended task.
-5. **No hidden work (E5, S6).** Runtime-inserted steps = 0: the executor is program code and is counted as such. Heap operations are reported; they are not a pass criterion for the server.
-6. **Negative variants (must fail):**
+4. **Scale and slot reuse (S2).** The interpreter reports peak live tasks ≥ 9,000 and ≤ 10,000 with one OS thread, all 20,000 connections served through the 10,000 slots, and the bytes of state per suspended task.
+5. **Stale wakers (decision 8).** After the second wave reuses the slots, the program fires every saved first-wave waker once. Each is a no-op: no second-wave task is polled because of it, and the program reports the count of stale wakes (10,000).
+6. **No hidden work (E5, S6).** Runtime-inserted steps = 0: the executor is program code and is counted as such. Heap operations are reported; they are not a pass criterion for the server.
+7. **Negative variants (must fail):**
    - a handler that keeps a `&mut` borrow of a shared buffer across the `await` while another task uses the buffer → compile error (S1);
-   - a variant that `forget`s or leaks a `Conn` → compile error, or a leak reported by the host at end of run;
+   - a variant that `forget`s or leaks a `Conn` → compile error (S5, decision 15);
+   - a handler that ignores `send`'s result → compile error `unused_result` (S4, RFC-0005);
+   - a handler that calls blocking `net_recv` inside the async function → capability error (decision 13);
    - a variant whose deadline is 2001 ms → criterion 2 fails;
    - under (b), a spawn outside a scope → compile error.
 
-Stage 1, native (ADR-0004): the same program on x86-64 Linux, against a client that replays the scenario over loopback in real time. Criteria 1–3 must pass; criterion 2 allows the timer resolution of the native clock (±10 ms). Peak tasks and memory per idle connection are recorded against Go.
+Stage 1, native (ADR-0004): the same program on x86-64 Linux, against a client that replays the scenario over loopback in real time. Criteria 1–3 must pass; criterion 2 allows the timer resolution of the native clock (±10 ms). The program raises its file limit with `setrlimit`; if the runner refuses, the native run uses at least 1,000 connections with the same ratios (two waves, half live cap). Peak tasks and bytes per suspended task are recorded against Go (goroutine per connection).
 
 ### What `host.net` must add (spec/ir-v0.md section 7)
 
@@ -205,19 +228,36 @@ Today `host.net` has no time, no "would block" and no cancellation. L2 needs:
 | Extern | Meaning | Native mapping |
 |---|---|---|
 | `@clock_now_ms() -> u64` | Virtual monotonic clock, in ms. It starts at 0 and moves only inside `@net_wait`. | `clock_gettime(CLOCK_MONOTONIC)` |
-| `@net_wait(ptr<i32> ready, u32 cap, u64 until_ms) -> u32` | Moves the clock to the earliest of `until_ms` and the next host event. Writes up to `cap` ids that are ready (readable, or `-1` for "accept pending") and returns their count, which is 0 when `until_ms` was reached. This is the executor's only blocking call. | `epoll_wait` with a timeout |
-| `@net_accept() -> i32` | Changed: `-1` means no connection pending now, `-2` means no more connections ever. | `accept4(..., SOCK_NONBLOCK)` |
+| `@net_wait(ptr<i32> ready, u32 cap, u64 until_ms) -> u32` | Moves the clock to the earliest of `until_ms` and the next host event. Writes up to `cap` ids that are ready (readable, `-1` for "accept pending", or `-2` for "shutdown requested") and returns their count, which is 0 when `until_ms` was reached. This is the executor's only blocking call. | `epoll_wait` with a timeout |
+| `@net_accept() -> i32` | Changed: `-1` means no connection pending now, `-2` means no more connections ever (always so after shutdown). | `accept4(..., SOCK_NONBLOCK)` |
 | `@net_try_recv(i32, ptr<u8>, u32 cap) -> i32` | `n > 0` bytes, `0` at end of stream, `-1` would block | `recv` with `EAGAIN` |
 | `@net_send(i32, ptr<u8>, u32 len) -> u32` | Bytes sent. In L2 it always sends all of them. | `send` |
 | `@net_close(i32)` | Unchanged. A second close, or any use after close, is a protocol error. | `close` |
 
 The host also has to provide:
-- **Scenario input:** per connection, the arrival time and a list of `(time, bytes)` chunks. A seed fixes the scenario of the previous subsection.
+- **Scenario input:** per connection, the arrival time and a list of `(time, bytes)` chunks, plus the shutdown time. A seed fixes the scenario of the previous subsection. Native: shutdown is `SIGTERM`, seen through a `signalfd` in the same `epoll` set.
 - **Trace:** per connection, accept time, bytes received, bytes sent and close time. The open-handle count at end of run.
-- **Counters:** in addition to section 7's: peak live tasks, reported by the program through `@net_emit(-1, kind = 1, n)`, since tasks are program values that the host cannot see; OS threads used (always 1 in the interpreter); and the final virtual time.
+- **Counters:** in addition to section 7's: peak live tasks, bytes per suspended task and stale wakes, reported by the program through `@net_emit(-1, kind, n)` (kinds 1, 2, 3), since tasks are program values that the host cannot see; OS threads used (always 1 in the interpreter); and the final virtual time.
 - **No cancellation extern.** Cancellation is program-side (decision 4). The host only observes its effect, the close and its time. A host-side "peer reset" is not part of L2.
 
 Existing L1 programs keep working: `net_recv` stays, as a blocking read that never sees the clock.
+
+### Embedded L2-async and Android L2 (round 1 requirements)
+
+These are litmus programs of section 7, step 2. They are not graduation programs, but a finalist that fails one has failed a domain's hard constraint.
+
+**Embedded L2-async.** The main loop awaits the UART byte that the interrupt handler signals.
+- Heap operations = 0 and runtime-inserted steps = 0.
+- The checker reports the stack bound, including every task slot (E3).
+- The handler wakes the task with one atomic store and reaches no `call_indirect` (decisions 8, 10).
+- The idle step loses no wakeup: a byte that arrives between the ready check and `wfi` is still handled (mechanism open, section 9).
+- Negative variants: the handler touches task state without `Atomic` or `critical` → E8 error; an indirect call with an open target set → rejected under `no_heap`; a recursive `async fn` → compile error; `wfi` or `block_on` inside async code → capability error.
+
+**Android L2.** A background task computes a result and posts it to the UI thread.
+- The UI thread drives the executor only through bounded steps (`run_ready(max)`, `run_until(deadline)`), and the waker calls `ALooper_wake` through the C ABI, with no thread and no heap.
+- Lifecycle tests: `onDestroy` (and surface loss) with tasks still pending cancels them synchronously; every resource, including the surface, is released before the callback returns (A4).
+- Negative variants: a direct UI call from the background task → compile error (A7); moving a task whose state struct holds the UI token to another thread → compile error (decision 7).
+- Under b: a scope whose stored future is forgotten stays sound (section 9).
 
 ## 7. How this RFC is decided
 
@@ -227,8 +267,8 @@ Same procedure as RFC-0001 section 7, scaled to stage 1:
 2. Experts write litmus programs per candidate:
    - **server L2** (section 6);
    - an **N2 variant** of network L1, with one `await` between parse and use;
-   - **Android L2** (background result posted to the UI thread; the direct UI call must fail to compile, A7);
-   - **embedded:** an L2 variant where the main loop awaits the UART byte that the interrupt handler signals (E8). This checks only that async is not forced on embedded and is usable there; the polling L2 stays the graduation program.
+   - **Android L2** (section 6, "Embedded L2-async and Android L2");
+   - **embedded L2-async** (same subsection). This checks only that async is not forced on embedded and is usable there; the polling L2 stays the graduation program.
 3. Pilot: 5 async tasks per candidate (for example a timeout around a read, fan-out with a join, cancel on the first error, a pipeline of two stages, graceful shutdown), with Rust + Embassy/tokio as the reference. Record first-try compile success and test pass rate. Lesson of RFC-0001 section 10: remove confounds that belong to other features (the `no_heap` annotation on externs) from the task texts first.
 4. Independent opinions → one rebuttal round → moderator summary → Lumina decides (ADR-0001: within 3 rounds, or Lumina decides directly).
 
@@ -240,18 +280,32 @@ Same procedure as RFC-0001 section 7, scaled to stage 1:
 
 Sub-options a1/a2 are decided by the same pilot. If they tie, a2 is chosen, because it is the smaller language.
 
-## 8. Open questions
+After round 1 only a2 and b remain, so step 1 builds `rfc-0003/a2` and `rfc-0003/b`. Round 1 was a paper review: step 2 had not run. Lumina may decide between the finalists now (ADR-0001) or after the pilot.
 
-- **Graceful cancel.** Decision 4 has no async destructors, so a cancelled task cannot `await` a goodbye message. Is a "cancel then run one cleanup step" pattern needed for servers (HTTP/2 GOAWAY, TLS close_notify)? Or is it library-level?
-- **Cancel points.** Cancel at any `await` (a, b), or only at explicit checkpoints? Explicit checkpoints remove cancel-unsafety but delay cancellation, which may break the exact-deadline criterion.
-- **Blocking calls inside async code.** Should a capability mark them (for example `cap(nonblocking)` rejecting `net_recv`, `wfi` and `block_on` inside async functions)? This would extend the stage-0 capability check rather than add a novel feature.
-- **`BufView`.** Does it belong to this RFC or to the collections RFC of the core track (ADR-0004 core item 4)? Its shape (pool id + range, refcounted or pool-owned) decides N2 under a2 and c.
-- **Waker representation.** A function pointer plus slot index (cheap, `no_heap`), or a trait object? It affects GPU only by exclusion.
-- **Multi-threaded executors.** Out of scope for stage 1. When they come, they need send/share rules on futures (decision 7).
-- **Native scale.** 10,000 sockets on CI runners needs `ulimit -n` ≥ 10,240. If CI refuses, may the native run use fewer connections with the same ratio?
-- **Android L2 shape.** Is the UI-thread channel part of the standard library, or of the Android domain extension (CONSTITUTION 4.6)?
+## 8. Debate record (round 1, 2026-12-01)
 
-## 9. References
+All four reviews are paper reviews; no litmus program could run (section 7, step 2 not done).
+
+| Domain | Verdict | Ranking | Main conditions |
+|---|---|---|---|
+| Server | no veto | b (with a2) > a2 > a1 > c | `forget` of a resource must be a compile error (S5); cancel at every `await`; two-phase graceful cancel in the library; `cap(nonblocking)`; minimal `BufView` here; generation on wakers; decide thread migration now; L2 additions (section 6) |
+| Embedded | no veto yet; will veto if open indirect calls remain | a2 > b > a1 > c | closed `call_indirect` target sets; handlers reach no `call_indirect`, wake = atomic store; waker = fn pointer + slot; idle step free of lost wakeups; no recursive `async fn`; cancellation path rejects `wfi`/`block_on`; L2-async with heap 0, runtime 0, E8 negative variant, stack bound |
+| Android | no veto; unbounded `run_ready()` (A2) or unchecked sendability (A7) could become one | b (a2 sub-option) > a2 > a1 > c | bounded executor step; C-ABI waker on `ALooper_wake`; sendability of state structs; synchronous cancel (A4); lifecycle tests; under b, sound when a stored future is forgotten; UI channel and token in the Android extension |
+| AI/GPU | no veto | a2 > c > b > a1 | frontend rejects async under `gpu`; waker = fn pointer + slot; host awaits are library code |
+
+**Moderator summary.** No candidate is vetoed, and no domain puts a1 or c first, so the finalists are a2 and b. Server and Android lean to b, embedded and GPU to a2 (GPU puts c between them, but GPU code cannot use async at all, decision 12). The conditions do not conflict with each other and hold for both finalists, so they are now decisions 8–16 and the L2 definitions of section 6. What is left is a value choice, not a constraint violation: b buys S3/A4 by structure and the local-buffer pattern with the second novelty unit and three soundness items still open; a2 costs nothing in novelty and gives up that pattern. Under CONSTITUTION 3.2 this choice is Lumina's.
+
+## 9. Open for decision
+
+- **Finalist: a2 or b** (sections 1 and 8). Lumina decides.
+- **b soundness items.** Must be closed before b can be accepted:
+  - `pool.take()` hands out `&mut` from `&self`: what proves the slots disjoint (a generation-checked slot handle, or a scope-owned free list)?
+  - Every slot full: does `take` (and `spawn`) wait, return `Err(Full)`, or trap?
+  - `forget`: decision 15 forbids it for resources and scopes; does a future stored inside a struct keep the scope sound when the struct is forgotten (Android)?
+- **Lost-wakeup-free idle step (embedded).** Either allow `wfi` inside `critical` with Cortex-M PRIMASK semantics (a pending interrupt wakes the core even while masked), or add `wfe`/`sev`. Either way the interpreter must match; today it rejects `wfi` in `critical`.
+- **Thread migration.** The server asks to decide now whether tasks can ever move between threads. Stage 1 executors are single-threaded (decision 7); the question is whether 1.0 promises that tasks never migrate, or only that sendability (decision 7) is computed so that migration can be added.
+
+## 10. References
 
 - docs/adr/0003-memory-model.md (Conditions; Core-domain review) · docs/adr/0004-stage-1-plan.md (server lane, graduation criterion 2)
 - rfcs/0001-memory-model.md sections 4, 5, 7, 8, 10 · spec/ir-v0.md sections 6, 7, 10 · spec/syntax-v0.md section 6
