@@ -27,10 +27,12 @@
 //! **host.net** (spec/ir-v0.md section 7) runs on real TCP sockets through raw
 //! Linux syscalls. At start the program ignores SIGPIPE and listens on
 //! `0.0.0.0:<port>`, the port being the first command-line argument (no
-//! argument: exit 2; a port over 65535 or socket, bind or listen failing:
-//! exit 3).
-//! - `@net_accept() -> i32` blocks for the next connection and returns its fd
-//!   (retrying on EINTR and ECONNABORTED); any other error returns -1.
+//! argument: exit 2; a port that is not 0..=65535 in decimal digits, or
+//! socket, bind or listen failing: exit 3).
+//! - `@net_accept() -> i32` blocks for the next connection and returns its fd.
+//!   It retries when one connection failed (the errors accept(2) says to
+//!   treat like EAGAIN, and ECONNABORTED) and, after 10 ms, when out of fds
+//!   or memory. Only an unusable listener returns -1.
 //! - `@net_recv(c, buf, cap) -> u32` is one `read`; an error counts as end of
 //!   stream (0).
 //! - `@net_emit(c, kind, value)` writes `HTTP/1.1 <kind> \r\nConnection:
@@ -44,11 +46,13 @@
 //!   would reset the connection and could destroy the response in flight.
 //!
 //! **Heap.** `heap.alloc T` takes `max(8, size)` bytes rounded up to 8 behind
-//! an 8-byte size header; `heap.free` pushes the block on a free list.
-//! Allocation takes the first free block that is big enough, else bumps a
-//! pointer through 1 MiB chunks from `mmap`. A failed `mmap` traps (RFC-0007
-//! F3). Freeing a pointer twice or one not from `heap.alloc` is undefined
-//! here (the interpreter reports it); `cap(no_heap)` is the checker's job.
+//! a 16-byte header (a liveness tag and the size); `heap.free` pushes the
+//! block on a free list. Allocation takes the first free block that is big
+//! enough, else bumps a pointer through 1 MiB chunks from `mmap`. A failed
+//! `mmap` traps (RFC-0007 F3), and so does `heap.free` of a pointer that is
+//! not live from `heap.alloc` (double free, interior or stack pointer); both
+//! first write a `trap: ...` line to stderr. `cap(no_heap)` is the checker's
+//! job.
 //!
 //! **Not supported** (rejected with an error): `volatile.*`, `inttoptr`,
 //! `gpu.*`, `handler(...)` functions and any other extern.
@@ -88,8 +92,15 @@ const D_FREE: i32 = D_LEN + 32;
 const D_LISTEN: i32 = D_LEN + 40;
 const D_PRE: i32 = D_LEN + 48;
 const D_MID: i32 = D_PRE + EMIT_PRE.len() as i32;
+const D_OOM: i32 = D_MID + EMIT_MID.len() as i32;
+const D_BAD_FREE: i32 = D_OOM + OOM.len() as i32;
 const EMIT_PRE: &[u8] = b"HTTP/1.1 ";
 const EMIT_MID: &[u8] = b" \r\nConnection: close\r\n\r\n";
+/// Written to stderr before the heap traps.
+const OOM: &[u8] = b"trap: heap allocation failed\n";
+const BAD_FREE: &[u8] = b"trap: heap.free of a pointer not live from heap.alloc\n";
+/// A live block's tag is its address XOR this; a freed block's tag is 0.
+const LIVE: i64 = 0x5A3C_96E1_0F4B_D287u64 as i64;
 /// Bytes the heap takes from `mmap` at a time (more for a bigger block).
 const CHUNK: i32 = 1 << 20;
 
@@ -148,6 +159,12 @@ fn ptr_to(like: &Ty, t: Ty) -> Ty {
         },
         _ => unreachable!("checked by pointee()"),
     }
+}
+
+/// `Ty::size` of a type the verifier accepted.
+fn size(t: &Ty) -> u64 {
+    t.size()
+        .expect("the verifier rejects types whose size overflows")
 }
 
 fn scalar(t: &Ty) -> bool {
@@ -243,10 +260,9 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         cg.rt.insert(name.to_string(), l);
     }
     // Internal routines; their names cannot clash with an accepted extern.
-    let mut internal = vec!["heap.alloc", "heap.free", "dec", "prepend"];
+    let mut internal = vec!["heap.alloc", "heap.free", "heap.oom", "dec", "prepend"];
     if cg.rt.keys().any(|n| n.starts_with("net_")) {
-        // net.init reads the port with the `input` routine.
-        internal.extend(["net.init", "input"]);
+        internal.push("net.init");
     }
     for n in internal {
         if !cg.rt.contains_key(n) {
@@ -458,7 +474,7 @@ impl<'m> Cg<'m> {
             return Err(format!("cannot load or store a {t:?} as one value"));
         }
         self.e(Inst::Mov {
-            w: width(t.size())?,
+            w: width(size(t))?,
             dst: Rm::Mem(dst),
             src,
         })
@@ -468,6 +484,8 @@ impl<'m> Cg<'m> {
         let mut data = vec![0u8; (D_PRE - D_LEN) as usize];
         data.extend_from_slice(EMIT_PRE);
         data.extend_from_slice(EMIT_MID);
+        data.extend_from_slice(OOM);
+        data.extend_from_slice(BAD_FREE);
         data.resize(data.len().div_ceil(8) * 8, 0);
         for g in &self.m.globals {
             let mut elems = Vec::new();
@@ -477,7 +495,7 @@ impl<'m> Cg<'m> {
                 let v = lit_bits(e, g.init)
                     .filter(|_| scalar(e))
                     .ok_or_else(|| format!("global {}: bad initializer for {e:?}", g.name))?;
-                bytes.extend_from_slice(&v.to_le_bytes()[..e.size() as usize]);
+                bytes.extend_from_slice(&v.to_le_bytes()[..size(e) as usize]);
             }
             let at = D_LEN as usize + data.len();
             let addr = i32::try_from(at).map_err(|_| "globals too large")?;
@@ -670,20 +688,37 @@ impl<'m> Cg<'m> {
         self.e(Inst::Ret)
     }
 
+    /// `write(2, msg)` then trap.
+    fn trap_with(&mut self, msg: i32, len: usize) -> R<()> {
+        self.imm(RDI, 2)?;
+        self.imm(RSI, msg as i64)?;
+        self.imm(RDX, len as i64)?;
+        self.sys(1)?;
+        self.jmp(self.trap)
+    }
+
     /// `heap.alloc` (RDI = size, a multiple of 8; returns RAX) and
-    /// `heap.free` (RAX = pointer). Each block has its size at `[p - 8]`;
-    /// a free block holds the next free block at `[p]`.
+    /// `heap.free` (RAX = pointer). A block `p` has a 16-byte header: its
+    /// tag at `[p - 16]` (`p ^ LIVE` while allocated, 0 when free) and its
+    /// size at `[p - 8]`; a free block holds the next free block at `[p]`.
     // ponytail: first fit without splitting or coalescing, and the tail of a
     // chunk is dropped when a block does not fit; size classes if heap-heavy
     // programs waste too much.
     fn heap(&mut self) -> R<()> {
-        let (top, take, bump, refill, big) = (
+        let (top, take, bump, refill, big, bad) = (
+            self.a.label(),
             self.a.label(),
             self.a.label(),
             self.a.label(),
             self.a.label(),
             self.a.label(),
         );
+        let tag = |cg: &mut Self, p: Reg| -> R<()> {
+            // [p - 16] = p ^ LIVE (uses RCX)
+            cg.imm(RCX, LIVE)?;
+            cg.alu(AluOp::Xor, RCX, p)?;
+            cg.st(Mem::at(p, -16), RCX)
+        };
         self.bind(self.rt["heap.alloc"])?;
         // RSI: the link that points at RDX, the free block under test.
         self.imm(RSI, D_FREE as i64)?;
@@ -704,6 +739,7 @@ impl<'m> Cg<'m> {
         self.ld(RAX, Mem::at(RDX, 0))?;
         self.st(Mem::at(RSI, 0), RAX)?;
         self.mov(RAX, RDX)?;
+        tag(self, RAX)?;
         self.e(Inst::Ret)?;
 
         self.bind(bump)?;
@@ -713,7 +749,7 @@ impl<'m> Cg<'m> {
             src: Mem {
                 base: Some(RAX),
                 index: Some((RDI, 1)),
-                disp: 8,
+                disp: 16,
             },
         })?;
         self.e(Inst::AluLoad {
@@ -723,17 +759,18 @@ impl<'m> Cg<'m> {
             src: abs(D_END),
         })?;
         self.jcc(Cc::A, refill)?;
-        self.st(Mem::at(RAX, 0), RDI)?;
         self.st(abs(D_CUR), RCX)?;
-        self.alu_imm(AluOp::Add, RAX, 8)?;
+        self.alu_imm(AluOp::Add, RAX, 16)?;
+        self.st(Mem::at(RAX, -8), RDI)?;
+        tag(self, RAX)?;
         self.e(Inst::Ret)?;
 
-        // mmap(0, max(CHUNK, size + 8), RW, PRIVATE | ANONYMOUS, -1, 0).
+        // mmap(0, max(CHUNK, size + 16), RW, PRIVATE | ANONYMOUS, -1, 0).
         self.bind(refill)?;
         self.e(Inst::Push(RDI))?;
         self.e(Inst::Lea {
             dst: RSI,
-            src: Mem::at(RDI, 8),
+            src: Mem::at(RDI, 16),
         })?;
         self.alu_imm(AluOp::Cmp, RSI, CHUNK)?;
         self.jcc(Cc::Ae, big)?;
@@ -748,19 +785,39 @@ impl<'m> Cg<'m> {
         self.sys(9)?;
         self.e(Inst::Pop(RSI))?;
         self.e(Inst::Pop(RDI))?;
-        // -4095..-1 is an error: allocation failure traps.
+        // -4095..-1 is an error: allocation failure traps (RFC-0007 F3).
         self.alu_imm(AluOp::Cmp, RAX, -4096)?;
-        self.jcc(Cc::A, self.trap)?;
+        self.jcc(Cc::A, self.rt["heap.oom"])?;
         self.st(abs(D_CUR), RAX)?;
         self.alu(AluOp::Add, RAX, RSI)?;
         self.st(abs(D_END), RAX)?;
         self.jmp(bump)?;
+        self.bind(self.rt["heap.oom"])?;
+        self.trap_with(D_OOM, OOM.len())?;
 
+        // heap.free: trap unless the tag says `p` is live (a double free, an
+        // interior pointer or a pointer from elsewhere).
         self.bind(self.rt["heap.free"])?;
+        self.imm(RCX, LIVE)?;
+        self.alu(AluOp::Xor, RCX, RAX)?;
+        self.e(Inst::AluLoad {
+            op: AluOp::Cmp,
+            w: B64,
+            dst: RCX,
+            src: Mem::at(RAX, -16),
+        })?;
+        self.jcc(Cc::Ne, bad)?;
+        self.e(Inst::MovImm {
+            w: B64,
+            dst: Rm::Mem(Mem::at(RAX, -16)),
+            imm: 0,
+        })?;
         self.ld(RCX, abs(D_FREE))?;
         self.st(Mem::at(RAX, 0), RCX)?;
         self.st(abs(D_FREE), RAX)?;
-        self.e(Inst::Ret)
+        self.e(Inst::Ret)?;
+        self.bind(bad)?;
+        self.trap_with(D_BAD_FREE, BAD_FREE.len())
     }
 
     /// host.net on Linux sockets; see the module comment.
@@ -797,10 +854,46 @@ impl<'m> Cg<'m> {
         self.imm(RDX, 0)?;
         self.imm(R10, 8)?;
         self.sys(13)?; // rt_sigaction
-        put(self, 0, B64, 0)?;
-        self.call(self.rt["input"])?; // the port: argv[1]
+        // The port: argv[1], 1 to 5 decimal digits, at most 65535.
+        let (no_arg, top, parsed) = (self.a.label(), self.a.label(), self.a.label());
+        self.ld(RCX, abs(D_LEN))?;
+        self.test(RCX)?;
+        self.jcc(Cc::E, no_arg)?;
+        self.ld(RSI, abs(D_ARGV))?;
+        self.ld(RSI, Mem::at(RSI, 0))?;
+        let byte = |cg: &mut Self| {
+            cg.e(Inst::Movzx {
+                w: B32,
+                dst: RDX,
+                src_w: B8,
+                src: Rm::Mem(Mem::at(RSI, 0)),
+            })
+        };
+        byte(self)?;
+        self.test(RDX)?;
+        self.jcc(Cc::E, fail)?; // empty
+        self.imm(RAX, 0)?;
+        self.imm(RDI, 10)?;
+        self.bind(top)?;
+        byte(self)?;
+        self.test(RDX)?;
+        self.jcc(Cc::E, parsed)?;
+        self.alu_imm(AluOp::Sub, RDX, b'0' as i32)?;
+        self.alu_imm(AluOp::Cmp, RDX, 9)?;
+        self.jcc(Cc::A, fail)?; // not a digit
+        self.e(Inst::Imul {
+            w: B64,
+            dst: RAX,
+            src: Rm::Reg(RDI),
+        })?;
+        self.alu(AluOp::Add, RAX, RDX)?;
         self.alu_imm(AluOp::Cmp, RAX, 0xFFFF)?;
         self.jcc(Cc::A, fail)?;
+        self.alu_imm(AluOp::Add, RSI, 1)?;
+        self.jmp(top)?;
+        self.bind(no_arg)?;
+        self.exit(2)?;
+        self.bind(parsed)?;
         // sockaddr_in: AF_INET, the port big-endian, INADDR_ANY.
         self.mov(RDX, RAX)?;
         self.alu_imm(AluOp::And, RAX, 0xFF)?;
@@ -863,12 +956,34 @@ impl<'m> Cg<'m> {
             self.sys(288)?; // accept4(fd, NULL, NULL, 0)
             self.test(RAX)?;
             self.jcc(Cc::Ns, done)?;
-            for errno in [4, 103] {
-                // EINTR, ECONNABORTED: try the next connection.
+            // EPERM, EINTR, EAGAIN, ENONET, EPROTO, ENOPROTOOPT, EOPNOTSUPP,
+            // ENETDOWN, ENETUNREACH, ECONNABORTED, EHOSTDOWN, EHOSTUNREACH:
+            // that connection failed (accept(2)), try the next one.
+            for errno in [1, 4, 11, 64, 71, 92, 95, 100, 101, 103, 112, 113] {
                 self.alu_imm(AluOp::Cmp, RAX, -errno)?;
                 self.jcc(Cc::E, top)?;
             }
+            // ENOMEM, ENFILE, EMFILE, ENOBUFS: out of resources for now;
+            // sleep 10 ms and try again.
+            let wait = self.a.label();
+            for errno in [12, 23, 24, 105] {
+                self.alu_imm(AluOp::Cmp, RAX, -errno)?;
+                self.jcc(Cc::E, wait)?;
+            }
+            // Anything else (EBADF, EINVAL, ...): the listener is unusable,
+            // so there are no more connections.
             self.imm(RAX, -1)?;
+            self.jmp(done)?;
+            self.bind(wait)?;
+            self.imm(RAX, 10_000_000)?;
+            self.e(Inst::Push(RAX))?; // struct timespec { 0 s, 10^7 ns }
+            self.imm(RAX, 0)?;
+            self.e(Inst::Push(RAX))?;
+            self.mov(RDI, RSP)?;
+            self.imm(RSI, 0)?;
+            self.sys(35)?; // nanosleep
+            self.alu_imm(AluOp::Add, RSP, 16)?;
+            self.jmp(top)?;
             self.bind(done)?;
             self.e(Inst::Ret)?;
         }
@@ -1127,7 +1242,7 @@ impl<'m> Cg<'m> {
         for (bi, b) in f.blocks.iter().enumerate() {
             for (ii, i) in b.insts.iter().enumerate() {
                 if let Op::StackAlloc(t) = &i.op {
-                    let size = i32::try_from(t.size().div_ceil(8) * 8)
+                    let size = i32::try_from(size(t).div_ceil(8) * 8)
                         .map_err(|_| "stack.alloc too large")?;
                     next -= size;
                     regions.insert((bi, ii), next);
@@ -1282,8 +1397,8 @@ impl<'m> Cg<'m> {
             }
             Op::ElemAddr(p, i) => {
                 let e = match pointee(fr.ty(p)?)? {
-                    Ty::Array(e, _) => e.size(),
-                    t => t.size(),
+                    Ty::Array(e, _) => size(e),
+                    t => size(t),
                 };
                 self.ld(RAX, fr.at(p)?)?;
                 self.ld(RCX, fr.at(i)?)?;
@@ -1301,7 +1416,7 @@ impl<'m> Cg<'m> {
                 let Ty::Struct(_, fs) = pointee(fr.ty(p)?)? else {
                     return Err("field.addr needs a struct pointer".into());
                 };
-                let off: u64 = fs[..*k as usize].iter().map(Ty::size).sum();
+                let off: u64 = fs[..*k as usize].iter().map(size).sum();
                 self.ld(RAX, fr.at(p)?)?;
                 self.alu_imm(AluOp::Add, RAX, off as i32)?;
             }
@@ -1401,12 +1516,12 @@ impl<'m> Cg<'m> {
             Op::FCvt(t, a) => return self.fcvt(fr, t, a, dest),
             Op::HeapAlloc(t) => {
                 // Sizes beyond any address space fail like a failed mmap.
-                match t.size().max(8).checked_next_multiple_of(8) {
+                match size(t).max(8).checked_next_multiple_of(8) {
                     Some(n) if n < 1 << 46 => {
                         self.imm(RDI, n as i64)?;
                         self.call(self.rt["heap.alloc"])?;
                     }
-                    _ => self.jmp(self.trap)?,
+                    _ => self.jmp(self.rt["heap.oom"])?,
                 }
             }
             Op::HeapFree(p) => {
@@ -1661,7 +1776,7 @@ impl<'m> Cg<'m> {
         if fr.ty(val)? != &t {
             return Err("atomic.rmw add: value type does not match the pointer".into());
         }
-        let w = width(t.size())?;
+        let w = width(size(&t))?;
         self.ld(RDX, fr.at(ptr)?)?;
         match &t {
             Ty::Int { signed, bits } => {
@@ -1717,7 +1832,7 @@ impl<'m> Cg<'m> {
         // `n` counts scalars (interpreter slots); convert it to bytes.
         let mut el = Vec::new();
         flat(t, &mut el);
-        let sizes: Vec<u64> = el.iter().map(|e| e.size()).collect();
+        let sizes: Vec<u64> = el.iter().map(|e| size(e)).collect();
         if sizes.is_empty() {
             return Err("copy.bytes of a zero-sized type".into());
         }

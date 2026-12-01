@@ -146,7 +146,7 @@ The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`
 
 ## 8. Verifier
 
-Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 backend): `stack.alloc` only in the entry block; conversion widths (section 4); `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`. A verifier error is always a bug in whoever produced the IR.
+Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 backend): `stack.alloc` only in the entry block; conversion widths (section 4); `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`; every value and global has a type whose size (including the types it points to) fits in 64 bits. A verifier error is always a bug in whoever produced the IR.
 
 ## 9. Versioning
 
