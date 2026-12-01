@@ -210,3 +210,131 @@ fn array_globals_need_a_repeat_initializer_and_element_access() {
     let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
     assert_eq!(vm.run_entry().unwrap_err().kind, "trap");
 }
+
+// Regressions from the PR #30 review.
+
+const UART: &str = "
+#[cap(no_heap)] extern fn uart_start(irq: u32);
+#[cap(no_heap)] extern fn wfi();
+#[cap(no_heap)] extern fn timer_start(period_ms: u32, irq: u32);
+";
+
+fn a(src: &str) -> onuri_interp::ir::Module {
+    compile_with(&format!("{UART}{src}"), Candidate::A).unwrap()
+}
+
+#[test]
+fn access_through_a_reference_still_counts_for_the_handler() {
+    // The handler reaches `cnt` only through `&mut` (inside critical); main's unprotected
+    // element access must still be an E8 error.
+    let m = a("
+global var cnt: [u32; 1] = [0u32; 1];
+#[cap(no_heap)] fn bump(r: &mut [u32]) { r[0] = r[0] +% 1; }
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() { critical { bump(&mut cnt); } }
+#[cap(no_heap)] #[entry]
+fn main() { uart_start(2); loop { cnt[0] = cnt[0] +% 1; wfi(); } }");
+    let errs: Vec<String> = check(&m).unwrap_err().iter().map(|d| d.to_json()).collect();
+    assert!(
+        !errs.is_empty()
+            && errs.iter().all(|e| e.contains("(E8)")
+                && e.contains("\"global\": \"@cnt\"")
+                && e.contains("\"fn\": \"@main\"")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn control_flow_inside_an_index_does_not_hide_the_access() {
+    let src = L2.replace(
+        "critical { b = buf[t % 8]; }",
+        "b = buf[(t % 8) + ((t == 9999u32 && t == 9999u32) as u32)];",
+    );
+    let errs = e8_errors(&src);
+    assert!(
+        !errs.is_empty() && errs.iter().all(|e| e.contains("\"global\": \"@buf\"")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn branches_inside_critical_stay_critical() {
+    // Critical depth follows the control flow, not the block.
+    let src = L2.replace(
+        "critical { b = buf[t % 8]; }",
+        "critical { if t != 7u32 { b = buf[t % 8]; } else { b = buf[7]; } }",
+    );
+    check(&compile_with(&src, Candidate::A).unwrap()).unwrap();
+}
+
+fn runtime_err(m: &onuri_interp::ir::Module, host: EmbeddedHost) -> String {
+    let mut vm = Machine::new(m, host).unwrap();
+    vm.run_entry().unwrap_err().msg
+}
+
+#[test]
+fn wfi_inside_critical_is_a_runtime_error() {
+    let m = a("
+global masked: Atomic<u32> = 0u32;
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() { let dr = unsafe { Volatile<u32>::at(0x40011004) }; let b = dr.read(); }
+#[cap(no_heap)] #[entry]
+fn main() { uart_start(2); timer_start(10, 2); loop { critical { masked.store(1); wfi(); masked.store(0); } } }");
+    assert!(runtime_err(&m, EmbeddedHost::uart(vec![1, 2, 3], 0, 1, 1)).contains("`wfi`"));
+    // The timer path too.
+    assert!(runtime_err(&m, EmbeddedHost::new(3)).contains("`wfi`"));
+}
+
+#[test]
+fn wfi_inside_a_handler_is_a_runtime_error() {
+    let m = a("
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() { let dr = unsafe { Volatile<u32>::at(0x40011004) }; dr.write(dr.read()); wfi(); }
+#[cap(no_heap)] #[entry]
+fn main() { uart_start(2); loop { wfi(); } }");
+    assert!(runtime_err(&m, EmbeddedHost::uart(vec![1, 2, 3], 0, 1, 1)).contains("`wfi`"));
+}
+
+#[test]
+fn atomic_arrays_are_rejected() {
+    let e = compile_with(
+        "global a: Atomic<[u32; 4]> = [0u32; 4]; #[entry] fn main() {}",
+        Candidate::A,
+    )
+    .unwrap_err();
+    assert!(e.msg.contains("scalar"), "{e:?}");
+}
+
+const UNBALANCED: &str = "onuri.ir 0
+global @g: u32 = 0
+
+handler(interrupt(1))
+fn @h() -> unit {
+^entry:
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    critical.exit
+    ret
+}
+";
+
+#[test]
+fn unbalanced_critical_exit_is_reported() {
+    let m = onuri_interp::parse::parse(UNBALANCED).unwrap();
+    let errs = check(&m).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.msg.contains("critical.exit without")),
+        "{errs:?}"
+    );
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert!(
+        vm.run_entry()
+            .unwrap_err()
+            .msg
+            .contains("critical.exit without")
+    );
+}

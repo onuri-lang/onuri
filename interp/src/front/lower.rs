@@ -3388,7 +3388,16 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 line,
             } => {
                 let (atomic, inner) = match ty {
-                    TyExpr::Generic(g, t) if g == "Atomic" => (true, ir_ty(t, *line)?),
+                    TyExpr::Generic(g, t) if g == "Atomic" => {
+                        let t = ir_ty(t, *line)?;
+                        if matches!(t, Ty::Array(..)) {
+                            return Err(err(
+                                *line,
+                                "`Atomic<T>` needs a scalar `T`; use a `global var` array accessed in `critical { }`",
+                            ));
+                        }
+                        (true, t)
+                    }
                     t => (false, ir_ty(t, *line)?),
                 };
                 let lit = global_init(init, &inner)?;

@@ -62,7 +62,7 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 | `[T; N]` | fixed array | `[T; N]` |
 | `Option<T>` | built-in; `Some(x)`, `None`; read with `if let Some(x) = e { }` (not in the v0 frontend yet) | tag slot + value slots |
 | `fn(T, U) -> V` | function pointer (rejected under `cap(gpu)`; not in the v0 frontend yet) | `fnptr` |
-| `Atomic<T>` | atomic cell (globals and shared data) | plain slot, accessed with `atomic.*` |
+| `Atomic<T>` | atomic cell (globals and shared data); `T` is a scalar | plain slot, accessed with `atomic.*` |
 | `Volatile<T>` | device register | `ptr<volatile T, private>` |
 | `*T`, `*shared T`, `*global T` | raw pointer with address space (default `private`), `unsafe` only | `ptr<T, space>` |
 | `Box<T>` | heap allocation (needs no `no_heap`; not in the v0 frontend yet) | `heap.alloc` / `heap.free` |

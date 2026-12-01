@@ -998,7 +998,10 @@ impl<'m, H: Host> Machine<'m, H> {
                 Val::Unit
             }
             Op::CriticalExit => {
-                self.critical = self.critical.saturating_sub(1);
+                if self.critical == 0 {
+                    return Err(rt(line, "critical.exit without critical.enter"));
+                }
+                self.critical -= 1;
                 Val::Unit
             }
             Op::Call(f, a) => {
@@ -1008,6 +1011,12 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
+                if name == "wfi" && (self.critical > 0 || self.irq_depth > 0) {
+                    return Err(rt(
+                        line,
+                        "`wfi` inside a critical section or an interrupt handler would deadlock or nest handlers",
+                    ));
+                }
                 match self
                     .host
                     .call(name, &args, &mut self.mem)
