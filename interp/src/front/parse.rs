@@ -410,6 +410,11 @@ impl P {
         let drop = self.attrs(&mut attrs)?;
         let line = self.line();
         if self.eat_kw("mod") {
+            if attrs != Attrs::default() || drop.is_some() {
+                return Err(
+                    self.err("attributes go inside a module: write `mod m { #![cap(no_heap)] … }`")
+                );
+            }
             let name = self.ident()?;
             self.expect("{")?;
             let (rc, no_heap) = self.inner_attrs()?;

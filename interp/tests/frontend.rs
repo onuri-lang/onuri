@@ -2041,3 +2041,9 @@ mod k { #![cap(no_heap)] #[entry] fn main() -> u32 { return mk(); } }";
         "{errs:?}"
     );
 }
+
+#[test]
+fn attributes_on_a_mod_are_rejected_not_ignored() {
+    let e = compile_err("#[cap(no_heap)] mod k { fn a() {} } #[entry] fn main() {}");
+    assert!(e.contains("inside a module"), "{e}");
+}
