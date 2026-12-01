@@ -274,6 +274,43 @@ fn resources_drop_exactly_once_in_index_order() {
     assert_eq!(ret(&src), 634521);
 }
 
+/// Review fix (resource duplication): reading a movable element by index would make a second
+/// owner of it (a closed `Conn` still used, a `Vec` header freed twice).
+#[test]
+fn a_movable_element_cannot_be_copied_out_by_index() {
+    for body in [
+        "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); var c = v[0]; v.clear(); return n * 100 + c.id;",
+        "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); let c = v[0]; return c.id;",
+        "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); return first(v.as_slice());",
+        "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); consume(v[0]); return 0;",
+        "var w: Vec<Vec<u32>> = Vec::new(); w.push(Vec::new()); let inner = w[0]; return 0;",
+        "var f: FixedVec<Conn, 2> = FixedVec::new(); let _ = f.push(Conn { id: 7 }); let c = f[0]; return c.id;",
+    ] {
+        let src = format!(
+            "{CONN}fn first(s: &[Conn]) -> u32 {{ let c = s[0]; return c.id; }}
+fn consume(c: Conn) {{ }}
+#[entry] fn main() -> u32 {{ {body} }}"
+        );
+        let d = err(&src);
+        assert!(
+            d.msg.contains("out of an index") || d.msg.contains("by its name or field"),
+            "{body}: {}",
+            d.to_json()
+        );
+    }
+    // Borrowing the element, and copying plain-data elements, still work.
+    let src = format!(
+        "{CONN}fn id(c: &Conn) -> u32 {{ return c.id; }}
+struct P {{ x: u32 }}
+#[entry] fn main() -> u32 {{ var v: Vec<Conn> = Vec::new(); v.push(Conn {{ id: 7 }});
+    var ps: Vec<P> = Vec::new(); ps.push(P {{ x: 3 }}); var p = ps[0];
+    let c = &v[0]; let k = c.id;
+    var s = 0u32; for e in &v {{ s += id(e); }}
+    return k * 100 + s * 10 + p.x; }}"
+    );
+    assert_eq!(ret(&src), 773);
+}
+
 #[test]
 fn map_basics_and_insertion_order() {
     let body = |new: &str| {

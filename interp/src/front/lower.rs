@@ -1340,6 +1340,14 @@ impl Fx<'_> {
             }
             ExprKind::Index(..) => {
                 let (p, t, _) = self.elem_place(e)?;
+                // A copy of a movable element would be a second owner (a resource struct, a
+                // `Vec` header): dropped twice, or used after the collection dropped it.
+                if matches!(t, Ty::Struct(..)) && !is_copy(&t) {
+                    return Err(err(
+                        line,
+                        "cannot move a resource out of an index; use remove/pop/swap_remove or borrow &v[i]",
+                    ));
+                }
                 if matches!(t, Ty::Array(..)) {
                     return Err(err(
                         line,
