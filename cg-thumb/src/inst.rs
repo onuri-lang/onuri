@@ -64,6 +64,10 @@ pub enum DpOp {
     And,
     Orr,
     Eor,
+    /// Add with carry: `rd = rn + op2 + C`.
+    Adc,
+    /// Subtract with carry: `rd = rn - op2 - !C`.
+    Sbc,
 }
 
 /// Shift by register: `rd = rn shift (rm & 0xff)`.
@@ -150,6 +154,20 @@ pub enum Inst {
         rm: Reg,
         s: bool,
     },
+    /// `UMULL rdlo, rdhi, rn, rm`: 64-bit unsigned product.
+    Umull {
+        rdlo: Reg,
+        rdhi: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// `SMULL rdlo, rdhi, rn, rm`: 64-bit signed product.
+    Smull {
+        rdlo: Reg,
+        rdhi: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// `SDIV rd, rn, rm`. Division by zero gives 0 unless CCR.DIV_0_TRP is set.
     Sdiv {
         rd: Reg,
@@ -177,7 +195,8 @@ pub enum Inst {
     Bl {
         offset: i32,
     },
-    /// `BX rm` (any register).
+    /// `BX rm` (any register except PC: `BX PC` would leave Thumb state,
+    /// which faults on M-profile).
     Bx {
         rm: Reg,
     },
@@ -282,6 +301,8 @@ pub fn try_encode(i: &Inst) -> Result<Vec<u8>, Error> {
                 w(0xFB00 | r(rn), 0xF000 | r(rd) << 8 | r(rm))
             }
         }
+        Umull { rdlo, rdhi, rn, rm } => long_mul(0xFBA0, rdlo, rdhi, rn, rm)?,
+        Smull { rdlo, rdhi, rn, rm } => long_mul(0xFB80, rdlo, rdhi, rn, rm)?,
         Sdiv { rd, rn, rm } => div(0xFB90, rd, rn, rm)?,
         Udiv { rd, rn, rm } => div(0xFBB0, rd, rn, rm)?,
         Cmp { rn, op2 } => cmp(rn, op2)?,
@@ -292,6 +313,7 @@ pub fn try_encode(i: &Inst) -> Result<Vec<u8>, Error> {
             let (hw1, hw2) = b_t4(offset)?;
             w(hw1, 0xD000 | hw2)
         }
+        Bx { rm } | Blx { rm } if rm == Reg::PC => return Err(Error::BadReg(rm)),
         Bx { rm } => h(0x4700 | r(any(rm)?) << 3),
         Blx { rm } => {
             if rm == Reg::PC {
@@ -453,6 +475,9 @@ fn dp(op: DpOp, rd: Reg, rn: Reg, op2: Operand, s: bool) -> Result<Vec<u8>, Erro
             Some(0xA800 | r(rd) << 8 | (i >> 2) as u16)
         }
         (Rsb, Imm(0)) if s && lo(&[rd, rn]) => Some(0x4240 | r(rn) << 3 | r(rd)),
+        (Adc | Sbc, R(rm)) if s && lo(&[rd, rm]) && rd == rn => {
+            Some(if op == Adc { 0x4140 } else { 0x4180 } | r(rm) << 3 | r(rd))
+        }
         (And | Orr | Eor, R(rm)) if s && lo(&[rd, rm]) && rd == rn => {
             let base = [0x4000, 0x4300, 0x4040][op as usize - And as usize];
             Some(base | r(rm) << 3 | r(rd))
@@ -467,6 +492,8 @@ fn dp(op: DpOp, rd: Reg, rn: Reg, op2: Operand, s: bool) -> Result<Vec<u8>, Erro
         Orr => 2,
         Eor => 4,
         Add => 8,
+        Adc => 10,
+        Sbc => 11,
         Sub => 13,
         Rsb => 14,
     };
@@ -549,6 +576,14 @@ fn div(base: u16, rd: Reg, rn: Reg, rm: Reg) -> Result<Vec<u8>, Error> {
     Ok(w(base | r(rn), 0xF0F0 | r(rd) << 8 | r(rm)))
 }
 
+fn long_mul(base: u16, lo_: Reg, hi: Reg, rn: Reg, rm: Reg) -> Result<Vec<u8>, Error> {
+    gp(&[lo_, hi, rn, rm])?;
+    if lo_ == hi {
+        return Err(Error::BadReg(hi));
+    }
+    Ok(w(base | r(rn), r(lo_) << 12 | r(hi) << 8 | r(rm)))
+}
+
 fn cmp(rn: Reg, op2: Operand) -> Result<Vec<u8>, Error> {
     match op2 {
         Operand::Reg(rm) => {
@@ -564,7 +599,9 @@ fn cmp(rn: Reg, op2: Operand) -> Result<Vec<u8>, Error> {
             }
         }
         Operand::Imm(i) => {
-            gp(&[rn])?;
+            if any(rn)? == Reg::PC {
+                return Err(Error::BadReg(rn));
+            }
             if lo(&[rn]) && i < 256 {
                 Ok(h(0x2800 | r(rn) << 8 | i as u16))
             } else {
@@ -794,6 +831,13 @@ mod tests {
             (dp(Orr, R0, R1, Imm(0x100), true), "f451 7080", "orrs.w r0, r1, #0x100"),
             (dp(Eor, R1, R1, R(R7), true), "4079", "eors r1, r7"),
             (dp(Eor, R0, R8, R(R9), false), "ea88 0009", "eor.w r0, r8, r9"),
+            (dp(Adc, R1, R1, R(R3), true), "4159", "adcs r1, r3"),
+            (dp(Adc, R1, R2, R(R3), false), "eb42 0103", "adc.w r1, r2, r3"),
+            (dp(Sbc, R1, R1, R(R3), true), "4199", "sbcs r1, r3"),
+            (dp(Sbc, R8, R1, R(R3), true), "eb71 0803", "sbcs.w r8, r1, r3"),
+            (dp(Adc, R1, R1, Imm(0), false), "f141 0100", "adc r1, r1, #0"),
+            (Inst::Umull { rdlo: R0, rdhi: R1, rn: R2, rm: R3 }, "fba2 0103", "umull r0, r1, r2, r3"),
+            (Inst::Smull { rdlo: R0, rdhi: R2, rn: R0, rm: R1 }, "fb80 0201", "smull r0, r2, r0, r1"),
             (Inst::Mov { rd: R0, op2: Imm(42), s: true }, "202a", "movs r0, #42"),
             (Inst::Mov { rd: R0, op2: Imm(42), s: false }, "f04f 002a", "mov.w r0, #42"),
             (Inst::Mov { rd: R8, op2: Imm(0xFF00_0000), s: true }, "f05f 487f", "movs.w r8, #0xff000000"),
@@ -826,6 +870,7 @@ mod tests {
             (Inst::Cmp { rn: R8, op2: R(R1) }, "4588", "cmp r8, r1"),
             (Inst::Cmp { rn: R1, op2: R(R8) }, "4541", "cmp r1, r8"),
             (Inst::Bx { rm: LR }, "4770", "bx lr"),
+            (Inst::Cmp { rn: SP, op2: Imm(16) }, "f1bd 0f10", "cmp.w sp, #16"),
             (Inst::Blx { rm: R3 }, "4798", "blx r3"),
             (m(Ldr, R0, ai(R1, 4)), "6848", "ldr r0, [r1, #4]"),
             (m(Ldr, R0, ai(R1, 124)), "6fc8", "ldr r0, [r1, #124]"),
@@ -1062,6 +1107,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bad_long_multiply() {
+        let um = |rdlo, rdhi, rn| Inst::Umull {
+            rdlo,
+            rdhi,
+            rn,
+            rm: R3,
+        };
+        assert_eq!(try_encode(&um(R1, R1, R2)), Err(Error::BadReg(R1)));
+        assert_eq!(try_encode(&um(R0, SP, R2)), Err(Error::BadReg(SP)));
+        assert_eq!(try_encode(&um(R0, R1, PC)), Err(Error::BadReg(PC)));
+        let sbc = dp(DpOp::Sbc, R0, SP, R(R1), false);
+        assert_eq!(try_encode(&sbc), Err(Error::BadReg(SP)));
+    }
+
+    #[test]
     fn rejects_unencodable() {
         use DpOp::*;
         let bad_imm = [
@@ -1179,6 +1239,14 @@ mod tests {
             ),
             (Inst::Cmp { rn: PC, op2: R(R0) }, PC),
             (Inst::Blx { rm: PC }, PC),
+            (Inst::Bx { rm: PC }, PC),
+            (
+                Inst::Cmp {
+                    rn: PC,
+                    op2: Imm(1),
+                },
+                PC,
+            ),
             (m(MemOp::Ldr, PC, ai(R0, 0)), PC),
             (m(MemOp::Ldr, R0, ai(PC, 0)), PC),
             (m(MemOp::Str, R0, ar(R1, SP, 0)), SP),
