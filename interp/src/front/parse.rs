@@ -200,6 +200,10 @@ pub enum ExprKind {
     Float(f64, f32, Option<String>),
     /// `b"…"`: an array of bytes (a `let` initializer or a view argument)
     Bytes(Vec<u8>),
+    /// `"…"`: a static text literal, `&'static str` (RFC-0006)
+    Str(String),
+    /// `lo..hi` as a call argument (`s.get(a..b)`, RFC-0006)
+    Span(Box<Expr>, Box<Expr>),
     /// `[e; N]`
     ArrayRepeat(Box<Expr>, u64),
     /// `a[lo..hi]`, a projection (candidates B/C: only as a call argument)
@@ -1045,7 +1049,16 @@ impl P {
         self.expect("(")?;
         let mut out = Vec::new();
         while !self.eat(")") {
-            out.push(self.expr(0)?);
+            let e = self.expr(0)?;
+            out.push(if self.eat("..") {
+                let line = e.line;
+                Expr {
+                    kind: ExprKind::Span(Box::new(e), Box::new(self.expr(0)?)),
+                    line,
+                }
+            } else {
+                e
+            });
             if !self.is(")") {
                 self.expect(",")?;
             }
@@ -1067,6 +1080,13 @@ impl P {
                 self.next();
                 Ok(Expr {
                     kind: ExprKind::Bytes(bs),
+                    line,
+                })
+            }
+            Tok::Str(t) => {
+                self.next();
+                Ok(Expr {
+                    kind: ExprKind::Str(t),
                     line,
                 })
             }
@@ -1158,6 +1178,15 @@ impl P {
                     let args = self.args()?;
                     return Ok(Expr {
                         kind: ExprKind::Call(format!("{name}::{f}"), args),
+                        line,
+                    });
+                }
+                // RFC-0006 library functions: `text::from_utf8(b)` calls `text.from_utf8`.
+                if matches!(name.as_str(), "text" | "CStr") && self.eat("::") {
+                    let f = self.ident()?;
+                    let args = self.args()?;
+                    return Ok(Expr {
+                        kind: ExprKind::Call(format!("{name}.{f}"), args),
                         line,
                     });
                 }

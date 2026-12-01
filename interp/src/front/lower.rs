@@ -56,6 +56,7 @@ thread_local! {
 /// Values of this type are copied, not moved (scalars, and arrays and structs of copyable parts).
 fn is_copy(t: &Ty) -> bool {
     match t {
+        Ty::Struct(..) if view_field(t).is_some_and(|(m, ..)| !m) => true,
         Ty::Struct(n, _) => resource(n).is_some_and(|i| i.copy),
         Ty::Array(e, _) => is_copy(e),
         Ty::Ptr { .. } => false,
@@ -160,8 +161,20 @@ fn builtin_enum(g: &str, args: &[&TyExpr], line: usize) -> R<Ty> {
     if !CAND_A.with(|c| c.get()) {
         return Err(err(line, format!("`{g}` is candidate A only in v0")));
     }
-    let ts: Vec<Ty> = args.iter().map(|t| ir_ty(t, line)).collect::<R<_>>()?;
-    for t in &ts {
+    // A shared view payload (`Option<&str>`, RFC-0006) is stored as pointer and length.
+    let payload = |t: &TyExpr| match t {
+        TyExpr::Ref(m, inner) => match view_target(inner, line)? {
+            Some(_) if *m => Err(err(
+                line,
+                format!("`{g}` can hold a shared view in v0, not a `&mut` one"),
+            )),
+            Some((et, k)) => Ok(view_field_ty(false, et, k)),
+            None => ir_ty(t, line),
+        },
+        t => ir_ty(t, line),
+    };
+    let ts: Vec<Ty> = args.iter().map(|t| payload(t)).collect::<R<_>>()?;
+    for t in ts.iter().filter(|t| view_field(t).is_none()) {
         check_member(t, &format!("`{g}` payload"), line)?;
     }
     let name = format!(
@@ -229,29 +242,139 @@ fn class_object(name: &str) -> Ty {
     Ty::Struct(format!("class:{name}"), tys)
 }
 
-/// Candidate A: the IR type of a view stored in a resource field (`&[T]` / `&mut [T]`): element
-/// pointer and length. The names cannot be source names.
-fn view_field_ty(m: bool, et: Ty) -> Ty {
-    Ty::Struct(
-        if m { "&mut[]" } else { "&[]" }.to_string(),
-        vec![ptr_to(et), u32t()],
-    )
+/// What a view shows (RFC-0006): elements, UTF-8 text (`str`) or a NUL-terminated C string
+/// (`CStr`). Text and C-string views are bytes in memory but distinct types (S7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VKind {
+    Elems,
+    Str,
+    CStr,
 }
 
-/// For a stored-view type: (mutable, element type).
-fn view_field(t: &Ty) -> Option<(bool, Ty)> {
-    match t {
-        Ty::Struct(n, fs) if n == "&[]" || n == "&mut[]" => match &fs[0] {
-            Ty::Ptr { pointee, .. } => Some((n == "&mut[]", (**pointee).clone())),
-            _ => None,
-        },
+/// The source spelling of a view type, for messages and stored-view type names.
+fn view_name(m: bool, et: &Ty, k: VKind) -> String {
+    let inner = match k {
+        VKind::Elems => format!("[{}]", ty_name(et)),
+        VKind::Str => "str".into(),
+        VKind::CStr => "CStr".into(),
+    };
+    format!("&{}{inner}", if m { "mut " } else { "" })
+}
+
+/// Candidate A: the IR type of a view stored in a resource field (`&[T]`, `&mut [T]`, `&str`, …)
+/// or an `Option`/`Result` payload: element pointer and length. The names cannot be source names.
+fn view_field_ty(m: bool, et: Ty, k: VKind) -> Ty {
+    let name = match k {
+        VKind::Elems if m => "&mut[]".to_string(),
+        VKind::Elems => "&[]".to_string(),
+        _ => view_name(m, &et, k),
+    };
+    Ty::Struct(name, vec![ptr_to(et), u32t()])
+}
+
+/// For a stored-view type: (mutable, element type, kind).
+fn view_field(t: &Ty) -> Option<(bool, Ty, VKind)> {
+    let Ty::Struct(n, fs) = t else { return None };
+    let (m, k) = match n.as_str() {
+        "&[]" => (false, VKind::Elems),
+        "&mut[]" => (true, VKind::Elems),
+        "&str" => (false, VKind::Str),
+        "&mut str" => (true, VKind::Str),
+        "&CStr" => (false, VKind::CStr),
+        "&mut CStr" => (true, VKind::CStr),
+        _ => return None,
+    };
+    match &fs[0] {
+        Ty::Ptr { pointee, .. } => Some((m, (**pointee).clone(), k)),
         _ => None,
     }
+}
+
+/// The kind of view a `&T` names when `T` is a view type (`[T]`, `str`, `CStr`), with its element type.
+fn view_target(t: &TyExpr, line: usize) -> R<Option<(Ty, VKind)>> {
+    Ok(match t {
+        TyExpr::Slice(et) => Some((ir_ty(et, line)?, VKind::Elems)),
+        TyExpr::Named(n) if n == "str" => Some((u8t(), VKind::Str)),
+        TyExpr::Named(n) if n == "CStr" => Some((u8t(), VKind::CStr)),
+        _ => None,
+    })
 }
 
 /// Whether a resource type holds a view (directly).
 fn holds_view(t: &Ty) -> bool {
     matches!(t, Ty::Struct(_, fs) if fs.iter().any(|f| view_field(f).is_some()))
+}
+
+thread_local! {
+    // Distinct text literals of the module being lowered, in order: `@str.N` (RFC-0006).
+    static TEXTS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The read-only global holding text literal `bs`; identical literals share one.
+fn text_global(bs: &[u8]) -> String {
+    TEXTS.with(|t| {
+        let mut t = t.borrow_mut();
+        let k = t.iter().position(|x| x == bs).unwrap_or_else(|| {
+            t.push(bs.to_vec());
+            t.len() - 1
+        });
+        format!("@str.{k}")
+    })
+}
+
+/// "expected `&str`, found `&[u8]`" with the conversion that S7 allows.
+fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
+    let hint = match (k, fk) {
+        (VKind::Str, VKind::Elems) => "; bytes become text only through `text::from_utf8` (S7)",
+        (VKind::Elems, VKind::Str) => "; use `s.as_bytes()` for the bytes of text",
+        (VKind::Elems, VKind::CStr) => "; use `c.to_bytes()` for the bytes of a C string",
+        (VKind::CStr, _) => "; make a `&CStr` with `CStr::from_bytes_with_nul`",
+        _ => "",
+    };
+    err(
+        line,
+        format!(
+            "expected `{}`, found `{}`{hint}",
+            view_name(false, et, k),
+            view_name(false, ft, fk)
+        ),
+    )
+}
+
+/// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
+const TEXT_BUILTINS: &[&str] = &[
+    "text.from_utf8",
+    "text.from_utf8_unchecked",
+    "CStr.from_bytes_with_nul",
+];
+
+/// `Option<&str>` / `Result<&str, Utf8Error>` / `Result<&CStr, CStrError>`.
+fn text_enum(g: &str, k: VKind, line: usize) -> R<Ty> {
+    let name = if k == VKind::Str { "str" } else { "CStr" };
+    let view = TyExpr::Ref(false, Box::new(TyExpr::Named(name.into())));
+    if g == "Option" {
+        return builtin_enum(g, &[&view], line);
+    }
+    let e = TyExpr::Named(
+        if k == VKind::Str {
+            "Utf8Error"
+        } else {
+            "CStrError"
+        }
+        .into(),
+    );
+    builtin_enum(g, &[&view, &e], line)
+}
+
+/// A must-use result that was dropped (RFC-0005 S4).
+fn text_unused(line: usize, what: &str) -> Diag {
+    Diag::new(
+        "unused_result",
+        line,
+        format!(
+            "the result of {what} must be used (RFC-0005 S4): `match` it, `if let` it or bind it with `let`"
+        ),
+    )
 }
 
 fn resource(name: &str) -> Option<ResInfo> {
@@ -261,6 +384,12 @@ fn resource(name: &str) -> Option<ResInfo> {
 pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
     Ok(match t {
         TyExpr::Unit => Ty::Unit,
+        TyExpr::Named(n) if n == "str" || n == "CStr" => {
+            return Err(err(
+                line,
+                format!("`{n}` is unsized: use it behind a reference, `&{n}`"),
+            ));
+        }
         TyExpr::Named(n) => match crate::parse::ty(n, line) {
             Ok(t) => t,
             Err(_) => match resource(n) {
@@ -334,8 +463,8 @@ enum PTy {
     Val(Ty),
     /// A fixed array, always passed by pointer (no copy).
     Arr(Ty),
-    /// A slice view `[T]`: pointer to the first element plus a u32 length.
-    Slice(Ty),
+    /// A slice view `[T]` (or `&str`, `&CStr`): pointer to the first element plus a u32 length.
+    Slice(Ty, VKind),
     /// A resource, passed by pointer: lent for `let`/`inout`, moved for `sink`.
     Res(Ty),
 }
@@ -360,6 +489,11 @@ struct Sig {
     ret_view: bool,
     /// A `#[must_use]` extern (RFC-0005 S4).
     must_use: bool,
+    /// What the returned view shows (`&str` vs `&[u8]`).
+    ret_kind: VKind,
+    /// RFC-0006 built-ins (`text::from_utf8`): the result is an `Option`/`Result` holding a view
+    /// that borrows from the single reference parameter, like a returned reference.
+    ret_holds: bool,
 }
 
 /// Check a candidate A reference return type and give its IR type (a pointer).
@@ -369,6 +503,10 @@ fn ref_return(f: &FnDecl, params: &[PSig], m: bool, inner: &TyExpr, cand: Candid
         return Err(err(f.line, "candidate B has no reference types"));
     }
     let refs: Vec<&PSig> = params.iter().filter(|p| p.by_ref).collect();
+    if refs.is_empty() && !m && matches!(view_target(inner, f.line)?, Some((_, VKind::Str))) {
+        // `&'static str`: it can only return text literals (see `return_ref`).
+        return Ok(ptr_to(u8t()));
+    }
     let [src] = refs.as_slice() else {
         return Err(err(
             f.line,
@@ -384,9 +522,9 @@ fn ref_return(f: &FnDecl, params: &[PSig], m: bool, inner: &TyExpr, cand: Candid
     if m && src.mode != Mode::Inout {
         return Err(err(f.line, "returning `&mut` needs a `&mut` parameter"));
     }
-    match inner {
-        TyExpr::Slice(et) => Ok(ptr_to(ir_ty(et, f.line)?)),
-        _ => Ok(ptr_to(ir_ty(inner, f.line)?)),
+    match view_target(inner, f.line)? {
+        Some((et, _)) => Ok(ptr_to(et)),
+        None => Ok(ptr_to(ir_ty(inner, f.line)?)),
     }
 }
 
@@ -463,6 +601,9 @@ fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
                 "a view `[T]` is passed as `let` or `inout`, not `sink`",
             ));
         }
+        TyExpr::Named(n) if by_ref && (n == "str" || n == "CStr") => {
+            PTy::Slice(u8t(), view_target(&p.ty, line)?.unwrap().1)
+        }
         TyExpr::Slice(e) => match ir_ty(e, line)? {
             // ponytail: elem.addr on a pointer to an array steps into it, so a view of rows would
             // address elements, not rows; allow `[[T; N]]` once the IR has an unambiguous row step.
@@ -472,7 +613,7 @@ fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
                     "views of arrays of arrays (`[[T; N]]`) are not supported in v0",
                 ));
             }
-            t => PTy::Slice(t),
+            t => PTy::Slice(t, VKind::Elems),
         },
         t @ TyExpr::Array(..) => PTy::Arr(ir_ty(t, line)?),
         t => match ir_ty(t, line)? {
@@ -496,6 +637,7 @@ fn root(e: &Expr) -> Option<&str> {
         | ExprKind::Inout(b)
         | ExprKind::Field(b, _)
         | ExprKind::Deref(b)
+        | ExprKind::Method(b, ..)
         | ExprKind::MutBorrow(b) => root(b),
         _ => None,
     }
@@ -506,8 +648,9 @@ enum Binding {
     Value(String, Ty),
     /// Stack slot holding the value; the bool is whether it may be assigned.
     Slot(String, Ty, bool),
-    /// A slice parameter: element pointer, element type, length value, assignable.
-    Slice(String, Ty, String, bool),
+    /// A view (slice parameter, `let` view): element pointer, element type, length value,
+    /// assignable, kind.
+    Slice(String, Ty, String, bool, VKind),
     /// A resource in memory at `slot`. `owner` is its ownership id when this binding owns it
     /// (it must be moved or dropped exactly once); `None` when it is lent (`let`/`inout` parameter).
     Res {
@@ -580,6 +723,8 @@ struct Fx<'a> {
     ret_ref: Option<(bool, String)>,
     /// Candidate A: this function returns a view (see `Sig::ret_view`).
     ret_view: bool,
+    /// What that view shows.
+    ret_kind: VKind,
     /// Candidate A: for each reference name, the names it borrows from (transitively).
     ref_roots: HashMap<String, Vec<String>>,
     /// Candidate A: whether each reference name in `ref_roots` is a `&mut` borrow.
@@ -608,6 +753,8 @@ struct Fx<'a> {
     in_match: usize,
     /// Depth of `for` bodies being lowered (likewise).
     in_for: usize,
+    /// SSA value -> the source name it was last bound to (diagnostics on the lowered IR).
+    val_names: HashMap<String, String>,
 }
 
 /// An `async fn` being lowered to a state machine. Every local lives in a field of the state
@@ -728,6 +875,16 @@ impl Fx<'_> {
                 .last_mut()
                 .unwrap()
                 .push(name.to_string());
+        }
+        match &b {
+            Binding::Value(v, _) => {
+                self.val_names.insert(v.clone(), name.to_string());
+            }
+            Binding::Slice(p, _, len, ..) => {
+                self.val_names.insert(p.clone(), name.to_string());
+                self.val_names.insert(len.clone(), name.to_string());
+            }
+            _ => {}
         }
         self.scopes.last_mut().unwrap().insert(name.to_string(), b);
     }
@@ -928,6 +1085,34 @@ impl Fx<'_> {
                 self.emit_void(Op::Store(slot.clone(), bv), line);
                 self.finish(Term::Br(end.clone(), vec![]), line, end);
                 (Some(self.emit(Op::Load(slot), line)), Ty::Bool)
+            }
+            ExprKind::Bin(op @ ("==" | "!="), a, b)
+                if self.view_kind(a).is_some() || self.view_kind(b).is_some() =>
+            {
+                let (ka, kb) = (self.view_kind(a), self.view_kind(b));
+                if ka != Some(VKind::Str) || kb != Some(VKind::Str) {
+                    return Err(err(
+                        line,
+                        if ka == Some(VKind::Str) || kb == Some(VKind::Str) {
+                            "`==` compares text only with text: text and bytes are different types (S7); validate bytes with `text::from_utf8`, or compare `s.as_bytes()` element by element"
+                        } else {
+                            "`==` on views compares text (`&str`) only in v0; compare the elements"
+                        },
+                    ));
+                }
+                // Byte-exact (RFC-0006 4.5): no normalization.
+                let (pa, _, la, ..) = self.view(a)?;
+                let (pb, _, lb, ..) = self.view(b)?;
+                let eq = self.emit(
+                    Op::Call("@text.bytes_eq".into(), vec![pa, la, pb, lb]),
+                    line,
+                );
+                let r = if *op == "==" {
+                    eq
+                } else {
+                    self.emit(Op::Not(eq), line)
+                };
+                (Some(r), Ty::Bool)
             }
             ExprKind::Bin(op, a, b) => {
                 // An untyped literal expression on the left takes its type from the right.
@@ -1155,6 +1340,24 @@ impl Fx<'_> {
                     "a byte string can only initialize a binding or be passed as a view",
                 ));
             }
+            ExprKind::Str(_) if self.cand != Candidate::A => {
+                return Err(err(line, "text (RFC-0006) is candidate A only in v0"));
+            }
+            ExprKind::Str(_) => {
+                return Err(err(
+                    line,
+                    "a text literal is a `&str` view: bind it with `let`, pass it, compare it or store it in a `&str` field",
+                ));
+            }
+            ExprKind::Span(..) => {
+                return Err(err(
+                    line,
+                    "a range `a..b` is only an argument of `get` in v0",
+                ));
+            }
+            ExprKind::Call(name, args) if TEXT_BUILTINS.contains(&name.as_str()) => {
+                self.text_builtin(name, args, line)?
+            }
             ExprKind::ArrayRepeat(..) => {
                 return Err(err(
                     line,
@@ -1379,8 +1582,11 @@ impl Fx<'_> {
                             vals.push(p);
                             places.extend(self.arg_root(inner).map(|r| (r.to_string(), inout)));
                         }
-                        PTy::Slice(et) => {
-                            let (p, t, len, m) = self.view(inner)?;
+                        PTy::Slice(et, k) => {
+                            let (p, t, len, m, vk) = self.view(inner)?;
+                            if vk != *k {
+                                return Err(view_mismatch(a.line, et, *k, &t, vk));
+                            }
                             if &t != et {
                                 return Err(err(
                                     a.line,
@@ -1576,15 +1782,19 @@ impl Fx<'_> {
                 )),
             };
         }
+        if let Some(k) = self.view_kind(recv).filter(|k| *k != VKind::Elems) {
+            return self.text_method(recv, k, m, args, line);
+        }
         if let (ExprKind::Var(n), "len", []) = (&recv.kind, m, args)
-            && let Some(Binding::Slice(_, _, len, _)) = self.lookup(n)
+            && let Some(Binding::Slice(_, _, len, ..)) = self.lookup(n)
         {
             return Ok((Some(len), u32t()));
         }
-        if let (ExprKind::Call(..) | ExprKind::Field(..), "len", []) = (&recv.kind, m, args)
+        if let (ExprKind::Call(..) | ExprKind::Field(..) | ExprKind::Method(..), "len", []) =
+            (&recv.kind, m, args)
             && self.is_slice(recv)
         {
-            let (_, _, len, _) = self.view(recv)?;
+            let (_, _, len, ..) = self.view(recv)?;
             return Ok((Some(len), u32t()));
         }
         if let (ExprKind::Var(_) | ExprKind::Index(..), "len", []) = (&recv.kind, m, args)
@@ -1625,6 +1835,165 @@ impl Fx<'_> {
                 Ok((None, Ty::Unit))
             }
             _ => Err(err(line, format!("no method `{m}` on {t:?}"))),
+        }
+    }
+
+    /// Methods of text (`&str`) and C-string (`&CStr`) views (RFC-0006). Text has no bare
+    /// `len()` (L2): every length says what it counts.
+    fn text_method(
+        &mut self,
+        recv: &Expr,
+        k: VKind,
+        m: &str,
+        args: &[Expr],
+        line: usize,
+    ) -> R<(Option<String>, Ty)> {
+        match (k, m, args) {
+            (VKind::Str, "byte_len", []) => {
+                let (_, _, len, ..) = self.view(recv)?;
+                Ok((Some(len), u32t()))
+            }
+            (VKind::Str, "count_scalars", []) => {
+                let (p, _, len, ..) = self.view(recv)?;
+                let n = self.emit(Op::Call("@text.count_scalars".into(), vec![p, len]), line);
+                Ok((Some(n), u32t()))
+            }
+            (VKind::Str, "get", [range]) => {
+                let ExprKind::Span(lo, hi) = &range.kind else {
+                    return Err(err(line, "`get` takes a byte range: `s.get(a..b)`"));
+                };
+                let Some(dst) = self.res_dest.take() else {
+                    return Err(text_unused(line, "`get`"));
+                };
+                let (p, _, len, ..) = self.view(recv)?;
+                let (lo, _) = self.typed(lo, &u32t())?;
+                let (hi, _) = self.typed(hi, &u32t())?;
+                // `Some(&s[lo..hi])` when the range is valid text, else `None`; never traps.
+                let ok = self.emit(
+                    Op::Call(
+                        "@text.range_ok".into(),
+                        vec![p.clone(), len, lo.clone(), hi.clone()],
+                    ),
+                    line,
+                );
+                // The start is computed even when it is out of range, but then never read.
+                let start = self.emit(Op::ElemAddr(p, lo.clone()), line);
+                let n = self.emit(Op::Bin(BinOp::Sub, Some(Overflow::Wrap), hi, lo), line);
+                self.store_holder(&dst, ok, start, n, line);
+                Ok((None, text_enum("Option", VKind::Str, line)?))
+            }
+            (VKind::Str, "len", _) => Err(err(
+                line,
+                "text has no `len()`: say what to count with `byte_len()` or `count_scalars()` (RFC-0006 L2)",
+            )),
+            (VKind::CStr, "len", _) => Err(err(
+                line,
+                "a `&CStr` has no `len()`; use `c.to_bytes().len()`",
+            )),
+            (VKind::Str, "as_bytes", []) | (VKind::CStr, "to_bytes", []) => Err(err(
+                line,
+                format!("`{m}()` gives a view: bind it with `let`, index it or pass it on"),
+            )),
+            _ => Err(err(
+                line,
+                format!("no method `{m}` on `{}`", view_name(false, &u8t(), k)),
+            )),
+        }
+    }
+
+    /// Fill the `Option`/`Result` holding a view at `dst`: variant 0 (`Some`/`Ok`) with the view
+    /// `p`, `len` when `ok`, else variant 1 (its payload is filled by the caller).
+    fn store_holder(&mut self, dst: &str, ok: String, p: String, len: String, line: usize) {
+        let bad = self.emit(Op::Not(ok), line);
+        let tag = self.emit(Op::Zext(u32t(), bad), line);
+        let tp = self.emit(Op::FieldAddr(dst.to_string(), 0), line);
+        self.emit_void(Op::Store(tp, tag), line);
+        let v = self.emit(Op::FieldAddr(dst.to_string(), 1), line);
+        let vp = self.emit(Op::FieldAddr(v.clone(), 0), line);
+        self.emit_void(Op::Store(vp, p), line);
+        let vl = self.emit(Op::FieldAddr(v, 1), line);
+        self.emit_void(Op::Store(vl, len), line);
+    }
+
+    /// RFC-0006 built-ins: `text::from_utf8`, `text::from_utf8_unchecked` (`unsafe`) and
+    /// `CStr::from_bytes_with_nul`. Each takes a byte view and gives a view of the same bytes.
+    fn text_builtin(&mut self, name: &str, args: &[Expr], line: usize) -> R<(Option<String>, Ty)> {
+        let dest = self.res_dest.take();
+        let shown = name.replace('.', "::");
+        let [a] = args else {
+            return Err(err(line, format!("`{shown}` takes one byte view")));
+        };
+        let ps = self.sigs[name].params[0].clone();
+        let inner = self.call_arg(a, &ps)?;
+        let unchecked = name == "text.from_utf8_unchecked";
+        if unchecked && self.unsafe_depth == 0 {
+            return Err(err(
+                line,
+                "`text::from_utf8_unchecked` skips validation and needs `unsafe`; use `text::from_utf8` (S7)",
+            ));
+        }
+        let (p, et, len, _, k) = self.view(inner)?;
+        if k != VKind::Elems || et != u8t() {
+            return Err(view_mismatch(a.line, &u8t(), VKind::Elems, &et, k));
+        }
+        if unchecked {
+            let Some(d) = dest else {
+                return Err(err(
+                    line,
+                    format!("`{shown}` returns a view; bind it with `let` or pass it on"),
+                ));
+            };
+            self.emit_void(Op::Store(d, len), line);
+            return Ok((Some(p), ptr_to(u8t())));
+        }
+        let Some(dst) = dest else {
+            return Err(text_unused(line, &format!("`{shown}`")));
+        };
+        let ty = self.sigs[name].ret.clone();
+        // The error payload of variant 1 (`Err`) starts at slot 2.
+        let ep = self.emit(Op::FieldAddr(dst.clone(), 2), line);
+        if name == "text.from_utf8" {
+            let ok = self.emit(
+                Op::Call("@text.validate".into(), vec![p.clone(), len.clone(), ep]),
+                line,
+            );
+            self.store_holder(&dst, ok, p, len, line);
+        } else {
+            // Exactly one NUL, at the end: the first NUL is at `len - 1`.
+            let nul = self.emit(
+                Op::Call("@text.nul_at".into(), vec![p.clone(), len.clone()]),
+                line,
+            );
+            let one = self.konst(u32t(), 1, line);
+            let end = self.emit(
+                Op::Bin(BinOp::Add, Some(Overflow::Wrap), nul.clone(), one),
+                line,
+            );
+            let ok = self.emit(Op::Cmp(CmpOp::Eq, end, len.clone()), line);
+            // `CStrError::NoNul` (0) when there is no NUL, else `InteriorNul(at)` (1).
+            let some = self.emit(Op::Cmp(CmpOp::Ne, nul.clone(), len.clone()), line);
+            let etag = self.emit(Op::Zext(u32t(), some), line);
+            let tp = self.emit(Op::FieldAddr(ep.clone(), 0), line);
+            self.emit_void(Op::Store(tp, etag), line);
+            let at = self.emit(Op::FieldAddr(ep, 1), line);
+            self.emit_void(Op::Store(at, nul), line);
+            self.store_holder(&dst, ok, p, len, line);
+        }
+        Ok((None, ty))
+    }
+
+    /// The type of an `Option`/`Result` holding a view made by a text built-in, if `e` is one.
+    fn holder_ty(&self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::Call(f, _) => self
+                .sigs
+                .get(f)
+                .filter(|s| s.ret_holds)
+                .map(|s| s.ret.clone()),
+            ExprKind::Method(r, m, _) if m == "get" && self.view_kind(r) == Some(VKind::Str) => {
+                text_enum("Option", VKind::Str, e.line).ok()
+            }
+            _ => None,
         }
     }
 
@@ -1703,14 +2072,48 @@ impl Fx<'_> {
             ExprKind::Var(n) => matches!(self.lookup(n), Some(Binding::Slice(..))),
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_view),
             ExprKind::Field(..) => self.field_type(e).is_some_and(|t| view_field(&t).is_some()),
+            ExprKind::Str(_)
+            | ExprKind::Method(..)
+            | ExprKind::UnsafeBlock(..)
+            | ExprKind::Try(..) => self.view_kind(e).is_some(),
             _ => false,
         }
     }
 
-    /// A view of consecutive elements: element pointer, element type, length, assignable.
-    /// Accepts an array place, a slice parameter, or a projection `a[lo..hi]` of either.
-    fn view(&mut self, e: &Expr) -> R<(String, Ty, String, bool)> {
+    /// The kind of view `e` is, if it is one (without lowering it). Arrays and byte strings are
+    /// not views here: they are bytes, never text.
+    fn view_kind(&self, e: &Expr) -> Option<VKind> {
+        match &e.kind {
+            ExprKind::Str(_) => Some(VKind::Str),
+            ExprKind::Var(n) => match self.lookup(n)? {
+                Binding::Slice(.., k) => Some(k),
+                _ => None,
+            },
+            ExprKind::Deref(x) | ExprKind::Inout(x) | ExprKind::MutBorrow(x) => self.view_kind(x),
+            ExprKind::Range(b, ..) => self.view_kind(b),
+            ExprKind::Field(..) => Some(view_field(&self.field_type(e)?)?.2),
+            ExprKind::Call(f, _) => self.sigs.get(f).filter(|s| s.ret_view).map(|s| s.ret_kind),
+            ExprKind::Method(r, m, a) if a.is_empty() => match (self.view_kind(r)?, m.as_str()) {
+                (VKind::Str, "as_bytes") | (VKind::CStr, "to_bytes") => Some(VKind::Elems),
+                _ => None,
+            },
+            ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.view_kind(x),
+            // `text::from_utf8(b)?` (RFC-0005): the `Ok` payload is a view.
+            ExprKind::Try(x) => Some(view_field(&self.try_ty(x)?)?.2),
+            _ => None,
+        }
+    }
+
+    /// A view of consecutive elements: element pointer, element type, length, assignable, kind.
+    /// Accepts an array place, a view (parameter, binding, field, call result, text literal), or a
+    /// projection `a[lo..hi]` of either.
+    fn view(&mut self, e: &Expr) -> R<(String, Ty, String, bool, VKind)> {
         let line = e.line;
+        if let ExprKind::Inout(x) = &e.kind {
+            // `&v` / `&v[a..b]` as an operand (`&s[0..2] == "ab"`): a shared view.
+            let (p, t, len, _, k) = self.view(x)?;
+            return Ok((p, t, len, false, k));
+        }
         if let ExprKind::Deref(x) = &e.kind {
             let x = self.deref_target(x, line)?;
             return self.view(x);
@@ -1721,29 +2124,80 @@ impl Fx<'_> {
             let zero = self.konst(u32t(), 0, line);
             let first = self.emit(Op::ElemAddr(slot, zero), line);
             let len = self.konst(u32t(), bs.len() as i128, line);
-            return Ok((first, u8t(), len, false));
+            return Ok((first, u8t(), len, false, VKind::Elems));
+        }
+        if let ExprKind::Str(t) = &e.kind {
+            // A text literal: static read-only bytes, one copy per distinct literal.
+            if self.cand != Candidate::A {
+                return Err(err(line, "text (RFC-0006) is candidate A only in v0"));
+            }
+            let g = text_global(t.as_bytes());
+            let p = self.emit(Op::GlobalAddr(g), line);
+            let zero = self.konst(u32t(), 0, line);
+            let first = self.emit(Op::ElemAddr(p, zero), line);
+            let len = self.konst(u32t(), t.len() as i128, line);
+            return Ok((first, u8t(), len, false, VKind::Str));
+        }
+        if let ExprKind::UnsafeBlock(st, x) = &e.kind
+            && st.is_empty()
+        {
+            self.unsafe_depth += 1;
+            let r = self.view(x);
+            self.unsafe_depth -= 1;
+            return r;
+        }
+        if let ExprKind::Try(x) = &e.kind
+            && let Some(t) = self.try_ty(x).filter(|t| view_field(t).is_some())
+        {
+            // `?` copies the `Ok` view into a slot; read its pointer and length back.
+            let (_, et, k) = view_field(&t).unwrap();
+            let slot = self.slot(t.clone(), line);
+            self.res_dest = Some(slot.clone());
+            let r = self.expr(e, None);
+            self.res_dest = None;
+            r?;
+            let a = self.emit(Op::FieldAddr(slot.clone(), 0), line);
+            let p = self.emit(Op::Load(a), line);
+            let b = self.emit(Op::FieldAddr(slot, 1), line);
+            let len = self.emit(Op::Load(b), line);
+            return Ok((p, et, len, false, k));
+        }
+        if let ExprKind::Method(r, m, args) = &e.kind {
+            let (p, et, len, _, k) = self.view(r)?;
+            return match (k, m.as_str(), args.as_slice()) {
+                // Text to bytes is free, and always read-only: safe code never gets `&mut [u8]`
+                // of text (S7).
+                (VKind::Str, "as_bytes", []) => Ok((p, et, len, false, VKind::Elems)),
+                // The bytes before the NUL (a `&CStr` always ends in exactly one).
+                (VKind::CStr, "to_bytes", []) => {
+                    let one = self.konst(u32t(), 1, line);
+                    let n = self.emit(Op::Bin(BinOp::Sub, Some(Overflow::Trap), len, one), line);
+                    Ok((p, et, n, false, VKind::Elems))
+                }
+                _ => Err(err(line, format!("`{m}` does not give a view"))),
+            };
         }
         if let ExprKind::Var(n) = &e.kind
-            && let Some(Binding::Slice(p, t, len, m)) = self.lookup(n)
+            && let Some(Binding::Slice(p, t, len, m, k)) = self.lookup(n)
         {
-            return Ok((p, t, len, m));
+            return Ok((p, t, len, m, k));
         }
         if let ExprKind::Field(..) = &e.kind
             && self.is_slice(e)
         {
             let (fp, t, pm) = self.place(e)?;
-            let (fm, et) = view_field(&t).expect("checked by is_slice");
+            let (fm, et, k) = view_field(&t).expect("checked by is_slice");
             let a = self.emit(Op::FieldAddr(fp.clone(), 0), line);
             let p = self.emit(Op::Load(a), line);
             let b = self.emit(Op::FieldAddr(fp, 1), line);
             let len = self.emit(Op::Load(b), line);
-            return Ok((p, et, len, fm && pm));
+            return Ok((p, et, len, fm && pm, k));
         }
         if let ExprKind::Call(f, _) = &e.kind
             && self.sigs.get(f).is_some_and(|s| s.ret_view)
         {
             // Candidate A: a call returning a view; its length comes back through a slot.
-            let m = self.sigs[f].ret_ref.unwrap();
+            let (m, k) = (self.sigs[f].ret_ref.unwrap(), self.sigs[f].ret_kind);
             let slot = self.slot(u32t(), line);
             self.res_dest = Some(slot.clone());
             let r = self.value(e, None);
@@ -1753,16 +2207,22 @@ impl Fx<'_> {
                 unreachable!()
             };
             let len = self.emit(Op::Load(slot), line);
-            return Ok((p, *pointee, len, m));
+            return Ok((p, *pointee, len, m, k));
         }
         if let ExprKind::Range(base, lo, hi) = &e.kind {
-            let (p, t, len, m) = self.view(base)?;
+            let (p, t, len, m, k) = self.view(base)?;
+            if k == VKind::CStr {
+                return Err(err(
+                    line,
+                    "a `&CStr` is not sliced; slice `c.to_bytes()` instead",
+                ));
+            }
             let (lo, _) = self.typed(lo, &u32t())?;
             let (hi, _) = self.typed(hi, &u32t())?;
             // lo <= hi <= len, as two strict checks: hi < len + 1 and lo < hi + 1.
             let one = self.konst(u32t(), 1, line);
             let len1 = self.emit(
-                Op::Bin(BinOp::Add, Some(Overflow::Trap), len, one.clone()),
+                Op::Bin(BinOp::Add, Some(Overflow::Trap), len.clone(), one.clone()),
                 line,
             );
             self.emit_void(Op::BoundsCheck(hi.clone(), len1), line);
@@ -1771,9 +2231,26 @@ impl Fx<'_> {
                 line,
             );
             self.emit_void(Op::BoundsCheck(lo.clone(), hi1), line);
+            if k == VKind::Str {
+                // RFC-0006 X1: both ends must be on character boundaries, or it traps.
+                let ok = self.emit(
+                    Op::Call(
+                        "@text.range_ok".into(),
+                        vec![p.clone(), len, lo.clone(), hi.clone()],
+                    ),
+                    line,
+                );
+                let (good, bad) = (self.new_label(), self.new_label());
+                self.finish(
+                    Term::CondBr(ok, (good.clone(), vec![]), (bad.clone(), vec![])),
+                    line,
+                    bad,
+                );
+                self.finish(Term::Trap(None), line, good);
+            }
             let start = self.emit(Op::ElemAddr(p, lo.clone()), line);
             let n = self.emit(Op::Bin(BinOp::Sub, Some(Overflow::Trap), hi, lo), line);
-            return Ok((start, t, n, m));
+            return Ok((start, t, n, m, k));
         }
         let (p, t, m) = self.place(e)?;
         let Ty::Array(et, n) = t else {
@@ -1791,7 +2268,7 @@ impl Fx<'_> {
         let zero = self.konst(u32t(), 0, line);
         let first = self.emit(Op::ElemAddr(p, zero), line);
         let len = self.konst(u32t(), n as i128, line);
-        Ok((first, *et, len, m))
+        Ok((first, *et, len, m, VKind::Elems))
     }
 
     /// Candidate C: the innermost class object a place lies in (`t.p` for `t.p.a` or `t.p.xs[i]`).
@@ -1935,6 +2412,11 @@ impl Fx<'_> {
     fn is_ref_init(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Inout(_) | ExprKind::MutBorrow(_) => true,
+            ExprKind::Str(_)
+            | ExprKind::Method(..)
+            | ExprKind::UnsafeBlock(..)
+            | ExprKind::Try(..)
+            | ExprKind::Field(..) => self.view_kind(e).is_some(),
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_ref.is_some()),
             ExprKind::Var(n) => self.ref_params.contains(n),
             _ => false,
@@ -1952,8 +2434,20 @@ impl Fx<'_> {
             }
             ExprKind::Call(f, _) if self.sigs[f].ret_view => {
                 let m = self.sigs[f].ret_ref.unwrap();
-                let (p, et, len, _) = self.view(e)?;
-                return Ok(Binding::Slice(p, et, len, m));
+                let (p, et, len, _, k) = self.view(e)?;
+                return Ok(Binding::Slice(p, et, len, m, k));
+            }
+            ExprKind::Str(_)
+            | ExprKind::Method(..)
+            | ExprKind::UnsafeBlock(..)
+            | ExprKind::Try(..) => {
+                let (p, et, len, m, k) = self.view(e)?;
+                return Ok(Binding::Slice(p, et, len, m, k));
+            }
+            // A stored view copied out of its field (`let t = tok.text;`) is shared.
+            ExprKind::Field(..) => {
+                let (p, et, len, _, k) = self.view(e)?;
+                return Ok(Binding::Slice(p, et, len, false, k));
             }
             ExprKind::Call(f, _) => {
                 let m = self.sigs[f].ret_ref.unwrap();
@@ -1968,14 +2462,14 @@ impl Fx<'_> {
             _ => unreachable!(),
         };
         if matches!(x.kind, ExprKind::Range(..)) || self.is_slice(x) {
-            let (p, et, len, vm) = self.view(x)?;
+            let (p, et, len, vm, k) = self.view(x)?;
             if m && !vm {
                 return Err(err(
                     line,
                     "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
                 ));
             }
-            return Ok(Binding::Slice(p, et, len, m));
+            return Ok(Binding::Slice(p, et, len, m, k));
         }
         let (p, t, pm) = self.place(x)?;
         if m && !pm {
@@ -2006,9 +2500,28 @@ impl Fx<'_> {
     /// Candidate A: lower `return &…` in a function that returns a reference.
     fn return_ref(&mut self, e: &Expr) -> R<String> {
         let (m, src) = self.ret_ref.clone().unwrap();
+        if let ExprKind::Str(_) = &e.kind
+            && self.ret_view
+            && !m
+        {
+            // A text literal is static: it borrows nothing.
+            let (p, et, len, _, k) = self.view(e)?;
+            if k != self.ret_kind {
+                return Err(view_mismatch(e.line, &et, self.ret_kind, &et, k));
+            }
+            self.emit_void(Op::Store("%ret.len".into(), len), e.line);
+            return Ok(p);
+        }
+        if src.is_empty() {
+            return Err(err(
+                e.line,
+                "a function without reference parameters can only return text literals (`&'static str`)",
+            ));
+        }
         let (x, em) = match &e.kind {
             ExprKind::Inout(x) => (x.as_ref(), false),
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
+            ExprKind::Method(..) if self.view_kind(e).is_some() => (e, false),
             ExprKind::Var(n) if *n == src => (e, m),
             _ => {
                 return Err(err(
@@ -2041,7 +2554,10 @@ impl Fx<'_> {
             unreachable!()
         };
         if self.ret_view {
-            let (p, et, len, vm) = self.view(x)?;
+            let (p, et, len, vm, k) = self.view(x)?;
+            if k != self.ret_kind {
+                return Err(view_mismatch(e.line, &et, self.ret_kind, &et, k));
+            }
             if et != *pointee {
                 return Err(err(
                     e.line,
@@ -2112,25 +2628,37 @@ impl Fx<'_> {
                 ExprKind::Inout(x) => (self.arg_root(x), false),
                 ExprKind::MutBorrow(x) => (self.arg_root(x), true),
                 ExprKind::Call(f, args)
-                    if self.sigs.get(f).is_some_and(|s| s.ret_ref.is_some()) =>
+                    if self
+                        .sigs
+                        .get(f)
+                        .is_some_and(|s| s.ret_ref.is_some() || s.ret_holds) =>
                 {
+                    // No reference parameter: a `&'static str` that borrows nothing.
                     let sig = &self.sigs[f];
-                    let k = sig
-                        .params
-                        .iter()
-                        .position(|p| p.by_ref)
-                        .expect("checked by ref_return");
+                    let k = sig.params.iter().position(|p| p.by_ref);
                     (
-                        args.get(k).and_then(|a| self.arg_root(a)),
-                        sig.ret_ref.unwrap(),
+                        k.and_then(|k| args.get(k)).and_then(|a| self.arg_root(a)),
+                        sig.ret_ref.unwrap_or(false),
                     )
+                }
+                // Views of text (RFC-0006): `s.as_bytes()`, `s.get(a..b)`, `unsafe { … }`.
+                ExprKind::Method(r, m, _)
+                    if matches!(m.as_str(), "as_bytes" | "to_bytes" | "get")
+                        && self.view_kind(r).is_some() =>
+                {
+                    (self.arg_root(r), false)
+                }
+                ExprKind::UnsafeBlock(st, _) if st.is_empty() => (self.arg_root(init), false),
+                ExprKind::Try(_) if self.view_kind(init).is_some() => (self.arg_root(init), false),
+                ExprKind::Field(..) if self.view_kind(init).is_some() => {
+                    (self.arg_root(init), false)
                 }
                 ExprKind::Var(n) if self.ref_roots.contains_key(n) => (
                     Some(n.as_str()),
                     self.ref_mut.get(n).copied().unwrap_or(true),
                 ),
                 ExprKind::StructLit(..) => (None, false),
-                _ => continue,
+                _ => (None, false),
             };
             // A resource literal that stores views borrows from all of them.
             let mut bases: Vec<(&str, bool)> = base.map(|b| (b, mutable)).into_iter().collect();
@@ -2165,6 +2693,8 @@ impl Fx<'_> {
                     bases.extend(b);
                 }
             }
+            // A view that borrows nothing (a text literal, a `&'static str`) is still a pointer
+            // SSA value: `check_suspend_live` rejects one that is used after an `await`.
             if bases.is_empty() {
                 continue;
             }
@@ -2286,7 +2816,12 @@ impl Fx<'_> {
         let all = |xs: &[Expr]| xs.iter().map(|x| self.acc_expr(x, name)).max().unwrap_or(0);
         match &e.kind {
             ExprKind::Var(n) => u8::from(n == name),
-            ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => 0,
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_) => 0,
+            ExprKind::Span(a, b) => sub(a).max(sub(b)),
             ExprKind::MutBorrow(x) => {
                 if self.arg_root(x) == Some(name) {
                     2
@@ -2355,10 +2890,18 @@ impl Fx<'_> {
             | ExprKind::Deref(b)
             | ExprKind::MutBorrow(b) => self.arg_root(b),
             ExprKind::Call(f, args) => {
-                let sig = self.sigs.get(f).filter(|s| s.ret_ref.is_some())?;
+                let sig = self
+                    .sigs
+                    .get(f)
+                    .filter(|s| s.ret_ref.is_some() || s.ret_holds)?;
                 let k = sig.params.iter().position(|p| p.by_ref)?;
                 self.arg_root(args.get(k)?)
             }
+            ExprKind::Method(b, m, _) if matches!(m.as_str(), "as_bytes" | "to_bytes" | "get") => {
+                self.arg_root(b)
+            }
+            ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.arg_root(x),
+            ExprKind::Try(x) => self.arg_root(x),
             _ => None,
         }
     }
@@ -2387,9 +2930,22 @@ impl Fx<'_> {
                     Err(err(a.line, "this parameter is `&mut`; pass `&mut x`"))
                 }
                 (ExprKind::Var(n), true, _) if self.ref_params.contains(n) => Ok(a),
+                // A text literal, `s.as_bytes()` or `c.to_bytes()` is already a shared view (RFC-0006).
+                (ExprKind::Str(_) | ExprKind::Method(..) | ExprKind::UnsafeBlock(..), true, m)
+                | (ExprKind::Field(..), true, m @ false)
+                    if matches!(ps.pty, PTy::Slice(..)) && self.view_kind(a).is_some() =>
+                {
+                    if m {
+                        return Err(err(
+                            a.line,
+                            "this parameter is `&mut`, and this view is read-only (text never gives `&mut [u8]`, S7)",
+                        ));
+                    }
+                    Ok(a)
+                }
                 // A call that returns a view passes it straight on (`&mut` only from a `&mut` view).
                 (ExprKind::Call(f, _), true, m)
-                    if matches!(ps.pty, PTy::Slice(_))
+                    if matches!(ps.pty, PTy::Slice(..))
                         && self
                             .sigs
                             .get(f)
@@ -2490,7 +3046,18 @@ impl Fx<'_> {
                 Ok((self.emit(Op::FieldAddr(bp, k as u32), line), ft, m))
             }
             ExprKind::Index(base, idx) if self.is_slice(base) => {
-                let (sp, et, len, m) = self.view(base)?;
+                let (sp, et, len, m, k) = self.view(base)?;
+                if k != VKind::Elems {
+                    return Err(err(
+                        line,
+                        match k {
+                            VKind::Str => {
+                                "text cannot be indexed: a byte is not a character; use `s.as_bytes()[i]` (RFC-0006)"
+                            }
+                            _ => "a `&CStr` cannot be indexed; use `c.to_bytes()[i]`",
+                        },
+                    ));
+                }
                 let (i, _) = self.typed(idx, &u32t())?;
                 if !self.elided(base, idx) {
                     self.emit_void(Op::BoundsCheck(i.clone(), len), line);
@@ -2722,6 +3289,12 @@ impl Fx<'_> {
                 self.move_into(&tmp, scrut, &t)?;
                 (tmp, t, None, None)
             }
+            ExprKind::Method(..) if self.holder_ty(scrut).is_some() => {
+                let t = self.holder_ty(scrut).unwrap();
+                let tmp = self.slot(t.clone(), line);
+                self.move_into(&tmp, scrut, &t)?;
+                (tmp, t, None, None)
+            }
             _ => {
                 return Err(err(
                     line,
@@ -2767,6 +3340,9 @@ impl Fx<'_> {
                 ),
             ));
         }
+        // A value holding a view (RFC-0006: `match text::from_utf8(&b)`): its view bindings
+        // borrow what the value borrows, like reference bindings.
+        let holder = (borrow.is_none() && holds_view(&ty)).then(|| scrut.clone());
         let end = self.new_label();
         let (outer, before) = (self.open_owners(), self.moved.clone());
         let used_before = self.used.clone();
@@ -2775,7 +3351,7 @@ impl Fx<'_> {
         for (pat, body) in arms {
             let fail = self.new_label();
             self.pat_test(&sp, &ty, pat, &fail, line);
-            if let Some(b) = &borrow {
+            if let Some(b) = borrow.as_ref().or(holder.as_ref()) {
                 // Reference bindings borrow the scrutinee for as long as the arm uses them.
                 let mut names = Vec::new();
                 pat_names(pat, &mut names);
@@ -2935,6 +3511,18 @@ impl Fx<'_> {
                 }
             };
             let b = match (by_ref, t) {
+                // A view payload (RFC-0006) binds a shared view, by value or by reference alike.
+                (_, t) if view_field(t).is_some() => {
+                    let (_, et, k) = view_field(t).unwrap();
+                    let a = self.emit(Op::FieldAddr(pp.clone(), 0), line);
+                    let vp = self.emit(Op::Load(a), line);
+                    let b = self.emit(Op::FieldAddr(pp, 1), line);
+                    let len = self.emit(Op::Load(b), line);
+                    self.bind(n, Binding::Slice(vp, et, len, false, k));
+                    self.ref_params.insert(n.clone());
+                    self.scoped_refs.last_mut().unwrap().push(n.clone());
+                    continue;
+                }
                 (Some(m), _) => {
                     let b = self.bind_ref_ptr(pp, t.clone(), m, line);
                     self.bind(n, b);
@@ -3056,6 +3644,14 @@ impl Fx<'_> {
         self.emit_void(Op::Store(tp, tag), line);
         let off = payload_offset(&vs, k);
         for (j, (a, t)) in args.iter().zip(ps).enumerate() {
+            if view_field(t).is_some() && !matches!(a.kind, ExprKind::Str(_)) {
+                // ponytail: only static literals, so no borrow needs tracking; allow `Some(&x[..])`
+                // when the borrow checker follows views stored in enum literals.
+                return Err(err(
+                    a.line,
+                    "v0 builds an `Option`/`Result` holding a view only from a text literal or a text function (`text::from_utf8`, `s.get(a..b)`)",
+                ));
+            }
             let p = self.emit(Op::FieldAddr(dst.to_string(), off + j as u32), line);
             self.init_field(&p, a, t)?;
         }
@@ -3101,14 +3697,15 @@ impl Fx<'_> {
     /// view) into the stored-view field at `dst` of type `t`.
     fn store_view(&mut self, dst: &str, e: &Expr, t: &Ty) -> R<()> {
         let line = e.line;
-        let (fm, fet) = view_field(t).expect("a view field");
+        let (fm, fet, fk) = view_field(t).expect("a view field");
         let (inner, m) = match &e.kind {
             ExprKind::Inout(x) => (x.as_ref(), false),
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
             ExprKind::Var(n) if self.ref_params.contains(n) && self.is_slice(e) => {
-                let m = matches!(self.lookup(n), Some(Binding::Slice(_, _, _, true)));
+                let m = matches!(self.lookup(n), Some(Binding::Slice(_, _, _, true, _)));
                 (e, m)
             }
+            ExprKind::Str(_) | ExprKind::Method(..) if self.view_kind(e).is_some() => (e, false),
             ExprKind::Call(f, _) if self.sigs.get(f).is_some_and(|s| s.ret_view) => {
                 (e, self.sigs[f].ret_ref == Some(true))
             }
@@ -3119,7 +3716,10 @@ impl Fx<'_> {
                 ));
             }
         };
-        let (p, et, len, vm) = self.view(inner)?;
+        let (p, et, len, vm, k) = self.view(inner)?;
+        if k != fk {
+            return Err(view_mismatch(line, &fet, fk, &et, k));
+        }
         if et != fet {
             return Err(err(
                 line,
@@ -3183,6 +3783,16 @@ impl Fx<'_> {
                 Ok(())
             }
             ExprKind::Variant(q, v, args) => self.construct_variant(dst, q, v, args, ty, line),
+            ExprKind::Method(..) if self.holder_ty(e).is_some() => {
+                self.res_dest = Some(dst.to_string());
+                let r = self.expr(e, None);
+                self.res_dest = None;
+                let (_, t) = r?;
+                if &t != ty {
+                    return Err(err(line, format!("expected {ty:?}, found {t:?}")));
+                }
+                Ok(())
+            }
             ExprKind::Deref(x) => {
                 let x = self.deref_target(x, line)?;
                 self.move_into(dst, x, ty)
@@ -3467,8 +4077,12 @@ impl Fx<'_> {
             }
             ExprKind::Inout(x) | ExprKind::MutBorrow(x) => self.index_names(x, out),
             ExprKind::Var(n) => out.push(n.clone()),
-            ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => {}
-            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_) => {}
+            ExprKind::Span(a, b) | ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => {
                 self.use_names(a, out);
                 self.use_names(b, out);
             }
@@ -3644,7 +4258,19 @@ impl Fx<'_> {
                 (t, lo, hi, *incl, None, elide)
             }
             None => {
+                // `for c in s.chars()` (RFC-0006): the view `s`, stepping one scalar at a time.
+                let chars = match &iter.kind {
+                    ExprKind::Method(r, m, a)
+                        if m == "chars"
+                            && a.is_empty()
+                            && self.view_kind(r) == Some(VKind::Str) =>
+                    {
+                        Some(r.as_ref())
+                    }
+                    _ => None,
+                };
                 let (inner, form) = match &iter.kind {
+                    _ if chars.is_some() => (chars.unwrap(), Some(false)),
                     ExprKind::Inout(x) => (x.as_ref(), Some(false)),
                     ExprKind::MutBorrow(x) => (x.as_ref(), Some(true)),
                     _ if self.is_slice(iter) => (iter, None),
@@ -3661,7 +4287,13 @@ impl Fx<'_> {
                         "`for` over a view needs candidate A (references); iterate `0..n` instead",
                     ));
                 }
-                let (p, et, len, vm) = self.view(inner)?;
+                let (p, et, len, vm, k) = self.view(inner)?;
+                if k != VKind::Elems && chars.is_none() {
+                    return Err(err(
+                        line,
+                        "not_iterable: iterate text with `s.chars()` (scalar values) or `s.as_bytes()` (bytes)",
+                    ));
+                }
                 let m = form.unwrap_or(vm);
                 if m && !vm {
                     return Err(err(
@@ -3694,7 +4326,8 @@ impl Fx<'_> {
                     }
                 }
                 let zero = self.konst(u32t(), 0, line);
-                (u32t(), zero, len, false, Some((p, et, m)), None)
+                let view = Some((p, et, m, chars.is_some().then_some(len.clone())));
+                (u32t(), zero, len, false, view, None)
             }
         };
         let ctr = self.slot(t.clone(), line);
@@ -3724,7 +4357,18 @@ impl Fx<'_> {
         // Step first, so `continue` can go straight to the head. The wrapped value after the
         // last `a..=b` step is never used: `go` is false by then.
         let iv = self.emit(Op::Load(ctr.clone()), line);
-        let one = self.konst(t.clone(), 1, line);
+        // `chars()`: the counter is a byte offset and steps over one scalar value.
+        let scalar = match &view {
+            Some((p, _, _, Some(len))) => {
+                let args = vec![p.clone(), len.clone(), iv.clone()];
+                Some(self.emit(Op::Call("@text.decode".into(), args), line))
+            }
+            _ => None,
+        };
+        let one = match &scalar {
+            Some(c) => self.emit(Op::Call("@text.width".into(), vec![c.clone()]), line),
+            None => self.konst(t.clone(), 1, line),
+        };
         let next = self.emit(
             Op::Bin(BinOp::Add, Some(Overflow::Wrap), iv.clone(), one),
             line,
@@ -3743,7 +4387,8 @@ impl Fx<'_> {
         ));
         self.push_scope();
         let b = match view {
-            Some((p, et, m)) => {
+            Some((_, _, _, Some(_))) => Binding::Value(scalar.unwrap(), u32t()),
+            Some((p, et, m, None)) => {
                 if force {
                     self.emit_void(Op::BoundsCheck(iv.clone(), hi), line);
                 }
@@ -4120,11 +4765,23 @@ impl Fx<'_> {
                 init,
                 line,
             } => {
+                // `let t: &str = …` (RFC-0006): the annotation must match the view's kind (S7).
+                let mut view_ty = false;
+                if self.cand == Candidate::A
+                    && let Some(TyExpr::Ref(false, inner)) = ty
+                    && let Some((et, k)) = view_target(inner, *line)?
+                {
+                    let found = self.view_kind(init).unwrap_or(VKind::Elems);
+                    if found != k || !self.is_ref_init(init) {
+                        return Err(view_mismatch(*line, &et, k, &u8t(), found));
+                    }
+                    view_ty = true;
+                }
                 if self.cand == Candidate::A && self.is_ref_init(init) {
                     if *mutable {
                         return Err(err(*line, "bind references with `let`, not `var`"));
                     }
-                    if ty.is_some() {
+                    if ty.is_some() && !view_ty {
                         return Err(err(
                             *line,
                             "leave out the type of a reference binding in v0",
@@ -4209,9 +4866,16 @@ impl Fx<'_> {
                         Some(Binding::Res { ty, .. }) if is_copy(&ty) => Some(ty),
                         _ => None,
                     },
+                    ExprKind::Method(..) => self.holder_ty(init),
                     _ => None,
                 };
                 if let Some(rt) = agg {
+                    if *mutable && holds_view(&rt) && variants_of(&rt).is_some() {
+                        return Err(err(
+                            *line,
+                            "an `Option`/`Result` holding a view is bound with `let` in v0, not `var`",
+                        ));
+                    }
                     if want.as_ref().is_some_and(|w| *w != rt) {
                         return Err(err(
                             *line,
@@ -4343,6 +5007,12 @@ impl Fx<'_> {
                     return Err(err(
                         *line,
                         "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
+                    ));
+                }
+                if holds_view(&t) && variants_of(&t).is_some() {
+                    return Err(err(
+                        *line,
+                        "v0 does not assign over a value holding a view; bind a new one with `let`",
                     ));
                 }
                 if let Some(cname) = class_of(&t) {
@@ -4906,6 +5576,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
     }
     CAND_A.with(|c| c.set(cand == Candidate::A));
+    TEXTS.with(|t| t.borrow_mut().clear());
     // Classes and resources first, so every signature can name them.
     CLASSES.with(|c| c.borrow_mut().clear());
     for it in items {
@@ -5127,9 +5798,9 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         let mut nested = false;
         for (f, t) in fields {
             let t = match t {
-                TyExpr::Ref(m, inner) if cand == Candidate::A => match inner.as_ref() {
-                    TyExpr::Slice(et) => view_field_ty(*m, ir_ty(et, *line)?),
-                    _ => {
+                TyExpr::Ref(m, inner) if cand == Candidate::A => match view_target(inner, *line)? {
+                    Some((et, k)) => view_field_ty(*m, et, k),
+                    None => {
                         return Err(err(
                             *line,
                             format!(
@@ -5238,6 +5909,13 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     .iter()
                     .map(|p| param_sig(p, f.line, cand))
                     .collect::<R<_>>()?;
+                let (ret_view, ret_kind) = match &f.ret {
+                    TyExpr::Ref(_, i) => match view_target(i, f.line)? {
+                        Some((_, k)) => (true, k),
+                        None => (false, VKind::Elems),
+                    },
+                    _ => (false, VKind::Elems),
+                };
                 let (ret, ret_ref) = match &f.ret {
                     TyExpr::Ref(m, inner) => (ref_return(f, &params, *m, inner, cand)?, Some(*m)),
                     t => (ir_ty(t, f.line)?, None),
@@ -5308,6 +5986,8 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         ext: false,
                         ret_ref: None,
                         ret_view: false,
+                        ret_kind: VKind::Elems,
+                        ret_holds: false,
                     };
                     let mut start = vec![val(u32t())];
                     start.extend(params.iter().cloned());
@@ -5331,8 +6011,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         ret,
                         ext: false,
                         ret_ref,
-                        ret_view: matches!(&f.ret, TyExpr::Ref(_, i) if matches!(**i, TyExpr::Slice(_))),
                         must_use: false,
+                        ret_view,
+                        ret_kind,
+                        ret_holds: false,
                     },
                 );
             }
@@ -5389,6 +6071,8 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         ret_ref: None,
                         ret_view: false,
                         must_use: *must_use,
+                        ret_kind: VKind::Elems,
+                        ret_holds: false,
                     },
                 );
             }
@@ -5417,6 +6101,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     name: format!("@{name}"),
                     ty: inner.clone(),
                     init: lit,
+                    bytes: None,
                 });
                 globals.insert(
                     name.clone(),
@@ -5430,6 +6115,38 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
     }
     IN_RC.with(|c| c.set(false));
+    if resource("Utf8Error").is_some() {
+        // RFC-0006 built-ins (the text library is linked): each takes `&[u8]` and gives a view of
+        // it, so for the borrow checker they return a reference borrowed from that parameter.
+        let bytes = || PSig {
+            pty: PTy::Slice(u8t(), VKind::Elems),
+            mode: Mode::Let,
+            by_ref: true,
+        };
+        let sig = |ret, k, view: bool| Sig {
+            params: vec![bytes()],
+            ret,
+            ext: false,
+            ret_ref: view.then_some(false),
+            ret_view: view,
+            ret_kind: k,
+            ret_holds: !view,
+            must_use: false,
+        };
+        let r = |k| text_enum("Result", k, 0);
+        sigs.insert(
+            "text.from_utf8".into(),
+            sig(r(VKind::Str)?, VKind::Str, false),
+        );
+        sigs.insert(
+            "CStr.from_bytes_with_nul".into(),
+            sig(r(VKind::CStr)?, VKind::CStr, false),
+        );
+        sigs.insert(
+            "text.from_utf8_unchecked".into(),
+            sig(ptr_to(u8t()), VKind::Str, true),
+        );
+    }
     // `async fn`s first, so the size of their state is known where `T::state_bytes()` is used.
     let mut fns: Vec<&FnDecl> = items
         .iter()
@@ -5470,6 +6187,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ref_params: Default::default(),
             ret_ref: None,
             ret_view: sig.ret_view,
+            ret_kind: sig.ret_kind,
             ref_roots: HashMap::new(),
             ref_mut: HashMap::new(),
             shadowed_refs: vec![Vec::new()],
@@ -5488,6 +6206,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             }),
             in_match: 0,
             in_for: 0,
+            val_names: HashMap::new(),
         };
         let mut params = Vec::new();
         if fx.task.is_some() {
@@ -5523,11 +6242,11 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     fx.bind(&p.name, Binding::Slot(v.clone(), t.clone(), inout));
                     params.push((v, ptr_to(t.clone())));
                 }
-                PTy::Slice(et) => {
+                PTy::Slice(et, k) => {
                     let len = format!("{v}.len");
                     fx.bind(
                         &p.name,
-                        Binding::Slice(v.clone(), et.clone(), len.clone(), inout),
+                        Binding::Slice(v.clone(), et.clone(), len.clone(), inout, *k),
                     );
                     params.push((v, ptr_to(et.clone())));
                     params.push((len, u32t()));
@@ -5579,6 +6298,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     fx.ret_ref = Some((m, p.name.clone()));
                 }
             }
+        }
+        if let (Some(m), None) = (sig.ret_ref, &fx.ret_ref) {
+            // Returns `&'static str` (no reference parameter): only literals (see `return_ref`).
+            fx.ret_ref = Some((m, String::new()));
         }
         if cand == Candidate::A {
             fx.check_borrows(&f.body)?;
@@ -5633,6 +6356,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ));
             fx.blocks.insert(0, entry);
             fx.blocks.push(trap_block(f.line));
+            check_suspend_live(&fx.blocks, &fx.val_names)?;
             let attrs = ir::Attrs {
                 nonblocking: true,
                 ..f.attrs.clone()
@@ -5656,6 +6380,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 name: format!("@{}.tasks", f.name),
                 ty: Ty::Array(Box::new(state), n),
                 init: ir::Lit::Int(0),
+                bytes: None,
             });
             continue;
         }
@@ -5700,6 +6425,15 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     enums.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, info) in enums {
         m.fns.push(enum_glue(&name, &info));
+    }
+    // Text literals: read-only static bytes, one global per distinct literal (RFC-0006 4.2).
+    for (k, bs) in TEXTS.with(|t| t.take()).into_iter().enumerate() {
+        m.globals.push(ir::Global {
+            name: format!("@str.{k}"),
+            ty: Ty::Array(Box::new(u8t()), bs.len() as u64),
+            init: ir::Lit::Int(0),
+            bytes: Some(bs),
+        });
     }
     Ok(m)
 }
@@ -5825,6 +6559,136 @@ fn task_entry(name: &str, n: u64, states: &[String], line: usize) -> ir::Block {
         ),
         term_line: line,
     }
+}
+
+/// RFC-0003 a2 on the lowered poll function of a task. Its entry switches on the state tag to
+/// the start block or to the block that resumes a suspension. Locals live in the task state,
+/// but an SSA value (a pointer, a view of a text literal) does not: one defined before an
+/// `await` and used after it is undefined when the task resumes. Such a value is defined on
+/// every path when the body runs straight through (the entry goes only to the start block) but
+/// not once the entry may also jump to a resume block. Comparing the two finds exactly the
+/// values a suspension loses, whatever names, copies or shadowing the source used.
+fn check_suspend_live(blocks: &[ir::Block], names: &HashMap<String, String>) -> R<()> {
+    let idx: HashMap<&str, usize> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label.as_str(), i))
+        .collect();
+    let succ = |b: &ir::Block, straight: bool| -> Vec<usize> {
+        let labels: Vec<&str> = match &b.term {
+            Term::Br(l, _) => vec![l],
+            Term::CondBr(_, (a, _), (c, _)) => vec![a, c],
+            Term::Switch(_, (d, _), cases) => {
+                let mut v = vec![d.as_str()];
+                v.extend(cases.iter().map(|(_, (l, _))| l.as_str()));
+                // The entry's default traps; its first case is the start state.
+                if straight && b.label == "entry" {
+                    v.truncate(2);
+                }
+                v
+            }
+            Term::Ret(_) | Term::Trap(_) => vec![],
+        };
+        labels
+            .into_iter()
+            .filter_map(|l| idx.get(l).copied())
+            .collect()
+    };
+    fn defs(b: &ir::Block) -> HashSet<&str> {
+        b.params
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .chain(b.insts.iter().filter_map(|i| i.dest.as_deref()))
+            .collect()
+    }
+    // Values defined on every path into each block (`None`: not reached).
+    let defined_in = |straight: bool| -> Vec<Option<HashSet<&str>>> {
+        let mut ins: Vec<Option<HashSet<&str>>> = vec![None; blocks.len()];
+        ins[0] = Some(HashSet::new());
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, b) in blocks.iter().enumerate() {
+                let Some(mut out) = ins[i].clone() else {
+                    continue;
+                };
+                out.extend(defs(b));
+                for s in succ(b, straight) {
+                    let next = match &ins[s] {
+                        None => out.clone(),
+                        Some(cur) => cur.intersection(&out).copied().collect(),
+                    };
+                    if ins[s].as_ref() != Some(&next) {
+                        ins[s] = Some(next);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        ins
+    };
+    let (straight, full) = (defined_in(true), defined_in(false));
+    for (i, b) in blocks.iter().enumerate() {
+        let Some(fu) = &full[i] else {
+            continue;
+        };
+        // Not reached straight through (code after a `return` or `break`) but reached from a
+        // resume block: every value defined before it counts as defined straight through, so a
+        // use the full graph does not define is one a suspension loses.
+        let st = straight[i].as_ref();
+        let term_uses: Vec<&str> = match &b.term {
+            Term::Br(_, a) => a.iter().map(String::as_str).collect(),
+            Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c.as_str())
+                .chain(a.iter().chain(d).map(String::as_str))
+                .collect(),
+            Term::Switch(c, (_, a), cases) => std::iter::once(c.as_str())
+                .chain(a.iter().map(String::as_str))
+                .chain(
+                    cases
+                        .iter()
+                        .flat_map(|(_, (_, a))| a.iter().map(String::as_str)),
+                )
+                .collect(),
+            Term::Ret(r) => r.iter().map(String::as_str).collect(),
+            Term::Trap(_) => vec![],
+        };
+        let uses = b
+            .insts
+            .iter()
+            .map(|i| (crate::check::operands(&i.op), i.line))
+            .chain(std::iter::once((term_uses, b.term_line)));
+        // A value defined in this block is defined before its uses here (SSA order).
+        let here = defs(b);
+        for (ops, line) in uses {
+            let Some(v) = ops.into_iter().find(|v| {
+                !here.contains(v) && st.is_none_or(|st| st.contains(v)) && !fu.contains(v)
+            }) else {
+                continue;
+            };
+            let what = names
+                .get(v)
+                .map_or("a value".to_string(), |n| format!("`{n}`"));
+            let kind = if names.contains_key(v) {
+                "is a reference or view and is"
+            } else {
+                "is"
+            };
+            let from = blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.dest.as_deref() == Some(v))
+                .map(|i| format!(" (bound on line {})", i.line))
+                .unwrap_or_default();
+            return Err(err(
+                line,
+                format!(
+                    "{what}{from} {kind} still in use after an `await`; a task keeps only plain values and owned resources across `await` (RFC-0003 a2), even a view of a text literal. Bind it again after the `await`, or keep the length or an index instead"
+                ),
+            )
+            .with("rule", "a2_borrow_across_await"));
+        }
+    }
+    Ok(())
 }
 
 /// `T::cancel(slot)`: destroys the task at its current suspension point (RFC-0003 decision 4):

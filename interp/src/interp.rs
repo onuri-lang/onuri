@@ -115,6 +115,8 @@ impl From<Diag> for Fault {
 struct Obj {
     slots: Vec<Option<Val>>,
     freed: bool,
+    /// A `rodata` global: every store into it is an error.
+    readonly: bool,
 }
 
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
@@ -147,6 +149,7 @@ impl Memory {
         self.objs.push(Obj {
             slots: vec![init; n as usize],
             freed: false,
+            readonly: false,
         });
         self.objs.len() - 1
     }
@@ -182,6 +185,15 @@ impl Memory {
         }
     }
 
+    /// `resolve` for a write: read-only data (`rodata`) cannot be written.
+    fn resolve_mut(&self, p: &Val, off: u64) -> Result<(usize, usize), String> {
+        let (o, i) = self.resolve(p, off)?;
+        if self.objs[o].readonly {
+            return Err("write to read-only data (rodata)".into());
+        }
+        Ok((o, i))
+    }
+
     /// Read the slot `off` places after `p`.
     pub fn read(&self, p: &Val, off: u64) -> Result<Val, String> {
         let (o, i) = self.resolve(p, off)?;
@@ -209,14 +221,14 @@ impl Memory {
     /// slot stays uninitialized (the inactive payload slots of an enum value, RFC-0004).
     fn copy_slot(&mut self, dst: &Val, src: &Val, off: u64) -> Result<(), String> {
         let (so, si) = self.resolve(src, off)?;
-        let (d, di) = self.resolve(dst, off)?;
+        let (d, di) = self.resolve_mut(dst, off)?;
         self.objs[d].slots[di] = self.objs[so].slots[si].clone();
         Ok(())
     }
 
     /// Write the slot `off` places after `p`.
     pub fn write(&mut self, p: &Val, off: u64, v: Val) -> Result<(), String> {
-        let (o, i) = self.resolve(p, off)?;
+        let (o, i) = self.resolve_mut(p, off)?;
         self.objs[o].slots[i] = Some(v);
         Ok(())
     }
@@ -335,6 +347,20 @@ impl<'m, H: Host> Machine<'m, H> {
             critical: 0,
         };
         for g in &module.globals {
+            if let Some(bs) = &g.bytes {
+                let idx = m.mem.alloc(bs.len() as u64, None);
+                let o = &mut m.mem.objs[idx];
+                for (slot, b) in o.slots.iter_mut().zip(bs) {
+                    *slot = Some(Val::Int {
+                        v: *b as u64,
+                        signed: false,
+                        bits: 8,
+                    });
+                }
+                o.readonly = true;
+                m.globals.insert(g.name.clone(), idx);
+                continue;
+            }
             // An array global starts with every element set to the literal.
             let mut elem = &g.ty;
             while let Ty::Array(e, _) = elem {

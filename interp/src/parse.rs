@@ -125,6 +125,46 @@ fn value(s: &str, line: usize) -> R<String> {
     }
 }
 
+/// `b"…"` in IR text: printable ASCII other than `" \\ ; [ ]` as is (so comments and array types
+/// still parse), any byte as `\\xNN`.
+fn byte_string(s: &str, line: usize) -> R<Vec<u8>> {
+    let bad = || {
+        err(
+            line,
+            format!(
+                "expected a byte string like `b\"ab\\x00\"`, got `{}`",
+                s.trim()
+            ),
+        )
+    };
+    let body = s
+        .trim()
+        .strip_prefix("b\"")
+        .and_then(|b| b.strip_suffix('"'))
+        .ok_or_else(bad)?;
+    let mut out = Vec::new();
+    let mut it = body.bytes();
+    while let Some(c) = it.next() {
+        match c {
+            b'\\' => {
+                let (Some(b'x'), Some(h), Some(l)) = (it.next(), it.next(), it.next()) else {
+                    return Err(bad());
+                };
+                let hex = [h, l];
+                let v = std::str::from_utf8(&hex)
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or_else(bad)?;
+                out.push(v);
+            }
+            b'"' | b';' | b'[' | b']' => return Err(bad()),
+            0x20..=0x7E => out.push(c),
+            _ => return Err(bad()),
+        }
+    }
+    Ok(out)
+}
+
 fn global_name(s: &str, line: usize) -> R<String> {
     let s = s.trim();
     if s.starts_with('@') && s.len() > 1 {
@@ -563,6 +603,20 @@ pub fn parse(src: &str) -> R<Module> {
                 name: global_name(name, line)?,
                 ty: ty(t, line)?,
                 init: lit(init, line)?,
+                bytes: None,
+            });
+        } else if let Some(rest) = s.strip_prefix("rodata ") {
+            let (lhs, init) = rest
+                .split_once('=')
+                .ok_or_else(|| err(line, "rodata needs `= b\"…\"`"))?;
+            let (name, t) = lhs
+                .split_once(':')
+                .ok_or_else(|| err(line, "rodata needs `@g: [u8; N]`"))?;
+            m.globals.push(Global {
+                name: global_name(name, line)?,
+                ty: ty(t, line)?,
+                init: Lit::Int(0),
+                bytes: Some(byte_string(init, line)?),
             });
         } else if let Some(rest) = s.strip_prefix("fn ") {
             let rest = rest

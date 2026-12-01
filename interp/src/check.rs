@@ -160,6 +160,12 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         let main = reachable(m, m.fns.iter().filter(|f| f.attrs.entry));
         let mut touched: HashMap<&str, (bool, bool)> = HashMap::new();
         let mut plain: Vec<(&str, &Func, usize)> = Vec::new();
+        let rodata: HashSet<&str> = m
+            .globals
+            .iter()
+            .filter(|g| g.bytes.is_some())
+            .map(|g| g.name.as_str())
+            .collect();
         for f in &m.fns {
             let (in_irq, in_main) = (
                 irq.contains(f.name.as_str()),
@@ -179,6 +185,11 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                 let (Op::GlobalAddr(g), Some(p)) = (&i.op, &i.dest) else {
                     continue;
                 };
+                // Read-only literal data (`rodata`) cannot be written, so sharing it is no race.
+                // The frontend dedups identical literals, so both contexts often name one `@str.N`.
+                if rodata.contains(g.as_str()) {
+                    continue;
+                }
                 let e = touched.entry(g).or_default();
                 e.0 |= in_irq;
                 e.1 |= in_main;
@@ -343,7 +354,7 @@ fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
 }
 
 /// The values an instruction reads.
-fn operands(op: &Op) -> Vec<&str> {
+pub(crate) fn operands(op: &Op) -> Vec<&str> {
     match op {
         Op::Bin(_, _, a, b)
         | Op::Cmp(_, a, b)
@@ -448,6 +459,66 @@ fn stack_bound<'a>(
     Ok(b)
 }
 
+/// A store, `copy.bytes` destination or atomic through a pointer derived from `global.addr` of a
+/// `rodata` global: by `elem.addr` / `field.addr`, or as a block argument (the block parameter
+/// then counts as read-only, even if another predecessor passes a writable pointer). This is the
+/// guard for read-only data: no backend faults on such a store (mps2-an385 flash at address 0 is
+/// writable SSRAM).
+// ponytail: follows pointers within a function, not through calls, returns or memory (a pointer
+// stored and loaded back); the frontend never passes a literal's address on in a writable form
+// (v0 has no safe producer of `&mut str`), and the interpreter rejects such a store at run time.
+fn rodata_stores(m: &Module, f: &Func, errs: &mut Vec<Diag>) {
+    let mut ro: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+    loop {
+        let n = ro.len();
+        for i in insts() {
+            let derived = match &i.op {
+                Op::GlobalAddr(g) => m.globals.iter().any(|x| &x.name == g && x.bytes.is_some()),
+                Op::ElemAddr(p, _) | Op::FieldAddr(p, _) => ro.contains(p.as_str()),
+                _ => false,
+            };
+            if derived && let Some(d) = &i.dest {
+                ro.insert(d);
+            }
+        }
+        for bl in &f.blocks {
+            let edges: Vec<(&String, &Vec<String>)> = match &bl.term {
+                Term::Br(l, a) => vec![(l, a)],
+                Term::CondBr(_, (l, a), (k, b)) => vec![(l, a), (k, b)],
+                Term::Switch(_, (l, a), cases) => std::iter::once((l, a))
+                    .chain(cases.iter().map(|(_, (k, b))| (k, b)))
+                    .collect(),
+                Term::Ret(_) | Term::Trap(_) => Vec::new(),
+            };
+            for (l, args) in edges {
+                let Some(t) = f.blocks.iter().find(|x| &x.label == l) else {
+                    continue;
+                };
+                for ((p, _), a) in t.params.iter().zip(args) {
+                    if ro.contains(a.as_str()) {
+                        ro.insert(p);
+                    }
+                }
+            }
+        }
+        if ro.len() == n {
+            break;
+        }
+    }
+    for i in insts() {
+        if let Op::Store(p, _)
+        | Op::VolatileStore(p, _)
+        | Op::AtomicStore(p, _)
+        | Op::AtomicAdd { ptr: p, .. }
+        | Op::CopyBytes(p, _, _) = &i.op
+            && ro.contains(p.as_str())
+        {
+            errs.push(verify_err(f, i.line, "write to read-only data (rodata)"));
+        }
+    }
+}
+
 fn verify_err(f: &Func, line: usize, msg: impl Into<String>) -> Diag {
     Diag::new("verify", line, msg).with("fn", f.name.clone())
 }
@@ -457,6 +528,19 @@ fn verify_err(f: &Func, line: usize, msg: impl Into<String>) -> Diag {
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
     let mut errs = Vec::new();
     for g in &m.globals {
+        let u8t = Ty::Int {
+            signed: false,
+            bits: 8,
+        };
+        if let Some(bs) = &g.bytes
+            && g.ty != Ty::Array(Box::new(u8t), bs.len() as u64)
+        {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("rodata {}: the type must be [u8; {}]", g.name, bs.len()),
+            ));
+        }
         if !g.ty.sized() {
             errs.push(Diag::new(
                 "verify",
@@ -466,6 +550,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         }
     }
     for f in &m.fns {
+        rodata_stores(m, f, &mut errs);
         verify_ssa(f, &mut errs);
         let ty = value_types(m, f);
         let mut names: Vec<&&str> = ty.keys().collect();
@@ -888,7 +973,17 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
             (Ty::Struct(_, fs), s) => ptr(fs.get(*k as usize)?, s),
             _ => return None,
         },
-        Op::GlobalAddr(g) => ptr(&m.globals.iter().find(|x| &x.name == g)?.ty, Space::Global),
+        Op::GlobalAddr(g) => {
+            // `rodata` (text literals) is viewed like any other memory, through `private`
+            // pointers: a `&str` may point at a literal or at a validated stack buffer.
+            let g = m.globals.iter().find(|x| &x.name == g)?;
+            let space = if g.bytes.is_some() {
+                Space::Private
+            } else {
+                Space::Global
+            };
+            ptr(&g.ty, space)
+        }
         Op::StackAlloc(t) | Op::HeapAlloc(t) => ptr(t, Space::Private),
         Op::GpuSharedAlloc(t) => ptr(t, Space::Shared),
         Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) | Op::AtomicAdd { ptr: p, .. } => {

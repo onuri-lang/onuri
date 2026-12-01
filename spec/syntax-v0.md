@@ -17,6 +17,7 @@ One shared grammar. The three RFC-0001 candidates differ **only** in the ownersh
 - `true`, `false`.
 
 - Byte-string literals: `b"GET "` (type `[u8; N]`). Escapes: `\r \n \t \\ \" \xNN` (two hex digits). Other characters are their UTF-8 bytes from the source. `//` inside a byte string is not a comment.
+- Text literals: `"한글 ok\n"` (type `&str`, section 5). `//` inside one is not a comment.
 
 Keywords: `fn extern global let var if else while loop for break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match async await`. `in` is special only after the `for` variable.
 
@@ -72,6 +73,7 @@ enum Shape { Dot, Circle(u32), Rect(u32, u32) }   // tagged union (RFC-0004)
 | `Volatile<T>` | device register | `ptr<volatile T, private>` |
 | `*T`, `*shared T`, `*global T` | raw pointer with address space (default `private`), `unsafe` only | `ptr<T, space>` |
 | `Box<T>` | heap allocation (needs no `no_heap`; not in the v0 frontend yet) | `heap.alloc` / `heap.free` |
+| `&str`, `&CStr` | text view, C-string view (RFC-0006; candidate A) | `ptr<u8>` + `u32` length |
 
 Candidate-specific types are in section 6. Generic user types are not in v0; `Atomic`, `Volatile`, `Box`, `Option`, `Result`, `Rc`, `Arc`, `Weak` are built-ins. `Some`/`None`/`Ok`/`Err` take their type from context (a `let` type, parameter, field or return type): `let x: Option<u32> = None;`, not `let x = None;`.
 
@@ -131,11 +133,37 @@ Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x a
 - A `global`'s initializer is one literal of its type. An array global takes `[literal; N]` (`global var buf: [u8; 8] = [0u8; 8];`) and is used element by element (`buf[i]`), never as a whole value.
 - A slice needs both ends: `a[i..n]`.
 - A `var` needs an initializer.
-- `for` (RFC-0009) iterates a closed list: integer ranges `a..b` and `a..=b` (both ends the same type; the end is evaluated once; `a..=b` stops at the type's upper limit without overflowing), and, in candidate A, views: `&arr`, `&mut arr`, `&arr[a..b]`, `&mut arr[a..b]` and `&[T]`/`&mut [T]` names. Scalar elements of `&` views are bound by copy, struct and resource elements as a borrowed `&T` (never moved out); elements of `&mut` views bind `&mut T` (`*x += 1`, `p.f = v`) for one iteration. The variable is a name or `_`, a fresh `let` each iteration. `Vec`, `Map` and text (`chars()`, `as_bytes()`) join the list when RFC-0006/0007 are implemented; anything else is a `not_iterable` error (use `while`).
+- `for` (RFC-0009) iterates a closed list: integer ranges `a..b` and `a..=b` (both ends the same type; the end is evaluated once; `a..=b` stops at the type's upper limit without overflowing), and, in candidate A, views: `&arr`, `&mut arr`, `&arr[a..b]`, `&mut arr[a..b]` and `&[T]`/`&mut [T]` names. Scalar elements of `&` views are bound by copy, struct and resource elements as a borrowed `&T` (never moved out); elements of `&mut` views bind `&mut T` (`*x += 1`, `p.f = v`) for one iteration. The variable is a name or `_`, a fresh `let` each iteration. Text joins as `s.as_bytes()` (bytes) and `s.chars()` (RFC-0006: one Unicode scalar value per iteration, as a `u32` until `char` exists; scalars, not graphemes); a bare `&str` is not iterable. `Vec` and `Map` join with RFC-0007; anything else is a `not_iterable` error (use `while`).
 - A `for` over a view holds its borrow for the whole loop: the body may not change the iterated value (or use it at all, for `&mut`). `for i in 0..v.len()` holds no borrow.
 - Compound assignment `p op= e` is a statement: the place `p` (its index expressions) is evaluated once, then read, then `e` runs; overflow and zero division behave exactly as `op`. It is rejected on `Atomic` and `Volatile` (use their methods), and on a `global var` shared with an interrupt handler it is a read and a write (E8).
 
 **Not in the v0 frontend** (write the long form instead): `const` items (use a literal or a `global`), array list literals such as `[1, 2, 3]` (use `[0u32; N]` and assign elements), byte literals such as `b'G'`, tuples, `match`/`if` as expressions, literal and struct patterns, `Box`, `Rc`, function pointers, `#![panic(..)]`, `#[layout(..)]`, `#[handler(event(..))]`, `f16`/`bf16`, byte-order types (`be_u16` …). Functions that may report "nothing" or a failure return `Option<T>` or `Result<T, E>`.
+
+
+### Text (RFC-0006, candidate A only)
+
+Bytes and text are different types (S7). `&str` is a view of UTF-8 text (pointer and byte length, like `&[u8]`); `&CStr` is a view of bytes that end in exactly one NUL.
+
+```
+let s = "let 한글 = 1;";             // &'static str: read-only static data, one copy per distinct literal
+fn word(s: &str, a: u32, b: u32) -> &str { return &s[a..b]; }   // byte offsets; traps off a character boundary
+s.byte_len(); s.count_scalars();     // no bare `len()` on text (L2)
+s.as_bytes()                         // &[u8], read-only; text has no `s[i]`
+match s.get(0..3) { Some(t) => { … } None => { … } }    // checked slice: Option<&str>
+if s == "fn" { … }                   // byte-exact; `==` between text and bytes is a type error
+match text::from_utf8(&buf) { Ok(t) => { … } Err(e) => { e.valid_up_to; e.error_len; } }
+let t = unsafe { text::from_utf8_unchecked(&buf) };
+text::utf16_to_utf8(&u16s, &mut bytes)    // Result<u32, TranscodeError>, no_heap
+text::utf8_to_utf16(s, &mut u16s)         // Result<u32, TranscodeError>
+text::from_mutf8(&jni, &mut bytes)        // Modified UTF-8 → UTF-8, Result<u32, TranscodeError>
+match CStr::from_bytes_with_nul(&b) { Ok(c) => { c.to_bytes(); } Err(e) => { … } }  // CStrError::{NoNul, InteriorNul(u32)}
+```
+
+- Literals: escapes `\n \r \t \\ \" \0`, `\u{…}` (a scalar value: no surrogates, at most `10FFFF`) and `\xNN` up to `\x7F`. Source is UTF-8, so a literal is always valid text.
+- `&str` and `&CStr` work as parameters, `let` bindings (`let t: &str = …` must get text), return values (elision as for `&[u8]`; a function with no reference parameter may return text literals only), resource fields and shared `Option`/`Result` payloads. Pass a text literal, `s.as_bytes()` or a stored view `tok.text` without `&`.
+- The only safe way from bytes to text is `text::from_utf8`. `&mut str` gives no `&mut [u8]`. `Utf8Error`, `TranscodeError` (`kind: TranscodeErrorKind::{Invalid, DstFull}`, `at`: input offset) and `CStrError` are library types; a program that uses text cannot define these names or `text`. v0 has no safe way to produce a `&mut str` yet.
+- An `Option`/`Result` holding a view comes from `text::from_utf8`, `CStr::from_bytes_with_nul`, `s.get(a..b)` or `Some("literal")`. It borrows what its view borrows. It is bound with `let` (not `var`), matched, or passed. It cannot be returned, stored in a field or assigned over in v0. Calling one of these and dropping the result is an error (RFC-0005 S4); `let t = text::from_utf8(&b)?;` binds the view.
+- The text functions are v0 source (`interp/src/front/text.onu`), linked into a program that uses text. `for c in s.chars()` gives scalar values as `u32` (section 5); the `char` type and `decode_at` are not in v0 yet. `String` and formatting wait for RFC-0007.
 
 **Async (RFC-0003 candidate a2; candidate A only; the stage-1 slice that server L2 needs):**
 
@@ -143,7 +171,7 @@ Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x a
 - Task operations, written like a path: `f::start(slot, args…)` (`f` must be an `async fn` of the file; any other `x::y` is an enum path) moves the arguments into an empty slot (a slot that holds a task traps: it would leak that task); `f::poll(slot, w: Waker) -> bool` runs the task until an `await` that is not ready (`false`) or to its end (`true`; the task has dropped what it held and the slot is empty); `f::cancel(slot)` destroys the task where it stopped: the owned values live there are dropped once, latest first, and the slot is empty (decision 4); `f::state_bytes() -> u32` is the size of one slot. Polling or cancelling an empty slot, or a slot outside the pool, traps. While a task is being polled or cancelled its slot is marked running, so a `poll`, `cancel` or `start` of that slot from inside the poll (the task itself, a leaf future, a destructor) or from a destructor run by the cancel traps too.
 - `Waker` is a built-in plain struct `{ slot: u32, gen: u32 }` (decision 8; the function-pointer part is the task type, implicit while a program has one pool per task type). The executor (ready queue, generations, bounded steps, wakers, timers) is program code: see litmus/server/l2-async.a.onu.
 - `await f(args)` is a statement: `let x = await f(…);` or `await f(…);`. `f` is a leaf future: a plain `fn f(w: Waker, …) -> Option<T>` with plain-value parameters and a scalar `T`. It gives `None` until it is ready, after arranging for `w` to be woken, then `Some(v)`. The arguments are evaluated once; each poll calls `f` again. Awaiting another `async fn` is not in this slice.
-- a2 rule: a reference that is still used after an `await` is an error (a task never borrows its own state across a suspension; keep bytes in a pool slot and pass its index). `await` is not allowed inside a `match` arm, a `for` body, `critical` or `unsafe`.
+- a2 rule: a reference that is still used after an `await` is an error (a task never borrows its own state across a suspension; keep bytes in a pool slot and pass its index). This includes views that borrow nothing, such as a text literal `let s = "…";` (RFC-0006): a view is a pointer, and a task keeps only plain values and owned resources across `await`. Bind the literal again after the `await` (shadowing the name is fine; the check follows the value, not the name), or keep its length. `await` is not allowed inside a `match` arm, a `for` body, `critical` or `unsafe`.
 - Under `cap(gpu)`, an `async fn`, a `Waker` parameter and a task operation are capability errors (decision 12).
 - Lowering: every local of an `async fn` is a field of its state struct `f.state` (field 0 is the state tag: 0 empty, 1 not started, k + 1 suspended at the k-th `await`). `@f.poll` and `@f.cancel` switch on the tag; they carry `cap(nonblocking)` (decision 13).
 
@@ -209,6 +237,6 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 
 ## 8. Not in v0
 
-Generics beyond the built-ins above, traits, closures, more than one file, text strings. The pilot tasks are chosen to fit inside v0.
+Generics beyond the built-ins above, traits, closures, more than one file, owned text (`String`, RFC-0007). The pilot tasks are chosen to fit inside v0.
 
-**Deferred from stage 0:** server constraints S7 (text vs bytes) and S8 (typed query/markup boundaries) need a text type and are tested after v0. Server L1 in stage 0 parses bytes and reports responses through `@net_emit`.
+**Deferred from stage 0:** S8 (typed query/markup boundaries) needs its own RFC. S7 (text vs bytes) is in the v0 frontend through RFC-0006 (section 5). Server L1 in stage 0 parses bytes and reports responses through `@net_emit`.

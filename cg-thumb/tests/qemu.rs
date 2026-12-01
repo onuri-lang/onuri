@@ -843,6 +843,32 @@ fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1; } 
     return hits * 1000 + (k as u32);
 }",
     );
+    // RFC-0006 text: literals read from flash, validation, slicing on boundaries, equality,
+    // and the UTF-16 boundary API; `src_text_trap` slices off a character boundary.
+    onu(
+        "src_text",
+        r#"fn kw(s: &str) -> u32 { if s == "fn" { return 1; } if s == "한글" { return 2; } return 0; }
+#[entry] fn main() -> u32 {
+    let s = "fn 한글 \u{1112}\u{1161}\u{11AB}";
+    var r = kw(&s[0..2]) * 1000000 + kw(&s[3..9]) * 100000 + s.byte_len() * 100 + s.count_scalars();
+    var u = [0u16; 3];
+    u[0] = 0xD55Cu16; u[1] = 0xD83Du16; u[2] = 0xDE00u16;
+    var b = [0u8; 9];
+    match text::utf16_to_utf8(&u, &mut b) {
+        Ok(n) => { match text::from_utf8(&b[0..n]) {
+            Ok(t) => { if t == "한😀" { r = r + 10000000; } }
+            Err(_) => { } } }
+        Err(_) => { }
+    }
+    match s.get(4..5) { Some(_) => { r = r + 1; } None => { } }
+    for c in "a😀".chars() { r = r + (c & 0xFF); }
+    return r;
+}"#,
+    );
+    onu(
+        "src_text_trap",
+        r#"#[entry] fn main() -> u32 { let s = "한글"; let t = &s[0..4]; return t.byte_len(); }"#,
+    );
     onu(
         "src_short_circuit",
         "#[entry] fn main() -> u32 {
@@ -1829,6 +1855,47 @@ fn programs_cover_the_suite_and_build() {
         }
     }
     assert!(traps >= 10, "the suite must exercise traps ({traps})");
+}
+
+#[test]
+fn text_literals_stay_in_flash() {
+    // RFC-0006 4.2 (embedded condition): literals are read-only data in flash, never copied to
+    // RAM, and identical literals are stored once.
+    let prog = |lit: &str| {
+        format!(
+            r#"fn n(s: &str) -> u32 {{ return s.byte_len(); }}
+#[entry] fn main() -> u32 {{ return n("{lit}") + n("{lit}") + n("ok"); }}"#
+        )
+    };
+    let long = "한글".repeat(40);
+    let img = |src: &str| lower(&module_of(src), &opts()).unwrap();
+    let (short, big) = (img(&prog("x")), img(&prog(&long)));
+    assert_eq!(
+        short.ram_bytes, big.ram_bytes,
+        "a longer literal needs no more RAM"
+    );
+    let at = big.symbol("@str.0").unwrap();
+    assert!(
+        at < cg_thumb::lower::RAM_BASE,
+        "literal at {at:#x} is not in flash"
+    );
+    assert!(
+        big.symbol("@str.2").is_none(),
+        "identical literals are merged"
+    );
+    let bytes = long.as_bytes();
+    assert_eq!(
+        big.elf.windows(bytes.len()).filter(|w| *w == bytes).count(),
+        1,
+        "the literal is in the image once"
+    );
+    // Reading the literals from flash gives the interpreter's result.
+    let m = module_of(&prog(&long));
+    assert_eq!(sim(&big.elf, false).unwrap(), expected(&m, None));
+}
+
+fn module_of(src: &str) -> Module {
+    compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()))
 }
 
 #[test]

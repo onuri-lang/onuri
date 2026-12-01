@@ -603,6 +603,11 @@ impl<'m> Cg<'m> {
             }
             let in_struct = matches!(el, Ty::Struct(..));
             let mut bytes = Vec::new();
+            // rodata sits in the writable data segment; the IR verifier rejects stores into it.
+            if let Some(bs) = &g.bytes {
+                elems.clear();
+                bytes.clone_from(bs);
+            }
             for e in elems {
                 // `0` also makes a `bool` field of a struct false, as in the interpreter.
                 let zero_bool = *e == Ty::Bool && g.init == Lit::Int(0) && in_struct;
@@ -1746,10 +1751,21 @@ impl<'m> Cg<'m> {
                     .globals
                     .get(g)
                     .ok_or_else(|| format!("unknown global {g}"))?;
+                // `rodata` (text literals) is reached through `private` pointers, like a stack
+                // buffer: a `&str` field holds either (spec/ir-v0.md section 2, `rodata`).
+                let rodata = self
+                    .m
+                    .globals
+                    .iter()
+                    .any(|x| &x.name == g && x.bytes.is_some());
                 Ty::Ptr {
                     volatile: false,
                     pointee: Box::new(t.clone()),
-                    space: onuri_interp::ir::Space::Global,
+                    space: if rodata {
+                        onuri_interp::ir::Space::Private
+                    } else {
+                        onuri_interp::ir::Space::Global
+                    },
                 }
             }
             Op::StackAlloc(t) => Ty::Ptr {

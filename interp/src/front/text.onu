@@ -1,0 +1,317 @@
+#![cap(no_heap)]
+// RFC-0006 text library, written in v0 source (candidate A). The frontend links it into every
+// program that uses text and renames each `fn f` here to `text.f`, so user code calls
+// `text::utf16_to_utf8(…)`. Literals, views, slicing, `from_utf8`, `get`, `==` and `CStr` are
+// frontend built-ins that call the helpers below; everything here is `no_heap` (section 4.9).
+
+struct Utf8Error { valid_up_to: u32, error_len: u8 }
+enum TranscodeErrorKind { Invalid, DstFull }
+struct TranscodeError { kind: TranscodeErrorKind, at: u32 }
+enum CStrError { NoNul, InteriorNul(u32) }
+
+// Well-formed UTF-8 (Unicode Table 3-7, as the WHATWG decoder). On failure fills `e` like Rust's
+// `Utf8Error`: `error_len` is the length of the bad sequence, 0 when the input ends inside one.
+fn validate(b: &[u8], e: &mut Utf8Error) -> bool {
+    let n = b.len();
+    var i = 0u32;
+    while i < n {
+        let c = b[i];
+        if c < 0x80 {
+            i = i + 1;
+            continue;
+        }
+        var w = 0u32;
+        var lo = 0x80u8;
+        var hi = 0xBFu8;
+        if c >= 0xC2 && c <= 0xDF {
+            w = 2;
+        } else if c == 0xE0 {
+            w = 3;
+            lo = 0xA0;
+        } else if c == 0xED {
+            w = 3;
+            hi = 0x9F;
+        } else if c >= 0xE1 && c <= 0xEF {
+            w = 3;
+        } else if c == 0xF0 {
+            w = 4;
+            lo = 0x90;
+        } else if c == 0xF4 {
+            w = 4;
+            hi = 0x8F;
+        } else if c >= 0xF1 && c <= 0xF3 {
+            w = 4;
+        } else {
+            e.valid_up_to = i;
+            e.error_len = 1;
+            return false;
+        }
+        var k = 1u32;
+        while k < w {
+            if k >= n - i {
+                e.valid_up_to = i;
+                e.error_len = 0;
+                return false;
+            }
+            let d = b[i + k];
+            if d < lo || d > hi {
+                e.valid_up_to = i;
+                e.error_len = k as u8;
+                return false;
+            }
+            lo = 0x80;
+            hi = 0xBF;
+            k = k + 1;
+        }
+        i = i + w;
+    }
+    e.valid_up_to = n;
+    e.error_len = 0;
+    return true;
+}
+
+fn count_scalars(b: &[u8]) -> u32 {
+    var c = 0u32;
+    var i = 0u32;
+    while i < b.len() {
+        if (b[i] & 0xC0) != 0x80 {
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i = 0u32;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn is_boundary(b: &[u8], i: u32) -> bool {
+    if i >= b.len() {
+        return i == b.len();
+    }
+    return (b[i] & 0xC0) != 0x80;
+}
+
+// `lo..hi` is a valid text range of `b`: in bounds and on character boundaries.
+fn range_ok(b: &[u8], lo: u32, hi: u32) -> bool {
+    return lo <= hi && hi <= b.len() && text::is_boundary(b, lo) && text::is_boundary(b, hi);
+}
+
+// Index of the first NUL in `b`, or `b.len()` when there is none.
+fn nul_at(b: &[u8]) -> u32 {
+    var i = 0u32;
+    while i < b.len() {
+        if b[i] == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return b.len();
+}
+
+fn fail(kind: TranscodeErrorKind, at: u32) -> TranscodeError {
+    return TranscodeError { kind: kind, at: at };
+}
+
+// The scalar value at byte `i` of valid UTF-8 `b` (`for c in s.chars()`).
+fn decode(b: &[u8], i: u32) -> u32 {
+    let c0 = b[i] as u32;
+    if c0 < 0x80 {
+        return c0;
+    }
+    if c0 < 0xE0 {
+        return ((c0 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F);
+    }
+    if c0 < 0xF0 {
+        return ((c0 & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F);
+    }
+    return ((c0 & 0x07) << 18) | ((b[i + 1] as u32 & 0x3F) << 12) | ((b[i + 2] as u32 & 0x3F) << 6) | (b[i + 3] as u32 & 0x3F);
+}
+
+// Bytes needed to encode scalar value `c` as UTF-8.
+fn width(c: u32) -> u32 {
+    if c < 0x80 {
+        return 1;
+    }
+    if c < 0x800 {
+        return 2;
+    }
+    if c < 0x10000 {
+        return 3;
+    }
+    return 4;
+}
+
+// Encode scalar value `c` at `dst[o..]`; the caller checked that `width(c)` bytes fit.
+fn put(dst: &mut [u8], o: u32, c: u32) {
+    let w = text::width(c);
+    if w == 1 {
+        dst[o] = c as u8;
+    } else if w == 2 {
+        dst[o] = (0xC0 | (c >> 6)) as u8;
+        dst[o + 1] = (0x80 | (c & 0x3F)) as u8;
+    } else if w == 3 {
+        dst[o] = (0xE0 | (c >> 12)) as u8;
+        dst[o + 1] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+        dst[o + 2] = (0x80 | (c & 0x3F)) as u8;
+    } else {
+        dst[o] = (0xF0 | (c >> 18)) as u8;
+        dst[o + 1] = (0x80 | ((c >> 12) & 0x3F)) as u8;
+        dst[o + 2] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+        dst[o + 3] = (0x80 | (c & 0x3F)) as u8;
+    }
+}
+
+// UTF-16 (JNI `GetStringChars`) to UTF-8: a surrogate pair becomes one 4-byte scalar; a lone
+// surrogate is `Invalid` at its index. `dst` never needs more than 3 bytes per unit.
+fn utf16_to_utf8(src: &[u16], dst: &mut [u8]) -> Result<u32, TranscodeError> {
+    let n = src.len();
+    var i = 0u32;
+    var o = 0u32;
+    while i < n {
+        var c = src[i] as u32;
+        var adv = 1u32;
+        if c >= 0xDC00 && c <= 0xDFFF {
+            return Err(text::fail(TranscodeErrorKind::Invalid, i));
+        }
+        if c >= 0xD800 && c <= 0xDBFF {
+            if i + 1 >= n {
+                return Err(text::fail(TranscodeErrorKind::Invalid, i));
+            }
+            let l = src[i + 1] as u32;
+            if l < 0xDC00 || l > 0xDFFF {
+                return Err(text::fail(TranscodeErrorKind::Invalid, i));
+            }
+            c = 0x10000 + ((c - 0xD800) << 10) + (l - 0xDC00);
+            adv = 2;
+        }
+        if text::width(c) > dst.len() - o {
+            return Err(text::fail(TranscodeErrorKind::DstFull, i));
+        }
+        text::put(dst, o, c);
+        o = o + text::width(c);
+        i = i + adv;
+    }
+    return Ok(o);
+}
+
+// UTF-8 text to UTF-16 (JNI `NewString`): a scalar above U+FFFF becomes a surrogate pair. Text is
+// valid by construction, so only `DstFull` can fail; `at` is a byte offset into `src`.
+fn utf8_to_utf16(src: &str, dst: &mut [u16]) -> Result<u32, TranscodeError> {
+    let b = src.as_bytes();
+    let n = b.len();
+    var i = 0u32;
+    var o = 0u32;
+    while i < n {
+        let c0 = b[i] as u32;
+        var c = c0;
+        var w = 1u32;
+        if c0 >= 0xF0 {
+            c = ((c0 & 0x07) << 18) | ((b[i + 1] as u32 & 0x3F) << 12) | ((b[i + 2] as u32 & 0x3F) << 6) | (b[i + 3] as u32 & 0x3F);
+            w = 4;
+        } else if c0 >= 0xE0 {
+            c = ((c0 & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F);
+            w = 3;
+        } else if c0 >= 0x80 {
+            c = ((c0 & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F);
+            w = 2;
+        }
+        if c >= 0x10000 {
+            if 2 > dst.len() - o {
+                return Err(text::fail(TranscodeErrorKind::DstFull, i));
+            }
+            let v = c - 0x10000;
+            dst[o] = (0xD800 + (v >> 10)) as u16;
+            dst[o + 1] = (0xDC00 + (v & 0x3FF)) as u16;
+            o = o + 2;
+        } else {
+            if o >= dst.len() {
+                return Err(text::fail(TranscodeErrorKind::DstFull, i));
+            }
+            dst[o] = c as u16;
+            o = o + 1;
+        }
+        i = i + w;
+    }
+    return Ok(o);
+}
+
+// `b[i]` exists and is a continuation byte (`10xxxxxx`).
+fn cont(b: &[u8], i: u32) -> bool {
+    return i < b.len() && (b[i] & 0xC0) == 0x80;
+}
+
+// The 3-byte sequence at `b[i]` (lead `E0..EF`, two continuation bytes) as a value, or 0x110000
+// when it is not one. Surrogate values come back as they are; the caller pairs them.
+fn three(b: &[u8], i: u32) -> u32 {
+    if i >= b.len() || !text::cont(b, i + 1) || !text::cont(b, i + 2) {
+        return 0x110000;
+    }
+    let c0 = b[i] as u32;
+    if c0 < 0xE0 || c0 > 0xEF {
+        return 0x110000;
+    }
+    let c = ((c0 & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F);
+    if c < 0x800 {
+        return 0x110000;
+    }
+    return c;
+}
+
+// Modified UTF-8 (JNI `GetStringUTFChars`) to UTF-8: `C0 80` becomes U+0000 and a pair of 3-byte
+// surrogate encodings one 4-byte sequence. A raw 00, a 4-byte form, a lone surrogate or anything
+// else not well-formed is `Invalid`. The output is never longer than the input.
+fn from_mutf8(src: &[u8], dst: &mut [u8]) -> Result<u32, TranscodeError> {
+    let n = src.len();
+    var i = 0u32;
+    var o = 0u32;
+    while i < n {
+        let c0 = src[i];
+        var c = 0u32;
+        var w = 0u32;
+        if c0 >= 0x01 && c0 <= 0x7F {
+            c = c0 as u32;
+            w = 1;
+        } else if c0 == 0xC0 && i + 1 < n && src[i + 1] == 0x80 {
+            w = 2;
+        } else if c0 >= 0xC2 && c0 <= 0xDF && text::cont(src, i + 1) {
+            c = ((c0 as u32 & 0x1F) << 6) | (src[i + 1] as u32 & 0x3F);
+            w = 2;
+        } else if c0 >= 0xE0 && c0 <= 0xEF {
+            c = text::three(src, i);
+            w = 3;
+            if c >= 0xDC00 && c <= 0xDFFF {
+                return Err(text::fail(TranscodeErrorKind::Invalid, i));
+            }
+            if c >= 0xD800 && c <= 0xDBFF {
+                let l = text::three(src, i + 3);
+                if l < 0xDC00 || l > 0xDFFF {
+                    return Err(text::fail(TranscodeErrorKind::Invalid, i));
+                }
+                c = 0x10000 + ((c - 0xD800) << 10) + (l - 0xDC00);
+                w = 6;
+            }
+        }
+        if w == 0 || c > 0x10FFFF {
+            return Err(text::fail(TranscodeErrorKind::Invalid, i));
+        }
+        if text::width(c) > dst.len() - o {
+            return Err(text::fail(TranscodeErrorKind::DstFull, i));
+        }
+        text::put(dst, o, c);
+        o = o + text::width(c);
+        i = i + w;
+    }
+    return Ok(o);
+}
