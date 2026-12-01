@@ -49,7 +49,7 @@ Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fc
 | 2c. L2 on the interpreter and natively (async RFC decided) | Met | RFC-0003 a2 decided (ADR-0005). Interpreter: `interp/tests/server_l2_async.rs` (`small_l2_passes`, `medium_l2_passes`, source `litmus/server/l2-async.a.onu`, #63). Native: `cg-x64/tests/net.rs` `native_server_l2_async_matches_interpreter`, `native_server_l2_poll_matches_interpreter` |
 | **3. Core** | **Partly met** | |
 | 3a. RFCs (1)–(5) decided, no unresolved veto | Partly met | ADR-0005 decides RFC-0005 (errors), 0006 (text), 0007 (collections), 0008 (modules), no veto. RFC-0004 (data types) is still "Draft": not in ADR-0005, no recorded domain review |
-| 3a'. RFCs implemented | Partly met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`). Open PRs: collections #71, modules #75 |
+| 3a'. RFCs implemented | Partly met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`), modules #75 (`modules.rs`). Collections #71 is blocked: `needs-human` after 3 fix attempts on borrow-check soundness |
 | 3b. Compiler litmus: Onuri lexer = Rust lexer on every `.onu`, interpreter and x86-64 | Met | `interp/tests/litmus_lexer.rs`: `lexer_on_the_interpreter_matches_rust`, `lexer_on_x86_64_matches_rust` (203 files, plus lexical-error cases). Float literals are compared as their digit strings. #74 |
 | **4. Benchmark** | **Not met** | 10 stage-1 tasks of 150+ lines authored (`pilot/tasks/`, #69); not run. Ceiling risk: an independent model solved all 10 in Python on the first try (`pilot/README.md`). When to run is Lumina's decision |
 
