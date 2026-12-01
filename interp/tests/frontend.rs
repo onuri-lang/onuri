@@ -1645,3 +1645,154 @@ fn peek(c: &Conn) -> u32 { return c.id; }";
         4
     );
 }
+
+// Candidate A: functions that return views (`&[T]`).
+
+const VIEWS: &str = "
+fn field(rec: &[u32], k: u32) -> &[u32] {
+    var i = 0u32;
+    var start = 0u32;
+    var seen = 0u32;
+    while i < rec.len() {
+        if rec[i] == 0 {
+            if seen == k { return &rec[start..i]; }
+            seen = seen + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if seen == k { return &rec[start..i]; }
+    return &rec[0..0];
+}
+fn sum(v: &[u32]) -> u32 { var s = 0u32; var i = 0u32; while i < v.len() { s = s + v[i]; i = i + 1; } return s; }
+fn tail(v: &mut [u32]) -> &mut [u32] { return &mut v[1..v.len()]; }
+fn whole(a: &[u32; 6]) -> &[u32] { return a; }
+";
+
+fn view_a(body: &str) -> u64 {
+    ret_a(&format!("{VIEWS} #[entry] fn main() -> u32 {{ {body} }}"))
+}
+
+fn view_a_err(body: &str) -> String {
+    err_a(&format!("{VIEWS} #[entry] fn main() -> u32 {{ {body} }}"))
+}
+
+const REC: &str = "var r = [0u32; 6]; r[0] = 1; r[1] = 2; r[3] = 5; r[4] = 6; r[5] = 7;";
+
+#[test]
+fn a_returned_views() {
+    // Fields of 1 2 0 5 6 7: [1, 2] and [5, 6, 7].
+    assert_eq!(
+        view_a(&format!(
+            "{REC} let f = field(&r, 1); return f.len() * 100 + sum(f);"
+        )),
+        318
+    );
+    assert_eq!(
+        view_a(&format!(
+            "{REC} return sum(field(&r, 0)) * 10 + field(&r, 2).len();"
+        )),
+        30
+    );
+    assert_eq!(
+        view_a(&format!("{REC} let f = field(&r, 1); return f[2];")),
+        7
+    );
+    assert_eq!(view_a(&format!("{REC} return field(&r, 1)[0];")), 5);
+    assert_eq!(
+        view_a(&format!(
+            "{REC} let w = whole(&r); return w.len() + sum(w);"
+        )),
+        27
+    );
+    // A mutable view writes through to the array.
+    assert_eq!(
+        view_a(&format!(
+            "{REC} {{ let t = tail(&mut r); t[0] = 9; }} return r[1];"
+        )),
+        9
+    );
+    // Bounds are checked on the returned view.
+    let src =
+        format!("{VIEWS} #[entry] fn main() -> u32 {{ {REC} let f = field(&r, 0); return f[2]; }}");
+    let m = onuri_interp::front::compile_with(&src, onuri_interp::front::Candidate::A).unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert!(!matches!(vm.run_entry(), Ok(Outcome::Returned(_))));
+}
+
+#[test]
+fn a_returned_view_borrow_errors() {
+    // The returned view borrows `r`: changing `r` while it is in use is rejected.
+    assert!(
+        view_a_err(&format!(
+            "{REC} let f = field(&r, 1); r[0] = 3; return f[0];"
+        ))
+        .contains("borrows")
+    );
+    assert!(
+        view_a_err(&format!(
+            "{REC} let t = tail(&mut r); let x = r[0]; t[0] = 1; return x;"
+        ))
+        .contains("still in use")
+    );
+    // A view of a local cannot be returned, nor a view of a different parameter.
+    assert!(
+        err_a("fn bad(v: &[u32]) -> &[u32] { var a = [0u32; 2]; return &a[0..1]; } #[entry] fn main() {}")
+            .contains("borrow from the parameter")
+    );
+    assert!(
+        err_a("fn bad(v: &[u32], w: &[u32]) -> &[u32] { return w; } #[entry] fn main() {}")
+            .contains("exactly one reference parameter")
+    );
+    assert!(
+        err_a("fn bad(v: &[u32]) -> &mut [u32] { return v; } #[entry] fn main() {}")
+            .contains("`&mut` parameter")
+    );
+    assert!(view_a_err(&format!("{REC} field(&r, 1); return 0;")).contains("returns a view"));
+    // B and C have no reference types at all.
+    assert!(
+        compile_err("fn f(v: [u32]) -> &[u32] { return v; } #[entry] fn main() {}")
+            .contains("no reference types")
+    );
+}
+
+#[test]
+fn a_returned_view_argument_overlap() {
+    let pre = "fn add(d: &mut [u32], s: &[u32]) { var i = 0u32; while i < s.len() { d[i] = d[i] + s[i]; i = i + 1; } }";
+    let src = |body: &str| format!("{VIEWS} {pre} #[entry] fn main() -> u32 {{ {REC} {body} }}");
+    assert!(err_a(&src("add(&mut r, field(&r, 1)); return 0;")).contains("overlapping"));
+    assert!(err_a(&src("add(tail(&mut r), &r); return 0;")).contains("overlapping"));
+    assert_eq!(
+        ret_a(&src(
+            "var o = [0u32; 3]; add(&mut o, field(&r, 1)); return o[0] + o[2];"
+        )),
+        12
+    );
+}
+
+#[test]
+fn a_nested_and_sliced_view_calls_keep_their_borrow() {
+    let pre = "fn add(d: &mut [u32], s: &[u32]) { var i = 0u32; while i < s.len() { d[i] = d[i] + s[i]; i = i + 1; } }";
+    let src = |body: &str| format!("{VIEWS} {pre} #[entry] fn main() -> u32 {{ {REC} {body} }}");
+    for body in [
+        "let t = tail(tail(&mut r)); let u = tail(&mut r); t[0] = 1; u[1] = 2; return t[0];",
+        "let g = field(field(&r, 1), 0); r[3] = 3; return g[0];",
+        "let g = field(field(&r, 1), 0); tail(&mut r)[2] = 99; return g[0];",
+        "let t = tail(tail(&mut r)); let x = r[0]; t[0] = 1; return x;",
+        "let s = &field(&r, 1)[0..2]; r[3] = 9; return s[0];",
+        "let s = &mut tail(&mut r)[0..2]; let u = tail(&mut r); s[1] = 1; u[1] = 2; return s[1];",
+        "add(&mut r, &field(&r, 1)[0..2]); return r[0];",
+    ] {
+        assert!(compile_a(&src(body)).is_err(), "accepted: {body}");
+    }
+    assert_eq!(
+        ret_a(&src(
+            "let g = field(field(&r, 1), 0); return g.len() + g[2];"
+        )),
+        10
+    );
+}
+
+fn compile_a(src: &str) -> Result<onuri_interp::ir::Module, onuri_interp::Diag> {
+    onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::A)
+}

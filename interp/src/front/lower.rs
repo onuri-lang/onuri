@@ -175,6 +175,9 @@ struct Sig {
     /// Candidate A: the function returns a reference (`Some(mutable)`), tied by elision to its
     /// single reference parameter. `ret` is then the pointer type.
     ret_ref: Option<bool>,
+    /// Candidate A: the reference returned is a view `&[T]`: `ret` is the element pointer and the
+    /// length goes through a hidden last argument (`ptr<u32>`).
+    ret_view: bool,
 }
 
 /// Check a candidate A reference return type and give its IR type (a pointer).
@@ -182,12 +185,6 @@ struct Sig {
 fn ref_return(f: &FnDecl, params: &[PSig], m: bool, inner: &TyExpr, cand: Candidate) -> R<Ty> {
     if cand != Candidate::A {
         return Err(err(f.line, "candidate B has no reference types"));
-    }
-    if matches!(inner, TyExpr::Slice(_)) {
-        return Err(err(
-            f.line,
-            "returning a view `&[T]` is not supported in v0",
-        ));
     }
     let refs: Vec<&PSig> = params.iter().filter(|p| p.by_ref).collect();
     let [src] = refs.as_slice() else {
@@ -205,7 +202,10 @@ fn ref_return(f: &FnDecl, params: &[PSig], m: bool, inner: &TyExpr, cand: Candid
     if m && src.mode != Mode::Inout {
         return Err(err(f.line, "returning `&mut` needs a `&mut` parameter"));
     }
-    Ok(ptr_to(ir_ty(inner, f.line)?))
+    match inner {
+        TyExpr::Slice(et) => Ok(ptr_to(ir_ty(et, f.line)?)),
+        _ => Ok(ptr_to(ir_ty(inner, f.line)?)),
+    }
 }
 
 fn u8t() -> Ty {
@@ -390,6 +390,8 @@ struct Fx<'a> {
     ref_params: std::collections::HashSet<String>,
     /// Candidate A: reference parameter this function's result borrows from, and whether it is `&mut`.
     ret_ref: Option<(bool, String)>,
+    /// Candidate A: this function returns a view (see `Sig::ret_view`).
+    ret_view: bool,
     /// Candidate A: for each reference name, the names it borrows from (transitively).
     ref_roots: HashMap<String, Vec<String>>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
@@ -933,7 +935,7 @@ impl Fx<'_> {
                                     ));
                                 }
                                 vals.push(p);
-                                places.extend(root(inner).map(|r| (r.to_string(), inout)));
+                                places.extend(self.arg_root(inner).map(|r| (r.to_string(), inout)));
                                 continue;
                             }
                             let ExprKind::Var(n) = &inner.kind else {
@@ -984,7 +986,7 @@ impl Fx<'_> {
                             }
                             vals.push(v);
                             if ps.by_ref {
-                                places.extend(root(inner).map(|r| (r.to_string(), false)));
+                                places.extend(self.arg_root(inner).map(|r| (r.to_string(), false)));
                             }
                         }
                         PTy::Val(t) | PTy::Arr(t) => {
@@ -999,7 +1001,7 @@ impl Fx<'_> {
                                 ));
                             }
                             vals.push(p);
-                            places.extend(root(inner).map(|r| (r.to_string(), inout)));
+                            places.extend(self.arg_root(inner).map(|r| (r.to_string(), inout)));
                         }
                         PTy::Slice(et) => {
                             let (p, t, len, m) = self.view(inner)?;
@@ -1017,7 +1019,7 @@ impl Fx<'_> {
                             }
                             vals.push(p);
                             vals.push(len);
-                            places.extend(root(inner).map(|r| (r.to_string(), inout)));
+                            places.extend(self.arg_root(inner).map(|r| (r.to_string(), inout)));
                         }
                     }
                 }
@@ -1043,7 +1045,15 @@ impl Fx<'_> {
                         format!("`{name}` returns a class object; bind the result with `let`"),
                     ));
                 }
-                if matches!(ret, Ty::Struct(..)) {
+                if self.sigs[name].ret_view {
+                    let Some(d) = dest else {
+                        return Err(err(
+                            line,
+                            format!("`{name}` returns a view; bind it with `let` or pass it on"),
+                        ));
+                    };
+                    vals.push(d);
+                } else if matches!(ret, Ty::Struct(..)) {
                     // The caller's memory receives the result (hidden last argument).
                     let Some(d) = dest else {
                         return Err(err(
@@ -1185,6 +1195,12 @@ impl Fx<'_> {
         {
             return Ok((Some(len), u32t()));
         }
+        if let (ExprKind::Call(..), "len", []) = (&recv.kind, m, args)
+            && self.is_slice(recv)
+        {
+            let (_, _, len, _) = self.view(recv)?;
+            return Ok((Some(len), u32t()));
+        }
         if let (ExprKind::Var(_) | ExprKind::Index(..), "len", []) = (&recv.kind, m, args)
             && let Ok((_, Ty::Array(_, len), _)) = self.place(recv)
         {
@@ -1299,6 +1315,7 @@ impl Fx<'_> {
         match &e.kind {
             ExprKind::Deref(x) => self.is_slice(x),
             ExprKind::Var(n) => matches!(self.lookup(n), Some(Binding::Slice(..))),
+            ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_view),
             _ => false,
         }
     }
@@ -1323,6 +1340,22 @@ impl Fx<'_> {
             && let Some(Binding::Slice(p, t, len, m)) = self.lookup(n)
         {
             return Ok((p, t, len, m));
+        }
+        if let ExprKind::Call(f, _) = &e.kind
+            && self.sigs.get(f).is_some_and(|s| s.ret_view)
+        {
+            // Candidate A: a call returning a view; its length comes back through a slot.
+            let m = self.sigs[f].ret_ref.unwrap();
+            let slot = self.slot(u32t(), line);
+            self.res_dest = Some(slot.clone());
+            let r = self.value(e, None);
+            self.res_dest = None;
+            let (p, t) = r?;
+            let Ty::Ptr { pointee, .. } = t else {
+                unreachable!()
+            };
+            let len = self.emit(Op::Load(slot), line);
+            return Ok((p, *pointee, len, m));
         }
         if let ExprKind::Range(base, lo, hi) = &e.kind {
             let (p, t, len, m) = self.view(base)?;
@@ -1519,6 +1552,11 @@ impl Fx<'_> {
                     .lookup(n)
                     .ok_or_else(|| err(line, format!("`{n}` is not a reference")));
             }
+            ExprKind::Call(f, _) if self.sigs[f].ret_view => {
+                let m = self.sigs[f].ret_ref.unwrap();
+                let (p, et, len, _) = self.view(e)?;
+                return Ok(Binding::Slice(p, et, len, m));
+            }
             ExprKind::Call(f, _) => {
                 let m = self.sigs[f].ret_ref.unwrap();
                 let (p, t) = self.value(e, None)?;
@@ -1604,6 +1642,23 @@ impl Fx<'_> {
         let Ty::Ptr { pointee, .. } = self.ret.clone() else {
             unreachable!()
         };
+        if self.ret_view {
+            let (p, et, len, vm) = self.view(x)?;
+            if et != *pointee {
+                return Err(err(
+                    e.line,
+                    format!("expected a view of {pointee:?}, found a view of {et:?}"),
+                ));
+            }
+            if m && !vm {
+                return Err(err(
+                    e.line,
+                    "cannot return `&mut` to something that is not mutable",
+                ));
+            }
+            self.emit_void(Op::Store("%ret.len".into(), len), e.line);
+            return Ok(p);
+        }
         let (p, t, pm) = self.place(x)?;
         if t != *pointee {
             return Err(err(
@@ -1653,8 +1708,8 @@ impl Fx<'_> {
                 continue;
             };
             let (base, mutable) = match &init.kind {
-                ExprKind::Inout(x) => (root(x), false),
-                ExprKind::MutBorrow(x) => (root(x), true),
+                ExprKind::Inout(x) => (self.arg_root(x), false),
+                ExprKind::MutBorrow(x) => (self.arg_root(x), true),
                 ExprKind::Call(f, args)
                     if self.sigs.get(f).is_some_and(|s| s.ret_ref.is_some()) =>
                 {
@@ -1664,7 +1719,10 @@ impl Fx<'_> {
                         .iter()
                         .position(|p| p.by_ref)
                         .expect("checked by ref_return");
-                    (args.get(k).and_then(root), sig.ret_ref.unwrap())
+                    (
+                        args.get(k).and_then(|a| self.arg_root(a)),
+                        sig.ret_ref.unwrap(),
+                    )
                 }
                 ExprKind::Var(n) if self.ref_roots.contains_key(n) => (Some(n.as_str()), true),
                 _ => continue,
@@ -1710,7 +1768,7 @@ impl Fx<'_> {
         match s {
             Stmt::Let { init, .. } => self.acc_moved(init, name),
             Stmt::Assign { target, value, .. } => {
-                let t = if root(target) == Some(name) {
+                let t = if self.arg_root(target) == Some(name) {
                     2
                 } else {
                     self.acc_expr(target, name)
@@ -1748,14 +1806,14 @@ impl Fx<'_> {
             ExprKind::Var(n) => u8::from(n == name),
             ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => 0,
             ExprKind::MutBorrow(x) => {
-                if root(x) == Some(name) {
+                if self.arg_root(x) == Some(name) {
                     2
                 } else {
                     sub(x)
                 }
             }
             ExprKind::Call(f, args) if f == "addr_of" => {
-                if args.iter().any(|a| root(a) == Some(name)) {
+                if args.iter().any(|a| self.arg_root(a) == Some(name)) {
                     2
                 } else {
                     all(args)
@@ -1765,7 +1823,7 @@ impl Fx<'_> {
                 let mut a = all(args);
                 if let Some(sig) = self.sigs.get(f) {
                     for (arg, p) in args.iter().zip(&sig.params) {
-                        if root(arg) == Some(name) && p.mode != Mode::Let {
+                        if self.arg_root(arg) == Some(name) && p.mode != Mode::Let {
                             a = 2;
                         }
                     }
@@ -1796,6 +1854,26 @@ impl Fx<'_> {
         }
     }
 
+    /// The variable an argument reaches into; for a call returning a reference, what that
+    /// reference borrows from (its reference argument).
+    fn arg_root<'e>(&self, e: &'e Expr) -> Option<&'e str> {
+        match &e.kind {
+            ExprKind::Var(n) => Some(n),
+            ExprKind::Index(b, _)
+            | ExprKind::Range(b, ..)
+            | ExprKind::Inout(b)
+            | ExprKind::Field(b, _)
+            | ExprKind::Deref(b)
+            | ExprKind::MutBorrow(b) => self.arg_root(b),
+            ExprKind::Call(f, args) => {
+                let sig = self.sigs.get(f).filter(|s| s.ret_ref.is_some())?;
+                let k = sig.params.iter().position(|p| p.by_ref)?;
+                self.arg_root(args.get(k)?)
+            }
+            _ => None,
+        }
+    }
+
     /// Check how one call argument is passed and return the expression for the value or place.
     fn call_arg<'e>(&self, a: &'e Expr, ps: &PSig) -> R<&'e Expr> {
         let inout = ps.mode == Mode::Inout;
@@ -1820,6 +1898,16 @@ impl Fx<'_> {
                     Err(err(a.line, "this parameter is `&mut`; pass `&mut x`"))
                 }
                 (ExprKind::Var(n), true, _) if self.ref_params.contains(n) => Ok(a),
+                // A call that returns a view passes it straight on (`&mut` only from a `&mut` view).
+                (ExprKind::Call(f, _), true, m)
+                    if matches!(ps.pty, PTy::Slice(_))
+                        && self
+                            .sigs
+                            .get(f)
+                            .is_some_and(|s| s.ret_view && (s.ret_ref == Some(true) || !m)) =>
+                {
+                    Ok(a)
+                }
                 (_, true, m) => Err(err(
                     a.line,
                     format!(
@@ -2349,7 +2437,7 @@ impl Fx<'_> {
                 if !m {
                     return Err(err(
                         *line,
-                        "cannot assign into an array declared with `let`; use `var`",
+                        "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
                     ));
                 }
                 if let Some(cname) = class_of(&t) {
@@ -2963,6 +3051,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         ret,
                         ext: false,
                         ret_ref,
+                        ret_view: matches!(&f.ret, TyExpr::Ref(_, i) if matches!(**i, TyExpr::Slice(_))),
                     },
                 );
             }
@@ -3016,6 +3105,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         ret,
                         ext: true,
                         ret_ref: None,
+                        ret_view: false,
                     },
                 );
             }
@@ -3077,6 +3167,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             borrow_res: HashSet::new(),
             ref_params: Default::default(),
             ret_ref: None,
+            ret_view: sig.ret_view,
             ref_roots: HashMap::new(),
             shadowed_refs: vec![Vec::new()],
             scoped_refs: vec![Vec::new()],
@@ -3132,6 +3223,9 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         if matches!(sig.ret, Ty::Struct(..)) {
             // `.` never appears in source names, so this cannot collide with a parameter.
             params.push(("%ret.out".to_string(), ptr_to(sig.ret.clone())));
+        }
+        if sig.ret_view {
+            params.push(("%ret.len".to_string(), ptr_to(u32t())));
         }
         // Reference parameters are recorded after binding (binding a name clears its ref-ness).
         for (p, ps) in f.params.iter().zip(&sig.params) {
