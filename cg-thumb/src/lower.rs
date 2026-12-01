@@ -133,6 +133,13 @@ pub struct Image {
     /// Address (without the Thumb bit) of every function (`@name`) and of
     /// the runtime routines (`reset`, `fault`, `systick`, ...).
     pub symbols: Vec<(String, u32)>,
+    /// End address (exclusive, literal pools included) of every function.
+    pub ends: Vec<(String, u32)>,
+    /// Bytes of static RAM: the RAM image the reset handler copies to
+    /// [`RAM_BASE`] (runtime state, globals, input words; zero-initialized
+    /// globals are in it too, so there is no separate `.bss`). Trace mode
+    /// also uses [`GPIO_SHADOW`]. The stack comes on top.
+    pub ram_bytes: u32,
 }
 
 impl Image {
@@ -2368,8 +2375,12 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
     e.emit_runtime();
 
     let mut handlers = vec![(15, e.rt.systick)];
+    let mut ends = Vec::new();
     for f in &m.fns {
         e.func(f)?;
+        let end = e.a.label();
+        e.a.bind(end);
+        ends.push((f.name.clone(), end));
         if let Some(n) = f.attrs.interrupt {
             let bad = |msg: String| Err(cg(f.line, &f.name, msg));
             if n >= IRQS {
@@ -2423,5 +2434,14 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         .into_iter()
         .filter_map(|(n, l)| code.offset(l).map(|o| (n, code_at + o)))
         .collect();
-    Ok(Image { elf, symbols })
+    let ends = ends
+        .into_iter()
+        .filter_map(|(n, l)| code.offset(l).map(|o| (n, code_at + o)))
+        .collect();
+    Ok(Image {
+        elf,
+        symbols,
+        ends,
+        ram_bytes: init.len() as u32,
+    })
 }

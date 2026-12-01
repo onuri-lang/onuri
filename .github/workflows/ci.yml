@@ -33,10 +33,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
       - run: rustup toolchain install stable --profile minimal
-      # Fail if the QEMU oracle or the L2 run (UART input fed through stdin)
-      # was skipped instead of run.
+      # Fail if the QEMU oracle or the L2 run (10,000 bytes fed to UART0
+      # through stdin, and an overflow run that must drop 12 of 20) was
+      # skipped instead of run.
       - run: |
           set -o pipefail
           ONURI_QEMU=1 cargo test -p cg-thumb --test qemu -- --nocapture 2>&1 | tee qemu.log
           grep -E '^[0-9]+/[0-9]+ programs pass on QEMU$' qemu.log
-          grep -E '^L2 passes on QEMU' qemu.log
+          grep -E '^L2 passes on QEMU \(10000 bytes; overflow run: 8 echoed, 12 dropped\)' qemu.log

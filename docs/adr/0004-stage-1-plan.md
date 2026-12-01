@@ -44,9 +44,10 @@ Both backends consume IR v0 (spec/ir-v0.md). IR changes go through the core lane
 ### Graduation criteria (all required)
 
 1. **Embedded.**
-   - L1 and L2 compile to Thumb-2, run on QEMU in CI, and give the same trace as the interpreter.
+   - L1 and L2 compile to Thumb-2 and run on QEMU in CI. L1 gives the same MMIO trace as the interpreter (it is in the oracle suite). L2 gives the interpreter's echoed byte sequence and final `dropped` count, compared rather than the full trace: how many main-loop passes (and so status writes) a run makes depends on where the interrupts land, and the image's `@wfi` also returns once more per wake-up than the interpreter's. L2 runs 10,000 bytes at varied pacing on QEMU and on the simulator, and its overflow run holds main in a busy loop so that bytes are dropped on every run.
    - An oracle suite of at least 100 IR/source programs, covering every IR instruction the backend supports, gives identical results on the simulator, on QEMU and on the interpreter. Required pass rate: 100%.
-   - The L1 image is at most 4 KiB, and its main loop has no runtime steps (E5, A6).
+   - The L1 image is at most 4 KiB of flash and 1 KiB of RAM (static RAM plus the stack high-water mark measured on the simulator), and its main loop has no runtime steps (E5, A6). The target is Cortex-M3 (`mps2-an385`); domains/embedded/VALUES.md asks for these limits on Cortex-M0+ or RV32, which stage 1 does not target, so the M3 figures stand in for them.
+   - L2's worst-case handler time is measured on the simulator, in steps from UART receive exception entry to the return of the program's handler. QEMU's Cortex-M3 has no working DWT cycle counter (CYCCNT reads 0), and QEMU is not cycle-accurate anyway.
 2. **Server.**
    - L1 (HTTP) compiles to x86-64 Linux, serves the 204-request corpus over real sockets in CI, and gives the same responses as the interpreter.
    - The same 100-program oracle rule applies (100%).
