@@ -1,0 +1,33 @@
+// cases: 0 3 4 | 1 3 4 | 2 65535 65535 | 3 0 0
+// Enum payloads that are structs (mixed sizes), copied out by match and passed by value.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Pt { x: i16, y: i64 }
+struct Seg { a: Pt, b: Pt, w: u8 }
+enum Geo { Empty, At(Pt), Line(Seg), Many(Pt, Seg, u32) }
+
+fn len2(s: Seg) -> i64 { let dx = s.b.x as i64 - s.a.x as i64; let dy = s.b.y - s.a.y; return dx * dx + dy * dy; }
+
+fn make(k: u32, x: u32, y: u32) -> Geo {
+    let p = Pt { x: x as i16, y: y as i64 };
+    let q = Pt { x: -(y as i16 & 0x7fff), y: -(x as i64) };
+    if k == 0 { return Geo::At(p); }
+    if k == 1 { return Geo::Line(Seg { a: p, b: q, w: 3 }); }
+    if k == 2 { return Geo::Many(q, Seg { a: q, b: p, w: 9 }, x +% y); }
+    return Geo::Empty;
+}
+
+#[entry]
+fn main() {
+    let g = make(input(0), input(1), input(2));
+    match g {
+        Geo::Empty => { output(0); }
+        Geo::At(p) => { output(p.x as u32); output(p.y as u32); }
+        Geo::Line(s) => { output(len2(s) as u32); output(s.w as u32); }
+        Geo::Many(p, s, n) => { output(p.x as u32); output(len2(s) as u32); output((len2(s) >> 32) as u32); output(n); }
+    }
+    let h = g;
+    if let Geo::Line(s) = h { output(s.b.x as u32); }
+}

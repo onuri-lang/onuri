@@ -1,0 +1,20 @@
+// cases: 0 | 1 | 2 | 3 | 4 | 5 | 6
+// Float -> int conversions trap on NaN, infinities and out-of-range values; in-range ones truncate.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let k = input(0);
+    let z = (k / 7) as f64;
+    let x = (k as f64 + 0.75) * -100.0;
+    output((x as i32) as u32);
+    if k == 0 { output((z / z) as u32); }
+    if k == 1 { output(((1.0 / z) as i64) as u32); }
+    if k == 2 { output((x as u8) as u32); }
+    if k == 3 { output(((x as f32) as u16) as u32); }
+    if k == 4 { output((-x * 10000000.0) as u32); }
+    if k == 5 { output(((-x * 100000000000000000.0) as i64 >> 32) as u32); }
+    if k == 6 { output(((-0.99f32) as u32)); }
+}

@@ -1,0 +1,35 @@
+// cases: 1 | 2 | 7
+// Resources returned from functions, passed through, nested in other resources; drop order of nested values.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(100 + c.id); }
+#[drop(shut)] resource struct Sess { conn: Conn, n: u32 }
+fn shut(s: Sess) { output(200 + s.n); }
+fn peek(c: &Conn) -> u32 { return c.id; }
+
+fn open(id: u32) -> Conn { return Conn { id: id }; }
+fn pass(c: Conn) -> Conn { return c; }
+fn pick(a: Conn, b: Conn, first: bool) -> Conn {
+    if first { return a; }
+    return b;
+}
+fn session(id: u32, n: u32) -> Sess { return Sess { conn: open(id), n: n }; }
+fn sess_id(s: &Sess) -> u32 { return s.conn.id * 10 + s.n; }
+
+#[entry]
+fn main() {
+    let k = input(0);
+    let a = pass(pass(open(k)));
+    output(peek(&a));
+    let c = pick(open(k + 1), open(k + 2), k % 2 == 0);
+    output(peek(&c));
+    {
+        let s = session(k, 3);
+        output(sess_id(&s));
+    }
+    let t = Sess { conn: a, n: 4 };
+    output(sess_id(&t));
+}

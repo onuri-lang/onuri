@@ -1,0 +1,26 @@
+// cases: 1 | 10 | 1000 | 100000
+// Accumulating 0.1 in f32 and f64 drifts differently; fneg, fsub and fdiv on both widths.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let n = input(0);
+    var s32 = 0.0f32;
+    var s64 = 0.0;
+    var alt = 0.0;
+    var i = 0u32;
+    while i < n {
+        s32 = s32 + 0.1f32;
+        s64 = s64 + 0.1;
+        alt = -alt - 1.0 / (i as f64 + 1.0);
+        i = i + 1;
+    }
+    output((s32 * 1000.0f32) as u32);
+    output((s64 * 1000.0) as u32);
+    output(((s64 - s32 as f64) * 1000000000.0 + 1000000000.0) as u32);
+    output(((alt + 10.0) * 1000000.0) as u32);
+    let q = s32 / 3.0f32 - s32 / 7.0f32;
+    output((q * 100000.0f32) as u32);
+}

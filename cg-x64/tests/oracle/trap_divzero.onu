@@ -1,0 +1,20 @@
+// cases: 7 2 | 7 0 | 0 0 | 4294967295 1 | 4294967295 4294967295
+// random: 10 0 0
+// Division and remainder by zero trap for unsigned and signed types; INT_MIN / -1 traps in checked form.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn idiv(a: i32, b: i32) -> i32 { return a / b; }
+
+#[entry]
+fn main() {
+    let a = input(0);
+    let b = input(1);
+    output(a % (b | 1));
+    output((a as u8 / (b as u8 | 1)) as u32);
+    output(idiv(a as i32, (b | 1) as i32) as u32);
+    output(a / b);
+    output(((a as i16) % (b as i16)) as u32);
+    output(idiv(a as i32, b as i32) as u32);
+}

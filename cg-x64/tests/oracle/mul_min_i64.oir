@@ -1,0 +1,107 @@
+onuri.ir 0
+; i64 MIN x -1 and friends: mul.trap overflows (one-operand imul sets OF), mul.wrap gives MIN, div.wrap MIN / -1 gives MIN, rem.wrap gives 0.
+; Input: op, then a scale s: a = MIN / s (s = 1 gives MIN), b = -1 * input(2).
+; cases: 0 1 1 | 1 1 1 | 2 1 1 | 3 1 1 | 4 1 1 | 5 1 1 | 6 1 1 | 0 2 1 | 0 1 2 | 1 1 2 | 4 2 1 | 5 2 1 | 7 1 1 | 0 1 0 | 2 1 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @out(%x: i64) -> unit {
+^entry:
+    %v = zext.u64 %x
+    %k = const u64 32
+    %h = shr %v, %k
+    %hi = trunc.u32 %h
+    %lo = trunc.u32 %v
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %two = const u32 2
+    %op = call_extern @input(%z)
+    %si = call_extern @input(%one)
+    %mi = call_extern @input(%two)
+    %s = zext.i64 %si
+    %m = zext.i64 %mi
+    %min = const i64 -9223372036854775808
+    %a = div.trap %min, %s
+    %neg = const i64 -1
+    %b = mul.trap %neg, %m
+    br ^t0
+^t0:
+    %k0 = const u32 0
+    %c0 = eq %op, %k0
+    cond_br %c0, ^o0, ^t1
+^o0:
+    %r0 = mul.trap %a, %b
+    call @out(%r0)
+    ret
+^t1:
+    %k1 = const u32 1
+    %c1 = eq %op, %k1
+    cond_br %c1, ^o1, ^t2
+^o1:
+    %r1 = mul.trap %b, %a
+    call @out(%r1)
+    ret
+^t2:
+    %k2 = const u32 2
+    %c2 = eq %op, %k2
+    cond_br %c2, ^o2, ^t3
+^o2:
+    %r2 = mul.wrap %a, %b
+    call @out(%r2)
+    ret
+^t3:
+    %k3 = const u32 3
+    %c3 = eq %op, %k3
+    cond_br %c3, ^o3, ^t4
+^o3:
+    %r3 = div.wrap %a, %b
+    call @out(%r3)
+    ret
+^t4:
+    %k4 = const u32 4
+    %c4 = eq %op, %k4
+    cond_br %c4, ^o4, ^t5
+^o4:
+    %r4 = div.trap %a, %b
+    call @out(%r4)
+    ret
+^t5:
+    %k5 = const u32 5
+    %c5 = eq %op, %k5
+    cond_br %c5, ^o5, ^t6
+^o5:
+    %r5 = rem.wrap %a, %b
+    call @out(%r5)
+    %r5t = rem.trap %a, %b
+    call @out(%r5t)
+    ret
+^t6:
+    %k6 = const u32 6
+    %c6 = eq %op, %k6
+    cond_br %c6, ^o6, ^t7
+^o6:
+    ; MIN x 1 and 1 x MIN do not overflow
+    %p1 = const i64 1
+    %r6 = mul.trap %a, %p1
+    call @out(%r6)
+    %r6b = mul.trap %p1, %a
+    call @out(%r6b)
+    ret
+^t7:
+    ; MIN - 1 and -MIN overflow in sub.trap
+    %p7 = const i64 0
+    %r7 = sub.wrap %p7, %a
+    call @out(%r7)
+    %r7t = sub.trap %p7, %a
+    call @out(%r7t)
+    ret
+}

@@ -1,0 +1,138 @@
+onuri.ir 0
+; Nested arrays of structs: [[S; 3]; 4] where S = { u8, u64, i16, [u16; 2] } (packed, 15 bytes),
+; filled through elem.addr/field.addr, copied row by row with mixed-size copy.bytes and summed.
+; struct [i8; 9999] = u8, u64, i16, [u16; 2]
+; cases: 0 | 1 | 250 | 4294967295
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @fill(%g: ptr<[[[i8; 9999]; 3]; 4], private>, %seed: u32) -> unit {
+^entry:
+    %z = const u32 0
+    br ^row(%z)
+^row(%r: u32):
+    %four = const u32 4
+    %rm = lt %r, %four
+    cond_br %rm, ^rowb(%r), ^done
+^rowb(%r1: u32):
+    %rp = elem.addr %g, %r1
+    br ^col(%r1, %rp, %z)
+^col(%r2: u32, %rp2: ptr<[[i8; 9999]; 3], private>, %c: u32):
+    %three = const u32 3
+    %cm = lt %c, %three
+    cond_br %cm, ^colb(%r2, %rp2, %c), ^next(%r2)
+^colb(%r3: u32, %rp3: ptr<[[i8; 9999]; 3], private>, %c1: u32):
+    %sp = elem.addr %rp3, %c1
+    %t = mul.wrap %r3, %three
+    %i = add.wrap %t, %c1
+    %v = add.wrap %i, %seed
+    %f0 = field.addr %sp, 0
+    %v8 = trunc.u8 %v
+    store %f0, %v8
+    %f1 = field.addr %sp, 1
+    %v64 = zext.u64 %v
+    %k = const u64 4294967296
+    %w = mul.wrap %v64, %k
+    store %f1, %w
+    %f2 = field.addr %sp, 2
+    %v16 = trunc.i16 %v
+    %n16 = const i16 -1
+    %m16 = mul.wrap %v16, %n16
+    store %f2, %m16
+    %f3 = field.addr %sp, 3
+    %e0 = elem.addr %f3, %z
+    %one = const u32 1
+    %e1 = elem.addr %f3, %one
+    %u16 = trunc.u16 %i
+    store %e0, %u16
+    store %e1, %u16
+    %c2 = add.wrap %c1, %one
+    br ^col(%r3, %rp3, %c2)
+^next(%r4: u32):
+    %one2 = const u32 1
+    %r5 = add.wrap %r4, %one2
+    br ^row(%r5)
+^done:
+    ret
+}
+
+fn @sum(%s: ptr<[i8; 9999], private>) -> u64 {
+^entry:
+    %f0 = field.addr %s, 0
+    %a = load %f0
+    %f1 = field.addr %s, 1
+    %b = load %f1
+    %f2 = field.addr %s, 2
+    %c = load %f2
+    %f3 = field.addr %s, 3
+    %z = const u32 0
+    %one = const u32 1
+    %e0 = elem.addr %f3, %z
+    %e1 = elem.addr %f3, %one
+    %d0 = load %e0
+    %d1 = load %e1
+    %a1 = zext.u64 %a
+    %c1 = sext.i64 %c
+    %c2 = zext.u64 %c1
+    %d01 = zext.u64 %d0
+    %d11 = zext.u64 %d1
+    %s1 = add.wrap %a1, %b
+    %s2 = add.wrap %s1, %c2
+    %s3 = add.wrap %s2, %d01
+    %s4 = add.wrap %s3, %d11
+    ret %s4
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %g = stack.alloc [[[i8; 9999]; 3]; 4]
+    %h = stack.alloc [[[i8; 9999]; 3]; 4]
+    %z = const u32 0
+    %seed = call_extern @input(%z)
+    call @fill(%g, %seed)
+    ; copy rows in reverse order: h[3 - r] = g[r]
+    %one = const u32 1
+    %two = const u32 2
+    %three = const u32 3
+    %g0 = elem.addr %g, %z
+    %g1 = elem.addr %g, %one
+    %g2 = elem.addr %g, %two
+    %g3 = elem.addr %g, %three
+    %h0 = elem.addr %h, %z
+    %h1 = elem.addr %h, %one
+    %h2 = elem.addr %h, %two
+    %h3 = elem.addr %h, %three
+    ; copy.bytes counts scalar slots: a row is 3 x 5 of mixed sizes
+    %row = const u32 15
+    copy.bytes %h3, %g0, %row
+    copy.bytes %h2, %g1, %row
+    copy.bytes %h1, %g2, %row
+    copy.bytes %h0, %g3, %row
+    ; and a two-struct copy inside a row: h[0][0..2] = g[1][1..3]
+    %src = elem.addr %g1, %one
+    %dst = elem.addr %h0, %z
+    %pair = const u32 10
+    copy.bytes %dst, %src, %pair
+    %twelve = const u32 12
+    %hflat = elem.addr %h, %z
+    %first = elem.addr %hflat, %z
+    br ^walk(%z)
+^walk(%i: u32):
+    %more = lt %i, %twelve
+    cond_br %more, ^wb(%i), ^end
+^wb(%i1: u32):
+    %sp = elem.addr %first, %i1
+    %s = call @sum(%sp)
+    %k32 = const u64 32
+    %hi = shr %s, %k32
+    %hw = trunc.u32 %hi
+    %lw = trunc.u32 %s
+    call_extern @output(%hw)
+    call_extern @output(%lw)
+    %i2 = add.wrap %i1, %one
+    br ^walk(%i2)
+^end:
+    ret
+}

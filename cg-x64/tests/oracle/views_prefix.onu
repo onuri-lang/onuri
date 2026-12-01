@@ -1,0 +1,31 @@
+// cases: 1 2 3 4 | 5 | 0 0 0 | 4294967295 1
+// random: 4 1000 1000 1000 1000 1000 1000
+// In-place prefix sums through a mutable view, and windows summed through shared views.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn prefix(v: &mut [u32]) {
+    var i = 1u32;
+    while i < v.len() { v[i] = v[i] + v[i - 1]; i = i + 1; }
+}
+
+fn total(v: &[u32]) -> u64 {
+    var s = 0u64;
+    var i = 0u32;
+    while i < v.len() { s = s + v[i] as u64; i = i + 1; }
+    return s;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var a = [0u32; 8];
+    var i = 0u32;
+    while i < n { a[i] = input(i); i = i + 1; }
+    var w = 0u32;
+    while w + 2 <= n { output(total(&a[w..w + 2]) as u32); w = w + 1; }
+    prefix(&mut a[0..n]);
+    i = 0;
+    while i < n { output(a[i]); i = i + 1; }
+}

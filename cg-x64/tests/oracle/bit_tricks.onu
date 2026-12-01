@@ -1,0 +1,41 @@
+// cases: 0 0 | 1 0 | 4294967295 4294967295 | 2147483648 1 | 305419896 2596069104
+// random: 10 0 0
+// popcount, count leading/trailing zeros, bit reverse and rotations on u64 built from two inputs.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn popcount(x: u64) -> u32 {
+    var v = x;
+    var n = 0u32;
+    while v != 0 { v = v & (v - 1); n = n + 1; }
+    return n;
+}
+
+fn clz(x: u64) -> u32 {
+    if x == 0 { return 64; }
+    var n = 0u32;
+    var v = x;
+    while v & 0x8000000000000000 == 0 { v = v << 1; n = n + 1; }
+    return n;
+}
+
+fn rotl(x: u64, k: u64) -> u64 {
+    let r = k & 63;
+    if r == 0 { return x; }
+    return (x << r) | (x >> (64 - r));
+}
+
+#[entry]
+fn main() {
+    let x = (input(0) as u64) << 32 | input(1) as u64;
+    output(popcount(x));
+    output(clz(x));
+    output(clz(x & (0 -% x)));
+    let r = rotl(x, 13);
+    output((r >> 32) as u32);
+    output(r as u32);
+    let s = (x as i64) >> 17;
+    output((s >> 32) as u32);
+    output(!(x as u32) ^ (x >> 7) as u32);
+}

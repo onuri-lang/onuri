@@ -1,0 +1,34 @@
+// cases: 3 4 | 0 0 | 65535 1 | 4294967295 4294967295
+// Functions that take and return structs (returned through the caller's slot), nested.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct V { x: i64, y: i64 }
+struct Box2 { lo: V, hi: V, label: u8 }
+
+fn v(x: i64, y: i64) -> V { return V { x: x, y: y }; }
+fn add(a: V, b: V) -> V { return V { x: a.x +% b.x, y: a.y +% b.y }; }
+fn scale(a: V, k: i64) -> V { return V { x: a.x *% k, y: a.y *% k }; }
+fn bbox(a: V, b: V) -> Box2 {
+    var lo = a;
+    var hi = b;
+    if b.x < a.x { lo.x = b.x; hi.x = a.x; }
+    if b.y < a.y { lo.y = b.y; hi.y = a.y; }
+    return Box2 { lo: lo, hi: hi, label: 7 };
+}
+fn area(b: Box2) -> i64 { return (b.hi.x - b.lo.x) * (b.hi.y - b.lo.y); }
+
+#[entry]
+fn main() {
+    let a = v(input(0) as i64, -(input(1) as i64));
+    let b = scale(add(a, v(1, 2)), -3);
+    let bx = bbox(a, b);
+    output(bx.lo.x as u32);
+    output(bx.lo.y as u32);
+    output(bx.hi.x as u32);
+    output(bx.hi.y as u32);
+    output(bx.label as u32);
+    output(area(bx) as u32);
+    output((area(bx) >> 32) as u32);
+}

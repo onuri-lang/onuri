@@ -1,0 +1,31 @@
+// cases: 0 | 1 | 127 | 128 | 255 | 32767 | 40000 | 65535 | 16777217 | 2147483647 | 2147483648 | 4294967295
+// random: 8 0
+// Every int type <-> f32 and f64: the input is cast to the int type, then through the float and back.
+// Values the float cannot hold exactly round; a rounded value out of the type's range traps (fcvt).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let x = input(0);
+    let w = x as u64;
+    output((((x as i8) as f64) as i8) as u32);
+    output((((x as u8) as f64) as u8) as u32);
+    output((((x as i16) as f64) as i16) as u32);
+    output((((x as u16) as f64) as u16) as u32);
+    output((((x as i32) as f64) as i32) as u32);
+    output(((x as f64) as u32));
+    output((((w * w) as f64) as u64 >> 32) as u32);
+    output(((((w * w) as i64) as f64) as i64 >> 32) as u32);
+    output((((x as i8) as f32) as i8) as u32);
+    output((((x as u8) as f32) as u8) as u32);
+    output((((x as i16) as f32) as i16) as u32);
+    output((((x as u16) as f32) as u16) as u32);
+    output((((w * w) as f32) as u64 >> 32) as u32);
+    output(((((w * w) as i64) as f32) as i64 >> 32) as u32);
+    // f32 <-> f64: rounding to f32 first changes large values.
+    output((((x as f64) as f32) as f64) as u64 as u32);
+    output((((x as i32) as f32) as i32) as u32);
+    output(((x as f32) as u32));
+}

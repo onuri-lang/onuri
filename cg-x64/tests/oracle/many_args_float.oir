@@ -1,0 +1,65 @@
+onuri.ir 0
+; Sixteen arguments: ten floats (more than any register file split would hold) and six ints, in alternating order.
+; cases: 1 | 3 | 1000
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @mix(%a: f64, %b: u32, %c: f32, %d: f64, %e: i64, %f: f32, %g: f64, %h: u8, %i: f64, %j: f32, %k: i16, %l: f64, %m: f64, %n: u64, %o: f32, %p: bool) -> f64 {
+^entry:
+    %c1 = fcvt.f64 %c
+    %f1 = fcvt.f64 %f
+    %j1 = fcvt.f64 %j
+    %o1 = fcvt.f64 %o
+    %b1 = fcvt.f64 %b
+    %e1 = fcvt.f64 %e
+    %h1 = fcvt.f64 %h
+    %k1 = fcvt.f64 %k
+    %n1 = fcvt.f64 %n
+    %s1 = fadd %a, %b1
+    %s2 = fmul %s1, %c1
+    %s3 = fsub %s2, %d
+    %s4 = fadd %s3, %e1
+    %s5 = fdiv %s4, %f1
+    %s6 = fadd %s5, %g
+    %s7 = fadd %s6, %h1
+    %s8 = fmul %s7, %i
+    %s9 = fsub %s8, %j1
+    %s10 = fadd %s9, %k1
+    %s11 = fmul %s10, %l
+    %s12 = fadd %s11, %m
+    %s13 = fadd %s12, %n1
+    %s14 = fsub %s13, %o1
+    cond_br %p, ^neg(%s14), ^pos(%s14)
+^neg(%x: f64):
+    %y = fneg %x
+    ret %y
+^pos(%x2: f64):
+    ret %x2
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %v = call_extern @input(%z)
+    %vf = fcvt.f64 %v
+    %v32 = fcvt.f32 %v
+    %a = const f64 1.5
+    %c = const f32 2.0
+    %e = const i64 -7
+    %h = const u8 200
+    %k = const i16 -300
+    %n = const u64 12345678901
+    %t = const bool true
+    %f = const bool false
+    %r = call @mix(%vf, %v, %c, %a, %e, %v32, %vf, %h, %a, %c, %k, %vf, %a, %n, %v32, %f)
+    %ri = fcvt.i64 %r
+    %rl = trunc.u32 %ri
+    call_extern @output(%rl)
+    %r2 = call @mix(%a, %v, %v32, %vf, %e, %c, %a, %h, %vf, %v32, %k, %a, %vf, %n, %c, %t)
+    %ri2 = fcvt.i64 %r2
+    %rl2 = trunc.u32 %ri2
+    call_extern @output(%rl2)
+    ret
+}

@@ -1,0 +1,35 @@
+// cases: 0 | 1 | 2 | 10 | 1000000 | 4294967295
+// random: 6 0
+// Newton square roots in f64 and f32; f32 loses precision the f64 result keeps.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn sqrt64(x: f64) -> f64 {
+    if x == 0.0 { return 0.0; }
+    var g = x;
+    var i = 0u32;
+    while i < 60 { g = (g + x / g) * 0.5; i = i + 1; }
+    return g;
+}
+
+fn sqrt32(x: f32) -> f32 {
+    if x <= 0.0f32 { return 0.0f32; }
+    var g = x;
+    var i = 0u32;
+    while i < 60 { g = (g + x / g) * 0.5f32; i = i + 1; }
+    return g;
+}
+
+#[entry]
+fn main() {
+    let v = input(0);
+    let r = sqrt64(v as f64);
+    output((r * 1000.0) as u64 as u32);
+    output(((r * 1000.0) as u64 >> 32) as u32);
+    let s = sqrt32(v as f32);
+    output((s * 16.0f32) as u32);
+    let back = r * r - v as f64;
+    if back > -0.001 && back < 0.001 { output(1); } else { output(0); }
+    output((-(s as f64) * 2.0 >= -1.0) as u32);
+}

@@ -1,0 +1,55 @@
+onuri.ir 0
+; A trap terminator deep in a recursion and in a loop, after output; unreachable traps never fire.
+; cases: 0 | 3 | 10 | 11 | 50 | 200
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @down(%n: u32, %stop: u32) -> u32 {
+^entry:
+    %hit = eq %n, %stop
+    cond_br %hit, ^boom, ^go
+^boom:
+    trap
+^go:
+    %z = const u32 0
+    %done = eq %n, %z
+    cond_br %done, ^base, ^rec
+^base:
+    ret %z
+^rec:
+    %one = const u32 1
+    %m = sub.trap %n, %one
+    %r = call @down(%m, %stop)
+    %s = add.trap %r, %n
+    ret %s
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %stop = call_extern @input(%z)
+    %ten = const u32 10
+    %big = const u32 100
+    %r = call @down(%ten, %big)
+    call_extern @output(%r)
+    br ^loop(%z)
+^loop(%i: u32):
+    call_extern @output(%i)
+    %end = eq %i, %ten
+    cond_br %end, ^after, ^body
+^body:
+    %bad = eq %i, %stop
+    cond_br %bad, ^t, ^next
+^t:
+    trap
+^next:
+    %one = const u32 1
+    %i1 = add.wrap %i, %one
+    br ^loop(%i1)
+^after:
+    %r2 = call @down(%big, %stop)
+    call_extern @output(%r2)
+    ret
+}

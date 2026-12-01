@@ -1,6 +1,7 @@
 onuri.ir 0
 ; u32 comparisons. Input: unused, a (hi, lo), b (hi, lo).
 ; cases: 0 0 0 0 0 | 0 0 1 0 2 | 0 0 2 0 1 | 0 0 0 0 4294967295 | 0 0 4294967295 0 0 | 0 0 4294967295 0 4294967295 | 0 0 0 0 0
+; random: 12 1 0 0 0 0
 extern fn @input_len() -> u32
 extern fn @input(u32) -> u32
 extern fn @output(u32) -> unit

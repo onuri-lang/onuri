@@ -1,0 +1,49 @@
+// cases: 10 2 3 | 10 0 3 | 7 7 0 | 0 1 9 | 4294967295 1 1
+// Option and Result returned from functions, if let, and match on both.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn div(a: u32, b: u32) -> Result<u32, u8> {
+    if b == 0 { return Err(1u8); }
+    return Ok(a / b);
+}
+
+fn checked_add(a: u32, b: u32) -> Option<u32> {
+    if a > 4294967295 - b { return None; }
+    return Some(a + b);
+}
+
+fn find(xs: &[u32], v: u32) -> Option<u32> {
+    var i = 0u32;
+    while i < xs.len() { if xs[i] == v { return Some(i); } i = i + 1; }
+    return None;
+}
+
+fn chain(a: u32, b: u32, c: u32) -> Result<u32, u8> {
+    match div(a, b) {
+        Ok(q) => {
+            match checked_add(q, c) {
+                Some(s) => { return Ok(s); }
+                None => { return Err(2u8); }
+            }
+        }
+        Err(e) => { return Err(e + 10); }
+    }
+}
+
+#[entry]
+fn main() {
+    let a = input(0);
+    let b = input(1);
+    let c = input(2);
+    match chain(a, b, c) { Ok(v) => { output(v); } Err(e) => { output(1000 + e as u32); } }
+    var xs = [0u32; 5];
+    xs[1] = a; xs[3] = b; xs[4] = c;
+    if let Some(i) = find(&xs, c) { output(i); } else { output(99); }
+    let r: Option<u32> = find(&xs, 12345);
+    if let Some(i) = r { output(i); } else { output(98); }
+    let e: Result<u32, u8> = Err(3u8);
+    if let Err(k) = e { output(k as u32); }
+    match checked_add(a, c) { None => { output(0); } Some(s) => { output(s); } }
+}

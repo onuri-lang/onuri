@@ -1,0 +1,44 @@
+// cases: 1 2 3 | 255 65535 4294967295 | 0 0 0
+// random: 6 0 0 0
+// Plain structs with mixed-size fields (u8, u64, i16, bool, [u16; 3], a nested struct): copies are
+// copy.bytes of the whole packed struct, and changing a copy leaves the original alone.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Inner { tag: u8, wide: u64 }
+struct Rec { a: u8, b: u64, c: i16, d: bool, arr: [u16; 3], inner: Inner, e: u32 }
+
+fn sum(r: &Rec) -> u64 {
+    var s = r.a as u64 +% r.b +% (r.c as i64) as u64 +% r.e as u64 +% r.inner.tag as u64 +% r.inner.wide;
+    var i = 0u32;
+    while i < 3 { s = s +% r.arr[i] as u64; i = i + 1; }
+    if r.d { s = s +% 1000000; }
+    return s;
+}
+
+fn out64(v: u64) { output((v >> 32) as u32); output(v as u32); }
+
+#[entry]
+fn main() {
+    let x = input(0);
+    let y = input(1);
+    let z = input(2);
+    var r = Rec { a: x as u8, b: (y as u64) << 32 | z as u64, c: (z as i16) -% 7, d: x > y, arr: [0u16; 3], inner: Inner { tag: y as u8, wide: 0xFFFFFFFFFFu64 *% x as u64 }, e: z };
+    r.arr[0] = x as u16;
+    r.arr[2] = y as u16;
+    var s = r;
+    s.a = s.a +% 1;
+    s.inner.wide = 7;
+    s.arr[1] = 9;
+    s.c = -1;
+    out64(sum(&r));
+    out64(sum(&s));
+    let t = s.inner;
+    s.inner = r.inner;
+    out64(t.wide);
+    out64(s.inner.wide);
+    output(r.arr[1] as u32);
+    output(s.arr[1] as u32);
+    output(s.c as u32);
+}

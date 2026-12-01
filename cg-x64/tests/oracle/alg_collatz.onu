@@ -1,0 +1,21 @@
+// cases: 1 | 27 | 97 | 871 | 1431655765 | 4294967295
+// random: 6 100000
+// Collatz steps with a checked u64 (3n + 1 overflows u32 for large inputs, so the type is u64).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var n = input(0) as u64;
+    var steps = 0u32;
+    var peak = n;
+    while n > 1 {
+        if n % 2 == 0 { n = n / 2; } else { n = 3 * n + 1; }
+        if n > peak { peak = n; }
+        steps = steps + 1;
+    }
+    output(steps);
+    output(peak as u32);
+    output((peak >> 32) as u32);
+}

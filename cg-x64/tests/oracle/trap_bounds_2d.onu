@@ -1,0 +1,22 @@
+// cases: 0 0 | 3 4 | 4 0 | 0 5 | 4294967295 0 | 2 4294967295
+// random: 8 6 7
+// Bounds checks on a 2D array: each index is checked against its own dimension.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var g = [[0u16; 5]; 4];
+    var r = 0u32;
+    while r < 4 {
+        var c = 0u32;
+        while c < 5 { g[r][c] = (r * 10 + c) as u16; c = c + 1; }
+        r = r + 1;
+    }
+    let i = input(0);
+    let j = input(1);
+    output(g[i % 4][j % 5] as u32);
+    output(g[i][j % 5] as u32);
+    output(g[i % 4][j] as u32);
+}

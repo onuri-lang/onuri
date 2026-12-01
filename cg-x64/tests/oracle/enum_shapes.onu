@@ -1,0 +1,41 @@
+// cases: 0 5 6 | 1 5 6 | 2 5 6 | 3 5 6 | 2 65536 65536 | 1 40000 0
+// Enums with payloads of different sizes, built from input and matched on every variant.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum Shape { Dot, Circle(u32), Rect(u32, u32), Tri(u8, u16, u64) }
+
+fn make(k: u32, a: u32, b: u32) -> Shape {
+    if k == 0 { return Shape::Dot; }
+    if k == 1 { return Shape::Circle(a); }
+    if k == 2 { return Shape::Rect(a, b); }
+    return Shape::Tri(a as u8, b as u16, (a as u64) * (b as u64));
+}
+
+fn area(s: Shape) -> u32 {
+    match s {
+        Shape::Dot => { return 0; }
+        Shape::Circle(r) => { return 3 * r * r; }
+        Shape::Rect(w, h) => { return w * h; }
+        Shape::Tri(a, b, c) => { return a as u32 + b as u32 + (c >> 1) as u32; }
+    }
+}
+
+fn name(s: &Shape) -> u32 {
+    match s {
+        Shape::Dot => { return 100; }
+        Shape::Circle(_) => { return 200; }
+        Shape::Rect(w, _) => { return 300 + *w % 10; }
+        _ => { return 400; }
+    }
+}
+
+#[entry]
+fn main() {
+    let s = make(input(0), input(1), input(2));
+    output(name(&s));
+    let t = s;
+    output(area(t));
+    output(area(s));
+}

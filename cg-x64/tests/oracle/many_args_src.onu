@@ -1,0 +1,32 @@
+// cases: 1 2 3 | 0 0 0 | 4294967295 65535 255 | 100 7 3
+// Functions with many parameters of mixed types (scalars, a struct, a view and an f32), nested calls.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct P { a: u8, b: u64 }
+
+fn wide(a: u8, b: i16, c: u32, d: i64, e: bool, f: f64, g: u64, h: i8, i: f32, j: u16, k: P, l: &[u32], m: u32, n: i32) -> u64 {
+    var s = a as u64 +% (b as i64) as u64 +% c as u64 +% d as u64 +% g +% (h as i64) as u64;
+    if e { s = s +% 1000; }
+    s = s +% (f * 2.0) as u64 +% (i * 4.0f32) as u64 +% j as u64 +% k.a as u64 +% k.b;
+    s = s +% l.len() as u64 +% l[0] as u64 +% m as u64 +% (n as i64) as u64;
+    return s;
+}
+
+fn twelve(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32, k: u32, l: u32) -> u32 {
+    return a *% 1 +% b *% 2 +% c *% 3 +% d *% 4 +% e *% 5 +% f *% 6 +% g *% 7 +% h *% 8 +% i *% 9 +% j *% 10 +% k *% 11 +% l *% 12;
+}
+
+#[entry]
+fn main() {
+    let x = input(0);
+    let y = input(1);
+    let z = input(2);
+    var arr = [0u32; 3];
+    arr[0] = z;
+    let r = wide(x as u8, y as i16, x, -(z as i64), x > y, y as f64 + 0.5, (x as u64) << 20, z as i8, z as f32, y as u16, P { a: z as u8, b: 77 }, &arr, y, -(x as i32 & 0x7fffffff));
+    output(r as u32);
+    output((r >> 32) as u32);
+    output(twelve(x, y, z, x, y, z, x, y, z, twelve(z, y, x, 1, 2, 3, 4, 5, 6, 7, 8, 9), y, z));
+}
