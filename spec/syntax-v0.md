@@ -39,12 +39,15 @@ resource struct Conn { id: i32 }              // owned: moved, destroyed once (R
 - `#[layout(c)]` / `#[layout(packed)]` on a struct fix its layout (E10, G5, N5).
 - `global var x: T = e;` is a mutable non-atomic global. Accessing it from both interrupt and main context outside `critical { }` is rejected (E8, same rule as IR v0).
 - `mod m { … }` is an inline module (one file still). Used by candidate C.
-- `struct`: plain data, copyable (not in the v0 frontend yet). `resource struct`: non-copyable; fields are plain values or arrays.
+- `struct`: plain data, copyable (not in the v0 frontend yet). `resource struct`: non-copyable; fields are plain values, arrays or other resources.
   - Destructor: `#[drop(f)] resource struct R { … }` with `fn f(sink x: R)` in candidates B and C, or `fn f(x: R)` in candidate A (a by-value resource parameter moves). Inside `f`, `x` itself is not dropped again.
   - Construction only as a binding initializer: `let r = R { a: 1, b: 2 };` (every field exactly once).
   - Moves: `let b = a;` and passing to a `sink` parameter (B, C) or a by-value parameter (A). Use after a move is an error; so is moving in only one branch of an `if`, or moving a resource declared outside a loop inside that loop.
   - Drops: every owned resource still live at the end of its scope, or at `return`/`break`/`continue` out of its scope, is dropped once, latest first.
-  - v0 limits: resources cannot be returned, assigned over (`b = a`), stored in arrays, globals or other resources, or declared inside an `unsafe { … }` value block.
+  - Returning: a function may return a resource (`fn open(id: u32) -> File`). `return` takes a literal, a call that returns one, or an owned name (which is moved). The caller binds the result with `let`/`var` or puts it straight into a field; a call whose resource result is not bound is an error.
+  - Nesting: a resource field may hold another resource: `resource struct Session { conn: Conn, n: u32 }`. The field is filled by a literal, a call or an owned name (moved in). Destroying the outer value runs its destructor first, then destroys its resource fields in declaration order. A resource field can be lent (`peek(s.conn)`, `bump(&s.conn)`), but not moved out.
+  - A move into a field or out of a function copies the value's memory; it is counted as an explicit copy (`copy.bytes`) when the source was a named binding.
+  - v0 limits: resources cannot be assigned over (`b = a`), moved out of a field, stored in arrays or globals, or declared inside an `unsafe { … }` value block.
 - Candidates B and C write parameter modes before the name: `fn f(inout x: T, sink r: R)`. Candidate A has no modes (section 6).
 
 ## 4. Types

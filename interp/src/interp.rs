@@ -121,7 +121,7 @@ pub struct Memory {
 }
 
 /// Number of slots a value of this type occupies (arrays are flattened).
-fn slots(t: &Ty) -> u64 {
+pub(crate) fn slots(t: &Ty) -> u64 {
     match t {
         Ty::Array(e, n) => slots(e) * n,
         Ty::Struct(_, fs) => fs.iter().map(slots).sum(),

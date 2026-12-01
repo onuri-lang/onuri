@@ -3,7 +3,7 @@
 //! `let` bindings become SSA values; `var` bindings get a stack slot (load/store),
 //! so control flow needs no phi nodes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::Candidate;
 use super::parse::*;
@@ -22,6 +22,11 @@ struct ResInfo {
     ty: Ty,
     fields: Vec<String>,
     drop: Option<String>,
+    /// IR function that destroys a value of this type: the destructor itself, or `@drop.R`
+    /// (destructor, then resource fields in declaration order) when it has resource fields.
+    glue: Option<String>,
+    /// The destroying function may be called from `cap(no_heap)` code.
+    glue_no_heap: bool,
 }
 
 thread_local! {
@@ -377,6 +382,10 @@ struct Fx<'a> {
     reading_ref: bool,
     /// Candidate C: lowering a call whose class result is about to be bound (so it is not leaked).
     class_ctx: bool,
+    /// Memory that the resource result of the call being lowered is written into.
+    res_dest: Option<String>,
+    /// Candidate A: names known to hold resources while borrows are checked (a bare use moves them).
+    borrow_res: HashSet<String>,
     /// Candidate A: parameters declared with a reference type (they may be passed on without `&`).
     ref_params: std::collections::HashSet<String>,
     /// Candidate A: reference parameter this function's result borrows from, and whether it is `&mut`.
@@ -777,11 +786,14 @@ impl Fx<'_> {
             }
             ExprKind::Field(..) => {
                 let (p, t, _) = self.place(e)?;
-                if matches!(t, Ty::Array(..) | Ty::Struct(..)) {
+                if matches!(t, Ty::Struct(..)) {
                     return Err(err(
                         line,
-                        "cannot use a whole array or resource field as a value",
+                        "cannot move a resource out of a field in v0; lend it with a `let`/`inout` parameter",
                     ));
+                }
+                if matches!(t, Ty::Array(..)) {
+                    return Err(err(line, "cannot use a whole array field as a value"));
                 }
                 (Some(self.emit(Op::Load(p), line)), t)
             }
@@ -833,6 +845,22 @@ impl Fx<'_> {
                 ));
             }
             ExprKind::Call(name, args) => {
+                let dest = self.res_dest.take();
+                // Calling a destructor directly would skip destroying the value's resource fields.
+                let skips_fields = RESOURCES.with(|r| {
+                    r.borrow().iter().any(|(rn, i)| {
+                        i.drop.as_deref() == Some(name.as_str())
+                            && i.glue.as_deref() == Some(format!("@drop.{rn}").as_str())
+                    })
+                });
+                if skips_fields {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{name}` is a destructor of a resource with resource fields; let the value go out of scope instead of calling it"
+                        ),
+                    ));
+                }
                 let sig = self
                     .sigs
                     .get(name)
@@ -883,8 +911,33 @@ impl Fx<'_> {
                                 ExprKind::Deref(x) => self.deref_target(x, a.line)?,
                                 _ => inner,
                             };
+                            if let ExprKind::Field(..) = &inner.kind {
+                                // A resource held in a field is lent, never moved out.
+                                if ps.mode == Mode::Sink {
+                                    return Err(err(
+                                        a.line,
+                                        "cannot move a resource out of a field in v0",
+                                    ));
+                                }
+                                let (p, ty, m) = self.place(inner)?;
+                                if &ty != t {
+                                    return Err(err(
+                                        a.line,
+                                        format!("expected {t:?}, found {ty:?}"),
+                                    ));
+                                }
+                                if inout && !m {
+                                    return Err(err(
+                                        a.line,
+                                        "an `inout` argument must be declared with `var` (or be `inout` itself)",
+                                    ));
+                                }
+                                vals.push(p);
+                                places.extend(root(inner).map(|r| (r.to_string(), inout)));
+                                continue;
+                            }
                             let ExprKind::Var(n) = &inner.kind else {
-                                return Err(err(a.line, "pass a resource by its name"));
+                                return Err(err(a.line, "pass a resource by its name or field"));
                             };
                             let Some(Binding::Res {
                                 slot,
@@ -979,7 +1032,7 @@ impl Fx<'_> {
                         return Err(err(
                             line,
                             format!(
-                                "`{r}` is passed as `inout` and as another argument (overlapping access)"
+                                "`{r}` is passed as `inout` or moved, and also as another argument (overlapping access)"
                             ),
                         ));
                     }
@@ -990,12 +1043,22 @@ impl Fx<'_> {
                         format!("`{name}` returns a class object; bind the result with `let`"),
                     ));
                 }
+                if matches!(ret, Ty::Struct(..)) {
+                    // The caller's memory receives the result (hidden last argument).
+                    let Some(d) = dest else {
+                        return Err(err(
+                            line,
+                            format!("`{name}` returns a resource; bind the result with `let`"),
+                        ));
+                    };
+                    vals.push(d);
+                }
                 let op = if ext {
                     Op::CallExtern(format!("@{name}"), vals)
                 } else {
                     Op::Call(format!("@{name}"), vals)
                 };
-                let result = if ret == Ty::Unit {
+                let result = if matches!(ret, Ty::Unit | Ty::Struct(..)) {
                     self.emit_void(op, line);
                     None
                 } else {
@@ -1565,6 +1628,23 @@ impl Fx<'_> {
     /// statements; a loop that mentions it counts entirely). While it is live, a statement may not
     /// use what it borrows from if it is `&mut`, and may not change it if it is `&`.
     fn check_borrows(&mut self, stmts: &[Stmt]) -> R<()> {
+        // Resource bindings of this block are not lowered yet: find them from their initializers.
+        for s in stmts {
+            if let Stmt::Let { name, init, .. } = s {
+                let res = match &init.kind {
+                    ExprKind::StructLit(n, _) => resource(n).is_some(),
+                    ExprKind::Call(f, _) => self
+                        .sigs
+                        .get(f)
+                        .is_some_and(|g| matches!(g.ret, Ty::Struct(..))),
+                    ExprKind::Var(n) => self.is_res_name(n),
+                    _ => false,
+                };
+                if res {
+                    self.borrow_res.insert(name.clone());
+                }
+            }
+        }
         for (i, s) in stmts.iter().enumerate() {
             let Stmt::Let {
                 name, init, line, ..
@@ -1628,10 +1708,7 @@ impl Fx<'_> {
     fn acc_stmt(&self, s: &Stmt, name: &str) -> u8 {
         let block = |b: &[Stmt]| b.iter().map(|s| self.acc_stmt(s, name)).max().unwrap_or(0);
         match s {
-            Stmt::Let { init, .. } => {
-                let moved = matches!(&init.kind, ExprKind::Var(n) if n == name && matches!(self.lookup(n), Some(Binding::Res { .. })));
-                if moved { 2 } else { self.acc_expr(init, name) }
-            }
+            Stmt::Let { init, .. } => self.acc_moved(init, name),
             Stmt::Assign { target, value, .. } => {
                 let t = if root(target) == Some(name) {
                     2
@@ -1646,8 +1723,21 @@ impl Fx<'_> {
             }
             Stmt::While { cond, body } => self.acc_expr(cond, name).max(block(body)),
             Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => block(b),
-            Stmt::Return(Some(e), _) => self.acc_expr(e, name),
+            Stmt::Return(Some(e), _) => self.acc_moved(e, name),
             Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Shared { .. } => 0,
+        }
+    }
+
+    /// Whether `n` holds a resource (bound already, or found by `check_borrows`).
+    fn is_res_name(&self, n: &str) -> bool {
+        self.borrow_res.contains(n) || matches!(self.lookup(n), Some(Binding::Res { .. }))
+    }
+
+    /// Like `acc_expr` for an expression in a place that moves a bare resource name.
+    fn acc_moved(&self, e: &Expr, name: &str) -> u8 {
+        match &e.kind {
+            ExprKind::Var(n) if n == name && self.is_res_name(n) => 2,
+            _ => self.acc_expr(e, name),
         }
     }
 
@@ -1692,7 +1782,11 @@ impl Fx<'_> {
             ExprKind::Range(a, b, c) => sub(a).max(sub(b)).max(sub(c)),
             ExprKind::Method(r, _, args) => sub(r).max(all(args)),
             ExprKind::Static(_, _, args) => all(args),
-            ExprKind::StructLit(_, fs) => fs.iter().map(|(_, x)| sub(x)).max().unwrap_or(0),
+            ExprKind::StructLit(_, fs) => fs
+                .iter()
+                .map(|(_, x)| self.acc_moved(x, name))
+                .max()
+                .unwrap_or(0),
             ExprKind::UnsafeBlock(stmts, x) => stmts
                 .iter()
                 .map(|s| self.acc_stmt(s, name))
@@ -1881,8 +1975,8 @@ impl Fx<'_> {
             if let Some(cname) = tyname.strip_prefix("class:") {
                 let p = self.emit(Op::Load(slot), line);
                 self.release(p, cname, line);
-            } else if let Some(d) = resource(&tyname).and_then(|i| i.drop) {
-                self.emit_void(Op::Call(format!("@{d}"), vec![slot]), line);
+            } else if let Some(g) = resource(&tyname).and_then(|i| i.glue) {
+                self.emit_void(Op::Call(g, vec![slot]), line);
             }
         }
     }
@@ -1911,6 +2005,100 @@ impl Fx<'_> {
             ty: ty.clone(),
             mutable,
             owner: Some(owner),
+        }
+    }
+
+    /// Build the resource literal `tyname { inits }` in the memory at `dst`.
+    fn construct(
+        &mut self,
+        dst: &str,
+        tyname: &str,
+        inits: &[(String, Expr)],
+        line: usize,
+    ) -> R<()> {
+        let info = resource(tyname)
+            .ok_or_else(|| err(line, format!("unknown resource type `{tyname}`")))?;
+        let Ty::Struct(_, fts) = &info.ty else {
+            unreachable!()
+        };
+        if let Some((n, _)) = inits.iter().find(|(n, _)| !info.fields.contains(n)) {
+            return Err(err(line, format!("`{tyname}` has no field `{n}`")));
+        }
+        for (k, f) in info.fields.iter().enumerate() {
+            let mut found = inits.iter().filter(|(n, _)| n == f);
+            let Some((_, e)) = found.next() else {
+                return Err(err(line, format!("missing field `{f}` of `{tyname}`")));
+            };
+            if found.next().is_some() {
+                return Err(err(line, format!("field `{f}` is given twice")));
+            }
+            let p = self.emit(Op::FieldAddr(dst.to_string(), k as u32), line);
+            match (&e.kind, &fts[k]) {
+                (_, t @ Ty::Struct(..)) => self.move_into(&p, e, t)?,
+                (ExprKind::ArrayRepeat(..), t) => self.fill_array_lit(&p, e, t)?,
+                (_, t) => {
+                    let (v, _) = self.typed(e, t)?;
+                    self.emit_void(Op::Store(p, v), line);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the resource value `e` of type `ty` into the memory at `dst`: build a literal there,
+    /// let a call write its result there, or copy an owned binding there and mark it moved.
+    fn move_into(&mut self, dst: &str, e: &Expr, ty: &Ty) -> R<()> {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::StructLit(n, inits) => {
+                let t = resource(n)
+                    .ok_or_else(|| err(line, format!("unknown resource type `{n}`")))?
+                    .ty;
+                if &t != ty {
+                    return Err(err(line, format!("expected {ty:?}, found `{n}`")));
+                }
+                self.construct(dst, n, inits, line)
+            }
+            ExprKind::Call(..) => {
+                self.res_dest = Some(dst.to_string());
+                let r = self.expr(e, None);
+                self.res_dest = None;
+                let (_, t) = r?;
+                if &t != ty {
+                    return Err(err(line, format!("expected {ty:?}, found {t:?}")));
+                }
+                Ok(())
+            }
+            ExprKind::Var(n) => {
+                let Some(Binding::Res {
+                    slot, ty: t, owner, ..
+                }) = self.lookup(n)
+                else {
+                    return Err(err(line, format!("expected {ty:?}, found `{n}`")));
+                };
+                self.live(n, &owner, line)?;
+                if &t != ty {
+                    return Err(err(line, format!("expected {ty:?}, found {t:?}")));
+                }
+                let Some(o) = owner else {
+                    return Err(err(
+                        line,
+                        format!("cannot move `{n}`: it is lent to this function, not owned"),
+                    ));
+                };
+                self.moved.insert(o);
+                let k = self.konst(u32t(), crate::interp::slots(ty) as i128, line);
+                self.emit_void(Op::CopyBytes(dst.to_string(), slot, k), line);
+                Ok(())
+            }
+            ExprKind::Field(..) => Err(err(
+                line,
+                "cannot move a resource out of a field in v0; lend it with a `let`/`inout` parameter",
+            )),
+            _ => Err(err(
+                line,
+                format!("expected a resource of type {ty:?}: a literal, a call or an owned name"),
+            )),
         }
     }
 
@@ -2016,40 +2204,31 @@ impl Fx<'_> {
                     );
                     return Ok(());
                 }
-                if let ExprKind::StructLit(tyname, inits) = &init.kind {
-                    let info = resource(tyname)
-                        .ok_or_else(|| err(*line, format!("unknown resource type `{tyname}`")))?;
-                    if want.as_ref().is_some_and(|w| *w != info.ty) {
+                if let ExprKind::StructLit(tyname, _) | ExprKind::Call(tyname, _) = &init.kind
+                    && let Some(rt) = match &init.kind {
+                        ExprKind::StructLit(..) => Some(
+                            resource(tyname)
+                                .ok_or_else(|| {
+                                    err(*line, format!("unknown resource type `{tyname}`"))
+                                })?
+                                .ty,
+                        ),
+                        _ => self
+                            .sigs
+                            .get(tyname)
+                            .map(|s| s.ret.clone())
+                            .filter(|t| matches!(t, Ty::Struct(..))),
+                    }
+                {
+                    if want.as_ref().is_some_and(|w| *w != rt) {
                         return Err(err(
                             *line,
-                            format!("expected {:?}, found `{tyname}`", want.unwrap()),
+                            format!("expected {:?}, found {rt:?}", want.unwrap()),
                         ));
                     }
-                    let Ty::Struct(_, fts) = &info.ty else {
-                        unreachable!()
-                    };
-                    let fts = fts.clone();
-                    let slot = self.slot(info.ty.clone(), *line);
-                    for (k, f) in info.fields.iter().enumerate() {
-                        let mut found = inits.iter().filter(|(n, _)| n == f);
-                        let Some((_, e)) = found.next() else {
-                            return Err(err(*line, format!("missing field `{f}` of `{tyname}`")));
-                        };
-                        if found.next().is_some() {
-                            return Err(err(*line, format!("field `{f}` is given twice")));
-                        }
-                        let p = self.emit(Op::FieldAddr(slot.clone(), k as u32), *line);
-                        if let ExprKind::ArrayRepeat(..) = &e.kind {
-                            self.fill_array_lit(&p, e, &fts[k])?;
-                        } else {
-                            let (v, _) = self.typed(e, &fts[k])?;
-                            self.emit_void(Op::Store(p, v), *line);
-                        }
-                    }
-                    if let Some((n, _)) = inits.iter().find(|(n, _)| !info.fields.contains(n)) {
-                        return Err(err(*line, format!("`{tyname}` has no field `{n}`")));
-                    }
-                    let b = self.own(name, &slot, &info.ty, *mutable);
+                    let slot = self.slot(rt.clone(), *line);
+                    self.move_into(&slot, init, &rt)?;
+                    let b = self.own(name, &slot, &rt, *mutable);
                     self.bind(name, b);
                     return Ok(());
                 }
@@ -2382,7 +2561,14 @@ impl Fx<'_> {
                 if self.critical_depth > 0 {
                     return Err(err(*line, "`return` cannot leave a `critical` block"));
                 }
+                // A path that returns ends here: its moves must not count for the code after it.
+                let moved_before = self.moved.clone();
                 let r = match v {
+                    Some(e) if matches!(self.ret, Ty::Struct(..)) => {
+                        let t = self.ret.clone();
+                        self.move_into("%ret.out", e, &t)?;
+                        None
+                    }
                     Some(e) if self.ret_ref.is_some() => Some(self.return_ref(e)?),
                     Some(e) if class_of(&self.ret).is_some() => {
                         // The caller receives one share: take it before this scope's shares are released.
@@ -2416,6 +2602,7 @@ impl Fx<'_> {
                     }
                 };
                 self.emit_drops(0, *line);
+                self.moved = moved_before;
                 let dead = self.new_label();
                 self.finish(Term::Ret(r), *line, dead);
                 self.diverged = true;
@@ -2636,24 +2823,65 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     }
     IN_RC.with(|c| c.set(false));
     RESOURCES.with(|r| r.borrow_mut().clear());
-    for it in items {
+    // A resource may hold other resources, so register them inner first; what never becomes
+    // ready contains itself.
+    let res_names: HashSet<&String> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Resource { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    let mut pending: Vec<&Item> = items
+        .iter()
+        .filter(|i| matches!(i, Item::Resource { .. }))
+        .collect();
+    while let Some(k) = pending.iter().position(|it| {
+        let Item::Resource { fields, .. } = it else {
+            unreachable!()
+        };
+        fields.iter().all(|(_, t)| {
+            !matches!(t, TyExpr::Named(n) if res_names.contains(n) && resource(n).is_none())
+        })
+    }) {
         let Item::Resource {
             name,
             fields,
             drop,
             line,
-        } = it
+        } = pending.remove(k)
         else {
-            continue;
+            unreachable!()
         };
         let mut fts = Vec::new();
+        let mut glue_no_heap = match drop {
+            Some(d) => items
+                .iter()
+                .any(|i| matches!(i, Item::Fn(f) if &f.name == d && f.attrs.is_no_heap())),
+            None => true,
+        };
+        let mut nested = false;
         for (f, t) in fields {
             let t = ir_ty(t, *line)?;
-            if matches!(t, Ty::Struct(..) | Ty::Ptr { .. }) {
-                return Err(err(
-                    *line,
-                    format!("field `{f}`: resources hold plain values or arrays in v0"),
-                ));
+            match &t {
+                Ty::Struct(n, _) => {
+                    let inner = resource(n).expect("registered inner first");
+                    nested |= inner.glue.is_some();
+                    glue_no_heap &= inner.glue_no_heap;
+                }
+                Ty::Ptr { .. } => {
+                    return Err(err(
+                        *line,
+                        format!("field `{f}`: resources hold plain values, arrays or resources"),
+                    ));
+                }
+                Ty::Array(..) if contains_struct(&t) => {
+                    return Err(err(
+                        *line,
+                        format!("field `{f}`: resources cannot be stored in arrays"),
+                    ));
+                }
+                _ => {}
             }
             fts.push(t);
         }
@@ -2661,8 +2889,17 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ty: Ty::Struct(name.clone(), fts),
             fields: fields.iter().map(|(f, _)| f.clone()).collect(),
             drop: drop.clone(),
+            glue: if nested {
+                Some(format!("@drop.{name}"))
+            } else {
+                drop.as_ref().map(|d| format!("@{d}"))
+            },
+            glue_no_heap,
         };
         RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
+    }
+    if let Some(Item::Resource { name, line, .. }) = pending.first() {
+        return Err(err(*line, format!("resource `{name}` contains itself")));
     }
     for it in items {
         let Item::Resource {
@@ -2708,10 +2945,15 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     TyExpr::Ref(m, inner) => (ref_return(f, &params, *m, inner, cand)?, Some(*m)),
                     t => (ir_ty(t, f.line)?, None),
                 };
-                if matches!(ret, Ty::Array(..) | Ty::Struct(..)) {
+                if matches!(ret, Ty::Array(..)) {
+                    return Err(err(f.line, "functions cannot return arrays in v0"));
+                }
+                if matches!(ret, Ty::Struct(..))
+                    && (f.attrs.entry || f.attrs.interrupt.is_some() || f.attrs.kernel)
+                {
                     return Err(err(
                         f.line,
-                        "functions cannot return arrays or resources in v0",
+                        "entry and handler functions cannot return resources",
                     ));
                 }
                 sigs.insert(
@@ -2746,7 +2988,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 if ps
                     .iter()
                     .any(|t| matches!(t, Ty::Struct(..)) || class_of(t).is_some())
-                    || matches!(ir_ty(ret, *line), Ok(t) if class_of(&t).is_some())
+                    || matches!(ir_ty(ret, *line), Ok(t) if class_of(&t).is_some() || matches!(t, Ty::Struct(..)))
                 {
                     return Err(err(
                         *line,
@@ -2831,6 +3073,8 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             cand,
             reading_ref: false,
             class_ctx: false,
+            res_dest: None,
+            borrow_res: HashSet::new(),
             ref_params: Default::default(),
             ret_ref: None,
             ref_roots: HashMap::new(),
@@ -2885,6 +3129,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 }
             }
         }
+        if matches!(sig.ret, Ty::Struct(..)) {
+            // `.` never appears in source names, so this cannot collide with a parameter.
+            params.push(("%ret.out".to_string(), ptr_to(sig.ret.clone())));
+        }
         // Reference parameters are recorded after binding (binding a name clears its ref-ness).
         for (p, ps) in f.params.iter().zip(&sig.params) {
             if ps.by_ref {
@@ -2915,7 +3163,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         m.fns.push(ir::Func {
             name: format!("@{}", f.name),
             params,
-            ret: sig.ret.clone(),
+            ret: match sig.ret {
+                Ty::Struct(..) => Ty::Unit,
+                ref t => t.clone(),
+            },
             attrs: f.attrs.clone(),
             blocks: fx.blocks,
             line: f.line,
@@ -2923,11 +3174,73 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     }
     IN_RC.with(|c| c.set(false));
     for it in items {
-        if let Item::Class { name, .. } = it {
-            m.fns.push(release_func(name));
+        match it {
+            Item::Class { name, .. } => m.fns.push(release_func(name)),
+            Item::Resource { name, .. } => {
+                let info = resource(name).expect("registered");
+                if info.glue.as_deref() == Some(format!("@drop.{name}").as_str()) {
+                    m.fns.push(drop_glue(name, &info));
+                }
+            }
+            _ => {}
         }
     }
     Ok(m)
+}
+
+fn contains_struct(t: &Ty) -> bool {
+    match t {
+        Ty::Struct(..) => true,
+        Ty::Array(e, _) => contains_struct(e),
+        _ => false,
+    }
+}
+
+/// `@drop.R(p)`: run R's destructor, then destroy its resource fields in declaration order.
+fn drop_glue(name: &str, info: &ResInfo) -> ir::Func {
+    let p = "%p".to_string();
+    let mut insts = Vec::new();
+    let call = |f: String, a: String| Inst {
+        dest: None,
+        op: Op::Call(f, vec![a]),
+        line: 0,
+    };
+    if let Some(d) = &info.drop {
+        insts.push(call(format!("@{d}"), p.clone()));
+    }
+    let Ty::Struct(_, fts) = &info.ty else {
+        unreachable!()
+    };
+    for (k, t) in fts.iter().enumerate() {
+        if let Ty::Struct(n, _) = t
+            && let Some(g) = resource(n).and_then(|i| i.glue)
+        {
+            let fa = format!("%f{k}");
+            insts.push(Inst {
+                dest: Some(fa.clone()),
+                op: Op::FieldAddr(p.clone(), k as u32),
+                line: 0,
+            });
+            insts.push(call(g, fa));
+        }
+    }
+    ir::Func {
+        name: format!("@drop.{name}"),
+        params: vec![(p, ptr_to(info.ty.clone()))],
+        ret: Ty::Unit,
+        attrs: ir::Attrs {
+            no_heap: info.glue_no_heap,
+            ..Default::default()
+        },
+        blocks: vec![ir::Block {
+            label: "entry".into(),
+            params: Vec::new(),
+            insts,
+            term: Term::Ret(None),
+            term_line: 0,
+        }],
+        line: 0,
+    }
 }
 
 fn release_fn(cname: &str) -> String {
