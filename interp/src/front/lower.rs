@@ -27,6 +27,121 @@ struct ResInfo {
     glue: Option<String>,
     /// The destroying function may be called from `cap(no_heap)` code.
     glue_no_heap: bool,
+    /// A plain `struct` or `enum` whose members are all copyable (RFC-0004): copied, never moved.
+    copy: bool,
+    /// For an `enum` (RFC-0004): variant names and payload types. Its IR type is a `u32` tag slot
+    /// followed by the payload slots of every variant in order.
+    variants: Option<Vec<(String, Vec<Ty>)>>,
+}
+
+thread_local! {
+    // Lowering for candidate A (plain structs, enums and `match` are candidate A only).
+    static CAND_A: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Values of this type are copied, not moved (scalars, and arrays and structs of copyable parts).
+fn is_copy(t: &Ty) -> bool {
+    match t {
+        Ty::Struct(n, _) => resource(n).is_some_and(|i| i.copy),
+        Ty::Array(e, _) => is_copy(e),
+        Ty::Ptr { .. } => false,
+        _ => true,
+    }
+}
+
+/// The variants of an enum type.
+fn variants_of(t: &Ty) -> Option<Vec<(String, Vec<Ty>)>> {
+    match t {
+        Ty::Struct(n, _) => resource(n)?.variants,
+        _ => None,
+    }
+}
+
+/// Index of the first payload slot of variant `k`.
+fn payload_offset(vs: &[(String, Vec<Ty>)], k: usize) -> u32 {
+    1 + vs[..k].iter().map(|(_, ps)| ps.len() as u32).sum::<u32>()
+}
+
+/// A type name for messages and built-in instance names (`Option<u32>`).
+fn ty_name(t: &Ty) -> String {
+    match t {
+        Ty::Int { signed, bits } => format!("{}{bits}", if *signed { "i" } else { "u" }),
+        Ty::Bool => "bool".into(),
+        Ty::Float { bits } => format!("f{bits}"),
+        Ty::Unit => "()".into(),
+        Ty::Array(e, n) => format!("[{}; {n}]", ty_name(e)),
+        Ty::Struct(n, _) => n.clone(),
+        Ty::Ptr { pointee, .. } => format!("*{}", ty_name(pointee)),
+    }
+}
+
+/// A plain struct field or enum payload: plain values, arrays of them, structs, enums or resources.
+fn check_member(t: &Ty, what: &str, line: usize) -> R<()> {
+    let bad = match t {
+        Ty::Ptr { .. } => "raw pointers and class objects",
+        _ if contains_struct(t) && matches!(t, Ty::Array(..)) => "arrays of structs or enums",
+        _ if holds_view(t) => "resources that hold a view",
+        _ => return Ok(()),
+    };
+    Err(err(
+        line,
+        format!("{what}: {bad} are not supported here in v0"),
+    ))
+}
+
+/// Register an enum (user or built-in instance) and give its IR type.
+fn register_enum(name: &str, variants: Vec<(String, Vec<Ty>)>) -> Ty {
+    let mut slots = vec![u32t()];
+    let (mut copy, mut glue, mut no_heap) = (true, false, true);
+    for t in variants.iter().flat_map(|(_, ps)| ps) {
+        copy &= is_copy(t);
+        if let Ty::Struct(n, _) = t
+            && let Some(i) = resource(n)
+        {
+            glue |= i.glue.is_some();
+            no_heap &= i.glue_no_heap;
+        }
+        slots.push(t.clone());
+    }
+    let ty = Ty::Struct(name.to_string(), slots);
+    let info = ResInfo {
+        ty: ty.clone(),
+        fields: Vec::new(),
+        drop: None,
+        glue: glue.then(|| format!("@drop.{name}")),
+        glue_no_heap: no_heap,
+        copy,
+        variants: Some(variants),
+    };
+    RESOURCES.with(|r| r.borrow_mut().insert(name.to_string(), info));
+    ty
+}
+
+/// `Option<T>` / `Result<T, E>`: one enum per instance, registered on first use.
+fn builtin_enum(g: &str, args: &[&TyExpr], line: usize) -> R<Ty> {
+    if !CAND_A.with(|c| c.get()) {
+        return Err(err(line, format!("`{g}` is candidate A only in v0")));
+    }
+    let ts: Vec<Ty> = args.iter().map(|t| ir_ty(t, line)).collect::<R<_>>()?;
+    for t in &ts {
+        check_member(t, &format!("`{g}` payload"), line)?;
+    }
+    let name = format!(
+        "{g}<{}>",
+        ts.iter().map(ty_name).collect::<Vec<_>>().join(", ")
+    );
+    if let Some(i) = resource(&name) {
+        return Ok(i.ty);
+    }
+    let vs = if g == "Option" {
+        vec![("Some".into(), ts), ("None".into(), Vec::new())]
+    } else {
+        vec![
+            ("Ok".into(), vec![ts[0].clone()]),
+            ("Err".into(), vec![ts[1].clone()]),
+        ]
+    };
+    Ok(register_enum(&name, vs))
 }
 
 thread_local! {
@@ -163,6 +278,8 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
         TyExpr::Slice(_) => {
             return Err(err(line, "a view `[T]` can only be a parameter type"));
         }
+        TyExpr::Generic(g, inner) if g == "Option" => builtin_enum(g, &[inner], line)?,
+        TyExpr::Result(a, b) => builtin_enum("Result", &[a, b], line)?,
         TyExpr::Generic(g, _) => {
             return Err(err(
                 line,
@@ -419,6 +536,8 @@ struct Fx<'a> {
     ret_view: bool,
     /// Candidate A: for each reference name, the names it borrows from (transitively).
     ref_roots: HashMap<String, Vec<String>>,
+    /// Candidate A: whether each reference name in `ref_roots` is a `&mut` borrow.
+    ref_mut: HashMap<String, bool>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
     shadowed_refs: Vec<Vec<String>>,
     /// Per scope: reference names bound with `let` in it (no longer references when it closes).
@@ -878,6 +997,12 @@ impl Fx<'_> {
                     "a resource or class literal can only initialize a `let`/`var` binding",
                 ));
             }
+            ExprKind::Variant(..) => {
+                return Err(err(
+                    line,
+                    "an enum value can only initialize a binding or field, be returned, or be passed by value",
+                ));
+            }
             ExprKind::Index(..) => {
                 let (p, t, _) = self.elem_place(e)?;
                 if matches!(t, Ty::Array(..)) {
@@ -986,9 +1111,29 @@ impl Fx<'_> {
                                 ExprKind::Deref(x) => self.deref_target(x, a.line)?,
                                 _ => inner,
                             };
+                            let copy = is_copy(t);
+                            // A by-value temporary (literal, enum value, call result): the callee owns it.
+                            if ps.mode == Mode::Sink
+                                && matches!(
+                                    inner.kind,
+                                    ExprKind::StructLit(..)
+                                        | ExprKind::Variant(..)
+                                        | ExprKind::Call(..)
+                                )
+                            {
+                                let tmp = self.slot(t.clone(), a.line);
+                                let before = self.moved.clone();
+                                self.move_into(&tmp, inner, t)?;
+                                vals.push(tmp);
+                                // What the temporary moved in may not be lent by another argument.
+                                for o in self.moved.difference(&before) {
+                                    places.push((self.owner_names[o].clone(), true));
+                                }
+                                continue;
+                            }
                             if let ExprKind::Field(..) = &inner.kind {
                                 // A resource held in a field is lent, never moved out.
-                                if ps.mode == Mode::Sink {
+                                if ps.mode == Mode::Sink && !copy {
                                     return Err(err(
                                         a.line,
                                         "cannot move a resource out of a field in v0",
@@ -1033,7 +1178,7 @@ impl Fx<'_> {
                                     "an `inout` argument must be declared with `var` (or be `inout` itself)",
                                 ));
                             }
-                            if ps.mode == Mode::Sink {
+                            if ps.mode == Mode::Sink && !copy {
                                 let Some(o) = owner else {
                                     return Err(err(
                                         a.line,
@@ -1046,7 +1191,7 @@ impl Fx<'_> {
                             }
                             vals.push(slot);
                             // A moved or mutably lent resource must not appear in any other argument.
-                            places.push((n.clone(), inout || ps.mode == Mode::Sink));
+                            places.push((n.clone(), inout || (ps.mode == Mode::Sink && !copy)));
                         }
                         PTy::Val(t) if !inout => {
                             self.reading_ref = ps.by_ref && self.is_ref(inner);
@@ -1779,11 +1924,13 @@ impl Fx<'_> {
         for s in stmts {
             if let Stmt::Let { name, init, .. } = s {
                 let res = match &init.kind {
-                    ExprKind::StructLit(n, _) => resource(n).is_some(),
+                    ExprKind::StructLit(n, _) => resource(n).is_some_and(|i| !i.copy),
                     ExprKind::Call(f, _) => self
                         .sigs
                         .get(f)
-                        .is_some_and(|g| matches!(g.ret, Ty::Struct(..))),
+                        .is_some_and(|g| matches!(g.ret, Ty::Struct(..)) && !is_copy(&g.ret)),
+                    ExprKind::Variant(Some(n), ..) => resource(n).is_some_and(|i| !i.copy),
+                    ExprKind::Variant(None, ..) => s_ty(s).is_some_and(|t| !is_copy(&t)),
                     ExprKind::Var(n) => self.is_res_name(n),
                     _ => false,
                 };
@@ -1816,7 +1963,10 @@ impl Fx<'_> {
                         sig.ret_ref.unwrap(),
                     )
                 }
-                ExprKind::Var(n) if self.ref_roots.contains_key(n) => (Some(n.as_str()), true),
+                ExprKind::Var(n) if self.ref_roots.contains_key(n) => (
+                    Some(n.as_str()),
+                    self.ref_mut.get(n).copied().unwrap_or(true),
+                ),
                 ExprKind::StructLit(..) => (None, false),
                 _ => continue,
             };
@@ -1828,7 +1978,7 @@ impl Fx<'_> {
                         ExprKind::Inout(y) => self.arg_root(y).map(|r| (r, false)),
                         ExprKind::MutBorrow(y) => self.arg_root(y).map(|r| (r, true)),
                         ExprKind::Var(n) if self.ref_roots.contains_key(n) => {
-                            Some((n.as_str(), true))
+                            Some((n.as_str(), self.ref_mut.get(n).copied().unwrap_or(true)))
                         }
                         ExprKind::Call(..) if self.is_ref_init(x) => {
                             let m = matches!(&x.kind, ExprKind::Call(f, _) if self.sigs[f].ret_ref == Some(true));
@@ -1867,6 +2017,7 @@ impl Fx<'_> {
             roots.sort();
             roots.dedup();
             self.ref_roots.insert(name.clone(), roots.clone());
+            self.ref_mut.insert(name.clone(), mutable);
             // A holder with a destructor uses its views again when it is dropped (end of block).
             let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()));
             let last = if dtor {
@@ -1924,12 +2075,17 @@ impl Fx<'_> {
             Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => block(b),
             Stmt::Return(Some(e), _) => self.acc_moved(e, name),
             Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Shared { .. } => 0,
+            Stmt::Match { scrut, arms, .. } => arms
+                .iter()
+                .map(|(_, b)| block(b))
+                .fold(self.acc_moved(scrut, name), u8::max),
         }
     }
 
     /// Whether `n` holds a resource (bound already, or found by `check_borrows`).
     fn is_res_name(&self, n: &str) -> bool {
-        self.borrow_res.contains(n) || matches!(self.lookup(n), Some(Binding::Res { .. }))
+        self.borrow_res.contains(n)
+            || matches!(self.lookup(n), Some(Binding::Res { ty, .. }) if !is_copy(&ty))
     }
 
     /// Like `acc_expr` for an expression in a place that moves a bare resource name.
@@ -1984,6 +2140,11 @@ impl Fx<'_> {
             ExprKind::StructLit(_, fs) => fs
                 .iter()
                 .map(|(_, x)| self.acc_moved(x, name))
+                .max()
+                .unwrap_or(0),
+            ExprKind::Variant(_, _, xs) => xs
+                .iter()
+                .map(|x| self.acc_moved(x, name))
                 .max()
                 .unwrap_or(0),
             ExprKind::UnsafeBlock(stmts, x) => stmts
@@ -2265,6 +2426,329 @@ impl Fx<'_> {
         }
     }
 
+    /// `match` (and `if let`), RFC-0004. By value (`match x`, `match f()`), a non-copyable
+    /// scrutinee is consumed and its payloads move into the arm's bindings. By reference
+    /// (`match &x`, `match &mut x`, or a reference name) the bindings borrow the payloads.
+    fn lower_match(&mut self, scrut: &Expr, arms: &[(Pat, Vec<Stmt>)], line: usize) -> R<()> {
+        if self.cand != Candidate::A {
+            return Err(err(
+                line,
+                "`match` and `if let` are candidate A only in v0 (RFC-0004)",
+            ));
+        }
+        let res = |b: Option<Binding>| match b {
+            Some(Binding::Res {
+                slot,
+                ty,
+                mutable,
+                owner,
+            }) => Some((slot, ty, mutable, owner)),
+            _ => None,
+        };
+        // (scrutinee pointer, type, reference mode, the `&…` that reference bindings stand for)
+        let (sp, ty, by_ref, borrow) = match &scrut.kind {
+            ExprKind::Inout(x) | ExprKind::MutBorrow(x) => {
+                let m = matches!(scrut.kind, ExprKind::MutBorrow(_));
+                let (p, t, pm) = self.place(x)?;
+                if m && !pm {
+                    return Err(err(
+                        line,
+                        "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
+                    ));
+                }
+                (p, t, Some(m), Some(scrut.clone()))
+            }
+            ExprKind::Var(n) if self.ref_params.contains(n) && res(self.lookup(n)).is_some() => {
+                let (slot, ty, m, _) = res(self.lookup(n)).unwrap();
+                let b = Box::new(scrut.clone());
+                let kind = if m {
+                    ExprKind::MutBorrow(b)
+                } else {
+                    ExprKind::Inout(b)
+                };
+                (slot, ty, Some(m), Some(Expr { kind, line }))
+            }
+            ExprKind::Var(n) if res(self.lookup(n)).is_some() => {
+                let (slot, ty, _, owner) = res(self.lookup(n)).unwrap();
+                self.live(n, &owner, line)?;
+                if !is_copy(&ty) {
+                    let Some(o) = owner else {
+                        return Err(err(
+                            line,
+                            format!(
+                                "cannot move `{n}`: it is lent to this function; match on `&{n}`"
+                            ),
+                        ));
+                    };
+                    self.moved.insert(o);
+                }
+                (slot, ty, None, None)
+            }
+            ExprKind::Field(..) | ExprKind::Deref(..) => {
+                let (p, t, _) = self.place(scrut)?;
+                if !is_copy(&t) {
+                    return Err(err(
+                        line,
+                        "cannot move a value out of a field or reference in v0; match on `&…`",
+                    ));
+                }
+                (p, t, None, None)
+            }
+            ExprKind::Call(f, _)
+                if self
+                    .sigs
+                    .get(f)
+                    .is_some_and(|s| matches!(s.ret, Ty::Struct(..))) =>
+            {
+                let t = self.sigs[f].ret.clone();
+                let tmp = self.slot(t.clone(), line);
+                self.move_into(&tmp, scrut, &t)?;
+                (tmp, t, None, None)
+            }
+            _ => {
+                return Err(err(
+                    line,
+                    "`match` takes an enum: a name, a field, `&x`, `&mut x` or a call",
+                ));
+            }
+        };
+        if variants_of(&ty).is_none() {
+            return Err(err(
+                line,
+                format!("`match` needs an enum value, found {}", ty_name(&ty)),
+            ));
+        }
+        for (k, (p, _)) in arms.iter().enumerate() {
+            self.check_pat(p, &ty, line, true)?;
+            let mut names = Vec::new();
+            pat_names(p, &mut names);
+            names.sort();
+            if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+                return Err(err(
+                    line,
+                    format!("`{}` is bound twice in one pattern", w[0]),
+                ));
+            }
+            let earlier = arms[..k].iter().map(|(q, _)| vec![q]).collect();
+            if !useful(earlier, vec![p], std::slice::from_ref(&ty)) {
+                return Err(err(
+                    line,
+                    format!(
+                        "arm {} of this `match` is unreachable: the arms before it already match everything it matches",
+                        k + 1
+                    ),
+                ));
+            }
+        }
+        let rows = arms.iter().map(|(p, _)| vec![p]).collect();
+        if let Some(w) = missing(rows, std::slice::from_ref(&ty)) {
+            return Err(err(
+                line,
+                format!(
+                    "non-exhaustive `match`: `{}` is not covered; add an arm for it or a `_` arm",
+                    w[0]
+                ),
+            ));
+        }
+        let end = self.new_label();
+        let (outer, before) = (self.open_owners(), self.moved.clone());
+        let mut outs: Vec<HashSet<String>> = Vec::new();
+        for (pat, body) in arms {
+            let fail = self.new_label();
+            self.pat_test(&sp, &ty, pat, &fail, line);
+            if let Some(b) = &borrow {
+                // Reference bindings borrow the scrutinee for as long as the arm uses them.
+                let mut names = Vec::new();
+                pat_names(pat, &mut names);
+                let mut all: Vec<Stmt> = names
+                    .into_iter()
+                    .map(|name| Stmt::Let {
+                        mutable: false,
+                        name,
+                        ty: None,
+                        init: b.clone(),
+                        line,
+                    })
+                    .collect();
+                all.extend(body.iter().cloned());
+                self.check_borrows(&all)?;
+            }
+            self.push_scope();
+            if by_ref.is_none() && !is_copy(&ty) && *pat == Pat::Wild {
+                // `_` takes the whole consumed value; it is dropped at the end of the arm.
+                self.own("_", &sp, &ty, false);
+            }
+            self.pat_bind(&sp, &ty, pat, by_ref, line)?;
+            self.block(body)?;
+            if !self.diverged {
+                let depth = self.scope_res.len() - 1;
+                self.emit_drops(depth, line);
+            }
+            self.pop_scope();
+            let m = std::mem::replace(&mut self.moved, before.clone());
+            if !self.diverged {
+                outs.push(m);
+            }
+            self.diverged = false;
+            self.finish(Term::Br(end.clone(), vec![]), line, fail);
+        }
+        // Unreachable: the arms are exhaustive.
+        self.finish(Term::Trap, line, end);
+        let Some(first) = outs.first().cloned() else {
+            self.diverged = true;
+            return Ok(());
+        };
+        if let Some(o) = outer
+            .iter()
+            .find(|o| outs.iter().any(|m| m.contains(*o) != first.contains(*o)))
+        {
+            return Err(err(
+                line,
+                format!(
+                    "`{}` is moved in only some arms; move it in all or in none",
+                    self.owner_names[o]
+                ),
+            ));
+        }
+        self.moved = first;
+        Ok(())
+    }
+
+    /// Check a pattern against type `ty`: known variants, right number of payloads.
+    fn check_pat(&self, p: &Pat, ty: &Ty, line: usize, top: bool) -> R<()> {
+        match p {
+            Pat::Wild => Ok(()),
+            Pat::Bind(n) if top => Err(err(
+                line,
+                format!("a `match` arm starts with a variant or `_`, not a name (`{n}`)"),
+            )),
+            Pat::Bind(_) => Ok(()),
+            Pat::Variant(q, v, subs) => {
+                let k = self.variant_index(q, v, ty, line)?;
+                let ps = variants_of(ty).unwrap().swap_remove(k).1;
+                if ps.len() != subs.len() {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{}` has {} value(s), the pattern has {}",
+                            variant_name(ty, v),
+                            ps.len(),
+                            subs.len()
+                        ),
+                    ));
+                }
+                for (s, t) in subs.iter().zip(&ps) {
+                    self.check_pat(s, t, line, false)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Branch to `fail` unless the value at `p` matches `pat` (tags checked outside in).
+    fn pat_test(&mut self, p: &str, ty: &Ty, pat: &Pat, fail: &str, line: usize) {
+        let Pat::Variant(_, v, subs) = pat else {
+            return;
+        };
+        let vs = variants_of(ty).unwrap();
+        let k = vs.iter().position(|(x, _)| x == v).unwrap();
+        let tp = self.emit(Op::FieldAddr(p.to_string(), 0), line);
+        let tag = self.emit(Op::Load(tp), line);
+        let kv = self.konst(u32t(), k as i128, line);
+        let c = self.emit(Op::Cmp(CmpOp::Eq, tag, kv), line);
+        let ok = self.new_label();
+        self.finish(
+            Term::CondBr(c, (ok.clone(), vec![]), (fail.to_string(), vec![])),
+            line,
+            ok,
+        );
+        let off = payload_offset(&vs, k);
+        for (j, sub) in subs.iter().enumerate() {
+            if matches!(sub, Pat::Variant(..)) {
+                let pp = self.emit(Op::FieldAddr(p.to_string(), off + j as u32), line);
+                self.pat_test(&pp, &vs[k].1[j], sub, fail, line);
+            }
+        }
+    }
+
+    /// Bind the names in `pat` to the payloads of the value at `p`: borrowed (`by_ref` is
+    /// `Some(mutable)`), copied (copyable payloads) or moved out of the consumed value.
+    fn pat_bind(
+        &mut self,
+        p: &str,
+        ty: &Ty,
+        pat: &Pat,
+        by_ref: Option<bool>,
+        line: usize,
+    ) -> R<()> {
+        let Pat::Variant(_, v, subs) = pat else {
+            return Ok(());
+        };
+        let vs = variants_of(ty).unwrap();
+        let k = vs.iter().position(|(x, _)| x == v).unwrap();
+        let off = payload_offset(&vs, k);
+        for (j, (sub, t)) in subs.iter().zip(&vs[k].1).enumerate() {
+            if *sub == Pat::Wild {
+                if by_ref.is_none() && !is_copy(t) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "this payload of `{}` is not copyable and the value is consumed: bind it with a name, or match on `&…`",
+                            variant_name(ty, v)
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let pp = self.emit(Op::FieldAddr(p.to_string(), off + j as u32), line);
+            let n = match sub {
+                Pat::Bind(n) => n,
+                _ => {
+                    self.pat_bind(&pp, t, sub, by_ref, line)?;
+                    continue;
+                }
+            };
+            let b = match (by_ref, t) {
+                (Some(m), _) => {
+                    let b = self.bind_ref_ptr(pp, t.clone(), m, line);
+                    self.bind(n, b);
+                    self.ref_params.insert(n.clone());
+                    self.scoped_refs.last_mut().unwrap().push(n.clone());
+                    continue;
+                }
+                (None, _) if !is_copy(t) => self.own(n, &pp, t, false),
+                (None, Ty::Struct(..) | Ty::Array(..)) => {
+                    let s = self.slot(t.clone(), line);
+                    let c = self.konst(u32t(), crate::interp::slots(t) as i128, line);
+                    self.emit_void(Op::CopyBytes(s.clone(), pp, c), line);
+                    if matches!(t, Ty::Array(..)) {
+                        Binding::Slot(s, t.clone(), false)
+                    } else {
+                        Binding::Res {
+                            slot: s,
+                            ty: t.clone(),
+                            mutable: false,
+                            owner: None,
+                        }
+                    }
+                }
+                (None, _) => Binding::Value(self.emit(Op::Load(pp), line), t.clone()),
+            };
+            self.bind(n, b);
+        }
+        Ok(())
+    }
+
+    /// `dst = value` for a copyable struct or enum. The value is built in a temporary first, so
+    /// it may read the old value (`p = P { x: p.y, y: p.x }`).
+    fn copy_assign(&mut self, dst: &str, value: &Expr, ty: &Ty) -> R<()> {
+        let tmp = self.slot(ty.clone(), value.line);
+        self.move_into(&tmp, value, ty)?;
+        let k = self.konst(u32t(), crate::interp::slots(ty) as i128, value.line);
+        self.emit_void(Op::CopyBytes(dst.to_string(), tmp, k), value.line);
+        Ok(())
+    }
+
     /// Build the resource literal `tyname { inits }` in the memory at `dst`.
     fn construct(
         &mut self,
@@ -2290,17 +2774,93 @@ impl Fx<'_> {
                 return Err(err(line, format!("field `{f}` is given twice")));
             }
             let p = self.emit(Op::FieldAddr(dst.to_string(), k as u32), line);
-            match (&e.kind, &fts[k]) {
-                (_, t) if view_field(t).is_some() => self.store_view(&p, e, t)?,
-                (_, t @ Ty::Struct(..)) => self.move_into(&p, e, t)?,
-                (ExprKind::ArrayRepeat(..), t) => self.fill_array_lit(&p, e, t)?,
-                (_, t) => {
-                    let (v, _) = self.typed(e, t)?;
-                    self.emit_void(Op::Store(p, v), line);
-                }
-            }
+            self.init_field(&p, e, &fts[k])?;
         }
         Ok(())
+    }
+
+    /// Initialize the field or payload of type `t` at `p` from `e`.
+    fn init_field(&mut self, p: &str, e: &Expr, t: &Ty) -> R<()> {
+        match (&e.kind, t) {
+            (_, t) if view_field(t).is_some() => self.store_view(p, e, t),
+            (_, t @ Ty::Struct(..)) => self.move_into(p, e, t),
+            (ExprKind::ArrayRepeat(..), t) => self.fill_array_lit(p, e, t),
+            (_, t) => {
+                let (v, _) = self.typed(e, t)?;
+                self.emit_void(Op::Store(p.to_string(), v), e.line);
+                Ok(())
+            }
+        }
+    }
+
+    /// Build the enum value `q::v(args)` of type `ty` in the memory at `dst`: tag, then payloads.
+    fn construct_variant(
+        &mut self,
+        dst: &str,
+        q: &Option<String>,
+        v: &str,
+        args: &[Expr],
+        ty: &Ty,
+        line: usize,
+    ) -> R<()> {
+        let k = self.variant_index(q, v, ty, line)?;
+        let vs = variants_of(ty).unwrap();
+        let ps = &vs[k].1;
+        if ps.len() != args.len() {
+            return Err(err(
+                line,
+                format!(
+                    "`{}` takes {} value(s), got {}",
+                    variant_name(ty, v),
+                    ps.len(),
+                    args.len()
+                ),
+            ));
+        }
+        let tp = self.emit(Op::FieldAddr(dst.to_string(), 0), line);
+        let tag = self.konst(u32t(), k as i128, line);
+        self.emit_void(Op::Store(tp, tag), line);
+        let off = payload_offset(&vs, k);
+        for (j, (a, t)) in args.iter().zip(ps).enumerate() {
+            let p = self.emit(Op::FieldAddr(dst.to_string(), off + j as u32), line);
+            self.init_field(&p, a, t)?;
+        }
+        Ok(())
+    }
+
+    /// The index of variant `v` (written with enum name `q`, or none for built-ins) of `ty`.
+    fn variant_index(&self, q: &Option<String>, v: &str, ty: &Ty, line: usize) -> R<usize> {
+        if self.cand != Candidate::A {
+            return Err(err(line, "enums are candidate A only in v0 (RFC-0004)"));
+        }
+        let Some(vs) = variants_of(ty) else {
+            return Err(err(
+                line,
+                format!("expected {}, found an enum variant", ty_name(ty)),
+            ));
+        };
+        let name = ty_name(ty);
+        let fits = match q {
+            Some(e) => *e == name,
+            None => {
+                let g = if matches!(v, "Some" | "None") {
+                    "Option<"
+                } else {
+                    "Result<"
+                };
+                name.starts_with(g)
+            }
+        };
+        if !fits {
+            let found = match q {
+                Some(e) => format!("{e}::{v}"),
+                None => v.to_string(),
+            };
+            return Err(err(line, format!("expected {name}, found `{found}`")));
+        }
+        vs.iter()
+            .position(|(x, _)| x == v)
+            .ok_or_else(|| err(line, format!("`{name}` has no variant `{v}`")))
     }
 
     /// Candidate A: store the view `e` (`&x[a..b]`, `&mut x`, a view name or a call returning a
@@ -2388,6 +2948,20 @@ impl Fx<'_> {
                 }
                 Ok(())
             }
+            ExprKind::Variant(q, v, args) => self.construct_variant(dst, q, v, args, ty, line),
+            ExprKind::Deref(x) => {
+                let x = self.deref_target(x, line)?;
+                self.move_into(dst, x, ty)
+            }
+            ExprKind::Field(..) if is_copy(ty) => {
+                let (p, t, _) = self.place(e)?;
+                if &t != ty {
+                    return Err(err(line, format!("expected {ty:?}, found {t:?}")));
+                }
+                let k = self.konst(u32t(), crate::interp::slots(ty) as i128, line);
+                self.emit_void(Op::CopyBytes(dst.to_string(), p, k), line);
+                Ok(())
+            }
             ExprKind::Var(n) => {
                 let Some(Binding::Res {
                     slot, ty: t, owner, ..
@@ -2398,6 +2972,11 @@ impl Fx<'_> {
                 self.live(n, &owner, line)?;
                 if &t != ty {
                     return Err(err(line, format!("expected {ty:?}, found {t:?}")));
+                }
+                if is_copy(ty) {
+                    let k = self.konst(u32t(), crate::interp::slots(ty) as i128, line);
+                    self.emit_void(Op::CopyBytes(dst.to_string(), slot, k), line);
+                    return Ok(());
                 }
                 let Some(o) = owner else {
                     return Err(err(
@@ -2523,22 +3102,47 @@ impl Fx<'_> {
                     );
                     return Ok(());
                 }
-                if let ExprKind::StructLit(tyname, _) | ExprKind::Call(tyname, _) = &init.kind
-                    && let Some(rt) = match &init.kind {
-                        ExprKind::StructLit(..) => Some(
-                            resource(tyname)
-                                .ok_or_else(|| {
-                                    err(*line, format!("unknown resource type `{tyname}`"))
-                                })?
-                                .ty,
-                        ),
-                        _ => self
-                            .sigs
-                            .get(tyname)
-                            .map(|s| s.ret.clone())
-                            .filter(|t| matches!(t, Ty::Struct(..))),
-                    }
-                {
+                // A struct, enum or resource value built or copied into a new slot.
+                let agg = match &init.kind {
+                    ExprKind::StructLit(tyname, _) => Some(
+                        resource(tyname)
+                            .ok_or_else(|| err(*line, format!("unknown resource type `{tyname}`")))?
+                            .ty,
+                    ),
+                    ExprKind::Call(f, _) => self
+                        .sigs
+                        .get(f)
+                        .map(|s| s.ret.clone())
+                        .filter(|t| matches!(t, Ty::Struct(..))),
+                    ExprKind::Variant(Some(e), ..) => Some(
+                        resource(e)
+                            .filter(|i| i.variants.is_some())
+                            .ok_or_else(|| err(*line, format!("unknown enum `{e}`")))?
+                            .ty,
+                    ),
+                    ExprKind::Variant(None, v, _) => Some(want.clone().ok_or_else(|| {
+                        err(
+                            *line,
+                            format!(
+                                "write the type of `{name}`: `let {name}: {}<…> = {v}…`",
+                                if matches!(v.as_str(), "Some" | "None") {
+                                    "Option"
+                                } else {
+                                    "Result"
+                                }
+                            ),
+                        )
+                    })?),
+                    ExprKind::Field(..) | ExprKind::Deref(..) => self
+                        .field_type(init)
+                        .filter(|t| matches!(t, Ty::Struct(..)) && view_field(t).is_none()),
+                    ExprKind::Var(n) => match self.lookup(n) {
+                        Some(Binding::Res { ty, .. }) if is_copy(&ty) => Some(ty),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(rt) = agg {
                     if want.as_ref().is_some_and(|w| *w != rt) {
                         return Err(err(
                             *line,
@@ -2673,6 +3277,16 @@ impl Fx<'_> {
                 }
                 if let Some(cname) = class_of(&t) {
                     self.assign_class(&p, &cname, value, *line)?;
+                } else if matches!(t, Ty::Struct(..)) && is_copy(&t) {
+                    self.copy_assign(&p, value, &t)?;
+                } else if matches!(t, Ty::Struct(..)) {
+                    return Err(err(
+                        *line,
+                        format!(
+                            "cannot assign over this {}: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead",
+                            ty_name(&t)
+                        ),
+                    ));
                 } else {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(p, v), *line);
@@ -2717,6 +3331,14 @@ impl Fx<'_> {
                     }
                     let cname = class_of(&ty).unwrap();
                     self.assign_class(&slot, &cname, value, *line)?;
+                }
+                Some(Binding::Res {
+                    slot,
+                    ty,
+                    mutable: true,
+                    ..
+                }) if is_copy(&ty) && !self.ref_params.contains(target) => {
+                    self.copy_assign(&slot, value, &ty)?;
                 }
                 Some(Binding::Res { .. }) => {
                     return Err(err(
@@ -2936,6 +3558,7 @@ impl Fx<'_> {
                 self.emit_void(Op::CriticalExit, *line);
             }
             Stmt::Block(body) => self.block(body)?,
+            Stmt::Match { scrut, arms, line } => self.lower_match(scrut, arms, *line)?,
             Stmt::Shared { name, ty, line } => {
                 if !self.kernel {
                     return Err(err(
@@ -3115,13 +3738,22 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             Item::Extern { name, line, .. }
             | Item::Global { name, line, .. }
             | Item::Resource { name, line, .. }
+            | Item::Struct { name, line, .. }
+            | Item::Enum { name, line, .. }
             | Item::Class { name, line, .. } => (name, *line),
             Item::Mod { .. } => unreachable!("flattened"),
         };
         if !seen.insert(name.clone()) {
             return Err(err(line, format!("`{name}` is defined more than once")));
         }
+        if cand != Candidate::A && matches!(it, Item::Struct { .. } | Item::Enum { .. }) {
+            return Err(err(
+                line,
+                "plain `struct` and `enum` are candidate A only in v0 (RFC-0004)",
+            ));
+        }
     }
+    CAND_A.with(|c| c.set(cand == Candidate::A));
     // Classes and resources first, so every signature can name them.
     CLASSES.with(|c| c.borrow_mut().clear());
     for it in items {
@@ -3159,28 +3791,95 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     let res_names: HashSet<&String> = items
         .iter()
         .filter_map(|i| match i {
-            Item::Resource { name, .. } => Some(name),
+            Item::Resource { name, .. } | Item::Struct { name, .. } | Item::Enum { name, .. } => {
+                Some(name)
+            }
             _ => None,
         })
         .collect();
     let mut pending: Vec<&Item> = items
         .iter()
-        .filter(|i| matches!(i, Item::Resource { .. }))
+        .filter(|i| {
+            matches!(
+                i,
+                Item::Resource { .. } | Item::Struct { .. } | Item::Enum { .. }
+            )
+        })
         .collect();
     while let Some(k) = pending.iter().position(|it| {
-        let Item::Resource { fields, .. } = it else {
-            unreachable!()
+        let members: Vec<&TyExpr> = match it {
+            Item::Resource { fields, .. } | Item::Struct { fields, .. } => {
+                fields.iter().map(|(_, t)| t).collect()
+            }
+            Item::Enum { variants, .. } => variants.iter().flat_map(|(_, ts)| ts).collect(),
+            _ => unreachable!(),
         };
-        fields.iter().all(|(_, t)| {
-            !matches!(t, TyExpr::Named(n) if res_names.contains(n) && resource(n).is_none())
-        })
+        let mut names = Vec::new();
+        for t in members {
+            ty_names(t, &mut names);
+        }
+        names
+            .iter()
+            .all(|n| !(res_names.contains(n) && resource(n).is_none()))
     }) {
+        let it = pending.remove(k);
+        if let Item::Struct { name, fields, line } = it {
+            let (mut fts, mut copy, mut glue, mut no_heap) = (Vec::new(), true, false, true);
+            for (f, t) in fields {
+                let t = ir_ty(t, *line)?;
+                check_member(&t, &format!("field `{f}`"), *line)?;
+                copy &= is_copy(&t);
+                if let Ty::Struct(n, _) = &t {
+                    let i = resource(n).expect("registered inner first");
+                    glue |= i.glue.is_some();
+                    no_heap &= i.glue_no_heap;
+                }
+                fts.push(t);
+            }
+            let info = ResInfo {
+                ty: Ty::Struct(name.clone(), fts),
+                fields: fields.iter().map(|(f, _)| f.clone()).collect(),
+                drop: None,
+                glue: glue.then(|| format!("@drop.{name}")),
+                glue_no_heap: no_heap,
+                copy,
+                variants: None,
+            };
+            RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
+            continue;
+        }
+        if let Item::Enum {
+            name,
+            variants,
+            line,
+        } = it
+        {
+            if variants.is_empty() {
+                return Err(err(
+                    *line,
+                    format!("enum `{name}` needs at least one variant"),
+                ));
+            }
+            let mut vs: Vec<(String, Vec<Ty>)> = Vec::new();
+            for (v, ts) in variants {
+                if vs.iter().any(|(x, _)| x == v) {
+                    return Err(err(*line, format!("variant `{v}` is declared twice")));
+                }
+                let ts: Vec<Ty> = ts.iter().map(|t| ir_ty(t, *line)).collect::<R<_>>()?;
+                for t in &ts {
+                    check_member(t, &format!("payload of `{name}::{v}`"), *line)?;
+                }
+                vs.push((v.clone(), ts));
+            }
+            register_enum(name, vs);
+            continue;
+        }
         let Item::Resource {
             name,
             fields,
             drop,
             line,
-        } = pending.remove(k)
+        } = it
         else {
             unreachable!()
         };
@@ -3248,11 +3947,18 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 drop.as_ref().map(|d| format!("@{d}"))
             },
             glue_no_heap,
+            copy: false,
+            variants: None,
         };
         RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
     }
-    if let Some(Item::Resource { name, line, .. }) = pending.first() {
-        return Err(err(*line, format!("resource `{name}` contains itself")));
+    if let Some(
+        Item::Resource { name, line, .. }
+        | Item::Struct { name, line, .. }
+        | Item::Enum { name, line, .. },
+    ) = pending.first()
+    {
+        return Err(err(*line, format!("`{name}` contains itself")));
     }
     for it in items {
         let Item::Resource {
@@ -3285,7 +3991,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     }
     for it in items {
         match it {
-            Item::Resource { .. } | Item::Class { .. } => {}
+            Item::Resource { .. }
+            | Item::Class { .. }
+            | Item::Struct { .. }
+            | Item::Enum { .. } => {}
             Item::Mod { .. } => unreachable!("flattened"),
             Item::Fn(f) => {
                 IN_RC.with(|c| c.set(rc_fns.contains(&f.name)));
@@ -3449,6 +4158,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ret_ref: None,
             ret_view: sig.ret_view,
             ref_roots: HashMap::new(),
+            ref_mut: HashMap::new(),
             shadowed_refs: vec![Vec::new()],
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
@@ -3513,6 +4223,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             if ps.by_ref {
                 fx.ref_params.insert(p.name.clone());
                 fx.ref_roots.insert(p.name.clone(), vec![p.name.clone()]);
+                fx.ref_mut.insert(p.name.clone(), ps.mode == Mode::Inout);
                 if let Some(m) = sig.ret_ref {
                     fx.ret_ref = Some((m, p.name.clone()));
                 }
@@ -3551,7 +4262,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     for it in items {
         match it {
             Item::Class { name, .. } => m.fns.push(release_func(name)),
-            Item::Resource { name, .. } => {
+            Item::Resource { name, .. } | Item::Struct { name, .. } => {
                 let info = resource(name).expect("registered");
                 if info.glue.as_deref() == Some(format!("@drop.{name}").as_str()) {
                     m.fns.push(drop_glue(name, &info));
@@ -3560,7 +4271,101 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             _ => {}
         }
     }
+    // Enums (user and built-in instances) that own resources: destroy the active variant's payloads.
+    let mut enums: Vec<(String, ResInfo)> = RESOURCES.with(|r| {
+        r.borrow()
+            .iter()
+            .filter(|(_, i)| i.variants.is_some() && i.glue.is_some())
+            .map(|(n, i)| (n.clone(), i.clone()))
+            .collect()
+    });
+    enums.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, info) in enums {
+        m.fns.push(enum_glue(&name, &info));
+    }
     Ok(m)
+}
+
+fn ty_names<'a>(t: &'a TyExpr, out: &mut Vec<&'a String>) {
+    match t {
+        TyExpr::Named(n) => out.push(n),
+        TyExpr::Generic(_, i)
+        | TyExpr::Array(i, _)
+        | TyExpr::Slice(i)
+        | TyExpr::Ref(_, i)
+        | TyExpr::Ptr(_, i) => ty_names(i, out),
+        TyExpr::Result(a, b) => {
+            ty_names(a, out);
+            ty_names(b, out);
+        }
+        TyExpr::Unit => {}
+    }
+}
+
+/// `@drop.E(p)`: switch on the tag and destroy the active variant's payloads that need it.
+fn enum_glue(name: &str, info: &ResInfo) -> ir::Func {
+    let vs = info.variants.as_ref().expect("an enum");
+    let inst = |dest: &str, op: Op| Inst {
+        dest: (!dest.is_empty()).then(|| dest.to_string()),
+        op,
+        line: 0,
+    };
+    let block = |label: String, insts, term| ir::Block {
+        label,
+        params: Vec::new(),
+        insts,
+        term,
+        term_line: 0,
+    };
+    let p = "%p".to_string();
+    let mut blocks = Vec::new();
+    let mut cur = (
+        "entry".to_string(),
+        vec![
+            inst("%tp", Op::FieldAddr(p.clone(), 0)),
+            inst("%tag", Op::Load("%tp".into())),
+        ],
+    );
+    for (k, (_, ps)) in vs.iter().enumerate() {
+        let off = payload_offset(vs, k);
+        let mut drops = Vec::new();
+        for (j, t) in ps.iter().enumerate() {
+            if let Ty::Struct(n, _) = t
+                && let Some(g) = resource(n).and_then(|i| i.glue)
+            {
+                let fa = format!("%f{k}.{j}");
+                drops.push(inst(&fa, Op::FieldAddr(p.clone(), off + j as u32)));
+                drops.push(inst("", Op::Call(g, vec![fa])));
+            }
+        }
+        if drops.is_empty() {
+            continue;
+        }
+        let (kv, c) = (format!("%k{k}"), format!("%c{k}"));
+        cur.1
+            .push(inst(&kv, Op::Const(u32t(), ir::Lit::Int(k as i128))));
+        cur.1.push(inst(&c, Op::Cmp(CmpOp::Eq, "%tag".into(), kv)));
+        let (yes, next) = (format!("v{k}"), format!("t{k}"));
+        let (label, insts) = std::mem::replace(&mut cur, (next.clone(), Vec::new()));
+        blocks.push(block(
+            label,
+            insts,
+            Term::CondBr(c, (yes.clone(), vec![]), (next, vec![])),
+        ));
+        blocks.push(block(yes, drops, Term::Ret(None)));
+    }
+    blocks.push(block(cur.0, cur.1, Term::Ret(None)));
+    ir::Func {
+        name: format!("@drop.{name}"),
+        params: vec![(p, ptr_to(info.ty.clone()))],
+        ret: Ty::Unit,
+        attrs: ir::Attrs {
+            no_heap: info.glue_no_heap,
+            ..Default::default()
+        },
+        blocks,
+        line: 0,
+    }
 }
 
 fn contains_struct(t: &Ty) -> bool {
@@ -3685,5 +4490,122 @@ fn release_func(cname: &str) -> ir::Func {
             block("done", Vec::new(), Term::Ret(None)),
         ],
         line: 0,
+    }
+}
+
+/// The declared type of a `let` statement, if written and valid.
+fn s_ty(s: &Stmt) -> Option<Ty> {
+    match s {
+        Stmt::Let {
+            ty: Some(t), line, ..
+        } => ir_ty(t, *line).ok(),
+        _ => None,
+    }
+}
+
+/// `E::V` for a user enum, `V` for a built-in one.
+fn variant_name(ty: &Ty, v: &str) -> String {
+    let n = ty_name(ty);
+    if n.starts_with("Option<") || n.starts_with("Result<") {
+        v.to_string()
+    } else {
+        format!("{n}::{v}")
+    }
+}
+
+static WILD: Pat = Pat::Wild;
+
+/// Exhaustiveness (RFC-0004): a list of values, one per type in `tys`, that no row matches, or
+/// `None` when the rows cover every value. Non-enum columns match only `_` and names.
+fn missing(rows: Vec<Vec<&Pat>>, tys: &[Ty]) -> Option<Vec<String>> {
+    let Some((t, rest)) = tys.split_first() else {
+        return rows.is_empty().then(Vec::new);
+    };
+    // A column with no variant patterns is covered (or not) as a whole: its witness is `_`.
+    let heads = rows.iter().any(|r| matches!(r[0], Pat::Variant(..)));
+    let Some(vs) = variants_of(t).filter(|_| heads) else {
+        let sub = rows
+            .iter()
+            .filter(|r| !matches!(r[0], Pat::Variant(..)))
+            .map(|r| r[1..].to_vec())
+            .collect();
+        let w = missing(sub, rest)?;
+        return Some(std::iter::once("_".to_string()).chain(w).collect());
+    };
+    for (v, ps) in &vs {
+        let sub = specialize(&rows, v, ps.len());
+        let tys2: Vec<Ty> = ps.iter().chain(rest).cloned().collect();
+        if let Some(w) = missing(sub, &tys2) {
+            let (args, more) = w.split_at(ps.len());
+            let mut head = variant_name(t, v);
+            if !args.is_empty() {
+                head = format!("{head}({})", args.join(", "));
+            }
+            return Some(std::iter::once(head).chain(more.iter().cloned()).collect());
+        }
+    }
+    None
+}
+
+fn pat_names(p: &Pat, out: &mut Vec<String>) {
+    match p {
+        Pat::Bind(n) => out.push(n.clone()),
+        Pat::Variant(_, _, subs) => subs.iter().for_each(|s| pat_names(s, out)),
+        Pat::Wild => {}
+    }
+}
+
+/// The rows that match variant `v` (with `n` payloads), each with its head replaced by the
+/// payload patterns (`_` for a row whose head is `_` or a name).
+fn specialize<'a>(rows: &[Vec<&'a Pat>], v: &str, n: usize) -> Vec<Vec<&'a Pat>> {
+    let mut sub = Vec::new();
+    for r in rows {
+        match r[0] {
+            Pat::Variant(_, x, subs) if x == v => {
+                sub.push(subs.iter().chain(r[1..].iter().copied()).collect())
+            }
+            Pat::Variant(..) => {}
+            _ => sub.push(
+                std::iter::repeat_n(&WILD, n)
+                    .chain(r[1..].iter().copied())
+                    .collect(),
+            ),
+        }
+    }
+    sub
+}
+
+/// Whether the pattern row `q` matches some value that no row in `rows` matches (Maranget's
+/// usefulness). An arm that is not useful against the arms before it is unreachable.
+fn useful<'a>(rows: Vec<Vec<&'a Pat>>, q: Vec<&'a Pat>, tys: &[Ty]) -> bool {
+    let Some((t, rest)) = tys.split_first() else {
+        return rows.is_empty();
+    };
+    let vs = variants_of(t).unwrap_or_default();
+    let spec = |v: &str, ps: &[Ty], qs: Vec<&'a Pat>| {
+        let tys2: Vec<Ty> = ps.iter().chain(rest).cloned().collect();
+        useful(specialize(&rows, v, ps.len()), qs, &tys2)
+    };
+    match q[0] {
+        Pat::Variant(_, v, subs) => {
+            let ps = &vs.iter().find(|(x, _)| x == v).expect("checked pattern").1;
+            spec(v, ps, subs.iter().chain(q[1..].iter().copied()).collect())
+        }
+        _ if !vs.is_empty() && rows.iter().any(|r| matches!(r[0], Pat::Variant(..))) => {
+            vs.iter().any(|(v, ps)| {
+                let qs = std::iter::repeat_n(&WILD, ps.len())
+                    .chain(q[1..].iter().copied())
+                    .collect();
+                spec(v, ps, qs)
+            })
+        }
+        _ => {
+            let sub = rows
+                .iter()
+                .filter(|r| !matches!(r[0], Pat::Variant(..)))
+                .map(|r| r[1..].to_vec())
+                .collect();
+            useful(sub, q[1..].to_vec(), rest)
+        }
     }
 }
