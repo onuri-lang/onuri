@@ -6,6 +6,7 @@
 //!   Offsets in branch and literal instructions are already resolved.
 //! - [`Asm`] builds a code blob from instructions plus label branches and
 //!   literal loads, and resolves them in [`Asm::finish`].
+//! - [`lower`] turns an IR v0 module into a bare-metal image.
 //! - [`elf`] puts a vector table in front of the code and wraps it in an ELF
 //!   file that `qemu-system-arm -kernel` loads.
 //!
@@ -16,6 +17,7 @@
 mod asm;
 pub mod elf;
 mod inst;
+pub mod lower;
 
 pub use asm::{Asm, Code, Label};
 pub use inst::{Addr, Cond, DpOp, Inst, MemOp, Operand, Reg, ShiftOp, encode, try_encode};

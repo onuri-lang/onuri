@@ -24,3 +24,13 @@ jobs:
       - run: |
           cargo test -p cg-x64 native -- --nocapture 2>&1 | tee native.log
           test "$(grep -cE '^test .*native.* \.\.\. ok$' native.log)" -ge 2
+  qemu-thumb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+      - run: rustup toolchain install stable --profile minimal
+      # Fail if the QEMU oracle was skipped instead of run.
+      - run: |
+          ONURI_QEMU=1 cargo test -p cg-thumb --test qemu -- --nocapture 2>&1 | tee qemu.log
+          grep -E '^[0-9]+/[0-9]+ programs pass on QEMU$' qemu.log
