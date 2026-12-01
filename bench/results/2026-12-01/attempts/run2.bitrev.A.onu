@@ -1,0 +1,47 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn popcount(x: u32) -> u32 {
+    var c = 0u32;
+    var i = 0u32;
+    while i < 32u32 {
+        c = c + ((x >> i) & 1u32);
+        i = i + 1u32;
+    }
+    return c;
+}
+
+fn reverse(x: u32) -> u32 {
+    var r = 0u32;
+    var i = 0u32;
+    while i < 32u32 {
+        r = r | (((x >> i) & 1u32) << (31u32 - i));
+        i = i + 1u32;
+    }
+    return r;
+}
+
+fn lowest(x: u32) -> u32 {
+    var i = 0u32;
+    while i < 32u32 {
+        if ((x >> i) & 1u32) == 1u32 {
+            return i;
+        }
+        i = i + 1u32;
+    }
+    return 32u32;
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    var k = 0u32;
+    while k < n {
+        let x: u32 = input(k);
+        output(popcount(x));
+        output(reverse(x));
+        output(lowest(x));
+        k = k + 1u32;
+    }
+}

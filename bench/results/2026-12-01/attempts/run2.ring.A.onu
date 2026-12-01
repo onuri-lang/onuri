@@ -1,0 +1,47 @@
+#![cap(no_heap)]
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Ring { data: [u32; 8], head: u32, count: u32 }
+
+// Returns false when the queue is full.
+fn push(q: &mut Ring, v: u32) -> bool {
+    if q.count == 8u32 {
+        return false;
+    }
+    let at: u32 = (q.head + q.count) % 8u32;
+    q.data[at] = v;
+    q.count = q.count + 1u32;
+    return true;
+}
+
+// Returns 4294967294 when the queue is empty.
+fn pop(q: &mut Ring) -> u32 {
+    if q.count == 0u32 {
+        return 4294967294u32;
+    }
+    let v: u32 = q.data[q.head];
+    q.head = (q.head + 1u32) % 8u32;
+    q.count = q.count - 1u32;
+    return v;
+}
+
+#[entry]
+fn main() {
+    var q = Ring { data: [0u32; 8], head: 0u32, count: 0u32 };
+    let n: u32 = input_len();
+    var i = 0u32;
+    while i < n {
+        let v: u32 = input(i);
+        if v == 0u32 {
+            output(pop(&mut q));
+        } else {
+            if !push(&mut q, v) {
+                output(4294967295u32);
+            }
+        }
+        i = i + 1u32;
+    }
+}
