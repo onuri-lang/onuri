@@ -448,7 +448,8 @@ fn f() {{ t(1); }}"
 
 /// While a task runs, its slot is marked running: a task operation on that slot from inside the
 /// poll (the task itself, a leaf future, a destructor) traps instead of destroying state that is
-/// in use (a double close) or replacing it (a lost task).
+/// in use (a double close) or replacing it (a lost task). `cancel` marks the slot running too
+/// while it runs the destructors, so a destructor cannot cancel or poll the slot again.
 #[test]
 fn task_operations_on_a_running_slot_trap() {
     let prog = |leaf_body: &str, task_body: &str, dtor_extra: &str| {
@@ -476,6 +477,28 @@ fn main() {{
 }}"
         )
     };
+    // without `cap(no_heap)`: the destructor keeps state in a global
+    let cancel_prog = |dtor_op: &str| {
+        format!(
+            "
+extern fn net_wait(ready: *i32, cap: u32, until: u64) -> u32;
+extern fn net_accept() -> i32;
+extern fn net_close(c: i32);
+global var once: u32 = 0;
+#[drop(close)] resource struct Conn {{ fd: i32 }}
+fn close(c: Conn) {{ if once == 0u32 {{ once = 1u32; {dtor_op} }} net_close(c.fd); }}
+fn leaf(w: Waker) -> Option<u32> {{ if once == 1u32 {{ return Some(1u32); }} return None; }}
+#[tasks(2)] async fn t(c: Conn, k: u32) {{ let x = await leaf(); }}
+#[entry] fn main() {{
+    var ready = [0i32; 4];
+    let got = unsafe {{ net_wait(addr_of(ready[0]), 4, 18446744073709551615u64) }};
+    let c = Conn {{ fd: net_accept() }};
+    t::start(0, c, 5);
+    let p = t::poll(0, Waker {{ slot: 0, gen: 1 }});
+    t::cancel(0);
+}}"
+        )
+    };
     let cases = [
         // a leaf cancels its own task, which the executor cancels again later
         prog("t::cancel(w.slot);", "", ""),
@@ -491,6 +514,10 @@ fn main() {{
         prog("", "let q = t::poll(0, Waker { slot: 0, gen: 1 });", ""),
         // a destructor run by the task's own return touches the running slot
         prog("return Some(1u32);", "", "t::cancel(0);"),
+        // a destructor run by `cancel` cancels the same slot again (it would close `c` twice)
+        cancel_prog("t::cancel(0);"),
+        // a destructor run by `cancel` polls the slot and the task completes, dropping `c` again
+        cancel_prog("let q = t::poll(0, Waker { slot: 0, gen: 1 });"),
     ];
     for src in cases {
         let m = compile_with(&src, Candidate::A).unwrap();

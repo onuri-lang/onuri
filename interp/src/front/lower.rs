@@ -5837,7 +5837,21 @@ fn task_cancel(
     line: usize,
 ) -> ir::Func {
     let labels: Vec<String> = (0..states.len()).map(|i| format!("c{i}")).collect();
-    let mut blocks = vec![task_entry(name, n, &labels, line)];
+    let mut entry = task_entry(name, n, &labels, line);
+    // While the destructors run, the slot is marked running (as during a poll): a `poll`,
+    // `cancel` or `start` of the same slot reached from a destructor traps instead of dropping
+    // the state's values a second time. The switch already read the suspended tag.
+    entry.insts.push(inst(
+        "%task.running",
+        Op::Const(u32t(), ir::Lit::Int(TASK_RUNNING as i128)),
+        line,
+    ));
+    entry.insts.push(inst(
+        "",
+        Op::Store("%task.tag".into(), "%task.running".into()),
+        line,
+    ));
+    let mut blocks = vec![entry];
     for (i, (_, live)) in states.iter().enumerate() {
         let mut insts = Vec::new();
         for (j, (field, tyname)) in live.iter().enumerate().rev() {
