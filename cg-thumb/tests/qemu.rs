@@ -20,8 +20,10 @@
 //!   and the final `dropped` match the interpreter (not the whole trace: the
 //!   number of main-loop passes depends on interrupt timing). The overflow
 //!   run holds main until a burst is in, so it drops bytes on every run.
-//! - L2's worst-case handler time comes from the simulator: QEMU's M3 has
-//!   no working DWT cycle counter (CYCCNT reads 0).
+//! - L2's worst-case handler time comes from the simulator, in steps
+//!   (instructions plus exception entries, not cycles) on the traced image:
+//!   QEMU's M3 has no working DWT cycle counter (CYCCNT reads 0).
+//! - The L1/L2 modules go through the capability checker (E8) first.
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1262,7 +1264,7 @@ fn l2_bytes(n: usize) -> Vec<u8> {
 
 /// The interpreter's L2 run (see `EmbeddedHost::uart`), as an MMIO trace.
 fn l2_interp(src: &str, rx: &[u8], every: u64, burst: usize, seed: u64) -> (Vec<u8>, u32) {
-    let m = compile_with(src, Candidate::A).unwrap();
+    let m = checked(compile_with(src, Candidate::A).unwrap());
     let mut vm = Machine::new(&m, EmbeddedHost::uart(rx.to_vec(), every, burst, seed)).unwrap();
     assert_eq!(vm.run_entry().unwrap(), Outcome::Halted);
     let mut trace: String = vm
@@ -1274,6 +1276,24 @@ fn l2_interp(src: &str, rx: &[u8], every: u64, burst: usize, seed: u64) -> (Vec<
         .collect();
     trace += "halt\n";
     l2_result(&trace)
+}
+
+/// `m` after the capability checker (E1-E3, E8: shared state between a
+/// handler and main is atomic or in `critical`), which `compile_with` and
+/// `lower` do not run.
+fn checked(m: Module) -> Module {
+    onuri_interp::check::check(&m).unwrap_or_else(|d| panic!("{d:?}"));
+    m
+}
+
+#[test]
+fn l2_without_critical_fails_the_capability_check() {
+    // Negative (E8): the handler writes a ring slot outside `critical`.
+    let racy = L2.replace("critical { buf[h % 8] = b; }", "buf[h % 8] = b;");
+    assert_ne!(racy, L2);
+    let m = compile_with(&racy, Candidate::A).unwrap();
+    let err = onuri_interp::check::check(&m).unwrap_err();
+    assert!(format!("{err:?}").contains("critical"), "{err:?}");
 }
 
 /// L2 with main held in a busy loop after `uart_start`, interrupts on,
@@ -1291,7 +1311,7 @@ fn l2_held(n: usize) -> String {
 }
 
 fn l2_image(src: &str, rx_len: usize) -> Image {
-    let m = compile_with(src, Candidate::A).unwrap();
+    let m = checked(compile_with(src, Candidate::A).unwrap());
     let o = Options {
         uart_rx: rx_len as u32,
         ..opts()
@@ -1341,8 +1361,22 @@ struct SimRun {
     /// program's handler (IRQ 2) it pends: instructions plus the two
     /// exception entries.
     handler_max: u64,
+    /// Measurement windows that closed (one per receive interrupt if the
+    /// handler's exception number is right).
+    windows: u64,
     /// Thread-mode addresses where receive interrupts were taken.
     irq_pcs: std::collections::HashSet<u32>,
+}
+
+/// The run's worst-case handler time, if every receive interrupt was timed.
+fn handler_time(run: &SimRun) -> Result<u64, String> {
+    if run.windows != run.irqs || run.handler_max == 0 {
+        return Err(format!(
+            "{} of {} interrupts timed, max {}",
+            run.windows, run.irqs, run.handler_max
+        ));
+    }
+    Ok(run.handler_max)
 }
 
 /// Exception numbers of the UART RX runtime handler (IRQ 0) and of L2's
@@ -1353,7 +1387,17 @@ const EXC_ON_RX: u32 = 18;
 /// [`qemu_rx`] on the simulator: the host feeds `rx` paced by `pace`, and
 /// pends IRQ 0 while the UART's receive line is high (level-sensitive, so
 /// not while its handler runs). Returns the run if it halted.
-fn sim_rx(mut m: thumb_sim::Machine<Board>, rx: &[u8], mut pace: Pace) -> Result<SimRun, String> {
+fn sim_rx(m: thumb_sim::Machine<Board>, rx: &[u8], pace: Pace) -> Result<SimRun, String> {
+    sim_rx_exc(m, rx, pace, EXC_ON_RX)
+}
+
+/// [`sim_rx`], timing handlers up to the return of exception `on_rx`.
+fn sim_rx_exc(
+    mut m: thumb_sim::Machine<Board>,
+    rx: &[u8],
+    mut pace: Pace,
+    on_rx: u32,
+) -> Result<SimRun, String> {
     use thumb_sim::Stop;
     let (mut sent, mut echoed, mut seen) = (0, 0, 0);
     let (mut window, delay) = pace.next();
@@ -1362,6 +1406,7 @@ fn sim_rx(mut m: thumb_sim::Machine<Board>, rx: &[u8], mut pace: Pace) -> Result
         out: String::new(),
         irqs: 0,
         handler_max: 0,
+        windows: 0,
         irq_pcs: Default::default(),
     };
     let mut span: Option<u64> = None;
@@ -1401,8 +1446,9 @@ fn sim_rx(mut m: thumb_sim::Machine<Board>, rx: &[u8], mut pace: Pace) -> Result
         }
         if let Some(n) = span.as_mut() {
             *n += 1;
-            if before == EXC_ON_RX && m.ipsr != EXC_ON_RX {
+            if before == on_rx && m.ipsr != on_rx {
                 run.handler_max = run.handler_max.max(*n);
+                run.windows += 1;
                 span = None;
             }
         }
@@ -1463,7 +1509,10 @@ const L2_BYTES: usize = 10_000;
 /// entry to the return of `on_rx`, on the traced image the tests run (its
 /// volatile accesses go through the trace remap). Both handlers are
 /// straight-line code apart from `on_rx`'s two paths, which the runs below
-/// both take: every store takes 148 steps and every drop 116.
+/// both take: every store takes 148 steps and every drop 116. The bound is
+/// deliberately 2 above the measured 148, a regression guard rather than
+/// headroom. The traced image's handler does more work than an untraced
+/// one would, so the figure is conservative.
 const HANDLER_BOUND: u64 = 150;
 
 #[test]
@@ -1513,7 +1562,9 @@ fn l2_10000_interrupts_on_the_simulator() {
     let got = l2_result(&held.out);
     assert_eq!(got, (rx[..8].to_vec(), 12));
     assert!(obeys_overflow_policy(&rx, &got));
-    let max = run.handler_max.max(held.handler_max);
+    let max = handler_time(&run)
+        .unwrap()
+        .max(handler_time(&held).unwrap());
     eprintln!(
         "L2 on thumb-sim: {L2_BYTES} bytes, {} interrupts at {} distinct points; worst-case handler {max} steps (bound {HANDLER_BOUND}); overflow run {} echoed, {} dropped",
         run.irqs,
@@ -1522,6 +1573,18 @@ fn l2_10000_interrupts_on_the_simulator() {
         got.1
     );
     assert!(max <= HANDLER_BOUND, "{max}");
+}
+
+#[test]
+fn handler_time_rejects_a_wrong_exception_number() {
+    // Negative: timing up to the return of an exception that never runs
+    // (IRQ 1 instead of on_rx's IRQ 2) closes no window, so no time.
+    let rx = l2_bytes(16);
+    let img = l2_image(L2, rx.len());
+    let ok = sim_rx(board(&img.elf), &rx, Pace::fixed(1)).unwrap();
+    assert!(handler_time(&ok).is_ok());
+    let bad = sim_rx_exc(board(&img.elf), &rx, Pace::fixed(1), EXC_ON_RX - 1).unwrap();
+    assert!(handler_time(&bad).is_err());
 }
 
 #[test]
@@ -1645,12 +1708,12 @@ fn loadable_bytes(elf: &[u8]) -> u32 {
 
 fn l1_modules() -> [(&'static str, Module); 2] {
     [
-        ("l1-blink.oir", module(&Src::Ir(L1.into()))),
+        ("l1-blink.oir", checked(module(&Src::Ir(L1.into())))),
         (
             "l1-blink.onu",
-            module(&Src::Onu(include_str!(
+            checked(module(&Src::Onu(include_str!(
                 "../../litmus/embedded/l1-blink.onu"
-            ))),
+            )))),
         ),
     ]
 }
@@ -1723,7 +1786,7 @@ fn l1_ram_is_at_most_1_kib() {
 /// one of those instructions lies outside `@main` (a runtime routine or
 /// another function).
 fn l1_loop_steps(src: &str, o: &Options) -> Result<(Vec<u64>, Vec<u32>), String> {
-    let m = parse(src).unwrap();
+    let m = checked(parse(src).unwrap());
     let img = lower(&m, o).unwrap();
     let main = img.symbol("@main").unwrap();
     let wfi = img.symbol("wfi").unwrap();
