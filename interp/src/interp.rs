@@ -1160,7 +1160,18 @@ impl<'m, H: Host> Machine<'m, H> {
             }
             Op::Call(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
-                self.call(f, args, line)?
+                // Compiler-generated functions (RFC-0007 `@Vec<T>.push`, …) have no source
+                // lines: a fault in one is reported at the call that reached it, naming it.
+                self.call(f, args, line).map_err(|e| match e {
+                    Fault::Err(mut d) if d.line == 0 => {
+                        d.line = line;
+                        if !d.extra.iter().any(|(k, _)| *k == "in") {
+                            d.extra.push(("in", f.clone()));
+                        }
+                        Fault::Err(d)
+                    }
+                    other => other,
+                })?
             }
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;

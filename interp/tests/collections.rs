@@ -725,6 +725,50 @@ fn ignored_results_are_errors() {
     );
 }
 
+/// Review fixes: zero-sized elements, fixed capacities past 2^31 and `Map<K, ()>` (sets, a
+/// scope cut) are rejected with a message; a trap inside a generated method reports the line of
+/// the call in the source and names the method.
+#[test]
+fn element_and_capacity_limits_and_trap_lines() {
+    for (src, want) in [
+        (
+            "struct E { }\n#[entry] fn main() -> u32 { var v: Vec<E> = Vec::new(); v.push(E { }); return v.len(); }",
+            "zero-sized",
+        ),
+        (
+            "struct E { }\n#[entry] fn main() -> u32 { var v: FixedVec<E, 4> = FixedVec::new(); return v.len(); }",
+            "zero-sized",
+        ),
+        (
+            "#[entry] fn main() -> u32 { var v: FixedVec<u8, 4294967296> = FixedVec::new(); return v.len(); }",
+            "at most 2^31",
+        ),
+        (
+            "#[entry] fn main() -> u32 { var m: FixedMap<u32, u32, 2147483649> = FixedMap::new(); return m.len(); }",
+            "at most 2^31",
+        ),
+        (
+            "#[entry] fn main() -> u32 { var m: Map<u32, ()> = Map::new(); return m.len(); }",
+            "`()`",
+        ),
+    ] {
+        let d = err(src);
+        assert!(d.msg.contains(want), "{src}: {}", d.to_json());
+    }
+    let d = run(&main_u32(
+        "var v: Vec<u32> = Vec::new();\n v.push(1);\n return v.remove(5);",
+    ))
+    .unwrap_err();
+    assert_eq!((d.kind, d.line), ("trap", 3), "{}", d.to_json());
+    assert!(
+        d.extra
+            .iter()
+            .any(|(k, v)| *k == "in" && v == "@Vec<u32>.remove"),
+        "{}",
+        d.to_json()
+    );
+}
+
 #[test]
 fn key_bound_and_other_rejections() {
     for (src, want) in [

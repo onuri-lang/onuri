@@ -161,6 +161,8 @@ fn elem_check(t: &Ty, what: &str, line: usize) -> R<()> {
         Ty::Array(..) => Some("arrays (wrap the array in a struct)"),
         Ty::Ptr { .. } if class_of(t).is_some() => Some("class objects"),
         Ty::Ptr { .. } => Some("raw pointers"),
+        // A buffer of zero-sized elements has no addresses to tell them apart.
+        _ if t.size() == Some(0) => Some("zero-sized structs (a struct with no fields)"),
         _ if holds_view(t) || view_field(t).is_some() => Some("values that hold a view"),
         _ => None,
     };
@@ -184,6 +186,13 @@ pub(super) fn std_ty(g: &str, args: &[TyExpr], n: Option<u64>, line: usize) -> R
             return Err(err(
                 line,
                 format!("`{g}` needs a capacity `N` of at least 1"),
+            ));
+        }
+        // Lengths and indices are `u32`, and capacities stay below 2^31 like heap buffers.
+        if fixed && n.is_some_and(|n| n > 1 << 31) {
+            return Err(err(
+                line,
+                format!("`{g}` holds at most 2^31 elements: `N` must be at most 2^31"),
             ));
         }
         Ok(())
