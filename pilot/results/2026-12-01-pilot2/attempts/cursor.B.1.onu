@@ -1,0 +1,47 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Reader { msg: [u32; 40], n: u32, pos: u32 }
+
+fn done(r: Reader) -> bool {
+    return r.pos >= r.n;
+}
+
+// Gives the next token as a position and length into r.msg (no copy), and moves past it.
+fn next(inout r: Reader, inout start: u32, inout len: u32) {
+    let n = r.msg[r.pos];
+    start = r.pos + 1;
+    len = n;
+    r.pos = r.pos + 1 + n;
+}
+
+fn sum(xs: [u32]) -> u32 {
+    var s = 0u32;
+    var i = 0u32;
+    while i < xs.len() {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+#[entry]
+fn main() {
+    let len = input_len();
+    var r = Reader { msg: [0u32; 40], n: len, pos: 0u32 };
+    var i = 0u32;
+    while i < len {
+        r.msg[i] = input(i);
+        i = i + 1;
+    }
+    var count = 0u32;
+    var start = 0u32;
+    var tl = 0u32;
+    while !done(r) {
+        next(&r, &start, &tl);
+        output(sum(r.msg[start..start + tl]));
+        count = count + 1;
+    }
+    output(count);
+}

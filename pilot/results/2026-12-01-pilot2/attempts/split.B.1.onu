@@ -1,0 +1,31 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Adds a[src..src+len] into a[dst..dst+len]. One inout view of the whole
+// array plus positions, since two views of the same array would overlap.
+fn add_into(inout a: [u32], dst: u32, src: u32, len: u32) {
+    var i = 0u32;
+    while i < len {
+        a[dst + i] = a[dst + i] + a[src + i];
+        i = i + 1;
+    }
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    var a: [u32; 32] = [0u32; 32];
+    var i = 0u32;
+    while i < n {
+        a[i] = input(i);
+        i = i + 1;
+    }
+    let h: u32 = n / 2;
+    add_into(&a, 0u32, h, h);
+    i = 0u32;
+    while i < n {
+        output(a[i]);
+        i = i + 1;
+    }
+}

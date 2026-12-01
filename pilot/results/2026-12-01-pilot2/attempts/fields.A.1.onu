@@ -1,0 +1,46 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Returns a view of field k; an empty view when there is no field k
+// (both cases print "0 0").
+fn field(xs: &[u32], k: u32) -> &[u32] {
+    var f = 0u32;
+    var start = 0u32;
+    var i = 0u32;
+    while i < xs.len() {
+        if xs[i] == 0 {
+            if f == k {
+                return &xs[start..i];
+            }
+            f = f + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if f == k {
+        return &xs[start..xs.len()];
+    }
+    return &xs[0..0];
+}
+
+#[entry]
+fn main() {
+    var rec: [u32; 40] = [0u32; 40];
+    let n: u32 = input_len() - 1;
+    let k: u32 = input(n);
+    var i = 0u32;
+    while i < n {
+        rec[i] = input(i);
+        i = i + 1;
+    }
+    let v = field(&rec[0..n], k);
+    var sum = 0u32;
+    var j = 0u32;
+    while j < v.len() {
+        sum = sum + v[j];
+        j = j + 1;
+    }
+    output(v.len());
+    output(sum);
+}
