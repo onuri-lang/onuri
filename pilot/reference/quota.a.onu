@@ -1,0 +1,29 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn file_open(id: u32) -> i32;
+extern fn file_read(h: i32) -> u32;
+extern fn file_close(h: i32);
+
+#[drop(close)] resource struct File { h: i32 }
+fn close(f: File) { file_close(f.h); }
+
+#[entry]
+fn main() {
+    let n = input_len() - 1;
+    let limit = input(n);
+    var total = 0u32;
+    var added = 0u32;
+    var i = 0u32;
+    while i < n {
+        let f = File { h: file_open(input(i)) };
+        let v = file_read(f.h);
+        if total + v > limit { break; }
+        close(f);
+        total = total + v;
+        added = added + 1;
+        output(total);
+        i = i + 1;
+    }
+    output(added);
+}

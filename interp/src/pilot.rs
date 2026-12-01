@@ -15,8 +15,11 @@ pub const TASKS: [&str; 5] = ["ring", "checksum", "handles", "merge", "maxinc"];
 /// through several owners, aliasing parts of one array, shared state).
 pub const TASKS2: [&str; 5] = ["fields", "relay", "split", "budget", "cursor"];
 
+/// Benchmark tasks (ADR-0001 criterion 4) are defined in `crate::bench` and found by name.
+pub use crate::bench::BENCH;
+
 pub fn is_task(task: &str) -> bool {
-    TASKS.contains(&task) || TASKS2.contains(&task)
+    TASKS.contains(&task) || TASKS2.contains(&task) || crate::bench::find(task).is_some()
 }
 
 /// Number of visible examples per task (the first cases; they appear in the task text).
@@ -41,9 +44,11 @@ impl Grade {
     }
 }
 
-struct Lcg(u64);
+/// The case generator's random numbers (a fixed LCG, so hidden cases never change).
+pub struct Lcg(pub u64);
 impl Lcg {
-    fn next(&mut self, n: u32) -> u32 {
+    /// A number below `n`.
+    pub fn next(&mut self, n: u32) -> u32 {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
@@ -54,6 +59,9 @@ impl Lcg {
 
 /// Visible examples (also printed in the task text), then, if `hidden`, the hidden cases.
 pub fn cases(task: &str, hidden: bool) -> Vec<Vec<u32>> {
+    if let Some(t) = crate::bench::find(task) {
+        return (t.cases)(hidden);
+    }
     let mut out: Vec<Vec<u32>> = match task {
         "ring" => vec![vec![5, 6, 0, 0, 0], vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 0]],
         "checksum" => vec![vec![1, 2, 3, 4], vec![255, 0, 7]],
@@ -195,6 +203,9 @@ fn fletcher(d: &[u32]) -> u32 {
 
 /// The expected output for one input.
 pub fn expected(task: &str, input: &[u32]) -> Vec<u32> {
+    if let Some(t) = crate::bench::find(task) {
+        return (t.expected)(input);
+    }
     match task {
         "ring" => {
             let mut q = std::collections::VecDeque::new();
@@ -288,6 +299,9 @@ pub fn expected(task: &str, input: &[u32]) -> Vec<u32> {
 
 /// The trace a task requires, when it checks more than the outputs.
 fn want_trace(task: &str, input: &[u32], want: &[u32]) -> Option<Vec<(&'static str, u32)>> {
+    if let Some(t) = crate::bench::find(task) {
+        return t.trace.map(|f| f(input));
+    }
     match task {
         // handles: each file must be closed inside `archive`, before the sum after it is output.
         "handles" => Some(
@@ -340,12 +354,20 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
                     "case {k}: a file was not closed inside `archive` (close/output order {:?})",
                     r.trace
                 ),
-                _ => format!(
+                "relay" => format!(
                     "case {k}: the connection was not opened, used and closed inside `finish` in order (trace {:?})",
                     r.trace
                 ),
+                _ => format!(
+                    "case {k}: outputs, opens, sends and closes came in the wrong order (trace {:?})",
+                    r.trace
+                ),
             }),
-            Ok(r) if !matches!(task, "handles" | "budget") && r.heap_ops > 0 => {
+            Ok(r)
+                if r.heap_ops > 0
+                    && crate::bench::find(task)
+                        .map_or(!matches!(task, "handles" | "budget"), |t| t.no_heap) =>
+            {
                 Some(format!("case {k}: uses the heap"))
             }
             Ok(r) if task == "checksum" && r.byte_copies > 0 => {
@@ -799,7 +821,10 @@ pub fn prompt(task: &str, lang: Lang, root: &std::path::Path) -> std::io::Result
     Ok(format!(
         "You are writing one program for a programming task.\n\n{material}\n\n---\n\n{}\n---\n\n\
          Reply with the complete program in a single fenced code block and nothing else.\n",
-        read(&format!("pilot/tasks/{task}.md"))?
+        match crate::bench::find(task) {
+            Some(t) => t.text.to_string(),
+            None => read(&format!("pilot/tasks/{task}.md"))?,
+        }
     ))
 }
 

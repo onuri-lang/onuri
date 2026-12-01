@@ -1,0 +1,29 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn lower_bound(a: &[u32], q: u32) -> u32 {
+    var lo = 0u32;
+    var hi = a.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if a[mid] < q { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+#[entry]
+fn main() {
+    let n = input(0);
+    var a = [0u32; 30];
+    var i = 0u32;
+    while i < n { a[i] = input(1 + i); i = i + 1; }
+    i = 1 + n;
+    while i < input_len() {
+        let q = input(i);
+        let first = lower_bound(&a[0..n], q);
+        output(first);
+        output(lower_bound(&a[0..n], q + 1) - first);
+        i = i + 1;
+    }
+}

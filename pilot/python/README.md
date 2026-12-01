@@ -18,6 +18,8 @@ Write the program in Python 3.9 (standard library only), in one file. Where the 
   `host.file_read(h)`, `host.file_close(h)`, `host.conn_open(id)`, `host.conn_send(h, v)`,
   `host.conn_close(h)`. Numbers are `int`; `u32` values must be from 0 to 4294967295 and `i32`
   handles are the ints the host gave you.
+- `#![cap(no_heap)]` or any `#[cap(...)]` attribute: omit it.
+- `u32`, `u64`, `i32` and the other integer types: `int`; `f64`: `float`.
 - `resource struct` with a destructor: a class with a method that closes the resource; make sure
   it is called exactly once, at the point the task requires.
 - "do not use the heap" and "without copying": write the program the natural way for Python;

@@ -1,6 +1,7 @@
 //! Onuri IR v0 reference interpreter and capability checker (spec/ir-v0.md).
 //! Standard library only: no third-party crates (CONSTITUTION 2.1).
 
+pub mod bench;
 pub mod check;
 pub mod front;
 pub mod host;

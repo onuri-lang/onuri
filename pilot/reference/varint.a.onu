@@ -1,0 +1,31 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn decode(msg: &[u32], pos: &mut u32) -> u32 {
+    var v = 0u32;
+    var shift = 0u32;
+    loop {
+        let b = msg[*pos];
+        *pos = *pos + 1;
+        v = v | ((b & 127) << shift);
+        if b < 128 { break; }
+        shift = shift + 7;
+    }
+    return v;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var msg = [0u32; 40];
+    var i = 0u32;
+    while i < n { msg[i] = input(i); i = i + 1; }
+    var pos = 0u32;
+    var count = 0u32;
+    while pos < n {
+        output(decode(&msg[0..n], &mut pos));
+        count = count + 1;
+    }
+    output(count);
+}

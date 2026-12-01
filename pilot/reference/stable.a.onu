@@ -1,0 +1,43 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Insertion sort by key; equal keys keep their order.
+fn sort(keys: &mut [u32], vals: &mut [u32]) {
+    var i = 1u32;
+    while i < keys.len() {
+        let k = keys[i];
+        let v = vals[i];
+        var j = i;
+        while j > 0 && keys[j - 1] > k {
+            keys[j] = keys[j - 1];
+            vals[j] = vals[j - 1];
+            j = j - 1;
+        }
+        keys[j] = k;
+        vals[j] = v;
+        i = i + 1;
+    }
+}
+
+#[entry]
+fn main() {
+    let n = input(0);
+    var keys = [0u32; 20];
+    var vals = [0u32; 20];
+    var i = 0u32;
+    while i < n {
+        keys[i] = input(1 + 2 * i);
+        vals[i] = input(2 + 2 * i);
+        i = i + 1;
+    }
+    sort(&mut keys[0..n], &mut vals[0..n]);
+    var distinct = 0u32;
+    i = 0;
+    while i < n {
+        output(vals[i]);
+        if i == 0 || keys[i] != keys[i - 1] { distinct = distinct + 1; }
+        i = i + 1;
+    }
+    output(distinct);
+}
