@@ -44,6 +44,8 @@ pub struct FnDecl {
     pub attrs: Attrs,
     pub body: Vec<Stmt>,
     pub line: usize,
+    /// `#[tasks(N)] async fn` (RFC-0003 a2): the number of task slots in its pool.
+    pub tasks: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +218,8 @@ pub enum ExprKind {
     Variant(Option<String>, String, Vec<Expr>),
     /// `e?` (RFC-0005): the `Ok` payload, or return the (converted) `Err` early
     Try(Box<Expr>),
+    /// `await f(args)` (RFC-0003 a2), only inside an `async fn`
+    Await(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,7 +232,8 @@ pub struct Expr {
 pub const KEYWORDS: &[&str] = &[
     "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
     "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
-    "self", "Self", "shared", "Some", "None", "Ok", "Err", "enum", "match", "for",
+    "self", "Self", "shared", "Some", "None", "Ok", "Err", "enum", "match", "for", "async",
+    "await",
 ];
 
 /// Variants of the built-in `Option` and `Result`, written without an enum name.
@@ -382,10 +387,10 @@ impl P {
         Ok(TyExpr::Named(name))
     }
 
-    /// Parses attributes; returns the destructor named by `#[drop(f)]`, if any, and whether
-    /// `#[must_use]` was written.
-    fn attrs(&mut self, a: &mut Attrs) -> R<(Option<String>, bool)> {
-        let (mut drop, mut must_use) = (None, false);
+    /// Parses attributes; returns the destructor named by `#[drop(f)]`, if any, whether
+    /// `#[must_use]` was written, and the `#[tasks(N)]` slot count.
+    fn attrs(&mut self, a: &mut Attrs) -> R<(Option<String>, bool, Option<u64>)> {
+        let (mut drop, mut must_use, mut tasks) = (None, false, None);
         while self.eat("#[") {
             let name = self.ident()?;
             if name != "entry" && name != "must_use" {
@@ -410,6 +415,10 @@ impl P {
                     drop = Some(self.ident()?);
                     self.expect(")")?;
                 }
+                "tasks" => {
+                    tasks = Some(self.int()? as u64);
+                    self.expect(")")?;
+                }
                 "handler" => {
                     let kind = self.ident()?;
                     if kind == "kernel" {
@@ -432,7 +441,7 @@ impl P {
             }
             self.expect("]")?;
         }
-        Ok((drop, must_use))
+        Ok((drop, must_use, tasks))
     }
 
     /// Parses `#![memory(rc)]` / `#![cap(no_heap)]`; returns `(rc, no_heap)`.
@@ -488,10 +497,17 @@ impl P {
 
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
-        let (drop, must_use) = self.attrs(&mut attrs)?;
+        let (drop, must_use, tasks) = self.attrs(&mut attrs)?;
         let line = self.line();
         if must_use && !self.is_kw("extern") {
             return Err(self.err("`#[must_use]` belongs on an `extern fn` in v0"));
+        }
+        if tasks.is_some() && !self.is_kw("async") {
+            return Err(self.err("`#[tasks(N)]` belongs on an `async fn`"));
+        }
+        let is_async = self.eat_kw("async");
+        if is_async && !self.is_kw("fn") {
+            return Err(self.err("expected `fn` after `async`"));
         }
         if self.eat_kw("mod") {
             if attrs != Attrs::default() || drop.is_some() {
@@ -650,6 +666,13 @@ impl P {
             let params = self.params()?;
             let ret = self.ret()?;
             let body = self.block()?;
+            if is_async && tasks.is_none() {
+                return Err(Diag::new(
+                    "parse",
+                    line,
+                    format!("write the size of its task pool: `#[tasks(N)] async fn {name}`"),
+                ));
+            }
             return Ok(Item::Fn(FnDecl {
                 name,
                 params,
@@ -657,6 +680,7 @@ impl P {
                 attrs,
                 body,
                 line,
+                tasks,
             }));
         }
         Err(self.err(format!(
@@ -965,6 +989,12 @@ impl P {
                 line,
             });
         }
+        if self.eat_kw("await") {
+            return Ok(Expr {
+                kind: ExprKind::Await(Box::new(self.unary()?)),
+                line,
+            });
+        }
         let mut e = self.primary()?;
         loop {
             if self.eat(".") {
@@ -1120,11 +1150,13 @@ impl P {
                     }
                     _ => {}
                 }
-                if name == "gpu" && self.eat("::") {
+                // `gpu::f(…)`, and the task operations `serve::start(…)` of an `async fn`
+                // (lower case, so never an enum variant).
+                if name.starts_with(|c: char| c.is_ascii_lowercase()) && self.eat("::") {
                     let f = self.ident()?;
                     let args = self.args()?;
                     return Ok(Expr {
-                        kind: ExprKind::Call(format!("gpu::{f}"), args),
+                        kind: ExprKind::Call(format!("{name}::{f}"), args),
                         line,
                     });
                 }

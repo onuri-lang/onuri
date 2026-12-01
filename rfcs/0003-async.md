@@ -248,6 +248,14 @@ Existing L1 programs keep working: `net_recv` stays, as a blocking read that nev
 - **`net_send`** returns `len` natively too: on a full socket buffer the runtime waits for writability and goes on. A smaller count means the peer is gone and must be handled as a failed send.
 - **`net_close` with unread input** sends RST natively (the kernel does so), so that peer sees a reset rather than end of stream. The interpreter records only the close.
 
+**Frontend implementation (stage 1 slice for server L2; spec/syntax-v0.md "Async")**, choices recorded under the ADR-0005 rule:
+- **The executor is program code**, not generated: slot generations, the ready queue, `wake`, the bounded `run_ready(max)` and cancel are written in Onuri in litmus/server/l2-async.a.onu. v0 cannot store structs in global arrays and has no function pointers, so the frontend generates only what needs them: the task pool `@f.tasks: [f.state; N]` and `f::start` / `f::poll` / `f::cancel` / `f::state_bytes`. There is no unbounded step to reject (decision 9); the bounded step is library code.
+- **Waker and closed indirect calls (decisions 8, 10).** A `Waker` is `{ slot, gen }`. Each pool belongs to one task type, so the function-pointer part is that type and no `call_indirect` exists: the target set is closed by construction.
+- **Leaf futures** are plain functions `fn f(w: Waker, …) -> Option<T>`; `await` re-polls them. `timeout(d, fut)` and `select` are not in the slice: the L2 read takes its deadline as an argument and is ready with -1 once it passes.
+- **`cap(nonblocking)`** is an IR capability on the generated poll and cancel functions, checked through every call they reach, destructors included (the cancellation path).
+- **Stale wakes (criterion 5)** are counted as follows: whenever a slot is reused, the program fires the previous task's waker once. That counts every reuse (20,000 minus the peak at full scale, so at least 10,000), not exactly the first wave.
+- **Scope cuts:** one `await` form (statement, leaf future only), no `await` of an `async fn` (so no recursion is possible, decision 11), no `await` in `match` arms, `for` bodies, `critical` or `unsafe`; a task returns nothing; no sendability (decision 7), `forget` (decision 15), `BufView` type (decision 16: L2 uses a pool slot index), two-phase graceful cancel (L2 needs only the hard cancel), `block_on`, or embedded/Android variants. Every local takes its own state field (no sharing between states).
+
 ### Embedded L2-async and Android L2 (round 1 requirements)
 
 These are litmus programs of section 7, step 2. They are not graduation programs, but a finalist that fails one has failed a domain's hard constraint.

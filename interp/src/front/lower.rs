@@ -602,6 +602,57 @@ struct Fx<'a> {
     val_owner: HashMap<String, String>,
     /// The moved set when the statement being lowered started (`?` may not follow a move in it).
     stmt_moved: HashSet<String>,
+    /// Lowering the body of an `async fn` into its state machine (RFC-0003 a2).
+    task: Option<TaskCx>,
+    /// Depth of `match` arms being lowered (`await` is not allowed in one in this slice).
+    in_match: usize,
+    /// Depth of `for` bodies being lowered (likewise).
+    in_for: usize,
+}
+
+/// An `async fn` being lowered to a state machine. Every local lives in a field of the state
+/// struct (field 0 is the state tag), so nothing in SSA form has to survive a suspension.
+struct TaskCx {
+    /// Field types after the tag.
+    fields: Vec<Ty>,
+    /// Field pointer value -> field index.
+    field_of: HashMap<String, u32>,
+    /// One entry per state (tag = index + 1): the block that resumes it and the owned resources
+    /// live there, in declaration order (field index, resource type name).
+    states: Vec<(String, Vec<(u32, String)>)>,
+}
+
+/// A task type: an `async fn` with its pool of `#[tasks(N)]` slots.
+#[derive(Clone)]
+struct TaskInfo {
+    slots: u64,
+    /// The state struct, once the `async fn` is lowered.
+    state: Option<Ty>,
+}
+
+thread_local! {
+    static TASKS: std::cell::RefCell<HashMap<String, TaskInfo>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn task(name: &str) -> Option<TaskInfo> {
+    TASKS.with(|t| t.borrow().get(name).cloned())
+}
+
+/// `await` is a keyword, so no variable has this name: `acc_stmt(s, AWAIT)` finds the `await`s
+/// in a statement.
+const AWAIT: &str = "await";
+
+fn waker_ty() -> Ty {
+    Ty::Struct("Waker".into(), vec![u32t(), u32t()])
+}
+
+fn has_ptr(t: &Ty) -> bool {
+    match t {
+        Ty::Ptr { .. } => true,
+        Ty::Array(e, _) => has_ptr(e),
+        Ty::Struct(_, fs) => fs.iter().any(has_ptr),
+        _ => false,
+    }
 }
 
 impl Fx<'_> {
@@ -625,9 +676,21 @@ impl Fx<'_> {
             line,
         });
     }
-    /// Allocate a call-scoped stack slot in the entry block.
+    /// Allocate a call-scoped stack slot in the entry block. In an `async fn` it is a field of
+    /// the task's state instead, so it survives suspension.
     fn slot(&mut self, t: Ty, line: usize) -> String {
         let d = self.fresh("%s");
+        if let Some(cx) = &mut self.task {
+            cx.fields.push(t);
+            let k = cx.fields.len() as u32;
+            cx.field_of.insert(d.clone(), k);
+            self.entry_allocs.push(Inst {
+                dest: Some(d.clone()),
+                op: Op::FieldAddr("%task.st".into(), k),
+                line,
+            });
+            return d;
+        }
         self.entry_allocs.push(Inst {
             dest: Some(d.clone()),
             op: Op::StackAlloc(t),
@@ -1098,7 +1161,47 @@ impl Fx<'_> {
                     "an array literal can only initialize a `let`/`var` binding",
                 ));
             }
+            ExprKind::Await(_) => {
+                return Err(err(
+                    line,
+                    "`await` is written as a statement in this slice: `let x = await f(…);` or `await f(…);`",
+                ));
+            }
+            ExprKind::Call(name, _) if task(name).is_some() => {
+                return Err(err(
+                    line,
+                    format!(
+                        "`{name}` is an `async fn`: start it in a slot of its pool with `{name}::start(slot, …)`; an async call is not a value in this slice"
+                    ),
+                ));
+            }
+            ExprKind::Call(name, args)
+                if name
+                    .split_once("::")
+                    .is_some_and(|(t, op)| task(t).is_some() && op == "state_bytes") =>
+            {
+                if !args.is_empty() {
+                    return Err(err(line, format!("`{name}` takes no arguments")));
+                }
+                let t = name.split_once("::").unwrap().0;
+                let Some(st) = task(t).unwrap().state else {
+                    return Err(err(
+                        line,
+                        format!("`{name}` is not known inside an `async fn`"),
+                    ));
+                };
+                let n = st.size().expect("verified sizes");
+                (Some(self.konst(u32t(), n as i128, line)), u32t())
+            }
             ExprKind::Call(name, args) => {
+                if self.gpu && name.contains("::") {
+                    return Err(Diag::new(
+                        "capability",
+                        line,
+                        format!("`{name}`: async tasks cannot be used under `cap(gpu)` (RFC-0003 decision 12)"),
+                    )
+                    .with("cap", "gpu"));
+                }
                 let dest = self.res_dest.take();
                 // Calling a destructor directly would skip destroying the value's resource fields.
                 let skips_fields = RESOURCES.with(|r| {
@@ -1345,7 +1448,7 @@ impl Fx<'_> {
                 let op = if ext {
                     Op::CallExtern(format!("@{name}"), vals)
                 } else {
-                    Op::Call(format!("@{name}"), vals)
+                    Op::Call(format!("@{}", name.replace("::", ".")), vals)
                 };
                 let result = if matches!(ret, Ty::Unit | Ty::Struct(..)) {
                     self.emit_void(op, line);
@@ -2090,6 +2193,22 @@ impl Fx<'_> {
             if last <= i {
                 continue;
             }
+            // RFC-0003 a2: a task never holds a borrow across a suspension (its state would point
+            // into itself).
+            if self.task.is_some()
+                && stmts[i + 1..=last]
+                    .iter()
+                    .any(|s2| self.acc_stmt(s2, AWAIT) > 0)
+            {
+                return Err(err(
+                    *line,
+                    format!(
+                        "`{name}` borrows `{}` and is still in use after an `await`; an async task cannot keep a borrow of its own locals across `await` (RFC-0003 a2). Keep the bytes in a pool slot indexed by the task and pass the index, or end the borrow before the `await`",
+                        roots.iter().find(|r| *r != name).unwrap_or(&roots[0])
+                    ),
+                )
+                .with("rule", "a2_borrow_across_await"));
+            }
             for s2 in &stmts[i + 1..=last] {
                 for r in roots.iter().filter(|r| *r != name) {
                     let a = self.acc_stmt(s2, r);
@@ -2220,6 +2339,7 @@ impl Fx<'_> {
                 .max()
                 .unwrap_or(0)
                 .max(sub(x)),
+            ExprKind::Await(x) => u8::from(name == AWAIT).max(sub(x)),
         }
     }
 
@@ -3363,6 +3483,7 @@ impl Fx<'_> {
             | ExprKind::Deref(x)
             | ExprKind::ArrayRepeat(x, _)
             | ExprKind::Try(x)
+            | ExprKind::Await(x)
             | ExprKind::UnsafeBlock(_, x) => self.use_names(x, out),
             ExprKind::Method(r, _, xs) => {
                 self.use_names(r, out);
@@ -3726,6 +3847,133 @@ impl Fx<'_> {
         Ok(())
     }
 
+    /// How a function body ends after its drops. A task marks its slot empty and reports that it
+    /// is done (`true`).
+    fn ret_term(&mut self, r: Option<String>, line: usize) -> Term {
+        if self.task.is_none() {
+            return Term::Ret(r);
+        }
+        let z = self.konst(u32t(), 0, line);
+        self.emit_void(Op::Store("%task.tag".into(), z), line);
+        Term::Ret(Some(
+            self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(true)), line),
+        ))
+    }
+
+    /// Owned resources live right now, in declaration order, as (state field, type name).
+    fn live_state(&self) -> Vec<(u32, String)> {
+        let cx = self.task.as_ref().unwrap();
+        self.scope_res
+            .iter()
+            .flatten()
+            .filter(|(o, ..)| !self.moved.contains(o))
+            .map(|(_, slot, t)| (cx.field_of[slot], t.clone()))
+            .collect()
+    }
+
+    /// `await f(args)` (RFC-0003 a2): `f` is a leaf future, a plain `fn f(w: Waker, …) ->
+    /// Option<T>` that returns `None` until it is ready (after arranging for `w` to be woken)
+    /// and then `Some(v)`. The arguments are evaluated once into the task state; each poll
+    /// calls `f` again, and `None` suspends the task: it records the resume state and returns
+    /// `false` (pending). Gives `v`.
+    fn lower_await(&mut self, call: &Expr, line: usize) -> R<(String, Ty)> {
+        if self.task.is_none() {
+            return Err(err(line, "`await` is only allowed inside an `async fn`"));
+        }
+        let place = if self.in_match > 0 {
+            Some("a `match` arm")
+        } else if self.in_for > 0 {
+            Some("a `for` loop (use `while`)")
+        } else if self.critical_depth > 0 {
+            Some("a `critical` block")
+        } else if self.unsafe_depth > 0 {
+            Some("an `unsafe` block")
+        } else {
+            None
+        };
+        if let Some(p) = place {
+            return Err(err(
+                line,
+                format!("`await` cannot be inside {p} in this slice"),
+            ));
+        }
+        let leaf_msg = "`await` takes a call of a leaf future: `fn f(w: Waker, …) -> Option<T>` with plain-value parameters and a scalar `T` (awaiting another `async fn` is not in this slice)";
+        let ExprKind::Call(f, args) = &call.kind else {
+            return Err(err(line, leaf_msg));
+        };
+        let sig = self
+            .sigs
+            .get(f)
+            .ok_or_else(|| err(line, format!("unknown function `{f}`")))?;
+        let payload = match &sig.ret {
+            Ty::Struct(n, fs) if n.starts_with("Option<") && fs.len() == 2 => fs[1].clone(),
+            _ => return Err(err(line, leaf_msg)),
+        };
+        let ok = !sig.ext
+            && matches!(sig.params.first(), Some(PSig { pty: PTy::Res(t), .. }) if *t == waker_ty())
+            && sig.params[1..]
+                .iter()
+                .all(|p| matches!(p.pty, PTy::Val(_)) && !p.by_ref)
+            && !matches!(payload, Ty::Struct(..) | Ty::Array(..) | Ty::Ptr { .. });
+        if !ok {
+            return Err(err(line, leaf_msg));
+        }
+        if sig.params.len() != args.len() + 1 {
+            return Err(err(
+                line,
+                format!(
+                    "`{f}` takes {} argument(s) after its waker, got {}",
+                    sig.params.len() - 1,
+                    args.len()
+                ),
+            ));
+        }
+        let (ptys, ret) = (sig.params[1..].to_vec(), sig.ret.clone());
+        let mut kept = Vec::new();
+        for (a, p) in args.iter().zip(&ptys) {
+            let PTy::Val(t) = &p.pty else { unreachable!() };
+            let (v, t) = self.typed(a, t)?;
+            let s = self.slot(t.clone(), line);
+            self.emit_void(Op::Store(s.clone(), v), line);
+            kept.push(s);
+        }
+        // Poll: the straight-line path and the resume path of this state both start here.
+        let poll = self.new_label();
+        self.finish(Term::Br(poll.clone(), vec![]), line, poll.clone());
+        let live = self.live_state();
+        let cx = self.task.as_mut().unwrap();
+        cx.states.push((poll, live));
+        let tag = cx.states.len() as i128;
+        let out = self.fresh("%s");
+        self.entry_allocs.push(Inst {
+            dest: Some(out.clone()),
+            op: Op::StackAlloc(ret),
+            line,
+        });
+        let mut vals = vec!["%task.w".to_string()];
+        for k in kept {
+            vals.push(self.emit(Op::Load(k), line));
+        }
+        vals.push(out.clone());
+        self.emit_void(Op::Call(format!("@{f}"), vals), line);
+        let tp = self.emit(Op::FieldAddr(out.clone(), 0), line);
+        let tv = self.emit(Op::Load(tp), line);
+        let some = self.konst(u32t(), 0, line);
+        let is_some = self.emit(Op::Cmp(ir::CmpOp::Eq, tv, some), line);
+        let (ready, pending) = (self.new_label(), self.new_label());
+        self.finish(
+            Term::CondBr(is_some, (ready.clone(), vec![]), (pending.clone(), vec![])),
+            line,
+            pending,
+        );
+        let k = self.konst(u32t(), tag, line);
+        self.emit_void(Op::Store("%task.tag".into(), k), line);
+        let no = self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(false)), line);
+        self.finish(Term::Ret(Some(no)), line, ready);
+        let vp = self.emit(Op::FieldAddr(out, 1), line);
+        Ok((self.emit(Op::Load(vp), line), payload))
+    }
+
     fn stmts(&mut self, stmts: &[Stmt]) -> R<()> {
         for s in stmts {
             self.stmt(s)?;
@@ -3839,6 +4087,29 @@ impl Fx<'_> {
 
     fn stmt_inner(&mut self, s: &Stmt) -> R<()> {
         match s {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                init,
+                line,
+            } if matches!(init.kind, ExprKind::Await(_)) => {
+                let ExprKind::Await(call) = &init.kind else {
+                    unreachable!()
+                };
+                let (v, t) = self.lower_await(call, *line)?;
+                if let Some(want) = ty
+                    && ir_ty(want, *line)? != t
+                {
+                    return Err(err(
+                        *line,
+                        format!("expected {:?}, found {t:?}", ir_ty(want, *line)?),
+                    ));
+                }
+                let slot = self.slot(t.clone(), *line);
+                self.emit_void(Op::Store(slot.clone(), v), *line);
+                self.bind(name, Binding::Slot(slot, t, *mutable));
+            }
             Stmt::Let {
                 mutable,
                 name,
@@ -4036,10 +4307,11 @@ impl Fx<'_> {
                     Some(w) => self.typed(init, w)?,
                     None => self.value(init, None)?,
                 };
-                if *mutable {
+                if *mutable || self.task.is_some() {
+                    // In an `async fn` every binding lives in the task state.
                     let slot = self.slot(t.clone(), *line);
                     self.emit_void(Op::Store(slot.clone(), v), *line);
-                    self.bind(name, Binding::Slot(slot, t, true));
+                    self.bind(name, Binding::Slot(slot, t, *mutable));
                 } else {
                     self.bind(name, Binding::Value(v, t));
                 }
@@ -4180,6 +4452,12 @@ impl Fx<'_> {
             Stmt::Assign { line, .. } => {
                 return Err(err(*line, "can only assign to a name or `a[i]`"));
             }
+            Stmt::Expr(Expr {
+                kind: ExprKind::Await(call),
+                line,
+            }) => {
+                self.lower_await(call, *line)?;
+            }
             Stmt::Expr(e) => {
                 self.expr(e, None)?;
             }
@@ -4279,7 +4557,14 @@ impl Fx<'_> {
                 end,
                 body,
                 line,
-            } => self.lower_for(var, iter, end.as_ref(), body, *line)?,
+            } => {
+                // The range end and the view are SSA values, so they would not survive a
+                // suspension: no `await` in a `for` body in this slice.
+                self.in_for += 1;
+                let r = self.lower_for(var, iter, end.as_ref(), body, *line);
+                self.in_for -= 1;
+                r?
+            }
             Stmt::Labeled(l, inner) => {
                 if self.loops.iter().any(|lp| lp.4.as_ref() == Some(l)) {
                     return Err(err(
@@ -4385,7 +4670,8 @@ impl Fx<'_> {
                 self.emit_drops(0, *line)?;
                 self.moved = moved_before;
                 let dead = self.new_label();
-                self.finish(Term::Ret(r), *line, dead);
+                let term = self.ret_term(r, *line);
+                self.finish(term, *line, dead);
                 self.diverged = true;
             }
             Stmt::Critical(body, line) => {
@@ -4398,7 +4684,12 @@ impl Fx<'_> {
                 self.emit_void(Op::CriticalExit, *line);
             }
             Stmt::Block(body) => self.block(body)?,
-            Stmt::Match { scrut, arms, line } => self.lower_match(scrut, arms, *line)?,
+            Stmt::Match { scrut, arms, line } => {
+                self.in_match += 1;
+                let r = self.lower_match(scrut, arms, *line);
+                self.in_match -= 1;
+                r?
+            }
             Stmt::Shared { name, ty, line } => {
                 if !self.kernel {
                     return Err(err(
@@ -4644,6 +4935,62 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     }
     IN_RC.with(|c| c.set(false));
     RESOURCES.with(|r| r.borrow_mut().clear());
+    // `Waker` (RFC-0003 decision 8): a task's slot and the slot's generation, a plain struct.
+    // The function-pointer part is the task type, and v0 programs have one task type per
+    // pool, so it is implicit (a closed target set of one; decision 10).
+    if !seen.contains("Waker") {
+        let info = ResInfo {
+            ty: waker_ty(),
+            fields: vec!["slot".into(), "gen".into()],
+            drop: None,
+            glue: None,
+            glue_no_heap: true,
+            copy: true,
+            variants: None,
+            from: Vec::new(),
+        };
+        RESOURCES.with(|r| r.borrow_mut().insert("Waker".into(), info));
+    }
+    TASKS.with(|t| t.borrow_mut().clear());
+    for it in items {
+        if let Item::Fn(f) = it
+            && let Some(n) = f.tasks
+        {
+            let at = |m: &str| Err(err(f.line, format!("async fn `{}`: {m}", f.name)));
+            if cand != Candidate::A {
+                return at("`async fn` is candidate A only");
+            }
+            if f.attrs.gpu {
+                return Err(Diag::new(
+                    "capability",
+                    f.line,
+                    format!(
+                        "async fn `{}`: async code cannot run under `cap(gpu)` (RFC-0003 decision 12)",
+                        f.name
+                    ),
+                )
+                .with("cap", "gpu"));
+            }
+            if f.attrs.entry || f.attrs.interrupt.is_some() || f.attrs.kernel {
+                return at("an entry or handler function cannot be `async`");
+            }
+            if f.ret != TyExpr::Unit {
+                return at("a task returns nothing in this slice");
+            }
+            if n == 0 || n > u32::MAX as u64 {
+                return at("`#[tasks(N)]` needs 1 <= N < 2^32");
+            }
+            TASKS.with(|t| {
+                t.borrow_mut().insert(
+                    f.name.clone(),
+                    TaskInfo {
+                        slots: n,
+                        state: None,
+                    },
+                )
+            });
+        }
+    }
     // A resource may hold other resources, so register them inner first; what never becomes
     // ready contains itself.
     let res_names: HashSet<&String> = items
@@ -4917,6 +5264,63 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         "entry and handler functions cannot return resources",
                     ));
                 }
+                if f.attrs.gpu
+                    && params
+                        .iter()
+                        .any(|p| matches!(&p.pty, PTy::Res(t) if *t == waker_ty()))
+                {
+                    return Err(Diag::new(
+                        "capability",
+                        f.line,
+                        format!(
+                            "`{}` takes a `Waker`: async code cannot run under `cap(gpu)` (RFC-0003 decision 12)",
+                            f.name
+                        ),
+                    )
+                    .with("cap", "gpu"));
+                }
+                if f.tasks.is_some() {
+                    if let Some(p) = params
+                        .iter()
+                        .zip(&f.params)
+                        .find(|(p, _)| p.by_ref || !matches!(p.pty, PTy::Val(_) | PTy::Res(_)))
+                    {
+                        return Err(err(
+                            f.line,
+                            format!(
+                                "async fn `{}`: parameter `{}` must be a plain value or an owned resource (a task outlives its caller, so it cannot hold a borrow)",
+                                f.name, p.1.name
+                            ),
+                        ));
+                    }
+                    let val = |t: Ty| PSig {
+                        pty: PTy::Val(t),
+                        mode: Mode::Let,
+                        by_ref: false,
+                    };
+                    let op = |ps: Vec<PSig>, ret: Ty| Sig {
+                        must_use: false,
+                        params: ps,
+                        ret,
+                        ext: false,
+                        ret_ref: None,
+                        ret_view: false,
+                    };
+                    let mut start = vec![val(u32t())];
+                    start.extend(params.iter().cloned());
+                    let waker = PSig {
+                        pty: PTy::Res(waker_ty()),
+                        mode: Mode::Sink,
+                        by_ref: false,
+                    };
+                    let name = &f.name;
+                    sigs.insert(format!("{name}::start"), op(start, Ty::Unit));
+                    sigs.insert(
+                        format!("{name}::poll"),
+                        op(vec![val(u32t()), waker], Ty::Bool),
+                    );
+                    sigs.insert(format!("{name}::cancel"), op(vec![val(u32t())], Ty::Unit));
+                }
                 sigs.insert(
                     f.name.clone(),
                     Sig {
@@ -5023,8 +5427,16 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
     }
     IN_RC.with(|c| c.set(false));
-    for it in items {
-        let Item::Fn(f) = it else { continue };
+    // `async fn`s first, so the size of their state is known where `T::state_bytes()` is used.
+    let mut fns: Vec<&FnDecl> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    fns.sort_by_key(|f| f.tasks.is_none());
+    for f in fns {
         IN_RC.with(|c| c.set(rc_fns.contains(&f.name)));
         let sig = &sigs[&f.name];
         let mut fx = Fx {
@@ -5066,9 +5478,36 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             used: HashSet::new(),
             val_owner: HashMap::new(),
             stmt_moved: HashSet::new(),
+            task: f.tasks.map(|_| TaskCx {
+                fields: Vec::new(),
+                field_of: HashMap::new(),
+                states: Vec::new(),
+            }),
+            in_match: 0,
+            in_for: 0,
         };
         let mut params = Vec::new();
+        if fx.task.is_some() {
+            // Parameters are the first fields of the state, in order (`T::start` stores them).
+            for (p, ps) in f.params.iter().zip(&sig.params) {
+                let b = match &ps.pty {
+                    PTy::Val(t) => Binding::Slot(fx.slot(t.clone(), f.line), t.clone(), false),
+                    PTy::Res(t) => {
+                        let s = fx.slot(t.clone(), f.line);
+                        fx.own(&p.name, &s, t, false)
+                    }
+                    _ => unreachable!("checked with the signature"),
+                };
+                fx.bind(&p.name, b);
+            }
+            fx.label = fx.fresh("start");
+            let (start, live) = (fx.label.clone(), fx.live_state());
+            fx.task.as_mut().unwrap().states.push((start, live));
+        }
         for (p, ps) in f.params.iter().zip(&sig.params) {
+            if fx.task.is_some() {
+                break;
+            }
             // `.` never appears in generated names, so parameters cannot collide with temporaries.
             let v = format!("%arg.{}", p.name);
             let inout = ps.mode == Mode::Inout;
@@ -5147,13 +5586,63 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
         // Falling off the end: unit functions return; others trap (no return value on that path).
         let term = if fx.ret == Ty::Unit {
-            Term::Ret(None)
+            fx.ret_term(None, f.line)
         } else {
             Term::Trap(None)
         };
         let end_line = f.line;
         fx.finish(term, end_line, String::new());
         let allocs = std::mem::take(&mut fx.entry_allocs);
+        if let Some(cx) = fx.task.take() {
+            let mut fields = vec![u32t()];
+            fields.extend(cx.fields);
+            let state = Ty::Struct(format!("{}.state", f.name), fields);
+            if has_ptr(&state) {
+                return Err(err(
+                    f.line,
+                    format!(
+                        "async fn `{}`: a pointer or a view would be part of the task's state; in this slice a task keeps only plain values and owned resources",
+                        f.name
+                    ),
+                ));
+            }
+            let n = TASKS.with(|t| {
+                let mut t = t.borrow_mut();
+                let info = t.get_mut(&f.name).unwrap();
+                info.state = Some(state.clone());
+                info.slots
+            });
+            let names: Vec<String> = cx.states.iter().map(|(l, _)| l.clone()).collect();
+            let mut entry = task_entry(&f.name, n, &names, f.line);
+            entry.insts.splice(5..5, allocs);
+            fx.blocks.insert(0, entry);
+            fx.blocks.push(trap_block(f.line));
+            let attrs = ir::Attrs {
+                nonblocking: true,
+                ..f.attrs.clone()
+            };
+            m.fns.push(ir::Func {
+                name: format!("@{}.poll", f.name),
+                params: vec![
+                    ("%task.slot".into(), u32t()),
+                    ("%task.w".into(), ptr_to(waker_ty())),
+                ],
+                ret: Ty::Bool,
+                attrs: attrs.clone(),
+                blocks: fx.blocks,
+                line: f.line,
+            });
+            m.fns
+                .push(task_cancel(&f.name, n, &cx.states, attrs.clone(), f.line));
+            m.fns
+                .push(task_start(&f.name, n, &sig.params, attrs, f.line));
+            m.globals.push(ir::Global {
+                name: format!("@{}.tasks", f.name),
+                ty: Ty::Array(Box::new(state), n),
+                init: ir::Lit::Int(0),
+            });
+            continue;
+        }
         fx.blocks[0].insts.splice(0..0, allocs);
         let mut func = ir::Func {
             name: format!("@{}", f.name),
@@ -5260,6 +5749,170 @@ fn entry_wrapper(body: &mut ir::Func, rt: &Ty) -> ir::Func {
             block("err", Vec::new(), Term::Trap(Some(TRAP_ENTRY_ERR))),
         ],
         line: body.line,
+    }
+}
+
+fn inst(dest: &str, op: Op, line: usize) -> Inst {
+    Inst {
+        dest: (!dest.is_empty()).then(|| dest.to_string()),
+        op,
+        line,
+    }
+}
+
+fn trap_block(line: usize) -> ir::Block {
+    ir::Block {
+        label: "task.bad".into(),
+        params: Vec::new(),
+        insts: Vec::new(),
+        term: Term::Trap(None),
+        term_line: line,
+    }
+}
+
+/// Entry block of a task function: `%task.st` points at slot `%task.slot` of the pool (bounds
+/// checked) and `%task.tag` at its state tag; then it switches on the tag to the block of each
+/// state (tag k + 1 for `states[k]`). Tag 0 (empty slot) or any other tag traps.
+fn task_entry(name: &str, n: u64, states: &[String], line: usize) -> ir::Block {
+    let k = |l: &str| (l.to_string(), Vec::new());
+    ir::Block {
+        label: "entry".into(),
+        params: Vec::new(),
+        insts: vec![
+            inst("%task.pool", Op::GlobalAddr(format!("@{name}.tasks")), line),
+            inst("%task.n", Op::Const(u32t(), ir::Lit::Int(n as i128)), line),
+            inst(
+                "",
+                Op::BoundsCheck("%task.slot".into(), "%task.n".into()),
+                line,
+            ),
+            inst(
+                "%task.st",
+                Op::ElemAddr("%task.pool".into(), "%task.slot".into()),
+                line,
+            ),
+            inst("%task.tag", Op::FieldAddr("%task.st".into(), 0), line),
+            inst("%task.cur", Op::Load("%task.tag".into()), line),
+        ],
+        term: Term::Switch(
+            "%task.cur".into(),
+            k("task.bad"),
+            states
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (i as i128 + 1, k(l)))
+                .collect(),
+        ),
+        term_line: line,
+    }
+}
+
+/// `T::cancel(slot)`: destroys the task at its current suspension point (RFC-0003 decision 4):
+/// the owned values live in that state are dropped, latest first, and the slot becomes empty.
+fn task_cancel(
+    name: &str,
+    n: u64,
+    states: &[(String, Vec<(u32, String)>)],
+    attrs: ir::Attrs,
+    line: usize,
+) -> ir::Func {
+    let labels: Vec<String> = (0..states.len()).map(|i| format!("c{i}")).collect();
+    let mut blocks = vec![task_entry(name, n, &labels, line)];
+    for (i, (_, live)) in states.iter().enumerate() {
+        let mut insts = Vec::new();
+        for (j, (field, tyname)) in live.iter().enumerate().rev() {
+            if let Some(g) = resource(tyname).and_then(|r| r.glue) {
+                let p = format!("%c{i}.{j}");
+                insts.push(inst(&p, Op::FieldAddr("%task.st".into(), *field), line));
+                insts.push(inst("", Op::Call(g, vec![p]), line));
+            }
+        }
+        blocks.push(ir::Block {
+            label: labels[i].clone(),
+            params: Vec::new(),
+            insts,
+            term: Term::Br("done".into(), Vec::new()),
+            term_line: line,
+        });
+    }
+    blocks.push(ir::Block {
+        label: "done".into(),
+        params: Vec::new(),
+        insts: vec![
+            inst("%z", Op::Const(u32t(), ir::Lit::Int(0)), line),
+            inst("", Op::Store("%task.tag".into(), "%z".into()), line),
+        ],
+        term: Term::Ret(None),
+        term_line: line,
+    });
+    blocks.push(trap_block(line));
+    ir::Func {
+        name: format!("@{name}.cancel"),
+        params: vec![("%task.slot".into(), u32t())],
+        ret: Ty::Unit,
+        attrs,
+        blocks,
+        line,
+    }
+}
+
+/// `T::start(slot, args…)`: moves the arguments into an empty slot and makes the task ready
+/// for its first poll. Starting into a slot that holds a task traps (it would leak that task).
+fn task_start(name: &str, n: u64, params: &[PSig], attrs: ir::Attrs, line: usize) -> ir::Func {
+    let mut entry = task_entry(name, n, &["go".to_string()], line);
+    entry.term = Term::CondBr(
+        "%task.empty".into(),
+        ("go".into(), Vec::new()),
+        ("task.bad".into(), Vec::new()),
+    );
+    entry
+        .insts
+        .push(inst("%z", Op::Const(u32t(), ir::Lit::Int(0)), line));
+    entry.insts.push(inst(
+        "%task.empty",
+        Op::Cmp(CmpOp::Eq, "%task.cur".into(), "%z".into()),
+        line,
+    ));
+    let mut fn_params = vec![("%task.slot".to_string(), u32t())];
+    let mut insts = Vec::new();
+    for (k, p) in params.iter().enumerate() {
+        let (a, f) = (format!("%a{k}"), format!("%f{k}"));
+        insts.push(inst(
+            &f,
+            Op::FieldAddr("%task.st".into(), k as u32 + 1),
+            line,
+        ));
+        match &p.pty {
+            PTy::Val(t) => {
+                fn_params.push((a.clone(), t.clone()));
+                insts.push(inst("", Op::Store(f, a), line));
+            }
+            PTy::Res(t) => {
+                fn_params.push((a.clone(), ptr_to(t.clone())));
+                let c = format!("%n{k}");
+                let cnt = crate::interp::slots(t) as i128;
+                insts.push(inst(&c, Op::Const(u32t(), ir::Lit::Int(cnt)), line));
+                insts.push(inst("", Op::CopyBytes(f, a, c), line));
+            }
+            _ => unreachable!("checked with the signature"),
+        }
+    }
+    insts.push(inst("%one", Op::Const(u32t(), ir::Lit::Int(1)), line));
+    insts.push(inst("", Op::Store("%task.tag".into(), "%one".into()), line));
+    let go = ir::Block {
+        label: "go".into(),
+        params: Vec::new(),
+        insts,
+        term: Term::Ret(None),
+        term_line: line,
+    };
+    ir::Func {
+        name: format!("@{name}.start"),
+        params: fn_params,
+        ret: Ty::Unit,
+        attrs,
+        blocks: vec![entry, go, trap_block(line)],
+        line,
     }
 }
 
