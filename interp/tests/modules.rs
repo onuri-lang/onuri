@@ -1036,3 +1036,174 @@ fn load_dir_does_not_follow_symlinks() {
     assert_eq!(load_dir(&pkg_dir).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Second review of #75: an export, root item or extern named like a built-in function
+/// would be lowered as the built-in at every call (`c::f(x)` as `addr_of(x)`), so the name
+/// is rejected; a mangled item of another module may still take it.
+#[test]
+fn builtin_names_are_not_symbols() {
+    let main = "use pkg::c;\n#[entry]\nfn main() -> u32 {\n var x = [0u32; 4];\n let p: *u32 = unsafe { c::f(x[1]) };\n return 0; }";
+    let d = err(&[
+        ("main.onu", main),
+        (
+            "c.onu",
+            "global var SINK: u32 = 0;\n#[export(\"addr_of\")]\npub fn f(v: u32) -> *u32 {\n SINK = v;\n return unsafe { addr_of(SINK) }; }",
+        ),
+    ]);
+    assert_eq!(d.kind, "module", "{}", d.to_json());
+    assert!(d.msg.contains("built-in"), "{}", d.msg);
+    assert_eq!((field(&d, "file"), d.line), ("c.onu", 3));
+    assert_eq!(field(&d, "builtins"), "addr_of");
+    // A root function and an extern keep their names in IR too.
+    let d = err(&[(
+        "main.onu",
+        "fn addr_of(x: u32) -> u32 { return x; }\n#[entry]\nfn main() -> u32 { return addr_of(1); }",
+    )]);
+    assert!(d.msg.contains("built-in"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("main.onu", 1));
+    let d = err(&[
+        ("main.onu", "use pkg::a::g;\n#[entry]\nfn main() { g(); }"),
+        ("a.onu", "\nextern fn addr_of(x: u32);\npub fn g() {}"),
+    ]);
+    assert!(d.msg.contains("built-in"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("a.onu", 2));
+    // So does a single file.
+    let d = compile_with(
+        "fn addr_of(x: u32) -> u32 { return x; }\n#[entry]\nfn main() -> u32 { return addr_of(1); }",
+        Candidate::A,
+    )
+    .unwrap_err();
+    assert!(d.msg.contains("built-in"), "{}", d.to_json());
+}
+
+/// Second review of #75: the root's types keep their bare names in IR, but a module that
+/// reaches the root only through other modules does not see them without `use` (directly
+/// or transitively); their layouts still reach its check.
+#[test]
+fn root_types_need_an_import() {
+    // The root imports nothing (a module that imports it cannot be imported by it).
+    let main = "struct Q { y: u32 }\npub struct P { q: Q }\npub enum E { A, B }\npub fn mkp() -> P { return P { q: Q { y: 3 } }; }\n#[entry]\nfn main() -> u32 { return 0; }";
+    let b = "use pkg::{P, E, mkp};\npub fn mk() -> P { return mkp(); }\npub fn get(p: P) -> u32 { return p.q.y; }\npub fn k() -> u32 { return 1; }";
+    let c = "use pkg::b;\npub fn g() -> u32 { return b::k(); }";
+    for (a, what) in [
+        (
+            "use pkg::b;\npub fn f() -> u32 {\n let p: P = b::mk(); return b::get(p); }",
+            "P",
+        ),
+        (
+            "use pkg::c;\npub fn f() -> u32 {\n return c::g(); }\nfn h(p: P) {}",
+            "P",
+        ),
+        (
+            "use pkg::b;\npub fn f() -> u32 {\n let e = E::B; return b::k(); }",
+            "E",
+        ),
+        (
+            "use pkg::c;\npub fn f() -> u32 {\n let e = E::B; return c::g(); }",
+            "E",
+        ),
+        (
+            "use pkg::b;\npub fn f() -> u32 {\n let q = Q { y: 2 }; return q.y + b::k(); }",
+            "Q",
+        ),
+        (
+            "use pkg::b;\npub fn f(p: P) -> u32 {\n return b::k(); }",
+            "P",
+        ),
+    ] {
+        let d = err(&[("main.onu", main), ("a.onu", a), ("b.onu", b), ("c.onu", c)]);
+        assert!(d.msg.contains(&format!("`{what}`")), "{a}: {}", d.to_json());
+        assert_eq!(field(&d, "file"), "a.onu", "{a}: {}", d.to_json());
+        if what != "Q" {
+            assert!(d.msg.contains("not in scope"), "{a}: {}", d.to_json());
+            assert_eq!(field(&d, "candidates"), format!("use pkg::{what};"));
+        }
+    }
+    // Layouts of the root's types (a private field type too) still reach the check.
+    let a = "use pkg::b;\npub fn f() -> u32 { let p = b::mk(); return b::get(p); }";
+    let p = pkg(&[("main.onu", main), ("a.onu", a), ("b.onu", b), ("c.onu", c)])
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    p.check().unwrap_or_else(|ds| panic!("{}", ds[0].to_json()));
+    assert!(p.module.func("@pkg.a.f").is_some());
+    // ... and an import makes them nameable.
+    let a = "use pkg::b;\nuse pkg::{P, E};\npub fn f() -> u32 { let p: P = b::mk(); let e = E::B; match e { E::A => { return 0; } E::B => { return b::get(p); } } }";
+    let p = pkg(&[("main.onu", main), ("a.onu", a), ("b.onu", b), ("c.onu", c)])
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    p.check().unwrap_or_else(|ds| panic!("{}", ds[0].to_json()));
+    assert!(p.module.func("@pkg.a.f").is_some());
+}
+
+/// Second review of #75: two exports of one symbol imported by one module report the
+/// collision with both files, not a lowering error of the importing module.
+#[test]
+fn export_collision_seen_by_one_importer() {
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::c;\nuse pkg::d;\n#[entry]\nfn main() -> u32 { return c::f() + d::f(); }",
+        ),
+        (
+            "c.onu",
+            "#[export(\"zz\")]\npub fn f() -> u32 { return 1; }",
+        ),
+        (
+            "d.onu",
+            "\n#[export(\"zz\")]\npub fn f() -> u32 { return 2; }",
+        ),
+    ]);
+    assert!(d.msg.contains("exported twice"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("d.onu", 3));
+    assert_eq!(
+        (field(&d, "other_file"), field(&d, "other_line")),
+        ("c.onu", "2")
+    );
+}
+
+/// Second review of #75: diagnostics wording.
+#[test]
+fn extern_fix_and_path_diagnostics() {
+    // The fix is a declaration one can paste.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nextern fn output(v: u32, w: u32);\n#[entry]\nfn main() { f(); output(1, 2); }",
+        ),
+        ("a.onu", "extern fn output(v: u64);\npub fn f() {}"),
+    ]);
+    let fix = field(&d, "fix");
+    let decl = fix.split('`').nth(1).unwrap();
+    assert!(
+        decl == "extern fn output(v: u32, w: u32);" || decl == "extern fn output(v: u64);",
+        "{fix}"
+    );
+    compile_with(&format!("{decl}\n#[entry]\nfn main() {{}}"), Candidate::A)
+        .unwrap_or_else(|d| panic!("{decl}: {}", d.to_json()));
+    // An explicit `#[cap(no_heap)]` reads as such.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\nextern fn output(v: u32);\n#[entry]\nfn main() { f(); output(1); }",
+        ),
+        (
+            "a.onu",
+            "#[cap(no_heap)]\nextern fn output(v: u32);\npub fn f() { output(2); }",
+        ),
+    ]);
+    assert!(
+        d.msg
+            .contains("declared `#[cap(no_heap)]` in a.onu and not in main.onu"),
+        "{}",
+        d.msg
+    );
+    // A `use` path through an item says the item is not a module, with no candidates.
+    let d = err(&[
+        ("main.onu", "use pkg::a::b::h::z;\n#[entry]\nfn main() {}"),
+        ("a/b.onu", "pub fn h() -> u32 { return 1; }"),
+    ]);
+    assert!(
+        d.msg.contains("`pkg::a::b::h` is not a module"),
+        "{}",
+        d.to_json()
+    );
+    assert!(!d.to_json().contains("candidates"), "{}", d.to_json());
+}

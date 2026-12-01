@@ -364,6 +364,9 @@ impl Parsed {
             );
         }
         // Item tables.
+        // Exported symbols so far: (file, line). Checked here, before any module's check
+        // lowers two declarations of one symbol together.
+        let mut exported: BTreeMap<String, (String, usize)> = BTreeMap::new();
         for m in modules.values_mut() {
             let root = m.path.len() == 1;
             let mut table: BTreeMap<String, Local> = BTreeMap::new();
@@ -489,7 +492,48 @@ impl Parsed {
                         )
                         .with("reserved", RESERVED_SYMBOLS.join(", ")));
                     }
+                    if lower::is_builtin_call(sym) {
+                        return Err(derr(
+                            "module",
+                            line,
+                            &m.file,
+                            format!(
+                                "export symbol `{sym}` is the name of a built-in function: a call of it would mean the built-in (RFC-0008 9.1); choose another symbol"
+                            ),
+                        )
+                        .with("builtins", lower::BUILTIN_FNS.join(", ")));
+                    }
+                    if let Some((pf, pl)) = exported.get(sym) {
+                        return Err(derr(
+                            "module",
+                            line,
+                            &m.file,
+                            format!(
+                                "symbol `{sym}` is exported twice: in {pf} and in {} (RFC-0008 9.1)",
+                                m.file
+                            ),
+                        )
+                        .with("other_file", pf.clone())
+                        .with("other_line", pl.to_string()));
+                    }
+                    exported.insert(sym.clone(), (m.file.clone(), line));
                     ir_name = sym.clone();
+                }
+                // Root items and externs keep their names in IR, where a call of a built-in's
+                // name means the built-in.
+                if (root || kind == Kind::Extern)
+                    && matches!(kind, Kind::Fn | Kind::Extern)
+                    && lower::is_builtin_call(&ir_name)
+                {
+                    return Err(derr(
+                        "module",
+                        line,
+                        &m.file,
+                        format!(
+                            "`{name}` is the name of a built-in function: a call of `{name}` always means the built-in; choose another name"
+                        ),
+                    )
+                    .with("builtins", lower::BUILTIN_FNS.join(", ")));
                 }
                 add(
                     name,
@@ -809,7 +853,35 @@ impl Parsed {
         let m = &self.modules[name];
         let (_, hints, used) = self.rewrite(name, ifaces)?;
         let mut all = items.to_vec();
-        for d in self.closure(name) {
+        // The root's types (and destructors) keep their bare names in IR: those this module
+        // does not name get a name no source can write, so their layouts reach lowering but
+        // a bare `P` or `E::B` here does not resolve to them (RFC-0008 V1).
+        let mut hidden: BTreeMap<String, String> = BTreeMap::new();
+        let closure = self.closure(name);
+        if closure.contains("pkg")
+            && let Some(i) = ifaces.get("pkg")
+        {
+            let mut hide = |n: &String| {
+                if !used.contains(n) {
+                    hidden.insert(n.clone(), format!("pkg.{n}"));
+                }
+            };
+            for x in i.items.values().map(|x| &x.decl).chain(&i.support) {
+                match x {
+                    Item::Resource { name: n, drop, .. } => {
+                        hide(n);
+                        if let Some(f) = drop {
+                            hide(f);
+                        }
+                    }
+                    Item::Struct { name: n, .. }
+                    | Item::Class { name: n, .. }
+                    | Item::Enum { name: n, .. } => hide(n),
+                    _ => {}
+                }
+            }
+        }
+        for d in closure {
             let i = ifaces.get(&d).ok_or_else(|| {
                 derr(
                     "module",
@@ -853,6 +925,9 @@ impl Parsed {
                     .with("other_file", i.file.clone()));
                 }
             }
+        }
+        for it in &mut all[items.len()..] {
+            rename_item(it, &hidden);
         }
         if self.modules.values().any(|m| m.uses_text) {
             super::check_reserved(&m.f.items).map_err(|d| d.with("file", m.file.clone()))?;
@@ -1088,7 +1163,8 @@ fn extern_mismatch(a: &Item, am: &Module, b: &Item, bm: &Module) -> Option<(Stri
     else {
         return None;
     };
-    let sig = |ps: &[parse::Param], r: &TyExpr| {
+    // The signature as written, with or without parameter names (types only to compare).
+    let sig = |ps: &[parse::Param], r: &TyExpr, names: bool| {
         let ps: Vec<String> = ps
             .iter()
             .map(|p| {
@@ -1097,7 +1173,11 @@ fn extern_mismatch(a: &Item, am: &Module, b: &Item, bm: &Module) -> Option<(Stri
                     parse::Mode::Inout => "inout ",
                     parse::Mode::Sink => "sink ",
                 };
-                format!("{mode}{}", ty_src(&p.ty))
+                if names {
+                    format!("{mode}{}: {}", p.name, ty_src(&p.ty))
+                } else {
+                    format!("{mode}{}", ty_src(&p.ty))
+                }
             })
             .collect();
         match r {
@@ -1105,25 +1185,32 @@ fn extern_mismatch(a: &Item, am: &Module, b: &Item, bm: &Module) -> Option<(Stri
             r => format!("({}) -> {}", ps.join(", "), ty_src(r)),
         }
     };
-    let (sa, sb) = (sig(pa, ra), sig(pb, rb));
+    let (sa, sb) = (sig(pa, ra, false), sig(pb, rb, false));
     if sa != sb {
         return Some((
             format!("`{sa}` in {}, `{sb}` in {}", am.file, bm.file),
-            format!("declare `extern fn {name}{sa};` in {} as well", bm.file),
+            format!(
+                "declare `extern fn {name}{};` in {} as well",
+                sig(pa, ra, true),
+                bm.file
+            ),
         ));
     }
     if aa.is_no_heap() != ab.is_no_heap() {
         let (yes, no) = if aa.is_no_heap() { (am, bm) } else { (bm, am) };
-        let how = if yes.f.no_heap {
-            "because its file starts with `#![cap(no_heap)]`"
+        let why = if yes.f.no_heap {
+            format!(
+                "it is `no_heap` in {} (its file starts with `#![cap(no_heap)]`) and not in {}",
+                yes.file, no.file
+            )
         } else {
-            "by `#[cap(no_heap)]`"
+            format!(
+                "it is declared `#[cap(no_heap)]` in {} and not in {}",
+                yes.file, no.file
+            )
         };
         return Some((
-            format!(
-                "it is `no_heap` in {} ({how}) and not in {}",
-                yes.file, no.file
-            ),
+            why,
             format!(
                 "write `#[cap(no_heap)]` on the declaration in {} if the host function never allocates; otherwise call it only from files without `no_heap`",
                 no.file
@@ -1329,6 +1416,81 @@ fn zero_lines(it: &Item) -> Item {
         init.line = 0;
     }
     it
+}
+
+/// Renames the types and functions in `map` wherever a declaration names them (bodies are
+/// not visited: this is for interface declarations, whose bodies are stubs).
+fn rename_item(it: &mut Item, map: &BTreeMap<String, String>) {
+    fn ty(t: &mut TyExpr, map: &BTreeMap<String, String>) {
+        match t {
+            TyExpr::Named(n) => {
+                if let Some(r) = map.get(n.as_str()) {
+                    *n = r.clone();
+                }
+            }
+            TyExpr::Generic(_, t)
+            | TyExpr::Array(t, _)
+            | TyExpr::Slice(t)
+            | TyExpr::Ref(_, t)
+            | TyExpr::Ptr(_, t) => ty(t, map),
+            TyExpr::Result(a, b) => {
+                ty(a, map);
+                ty(b, map);
+            }
+            TyExpr::Unit => {}
+        }
+    }
+    if map.is_empty() {
+        return;
+    }
+    let name = |n: &mut String| {
+        if let Some(r) = map.get(n.as_str()) {
+            *n = r.clone();
+        }
+    };
+    match it {
+        Item::Fn(f) => {
+            name(&mut f.name);
+            f.params.iter_mut().for_each(|p| ty(&mut p.ty, map));
+            ty(&mut f.ret, map);
+        }
+        Item::Extern { params, ret, .. } => {
+            params.iter_mut().for_each(|p| ty(&mut p.ty, map));
+            ty(ret, map);
+        }
+        Item::Global { ty: t, .. } => ty(t, map),
+        Item::Resource {
+            name: n,
+            fields,
+            drop,
+            ..
+        } => {
+            name(n);
+            fields.iter_mut().for_each(|(_, t)| ty(t, map));
+            if let Some(d) = drop {
+                name(d);
+            }
+        }
+        Item::Struct {
+            name: n, fields, ..
+        }
+        | Item::Class {
+            name: n, fields, ..
+        } => {
+            name(n);
+            fields.iter_mut().for_each(|(_, t)| ty(t, map));
+        }
+        Item::Enum {
+            name: n, variants, ..
+        } => {
+            name(n);
+            variants
+                .iter_mut()
+                .flat_map(|v| &mut v.1)
+                .for_each(|t| ty(t, map));
+        }
+        Item::Mod { items, .. } => items.iter_mut().for_each(|i| rename_item(i, map)),
+    }
 }
 
 /// The named types a type mentions.
@@ -1639,7 +1801,22 @@ impl Rw<'_> {
         if i + 1 == rest.len() {
             return self.lookup(&join(&cur), &rest[i], line);
         }
-        let d = self.err(line, format!("no module `{}::{}`", join(&cur), rest[i]));
+        let here = join(&cur);
+        if self
+            .p
+            .modules
+            .get(&here)
+            .is_some_and(|m| m.table.contains_key(&rest[i]))
+        {
+            return Err(self.err(
+                line,
+                format!(
+                    "`{here}::{}` is not a module: it is an item of `{here}`, and a path continues only through modules",
+                    rest[i]
+                ),
+            ));
+        }
+        let d = self.err(line, format!("no module `{here}::{}`", rest[i]));
         Err(self.with_candidates(d, &rest[i]))
     }
 
@@ -2002,7 +2179,12 @@ impl Rw<'_> {
                 ..
             }) => ir,
             Some(_) => return Err(self.err(line, format!("`{q}` is not an enum"))),
-            None => q.to_string(),
+            None => {
+                if segs.len() == 1 {
+                    self.not_imported(q, Kind::Type, line)?;
+                }
+                q.to_string()
+            }
         })
     }
 
@@ -2208,7 +2390,12 @@ impl Rw<'_> {
                     Some(_) => {
                         return Err(self.err(line, format!("`{q}` is not an enum or module")));
                     }
-                    None => ExprKind::Variant(Some(q.clone()), v.clone(), args),
+                    None => {
+                        if segs.len() == 1 {
+                            self.not_imported(q, Kind::Type, line)?;
+                        }
+                        ExprKind::Variant(Some(q.clone()), v.clone(), args)
+                    }
                 }
             }
             ExprKind::Try(a) => ExprKind::Try(b(self, a)?),

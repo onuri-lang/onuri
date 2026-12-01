@@ -342,6 +342,15 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 }
 
 /// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
+/// Built-in functions called by a bare name (`addr_of(x)`): lowering treats a call of one of
+/// these names as the built-in, so no function, extern or exported symbol may take the name.
+pub const BUILTIN_FNS: &[&str] = &["addr_of"];
+
+/// Whether a call of `name` is lowered as a built-in rather than a call of an item.
+pub fn is_builtin_call(name: &str) -> bool {
+    BUILTIN_FNS.contains(&name) || name.starts_with("gpu::") || TEXT_BUILTINS.contains(&name)
+}
+
 const TEXT_BUILTINS: &[&str] = &[
     "text.from_utf8",
     "text.from_utf8_unchecked",
@@ -1255,7 +1264,7 @@ impl Fx<'_> {
                     }
                 }
             }
-            ExprKind::Call(name, args) if name == "addr_of" => {
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[0] => {
                 if self.unsafe_depth == 0 {
                     return Err(err(line, "`addr_of` needs `unsafe`"));
                 }
@@ -2829,7 +2838,7 @@ impl Fx<'_> {
                     sub(x)
                 }
             }
-            ExprKind::Call(f, args) if f == "addr_of" => {
+            ExprKind::Call(f, args) if f == BUILTIN_FNS[0] => {
                 if args.iter().any(|a| self.arg_root(a) == Some(name)) {
                     2
                 } else {
@@ -5896,6 +5905,16 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
     }
     for it in items {
+        if let Item::Fn(FnDecl { name, line, .. }) | Item::Extern { name, line, .. } = it
+            && is_builtin_call(name)
+        {
+            return Err(err(
+                *line,
+                format!(
+                    "`{name}` is a built-in function: a call of `{name}` always means the built-in, so no function or extern may take the name"
+                ),
+            ));
+        }
         match it {
             Item::Resource { .. }
             | Item::Class { .. }
