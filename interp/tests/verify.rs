@@ -167,3 +167,122 @@ fn elem_addr_signed_index_moves_backwards() {
     // Forming an out-of-object pointer is not itself an error.
     assert_eq!(run_err(&at("i64 -100", "")), None);
 }
+
+/// A module whose `@f(%p: u32) -> u32` has the given body (blocks and terminators included).
+fn whole_fn(body: &str) -> String {
+    format!(
+        "onuri.ir 0\nextern fn @output(u32) -> unit\nfn @f(%p: u32) -> u32 {{\n{body}\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    %x = const u32 1\n    %r = call @f(%x)\n    ret\n}}\n"
+    )
+}
+
+const NOT_DOMINATED: &str = "does not dominate";
+
+/// SSA dominance: a loop back-edge carries values through block parameters.
+#[test]
+fn ssa_loop_back_edge() {
+    let lp = |exit_use: &str| {
+        whole_fn(&format!(
+            "^entry:\n    %z = const u32 0\n    br ^loop(%z)\n^loop(%i: u32):\n    %done = eq %i, %p\n    cond_br %done, ^end, ^body\n^body:\n    %one = const u32 1\n    %n = add.wrap %i, %one\n    br ^loop(%n)\n^end:\n    ret {exit_use}"
+        ))
+    };
+    // The loop header's parameter, a function parameter and an entry value are visible at the exit.
+    accepts(&lp("%i"));
+    accepts(&lp("%p"));
+    accepts(&lp("%z"));
+    // `%n` is defined in the loop body, which does not dominate the exit.
+    rejects(&lp("%n"), NOT_DOMINATED);
+    // The header uses the body's value directly instead of through the back-edge argument.
+    rejects(
+        &whole_fn(
+            "^entry:\n    %z = const u32 0\n    br ^loop(%z)\n^loop(%i: u32):\n    %done = eq %n, %p\n    cond_br %done, ^end, ^body\n^body:\n    %one = const u32 1\n    %n = add.wrap %i, %one\n    br ^loop(%n)\n^end:\n    ret %i",
+        ),
+        NOT_DOMINATED,
+    );
+}
+
+/// SSA dominance in a diamond: values from one arm are invisible at the join and in the other
+/// arm; values from the block before the split are visible everywhere below it.
+#[test]
+fn ssa_diamond() {
+    let diamond = |left: &str, join: &str| {
+        whole_fn(&format!(
+            "^entry:\n    %z = const u32 0\n    %c = eq %p, %z\n    cond_br %c, ^l, ^r\n^l:\n    %a = add.wrap %p, %z\n    br ^j({left})\n^r:\n    %b = add.wrap %p, %p\n    br ^j(%b)\n^j(%v: u32):\n    ret {join}"
+        ))
+    };
+    accepts(&diamond("%a", "%v"));
+    accepts(&diamond("%z", "%z"));
+    // A use in a non-dominated branch: `%b` belongs to the other arm.
+    rejects(&diamond("%b", "%v"), NOT_DOMINATED);
+    // Neither arm dominates the join.
+    rejects(&diamond("%a", "%a"), NOT_DOMINATED);
+    rejects(&diamond("%a", "%b"), NOT_DOMINATED);
+    // `switch` edges count too.
+    let sw = |join: &str| {
+        whole_fn(&format!(
+            "^entry:\n    switch %p, ^d, 1: ^one\n^one:\n    %k = const u32 7\n    br ^j\n^d:\n    br ^j\n^j:\n    ret {join}"
+        ))
+    };
+    accepts(&sw("%p"));
+    rejects(&sw("%k"), NOT_DOMINATED);
+}
+
+#[test]
+fn ssa_use_before_definition_and_undefined() {
+    rejects(
+        &main_fn("    %y = add.wrap %x, %x\n    %x = const u32 1"),
+        "`%x` is used before its definition",
+    );
+    // An instruction cannot use its own result.
+    rejects(
+        &main_fn("    %x = const u32 1\n    %y = add.wrap %y, %x"),
+        "used before its definition",
+    );
+    rejects(
+        &main_fn("    call_extern @output(%nope)"),
+        "undefined value `%nope`",
+    );
+    // Terminator operands are uses too.
+    rejects(&whole_fn("^entry:\n    ret %nope"), "undefined value");
+}
+
+#[test]
+fn ssa_values_are_defined_once() {
+    rejects(
+        &main_fn("    %x = const u32 1\n    %x = const u32 2"),
+        "`%x` is defined more than once",
+    );
+    // The entry block may restate the function's parameters (spec section 2's example).
+    accepts(&whole_fn("^entry(%p: u32):\n    ret %p"));
+    rejects(
+        &whole_fn("^entry(%p: u64):\n    ret %p"),
+        "`%p` is defined more than once",
+    );
+    // A block parameter may not reuse a function parameter's name.
+    rejects(
+        &whole_fn("^entry:\n    br ^b(%p)\n^b(%p: u32):\n    ret %p"),
+        "`%p` is defined more than once",
+    );
+    // Nor may two blocks define the same value.
+    rejects(
+        &whole_fn(
+            "^entry:\n    %x = const u32 1\n    br ^b\n^b:\n    %x = const u32 2\n    ret %x",
+        ),
+        "more than once",
+    );
+}
+
+/// Unreachable blocks never run: their uses only have to name a value of the function, but a
+/// definition there dominates nothing reachable.
+#[test]
+fn ssa_unreachable_blocks() {
+    let f = |dead_use: &str, live_use: &str| {
+        whole_fn(&format!(
+            "^entry:\n    %a = const u32 1\n    br ^live\n^dead:\n    %d = add.wrap {dead_use}, %a\n    br ^live\n^live:\n    ret {live_use}"
+        ))
+    };
+    accepts(&f("%a", "%a"));
+    // Its own result, but in a block that never runs.
+    accepts(&f("%d", "%a"));
+    rejects(&f("%nope", "%a"), "undefined value");
+    rejects(&f("%a", "%d"), NOT_DOMINATED);
+}

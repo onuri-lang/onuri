@@ -93,8 +93,8 @@ fn @main() -> unit {
 ^c100(%w: u32):
     br ^next(%j, %w)
 ^dflt(%dj: u32, %da: u32):
-    %k3 = const u32 3
-    %dm = mul.wrap %da, %k3
+    %dk = const u32 3
+    %dm = mul.wrap %da, %dk
     %dx = xor %dm, %dj
     br ^next(%dj, %dx)
 ^next(%nj: u32, %na: u32):

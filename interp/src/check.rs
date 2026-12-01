@@ -466,6 +466,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         }
     }
     for f in &m.fns {
+        verify_ssa(f, &mut errs);
         let ty = value_types(m, f);
         let mut names: Vec<&&str> = ty.keys().collect();
         names.sort();
@@ -577,6 +578,211 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// The values a terminator reads: its condition or switch value, returned value and block
+/// arguments (read at the end of the block that branches).
+fn term_operands(t: &Term) -> Vec<&str> {
+    fn args((_, a): &(String, Vec<String>)) -> impl Iterator<Item = &str> {
+        a.iter().map(String::as_str)
+    }
+    match t {
+        Term::Br(_, a) => a.iter().map(String::as_str).collect(),
+        Term::CondBr(c, x, y) => std::iter::once(c.as_str())
+            .chain(args(x))
+            .chain(args(y))
+            .collect(),
+        Term::Switch(v, d, cases) => std::iter::once(v.as_str())
+            .chain(args(d))
+            .chain(cases.iter().flat_map(|c| args(&c.1)))
+            .collect(),
+        Term::Ret(v) => v.iter().map(String::as_str).collect(),
+        Term::Trap(_) => Vec::new(),
+    }
+}
+
+/// Labels a terminator can jump to.
+fn successors(t: &Term) -> Vec<&str> {
+    match t {
+        Term::Br(l, _) => vec![l],
+        Term::CondBr(_, (a, _), (b, _)) => vec![a, b],
+        Term::Switch(_, (d, _), cases) => std::iter::once(d.as_str())
+            .chain(cases.iter().map(|c| c.1.0.as_str()))
+            .collect(),
+        Term::Ret(_) | Term::Trap(_) => Vec::new(),
+    }
+}
+
+/// Immediate dominators over the control-flow graph (Cooper, Harvey and Kennedy, "A Simple,
+/// Fast Dominance Algorithm"). `None` for blocks unreachable from the entry block; the entry
+/// block is its own immediate dominator. Jumps to unknown labels are ignored here.
+fn idoms(f: &Func) -> Vec<Option<usize>> {
+    let n = f.blocks.len();
+    let index: HashMap<&str, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, bl)| (bl.label.as_str(), b))
+        .collect();
+    let succ: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|bl| {
+            successors(&bl.term)
+                .into_iter()
+                .filter_map(|l| index.get(l).copied())
+                .collect()
+        })
+        .collect();
+    // Postorder of the reachable blocks (iterative depth-first search from the entry block).
+    let mut post = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut stack = vec![(0, 0)];
+    seen[0] = true;
+    while let Some((b, k)) = stack.pop() {
+        if let Some(&s) = succ[b].get(k) {
+            stack.push((b, k + 1));
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            post.push(b);
+        }
+    }
+    let mut order = vec![usize::MAX; n];
+    for (k, &b) in post.iter().enumerate() {
+        order[b] = k;
+    }
+    let mut preds = vec![Vec::new(); n];
+    for &b in &post {
+        for &s in &succ[b] {
+            preds[s].push(b);
+        }
+    }
+    let mut idom = vec![None; n];
+    idom[0] = Some(0);
+    // Walk both blocks up the dominator tree until they meet (the entry is last in postorder).
+    let intersect = |idom: &[Option<usize>], mut a: usize, mut b: usize| {
+        while a != b {
+            while order[a] < order[b] {
+                a = idom[a].expect("processed");
+            }
+            while order[b] < order[a] {
+                b = idom[b].expect("processed");
+            }
+        }
+        a
+    };
+    loop {
+        let mut changed = false;
+        // Reverse postorder, skipping the entry block.
+        for &b in post.iter().rev().skip(1) {
+            let mut new = None;
+            for &p in &preds[b] {
+                if idom[p].is_some() {
+                    new = Some(new.map_or(p, |q| intersect(&idom, p, q)));
+                }
+            }
+            if new != idom[b] {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+        if !changed {
+            return idom;
+        }
+    }
+}
+
+/// SSA well-formedness (spec/ir-v0.md section 8): every value is defined once, and every use
+/// (instruction operand, terminator operand, block argument) is dominated by its definition.
+/// Function parameters are defined everywhere (an entry-block parameter with the same name and
+/// type restates one); a block's parameters at its entry. A use in a
+/// block unreachable from the entry block never executes: it only has to name a value the
+/// function defines somewhere. A definition in an unreachable block dominates nothing reachable.
+fn verify_ssa(f: &Func, errs: &mut Vec<Diag>) {
+    if f.blocks.is_empty() {
+        return;
+    }
+    // Where each value is defined: `None` for a function parameter, else the block and the
+    // position in it (0 = block entry, k + 1 = after instruction k).
+    type At = Option<(usize, usize)>;
+    let mut defs: Vec<(&str, At, usize)> = f
+        .params
+        .iter()
+        .map(|(n, _)| (n.as_str(), None, f.line))
+        .collect();
+    for (b, bl) in f.blocks.iter().enumerate() {
+        let line = bl.insts.first().map_or(bl.term_line, |i| i.line);
+        defs.extend(
+            bl.params
+                .iter()
+                // The entry block may restate the function's parameters (section 2's example):
+                // the same values, not new definitions.
+                .filter(|p| b > 0 || !f.params.contains(p))
+                .map(|(n, _)| (n.as_str(), Some((b, 0)), line)),
+        );
+        for (k, i) in bl.insts.iter().enumerate() {
+            if let Some(d) = &i.dest {
+                defs.push((d, Some((b, k + 1)), i.line));
+            }
+        }
+    }
+    let mut def: HashMap<&str, At> = HashMap::new();
+    for (name, at, line) in defs {
+        if def.insert(name, at).is_some() {
+            errs.push(verify_err(
+                f,
+                line,
+                format!("`{name}` is defined more than once"),
+            ));
+        }
+    }
+    let idom = idoms(f);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        match idom[b] {
+            Some(p) if p != b => b = p,
+            _ => return false,
+        }
+    };
+    for (b, bl) in f.blocks.iter().enumerate() {
+        let uses = bl
+            .insts
+            .iter()
+            .enumerate()
+            .flat_map(|(k, i)| operands(&i.op).into_iter().map(move |v| (v, k, i.line)))
+            .chain(
+                term_operands(&bl.term)
+                    .into_iter()
+                    .map(|v| (v, bl.insts.len(), bl.term_line)),
+            );
+        for (v, pos, line) in uses {
+            let err = |msg: String| verify_err(f, line, msg).with("block", bl.label.clone());
+            match def.get(v) {
+                None => errs.push(err(format!("undefined value `{v}`"))),
+                // Unreachable use, or a function parameter.
+                _ if idom[b].is_none() => {}
+                Some(None) => {}
+                Some(Some((db, dpos))) if *db == b => {
+                    if *dpos > pos {
+                        errs.push(err(format!("`{v}` is used before its definition")));
+                    }
+                }
+                Some(Some((db, _))) => {
+                    if !dominates(*db, b) {
+                        errs.push(err(format!(
+                            "`{v}` is used in `^{}`, which its definition in `^{}` does not dominate",
+                            bl.label, f.blocks[*db].label
+                        )));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn fmt_ty(t: &Ty) -> String {
