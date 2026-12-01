@@ -1708,8 +1708,8 @@ impl Fx<'_> {
                 continue;
             };
             let (base, mutable) = match &init.kind {
-                ExprKind::Inout(x) => (root(x), false),
-                ExprKind::MutBorrow(x) => (root(x), true),
+                ExprKind::Inout(x) => (self.arg_root(x), false),
+                ExprKind::MutBorrow(x) => (self.arg_root(x), true),
                 ExprKind::Call(f, args)
                     if self.sigs.get(f).is_some_and(|s| s.ret_ref.is_some()) =>
                 {
@@ -1719,7 +1719,10 @@ impl Fx<'_> {
                         .iter()
                         .position(|p| p.by_ref)
                         .expect("checked by ref_return");
-                    (args.get(k).and_then(root), sig.ret_ref.unwrap())
+                    (
+                        args.get(k).and_then(|a| self.arg_root(a)),
+                        sig.ret_ref.unwrap(),
+                    )
                 }
                 ExprKind::Var(n) if self.ref_roots.contains_key(n) => (Some(n.as_str()), true),
                 _ => continue,
@@ -1765,7 +1768,7 @@ impl Fx<'_> {
         match s {
             Stmt::Let { init, .. } => self.acc_moved(init, name),
             Stmt::Assign { target, value, .. } => {
-                let t = if root(target) == Some(name) {
+                let t = if self.arg_root(target) == Some(name) {
                     2
                 } else {
                     self.acc_expr(target, name)
@@ -1803,14 +1806,14 @@ impl Fx<'_> {
             ExprKind::Var(n) => u8::from(n == name),
             ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Bytes(_) => 0,
             ExprKind::MutBorrow(x) => {
-                if root(x) == Some(name) {
+                if self.arg_root(x) == Some(name) {
                     2
                 } else {
                     sub(x)
                 }
             }
             ExprKind::Call(f, args) if f == "addr_of" => {
-                if args.iter().any(|a| root(a) == Some(name)) {
+                if args.iter().any(|a| self.arg_root(a) == Some(name)) {
                     2
                 } else {
                     all(args)
@@ -1820,7 +1823,7 @@ impl Fx<'_> {
                 let mut a = all(args);
                 if let Some(sig) = self.sigs.get(f) {
                     for (arg, p) in args.iter().zip(&sig.params) {
-                        if root(arg) == Some(name) && p.mode != Mode::Let {
+                        if self.arg_root(arg) == Some(name) && p.mode != Mode::Let {
                             a = 2;
                         }
                     }
@@ -1854,18 +1857,21 @@ impl Fx<'_> {
     /// The variable an argument reaches into; for a call returning a reference, what that
     /// reference borrows from (its reference argument).
     fn arg_root<'e>(&self, e: &'e Expr) -> Option<&'e str> {
-        if let ExprKind::Call(f, args) = &e.kind
-            && let Some(sig) = self.sigs.get(f)
-            && sig.ret_ref.is_some()
-        {
-            let k = sig.params.iter().position(|p| p.by_ref)?;
-            let a = args.get(k)?;
-            return match &a.kind {
-                ExprKind::Inout(x) | ExprKind::MutBorrow(x) => self.arg_root(x),
-                _ => self.arg_root(a),
-            };
+        match &e.kind {
+            ExprKind::Var(n) => Some(n),
+            ExprKind::Index(b, _)
+            | ExprKind::Range(b, ..)
+            | ExprKind::Inout(b)
+            | ExprKind::Field(b, _)
+            | ExprKind::Deref(b)
+            | ExprKind::MutBorrow(b) => self.arg_root(b),
+            ExprKind::Call(f, args) => {
+                let sig = self.sigs.get(f).filter(|s| s.ret_ref.is_some())?;
+                let k = sig.params.iter().position(|p| p.by_ref)?;
+                self.arg_root(args.get(k)?)
+            }
+            _ => None,
         }
-        root(e)
     }
 
     /// Check how one call argument is passed and return the expression for the value or place.
@@ -1894,10 +1900,11 @@ impl Fx<'_> {
                 (ExprKind::Var(n), true, _) if self.ref_params.contains(n) => Ok(a),
                 // A call that returns a view passes it straight on (`&mut` only from a `&mut` view).
                 (ExprKind::Call(f, _), true, m)
-                    if self
-                        .sigs
-                        .get(f)
-                        .is_some_and(|s| s.ret_view && (s.ret_ref == Some(true) || !m)) =>
+                    if matches!(ps.pty, PTy::Slice(_))
+                        && self
+                            .sigs
+                            .get(f)
+                            .is_some_and(|s| s.ret_view && (s.ret_ref == Some(true) || !m)) =>
                 {
                     Ok(a)
                 }
@@ -2430,7 +2437,7 @@ impl Fx<'_> {
                 if !m {
                     return Err(err(
                         *line,
-                        "cannot assign into an array declared with `let`; use `var`",
+                        "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
                     ));
                 }
                 if let Some(cname) = class_of(&t) {

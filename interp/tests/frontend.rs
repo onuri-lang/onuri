@@ -1769,3 +1769,30 @@ fn a_returned_view_argument_overlap() {
         12
     );
 }
+
+#[test]
+fn a_nested_and_sliced_view_calls_keep_their_borrow() {
+    let pre = "fn add(d: &mut [u32], s: &[u32]) { var i = 0u32; while i < s.len() { d[i] = d[i] + s[i]; i = i + 1; } }";
+    let src = |body: &str| format!("{VIEWS} {pre} #[entry] fn main() -> u32 {{ {REC} {body} }}");
+    for body in [
+        "let t = tail(tail(&mut r)); let u = tail(&mut r); t[0] = 1; u[1] = 2; return t[0];",
+        "let g = field(field(&r, 1), 0); r[3] = 3; return g[0];",
+        "let g = field(field(&r, 1), 0); tail(&mut r)[2] = 99; return g[0];",
+        "let t = tail(tail(&mut r)); let x = r[0]; t[0] = 1; return x;",
+        "let s = &field(&r, 1)[0..2]; r[3] = 9; return s[0];",
+        "let s = &mut tail(&mut r)[0..2]; let u = tail(&mut r); s[1] = 1; u[1] = 2; return s[1];",
+        "add(&mut r, &field(&r, 1)[0..2]); return r[0];",
+    ] {
+        assert!(compile_a(&src(body)).is_err(), "accepted: {body}");
+    }
+    assert_eq!(
+        ret_a(&src(
+            "let g = field(field(&r, 1), 0); return g.len() + g[2];"
+        )),
+        10
+    );
+}
+
+fn compile_a(src: &str) -> Result<onuri_interp::ir::Module, onuri_interp::Diag> {
+    onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::A)
+}
