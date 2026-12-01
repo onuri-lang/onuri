@@ -29,7 +29,8 @@
 //!   interrupts and forwards them to IRQ `irq`.
 //! - With [`Options::trace`], `volatile.store` prints `W <addr> <value>` on
 //!   UART0 and device addresses are remapped: the interpreter's GPIO-like
-//!   window 0x4002_0000..0x4002_1000 goes to CMSDK GPIO0 DATAOUT and its
+//!   window 0x4002_0000..0x4002_1000 goes to a register file in RAM
+//!   ([`GPIO_SHADOW`]; reads give the last value written) and its
 //!   UART data register 0x4001_1004 to UART0 DATA (reads only; writes are
 //!   the trace line).
 //!
@@ -50,8 +51,9 @@ use crate::{Addr, Asm, Cond, DpOp, Inst, Label, MemOp, Operand, Reg, ShiftOp};
 pub const RAM_BASE: u32 = 0x2000_0000;
 /// CMSDK UART0 on `mps2-an385`.
 pub const UART0: u32 = 0x4000_4000;
-/// CMSDK GPIO0 DATAOUT on `mps2-an385`.
-pub const GPIO0_DATAOUT: u32 = 0x4001_0004;
+/// RAM that stands in for the interpreter's GPIO-like window in trace mode
+/// (one word per word address; QEMU's `mps2-an385` GPIOs are not modelled).
+pub const GPIO_SHADOW: u32 = RAM_BASE + MAX_GLOBALS;
 /// The interpreter's GPIO-like device window (4 KiB) and UART data register.
 pub const SIM_GPIO: u32 = 0x4002_0000;
 pub const SIM_UART_DR: u32 = 0x4001_1004;
@@ -65,12 +67,14 @@ const TIMER_IRQ: i32 = 8;
 const UART_IRQ: i32 = 12;
 const UART_ON: i32 = 16;
 const STATE_SIZE: u32 = 32;
-/// Globals and the stack share the first 64 KiB of SRAM; keep half for the stack.
+/// Globals, the trace-mode GPIO shadow (4 KiB) and the stack share the
+/// first 64 KiB of SRAM: globals get 32 KiB, the stack 28 KiB.
 const MAX_GLOBALS: u32 = 0x8000;
 
 const SYST_CSR: u32 = 0xE000_E010;
 const SYST_RVR: u32 = 0xE000_E014;
 const SYST_CVR: u32 = 0xE000_E018;
+const ICSR: u32 = 0xE000_ED04;
 const NVIC_ISER: u32 = 0xE000_E100;
 const NVIC_ISPR: u32 = 0xE000_E200;
 /// Semihosting `SYS_EXIT` reasons: QEMU exits 0 for the first, 1 otherwise.
@@ -655,6 +659,7 @@ impl<'m> E<'m> {
         self.mov(R0, SYST_CSR);
         self.mov(R1, 0);
         self.i(mem(MemOp::Str, R1, R0, 0));
+        self.clear_systick_pending();
         self.mov(R0, RAM_BASE);
         self.i(mem(MemOp::Ldr, R1, R0, TICKS));
         self.i(dp(DpOp::Add, R1, R1, Imm(1), false));
@@ -786,8 +791,16 @@ impl<'m> E<'m> {
         self.call(puthex);
         self.puts("\n");
         self.in_gpio(R4, skip);
-        self.mov(R1, GPIO0_DATAOUT);
-        self.i(mem(MemOp::Str, R5, R1, 0));
+        self.shadow(R4);
+        self.i(Inst::Mem {
+            op: MemOp::Str,
+            rt: R5,
+            addr: Addr::Reg {
+                rn: R1,
+                rm: R2,
+                shift: 0,
+            },
+        });
         self.a.bind(skip);
         self.i(Inst::MsrPrimask { rn: R6 });
         self.i(Inst::Pop {
@@ -800,8 +813,16 @@ impl<'m> E<'m> {
         self.a.bind(l);
         let (not_gpio, zero) = (self.a.label(), self.a.label());
         self.in_gpio(R0, not_gpio);
-        self.mov(R1, GPIO0_DATAOUT);
-        self.i(mem(MemOp::Ldr, R0, R1, 0));
+        self.shadow(R0);
+        self.i(Inst::Mem {
+            op: MemOp::Ldr,
+            rt: R0,
+            addr: Addr::Reg {
+                rn: R1,
+                rm: R2,
+                shift: 0,
+            },
+        });
         self.i(Inst::Bx { rm: Reg::LR });
         self.a.bind(not_gpio);
         self.mov(R1, SIM_UART_DR);
@@ -829,6 +850,20 @@ impl<'m> E<'m> {
             op2: Operand::Reg(R1),
         });
         self.a.b(Cond::Ne, out);
+    }
+
+    /// ICSR.PENDSTCLR: drop a SysTick that fired again before the timer stopped. Clobbers r2, r3.
+    fn clear_systick_pending(&mut self) {
+        self.mov(R2, ICSR);
+        self.mov(R3, 1 << 25);
+        self.i(mem(MemOp::Str, R3, R2, 0));
+    }
+
+    /// r1 = GPIO_SHADOW, r2 = word offset of `addr` in the window.
+    fn shadow(&mut self, addr: Reg) {
+        self.mov(R1, 0xFFC);
+        self.i(dp(DpOp::And, R2, addr, Operand::Reg(R1), false));
+        self.mov(R1, GPIO_SHADOW);
     }
 
     /// NVIC: set the bit for IRQ `irq` in the register at `base`. Clobbers r2, r3.
