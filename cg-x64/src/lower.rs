@@ -863,15 +863,14 @@ impl<'m> Cg<'m> {
             Op::Zext(t, a) | Op::Sext(t, a) | Op::Trunc(t, a) => {
                 let (s, bits) = int(t)?;
                 self.ld(RAX, fr.at(a)?)?;
-                match fr.ty(a)? {
-                    Ty::Bool => {}
-                    src => {
-                        let (_, sb) = int(src)?;
-                        match op {
-                            Op::Zext(..) => self.norm(RAX, false, sb)?,
-                            Op::Sext(..) => self.norm(RAX, true, sb)?,
-                            _ => {}
-                        }
+                let src = fr.ty(a)?;
+                if src != &Ty::Bool {
+                    let (_, sb) = int(src)?;
+                    // zext extends the source's bits with zeros. Like the
+                    // interpreter, sext extends by the source's own signedness,
+                    // which the canonical form already did.
+                    if matches!(op, Op::Zext(..)) {
+                        self.norm(RAX, false, sb)?;
                     }
                 }
                 self.norm(RAX, s, bits)?;
