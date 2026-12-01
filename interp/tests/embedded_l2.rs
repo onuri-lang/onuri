@@ -519,6 +519,47 @@ fn main() { uart_start(2); critical { put(2u8); } }";
 }
 
 #[test]
+fn same_literal_in_handler_and_main_is_not_shared_state() {
+    // The frontend dedups identical literals into one read-only `@str.N`. Both contexts take
+    // its address and pass it to a call, but rodata cannot be written, so there is no race.
+    let src = r#"
+#[cap(no_heap)] extern fn wfi();
+global var n: u32 = 0u32;
+#[cap(no_heap)] fn len(s: &str) -> u32 { return s.byte_len(); }
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() { let k = len("hi"); critical { n = n +% k; } }
+#[cap(no_heap)] #[entry]
+fn main() { let k = len("hi"); critical { n = n +% k; } wfi(); }"#;
+    let m = compile_with(src, Candidate::A).unwrap();
+    assert!(
+        m.globals.iter().any(|g| g.bytes.is_some()),
+        "expected a rodata literal"
+    );
+    check(&m).unwrap();
+}
+
+#[test]
+fn mutable_global_passed_to_a_call_from_both_contexts_is_still_rejected() {
+    // Same shape with a mutable `global var` in place of the literal: still an E8 error.
+    let src = "
+#[cap(no_heap)] extern fn wfi();
+global var msg: [u8; 2] = [0u8; 2];
+#[cap(no_heap)] fn first(b: &[u8; 2]) -> u8 { return b[0]; }
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() { critical { let k = first(&msg); } }
+#[cap(no_heap)] #[entry]
+fn main() { critical { let k = first(&msg); } wfi(); }";
+    let errs = e8_errors(src);
+    assert!(
+        !errs.is_empty()
+            && errs
+                .iter()
+                .all(|e| e.contains("(E8)") && e.contains("\"global\": \"@msg\"")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn atomic_rmw_add_is_an_atomic_access_even_on_a_derived_address() {
     // `atomic.rmw add` on an element of a shared global array, outside critical: not plain.
     let prog = |main_op: &str| {

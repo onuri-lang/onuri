@@ -120,6 +120,12 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         let main = reachable(m, m.fns.iter().filter(|f| f.attrs.entry));
         let mut touched: HashMap<&str, (bool, bool)> = HashMap::new();
         let mut plain: Vec<(&str, &Func, usize)> = Vec::new();
+        let rodata: HashSet<&str> = m
+            .globals
+            .iter()
+            .filter(|g| g.bytes.is_some())
+            .map(|g| g.name.as_str())
+            .collect();
         for f in &m.fns {
             let (in_irq, in_main) = (
                 irq.contains(f.name.as_str()),
@@ -139,6 +145,11 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                 let (Op::GlobalAddr(g), Some(p)) = (&i.op, &i.dest) else {
                     continue;
                 };
+                // Read-only literal data (`rodata`) cannot be written, so sharing it is no race.
+                // The frontend dedups identical literals, so both contexts often name one `@str.N`.
+                if rodata.contains(g.as_str()) {
+                    continue;
+                }
                 let e = touched.entry(g).or_default();
                 e.0 |= in_irq;
                 e.1 |= in_main;
