@@ -478,3 +478,59 @@ fn bump(xs: &mut [u32]) {{ for x in xs {{ *x +%= 1; }} }}
         assert!(all > elided || n == 0, "{src}");
     }
 }
+
+#[test]
+fn non_copyable_elements_bind_as_references() {
+    // Struct elements are borrowed places (RFC-0009 4.2): fields read through `&`, written
+    // through `&mut`.
+    let src = "struct P { x: u32, y: u32 }
+fn sum(ps: &[P]) -> u32 { var s = 0u32; for p in ps { s += p.x * p.y; let q = p; s += q.x; } return s; }
+fn bump(ps: &mut [P]) { for p in ps { p.x += 1; } }
+#[entry] fn main() -> u32 { return 0; }";
+    compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    // A resource element is lent, never moved out or copied.
+    // (`let d = c;` binds another reference, so `d` cannot be moved either.)
+    for body in ["take(c);", "let d = c; take(d);"] {
+        let src = format!(
+            "resource struct C {{ id: u32 }}
+fn take(c: C) {{ }}
+fn f(xs: &[C]) -> u32 {{ var s = 0u32; for c in xs {{ s += c.id; {body} }} return s; }}
+#[entry] fn main() {{ }}"
+        );
+        let e = err(&src);
+        assert!(e.contains("lent") || e.contains("move"), "{body}: {e}");
+    }
+    let ok = "resource struct C { id: u32 }
+fn peek(c: &C) -> u32 { return c.id; }
+fn f(xs: &[C]) -> u32 { var s = 0u32; for c in xs { s += c.id + peek(c); } return s; }
+#[entry] fn main() { }";
+    compile_with(ok, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+#[test]
+fn volatile_var_compound_assignment_names_the_methods() {
+    let e = err("#[entry] fn main() { var r = unsafe { Volatile<u32>::at(0x40020000) }; r += 1; }");
+    assert!(e.contains("volatile") && e.contains("write(v)"), "{e}");
+}
+
+#[test]
+fn labeled_break_may_follow_a_move_between_the_loops() {
+    let src = "resource struct C { id: u32 }
+fn take(c: C) { }
+#[entry] fn main() -> u32 {
+    var n = 0u32;
+    'o: loop { let b = C { id: 1 }; loop { n += 1; take(b); break 'o; } }
+    return n;
+}";
+    assert_eq!(ret(src), 1);
+    // Still rejected: leaving only the inner loop after the move, or moving from outside both.
+    assert!(err(&src.replace("break 'o;", "break;")).contains("moved inside a loop"));
+    let outside = "resource struct C { id: u32 }
+fn take(c: C) { }
+#[entry] fn main() { let b = C { id: 1 }; 'o: loop { loop { take(b); break 'o; } } }";
+    assert!(err(outside).contains("moved inside a loop"));
+    let cont = "resource struct C { id: u32 }
+fn take(c: C) { }
+#[entry] fn main() { 'o: for i in 0u32..3 { let b = C { id: i }; loop { take(b); continue 'o; } } }";
+    compile_with(cont, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+}

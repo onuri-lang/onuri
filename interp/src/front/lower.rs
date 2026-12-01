@@ -3073,9 +3073,13 @@ impl Fx<'_> {
         let r = self.block(body);
         self.loop_moves.pop();
         r?;
-        if let Some(o) = outer
-            .iter()
-            .find(|o| self.moved.contains(*o) && !before.contains(*o))
+        // A body that ends diverged leaves only through `break`/`continue`/`return`, and each
+        // `break`/`continue` already checked the loop it leaves (so `break 'outer` may follow a
+        // move of something declared between the loops).
+        if !self.diverged
+            && let Some(o) = outer
+                .iter()
+                .find(|o| self.moved.contains(*o) && !before.contains(*o))
         {
             return Err(err(
                 line,
@@ -3231,11 +3235,8 @@ impl Fx<'_> {
                     self.emit_void(Op::BoundsCheck(iv.clone(), hi), line);
                 }
                 let ep = self.emit(Op::ElemAddr(p, iv), line);
-                if m {
-                    Binding::Slot(ep, et, true)
-                } else {
-                    Binding::Value(self.emit(Op::Load(ep), line), et)
-                }
+                // Scalars by copy; structs and resources as a borrowed `&T` / `&mut T` place.
+                self.bind_ref_ptr(ep, et, m, line)
             }
             None => {
                 if let Some(key) = elide {
@@ -3244,11 +3245,11 @@ impl Fx<'_> {
                 Binding::Value(iv, t)
             }
         };
-        let is_ref = matches!(b, Binding::Slot(..));
+        let is_ref = !matches!(b, Binding::Value(..));
         if var != "_" {
             self.bind(var, b);
             if is_ref {
-                // An element `&mut T`, live for one iteration only.
+                // An element reference, live for one iteration only.
                 self.ref_params.insert(var.to_string());
                 self.scoped_refs.last_mut().unwrap().push(var.to_string());
             }
@@ -3268,7 +3269,10 @@ impl Fx<'_> {
             let atomic = self.lookup(n).is_none() && self.globals.get(n).is_some_and(|g| g.atomic);
             let volatile = matches!(
                 self.lookup(n),
-                Some(Binding::Value(_, Ty::Ptr { volatile: true, .. }))
+                Some(
+                    Binding::Value(_, Ty::Ptr { volatile: true, .. })
+                        | Binding::Slot(_, Ty::Ptr { volatile: true, .. }, _)
+                )
             );
             if atomic || volatile {
                 return Err(err(

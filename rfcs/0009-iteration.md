@@ -167,8 +167,8 @@ Answered in round 1: copyable elements are bound by copy (section 4.2); `a..=b` 
 
 Implemented in `interp/src/front` (tests: `interp/tests/iteration.rs`):
 
-- `for` over `a..b` and `a..=b` (any integer type; `0..=255u8` runs 256 times), and over views `&arr`, `&mut arr`, `&arr[a..b]`, `&[T]` / `&mut [T]` names; copyable elements by copy, `&mut` elements as `&mut T` for one iteration. `not_iterable` error for anything else.
-- Labeled `break` / `continue` on `for`, `while` and `loop`; an unknown or repeated label is an error.
+- `for` over `a..b` and `a..=b` (any integer type; `0..=255u8` runs 256 times), and over views `&arr`, `&mut arr`, `&arr[a..b]`, `&[T]` / `&mut [T]` names; scalar elements by copy, struct and resource elements as a borrowed `&T` (never moved out), `&mut` elements as `&mut T`, each for one iteration. `not_iterable` error for anything else.
+- Labeled `break` / `continue` on `for`, `while` and `loop`; an unknown or repeated label is an error. `break 'outer` may follow a move of a resource declared between the loops.
 - Compound assignment C2, statements only, with the place evaluated once; rejected on `Atomic` / `Volatile`; a read plus a write for E8.
 - Borrowing (4.3): the loop's borrow lasts for the whole loop.
 - Elision (4.4): both guaranteed forms emit no `bounds.check`, checked with the interpreter's counter; seeded programs run with elision and with every elided check forced back in (a test-only switch) give the same results.
