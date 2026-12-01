@@ -1,0 +1,8 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "ARMv7-M Thumb-2 encoder, assembler and bare-metal ELF writer"
+name = "cg-thumb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
