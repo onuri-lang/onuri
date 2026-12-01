@@ -42,6 +42,35 @@ check would wrongly fail B/C programs.
 Structure requirements (a `field` function, a `Session` holding the connection, a `Reader`) are
 reviewed by hand.
 
+## Benchmark (ADR-0001 graduation criterion 4)
+
+Criterion 4 needs 20 public tasks plus 10 hidden ones. Tasks 1–10 are the two pilot sets above;
+tasks 11–20 are ordinary programs that fit v0, not chosen to separate the ownership models. They
+are defined in `interp/src/bench.rs` (the list `BENCH`), with texts in `tasks/` and the graders'
+solutions in `reference/` (`<task>.a.onu` for candidate A, `<task>.rs`). The same host, grader and
+`pilot` commands apply.
+
+| Task | What it exercises |
+|---|---|
+| `varint` | parsing bytes (LEB128 numbers) |
+| `strip` | a state machine (removing comments) |
+| `stable` | sorting (stable, by key) |
+| `lowerbound` | binary search |
+| `fractions` | integer arithmetic (exact fraction sums, gcd) |
+| `ema` | `f64` arithmetic (a moving average) |
+| `quota` | a resource with a destructor, closed on an early stop; close order checked |
+| `automaton` | a small simulation (a 1D cellular automaton) |
+| `bitrev` | bit manipulation |
+| `rotate` | in-place work on views of one array; no heap |
+
+Only `rotate` forbids the heap, and its text starts the program with `#![cap(no_heap)]`. Every
+pilot failure so far came from a `#[cap(no_heap)]` `main` calling externs declared without the
+attribute; `bench::check_text` fails a text that forbids the heap without such externs.
+
+The 10 hidden tasks are kept out of this repository. They are `bench::Task` values defined in
+another crate and made known to the graders with `bench::register`; after that, `cases`,
+`expected`, `grade_lang` and `prompt` work for them by name.
+
 ## Protocol (per task, per candidate A, B, C, plus Rust as reference)
 
 1. A fresh agent gets: `spec/syntax-v0.md` sections 1-5 and 7-8, **only** the section-6 part

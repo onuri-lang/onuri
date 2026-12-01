@@ -1,0 +1,28 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var i = 0u32;
+    while i < input_len() {
+        let x = input(i);
+        var ones = 0u32;
+        var rev = 0u32;
+        var low = 32u32;
+        var b = 0u32;
+        while b < 32 {
+            let bit = (x >> b) & 1;
+            if bit == 1 {
+                ones = ones + 1;
+                rev = rev | (1u32 << (31 - b));
+                if low == 32 { low = b; }
+            }
+            b = b + 1;
+        }
+        output(ones);
+        output(rev);
+        output(low);
+        i = i + 1;
+    }
+}

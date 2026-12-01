@@ -1,0 +1,18 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var s = input(0) as f64;
+    var best = s;
+    output(s as u32);
+    var i = 1u32;
+    while i < input_len() {
+        s = s + (input(i) as f64 - s) * 0.25;
+        if s > best { best = s; }
+        output(s as u32);
+        i = i + 1;
+    }
+    output(best as u32);
+}
