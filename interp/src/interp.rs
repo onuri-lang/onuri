@@ -207,6 +207,9 @@ pub struct Machine<'m, H: Host> {
     globals: HashMap<String, usize>,
     depth: u64,
     gpu: Option<GpuCtx>,
+    /// Per launch: for each slot updated by an atomic, the first workgroup that did so and
+    /// whether any atomic on it used `workgroup` scope (G7).
+    atomic_scopes: HashMap<(usize, usize), ([u32; 2], bool)>,
 }
 
 fn rt(line: usize, msg: impl Into<String>) -> Fault {
@@ -300,6 +303,7 @@ impl<'m, H: Host> Machine<'m, H> {
             globals: HashMap::new(),
             depth: 0,
             gpu: None,
+            atomic_scopes: HashMap::new(),
         };
         for g in &module.globals {
             let v = match lit_val(&g.ty, g.init, 0) {
@@ -465,6 +469,7 @@ impl<'m, H: Host> Machine<'m, H> {
         // Always leave GPU state cleared, also when the launch fails.
         let r = self.launch_groups(f, &args, groups, size);
         self.gpu = None;
+        self.atomic_scopes.clear();
         r
     }
 
@@ -797,6 +802,50 @@ impl<'m, H: Host> Machine<'m, H> {
                 let (p, v) = (get(p)?, get(v)?);
                 self.mem.write(&p, 0, v).map_err(|m| rt(line, m))?;
                 Val::Unit
+            }
+            Op::AtomicAdd {
+                ptr, val, scope, ..
+            } => {
+                let (p, v) = (get(ptr)?, get(val)?);
+                let loc = self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?;
+                // A `workgroup`-scope atomic only orders the workgroup's own invocations, so
+                // memory updated from several workgroups needs `device` (or `system`) scope.
+                if let Some(g) = &self.gpu {
+                    let e = self.atomic_scopes.entry(loc).or_insert((g.group, false));
+                    e.1 |= scope == "workgroup";
+                    if e.1 && e.0 != g.group {
+                        return Err(rt(
+                            line,
+                            "atomic with `workgroup` scope on memory that several workgroups update; use `device` scope (G7)",
+                        ));
+                    }
+                }
+                let old = self.mem.read(&p, 0).map_err(|m| rt(line, m))?;
+                let new = match (&old, v) {
+                    (Val::Int { v: x, signed, bits }, Val::Int { v: y, bits: b2, .. })
+                        if *bits == b2 =>
+                    {
+                        Val::Int {
+                            v: mask(x.wrapping_add(y), *bits),
+                            signed: *signed,
+                            bits: *bits,
+                        }
+                    }
+                    (Val::Float { v: x, bits }, Val::Float { v: y, bits: b2 }) if *bits == b2 => {
+                        Val::Float {
+                            v: round_to(x + y, *bits),
+                            bits: *bits,
+                        }
+                    }
+                    (x, y) => {
+                        return Err(rt(
+                            line,
+                            format!("atomic.rmw add: {x:?} and {y:?} do not match"),
+                        ));
+                    }
+                };
+                self.mem.write(&p, 0, new).map_err(|m| rt(line, m))?;
+                old
             }
             Op::ElemAddr(p, i) => match (get(p)?, get(i)?) {
                 (

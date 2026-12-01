@@ -1,0 +1,33 @@
+// AI/GPU L2 (domains/ai-gpu/VALUES.md), stage 0, candidate A.
+// out[0] += sum of xs[0..n] for f32 values, in two levels:
+//   1. each workgroup of 64 invocations loads 64 values into shared memory (0.0 past n) and
+//      tree-reduces them with a barrier after every step (G3);
+//   2. invocation 0 of each workgroup adds the workgroup's sum to out[0] with one atomic add
+//      at `device` scope, because every workgroup updates out[0] (G7).
+// Launched over ceil(n/64) x 1 workgroups of 64 x 1 invocations. The host sets out[0] = 0.0.
+//
+// Aliasing (candidate A, aliasing XOR mutability): every invocation of the launch gets the same
+// `out: &mut [f32]`, so the launch creates many live `&mut` to one buffer, which A's rule as
+// written forbids. v0 checks the rule only inside one invocation's body; `Machine::launch` is a
+// host API and copies the same pointer to every invocation without any check. Plain writes to
+// `out` from several invocations are not rejected and not detected (races are not detected yet,
+// spec/ir-v0.md `host.gpu`). Open design item: a rule for what a kernel's `&mut` buffer
+// parameter means across invocations (for example: plain writes only at invocation-disjoint
+// indices, shared updates only through scoped atomics) and how it is checked.
+// `xs: &[f32]` is shared read-only by every invocation, which A already allows.
+
+#[cap(gpu)] #[handler(kernel)]
+fn reduce(xs: &[f32], out: &mut [f32], n: u32) {
+    shared var s: [f32; 64];
+    let lid = gpu::local_id(0);
+    let gid = gpu::workgroup_id(0) * 64 + lid;
+    if gid < n { s[lid] = xs[gid]; } else { s[lid] = 0.0f32; }
+    gpu::barrier();
+    var stride = 32u32;
+    while stride > 0 {
+        if lid < stride { s[lid] = s[lid] + s[lid + stride]; }
+        gpu::barrier();
+        stride = stride / 2;
+    }
+    if lid == 0 { gpu::atomic_add(out[0], s[0], relaxed, device); }
+}

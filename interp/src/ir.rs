@@ -174,6 +174,14 @@ pub enum Op {
     VolatileStore(String, String),
     AtomicLoad(String),
     AtomicStore(String, String),
+    /// `atomic.rmw add %p, %v, order, scope`: adds `%v` to `*%p` (wrapping for integers) and
+    /// gives the old value. Order and scope are kept as written (G7).
+    AtomicAdd {
+        ptr: String,
+        val: String,
+        order: String,
+        scope: String,
+    },
     CriticalEnter,
     CriticalExit,
     Call(String, Vec<String>),

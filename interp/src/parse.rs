@@ -329,6 +329,19 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             check_order_scope(&o, &s, line)?;
             Op::AtomicStore(value(&p, line)?, value(&v, line)?)
         }
+        ("atomic", Some("rmw")) => {
+            let Some(("add", rest)) = rest.trim().split_once(' ') else {
+                return Err(err(line, "atomic.rmw supports only `add` in v0"));
+            };
+            let [p, v, order, scope] = args::<4>(rest, line, name)?;
+            check_order_scope(&order, &scope, line)?;
+            Op::AtomicAdd {
+                ptr: value(&p, line)?,
+                val: value(&v, line)?,
+                order,
+                scope,
+            }
+        }
         ("critical", Some("enter")) => Op::CriticalEnter,
         ("critical", Some("exit")) => Op::CriticalExit,
         ("call", None) => {

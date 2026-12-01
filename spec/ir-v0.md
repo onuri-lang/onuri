@@ -91,7 +91,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 
 ### Atomics and synchronization
 
-`atomic.load`, `atomic.store`, `atomic.rmw <op>`, `atomic.cmpxchg`, `fence`, each with an **order** (`relaxed acquire release acq_rel seq_cst`) and a **scope** (`workgroup device system`) (RFC-0001 4.8, G7).
+`atomic.load`, `atomic.store`, `atomic.rmw <op>`, `atomic.cmpxchg`, `fence`, each with an **order** (`relaxed acquire release acq_rel seq_cst`) and a **scope** (`workgroup device system`) (RFC-0001 4.8, G7). The v0 interpreter implements `atomic.load`, `atomic.store` and `atomic.rmw add %p, %v, order, scope` (wrapping for integers; gives the old value). In a kernel launch, an `atomic.rmw` with `workgroup` scope on memory that atomics from more than one workgroup update is a runtime error.
 
 `critical.enter` / `critical.exit`: interrupt-masking section for embedded (E8).
 
