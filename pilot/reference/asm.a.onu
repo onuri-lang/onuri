@@ -1,0 +1,239 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Text is kept as positions into the source: a part is src[b..e].
+
+struct Labels {
+    start: [u32; 16],
+    len: [u32; 16],
+    addr: [u32; 16],
+    n: u32,
+}
+
+// The parts of one line, without its comment.
+struct Parts { has_label: bool, lb: u32, le: u32, ib: u32, ie: u32 }
+
+fn skip_spaces(src: &[u32], b: u32, e: u32) -> u32 {
+    var i = b;
+    while i < e && src[i] == 32 { i += 1; }
+    return i;
+}
+
+fn trim_end(src: &[u32], b: u32, e: u32) -> u32 {
+    var i = e;
+    while i > b && src[i - 1] == 32 { i -= 1; }
+    return i;
+}
+
+// The index of the first c in src[b..e], or e.
+fn find_byte(src: &[u32], b: u32, e: u32, c: u32) -> u32 {
+    var i = b;
+    while i < e && src[i] != c { i += 1; }
+    return i;
+}
+
+fn is_lower(c: u32) -> bool { return c >= 97 && c <= 122; }
+fn is_digit(c: u32) -> bool { return c >= 48 && c <= 57; }
+
+fn valid_name(src: &[u32], b: u32, e: u32) -> bool {
+    if e <= b { return false; }
+    if e - b > 8 { return false; }
+    if !is_lower(src[b]) { return false; }
+    for i in b..e {
+        if !is_lower(src[i]) && !is_digit(src[i]) { return false; }
+    }
+    return true;
+}
+
+fn is_word(src: &[u32], b: u32, e: u32, w: &[u8]) -> bool {
+    if e - b != w.len() { return false; }
+    for i in 0..w.len() {
+        if src[b + i] != (w[i] as u32) { return false; }
+    }
+    return true;
+}
+
+// The index of the label named src[b..e], or 16 if there is none.
+fn lookup(labs: &Labels, src: &[u32], b: u32, e: u32) -> u32 {
+    for k in 0..labs.n {
+        let s = labs.start[k];
+        let n = labs.len[k];
+        if n == e - b {
+            var same = true;
+            for i in 0..n {
+                if src[s + i] != src[b + i] { same = false; }
+            }
+            if same { return k; }
+        }
+    }
+    return 16;
+}
+
+fn parse_line(src: &[u32], b: u32, e: u32) -> Parts {
+    let end = find_byte(src, b, e, 59);
+    let colon = find_byte(src, b, end, 58);
+    if colon < end {
+        let lb = skip_spaces(src, b, colon);
+        let ib = skip_spaces(src, colon + 1, end);
+        return Parts {
+            has_label: true, lb: lb, le: trim_end(src, lb, colon),
+            ib: ib, ie: trim_end(src, ib, end),
+        };
+    }
+    let ib = skip_spaces(src, b, end);
+    return Parts { has_label: false, lb: 0, le: 0, ib: ib, ie: trim_end(src, ib, end) };
+}
+
+fn reg(src: &[u32], b: u32, e: u32) -> Result<u32, u32> {
+    let n = e - b;
+    if n == 2 && src[b] == 114 && src[b + 1] >= 48 && src[b + 1] <= 55 {
+        return Ok(src[b + 1] - 48);
+    }
+    return Err(2);
+}
+
+fn label_val(labs: &Labels, src: &[u32], b: u32, e: u32) -> Result<u32, u32> {
+    if !valid_name(src, b, e) { return Err(1); }
+    let k = lookup(labs, src, b, e);
+    if k == 16 { return Err(4); }
+    return Ok(labs.addr[k]);
+}
+
+fn imm(labs: &Labels, src: &[u32], b: u32, e: u32) -> Result<u32, u32> {
+    var v = 0u32;
+    if e > b && is_digit(src[b]) {
+        for i in b..e {
+            if !is_digit(src[i]) { return Err(1); }
+            if v <= 1000 { v = v * 10 + (src[i] - 48); }
+        }
+    } else {
+        v = label_val(labs, src, b, e)?;
+    }
+    if v > 255 { return Err(3); }
+    return Ok(v);
+}
+
+fn encode(labs: &Labels, src: &[u32], b: u32, e: u32, addr: u32) -> Result<u32, u32> {
+    let me = find_byte(src, b, e, 32);
+    // Operands: their parts, split at commas and trimmed.
+    var ob = [0u32; 4];
+    var oe = [0u32; 4];
+    var nops = 0u32;
+    let rest = skip_spaces(src, me, e);
+    if rest < e {
+        var s = rest;
+        loop {
+            let c = find_byte(src, s, e, 44);
+            if nops < 4 {
+                ob[nops] = skip_spaces(src, s, c);
+                oe[nops] = trim_end(src, ob[nops], c);
+            }
+            nops += 1;
+            if c == e { break; }
+            s = c + 1;
+        }
+    }
+    var want = 9u32;
+    var op = 0u32;
+    if is_word(src, b, me, &b"halt") || is_word(src, b, me, &b"nop") { want = 0; }
+    if is_word(src, b, me, &b"jmp") { want = 1; }
+    if is_word(src, b, me, &b"ldi") || is_word(src, b, me, &b"mov") || is_word(src, b, me, &b"jz") {
+        want = 2;
+    }
+    if is_word(src, b, me, &b"add") { want = 3; op = 2; }
+    if is_word(src, b, me, &b"sub") { want = 3; op = 3; }
+    if is_word(src, b, me, &b"and") { want = 3; op = 4; }
+    if is_word(src, b, me, &b"or") { want = 3; op = 5; }
+    if want == 9 || nops != want { return Err(1); }
+    if is_word(src, b, me, &b"halt") { return Ok(0u32); }
+    if is_word(src, b, me, &b"nop") { return Ok(0x5000u32); }
+    if is_word(src, b, me, &b"jmp") {
+        let t = label_val(labs, src, ob[0], oe[0])?;
+        return Ok(0x6000u32 | t);
+    }
+    let d = reg(src, ob[0], oe[0])?;
+    if is_word(src, b, me, &b"ldi") {
+        let v = imm(labs, src, ob[1], oe[1])?;
+        return Ok(0x1000u32 | (d << 8) | v);
+    }
+    if is_word(src, b, me, &b"jz") {
+        let l = label_val(labs, src, ob[1], oe[1])?;
+        let off = (l as i32) - ((addr + 1) as i32);
+        if off < -16 || off > 15 { return Err(6); }
+        return Ok(0x7000u32 | (d << 8) | ((off & 31) as u32));
+    }
+    let a = reg(src, ob[1], oe[1])?;
+    if is_word(src, b, me, &b"mov") {
+        return Ok(0x5000u32 | (d << 8) | (a << 4) | a);
+    }
+    let c = reg(src, ob[2], oe[2])?;
+    return Ok((op << 12) | (d << 8) | (a << 4) | c);
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var src = [0u32; 250];
+    for i in 0..n { src[i] = input(i); }
+    var labs = Labels { start: [0u32; 16], len: [0u32; 16], addr: [0u32; 16], n: 0 };
+    var err = [0u32; 256];
+    // Pass 1: label values and label errors.
+    var addr = 0u32;
+    var line = 0u32;
+    var b = 0u32;
+    while b <= n {
+        let e = find_byte(&src, b, n, 10);
+        let p = parse_line(&src, b, e);
+        if p.has_label {
+            if !valid_name(&src, p.lb, p.le) {
+                err[line] = 1;
+            } else if lookup(&labs, &src, p.lb, p.le) < 16 {
+                err[line] = 5;
+            } else {
+                labs.start[labs.n] = p.lb;
+                labs.len[labs.n] = p.le - p.lb;
+                labs.addr[labs.n] = addr;
+                labs.n += 1;
+            }
+        }
+        let has_instr = p.ib < p.ie;
+        if has_instr { addr += 1; }
+        line += 1;
+        b = e + 1;
+    }
+    // Pass 2: encode every instruction.
+    var words = [0u32; 128];
+    var nwords = 0u32;
+    var nerr = 0u32;
+    addr = 0;
+    line = 0;
+    b = 0;
+    while b <= n {
+        let e = find_byte(&src, b, n, 10);
+        let p = parse_line(&src, b, e);
+        if p.ib < p.ie {
+            match encode(&labs, &src, p.ib, p.ie, addr) {
+                Ok(w) => { words[nwords] = w; nwords += 1; }
+                Err(code) => { if err[line] == 0 { err[line] = code; } }
+            }
+            addr += 1;
+        }
+        if err[line] != 0 { nerr += 1; }
+        line += 1;
+        b = e + 1;
+    }
+    if nerr == 0 {
+        for i in 0..nwords { output(words[i]); }
+        output(nwords);
+        return;
+    }
+    output(65536);
+    for i in 0..line {
+        if err[i] != 0 {
+            output(i + 1);
+            output(err[i]);
+        }
+    }
+    output(nerr);
+}

@@ -40,6 +40,10 @@ pub const BENCH: [&str; 10] = [
     "rotate",
 ];
 
+/// Stage-1 benchmark tasks (ADR-0004 graduation criterion 4): larger programs (references of
+/// 150 lines or more) meant to separate the languages. Defined in `crate::stage1`.
+pub const STAGE1: [&str; 10] = crate::stage1::NAMES;
+
 static REGISTERED: Mutex<Vec<&'static Task>> = Mutex::new(Vec::new());
 
 /// Make a task defined outside this crate known to the graders. Registering the same task
@@ -50,7 +54,8 @@ pub fn register(t: &'static Task) {
     let mut r = REGISTERED.lock().unwrap();
     let taken = crate::pilot::TASKS.contains(&t.name)
         || crate::pilot::TASKS2.contains(&t.name)
-        || PUBLIC.iter().any(|p| p.name == t.name);
+        || PUBLIC.iter().any(|p| p.name == t.name)
+        || STAGE1.contains(&t.name);
     match r.iter().find(|o| o.name == t.name) {
         Some(o) if std::ptr::eq(*o, t) => {}
         None if !taken => r.push(t),
@@ -63,10 +68,14 @@ pub fn register(t: &'static Task) {
 
 /// A public benchmark task or a registered one.
 pub fn find(name: &str) -> Option<&'static Task> {
-    PUBLIC.iter().find(|t| t.name == name).or_else(|| {
-        let r = REGISTERED.lock().unwrap();
-        r.iter().find(|t| t.name == name).copied()
-    })
+    PUBLIC
+        .iter()
+        .chain(crate::stage1::TASKS)
+        .find(|t| t.name == name)
+        .or_else(|| {
+            let r = REGISTERED.lock().unwrap();
+            r.iter().find(|t| t.name == name).copied()
+        })
 }
 
 /// Visible cases, then (if `hidden`) the edge cases and 8 cases from a seed derived from `name`.

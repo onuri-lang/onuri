@@ -1,0 +1,225 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Bank {
+    open: [bool; 8],
+    bal: [u32; 8],
+    // The undo log: account, whether it was open, old balance.
+    log_acct: [u32; 16],
+    log_open: [bool; 16],
+    log_bal: [u32; 16],
+    used: u32,
+    // Log length at the BEGIN of each open transaction.
+    mark: [u32; 4],
+    depth: u32,
+}
+
+fn valid(b: &Bank, a: u32) -> bool {
+    return a < 8 && b.open[a];
+}
+
+// Error 5 unless the log has room for `n` more entries (always room outside transactions).
+fn need(b: &Bank, n: u32) -> Result<u32, u32> {
+    if b.depth > 0 && b.used + n > 16 { return Err(5); }
+    return Ok(0);
+}
+
+// Changes one account, logging its old state inside a transaction.
+fn set(b: &mut Bank, a: u32, open: bool, bal: u32) {
+    if b.depth > 0 {
+        b.log_acct[b.used] = a;
+        b.log_open[b.used] = b.open[a];
+        b.log_bal[b.used] = b.bal[a];
+        b.used += 1;
+    }
+    b.open[a] = open;
+    b.bal[a] = bal;
+}
+
+fn open_account(b: &mut Bank, a: u32) -> Result<u32, u32> {
+    if a >= 8 { return Err(1); }
+    if b.open[a] { return Err(1); }
+    need(b, 1)?;
+    set(b, a, true, 0);
+    return Ok(0);
+}
+
+fn deposit(b: &mut Bank, a: u32, x: u32) -> Result<u32, u32> {
+    if !valid(b, a) { return Err(1); }
+    if x > 1000000 - b.bal[a] { return Err(3); }
+    need(b, 1)?;
+    let nb = b.bal[a] + x;
+    set(b, a, true, nb);
+    return Ok(0);
+}
+
+fn withdraw(b: &mut Bank, a: u32, x: u32) -> Result<u32, u32> {
+    if !valid(b, a) { return Err(1); }
+    if x > b.bal[a] { return Err(2); }
+    need(b, 1)?;
+    let nb = b.bal[a] - x;
+    set(b, a, true, nb);
+    return Ok(0);
+}
+
+fn transfer(b: &mut Bank, a: u32, c: u32, x: u32) -> Result<u32, u32> {
+    if !valid(b, a) { return Err(1); }
+    if !valid(b, c) { return Err(1); }
+    if a == c { return Err(7); }
+    if x > b.bal[a] { return Err(2); }
+    if x > 1000000 - b.bal[c] { return Err(3); }
+    need(b, 2)?;
+    let na = b.bal[a] - x;
+    set(b, a, true, na);
+    let nc = b.bal[c] + x;
+    set(b, c, true, nc);
+    return Ok(0);
+}
+
+fn close_account(b: &mut Bank, a: u32) -> Result<u32, u32> {
+    if !valid(b, a) { return Err(1); }
+    if b.bal[a] != 0 { return Err(6); }
+    need(b, 1)?;
+    set(b, a, false, 0);
+    return Ok(0);
+}
+
+fn begin(b: &mut Bank) -> Result<u32, u32> {
+    if b.depth == 4 { return Err(4); }
+    b.mark[b.depth] = b.used;
+    b.depth += 1;
+    return Ok(0);
+}
+
+fn commit(b: &mut Bank) -> Result<u32, u32> {
+    if b.depth == 0 { return Err(4); }
+    b.depth -= 1;
+    if b.depth == 0 { b.used = 0; }
+    return Ok(0);
+}
+
+// Undoes the innermost transaction, newest entry first.
+fn undo(b: &mut Bank) {
+    b.depth -= 1;
+    let n = b.used - b.mark[b.depth];
+    for j in 0..n {
+        let k = b.used - 1 - j;
+        let a = b.log_acct[k];
+        b.open[a] = b.log_open[k];
+        b.bal[a] = b.log_bal[k];
+    }
+    b.used = b.mark[b.depth];
+}
+
+fn rollback(b: &mut Bank) -> Result<u32, u32> {
+    if b.depth == 0 { return Err(4); }
+    undo(b);
+    return Ok(0);
+}
+
+fn balance(b: &Bank, a: u32) -> Result<u32, u32> {
+    if !valid(b, a) { return Err(1); }
+    return Ok(b.bal[a]);
+}
+
+fn fee(b: &mut Bank, x: u32) -> Result<u32, u32> {
+    var count = 0u32;
+    for a in 0..8u32 {
+        if b.open[a] && b.bal[a] >= x { count += 1; }
+    }
+    need(b, count)?;
+    for a in 0..8u32 {
+        if b.open[a] && b.bal[a] >= x {
+            let nb = b.bal[a] - x;
+            set(b, a, true, nb);
+        }
+    }
+    return Ok(count);
+}
+
+fn total(b: &Bank) -> u32 {
+    var s = 0u32;
+    for a in 0..8u32 {
+        if b.open[a] { s += b.bal[a]; }
+    }
+    return s;
+}
+
+// Arguments per opcode; 9 for an unknown opcode.
+fn arity(op: u32) -> u32 {
+    if op == 1 || op == 5 || op == 9 || op == 10 { return 1; }
+    if op == 2 || op == 3 { return 2; }
+    if op == 4 { return 3; }
+    if op == 6 || op == 7 || op == 8 || op == 11 { return 0; }
+    return 9;
+}
+
+fn apply(b: &mut Bank, op: u32, p: u32, q: u32, r: u32) -> Result<u32, u32> {
+    if op == 1 { return open_account(b, p); }
+    if op == 2 { return deposit(b, p, q); }
+    if op == 3 { return withdraw(b, p, q); }
+    if op == 4 { return transfer(b, p, q, r); }
+    if op == 5 { return close_account(b, p); }
+    if op == 6 { return begin(b); }
+    if op == 7 { return commit(b); }
+    if op == 8 { return rollback(b); }
+    if op == 9 { return balance(b, p); }
+    if op == 10 { return fee(b, p); }
+    return Ok(0);
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var ops = [0u32; 124];
+    for i in 0..n {
+        ops[i] = input(i);
+    }
+    var bank = Bank {
+        open: [false; 8],
+        bal: [0u32; 8],
+        log_acct: [0u32; 16],
+        log_open: [false; 16],
+        log_bal: [0u32; 16],
+        used: 0,
+        mark: [0u32; 4],
+        depth: 0,
+    };
+    var i = 0u32;
+    while i < n {
+        let op = ops[i];
+        let k = arity(op);
+        if k == 9 || i + k >= n {
+            output(8);
+            break;
+        }
+        if op == 11 {
+            output(0);
+            output(total(&bank));
+            output(bank.depth);
+            output(bank.used);
+        } else {
+            match apply(&mut bank, op, ops[i + 1], ops[i + 2], ops[i + 3]) {
+                Ok(v) => {
+                    output(0);
+                    if op == 9 || op == 10 { output(v); }
+                }
+                Err(e) => { output(e); }
+            }
+        }
+        i += 1 + k;
+    }
+    while bank.depth > 0 {
+        undo(&mut bank);
+    }
+    var count = 0u32;
+    for a in 0..8u32 {
+        if bank.open[a] {
+            output(a);
+            output(bank.bal[a]);
+            count += 1;
+        }
+    }
+    output(count);
+}

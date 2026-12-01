@@ -1,0 +1,274 @@
+#![cap(no_heap)]
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum Fail { NoSlot, NoSpace, BadHandle, BadOffset, BadSize }
+
+struct Arena {
+    cells: [u32; 64],
+    used: [bool; 16],
+    start: [u32; 16],
+    size: [u32; 16],
+    generation: [u32; 16],
+}
+
+fn code(f: Fail) -> u32 {
+    var c = 0u32;
+    match f {
+        Fail::NoSlot => { c = 1; }
+        Fail::NoSpace => { c = 2; }
+        Fail::BadHandle => { c = 3; }
+        Fail::BadOffset => { c = 4; }
+        Fail::BadSize => { c = 5; }
+    }
+    return c;
+}
+
+// Output `0` and the value (if any) on success, or the error code.
+fn emit(r: Result<u32, Fail>, with_value: bool) {
+    match r {
+        Ok(v) => {
+            output(0);
+            if with_value { output(v); }
+        }
+        Err(f) => { output(code(f)); }
+    }
+}
+
+// Which cells belong to a live block.
+fn mark_taken(ar: &Arena, t: &mut [bool]) {
+    for c in 0u32..64 { t[c] = false; }
+    for s in 0u32..16 {
+        if ar.used[s] {
+            var c = ar.start[s];
+            while c < ar.start[s] + ar.size[s] {
+                t[c] = true;
+                c += 1;
+            }
+        }
+    }
+}
+
+fn run_free(t: &[bool], from: u32, to: u32) -> bool {
+    var c = from;
+    while c < to {
+        if t[c] { return false; }
+        c += 1;
+    }
+    return true;
+}
+
+fn first_fit(t: &[bool], n: u32) -> Result<u32, Fail> {
+    var a = 0u32;
+    while a + n <= 64 {
+        if run_free(t, a, a + n) { return Ok(a); }
+        a += 1;
+    }
+    return Err(Fail::NoSpace);
+}
+
+fn zero(cells: &mut [u32], a: u32, n: u32) {
+    for k in 0..n { cells[a + k] = 0; }
+}
+
+fn slot(ar: &Arena, h: u32) -> Result<u32, Fail> {
+    let s = h % 16;
+    if ar.used[s] && ar.generation[s] == h / 16 {
+        return Ok(s);
+    }
+    return Err(Fail::BadHandle);
+}
+
+fn check_size(n: u32) -> Result<u32, Fail> {
+    if n >= 1 && n <= 64 { return Ok(n); }
+    return Err(Fail::BadSize);
+}
+
+fn alloc(ar: &mut Arena, want: u32) -> Result<u32, Fail> {
+    let n = check_size(want)?;
+    var s = 0u32;
+    while s < 16 && ar.used[s] { s += 1; }
+    if s == 16 { return Err(Fail::NoSlot); }
+    var taken = [false; 64];
+    mark_taken(ar, &mut taken);
+    let a = first_fit(&taken, n)?;
+    zero(&mut ar.cells, a, n);
+    ar.used[s] = true;
+    ar.start[s] = a;
+    ar.size[s] = n;
+    return Ok(s + 16 * ar.generation[s]);
+}
+
+fn free(ar: &mut Arena, h: u32) -> Result<u32, Fail> {
+    let s = slot(ar, h)?;
+    ar.used[s] = false;
+    ar.generation[s] = ar.generation[s] + 1;
+    return Ok(0);
+}
+
+// The arena address of cell `off` of block `h`.
+fn cell(ar: &Arena, h: u32, off: u32) -> Result<u32, Fail> {
+    let s = slot(ar, h)?;
+    if off >= ar.size[s] { return Err(Fail::BadOffset); }
+    return Ok(ar.start[s] + off);
+}
+
+fn write(ar: &mut Arena, h: u32, off: u32, v: u32) -> Result<u32, Fail> {
+    let c = cell(ar, h, off)?;
+    ar.cells[c] = v;
+    return Ok(0);
+}
+
+fn read(ar: &Arena, h: u32, off: u32) -> Result<u32, Fail> {
+    let c = cell(ar, h, off)?;
+    return Ok(ar.cells[c]);
+}
+
+// Used cells, free runs and the largest free run, into `out`.
+fn stats(ar: &Arena, out: &mut [u32]) {
+    var taken = [false; 64];
+    mark_taken(ar, &mut taken);
+    var used = 0u32;
+    var runs = 0u32;
+    var best = 0u32;
+    var cur = 0u32;
+    for x in &taken {
+        if x {
+            used += 1;
+            cur = 0;
+        } else {
+            if cur == 0 { runs += 1; }
+            cur += 1;
+            if cur > best { best = cur; }
+        }
+    }
+    out[0] = used;
+    out[1] = runs;
+    out[2] = best;
+}
+
+// Slide the live blocks down in address order; gives the largest free run afterwards.
+fn compact(ar: &mut Arena) -> u32 {
+    var next = 0u32;
+    loop {
+        var best = 16u32;
+        for s in 0u32..16 {
+            if ar.used[s] && ar.start[s] >= next {
+                if best == 16 || ar.start[s] < ar.start[best] { best = s; }
+            }
+        }
+        if best == 16 { break; }
+        let from = ar.start[best];
+        let n = ar.size[best];
+        for k in 0..n { ar.cells[next + k] = ar.cells[from + k]; }
+        ar.start[best] = next;
+        next += n;
+    }
+    var st = [0u32; 3];
+    stats(ar, &mut st);
+    return st[2];
+}
+
+fn resize(ar: &mut Arena, h: u32, want: u32) -> Result<u32, Fail> {
+    let s = slot(ar, h)?;
+    let n = check_size(want)?;
+    let a = ar.start[s];
+    let old = ar.size[s];
+    if n <= old {
+        ar.size[s] = n;
+        return Ok(a);
+    }
+    var taken = [false; 64];
+    mark_taken(ar, &mut taken);
+    if a + n <= 64 && run_free(&taken, a + old, a + n) {
+        zero(&mut ar.cells, a + old, n - old);
+        ar.size[s] = n;
+        return Ok(a);
+    }
+    let to = first_fit(&taken, n)?;
+    for k in 0..old { ar.cells[to + k] = ar.cells[a + k]; }
+    zero(&mut ar.cells, to + old, n - old);
+    ar.start[s] = to;
+    ar.size[s] = n;
+    return Ok(to);
+}
+
+fn sum(ar: &Arena, h: u32) -> Result<u32, Fail> {
+    let s = slot(ar, h)?;
+    var total = 0u32;
+    for k in 0..ar.size[s] { total = total +% ar.cells[ar.start[s] + k]; }
+    return Ok(total);
+}
+
+fn arity(op: u32) -> Option<u32> {
+    if op == 1 || op == 2 || op == 8 { return Some(1); }
+    if op == 3 { return Some(3); }
+    if op == 4 || op == 7 { return Some(2); }
+    if op == 5 || op == 6 { return Some(0); }
+    return None;
+}
+
+// Run one operation with its arguments `a` and output its result.
+fn run_op(ar: &mut Arena, a: &[u32], op: u32) {
+    if op == 1 {
+        emit(alloc(ar, a[0]), true);
+    } else if op == 2 {
+        emit(free(ar, a[0]), false);
+    } else if op == 3 {
+        emit(write(ar, a[0], a[1], a[2]), false);
+    } else if op == 4 {
+        emit(read(ar, a[0], a[1]), true);
+    } else if op == 5 {
+        let largest = compact(ar);
+        output(0);
+        output(largest);
+    } else if op == 6 {
+        var st = [0u32; 3];
+        stats(ar, &mut st);
+        output(0);
+        for v in &st { output(v); }
+    } else if op == 7 {
+        emit(resize(ar, a[0], a[1]), true);
+    } else {
+        emit(sum(ar, a[0]), true);
+    }
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var data = [0u32; 160];
+    for i in 0..n { data[i] = input(i); }
+    var ar = Arena {
+        cells: [0u32; 64],
+        used: [false; 16],
+        start: [0u32; 16],
+        size: [0u32; 16],
+        generation: [0u32; 16],
+    };
+    var i = 0u32;
+    while i < n {
+        let op = data[i];
+        var k = 0u32;
+        var ok = false;
+        if let Some(a) = arity(op) {
+            k = a;
+            ok = i + k < n;
+        }
+        if !ok {
+            output(9);
+            return;
+        }
+        run_op(&mut ar, &data[i + 1..i + 1 + k], op);
+        i += 1 + k;
+    }
+    var live = 0u32;
+    for s in 0u32..16 {
+        if ar.used[s] { live += 1; }
+    }
+    output(live);
+    var st = [0u32; 3];
+    stats(&ar, &mut st);
+    output(st[0]);
+}

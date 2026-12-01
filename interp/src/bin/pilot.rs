@@ -9,6 +9,7 @@
 
 use std::process::ExitCode;
 
+use onuri_interp::bench::STAGE1;
 use onuri_interp::pilot::{BENCH, Lang, TASKS, TASKS2, grade_lang, is_task, prompt};
 
 fn json_str(s: &str) -> String {
@@ -41,10 +42,11 @@ fn main() -> ExitCode {
     };
     if !is_task(task) {
         eprintln!(
-            "unknown task `{task}`; tasks: {}, {}, {}",
+            "unknown task `{task}`; tasks: {}, {}, {}, {}",
             TASKS.join(", "),
             TASKS2.join(", "),
-            BENCH.join(", ")
+            BENCH.join(", "),
+            STAGE1.join(", ")
         );
         return ExitCode::from(2);
     }
