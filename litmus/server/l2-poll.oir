@@ -1,0 +1,334 @@
+onuri.ir 0
+; Server L2 scenario driven by hand: an event loop over the async host.net externs
+; (RFC-0003 section 6), written the way candidate (c) would write it. It is not the L2
+; litmus program (that one is an `async fn` with one `await`); it exercises the interpreter
+; host and the native runtime the same way, so their traces can be compared.
+;
+; Each line from a connection is echoed through its first `\n`, then the connection is
+; closed; a connection that has no line TIMEOUT ms after accept, or at shutdown, is closed
+; with nothing sent (the deadline is exclusive: a line completing at the deadline instant is
+; cancelled). Task state lives in tables indexed by handle; deadlines go into a ring
+; in accept order, which is sorted because every deadline is accept + TIMEOUT. Entries of
+; tasks that already ended are told apart by a generation per handle.
+;
+; Not parseable as is: tests replace MAXFD (handle table and ring size), CAP (task slots)
+; and TIMEOUT (ms) first.
+
+extern fn @clock_now_ms() -> u64
+extern fn @net_wait(ptr<i32, private>, u32, u64) -> u32
+extern fn @net_accept() -> i32
+extern fn @net_try_recv(i32, ptr<u8, private>, u32) -> i32
+extern fn @net_send(i32, ptr<u8, private>, u32) -> u32
+extern fn @net_close(i32) -> unit
+extern fn @net_emit(i32, u32, u32) -> unit
+
+global @ready: [i32; 64] = 0
+global @open: [bool; MAXFD] = false
+global @gen: [u32; MAXFD] = 0
+global @len: [u32; MAXFD] = 0
+global @buf: [[u8; 256]; MAXFD] = 0
+global @qfd: [i32; MAXFD] = 0
+global @qgen: [u32; MAXFD] = 0
+global @qdl: [u64; MAXFD] = 0
+global @head: u32 = 0
+global @qlen: u32 = 0
+global @live: u32 = 0
+global @peak: u32 = 0
+global @stop: bool = false
+
+; End the task on %fd: close its handle and free its slot.
+fn @end(%fd: i32) -> unit {
+^entry:
+    %os = global.addr @open
+    %op = elem.addr %os, %fd
+    %f = const bool false
+    store %op, %f
+    call_extern @net_close(%fd)
+    %lp = global.addr @live
+    %l = load %lp
+    %one = const u32 1
+    %l2 = sub.trap %l, %one
+    store %lp, %l2
+    ret
+}
+
+; Cancel every task whose deadline is not after %now.
+fn @expire(%now: u64) -> unit {
+^entry:
+    %hp = global.addr @head
+    %qp = global.addr @qlen
+    %z = const u32 0
+    %one = const u32 1
+    %qcap = const u32 MAXFD
+    br ^loop
+^loop:
+    %q = load %qp
+    %empty = eq %q, %z
+    cond_br %empty, ^out, ^peek
+^peek:
+    %h = load %hp
+    %dls = global.addr @qdl
+    %dp = elem.addr %dls, %h
+    %dl = load %dp
+    %due = le %dl, %now
+    cond_br %due, ^pop, ^out
+^pop:
+    %fds = global.addr @qfd
+    %fp = elem.addr %fds, %h
+    %fd = load %fp
+    %gs = global.addr @qgen
+    %gp = elem.addr %gs, %h
+    %g = load %gp
+    %h1 = add.wrap %h, %one
+    %h2 = rem.trap %h1, %qcap
+    store %hp, %h2
+    %q1 = sub.wrap %q, %one
+    store %qp, %q1
+    %os = global.addr @open
+    %op = elem.addr %os, %fd
+    %o = load %op
+    cond_br %o, ^same, ^loop
+^same:
+    %tg = global.addr @gen
+    %tp = elem.addr %tg, %fd
+    %cur = load %tp
+    %eqg = eq %cur, %g
+    cond_br %eqg, ^cancel, ^loop
+^cancel:
+    call @end(%fd)
+    br ^loop
+^out:
+    ret
+}
+
+; Accept while a slot and a ring entry are free. Sets @stop when no connection will come.
+fn @accept(%now: u64) -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %cap = const u32 CAP
+    %qcap = const u32 MAXFD
+    %maxfd = const i32 MAXFD
+    %m1 = const i32 -1
+    %m2 = const i32 -2
+    %t = const u64 TIMEOUT
+    %lp = global.addr @live
+    %qp = global.addr @qlen
+    br ^loop
+^loop:
+    %l = load %lp
+    %q = load %qp
+    %lok = lt %l, %cap
+    cond_br %lok, ^room, ^out
+^room:
+    %qok = lt %q, %qcap
+    cond_br %qok, ^try, ^out
+^try:
+    %fd = call_extern @net_accept()
+    %none = eq %fd, %m1
+    cond_br %none, ^out, ^got
+^got:
+    %never = eq %fd, %m2
+    cond_br %never, ^stop, ^start
+^stop:
+    %sp = global.addr @stop
+    %tr = const bool true
+    store %sp, %tr
+    ret
+^start:
+    bounds.check %fd, %maxfd
+    %os = global.addr @open
+    %op = elem.addr %os, %fd
+    %tr2 = const bool true
+    store %op, %tr2
+    %gs = global.addr @gen
+    %gp = elem.addr %gs, %fd
+    %g = load %gp
+    %g2 = add.wrap %g, %one
+    store %gp, %g2
+    %ls = global.addr @len
+    %lnp = elem.addr %ls, %fd
+    store %lnp, %z
+    %hp = global.addr @head
+    %hd = load %hp
+    %tl = add.wrap %hd, %q
+    %tail = rem.trap %tl, %qcap
+    %fds = global.addr @qfd
+    %fp = elem.addr %fds, %tail
+    store %fp, %fd
+    %qgs = global.addr @qgen
+    %qgp = elem.addr %qgs, %tail
+    store %qgp, %g2
+    %dls = global.addr @qdl
+    %dp = elem.addr %dls, %tail
+    %dl = add.wrap %now, %t
+    store %dp, %dl
+    %q2 = add.wrap %q, %one
+    store %qp, %q2
+    %l2 = add.wrap %l, %one
+    store %lp, %l2
+    %pkp = global.addr @peak
+    %pk = load %pkp
+    %up = gt %l2, %pk
+    cond_br %up, ^peak, ^loop
+^peak:
+    store %pkp, %l2
+    br ^loop
+^out:
+    ret
+}
+
+; Take what has arrived on %fd. A complete line is echoed and ends the task; end of stream,
+; or a full buffer with no `\n`, ends it with nothing sent.
+fn @poll(%fd: i32) -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %k256 = const u32 256
+    %m1 = const i32 -1
+    %zi = const i32 0
+    %nl = const u8 10
+    %ls = global.addr @len
+    %lp = elem.addr %ls, %fd
+    %n0 = load %lp
+    %bs = global.addr @buf
+    %row = elem.addr %bs, %fd
+    %dst = elem.addr %row, %n0
+    %room = sub.wrap %k256, %n0
+    %r = call_extern @net_try_recv(%fd, %dst, %room)
+    %wb = eq %r, %m1
+    cond_br %wb, ^out, ^got
+^got:
+    %eof = eq %r, %zi
+    cond_br %eof, ^end, ^took
+^took:
+    %ru = zext.u32 %r
+    %n1 = add.wrap %n0, %ru
+    store %lp, %n1
+    br ^scan(%n0)
+^scan(%i: u32):
+    %more = lt %i, %n1
+    cond_br %more, ^byte, ^full
+^byte:
+    %bp = elem.addr %row, %i
+    %b = load %bp
+    %i1 = add.wrap %i, %one
+    %isnl = eq %b, %nl
+    cond_br %isnl, ^echo, ^scan(%i1)
+^echo:
+    %src = elem.addr %row, %z
+    %sent = call_extern @net_send(%fd, %src, %i1)
+    br ^end
+^full:
+    %isfull = eq %n1, %k256
+    cond_br %isfull, ^end, ^out
+^end:
+    call @end(%fd)
+    ret
+^out:
+    ret
+}
+
+; Shutdown: cancel every live task at once.
+fn @cancel_all() -> unit {
+^entry:
+    %z = const i32 0
+    %one = const i32 1
+    %max = const i32 MAXFD
+    br ^loop(%z)
+^loop(%fd: i32):
+    %more = lt %fd, %max
+    cond_br %more, ^chk, ^out
+^chk:
+    %os = global.addr @open
+    %op = elem.addr %os, %fd
+    %o = load %op
+    %nfd = add.wrap %fd, %one
+    cond_br %o, ^kill, ^loop(%nfd)
+^kill:
+    call @end(%fd)
+    br ^loop(%nfd)
+^out:
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %k1 = const u32 1
+    %k64 = const u32 64
+    %m1 = const i32 -1
+    %m2 = const i32 -2
+    %never = const u64 18446744073709551615
+    %tr = const bool true
+    %sp = global.addr @stop
+    %lp = global.addr @live
+    %qp = global.addr @qlen
+    %hp = global.addr @head
+    %rs = global.addr @ready
+    %r0 = elem.addr %rs, %z
+    br ^loop
+^loop:
+    %now = call_extern @clock_now_ms()
+    call @expire(%now)
+    %st = load %sp
+    cond_br %st, ^check, ^acc
+^acc:
+    call @accept(%now)
+    br ^check
+^check:
+    %st2 = load %sp
+    cond_br %st2, ^stopping, ^wait
+^stopping:
+    %l = load %lp
+    %idle = eq %l, %z
+    cond_br %idle, ^exit, ^wait
+^wait:
+    %q = load %qp
+    %noq = eq %q, %z
+    cond_br %noq, ^waitfor(%never), ^dl
+^dl:
+    %h = load %hp
+    %dls = global.addr @qdl
+    %dp = elem.addr %dls, %h
+    %d = load %dp
+    br ^waitfor(%d)
+^waitfor(%until: u64):
+    %n = call_extern @net_wait(%r0, %k64, %until)
+    ; Tie rule: deadlines expire before reads, so a line that completes at its deadline
+    ; instant is cancelled, not echoed.
+    %woke = call_extern @clock_now_ms()
+    call @expire(%woke)
+    br ^ev(%z)
+^ev(%i: u32):
+    %more = lt %i, %n
+    cond_br %more, ^one, ^loop
+^one:
+    %ep = elem.addr %rs, %i
+    %id = load %ep
+    %next = add.wrap %i, %one
+    %isshut = eq %id, %m2
+    cond_br %isshut, ^shutdown, ^notshut
+^notshut:
+    %isacc = eq %id, %m1
+    cond_br %isacc, ^ev(%next), ^task
+^task:
+    %os = global.addr @open
+    %op = elem.addr %os, %id
+    %o = load %op
+    cond_br %o, ^dopoll, ^ev(%next)
+^dopoll:
+    call @poll(%id)
+    br ^ev(%next)
+^shutdown:
+    store %sp, %tr
+    call @cancel_all()
+    br ^ev(%next)
+^exit:
+    %pkp = global.addr @peak
+    %pk = load %pkp
+    call_extern @net_emit(%m1, %k1, %pk)
+    ret
+}
