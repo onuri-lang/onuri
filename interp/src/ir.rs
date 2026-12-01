@@ -74,6 +74,9 @@ pub struct Attrs {
     /// `handler(kernel)`: launched by the GPU host over a grid of workgroups
     pub kernel: bool,
     pub bound: Option<u32>,
+    /// `cap(nonblocking)` (RFC-0003 decision 13): reaches no blocking extern. The frontend
+    /// puts it on the state machines it generates for `async fn`s.
+    pub nonblocking: bool,
 }
 
 impl Attrs {

@@ -177,6 +177,22 @@ fn wait_timeout(child: &mut std::process::Child, secs: u64) -> std::process::Exi
     }
 }
 
+const L2_ASYNC: &str = include_str!("../../litmus/server/l2-async.a.onu");
+
+fn l2_async(cap: u32, maxfd: u32, timeout: u64) -> Module {
+    let src = L2_ASYNC
+        .replace("MAXFD", &maxfd.to_string())
+        .replace("CAP", &cap.to_string())
+        .replace("TIMEOUT", &timeout.to_string());
+    compile_with(&src, Candidate::A).unwrap()
+}
+
+#[test]
+fn l2_async_lowers() {
+    let elf = lower(&l2_async(64, 64, 400)).unwrap();
+    assert_eq!(&elf[..4], b"\x7fELF");
+}
+
 #[test]
 fn l2_poll_lowers() {
     let elf = lower(&poll(64, 64, 400)).unwrap();
@@ -216,22 +232,33 @@ fn @main() -> unit {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn native_server_l2_poll_matches_interpreter() {
+    let sc = Scenario::l2(21, 15, 5);
+    native_l2(&poll(64, 64, sc.timeout_ms), sc, "poll");
+}
+
+/// The same for the source program with `async fn` / `await` (RFC-0003 a2).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_server_l2_async_matches_interpreter() {
+    let sc = Scenario::l2(21, 15, 5);
+    native_l2(&l2_async(64, 64, sc.timeout_ms), sc, "async");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn native_l2(m: &Module, sc: Scenario, name: &str) {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     const TOL: u64 = 60;
-    let sc = Scenario::l2(21, 15, 5);
-    let m = poll(64, 64, sc.timeout_ms);
-
-    let mut vm = Machine::new(&m, AsyncNetHost::new(sc.clone())).unwrap();
+    let mut vm = Machine::new(m, AsyncNetHost::new(sc.clone())).unwrap();
     vm.run_entry().unwrap();
     vm.host.check_criteria_1_to_4(0..=usize::MAX).unwrap();
     let interp: Vec<Vec<u8>> = vm.host.trace.iter().map(|t| t.sent.clone()).collect();
 
-    let path = std::env::temp_dir().join(format!("cg-x64-server-l2-{}", std::process::id()));
-    write_exe(&path, &lower(&m).unwrap());
+    let path = std::env::temp_dir().join(format!("cg-x64-server-l2-{name}-{}", std::process::id()));
+    write_exe(&path, &lower(m).unwrap());
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -351,7 +378,7 @@ fn native_server_l2_poll_matches_interpreter() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     let echoed = results.iter().filter(|r| !r.1.is_empty()).count();
     eprintln!(
-        "{} native connections match the interpreter ({echoed} echoed)",
+        "{name}: {} native connections match the interpreter ({echoed} echoed)",
         results.len()
     );
 }

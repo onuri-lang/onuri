@@ -1,0 +1,233 @@
+// Server L2 (RFC-0003 section 6), candidate A with async candidate a2.
+// One task per connection reads until the first `\n`, with a deadline TIMEOUT ms after accept,
+// echoes the line and closes. The handler `serve` has exactly one `await`. Its partial line is
+// in the pool slot of its task (`bufs[b]`), never in a local: an a2 task holds no borrow of its
+// own locals across `await`. `Conn` closes itself when it is dropped: when the handler returns,
+// times out, or is cancelled at its `await` by the shutdown.
+//
+// The executor (slot pool, generations, ready queue, bounded step, wakers, cancel) is ordinary
+// program code below. The frontend generates only the state machine of `serve` and its
+// operations `serve::start`, `serve::poll`, `serve::cancel` and `serve::state_bytes`.
+//
+// Not compilable as is: tests replace CAP (task slots), MAXFD (handle table and deadline ring)
+// and TIMEOUT (ms) first.
+//
+// Counters, through net_emit(-1, kind, n): 1 peak live tasks, 2 bytes per suspended task (its
+// state plus its buffer slot), 3 stale wakes, 4 tasks live at the end, 5 short sends (S4: the
+// result of `net_send` is used; emitted only if a send was short).
+
+#[cap(no_heap)] extern fn clock_now_ms() -> u64;
+#[cap(no_heap)] extern fn net_wait(ready: *i32, cap: u32, until: u64) -> u32;
+#[cap(no_heap)] extern fn net_accept() -> i32;
+#[cap(no_heap)] extern fn net_try_recv(c: i32, buf: *u8, cap: u32) -> i32;
+#[must_use] #[cap(no_heap)] extern fn net_send(c: i32, buf: *u8, len: u32) -> u32;
+#[cap(no_heap)] extern fn net_close(c: i32);
+#[cap(no_heap)] extern fn net_emit(c: i32, kind: u32, value: u32);
+
+#[drop(close)] resource struct Conn { fd: i32 }
+
+#[cap(no_heap)]
+fn close(c: Conn) { net_close(c.fd); }
+
+// --- The handler ---
+
+// One receive buffer per task slot.
+global var bufs: [[u8; 256]; CAP] = [[0u8; 256]; CAP];
+
+// `b` is this task's slot in `bufs`.
+#[cap(no_heap)] #[tasks(CAP)]
+async fn serve(c: Conn, b: u32, deadline: u64) {
+    var len = 0u32;
+    loop {
+        // The one `await`: bytes received, 0 at end of stream, -1 once the deadline has passed.
+        let n = await recv(c.fd, b, len, deadline);
+        if n <= 0 { return; }
+        var i = len;
+        len = len + (n as u32);
+        while i < len {
+            if bufs[b][i] == 10u8 {
+                let sent = unsafe { net_send(c.fd, addr_of(bufs[b][0]), i + 1) };
+                if sent != i + 1 { net_emit(-1, 5, 1); }
+                return;
+            }
+            i = i + 1;
+        }
+        if len == 256 { return; }
+    }
+}
+
+// --- Leaf future and reactor ---
+
+// Which task waits for each handle to become readable.
+global var waiter_slot: [u32; MAXFD] = [0u32; MAXFD];
+global var waiter_gen: [u32; MAXFD] = [0u32; MAXFD];
+
+// Leaf future: ready with -1 once the clock has reached `until` (the deadline is exclusive),
+// else with the byte count read into `bufs[b][len..]` (0 at end of stream). Otherwise `w` is
+// woken when `fd` becomes readable (or by the deadline timer), and the read is pending.
+#[cap(no_heap)]
+fn recv(w: Waker, fd: i32, b: u32, len: u32, until: u64) -> Option<i32> {
+    if clock_now_ms() >= until { return Some(-1); }
+    let r = unsafe { net_try_recv(fd, addr_of(bufs[b][len]), 256 - len) };
+    if r >= 0 { return Some(r); }
+    waiter_slot[fd as u32] = w.slot;
+    waiter_gen[fd as u32] = w.gen;
+    return None;
+}
+
+// Deadline timers, in a ring in start order. Every deadline is start + TIMEOUT, so the ring is
+// sorted. ponytail: one fixed timeout; a timer heap when deadlines differ.
+global var tq_slot: [u32; MAXFD] = [0u32; MAXFD];
+global var tq_gen: [u32; MAXFD] = [0u32; MAXFD];
+global var tq_at: [u64; MAXFD] = [0u64; MAXFD];
+global var tq_head: u32 = 0;
+global var tq_len: u32 = 0;
+
+// --- Executor ---
+
+global var task_gen: [u32; CAP] = [0u32; CAP];
+global var task_live: [bool; CAP] = [false; CAP];
+global var task_queued: [bool; CAP] = [false; CAP];
+global var ready_q: [u32; CAP] = [0u32; CAP];
+global var q_head: u32 = 0;
+global var q_len: u32 = 0;
+global var free_slots: [u32; CAP] = [0u32; CAP];
+global var n_free: u32 = 0;
+global var live: u32 = 0;
+global var peak: u32 = 0;
+global var stale: u32 = 0;
+
+// Queue the task `w` names. A waker whose generation is not the slot's current one belongs to
+// a task that has ended (and the slot may hold a new task): it does nothing (RFC-0003
+// decision 8). Gives whether it named a live task.
+#[cap(no_heap)]
+fn wake(w: Waker) -> bool {
+    if !task_live[w.slot] || task_gen[w.slot] != w.gen { return false; }
+    if !task_queued[w.slot] {
+        task_queued[w.slot] = true;
+        ready_q[(q_head + q_len) % CAP] = w.slot;
+        q_len = q_len + 1;
+    }
+    return true;
+}
+
+// Start `serve` for `c` in the most recently freed slot (the caller checked that one is free),
+// with its deadline timer, and queue its first poll.
+#[cap(no_heap)]
+fn spawn(c: Conn, deadline: u64) {
+    n_free = n_free - 1;
+    let s = free_slots[n_free];
+    // The waker of the slot's previous task, kept to fire once the slot is reused.
+    let old = Waker { slot: s, gen: task_gen[s] };
+    task_gen[s] = task_gen[s] + 1;
+    task_live[s] = true;
+    live = live + 1;
+    if live > peak { peak = live; }
+    serve::start(s, c, s, deadline);
+    let t = (tq_head + tq_len) % MAXFD;
+    tq_slot[t] = s;
+    tq_gen[t] = task_gen[s];
+    tq_at[t] = deadline;
+    tq_len = tq_len + 1;
+    wake(Waker { slot: s, gen: task_gen[s] });
+    // Stale waker check (L2 criterion 5): it must not reach the new task.
+    if old.gen > 0 && !wake(old) { stale = stale + 1; }
+}
+
+#[cap(no_heap)]
+fn finish(s: u32) {
+    task_live[s] = false;
+    free_slots[n_free] = s;
+    n_free = n_free + 1;
+    live = live - 1;
+}
+
+// One bounded executor step: poll at most `max` ready tasks (RFC-0003 decision 9). Gives the
+// number polled.
+#[cap(no_heap)]
+fn run_ready(max: u32) -> u32 {
+    var n = 0u32;
+    while n < max && q_len > 0 {
+        let s = ready_q[q_head];
+        q_head = (q_head + 1) % CAP;
+        q_len = q_len - 1;
+        task_queued[s] = false;
+        if task_live[s] {
+            if serve::poll(s, Waker { slot: s, gen: task_gen[s] }) { finish(s); }
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+// Shutdown: cancel every live task at its `await` (its `Conn` is dropped, so it closes).
+#[cap(no_heap)]
+fn cancel_all() {
+    var s = 0u32;
+    while s < CAP {
+        if task_live[s] {
+            serve::cancel(s);
+            finish(s);
+        }
+        s = s + 1;
+    }
+}
+
+// Wake the tasks whose deadline is not after `now`.
+#[cap(no_heap)]
+fn expire(now: u64) {
+    while tq_len > 0 && tq_at[tq_head] <= now {
+        wake(Waker { slot: tq_slot[tq_head], gen: tq_gen[tq_head] });
+        tq_head = (tq_head + 1) % MAXFD;
+        tq_len = tq_len - 1;
+    }
+}
+
+#[cap(no_heap)] #[entry]
+fn main() {
+    var s = 0u32;
+    while s < CAP {
+        free_slots[s] = CAP - 1 - s;
+        s = s + 1;
+    }
+    n_free = CAP;
+    var ready = [0i32; 64];
+    var stop = false;
+    loop {
+        let now = clock_now_ms();
+        expire(now);
+        run_ready(CAP);
+        // Accept only while a slot is free: a pending connection is never dropped.
+        while !stop && n_free > 0 && tq_len < MAXFD {
+            let fd = net_accept();
+            if fd == -1 { break; }
+            if fd == -2 {
+                stop = true;
+                break;
+            }
+            let c = Conn { fd: fd };
+            spawn(c, now + TIMEOUT);
+        }
+        run_ready(CAP);
+        if stop && live == 0 { break; }
+        var until = 18446744073709551615u64;
+        if tq_len > 0 { until = tq_at[tq_head]; }
+        let n = unsafe { net_wait(addr_of(ready[0]), 64, until) };
+        var i = 0u32;
+        while i < n {
+            let id = ready[i];
+            if id == -2 {
+                stop = true;
+                cancel_all();
+            }
+            if id >= 0 {
+                wake(Waker { slot: waiter_slot[id as u32], gen: waiter_gen[id as u32] });
+            }
+            i = i + 1;
+        }
+    }
+    net_emit(-1, 1, peak);
+    net_emit(-1, 2, serve::state_bytes() + 256);
+    net_emit(-1, 3, stale);
+    net_emit(-1, 4, live);
+}

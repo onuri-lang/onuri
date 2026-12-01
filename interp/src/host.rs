@@ -573,9 +573,10 @@ impl AsyncNetHost {
     /// min(accept + timeout, shutdown); no handle is left open; and the peak of open handles,
     /// measured by the host, is in `peak` (full scale: 9,000..=10,000).
     ///
-    /// Not the whole L2 gate. TODO(async frontend PR): criterion 5 (stale wakes: wakers are
-    /// program values the host cannot see), bytes per suspended task, 0 tasks live at the end
-    /// and OS threads used are reported by the program and must be checked there.
+    /// Not the whole L2 gate: criterion 5 (stale wakes: wakers are program values the host
+    /// cannot see), bytes per suspended task and 0 tasks live at the end are reported by the
+    /// program and checked in interp/tests/server_l2_async.rs. The interpreter runs one OS
+    /// thread by construction.
     pub fn check_criteria_1_to_4(
         &self,
         peak: std::ops::RangeInclusive<usize>,

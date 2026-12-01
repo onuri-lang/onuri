@@ -559,9 +559,17 @@ impl<'m> Cg<'m> {
         for g in &self.m.globals {
             let mut elems = Vec::new();
             flat(&g.ty, &mut elems);
+            let mut el = &g.ty;
+            while let Ty::Array(e, _) = el {
+                el = e;
+            }
+            let in_struct = matches!(el, Ty::Struct(..));
             let mut bytes = Vec::new();
             for e in elems {
+                // `0` also makes a `bool` field of a struct false, as in the interpreter.
+                let zero_bool = *e == Ty::Bool && g.init == Lit::Int(0) && in_struct;
                 let v = lit_bits(e, g.init)
+                    .or(zero_bool.then_some(0))
                     .filter(|_| scalar(e))
                     .ok_or_else(|| format!("global {}: bad initializer for {e:?}", g.name))?;
                 bytes.extend_from_slice(&v.to_le_bytes()[..size(e) as usize]);

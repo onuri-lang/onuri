@@ -33,7 +33,7 @@ block    := ^label "(" block_params ")" ":" inst* terminator
 
 ```
 extern fn @name(T, T) -> T          ; host-provided function; may carry cap(...)
-global @name: T = <literal>         ; one static cell; an array global starts with every element = literal
+global @name: T = <literal>         ; one static cell; an array global starts with every element = literal; a struct element sets every scalar field to the literal (`0` also makes `bool` fields false)
 ```
 
 ### Example
@@ -112,6 +112,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 | `cap(no_heap)` | fn, module | No `heap.*`; no calls to functions without `no_heap`; recursion only with `bound(N)` (E1–E3) |
 | `cap(gpu)` | fn | `no_heap` + no recursion, no `call_indirect`, no `trap` unwinding, only `global`/`shared`/`private` pointers (G1) |
 | `cap(ui_thread)` | fn | May be called only from functions with `ui_thread` (A7) |
+| `cap(nonblocking)` | fn | No blocking extern (`net_recv`, `net_wait`, `wfi`, `ui_next_event`) reachable through calls (RFC-0003 decision 13). The frontend puts it on the functions it generates for an `async fn` |
 | `bound(N)` | fn | At most N active frames of this function at once, for stack bounds |
 | `entry` | fn | Program entry point |
 | `handler(kind)` | fn | Registered with the host: `interrupt(n)`, `event(name)`, `kernel` |
