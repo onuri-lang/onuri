@@ -1383,7 +1383,7 @@ fn default_board_is_mps2_an385() {
     let c = Config::default();
     assert_eq!((c.code_base, c.code_size), (0, 4 << 20));
     assert_eq!((c.ram_base, c.ram_size), (0x2000_0000, 4 << 20));
-    assert!(!c.unaligned_trap && !c.div0_trap);
+    assert!(!c.unaligned_trap && !c.div0_trap && !c.vector_faults);
     // CCR reads its reset value: only STKALIGN.
     assert_eq!(machine(&[BKPT]).read_u32(0xE000_ED14), Ok(1 << 9));
 }
@@ -1498,4 +1498,111 @@ fn resume_after_breakpoint() {
     m.r[15] += 2;
     assert_eq!(m.run(10), Stop::Breakpoint { pc: at(3), imm: 0 });
     assert_eq!((m.r[0], m.r[1]), (1, 2));
+}
+
+/// Sets MPU region `n` (RBAR with VALID, then RASR) and MPU_CTRL.
+fn mpu(m: &mut Machine, n: u32, base: u32, rasr: u32, ctrl: u32) {
+    m.write_u32(0xE000_ED9C, base | 0x10 | n).unwrap();
+    m.write_u32(0xE000_EDA0, rasr).unwrap();
+    m.write_u32(0xE000_ED94, ctrl).unwrap();
+}
+
+#[test]
+fn mpu_regions() {
+    let ldr = [0x6802, BKPT]; // ldr r2, [r0]
+    let str_ = [0x6001, BKPT]; // str r1, [r0]
+    let run = |code: &[u16], rasr: u32, ctrl: u32, addr: u32| {
+        let mut m = machine(code);
+        // Region 1: the first 256 bytes of RAM.
+        mpu(&mut m, 1, 0x2000_0000, rasr, ctrl);
+        m.r[0] = addr;
+        m.run(10)
+    };
+    let fault = |addr| Stop::Fault {
+        pc: CODE,
+        fault: Fault::MemManage { addr },
+    };
+    let ok = |s: Stop| matches!(s, Stop::Breakpoint { .. });
+    const SIZE_256: u32 = 7 << 1 | 1;
+    // AP 0b000: no access; the default map (PRIVDEFENA) covers the rest.
+    assert_eq!(run(&ldr, SIZE_256, 5, 0x2000_0080), fault(0x2000_0080));
+    assert!(ok(run(&ldr, SIZE_256, 5, 0x2000_0100)));
+    // AP 0b110: read-only.
+    assert!(ok(run(&ldr, 6 << 24 | SIZE_256, 5, 0x2000_0010)));
+    assert_eq!(
+        run(&str_, 6 << 24 | SIZE_256, 5, 0x2000_0010),
+        fault(0x2000_0010)
+    );
+    // A disabled subregion (the second 32 bytes) falls through to the default map.
+    assert!(ok(run(&ldr, 1 << 9 | SIZE_256, 5, 0x2000_0020)));
+    assert_eq!(
+        run(&ldr, 1 << 9 | SIZE_256, 5, 0x2000_0040),
+        fault(0x2000_0040)
+    );
+    // MPU off, or a disabled region: no check.
+    assert!(ok(run(&ldr, SIZE_256, 4, 0x2000_0080)));
+    assert!(ok(run(&ldr, 7 << 1, 5, 0x2000_0080)));
+    // Without PRIVDEFENA, an address in no region faults, code included.
+    assert_eq!(run(&ldr, SIZE_256, 1, 0x2000_0100), fault(CODE));
+    // Registers read back; RBAR shows the selected region.
+    let mut m = machine(&[BKPT]);
+    mpu(&mut m, 1, 0x2000_0000, SIZE_256, 5);
+    assert_eq!(m.read_u32(0xE000_ED90), Ok(8 << 8));
+    assert_eq!(m.read_u32(0xE000_ED98), Ok(1));
+    assert_eq!(m.read_u32(0xE000_ED9C), Ok(0x2000_0001));
+    assert_eq!(m.read_u32(0xE000_EDA0), Ok(SIZE_256));
+    assert_eq!(m.read_u32(0xE000_ED94), Ok(5));
+}
+
+#[test]
+fn vectored_faults_enter_hardfault() {
+    let cfg = Config {
+        vector_faults: true,
+        ..Config::default()
+    };
+    // 0: ldr r2, [r0]; 1: udf #3; 2: push {r4, lr}; 3: handler: bkpt #1
+    let code = [0x6802, 0xDE03, 0xB510, 0xBE01];
+    let handler = Stop::Breakpoint { pc: at(3), imm: 1 };
+    let stacked_pc = |m: &mut Machine| m.read_u32(m.r[13] + 24).unwrap();
+    // A bus fault: the frame is stacked with the faulting PC.
+    let mut m = machine_with(cfg, &code, &[(3, 3)]);
+    m.r[0] = 0x4000_0000;
+    assert_eq!(m.run(10), handler);
+    assert_eq!((m.ipsr, m.r[13], m.r[14]), (3, SP - 32, 0xFFFF_FFF9));
+    assert_eq!(stacked_pc(&mut m), at(0));
+    // UDF too.
+    let mut m = machine_with(cfg, &code, &[(3, 3)]);
+    m.r[15] = at(1);
+    assert_eq!(m.run(10), handler);
+    assert_eq!(stacked_pc(&mut m), at(1));
+    // A stack overflow into a no-access guard: stacking fails as well, but
+    // the handler runs (the MPU is off in HardFault) with SP on the frame.
+    let guard = 11 << 1 | 1; // 4 KiB, no access: all of RAM below SP
+    let mut m = machine_with(cfg, &code, &[(3, 3)]);
+    mpu(&mut m, 0, 0x2000_0000, guard, 5);
+    m.r[15] = at(2);
+    assert_eq!(m.run(10), handler);
+    assert_eq!((m.ipsr, m.r[13]), (3, SP - 32));
+    assert_eq!(stacked_pc(&mut m), 0, "nothing was stacked");
+    // The same overflow on IRQ entry: SP moves once, HardFault preempts the IRQ.
+    let mut m = machine_with(cfg, &[0xE7FE, 0xBE02, 0xBE01], &[(3, 2), (16, 1)]);
+    mpu(&mut m, 0, 0x2000_0000, guard, 5);
+    m.enable_irq(0);
+    m.pend_irq(0);
+    assert_eq!(m.run(10), Stop::Breakpoint { pc: at(2), imm: 1 });
+    assert_eq!((m.ipsr, m.r[13]), (3, SP - 32));
+    // A fault in HardFault is lockup: the machine stops.
+    let mut m = machine_with(cfg, &[0xDE00, 0x6802], &[(3, 1)]);
+    m.r[0] = 0x4000_0000;
+    assert_eq!(
+        m.run(10),
+        Stop::Fault {
+            pc: at(1),
+            fault: Fault::Bus { addr: 0x4000_0000 }
+        }
+    );
+    // Without vector_faults the same faults stop the machine.
+    let mut m = machine(&code);
+    m.r[15] = at(1);
+    assert_eq!(m.run(10), Stop::Undefined { pc: at(1), imm: 3 });
 }

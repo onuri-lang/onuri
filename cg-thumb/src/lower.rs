@@ -18,8 +18,41 @@
 //!
 //! Image layout (`elf::FLASH_BASE` = 0): vector table with 32 IRQs, then
 //! the initial RAM image (runtime state and globals, copied to
-//! [`RAM_BASE`] by the reset handler), then the runtime routines, then the
-//! functions. The stack starts at `elf::INITIAL_SP`.
+//! [`DATA_BASE`] by the reset handler), then the runtime routines, then the
+//! functions.
+//!
+//! RAM layout (the first 64 KiB of SRAM, which `lm3s6965evb` also has):
+//!
+//! ```text
+//! 0x2000_0000 RAM_BASE     stack limit; the stack grows down towards it
+//! 0x2000_7000 DATA_BASE    initial SP (elf::INITIAL_SP); runtime state, globals, input words
+//! 0x2000_F000 GPIO_SHADOW  trace-mode GPIO window (4 KiB)
+//! ```
+//!
+//! Stack overflow. The stack sits at the bottom of RAM (a "flipped"
+//! stack), so it can only overflow downwards, out of RAM, never into the
+//! globals. The reset handler makes MPU region 0 a no-access guard over the
+//! 256 MiB below RAM (0x1000_0000..[`RAM_BASE`]; on `mps2-an385` that range
+//! is "RESERVED" and would otherwise ignore writes and read as zero), with
+//! the default map elsewhere (PRIVDEFENA) and the MPU off in HardFault
+//! (HFNMIENA clear). The first stack access past [`RAM_BASE`] is then a
+//! MemManage fault, escalated to HardFault; stacking its exception frame
+//! fails too (the frame lies below RAM), but the core still enters the
+//! handler, with SP below [`RAM_BASE`]. The fault handler checks SP first
+//! and, without touching the stack, prints `stack overflow` and exits with
+//! the trap status. This costs no instruction outside the reset and fault
+//! handlers: function prologues are unchanged. No frame is larger than the
+//! stack (checked per function, see below) and the guard is far larger
+//! than the stack, so no access from an overflowing frame skips the guard.
+//!
+//! Stack bound. Each function's whole frame (pushed r4/LR, outgoing
+//! arguments, value slots, scratch, saved PRIMASK words and `stack.alloc`
+//! objects) must fit the [`STACK_BYTES`] stack, or lowering fails. The
+//! depth of a call chain is the capability checker's job: under `no_heap`
+//! it computes a stack bound and rejects unbounded recursion (E3). Other
+//! code may recurse without a static bound; on this target that is caught
+//! at run time by the guard above, as a deterministic `stack overflow`
+//! instead of silent corruption.
 //!
 //! Host mapping (spec/ir-v0.md section 7, `host.embedded`):
 //! - `@timer_start(period_ms, irq)` programs SysTick. SysTick runs only
@@ -47,10 +80,9 @@
 //! Not supported (rejected with a `codegen` diagnostic): f32/f64 (no FPU on
 //! Cortex-M3), `heap.*` (embedded is `no_heap`), GPU instructions, atomics
 //! wider or narrower than 32 bits for `atomic.rmw`, volatile accesses
-//! wider than 32 bits, `copy.bytes` of mixed-size scalars (a struct or enum
-//! value) with a count that is not a constant, and a function whose frame
-//! is larger than the stack. Recursion deeper than the stack is not
-//! detected: it runs into the globals and then faults.
+//! other than to 8 to 32-bit integers (bool included), `copy.bytes` of
+//! mixed-size scalars (a struct or enum value) with a count that is not a
+//! constant, and a function whose frame is larger than the stack.
 
 use std::collections::HashMap;
 
@@ -60,20 +92,24 @@ use onuri_interp::ir::{BinOp, CmpOp, Func, Lit, Module, Op, Overflow, Space, Ter
 use crate::elf::{self, INITIAL_SP, Vectors};
 use crate::{Addr, Asm, Cond, DpOp, Inst, Label, MemOp, Operand, Reg, ShiftOp};
 
-/// Start of RAM: runtime state, then globals.
+/// Start of RAM, and the stack limit (see the module docs).
 pub const RAM_BASE: u32 = 0x2000_0000;
+/// The stack: the bottom 28 KiB of RAM, from [`DATA_BASE`] down to [`RAM_BASE`].
+pub const STACK_BYTES: u32 = 0x7000;
+/// Runtime state, then globals and input words, right above the stack.
+pub const DATA_BASE: u32 = RAM_BASE + STACK_BYTES;
 /// CMSDK UART0 on `mps2-an385`.
 pub const UART0: u32 = 0x4000_4000;
 /// RAM that stands in for the interpreter's GPIO-like window in trace mode
 /// (one word per word address; QEMU's `mps2-an385` GPIOs are not modelled).
-pub const GPIO_SHADOW: u32 = RAM_BASE + MAX_GLOBALS;
+pub const GPIO_SHADOW: u32 = DATA_BASE + MAX_GLOBALS;
 /// The interpreter's GPIO-like device window (4 KiB) and UART data register.
 pub const SIM_GPIO: u32 = 0x4002_0000;
 pub const SIM_UART_DR: u32 = 0x4001_1004;
 /// IRQ vectors in the table (`mps2-an385` has 32 external interrupts).
 pub const IRQS: u32 = 32;
 
-/// Runtime state at [`RAM_BASE`]: tick count, timer on, timer IRQ, UART IRQ, UART on,
+/// Runtime state at [`DATA_BASE`]: tick count, timer on, timer IRQ, UART IRQ, UART on,
 /// bytes received, and whether a receive interrupt came since the previous `@wfi`.
 const TICKS: i32 = 0;
 const TIMER_ON: i32 = 4;
@@ -83,11 +119,23 @@ const UART_ON: i32 = 16;
 const RX_COUNT: i32 = 20;
 const RX_SEEN: i32 = 24;
 const STATE_SIZE: u32 = 32;
-/// Globals, the trace-mode GPIO shadow (4 KiB) and the stack share the
-/// first 64 KiB of SRAM: globals get 32 KiB, the stack 28 KiB.
+/// The stack (28 KiB), globals (32 KiB) and the trace-mode GPIO shadow
+/// (4 KiB) share the first 64 KiB of SRAM.
 const MAX_GLOBALS: u32 = 0x8000;
-/// The stack: from [`INITIAL_SP`] down to the GPIO shadow.
-const STACK_BYTES: u32 = INITIAL_SP - (GPIO_SHADOW + 0x1000);
+const _: () = assert!(INITIAL_SP == DATA_BASE && GPIO_SHADOW + 0x1000 == RAM_BASE + 0x1_0000);
+
+/// MPU registers (ARMv7-M PMSAv7): CTRL, then RNR, RBAR, RASR.
+const MPU_CTRL: u32 = 0xE000_ED94;
+/// Stack guard, MPU region 0: base 0x1000_0000 (RBAR.VALID, REGION 0) and
+/// RASR = XN, AP 0b000 (no access), SIZE 27 (256 MiB), ENABLE. RASR is
+/// RBAR + [`GUARD_RASR_DELTA`] so the reset handler builds it in one add.
+const GUARD_RBAR: u32 = 0x1000_0000 | 1 << 4;
+const GUARD_RASR: u32 = 1 << 28 | 27 << 1 | 1;
+const GUARD_RASR_DELTA: u32 = GUARD_RASR - GUARD_RBAR;
+const _: () = assert!(GUARD_RBAR & !0x1F == RAM_BASE - (1 << 28));
+/// MPU_CTRL: ENABLE, PRIVDEFENA (default map behind the regions), HFNMIENA
+/// clear (HardFault runs with the MPU off).
+const MPU_ON: u32 = 1 | 1 << 2;
 
 const SYST_CSR: u32 = 0xE000_E010;
 const SYST_RVR: u32 = 0xE000_E014;
@@ -141,9 +189,9 @@ pub struct Image {
     /// End address (exclusive, literal pools included) of every function.
     pub ends: Vec<(String, u32)>,
     /// Bytes of static RAM: the RAM image the reset handler copies to
-    /// [`RAM_BASE`] (runtime state, globals, input words; zero-initialized
+    /// [`DATA_BASE`] (runtime state, globals, input words; zero-initialized
     /// globals are in it too, so there is no separate `.bss`). Trace mode
-    /// also uses [`GPIO_SHADOW`]. The stack comes on top.
+    /// also uses [`GPIO_SHADOW`]. The stack comes on top (below [`DATA_BASE`]).
     pub ram_bytes: u32,
 }
 
@@ -298,8 +346,26 @@ fn const_of(f: &Func, v: &str) -> Option<i128> {
         })
 }
 
-/// Size of every scalar in `t`, when they are all the same (what `copy.bytes` counts).
-fn leaf_size(t: &Ty) -> Option<u32> {
+/// Types `volatile.load` and `volatile.store` lower for: 8 to 32-bit
+/// integers. Not bool: the interpreter has no volatile bool either, and a
+/// device byte other than 0 or 1 would break the 0/1 invariant.
+pub fn volatile_supported(t: &Ty) -> bool {
+    matches!(t, Ty::Int { .. }) && size(t) <= 4
+}
+
+/// Types `atomic.load` and `atomic.store` lower for: up to 32-bit integers, bool and pointers.
+pub fn atomic_supported(t: &Ty) -> bool {
+    matches!(t, Ty::Int { .. } | Ty::Bool | Ty::Ptr { .. }) && size(t) <= 4
+}
+
+/// Types `atomic.rmw add` lowers for: 32-bit integers.
+pub fn atomic_rmw_supported(t: &Ty) -> bool {
+    matches!(t, Ty::Int { bits: 32, .. })
+}
+
+/// Size of every scalar in `t`, when they are all the same (what `copy.bytes`
+/// counts). `None` is a mixed-size element, which needs a constant count.
+pub fn leaf_size(t: &Ty) -> Option<u32> {
     match t {
         Ty::Array(e, _) => leaf_size(e),
         Ty::Struct(_, fs) => {
@@ -728,12 +794,22 @@ impl<'m> E<'m> {
         self.i(Inst::Bkpt(0xAB));
         self.a.b(Cond::Al, exit);
 
-        // Every fault ends here. A trap is UDF (escalated to HardFault): the
-        // stacked PC (MSP + 24; only the main stack is used) points at a
-        // 0xDExx halfword. Anything else is a crash, reported as such.
+        // Every fault ends here. SP below RAM is a stack overflow (the MPU
+        // guard faulted, see the module docs): the exception frame could not
+        // be stacked, so report it without touching the stack. Otherwise a
+        // trap is UDF (escalated to HardFault): the stacked PC (MSP + 24;
+        // only the main stack is used) points at a 0xDExx halfword.
+        // Anything else is a crash, reported as such.
         self.a.bind(fault);
-        let crash = self.a.label();
+        let (crash, overflow) = (self.a.label(), self.a.label());
         self.i(Inst::Cpsid);
+        self.movr(R0, SP);
+        self.mov(R1, RAM_BASE);
+        self.i(Inst::Cmp {
+            rn: R0,
+            op2: Rg(R1),
+        });
+        self.a.b(Cond::Lo, overflow);
         self.i(mem(MemOp::Ldr, R0, SP, 24));
         self.i(mem(MemOp::Ldrh, R0, R0, 0));
         self.mov(R1, 8);
@@ -756,6 +832,10 @@ impl<'m> E<'m> {
         self.puts("crash\n");
         self.mov(R1, EXIT_TRAP);
         self.a.b(Cond::Al, exit);
+        self.a.bind(overflow);
+        self.puts("stack overflow\n");
+        self.mov(R1, EXIT_TRAP);
+        self.a.b(Cond::Al, exit);
         self.a.pool();
 
         self.a.bind(halt);
@@ -772,7 +852,7 @@ impl<'m> E<'m> {
         self.mov(R1, 0);
         self.i(mem(MemOp::Str, R1, R0, 0));
         self.clear_systick_pending();
-        self.mov(R0, RAM_BASE);
+        self.mov(R0, DATA_BASE);
         self.i(mem(MemOp::Ldr, R1, R0, TICKS));
         self.i(dp(DpOp::Add, R1, R1, Imm(1), false));
         self.i(mem(MemOp::Str, R1, R0, TICKS));
@@ -788,7 +868,7 @@ impl<'m> E<'m> {
         self.mov(R3, UART0);
         self.mov(R2, 2);
         self.i(mem(MemOp::Str, R2, R3, 0xC));
-        self.mov(R0, RAM_BASE);
+        self.mov(R0, DATA_BASE);
         self.i(mem(MemOp::Ldr, R1, R0, RX_COUNT));
         self.i(dp(DpOp::Add, R1, R1, Imm(1), false));
         self.i(mem(MemOp::Str, R1, R0, RX_COUNT));
@@ -812,7 +892,7 @@ impl<'m> E<'m> {
         self.i(dp(DpOp::Sub, R0, R0, Imm(1), false));
         self.mov(R2, SYST_RVR);
         self.i(mem(MemOp::Str, R0, R2, 0));
-        self.mov(R2, RAM_BASE);
+        self.mov(R2, DATA_BASE);
         self.i(mem(MemOp::Str, R1, R2, TIMER_IRQ));
         self.mov(R3, 1);
         self.i(mem(MemOp::Str, R3, R2, TIMER_ON));
@@ -824,7 +904,7 @@ impl<'m> E<'m> {
         let l = self.rt.wfi;
         self.a.bind(l);
         let (timer, lp, done) = (self.a.label(), self.a.label(), self.a.label());
-        self.mov(R0, RAM_BASE);
+        self.mov(R0, DATA_BASE);
         self.i(mem(MemOp::Ldr, R1, R0, UART_ON));
         self.i(Inst::Cmp {
             rn: R1,
@@ -898,7 +978,7 @@ impl<'m> E<'m> {
         // uart_start(r0 irq)
         let l = self.rt.uart_start;
         self.a.bind(l);
-        self.mov(R1, RAM_BASE);
+        self.mov(R1, DATA_BASE);
         self.i(mem(MemOp::Str, R0, R1, UART_IRQ));
         self.mov(R2, 1);
         self.i(mem(MemOp::Str, R2, R1, UART_ON));
@@ -1221,7 +1301,17 @@ impl<'m> E<'m> {
     fn emit_reset(&mut self, entry: &Func, data_len: u32, data_at: u32) -> R<()> {
         let reset = self.rt.reset;
         self.a.bind(reset);
-        self.mov(R0, RAM_BASE);
+        // The stack guard (module docs): region 0 below RAM, then the MPU on.
+        self.mov(R0, MPU_CTRL);
+        self.mov(R1, GUARD_RBAR);
+        self.i(mem(MemOp::Str, R1, R0, 8)); // RBAR (selects region 0)
+        self.i(dp(DpOp::Add, R1, R1, Operand::Imm(GUARD_RASR_DELTA), true));
+        self.i(mem(MemOp::Str, R1, R0, 12)); // RASR
+        self.mov(R1, MPU_ON);
+        self.i(mem(MemOp::Str, R1, R0, 0)); // CTRL
+        self.i(Inst::Dsb);
+        self.i(Inst::Isb);
+        self.mov(R0, DATA_BASE);
         self.mov(R1, data_at);
         self.mov(R2, data_len);
         let copy = self.rt.copy;
@@ -1666,7 +1756,7 @@ impl<'m> E<'m> {
             Op::AtomicAdd { ptr, val, .. } => {
                 let pt = self.ld(fx, ptr, R0)?;
                 let t = self.atomic_ty(fx, &pt)?;
-                if !matches!(t, Ty::Int { bits: 32, .. }) {
+                if !atomic_rmw_supported(&t) {
                     return Err(fx.err(format!(
                         "atomic.rmw add on {t:?} is not supported yet (32-bit integers only)"
                     )));
@@ -1809,7 +1899,7 @@ impl<'m> E<'m> {
 
     fn volatile_ty(&self, fx: &F, pt: &Ty) -> R<Ty> {
         match pointee(pt) {
-            Some(t @ (Ty::Int { .. } | Ty::Bool)) if size(t) <= 4 => Ok(t.clone()),
+            Some(t) if volatile_supported(t) => Ok(t.clone()),
             t => Err(fx.err(format!(
                 "volatile access to {t:?} is not supported (8 to 32-bit integers only)"
             ))),
@@ -1818,7 +1908,7 @@ impl<'m> E<'m> {
 
     fn atomic_ty(&self, fx: &F, pt: &Ty) -> R<Ty> {
         match pointee(pt) {
-            Some(t @ (Ty::Int { .. } | Ty::Bool | Ty::Ptr { .. })) if size(t) <= 4 => Ok(t.clone()),
+            Some(t) if atomic_supported(t) => Ok(t.clone()),
             t => Err(fx.err(format!(
                 "atomic access to {t:?} is not supported (up to 32 bits)"
             ))),
@@ -2334,6 +2424,18 @@ fn frame<'m>(m: &'m Module, f: &'m Func, a: &mut Asm) -> R<F<'m>> {
                 })?;
         }
     }
+    // The whole frame, value slots and the pushed r4/LR included, whether or
+    // not the function has a `stack.alloc`.
+    let frame = at.next_multiple_of(8);
+    if frame + 8 > STACK_BYTES {
+        return Err(err(
+            f.line,
+            format!(
+                "a stack frame of {} bytes (with the 8-byte push) does not fit the stack ({STACK_BYTES} bytes)",
+                frame + 8
+            ),
+        ));
+    }
     let mut blocks = HashMap::new();
     for b in &f.blocks {
         if blocks.insert(b.label.as_str(), a.label()).is_some() {
@@ -2348,7 +2450,7 @@ fn frame<'m>(m: &'m Module, f: &'m Func, a: &mut Asm) -> R<F<'m>> {
         slots,
         blocks,
         allocs,
-        frame: at.next_multiple_of(8),
+        frame,
         tmp,
         crit,
         depth,
@@ -2394,7 +2496,7 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         init.resize((at + size(&g.ty)) as usize, 0);
         fill(&mut init, at, &g.ty, &g.init)
             .map_err(|e| cg(0, "", format!("global `{}`: {e}", g.name)))?;
-        globals.insert(g.name.as_str(), RAM_BASE + at);
+        globals.insert(g.name.as_str(), DATA_BASE + at);
     }
     if init.len() as u32 > MAX_GLOBALS {
         return Err(cg(
@@ -2407,7 +2509,7 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         ));
     }
     init.resize(init.len().next_multiple_of(4), 0);
-    let input_at = RAM_BASE + init.len() as u32;
+    let input_at = DATA_BASE + init.len() as u32;
     init.extend(o.input.iter().flat_map(|w| w.to_le_bytes()));
     if init.len() as u32 > MAX_GLOBALS {
         return Err(cg(0, "", "globals and input do not fit in RAM"));
