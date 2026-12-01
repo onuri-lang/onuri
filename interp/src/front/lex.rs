@@ -13,6 +13,8 @@ pub enum Tok {
     /// `b"…"` with `\r \n \t \\ \" \xNN` escapes
     Bytes(Vec<u8>),
     Punct(&'static str),
+    /// `'outer`: a loop label (RFC-0009)
+    Label(String),
     Eof,
 }
 
@@ -22,11 +24,12 @@ pub struct Token {
     pub line: usize,
 }
 
-// Longest first, so `+%` wins over `+`.
+// Longest first, so `+%` wins over `+` and `+%=` over `+%`.
 const PUNCTS: &[&str] = &[
-    "#![", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+%", "-%", "*%", "::", "#[", "<<",
-    ">>", "..", "+", "-", "*", "/", "%", "=", "<", ">", "!", "&", "|", "^", "(", ")", "{", "}",
-    "[", "]", ",", ";", ":", ".",
+    "+%=", "-%=", "*%=", "<<=", ">>=", "..=", "#![", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+    "^=", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+%", "-%", "*%", "::", "#[", "<<", ">>",
+    "..", "+", "-", "*", "/", "%", "=", "<", ">", "!", "&", "|", "^", "(", ")", "{", "}", "[", "]",
+    ",", ";", ":", ".",
 ];
 
 /// Cut a `// comment`, but not a `//` inside a byte string.
@@ -105,6 +108,19 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                 }
                 out.push(Token {
                     tok: Tok::Bytes(bytes),
+                    line,
+                });
+            } else if c == '\'' {
+                let start = p + 1;
+                p = start;
+                while p < b.len() && ((b[p] as char).is_ascii_alphanumeric() || b[p] == b'_') {
+                    p += 1;
+                }
+                if p == start {
+                    return Err(Diag::new("parse", line, "expected a label name after `'`"));
+                }
+                out.push(Token {
+                    tok: Tok::Label(text[start..p].to_string()),
                     line,
                 });
             } else if c.is_ascii_alphabetic() || c == '_' {

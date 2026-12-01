@@ -35,6 +35,18 @@ struct ResInfo {
 }
 
 thread_local! {
+    // Test-only (RFC-0009 4.4 soundness check): emit every `bounds.check` that `for` would elide.
+    static FORCE_BOUNDS_CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: when on, lowering on this thread keeps the `bounds.check`s that `for` loops
+/// elide (RFC-0009 4.4), so elided and checked runs can be compared.
+#[doc(hidden)]
+pub fn force_bounds_checks(on: bool) {
+    FORCE_BOUNDS_CHECKS.with(|f| f.set(on));
+}
+
+thread_local! {
     // Lowering for candidate A (plain structs, enums and `match` are candidate A only).
     static CAND_A: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -506,8 +518,14 @@ struct Fx<'a> {
     owner_names: HashMap<String, String>,
     /// The current point is unreachable (after return/break/continue).
     diverged: bool,
-    /// (continue target, break target, critical depth at loop entry, scope depth at loop entry)
-    loops: Vec<(String, String, usize, usize)>,
+    /// (continue target, break target, critical depth at loop entry, scope depth at loop entry,
+    /// label)
+    loops: Vec<(String, String, usize, usize, Option<String>)>,
+    /// The label of the loop statement about to be lowered (`'l: while …`).
+    pending_label: Option<String>,
+    /// (index value, array or view binding) pairs a `for i in a..xs.len()` proved in bounds, so
+    /// `xs[i]` needs no `bounds.check` (RFC-0009 4.4).
+    elide: HashSet<(String, String)>,
     /// Per open loop: resources open at loop entry and the moved set at loop entry.
     loop_moves: Vec<(
         std::collections::HashSet<String>,
@@ -2062,7 +2080,7 @@ impl Fx<'_> {
         let block = |b: &[Stmt]| b.iter().map(|s| self.acc_stmt(s, name)).max().unwrap_or(0);
         match s {
             Stmt::Let { init, .. } => self.acc_moved(init, name),
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
                 let t = if self.arg_root(target) == Some(name) {
                     2
                 } else {
@@ -2075,9 +2093,16 @@ impl Fx<'_> {
                 self.acc_expr(cond, name).max(block(then)).max(block(els))
             }
             Stmt::While { cond, body } => self.acc_expr(cond, name).max(block(body)),
+            Stmt::For {
+                iter, end, body, ..
+            } => {
+                let e = end.as_ref().map_or(0, |(e, _)| self.acc_expr(e, name));
+                self.acc_expr(iter, name).max(e).max(block(body))
+            }
+            Stmt::Labeled(_, s) => self.acc_stmt(s, name),
             Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => block(b),
             Stmt::Return(Some(e), _) => self.acc_moved(e, name),
-            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Shared { .. } => 0,
+            Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => 0,
             Stmt::Match { scrut, arms, .. } => arms
                 .iter()
                 .map(|(_, b)| block(b))
@@ -2308,7 +2333,9 @@ impl Fx<'_> {
             ExprKind::Index(base, idx) if self.is_slice(base) => {
                 let (sp, et, len, m) = self.view(base)?;
                 let (i, _) = self.typed(idx, &u32t())?;
-                self.emit_void(Op::BoundsCheck(i.clone(), len), line);
+                if !self.elided(base, idx) {
+                    self.emit_void(Op::BoundsCheck(i.clone(), len), line);
+                }
                 Ok((self.emit(Op::ElemAddr(sp, i), line), et, m))
             }
             ExprKind::Index(base, idx) => {
@@ -2324,11 +2351,32 @@ impl Fx<'_> {
                 let i = self.typed(idx, &u32t);
                 self.global_elem = outer;
                 let (i, _) = i?;
-                let len = self.konst(u32t, n as i128, line);
-                self.emit_void(Op::BoundsCheck(i.clone(), len), line);
+                if !self.elided(base, idx) {
+                    let len = self.konst(u32t, n as i128, line);
+                    self.emit_void(Op::BoundsCheck(i.clone(), len), line);
+                }
                 Ok((self.emit(Op::ElemAddr(bp, i), line), *elem, m))
             }
             _ => Err(err(line, "expected a place (a name or `a[i]`)")),
+        }
+    }
+
+    /// `xs[i]` inside `for i in a..xs.len()`, with `i` and `xs` still those bindings (RFC-0009 4.4).
+    fn elided(&self, base: &Expr, idx: &Expr) -> bool {
+        let (ExprKind::Var(b), ExprKind::Var(i)) = (&base.kind, &idx.kind) else {
+            return false;
+        };
+        let (Some(Binding::Value(iv, _)), Some(key)) = (self.lookup(i), self.len_key(b)) else {
+            return false;
+        };
+        !FORCE_BOUNDS_CHECKS.with(|f| f.get()) && self.elide.contains(&(iv, key))
+    }
+
+    /// Identity of a local array or view binding whose length cannot change while it is bound.
+    fn len_key(&self, n: &str) -> Option<String> {
+        match self.lookup(n)? {
+            Binding::Slice(p, ..) | Binding::Slot(p, Ty::Array(..), _) => Some(p),
+            _ => None,
         }
     }
 
@@ -3025,9 +3073,13 @@ impl Fx<'_> {
         let r = self.block(body);
         self.loop_moves.pop();
         r?;
-        if let Some(o) = outer
-            .iter()
-            .find(|o| self.moved.contains(*o) && !before.contains(*o))
+        // A body that ends diverged leaves only through `break`/`continue`/`return`, and each
+        // `break`/`continue` already checked the loop it leaves (so `break 'outer` may follow a
+        // move of something declared between the loops).
+        if !self.diverged
+            && let Some(o) = outer
+                .iter()
+                .find(|o| self.moved.contains(*o) && !before.contains(*o))
         {
             return Err(err(
                 line,
@@ -3036,6 +3088,252 @@ impl Fx<'_> {
         }
         self.moved = before;
         self.diverged = false;
+        Ok(())
+    }
+
+    /// RFC-0009 `for`: a counted loop over an integer range or a view, evaluated once. View
+    /// elements are read without `bounds.check` (the counter stays below the length), and so is
+    /// `xs[i]` in `for i in a..xs.len()`. `a..=b` tests for the last value before it increments,
+    /// so it never overflows at the type's upper limit.
+    fn lower_for(
+        &mut self,
+        var: &str,
+        iter: &Expr,
+        end: Option<&(Expr, bool)>,
+        body: &[Stmt],
+        line: usize,
+    ) -> R<()> {
+        let label = self.pending_label.take();
+        let force = FORCE_BOUNDS_CHECKS.with(|f| f.get());
+        // (counter type, start, end, inclusive, the view (first element, element type, mutable))
+        let (t, lo, hi, incl, view, elide) = match end {
+            Some((e, incl)) => {
+                let (lo, hi, t) = if untyped(iter) && !untyped(e) {
+                    let (hi, t) = self.value(e, None)?;
+                    (self.typed(iter, &t)?.0, hi, t)
+                } else {
+                    let (lo, t) = self.value(iter, None)?;
+                    (lo, self.typed(e, &t)?.0, t)
+                };
+                if !matches!(t, Ty::Int { .. }) {
+                    return Err(err(line, format!("a range needs integers, found {t:?}")));
+                }
+                // `a..xs.len()` over a local array or view: `xs[i]` is in bounds (form 2).
+                let elide = match &e.kind {
+                    ExprKind::Method(r, m, args) if m == "len" && args.is_empty() && !incl => {
+                        match &r.kind {
+                            ExprKind::Var(n) => self.len_key(n),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                (t, lo, hi, *incl, None, elide)
+            }
+            None => {
+                let (inner, form) = match &iter.kind {
+                    ExprKind::Inout(x) => (x.as_ref(), Some(false)),
+                    ExprKind::MutBorrow(x) => (x.as_ref(), Some(true)),
+                    _ if self.is_slice(iter) => (iter, None),
+                    _ => {
+                        return Err(err(
+                            line,
+                            "not_iterable: `for` iterates a range (`a..b`, `a..=b`) or a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name); use `while` for anything else",
+                        ));
+                    }
+                };
+                if self.cand != Candidate::A {
+                    return Err(err(
+                        line,
+                        "`for` over a view needs candidate A (references); iterate `0..n` instead",
+                    ));
+                }
+                let (p, et, len, vm) = self.view(inner)?;
+                let m = form.unwrap_or(vm);
+                if m && !vm {
+                    return Err(err(
+                        line,
+                        "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
+                    ));
+                }
+                if m && self.kernel {
+                    return Err(err(
+                        line,
+                        "`for` over a `&mut` view is not allowed in a kernel yet (kernel aliasing rule, RFC-0009 4.5)",
+                    ));
+                }
+                // The loop holds its borrow for the whole loop (RFC-0009 4.3).
+                if let Some(r) = self.arg_root(inner) {
+                    let mut roots = vec![r.to_string()];
+                    roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
+                    for r in &roots {
+                        let a = body.iter().map(|s| self.acc_stmt(s, r)).max().unwrap_or(0);
+                        if (m && a > 0) || a > 1 {
+                            return Err(err(
+                                line,
+                                format!(
+                                    "`{r}` is borrowed{} by this `for` loop for the whole loop, so the body may not {} it; iterate `0..n` by index instead",
+                                    if m { " with `&mut`" } else { "" },
+                                    if m { "use" } else { "change" }
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let zero = self.konst(u32t(), 0, line);
+                (u32t(), zero, len, false, Some((p, et, m)), None)
+            }
+        };
+        let ctr = self.slot(t.clone(), line);
+        self.emit_void(Op::Store(ctr.clone(), lo.clone()), line);
+        let go = if incl {
+            let g = self.slot(Ty::Bool, line);
+            let c = self.emit(Op::Cmp(CmpOp::Le, lo, hi.clone()), line);
+            self.emit_void(Op::Store(g.clone(), c), line);
+            Some(g)
+        } else {
+            None
+        };
+        let (head, bodyl, exit) = (self.new_label(), self.new_label(), self.new_label());
+        self.finish(Term::Br(head.clone(), vec![]), line, head.clone());
+        let more = match &go {
+            Some(g) => self.emit(Op::Load(g.clone()), line),
+            None => {
+                let iv = self.emit(Op::Load(ctr.clone()), line);
+                self.emit(Op::Cmp(CmpOp::Lt, iv, hi.clone()), line)
+            }
+        };
+        self.finish(
+            Term::CondBr(more, (bodyl.clone(), vec![]), (exit.clone(), vec![])),
+            line,
+            bodyl,
+        );
+        // Step first, so `continue` can go straight to the head. The wrapped value after the
+        // last `a..=b` step is never used: `go` is false by then.
+        let iv = self.emit(Op::Load(ctr.clone()), line);
+        let one = self.konst(t.clone(), 1, line);
+        let next = self.emit(
+            Op::Bin(BinOp::Add, Some(Overflow::Wrap), iv.clone(), one),
+            line,
+        );
+        self.emit_void(Op::Store(ctr, next), line);
+        if let Some(g) = &go {
+            let more = self.emit(Op::Cmp(CmpOp::Ne, iv.clone(), hi.clone()), line);
+            self.emit_void(Op::Store(g.clone(), more), line);
+        }
+        self.loops.push((
+            head.clone(),
+            exit.clone(),
+            self.critical_depth,
+            self.scope_res.len(),
+            label,
+        ));
+        self.push_scope();
+        let b = match view {
+            Some((p, et, m)) => {
+                if force {
+                    self.emit_void(Op::BoundsCheck(iv.clone(), hi), line);
+                }
+                let ep = self.emit(Op::ElemAddr(p, iv), line);
+                // Scalars by copy; structs and resources as a borrowed `&T` / `&mut T` place.
+                self.bind_ref_ptr(ep, et, m, line)
+            }
+            None => {
+                if let Some(key) = elide {
+                    self.elide.insert((iv.clone(), key));
+                }
+                Binding::Value(iv, t)
+            }
+        };
+        let is_ref = !matches!(b, Binding::Value(..));
+        if var != "_" {
+            self.bind(var, b);
+            if is_ref {
+                // An element reference, live for one iteration only.
+                self.ref_params.insert(var.to_string());
+                self.scoped_refs.last_mut().unwrap().push(var.to_string());
+            }
+        }
+        let r = self.loop_body(body, line);
+        self.pop_scope();
+        self.loops.pop();
+        r?;
+        self.finish(Term::Br(head, vec![]), line, exit);
+        Ok(())
+    }
+
+    /// `place op= value` (RFC-0009 C2): the place is evaluated once, then read, then `value`
+    /// runs; `op` traps or wraps exactly like the binary operator.
+    fn op_assign(&mut self, op: &'static str, target: &Expr, value: &Expr, line: usize) -> R<()> {
+        if let ExprKind::Var(n) = &target.kind {
+            let atomic = self.lookup(n).is_none() && self.globals.get(n).is_some_and(|g| g.atomic);
+            let volatile = matches!(
+                self.lookup(n),
+                Some(
+                    Binding::Value(_, Ty::Ptr { volatile: true, .. })
+                        | Binding::Slot(_, Ty::Ptr { volatile: true, .. }, _)
+                )
+            );
+            if atomic || volatile {
+                return Err(err(
+                    line,
+                    format!(
+                        "`{op}=` on {} `{n}` would be a read and a separate write; use its explicit methods ({})",
+                        if atomic { "atomic" } else { "volatile" },
+                        if atomic {
+                            "`load()`, `store(v)`"
+                        } else {
+                            "`read()`, `write(v)`"
+                        }
+                    ),
+                ));
+            }
+        }
+        let bin = |a: Expr| Expr {
+            kind: ExprKind::Bin(op, Box::new(a), Box::new(value.clone())),
+            line,
+        };
+        // Without an index, naming the place again has no effect: reuse plain assignment.
+        if !has_index(target) {
+            return self.stmt(&Stmt::Assign {
+                target: target.clone(),
+                value: bin(target.clone()),
+                line,
+            });
+        }
+        // Candidate C: hold the object that contains the target, as plain assignment does.
+        let holder = match self.class_holder(target) {
+            Some(obj) => {
+                let (h, ht, _) = self.class_value(obj)?;
+                self.inc(&h, line);
+                Some((h, class_of(&ht).unwrap()))
+            }
+            None => None,
+        };
+        let (p, t, m) = self.elem_place(target)?;
+        if !m {
+            return Err(err(
+                line,
+                "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
+            ));
+        }
+        if !matches!(t, Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) {
+            return Err(err(line, format!("`{op}=` cannot be used on {t:?}")));
+        }
+        let cur = self.emit(Op::Load(p.clone()), line);
+        // `#cur` cannot be written in source, so it names the loaded value safely.
+        self.bind("#cur", Binding::Value(cur, t.clone()));
+        let (v, _) = self.typed(
+            &bin(Expr {
+                kind: ExprKind::Var("#cur".into()),
+                line,
+            }),
+            &t,
+        )?;
+        self.emit_void(Op::Store(p, v), line);
+        if let Some((h, cn)) = holder {
+            self.release(h, &cn, line);
+        }
         Ok(())
     }
 
@@ -3430,6 +3728,7 @@ impl Fx<'_> {
                 self.diverged = div_t && div_e;
             }
             Stmt::While { cond, body } => {
+                let label = self.pending_label.take();
                 let (head, bodyl, exit) = (self.new_label(), self.new_label(), self.new_label());
                 self.finish(Term::Br(head.clone(), vec![]), cond.line, head.clone());
                 let before = self.moved.clone();
@@ -3450,12 +3749,14 @@ impl Fx<'_> {
                     exit.clone(),
                     self.critical_depth,
                     self.scope_res.len(),
+                    label,
                 ));
                 self.loop_body(body, cond.line)?;
                 self.loops.pop();
                 self.finish(Term::Br(head, vec![]), cond.line, exit);
             }
             Stmt::Loop(body, line) => {
+                let label = self.pending_label.take();
                 let (head, exit) = (self.new_label(), self.new_label());
                 self.finish(Term::Br(head.clone(), vec![]), *line, head.clone());
                 self.loops.push((
@@ -3463,17 +3764,50 @@ impl Fx<'_> {
                     exit.clone(),
                     self.critical_depth,
                     self.scope_res.len(),
+                    label,
                 ));
                 self.loop_body(body, *line)?;
                 self.loops.pop();
                 self.finish(Term::Br(head, vec![]), *line, exit);
             }
-            Stmt::Break(line) | Stmt::Continue(line) => {
-                let (head, exit, depth, scope_depth) = self
-                    .loops
-                    .last()
-                    .cloned()
-                    .ok_or_else(|| err(*line, "`break`/`continue` outside a loop"))?;
+            Stmt::For {
+                var,
+                iter,
+                end,
+                body,
+                line,
+            } => self.lower_for(var, iter, end.as_ref(), body, *line)?,
+            Stmt::Labeled(l, inner) => {
+                if self.loops.iter().any(|lp| lp.4.as_ref() == Some(l)) {
+                    return Err(err(
+                        s_line(inner),
+                        format!("label `'{l}` is already used by an enclosing loop"),
+                    ));
+                }
+                self.pending_label = Some(l.clone());
+                self.stmt(inner)?;
+            }
+            Stmt::OpAssign {
+                op,
+                target,
+                value,
+                line,
+            } => self.op_assign(op, target, value, *line)?,
+            Stmt::Break(label, line) | Stmt::Continue(label, line) => {
+                let k = match label {
+                    None => self.loops.len().checked_sub(1),
+                    Some(l) => self.loops.iter().rposition(|lp| lp.4.as_ref() == Some(l)),
+                };
+                let Some(k) = k else {
+                    return Err(err(
+                        *line,
+                        match label {
+                            None => "`break`/`continue` outside a loop".to_string(),
+                            Some(l) => format!("no enclosing loop is labeled `'{l}`"),
+                        },
+                    ));
+                };
+                let (head, exit, depth, scope_depth, _) = self.loops[k].clone();
                 if depth != self.critical_depth {
                     return Err(err(
                         *line,
@@ -3481,7 +3815,7 @@ impl Fx<'_> {
                     ));
                 }
                 // Leaving the body early must not hide a move of a resource from outside the loop.
-                if let Some((outer, before)) = self.loop_moves.last()
+                if let Some((outer, before)) = self.loop_moves.get(k)
                     && let Some(o) = outer
                         .iter()
                         .find(|o| self.moved.contains(*o) && !before.contains(*o))
@@ -3491,7 +3825,7 @@ impl Fx<'_> {
                         format!("`{}` is moved inside a loop", self.owner_names[o]),
                     ));
                 }
-                let to = if matches!(s, Stmt::Break(_)) {
+                let to = if matches!(s, Stmt::Break(..)) {
                     exit
                 } else {
                     head
@@ -3581,6 +3915,24 @@ impl Fx<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether a place expression indexes (so naming it twice would evaluate the index twice).
+fn has_index(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index(..) => true,
+        ExprKind::Field(b, _) | ExprKind::Deref(b) => has_index(b),
+        _ => false,
+    }
+}
+
+/// The line a loop statement starts on.
+fn s_line(s: &Stmt) -> usize {
+    match s {
+        Stmt::While { cond, .. } => cond.line,
+        Stmt::Loop(_, line) | Stmt::For { line, .. } => *line,
+        _ => 0,
     }
 }
 
@@ -4147,6 +4499,8 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             owner_names: HashMap::new(),
             diverged: false,
             loops: Vec::new(),
+            pending_label: None,
+            elide: HashSet::new(),
             loop_moves: Vec::new(),
             ret: sig.ret.clone(),
             unsafe_depth: 0,

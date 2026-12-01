@@ -18,7 +18,9 @@ One shared grammar. The three RFC-0001 candidates differ **only** in the ownersh
 
 - Byte-string literals: `b"GET "` (type `[u8; N]`). Escapes: `\r \n \t \\ \" \xNN` (two hex digits). Other characters are their UTF-8 bytes from the source. `//` inside a byte string is not a comment.
 
-Keywords: `fn extern global let var if else while loop break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match`.
+Keywords: `fn extern global let var if else while loop for break continue return unsafe critical struct resource as inout sink class mod self Self shared Some None Ok Err enum match`. `in` is special only after the `for` variable.
+
+- Loop labels: `'name` (RFC-0009), written before `while`, `loop` or `for` (`'rows: for …`) and after `break`/`continue`.
 
 ## 3. Items
 
@@ -83,6 +85,9 @@ i = i + 1;               // `+ - *` trap on overflow; `+% -% *%` wrap (E6); `/ %
 if a < b { … } else { … }
 while i < n { … }
 loop { … break; }
+for i in 0..n { … }      // RFC-0009: also `a..=b`, `&arr`, `&mut arr`, `&arr[a..b]`, a view name
+'rows: for r in 0..h { for c in 0..w { if c > r { continue 'rows; } } }
+sum += x;                // compound assignment, a statement: += -= *= /= %= &= |= ^= <<= >>= +%= -%= *%=
 return x;
 buf[i]                   // bounds-checked index (traps), lowers to bounds.check + elem.addr
 unsafe { … }             // raw pointers, extern calls that take pointers, Volatile::at, addr_of
@@ -120,8 +125,11 @@ Operators: `+ - * / % +% -% *% << >> & | ^ ! == != < <= > >= && ||`. Casts: `x a
 - A `global`'s initializer is one literal of its type. An array global takes `[literal; N]` (`global var buf: [u8; 8] = [0u8; 8];`) and is used element by element (`buf[i]`), never as a whole value.
 - A slice needs both ends: `a[i..n]`.
 - A `var` needs an initializer.
+- `for` (RFC-0009) iterates a closed list: integer ranges `a..b` and `a..=b` (both ends the same type; the end is evaluated once; `a..=b` stops at the type's upper limit without overflowing), and, in candidate A, views: `&arr`, `&mut arr`, `&arr[a..b]`, `&mut arr[a..b]` and `&[T]`/`&mut [T]` names. Scalar elements of `&` views are bound by copy, struct and resource elements as a borrowed `&T` (never moved out); elements of `&mut` views bind `&mut T` (`*x += 1`, `p.f = v`) for one iteration. The variable is a name or `_`, a fresh `let` each iteration. `Vec`, `Map` and text (`chars()`, `as_bytes()`) join the list when RFC-0006/0007 are implemented; anything else is a `not_iterable` error (use `while`).
+- A `for` over a view holds its borrow for the whole loop: the body may not change the iterated value (or use it at all, for `&mut`). `for i in 0..v.len()` holds no borrow.
+- Compound assignment `p op= e` is a statement: the place `p` (its index expressions) is evaluated once, then read, then `e` runs; overflow and zero division behave exactly as `op`. It is rejected on `Atomic` and `Volatile` (use their methods), and on a `global var` shared with an interrupt handler it is a read and a write (E8).
 
-**Not in the v0 frontend** (write the long form instead): `for` loops (use `while`), `const` items (use a literal or a `global`), array list literals such as `[1, 2, 3]` (use `[0u32; N]` and assign elements), compound assignment such as `i += 1` (use `i = i + 1`), byte literals such as `b'G'`, tuples, `match`/`if` as expressions, literal and struct patterns, `Box`, `Rc`, function pointers, `#![panic(..)]`, `#[layout(..)]`, `#[handler(event(..))]`, `f16`/`bf16`, byte-order types (`be_u16` …). Functions that may report "nothing" or a failure return `Option<T>` or `Result<T, E>`.
+**Not in the v0 frontend** (write the long form instead): `const` items (use a literal or a `global`), array list literals such as `[1, 2, 3]` (use `[0u32; N]` and assign elements), byte literals such as `b'G'`, tuples, `match`/`if` as expressions, literal and struct patterns, `Box`, `Rc`, function pointers, `#![panic(..)]`, `#[layout(..)]`, `#[handler(event(..))]`, `f16`/`bf16`, byte-order types (`be_u16` …). Functions that may report "nothing" or a failure return `Option<T>` or `Result<T, E>`.
 
 ## 6. Ownership (the part RFC-0001 decides)
 
@@ -174,6 +182,7 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 ## 7. Lowering notes
 
 - Every bounds-checked index lowers to `bounds.check` + `elem.addr` + `load`/`store`; the frontend may drop a check it can prove redundant (N4).
+- `for` lowers to a counted loop (a counter slot, `lt` at the head, the step before the body so `continue` goes to the head; `a..=b` keeps a `bool` "more" slot instead of comparing past the end). Two forms are **guaranteed** to emit no `bounds.check` (RFC-0009 4.4): the elements of a view or array iterated directly, and `xs[i]` inside `for i in a..xs.len()` where `xs` is a local array or view binding and `i` is the loop variable. Every other index keeps its check.
 - Moves of plain-old-data lower to copies of SSA values; moves of `resource` values lower to nothing (ownership is static) plus `drop` at the single destruction point.
 - A `let`/`inout` parameter of array type lowers to a pointer parameter; a `sink` parameter lowers to a pointer whose object the callee now owns.
 - A plain struct lowers like a `resource struct` (IR `struct`, passed by pointer, returned through the caller's slot); a copy is one `copy.bytes`. An enum lowers to an IR `struct` of a `u32` tag (variant index) and then the payload slots of every variant in order (no overlap: IR v0 has no union); `match` loads the tag and compares, outside in. A movable enum's drop is `@drop.E`, which switches on the tag.
