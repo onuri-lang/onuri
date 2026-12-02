@@ -94,6 +94,10 @@ def _run():
         setattr(host, f.__name__, f)
     sys.modules["host"] = host
 
+    # A program of several modules imports the others from its own directory.
+    here = os.getcwd()
+    if here not in sys.path:
+        sys.path.insert(0, here)
     with open("main.py", "rb") as f:
         code = compile(f.read(), "main.py", "exec")
     g = {"__name__": "__main__", "__file__": "main.py", "__builtins__": __builtins__,
@@ -109,8 +113,12 @@ def _run():
             fail(f"exited with status {code}")
         _exit(0)
     except BaseExc as e:
-        lines = [t.lineno for t in extract_tb(e.__traceback__) if t.filename == "main.py"]
-        at = f" (main.py:{lines[-1]})" if lines else ""
+        # The innermost frame in a file of the submission.
+        lines = [(os.path.relpath(t.filename, here) if os.path.isabs(t.filename) else t.filename, t.lineno)
+                 for t in extract_tb(e.__traceback__)
+                 if t.filename == "main.py" or (t.filename.startswith(here + os.sep)
+                                                and not t.filename.endswith("pilot_rt.py"))]
+        at = f" ({lines[-1][0]}:{lines[-1][1]})" if lines else ""
         # Outside any submission frame, so an error here still ends the run with a failure.
         fail(f"{typ(e).__name__}: {e}{at}")
     if handles:
