@@ -6,11 +6,17 @@
 //! `grade` prints on stdout one JSON line that may be shown to the agent as is, and on stderr
 //! one with the researchers' data (case counts include hidden cases). Run from the repository
 //! root.
+//!
+//! Onuri submissions are graded one case per child process of this binary, with the same 30 s
+//! limit per case as the other languages, so a hang or a stack overflow fails the case instead
+//! of the grader (ADR-0008 decision 4).
 
 use std::process::ExitCode;
 
 use onuri_interp::bench::STAGE1;
-use onuri_interp::pilot::{BENCH, Lang, TASKS, TASKS2, grade_lang, is_task, prompt};
+use onuri_interp::pilot::{
+    BENCH, Lang, TASKS, TASKS2, grade_lang, is_task, isolate_onuri_runs, prompt, run_case_if_child,
+};
 
 fn json_str(s: &str) -> String {
     let mut o = String::from("\"");
@@ -27,6 +33,13 @@ fn json_str(s: &str) -> String {
 }
 
 fn main() -> ExitCode {
+    // This process may be a child that runs one Onuri case for `grade` (ADR-0008 decision 4).
+    if let Some(code) = run_case_if_child() {
+        return code;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        isolate_onuri_runs(exe);
+    }
     let args: Vec<String> = std::env::args().collect();
     let usage = || {
         eprintln!(

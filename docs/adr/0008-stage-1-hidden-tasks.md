@@ -1,8 +1,8 @@
 # ADR-0008: Stage-1 hidden benchmark tasks
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-02
-- **Decided by:** Lumina (ADR-0006 decision 7: "add hidden stage-1 tasks, then run")
+- **Decided by:** agents under ADR-0007 principle 6, carrying out ADR-0006 decision 7 ("add hidden stage-1 tasks, then run")
 - **Applies to:** ADR-0004 graduation criterion 4; the private harness repository (`onuri-lang/harness`, `bench-hidden/`), whose README requires an ADR here for changes
 
 ## Context
@@ -57,10 +57,27 @@ Each task has the same checks as the public stage-1 tasks (`interp/tests/stage1.
 - **Contamination check.** If, for any language, the hidden rate is more than 20 points below the public rate, the result is flagged as a possible sign that the public tasks are easier than they look. Such a flag is reported with the result and does not change the criterion.
 - **Ceiling.** If every language is still at or near 100% on the hidden set, the ceiling persists. The result is recorded as "no separation shown", not as evidence that the languages are equal (`pilot/README.md`).
 
+### 4. Onuri grading: a time limit and a child process per case
+
+While the hidden tasks were being written, two gaps in the Onuri grader showed up. Both also affect the public tasks:
+- **No step limit.** The interpreter has no step limit, so an Onuri program that never ends made `pilot grade` hang forever. The Python, TypeScript and Rust graders stop a run after 30 s.
+- **No depth limit.** The interpreter has no call-depth limit, so unbounded recursion overflowed the grader's own stack and aborted the whole grading process.
+
+Under ADR-0007 principle 2 (no silently wrong results), a benchmark run must not depend on a submission behaving well. Decision:
+- **Child processes.** `pilot grade` and `bench-hidden grade` run each Onuri case in a child process of the grading binary (`pilot::isolate_onuri_runs`, `pilot::run_case_if_child`).
+- **Time limit.** The 30 s wall-clock limit per case applies to Onuri too, as for the other languages.
+- **Failures.** A timeout fails its case. A crash (a stack overflow, an abort) fails its case. Neither stops the grader.
+- **After a timeout.** The remaining cases are not run and count as failed. This keeps a hanging program from taking 30 s per case. It changes only the researchers' `passed` count, never `ok`.
+- **Library use.** Library calls of `pilot::grade` without `isolate_onuri_runs` still run in-process, as before. This covers unit tests and tools that are not graders.
+- **Tests.** `interp/tests/pilot_isolation.rs` checks that an endless loop and unbounded recursion each fail within the limit, and that references still pass with outputs, traces and the heap check. The harness tests grade the stage-1 mutations through `bench-hidden` child processes, two of which loop forever or recurse without end.
+- **Follow-up.** Step and call-depth budgets in the interpreter itself (an exact, deterministic limit instead of a wall clock) are a separate follow-up, not part of this decision.
+
+To revert: grade Onuri cases in-process again (drop the `isolate_onuri_runs` calls in the `pilot` and `bench-hidden` binaries), and wrap every grade call of a benchmark run in an external timeout instead.
+
 ## Consequences
 
 - The harness repository gains the 5 tasks, a `HIDDEN_STAGE1` list and tests. `bench-hidden prompt|grade` accepts them by name.
 - The stage-1 benchmark can be run once the run itself is scheduled. That needs no further decision on the task set.
 - If a hidden task turns out to be ambiguous during the run (two readings of the text, both reasonable), its results are reported but left out of criterion 4, and the task is fixed for the next run.
 
-To revert: run criterion 4 on the 10 public stage-1 tasks only (ADR-0006 decision 7, "To revert").
+To revert decisions 1–3: run criterion 4 on the 10 public stage-1 tasks only (ADR-0006 decision 7, "To revert"). Decision 4 has its own "To revert" line.

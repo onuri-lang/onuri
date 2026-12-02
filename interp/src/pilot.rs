@@ -414,6 +414,12 @@ fn not_compiled(total: usize, e: String) -> Grade {
 }
 
 /// Compile `src` under `cand`, run every case, and check outputs and the task's memory rules.
+///
+/// After [`isolate_onuri_runs`], each case runs in a child process with the same wall-clock
+/// limit as the other languages (ADR-0008 decision 4): a program that loops forever or
+/// recurses until the stack overflows fails that case instead of hanging or aborting the
+/// grader. Once a case has timed out, the later cases are not run and count as failed. Without
+/// it (library use, unit tests), cases run in this process.
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     let cs = cases(task, hidden);
     let m = match compile_with(src, cand) {
@@ -423,17 +429,181 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     if let Err(ds) = crate::check::check(&m) {
         return not_compiled(cs.len(), ds[0].to_json());
     }
-    tally(task, &cs, |input| {
-        let mut vm = Machine::new(&m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
-        vm.run_entry().map_err(|d| d.to_json())?;
-        vm.host.finish()?;
-        Ok(Run {
-            output: vm.host.output.clone(),
-            trace: vm.host.trace.clone(),
-            heap_ops: vm.stats.heap_ops,
-            byte_copies: vm.stats.byte_copies,
-        })
+    if let Some(exe) = CASE_RUNNER.get() {
+        let dir = temp_dir();
+        let file = dir.join("main.onu");
+        std::fs::write(&file, src).expect("write the submission");
+        let mut timed_out = false;
+        let g = tally(task, &cs, |input| {
+            if timed_out {
+                return Err("not run: an earlier case timed out".into());
+            }
+            let r = run_onuri_child(exe, cand, &file, input, &dir);
+            timed_out = r.as_ref().is_err_and(|e| e == TIMED_OUT);
+            r
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        return g;
+    }
+    tally(task, &cs, |input| run_onuri_case(&m, input))
+}
+
+fn run_onuri_case(m: &crate::ir::Module, input: &[u32]) -> Result<Run, String> {
+    let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
+    vm.run_entry().map_err(|d| d.to_json())?;
+    vm.host.finish()?;
+    Ok(Run {
+        output: vm.host.output.clone(),
+        trace: vm.host.trace.clone(),
+        heap_ops: vm.stats.heap_ops,
+        byte_copies: vm.stats.byte_copies,
     })
+}
+
+/// The executable that runs one Onuri case in a child process (see [`run_case_if_child`]).
+static CASE_RUNNER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The wall-clock limit for one Onuri case run in a child process; tests may lower it.
+static ONURI_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(RUN_TIMEOUT.as_millis() as u64);
+
+/// The first argument of a child process that runs one Onuri case.
+const RUN_CASE_ARG: &str = "__onuri-run-case";
+
+const TIMED_OUT: &str = "timed out";
+
+/// Run every Onuri case [`grade`] checks in a child process of `exe`. `exe` must call
+/// [`run_case_if_child`] first thing in its `main` (the `pilot` and `bench-hidden` binaries do).
+/// Only the first call has an effect.
+pub fn isolate_onuri_runs(exe: std::path::PathBuf) {
+    let _ = CASE_RUNNER.set(exe);
+}
+
+/// Lower the per-case limit of isolated Onuri runs (default: the 30 s of every language). For
+/// tests that check timeouts.
+pub fn set_onuri_run_timeout(limit: std::time::Duration) {
+    ONURI_TIMEOUT_MS.store(
+        limit.as_millis() as u64,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// If this process was started by [`grade`] to run one Onuri case, run it, write the results to
+/// stdout and give the exit code; otherwise `None`. Call it first thing in `main`.
+pub fn run_case_if_child() -> Option<std::process::ExitCode> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some(RUN_CASE_ARG) {
+        return None;
+    }
+    let (Some(cand), Some(file), Some(input)) = (args.get(2), args.get(3), args.get(4)) else {
+        return Some(std::process::ExitCode::from(2));
+    };
+    let cand = match cand.as_str() {
+        "A" => Candidate::A,
+        "B" => Candidate::B,
+        _ => Candidate::C,
+    };
+    let input: Vec<u32> = input
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap_or(0))
+        .collect();
+    let src = std::fs::read_to_string(file).unwrap_or_default();
+    let result = compile_with(&src, cand)
+        .map_err(|d| d.to_json())
+        .and_then(|m| run_onuri_case(&m, &input));
+    let mut text = String::new();
+    match result {
+        Err(e) => text += &format!("error {}\n", e.replace('\n', " ")),
+        Ok(r) => {
+            for v in r.output {
+                text += &format!("output {v}\n");
+            }
+            for (kind, v) in r.trace {
+                text += &format!("{kind} {v}\n");
+            }
+            text += &format!("heap {}\ncopies {}\n", r.heap_ops, r.byte_copies);
+        }
+    }
+    text += "end\n";
+    use std::io::Write;
+    let ok = std::io::stdout().write_all(text.as_bytes()).is_ok();
+    Some(if ok {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    })
+}
+
+/// Run one case of the Onuri program in `file` in a child process of `exe`.
+fn run_onuri_child(
+    exe: &std::path::Path,
+    cand: Candidate,
+    file: &std::path::Path,
+    input: &[u32],
+    dir: &std::path::Path,
+) -> Result<Run, String> {
+    use std::process::{Command, Stdio};
+    let results = dir.join("results");
+    let input = input
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut child = Command::new(exe)
+        .arg(RUN_CASE_ARG)
+        .arg(format!("{cand:?}"))
+        .arg(file)
+        .arg(input)
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&results).map_err(|e| e.to_string())?)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start the case runner: {e}"))?;
+    let limit = std::time::Duration::from_millis(
+        ONURI_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TIMED_OUT.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let text = std::fs::read_to_string(&results).unwrap_or_default();
+    if !status.success() || !text.ends_with("end\n") {
+        return Err("crashed (for example, the stack overflowed)".into());
+    }
+    let mut r = Run {
+        output: Vec::new(),
+        trace: Vec::new(),
+        heap_ops: 0,
+        byte_copies: 0,
+    };
+    for line in text.lines().filter(|l| *l != "end") {
+        let (k, v) = line.split_once(' ').unwrap_or((line, ""));
+        if k == "error" {
+            return Err(v.to_string());
+        }
+        let bad = || format!("bad case-runner line `{line}`");
+        let n: u64 = v.parse().map_err(|_| bad())?;
+        match k {
+            "output" => r.output.push(n as u32),
+            "out" => r.trace.push(("out", n as u32)),
+            "open" => r.trace.push(("open", n as u32)),
+            "send" => r.trace.push(("send", n as u32)),
+            "close" => r.trace.push(("close", n as u32)),
+            "heap" => r.heap_ops = n,
+            "copies" => r.byte_copies = n,
+            _ => return Err(bad()),
+        }
+    }
+    Ok(r)
 }
 
 /// The runtime module compiled with a Rust submission (pilot/rust/).

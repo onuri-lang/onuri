@@ -207,3 +207,7 @@ cargo run -q --bin pilot -- grade <task> <A|B|C|rust|python|ts> <file>    # grad
 
 `grade` prints on stdout one JSON line (`compiled`, `ok`, `error`) that may be given to the
 agent as is in a retry round, and on stderr the researchers' data (`passed`, `total`, `detail`).
+
+Onuri cases run one per child process of `pilot`, with the same 30 s limit per case as the other
+languages: a program that never ends or overflows the stack fails that case, and after a timeout
+the remaining cases are not run (ADR-0008 decision 4).
