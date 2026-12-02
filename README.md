@@ -39,8 +39,8 @@ Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fc
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| **1. Embedded** | **Waiting on Lumina** | Measurable items below pass. How to read the criteria (Cortex-M3 vs M0+/RV32, what "same trace" means for L2, handler timing) is Lumina's decision; not graduated |
-| 1a. L1 and L2 on QEMU, same trace as the interpreter | Partly met | `cg-thumb/tests/qemu.rs`: L1 (`l1_blink_ir`, `l1_blink_onu`) is in the oracle, `qemu_matches_the_interpreter` compares output trace and status. L2: `l2_on_qemu_matches_the_interpreter` (10,000 bytes, plus an overflow run with 8 echoed, 12 dropped). Caveat: L2 compares the echoed bytes and the `dropped` count, not the full trace |
+| **1. Embedded** | **Met** | All three items below, as read by ADR-0006 (`docs/adr/0006-stage-1-decisions.md`): Cortex-M3 only (M0+/RV32 later), L2 "same trace" = echoed bytes and `dropped` count, handler timing deferred to stage 2 |
+| 1a. L1 and L2 on QEMU, same trace as the interpreter | Met | `cg-thumb/tests/qemu.rs`: L1 (`l1_blink_ir`, `l1_blink_onu`) is in the oracle, `qemu_matches_the_interpreter` compares output trace and status. L2: `l2_on_qemu_matches_the_interpreter` (10,000 bytes, plus an overflow run with 8 echoed, 12 dropped). L2 compares the echoed bytes and the `dropped` count, which ADR-0006 accepts as "same trace" |
 | 1b. Oracle ≥ 100 programs, every supported instruction, 100% on sim, QEMU and interpreter | Met | `cg-thumb/tests/qemu.rs`: `oracle_has_at_least_100_programs` (331 programs), `oracle_covers_every_supported_instruction`, `simulator_matches_the_interpreter` (1609/1609 images), `qemu_matches_the_interpreter` (1619/1619 on QEMU in CI). #68, #72 |
 | 1c. L1 image ≤ 4 KiB, no runtime steps in the main loop | Met | `l1_image_is_at_most_4_kib` (1760 B `.oir`, 1772 B `.onu`), `l1_main_loop_has_no_runtime_steps` (16 instructions per iteration) |
 | **2. Server** | **Met** | All three items below |
@@ -48,10 +48,10 @@ Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fc
 | 2b. Oracle ≥ 100 programs, 100% | Met | `cg-x64/tests/oracle.rs`: `oracle_has_at_least_100_programs` (118 programs), `oracle_programs_cover_every_supported_instruction`, `native_oracle` (1971 native runs agree). #52 |
 | 2c. L2 on the interpreter and natively (async RFC decided) | Met | RFC-0003 a2 decided (ADR-0005). Interpreter: `interp/tests/server_l2_async.rs` (`small_l2_passes`, `medium_l2_passes`, source `litmus/server/l2-async.a.onu`, #63). Native: `cg-x64/tests/net.rs` `native_server_l2_async_matches_interpreter`, `native_server_l2_poll_matches_interpreter` |
 | **3. Core** | **Partly met** | |
-| 3a. RFCs (1)–(5) decided, no unresolved veto | Partly met | ADR-0005 decides RFC-0005 (errors), 0006 (text), 0007 (collections), 0008 (modules), no veto. RFC-0004 (data types) is still "Draft": not in ADR-0005, no recorded domain review |
-| 3a'. RFCs implemented | Partly met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`), modules #75 (`modules.rs`). Collections #71 is blocked: `needs-human` after 3 fix attempts on borrow-check soundness |
+| 3a. RFCs (1)–(5) decided, no unresolved veto | Met | ADR-0006 accepts RFC-0004 (data types) as implemented. ADR-0005 decides RFC-0005 (errors), 0006 (text), 0007 (collections), 0008 (modules). No veto |
+| 3a'. RFCs implemented | Partly met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`), modules #75 (`modules.rs`). Collections #71 is pending its rework: ADR-0006 drops views into growable storage for stage 1 (the borrow check over IR/typed HIR moves to stage 2) |
 | 3b. Compiler litmus: Onuri lexer = Rust lexer on every `.onu`, interpreter and x86-64 | Met | `interp/tests/litmus_lexer.rs`: `lexer_on_the_interpreter_matches_rust`, `lexer_on_x86_64_matches_rust` (203 files, plus lexical-error cases). Float literals are compared as their digit strings. #74 |
-| **4. Benchmark** | **Not met** | 10 stage-1 tasks of 150+ lines authored (`pilot/tasks/`, #69); not run. Ceiling risk: an independent model solved all 10 in Python on the first try (`pilot/README.md`). When to run is Lumina's decision |
+| **4. Benchmark** | **Not met** | 10 stage-1 tasks of 150+ lines authored (`pilot/tasks/`, #69); not run. Ceiling risk: an independent model solved all 10 in Python on the first try (`pilot/README.md`). Next (ADR-0006): add hidden stage-1 tasks (harness ADR), then run |
 
 ## Stage 0 (graduated 2026-12-01)
 
