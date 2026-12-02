@@ -489,6 +489,11 @@ impl<'m, H: Host> Machine<'m, H> {
             leaf_tys(elem, &mut leaves);
             let mut vals = Vec::new();
             for t in leaves {
+                // A `()` field (a unit payload in a task's state) holds nothing to initialize.
+                if *t == Ty::Unit {
+                    vals.push(Val::Unit);
+                    continue;
+                }
                 let lit = match (t, g.init) {
                     (Ty::Bool, Lit::Int(0)) if matches!(elem, Ty::Struct(..)) => Lit::Bool(false),
                     (_, l) => l,

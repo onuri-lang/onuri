@@ -1,11 +1,14 @@
-//! `pilot` — run the RFC-0001 AI pilot by hand (pilot/README.md).
+//! `pilot` — run the RFC-0001 AI pilot and the benchmark by hand (pilot/README.md).
 //!
-//!   pilot prompt <task> <A|B|C|rust|python|ts>          the agent's first prompt
-//!   pilot grade <task> <A|B|C|rust|python|ts> <file>    grade a submission
+//!   pilot prompt <task> <lang> [--agentic]             the agent's first prompt
+//!   pilot grade <task> <lang> <file|dir> [--visible-only]   grade a submission
 //!
-//! `grade` prints on stdout one JSON line that may be shown to the agent as is, and on stderr
-//! one with the researchers' data (case counts include hidden cases). Run from the repository
-//! root.
+//! `<lang>` is one of `A`, `B`, `C`, `rust`, `python`, `ts`. A directory is a program of
+//! several files (`main.<ext>` is the entry). `grade` prints on stdout one JSON line that may be
+//! shown to the agent as is, and on stderr one with the researchers' data (case counts include
+//! hidden cases). With `--visible-only` (fix rounds of ADR-0010 decision 5), only the visible
+//! cases run and both lines hold only their results. `--agentic` gives the prompt of an agent
+//! that writes files and runs `grade` (ADR-0010 decision 5). Run from the repository root.
 //!
 //! Onuri submissions are graded one case per child process of this binary, with the same 30 s
 //! limit per case as the other languages, so a hang or a stack overflow fails the case instead
@@ -15,22 +18,12 @@ use std::process::ExitCode;
 
 use onuri_interp::bench::STAGE1;
 use onuri_interp::pilot::{
-    BENCH, Lang, TASKS, TASKS2, grade_lang, is_task, isolate_onuri_runs, prompt, run_case_if_child,
+    BENCH, Lang, TASKS, TASKS2, grade_report, is_task, isolate_onuri_runs, prompt, prompt_agentic,
+    run_case_if_child,
 };
 
-fn json_str(s: &str) -> String {
-    let mut o = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => o += "\\\"",
-            '\\' => o += "\\\\",
-            '\n' => o += "\\n",
-            c if (c as u32) < 0x20 => o += &format!("\\u{:04x}", c as u32),
-            c => o.push(c),
-        }
-    }
-    o + "\""
-}
+/// Fix rounds of an agentic attempt (ADR-0010 decision 5).
+const ROUNDS: u32 = 5;
 
 fn main() -> ExitCode {
     // This process may be a child that runs one Onuri case for `grade` (ADR-0008 decision 4).
@@ -43,7 +36,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let usage = || {
         eprintln!(
-            "usage: pilot prompt <task> <A|B|C|rust|python|ts> | pilot grade <task> <A|B|C|rust|python|ts> <file>"
+            "usage: pilot prompt <task> <A|B|C|rust|python|ts> [--agentic] | pilot grade <task> <A|B|C|rust|python|ts> <file|dir> [--visible-only]"
         );
         ExitCode::from(2)
     };
@@ -63,43 +56,42 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    match (cmd.as_str(), args.get(4)) {
-        ("prompt", None) => match prompt(task, lang, std::path::Path::new(".")) {
-            Ok(p) => {
-                print!("{p}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e} (run from the repository root)");
-                ExitCode::from(2)
-            }
-        },
-        ("grade", Some(file)) => {
-            let src = match std::fs::read_to_string(file) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("{file}: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let g = grade_lang(task, lang, &src);
-            let opt = |s: &Option<String>| s.as_deref().map_or("null".into(), json_str);
-            println!(
-                "{{\"compiled\": {}, \"ok\": {}, \"error\": {}}}",
-                g.compiled,
-                g.ok(),
-                opt(&g.error)
-            );
-            eprintln!(
-                "{{\"passed\": {}, \"total\": {}, \"detail\": {}}}",
-                g.passed,
-                g.total,
-                opt(&g.detail)
-            );
-            if g.ok() {
-                ExitCode::SUCCESS
+    let rest: Vec<&str> = args[4..].iter().map(String::as_str).collect();
+    match (cmd.as_str(), rest.as_slice()) {
+        ("prompt", [] | ["--agentic"]) => {
+            let root = std::path::Path::new(".");
+            let p = if rest.is_empty() {
+                prompt(task, lang, root)
             } else {
-                ExitCode::FAILURE
+                prompt_agentic(task, lang, root, ROUNDS)
+            };
+            match p {
+                Ok(p) => {
+                    print!("{p}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e} (run from the repository root)");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ("grade", [file] | [file, "--visible-only"]) => {
+            let visible_only = rest.len() == 2;
+            match grade_report(task, lang, std::path::Path::new(file), visible_only) {
+                Ok((out, detail, ok)) => {
+                    println!("{out}");
+                    eprintln!("{detail}");
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(2)
+                }
             }
         }
         _ => usage(),

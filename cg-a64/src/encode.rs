@@ -654,6 +654,8 @@ pub fn encode(inst: &Inst) -> Result<u32, Error> {
         Inst::Ret { rn } => 0xd65f_0000 | c.x("rn", rn)? << 5,
         Inst::Svc { imm } => 0xd400_0001 | (imm as u32) << 5,
         Inst::Brk { imm } => 0xd420_0000 | (imm as u32) << 5,
+        // UDF #imm16 (C6.2.388): op0 0000, bits 28..16 zero.
+        Inst::Udf { imm } => imm as u32,
         Inst::Nop => 0xd503_201f,
         // DSB: op2 = 100, DMB: op2 = 101, ISB: op2 = 110 (CRm = SY).
         Inst::Dsb { opt } => 0xd503_301f | (opt as u32) << 8 | 0b100 << 5,

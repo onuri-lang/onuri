@@ -11,6 +11,7 @@ name = "cg-a64"
 version = "0.1.0"
 dependencies = [
  "a64-sim",
+ "onuri-interp",
 ]
 
 [[package]]
@@ -21,6 +22,10 @@ dependencies = [
  "onuri-interp",
  "thumb-sim",
 ]
+
+[[package]]
+name = "cg-wasm"
+version = "0.1.0"
 
 [[package]]
 name = "cg-x64"

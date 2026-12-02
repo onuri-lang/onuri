@@ -1,0 +1,49 @@
+// cases: 3 4 | 0 4 | 3 0 | 9 9 | 1 255
+// random: 12 300 300
+// RFC-0005 with a unit payload: `Result<(), E>` built with `Ok(())`, propagated with `?`,
+// matched with `Ok(())`/`Ok(_)`, `Result<u32, ()>` with `Err(())`, and an `#[entry]` that
+// returns `Result<(), E>` (an `Err` traps with code 1).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum E { Zero, Big(u32) }
+global var sum: u32 = 0;
+
+fn check(x: u32) -> Result<(), E> {
+    if x == 0 { return Err(E::Zero); }
+    if x > 200 { return Err(E::Big(x)); }
+    sum = sum + x;
+    return Ok(());
+}
+
+fn both(a: u32, b: u32) -> Result<(), E> {
+    check(a)?;
+    check(b)?;
+    return Ok(());
+}
+
+fn half(x: u32) -> Result<u32, ()> {
+    if x % 2 == 1 { return Err(()); }
+    return Ok(x / 2);
+}
+
+#[entry]
+fn main() -> Result<(), E> {
+    let a = input(0);
+    let b = input(1);
+    match both(a, b) {
+        Ok(()) => { output(1); }
+        Err(E::Zero) => { output(2); }
+        Err(E::Big(n)) => { output(1000 + n); }
+    }
+    match half(a) { Ok(h) => { output(h); } Err(()) => { output(77); } }
+    match half(b) { Ok(_) => { output(5); } Err(_) => { output(6); } }
+    output(sum);
+    let r: Result<(), E> = Ok(());
+    match r { Ok(()) => { output(8); } Err(_) => { output(9); } }
+    // An `Err` here leaves `main` with `Err`: a trap.
+    check(b)?;
+    output(10);
+    return Ok(());
+}

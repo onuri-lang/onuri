@@ -31,6 +31,7 @@ fn table() -> Vec<(Inst, u32, &'static str)> {
         (Inst::Nop, 0xd503201f, "nop"),
         (Inst::Svc { imm: 0 }, 0xd4000001, "svc #0"),
         (Inst::Brk { imm: 1 }, 0xd4200020, "brk #1"),
+        (Inst::Udf { imm: 0 }, 0x00000000, "udf #0"),
         (Inst::Br { rn: X16 }, 0xd61f0200, "br x16"),
         (Inst::Blr { rn: X8 }, 0xd63f0100, "blr x8"),
         (Inst::Ret { rn: X1 }, 0xd65f0020, "ret x1"),

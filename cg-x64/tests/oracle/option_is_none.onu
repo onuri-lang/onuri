@@ -1,0 +1,43 @@
+// cases: 0 | 1 | 5 | 6 | 4294967295
+// random: 12 0
+// `Option` over plain data is plain data (RFC-0004 4.3): copied, stored in fields and collections,
+// and tested with `is_some()`/`is_none()` on names, fields, elements, references and calls
+// (a `FixedVec`, so the embedded targets run it too).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct EncError { kind: u32, at: u32 }
+struct State { bad: Option<EncError>, n: u32 }
+
+fn first_error(x: u32, at: u32) -> Option<EncError> {
+    if x % 3 == 0 { return None; }
+    return Some(EncError { kind: x % 3, at: at });
+}
+
+fn seen(o: &Option<EncError>) -> bool { return o.is_some(); }
+
+#[entry]
+fn main() {
+    let x = input(0);
+    var st = State { bad: None, n: 0 };
+    var errs: FixedVec<Option<EncError>, 4> = FixedVec::new();
+    for i in 0u32..4 {
+        let e = first_error(x +% i, i);
+        let _ = errs.push(e);
+        // The first error wins; `e` is a copy, still usable.
+        if st.bad.is_none() && e.is_some() { st.bad = e; }
+        if e.is_none() { st.n += 1; }
+    }
+    output(st.n);
+    match st.bad { Some(b) => { output(b.kind * 10 + b.at); } None => { output(99); } }
+    var some = 0u32;
+    for i in 0..errs.len() {
+        if errs[i].is_some() { some += 1; }
+    }
+    output(some);
+    if seen(&st.bad) { output(1); } else { output(0); }
+    if first_error(x, 0).is_none() { output(3); } else { output(4); }
+    let copy = st.bad;
+    if copy.is_some() == st.bad.is_some() { output(7); }
+}

@@ -176,6 +176,8 @@ pub enum Stmt {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pat {
     Wild,
+    /// `()`: matches a `()` payload (`Ok(())`)
+    Unit,
     Bind(String),
     /// `E::V(p, …)`, or `Some(p)` / `None` / `Ok(p)` / `Err(p)` with no enum name
     Variant(Option<String>, String, Vec<Pat>),
@@ -227,6 +229,8 @@ pub enum ExprKind {
     Try(Box<Expr>),
     /// `await f(args)` (RFC-0003 a2), only inside an `async fn`
     Await(Box<Expr>),
+    /// `()`: the unit value, only as a `()` payload (`Ok(())`, RFC-0005)
+    Unit,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -954,6 +958,11 @@ impl P {
         if self.eat_kw("_") {
             return Ok(Pat::Wild);
         }
+        if self.is("(") && matches!(self.peek_at(1), Tok::Punct(")")) {
+            self.next();
+            self.next();
+            return Ok(Pat::Unit);
+        }
         let (q, v) = match self.peek().clone() {
             Tok::Ident(b) if BUILTIN_VARIANTS.contains(&b.as_str()) => {
                 self.next();
@@ -1172,6 +1181,13 @@ impl P {
             }
             Tok::Punct("(") => {
                 self.next();
+                // `()`: the unit value, a payload of `Ok(())` (RFC-0005).
+                if self.eat(")") {
+                    return Ok(Expr {
+                        kind: ExprKind::Unit,
+                        line,
+                    });
+                }
                 let e = self.expr(0)?;
                 self.expect(")")?;
                 Ok(e)

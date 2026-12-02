@@ -84,8 +84,10 @@ function close(h: number, what: string): void {
 function describe(e: unknown): string {
   try {
     if (e instanceof Error) {
-      const at = /main\.ts:\d+(:\d+)?/.exec(`${e.stack}`);
-      return `${e.name}: ${e.message}${at ? ` (${at[0]})` : ""}`;
+      // The innermost frame in a file of the submission (`main.ts` or a module it imports).
+      const frames = `${e.stack}`.replace(/file:\/\/[^\s)]*\//g, "").match(/[\w.-]+\.ts:\d+(:\d+)?/g) ?? [];
+      const at = frames.filter((f) => !f.startsWith("pilot_rt.ts"));
+      return `${e.name}: ${e.message}${at.length ? ` (${at[0]})` : ""}`;
     }
   } catch {
     // Fall through: an odd error object still fails the run.
