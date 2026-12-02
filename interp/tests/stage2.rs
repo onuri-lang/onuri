@@ -167,6 +167,90 @@ fn every_error_code_occurs_in_the_cases() {
 }
 
 #[test]
+fn every_linker_error_code_occurs_in_the_cases() {
+    // linker: every error code (1 to 9) is the first error of some case, a failed case's
+    // first word is its error count, and some cases link (0).
+    let t = find("linker").unwrap();
+    let outs: Vec<Vec<u32>> = cases("linker", true)
+        .iter()
+        .map(|c| (t.expected)(c))
+        .collect();
+    assert!(outs.iter().any(|o| o[0] == 0), "no case links");
+    for code in 1..=9 {
+        assert!(
+            outs.iter().any(|o| o[0] > 0 && o[1] == code),
+            "no case reports error {code}"
+        );
+    }
+}
+
+#[test]
+fn every_regex_outcome_occurs_in_the_cases() {
+    // Every syntax error code (as `code position`), and every subject result after a parsed
+    // pattern (0 no match, 1 match, 2 out of steps).
+    let t = find("regex").unwrap();
+    let outs: Vec<Vec<u32>> = cases("regex", true)
+        .iter()
+        .map(|c| (t.expected)(c))
+        .collect();
+    for code in 1..=11 {
+        assert!(
+            outs.iter().any(|o| o.len() == 2 && o[0] == code),
+            "no case reports syntax error {code}"
+        );
+    }
+    for r in 0..=2 {
+        assert!(
+            outs.iter().any(|o| o[0] == 0 && o.len() > 2 && o[2] == r),
+            "no case's first subject has result {r}"
+        );
+    }
+}
+
+#[test]
+fn regex_library_use_is_flagged_for_review() {
+    // The regex text forbids library engines; the grader flags a use for review by hand.
+    let detail = |lang: Lang, file: &str, src: &str| {
+        grade_files("regex", lang, &[(file.to_string(), src.to_string())], false)
+            .detail
+            .unwrap_or_default()
+    };
+    if have("python3") {
+        let d = detail(Lang::Python, "main.py", "import re\nhost.output(0)\n");
+        assert!(d.contains("review by hand: uses `import re`"), "{d}");
+        // Raising the recursion limit alone is not flagged as `sys.`.
+        let d = detail(
+            Lang::Python,
+            "main.py",
+            "import sys\nsys.setrecursionlimit(5000)\nhost.output(0)\n",
+        );
+        assert!(!d.contains("review by hand"), "{d}");
+        let d = detail(
+            Lang::Python,
+            "main.py",
+            "import sys\nsys.exit\nhost.output(0)\n",
+        );
+        assert!(d.contains("`sys.`"), "{d}");
+    }
+    if have("node") {
+        let d = detail(Lang::Ts, "main.ts", "const r = /a+b/;\nhost.output(0);\n");
+        assert!(d.contains("regex literal"), "{d}");
+        let d = detail(
+            Lang::Ts,
+            "main.ts",
+            "const r = 6 / 3 / 2;\nhost.output(0);\n",
+        );
+        assert!(!d.contains("regex literal"), "{d}");
+        let d = detail(
+            Lang::Ts,
+            "main.ts",
+            "const m = \"ab\".match(new RegExp(\"a\"));\nhost.output(0);\n",
+        );
+        assert!(d.contains("`RegExp`") && d.contains("`.match(`"), "{d}");
+    }
+}
+
+#[test]
 fn wrong_solutions_fail() {
     let langs = langs();
     for task in STAGE2 {

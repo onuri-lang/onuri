@@ -1,0 +1,23 @@
+// pkg::errors: the syntax error codes of the task text, and the error value with its position.
+
+pub global UNMATCHED_PAREN: u32 = 1;
+pub global UNCLOSED_GROUP: u32 = 2;
+pub global NOTHING_TO_REPEAT: u32 = 3;
+pub global BAD_REPEAT: u32 = 4;
+pub global REPEAT_ORDER: u32 = 5;
+pub global UNCLOSED_CLASS: u32 = 6;
+pub global BAD_RANGE: u32 = 7;
+pub global BAD_ESCAPE: u32 = 8;
+pub global BAD_BACKREF: u32 = 9;
+pub global TOO_MANY_GROUPS: u32 = 10;
+pub global BAD_GROUP: u32 = 11;
+
+// A syntax error: its code and the pattern position the text gives for it.
+pub struct Fail {
+    code: u32,
+    pos: u32,
+}
+
+pub fn fail(code: u32, pos: u32) -> Result<u32, Fail> {
+    return Err(Fail { code: code, pos: pos });
+}

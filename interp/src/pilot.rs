@@ -830,19 +830,20 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
         c.args(["-I", "pilot_rt.py"]);
         c
     });
-    flag(
-        g,
-        &all_sources(sub),
-        &[
-            "os.",
-            "sys.",
-            "subprocess",
-            "ctypes",
-            "gc.",
-            "__import__",
-            "builtins",
-        ],
-    )
+    // Raising the recursion limit is a documented Python cost (deep recursion in `calc`,
+    // `regex`), not a way to reach the OS: it alone does not count as `sys.`.
+    let src = all_sources(sub).replace("sys.setrecursionlimit(", "");
+    let mut words = vec![
+        "os.",
+        "sys.",
+        "subprocess",
+        "ctypes",
+        "gc.",
+        "__import__",
+        "builtins",
+    ];
+    words.extend(task_flags(task, Lang::Python));
+    flag(g, &src, &words)
 }
 
 /// Grade a TypeScript submission (an ES module run by `node`, v22.18 or later, which strips the
@@ -875,19 +876,61 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
         c.args(["--no-warnings", "pilot_rt.ts"]);
         c
     });
-    flag(
-        g,
-        &all_sources(sub),
-        &[
-            "process.",
-            "fs",
-            "child_process",
-            "require(",
-            "import(",
-            "globalThis",
-            "prototype",
-        ],
-    )
+    let src = all_sources(sub);
+    let mut words = vec![
+        "process.",
+        "fs",
+        "child_process",
+        "require(",
+        "import(",
+        "globalThis",
+        "prototype",
+    ];
+    words.extend(task_flags(task, Lang::Ts));
+    let mut g = flag(g, &src, &words);
+    if task_flags(task, Lang::Ts).contains(&"RegExp") && has_regex_literal(&src) {
+        let note = "review by hand: may use a regex literal";
+        g.detail = Some(match g.detail {
+            Some(d) => format!("{d}; {note}"),
+            None => note.to_string(),
+        });
+    }
+    g
+}
+
+/// Library routines a task's text forbids in a language: the grader cannot tell whether a
+/// use solves the task, so a use is flagged for review by hand, like the OS-access words.
+fn task_flags(task: &str, lang: Lang) -> &'static [&'static str] {
+    match (task, lang) {
+        ("regex", Lang::Python) => &["import re", "from re", "re."],
+        ("regex", Lang::Ts) => &["RegExp", ".match(", ".exec("],
+        _ => &[],
+    }
+}
+
+/// Whether TypeScript source seems to hold a regular-expression literal: a `/` that starts an
+/// expression (after an operator, `(`, `,`, `=`, `return`, ... rather than after a value) and is
+/// not a comment. A heuristic for a review note, so a false alarm is harmless.
+fn has_regex_literal(src: &str) -> bool {
+    for line in src.lines() {
+        let line = line.split("//").next().unwrap_or("");
+        let b = line.as_bytes();
+        for (i, &c) in b.iter().enumerate() {
+            if c != b'/' || b.get(i + 1).is_some_and(|&n| n == b'*' || n == b'/') {
+                continue;
+            }
+            let before = line[..i].trim_end();
+            let prev = before.chars().next_back();
+            let starts_expr = match prev {
+                None => true,
+                Some(p) => "(,=:[!&|?{};+-*%<>~^".contains(p) || before.ends_with("return"),
+            };
+            if starts_expr && line[i + 1..].contains('/') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Note in `detail` (researchers only) which of `words` the submission uses, for review by
@@ -900,7 +943,10 @@ fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
         .copied()
         .filter(|w| {
             src.match_indices(w).any(|(i, _)| {
-                let before = src[..i].chars().next_back().is_none_or(|c| !ident(c));
+                // A word that starts with an identifier byte must not continue one (`os.` is
+                // not `pos.`); one that starts with punctuation (`.match(`) may follow anything.
+                let before =
+                    !w.starts_with(ident) || src[..i].chars().next_back().is_none_or(|c| !ident(c));
                 let after = src[i + w.len()..].chars().next().is_none_or(|c| !ident(c));
                 before && (after || !w.ends_with(ident))
             })

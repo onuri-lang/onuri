@@ -1,0 +1,126 @@
+// pkg::bytes: byte sets (classes, `.`, class escapes, literals) as 8 words of 32 bits, and the
+// byte kinds the escapes and `\b` use. All sets live in one growing list, 8 words each.
+
+pub struct Sets {
+    words: Vec<u32>,
+}
+
+pub fn new_sets() -> Sets {
+    return Sets { words: Vec::new() };
+}
+
+// Adds an empty set; its number.
+pub fn add_set(s: &mut Sets) -> u32 {
+    let id = s.words.len() / 8;
+    for _ in 0u32..8u32 {
+        s.words.push(0u32);
+    }
+    return id;
+}
+
+pub fn insert(s: &mut Sets, id: u32, b: u32) {
+    let w = id * 8 + b / 32;
+    let bit = 1u32 << (b % 32);
+    s.words[w] = s.words[w] | bit;
+}
+
+pub fn insert_range(s: &mut Sets, id: u32, lo: u32, hi: u32) {
+    for b in lo..=hi {
+        insert(s, id, b);
+    }
+}
+
+pub fn contains(s: &Sets, id: u32, b: u32) -> bool {
+    let w = s.words[id * 8 + b / 32];
+    return (w >> (b % 32)) & 1u32 == 1u32;
+}
+
+// Every byte in or out of the set changes side.
+pub fn negate(s: &mut Sets, id: u32) {
+    for k in 0u32..8u32 {
+        let w = id * 8 + k;
+        s.words[w] = s.words[w] ^ 0xFFFFFFFFu32;
+    }
+}
+
+// A set holding only byte `b`.
+pub fn single(s: &mut Sets, b: u32) -> u32 {
+    let id = add_set(s);
+    insert(s, id, b);
+    return id;
+}
+
+// A set holding every byte.
+pub fn all(s: &mut Sets) -> u32 {
+    let id = add_set(s);
+    negate(s, id);
+    return id;
+}
+
+pub fn is_digit(b: u32) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+pub fn is_upper(b: u32) -> bool {
+    return b >= 65 && b <= 90;
+}
+
+pub fn is_lower(b: u32) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+pub fn is_alnum(b: u32) -> bool {
+    return is_digit(b) || is_upper(b) || is_lower(b);
+}
+
+pub fn is_word(b: u32) -> bool {
+    return is_alnum(b) || b == 95;
+}
+
+pub fn is_space(b: u32) -> bool {
+    return b == 32 || (b >= 9 && b <= 13);
+}
+
+// Whether `e` names a class escape (`d D w W s S`).
+pub fn is_class_escape(e: u32) -> bool {
+    return e == 100 || e == 68 || e == 119 || e == 87 || e == 115 || e == 83;
+}
+
+// Whether byte `b` is in the class escape `e`.
+fn in_escape(e: u32, b: u32) -> bool {
+    var hit = false;
+    if e == 100 || e == 68 {
+        hit = is_digit(b);
+    } else if e == 119 || e == 87 {
+        hit = is_word(b);
+    } else {
+        hit = is_space(b);
+    }
+    if is_upper(e) {
+        return !hit;
+    }
+    return hit;
+}
+
+// Adds the bytes of class escape `e` to set `id`.
+pub fn add_escape(s: &mut Sets, id: u32, e: u32) {
+    for b in 0u32..256u32 {
+        if in_escape(e, b) {
+            insert(s, id, b);
+        }
+    }
+}
+
+// `\n \t \r` as their byte; 256 for another byte.
+pub fn control(e: u32) -> u32 {
+    if e == 110 {
+        return 10;
+    }
+    if e == 116 {
+        return 9;
+    }
+    if e == 114 {
+        return 13;
+    }
+    return 256;
+}
