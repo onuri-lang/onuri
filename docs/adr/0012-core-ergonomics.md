@@ -1,8 +1,8 @@
 # ADR-0012: Core ergonomics from stage-2 friction
 
-- **Status:** Proposed (pending soundness pass 3 on the fix-attempt-2 text)
+- **Status:** Accepted
 - **Date:** 2026-12-02
-- **Decided by:** agents under ADR-0007 principle 6, after core-domain review with no unresolved veto and a soundness review whose veto was resolved (RFC-0012 §10)
+- **Decided by:** agents under ADR-0007 principle 6 (the fixes of soundness passes 2 and 3 decided by the coordinator under the same principle), after core-domain review with no unresolved veto and four soundness passes, the last with no blocking finding (RFC-0012 §10)
 - **Decides:** RFC-0012
 - **Required by:** CONSTITUTION 6.2 (core changes go through an RFC), 6.5
 
@@ -16,7 +16,8 @@ RFC-0012 decides all ten items. Review (RFC-0012 §10):
 - **Round 2.** The four core reviewers confirmed their conditions are met and lifted their vetoes.
 - **Soundness pass 1.** A fresh adversarial reviewer cast a security veto (CONSTITUTION 6.6) on four holes in the global-state rules and asked for three more fixes. All are resolved in the text and the reviewer lifted the veto (§10.4).
 - **Soundness pass 2.** A second independent pass found five blocking holes (moves out of globals, export threading, foreign-reaching calls vs RFC-0011 N9, views of text consts, task pools) and five must-fix points. The coordinator decided the fixes (fix attempt 2 of 3); all are in the text (§10.5).
-- **Soundness pass 3.** A third independent pass found three blocking holes (`resize` with a movable value, borrows lost inside view-holding values, queued Web events holding scoped handles) and eight minor points. Fixed in attempt 3 of 3 (§10.6). Pass 4 decides.
+- **Soundness pass 3.** A third independent pass found three blocking holes (`resize` with a movable value, borrows lost inside view-holding values, queued Web events holding scoped handles) and eight minor points. Fixed in attempt 3 of 3 (§10.6).
+- **Soundness pass 4.** A fourth independent pass found every earlier fix closed and **no blocking hole: no security veto**. Its eight minor points are in the text (§10.7). The three-attempt stop line (ADR-0010 decision 6) was not crossed.
 - **No veto is open.** Web recorded no "cannot use this".
 
 Nothing here is hard to reverse: no code depends on it yet. ADR-0007 principle 6 lets agents decide it.
@@ -30,7 +31,8 @@ Accepted as written at the commit that carries this ADR:
 - Array list literals `[a, b, c]`; `vec![a, b]`, `vec![x; n]`; `v.resize(n, x)`.
 - `if` and `match` as expressions, with Rust block values and `P => e,` arms. The statement forms are unchanged.
 - Tuples, without reference elements in stage 2; not boundary or kernel types.
-- Borrowing a temporary (`&f(x)`), living to the end of the statement, or of the `let` scope in `let r = &e;`.
+- Borrowing a temporary (`&f(x)`) under Rust's rules (statement end, `let` extension, conditions, scrutinees, drop flags); not on a type that holds a view in stage 2.
+- `v.resize(n, x)` with a copyable `x`; `mem::take` and `mem::replace`, not on view-holding types in stage 2.
 - Integer bit built-ins with Rust names, defined for every input.
 - `as_ptr()` on views, never trapping on empty ones.
 
