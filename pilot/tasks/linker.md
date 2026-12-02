@@ -85,7 +85,8 @@ word. Results wrap modulo 2^32 (for example `A(s) - (P + 2)` may be "negative").
    The address of a word or a symbol is its section's placed address plus its offset. The
    words skipped when the counter goes up are gaps, padded like the section placed after them.
 3. The **image** is every word from the base up to the end of the last data section (bss
-   excluded): text and data words, their padding and the gaps.
+   excluded): text and data words, their padding and the gaps. An empty section is still
+   placed at its alignment; the image runs to that address, gaps included.
 
 ## Errors
 

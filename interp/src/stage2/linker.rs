@@ -347,6 +347,13 @@ fn visible() -> Vec<Vec<u32>> {
 /// Hand-written cases: every error code with its check order, and the rules first tries
 /// tend to miss.
 fn edge() -> Vec<Vec<u32>> {
+    let review = vec![
+        // An empty section is still placed at its alignment, and the image runs to it.
+        vec![0, OBJ, NOPD, OBJ, SECTION, 1, ALIGN, 4],
+        // Before the first OBJ, error 4 comes before an operand out of range (3).
+        vec![0, ALIGN, 99],
+        vec![0, LOCAL, 40],
+    ];
     let mut v = vec![
         // The base: missing, too large, the largest allowed with no object.
         vec![],
@@ -489,6 +496,7 @@ fn edge() -> Vec<Vec<u32>> {
         many.extend([SECTION, 1, ADDR, 10 + (o + 3) % 8, o]);
     }
     v.push(many);
+    v.extend(review);
     v
 }
 

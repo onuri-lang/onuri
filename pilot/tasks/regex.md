@@ -64,7 +64,7 @@ Bytes `( ) | * + ? { [ . ^ $ \` are special outside a class; every other byte (i
 | `\d \w \s` | a digit `0-9`; a word byte `A-Z a-z 0-9 _`; a space byte (9 to 13, and 32) |
 | `\D \W \S` | any byte not in the set above |
 | `\n \t \r` | bytes 10, 9, 13 |
-| `\` + a byte that is not a letter or digit | that byte itself (`\.`, `\\`, `\[`, `\(`, …) |
+| `\` + a byte that is not a letter or digit (A-Z a-z 0-9; bytes 128–255 are never letters) | that byte itself (`\.`, `\\`, `\[`, `\(`, …) |
 | `^` | the start of the subject (position 0 only) |
 | `$` | the end of the subject (position `L` only; never before a final newline) |
 | `\b` / `\B` | a word boundary / not one: whether the bytes before and after the position differ in being word bytes (outside the subject counts as not a word byte) |
@@ -108,7 +108,7 @@ The parser reads the pattern once, left to right, and reports the **first** erro
 | 5 | REPEAT_ORDER | `{m,n}` with `m > n` | the `{` |
 | 6 | UNCLOSED_CLASS | the pattern ends inside a class | the `[` |
 | 7 | BAD_RANGE | a range whose end is not a single byte (`[a-\d]`), or `x > y` | the range's first item |
-| 8 | BAD_ESCAPE | `\` as the last byte, or `\` + a letter or digit not listed above (in a class, the listed ones are only `d D w W s S n t r`) | the `\` |
+| 8 | BAD_ESCAPE | `\` as the last byte, or `\` + a letter or digit (A-Z a-z 0-9; bytes 128–255 are never letters) not listed above (in a class, the listed ones are only `d D w W s S n t r`) | the `\` |
 | 9 | BAD_BACKREF | `\k` before the `)` of group `k` | the `\` |
 | 10 | TOO_MANY_GROUPS | a 10th capture group | its `(` |
 | 11 | BAD_GROUP | `(?` not followed by `:` | the `(` |
@@ -116,7 +116,8 @@ The parser reads the pattern once, left to right, and reports the **first** erro
 A quantifier's errors are found in this order: 3 (when its first byte is met), then 4, then
 5. A class is read to its closing `]`, so errors inside it come before error 6, and the
 second item of a range is read before the range is checked (`[a-\q]` is error 8). Error 2 is
-found when the pattern ends, error 1 when the `)` is met.
+found when the pattern ends, error 1 when the `)` is met. If the pattern ends inside a class,
+an escape or a quantifier, that error (6, 8 or 4) is reported, not 2.
 
 ## Matching
 

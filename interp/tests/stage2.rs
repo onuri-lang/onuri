@@ -208,6 +208,49 @@ fn every_regex_outcome_occurs_in_the_cases() {
 }
 
 #[test]
+fn regex_library_use_is_flagged_for_review() {
+    // The regex text forbids library engines; the grader flags a use for review by hand.
+    let detail = |lang: Lang, file: &str, src: &str| {
+        grade_files("regex", lang, &[(file.to_string(), src.to_string())], false)
+            .detail
+            .unwrap_or_default()
+    };
+    if have("python3") {
+        let d = detail(Lang::Python, "main.py", "import re\nhost.output(0)\n");
+        assert!(d.contains("review by hand: uses `import re`"), "{d}");
+        // Raising the recursion limit alone is not flagged as `sys.`.
+        let d = detail(
+            Lang::Python,
+            "main.py",
+            "import sys\nsys.setrecursionlimit(5000)\nhost.output(0)\n",
+        );
+        assert!(!d.contains("review by hand"), "{d}");
+        let d = detail(
+            Lang::Python,
+            "main.py",
+            "import sys\nsys.exit\nhost.output(0)\n",
+        );
+        assert!(d.contains("`sys.`"), "{d}");
+    }
+    if have("node") {
+        let d = detail(Lang::Ts, "main.ts", "const r = /a+b/;\nhost.output(0);\n");
+        assert!(d.contains("regex literal"), "{d}");
+        let d = detail(
+            Lang::Ts,
+            "main.ts",
+            "const r = 6 / 3 / 2;\nhost.output(0);\n",
+        );
+        assert!(!d.contains("regex literal"), "{d}");
+        let d = detail(
+            Lang::Ts,
+            "main.ts",
+            "const m = \"ab\".match(new RegExp(\"a\"));\nhost.output(0);\n",
+        );
+        assert!(d.contains("`RegExp`") && d.contains("`.match(`"), "{d}");
+    }
+}
+
+#[test]
 fn wrong_solutions_fail() {
     let langs = langs();
     for task in STAGE2 {

@@ -203,6 +203,13 @@ cases and passes the regression ones.
 | `transport` | A reliable transport over a lossy simulated link, written with RFC-0003 tasks in Onuri (`async` and an executor in the program; other languages use their own async or a state machine): a sliding window with 8-bit sequence numbers, cumulative acks, a retransmission timer, a close handshake; sends and closes checked as a trace. | Sequence numbers wrap at 256 inside the window; a duplicate ack restarts nothing; the timer restarts on retransmission, not on every ack; the close waits for every byte to be acked; trace order of sends and closes. |
 | `sched` | A cooperative scheduler simulation: tasks with priorities, sleep and wake-up ticks, mutexes with priority inheritance, counting semaphores, deadlock detection; one log word per event. | Inheritance is transitive (A waits on B waits on C) and is undone in steps when locks are released in another order; among equal priorities a preempted task goes to the front, a yielding one to the back; wake-up order on unlock; a deadlock cycle is reported on the request that closes it. |
 
+Library shortcuts and recursion: the `regex` text forbids regular-expression libraries, which
+the grader cannot judge, so it flags their use for review by hand (Python `import re`,
+`from re`, `re.`; TypeScript `RegExp`, `.match(`, `.exec(` and regex literals, a heuristic).
+A backtracking matcher recurses deeply: Python needs `sys.setrecursionlimit` for the deepest
+cases. That is a documented Python cost, like stage-1 `calc`; `sys.setrecursionlimit(` alone
+is not flagged as `sys.` (in every task).
+
 ### Public maintenance tasks (2)
 
 | Task | The program | The change request | Why first tries fail |

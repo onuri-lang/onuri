@@ -613,6 +613,20 @@ fn visible() -> Vec<Vec<u32>> {
 /// Hand-written cases: every error code at its position, and the rules first tries miss.
 fn edge() -> Vec<Vec<u32>> {
     vec![
+        // The pattern ends inside a class or a quantifier inside an open group: that error
+        // (6, 4), not 2. (An escape at the end, error 8, is covered below.)
+        case("([a", 10, &[""]),
+        case("(a{2,", 10, &[""]),
+        // `\` + a byte from 128 to 255 is that byte (such bytes are never letters).
+        vec![2, 92, 233, 100, 2, 1, 233, 1, 97],
+        // `$` only at the very end; `.` matches a newline (second cases for both rules).
+        case("x$", 50, &["x\n", "x", "\nx"]),
+        case("a.b", 50, &["a\nb", "a\rb"]),
+        // Assertions are steps: budgets that succeeding assertions exhaust (4 and 5 steps).
+        case("^^^a", 3, &["a"]),
+        case("a$$$", 4, &["ba"]),
+        // `{,n}` is error 4 also where `{0,n}` would make a valid pattern.
+        case("(b{,1})", 10, &["b"]),
         // Syntax errors, one code at a time, and the first of several.
         case("ab)c", 10, &[""]),
         case("(a))", 10, &[""]),
