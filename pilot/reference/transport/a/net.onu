@@ -1,0 +1,68 @@
+// pkg::net: the checks that come before a connection's own (the connection number, open or
+// not, OPEN's operands, TICK's count), and TICK across the connections.
+use pkg::errors;
+use pkg::exec;
+use pkg::reader;
+use pkg::reader::Event;
+use pkg::reply;
+use pkg::reply::Out;
+
+global MAX_TICKS: u32 = 100;
+global MAX_WINDOW: u32 = 8;
+global MAX_R: u32 = 8;
+
+// OPEN c isn irs w r: checks 1, 3, 4.
+fn open(e: &Event) -> u32 {
+    let c = e.a[0];
+    if c >= exec::SLOTS {
+        return errors::BAD_CONN;
+    }
+    if exec::live(c) {
+        return errors::IS_OPEN;
+    }
+    let isn = e.a[1];
+    let irs = e.a[2];
+    let w = e.a[3];
+    let r = e.a[4];
+    if isn > 255 || irs > 255 || w == 0 || w > MAX_WINDOW || r == 0 || r > MAX_R {
+        return errors::BAD_ARG;
+    }
+    exec::open(c, isn, irs, w, r);
+    return errors::OK;
+}
+
+// TICK k: k ticks; in each, every live connection in order of number. Gives the timeouts.
+fn tick(e: &Event, o: &mut Out) -> u32 {
+    let k = e.a[0];
+    if k == 0 || k > MAX_TICKS {
+        return errors::BAD_ARG;
+    }
+    var n = 0u32;
+    for _ in 0..k {
+        for c in 0..exec::SLOTS {
+            if exec::live(c) && exec::tick(c) {
+                n += 1;
+            }
+        }
+    }
+    reply::push(o, n);
+    return errors::OK;
+}
+
+// Runs event `e`: gives its status, and its results in `o` when the status is 0.
+pub fn run(e: &Event, o: &mut Out) -> u32 {
+    if e.op == reader::TICK {
+        return tick(e, o);
+    }
+    if e.op == reader::OPEN {
+        return open(e);
+    }
+    let c = e.a[0];
+    if c >= exec::SLOTS {
+        return errors::BAD_CONN;
+    }
+    if !exec::live(c) {
+        return errors::NOT_OPEN;
+    }
+    return exec::post(c, e, o);
+}

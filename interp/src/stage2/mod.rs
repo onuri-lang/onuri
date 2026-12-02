@@ -14,15 +14,24 @@ pub mod linker;
 pub mod minidb;
 pub mod regex;
 pub mod router;
+pub mod transport;
 
-pub const NAMES: [&str; 5] = ["minidb", "linker", "regex", "billing", "router"];
+pub const NAMES: [&str; 6] = [
+    "minidb",
+    "linker",
+    "regex",
+    "billing",
+    "router",
+    "transport",
+];
 
-pub static TASKS: [&Task; 5] = [
+pub static TASKS: [&Task; 6] = [
     &minidb::TASK,
     &linker::TASK,
     &regex::TASK,
     &billing::TASK,
     &router::TASK,
+    &transport::TASK,
 ];
 
 /// The reference directory name of each language under `pilot/reference/<task>/`.
@@ -41,6 +50,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "regex" => regex::within(c),
         "billing" => billing::within(c),
         "router" => router::within(c),
+        "transport" => transport::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -80,6 +90,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "regex" => regex::MUTATIONS,
         "billing" => billing::MUTATIONS,
         "router" => router::MUTATIONS,
+        "transport" => transport::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }

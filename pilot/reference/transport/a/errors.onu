@@ -1,0 +1,13 @@
+// pkg::errors: the status codes of the task text.
+
+pub global OK: u32 = 0;
+pub global BAD_CONN: u32 = 1;
+pub global NOT_OPEN: u32 = 2;
+pub global IS_OPEN: u32 = 3;
+pub global BAD_ARG: u32 = 4;
+pub global CLOSING: u32 = 5;
+pub global FULL: u32 = 6;
+pub global DUPLICATE: u32 = 7;
+pub global STALE: u32 = 8;
+pub global TRUNCATED: u32 = 9;
+pub global BAD_OPCODE: u32 = 10;
