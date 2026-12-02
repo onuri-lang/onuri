@@ -40,7 +40,7 @@ Criteria are in `docs/adr/0010-stage-2-plan.md` (decision 3). Android and Web ea
 | Criterion | Status | Evidence |
 |---|---|---|
 | **1. Android** (`cg-a64`, `.so`, JNI) | Not met | Not started |
-| **2. Web** (`cg-wasm`, JS shim) | Not met | Not started; lowering waits for the Web gate (ADR-0010 decision 2) |
+| **2. Web** (`cg-wasm`, JS shim) | Not met | 2a: core-domain review done (no conflicts; conditions recorded in `domains/web/VALUES.md`). VALUES W1–W10; L1 and L2 on the interpreter's `host.web` (`interp/tests/web_l1.rs`, `web_l2.rs`, `web_host.rs`). Lowering waits for the Web gate (ADR-0010 decision 2) |
 | **3. Core** (boundary types RFC, Thumb-2 encoder in Onuri, borrow check) | Not met | Not started |
 | **4. Benchmark** (redesigned run) | Not met | Not started |
 
