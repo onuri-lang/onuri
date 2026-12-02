@@ -396,8 +396,12 @@ pub struct SoOptions {
 /// criterion 1e).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeKind {
-    /// An IR function (exported or not), with its trap stubs.
+    /// An IR function lowered from the program's own source (exported or
+    /// not, its drop glue included), with its trap stubs.
     Func,
+    /// A std function the frontend adds (`onuri_interp::front::is_std_helper`:
+    /// the text library, collection methods).
+    Std,
     /// A routine the lowering inserts (`heap.alloc`, `heap.free`, the
     /// static runtime's externs).
     Runtime,
@@ -418,8 +422,14 @@ pub struct SoImage {
 ///
 /// - **Position-independent.** Data is reached with `ADRP` + `ADD`
 ///   (`:pg_hi21:`, `:lo12:`), which the writer resolves; a function
-///   address (`func.addr`) is a PC-relative `ADR`; calls are `BL`. Nothing
-///   in `.text` is relocated at load (no `DT_TEXTREL`).
+///   address (`func.addr`, RFC-0014) is a PC-relative `ADR`, which reaches
+///   +-1 MiB, so a library whose `.text` is larger fails to build with an
+///   offset error rather than miscompiling (ADRP + ADD lifts the limit when
+///   one needs it); calls are `BL`. Nothing in `.text` is relocated at
+///   load (no `DT_TEXTREL`).
+/// - **C library only.** The module must come from
+///   `onuri_interp::front::compile_library` (`Module::c_library`): its
+///   extern calls and `Volatile` accesses were checked to be in `unsafe`.
 /// - **Imports.** Every `extern fn` is an undefined symbol that the
 ///   `needed` libraries define, and a `call_extern` is a `BL` to its PLT
 ///   stub, which jumps through the GOT. The static runtime's externs
@@ -438,6 +448,12 @@ pub fn lower_so(m: &Module, opts: &SoOptions) -> R<SoImage> {
             "{}: a shared library has no `entry` function; the host calls its exports",
             f.name
         ));
+    }
+    if !m.c_library {
+        return Err(
+            "a shared library needs a module compiled as a C library (front::compile_library, RFC-0014)"
+                .into(),
+        );
     }
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
     // Pruned like an executable (spec/ir-v0.md section 8.1): the roots are the exports, and
@@ -615,7 +631,12 @@ impl<'m> Cg<'m> {
             let start = self.a.here() as u64;
             self.func(f).map_err(|e| format!("{}: {e}", f.name))?;
             let end = self.a.here() as u64;
-            self.code.push((f.name.clone(), CodeKind::Func, start, end));
+            let kind = if onuri_interp::front::is_std_helper(&f.name) {
+                CodeKind::Std
+            } else {
+                CodeKind::Func
+            };
+            self.code.push((f.name.clone(), kind, start, end));
         }
         Ok(())
     }
@@ -1161,6 +1182,9 @@ impl<'m> Cg<'m> {
     fn runtime(&mut self) -> R<()> {
         let start = self.a.here() as u64;
         self.routines()?;
+        // Trap stubs the routines branch to stay in the runtime's range, not the first
+        // function's (every routine ends in `ret`, `b` or `udf`: nothing falls through).
+        self.flush_stubs(true)?;
         let end = self.a.here() as u64;
         if end > start {
             self.code
@@ -1455,6 +1479,27 @@ impl<'m> Cg<'m> {
 
     fn result_ty(&self, op: &Op, ty: &HashMap<String, Ty>) -> R<Ty> {
         let get = |v: &str| ty.get(v).ok_or_else(|| format!("undefined value `{v}`"));
+        // A volatile pointer (from `inttoptr`) is used only by `volatile.*`: no plain access,
+        // copy or address arithmetic reaches host C memory or a device.
+        let plain_ptr = match op {
+            Op::Load(p)
+            | Op::AtomicLoad(p)
+            | Op::Store(p, _)
+            | Op::AtomicStore(p, _)
+            | Op::AtomicAdd { ptr: p, .. }
+            | Op::ElemAddr(p, _)
+            | Op::FieldAddr(p, _)
+            | Op::HeapFree(p) => vec![p],
+            Op::CopyBytes(d, s, _) => vec![d, s],
+            _ => vec![],
+        };
+        for p in plain_ptr {
+            if let Ok(Ty::Ptr { volatile: true, .. }) = get(p) {
+                return Err(format!(
+                    "`{p}` is a volatile pointer: only volatile.load and volatile.store may use it"
+                ));
+            }
+        }
         Ok(match op {
             Op::Const(t, _) => t.clone(),
             Op::Bin(_, _, a, b) | Op::FBin(_, a, b) => {
@@ -1568,6 +1613,14 @@ impl<'m> Cg<'m> {
             }
             Op::IntToPtr(a, t) => {
                 int(get(a)?)?;
+                // As in the interpreter: an integer address is device or host C memory,
+                // reached only by `volatile.*` of an integer (spec/ir-v0.md section 4).
+                if !matches!(t, Ty::Ptr { volatile: true, pointee, .. } if matches!(**pointee, Ty::Int { .. }))
+                {
+                    return Err(format!(
+                        "inttoptr to {t:?}: only a volatile integer pointer (`Volatile<T>::at`) is supported"
+                    ));
+                }
                 t.clone()
             }
             Op::VolatileLoad(p) => match pointee(get(p)?)? {

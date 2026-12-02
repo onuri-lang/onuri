@@ -49,6 +49,8 @@ pub struct Shdr {
 pub struct Sym {
     pub name: String,
     pub info: u8,
+    /// `st_other`: the visibility in its low two bits (0 = `STV_DEFAULT`).
+    pub other: u8,
     pub shndx: u16,
     pub value: u64,
 }
@@ -194,6 +196,7 @@ pub fn parse(f: &[u8]) -> Parsed {
             Sym {
                 name: cstr(f, strtab + u32_at(f, s)),
                 info: f[s as usize + 4],
+                other: f[s as usize + 5],
                 shndx: u16_at(f, s + 6) as u16,
                 value: u64_at(f, s + 8),
             }
@@ -351,6 +354,7 @@ pub fn check_so(f: &[u8], exports: &[&str], needed: &[&str]) -> Parsed {
     assert_eq!(p.syms[0].name, "");
     for s in &p.syms[1..] {
         assert_eq!(s.info >> 4, 1, "{} is STB_GLOBAL", s.name);
+        assert_eq!(s.other & 3, 0, "{} has STV_DEFAULT visibility", s.name);
         if s.shndx == 0 {
             assert_eq!(s.value, 0);
             continue;
