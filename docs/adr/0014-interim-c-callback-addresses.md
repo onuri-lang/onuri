@@ -14,6 +14,7 @@ Review (RFC-0014 §8): five fresh domain reviewers and one adversarial soundness
 - Android cast a conditional veto on A4. AI/GPU cast a conditional veto on G1/G2. Embedded and server cast no veto. Web had no objection.
 - Security vetoed one hole: an extern call with only integer arguments was safe, so safe code could hand C a forged code address or handle.
 - Every condition is met in the RFC text and in PR #104. The coordinator decided the resolutions, and added requirements from the code review of PR #104.
+- A later adversarial re-review of PR #104 approved with one must-fix: a pointer-sized export result could reach C from safe code. It is fixed by decision 2.
 
 Nothing here is hard to reverse. It is meant to be removed when RFC-0011 is decided, it has one user (the L1 litmus), and no stored data depends on it. Principle 6 lets agents decide it.
 
@@ -27,7 +28,7 @@ To revert: delete the instruction, the built-in and their tests. The L1 litmus t
 
 ### 2. C libraries (RFC-0014 §3.2)
 
-`front::compile_library` marks the IR `c_library`. In such a module, every extern call and every `Volatile` read and write must be inside `unsafe`. `lower_so` requires the mark. Other modules are unaffected: Web, embedded E7, server.
+`front::compile_library` marks the IR `c_library`. In such a module, every extern call and every `Volatile` read and write must be inside `unsafe`. So must every pointer-sized result (64-bit integer or raw pointer) that an export returns to C (re-review of PR #104, experiment G, option (a)). `lower_so` requires the mark. The mark is not in the IR text format, so a parsed module fails closed. Other modules are unaffected: Web, embedded E7, server.
 
 To revert: drop the mark and the two checks. This is not recommended while `lower_so` exists, because the security veto would reopen.
 

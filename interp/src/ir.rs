@@ -261,6 +261,10 @@ pub struct Module {
     /// Compiled as a C library (`front::compile_library`, RFC-0014): every extern call and
     /// every `Volatile` access was checked to be inside `unsafe`. A backend that emits a
     /// shared library for C hosts (`cg_a64::lower::lower_so`) requires it.
+    ///
+    /// The mark is not part of the IR text format: `parse` always gives `false`, so a module
+    /// read from text cannot claim checks its source never had, and `lower_so` refuses it
+    /// (fails closed). Only the frontend sets it.
     pub c_library: bool,
 }
 
