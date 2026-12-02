@@ -717,6 +717,24 @@ fn rejects_unsupported_programs() {
         )
         .contains("no implementation on mps2-an385")
     );
+    // Extern declarations are checked on the module as written, before `ir::prune`: an
+    // unsupported or mistyped extern is an error even when nothing calls it (spec/ir-v0.md
+    // section 8.1). A valid one nothing calls is not emitted (`unreached_items_are_not_in_the_image`).
+    let unused = |decl: &str| {
+        format!("onuri.ir 0\nextern fn {decl}\nentry\nfn @main() -> unit {{\n^entry:\n  ret\n}}\n")
+    };
+    assert!(lower_err(&unused("@net_accept() -> i32")).contains("no implementation on mps2-an385"));
+    for decl in [
+        "@output(u64) -> unit",
+        "@input(u32) -> u64",
+        "@timer_start(u32) -> unit",
+        "@wfi() -> u32",
+    ] {
+        assert!(
+            lower_err(&unused(decl)).contains("wrong signature"),
+            "{decl}"
+        );
+    }
     let handler = |n: u32, params: &str| {
         format!(
             "onuri.ir 0\nhandler(interrupt({n}))\nfn @h({params}) -> unit {{\n^entry:\n  ret\n}}\nentry\nfn @main() -> unit {{\n^entry:\n  ret\n}}\n"

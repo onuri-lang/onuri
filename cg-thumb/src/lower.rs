@@ -2515,8 +2515,50 @@ pub fn lower_traced(m: &Module, o: &Options) -> R<(Image, AsmTrace)> {
 /// that calls or reads an IR item by name must add it here.
 pub const IR_ROOTS: &[&str] = &[];
 
+/// Every extern this backend implements, with its signature (host.embedded and the test host).
+fn supported_extern(name: &str) -> Option<(Vec<Ty>, Ty)> {
+    let u32t = Ty::Int {
+        signed: false,
+        bits: 32,
+    };
+    Some(match name {
+        "input_len" => (vec![], u32t),
+        "input" => (vec![u32t.clone()], u32t),
+        "output" | "uart_start" => (vec![u32t], Ty::Unit),
+        "timer_start" => (vec![u32t.clone(), u32t], Ty::Unit),
+        "wfi" => (vec![], Ty::Unit),
+        _ => return None,
+    })
+}
+
+/// The extern declarations of the module as written, before `ir::prune`: an unsupported or
+/// mistyped extern is an error even when nothing calls it (spec/ir-v0.md section 8.1).
+fn check_externs(m: &Module) -> R<()> {
+    for e in &m.externs {
+        let name = e.name.trim_start_matches('@');
+        let Some(want) = supported_extern(name) else {
+            return Err(cg(
+                0,
+                "",
+                format!(
+                    "extern `{name}` has no implementation on mps2-an385 (host.embedded provides timer_start, wfi, uart_start; the test host input_len, input, output)"
+                ),
+            ));
+        };
+        if (e.params.clone(), e.ret.clone()) != want {
+            return Err(cg(
+                0,
+                "",
+                format!("extern `{name}` has the wrong signature"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace>)> {
     onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
+    check_externs(m)?;
     // `ir::prune` (RFC-0012 §4.9): an item no root reaches is not in the image.
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;
     onuri_interp::ir::prune::require(&pruned, "cg-thumb", IR_ROOTS)?;
