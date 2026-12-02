@@ -28,7 +28,8 @@ count (for example "proceed, 5/8").
 `--fake-agent DIR` replaces the model with a script, for testing the pipeline without tokens:
 it copies DIR/<task>/ into the attempt's `solution/` and runs `grade` once inside the sandbox.
 
-Agent mode needs CLAUDE_CODE_OAUTH_TOKEN (see sandbox.py).
+Agent mode needs a `claude setup-token` token, in CLAUDE_CODE_OAUTH_TOKEN or --token-file
+(see sandbox.py and README.md, "The token"); revoke it after the guard.
 """
 
 import argparse
@@ -61,6 +62,7 @@ def main():
     ap.add_argument("--bench-hidden")
     ap.add_argument("--oir")
     ap.add_argument("--fake-agent")
+    ap.add_argument("--token-file")
     ap.add_argument("--allow-partial", action="store_true",
                     help="give a verdict with fewer than 8 tasks (testing only)")
     a = ap.parse_args()
@@ -104,7 +106,8 @@ def main():
             run = sandbox("exec", attempt, "--", "/opt/bin/grade")
             agent = {"fake": True, "grade_stdout": run.stdout.strip()}
         else:
-            run = sandbox("agent", attempt, "--model", a.model)
+            extra = ["--token-file", a.token_file] if a.token_file else []
+            run = sandbox("agent", attempt, "--model", a.model, *extra)
             with open(os.path.join(attempt, "agent.json")) as f:
                 agent = json.load(f)
         sandbox("final", attempt)

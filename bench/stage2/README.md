@@ -13,8 +13,8 @@ The 5 hidden tasks (3 build, 2 maintenance) are specified only in `onuri-lang/ha
 
 **Mechanism: bubblewrap (`bwrap` 0.6.1 on the agents' machine), no root needed.** The kernel
 allows unprivileged user namespaces, so `bwrap --unshare-all` gives each attempt its own user,
-mount, PID, IPC, UTS and cgroup namespaces (and network namespace, except for the agent's
-API traffic). The sandbox's root is an empty tmpfs; only these host paths are mounted:
+mount, PID, IPC, UTS, cgroup **and network** namespaces, in every mode. The sandbox's root is
+an empty tmpfs; only these host paths are mounted:
 
 | Inside | From the host | |
 |---|---|---|
@@ -22,51 +22,103 @@ API traffic). The sandbox's root is an empty tmpfs; only these host paths are mo
 | `/opt/node` | `~/.nvm/versions/node/v24.11.1` | read-only |
 | `/opt/rust` | the `stable` toolchain under `~/.rustup/toolchains` | read-only |
 | `/opt/bin` | the attempt's `tools/`: the `grade` client and public tools such as `oir` | read-only |
-| `/work` | the attempt's `work/`: the task text and `solution/` | writable |
+| `/opt/replies` | the attempt's `replies/`: the grader's answers | read-only |
+| `/work` | the attempt's `work/`: the task text, `solution/`, the `grade` request queue | writable |
 | `/home/agent` | a fresh tmpfs (`HOME`) | writable |
 | `/opt/claude/claude` | the Claude Code binary, in `agent` mode only | read-only |
+| `/opt/proxy/sock` | the egress proxy's Unix socket, in `agent` mode only | read-only mount |
+| `/opt/secret/token` | the run's token, from a pipe (`--ro-bind-data`), in `agent` mode only | read-only, 0400 |
 
 The user's home directory is not mounted, so `~/onuri`, `~/onuri-harness`, `~/.claude`
 (sessions, transcripts, memory), `~/.config` (the `gh` login) and `~/.ssh` do not exist inside.
-`/proc` is the sandbox's own PID namespace, so `/proc/<pid>/root` cannot reach the host.
+`/proc` is the sandbox's own PID namespace, so `/proc/<pid>/root` cannot reach the host. The
+network namespace has only its own loopback: host loopback services and the host's abstract
+Unix sockets (which belong to the network namespace) are out of reach, and there is no route
+out.
 
 **The check.** Before every `exec` and `agent`, `sandbox.py check` runs a probe inside the
-same sandbox. For each protected path it tries `lstat` on the path itself and on
-`/proc/*/root/<path>`, and it reads `/proc/self/mountinfo` to show that no mount is the
-protected path, lies inside it, or is a directory above it. The result, with the mechanism and
-every mount, is written to the attempt's `check.json`; an attempt whose check fails does not
-start. `sandbox.py selftest` shows that the check catches leaking views: it mounts `~/onuri`
-in place, `~/onuri` elsewhere, and the home directory elsewhere, and the check must fail each
-time.
+same sandbox:
+- for each protected path, `lstat` on the path itself and on `/proc/*/root/<path>`;
+- `/proc/self/mountinfo`: no mount is a protected path, lies inside one, or is a directory
+  above one;
+- a TCP listener the check opens on the host's `127.0.0.1` and an abstract Unix socket it
+  opens on the host: both must be unreachable; a direct connection to `1.1.1.1:443` must fail;
+- in agent mode, `CONNECT example.com:443` through the proxy must be refused (and whether
+  `api.anthropic.com:443` is allowed is recorded).
 
-Result on the agents' machine (2026-12-02): `check` passes (every protected path gives
-`FileNotFoundError`, no exposing mount); `selftest` catches all three leaks.
+The result, with the mechanism and every mount, is written to `check.json`; an attempt whose
+check fails does not start. `sandbox.py selftest` shows that the check and the runner hold:
+1. the plain view passes;
+2. `~/onuri` mounted in place, `~/onuri` mounted elsewhere, and the home directory mounted
+   elsewhere are each caught;
+3. a view sharing the host network (`--share-net`) is caught;
+4. from inside the sandbox it plants symbolic links to a host file at every name the runner
+   uses (`/work/.grade/<id>.tmp`, `<id>.reply`, `.<id>.tmp`, `<id>`) and in `solution/`, then
+   asks for a round: the host file stays untouched and the round is refused, not read;
+5. it replaces `/work/.grade` with a link to a host directory: the runner does not follow it.
+
+Result on the agents' machine (2026-12-02): `check` passes in both views (every protected path
+`FileNotFoundError`, no exposing mount, host loopback and abstract socket
+`ConnectionRefusedError`, no route out, proxy refuses `example.com`, allows the API);
+`selftest` passes all 8 cases.
+
+**What the runner trusts.** Everything under `work/` is made by the sandbox, so the runner
+never follows a path there. It reads `work/` only through directory descriptors opened with
+`O_NOFOLLOW` (the request queue, the snapshots of `solution/`, which also refuse links, devices
+and FIFOs and stop at 500 files or 16 MB), takes request names only if they match
+`[A-Za-z0-9_-]{1,64}.req`, removes them with `unlinkat`, and never writes into `work/` while
+the sandbox runs. Replies go to `replies/`, which only the runner writes (with
+`O_CREAT|O_EXCL|O_NOFOLLOW`, then a rename) and the sandbox sees read-only. Snapshots,
+logs and results also go to runner-only directories.
 
 **Two views.** The grader binaries are *not* in the agent's view. A `pilot` or `bench-hidden`
 binary prints hidden-case detail on stderr when run without `--visible-only`, and a
 `bench-hidden` binary contains every hidden task's text. So the agent's `grade` is a client:
-it drops a request in `/work/.grade/`, and `sandbox.py`, outside, snapshots `/work/solution`
-(regular files only; a symbolic link fails the snapshot and uses no round, so a link cannot
-pull an outside file into grading), grades the snapshot in a second sandbox (the frozen grader
-binary, the toolchains, a read-only copy of the submission, no network) with `--visible-only`,
-and writes back only that stdout line. After 5 rounds `grade` answers "no rounds left". Every
-snapshot and its full output stay in `rounds/<n>/`, outside the agent's view.
+it drops a request in `/work/.grade/`, and `sandbox.py`, outside, snapshots `/work/solution`,
+grades the snapshot in a second sandbox (the frozen grader binary, the toolchains, a read-only
+copy of the submission, no network) with `--visible-only`, and writes only that stdout line to
+`/opt/replies/<id>`. After 5 rounds `grade` answers "no rounds left". Every snapshot and its
+full output stay in `rounds/<n>/`, outside the agent's view.
 
 **Claude Code agents.** Sub-agents of a running Claude Code session (the Agent tool, workflow
 agents) share their parent's process and file access, so no OS mechanism can confine them;
 "isolation: worktree" is a separate checkout, not a sandbox. An attempt therefore runs as its
-own `claude -p` process *inside* the sandbox (`sandbox.py agent`), with a fresh `HOME`, the
-built-in tools `Bash, Read, Write, Edit, Glob, Grep` only (no web tools, no MCP servers,
-no sub-agents), and the network for the API. Authentication is a token made for the run with
-`claude setup-token` and passed as `CLAUDE_CODE_OAUTH_TOKEN`; the user's own login in
-`~/.claude` is never read or mounted. With network access, an agent could still download the
-public `onuri` repository; it holds no hidden material, and the private harness needs a login
-that is not in the sandbox.
+own `claude -p` process *inside* the sandbox (`sandbox.py agent`), with a fresh `HOME` and the
+built-in tools `Bash, Read, Write, Edit, Glob, Grep` only (no web tools, no MCP servers, no
+sub-agents, no slash commands).
 
-**Not yet run with a model.** `agent` mode is implemented, but on 2026-12-02 no agent ran in
-it: the run needs a `claude setup-token` token from a human. Everything else was run: `check`,
-`selftest`, toolchains inside (`python3` 3.10, `node` v24.11.1, `rustc` compiling and running),
-`grade` rounds, the round limit, the symbolic-link refusal and `final`.
+- **Permission mode: `bypassPermissions`.** Inside the sandbox the agent runs every tool call
+  without asking: shell commands, file writes, anything. This is acceptable **only because of
+  the isolation above**: what the agent can reach is the attempt's `work/`, read-only
+  toolchains, and the API through the proxy. The same mode outside the sandbox would give an
+  unattended agent the user's whole account; never run attempts that way.
+- **Network: an allowlisting egress proxy, not the host network.** The sandbox has its own
+  network namespace. A small CONNECT proxy in `sandbox.py`, on the host, listens on a Unix
+  socket that is bind-mounted into the sandbox (`/opt/proxy/sock`). A launcher inside bridges
+  a loopback port to it and starts `claude` with `HTTPS_PROXY` pointing there. The proxy
+  allows only `api.anthropic.com:443`, resolves the name on the host, refuses addresses that
+  are not global, and logs every decision to `proxy.log`. Claude Code needs only that host with
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, telemetry, error reporting and the updater off
+  and no MCP servers: a run with an invalid token (2026-12-02) started, contacted
+  `api.anthropic.com` four times, tried no other host, and stopped with "401 Invalid bearer
+  token". If a later version needs another host, it shows as `refused` in `proxy.log`; allow it
+  for a run with `ONURI_PROXY_ALLOW=host:443` after checking what it is. Without the proxy (for
+  example if it cannot start), agent mode does not run.
+- **The token.** Use a token made for the benchmark with `claude setup-token`, never the user's
+  own login (`~/.claude` is never read or mounted). `sandbox.py` takes it from
+  `CLAUDE_CODE_OAUTH_TOKEN` or `--token-file`, never from or into a command line: it reaches
+  the sandbox through a pipe as the read-only file `/opt/secret/token`, is removed from the
+  environment bwrap itself gets, and the launcher puts it in the environment of `claude` alone.
+  **The agent can still read its own token** (the file, or its process's environment): the
+  isolation keeps it from sending it anywhere but the API, but a run's token must be treated as
+  exposed to the model. **Revoke it after each run** (claude.ai settings) and make a new one for
+  the next.
+
+**Not yet run with a model.** On 2026-12-02 no agent ran with a valid token: that needs a
+`claude setup-token` token from a human. Everything else was run: both checks, `selftest`,
+toolchains inside (`python3` 3.10, `node` v24.11.1, `rustc` compiling and running), `grade`
+rounds, the round limit, the link refusals, `final`, and Claude Code inside the sandbox with an
+invalid token (above).
 
 **Fallback (ADR-0010 decision 5).** If `bwrap` is missing or user namespaces are disabled,
 `sandbox.py` stops with an error and `check` fails. Hidden tasks then keep ADR-0008's
@@ -81,7 +133,7 @@ cp target/release/{pilot,oir} RUN/bin/            # frozen graders and tools for
 target/release/pilot prompt minidb python --agentic > RUN/minidb.python.md
 bench/stage2/sandbox.py new RUN/minidb.python.1 --task minidb --lang python \
     --grader RUN/bin/pilot --prompt RUN/minidb.python.md [--tool RUN/bin/oir] [--files START]
-CLAUDE_CODE_OAUTH_TOKEN=… bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku
+bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku --token-file RUN/token   # 0600, revoke after
 bench/stage2/sandbox.py final RUN/minidb.python.1
 ```
 
