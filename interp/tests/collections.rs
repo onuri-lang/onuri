@@ -1310,7 +1310,8 @@ global var G: FixedVec<Conn, 2> = FixedVec::new();
 fn ch() { critical { let c = G.pop(); match c { Some(x) => {} None => {} } } }
 #[entry] fn main() { critical { let _ = G.push(Conn { id: 7 }); let r = &G[0]; ch(); output(r.id); } }"
                 .to_string(),
-            "cannot borrow into",
+            // The RFC-0013 review fix sees first that `ch` may change `G` while `r` is held.
+            "cannot borrow into|`G` is changed while `r` borrows it",
         ),
         (
             "h1",
@@ -1393,7 +1394,11 @@ fn ch() { critical { let c = G.pop(); match c { Some(x) => {} None => {} } } }
     for (name, src, want) in cases {
         let d = err(&src);
         assert_eq!(d.kind, "type", "{name}: {}", d.to_json());
-        assert!(d.msg.contains(want), "{name}: {}", d.to_json());
+        assert!(
+            want.split('|').any(|w| d.msg.contains(w)),
+            "{name}: {}",
+            d.to_json()
+        );
     }
 }
 
@@ -1595,4 +1600,165 @@ fn wp(p: &mut P) { p.x = 1; }
         "{}",
         d.to_json()
     );
+}
+
+/// RFC-0013 review, finding 1 (dangling view, native silently wrong): a view copied into a
+/// holder's field through a `&mut` parameter (`o.data = s.data`) could come from a by-value
+/// parameter or a local holder of a frame that ends first. The borrow check follows views only
+/// where a holder is bound with `let`, so a stored view is assigned over only from a view field
+/// of the same holder.
+#[test]
+fn a_stored_view_is_assigned_only_from_the_same_holder() {
+    const H: &str = "extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+resource struct Pair { a: &[u32], b: &[u32] }
+fn smash() -> u32 { let z = [99u32; 8]; return z[1] + z[2]; }
+";
+    const MAIN: &str = "#[entry] fn main() -> u32 { let b = [2u32; 2]; var keep = Scan { data: &b, at: 0 }; fill(&mut keep); let q = smash(); return keep.data[0] + q; }";
+    for (name, fns) in [
+        // put_s1: the view of `fill`'s local array outlives `fill` through `keep`.
+        (
+            "put_s1",
+            "fn put2(o: &mut Scan, s: Scan) { o.data = s.data; }
+fn fill(o: &mut Scan) { let a = [7u32; 3]; put2(o, Scan { data: &a, at: 0 }); }",
+        ),
+        // put_mv: the same through a local the by-value holder was moved into.
+        (
+            "put_mv",
+            "fn put2(o: &mut Scan, s: Scan) { let t = s; o.data = t.data; }
+fn fill(o: &mut Scan) { let a = [7u32; 3]; put2(o, Scan { data: &a, at: 0 }); }",
+        ),
+        // From a borrowed holder: what it views need not outlive `o`'s owner.
+        (
+            "put_ref",
+            "fn put2(o: &mut Scan, s: &Scan) { o.data = s.data; }
+fn fill(o: &mut Scan) { let a = [7u32; 3]; let t = Scan { data: &a, at: 0 }; put2(o, &t); }",
+        ),
+        // Directly from a local holder of the frame that ends.
+        (
+            "put_local",
+            "fn fill(o: &mut Scan) { let a = [7u32; 3]; let t = Scan { data: &a, at: 0 }; o.data = t.data; }",
+        ),
+        // Through `*o`.
+        (
+            "put_deref",
+            "fn fill(o: &mut Scan) { let a = [7u32; 3]; let t = Scan { data: &a, at: 0 }; (*o).data = t.data; }",
+        ),
+    ] {
+        let d = err(&format!("{H}{fns}\n{MAIN}"));
+        assert!(
+            d.msg
+                .contains("assigns a stored view only from another view field of the same holder"),
+            "{name}: {}",
+            d.to_json()
+        );
+    }
+    // Between two holders of one frame the borrow check would lose track as well.
+    let d = err(&format!(
+        "{H}#[entry] fn main() -> u32 {{ let a = [1u32; 2]; let b = [2u32; 2]; var s = Scan {{ data: &a, at: 0 }}; let t = Scan {{ data: &b, at: 0 }}; s.data = t.data; return s.data[0]; }}"
+    ));
+    assert!(d.msg.contains("same holder"), "{}", d.to_json());
+    // Within one holder, and plain fields through `&mut`, are fine.
+    let src = format!(
+        "{H}fn sw(o: &mut Pair) {{ o.a = o.b; }}
+fn adv(o: &mut Scan) {{ o.at = o.at + 1; }}
+#[entry] fn main() -> u32 {{ let x = [1u32; 2]; let y = [5u32; 3]; var p = Pair {{ a: &x, b: &y }}; sw(&mut p); var s = Scan {{ data: &x, at: 0 }}; adv(&mut s); return p.a[0] + p.a.len() + s.at; }}"
+    );
+    assert_eq!(ret(&src), 5 + 3 + 1);
+}
+
+/// RFC-0013 review, finding 2 (read past the length, native silently wrong): a view of a `global
+/// var` collection lent to a callee, or held across a call, while that callee (directly, through
+/// its calls or a destructor) clears the collection: the view keeps the old length. A loan of a
+/// mutable global may not reach a call that may name that global.
+#[test]
+fn a_loan_of_a_global_does_not_cross_a_call_that_may_change_it() {
+    const H: &str = "extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var A: [u32; 4] = [0u32; 4];
+resource struct Scan { data: &[u32], at: u32 }
+fn bump() { critical { G.clear(); let _ = G.push(9); } }
+fn via() { bump(); }
+fn poke() { critical { A[3] = 7; } }
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); } }
+fn rd(s: &[u32]) -> u32 { return s[3]; }
+";
+    let main = |fns: &str, body: &str| {
+        format!("{H}{fns}\n#[entry] fn main() -> u32 {{ fill(); critical {{ {body} }} return 0; }}")
+    };
+    for (name, src, what) in [
+        // slen1: the callee clears `G` under its own view parameter.
+        (
+            "slen1",
+            main(
+                "fn f(s: &[u32]) -> u32 { bump(); return s[3]; }",
+                "output(f(G.as_slice()));",
+            ),
+            "lent to `f`, which may itself change `G`",
+        ),
+        // slen2: the view inside a holder lent by reference.
+        (
+            "slen2",
+            main(
+                "fn f(sc: &Scan) -> u32 { bump(); return sc.data[3]; }",
+                "let sc = Scan { data: G.as_slice(), at: 0 }; output(f(&sc));",
+            ),
+            "`G` is changed while `sc` borrows it",
+        ),
+        // Transitively, through another function.
+        (
+            "deep",
+            main(
+                "fn f(s: &[u32]) -> u32 { via(); return s[3]; }",
+                "output(f(G.as_slice()));",
+            ),
+            "lent to `f`",
+        ),
+        // A view bound in the caller and held across the call.
+        (
+            "held",
+            main("", "let s = G.as_slice(); bump(); output(s[3]);"),
+            "`G` is changed while `s` borrows it",
+        ),
+        // A `for` loop over the global whose body calls the clearing function.
+        (
+            "for",
+            main("", "for x in &G { bump(); output(x); }"),
+            "the body may not change it",
+        ),
+        // A `&mut` view of a global array lent to a function that writes the array itself.
+        (
+            "array",
+            main(
+                "fn f(s: &mut [u32]) -> u32 { poke(); s[3] = 5; return s[3]; }",
+                "output(f(&mut A));",
+            ),
+            "`A` is a `global var` lent to `f`",
+        ),
+    ] {
+        let d = err(&src);
+        assert!(d.msg.contains(what), "{name}: {}", d.to_json());
+    }
+    // A destructor that clears `G`, run at the end of a nested scope or by `let _ = c;`.
+    for body in [
+        "let s = G.as_slice(); { let c = Conn { id: 1 }; } output(s[3]);",
+        "let s = G.as_slice(); let c = Conn { id: 1 }; let _ = c; output(s[3]);",
+    ] {
+        let src = main(
+            "#[drop(close)] resource struct Conn { id: u32 }\nfn close(c: Conn) { bump(); }",
+            body,
+        );
+        let d = err(&src);
+        assert!(
+            d.msg.contains("`G` is changed while `s` borrows it"),
+            "{body}: {}",
+            d.to_json()
+        );
+    }
+    // Lending to a callee that never reaches `G`, or calling one after the view's last use, is
+    // fine.
+    let src = format!(
+        "{H}#[entry] fn main() -> u32 {{ fill(); var t = 0u32; critical {{ t = rd(G.as_slice()); let s = G.as_slice(); let x = s[3]; bump(); t = t + x + G.len(); }} return t; }}"
+    );
+    assert_eq!(ret(&src), 4 + 4 + 1);
 }

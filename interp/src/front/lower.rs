@@ -331,6 +331,153 @@ fn view_target(t: &TyExpr, line: usize) -> R<Option<(Ty, VKind)>> {
     })
 }
 
+/// Whether `value` is a field of the same variable that `place` is a field of (`r.a` and `r.b`,
+/// also through `*r`): a view copied between them stays in the holder that already keeps it.
+fn same_holder(place: &Expr, value: &Expr) -> bool {
+    fn root(e: &Expr) -> Option<&str> {
+        match &e.kind {
+            ExprKind::Var(n) => Some(n),
+            ExprKind::Field(b, _) | ExprKind::Deref(b) => root(b),
+            _ => None,
+        }
+    }
+    matches!(value.kind, ExprKind::Field(..)) && root(place).is_some_and(|r| root(value) == Some(r))
+}
+
+/// Every expression in `stmts`, outermost first.
+fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
+    fn ex<'e>(e: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
+        f(e);
+        match &e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => {}
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::Inout(x)
+            | ExprKind::MutBorrow(x)
+            | ExprKind::Deref(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::Await(x) => ex(x, f),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) | ExprKind::Span(a, b) => {
+                ex(a, f);
+                ex(b, f);
+            }
+            ExprKind::Range(a, b, c) => {
+                ex(a, f);
+                ex(b, f);
+                ex(c, f);
+            }
+            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
+                xs.iter().for_each(|x| ex(x, f))
+            }
+            ExprKind::Method(r, _, xs) => {
+                ex(r, f);
+                xs.iter().for_each(|x| ex(x, f));
+            }
+            ExprKind::StructLit(_, fs) => fs.iter().for_each(|(_, x)| ex(x, f)),
+            ExprKind::UnsafeBlock(st, x) => {
+                each_expr(st, f);
+                ex(x, f);
+            }
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e), _) => ex(e, f),
+            Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+                ex(target, f);
+                ex(value, f);
+            }
+            Stmt::If { cond, then, els } => {
+                ex(cond, f);
+                each_expr(then, f);
+                each_expr(els, f);
+            }
+            Stmt::While { cond, body } => {
+                ex(cond, f);
+                each_expr(body, f);
+            }
+            Stmt::For {
+                iter, end, body, ..
+            } => {
+                ex(iter, f);
+                if let Some((e, _)) = end {
+                    ex(e, f);
+                }
+                each_expr(body, f);
+            }
+            Stmt::Labeled(_, s) => each_expr(std::slice::from_ref(s), f),
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => {
+                each_expr(b, f)
+            }
+            Stmt::Match { scrut, arms, .. } => {
+                ex(scrut, f);
+                arms.iter().for_each(|(_, b)| each_expr(b, f));
+            }
+            Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => {}
+        }
+    }
+}
+
+/// For each function, the mutable `global var`s it may name, itself or through any function it
+/// calls; every function may also run any destructor (a drop of a value it owns or of a
+/// collection's elements). A call of anything else that is not an extern or a built-in (whose
+/// body is not known here) may name any global: `*`. Stage 1 has no function pointers or
+/// interrupt-time calls within `critical`, so these are all the call edges.
+fn global_touches(
+    fns: &[&FnDecl],
+    globals: &HashMap<String, GlobalInfo>,
+    sigs: &HashMap<String, Sig>,
+    drops: &[String],
+) -> HashMap<String, HashSet<String>> {
+    let known: HashSet<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+    let mut direct: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
+    for f in fns {
+        let (mut g, mut c) = (HashSet::new(), HashSet::new());
+        each_expr(&f.body, &mut |e| match &e.kind {
+            ExprKind::Var(n) if globals.get(n).is_some_and(|i| i.mutable && !i.atomic) => {
+                g.insert(n.clone());
+            }
+            ExprKind::Call(n, _) => {
+                if known.contains(n.as_str()) {
+                    c.insert(n.clone());
+                } else if !is_builtin_call(n) && !sigs.get(n).is_some_and(|s| s.ext) {
+                    g.insert("*".to_string());
+                }
+            }
+            _ => {}
+        });
+        c.extend(drops.iter().filter(|d| known.contains(d.as_str())).cloned());
+        direct.insert(f.name.clone(), g);
+        calls.insert(f.name.clone(), c);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in fns {
+            let add: Vec<String> = calls[&f.name]
+                .iter()
+                .flat_map(|c| direct[c].iter().cloned())
+                .filter(|g| !direct[&f.name].contains(g))
+                .collect();
+            if !add.is_empty() {
+                changed = true;
+                direct.get_mut(&f.name).unwrap().extend(add);
+            }
+        }
+    }
+    direct
+}
+
 /// Whether a resource type holds a view (directly).
 fn holds_view(t: &Ty) -> bool {
     matches!(t, Ty::Struct(_, fs) if fs.iter().any(|f| view_field(f).is_some()))
@@ -806,6 +953,11 @@ struct GlobalInfo {
 struct Fx<'a> {
     sigs: &'a HashMap<String, Sig>,
     globals: &'a HashMap<String, GlobalInfo>,
+    /// The `global var`s each function may name, itself or through the functions it calls
+    /// (destructors included); `*` for any (see `global_touches`).
+    touches: &'a HashMap<String, HashSet<String>>,
+    /// The `global var`s some destructor may name: any drop may touch them.
+    drop_touch: &'a HashSet<String>,
     blocks: Vec<ir::Block>,
     label: String,
     insts: Vec<Inst>,
@@ -1822,6 +1974,28 @@ impl Fx<'_> {
                                 "`{r}` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first"
                             ),
                         ));
+                    }
+                }
+                // A `global var` lent to a callee that may itself reach that global (directly or
+                // through its calls and destructors) could change under the loan: a view of a
+                // `FixedVec` would keep its old length after a `clear` (ADR-0007 principle 2).
+                if !ext {
+                    for (r, _) in &places {
+                        let mut roots = vec![r.clone()];
+                        roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
+                        if let Some(g) = roots
+                            .iter()
+                            .find(|g| self.mut_global(g) && self.call_touches(name, g))
+                        {
+                            return Err(err(
+                                line,
+                                format!(
+                                    "`{g}` is a `global var` lent to `{name}`{}, which may itself change `{g}` (directly, through a call or a destructor) while the loan is in use; copy what it needs out first, or pass an index and let it use `{g}` directly",
+                                    if g == r { String::new() } else { format!(" (through `{r}`)") }
+                                ),
+                            )
+                            .with("rule", "global_loan_across_call"));
+                        }
                     }
                 }
                 if class_of(&ret).is_some() && !outer_ctx {
@@ -3490,6 +3664,29 @@ impl Fx<'_> {
 
     /// How a statement touches `name`: 0 not at all, 1 reads, 2 changes, moves or borrows mutably.
     fn acc_stmt(&self, s: &Stmt, name: &str) -> u8 {
+        // A nested scope drops what it owns at its end, `let _ = x;` and `x;` drop `x`; a
+        // destructor may change a global.
+        let scope = !matches!(
+            s,
+            Stmt::Let { .. }
+                | Stmt::Assign { .. }
+                | Stmt::OpAssign { .. }
+                | Stmt::Expr(_)
+                | Stmt::Return(..)
+                | Stmt::Break(..)
+                | Stmt::Continue(..)
+                | Stmt::Shared { .. }
+        ) || matches!(s, Stmt::Let { name, .. } if name == "_")
+            || matches!(
+                s,
+                Stmt::Expr(Expr {
+                    kind: ExprKind::Var(_),
+                    ..
+                })
+            );
+        if scope && self.drops_touch(name) && self.mut_global(name) {
+            return 2;
+        }
         let block = |b: &[Stmt]| b.iter().map(|s| self.acc_stmt(s, name)).max().unwrap_or(0);
         match s {
             Stmt::Let { init, .. } => self.acc_moved(init, name),
@@ -3523,6 +3720,26 @@ impl Fx<'_> {
         }
     }
 
+    /// `n` names a mutable, non-atomic `global var` here (no local of that name).
+    fn mut_global(&self, n: &str) -> bool {
+        self.lookup(n).is_none() && self.globals.get(n).is_some_and(|g| g.mutable && !g.atomic)
+    }
+
+    /// A call of `f` may name the `global var` `g` (see `global_touches`).
+    fn call_touches(&self, f: &str, g: &str) -> bool {
+        if is_builtin_call(f) || self.sigs.get(f).is_some_and(|s| s.ext) {
+            return false;
+        }
+        self.touches
+            .get(f)
+            .is_none_or(|t| t.contains(g) || t.contains("*"))
+    }
+
+    /// Some destructor may name the `global var` `g`.
+    fn drops_touch(&self, g: &str) -> bool {
+        self.drop_touch.contains(g) || self.drop_touch.contains("*")
+    }
+
     /// Whether `n` holds a resource (bound already, or found by `check_borrows`).
     fn is_res_name(&self, n: &str) -> bool {
         self.borrow_res.contains(n)
@@ -3538,6 +3755,20 @@ impl Fx<'_> {
     }
 
     fn acc_expr(&self, e: &Expr, name: &str) -> u8 {
+        // Code run from here may change a `global var` without naming it: a call whose callee
+        // (or a destructor it runs) names it, a collection method that drops elements (or gives
+        // back a value then dropped) whose destructor names it, another task at an `await`.
+        let runs = match &e.kind {
+            ExprKind::Call(f, _) => self.call_touches(f, name),
+            ExprKind::Await(_) => true,
+            ExprKind::Method(_, m, _) => {
+                colls::MUTATING.contains(&m.as_str()) && self.drops_touch(name)
+            }
+            _ => false,
+        };
+        if runs && self.mut_global(name) {
+            return 2;
+        }
         let sub = |x: &Expr| self.acc_expr(x, name);
         let all = |xs: &[Expr]| xs.iter().map(|x| self.acc_expr(x, name)).max().unwrap_or(0);
         match &e.kind {
@@ -6103,6 +6334,18 @@ impl Fx<'_> {
                 };
                 self.in_storage = false;
                 let (p, t, m) = self.elem_place(place)?;
+                // A stored view assigned over: the borrow check follows views only where a holder
+                // is bound with `let`, so a view copied in here from anything but the same holder
+                // (a by-value or `&` parameter, a local, another holder) could outlive what it
+                // borrows, e.g. through a `&mut` parameter into the caller's frame (ADR-0007
+                // principle 2).
+                if view_field(&t).is_some() && !same_holder(place, value) {
+                    return Err(err(
+                        *line,
+                        "v0 assigns a stored view only from another view field of the same holder (`r.a = r.b`): a view from elsewhere (a parameter, a local, another holder) may not outlive what it borrows; build a new holder with `let` instead",
+                    )
+                    .with("rule", "view_store_escape"));
+                }
                 // RFC-0007 section 11: as for `op=` above.
                 if std::mem::take(&mut self.in_storage) && pre.is_none() && !self.pure(value) {
                     return Err(storage_order(value.line, "right side"));
@@ -7378,12 +7621,26 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         })
         .collect();
     fns.sort_by_key(|f| f.tasks.is_none());
+    let drops: Vec<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Resource { drop, .. } => drop.clone(),
+            _ => None,
+        })
+        .collect();
+    let touches = global_touches(&fns, &globals, &sigs, &drops);
+    let drop_touch: HashSet<String> = drops
+        .iter()
+        .flat_map(|d| touches.get(d).into_iter().flatten().cloned())
+        .collect();
     for f in fns {
         IN_RC.with(|c| c.set(rc_fns.contains(&f.name)));
         let sig = &sigs[&f.name];
         let mut fx = Fx {
             sigs: &sigs,
             globals: &globals,
+            touches: &touches,
+            drop_touch: &drop_touch,
             blocks: Vec::new(),
             label: "entry".into(),
             insts: Vec::new(),
