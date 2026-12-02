@@ -7635,6 +7635,12 @@ fn task_entry(name: &str, n: u64, states: &[String], line: usize) -> ir::Block {
 /// pointer and its use no operand of that definition is defined again (the pointer would be
 /// too), and `elem.addr p, i` computed again from the latest `p` and `i`, or the latest stored
 /// `i`, is the value the straight-through run uses.
+///
+/// A saved integer is a snapshot of an SSA value, stored where that value is defined and never
+/// read again from the memory it came from. If the offset was loaded from a global, the
+/// snapshot is unaffected by later writes to that global. If it was loaded from a stack slot,
+/// the snapshot is unaffected when that slot is gone or reused by a later poll. The type of the
+/// load only tells which field type to give the snapshot.
 fn keep_across_await(
     blocks: &mut [ir::Block],
     names: &HashMap<String, String>,
