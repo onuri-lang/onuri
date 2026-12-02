@@ -9,11 +9,12 @@
 
 use crate::bench::Task;
 
+pub mod billing;
 pub mod minidb;
 
-pub const NAMES: [&str; 1] = ["minidb"];
+pub const NAMES: [&str; 2] = ["minidb", "billing"];
 
-pub static TASKS: [&Task; 1] = [&minidb::TASK];
+pub static TASKS: [&Task; 2] = [&minidb::TASK, &billing::TASK];
 
 /// The reference directory name of each language under `pilot/reference/<task>/`.
 pub const LANG_DIRS: [(&str, &str); 4] = [
@@ -27,6 +28,7 @@ pub const LANG_DIRS: [(&str, &str); 4] = [
 pub fn within(name: &str, c: &[u32]) -> bool {
     match name {
         "minidb" => minidb::within(c),
+        "billing" => billing::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -39,8 +41,8 @@ pub const STARTING_DIR: &str = "pilot/maintenance";
 /// a task named `<task>.start`: the same text and cases, the old expected outputs. Cases where
 /// the two tasks agree are regression cases; the others are new. `None` for build tasks.
 pub fn starting(name: &str) -> Option<&'static Task> {
-    #[allow(clippy::match_single_binding)] // one arm per maintenance task, none yet
     match name {
+        "billing" => Some(&billing::START),
         _ => None,
     }
 }
@@ -61,6 +63,7 @@ pub struct Mutation {
 pub fn mutations(name: &str) -> &'static [Mutation] {
     match name {
         "minidb" => minidb::MUTATIONS,
+        "billing" => billing::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
