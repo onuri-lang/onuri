@@ -217,7 +217,7 @@ Implemented (`interp/src/front/colls.rs`, tests `interp/tests/collections.rs`, o
 - **Map**: insertion order, SipHash-1-3 seeded by default from `@rand_seed` (getrandom on x86-64; a fixed seed in the interpreter, so runs replay; item 4), `new_unseeded()`. `remove` rebuilds the index (O(len)).
 - **Fixed types**: `FixedVec`, `FixedMap` (linear search, at most `N` comparisons, unseeded), `Ring<T, N>` (integers, power-of-two `N`, all accesses atomic), `FixedString<N>` (a `FixedVec<u8, N>` layout; text goes in only as `&str`, so it is always UTF-8; `push_str -> Result<(), ()>`, `as_str() -> &str`, `byte_len`, `capacity`, `clear`; no `len`, indexing or `as_slice`, per RFC-0006 L2/S7). Usable as `global` initializers (`X::new()`, integer elements), counted in the E3 stack bound (locals) and in the image's static RAM (globals).
 - **`for`** over `&v`, `&mut v`, `&m` of the fixed collections of plain data (RFC-0009's closed list); rule A: a mutating method is a write, so `push` while iterating or while a slice is live is rejected. `Vec` and `Map` are walked by position (`for i in 0..v.len()`, `m.entry_at(i)`); see section 11.
-- **Drops**: elements in index (insertion) order, each once; moved-out elements are not dropped again.
+- **Drops**: dropping a collection drops its elements in index (insertion) order, each once; moved-out elements are not dropped again. `clear` and `truncate(n)` instead drop from the back, one element at a time, like repeated `pop`: the length is lowered and the element moved out before its destructor runs. A destructor that reaches the same collection (a `global` `FixedVec`, inside `critical`) therefore sees only the elements not yet dropped, and each element is dropped exactly once. The length is read again after every drop, so elements a destructor pushes past `n` are dropped by the same call, and when it returns the length is at most `n`. A destructor that pushes on every drop makes `clear` loop forever, as any loop would (oracle program `coll_drop_reentrant`).
 - **E1**: a module that names no heap type has no `heap.*` instruction; cg-x64 then links no allocator.
 
 Scope cuts (stage 1):
@@ -244,7 +244,7 @@ Documented costs (`n` = length, `N` = capacity; S6, A2). Growth is the only spik
 | `Vec::insert(i, x)`, `remove(i)` | O(n - i) (plus growth for `insert`) | `insert` at growth |
 | `Vec::pop`, `get`, `v[i]`, `swap`, `swap_remove`, `len`, `capacity` | O(1) | no |
 | `Map::entry_at`, `len` | O(1) | no |
-| `Vec::truncate(k)`, `clear`, drop | O(dropped elements) | no (drop frees) |
+| `Vec::truncate(k)`, `clear`, drop | O(dropped elements), plus what their destructors push | no (drop frees) |
 | `Map::get`, `contains_key` | O(1) expected, O(n) worst (a probe sequence of the index table, at most half full) | no |
 | `Map::insert`, `try_insert` | as `get`, plus the entry store's and the index table's growth: O(n) rehash when the table doubles | at growth |
 | `Map::remove` | O(n): the last entry moves into the hole and the index is rebuilt | no |
@@ -289,15 +289,25 @@ So `as_slice`/`as_mut_slice` of a `Vec`, `&v`/`&v[a..b]` views of a `Vec`, `for 
 | walk a `Map` | `for i in 0..m.len() { match m.entry_at(i) { Some(e) => … } }` (new: a copy of entry `i` in insertion order, `None` past the end; plain `K` and `V`) |
 | read a map value | `m.get(&k) -> Option<V>` (a copy) |
 | call a method of a nested collection | `vv[i].push(x)`, `vv[i].len()`, `vv[i][j]` |
+| pass a plain-data element | `f(ps[i])`, `f(&ps[i])` for a `&P` parameter (a copy taken at that argument) |
 | pass elements to code that takes `&[T]` | copy them into a `FixedVec` or an array and pass that |
 
 **Evaluation order.** A place in collection storage is computed only when nothing that runs after it, before it is used, can change that storage:
 
 - An index into a collection reached by a plain path (a name, its fields, a dereference) runs before the collection's buffer is read, so `v[f(&mut v)]` cannot leave the address dangling. It stays rejected as overlapping access.
-- When the base itself lies in collection storage (`vv[i][j]`, `ws[i].a[j]`), the later index must be a simple expression: names, literals, arithmetic, comparisons, casts, element reads and `len()`.
+- When the base itself lies in collection storage (`vv[i][j]`, `ws[i].a[j]`), the later index must be a simple expression.
 - The same holds for the arguments of a method called on such a place (`vv[i].push(x)`) and for the right side of an assignment whose place is computed first.
+- A simple expression (`Fx::pure`) is one of: an integer, float, `bool` or text literal; a name; `&x` or `*x` of a simple `x`; a field or an element read of simple parts; `!`, `-`, a binary operator or a cast of simple parts; `len()`, `capacity()` or `byte_len()` with no arguments on a simple receiver; a struct literal or an enum variant (`Some(x)`, `E::A(x)`) whose parts are simple; and the constructors of an empty collection (`Vec::new()`, `Map::new()`, `Map::new_unseeded()`, `Vec::new_in(Heap)`, `FixedVec::new()`, `FixedMap::new()`, `Ring::new()`, `FixedString::new()`), which write only the new value (`Map::new()` also reads the seed from the host). Calls, `?`, `await`, `unsafe { }` blocks, `with_capacity` and every other method are not simple.
 
 These are rules on the syntax of the later expression, not on what it borrows, so they do not depend on the syntactic borrow check. A program that needs more binds the value with `let` first.
+
+**Known limitations (stage 1, recorded, not fixed).**
+
+- A method on a collection that is a field of a `Vec` element (`ss[i].v.push(x)` for `Vec<S>` with `S { v: Vec<u32> }`) is rejected ("cannot move a resource out of a field"): the receiver is not recognized as a collection place. Move the element out, change it, and put it back.
+- A `match` whose scrutinee is a method call on a place in collection storage (`match vv[i].get(k(0))`) follows the simple-argument rule like any other such call, so a call in the argument is rejected even where it would be safe. Bind it with `let` first.
+- `gpu::atomic_add(place, v, …)` computes its place before `v` (`front/lower.rs`, the `gpu::atomic_add` arm), and the simple-expression rule is not applied there. R2 keeps `Vec` and `Map` out of `gpu` code, so no growable buffer can be reached; a fixed collection's inline storage is not freed.
+- `addr_of(x)` inside `unsafe { }` takes a raw pointer to any `var` place, including one in collection storage. It is outside the rule by design: raw pointers are `unsafe`.
+- Unbounded recursion (for example a destructor that, at every drop, creates and drops another value of its own type) overflows the interpreter's host stack and aborts the process instead of trapping. This holds for any unbounded recursion in v0, not only for destructors; the oracle runs the interpreter on a large stack, and native code faults on its stack guard.
 
 **Not changed.** References to a collection itself (`&v`, `&mut v`, `&s.v` as an argument) are ordinary references to a resource, checked as before. The borrow rules for views of arrays, text and fixed collections are those of v0.
 
