@@ -8,12 +8,18 @@ use onuri_interp::front::{Candidate, compile_with};
 /// The programs of `data/expr_drops/` (review of #105, fix attempt 3): views of a `global var`
 /// held, or formed in the same expression, across an `if`/`match`/block value whose end runs a
 /// destructor that changes the global. Each is rejected for the reason given, except `k03`,
-/// whose destructor only reads the global.
+/// whose destructor only reads the global. The `l` programs form the view as the value itself
+/// (fix attempt 4): a value scope may not drop a resource at its end (`value_scope_drop`); `l13`
+/// shows the accepted forms.
 #[test]
 fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/expr_drops");
     let held = "is changed while";
     let same = "global var` viewed here";
+    let drop = "is a resource dropped at the end of this";
+    // The review's by-name forms change `G` outside `critical`, which E8 already rejects; the
+    // `critical` variants (l03, l06, l08, l09) are the ones that ran with a stale view.
+    let e8 = "only inside `critical { }` (E8)";
     let cases: &[(&str, Option<&str>)] = &[
         ("j01", Some(same)),
         ("j02", Some(same)),
@@ -43,6 +49,21 @@ fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
         // A resource consumed by a `match` arm or an `if let` is dropped at the arm's end.
         ("k04", Some(held)),
         ("k05", Some(held)),
+        // A view formed as the value itself, then a drop at the value scope's end
+        // (`value_scope_drop`, RFC-0012 10.8): blocks, `if` branches, `match`/`if let` arms.
+        ("l01", Some(e8)),
+        ("l02", Some(e8)),
+        ("l03", Some(drop)),
+        ("l04", Some(e8)),
+        ("l05", Some(e8)),
+        ("l06", Some(drop)),
+        ("l07", Some(e8)),
+        ("l08", Some(drop)),
+        ("l09", Some(drop)),
+        ("l10", Some(drop)),
+        ("l11", Some(drop)),
+        ("l12", Some(drop)),
+        ("l13", None),
     ];
     for (name, want) in cases {
         let src = std::fs::read_to_string(dir.join(format!("{name}.onu"))).unwrap();
