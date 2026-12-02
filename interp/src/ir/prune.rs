@@ -184,6 +184,7 @@ pub fn prune(m: &Module, runtime: &[&str]) -> Result<Module, Diag> {
             .filter(|f| k.fns.contains(f.name.as_str()))
             .cloned()
             .collect(),
+        c_library: m.c_library,
     };
     Ok(out)
 }

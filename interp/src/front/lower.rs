@@ -52,6 +52,37 @@ pub fn force_bounds_checks(on: bool) {
 }
 
 thread_local! {
+    // Lowering a C library (`front::compile_library`, RFC-0014 §3.2): a host enters it
+    // through its exports and owns the C memory and handles it passes in.
+    static C_LIBRARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with C-library lowering on (RFC-0014 §3.2), restoring the old mode after.
+pub fn with_c_library<T>(f: impl FnOnce() -> T) -> T {
+    let old = C_LIBRARY.with(|c| c.replace(true));
+    let r = f();
+    C_LIBRARY.with(|c| c.set(old));
+    r
+}
+
+fn c_library() -> bool {
+    C_LIBRARY.with(|c| c.get())
+}
+
+/// RFC-0014 §3.2: in a C library, every `Volatile` read or write is written inside `unsafe`.
+fn volatile_needs_unsafe(depth: usize, m: &str, line: usize) -> R<()> {
+    if depth == 0 && c_library() {
+        return Err(err(
+            line,
+            format!(
+                "`Volatile::{m}` needs `unsafe` in a C library: the host may free the C memory it reaches (RFC-0014)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+thread_local! {
     // Lowering for candidate A (plain structs, enums and `match` are candidate A only).
     static CAND_A: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1762,6 +1793,12 @@ impl Fx<'_> {
                         "`export_addr` takes the name of an `#[export]` function",
                     ));
                 };
+                if self.name_ty(f).is_some() {
+                    return Err(err(
+                        line,
+                        format!("`export_addr({f})`: `{f}` is a local, not a function"),
+                    ));
+                }
                 if !self.sigs.get(f.as_str()).is_some_and(|s| !s.ext) {
                     return Err(err(
                         line,
@@ -1974,6 +2011,16 @@ impl Fx<'_> {
                     return Err(err(
                         line,
                         format!("calling `{name}` passes a raw pointer and needs `unsafe`"),
+                    ));
+                }
+                if ext && self.unsafe_depth == 0 && c_library() {
+                    // C trusts every argument: a handle or code address passed as an integer
+                    // is a pointer to it (RFC-0014 §3.2, RFC-0011 N1).
+                    return Err(err(
+                        line,
+                        format!(
+                            "calling the C function `{name}` needs `unsafe` in a C library: C trusts its arguments, handles and code addresses included (RFC-0014)"
+                        ),
                     ));
                 }
                 // Only this call's own result may be bound by the caller; class results of calls in
@@ -2418,6 +2465,7 @@ impl Fx<'_> {
                 "read",
                 [],
             ) => {
+                volatile_needs_unsafe(self.unsafe_depth, "read", line)?;
                 let pt = (**pointee).clone();
                 Ok((Some(self.emit(Op::VolatileLoad(p), line)), pt))
             }
@@ -2430,6 +2478,7 @@ impl Fx<'_> {
                 "write",
                 [v],
             ) => {
+                volatile_needs_unsafe(self.unsafe_depth, "write", line)?;
                 let pt = (**pointee).clone();
                 let (v, _) = self.typed(v, &pt)?;
                 self.emit_void(Op::VolatileStore(p, v), line);
@@ -8373,6 +8422,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         });
     }
     colls::emit(&mut m);
+    m.c_library = c_library();
     // `export_addr(f)`: only an export has a C address (IR `func.addr`).
     for f in &m.fns {
         for i in f.blocks.iter().flat_map(|b| &b.insts) {

@@ -439,12 +439,13 @@ fn func_addr_only_of_an_export() {
     let m = parse(&src).unwrap();
     let k = m.fns.iter().position(|f| f.name == "@cb").unwrap() as u64;
     let vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
-    let f = onuri_interp::interp::CODE_BASE + 16 * k;
+    let f = onuri_interp::interp::code_addr(k as usize);
     assert_eq!(vm.export_at(f), Some("cb"));
-    assert_eq!(vm.export_at(f + 4), None);
-    assert_eq!(
-        vm.export_at(onuri_interp::interp::CODE_BASE),
-        None,
-        "@g is not exported"
-    );
+    // Arithmetic on an address lands on no function, as natively.
+    for off in [4u64, 16, 32, 0x100] {
+        assert_eq!(vm.export_at(f + off), None);
+        assert_eq!(vm.export_at(f - off), None);
+    }
+    let g = onuri_interp::interp::code_addr(0);
+    assert_eq!(vm.export_at(g), None, "@g is not exported");
 }

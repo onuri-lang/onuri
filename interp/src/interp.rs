@@ -45,9 +45,22 @@ pub enum Ext {
     Halt,
 }
 
-/// The interpreter's code addresses: `func.addr` of the `k`-th function of the module gives
-/// `CODE_BASE + 16 * k` ([`Machine::export_at`] maps it back). No memory object lives there.
+/// The region of the interpreter's code addresses ([`code_addr`]). No memory object lives
+/// there; it is a model-only value that no host maps.
 pub const CODE_BASE: u64 = 0x00c0_de00_0000_0000;
+
+/// The code address `func.addr` gives for the `k`-th function of the module (RFC-0014): a
+/// scattered token in [`CODE_BASE`]'s 40-bit region, so address arithmetic on one
+/// (`export_addr(f) + 16`) lands on no function, as it lands on no function entry natively.
+/// [`Machine::export_at`] accepts only these exact values.
+pub fn code_addr(k: usize) -> u64 {
+    // splitmix64 of the index: distinct for every module-sized `k`, and far apart.
+    let mut z = (k as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    CODE_BASE | (z & 0x00ff_ffff_fff0)
+}
 
 /// The seed `@rand_seed` gives in the interpreter (fixed, so a run can be replayed).
 pub const MAP_SEED: u64 = 0x0123_4567_89ab_cdef;
@@ -609,12 +622,9 @@ impl<'m, H: Host> Machine<'m, H> {
     /// The export symbol whose `func.addr` is `addr`, as a foreign caller that was handed a
     /// code address (a NativeActivity callback table) finds the function it calls.
     pub fn export_at(&self, addr: u64) -> Option<&'m str> {
-        let off = addr.checked_sub(CODE_BASE)?;
-        if !off.is_multiple_of(16) {
-            return None;
-        }
         let module = self.module;
-        module.fns.get((off / 16) as usize)?.attrs.export.as_deref()
+        let k = (0..module.fns.len()).find(|&k| code_addr(k) == addr)?;
+        module.fns[k].attrs.export.as_deref()
     }
 
     /// Heap slots allocated and not yet freed.
@@ -1189,7 +1199,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     .position(|f| &f.name == g)
                     .ok_or_else(|| rt(line, format!("unknown function `{g}`")))?;
                 Val::Int {
-                    v: CODE_BASE + 16 * k as u64,
+                    v: code_addr(k),
                     signed: false,
                     bits: 64,
                 }
