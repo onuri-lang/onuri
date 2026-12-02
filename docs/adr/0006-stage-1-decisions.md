@@ -3,11 +3,11 @@
 - **Status:** Accepted (decision 5 amended under ADR-0007, same day)
 - **Date:** 2026-12-02
 - **Decided by:** Lumina
-- **Decides:** RFC-0004; how to read embedded criterion 1 (ADR-0004); the six items under "Waiting on Lumina" in docs/status/2026-12-02.md; the open `#[entry]` item in RFC-0008 section 15 (#75)
+- **Decides:** RFC-0004; how to read embedded criterion 1 (ADR-0004); the six items under "Waiting on Lumina" in `docs/status/2026-12-02.md@584ce93`; the open `#[entry]` item in RFC-0008 section 15 (#75)
 
 ## Context
 
-On 2026-12-02 the stage 1 status (docs/status/2026-12-02.md) listed six items waiting on Lumina:
+On 2026-12-02 the stage 1 status (`docs/status/2026-12-02.md@584ce93`) listed six items waiting on Lumina:
 - RFC-0004 (data types) was implemented (#42) but still Draft, so core criterion 3a was not met.
 - The measurable parts of embedded criterion 1 passed, but how to read the criterion was open.
 - #71 (collections) hit a stop line on borrow-check soundness.
@@ -81,3 +81,5 @@ To revert: run the stage-1 benchmark on the public tasks (#69) only.
   - The frontend currently accepts `#[entry]` in any module (RFC-0008 section 15). It must reject `#[entry]` outside `main.onu`.
   - `check_suspend_live` must allow views of string literals across `await` (decision 5).
 - Stage 2 backlog gains: a borrow check over IR or typed HIR (then views into collections), interrupt handler timing, Cortex-M0+ and RV32.
+
+Dissent: none recorded.
