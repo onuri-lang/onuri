@@ -1,6 +1,6 @@
 # ADR-0011: Cross-target boundary types
 
-- **Status:** Proposed. Soundness fix attempt 3 of 3 applied; waiting for soundness pass 4 (RFC-0011 §10.5).
+- **Status:** Proposed — blocked. Soundness pass 4 found 3 blocking holes after fix attempt 3 of 3 (RFC-0011 §10.5). The stop line is crossed (ADR-0010 §6, "Fix attempts"); the case is with Lumina (CONSTITUTION 3.4). This ADR must not be merged until a new decision.
 - **Date:** 2026-12-02
 - **Decided by:** agents under ADR-0007 principle 6, after core-domain review with no unresolved veto (ADR-0010 criterion 3a). Decision 7 (soundness pass 2) was decided by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina is asked to confirm it together with ADR-0010 decision 10.
 - **Decides:** RFC-0011
@@ -15,7 +15,7 @@ Review (RFC-0011 §10):
 - **Round 2.** Five fresh domain reviewers checked the revised text against their round-1 conditions: all were met. They raised new blocking conditions; a sixth reviewer, for soundness, built counterexamples and found ten holes. Every condition and hole now has a rule in the RFC (§10.3).
 - **Soundness pass 2.** A second fresh soundness reviewer, on the text that first carried this ADR (`e8dc958`), found more holes (N1–N11 and partial items). This ADR was revised before merge; the fixes are RFC-0011 §4.11 (decision 7). It was soundness fix attempt 2 of 3: a third failure goes to Lumina (ADR-0010 stop line "Fix attempts").
 - **Soundness pass 3.** A third fresh reviewer read the revised text (`2c567ce`) and found 7 holes, 6 blocking (RFC-0011 §10.5: JNI ids not class-typed, extern types without a binding, nullable JNI results typed `&T`, unsigned integers in JNI descriptors, two missing concurrent entries, an empty `Vm` cell). They were fixed in soundness fix attempt 3 of 3 (decision 7).
-- **Soundness pass 4.** A fourth fresh reviewer reads the text after attempt 3; its verdict is in RFC-0011 §10.5.
+- **Soundness pass 4.** A fourth fresh reviewer read the text after attempt 3 (`a883bcb`) and found 3 blocking holes, all in typed JNI member access: multi-descriptor `jni_class` names, unchecked export receiver classes, and ids that ignore access control and `final` (RFC-0011 §10.5). Not fixed: the stop line was reached.
 - **No veto is open.** Web recorded no "cannot use this".
 
 None of the decisions below is hard to reverse: no code depends on them yet. ADR-0007 principle 6 lets agents decide them.

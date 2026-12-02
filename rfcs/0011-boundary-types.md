@@ -1,6 +1,6 @@
 # RFC-0011: Cross-target boundary types
 
-- **Status:** Draft. ADR-0011 is proposed; soundness fix attempt 3 applied, pass 4 pending (section 10.5)
+- **Status:** Draft. ADR-0011 is proposed but blocked: soundness pass 4 found 3 blocking holes after the last fix attempt (section 10.5). Stop line reached; needs Lumina.
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** Android (core, veto); embedded, server, AI/GPU (core, veto on their own hard constraints); Web (advisory); security (CONSTITUTION 6.6)
 - **Depends on:** RFC-0001 (candidate A, ADR-0003), RFC-0003 (a2), RFC-0004 (`Option`/`Result`), RFC-0005 (P1, K1, must-use), RFC-0006 §4.9, RFC-0007, RFC-0008 §9.1, RFC-0010 §3.5 item 1
@@ -737,7 +737,39 @@ The wording issues are fixed too:
 - The parameters a JS import may take are defined (§4.5).
 - N9 covers implicit drops, and is reached only in `unsafe` on hosted targets (§4.11).
 
-**Pass 4.** (Recorded below after it runs.)
+**Pass 4.** A fourth fresh soundness reviewer read the text at `a883bcb`, after fix attempt 3. **Verdict: 3 blocking holes**, all in the JNI surface. Attempt 3 was the last before the stop line (ADR-0010 §6, "Fix attempts"), so these are **recorded, not fixed**, and the case goes to Lumina (CONSTITUTION 3.4).
+
+| # | Hole | Smallest fix proposed by the reviewer |
+|---|---|---|
+| B1 | A `jni_class` name can carry several descriptors (`#[jni_class("[ILjava/lang/Object;")]`). A generated descriptor then has more parameters than `std` passes: the JVM reads past the `jvalue` array, and a value becomes a forged reference. On an export the parameters arrive shifted, so silently wrong. | A `jni_class` string must be exactly one binary class name (Java identifiers joined by `/`; no `;`, `[` or `.`) or exactly one array descriptor; anything else is a compile error. |
+| B2 | The receiver class of a JNI export is not part of the descriptor, so `this: &JString` on a method of `app.Foo` is never checked. `read_str` on it reads out of bounds on ART. It also breaks §4.12's claim that every `&C` comes from a checked source. | `C` must be `JObject` or the export's own class; or the generated `JNI_OnLoad` checks `IsAssignableFrom(exportClass, C)` and fails the load. |
+| B3 | Typed ids ignore Java access control and `final` (JNI does too). For example, `field_id::<JByteBuffer, i64>("address")` then `set` gives a `ByteBuffer` that reads and writes any address. `sun.misc.Unsafe.theUnsafe`, `String.count` and `<init>` on an existing object are other routes. | Making an id outside `std` is `unsafe`, as a trust point like a C import. As defense in depth, `std` refuses `<init>`/`<clinit>`, non-public members and `set` on `final` fields. Criterion 1c (echo) needs no ids, so the cost is low. This conflicts with §6 "No `unsafe` in user code" for ids. |
+
+Non-blocking findings:
+- Class identity is by name, so a child-first class loader that duplicates a class can mismatch; this needs either a stated trust assumption or an `IsInstanceOf` check.
+- Ids are resources, so they can only be stored in UI slots. Ids made in `#[jni_on_load]` therefore cannot be cached, and whether ids are sendable is not stated.
+- `FindClass` in NativeActivity callbacks uses the framework loader and cannot see app classes.
+- The `Vm` cell can be written by `JNI_OnLoad` and the `onCreate` glue at the same time. It needs compare-and-swap with release/acquire ordering.
+- The result lifetimes of `mid.call`, `fid.get`, `take_exception` and `read_str` are not stated.
+
+Wording findings:
+- `throw_new` has the old form in §4.7 and §5.
+- "One signature never mixes bindings" should say "boundary signature", because `with_local_frame_on(activity, …)` takes a C type and an `Env`.
+- `#[jni_on_load]` is a third source of `&Env`, but §4.8 names only two.
+- `get_array_length` should take only the seven array types.
+
+What held:
+- Handle escape through frames, UI slots, tasks, `JsError` and `Global::get`.
+- Ids across threads, and after their class reference.
+- Upcast-only `as_object`, exact result descriptors, `Option` results, and Java-only integer types.
+- Bindings through generic `Global<T>` and `JsRef<T>`.
+- Concurrent entries, including self-concurrency and `jni_on_load`; the `ui_thread` check; N9; and the E3 re-entry bound.
+- Coercion by value; pending-exception traps; and the Web nested entries, dead flag and result checks.
+
+**State at the stop line.** The C binding, the JS binding, handles and lifetimes, function pointers, threads, text and errors held in pass 4. Every open hole is in typed JNI member access, the part of `std::jni` that 1c does not need. Options for Lumina:
+1. Apply the three proposed fixes under a new ADR that allows a fourth attempt.
+2. Cut typed ids out of stage 2 entirely, so that member access is raw `unsafe` JNI and the surface is only strings, primitive arrays, exceptions, references and frames. That still meets 1b and 1c.
+3. Another direction.
 
 ## 11. References
 
