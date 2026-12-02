@@ -391,8 +391,19 @@ fn text_global(bs: &[u8]) -> String {
             t.push(bs.to_vec());
             t.len() - 1
         });
-        format!("@str.{k}")
+        text_name(k)
     })
+}
+
+/// The name of the `rodata` global that holds the `k`-th distinct text literal.
+fn text_name(k: usize) -> String {
+    format!("@str.{k}")
+}
+
+/// `g` is the `rodata` global of a text literal of the module being lowered: one whose bytes
+/// are registered (it is emitted with `bytes: Some(…)`).
+fn is_text_rodata(g: &str) -> bool {
+    TEXTS.with(|t| (0..t.borrow().len()).any(|k| text_name(k) == g))
 }
 
 /// "expected `&str`, found `&[u8]`" with the conversion that S7 allows.
@@ -3448,8 +3459,6 @@ impl Fx<'_> {
         }
     }
 
-    /// The variable an argument reaches into; for a call returning a reference, what that
-    /// reference borrows from (its reference argument).
     /// `r`, as statement `i` of the block `stmts` sees it, is a view of a text literal: bound in
     /// this block by an earlier `let` to a literal or to a view of one, or bound before the block
     /// to a view whose lowered pointer is the address of a literal. Anything else (a call result,
@@ -3478,23 +3487,21 @@ impl Fx<'_> {
         }
     }
 
-    /// The lowered value `v` is the address of a text literal or derived from one by
-    /// `elem.addr` / `field.addr` (see `literal_ptr`).
+    /// The lowered value `v` is the address of a text literal or derived from one (see
+    /// `literal_addr`).
     fn literal_value(&self, v: &str) -> bool {
-        let op = self
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .chain(&self.insts)
-            .find(|i| i.dest.as_deref() == Some(v))
-            .map(|i| &i.op);
-        match op {
-            Some(Op::GlobalAddr(g)) => g.starts_with("@str."),
-            Some(Op::ElemAddr(p, _) | Op::FieldAddr(p, _)) => self.literal_value(p),
-            _ => false,
-        }
+        literal_addr(v, &|v: &str| {
+            self.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .chain(&self.insts)
+                .find(|i| i.dest.as_deref() == Some(v))
+                .map(|i| &i.op)
+        })
     }
 
+    /// The variable an argument reaches into; for a call returning a reference, what that
+    /// reference borrows from (its reference argument).
     fn arg_root<'e>(&self, e: &'e Expr) -> Option<&'e str> {
         match &e.kind {
             ExprKind::Var(n) => Some(n),
@@ -7373,7 +7380,14 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             fx.blocks.insert(0, entry);
             fx.blocks.push(trap_block(f.line));
             // May add plain fields to the state (the values it keeps for views of literals).
-            keep_across_await(&mut fx.blocks, &fx.val_names, &fx.view_lens, &mut cx)?;
+            keep_across_await(
+                &mut fx.blocks,
+                &fx.val_names,
+                &fx.view_lens,
+                fx.sigs,
+                fx.globals,
+                &mut cx,
+            )?;
             let mut fields = vec![u32t()];
             fields.extend(cx.fields.iter().cloned());
             let state = Ty::Struct(format!("{}.state", f.name), fields);
@@ -7464,7 +7478,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     // Text literals: read-only static bytes, one global per distinct literal (RFC-0006 4.2).
     for (k, bs) in TEXTS.with(|t| t.take()).into_iter().enumerate() {
         m.globals.push(ir::Global {
-            name: format!("@str.{k}"),
+            name: text_name(k),
             ty: Ty::Array(Box::new(u8t()), bs.len() as u64),
             init: ir::Lit::Int(0),
             bytes: Some(bs),
@@ -7621,14 +7635,23 @@ fn task_entry(name: &str, n: u64, states: &[String], line: usize) -> ir::Block {
 /// pointer and its use no operand of that definition is defined again (the pointer would be
 /// too), and `elem.addr p, i` computed again from the latest `p` and `i`, or the latest stored
 /// `i`, is the value the straight-through run uses.
+///
+/// A saved integer is a snapshot of an SSA value, stored where that value is defined and never
+/// read again from the memory it came from. If the offset was loaded from a global, the
+/// snapshot is unaffected by later writes to that global. If it was loaded from a stack slot,
+/// the snapshot is unaffected when that slot is gone or reused by a later poll. The type of the
+/// load only tells which field type to give the snapshot.
 fn keep_across_await(
     blocks: &mut [ir::Block],
     names: &HashMap<String, String>,
     view_lens: &HashMap<String, Vec<String>>,
+    sigs: &HashMap<String, Sig>,
+    globals: &HashMap<String, GlobalInfo>,
     cx: &mut TaskCx,
 ) -> R<()> {
     // (block, instruction or `None` for the terminator, lost value, line)
     let mut lost: Vec<(usize, Option<usize>, String, usize)> = Vec::new();
+    let mut seen: HashSet<(usize, Option<usize>, String)> = HashSet::new();
     // Per block: values defined on every path into it once the entry may resume (`None`: not
     // reached).
     let full: Vec<Option<HashSet<String>>>;
@@ -7707,9 +7730,7 @@ fn keep_across_await(
                     if !here.contains(v)
                         && st.is_none_or(|st| st.contains(v))
                         && !fu.contains(v)
-                        && !lost
-                            .iter()
-                            .any(|(bi, a, w, _)| *bi == i && *a == at && w == v)
+                        && seen.insert((i, at, v.to_string()))
                     {
                         lost.push((i, at, v.to_string(), line));
                     }
@@ -7745,6 +7766,8 @@ fn keep_across_await(
         let d = Defs {
             blocks: bl,
             def: &def,
+            sigs,
+            globals,
         };
         // A view's length whose every view is a view of a literal.
         let literal_len = |v: &str| {
@@ -7777,7 +7800,7 @@ fn keep_across_await(
             )
             .with("rule", "a2_borrow_across_await"));
         }
-        let int_of = |v: &str| int_ty(v, cx, &d).or_else(|| literal_len(v).then(u32t));
+        let int_of = |v: &str| int_ty(v, cx, &d);
         let mut fresh = 0usize;
         let mut sites: Vec<(usize, Option<usize>)> =
             lost.iter().map(|(b, a, ..)| (*b, *a)).collect();
@@ -7797,11 +7820,13 @@ fn keep_across_await(
                 avail: &avail,
                 d: &d,
                 int_ty: &int_of,
+                view: None,
                 memo: HashMap::new(),
                 out: Vec::new(),
                 line: at.map_or(b.term_line, |k| b.insts[k].line),
             };
             for (_, _, v, _) in lost.iter().filter(|(b2, a2, ..)| *b2 == bi && *a2 == at) {
+                s.view = names.get(v).cloned();
                 let r = regen(v, &mut s, &mut spill, &mut fresh)?;
                 renames.push((bi, at, v.clone(), r));
             }
@@ -7853,6 +7878,8 @@ struct Site<'a> {
     avail: &'a dyn Fn(&str) -> bool,
     d: &'a Defs<'a>,
     int_ty: &'a dyn Fn(&str) -> Option<Ty>,
+    /// The source name of the lost value being computed again, for messages.
+    view: Option<String>,
     memo: HashMap<String, String>,
     out: Vec<Inst>,
     line: usize,
@@ -7880,10 +7907,14 @@ fn regen(v: &str, s: &mut Site, spill: &mut Vec<(String, Ty)>, fresh: &mut usize
         }
         _ => {
             let Some(t) = (s.int_ty)(v) else {
+                let what = s
+                    .view
+                    .as_ref()
+                    .map_or("a view of a text literal".to_string(), |n| format!("`{n}`"));
                 return Err(err(
                     s.line,
                     format!(
-                        "a value a view of a text literal is computed from ({v}) cannot be kept across `await`; bind the view again after the `await`"
+                        "{what} is still in use after an `await`, but a value it is computed from cannot be kept in the task state (RFC-0003 a2); bind the view again after the `await`"
                     ),
                 )
                 .with("rule", "a2_borrow_across_await"));
@@ -7905,6 +7936,10 @@ fn regen(v: &str, s: &mut Site, spill: &mut Vec<(String, Ty)>, fresh: &mut usize
 struct Defs<'a> {
     blocks: &'a [ir::Block],
     def: &'a HashMap<String, (usize, Option<usize>)>,
+    /// Signatures, for the type a call returns.
+    sigs: &'a HashMap<String, Sig>,
+    /// Globals of the program, for the type a global holds.
+    globals: &'a HashMap<String, GlobalInfo>,
 }
 
 impl<'a> Defs<'a> {
@@ -7920,6 +7955,14 @@ impl<'a> Defs<'a> {
         let p = self.blocks[*b].params.iter().find(|(p, _)| p == v)?;
         Some(p.1.clone())
     }
+    /// The type the function `@f` (IR name) returns, if it returns a value.
+    fn ret_ty(&self, f: &str) -> Option<Ty> {
+        let f = f.strip_prefix('@')?;
+        self.sigs
+            .iter()
+            .find(|(n, _)| n.replace("::", ".") == f)
+            .map(|(_, s)| s.ret.clone())
+    }
 }
 
 /// The state field that keeps the integer `v` across an `await`.
@@ -7927,23 +7970,32 @@ fn keep_slot(v: &str) -> String {
     format!("%keep.slot.{}", v.trim_start_matches('%'))
 }
 
-/// A pointer into a text literal (read-only static data): `global.addr @str.k` through
-/// `elem.addr` / `field.addr` only. A block parameter, a call result or a loaded pointer is not
-/// one, even if it points at a literal on every path.
 fn literal_ptr(v: &str, d: &Defs) -> bool {
-    match d.op(v) {
-        Some(Op::GlobalAddr(g)) => g.starts_with("@str."),
-        Some(Op::ElemAddr(p, _) | Op::FieldAddr(p, _)) => literal_ptr(p, d),
+    literal_addr(v, &|v: &str| d.op(v))
+}
+
+/// The provenance rule for views of text literals, shared by the borrow check and
+/// `keep_across_await`: `v` is the `global.addr` of a text literal's `rodata` global (one that
+/// holds the literal's bytes) or derived from one by `elem.addr` / `field.addr` alone. `op_of`
+/// gives the instruction that defines a value. A block parameter, a call result or a loaded
+/// pointer is not one, even if it points at a literal on every path.
+fn literal_addr<'o>(v: &str, op_of: &dyn Fn(&str) -> Option<&'o Op>) -> bool {
+    match op_of(v) {
+        Some(Op::GlobalAddr(g)) => is_text_rodata(g),
+        Some(Op::ElemAddr(p, _) | Op::FieldAddr(p, _)) => literal_addr(p, op_of),
         _ => false,
     }
 }
 
-/// The type of what `p` points at, for a state field or an element or field of one.
+/// The type of what `p` points at, for a state field, a stack slot or a global, or an element
+/// or field of one.
 fn pointee(p: &str, cx: &TaskCx, d: &Defs) -> Option<Ty> {
     if let Some(k) = cx.field_of.get(p) {
         return cx.fields.get(*k as usize - 1).cloned();
     }
     match d.op(p)? {
+        Op::StackAlloc(t) => Some(t.clone()),
+        Op::GlobalAddr(g) => Some(d.globals.get(g.strip_prefix('@')?)?.ty.clone()),
         Op::ElemAddr(q, _) => match pointee(q, cx, d)? {
             Ty::Array(e, _) => Some(*e),
             t => Some(t),
@@ -7963,6 +8015,7 @@ fn int_ty(v: &str, cx: &TaskCx, d: &Defs) -> Option<Ty> {
         Some(Op::Const(t, _) | Op::Zext(t, _) | Op::Sext(t, _) | Op::Trunc(t, _)) => t.clone(),
         Some(Op::Bin(_, _, a, _)) => int_ty(a, cx, d)?,
         Some(Op::Load(p)) => pointee(p, cx, d)?,
+        Some(Op::Call(f, _) | Op::CallExtern(f, _)) => d.ret_ty(f)?,
         Some(_) => return None,
     };
     matches!(t, Ty::Int { .. }).then_some(t)
@@ -8467,6 +8520,10 @@ mod tests {
     /// the entry: `%p` is a literal view's pointer, `%q` a pointer into `{other}`, and `%v`
     /// merges the two at a block parameter.
     fn poll(other: &str, used: &str) -> Vec<ir::Block> {
+        // `@str.0` and `@str.1` are literals of the module being lowered.
+        TEXTS.with(|t| t.borrow_mut().clear());
+        assert_eq!(text_global(b"hi"), "@str.0");
+        assert_eq!(text_global(b"yo"), "@str.1");
         let src = format!(
             "onuri.ir 0
 rodata @str.0: [u8; 2] = b\"hi\"
@@ -8512,7 +8569,14 @@ fn @t(%c: bool) -> u32 {{
             field_of: HashMap::new(),
             states: Vec::new(),
         };
-        let r = keep_across_await(blocks, &HashMap::new(), &HashMap::new(), &mut cx);
+        let r = keep_across_await(
+            blocks,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut cx,
+        );
         assert!(cx.fields.is_empty());
         r
     }

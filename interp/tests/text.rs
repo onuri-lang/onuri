@@ -829,6 +829,8 @@ fn suspending(k: u32, body: &str) -> String {
     format!(
         "global var out: u32 = 0u32;
 global var tk: u32 = 0u32;
+global var g0: u32 = 1u32;
+fn off(k: u32) -> u32 {{ return k + 1u32; }}
 fn one(w: Waker) -> Option<u32> {{ tk = tk + 1u32; if tk % 2u32 == 1u32 {{ return None; }} return Some(1u32); }}
 fn kw() -> &str {{ return \"fn\"; }}
 fn pick(k: u32, t: &str) -> &str {{ if k == 0u32 {{ return \"lit\"; }} return t; }}
@@ -886,6 +888,17 @@ fn literal_views_live_across_await() {
             2,
             "let s = \"hello\"; var a = k; let u = &s[a..4u32]; a = 0u32; let x = await one(); if u == \"ll\" { out = u.byte_len() * 10u32 + x; }",
             21,
+        ),
+        // Offsets that come from a call and from a global (changed before the `await`).
+        (
+            0,
+            "let s = \"hello\"; let u = &s[off(k)..4u32]; let x = await one(); if u == \"ell\" { out = u.byte_len() * 10u32 + x; }",
+            31,
+        ),
+        (
+            0,
+            "let s = \"hello\"; let u = &s[g0..off(3u32)]; g0 = 3u32; let x = await one(); if u == \"ell\" { out = u.byte_len() * 10u32 + x; }",
+            31,
         ),
         // A slice of a slice, then its bytes.
         (
