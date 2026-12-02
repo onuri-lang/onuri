@@ -49,6 +49,23 @@ pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
     lower::lower(&items, cand)
 }
 
+/// [`compile_with`] for a C library (RFC-0014 §3.2): a program a C host enters through its
+/// exports (`cg_a64::lower::lower_so`). Every extern call and every `Volatile` access must be
+/// inside `unsafe`, because the host owns the handles and the C memory and may free them. The
+/// module is marked `c_library`.
+pub fn compile_library(src: &str, cand: Candidate) -> Result<Module, Diag> {
+    lower::with_c_library(|| compile_with(src, cand))
+}
+
+/// Whether the IR function `name` is std code the frontend adds to a program, not lowered
+/// from the program's own source: the text library (`@text.*`, RFC-0006) and the functions of
+/// a std collection or built-in generic instance (`@Vec<u32>.push`, `@drop.Option<T>`, ...;
+/// every such name holds `<`, which no source identifier does). A user type's drop glue
+/// (`@drop.Surface`) is the program's own destructor and is not std.
+pub fn is_std_helper(name: &str) -> bool {
+    name.starts_with("@text.") || name.contains('<')
+}
+
 /// Whether a file uses text (RFC-0006), so the text library is linked in. The symbol of an
 /// `#[export("sym")]` is not text.
 fn uses_text(toks: &[lex::Token], cand: Candidate) -> bool {

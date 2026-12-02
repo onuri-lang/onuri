@@ -8,12 +8,13 @@
 //! **Roots.** The `entry` function; every `handler(..)` function (`interrupt(n)`, `kernel`);
 //! every `export("sym")` function; and every IR symbol a consumer names besides these (its
 //! runtime, its vector table, the generated shim), which the consumer passes as `runtime`.
-//! IR v0 has no `func.addr` and no panic hook yet; when they are added, an address-taken
-//! function and the hook become roots and `func.addr` an edge (see [`refs`], whose match has
-//! no wildcard, so a new instruction cannot be added without deciding its edges).
+//! `func.addr` (RFC-0014) names only exported functions, which are roots already, and it is
+//! also an edge. When RFC-0011 lets any function's address be taken, an address-taken function
+//! becomes a root; so does a panic hook when one exists (see [`refs`], whose match has no
+//! wildcard, so a new instruction cannot be added without deciding its edges).
 //!
-//! **Edges.** From a kept function: `call` targets, `call_extern` targets and `global.addr`
-//! targets (globals and `rodata`). Destructors and the generated functions of a std
+//! **Edges.** From a kept function: `call` targets, `call_extern` targets, `func.addr`
+//! targets and `global.addr` targets (globals and `rodata`). Destructors and the generated functions of a std
 //! collection are reached through these: the frontend lowers every drop and every collection
 //! method to an explicit `call`. A global's initializer is a literal and holds no address
 //! (RFC-0012 §4.1), so globals have no outgoing edges.
@@ -50,6 +51,9 @@ pub fn refs(op: &Op) -> Option<Ref<'_>> {
         Op::Call(f, _) => Some(Ref::Fn(f)),
         Op::CallExtern(e, _) => Some(Ref::Extern(e)),
         Op::GlobalAddr(g) => Some(Ref::Global(g)),
+        // The address of an export (RFC-0014): the function is already a root, but the edge
+        // keeps the graph closed under every reference.
+        Op::FuncAddr(f) => Some(Ref::Fn(f)),
         // No other instruction names a module item. Listed one by one on purpose: an
         // instruction added to `Op` must be placed here (RFC-0012 §4.9 hard failure).
         Op::Const(..)
@@ -180,6 +184,7 @@ pub fn prune(m: &Module, runtime: &[&str]) -> Result<Module, Diag> {
             .filter(|f| k.fns.contains(f.name.as_str()))
             .cloned()
             .collect(),
+        c_library: m.c_library,
     };
     Ok(out)
 }

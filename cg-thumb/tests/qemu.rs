@@ -275,7 +275,8 @@ fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         | Op::GpuLocalId(..)
         | Op::GpuWorkgroupId(..)
         | Op::GpuBarrier
-        | Op::GpuSharedAlloc(..) => return None,
+        | Op::GpuSharedAlloc(..)
+        | Op::FuncAddr(..) => return None,
     })
 }
 

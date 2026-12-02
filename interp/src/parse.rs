@@ -321,6 +321,7 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             Op::IntToPtr(value(&a, line)?, ty(&t, line)?)
         }
         ("global", Some("addr")) => Op::GlobalAddr(global_name(rest, line)?),
+        ("func", Some("addr")) => Op::FuncAddr(global_name(rest, line)?),
         ("field", Some("addr")) => {
             let [p, k] = args::<2>(rest, line, name)?;
             let k = k

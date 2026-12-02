@@ -339,9 +339,13 @@ pub fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         Op::HeapAllocN(..) => vec![name("HeapAllocN")],
         Op::HeapTryAllocN(..) => vec![name("HeapTryAllocN")],
         Op::HeapFree(..) => vec![name("HeapFree")],
+        // cg-x64 rejects these. cg-a64 lowers the first four only for the
+        // foreign C memory and callback tables of a shared library, which
+        // its `android_so` test covers, not this executable oracle.
         Op::VolatileLoad(..)
         | Op::VolatileStore(..)
         | Op::IntToPtr(..)
+        | Op::FuncAddr(..)
         | Op::GpuLocalId(..)
         | Op::GpuWorkgroupId(..)
         | Op::GpuBarrier

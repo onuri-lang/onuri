@@ -52,6 +52,47 @@ pub fn force_bounds_checks(on: bool) {
 }
 
 thread_local! {
+    // Lowering a C library (`front::compile_library`, RFC-0014 §3.2): a host enters it
+    // through its exports and owns the C memory and handles it passes in.
+    static C_LIBRARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with C-library lowering on (RFC-0014 §3.2), restoring the old mode after.
+pub fn with_c_library<T>(f: impl FnOnce() -> T) -> T {
+    // Restores the old mode also when `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            C_LIBRARY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(C_LIBRARY.with(|c| c.replace(true)));
+    f()
+}
+
+fn c_library() -> bool {
+    C_LIBRARY.with(|c| c.get())
+}
+
+/// A C result that C may use as a pointer or handle: a 64-bit integer or a raw pointer.
+fn c_pointer_sized(t: &Ty) -> bool {
+    matches!(t, Ty::Int { bits: 64, .. } | Ty::Ptr { .. })
+}
+
+/// RFC-0014 §3.2: in a C library, every `Volatile` read or write is written inside `unsafe`.
+fn volatile_needs_unsafe(depth: usize, m: &str, line: usize) -> R<()> {
+    if depth == 0 && c_library() {
+        return Err(err(
+            line,
+            format!(
+                "`Volatile::{m}` needs `unsafe` in a C library: the host may free the C memory it reaches (RFC-0014)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+thread_local! {
     // Lowering for candidate A (plain structs, enums and `match` are candidate A only).
     static CAND_A: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -483,6 +524,9 @@ fn syn_root(e: &Expr) -> Option<&str> {
 /// functions are known there; and a call into an imported module cannot change the importer's
 /// globals anyway: a mutable global is never `pub` (RFC-0008 S1) and imports form a DAG (U2),
 /// so an imported function can neither name them nor call back into the importer.
+/// The `Touches` key of what an extern call may do through host callbacks (not a valid name).
+const REENTRY: &str = "%extern";
+
 struct Touches {
     reads: HashMap<String, HashSet<String>>,
     writes: HashMap<String, HashSet<String>>,
@@ -592,6 +636,31 @@ fn global_touches(
             _ => {}
         });
     };
+    // In a C library (RFC-0014), the host may call back into any export while an extern it
+    // was called through runs (framework and looper callbacks), so an extern call is a call
+    // edge to every export and every `export_addr` target: the roots of `REENTRY`.
+    let mut reentry: HashSet<String> = HashSet::new();
+    if c_library() {
+        for f in fns {
+            if f.attrs.export.is_some() {
+                reentry.insert(f.name.clone());
+            }
+            each_expr(&f.body, &mut |e| {
+                if let ExprKind::Call(n, args) = &e.kind
+                    && n == "export_addr"
+                    && let [
+                        Expr {
+                            kind: ExprKind::Var(t),
+                            ..
+                        },
+                    ] = args.as_slice()
+                    && known.contains_key(t.as_str())
+                {
+                    reentry.insert(t.clone());
+                }
+            });
+        }
+    }
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut writes: HashMap<String, HashSet<String>> = HashMap::new();
     let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
@@ -611,7 +680,9 @@ fn global_touches(
             ExprKind::Call(n, _) => {
                 if known.contains_key(n.as_str()) {
                     c.insert(n.clone());
-                } else if !is_builtin_call(n) && !sigs.get(n).is_some_and(|s| s.ext) {
+                } else if sigs.get(n).is_some_and(|s| s.ext) {
+                    c.extend(reentry.iter().cloned());
+                } else if !is_builtin_call(n) {
                     w.insert("*".to_string());
                 }
             }
@@ -643,6 +714,11 @@ fn global_touches(
     // What a function changes it also names.
     for (f, w) in &writes {
         reads.get_mut(f).unwrap().extend(w.iter().cloned());
+    }
+    // What an extern call may do through a callback (empty outside a C library).
+    for map in [&mut reads, &mut writes] {
+        let all: HashSet<String> = reentry.iter().flat_map(|f| map[f].clone()).collect();
+        map.insert(REENTRY.to_string(), all);
     }
     Touches {
         reads,
@@ -769,7 +845,7 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 /// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
 /// Built-in functions called by a bare name (`addr_of(x)`): lowering treats a call of one of
 /// these names as the built-in, so no function, extern or exported symbol may take the name.
-pub const BUILTIN_FNS: &[&str] = &["addr_of"];
+pub const BUILTIN_FNS: &[&str] = &["addr_of", "export_addr"];
 
 /// Built-in types a program may define itself: lowering supplies one only when no item of
 /// the program has its name. In a package the root's items keep bare IR names, so a root
@@ -980,6 +1056,13 @@ fn u32t() -> Ty {
     Ty::Int {
         signed: false,
         bits: 32,
+    }
+}
+
+fn u64t() -> Ty {
+    Ty::Int {
+        signed: false,
+        bits: 64,
     }
 }
 
@@ -1223,6 +1306,9 @@ struct Fx<'a> {
     /// Length value of a view -> the element pointers of the views bound with it, so a length
     /// is kept across an `await` only with views of text literals (`keep_across_await`).
     view_lens: HashMap<String, Vec<String>>,
+    /// An export of a C library whose C result is pointer-sized: C may use the result as a
+    /// pointer or handle, so each `return` produces it inside `unsafe` (RFC-0014 §3.2).
+    c_ptr_result: bool,
 }
 
 /// An `async fn` being lowered to a state machine. Every local lives in a field of the state
@@ -1740,6 +1826,35 @@ impl Fx<'_> {
                     }
                 }
             }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[1] => {
+                // The C address of an exported function, for a foreign callback table
+                // (spec/syntax-v0.md section 5; IR `func.addr`).
+                let [
+                    Expr {
+                        kind: ExprKind::Var(f),
+                        ..
+                    },
+                ] = args.as_slice()
+                else {
+                    return Err(err(
+                        line,
+                        "`export_addr` takes the name of an `#[export]` function",
+                    ));
+                };
+                if self.name_ty(f).is_some() {
+                    return Err(err(
+                        line,
+                        format!("`export_addr({f})`: `{f}` is a local, not a function"),
+                    ));
+                }
+                if !self.sigs.get(f.as_str()).is_some_and(|s| !s.ext) {
+                    return Err(err(
+                        line,
+                        format!("`export_addr({f})`: `{f}` is not a function"),
+                    ));
+                }
+                (Some(self.emit(Op::FuncAddr(format!("@{f}")), line)), u64t())
+            }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[0] => {
                 if self.unsafe_depth == 0 {
                     return Err(err(line, "`addr_of` needs `unsafe`"));
@@ -1944,6 +2059,16 @@ impl Fx<'_> {
                     return Err(err(
                         line,
                         format!("calling `{name}` passes a raw pointer and needs `unsafe`"),
+                    ));
+                }
+                if ext && self.unsafe_depth == 0 && c_library() {
+                    // C trusts every argument: a handle or code address passed as an integer
+                    // is a pointer to it (RFC-0014 §3.2, RFC-0011 N1).
+                    return Err(err(
+                        line,
+                        format!(
+                            "calling the C function `{name}` needs `unsafe` in a C library: C trusts its arguments, handles and code addresses included (RFC-0014)"
+                        ),
                     ));
                 }
                 // Only this call's own result may be bound by the caller; class results of calls in
@@ -2388,6 +2513,7 @@ impl Fx<'_> {
                 "read",
                 [],
             ) => {
+                volatile_needs_unsafe(self.unsafe_depth, "read", line)?;
                 let pt = (**pointee).clone();
                 Ok((Some(self.emit(Op::VolatileLoad(p), line)), pt))
             }
@@ -2400,6 +2526,7 @@ impl Fx<'_> {
                 "write",
                 [v],
             ) => {
+                volatile_needs_unsafe(self.unsafe_depth, "write", line)?;
                 let pt = (**pointee).clone();
                 let (v, _) = self.typed(v, &pt)?;
                 self.emit_void(Op::VolatileStore(p, v), line);
@@ -3590,6 +3717,7 @@ impl Fx<'_> {
             ExprKind::Bytes(bs) => Some(Ty::Array(Box::new(u8t()), bs.len() as u64)),
             ExprKind::ArrayRepeat(x, n) => Some(Ty::Array(Box::new(self.chk_ty(x)?), *n)),
             ExprKind::Var(n) => self.name_ty(n),
+            ExprKind::Call(f, _) if f == BUILTIN_FNS[1] => Some(u64t()),
             ExprKind::Call(f, _) => {
                 let s = self.sigs.get(f)?;
                 if s.ret_view {
@@ -4094,9 +4222,16 @@ impl Fx<'_> {
     /// What a call of `f` may do to the `global var` `g` (see `global_touches`): 0 nothing,
     /// 1 read it, 2 change it.
     fn call_touches(&self, f: &str, g: &str) -> u8 {
-        if is_builtin_call(f) || self.sigs.get(f).is_some_and(|s| s.ext) {
+        if is_builtin_call(f) {
             return 0;
         }
+        // An extern touches only what the exports it may call back into touch: nothing
+        // outside a C library (RFC-0014 §4.3).
+        let f = if self.sigs.get(f).is_some_and(|s| s.ext) {
+            REENTRY
+        } else {
+            f
+        };
         let has = |m: &HashMap<String, HashSet<String>>| {
             m.get(f).is_none_or(|t| t.contains(g) || t.contains("*"))
         };
@@ -7026,6 +7161,21 @@ impl Fx<'_> {
                 if self.critical_depth > 0 {
                     return Err(err(*line, "`return` cannot leave a `critical` block"));
                 }
+                if self.c_ptr_result
+                    && self.unsafe_depth == 0
+                    && !matches!(
+                        v,
+                        Some(Expr {
+                            kind: ExprKind::UnsafeBlock(..),
+                            ..
+                        })
+                    )
+                {
+                    return Err(err(
+                        *line,
+                        "this export's C result is pointer-sized, and C may use it as a pointer or handle: produce it inside `unsafe` (`return unsafe { … };`, RFC-0014)",
+                    ));
+                }
                 // A path that returns ends here: its moves must not count for the code after it.
                 let moved_before = self.moved.clone();
                 let r = match v {
@@ -8104,6 +8254,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             in_for: 0,
             val_names: HashMap::new(),
             view_lens: HashMap::new(),
+            c_ptr_result: c_library() && f.attrs.export.is_some() && c_pointer_sized(&sig.ret),
         };
         let mut params = Vec::new();
         if fx.task.is_some() {
@@ -8342,6 +8493,23 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         });
     }
     colls::emit(&mut m);
+    m.c_library = c_library();
+    // `export_addr(f)`: only an export has a C address (IR `func.addr`).
+    for f in &m.fns {
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let Op::FuncAddr(g) = &i.op
+                && !m.func(g).is_some_and(|g| g.attrs.export.is_some())
+            {
+                return Err(err(
+                    i.line,
+                    format!(
+                        "`export_addr` needs an `#[export(\"sym\")]` function, and `{}` is not exported: foreign code calls it by the C ABI (RFC-0008 9.1)",
+                        g.trim_start_matches('@')
+                    ),
+                ));
+            }
+        }
+    }
     Ok(m)
 }
 

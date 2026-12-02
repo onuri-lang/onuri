@@ -1,0 +1,208 @@
+// Android L1 (domains/android/VALUES.md) in the NativeActivity form: ADR-0010 criterion 1b.
+// One screen filled with a color; each touch cycles to the next of 4 colors; survives pause
+// and resume. Unlike l1-touch.{a,b}.onu (the stage-0 `native_app_glue` pull loop), this is a
+// C library (`front::compile_library`): the platform calls `ANativeActivity_onCreate`, which
+// fills the C callback table that `activity->callbacks` points at (A1), and then only calls
+// back (A3: no loop of ours on the UI thread). Touches arrive through a looper callback on
+// the input queue.
+//
+// This is the interim C binding of RFC-0014 until RFC-0011 is decided. C memory (the
+// activity, the callback table, a window's pixels) is reached by address with `Volatile`, one
+// access of the field's width; v0 has no `#[layout(c)]` structs or raw-pointer dereference.
+// Handles (`ANativeWindow*`, `AInputQueue*`) are `u64`, which has the C pointer's size and ABI
+// on arm64. In a C library every `Volatile` access and every call of a C function is inside
+// `unsafe`: the host owns the memory and handles and C trusts every argument. `export_addr`
+// only yields an integer and is safe; handing it to C is the unsafe step.
+//
+// The window is a resource only while a frame is drawn: `draw` acquires it into a `Surface`
+// whose destructor releases it, so no reference survives a callback (A4). Built as a `.so`
+// by `cg_a64::lower::lower_so`; run by `interp/tests/android_l1_activity.rs` on the
+// interpreter and by `cg-a64/tests/android_so.rs` on a64-sim, with the same platform model.
+#![cap(no_heap)]
+
+extern fn __android_log_write(prio: i32, tag: *u8, msg: *u8) -> i32;
+extern fn ANativeWindow_acquire(window: u64);
+extern fn ANativeWindow_release(window: u64);
+extern fn ANativeWindow_lock(window: u64, out: *WindowBuffer, dirty: u64) -> i32;
+extern fn ANativeWindow_unlockAndPost(window: u64) -> i32;
+extern fn ALooper_forThread() -> u64;
+extern fn AInputQueue_attachLooper(queue: u64, looper: u64, ident: i32, callback: u64, data: u64);
+extern fn AInputQueue_detachLooper(queue: u64);
+extern fn AInputQueue_getEvent(queue: u64, out: *u64) -> i32;
+extern fn AInputQueue_preDispatchEvent(queue: u64, event: u64) -> i32;
+extern fn AInputQueue_finishEvent(queue: u64, event: u64, handled: i32);
+extern fn AInputEvent_getType(event: u64) -> i32;
+extern fn AMotionEvent_getAction(event: u64) -> i32;
+
+// ANativeWindow_Buffer: the packed layout is the C layout here (no padding needed).
+pub struct WindowBuffer {
+    width: i32, height: i32, stride: i32, format: i32, bits: u64,
+    r0: u32, r1: u32, r2: u32, r3: u32, r4: u32, r5: u32
+}
+
+// A reference to the window, held only while one frame is drawn (A4).
+#[drop(release)] resource struct Surface { window: u64 }
+
+fn release(s: Surface) { unsafe { ANativeWindow_release(s.window); } }
+
+global var WINDOW: u64 = 0;
+global var QUEUE: u64 = 0;
+global var RESUMED: bool = false;
+global var FOCUSED: bool = false;
+global var COLOR: u32 = 0;
+
+// ANativeActivityCallbacks slots (android/native_activity.h).
+global ON_RESUME: u64 = 1;
+global ON_SAVE_INSTANCE_STATE: u64 = 2;
+global ON_PAUSE: u64 = 3;
+global ON_DESTROY: u64 = 5;
+global ON_WINDOW_FOCUS_CHANGED: u64 = 6;
+global ON_WINDOW_CREATED: u64 = 7;
+global ON_WINDOW_RESIZED: u64 = 8;
+global ON_WINDOW_REDRAW_NEEDED: u64 = 9;
+global ON_WINDOW_DESTROYED: u64 = 10;
+global ON_QUEUE_CREATED: u64 = 11;
+global ON_QUEUE_DESTROYED: u64 = 12;
+
+global LOG_INFO: i32 = 4;
+global MOTION: i32 = 2;
+global ACTION_DOWN: i32 = 0;
+
+// RGBA_8888 as a little-endian word: red, green, blue, white.
+fn rgba(c: u32) -> u32 {
+    if c == 0 { return 0xff0000ffu32; }
+    if c == 1 { return 0xff00ff00u32; }
+    if c == 2 { return 0xffff0000u32; }
+    return 0xffffffffu32;
+}
+
+fn set_callback(table: u64, slot: u64, f: u64) {
+    unsafe {
+        let p = Volatile<u64>::at(table + 8 * slot);
+        p.write(f);
+    }
+}
+
+fn draw() {
+    if WINDOW == 0 || !RESUMED { return; }
+    unsafe { ANativeWindow_acquire(WINDOW); }
+    let s = Surface { window: WINDOW };
+    var b = WindowBuffer { width: 0, height: 0, stride: 0, format: 0, bits: 0u64,
+                           r0: 0, r1: 0, r2: 0, r3: 0, r4: 0, r5: 0 };
+    if unsafe { ANativeWindow_lock(s.window, addr_of(b), 0u64) } != 0 { return; }
+    let c = rgba(COLOR);
+    let n = (b.stride * b.height) as u64;
+    for i in 0u64..n {
+        unsafe {
+            let px = Volatile<u32>::at(b.bits + 4 * i);
+            px.write(c);
+        }
+    }
+    unsafe { ANativeWindow_unlockAndPost(s.window); }
+}
+
+#[export("ANativeActivity_onCreate")]
+pub fn on_create(activity: u64, saved_state: u64, saved_state_size: u64) {
+    let table = unsafe { Volatile<u64>::at(activity).read() }; // activity->callbacks
+    set_callback(table, ON_RESUME, export_addr(on_resume));
+    set_callback(table, ON_SAVE_INSTANCE_STATE, export_addr(on_save_instance_state));
+    set_callback(table, ON_PAUSE, export_addr(on_pause));
+    set_callback(table, ON_DESTROY, export_addr(on_destroy));
+    set_callback(table, ON_WINDOW_FOCUS_CHANGED, export_addr(on_focus_changed));
+    set_callback(table, ON_WINDOW_CREATED, export_addr(on_window_created));
+    set_callback(table, ON_WINDOW_RESIZED, export_addr(on_window_resized));
+    set_callback(table, ON_WINDOW_REDRAW_NEEDED, export_addr(on_redraw_needed));
+    set_callback(table, ON_WINDOW_DESTROYED, export_addr(on_window_destroyed));
+    set_callback(table, ON_QUEUE_CREATED, export_addr(on_queue_created));
+    set_callback(table, ON_QUEUE_DESTROYED, export_addr(on_queue_destroyed));
+    var tag = b"onuri\x00";
+    var msg = b"L1 created\x00";
+    unsafe { __android_log_write(LOG_INFO, addr_of(tag[0]), addr_of(msg[0])); }
+}
+
+#[export("onuri_l1_resume")]
+pub fn on_resume(activity: u64) {
+    RESUMED = true;
+    draw();
+}
+
+// void* onSaveInstanceState(ANativeActivity*, size_t* outSize): no state to keep (the color
+// survives in the process); a null result with size 0.
+#[export("onuri_l1_save_instance_state")]
+pub fn on_save_instance_state(activity: u64, out_size: u64) -> u64 {
+    unsafe { Volatile<u64>::at(out_size).write(0u64); }
+    return unsafe { 0u64 };
+}
+
+#[export("onuri_l1_pause")]
+pub fn on_pause(activity: u64) {
+    RESUMED = false;
+}
+
+#[export("onuri_l1_destroy")]
+pub fn on_destroy(activity: u64) {
+    WINDOW = 0;
+    QUEUE = 0;
+}
+
+#[export("onuri_l1_focus_changed")]
+pub fn on_focus_changed(activity: u64, has_focus: i32) {
+    FOCUSED = has_focus != 0;
+}
+
+#[export("onuri_l1_window_created")]
+pub fn on_window_created(activity: u64, window: u64) {
+    WINDOW = window;
+    draw();
+}
+
+#[export("onuri_l1_window_resized")]
+pub fn on_window_resized(activity: u64, window: u64) {
+    draw();
+}
+
+// The platform waits for this callback: the frame must be drawn before it returns.
+#[export("onuri_l1_redraw_needed")]
+pub fn on_redraw_needed(activity: u64, window: u64) {
+    draw();
+}
+
+#[export("onuri_l1_window_destroyed")]
+pub fn on_window_destroyed(activity: u64, window: u64) {
+    WINDOW = 0;
+}
+
+#[export("onuri_l1_queue_created")]
+pub fn on_queue_created(activity: u64, queue: u64) {
+    QUEUE = queue;
+    unsafe {
+        AInputQueue_attachLooper(queue, ALooper_forThread(), 1, export_addr(on_input), 0u64);
+    }
+}
+
+#[export("onuri_l1_queue_destroyed")]
+pub fn on_queue_destroyed(activity: u64, queue: u64) {
+    unsafe { AInputQueue_detachLooper(queue); }
+    QUEUE = 0;
+}
+
+// The touch path (A2, criterion 1e): ALooper_callbackFunc, called on the UI thread when the
+// queue has events. Each DOWN cycles the color and draws one frame. An event the IME takes
+// at preDispatch is the IME's: it is neither read nor finished here.
+#[export("onuri_l1_input")]
+pub fn on_input(fd: i32, events: i32, data: u64) -> i32 {
+    var e = 0u64;
+    while unsafe { AInputQueue_getEvent(QUEUE, addr_of(e)) } >= 0 {
+        if unsafe { AInputQueue_preDispatchEvent(QUEUE, e) } != 0 { continue; }
+        var handled = 0;
+        if unsafe { AInputEvent_getType(e) } == MOTION {
+            handled = 1;
+            if unsafe { AMotionEvent_getAction(e) } & 255 == ACTION_DOWN && RESUMED {
+                COLOR = (COLOR + 1) % 4;
+                draw();
+            }
+        }
+        unsafe { AInputQueue_finishEvent(QUEUE, e, handled); }
+    }
+    return 1;
+}

@@ -190,6 +190,10 @@ pub enum Op {
     FieldAddr(String, u32),
     CopyBytes(String, String, String),
     GlobalAddr(String),
+    /// `func.addr @f`: the C-ABI code address of the exported function `@f`, as a `u64`
+    /// (spec/ir-v0.md section 4). Foreign code calls it (a NativeActivity callback table);
+    /// IR v0 has no `call_indirect` of it.
+    FuncAddr(String),
     StackAlloc(Ty),
     HeapAlloc(Ty),
     /// `heap.alloc_n T, %n`: `%n` consecutive `T`s (RFC-0007 growable buffers); gives `ptr<T>`.
@@ -254,6 +258,14 @@ pub struct Module {
     pub externs: Vec<Extern>,
     pub globals: Vec<Global>,
     pub fns: Vec<Func>,
+    /// Compiled as a C library (`front::compile_library`, RFC-0014): every extern call and
+    /// every `Volatile` access was checked to be inside `unsafe`. A backend that emits a
+    /// shared library for C hosts (`cg_a64::lower::lower_so`) requires it.
+    ///
+    /// The mark is not part of the IR text format: `parse` always gives `false`, so a module
+    /// read from text cannot claim checks its source never had, and `lower_so` refuses it
+    /// (fails closed). Only the frontend sets it.
+    pub c_library: bool,
 }
 
 impl Module {

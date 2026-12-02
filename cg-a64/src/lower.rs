@@ -1,7 +1,8 @@
 //! IR v0 -> AArch64 lowering (spec/ir-v0.md): a simple, correct code
 //! generator that turns an `onuri_interp::ir::Module` into a static Linux
-//! AArch64 ELF. It mirrors `cg-x64`'s lowering (the same value model,
-//! runtime, traps and stack policy); the calling convention is AAPCS64.
+//! AArch64 ELF ([`lower`]) or an Android shared library ([`lower_so`]). It
+//! mirrors `cg-x64`'s lowering (the same value model, runtime, traps and
+//! stack policy); the calling convention is AAPCS64.
 //!
 //! **Values.** Every SSA value (parameter, block parameter, result) has an
 //! 8-byte slot in the frame. Integers are kept sign- or zero-extended to 64
@@ -69,9 +70,17 @@
 //! naturally aligned address (a misaligned one is SIGBUS), which the IR
 //! verifier guarantees (spec/ir-v0.md, alignment of atomics).
 //!
-//! **Not supported** (rejected with an error): `volatile.*`, `inttoptr`,
-//! `gpu.*`, `handler(...)` functions, host.net and any other extern.
-//! `critical.enter`/`critical.exit` are no-ops.
+//! **Shared libraries.** [`lower_so`] builds an `ET_DYN` for the NDK from
+//! the same lowering: position-independent data access, externs as imports
+//! through the PLT, exports in `.dynsym`, no `_start` and no startup work.
+//! Only there, `inttoptr` and `volatile.load`/`volatile.store` reach the
+//! host's C memory by address (one access of the integer's width), and
+//! `func.addr` gives an export's address for a C callback table.
+//!
+//! **Not supported** (rejected with an error): `volatile.*` and `inttoptr`
+//! in an executable, `gpu.*`, `handler(...)` functions, host.net and any
+//! other extern of an executable. `critical.enter`/`critical.exit` are
+//! no-ops.
 
 use std::collections::HashMap;
 
@@ -81,6 +90,9 @@ use crate::Width::{W, X};
 use crate::alias;
 use crate::asm::{Asm, Label};
 use crate::elf::{DATA_VADDR, TEXT_VADDR, write_exec_with_symbols};
+use crate::elf_so::{
+    Export, Import, Loc, Reloc, RelocKind, SharedObject, SymKind, Target, write_so,
+};
 use crate::{
     AddSub, Addr, Cond, Dp2Op, Dp3Op, Extend, FpOp2, FpSize, IndexExt, Inst, LogicOp, MemOp,
     MemSize, Reg, Shift, VReg, Width,
@@ -344,72 +356,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS).map_err(|d| d.to_json())?;
     onuri_interp::ir::prune::require(&pruned, "cg-a64", IR_ROOTS).map_err(|d| d.to_json())?;
     let m = &pruned;
-    let mut cg = Cg {
-        a: Asm::new(),
-        m,
-        fns: HashMap::new(),
-        globals: HashMap::new(),
-        stubs: Stubs::default(),
-        rt: HashMap::new(),
-    };
-    for f in &m.fns {
-        if f.attrs.interrupt.is_some() || f.attrs.kernel {
-            return Err(format!(
-                "{}: handler functions are not supported by the AArch64 backend",
-                f.name
-            ));
-        }
-        let l = cg.a.label();
-        cg.fns.insert(f.name.clone(), l);
-    }
-    let data = cg.globals()?;
-    for e in &declared.externs {
-        let name = e.name.trim_start_matches('@');
-        let int = |signed, bits| Ty::Int { signed, bits };
-        let (u32t, u64t) = (int(false, 32), int(false, 64));
-        let want = match name {
-            "input_len" => (vec![], u32t.clone()),
-            "input" => (vec![u32t.clone()], u32t.clone()),
-            "output" => (vec![u32t.clone()], Ty::Unit),
-            "clock_now_ms" | "rand_seed" => (vec![], u64t),
-            _ => {
-                return Err(format!(
-                    "extern @{name} is not supported by the native runtime"
-                ));
-            }
-        };
-        if (e.params.clone(), e.ret.clone()) != want {
-            return Err(format!("extern @{name} has the wrong signature"));
-        }
-        // A routine only for an extern that kept code calls.
-        if m.ext(&e.name).is_some() {
-            let l = cg.a.label();
-            cg.rt.insert(name.to_string(), l);
-        }
-    }
-    // A module with no heap.* instruction links no allocator (RFC-0007, E1).
-    let heap = m
-        .fns
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .any(|i| {
-            matches!(
-                i.op,
-                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_)
-            )
-        });
-    let mut internal = vec![];
-    if heap {
-        internal.extend(["heap.alloc", "heap.free", "heap.oom"]);
-    }
-    if cg.rt.contains_key("clock_now_ms") {
-        internal.push("clock.raw");
-    }
-    for n in internal {
-        let l = cg.a.label();
-        cg.rt.insert(n.to_string(), l);
-    }
+    let mut cg = Cg::new(m, declared, None)?;
     let entry = m
         .fns
         .iter()
@@ -421,22 +368,291 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
             entry.name
         ));
     }
+    let data = cg.globals()?;
     cg.start(cg.fns[&entry.name])?;
     cg.runtime()?;
-    for f in &m.fns {
-        cg.func(f).map_err(|e| format!("{}: {e}", f.name))?;
-    }
+    cg.funcs()?;
     // RFC-0008 9.1: an exported function keeps its symbol in the image.
-    let exports: Vec<(String, u64)> = m
-        .fns
-        .iter()
-        .filter_map(|f| {
-            let sym = f.attrs.export.as_ref()?;
-            Some((sym.clone(), cg.a.bound(cg.fns[&f.name])? as u64))
-        })
+    let exports: Vec<(String, u64)> = cg
+        .exports()
+        .into_iter()
+        .map(|(sym, at, _)| (sym, at))
         .collect();
     let text = cg.a.finish()?;
     write_exec_with_symbols(&text, &data, 0, &exports)
+}
+
+/// What [`lower_so`] builds: the library's name and the libraries its
+/// imports come from.
+#[derive(Clone, Debug)]
+pub struct SoOptions {
+    /// `DT_SONAME`, for example `libonuri_l1.so`.
+    pub soname: String,
+    /// `DT_NEEDED`, in order (for example `libandroid.so`, `liblog.so`).
+    pub needed: Vec<String>,
+}
+
+/// What a range of `.text` holds, for checks on the generated code (ADR-0010
+/// criterion 1e).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeKind {
+    /// An IR function lowered from the program's own source (exported or
+    /// not, its drop glue included), with its trap stubs.
+    Func,
+    /// A std function the frontend adds (`onuri_interp::front::is_std_helper`:
+    /// the text library, collection methods).
+    Std,
+    /// A routine the lowering inserts (`heap.alloc`, `heap.free`, the
+    /// static runtime's externs).
+    Runtime,
+}
+
+/// A shared library from [`lower_so`] and the map of its `.text`.
+#[derive(Clone, Debug)]
+pub struct SoImage {
+    /// The ELF file.
+    pub file: Vec<u8>,
+    /// (name, kind, start, end): byte ranges in `.text`, in address order.
+    /// A function's name is its IR name (`@sym` for an export).
+    pub code: Vec<(String, CodeKind, u64, u64)>,
+}
+
+/// Lowers `m` to an AArch64 `ET_DYN` shared library for the NDK (ADR-0010
+/// criteria 1b, 1d), written by [`crate::elf_so`].
+///
+/// - **Position-independent.** Data is reached with `ADRP` + `ADD`
+///   (`:pg_hi21:`, `:lo12:`), which the writer resolves; a function
+///   address (`func.addr`, RFC-0014) is a PC-relative `ADR`, which reaches
+///   +-1 MiB, so a library whose `.text` is larger fails to build with an
+///   offset error rather than miscompiling (ADRP + ADD lifts the limit when
+///   one needs it); calls are `BL`. Nothing in `.text` is relocated at
+///   load (no `DT_TEXTREL`).
+/// - **C library only.** The module must come from
+///   `onuri_interp::front::compile_library` (`Module::c_library`): its
+///   extern calls and `Volatile` accesses were checked to be in `unsafe`.
+/// - **Imports.** Every `extern fn` is an undefined symbol that the
+///   `needed` libraries define, and a `call_extern` is a `BL` to its PLT
+///   stub, which jumps through the GOT. The static runtime's externs
+///   (`input`, `output`, ...) have no meaning in a library and are imports
+///   like any other.
+/// - **Exports.** Exactly the `export("sym")` functions are defined in
+///   `.dynsym` (RFC-0008 9.1). They follow AAPCS64, as every lowered
+///   function does, so C calls them directly.
+/// - **No startup work (A6).** There is no `_start` and no initializer: an
+///   `entry` function is rejected, globals are initialized data, and the
+///   heap (only if the module uses `heap.*`) starts empty and maps its
+///   first chunk on the first allocation.
+pub fn lower_so(m: &Module, opts: &SoOptions) -> R<SoImage> {
+    if let Some(f) = m.fns.iter().find(|f| f.attrs.entry) {
+        return Err(format!(
+            "{}: a shared library has no `entry` function; the host calls its exports",
+            f.name
+        ));
+    }
+    if !m.c_library {
+        return Err(
+            "a shared library needs a module compiled as a C library (front::compile_library, RFC-0014)"
+                .into(),
+        );
+    }
+    onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    // Pruned like an executable (spec/ir-v0.md section 8.1): the roots are the exports, and
+    // an extern no kept code calls is not imported.
+    let declared = m;
+    let pruned = onuri_interp::ir::prune(m, IR_ROOTS).map_err(|d| d.to_json())?;
+    onuri_interp::ir::prune::require(&pruned, "cg-a64", IR_ROOTS).map_err(|d| d.to_json())?;
+    let m = &pruned;
+    let mut cg = Cg::new(m, declared, Some(Pic::default()))?;
+    let data = cg.globals()?;
+    cg.runtime()?;
+    cg.funcs()?;
+    let exports = cg.exports();
+    let mut code = std::mem::take(&mut cg.code);
+    code.sort_by_key(|c| c.2);
+    let pic = cg.pic.take().expect("PIC state");
+    let relocs = pic
+        .relocs
+        .into_iter()
+        .map(|(at, kind, target)| Reloc {
+            at: Loc::text(at as u64),
+            kind,
+            target: match target {
+                PicTarget::Data(off) => Target::Local(Loc::data(off)),
+                PicTarget::Import(i) => Target::Import(i),
+            },
+            addend: 0,
+        })
+        .collect();
+    let so = SharedObject {
+        soname: opts.soname.clone(),
+        needed: opts.needed.clone(),
+        text: cg.a.finish()?,
+        data,
+        exports: exports
+            .into_iter()
+            .map(|(name, at, size)| Export {
+                name,
+                at: Loc::text(at),
+                kind: SymKind::Func,
+                size,
+            })
+            .collect(),
+        imports: pic
+            .imports
+            .into_iter()
+            .map(|name| Import {
+                name,
+                kind: SymKind::Func,
+            })
+            .collect(),
+        relocs,
+        ..Default::default()
+    };
+    let file = write_so(&so).map_err(|e| e.to_string())?;
+    Ok(SoImage { file, code })
+}
+
+/// What a relocation of position-independent code refers to.
+#[derive(Clone, Copy, Debug)]
+enum PicTarget {
+    /// A byte offset in the data section.
+    Data(u64),
+    /// An index into [`Pic::imports`].
+    Import(usize),
+}
+
+/// The state of a shared-library lowering.
+#[derive(Default)]
+struct Pic {
+    /// (byte offset in `.text`, kind, target), for the writer to resolve.
+    relocs: Vec<(usize, RelocKind, PicTarget)>,
+    /// Imported symbols: the externs, in declaration order.
+    imports: Vec<String>,
+    by_name: HashMap<String, usize>,
+}
+
+/// What a call goes to.
+#[derive(Clone, Copy)]
+enum Callee {
+    Label(Label),
+    /// An import's PLT stub (shared library).
+    Import(usize),
+}
+
+impl<'m> Cg<'m> {
+    /// Verifies `m` and makes a label for every function and runtime
+    /// routine it needs.
+    /// `m` is the verified, pruned module; `declared` the module as written, whose
+    /// externs an executable checks against its runtime (spec/ir-v0.md section 8.1).
+    fn new(m: &'m Module, declared: &Module, pic: Option<Pic>) -> R<Self> {
+        let mut cg = Cg {
+            a: Asm::new(),
+            m,
+            fns: HashMap::new(),
+            globals: HashMap::new(),
+            stubs: Stubs::default(),
+            rt: HashMap::new(),
+            pic,
+            code: Vec::new(),
+        };
+        for f in &m.fns {
+            if f.attrs.interrupt.is_some() || f.attrs.kernel {
+                return Err(format!(
+                    "{}: handler functions are not supported by the AArch64 backend",
+                    f.name
+                ));
+            }
+            let l = cg.a.label();
+            cg.fns.insert(f.name.clone(), l);
+        }
+        if let Some(pic) = &mut cg.pic {
+            // A library imports every extern that kept code calls from its `needed`
+            // libraries.
+            for e in &m.externs {
+                let name = e.name.trim_start_matches('@');
+                pic.by_name.insert(name.to_string(), pic.imports.len());
+                pic.imports.push(name.to_string());
+            }
+        }
+        for e in declared.externs.iter().filter(|_| cg.pic.is_none()) {
+            let name = e.name.trim_start_matches('@');
+            let int = |signed, bits| Ty::Int { signed, bits };
+            let (u32t, u64t) = (int(false, 32), int(false, 64));
+            let want = match name {
+                "input_len" => (vec![], u32t.clone()),
+                "input" => (vec![u32t.clone()], u32t.clone()),
+                "output" => (vec![u32t.clone()], Ty::Unit),
+                "clock_now_ms" | "rand_seed" => (vec![], u64t),
+                _ => {
+                    return Err(format!(
+                        "extern @{name} is not supported by the native runtime"
+                    ));
+                }
+            };
+            if (e.params.clone(), e.ret.clone()) != want {
+                return Err(format!("extern @{name} has the wrong signature"));
+            }
+            // A routine only for an extern that kept code calls.
+            if m.ext(&e.name).is_some() {
+                let l = cg.a.label();
+                cg.rt.insert(name.to_string(), l);
+            }
+        }
+        // A module with no heap.* instruction links no allocator (RFC-0007, E1).
+        let heap = m
+            .fns
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| {
+                matches!(
+                    i.op,
+                    Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_)
+                )
+            });
+        let mut internal = vec![];
+        if heap {
+            internal.extend(["heap.alloc", "heap.free", "heap.oom"]);
+        }
+        if cg.rt.contains_key("clock_now_ms") {
+            internal.push("clock.raw");
+        }
+        for n in internal {
+            let l = cg.a.label();
+            cg.rt.insert(n.to_string(), l);
+        }
+        Ok(cg)
+    }
+
+    /// Lowers every IR function, recording its range of `.text`.
+    fn funcs(&mut self) -> R<()> {
+        let m = self.m;
+        for f in &m.fns {
+            let start = self.a.here() as u64;
+            self.func(f).map_err(|e| format!("{}: {e}", f.name))?;
+            let end = self.a.here() as u64;
+            let kind = if onuri_interp::front::is_std_helper(&f.name) {
+                CodeKind::Std
+            } else {
+                CodeKind::Func
+            };
+            self.code.push((f.name.clone(), kind, start, end));
+        }
+        Ok(())
+    }
+
+    /// (symbol, offset in `.text`, size) of every exported function.
+    fn exports(&self) -> Vec<(String, u64, u64)> {
+        self.m
+            .fns
+            .iter()
+            .filter_map(|f| {
+                let sym = f.attrs.export.as_ref()?;
+                let &(_, _, start, end) = self.code.iter().find(|c| c.0 == f.name)?;
+                Some((sym.clone(), start, end - start))
+            })
+            .collect()
+    }
 }
 
 struct Cg<'m> {
@@ -448,6 +664,10 @@ struct Cg<'m> {
     stubs: Stubs,
     /// Runtime routines by extern name.
     rt: HashMap<String, Label>,
+    /// Set when lowering a shared library ([`lower_so`]).
+    pic: Option<Pic>,
+    /// (name, kind, start, end) of each function and runtime routine in `.text`.
+    code: Vec<(String, CodeKind, u64, u64)>,
 }
 
 /// One function being lowered: value slots (SP offsets), types, constants.
@@ -588,8 +808,26 @@ impl<'m> Cg<'m> {
         }
         Ok(())
     }
-    /// `rd = data address` (ADRP + ADD; the text and data addresses are fixed).
+    /// `rd = data address` (ADRP + ADD). In an executable the text and data
+    /// addresses are fixed; in a shared library the writer resolves both
+    /// instructions from the data offset (`:pg_hi21:`, `:lo12:`).
     fn addr(&mut self, rd: Reg, at: u64) -> R<()> {
+        if self.pic.is_some() {
+            let target = PicTarget::Data(at - DATA_VADDR);
+            self.reloc(RelocKind::AdrpPage, target, Inst::Adrp { rd, offset: 0 })?;
+            return self.reloc(
+                RelocKind::AddLo12,
+                target,
+                Inst::AddSubImm {
+                    op: AddSub::Add,
+                    s: false,
+                    w: X,
+                    rd,
+                    rn: rd,
+                    imm: 0,
+                },
+            );
+        }
         let pc = TEXT_VADDR + self.a.here() as u64;
         let offset = (at & !0xfff) as i64 - (pc & !0xfff) as i64;
         self.e(Inst::Adrp { rd, offset })?;
@@ -597,6 +835,17 @@ impl<'m> Cg<'m> {
             self.add_imm(rd, rd, (at & 0xfff) as i64)?;
         }
         Ok(())
+    }
+    /// Emits `i`, whose immediate is zero, for the shared-library writer to
+    /// patch with `kind` against `target`.
+    fn reloc(&mut self, kind: RelocKind, target: PicTarget, i: Inst) -> R<()> {
+        let at = self.a.here();
+        self.pic
+            .as_mut()
+            .ok_or("a relocation outside a shared library")?
+            .relocs
+            .push((at, kind, target));
+        self.e(i)
     }
     fn alu(&mut self, op: AddSub, s: bool, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
         self.e(Inst::AddSubShifted {
@@ -928,7 +1177,23 @@ impl<'m> Cg<'m> {
         self.exit(0)
     }
 
+    /// The routines of the runtime the module needs, as one range of
+    /// [`CodeKind::Runtime`] code.
     fn runtime(&mut self) -> R<()> {
+        let start = self.a.here() as u64;
+        self.routines()?;
+        // Trap stubs the routines branch to stay in the runtime's range, not the first
+        // function's (every routine ends in `ret`, `b` or `udf`: nothing falls through).
+        self.flush_stubs(true)?;
+        let end = self.a.here() as u64;
+        if end > start {
+            self.code
+                .push(("runtime".into(), CodeKind::Runtime, start, end));
+        }
+        Ok(())
+    }
+
+    fn routines(&mut self) -> R<()> {
         if let Some(&l) = self.rt.get("input_len") {
             self.bind(l)?;
             self.addr(T0, D_LEN)?;
@@ -1214,6 +1479,27 @@ impl<'m> Cg<'m> {
 
     fn result_ty(&self, op: &Op, ty: &HashMap<String, Ty>) -> R<Ty> {
         let get = |v: &str| ty.get(v).ok_or_else(|| format!("undefined value `{v}`"));
+        // A volatile pointer (from `inttoptr`) is used only by `volatile.*`: no plain access,
+        // copy or address arithmetic reaches host C memory or a device.
+        let plain_ptr = match op {
+            Op::Load(p)
+            | Op::AtomicLoad(p)
+            | Op::Store(p, _)
+            | Op::AtomicStore(p, _)
+            | Op::AtomicAdd { ptr: p, .. }
+            | Op::ElemAddr(p, _)
+            | Op::FieldAddr(p, _)
+            | Op::HeapFree(p) => vec![p],
+            Op::CopyBytes(d, s, _) => vec![d, s],
+            _ => vec![],
+        };
+        for p in plain_ptr {
+            if let Ok(Ty::Ptr { volatile: true, .. }) = get(p) {
+                return Err(format!(
+                    "`{p}` is a volatile pointer: only volatile.load and volatile.store may use it"
+                ));
+            }
+        }
         Ok(match op {
             Op::Const(t, _) => t.clone(),
             Op::Bin(_, _, a, b) | Op::FBin(_, a, b) => {
@@ -1318,10 +1604,42 @@ impl<'m> Cg<'m> {
                 pointee(get(p)?)?;
                 Ty::Unit
             }
-            Op::VolatileLoad(_) | Op::VolatileStore(..) | Op::IntToPtr(..) => {
+            Op::IntToPtr(..) | Op::VolatileLoad(_) | Op::VolatileStore(..)
+                if self.pic.is_none() =>
+            {
                 return Err(
-                    "volatile access and inttoptr are not supported by the AArch64 backend".into(),
+                    "volatile access and inttoptr are supported by the AArch64 backend only in a shared library (foreign C memory); an executable has no device memory".into(),
                 );
+            }
+            Op::IntToPtr(a, t) => {
+                int(get(a)?)?;
+                // As in the interpreter: an integer address is device or host C memory,
+                // reached only by `volatile.*` of an integer (spec/ir-v0.md section 4).
+                if !matches!(t, Ty::Ptr { volatile: true, pointee, .. } if matches!(**pointee, Ty::Int { .. }))
+                {
+                    return Err(format!(
+                        "inttoptr to {t:?}: only a volatile integer pointer (`Volatile<T>::at`) is supported"
+                    ));
+                }
+                t.clone()
+            }
+            Op::VolatileLoad(p) => match pointee(get(p)?)? {
+                t @ Ty::Int { .. } => t.clone(),
+                t => return Err(format!("volatile.load of {t:?}: integers only")),
+            },
+            Op::VolatileStore(p, v) => {
+                pointee(get(p)?)?;
+                int(get(v)?)?;
+                Ty::Unit
+            }
+            Op::FuncAddr(f) => {
+                if !self.fns.contains_key(f.as_str()) {
+                    return Err(format!("func.addr of unknown function {f}"));
+                }
+                Ty::Int {
+                    signed: false,
+                    bits: 64,
+                }
             }
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 return Err("gpu.* instructions are not supported by the AArch64 backend".into());
@@ -1690,13 +2008,17 @@ impl<'m> Cg<'m> {
                 if g.params.len() != args.len() {
                     return Err(format!("{f} takes {} argument(s)", g.params.len()));
                 }
-                let l = self.fns[f.as_str()];
+                let l = Callee::Label(self.fns[f.as_str()]);
                 let ret = g.ret.clone();
                 self.call_with(fr, args, l, &ret)?;
             }
             Op::CallExtern(f, args) => {
-                let (Some(&l), Some(e)) = (self.rt.get(f.trim_start_matches('@')), self.m.ext(f))
-                else {
+                let name = f.trim_start_matches('@');
+                let l = match &self.pic {
+                    Some(pic) => pic.by_name.get(name).map(|&k| Callee::Import(k)),
+                    None => self.rt.get(name).map(|&l| Callee::Label(l)),
+                };
+                let (Some(l), Some(e)) = (l, self.m.ext(f)) else {
                     return Err(format!("call_extern {f}: not an extern"));
                 };
                 if e.params.len() != args.len() {
@@ -1781,13 +2103,33 @@ impl<'m> Cg<'m> {
                 self.get(fr, X0, p)?;
                 self.bl(self.rt["heap.free"])?;
             }
-            Op::VolatileLoad(_)
-            | Op::VolatileStore(..)
-            | Op::IntToPtr(..)
-            | Op::GpuLocalId(_)
-            | Op::GpuWorkgroupId(_)
-            | Op::GpuBarrier
-            | Op::GpuSharedAlloc(_) => unreachable!("rejected by types()"),
+            // Every address is the program's claim (spec/ir-v0.md section 4); a
+            // shared library reaches foreign C memory this way (the NativeActivity
+            // callback table, a window buffer). The access is one load or store of
+            // the integer's width, never merged or omitted.
+            Op::IntToPtr(a, _) => self.get(fr, T0, a)?,
+            Op::VolatileLoad(p) => {
+                let t = pointee(fr.ty(p)?)?.clone();
+                self.get(fr, T1, p)?;
+                self.load_mem(T0, T1, &t)?;
+            }
+            Op::VolatileStore(p, v) => {
+                let t = pointee(fr.ty(p)?)?.clone();
+                if fr.ty(v)? != &t {
+                    return Err("volatile.store: value type does not match the pointer".into());
+                }
+                self.get(fr, T1, p)?;
+                self.get(fr, T0, v)?;
+                self.store_mem(T0, T1, &t)?;
+            }
+            Op::FuncAddr(f) => {
+                // PC-relative (+-1 MiB of code), so no relocation in a library.
+                let l = self.fns[f.as_str()];
+                self.a.branch(Inst::Adr { rd: T0, offset: 0 }, l)?;
+            }
+            Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
+                unreachable!("rejected by types()")
+            }
         }
         if let Some(d) = dest {
             self.put(fr, T0, d)?;
@@ -1832,7 +2174,7 @@ impl<'m> Cg<'m> {
 
     /// An AAPCS64 call: arguments into X0..X7 / V0..V7 and the outgoing
     /// stack area, then BL; the result (canonical) ends in T0.
-    fn call_with(&mut self, fr: &Frame, args: &[String], l: Label, ret: &Ty) -> R<()> {
+    fn call_with(&mut self, fr: &Frame, args: &[String], to: Callee, ret: &Ty) -> R<()> {
         let tys: Vec<Ty> = args.iter().map(|a| fr.ty(a).cloned()).collect::<R<_>>()?;
         let (locs, _) = arg_locs(tys.iter());
         for ((a, t), loc) in args.iter().zip(&tys).zip(locs) {
@@ -1848,7 +2190,14 @@ impl<'m> Cg<'m> {
                 }
             }
         }
-        self.bl(l)?;
+        match to {
+            Callee::Label(l) => self.bl(l)?,
+            Callee::Import(k) => self.reloc(
+                RelocKind::Branch26,
+                PicTarget::Import(k),
+                Inst::Bl { offset: 0 },
+            )?,
+        }
         if is_float(ret) {
             self.fmov_from(fp_size(ret)?, T0, V0)
         } else {

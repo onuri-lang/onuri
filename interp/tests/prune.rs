@@ -357,3 +357,19 @@ fn a_reference_to_an_undefined_item_is_a_verify_error() {
         ("verify", "unknown function `@nope`")
     );
 }
+
+#[test]
+fn func_addr_is_an_edge() {
+    // RFC-0014: `func.addr` names only exports, which are roots anyway; the edge is recorded so
+    // the graph is closed under every reference.
+    let m = ir(&format!(
+        "{}{}export(\"on_create\")\nfn @on_create() -> unit {{\n^entry:\n  %f = func.addr @cb\n  ret\n}}\n",
+        leaf("@unused"),
+        caller("export(\"cb\")\n", "@cb", &[]),
+    ));
+    let insts: Vec<_> = m.fns[2].blocks[0].insts.iter().map(|i| &i.op).collect();
+    assert_eq!(prune::refs(insts[0]), Some(prune::Ref::Fn("@cb")));
+    let p = prune(&m, &[]).unwrap();
+    assert_eq!(kept_fns(&p), ["@cb", "@on_create"]);
+    closed(&p).unwrap();
+}
