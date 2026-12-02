@@ -1,0 +1,147 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var conn: [bool; 8] = [false; 8];
+    var expn: [u32; 8] = [0u32; 8];
+    var cnt: [u32; 8] = [0u32; 8];
+    var buf: [u32; 33] = [0u32; 33];
+    var started = false;
+    var esc = false;
+    var clen = 0u32;
+    var rawlen = 0u32;
+    var delivered = 0u32;
+
+    let n = input_len();
+    for i in 0u32..n {
+        let b = input(i);
+        if b == 126u32 {
+            if started && rawlen > 0u32 {
+                // process the frame
+                if esc {
+                    output(2u32);
+                } else if clen > 32u32 {
+                    output(4u32);
+                } else if clen < 4u32 {
+                    output(1u32);
+                } else {
+                    let dlen = clen - 2u32;
+                    var crc = 0xFFFFu32;
+                    for k in 0u32..dlen {
+                        crc = crc ^ (buf[k] << 8u32);
+                        for _ in 0u32..8u32 {
+                            if (crc & 0x8000u32) != 0u32 {
+                                crc = ((crc << 1u32) ^ 0x1021u32) & 0xFFFFu32;
+                            } else {
+                                crc = (crc << 1u32) & 0xFFFFu32;
+                            }
+                        }
+                    }
+                    let fcs = (buf[dlen] << 8u32) | buf[dlen + 1u32];
+                    if fcs != crc {
+                        output(3u32);
+                        output(crc);
+                    } else {
+                        let a = buf[0u32];
+                        if a >= 8u32 {
+                            output(6u32);
+                        } else {
+                            let c = buf[1u32];
+                            let plen = clen - 4u32;
+                            var sum = 0u32;
+                            for k in 2u32..dlen {
+                                sum = sum + buf[k];
+                            }
+                            if (c & 1u32) == 0u32 {
+                                let ns = (c >> 1u32) & 7u32;
+                                if !conn[a] {
+                                    output(7u32);
+                                } else if ns != expn[a] {
+                                    output(5u32);
+                                    output(expn[a]);
+                                } else {
+                                    output(0u32);
+                                    output(a);
+                                    output(plen);
+                                    output(sum);
+                                    expn[a] = (ns + 1u32) % 8u32;
+                                    cnt[a] = cnt[a] + plen;
+                                    delivered = delivered + 1u32;
+                                }
+                            } else if plen != 0u32 {
+                                output(8u32);
+                            } else if (c & 3u32) == 1u32 {
+                                if !conn[a] {
+                                    output(7u32);
+                                } else {
+                                    output(0u32);
+                                    output(a);
+                                    output(expn[a]);
+                                }
+                            } else {
+                                let u = c & 0xEFu32;
+                                if u == 0x2Fu32 {
+                                    conn[a] = true;
+                                    expn[a] = 0u32;
+                                    cnt[a] = 0u32;
+                                    output(0u32);
+                                    output(a);
+                                } else if u == 0x43u32 {
+                                    if !conn[a] {
+                                        output(7u32);
+                                    } else {
+                                        output(0u32);
+                                        output(a);
+                                        output(cnt[a]);
+                                        conn[a] = false;
+                                    }
+                                } else {
+                                    output(8u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            started = true;
+            esc = false;
+            clen = 0u32;
+            rawlen = 0u32;
+        } else if started {
+            rawlen = rawlen + 1u32;
+            var have = false;
+            var v = 0u32;
+            if esc {
+                esc = false;
+                v = b ^ 0x20u32;
+                have = true;
+            } else if b == 125u32 {
+                esc = true;
+            } else {
+                v = b;
+                have = true;
+            }
+            if have {
+                if clen < 33u32 {
+                    buf[clen] = v;
+                }
+                clen = clen + 1u32;
+            }
+        }
+    }
+
+    output(delivered);
+    if started && rawlen > 0u32 {
+        output(1u32);
+    } else {
+        output(0u32);
+    }
+    for k in 0u32..8u32 {
+        if conn[k] {
+            output(k);
+            output(cnt[k]);
+        }
+    }
+}

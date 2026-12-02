@@ -1,0 +1,165 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn bit_at(buf: &[u32], k: u32) -> u64 {
+    let b = buf[k / 8u32];
+    let s = 7u32 - (k % 8u32);
+    return ((b >> s) & 1u32) as u64;
+}
+
+fn sval(u: u64, w: u32) -> i64 {
+    let wb = w as u64;
+    if ((u >> (wb - 1u64)) & 1u64) == 1u64 {
+        return (u as i64) - ((1u64 << wb) as i64);
+    }
+    return u as i64;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    let f = input(0u32);
+    var widths: [u32; 8] = [0u32; 8];
+    var kinds: [u32; 8] = [0u32; 8];
+    var total_w = 0u32;
+    for i in 0u32..f {
+        let d = input(1u32 + i);
+        if d <= 32u32 {
+            kinds[i] = 0u32;
+            widths[i] = d;
+        } else if d <= 96u32 {
+            kinds[i] = 1u32;
+            widths[i] = d - 64u32;
+        } else {
+            kinds[i] = 2u32;
+            widths[i] = d - 128u32;
+        }
+        total_w += widths[i];
+    }
+    let r = input(1u32 + f);
+    let start = 2u32 + f;
+    var nbytes = 0u32;
+    if n > start {
+        nbytes = n - start;
+    }
+    if nbytes > 160u32 {
+        nbytes = 160u32;
+    }
+    var stream: [u32; 160] = [0u32; 160];
+    for i in 0u32..nbytes {
+        stream[i] = input(start + i);
+    }
+    let bits = nbytes * 8u32;
+    let need = r * total_w;
+    if bits < need {
+        output(4294967295u32);
+        output(bits / total_w);
+        return;
+    }
+
+    var vals: [u64; 96] = [0u64; 96];
+    var pos = 0u32;
+    for rec in 0u32..r {
+        for fi in 0u32..f {
+            let w = widths[fi];
+            var u = 0u64;
+            for _ in 0u32..w {
+                u = (u << 1u64) | bit_at(&stream, pos);
+                pos += 1u32;
+            }
+            vals[rec * 8u32 + fi] = u;
+        }
+    }
+
+    for rec in 0u32..r {
+        for fi in 0u32..f {
+            if kinds[fi] == 2u32 {
+                if vals[rec * 8u32 + fi] != 0u64 {
+                    output(4294967294u32);
+                    output(rec);
+                    output(fi);
+                    return;
+                }
+            }
+        }
+    }
+
+    if r > 0u32 {
+        for fi in 0u32..f {
+            if kinds[fi] == 0u32 {
+                var mn = vals[fi];
+                var mx = vals[fi];
+                for rec in 1u32..r {
+                    let v = vals[rec * 8u32 + fi];
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                output(mn as u32);
+                output(mx as u32);
+            } else if kinds[fi] == 1u32 {
+                var smn = sval(vals[fi], widths[fi]);
+                var smx = smn;
+                for rec in 1u32..r {
+                    let v = sval(vals[rec * 8u32 + fi], widths[fi]);
+                    if v < smn {
+                        smn = v;
+                    }
+                    if v > smx {
+                        smx = v;
+                    }
+                }
+                output(smn as u32);
+                output(smx as u32);
+            }
+        }
+    }
+
+    var prev: [u64; 8] = [0u64; 8];
+    var cur = 0u32;
+    var nb = 0u32;
+    var count = 0u32;
+    for rec in 0u32..r {
+        var k = f;
+        while k > 0u32 {
+            k -= 1u32;
+            let fi = k;
+            if kinds[fi] != 2u32 {
+                let wb = widths[fi] as u64;
+                let full = 1u64 << wb;
+                let mask = full - 1u64;
+                let u = vals[rec * 8u32 + fi];
+                let d = (u + full - prev[fi]) & mask;
+                prev[fi] = u;
+                var z = d;
+                if kinds[fi] == 1u32 {
+                    if ((d >> (wb - 1u64)) & 1u64) == 1u64 {
+                        z = ((d * 2u64) ^ mask) & mask;
+                    } else {
+                        z = (d * 2u64) & mask;
+                    }
+                }
+                for b in 0u32..widths[fi] {
+                    let bit = ((z >> (b as u64)) & 1u64) as u32;
+                    cur = cur | (bit << nb);
+                    nb += 1u32;
+                    if nb == 8u32 {
+                        output(cur);
+                        count += 1u32;
+                        cur = 0u32;
+                        nb = 0u32;
+                    }
+                }
+            }
+        }
+    }
+    if nb > 0u32 {
+        output(cur);
+        count += 1u32;
+    }
+    output(count);
+}

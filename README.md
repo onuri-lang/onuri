@@ -35,7 +35,7 @@ cargo run --bin oir -- run litmus/embedded/l1-blink.oir --ticks 6
 
 ## Stage 1 graduation criteria status
 
-Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fcee (#74); statuses for rows 1, 1a and 3a as read by ADR-0006 (2026-12-02). QEMU items run only in CI (job `qemu-thumb`; last main run 46740295271).
+Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fcee (#74), rows 3, 3a' and 4 at 1d573ce (#82); statuses for rows 1, 1a and 3a as read by ADR-0006 (2026-12-02), row 4 as scored by ADR-0008. All four criteria are met; the graduation declaration and the stage 2 scope are Lumina's. QEMU items run only in CI (job `qemu-thumb`; last main run 46740295271).
 
 | Criterion | Status | Evidence |
 |---|---|---|
@@ -47,11 +47,11 @@ Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fc
 | 2a. L1 HTTP serves the 204-request corpus over real sockets, same responses as the interpreter | Met | `cg-x64/tests/net.rs`: `native_server_l1` ("204 native responses match the interpreter") |
 | 2b. Oracle ≥ 100 programs, 100% | Met | `cg-x64/tests/oracle.rs`: `oracle_has_at_least_100_programs` (118 programs), `oracle_programs_cover_every_supported_instruction`, `native_oracle` (1971 native runs agree). #52 |
 | 2c. L2 on the interpreter and natively (async RFC decided) | Met | RFC-0003 a2 decided (ADR-0005). Interpreter: `interp/tests/server_l2_async.rs` (`small_l2_passes`, `medium_l2_passes`, source `litmus/server/l2-async.a.onu`, #63). Native: `cg-x64/tests/net.rs` `native_server_l2_async_matches_interpreter`, `native_server_l2_poll_matches_interpreter` |
-| **3. Core** | **Partly met** | |
+| **3. Core** | **Met** | All items below |
 | 3a. RFCs (1)–(5) decided, no unresolved veto | Met | ADR-0006 accepts RFC-0004 (data types) as implemented; domain review waived by ADR-0006. ADR-0005 decides RFC-0005 (errors), 0006 (text), 0007 (collections), 0008 (modules). No veto |
-| 3a'. RFCs implemented | Partly met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`), modules #75 (`modules.rs`). Collections #71 is pending its rework: ADR-0006 drops views into growable storage for stage 1 (the borrow check over IR/typed HIR moves to stage 2) |
+| 3a'. RFCs implemented | Met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`), modules #75 (`modules.rs`), collections #71 (`collections.rs`). Collections are without views into growable storage, as ADR-0006 decided for stage 1 (the borrow check over IR/typed HIR moves to stage 2) |
 | 3b. Compiler litmus: Onuri lexer = Rust lexer on every `.onu`, interpreter and x86-64 | Met | `interp/tests/litmus_lexer.rs`: `lexer_on_the_interpreter_matches_rust`, `lexer_on_x86_64_matches_rust` (203 files, plus lexical-error cases). Float literals are compared as their digit strings. #74 |
-| **4. Benchmark** | **Not met** | 10 stage-1 tasks of 150+ lines authored (`pilot/tasks/`, #69); not run. Ceiling risk: an independent model solved all 10 in Python on the first try (`pilot/README.md`). Next (ADR-0006): add hidden stage-1 tasks, then run. ADR-0008 adds 5 hidden tasks in the private harness repo, scored with the 10 public ones |
+| **4. Benchmark** | **Met** | `bench/results/2026-12-02/`: 10 public stage-1 tasks of 150+ lines (#69) and 5 hidden ones (ADR-0008) × 4 languages × 3 runs. First try: Onuri 45/45, Python 45/45, TS 45/45, Rust 44/45, so Onuri is not more than 20 points below the worst baseline. Ceiling again: no separation shown (ADR-0008) |
 
 ## Stage 0 (graduated 2026-12-01)
 

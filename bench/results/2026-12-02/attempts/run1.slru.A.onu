@@ -1,0 +1,206 @@
+#![cap(no_heap)]
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn file_open(id: u32) -> i32;  // gives a handle
+extern fn file_read(h: i32) -> u32;   // the file's value: id * 3 + 1
+extern fn file_close(h: i32);
+
+// probation segment: index 0 = LRU, pn - 1 = MRU
+global var pid: [u32; 8] = [0u32; 8];
+global var ph: [i32; 8] = [0i32; 8];
+global var pn: u32 = 0u32;
+// protected segment
+global var qid: [u32; 8] = [0u32; 8];
+global var qh: [i32; 8] = [0i32; 8];
+global var qn: u32 = 0u32;
+
+global var cap_p: u32 = 1u32;
+global var cap_q: u32 = 1u32;
+global var hits: u32 = 0u32;
+global var misses: u32 = 0u32;
+global var evictions: u32 = 0u32;
+
+fn prob_remove(i: u32) {
+    var j: u32 = i;
+    while j + 1u32 < pn {
+        pid[j] = pid[j + 1u32];
+        ph[j] = ph[j + 1u32];
+        j = j + 1u32;
+    }
+    pn = pn - 1u32;
+}
+
+fn prob_push(id: u32, h: i32) {
+    pid[pn] = id;
+    ph[pn] = h;
+    pn = pn + 1u32;
+}
+
+fn prot_remove(i: u32) {
+    var j: u32 = i;
+    while j + 1u32 < qn {
+        qid[j] = qid[j + 1u32];
+        qh[j] = qh[j + 1u32];
+        j = j + 1u32;
+    }
+    qn = qn - 1u32;
+}
+
+fn prot_push(id: u32, h: i32) {
+    qid[qn] = id;
+    qh[qn] = h;
+    qn = qn + 1u32;
+}
+
+fn find_prob(id: u32) -> u32 {
+    var i: u32 = 0u32;
+    while i < pn {
+        if pid[i] == id {
+            return i;
+        }
+        i = i + 1u32;
+    }
+    return 99u32;
+}
+
+fn find_prot(id: u32) -> u32 {
+    var i: u32 = 0u32;
+    while i < qn {
+        if qid[i] == id {
+            return i;
+        }
+        i = i + 1u32;
+    }
+    return 99u32;
+}
+
+fn evict() {
+    let h: i32 = ph[0u32];
+    prob_remove(0u32);
+    file_close(h);
+    evictions = evictions + 1u32;
+}
+
+fn demote() {
+    let id: u32 = qid[0u32];
+    let h: i32 = qh[0u32];
+    prot_remove(0u32);
+    prob_push(id, h);
+    if pn > cap_p {
+        evict();
+    }
+}
+
+fn get(r: u32) {
+    let qi: u32 = find_prot(r);
+    if qi != 99u32 {
+        let h: i32 = qh[qi];
+        prot_remove(qi);
+        prot_push(r, h);
+        hits = hits + 1u32;
+        output(file_read(h));
+        return;
+    }
+    let pi: u32 = find_prob(r);
+    if pi != 99u32 {
+        let h2: i32 = ph[pi];
+        prob_remove(pi);
+        if qn >= cap_q {
+            demote();
+        }
+        prot_push(r, h2);
+        hits = hits + 1u32;
+        output(file_read(h2));
+        return;
+    }
+    while pn >= cap_p {
+        evict();
+    }
+    let h3: i32 = file_open(r);
+    prob_push(r, h3);
+    misses = misses + 1u32;
+    output(file_read(h3));
+}
+
+fn invalidate(id: u32) {
+    let pi: u32 = find_prob(id);
+    if pi != 99u32 {
+        let h: i32 = ph[pi];
+        prob_remove(pi);
+        file_close(h);
+        output(1u32);
+        return;
+    }
+    let qi: u32 = find_prot(id);
+    if qi != 99u32 {
+        let h2: i32 = qh[qi];
+        prot_remove(qi);
+        file_close(h2);
+        output(1u32);
+        return;
+    }
+    output(0u32);
+}
+
+fn close_all() -> u32 {
+    var c: u32 = 0u32;
+    while pn > 0u32 {
+        let h: i32 = ph[0u32];
+        prob_remove(0u32);
+        file_close(h);
+        c = c + 1u32;
+    }
+    while qn > 0u32 {
+        let h2: i32 = qh[0u32];
+        prot_remove(0u32);
+        file_close(h2);
+        c = c + 1u32;
+    }
+    return c;
+}
+
+#[entry]
+fn main() {
+    let n: u32 = input_len();
+    if n < 2u32 {
+        return;
+    }
+    cap_p = input(0u32);
+    cap_q = input(1u32);
+    var idx: u32 = 2u32;
+    while idx < n {
+        let r: u32 = input(idx);
+        if r < 100u32 {
+            get(r);
+        } else if r < 200u32 {
+            invalidate(r - 100u32);
+        } else if r == 200u32 {
+            let c: u32 = close_all();
+            output(c);
+        } else if r == 201u32 {
+            output(pn);
+            output(qn);
+        } else if r >= 301u32 && r <= 304u32 {
+            cap_p = r - 300u32;
+            var cnt: u32 = 0u32;
+            while pn > cap_p {
+                evict();
+                cnt = cnt + 1u32;
+            }
+            output(cnt);
+        } else if r >= 401u32 && r <= 404u32 {
+            cap_q = r - 400u32;
+            let before: u32 = evictions;
+            while qn > cap_q {
+                demote();
+            }
+            output(evictions - before);
+        }
+        idx = idx + 1u32;
+    }
+    let _c2: u32 = close_all();
+    output(hits);
+    output(misses);
+    output(evictions);
+}

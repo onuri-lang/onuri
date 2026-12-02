@@ -1,0 +1,228 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn canon(lens: &[u32], n: u32, codes: &mut [u32]) {
+    var bl: [u32; 40] = [0u32; 40];
+    var next: [u32; 40] = [0u32; 40];
+    var maxlen = 0u32;
+    for i in 0u32..n {
+        let l = lens[i];
+        bl[l] += 1;
+        if l > maxlen {
+            maxlen = l;
+        }
+    }
+    bl[0] = 0;
+    var code = 0u32;
+    for l in 1u32..=maxlen {
+        code = (code + bl[l - 1]) * 2;
+        next[l] = code;
+    }
+    for s in 0u32..n {
+        let l = lens[s];
+        if l > 0 {
+            codes[s] = next[l];
+            next[l] += 1;
+        }
+    }
+}
+
+#[entry]
+fn main() {
+    let total = input_len();
+    let n = input(0);
+    var lens: [u32; 16] = [0u32; 16];
+    for i in 0u32..n {
+        lens[i] = input(1 + i);
+    }
+    let count = input(1 + n);
+    let sstart = n + 2;
+    var nbytes = 0u32;
+    if total > sstart {
+        nbytes = total - sstart;
+    }
+    var stream: [u32; 48] = [0u32; 48];
+    for i in 0u32..nbytes {
+        stream[i] = input(sstart + i);
+    }
+
+    // checks
+    var k = 0u32;
+    var anycode = false;
+    for s in 0u32..n {
+        let l = lens[s];
+        if l > 0 {
+            k += 1u32 << (7 - l);
+            anycode = true;
+        }
+    }
+    if k > 128 {
+        output(1);
+        return;
+    }
+    if !anycode {
+        if count > 0 {
+            output(4);
+            return;
+        }
+    }
+
+    var codes: [u32; 16] = [0u32; 16];
+    canon(&lens, n, &mut codes);
+
+    // decoding
+    let tb = nbytes * 8;
+    var pos = 0u32;
+    var freq: [u32; 16] = [0u32; 16];
+    var dec: [u32; 48] = [0u32; 48];
+    var nd = 0u32;
+    var c = 0u32;
+    while c < count {
+        var cur = 0u32;
+        var cl = 0u32;
+        var found = false;
+        while !found {
+            if pos >= tb {
+                output(3);
+                return;
+            }
+            let byte = stream[pos / 8];
+            let bit = (byte >> (7 - (pos % 8))) & 1;
+            pos += 1;
+            cur = cur * 2 + bit;
+            cl += 1;
+            var prefix = false;
+            for s in 0u32..n {
+                let l = lens[s];
+                if l == cl {
+                    if codes[s] == cur {
+                        output(s);
+                        freq[s] += 1;
+                        dec[nd] = s;
+                        nd += 1;
+                        found = true;
+                    }
+                } else {
+                    if l > cl {
+                        if (codes[s] >> (l - cl)) == cur {
+                            prefix = true;
+                        }
+                    }
+                }
+            }
+            if !found {
+                if !prefix {
+                    output(2);
+                    return;
+                }
+            }
+        }
+        c += 1;
+    }
+    output(0);
+    output(tb - pos);
+
+    // new Huffman code
+    var w: [u32; 32] = [0u32; 32];
+    var alive: [bool; 32] = [false; 32];
+    var parent: [u32; 32] = [99u32; 32];
+    var live = 0u32;
+    for s in 0u32..n {
+        if freq[s] > 0 {
+            w[s] = freq[s];
+            alive[s] = true;
+            live += 1;
+        }
+    }
+    var nid = 16u32;
+    while live > 1 {
+        var a = 99u32;
+        for i in 0u32..nid {
+            if alive[i] {
+                if a == 99 {
+                    a = i;
+                } else {
+                    if w[i] < w[a] {
+                        a = i;
+                    }
+                }
+            }
+        }
+        alive[a] = false;
+        var b = 99u32;
+        for i in 0u32..nid {
+            if alive[i] {
+                if b == 99 {
+                    b = i;
+                } else {
+                    if w[i] < w[b] {
+                        b = i;
+                    }
+                }
+            }
+        }
+        alive[b] = false;
+        w[nid] = w[a] + w[b];
+        alive[nid] = true;
+        parent[a] = nid;
+        parent[b] = nid;
+        nid += 1;
+        live -= 1;
+    }
+
+    var nl: [u32; 16] = [0u32; 16];
+    var totbits = 0u32;
+    for s in 0u32..n {
+        if freq[s] > 0 {
+            var d = 0u32;
+            var x = s;
+            while parent[x] != 99 {
+                d += 1;
+                x = parent[x];
+            }
+            if d == 0 {
+                d = 1;
+            }
+            nl[s] = d;
+            totbits += freq[s] * d;
+        }
+    }
+    for s in 0u32..n {
+        output(nl[s]);
+    }
+    output(totbits);
+
+    // encoding
+    var ncodes: [u32; 16] = [0u32; 16];
+    canon(&nl, n, &mut ncodes);
+    var acc = 0u32;
+    var ab = 0u32;
+    var outn = 0u32;
+    for i in 0u32..nd {
+        let s = dec[i];
+        let l = nl[s];
+        var j = l;
+        while j > 0 {
+            j -= 1;
+            let bit = (ncodes[s] >> j) & 1;
+            acc = acc * 2 + bit;
+            ab += 1;
+            if ab == 8 {
+                output(acc);
+                outn += 1;
+                acc = 0;
+                ab = 0;
+            }
+        }
+    }
+    if ab > 0 {
+        while ab < 8 {
+            acc = acc * 2;
+            ab += 1;
+        }
+        output(acc);
+        outn += 1;
+    }
+    output(outn);
+}

@@ -1,0 +1,455 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn skip_fwd(s: &[u32], a: u32, b: u32) -> u32 {
+    var i = a;
+    while i < b {
+        if s[i] != 32 {
+            return i;
+        }
+        i += 1;
+    }
+    return b;
+}
+
+fn skip_back(s: &[u32], a: u32, b: u32) -> u32 {
+    var j = b;
+    while j > a {
+        if s[j - 1] != 32 {
+            return j;
+        }
+        j -= 1;
+    }
+    return a;
+}
+
+fn is_lower(c: u32) -> bool {
+    return c >= 97 && c <= 122;
+}
+
+fn is_digit(c: u32) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn is_name(s: &[u32], a: u32, b: u32) -> bool {
+    if b <= a {
+        return false;
+    }
+    if b - a > 8 {
+        return false;
+    }
+    if !is_lower(s[a]) {
+        return false;
+    }
+    let st = a + 1;
+    for i in st..b {
+        let c = s[i];
+        if !is_lower(c) {
+            if !is_digit(c) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn find_label(s: &[u32], a: u32, b: u32, names: &[u32], lens: &[u32], nlab: u32) -> u32 {
+    let len = b - a;
+    for k in 0..nlab {
+        if lens[k] == len {
+            var same = true;
+            for j in 0..len {
+                if names[k * 8 + j] != s[a + j] {
+                    same = false;
+                }
+            }
+            if same {
+                return k;
+            }
+        }
+    }
+    return 0xFFFFFFFFu32;
+}
+
+fn mnem(s: &[u32], a: u32, b: u32) -> u32 {
+    let len = b - a;
+    if len == 2 {
+        let c0 = s[a];
+        let c1 = s[a + 1];
+        if c0 == 111 && c1 == 114 {
+            return 7;
+        }
+        if c0 == 106 && c1 == 122 {
+            return 10;
+        }
+        return 0;
+    }
+    if len == 3 {
+        let c0 = s[a];
+        let c1 = s[a + 1];
+        let c2 = s[a + 2];
+        if c0 == 110 && c1 == 111 && c2 == 112 {
+            return 2;
+        }
+        if c0 == 108 && c1 == 100 && c2 == 105 {
+            return 3;
+        }
+        if c0 == 97 && c1 == 100 && c2 == 100 {
+            return 4;
+        }
+        if c0 == 115 && c1 == 117 && c2 == 98 {
+            return 5;
+        }
+        if c0 == 97 && c1 == 110 && c2 == 100 {
+            return 6;
+        }
+        if c0 == 109 && c1 == 111 && c2 == 118 {
+            return 8;
+        }
+        if c0 == 106 && c1 == 109 && c2 == 112 {
+            return 9;
+        }
+        return 0;
+    }
+    if len == 4 {
+        if s[a] == 104 && s[a + 1] == 97 && s[a + 2] == 108 && s[a + 3] == 116 {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// register number 0..7, or 99 on error
+fn reg(s: &[u32], a: u32, b: u32) -> u32 {
+    if b - a != 2 {
+        return 99;
+    }
+    if s[a] != 114 {
+        return 99;
+    }
+    let c = s[a + 1];
+    if c >= 48 && c <= 55 {
+        return c - 48;
+    }
+    return 99;
+}
+
+// value, or 1000 + error code
+fn imm(s: &[u32], a: u32, b: u32, names: &[u32], lens: &[u32], vals: &[u32], nlab: u32) -> u32 {
+    if b <= a {
+        return 1001;
+    }
+    if is_digit(s[a]) {
+        var v = 0u32;
+        for i in a..b {
+            let c = s[i];
+            if !is_digit(c) {
+                return 1001;
+            }
+            if v <= 255 {
+                v = v * 10 + (c - 48);
+            }
+        }
+        if v > 255 {
+            return 1003;
+        }
+        return v;
+    }
+    if !is_name(s, a, b) {
+        return 1001;
+    }
+    let k = find_label(s, a, b, names, lens, nlab);
+    if k == 0xFFFFFFFFu32 {
+        return 1004;
+    }
+    let v = vals[k];
+    if v > 255 {
+        return 1003;
+    }
+    return v;
+}
+
+// value, or 1000 + error code
+fn lab(s: &[u32], a: u32, b: u32, names: &[u32], lens: &[u32], vals: &[u32], nlab: u32) -> u32 {
+    if !is_name(s, a, b) {
+        return 1001;
+    }
+    let k = find_label(s, a, b, names, lens, nlab);
+    if k == 0xFFFFFFFFu32 {
+        return 1004;
+    }
+    return vals[k];
+}
+
+// word (< 65536), or 65536 + error code
+fn assemble(s: &[u32], a: u32, b: u32, addr: u32, names: &[u32], lens: &[u32], vals: &[u32], nlab: u32) -> u32 {
+    var p = a;
+    while p < b {
+        if s[p] == 32 {
+            break;
+        }
+        p += 1;
+    }
+    let code = mnem(s, a, p);
+    if code == 0 {
+        return 65537;
+    }
+    var oa: [u32; 3] = [0u32; 3];
+    var ob: [u32; 3] = [0u32; 3];
+    var cnt = 0u32;
+    if p < b {
+        var st = p + 1;
+        var j = p + 1;
+        while j <= b {
+            var cut = false;
+            if j == b {
+                cut = true;
+            } else {
+                if s[j] == 44 {
+                    cut = true;
+                }
+            }
+            if cut {
+                if cnt < 3 {
+                    let x = skip_fwd(s, st, j);
+                    let y = skip_back(s, x, j);
+                    oa[cnt] = x;
+                    ob[cnt] = y;
+                }
+                cnt += 1;
+                st = j + 1;
+            }
+            j += 1;
+        }
+    }
+    var need = 0u32;
+    if code == 3 || code == 8 || code == 10 {
+        need = 2;
+    }
+    if code >= 4 && code <= 7 {
+        need = 3;
+    }
+    if code == 9 {
+        need = 1;
+    }
+    if cnt != need {
+        return 65537;
+    }
+    if code == 1 {
+        return 0;
+    }
+    if code == 2 {
+        return 0x5000;
+    }
+    if code == 3 {
+        let d = reg(s, oa[0], ob[0]);
+        if d > 7 {
+            return 65538;
+        }
+        let v = imm(s, oa[1], ob[1], names, lens, vals, nlab);
+        if v >= 1000 {
+            return 65536 + (v - 1000);
+        }
+        return 0x1000 | (d << 8) | v;
+    }
+    if code >= 4 && code <= 7 {
+        let d = reg(s, oa[0], ob[0]);
+        if d > 7 {
+            return 65538;
+        }
+        let ra = reg(s, oa[1], ob[1]);
+        if ra > 7 {
+            return 65538;
+        }
+        let rb = reg(s, oa[2], ob[2]);
+        if rb > 7 {
+            return 65538;
+        }
+        return ((code - 2) << 12) | (d << 8) | (ra << 4) | rb;
+    }
+    if code == 8 {
+        let d = reg(s, oa[0], ob[0]);
+        if d > 7 {
+            return 65538;
+        }
+        let ra = reg(s, oa[1], ob[1]);
+        if ra > 7 {
+            return 65538;
+        }
+        return 0x5000 | (d << 8) | (ra << 4) | ra;
+    }
+    if code == 9 {
+        let v = lab(s, oa[0], ob[0], names, lens, vals, nlab);
+        if v >= 1000 {
+            return 65536 + (v - 1000);
+        }
+        return 0x6000 | v;
+    }
+    // jz
+    let ra = reg(s, oa[0], ob[0]);
+    if ra > 7 {
+        return 65538;
+    }
+    let v = lab(s, oa[1], ob[1], names, lens, vals, nlab);
+    if v >= 1000 {
+        return 65536 + (v - 1000);
+    }
+    let base = addr + 1;
+    if v + 16 < base {
+        return 65542;
+    }
+    if v > base + 15 {
+        return 65542;
+    }
+    let bits = (v + 32 - base) & 31;
+    return 0x7000 | (ra << 8) | bits;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var m = n;
+    if m > 256 {
+        m = 256;
+    }
+    var src: [u32; 256] = [0u32; 256];
+    for i in 0..m {
+        src[i] = input(i);
+    }
+
+    var ia: [u32; 256] = [0u32; 256];
+    var ib: [u32; 256] = [0u32; 256];
+    var la: [u32; 256] = [0u32; 256];
+    var lb: [u32; 256] = [0u32; 256];
+    var hl: [u32; 256] = [0u32; 256];
+    var nl = 0u32;
+
+    var start = 0u32;
+    var i = 0u32;
+    while i <= m {
+        var brk = false;
+        if i == m {
+            brk = true;
+        } else {
+            if src[i] == 10 {
+                brk = true;
+            }
+        }
+        if brk {
+            if nl < 256 {
+                var ce = i;
+                var k = start;
+                while k < ce {
+                    if src[k] == 59 {
+                        ce = k;
+                    } else {
+                        k += 1;
+                    }
+                }
+                var colon = ce;
+                var found = false;
+                k = start;
+                while k < colon {
+                    if src[k] == 58 {
+                        colon = k;
+                        found = true;
+                    } else {
+                        k += 1;
+                    }
+                }
+                var is = start;
+                if found {
+                    hl[nl] = 1;
+                    let x = skip_fwd(&src, start, colon);
+                    let y = skip_back(&src, x, colon);
+                    la[nl] = x;
+                    lb[nl] = y;
+                    is = colon + 1;
+                }
+                let x2 = skip_fwd(&src, is, ce);
+                let y2 = skip_back(&src, x2, ce);
+                ia[nl] = x2;
+                ib[nl] = y2;
+                nl += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+
+    // pass 1: labels and addresses
+    var names: [u32; 256] = [0u32; 256];
+    var lens: [u32; 32] = [0u32; 32];
+    var vals: [u32; 32] = [0u32; 32];
+    var nlab = 0u32;
+    var lerr: [u32; 256] = [0u32; 256];
+    var laddr: [u32; 256] = [0u32; 256];
+    var addr = 0u32;
+    for l in 0..nl {
+        if hl[l] == 1 {
+            let a = la[l];
+            let b = lb[l];
+            if !is_name(&src, a, b) {
+                lerr[l] = 1;
+            } else {
+                let k = find_label(&src, a, b, &names, &lens, nlab);
+                if k != 0xFFFFFFFFu32 {
+                    lerr[l] = 5;
+                } else {
+                    if nlab < 32 {
+                        let len = b - a;
+                        for j in 0..len {
+                            names[nlab * 8 + j] = src[a + j];
+                        }
+                        lens[nlab] = len;
+                        vals[nlab] = addr;
+                        nlab += 1;
+                    }
+                }
+            }
+        }
+        laddr[l] = addr;
+        if ib[l] > ia[l] {
+            addr += 1;
+        }
+    }
+
+    // pass 2: instructions
+    var words: [u32; 256] = [0u32; 256];
+    var nerr = 0u32;
+    for l in 0..nl {
+        var err = lerr[l];
+        if ib[l] > ia[l] {
+            let r = assemble(&src, ia[l], ib[l], laddr[l], &names, &lens, &vals, nlab);
+            if err == 0 {
+                if r >= 65536 {
+                    err = r - 65536;
+                } else {
+                    words[laddr[l]] = r;
+                }
+            }
+        }
+        lerr[l] = err;
+        if err != 0 {
+            nerr += 1;
+        }
+    }
+
+    if nerr == 0 {
+        for w in 0..addr {
+            output(words[w]);
+        }
+        output(addr);
+    } else {
+        output(65536);
+        for l in 0..nl {
+            if lerr[l] != 0 {
+                output(l + 1);
+                output(lerr[l]);
+            }
+        }
+        output(nerr);
+    }
+}

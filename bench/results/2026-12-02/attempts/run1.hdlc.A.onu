@@ -1,0 +1,168 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn process(fr: &[u32], n: u32, bad: bool, conn: &mut [u32], expn: &mut [u32], cnt: &mut [u32]) -> u32 {
+    if bad {
+        output(2u32);
+        return 0u32;
+    }
+    if n > 32u32 {
+        output(4u32);
+        return 0u32;
+    }
+    if n < 4u32 {
+        output(1u32);
+        return 0u32;
+    }
+    var crc = 0xFFFFu32;
+    let body = n - 2u32;
+    for i in 0u32..body {
+        crc = crc ^ (fr[i] << 8u32);
+        for k in 0u32..8u32 {
+            if (crc & 0x8000u32) != 0u32 {
+                crc = ((crc << 1u32) ^ 0x1021u32) & 0xFFFFu32;
+            } else {
+                crc = (crc << 1u32) & 0xFFFFu32;
+            }
+        }
+    }
+    let fcs = (fr[n - 2u32] << 8u32) | fr[n - 1u32];
+    if fcs != crc {
+        output(3u32);
+        output(crc);
+        return 0u32;
+    }
+    let a = fr[0u32];
+    if a >= 8u32 {
+        output(6u32);
+        return 0u32;
+    }
+    let c = fr[1u32];
+    let plen = n - 4u32;
+    if (c & 1u32) == 0u32 {
+        let ns = (c >> 1u32) & 7u32;
+        if conn[a] == 0u32 {
+            output(7u32);
+            return 0u32;
+        }
+        if ns != expn[a] {
+            output(5u32);
+            output(expn[a]);
+            return 0u32;
+        }
+        var sum = 0u32;
+        let end = 2u32 + plen;
+        for j in 2u32..end {
+            sum = sum + fr[j];
+        }
+        output(0u32);
+        output(a);
+        output(plen);
+        output(sum);
+        expn[a] = (ns + 1u32) % 8u32;
+        cnt[a] = cnt[a] + plen;
+        return 1u32;
+    }
+    if plen != 0u32 {
+        output(8u32);
+        return 0u32;
+    }
+    if (c & 3u32) == 1u32 {
+        if conn[a] == 0u32 {
+            output(7u32);
+            return 0u32;
+        }
+        output(0u32);
+        output(a);
+        output(expn[a]);
+        return 0u32;
+    }
+    let u = c & 0xEFu32;
+    if u == 0x2Fu32 {
+        conn[a] = 1u32;
+        expn[a] = 0u32;
+        cnt[a] = 0u32;
+        output(0u32);
+        output(a);
+        return 0u32;
+    }
+    if u == 0x43u32 {
+        if conn[a] == 0u32 {
+            output(7u32);
+            return 0u32;
+        }
+        output(0u32);
+        output(a);
+        output(cnt[a]);
+        conn[a] = 0u32;
+        return 0u32;
+    }
+    output(8u32);
+    return 0u32;
+}
+
+#[entry]
+fn main() {
+    let len = input_len();
+    var fr: [u32; 200] = [0u32; 200];
+    var conn: [u32; 8] = [0u32; 8];
+    var expn: [u32; 8] = [0u32; 8];
+    var cnt: [u32; 8] = [0u32; 8];
+    var started = false;
+    var esc = false;
+    var bad = false;
+    var raw = 0u32;
+    var n = 0u32;
+    var delivered = 0u32;
+    var i = 0u32;
+    while i < len {
+        let b = input(i);
+        i = i + 1u32;
+        if !started {
+            if b == 0x7Eu32 {
+                started = true;
+            }
+            continue;
+        }
+        if b == 0x7Eu32 {
+            if raw > 0u32 {
+                if esc {
+                    bad = true;
+                }
+                let d = process(&fr, n, bad, &mut conn, &mut expn, &mut cnt);
+                delivered = delivered + d;
+            }
+            raw = 0u32;
+            n = 0u32;
+            esc = false;
+            bad = false;
+            continue;
+        }
+        raw = raw + 1u32;
+        if esc {
+            fr[n] = b ^ 0x20u32;
+            n = n + 1u32;
+            esc = false;
+        } else {
+            if b == 0x7Du32 {
+                esc = true;
+            } else {
+                fr[n] = b;
+                n = n + 1u32;
+            }
+        }
+    }
+    output(delivered);
+    if started && raw > 0u32 {
+        output(1u32);
+    } else {
+        output(0u32);
+    }
+    for s in 0u32..8u32 {
+        if conn[s] != 0u32 {
+            output(s);
+            output(cnt[s]);
+        }
+    }
+}

@@ -1,0 +1,501 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn is_lower(c: u32) -> bool {
+    return c >= 97u32 && c <= 122u32;
+}
+
+fn is_digit(c: u32) -> bool {
+    return c >= 48u32 && c <= 57u32;
+}
+
+fn is_name(s: &[u32], a: u32, b: u32) -> bool {
+    if b <= a {
+        return false;
+    }
+    if b - a > 8u32 {
+        return false;
+    }
+    if !is_lower(s[a]) {
+        return false;
+    }
+    var i: u32 = a + 1u32;
+    while i < b {
+        let c: u32 = s[i];
+        if !is_lower(c) {
+            if !is_digit(c) {
+                return false;
+            }
+        }
+        i = i + 1u32;
+    }
+    return true;
+}
+
+fn tstart(s: &[u32], a: u32, b: u32) -> u32 {
+    var i: u32 = a;
+    while i < b {
+        if s[i] != 32u32 {
+            break;
+        }
+        i = i + 1u32;
+    }
+    return i;
+}
+
+fn tend(s: &[u32], a: u32, b: u32) -> u32 {
+    var j: u32 = b;
+    while j > a {
+        if s[j - 1u32] != 32u32 {
+            break;
+        }
+        j = j - 1u32;
+    }
+    return j;
+}
+
+fn find_label(s: &[u32], a: u32, b: u32, lname: &[u32], llen: &[u32], cnt: u32) -> u32 {
+    let len: u32 = b - a;
+    var k: u32 = 0u32;
+    while k < cnt {
+        if llen[k] == len {
+            var same: bool = true;
+            var j: u32 = 0u32;
+            while j < len {
+                if lname[k * 8u32 + j] != s[a + j] {
+                    same = false;
+                    break;
+                }
+                j = j + 1u32;
+            }
+            if same {
+                return k;
+            }
+        }
+        k = k + 1u32;
+    }
+    return 999u32;
+}
+
+// 0 unknown, 1 halt, 2 nop, 3 ldi, 4 add, 5 sub, 6 and, 7 or, 8 mov, 9 jmp, 10 jz
+fn mnem(s: &[u32], a: u32, b: u32) -> u32 {
+    let len: u32 = b - a;
+    if len == 4u32 {
+        if s[a] == 104u32 && s[a + 1u32] == 97u32 && s[a + 2u32] == 108u32 && s[a + 3u32] == 116u32 {
+            return 1u32;
+        }
+        return 0u32;
+    }
+    if len == 3u32 {
+        let c0: u32 = s[a];
+        let c1: u32 = s[a + 1u32];
+        let c2: u32 = s[a + 2u32];
+        if c0 == 110u32 && c1 == 111u32 && c2 == 112u32 {
+            return 2u32;
+        }
+        if c0 == 108u32 && c1 == 100u32 && c2 == 105u32 {
+            return 3u32;
+        }
+        if c0 == 97u32 && c1 == 100u32 && c2 == 100u32 {
+            return 4u32;
+        }
+        if c0 == 115u32 && c1 == 117u32 && c2 == 98u32 {
+            return 5u32;
+        }
+        if c0 == 97u32 && c1 == 110u32 && c2 == 100u32 {
+            return 6u32;
+        }
+        if c0 == 109u32 && c1 == 111u32 && c2 == 118u32 {
+            return 8u32;
+        }
+        if c0 == 106u32 && c1 == 109u32 && c2 == 112u32 {
+            return 9u32;
+        }
+        return 0u32;
+    }
+    if len == 2u32 {
+        let d0: u32 = s[a];
+        let d1: u32 = s[a + 1u32];
+        if d0 == 111u32 && d1 == 114u32 {
+            return 7u32;
+        }
+        if d0 == 106u32 && d1 == 122u32 {
+            return 10u32;
+        }
+        return 0u32;
+    }
+    return 0u32;
+}
+
+fn expected(op: u32) -> u32 {
+    if op == 1u32 || op == 2u32 {
+        return 0u32;
+    }
+    if op == 3u32 || op == 8u32 || op == 10u32 {
+        return 2u32;
+    }
+    if op == 9u32 {
+        return 1u32;
+    }
+    return 3u32;
+}
+
+// register number, or 8 when invalid
+fn reg(s: &[u32], a: u32, b: u32) -> u32 {
+    if b != a + 2u32 {
+        return 8u32;
+    }
+    if s[a] != 114u32 {
+        return 8u32;
+    }
+    let c: u32 = s[a + 1u32];
+    if c < 48u32 || c > 55u32 {
+        return 8u32;
+    }
+    return c - 48u32;
+}
+
+// value, or 65536 + error code
+fn imm_val(s: &[u32], a: u32, b: u32, lname: &[u32], llen: &[u32], lval: &[u32], cnt: u32) -> u32 {
+    if b <= a {
+        return 65537u32;
+    }
+    if is_digit(s[a]) {
+        var v: u32 = 0u32;
+        var i: u32 = a;
+        while i < b {
+            let c: u32 = s[i];
+            if !is_digit(c) {
+                return 65537u32;
+            }
+            if v <= 255u32 {
+                v = v * 10u32 + (c - 48u32);
+            }
+            i = i + 1u32;
+        }
+        if v > 255u32 {
+            return 65539u32;
+        }
+        return v;
+    }
+    if !is_name(s, a, b) {
+        return 65537u32;
+    }
+    let f: u32 = find_label(s, a, b, lname, llen, cnt);
+    if f == 999u32 {
+        return 65540u32;
+    }
+    let lv: u32 = lval[f];
+    if lv > 255u32 {
+        return 65539u32;
+    }
+    return lv;
+}
+
+// label value, or 65536 + error code
+fn lab_val(s: &[u32], a: u32, b: u32, lname: &[u32], llen: &[u32], lval: &[u32], cnt: u32) -> u32 {
+    if !is_name(s, a, b) {
+        return 65537u32;
+    }
+    let f: u32 = find_label(s, a, b, lname, llen, cnt);
+    if f == 999u32 {
+        return 65540u32;
+    }
+    return lval[f];
+}
+
+// machine word, or 65536 + error code
+fn assemble(s: &[u32], a: u32, b: u32, addr: u32, lname: &[u32], llen: &[u32], lval: &[u32], cnt: u32) -> u32 {
+    var m: u32 = a;
+    while m < b {
+        if s[m] == 32u32 {
+            break;
+        }
+        m = m + 1u32;
+    }
+    let op: u32 = mnem(s, a, m);
+    if op == 0u32 {
+        return 65537u32;
+    }
+    var count: u32 = 0u32;
+    if m < b {
+        count = 1u32;
+        var j: u32 = m;
+        while j < b {
+            if s[j] == 44u32 {
+                count = count + 1u32;
+            }
+            j = j + 1u32;
+        }
+    }
+    if count != expected(op) {
+        return 65537u32;
+    }
+    if op == 1u32 {
+        return 0u32;
+    }
+    if op == 2u32 {
+        return 20480u32;
+    }
+    var oa: [u32; 4] = [0u32; 4];
+    var ob: [u32; 4] = [0u32; 4];
+    var c: u32 = 0u32;
+    var st: u32 = m;
+    var q: u32 = m;
+    while q < b {
+        if s[q] == 44u32 {
+            if c < 3u32 {
+                oa[c] = st;
+                ob[c] = q;
+            }
+            c = c + 1u32;
+            st = q + 1u32;
+        }
+        q = q + 1u32;
+    }
+    if c < 4u32 {
+        oa[c] = st;
+        ob[c] = b;
+    }
+    var k: u32 = 0u32;
+    while k < 4u32 {
+        let x0: u32 = oa[k];
+        let x1: u32 = ob[k];
+        let t0: u32 = tstart(s, x0, x1);
+        let t1: u32 = tend(s, t0, x1);
+        oa[k] = t0;
+        ob[k] = t1;
+        k = k + 1u32;
+    }
+
+    if op == 3u32 {
+        let d: u32 = reg(s, oa[0], ob[0]);
+        if d == 8u32 {
+            return 65538u32;
+        }
+        let v: u32 = imm_val(s, oa[1], ob[1], lname, llen, lval, cnt);
+        if v >= 65536u32 {
+            return v;
+        }
+        return 4096u32 | (d << 8u32) | v;
+    }
+    if op >= 4u32 && op <= 7u32 {
+        let d: u32 = reg(s, oa[0], ob[0]);
+        if d == 8u32 {
+            return 65538u32;
+        }
+        let ra: u32 = reg(s, oa[1], ob[1]);
+        if ra == 8u32 {
+            return 65538u32;
+        }
+        let rb: u32 = reg(s, oa[2], ob[2]);
+        if rb == 8u32 {
+            return 65538u32;
+        }
+        var base: u32 = 8192u32;
+        if op == 5u32 {
+            base = 12288u32;
+        }
+        if op == 6u32 {
+            base = 16384u32;
+        }
+        if op == 7u32 {
+            base = 20480u32;
+        }
+        return base | (d << 8u32) | (ra << 4u32) | rb;
+    }
+    if op == 8u32 {
+        let d: u32 = reg(s, oa[0], ob[0]);
+        if d == 8u32 {
+            return 65538u32;
+        }
+        let ra: u32 = reg(s, oa[1], ob[1]);
+        if ra == 8u32 {
+            return 65538u32;
+        }
+        return 20480u32 | (d << 8u32) | (ra << 4u32) | ra;
+    }
+    if op == 9u32 {
+        let v: u32 = lab_val(s, oa[0], ob[0], lname, llen, lval, cnt);
+        if v >= 65536u32 {
+            return v;
+        }
+        return 24576u32 | v;
+    }
+    // jz
+    let ra: u32 = reg(s, oa[0], ob[0]);
+    if ra == 8u32 {
+        return 65538u32;
+    }
+    let v: u32 = lab_val(s, oa[1], ob[1], lname, llen, lval, cnt);
+    if v >= 65536u32 {
+        return v;
+    }
+    let lo: u32 = v + 16u32;
+    let next: u32 = addr + 1u32;
+    if lo < next {
+        return 65542u32;
+    }
+    let t: u32 = lo - next;
+    if t > 31u32 {
+        return 65542u32;
+    }
+    let field: u32 = (t + 16u32) & 31u32;
+    return 28672u32 | (ra << 8u32) | field;
+}
+
+#[entry]
+fn main() {
+    var s: [u32; 256] = [0u32; 256];
+    let n0: u32 = input_len();
+    var n: u32 = n0;
+    if n > 256u32 {
+        n = 256u32;
+    }
+    var i: u32 = 0u32;
+    while i < n {
+        s[i] = input(i);
+        i = i + 1u32;
+    }
+
+    var lhas: [u32; 260] = [0u32; 260];
+    var la: [u32; 260] = [0u32; 260];
+    var lb: [u32; 260] = [0u32; 260];
+    var ia: [u32; 260] = [0u32; 260];
+    var ib: [u32; 260] = [0u32; 260];
+    var err: [u32; 260] = [0u32; 260];
+    var iaddr: [u32; 260] = [0u32; 260];
+    var words: [u32; 260] = [0u32; 260];
+
+    var lname: [u32; 512] = [0u32; 512];
+    var llen: [u32; 64] = [0u32; 64];
+    var lval: [u32; 64] = [0u32; 64];
+    var lcnt: u32 = 0u32;
+
+    // split lines
+    var nl: u32 = 0u32;
+    var p: u32 = 0u32;
+    loop {
+        var e: u32 = p;
+        while e < n {
+            if s[e] == 10u32 {
+                break;
+            }
+            e = e + 1u32;
+        }
+        var ce: u32 = p;
+        while ce < e {
+            if s[ce] == 59u32 {
+                break;
+            }
+            ce = ce + 1u32;
+        }
+        var colon: u32 = p;
+        var hasc: bool = false;
+        while colon < ce {
+            if s[colon] == 58u32 {
+                hasc = true;
+                break;
+            }
+            colon = colon + 1u32;
+        }
+        var ins: u32 = p;
+        if hasc {
+            lhas[nl] = 1u32;
+            let l0: u32 = tstart(&s, p, colon);
+            let l1: u32 = tend(&s, l0, colon);
+            la[nl] = l0;
+            lb[nl] = l1;
+            ins = colon + 1u32;
+        } else {
+            lhas[nl] = 0u32;
+        }
+        let i0: u32 = tstart(&s, ins, ce);
+        let i1: u32 = tend(&s, i0, ce);
+        ia[nl] = i0;
+        ib[nl] = i1;
+        nl = nl + 1u32;
+        if e >= n {
+            break;
+        }
+        p = e + 1u32;
+    }
+
+    // pass 1: labels and addresses
+    var addr: u32 = 0u32;
+    var k: u32 = 0u32;
+    while k < nl {
+        if lhas[k] == 1u32 {
+            let a0: u32 = la[k];
+            let b0: u32 = lb[k];
+            if !is_name(&s, a0, b0) {
+                err[k] = 1u32;
+            } else {
+                let f: u32 = find_label(&s, a0, b0, &lname, &llen, lcnt);
+                if f != 999u32 {
+                    err[k] = 5u32;
+                } else {
+                    if lcnt < 64u32 {
+                        llen[lcnt] = b0 - a0;
+                        var j: u32 = 0u32;
+                        while j < b0 - a0 {
+                            lname[lcnt * 8u32 + j] = s[a0 + j];
+                            j = j + 1u32;
+                        }
+                        lval[lcnt] = addr;
+                        lcnt = lcnt + 1u32;
+                    }
+                }
+            }
+        }
+        if ib[k] > ia[k] {
+            iaddr[k] = addr;
+            addr = addr + 1u32;
+        }
+        k = k + 1u32;
+    }
+
+    // pass 2: instructions
+    var nerr: u32 = 0u32;
+    k = 0u32;
+    while k < nl {
+        if err[k] == 0u32 {
+            if ib[k] > ia[k] {
+                let a1: u32 = ia[k];
+                let b1: u32 = ib[k];
+                let ad: u32 = iaddr[k];
+                let w: u32 = assemble(&s, a1, b1, ad, &lname, &llen, &lval, lcnt);
+                if w >= 65536u32 {
+                    err[k] = w - 65536u32;
+                } else {
+                    words[ad] = w;
+                }
+            }
+        }
+        if err[k] != 0u32 {
+            nerr = nerr + 1u32;
+        }
+        k = k + 1u32;
+    }
+
+    if nerr == 0u32 {
+        var x: u32 = 0u32;
+        while x < addr {
+            output(words[x]);
+            x = x + 1u32;
+        }
+        output(addr);
+    } else {
+        output(65536u32);
+        var y: u32 = 0u32;
+        while y < nl {
+            if err[y] != 0u32 {
+                output(y + 1u32);
+                output(err[y]);
+            }
+            y = y + 1u32;
+        }
+        output(nerr);
+    }
+}

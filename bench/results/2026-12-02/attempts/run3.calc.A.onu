@@ -1,0 +1,356 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Token kinds:
+// 0 END, 1 NUM, 2 VAR, 3 '|', 4 '^', 5 '&', 6 '<<', 7 '>>', 8 '+', 9 '-',
+// 10 '*', 11 '/', 12 '%', 13 '~', 14 '(', 15 ')', 16 '=', 17 BAD, 18 OVERFLOW
+// RPN kinds: 1 NUM, 2 VAR, 3..12 binary ops, 13 NOT, 19 NEG
+// st: [0] cursor, [1] error code, [2] error pos, [3] rpn count
+
+fn put(tok: &mut [u32], t: u32, k: u32, v: u32, p: u32) {
+    tok[t * 3u32] = k;
+    tok[t * 3u32 + 1u32] = v;
+    tok[t * 3u32 + 2u32] = p;
+}
+
+fn tokenize(src: &[u32], s: u32, e: u32, tok: &mut [u32]) {
+    var t = 0u32;
+    var i = s;
+    var stop = false;
+    while i < e {
+        if stop {
+            break;
+        }
+        let c = src[i];
+        if c == 32u32 {
+            i += 1u32;
+        } else if c >= 48u32 && c <= 57u32 {
+            let start = i;
+            var v: u64 = 0u64;
+            var over = false;
+            loop {
+                if i >= e {
+                    break;
+                }
+                let d = src[i];
+                if d < 48u32 || d > 57u32 {
+                    break;
+                }
+                if over == false {
+                    v = v * 10u64 + ((d - 48u32) as u64);
+                    if v > 4294967295u64 {
+                        over = true;
+                    }
+                }
+                i += 1u32;
+            }
+            if over {
+                put(tok, t, 18u32, 0u32, start);
+                t += 1u32;
+                stop = true;
+            } else {
+                put(tok, t, 1u32, v as u32, start);
+                t += 1u32;
+            }
+        } else if c >= 97u32 && c <= 122u32 {
+            put(tok, t, 2u32, c - 97u32, i);
+            t += 1u32;
+            i += 1u32;
+        } else if c == 60u32 || c == 62u32 {
+            var two = false;
+            if i + 1u32 < e {
+                if src[i + 1u32] == c {
+                    two = true;
+                }
+            }
+            if two {
+                var k = 6u32;
+                if c == 62u32 {
+                    k = 7u32;
+                }
+                put(tok, t, k, 0u32, i);
+                t += 1u32;
+                i += 2u32;
+            } else {
+                put(tok, t, 17u32, 0u32, i);
+                t += 1u32;
+                stop = true;
+            }
+        } else {
+            var k = 17u32;
+            if c == 124u32 { k = 3u32; }
+            else if c == 94u32 { k = 4u32; }
+            else if c == 38u32 { k = 5u32; }
+            else if c == 43u32 { k = 8u32; }
+            else if c == 45u32 { k = 9u32; }
+            else if c == 42u32 { k = 10u32; }
+            else if c == 47u32 { k = 11u32; }
+            else if c == 37u32 { k = 12u32; }
+            else if c == 126u32 { k = 13u32; }
+            else if c == 40u32 { k = 14u32; }
+            else if c == 41u32 { k = 15u32; }
+            else if c == 61u32 { k = 16u32; }
+            put(tok, t, k, 0u32, i);
+            t += 1u32;
+            i += 1u32;
+            if k == 17u32 {
+                stop = true;
+            }
+        }
+    }
+    put(tok, t, 0u32, 0u32, e);
+}
+
+fn fail(tok: &[u32], st: &mut [u32]) {
+    let c = st[0];
+    let k = tok[c * 3u32];
+    if k == 18u32 {
+        st[1] = 2u32;
+    } else {
+        st[1] = 1u32;
+    }
+    st[2] = tok[c * 3u32 + 2u32];
+}
+
+fn emit(rpn: &mut [u32], st: &mut [u32], k: u32, v: u32, p: u32) {
+    let i = st[3];
+    rpn[i * 3u32] = k;
+    rpn[i * 3u32 + 1u32] = v;
+    rpn[i * 3u32 + 2u32] = p;
+    st[3] = i + 1u32;
+}
+
+fn is_op(lvl: u32, k: u32) -> bool {
+    if lvl == 0u32 {
+        return k == 3u32;
+    }
+    if lvl == 1u32 {
+        return k == 4u32;
+    }
+    if lvl == 2u32 {
+        return k == 5u32;
+    }
+    if lvl == 3u32 {
+        return k == 6u32 || k == 7u32;
+    }
+    if lvl == 4u32 {
+        return k == 8u32 || k == 9u32;
+    }
+    return k == 10u32 || k == 11u32 || k == 12u32;
+}
+
+fn parse_primary(tok: &[u32], rpn: &mut [u32], st: &mut [u32]) {
+    let c = st[0];
+    let k = tok[c * 3u32];
+    let v = tok[c * 3u32 + 1u32];
+    let p = tok[c * 3u32 + 2u32];
+    if k == 1u32 || k == 2u32 {
+        st[0] = c + 1u32;
+        emit(rpn, st, k, v, p);
+    } else if k == 14u32 {
+        st[0] = c + 1u32;
+        parse_level(tok, rpn, st, 0u32);
+        if st[1] != 0u32 {
+            return;
+        }
+        let c2 = st[0];
+        if tok[c2 * 3u32] == 15u32 {
+            st[0] = c2 + 1u32;
+        } else {
+            fail(tok, st);
+        }
+    } else {
+        fail(tok, st);
+    }
+}
+
+fn parse_unary(tok: &[u32], rpn: &mut [u32], st: &mut [u32]) {
+    let c = st[0];
+    let k = tok[c * 3u32];
+    if k == 9u32 || k == 13u32 {
+        let p = tok[c * 3u32 + 2u32];
+        st[0] = c + 1u32;
+        parse_unary(tok, rpn, st);
+        if st[1] != 0u32 {
+            return;
+        }
+        var rk = 13u32;
+        if k == 9u32 {
+            rk = 19u32;
+        }
+        emit(rpn, st, rk, 0u32, p);
+    } else {
+        parse_primary(tok, rpn, st);
+    }
+}
+
+fn parse_level(tok: &[u32], rpn: &mut [u32], st: &mut [u32], lvl: u32) {
+    if lvl >= 6u32 {
+        parse_unary(tok, rpn, st);
+        return;
+    }
+    parse_level(tok, rpn, st, lvl + 1u32);
+    loop {
+        if st[1] != 0u32 {
+            return;
+        }
+        let c = st[0];
+        let k = tok[c * 3u32];
+        if is_op(lvl, k) == false {
+            return;
+        }
+        let p = tok[c * 3u32 + 2u32];
+        st[0] = c + 1u32;
+        parse_level(tok, rpn, st, lvl + 1u32);
+        if st[1] != 0u32 {
+            return;
+        }
+        emit(rpn, st, k, 0u32, p);
+    }
+}
+
+fn eval(rpn: &[u32], n: u32, vars: &[u32], has: &[u32], st: &mut [u32]) -> u32 {
+    var stk: [u32; 256] = [0u32; 256];
+    var sp = 0u32;
+    for i in 0u32..n {
+        let k = rpn[i * 3u32];
+        let v = rpn[i * 3u32 + 1u32];
+        let p = rpn[i * 3u32 + 2u32];
+        if k == 1u32 {
+            stk[sp] = v;
+            sp += 1u32;
+        } else if k == 2u32 {
+            if has[v] == 0u32 {
+                st[1] = 3u32;
+                st[2] = p;
+                return 0u32;
+            }
+            stk[sp] = vars[v];
+            sp += 1u32;
+        } else if k == 19u32 {
+            let a = stk[sp - 1u32];
+            stk[sp - 1u32] = 0u32 -% a;
+        } else if k == 13u32 {
+            let a = stk[sp - 1u32];
+            stk[sp - 1u32] = a ^ 0xFFFFFFFFu32;
+        } else {
+            let b = stk[sp - 1u32];
+            let a = stk[sp - 2u32];
+            sp -= 1u32;
+            var r = 0u32;
+            if k == 3u32 {
+                r = a | b;
+            } else if k == 4u32 {
+                r = a ^ b;
+            } else if k == 5u32 {
+                r = a & b;
+            } else if k == 6u32 {
+                if b < 32u32 {
+                    r = a << b;
+                }
+            } else if k == 7u32 {
+                if b < 32u32 {
+                    r = a >> b;
+                }
+            } else if k == 8u32 {
+                r = a +% b;
+            } else if k == 9u32 {
+                r = a -% b;
+            } else if k == 10u32 {
+                r = a *% b;
+            } else {
+                if b == 0u32 {
+                    st[1] = 4u32;
+                    st[2] = p;
+                    return 0u32;
+                }
+                if k == 11u32 {
+                    r = a / b;
+                } else {
+                    r = a % b;
+                }
+            }
+            stk[sp - 1u32] = r;
+        }
+    }
+    return stk[0];
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var src: [u32; 200] = [0u32; 200];
+    for i in 0u32..n {
+        src[i] = input(i);
+    }
+    var tok: [u32; 700] = [0u32; 700];
+    var rpn: [u32; 700] = [0u32; 700];
+    var st: [u32; 4] = [0u32; 4];
+    var vars: [u32; 26] = [0u32; 26];
+    var has: [u32; 26] = [0u32; 26];
+    var ok = 0u32;
+    var s = 0u32;
+    while s <= n {
+        var e = s;
+        while e < n {
+            let c = src[e];
+            if c == 59u32 || c == 10u32 {
+                break;
+            }
+            e += 1u32;
+        }
+        var blank = true;
+        for j in s..e {
+            if src[j] != 32u32 {
+                blank = false;
+            }
+        }
+        if blank == false {
+            tokenize(&src, s, e, &mut tok);
+            st[0] = 0u32;
+            st[1] = 0u32;
+            st[2] = 0u32;
+            st[3] = 0u32;
+            var assign = false;
+            if tok[0] == 2u32 {
+                if tok[3] == 16u32 {
+                    assign = true;
+                    st[0] = 2u32;
+                }
+            }
+            parse_level(&tok, &mut rpn, &mut st, 0u32);
+            if st[1] == 0u32 {
+                let cur = st[0];
+                if tok[cur * 3u32] != 0u32 {
+                    fail(&tok, &mut st);
+                }
+            }
+            if st[1] != 0u32 {
+                output(1u32);
+                output(st[1]);
+                output(st[2]);
+            } else {
+                let cnt = st[3];
+                let v = eval(&rpn, cnt, &vars, &has, &mut st);
+                if st[1] != 0u32 {
+                    output(1u32);
+                    output(st[1]);
+                    output(st[2]);
+                } else {
+                    if assign {
+                        let vi = tok[1];
+                        vars[vi] = v;
+                        has[vi] = 1u32;
+                    } else {
+                        output(0u32);
+                        output(v);
+                    }
+                    ok += 1u32;
+                }
+            }
+        }
+        s = e + 1u32;
+    }
+    output(ok);
+}

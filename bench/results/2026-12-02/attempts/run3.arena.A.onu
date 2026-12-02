@@ -1,0 +1,329 @@
+#![cap(no_heap)]
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var mem: [u32; 64] = [0u32; 64];
+global var sstart: [u32; 16] = [0u32; 16];
+global var ssize: [u32; 16] = [0u32; 16];
+global var sgen: [u32; 16] = [0u32; 16];
+global var slive: [bool; 16] = [false; 16];
+
+fn cell_free(a: u32) -> bool {
+    for s in 0u32..16u32 {
+        if slive[s] {
+            if a >= sstart[s] && a < sstart[s] + ssize[s] {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn first_fit(n: u32) -> u32 {
+    var a = 0u32;
+    while a + n <= 64u32 {
+        var ok = true;
+        var i = 0u32;
+        while i < n {
+            if !cell_free(a + i) {
+                ok = false;
+                break;
+            }
+            i += 1u32;
+        }
+        if ok {
+            return a;
+        }
+        a += 1u32;
+    }
+    return 64u32;
+}
+
+fn valid(h: u32) -> bool {
+    let s = h % 16u32;
+    if !slive[s] {
+        return false;
+    }
+    return sgen[s] == h / 16u32;
+}
+
+fn run_info(want_largest: bool) -> u32 {
+    var runs = 0u32;
+    var best = 0u32;
+    var cur = 0u32;
+    for a in 0u32..64u32 {
+        if cell_free(a) {
+            if cur == 0u32 {
+                runs += 1u32;
+            }
+            cur += 1u32;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0u32;
+        }
+    }
+    if want_largest {
+        return best;
+    }
+    return runs;
+}
+
+fn used_cells() -> u32 {
+    var u = 0u32;
+    for s in 0u32..16u32 {
+        if slive[s] {
+            u += ssize[s];
+        }
+    }
+    return u;
+}
+
+fn live_count() -> u32 {
+    var c = 0u32;
+    for s in 0u32..16u32 {
+        if slive[s] {
+            c += 1u32;
+        }
+    }
+    return c;
+}
+
+fn compact() {
+    var done: [bool; 16] = [false; 16];
+    var next = 0u32;
+    loop {
+        var pick = 16u32;
+        for s in 0u32..16u32 {
+            if slive[s] && !done[s] {
+                if pick == 16u32 {
+                    pick = s;
+                } else if sstart[s] < sstart[pick] {
+                    pick = s;
+                }
+            }
+        }
+        if pick == 16u32 {
+            break;
+        }
+        done[pick] = true;
+        let st = sstart[pick];
+        let sz = ssize[pick];
+        var i = 0u32;
+        while i < sz {
+            mem[next + i] = mem[st + i];
+            i += 1u32;
+        }
+        sstart[pick] = next;
+        next += sz;
+    }
+}
+
+fn do_alloc(n: u32) {
+    if n < 1u32 || n > 64u32 {
+        output(5u32);
+        return;
+    }
+    var slot = 16u32;
+    for s in 0u32..16u32 {
+        if slot == 16u32 && !slive[s] {
+            slot = s;
+        }
+    }
+    if slot == 16u32 {
+        output(1u32);
+        return;
+    }
+    let a = first_fit(n);
+    if a == 64u32 {
+        output(2u32);
+        return;
+    }
+    slive[slot] = true;
+    sstart[slot] = a;
+    ssize[slot] = n;
+    var i = 0u32;
+    while i < n {
+        mem[a + i] = 0u32;
+        i += 1u32;
+    }
+    output(0u32);
+    output(slot + 16u32 * sgen[slot]);
+}
+
+fn do_resize(h: u32, n: u32) {
+    if !valid(h) {
+        output(3u32);
+        return;
+    }
+    if n < 1u32 || n > 64u32 {
+        output(5u32);
+        return;
+    }
+    let s = h % 16u32;
+    let st = sstart[s];
+    let sz = ssize[s];
+    if n <= sz {
+        ssize[s] = n;
+        output(0u32);
+        output(st);
+        return;
+    }
+    if st + n <= 64u32 {
+        var ok = true;
+        var c = st + sz;
+        while c < st + n {
+            if !cell_free(c) {
+                ok = false;
+                break;
+            }
+            c += 1u32;
+        }
+        if ok {
+            var j = st + sz;
+            while j < st + n {
+                mem[j] = 0u32;
+                j += 1u32;
+            }
+            ssize[s] = n;
+            output(0u32);
+            output(st);
+            return;
+        }
+    }
+    let a = first_fit(n);
+    if a == 64u32 {
+        output(2u32);
+        return;
+    }
+    var i = 0u32;
+    while i < n {
+        if i < sz {
+            mem[a + i] = mem[st + i];
+        } else {
+            mem[a + i] = 0u32;
+        }
+        i += 1u32;
+    }
+    sstart[s] = a;
+    ssize[s] = n;
+    output(0u32);
+    output(a);
+}
+
+#[entry]
+fn main() {
+    let len = input_len();
+    var pos = 0u32;
+    loop {
+        if pos >= len {
+            break;
+        }
+        let op = input(pos);
+        var na = 99u32;
+        if op == 1u32 {
+            na = 1u32;
+        } else if op == 2u32 {
+            na = 1u32;
+        } else if op == 3u32 {
+            na = 3u32;
+        } else if op == 4u32 {
+            na = 2u32;
+        } else if op == 5u32 {
+            na = 0u32;
+        } else if op == 6u32 {
+            na = 0u32;
+        } else if op == 7u32 {
+            na = 2u32;
+        } else if op == 8u32 {
+            na = 1u32;
+        }
+        if na == 99u32 {
+            output(9u32);
+            return;
+        }
+        if pos + 1u32 + na > len {
+            output(9u32);
+            return;
+        }
+        var a1 = 0u32;
+        var a2 = 0u32;
+        var a3 = 0u32;
+        if na >= 1u32 {
+            a1 = input(pos + 1u32);
+        }
+        if na >= 2u32 {
+            a2 = input(pos + 2u32);
+        }
+        if na >= 3u32 {
+            a3 = input(pos + 3u32);
+        }
+        pos = pos + 1u32 + na;
+
+        if op == 1u32 {
+            do_alloc(a1);
+        } else if op == 2u32 {
+            if !valid(a1) {
+                output(3u32);
+            } else {
+                let s = a1 % 16u32;
+                slive[s] = false;
+                sgen[s] = sgen[s] + 1u32;
+                output(0u32);
+            }
+        } else if op == 3u32 {
+            if !valid(a1) {
+                output(3u32);
+            } else {
+                let s = a1 % 16u32;
+                if a2 >= ssize[s] {
+                    output(4u32);
+                } else {
+                    mem[sstart[s] + a2] = a3;
+                    output(0u32);
+                }
+            }
+        } else if op == 4u32 {
+            if !valid(a1) {
+                output(3u32);
+            } else {
+                let s = a1 % 16u32;
+                if a2 >= ssize[s] {
+                    output(4u32);
+                } else {
+                    output(0u32);
+                    output(mem[sstart[s] + a2]);
+                }
+            }
+        } else if op == 5u32 {
+            compact();
+            output(0u32);
+            output(run_info(true));
+        } else if op == 6u32 {
+            output(0u32);
+            output(used_cells());
+            output(run_info(false));
+            output(run_info(true));
+        } else if op == 7u32 {
+            do_resize(a1, a2);
+        } else {
+            if !valid(a1) {
+                output(3u32);
+            } else {
+                let s = a1 % 16u32;
+                var sum = 0u32;
+                var i = 0u32;
+                while i < ssize[s] {
+                    sum = sum +% mem[sstart[s] + i];
+                    i += 1u32;
+                }
+                output(0u32);
+                output(sum);
+            }
+        }
+    }
+    output(live_count());
+    output(used_cells());
+}
