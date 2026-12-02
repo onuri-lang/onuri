@@ -5097,6 +5097,59 @@ impl Fx<'_> {
         Ok(())
     }
 
+    /// RFC-0012 10.8 (value scopes): a block, `if` branch or `match` arm whose value holds a view
+    /// or reference may not drop a resource at its own end. The drop would run after the value is
+    /// built, and a destructor that changes a `global var` would leave the view stale (ADR-0007
+    /// principle 2). Callers check the value's type (`Sink::holds_ref`). `where_` names the scope ("block", "`match` or `if let` arm"). Statement scopes and
+    /// class releases (which run no user code) are not affected; a must-use value dropped
+    /// unused is left to `emit_drops`, which reports it.
+    fn value_scope_end(&self, from: usize, where_: &str, line: usize) -> R<()> {
+        for (owner, _, tyname) in self.scope_res[from..].iter().flatten() {
+            if self.moved.contains(owner)
+                || tyname.starts_with("class:")
+                || resource(tyname).is_none()
+                || (self.must.contains_key(owner) && !self.used.contains(owner))
+            {
+                continue;
+            }
+            let name = &self.owner_names[owner];
+            let (what, fix) = if name == "_" && where_ == "block" {
+                (
+                    "the value bound by `let _ =`".to_string(),
+                    "call its destructor before the block's value, or bind it outside the block"
+                        .to_string(),
+                )
+            } else if name == "_" {
+                (
+                    "the value matched by `_`".to_string(),
+                    "bind the scrutinee with `let` before the `match` and match on a reference to it, or bind it by name and move it out in the arm".to_string(),
+                )
+            } else if where_ == "block" {
+                (
+                    format!("`{name}`"),
+                    format!(
+                        "bind `{name}` outside the block, or move it out before the block's value"
+                    ),
+                )
+            } else {
+                (
+                    format!("`{name}`"),
+                    format!(
+                        "bind the scrutinee with `let` before the `match` and match on a reference to it, or move `{name}` out in the arm before its value"
+                    ),
+                )
+            };
+            return Err(err(
+                line,
+                format!(
+                    "{what} is a resource dropped at the end of this {where_}, whose value holds a view or reference: its destructor would run after the value is built and could change what the value views. Fix: {fix}"
+                ),
+            )
+            .with("rule", "value_scope_drop"));
+        }
+        Ok(())
+    }
+
     /// Owner ids of resources declared in the scopes that are open right now.
     fn open_owners(&self) -> std::collections::HashSet<String> {
         self.scope_res
@@ -5326,6 +5379,9 @@ impl Fx<'_> {
             };
             if !self.diverged {
                 let depth = self.scope_res.len() - 1;
+                if matches!(body, Body::Value(_)) && sink.as_deref().is_some_and(Sink::holds_ref) {
+                    self.value_scope_end(depth, "`match` or `if let` arm", line)?;
+                }
                 self.emit_drops(depth, line)?;
             }
             self.pop_scope();
@@ -5574,7 +5630,12 @@ impl Fx<'_> {
                 let r = match r {
                     Ok(a) if !self.diverged => {
                         let depth = self.scope_res.len() - 1;
-                        self.emit_drops(depth, line).map(|_| a)
+                        let r = if sink.holds_ref() {
+                            self.value_scope_end(depth, "block", line)
+                        } else {
+                            Ok(())
+                        };
+                        r.and_then(|_| self.emit_drops(depth, line)).map(|_| a)
                     }
                     r => r,
                 };
@@ -8115,6 +8176,20 @@ enum Sink {
 }
 
 impl Sink {
+    /// Whether the joined value can hold a view or reference (RFC-0012 10.8, `value_scope_drop`).
+    /// A scalar or a value built in place without one cannot go stale when a destructor runs.
+    fn holds_ref(&self) -> bool {
+        match self {
+            Sink::Val { want, got } => got
+                .as_ref()
+                .map(|g| &g.0)
+                .or(want.as_ref())
+                .is_some_and(holds_ref),
+            Sink::Mem { ty, .. } => holds_ref(ty),
+            Sink::View { .. } | Sink::Ref { .. } => true,
+        }
+    }
+
     /// The join block's parameters.
     fn params(&self, fx: &mut Fx) -> Vec<(String, Ty)> {
         match self {

@@ -1,0 +1,10 @@
+// A block value builds a view holder of G inside critical; on main it read 42 with the old length 2.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { G.clear(); let _ = G.push(42); } }
+resource struct Scan { data: &[u32], at: u32 }
+#[entry] fn main() {
+    critical { let _ = G.push(5); let _ = G.push(6); }
+    critical { let sc = { let t = Tok { id: 1 }; Scan { data: G.as_slice(), at: 0 } }; let s = sc.data; output(s[0]); output(s.len()); output(G.len()); }
+}

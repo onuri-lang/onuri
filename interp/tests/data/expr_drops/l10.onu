@@ -1,0 +1,10 @@
+// An if branch block drops `t` after its value, a view of G.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { G.clear(); let _ = G.push(42); } }
+#[entry] fn main() {
+    critical { let _ = G.push(5); let _ = G.push(6); }
+    let c = true;
+    critical { let s = if c { let t = Tok { id: 1 }; G.as_slice() } else { G.as_slice() }; output(s[0]); output(s.len()); output(G.len()); }
+}

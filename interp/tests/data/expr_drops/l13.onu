@@ -1,0 +1,16 @@
+// Accepted: the resource is consumed before the value, or lives outside the value scope.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { G.clear(); let _ = G.push(42); } }
+fn mk() -> Option<Tok> { return Some(Tok { id: 1 }); }
+fn eat(t: Tok) -> u32 { return t.id; }
+#[entry] fn main() {
+    critical { let _ = G.push(5); let _ = G.push(6); }
+    critical { let s = { let t = Tok { id: 1 }; close(t); G.as_slice() }; output(s[0]); output(s.len()); output(G.len()); }
+    critical { let s = match mk() { Some(t) => { close(t); G.as_slice() }, None => G.as_slice() }; output(s[0]); output(s.len()); }
+    critical { let n = match mk() { Some(t) => eat(t), None => 0u32 }; output(n); }
+    critical { let n = { let t = Tok { id: 7 }; eat(t) }; output(n); }
+    let t = Tok { id: 3 };
+    critical { let s = { G.as_slice() }; output(s.len()); }
+}

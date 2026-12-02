@@ -1,0 +1,18 @@
+// A block value is a view of G, then drops `t`, whose destructor changes G (by name). Rejected by E8 (the destructor changes G outside `critical`).
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var H: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { G.clear(); let _ = G.push(42); }
+resource struct Scan { data: &[u32], at: u32 }
+fn first(s: &[u32]) -> &[u32] { return s; }
+fn pick(v: &FixedVec<u32, 8>) -> &[u32] { return v.as_slice(); }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = H.push(7); }
+#[entry] fn main() {
+    fill();
+    let s = { let t = Tok { id: 1 }; &G[0..2] };
+    output(s[0]);
+    output(s.len());
+    output(G.len());
+}
