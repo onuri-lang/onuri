@@ -125,6 +125,15 @@ All 10 are public. ADR-0008 adds 5 hidden stage-1 tasks, kept in the private har
 like the stage-0 hidden ones, and says how they are kept hidden and scored: criterion 4 is
 evaluated on all 15 tasks together, and the public and hidden sets are also reported apart.
 
+### Stage-2 tasks (ADR-0010 decision 5)
+
+Stage 2 runs agentic attempts: programs of several files, written in a sandbox, with up to 5
+fix rounds graded on the visible cases only. The tasks are in `interp/src/stage2/` (the list is
+`bench::STAGE2`), their references are packages in `reference/<task>/{a,rust,python,ts}/`, and
+the sandbox, the guard and the task design are in `../bench/stage2/README.md`. So far one
+build task is authored, `minidb` (an in-memory database with indexes, joins and nested
+transactions; references: Onuri 744, Rust 610 code lines in 8–9 files).
+
 ## Protocol (per task, per candidate A, B, C, plus Rust as reference)
 
 1. A fresh agent gets: `spec/syntax-v0.md` sections 1-5 and 7-8, **only** the section-6 part
@@ -203,9 +212,13 @@ and `grade_ts` (`node`, which strips the types). Reference solutions: `reference
 From the repository root:
 
 ```
-cargo run -q --bin pilot -- prompt <task> <A|B|C|rust|python|ts>          # the agent's first prompt
-cargo run -q --bin pilot -- grade <task> <A|B|C|rust|python|ts> <file>    # grade a submission
+cargo run -q --bin pilot -- prompt <task> <A|B|C|rust|python|ts> [--agentic]          # the agent's first prompt
+cargo run -q --bin pilot -- grade <task> <A|B|C|rust|python|ts> <file|dir> [--visible-only]   # grade a submission
 ```
+
+A directory is a program of several files (`main.<ext>` is the entry). `--visible-only` runs
+only the visible cases, for fix rounds; `--agentic` gives the prompt of an agent that writes
+files and runs `grade` (stage 2, `../bench/stage2/README.md`).
 
 `grade` prints on stdout one JSON line (`compiled`, `ok`, `error`) that may be given to the
 agent as is in a retry round, and on stderr the researchers' data (`passed`, `total`, `detail`).
