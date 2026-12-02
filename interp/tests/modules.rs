@@ -1350,3 +1350,22 @@ fn unimported_enum_path_gets_the_import_hint() {
     assert_eq!((field(&d, "file"), d.line), ("app.onu", 4));
     assert_eq!(field(&d, "candidates"), "use pkg::E;");
 }
+
+/// RFC-0007 collections in module interfaces: a `pub fn` may take and return std collection
+/// types across modules.
+#[test]
+fn std_collections_cross_module_boundaries() {
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::bag;\nextern fn output(v: u32);\n#[entry] fn main() { var v: Vec<u32> = bag::make(3); v.push(9); output(bag::total(&v)); }",
+        ),
+        (
+            "bag.onu",
+            "pub fn make(n: u32) -> Vec<u32> { var v: Vec<u32> = Vec::new(); for i in 0..n { v.push(i + 1); } return v; }\npub fn total(v: &Vec<u32>) -> u32 { var s = 0u32; for i in 0..v.len() { s += v[i]; } return s; }",
+        ),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    p.check().unwrap_or_else(|ds| panic!("{}", ds[0].to_json()));
+    assert_eq!(outputs(&p.module, &[]), vec![1 + 2 + 3 + 9]);
+}

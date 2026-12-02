@@ -188,6 +188,13 @@ pub enum Op {
     GlobalAddr(String),
     StackAlloc(Ty),
     HeapAlloc(Ty),
+    /// `heap.alloc_n T, %n`: `%n` consecutive `T`s (RFC-0007 growable buffers); gives `ptr<T>`.
+    /// Traps when the size overflows or the allocation fails (RFC-0007 F3).
+    HeapAllocN(Ty, String),
+    /// `heap.try_alloc_n T, %n, %dst`: like `heap.alloc_n`, but a failure (size overflow or an
+    /// allocator out of memory) gives `false` and writes nothing; success stores the `ptr<T>` to
+    /// `*%dst` (a `ptr<ptr<T>>`) and gives `true` (RFC-0007 F3 `try_*`).
+    HeapTryAllocN(Ty, String, String),
     HeapFree(String),
     Load(String),
     Store(String, String),

@@ -1,0 +1,76 @@
+// cases: 0 | 1 | 100 | 300
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007 section 11 (stage 1): collections without views into growable storage. Elements are
+// copied out (`v[i]`, `get`, `entry_at`), written through a place computed after the right side
+// (`v[i] = …`, `v[i] += …`), moved (`remove`, `pop`, `swap`), or changed by a method on an
+// element whose arguments change nothing (`vv[i].push(x)`). Each form here runs a call that
+// grows the collection (and moves its buffer) in the same expression or statement.
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(1000 + c.id); }
+struct Pt { x: u32, y: u32 }
+
+fn h(v: &mut Vec<u32>) -> u32 { for i in 0..input(0) { v.push(i); } return 0; }
+fn hp(v: &mut Vec<Pt>) -> u32 { for i in 0..input(0) { v.push(Pt { x: i, y: i }); } return 1; }
+fn psum(p: Pt, k: u32) -> u32 { return p.x * 10 + p.y + k; }
+fn hm(m: &mut Map<u32, Pt>) -> u32 {
+    for i in 0..input(0) { let _ = m.insert(i + 100, Pt { x: i, y: 0 }); }
+    return 2;
+}
+
+#[entry]
+fn main() {
+    var v: Vec<u32> = Vec::new();
+    v.push(42);
+    // The element is copied before the call grows the buffer.
+    output(v[0] + h(&mut v));
+    let x = v[0];
+    output(x + h(&mut v));
+    var w: Vec<u32> = Vec::new();
+    w.push(v[0]);
+    output(w[0]);
+    // The right side runs first; the place is computed after the growth.
+    v[0] = h(&mut v) + 5;
+    v[0] += h(&mut v) + 1;
+    output(v[0]);
+    output(v.len());
+    // Copy structs: read a copy, write fields through a place.
+    var ps: Vec<Pt> = Vec::new();
+    ps.push(Pt { x: 1, y: 2 });
+    let p = ps[0];
+    ps[0].y += hp(&mut ps);
+    ps[0].x = hp(&mut ps) + p.y;
+    output(ps[0].x * 10 + ps[0].y);
+    // A plain-data element passed by value is copied before a later argument grows the Vec.
+    output(psum(ps[0], hp(&mut ps)));
+    match ps.get(ps.len() - 1) { Some(q) => { output(q.x); } None => { output(77); } }
+    // Nested Vecs: element methods with simple arguments, element reads and writes.
+    var vv: Vec<Vec<u32>> = Vec::new();
+    vv.push(Vec::new());
+    vv.push(Vec::new());
+    let n = input(0);
+    for i in 0..n { vv[i % 2].push(i); }
+    vv[1].push(n);
+    if vv[0].len() > 0 { vv[0][0] = vv[1].len(); output(vv[0][0]); }
+    output(vv[1][vv[1].len() - 1]);
+    var vp: Vec<Vec<Pt>> = Vec::new();
+    vp.push(Vec::new());
+    vp[0].push(Pt { x: n, y: 3 });
+    output(vp[0][0].x + vp[0][0].y);
+    // Resources: reordered with `swap`, moved out with `remove`.
+    var cs: Vec<Conn> = Vec::new();
+    cs.push(Conn { id: 1 });
+    cs.push(Conn { id: 2 });
+    cs.push(Conn { id: 3 });
+    cs.swap(0, 2);
+    let c = cs.remove(0);
+    output(c.id);
+    // Maps: copies by key and by position while the map grows.
+    var m: Map<u32, Pt> = Map::new_unseeded();
+    let _ = m.insert(7, Pt { x: 70, y: 71 });
+    let k = 7u32;
+    match m.get(&k) { Some(q) => { output(q.x + hm(&mut m)); } None => { output(0); } }
+    match m.entry_at(0) { Some(e) => { output(e.key * 1000 + e.value.y); } None => { output(0); } }
+    output(m.len());
+}

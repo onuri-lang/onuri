@@ -45,6 +45,9 @@ pub enum Ext {
     Halt,
 }
 
+/// The seed `@rand_seed` gives in the interpreter (fixed, so a run can be replayed).
+pub const MAP_SEED: u64 = 0x0123_4567_89ab_cdef;
+
 pub trait Host {
     fn call(&mut self, name: &str, args: &[Val], mem: &mut Memory) -> Result<Ext, String>;
     fn mmio_read(&mut self, addr: u64, bits: u8) -> u64;
@@ -117,6 +120,8 @@ struct Obj {
     freed: bool,
     /// A `rodata` global: every store into it is an error.
     readonly: bool,
+    /// Returned by `heap.alloc*`: the only objects `heap.free` accepts.
+    heap: bool,
 }
 
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
@@ -150,6 +155,7 @@ impl Memory {
             slots: vec![init; n as usize],
             freed: false,
             readonly: false,
+            heap: false,
         });
         self.objs.len() - 1
     }
@@ -248,6 +254,28 @@ pub struct Machine<'m, H: Host> {
     /// Handlers running (interrupts are not nested) and open critical sections (interrupts masked).
     irq_depth: u64,
     critical: u64,
+    /// The most heap slots live at once (`heap.alloc`, `heap.alloc_n`, `heap.try_alloc_n`); past
+    /// it an allocation fails, as an allocator out of memory would. `None`: `HEAP_LIVE_SLOTS`.
+    /// Tests lower it to reach RFC-0007's failure paths.
+    pub heap_limit: Option<u64>,
+    heap_live: u64,
+}
+
+/// The largest heap object the interpreter makes, in slots (one slot per scalar). A slot is a
+/// host value of tens of bytes, so the interpreter's limits sit far below a real allocator's:
+/// a large `try_*` request then gives `false` (RFC-0007 F3) instead of exhausting the host's
+/// memory, and the plain form traps as an allocator out of memory would.
+pub const HEAP_OBJ_SLOTS: u64 = 1 << 22;
+/// The most heap slots live at once when the run sets no `heap_limit`.
+pub const HEAP_LIVE_SLOTS: u64 = 1 << 24;
+
+/// An allocation failure traps (RFC-0007 F3).
+fn alloc_failed(line: usize, inst: &str) -> Fault {
+    Fault::Err(Diag::new(
+        "trap",
+        line,
+        format!("{inst}: allocation failed"),
+    ))
 }
 
 fn rt(line: usize, msg: impl Into<String>) -> Fault {
@@ -345,6 +373,8 @@ impl<'m, H: Host> Machine<'m, H> {
             atomic_scopes: HashMap::new(),
             irq_depth: 0,
             critical: 0,
+            heap_limit: None,
+            heap_live: 0,
         };
         for g in &module.globals {
             if let Some(bs) = &g.bytes {
@@ -639,6 +669,24 @@ impl<'m, H: Host> Machine<'m, H> {
         r.map(|_| ())
     }
 
+    /// A heap object of `n` consecutive `t`s, or `None` when the allocation fails: more than
+    /// `HEAP_OBJ_SLOTS` slots, or past `heap_limit` (default `HEAP_LIVE_SLOTS`).
+    fn heap_obj(&mut self, t: &Ty, n: u64) -> Option<Val> {
+        let k = slots(t).checked_mul(n).filter(|&k| k <= HEAP_OBJ_SLOTS)?;
+        let live = self.heap_live + k;
+        if live > self.heap_limit.unwrap_or(HEAP_LIVE_SLOTS) {
+            return None;
+        }
+        self.heap_live = live;
+        let obj = self.mem.alloc(k, None);
+        self.mem.objs[obj].heap = true;
+        Some(Val::Ptr {
+            loc: Loc::Obj { obj, idx: 0 },
+            volatile: false,
+            pointee: t.clone(),
+        })
+    }
+
     fn new_obj(&mut self, t: &Ty) -> Val {
         Val::Ptr {
             loc: Loc::Obj {
@@ -883,19 +931,45 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::StackAlloc(t) => self.new_obj(t),
             Op::HeapAlloc(t) => {
                 self.stats.heap_ops += 1;
-                self.new_obj(t)
+                match self.heap_obj(t, 1) {
+                    Some(p) => p,
+                    None => return Err(alloc_failed(line, "heap.alloc")),
+                }
+            }
+            Op::HeapAllocN(t, n) | Op::HeapTryAllocN(t, n, _) => {
+                self.stats.heap_ops += 1;
+                let n = match get(n)? {
+                    Val::Int { v, .. } => v,
+                    _ => return Err(rt(line, "heap.alloc_n needs an integer count")),
+                };
+                match (self.heap_obj(t, n), &inst.op) {
+                    (Some(p), Op::HeapAllocN(..)) => p,
+                    (None, Op::HeapAllocN(..)) => {
+                        return Err(alloc_failed(line, "heap.alloc_n"));
+                    }
+                    (Some(p), Op::HeapTryAllocN(_, _, d)) => {
+                        let d = get(d)?;
+                        self.mem.write(&d, 0, p).map_err(|m| rt(line, m))?;
+                        Val::Bool(true)
+                    }
+                    (None, _) => Val::Bool(false),
+                    (Some(_), _) => unreachable!(),
+                }
             }
             Op::HeapFree(p) => {
                 self.stats.heap_ops += 1;
                 let p = get(p)?;
                 let (o, i) = self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?;
-                if i != 0 {
+                if i != 0 || !self.mem.objs[o].heap {
                     return Err(rt(
                         line,
-                        "heap.free needs the pointer returned by heap.alloc",
+                        "heap.free needs the pointer returned by heap.alloc (not a stack, global or interior pointer)",
                     ));
                 }
                 self.mem.objs[o].freed = true;
+                self.heap_live = self
+                    .heap_live
+                    .saturating_sub(self.mem.objs[o].slots.len() as u64);
                 Val::Unit
             }
             Op::Load(p) | Op::AtomicLoad(p) => {
@@ -1086,11 +1160,31 @@ impl<'m, H: Host> Machine<'m, H> {
             }
             Op::Call(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
-                self.call(f, args, line)?
+                // Compiler-generated functions (RFC-0007 `@Vec<T>.push`, …) have no source
+                // lines: a fault in one is reported at the call that reached it, naming it.
+                self.call(f, args, line).map_err(|e| match e {
+                    Fault::Err(mut d) if d.line == 0 => {
+                        d.line = line;
+                        if !d.extra.iter().any(|(k, _)| *k == "in") {
+                            d.extra.push(("in", f.clone()));
+                        }
+                        Fault::Err(d)
+                    }
+                    other => other,
+                })?
             }
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
+                if name == "rand_seed" {
+                    // RFC-0007: the `Map` hash seed. Every interpreter host gives the same fixed
+                    // seed, so runs replay exactly; native hosted targets ask the OS.
+                    return Ok(Val::Int {
+                        v: MAP_SEED,
+                        signed: false,
+                        bits: 64,
+                    });
+                }
                 if name == "wfi" && (self.critical > 0 || self.irq_depth > 0) {
                     return Err(rt(
                         line,

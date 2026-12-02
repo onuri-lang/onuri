@@ -1,0 +1,13 @@
+// cases: 0 | 1
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007 4.3: an `AllocError` bound by `Err(e)` and not used further: matching it is handling
+// it, so it is no new must-use obligation (and its zero-sized payload copies nothing).
+#[entry]
+fn main() {
+    var v: Vec<u64> = Vec::new();
+    match v.try_reserve(0x7fffffffu32 - input(0)) { Ok(_) => { output(3); } Err(e) => { output(4); } }
+    match v.try_push(5u64) { Ok(_) => { output(5); } Err(e) => { output(6); } }
+    output(v.len());
+}

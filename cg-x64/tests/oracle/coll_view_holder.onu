@@ -1,0 +1,42 @@
+// cases: 1 | 4 | 300
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007: a resource holding a view of a FixedVec of plain data (`as_slice`, through a call),
+// used only while the FixedVec does not change, then rebuilt after it grows. The storage is
+// inline, so it never moves. (Stage 1, section 11: a `Vec` cannot be viewed at all.)
+resource struct Scan { data: &[u32], at: u32 }
+resource struct Pair { a: &[u32], b: &[u32] }
+
+fn id(x: &[u32]) -> &[u32] { return x; }
+fn grow(v: &mut FixedVec<u32, 64>, n: u32) -> u32 {
+    var k = 0u32;
+    for i in 0..n { match v.push(i * 7 + 1) { Ok(_) => { k += 1; } Err(_) => { } } }
+    return k;
+}
+
+fn next(s: &mut Scan) -> Option<u32> {
+    if s.at >= s.data.len() { return None; }
+    let x = s.data[s.at];
+    s.at = s.at + 1;
+    return Some(x);
+}
+
+#[entry]
+fn main() {
+    var v: FixedVec<u32, 64> = FixedVec::new();
+    let _ = v.push(42);
+    var s = Scan { data: v.as_slice(), at: 0 };
+    var first = 0u32;
+    if let Some(x) = next(&mut s) { first = x; }
+    output(first);
+    let k = grow(&mut v, input(0));
+    let t = Scan { data: id(v.as_slice()), at: k };
+    output(t.data.len());
+    output(t.data[t.at]);
+    let p = Pair { a: v.as_slice(), b: &v[1..v.len()] };
+    var sum = 0u32;
+    for x in p.b { sum +%= x; }
+    output(p.a[0] + sum);
+}

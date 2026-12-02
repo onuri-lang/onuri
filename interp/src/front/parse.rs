@@ -19,6 +19,9 @@ pub enum TyExpr {
     Ptr(crate::ir::Space, Box<TyExpr>),
     /// `Result<T, E>` (built-in; RFC-0004)
     Result(Box<TyExpr>, Box<TyExpr>),
+    /// A std collection (RFC-0007): `Vec<T>`, `Map<K, V>`, `FixedVec<T, N>`,
+    /// `FixedMap<K, V, N>`, `Ring<T, N>`: type arguments and the capacity `N`, if written.
+    Std(String, Vec<TyExpr>, Option<u64>),
     Unit,
 }
 
@@ -253,6 +256,9 @@ const PUNCT_OPS: &[&str] = &[
 
 const GENERIC_TYPES: &[&str] = &["Atomic", "Volatile", "Option", "Box", "Rc", "Arc", "Weak"];
 
+/// The std collections (RFC-0007), the only generic types besides the built-ins above.
+pub const STD_TYPES: &[&str] = &["Vec", "Map", "FixedVec", "FixedMap", "Ring", "FixedString"];
+
 struct P {
     toks: Vec<Token>,
     pos: usize,
@@ -386,6 +392,24 @@ impl P {
             return Ok(TyExpr::Result(Box::new(ok), Box::new(e)));
         }
         let name = self.ident()?;
+        if STD_TYPES.contains(&name.as_str()) {
+            self.expect("<")?;
+            let (mut args, mut n) = (Vec::new(), None);
+            loop {
+                if let Tok::Int(v, None) = self.peek().clone() {
+                    self.next();
+                    n = Some(v as u64);
+                    self.expect(">")?;
+                    break;
+                }
+                args.push(self.ty()?);
+                if !self.eat(",") {
+                    self.expect(">")?;
+                    break;
+                }
+            }
+            return Ok(TyExpr::Std(name, args, n));
+        }
         if GENERIC_TYPES.contains(&name.as_str()) {
             self.expect("<")?;
             let inner = self.ty()?;
@@ -1458,8 +1482,53 @@ fn mark_no_heap(items: &mut [Item]) -> R<()> {
                 ));
             }
             Item::Mod { items, .. } => mark_no_heap(items)?,
+            // RFC-0007 R2: a `no_heap` module names no heap type, not even in a type it declares.
+            Item::Struct { fields, line, .. } | Item::Resource { fields, line, .. } => {
+                for (_, t) in fields.iter() {
+                    no_heap_ty(t, *line)?;
+                }
+            }
+            Item::Enum { variants, line, .. } => {
+                for t in variants.iter().flat_map(|v| &v.1) {
+                    no_heap_ty(t, *line)?;
+                }
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// A heap type written in `t` (RFC-0007 4.4: `Vec`, `Map`, `Box`, also as a type argument).
+fn heap_named(t: &TyExpr) -> Option<&str> {
+    match t {
+        TyExpr::Std(n, _, _) if matches!(n.as_str(), "Vec" | "Map") => Some(n),
+        TyExpr::Generic(n, _) if n == "Box" => Some(n),
+        TyExpr::Named(n) if n == "String" => Some(n),
+        TyExpr::Std(_, args, _) => args.iter().find_map(heap_named),
+        TyExpr::Generic(_, t)
+        | TyExpr::Array(t, _)
+        | TyExpr::Slice(t)
+        | TyExpr::Ref(_, t)
+        | TyExpr::Ptr(_, t) => heap_named(t),
+        TyExpr::Result(a, b) => heap_named(a).or_else(|| heap_named(b)),
+        TyExpr::Named(_) | TyExpr::Unit => None,
+    }
+}
+
+fn no_heap_ty(t: &TyExpr, line: usize) -> R<()> {
+    match heap_named(t) {
+        Some(h) => Err(Diag::new(
+            "capability",
+            line,
+            format!("a `#![cap(no_heap)]` module cannot name the heap type `{h}` (RFC-0007 R2)"),
+        )
+        .with("cap", "no_heap")
+        .with("type", h)
+        .with(
+            "fix",
+            "use a fixed-capacity type (`FixedVec`, `FixedMap`, `FixedString`)",
+        )),
+        None => Ok(()),
+    }
 }

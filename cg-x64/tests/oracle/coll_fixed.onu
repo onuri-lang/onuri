@@ -1,0 +1,28 @@
+// cases: 3 | 9 | 0
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007: fixed-capacity collections (no heap) and resource elements dropped once, in order.
+global var drops: u32 = 0;
+global var q: FixedVec<u32, 4> = FixedVec::new();
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { drops = drops * 10 + c.id; }
+
+#[entry]
+fn main() {
+    let n = input(0);
+    critical {
+        for i in 0..n { match q.push(i + 1) { Ok(_) => { } Err(x) => { output(x + 100); } } }
+        for x in &q { output(x); }
+    }
+    var t: FixedMap<u32, u32, 2> = FixedMap::new();
+    for i in 0..n { match t.insert(i, i * i) { Ok(_) => { } Err(e) => { output(e.key + 1000); } } }
+    for e in &t { output(e.value); }
+    {
+        var v: Vec<Conn> = Vec::new();
+        for i in 1u32..4 { v.push(Conn { id: i }); }
+        let p = v.pop();
+        let _ = p;
+    }
+    output(drops);
+}

@@ -1,0 +1,27 @@
+// cases: 100 | 3 | 1000
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// Review fix (RFC-0007): the right side of `=` / `op=` runs before the place's address is
+// computed, so a call that grows the `Vec` cannot leave `&v[i]` pointing into a freed buffer.
+fn g(v: &mut Vec<u32>) -> u32 { for i in 0..input(0) { v.push(i); } return 7; }
+resource struct S { v: Vec<u32> }
+fn gs(s: &mut S) -> u32 { return g(&mut s.v); }
+
+#[entry]
+fn main() {
+    var v: Vec<u32> = Vec::new();
+    v.push(1);
+    v.push(1);
+    v[0] = g(&mut v);
+    v[1] += g(&mut v);
+    output(v[0]);
+    output(v[1]);
+    output(v.len());
+    var s = S { v: Vec::new() };
+    s.v.push(2);
+    s.v[0] *= gs(&mut s);
+    output(s.v[0]);
+    output(s.v.len());
+}

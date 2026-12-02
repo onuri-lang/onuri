@@ -353,6 +353,8 @@ fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         Op::FNeg(a) => vec![name("FNeg"), format!("FNeg.{}", t(a))],
         Op::FCvt(to, a) => vec![name("FCvt"), format!("FCvt.{}.{}", t(a), ty_name(Some(to)))],
         Op::HeapAlloc(..) => vec![name("HeapAlloc")],
+        Op::HeapAllocN(..) => vec![name("HeapAllocN")],
+        Op::HeapTryAllocN(..) => vec![name("HeapTryAllocN")],
         Op::HeapFree(..) => vec![name("HeapFree")],
         Op::VolatileLoad(..)
         | Op::VolatileStore(..)
@@ -391,6 +393,8 @@ fn supported_keys() -> Vec<String> {
         "GlobalAddr",
         "StackAlloc",
         "HeapAlloc",
+        "HeapAllocN",
+        "HeapTryAllocN",
         "HeapFree",
         "Load",
         "Store",
@@ -767,6 +771,43 @@ fn native_heap_reuse_and_failure() {
         assert_eq!((code, sig), (None, Some(4)), "{name}: {err}");
         assert!(err.contains(OOM), "{name}: stderr {err:?}");
     }
+}
+
+/// `heap.try_alloc_n` (RFC-0007 F3 `try_*`): under the 64 MiB limit, 1 MiB blocks are taken
+/// until `mmap` fails, which gives `false` instead of the trap; a size past any address space
+/// gives `false` too, and a plain allocation still works afterwards (a freed block is reused).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_heap_try_alloc_reports_failure() {
+    let body = "    %d = stack.alloc ptr<u8, private>
+    %z = const u32 0
+    %one = const u32 1
+    %mib = const u32 1048576
+    %cap = const u32 1000
+    br ^l(%z)
+^l(%i: u32):
+    %ok = heap.try_alloc_n u8, %mib, %d
+    cond_br %ok, ^more(%i), ^done(%i)
+^more(%j: u32):
+    %j1 = add.wrap %j, %one
+    %m = lt %j1, %cap
+    cond_br %m, ^l(%j1), ^done(%j1)
+^done(%n: u32):
+    call_extern @output(%n)
+    %huge = const u64 1152921504606846976
+    %ok2 = heap.try_alloc_n u8, %huge, %d
+    %r = zext.u32 %ok2
+    call_extern @output(%r)
+    %p = load %d
+    heap.free %p
+    %q = heap.alloc [u8; 1048576]
+    call_extern @output(%one)
+    ret";
+    let (code, sig, out, err) = run_native("try", body, true);
+    assert_eq!((code, sig), (Some(0), None), "{err}");
+    assert_eq!(out.len(), 3, "{out:?} {err}");
+    assert!((10..64).contains(&out[0]), "{out:?}");
+    assert_eq!(&out[1..], &[0, 1]);
 }
 
 /// First fit skips a free block that is too small and takes a later one:

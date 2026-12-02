@@ -5,6 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[path = "colls.rs"]
+mod colls;
+
 use super::Candidate;
 use super::parse::*;
 use crate::Diag;
@@ -67,6 +70,8 @@ fn is_copy(t: &Ty) -> bool {
 /// A `Result`, or a struct or enum that holds one: a value that must be used (RFC-0005 S4).
 fn must_use(t: &Ty) -> bool {
     match t {
+        // RFC-0007 4.3: `AllocError` stays must-use after it leaves its `Result`.
+        Ty::Struct(n, _) if n == "AllocError" => true,
         Ty::Struct(_, slots) => is_result(t) || slots.iter().any(must_use),
         Ty::Array(e, _) => must_use(e),
         _ => false,
@@ -177,12 +182,17 @@ fn builtin_enum(g: &str, args: &[&TyExpr], line: usize) -> R<Ty> {
     for t in ts.iter().filter(|t| view_field(t).is_none()) {
         check_member(t, &format!("`{g}` payload"), line)?;
     }
+    Ok(builtin_enum_ty(g, ts))
+}
+
+/// The `Option` (one type) or `Result` (two types) instance of checked payload types.
+fn builtin_enum_ty(g: &str, ts: Vec<Ty>) -> Ty {
     let name = format!(
         "{g}<{}>",
         ts.iter().map(ty_name).collect::<Vec<_>>().join(", ")
     );
     if let Some(i) = resource(&name) {
-        return Ok(i.ty);
+        return i.ty;
     }
     let vs = if g == "Option" {
         vec![("Some".into(), ts), ("None".into(), Vec::new())]
@@ -192,7 +202,7 @@ fn builtin_enum(g: &str, args: &[&TyExpr], line: usize) -> R<Ty> {
             ("Err".into(), vec![ts[1].clone()]),
         ]
     };
-    Ok(register_enum(&name, vs, Vec::new()))
+    register_enum(&name, vs, Vec::new())
 }
 
 thread_local! {
@@ -303,6 +313,69 @@ fn view_target(t: &TyExpr, line: usize) -> R<Option<(Ty, VKind)>> {
 /// Whether a resource type holds a view (directly).
 fn holds_view(t: &Ty) -> bool {
     matches!(t, Ty::Struct(_, fs) if fs.iter().any(|f| view_field(f).is_some()))
+}
+
+/// Whether a value of type `t` can hold a view or reference anywhere inside it (a collection owns
+/// its buffer: only its elements count).
+fn holds_ref(t: &Ty) -> bool {
+    if view_field(t).is_some() {
+        return true;
+    }
+    if let Some(c) = colls::coll_of(t) {
+        return holds_ref(&c.elem) || holds_ref(&c.key) || holds_ref(&c.val);
+    }
+    match t {
+        Ty::Ptr { .. } => true,
+        Ty::Struct(_, fs) => fs.iter().any(holds_ref),
+        Ty::Array(e, _) => holds_ref(e),
+        _ => false,
+    }
+}
+
+/// The binding the borrow check records for a name of type `t` before it is lowered (only its
+/// type is ever asked): a view, a reference (`ptr`, bound like its referent) or a value.
+fn chk_binding(t: Ty, mutable: bool) -> Binding {
+    let d = || "%chk".to_string();
+    if let Some((m, et, k)) = view_field(&t) {
+        return Binding::Slice(d(), et, d(), m, k);
+    }
+    let t = match t {
+        Ty::Ptr { pointee, .. } => *pointee,
+        t => t,
+    };
+    match t {
+        t @ Ty::Struct(..) => Binding::Res {
+            slot: d(),
+            ty: t,
+            mutable,
+            owner: None,
+        },
+        t => Binding::Slot(d(), t, mutable),
+    }
+}
+
+/// The types of the names `p` binds against a value of type `ty`, in `pat_names` order (`None`
+/// where it cannot be told).
+fn pat_tys(p: &Pat, ty: &Ty, out: &mut Vec<Option<Ty>>) {
+    match p {
+        Pat::Bind(_) => out.push(Some(ty.clone())),
+        Pat::Wild => {}
+        Pat::Variant(_, v, subs) => {
+            let ts = variants_of(ty)
+                .and_then(|vs| vs.into_iter().find(|(x, _)| x == v))
+                .map(|(_, ts)| ts);
+            for (k, s) in subs.iter().enumerate() {
+                match ts.as_ref().and_then(|ts| ts.get(k)) {
+                    Some(t) => pat_tys(s, t, out),
+                    None => {
+                        let mut n = Vec::new();
+                        pat_names(s, &mut n);
+                        out.extend(n.iter().map(|_| None));
+                    }
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -461,6 +534,7 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
             return Err(err(line, "a view `[T]` can only be a parameter type"));
         }
         TyExpr::Generic(g, inner) if g == "Option" => builtin_enum(g, &[inner], line)?,
+        TyExpr::Std(g, args, n) => colls::std_ty(g, args, *n, line)?,
         TyExpr::Result(a, b) => builtin_enum("Result", &[a, b], line)?,
         TyExpr::Generic(g, _) => {
             return Err(err(
@@ -744,6 +818,9 @@ struct Fx<'a> {
     ref_roots: HashMap<String, Vec<String>>,
     /// Candidate A: whether each reference name in `ref_roots` is a `&mut` borrow.
     ref_mut: HashMap<String, bool>,
+    /// Candidate A: names bound in the block being borrow-checked whose type cannot be told
+    /// before lowering (see `check_borrows_typed`).
+    chk_unknown: HashSet<String>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
     shadowed_refs: Vec<Vec<String>>,
     /// Per scope: reference names bound with `let` in it (no longer references when it closes).
@@ -752,6 +829,10 @@ struct Fx<'a> {
     /// `place` is resolving the array of an element access (`g[i]` read or written right away),
     /// so a `global var` array may be named without borrowing it (E8).
     global_elem: bool,
+    /// Set by `place` when the place lies in collection storage that may be freed, moved or
+    /// dropped while a pointer to it is held: a `Vec`/`Map` buffer, or the element of any
+    /// collection whose elements are not plain data (RFC-0007 section 11, stage 1).
+    in_storage: bool,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
     /// RFC-0005 S4: owner ids that must be used before they go out of scope -> (what, line).
@@ -1000,6 +1081,8 @@ impl Fx<'_> {
                 ));
             }
             ExprKind::Var(n) => match self.lookup(n) {
+                // A `()` binding (a unit payload, `Err(x)` of `Result<(), ()>`) has no value.
+                Some(Binding::Value(_, Ty::Unit)) => (None, Ty::Unit),
                 Some(Binding::Value(v, t)) => (Some(v), t),
                 Some(Binding::Slot(_, Ty::Array(..), _)) => {
                     return Err(err(line, format!("`{n}` is an array; use `{n}[i]`")));
@@ -1329,6 +1412,14 @@ impl Fx<'_> {
             }
             ExprKind::Index(..) => {
                 let (p, t, _) = self.elem_place(e)?;
+                // A copy of a movable element would be a second owner (a resource struct, a
+                // `Vec` header): dropped twice, or used after the collection dropped it.
+                if matches!(t, Ty::Struct(..)) && !is_copy(&t) {
+                    return Err(err(
+                        line,
+                        "cannot move a resource out of an index; use remove/pop/swap_remove (stage 1 has no references into collection storage, RFC-0007 section 11)",
+                    ));
+                }
                 if matches!(t, Ty::Array(..)) {
                     return Err(err(
                         line,
@@ -1484,7 +1575,10 @@ impl Fx<'_> {
                 let mut vals = Vec::new();
                 // (root variable, passed as inout) for every argument passed by place.
                 let mut places: Vec<(String, bool)> = Vec::new();
+                // Where each argument's entries in `places` start.
+                let mut starts: Vec<usize> = Vec::new();
                 for (a, ps) in args.iter().zip(&psigs) {
+                    starts.push(places.len());
                     let inout = ps.mode == Mode::Inout;
                     let inner = self.call_arg(a, ps)?;
                     match &ps.pty {
@@ -1502,6 +1596,7 @@ impl Fx<'_> {
                                         | ExprKind::Variant(..)
                                         | ExprKind::Call(..)
                                         | ExprKind::Try(..)
+                                        | ExprKind::Method(..)
                                 )
                             {
                                 let tmp = self.slot(t.clone(), a.line);
@@ -1514,6 +1609,19 @@ impl Fx<'_> {
                                 }
                                 continue;
                             }
+                            // A plain-data element (`f(ps[0])`, `f(ps[i].p)`) is passed as a copy
+                            // taken now, like `let q = ps[0]`: no pointer into collection storage
+                            // outlives this argument (RFC-0007 section 11).
+                            if copy
+                                && !inout
+                                && matches!(inner.kind, ExprKind::Index(..) | ExprKind::Field(..))
+                                && !plain_path(inner)
+                            {
+                                let tmp = self.slot(t.clone(), a.line);
+                                self.move_into(&tmp, inner, t)?;
+                                vals.push(tmp);
+                                continue;
+                            }
                             if let ExprKind::Field(..) = &inner.kind {
                                 // A resource held in a field is lent, never moved out.
                                 if ps.mode == Mode::Sink && !copy {
@@ -1522,7 +1630,7 @@ impl Fx<'_> {
                                         "cannot move a resource out of a field in v0",
                                     ));
                                 }
-                                let (p, ty, m) = self.place(inner)?;
+                                let (p, ty, m) = self.ref_place(inner)?;
                                 if &ty != t {
                                     return Err(err(
                                         a.line,
@@ -1591,7 +1699,7 @@ impl Fx<'_> {
                             }
                         }
                         PTy::Val(t) | PTy::Arr(t) => {
-                            let (p, pt, m) = self.place(inner)?;
+                            let (p, pt, m) = self.ref_place(inner)?;
                             if &pt != t {
                                 return Err(err(a.line, format!("expected {t:?}, found {pt:?}")));
                             }
@@ -1646,6 +1754,21 @@ impl Fx<'_> {
                                     "`{r}` is passed as `inout` or moved, and also as another argument (overlapping access; even disjoint ranges of one array count)"
                                 )
                             },
+                        ));
+                    }
+                }
+                // A later argument must not change what an earlier one lends (a view or `&v[i]`
+                // into a `Vec` it grows, a field it moves out), wherever inside that argument
+                // the `&mut`, the move or the mutating method sits: the earlier pointer would
+                // dangle when the call runs.
+                for (k, (r, _)) in places.iter().enumerate() {
+                    let ak = starts.iter().rposition(|&s| s <= k).unwrap_or(0);
+                    if let Some(b) = args.iter().skip(ak + 1).find(|b| self.acc_expr(b, r) > 1) {
+                        return Err(err(
+                            b.line,
+                            format!(
+                                "`{r}` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first"
+                            ),
                         ));
                     }
                 }
@@ -1806,6 +1929,9 @@ impl Fx<'_> {
         }
         if let Some(k) = self.view_kind(recv).filter(|k| *k != VKind::Elems) {
             return self.text_method(recv, k, m, args, line);
+        }
+        if self.coll_of_expr(recv).is_some() {
+            return self.std_method(recv, m, args, line);
         }
         if let (ExprKind::Var(n), "len", []) = (&recv.kind, m, args)
             && let Some(Binding::Slice(_, _, len, ..)) = self.lookup(n)
@@ -2115,6 +2241,19 @@ impl Fx<'_> {
             ExprKind::Range(b, ..) => self.view_kind(b),
             ExprKind::Field(..) => Some(view_field(&self.field_type(e)?)?.2),
             ExprKind::Call(f, _) => self.sigs.get(f).filter(|s| s.ret_view).map(|s| s.ret_kind),
+            // RFC-0007: `v.as_slice()` / `v.as_mut_slice()` of a `Vec` or `FixedVec`, and
+            // `s.as_str()` of a `FixedString`.
+            ExprKind::Method(r, m, a)
+                if a.is_empty()
+                    && matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str")
+                    && self.coll_of_expr(r).is_some() =>
+            {
+                Some(if m == "as_str" {
+                    VKind::Str
+                } else {
+                    VKind::Elems
+                })
+            }
             ExprKind::Method(r, m, a) if a.is_empty() => match (self.view_kind(r)?, m.as_str()) {
                 (VKind::Str, "as_bytes") | (VKind::CStr, "to_bytes") => Some(VKind::Elems),
                 _ => None,
@@ -2184,7 +2323,9 @@ impl Fx<'_> {
             let len = self.emit(Op::Load(b), line);
             return Ok((p, et, len, false, k));
         }
-        if let ExprKind::Method(r, m, args) = &e.kind {
+        if let ExprKind::Method(r, m, args) = &e.kind
+            && self.coll_of_expr(r).is_none()
+        {
             let (p, et, len, _, k) = self.view(r)?;
             return match (k, m.as_str(), args.as_slice()) {
                 // Text to bytes is free, and always read-only: safe code never gets `&mut [u8]`
@@ -2274,7 +2415,67 @@ impl Fx<'_> {
             let n = self.emit(Op::Bin(BinOp::Sub, Some(Overflow::Trap), hi, lo), line);
             return Ok((start, t, n, m, k));
         }
-        let (p, t, m) = self.place(e)?;
+        if let ExprKind::Method(r, mn, a) = &e.kind
+            && matches!(mn.as_str(), "as_slice" | "as_mut_slice" | "as_str")
+            && let Some(c) = self.coll_of_expr(r)
+        {
+            if !a.is_empty() {
+                return Err(err(line, format!("`{mn}` takes no arguments")));
+            }
+            let text = c.kind == colls::Kind::FixedString;
+            if text != (mn == "as_str") {
+                return Err(err(
+                    line,
+                    if text {
+                        format!(
+                            "{} has no `{mn}`; use `as_str()` (RFC-0006: text is not bytes)",
+                            c.name
+                        )
+                    } else {
+                        format!("{} has no `{mn}`", c.name)
+                    },
+                ));
+            }
+            if c.kind == colls::Kind::Ring || c.is_map() {
+                return Err(err(line, format!("{} has no `{mn}`", c.name)));
+            }
+            no_storage_view(&c, mn, line)?;
+            if text {
+                // A shared, read-only view: safe code never gets `&mut str` bytes (S7).
+                let (p, _, _) = self.ref_place(r)?;
+                let (first, et, len) = self.coll_view(&p, &c, line);
+                return Ok((first, et, len, false, VKind::Str));
+            }
+            let (p, _, pm) = self.ref_place(r)?;
+            let m = mn == "as_mut_slice";
+            if m && !pm {
+                return Err(err(
+                    line,
+                    "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
+                ));
+            }
+            let (first, et, len) = self.coll_view(&p, &c, line);
+            return Ok((first, et, len, m, VKind::Elems));
+        }
+        let (p, t, m) = self.ref_place(e)?;
+        if let Some(c) = colls::coll_of(&t) {
+            no_storage_view(&c, "", line)?;
+            if c.kind == colls::Kind::Ring {
+                return Err(err(line, "`Ring` is not iterable; `pop` its elements"));
+            }
+            if c.kind == colls::Kind::FixedString {
+                return Err(err(
+                    line,
+                    format!(
+                        "{} is text: iterate `s.as_str().chars()` or `s.as_str().as_bytes()`",
+                        c.name
+                    ),
+                ));
+            }
+            let (first, et, len) = self.coll_view(&p, &c, line);
+            // A map's keys index its table: its entries are never lent mutably.
+            return Ok((first, et, len, m && !c.is_map(), VKind::Elems));
+        }
         let Ty::Array(et, n) = t else {
             return Err(err(
                 line,
@@ -2493,7 +2694,7 @@ impl Fx<'_> {
             }
             return Ok(Binding::Slice(p, et, len, m, k));
         }
-        let (p, t, pm) = self.place(x)?;
+        let (p, t, pm) = self.ref_place(x)?;
         if m && !pm {
             return Err(err(
                 line,
@@ -2595,7 +2796,7 @@ impl Fx<'_> {
             self.emit_void(Op::Store("%ret.len".into(), len), e.line);
             return Ok(p);
         }
-        let (p, t, pm) = self.place(x)?;
+        let (p, t, pm) = self.ref_place(x)?;
         if t != *pointee {
             return Err(err(
                 e.line,
@@ -2612,14 +2813,35 @@ impl Fx<'_> {
     }
 
     // ponytail: `ref_roots` is one map per function, so a later shadowing `let r = …` replaces the
-    // roots seen by inner blocks checked afterwards. Safe today because each outer statement is
-    // checked whole (stored views included: a holder's roots come from its own literal); give each
-    // block its own map if a holder can ever be rebound to new views.
+    // roots seen by inner blocks checked afterwards. Safe because each outer statement is checked
+    // whole: a nested borrow that goes through `r` makes the statement holding it a use of the
+    // outer `r`, so the outer check sees any conflict in it. Give each block its own map if a
+    // holder can ever be rebound to new views.
     /// Candidate A borrow check for one block, before lowering it. A reference bound with `let`
-    /// is live from its statement to the last statement of the block that mentions it (whole
-    /// statements; a loop that mentions it counts entirely). While it is live, a statement may not
-    /// use what it borrows from if it is `&mut`, and may not change it if it is `&`.
+    /// is live from its statement to the last statement of the block that mentions that binding
+    /// (whole statements; a loop that mentions it counts entirely; a later `let` of the same name
+    /// ends it). While it is live, a statement may not use what it borrows from if it is `&mut`,
+    /// and may not change it if it is `&`.
     fn check_borrows(&mut self, stmts: &[Stmt]) -> R<()> {
+        self.check_borrows_typed(stmts, &[])
+    }
+
+    /// `check_borrows` where the first `pre.len()` statements are `let`s of the given types, or of
+    /// a type not known (`None`): the names a `match` pattern binds, whose initializer is the
+    /// scrutinee.
+    fn check_borrows_typed(&mut self, stmts: &[Stmt], pre: &[Option<Ty>]) -> R<()> {
+        // The names this block binds are not lowered yet: the check keeps its own scope, filled
+        // statement by statement with the type each `let` gets (see `chk_binding`), so every type
+        // question about them (`view_kind`, `field_type`, …) is answered as lowering will.
+        self.scopes.push(HashMap::new());
+        let unknown = std::mem::take(&mut self.chk_unknown);
+        let r = self.check_borrows_in(stmts, pre);
+        self.chk_unknown = unknown;
+        self.scopes.pop();
+        r
+    }
+
+    fn check_borrows_in(&mut self, stmts: &[Stmt], pre: &[Option<Ty>]) -> R<()> {
         // Resource bindings of this block are not lowered yet: find them from their initializers.
         for s in stmts {
             if let Stmt::Let { name, init, .. } = s {
@@ -2629,8 +2851,12 @@ impl Fx<'_> {
                         .sigs
                         .get(f)
                         .is_some_and(|g| matches!(g.ret, Ty::Struct(..)) && !is_copy(&g.ret)),
+                    ExprKind::Variant(Some(g), ..) if STD_TYPES.contains(&g.as_str()) => true,
                     ExprKind::Variant(Some(n), ..) => resource(n).is_some_and(|i| !i.copy),
                     ExprKind::Variant(None, ..) => s_ty(s).is_some_and(|t| !is_copy(&t)),
+                    ExprKind::Method(r, m, _) => self
+                        .method_ty(r, m)
+                        .is_some_and(|t| matches!(t, Ty::Struct(..)) && !is_copy(&t)),
                     ExprKind::Var(n) => self.is_res_name(n),
                     _ => false,
                 };
@@ -2641,83 +2867,38 @@ impl Fx<'_> {
         }
         for (i, s) in stmts.iter().enumerate() {
             let Stmt::Let {
-                name, init, line, ..
+                mutable,
+                name,
+                ty,
+                init,
+                line,
             } = s
             else {
                 continue;
             };
-            let (base, mutable) = match &init.kind {
-                ExprKind::Inout(x) => (self.arg_root(x), false),
-                ExprKind::MutBorrow(x) => (self.arg_root(x), true),
-                ExprKind::Call(f, args)
-                    if self
-                        .sigs
-                        .get(f)
-                        .is_some_and(|s| s.ret_ref.is_some() || s.ret_holds) =>
-                {
-                    // No reference parameter: a `&'static str` that borrows nothing.
-                    let sig = &self.sigs[f];
-                    let k = sig.params.iter().position(|p| p.by_ref);
-                    (
-                        k.and_then(|k| args.get(k)).and_then(|a| self.arg_root(a)),
-                        sig.ret_ref.unwrap_or(false),
-                    )
-                }
-                // Views of text (RFC-0006): `s.as_bytes()`, `s.get(a..b)`, `unsafe { … }`.
-                ExprKind::Method(r, m, _)
-                    if matches!(m.as_str(), "as_bytes" | "to_bytes" | "get")
-                        && self.view_kind(r).is_some() =>
-                {
-                    (self.arg_root(r), false)
-                }
-                ExprKind::UnsafeBlock(st, _) if st.is_empty() => (self.arg_root(init), false),
-                ExprKind::Try(_) if self.view_kind(init).is_some() => (self.arg_root(init), false),
-                ExprKind::Field(..) if self.view_kind(init).is_some() => {
-                    (self.arg_root(init), false)
-                }
-                ExprKind::Var(n) if self.ref_roots.contains_key(n) => (
-                    Some(n.as_str()),
-                    self.ref_mut.get(n).copied().unwrap_or(true),
-                ),
-                ExprKind::StructLit(..) => (None, false),
-                _ => (None, false),
+            let bases = self.borrows(init, name, *line)?;
+            // Only now is the name bound: its initializer still sees an earlier binding of it.
+            let b = match pre.get(i) {
+                Some(t) => t.clone().map(|t| chk_binding(t, false)),
+                None => self.chk_let(ty.as_ref(), init, *mutable, *line),
             };
-            // A resource literal that stores views borrows from all of them.
-            let mut bases: Vec<(&str, bool)> = base.map(|b| (b, mutable)).into_iter().collect();
-            if let ExprKind::StructLit(_, inits) = &init.kind {
-                for (fi, (_, x)) in inits.iter().enumerate() {
-                    let b = match &x.kind {
-                        ExprKind::Inout(y) => self.arg_root(y).map(|r| (r, false)),
-                        ExprKind::MutBorrow(y) => self.arg_root(y).map(|r| (r, true)),
-                        ExprKind::Var(n) if self.ref_roots.contains_key(n) => {
-                            Some((n.as_str(), self.ref_mut.get(n).copied().unwrap_or(true)))
-                        }
-                        ExprKind::Call(..) if self.is_ref_init(x) => {
-                            let m = matches!(&x.kind, ExprKind::Call(f, _) if self.sigs[f].ret_ref == Some(true));
-                            self.arg_root(x).map(|r| (r, m))
-                        }
-                        _ => None,
-                    };
-                    // The other field initializers run while this borrow is being stored.
-                    if let Some((r, m)) = b {
-                        for (fj, (_, y)) in inits.iter().enumerate() {
-                            let a = self.acc_expr(y, r);
-                            if fj != fi && ((m && a > 0) || (!m && a > 1)) {
-                                return Err(err(
-                                    *line,
-                                    format!(
-                                        "`{r}` is borrowed by one field of `{name}` and used in a conflicting way by another"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    bases.extend(b);
+            match b {
+                Some(b) => {
+                    self.chk_unknown.remove(name);
+                    self.scopes.last_mut().unwrap().insert(name.clone(), b);
+                }
+                None => {
+                    self.chk_unknown.insert(name.clone());
+                    let b = Binding::Value("%chk".into(), Ty::Unit);
+                    self.scopes.last_mut().unwrap().insert(name.clone(), b);
                 }
             }
             // A view that borrows nothing (a text literal, a `&'static str`) is still a pointer
             // SSA value: `keep_across_await` keeps one used after an `await` or rejects it.
             if bases.is_empty() {
+                // This binding of the name is no reference, whatever an earlier one was.
+                self.ref_roots.remove(name);
+                self.ref_mut.remove(name);
                 continue;
             }
             let mutable = bases.iter().any(|(_, m)| *m);
@@ -2732,12 +2913,16 @@ impl Fx<'_> {
             roots.dedup();
             self.ref_roots.insert(name.clone(), roots.clone());
             self.ref_mut.insert(name.clone(), mutable);
+            // This binding ends where the name is bound again (whose initializer may still use it).
+            let end = (i + 1..stmts.len())
+                .find(|&j| matches!(&stmts[j], Stmt::Let { name: n, .. } if n == name))
+                .unwrap_or(stmts.len() - 1);
             // A holder with a destructor uses its views again when it is dropped (end of block).
             let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()));
             let last = if dtor {
                 Some(stmts.len() - 1)
             } else {
-                (i + 1..stmts.len())
+                (i + 1..=end)
                     .rev()
                     .find(|&j| self.acc_stmt(&stmts[j], name) > 0)
             };
@@ -2788,6 +2973,357 @@ impl Fx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The binding `let name[: ty] = init` will make, found without lowering it; `None` when its
+    /// type cannot be told up front (the borrow check is then conservative about it).
+    fn chk_let(
+        &self,
+        ty: Option<&TyExpr>,
+        init: &Expr,
+        mutable: bool,
+        line: usize,
+    ) -> Option<Binding> {
+        if let Some(TyExpr::Ref(false, inner)) = ty
+            && let Ok(Some((et, k))) = view_target(inner, line)
+        {
+            return Some(chk_binding(view_field_ty(false, et, k), false));
+        }
+        if let Some(t) = ty {
+            return ir_ty(t, line).ok().map(|t| chk_binding(t, mutable));
+        }
+        match &init.kind {
+            ExprKind::Inout(x) | ExprKind::MutBorrow(x)
+                if matches!(x.kind, ExprKind::Range(..)) || self.is_slice(x) =>
+            {
+                let m = matches!(init.kind, ExprKind::MutBorrow(_));
+                let (_, et, k) = view_field(&self.chk_ty(x)?)?;
+                Some(chk_binding(view_field_ty(m, et, k), false))
+            }
+            ExprKind::Inout(x) | ExprKind::MutBorrow(x) => {
+                let m = matches!(init.kind, ExprKind::MutBorrow(_));
+                Some(chk_binding(ptr_to(self.place_ty(x)?), m))
+            }
+            _ => self.chk_ty(init).map(|t| chk_binding(t, mutable)),
+        }
+    }
+
+    /// The type of the binding `n` (views in their stored form), if it can be told.
+    fn name_ty(&self, n: &str) -> Option<Ty> {
+        if self.chk_unknown.contains(n) {
+            return None;
+        }
+        match self.lookup(n) {
+            Some(
+                Binding::Value(_, t)
+                | Binding::Slot(_, t, _)
+                | Binding::Res { ty: t, .. }
+                | Binding::Class { ty: t, .. },
+            ) => Some(t),
+            Some(Binding::Slice(_, et, _, m, k)) => Some(view_field_ty(m, et, k)),
+            None => self
+                .globals
+                .get(n)
+                .filter(|g| !g.atomic)
+                .map(|g| g.ty.clone()),
+        }
+    }
+
+    /// The type of the value of `e`, without lowering it: a view is its stored form
+    /// (`view_field_ty`), a returned reference a pointer. `None` when it cannot be told.
+    fn chk_ty(&self, e: &Expr) -> Option<Ty> {
+        let view = |m: bool, et: Ty, k: VKind| Some(view_field_ty(m, et, k));
+        match &e.kind {
+            ExprKind::Int(_, s) => Some(match s.as_deref() {
+                Some(s) => ir_ty(&TyExpr::Named(s.to_string()), e.line).ok()?,
+                None => u32t(),
+            }),
+            ExprKind::Float(..) => Some(Ty::Float { bits: 64 }),
+            ExprKind::Bool(_) | ExprKind::Not(_) => Some(Ty::Bool),
+            ExprKind::Neg(x) => self.chk_ty(x),
+            ExprKind::Bin(op, a, _) => {
+                if matches!(*op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
+                    Some(Ty::Bool)
+                } else {
+                    self.chk_ty(a)
+                        .filter(|t| matches!(t, Ty::Int { .. } | Ty::Float { .. }))
+                }
+            }
+            ExprKind::Cast(_, t) => ir_ty(t, e.line).ok(),
+            ExprKind::Str(_) => view(false, u8t(), VKind::Str),
+            ExprKind::Bytes(bs) => Some(Ty::Array(Box::new(u8t()), bs.len() as u64)),
+            ExprKind::ArrayRepeat(x, n) => Some(Ty::Array(Box::new(self.chk_ty(x)?), *n)),
+            ExprKind::Var(n) => self.name_ty(n),
+            ExprKind::Call(f, _) => {
+                let s = self.sigs.get(f)?;
+                if s.ret_view {
+                    let Ty::Ptr { pointee, .. } = &s.ret else {
+                        return None;
+                    };
+                    return view(s.ret_ref.unwrap_or(false), (**pointee).clone(), s.ret_kind);
+                }
+                Some(s.ret.clone())
+            }
+            ExprKind::Await(x) => self.chk_ty(x),
+            ExprKind::Method(r, m, args) => {
+                if let Some(c) = self.coll_of_expr(r) {
+                    return match m.as_str() {
+                        "as_slice" | "as_mut_slice" => {
+                            view(m == "as_mut_slice", c.elem.clone(), VKind::Elems)
+                        }
+                        "as_str" => view(false, u8t(), VKind::Str),
+                        "push" | "clear" | "truncate" | "reserve" => self.method_ty(r, m),
+                        _ => self.method_ty(r, m).filter(|t| *t != Ty::Unit),
+                    };
+                }
+                match (self.view_kind(r)?, m.as_str(), args.len()) {
+                    (VKind::Str, "as_bytes", 0) | (VKind::CStr, "to_bytes", 0) => {
+                        view(false, u8t(), VKind::Elems)
+                    }
+                    (VKind::Str, "get", 1) => self.holder_ty(e),
+                    (_, "len" | "byte_len" | "count_scalars", 0) => Some(u32t()),
+                    _ => None,
+                }
+            }
+            ExprKind::Field(..) | ExprKind::Index(..) => {
+                self.place_ty(e).or_else(|| self.field_type(e))
+            }
+            ExprKind::Range(b, ..) => {
+                let (m, et, k) = match self.chk_ty(b)? {
+                    Ty::Array(et, _) => (false, *et, VKind::Elems),
+                    t => view_field(&t)?,
+                };
+                view(m, et, k)
+            }
+            ExprKind::Inout(x) | ExprKind::MutBorrow(x) => match self.chk_ty(x)? {
+                t if view_field(&t).is_some() => Some(t),
+                t => Some(ptr_to(t)),
+            },
+            ExprKind::Deref(x) => match self.chk_ty(x)? {
+                Ty::Ptr { pointee, .. } => Some(*pointee),
+                t => Some(t),
+            },
+            ExprKind::StructLit(n, _) => resource(n).map(|i| i.ty),
+            ExprKind::Variant(Some(n), ..) if !STD_TYPES.contains(&n.as_str()) => {
+                resource(n).filter(|i| i.variants.is_some()).map(|i| i.ty)
+            }
+            ExprKind::Try(x) => self.try_ty(x),
+            ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.chk_ty(x),
+            ExprKind::Variant(..)
+            | ExprKind::UnsafeBlock(..)
+            | ExprKind::Static(..)
+            | ExprKind::Span(..) => None,
+        }
+    }
+
+    /// Candidate A: the variables that the value of `e` borrows when it is stored in `holder`
+    /// (a `let` binding, or a resource that keeps views), each with whether the borrow is
+    /// `&mut`. A value whose type cannot hold a view or reference borrows nothing. Otherwise the
+    /// forms that are understood exactly are `&x`, `&mut x`, `&x[a..b]`, reference names, view
+    /// methods (`as_slice`, `as_str`, `as_bytes`, …), calls returning references or view holders
+    /// (through any nesting, like `id(&mut v)`), fields, `?`, `unsafe { … }`, and struct / enum
+    /// literals, whose components borrow together and are checked against each other like the
+    /// arguments of one call. Anything else that may hold a borrow, or whose type cannot be told
+    /// before lowering, borrows every variable it mentions (conservative, never permissive).
+    fn borrows<'e>(&self, e: &'e Expr, holder: &str, line: usize) -> R<Vec<(&'e str, bool)>> {
+        // A reference name borrows what it borrows, whatever it refers to.
+        if let ExprKind::Var(n) = &e.kind
+            && self.ref_roots.contains_key(n)
+        {
+            return Ok(vec![(
+                n.as_str(),
+                self.ref_mut.get(n).copied().unwrap_or(true),
+            )]);
+        }
+        let reference = matches!(e.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_));
+        if !reference && self.chk_ty(e).is_some_and(|t| !holds_ref(&t)) {
+            return Ok(Vec::new());
+        }
+        if let Some(bs) = self.borrows_exact(e, holder, line)? {
+            return Ok(bs);
+        }
+        let mut out = Vec::new();
+        self.mentioned(e, &mut out);
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The forms `borrows` understands exactly; `None` for any other.
+    fn borrows_exact<'e>(
+        &self,
+        e: &'e Expr,
+        holder: &str,
+        line: usize,
+    ) -> R<Option<Vec<(&'e str, bool)>>> {
+        let shared = |bs: Vec<(&'e str, bool)>| bs.into_iter().map(|(r, _)| (r, false)).collect();
+        Ok(match &e.kind {
+            ExprKind::Str(_) => Some(Vec::new()),
+            ExprKind::Inout(x) => self.arg_root(x).map(|r| vec![(r, false)]),
+            ExprKind::MutBorrow(x) => self.arg_root(x).map(|r| vec![(r, true)]),
+            ExprKind::Call(f, args)
+                if self
+                    .sigs
+                    .get(f)
+                    .is_some_and(|s| s.ret_ref.is_some() || s.ret_holds) =>
+            {
+                // No reference parameter: a `&'static str` that borrows nothing.
+                let sig = &self.sigs[f];
+                let Some(a) = sig
+                    .params
+                    .iter()
+                    .position(|p| p.by_ref)
+                    .and_then(|k| args.get(k))
+                else {
+                    return Ok(Some(Vec::new()));
+                };
+                let mut bs = self.borrows(a, holder, line)?;
+                if bs.is_empty() {
+                    bs = self
+                        .arg_root(a)
+                        .map(|r| vec![(r, false)])
+                        .unwrap_or_default();
+                }
+                // The result is as mutable as the returned reference says.
+                if let Some(m) = sig.ret_ref {
+                    for b in &mut bs {
+                        b.1 = m;
+                    }
+                }
+                Some(bs)
+            }
+            // A view of the receiver's own elements: it borrows the place.
+            ExprKind::Method(r, m, _)
+                if matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str") =>
+            {
+                self.arg_root(r).map(|x| vec![(x, m == "as_mut_slice")])
+            }
+            // Views of text (RFC-0006): `s.as_bytes()`, `c.to_bytes()`, `s.get(a..b)` of a view
+            // `s` borrow what `s` borrows.
+            ExprKind::Method(r, m, _)
+                if matches!(m.as_str(), "as_bytes" | "to_bytes" | "get")
+                    && self.chk_ty(r).is_some_and(|t| view_field(&t).is_some()) =>
+            {
+                Some(shared(self.borrows(r, holder, line)?))
+            }
+            // A part copied out of a value borrows what that value does (a view field copied out
+            // is shared).
+            ExprKind::Field(..) => self.arg_root(e).map(|r| vec![(r, false)]),
+            ExprKind::UnsafeBlock(st, x) if st.is_empty() => Some(self.borrows(x, holder, line)?),
+            ExprKind::Try(x) => Some(shared(self.borrows(x, holder, line)?)),
+            ExprKind::StructLit(_, fs) => {
+                let parts: Vec<&Expr> = fs.iter().map(|(_, x)| x).collect();
+                Some(self.borrows_together(&parts, holder, line)?)
+            }
+            ExprKind::Variant(_, _, xs) => {
+                let parts: Vec<&Expr> = xs.iter().collect();
+                Some(self.borrows_together(&parts, holder, line)?)
+            }
+            _ => None,
+        })
+    }
+
+    /// The conservative answer of `borrows`: every variable `e` mentions that is not a plain
+    /// scalar, `&mut` when it is reached through `&mut` or `as_mut_slice`.
+    fn mentioned<'e>(&self, e: &'e Expr, out: &mut Vec<(&'e str, bool)>) {
+        let sub = |x: &'e Expr, out: &mut Vec<(&'e str, bool)>| self.mentioned(x, out);
+        match &e.kind {
+            ExprKind::Var(n) => {
+                let scalar = !self.ref_roots.contains_key(n)
+                    && matches!(
+                        self.name_ty(n),
+                        Some(Ty::Int { .. } | Ty::Bool | Ty::Float { .. })
+                    );
+                if !scalar {
+                    out.push((n.as_str(), false));
+                }
+            }
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_) => {}
+            ExprKind::Inout(x) => {
+                out.extend(self.arg_root(x).map(|r| (r, false)));
+                sub(x, out);
+            }
+            ExprKind::MutBorrow(x) => {
+                out.extend(self.arg_root(x).map(|r| (r, true)));
+                sub(x, out);
+            }
+            ExprKind::Method(r, k, xs) => {
+                if k == "as_mut_slice" {
+                    out.extend(self.arg_root(r).map(|x| (x, true)));
+                }
+                sub(r, out);
+                xs.iter().for_each(|x| sub(x, out));
+            }
+            ExprKind::Span(a, b) | ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => {
+                sub(a, out);
+                sub(b, out);
+            }
+            ExprKind::Range(a, b, c) => {
+                sub(a, out);
+                sub(b, out);
+                sub(c, out);
+            }
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::Deref(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::Await(x) => sub(x, out),
+            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
+                xs.iter().for_each(|x| sub(x, out))
+            }
+            ExprKind::StructLit(_, fs) => fs.iter().for_each(|(_, x)| sub(x, out)),
+            ExprKind::UnsafeBlock(st, x) => {
+                // The value may come from a `let` of the block: everything its statements mention.
+                for s in st {
+                    match s {
+                        Stmt::Let { init: y, .. } | Stmt::Expr(y) => sub(y, out),
+                        Stmt::Assign { target, value, .. }
+                        | Stmt::OpAssign { target, value, .. } => {
+                            sub(target, out);
+                            sub(value, out);
+                        }
+                        _ => {}
+                    }
+                }
+                sub(x, out);
+            }
+        }
+    }
+
+    /// What the parts of one literal borrow. Each part is evaluated while the borrows of the
+    /// others are being stored, so they may not overlap (the rule for the arguments of a call).
+    fn borrows_together<'e>(
+        &self,
+        parts: &[&'e Expr],
+        holder: &str,
+        line: usize,
+    ) -> R<Vec<(&'e str, bool)>> {
+        let mut out = Vec::new();
+        for (i, x) in parts.iter().enumerate() {
+            let bs = self.borrows(x, holder, line)?;
+            for &(r, m) in &bs {
+                for (j, y) in parts.iter().enumerate() {
+                    let a = self.acc_moved(y, r);
+                    if j != i && ((m && a > 0) || (!m && a > 1)) {
+                        return Err(err(
+                            line,
+                            format!(
+                                "`{r}` is borrowed by one part of `{holder}` and used in a conflicting way by another"
+                            ),
+                        ));
+                    }
+                }
+            }
+            out.extend(bs);
+        }
+        Ok(out)
     }
 
     /// How a statement touches `name`: 0 not at all, 1 reads, 2 changes, moves or borrows mutably.
@@ -2883,6 +3419,12 @@ impl Fx<'_> {
             ExprKind::Field(x, _) | ExprKind::ArrayRepeat(x, _) => sub(x),
             ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => sub(a).max(sub(b)),
             ExprKind::Range(a, b, c) => sub(a).max(sub(b)).max(sub(c)),
+            // RFC-0007 rule A: a method that changes a collection writes it.
+            ExprKind::Method(r, m, args)
+                if colls::MUTATING.contains(&m.as_str()) && self.arg_root(r) == Some(name) =>
+            {
+                2
+            }
             ExprKind::Method(r, _, args) => sub(r).max(all(args)),
             ExprKind::Static(_, _, args) => all(args),
             ExprKind::StructLit(_, fs) => fs
@@ -2962,6 +3504,11 @@ impl Fx<'_> {
             | ExprKind::Field(b, _)
             | ExprKind::Deref(b)
             | ExprKind::MutBorrow(b) => self.arg_root(b),
+            ExprKind::Method(r, m, _)
+                if matches!(m.as_str(), "as_slice" | "as_mut_slice" | "as_str") =>
+            {
+                self.arg_root(r)
+            }
             ExprKind::Call(f, args) => {
                 let sig = self
                     .sigs
@@ -3026,6 +3573,12 @@ impl Fx<'_> {
                 {
                     Ok(a)
                 }
+                (ExprKind::Method(_, mn, _), true, m)
+                    if matches!(ps.pty, PTy::Slice(_, VKind::Elems))
+                        && (mn == "as_mut_slice" || (mn == "as_slice" && !m)) =>
+                {
+                    Ok(a)
+                }
                 (_, true, m) => Err(err(
                     a.line,
                     format!(
@@ -3046,7 +3599,10 @@ impl Fx<'_> {
         let line = e.line;
         match &e.kind {
             ExprKind::Var(n) => match self.lookup(n) {
-                Some(Binding::Slot(s, t, m)) => Ok((s, t, m)),
+                Some(Binding::Slot(s, t, m)) => {
+                    self.in_storage = false;
+                    Ok((s, t, m))
+                }
                 Some(Binding::Res {
                     slot,
                     ty,
@@ -3054,6 +3610,7 @@ impl Fx<'_> {
                     owner,
                 }) => {
                     self.live(n, &owner, line)?;
+                    self.in_storage = false;
                     Ok((slot, ty, mutable))
                 }
                 None if self.globals.get(n).is_some_and(|g| !g.atomic) => {
@@ -3071,6 +3628,7 @@ impl Fx<'_> {
                             ),
                         ));
                     }
+                    self.in_storage = false;
                     Ok((self.emit(Op::GlobalAddr(format!("@{n}")), line), ty, m))
                 }
                 _ => Err(err(
@@ -3098,6 +3656,7 @@ impl Fx<'_> {
                     .iter()
                     .position(|x| x == f)
                     .ok_or_else(|| err(line, format!("`{cname}` has no field `{f}`")))?;
+                self.in_storage = false;
                 Ok((
                     self.emit(Op::FieldAddr(bp, (k + 1) as u32), line),
                     info.tys[k].clone(),
@@ -3118,6 +3677,48 @@ impl Fx<'_> {
                 let ft = fts[k].clone();
                 Ok((self.emit(Op::FieldAddr(bp, k as u32), line), ft, m))
             }
+            ExprKind::Index(base, idx) if self.coll_of_expr(base).is_some() => {
+                let c = self.coll_of_expr(base).unwrap();
+                // The base's address comes first: the index must not change what it lives in.
+                if let Some(r) = self.arg_root(base)
+                    && self.acc_expr(idx, r) > 1
+                {
+                    return Err(err(
+                        idx.line,
+                        format!(
+                            "the index changes `{r}`, which it indexes into; bind the index with `let` first"
+                        ),
+                    ));
+                }
+                // RFC-0007 section 11: when the base is a plain path (a name, its fields, or a
+                // reference), the index runs first and the base's buffer is read after it, so
+                // nothing the index does can leave the element address dangling. Otherwise the
+                // base already points into collection storage, and the index must be a simple
+                // expression that changes nothing.
+                let (bp, m, i) = if plain_path(base) {
+                    let outer = std::mem::replace(&mut self.global_elem, false);
+                    let i = self.typed(idx, &u32t());
+                    self.global_elem = outer;
+                    let (i, _) = i?;
+                    let (bp, _, m) = self.place(base)?;
+                    (bp, m, i)
+                } else {
+                    let (bp, _, m) = self.place(base)?;
+                    let inner = self.in_storage;
+                    if inner && !self.pure(idx) {
+                        return Err(storage_order(idx.line, "index"));
+                    }
+                    let outer = std::mem::replace(&mut self.global_elem, false);
+                    let i = self.typed(idx, &u32t());
+                    self.global_elem = outer;
+                    self.in_storage = inner;
+                    (bp, m, i?.0)
+                };
+                let inner = self.in_storage;
+                let (p, t) = self.coll_index(&bp, &c, &i, line)?;
+                self.in_storage = inner || c.heap() || !is_copy(&c.elem);
+                Ok((p, t, m))
+            }
             ExprKind::Index(base, idx) if self.is_slice(base) => {
                 let (sp, et, len, m, k) = self.view(base)?;
                 if k != VKind::Elems {
@@ -3135,6 +3736,8 @@ impl Fx<'_> {
                 if !self.elided(base, idx) {
                     self.emit_void(Op::BoundsCheck(i.clone(), len), line);
                 }
+                // `view` never gives a view into collection storage that may be freed.
+                self.in_storage = false;
                 Ok((self.emit(Op::ElemAddr(sp, i), line), et, m))
             }
             ExprKind::Index(base, idx) => {
@@ -3142,6 +3745,10 @@ impl Fx<'_> {
                 let Ty::Array(elem, n) = bt else {
                     return Err(err(line, format!("cannot index {bt:?}")));
                 };
+                let inner = self.in_storage;
+                if inner && !self.pure(idx) {
+                    return Err(storage_order(idx.line, "index"));
+                }
                 let u32t = Ty::Int {
                     signed: false,
                     bits: 32,
@@ -3149,6 +3756,7 @@ impl Fx<'_> {
                 let outer = std::mem::replace(&mut self.global_elem, false);
                 let i = self.typed(idx, &u32t);
                 self.global_elem = outer;
+                self.in_storage = inner;
                 let (i, _) = i?;
                 if !self.elided(base, idx) {
                     let len = self.konst(u32t, n as i128, line);
@@ -3157,6 +3765,55 @@ impl Fx<'_> {
                 Ok((self.emit(Op::ElemAddr(bp, i), line), *elem, m))
             }
             _ => Err(err(line, "expected a place (a name or `a[i]`)")),
+        }
+    }
+
+    /// `place` for a reference or view that outlives the expression step: never into collection
+    /// storage that may be freed, moved or dropped (RFC-0007 section 11, stage 1).
+    fn ref_place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
+        self.in_storage = false;
+        let r = self.place(e)?;
+        if std::mem::take(&mut self.in_storage) {
+            return Err(storage_ref(e.line));
+        }
+        Ok(r)
+    }
+
+    /// An expression whose evaluation changes nothing and calls no user code: literals, names,
+    /// `&x`, `*x`, fields, element reads, arithmetic, comparisons, casts, `len()`/`capacity()`/
+    /// `byte_len()`, struct literals and enum variants of such parts, and the constructors of an
+    /// empty collection (`Vec::new()`, `FixedVec::new()`, `Map::new_unseeded()`, …), which write
+    /// only the new value (RFC-0007 section 11).
+    fn pure(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::StructLit(_, fs) => fs.iter().all(|(_, x)| self.pure(x)),
+            ExprKind::Variant(Some(g), f, args) if STD_TYPES.contains(&g.as_str()) => {
+                match args.as_slice() {
+                    [] => matches!(f.as_str(), "new" | "new_unseeded"),
+                    [h] => f == "new_in" && matches!(&h.kind, ExprKind::Var(n) if n == "Heap"),
+                    _ => false,
+                }
+            }
+            ExprKind::Variant(_, _, args) => args.iter().all(|x| self.pure(x)),
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => true,
+            // `&k` only reads `k` (a map key argument is copied).
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::Field(x, _)
+            | ExprKind::Deref(x)
+            | ExprKind::Inout(x) => self.pure(x),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => self.pure(a) && self.pure(b),
+            ExprKind::Method(r, m, a) => {
+                a.is_empty()
+                    && matches!(m.as_str(), "len" | "capacity" | "byte_len")
+                    && self.pure(r)
+            }
+            _ => false,
         }
     }
 
@@ -3306,7 +3963,7 @@ impl Fx<'_> {
         let (sp, ty, by_ref, borrow) = match &scrut.kind {
             ExprKind::Inout(x) | ExprKind::MutBorrow(x) => {
                 let m = matches!(scrut.kind, ExprKind::MutBorrow(_));
-                let (p, t, pm) = self.place(x)?;
+                let (p, t, pm) = self.ref_place(x)?;
                 if m && !pm {
                     return Err(err(
                         line,
@@ -3350,6 +4007,12 @@ impl Fx<'_> {
                     ));
                 }
                 (p, t, None, None)
+            }
+            ExprKind::Method(r, m, _) if matches!(self.method_ty(r, m), Some(Ty::Struct(..))) => {
+                let t = self.method_ty(r, m).unwrap();
+                let tmp = self.slot(t.clone(), line);
+                self.move_into(&tmp, scrut, &t)?;
+                (tmp, t, None, None)
             }
             ExprKind::Call(f, _)
                 if self
@@ -3428,6 +4091,8 @@ impl Fx<'_> {
                 // Reference bindings borrow the scrutinee for as long as the arm uses them.
                 let mut names = Vec::new();
                 pat_names(pat, &mut names);
+                let mut tys = Vec::new();
+                pat_tys(pat, &ty, &mut tys);
                 let mut all: Vec<Stmt> = names
                     .into_iter()
                     .map(|name| Stmt::Let {
@@ -3439,7 +4104,7 @@ impl Fx<'_> {
                     })
                     .collect();
                 all.extend(body.iter().cloned());
-                self.check_borrows(&all)?;
+                self.check_borrows_typed(&all, &tys)?;
             }
             self.push_scope();
             if by_ref.is_none() && !is_copy(&ty) && *pat == Pat::Wild {
@@ -3606,8 +4271,11 @@ impl Fx<'_> {
                 (None, _) if !is_copy(t) => self.own(n, &pp, t, false),
                 (None, Ty::Struct(..) | Ty::Array(..)) => {
                     let s = self.slot(t.clone(), line);
-                    let c = self.konst(u32t(), crate::interp::slots(t) as i128, line);
-                    self.emit_void(Op::CopyBytes(s.clone(), pp, c), line);
+                    // A zero-sized payload (`AllocError`) has nothing to copy.
+                    if crate::interp::slots(t) > 0 {
+                        let c = self.konst(u32t(), crate::interp::slots(t) as i128, line);
+                        self.emit_void(Op::CopyBytes(s.clone(), pp, c), line);
+                    }
                     if matches!(t, Ty::Array(..)) {
                         Binding::Slot(s, t.clone(), false)
                     } else if must_use(t) {
@@ -3621,11 +4289,16 @@ impl Fx<'_> {
                         }
                     }
                 }
+                // A `()` payload is nothing to load (no backend stores a unit value).
+                (None, Ty::Unit) => Binding::Value("%unit".into(), Ty::Unit),
                 (None, _) => Binding::Value(self.emit(Op::Load(pp), line), t.clone()),
             };
-            // RFC-0005 S4: a must-use payload taken out of the value must be used in turn.
+            // RFC-0005 S4: a must-use payload taken out of the value must be used in turn. An
+            // `AllocError` bound by `Err(e)` is the error being handled by this arm, not a new
+            // obligation (RFC-0007 4.3: it is must-use so it is never dropped unmatched).
             if let Binding::Res { owner: Some(o), .. } = &b
                 && must_use(t)
+                && !matches!(t, Ty::Struct(n, _) if n == "AllocError")
             {
                 self.must.insert(o.clone(), (format!("`{n}`"), line));
             }
@@ -3831,6 +4504,80 @@ impl Fx<'_> {
         }
     }
 
+    /// For a place whose address is computed before `value` is evaluated: reject a `value` that
+    /// changes (grows, clears, lends `&mut`) a collection the place reaches into, since the
+    /// address would then point into a freed buffer.
+    fn assign_order(&self, place: &Expr, value: &Expr) -> R<()> {
+        let mut e = place;
+        loop {
+            match &e.kind {
+                ExprKind::Index(b, _) if self.coll_of_expr(b).is_some() || self.is_slice(b) => {
+                    if let Some(r) = self.arg_root(b)
+                        && self.acc_expr(value, r) > 1
+                    {
+                        return Err(err(
+                            value.line,
+                            format!(
+                                "the right side changes `{r}`, which the place on the left reaches into; bind the right side with `let` first"
+                            ),
+                        ));
+                    }
+                    e = b;
+                }
+                ExprKind::Index(b, _) | ExprKind::Field(b, _) | ExprKind::Deref(b) => e = b,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// The type of the place `e` (what `place` would give), without lowering it. `None` when it
+    /// cannot be told up front; assignment then computes the place first (see `assign_order`).
+    fn place_ty(&self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(Binding::Slot(_, t, _) | Binding::Res { ty: t, .. }) => Some(t),
+                Some(_) => None,
+                None => self
+                    .globals
+                    .get(n)
+                    .filter(|g| !g.atomic)
+                    .map(|g| g.ty.clone()),
+            },
+            ExprKind::Deref(x) => self.place_ty(x),
+            ExprKind::Field(b, f) if self.class_type_of(b).is_some() => {
+                let info = class(&self.class_type_of(b)?)?;
+                let k = info.fields.iter().position(|x| x == f)?;
+                Some(info.tys[k].clone())
+            }
+            ExprKind::Field(b, f) => {
+                let Ty::Struct(name, fts) = self.place_ty(b)? else {
+                    return None;
+                };
+                let k = resource(&name)?.fields.iter().position(|x| x == f)?;
+                fts.get(k).cloned()
+            }
+            ExprKind::Index(b, _) => {
+                if let Some(c) = self.coll_of_expr(b) {
+                    return matches!(c.kind, colls::Kind::Vec | colls::Kind::FixedVec)
+                        .then_some(c.elem);
+                }
+                if let ExprKind::Var(n) = &b.kind
+                    && let Some(Binding::Slice(_, et, _, _, VKind::Elems)) = self.lookup(n)
+                {
+                    return Some(et);
+                }
+                match self.place_ty(b)? {
+                    Ty::Array(et, _) => Some(*et),
+                    t => match view_field(&t)? {
+                        (_, et, VKind::Elems) => Some(et),
+                        _ => None,
+                    },
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Move the resource value `e` of type `ty` into the memory at `dst`: build a literal there,
     /// let a call write its result there, or copy an owned binding there and mark it moved.
     fn move_into(&mut self, dst: &str, e: &Expr, ty: &Ty) -> R<()> {
@@ -3845,7 +4592,10 @@ impl Fx<'_> {
                 }
                 self.construct(dst, n, inits, line)
             }
-            ExprKind::Call(..) | ExprKind::Try(..) => {
+            ExprKind::Variant(Some(g), f, args) if STD_TYPES.contains(&g.as_str()) => {
+                self.std_new(dst, ty, g, f, args, line)
+            }
+            ExprKind::Call(..) | ExprKind::Try(..) | ExprKind::Method(..) => {
                 self.res_dest = Some(dst.to_string());
                 let r = self.expr(e, None);
                 self.res_dest = None;
@@ -3856,22 +4606,13 @@ impl Fx<'_> {
                 Ok(())
             }
             ExprKind::Variant(q, v, args) => self.construct_variant(dst, q, v, args, ty, line),
-            ExprKind::Method(..) if self.holder_ty(e).is_some() => {
-                self.res_dest = Some(dst.to_string());
-                let r = self.expr(e, None);
-                self.res_dest = None;
-                let (_, t) = r?;
-                if &t != ty {
-                    return Err(err(line, format!("expected {ty:?}, found {t:?}")));
-                }
-                Ok(())
-            }
             ExprKind::Deref(x) => {
                 let x = self.deref_target(x, line)?;
                 self.move_into(dst, x, ty)
             }
-            ExprKind::Field(..) if is_copy(ty) => {
-                let (p, t, _) = self.place(e)?;
+            // A plain-data value copied out of a field or an element (`v[i]`, RFC-0007 stage 1).
+            ExprKind::Field(..) | ExprKind::Index(..) if is_copy(ty) => {
+                let (p, t, _) = self.elem_place(e)?;
                 if &t != ty {
                     return Err(err(line, format!("expected {ty:?}, found {t:?}")));
                 }
@@ -3921,6 +4662,7 @@ impl Fx<'_> {
     fn try_operand_ty(&self, e: &Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::Call(f, _) => self.sigs.get(f).map(|s| s.ret.clone()),
+            ExprKind::Method(r, m, _) => self.method_ty(r, m),
             _ => self.field_type(e),
         }
     }
@@ -4009,7 +4751,7 @@ impl Fx<'_> {
         };
         // The operand: a call result in a temporary, or a name or field (consumed).
         let sp = match &inner.kind {
-            ExprKind::Call(..) => {
+            ExprKind::Call(..) | ExprKind::Method(..) => {
                 let tmp = self.slot(ty.clone(), line);
                 self.move_into(&tmp, inner, &ty)?;
                 tmp
@@ -4112,6 +4854,7 @@ impl Fx<'_> {
                 return Some(format!("this `{v}(…)`"));
             }
             ExprKind::Variant(Some(n), ..) => resource(n)?.ty,
+            ExprKind::Method(r, m, _) => self.method_ty(r, m)?,
             ExprKind::Try(x) => self.try_ty(x)?,
             _ => self.field_type(e)?,
         };
@@ -4350,7 +5093,7 @@ impl Fx<'_> {
                     _ => {
                         return Err(err(
                             line,
-                            "not_iterable: `for` iterates a range (`a..b`, `a..=b`) or a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name); use `while` for anything else",
+                            "not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a fixed collection of plain data (`&v`, `&mut v`, `&m` for `FixedVec`, `FixedMap`; a `Vec` or `Map` by position: `for i in 0..v.len()`); use `while` for anything else",
                         ));
                     }
                 };
@@ -4541,24 +5284,59 @@ impl Fx<'_> {
             }
             None => None,
         };
+        let scalar = |t: &Ty| -> R<()> {
+            if !matches!(t, Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) {
+                return Err(err(line, format!("`{op}=` cannot be used on {t:?}")));
+            }
+            Ok(())
+        };
+        // As for `=`: the right side first, then the place (syntax-v0 section 5), so a call on
+        // the right that grows the collection cannot leave the address dangling.
+        let rhs = match self.place_ty(target) {
+            Some(t) if holder.is_none() => {
+                scalar(&t)?;
+                let (v, _) = self.typed(value, &t)?;
+                // `#rhs` cannot be written in source either.
+                self.bind("#rhs", Binding::Value(v, t.clone()));
+                Some(Expr {
+                    kind: ExprKind::Var("#rhs".into()),
+                    line,
+                })
+            }
+            _ => {
+                self.assign_order(target, value)?;
+                None
+            }
+        };
+        self.in_storage = false;
         let (p, t, m) = self.elem_place(target)?;
+        // RFC-0007 section 11: the place was computed first, so the right side must not be able
+        // to change the collection storage it points into.
+        if std::mem::take(&mut self.in_storage) && rhs.is_none() && !self.pure(value) {
+            return Err(storage_order(value.line, "right side"));
+        }
         if !m {
             return Err(err(
                 line,
                 "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
             ));
         }
-        if !matches!(t, Ty::Int { .. } | Ty::Float { .. } | Ty::Bool) {
-            return Err(err(line, format!("`{op}=` cannot be used on {t:?}")));
-        }
+        scalar(&t)?;
         let cur = self.emit(Op::Load(p.clone()), line);
         // `#cur` cannot be written in source, so it names the loaded value safely.
         self.bind("#cur", Binding::Value(cur, t.clone()));
+        let lhs = Expr {
+            kind: ExprKind::Var("#cur".into()),
+            line,
+        };
         let (v, _) = self.typed(
-            &bin(Expr {
-                kind: ExprKind::Var("#cur".into()),
-                line,
-            }),
+            &match rhs {
+                Some(r) => Expr {
+                    kind: ExprKind::Bin(op, Box::new(lhs), Box::new(r)),
+                    line,
+                },
+                None => bin(lhs),
+            },
             &t,
         )?;
         self.emit_void(Op::Store(p, v), line);
@@ -4912,6 +5690,20 @@ impl Fx<'_> {
                         .get(f)
                         .map(|s| s.ret.clone())
                         .filter(|t| matches!(t, Ty::Struct(..))),
+                    ExprKind::Variant(Some(g), ..) if STD_TYPES.contains(&g.as_str()) => {
+                        Some(want.clone().ok_or_else(|| {
+                            err(
+                                *line,
+                                format!(
+                                    "write the type of `{name}`: `let {name}: {g}<…> = {g}::…`"
+                                ),
+                            )
+                        })?)
+                    }
+                    ExprKind::Method(r, m, _) => self
+                        .method_ty(r, m)
+                        .filter(|t| matches!(t, Ty::Struct(..)))
+                        .or_else(|| self.holder_ty(init)),
                     ExprKind::Variant(Some(e), ..) => Some(
                         resource(e)
                             .filter(|i| i.variants.is_some())
@@ -4934,12 +5726,16 @@ impl Fx<'_> {
                     ExprKind::Field(..) | ExprKind::Deref(..) => self
                         .field_type(init)
                         .filter(|t| matches!(t, Ty::Struct(..)) && view_field(t).is_none()),
+                    // A copy of a plain-data struct element (RFC-0007 stage 1: elements are read
+                    // by copy, never borrowed).
+                    ExprKind::Index(..) => self
+                        .place_ty(init)
+                        .filter(|t| matches!(t, Ty::Struct(..)) && is_copy(t)),
                     ExprKind::Try(x) => self.try_ty(x).filter(|t| matches!(t, Ty::Struct(..))),
                     ExprKind::Var(n) => match self.lookup(n) {
                         Some(Binding::Res { ty, .. }) if is_copy(&ty) => Some(ty),
                         _ => None,
                     },
-                    ExprKind::Method(..) => self.holder_ty(init),
                     _ => None,
                 };
                 if let Some(rt) = agg {
@@ -5075,31 +5871,74 @@ impl Fx<'_> {
                     }
                     None => None,
                 };
+                let not_assignable = |t: &Ty| -> R<()> {
+                    if holds_view(t) && variants_of(t).is_some() {
+                        return Err(err(
+                            *line,
+                            "v0 does not assign over a value holding a view; bind a new one with `let`",
+                        ));
+                    }
+                    if matches!(t, Ty::Struct(..)) && !is_copy(t) && class_of(t).is_none() {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "cannot assign over this {}: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead",
+                                ty_name(t)
+                            ),
+                        ));
+                    }
+                    Ok(())
+                };
+                // Evaluation order (syntax-v0 section 5, Rust's order): the right side first, then
+                // the place. A call on the right may grow the collection the place points into,
+                // so the place's address must be computed after it.
+                // Candidate C places inside a class object keep v0's order (place first): the
+                // object is held above and never moves, and the store lands in it.
+                let pre = match self.place_ty(place) {
+                    Some(t) if class_of(&t).is_none() && holder.is_none() => {
+                        not_assignable(&t)?;
+                        let v = if matches!(t, Ty::Struct(..)) {
+                            let tmp = self.slot(t.clone(), value.line);
+                            self.move_into(&tmp, value, &t)?;
+                            tmp
+                        } else {
+                            self.typed(value, &t)?.0
+                        };
+                        Some((v, t))
+                    }
+                    _ => {
+                        self.assign_order(place, value)?;
+                        None
+                    }
+                };
+                self.in_storage = false;
                 let (p, t, m) = self.elem_place(place)?;
+                // RFC-0007 section 11: as for `op=` above.
+                if std::mem::take(&mut self.in_storage) && pre.is_none() && !self.pure(value) {
+                    return Err(storage_order(value.line, "right side"));
+                }
                 if !m {
                     return Err(err(
                         *line,
                         "cannot assign here: an array declared with `let` (use `var`) or a shared `&` view",
                     ));
                 }
-                if holds_view(&t) && variants_of(&t).is_some() {
-                    return Err(err(
-                        *line,
-                        "v0 does not assign over a value holding a view; bind a new one with `let`",
-                    ));
-                }
-                if let Some(cname) = class_of(&t) {
+                not_assignable(&t)?;
+                if let Some((v, pt)) = pre {
+                    if pt != t {
+                        return Err(err(*line, format!("expected {pt:?}, found {t:?}")));
+                    }
+                    if matches!(t, Ty::Struct(..)) {
+                        let k = self.konst(u32t(), crate::interp::slots(&t) as i128, *line);
+                        self.emit_void(Op::CopyBytes(p, v, k), *line);
+                    } else {
+                        self.emit_void(Op::Store(p, v), *line);
+                    }
+                } else if let Some(cname) = class_of(&t) {
+                    // The new share is taken before the old one is released (`assign_class`).
                     self.assign_class(&p, &cname, value, *line)?;
-                } else if matches!(t, Ty::Struct(..)) && is_copy(&t) {
-                    self.copy_assign(&p, value, &t)?;
                 } else if matches!(t, Ty::Struct(..)) {
-                    return Err(err(
-                        *line,
-                        format!(
-                            "cannot assign over this {}: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead",
-                            ty_name(&t)
-                        ),
-                    ));
+                    self.copy_assign(&p, value, &t)?;
                 } else {
                     let (v, _) = self.typed(value, &t)?;
                     self.emit_void(Op::Store(p, v), *line);
@@ -5488,8 +6327,101 @@ fn untyped(e: &Expr) -> bool {
     }
 }
 
+/// A place reached from a name through fields and dereferences only: computing its address
+/// evaluates nothing and reads no collection buffer.
+fn plain_path(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field(b, _) | ExprKind::Deref(b) => plain_path(b),
+        _ => false,
+    }
+}
+
+/// RFC-0007 section 11 (stage 1): no reference or view into collection storage that may be
+/// freed, moved or dropped.
+fn storage_ref(line: usize) -> Diag {
+    err(
+        line,
+        "cannot borrow into a `Vec` or `Map` buffer, or an element of a collection whose elements are not plain data: stage 1 has no views into growable storage (RFC-0007 section 11); copy the value out (`v[i]`, `v.get(i)`, `m.get(&k)`, `m.entry_at(i)`) or move it out (`remove`, `pop`, `swap_remove`)",
+    )
+}
+
+/// RFC-0007 section 11 (stage 1): a view of a collection's own elements only when they live
+/// inline (a Fixed type) and are plain data; `m` is the method that asks (`as_slice`), or empty
+/// for `&v` / `&v[a..b]` / `for x in &v`.
+fn no_storage_view(c: &colls::Coll, m: &str, line: usize) -> R<()> {
+    let what = if m.is_empty() {
+        format!(
+            "{} cannot be viewed (`&v`, `&v[a..b]`, `for x in &v`)",
+            c.name
+        )
+    } else {
+        format!("{} has no `{m}`", c.name)
+    };
+    if c.heap() {
+        let fix = if c.is_map() {
+            "use `m.get(&k)` (a copy), or `for i in 0..m.len()` with `m.entry_at(i)`"
+        } else {
+            "use `v[i]` or `v.get(i)` (copies), or `for i in 0..v.len()`; pass a copy in a `FixedVec` or an array to code that takes `&[T]`"
+        };
+        return Err(err(
+            line,
+            format!(
+                "{what} in stage 1: views into growable storage wait for the stage 2 borrow check (RFC-0007 section 11); {fix}"
+            ),
+        ));
+    }
+    if !is_copy(&c.elem) {
+        return Err(err(
+            line,
+            format!(
+                "{what} in stage 1: its elements are not plain data, so a view could see one after it is moved out or dropped (RFC-0007 section 11); use `pop`, `remove`, `swap_remove` or `swap`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// RFC-0007 section 11: the place already points into collection storage, so what runs before
+/// it is used must change nothing.
+fn storage_order(line: usize, what: &str) -> Diag {
+    err(
+        line,
+        format!(
+            "this place lies in collection storage, so its {what} must be a simple expression (names, literals, arithmetic, element reads, `len()`, literals and variants of simple parts, `X::new()`); bind it with `let` first (RFC-0007 section 11)"
+        ),
+    )
+}
+
 /// A global's initializer: a literal, or for an array `[lit; N]` (nested for more dimensions).
 fn global_init(e: &Expr, t: &Ty) -> R<ir::Lit> {
+    if let Some(c) = colls::coll_of(t) {
+        // RFC-0007 4.5: a fixed collection starts empty at compile time (all slots zero).
+        if c.heap() {
+            return Err(err(
+                e.line,
+                format!(
+                    "{} cannot be a `global`: nothing allocates before `entry` (A6); use a Fixed type",
+                    c.name
+                ),
+            ));
+        }
+        let g = c.name.split('<').next().unwrap();
+        if !matches!(&e.kind, ExprKind::Variant(Some(x), f, a) if x == g && f == "new" && a.is_empty())
+        {
+            return Err(err(
+                e.line,
+                format!("a `global` {} starts empty: `= {g}::new()`", c.name),
+            ));
+        }
+        if !all_ints(t) {
+            return Err(err(
+                e.line,
+                format!("a `global` {} needs integer elements in v0", c.name),
+            ));
+        }
+        return Ok(ir::Lit::Int(0));
+    }
     match (t, &e.kind) {
         (Ty::Array(et, n), ExprKind::ArrayRepeat(x, k)) if k == n => global_init(x, et),
         (Ty::Array(..), _) => Err(err(
@@ -5497,6 +6429,15 @@ fn global_init(e: &Expr, t: &Ty) -> R<ir::Lit> {
             format!("an array global needs a `[literal; N]` initializer of type {t:?}"),
         )),
         _ => const_lit(e, t),
+    }
+}
+
+fn all_ints(t: &Ty) -> bool {
+    match t {
+        Ty::Int { .. } => true,
+        Ty::Array(e, _) => all_ints(e),
+        Ty::Struct(_, fs) => fs.iter().all(all_ints),
+        _ => false,
     }
 }
 
@@ -5641,6 +6582,11 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         if !seen.insert(name.clone()) {
             return Err(err(line, format!("`{name}` is defined more than once")));
         }
+        if STD_TYPES.contains(&name.as_str())
+            || matches!(name.as_str(), "AllocError" | "Entry" | "Heap")
+        {
+            return Err(err(line, format!("`{name}` is a std name (RFC-0007)")));
+        }
         if cand != Candidate::A && matches!(it, Item::Struct { .. } | Item::Enum { .. }) {
             return Err(err(
                 line,
@@ -5738,6 +6684,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             });
         }
     }
+    colls::reset();
     // A resource may hold other resources, so register them inner first; what never becomes
     // ready contains itself.
     let res_names: HashSet<&String> = items
@@ -6273,10 +7220,12 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ret_kind: sig.ret_kind,
             ref_roots: HashMap::new(),
             ref_mut: HashMap::new(),
+            chk_unknown: HashSet::new(),
             shadowed_refs: vec![Vec::new()],
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
             global_elem: false,
+            in_storage: false,
             entry_allocs: Vec::new(),
             must: HashMap::new(),
             used: HashSet::new(),
@@ -6479,6 +7428,9 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             blocks: fx.blocks,
             line: f.line,
         };
+        if f.attrs.is_no_heap() {
+            colls::check_r2(&func, &sig.ret)?;
+        }
         if f.attrs.entry && is_result(&sig.ret) {
             m.fns.push(entry_wrapper(&mut func, &sig.ret));
         }
@@ -6518,6 +7470,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             bytes: Some(bs),
         });
     }
+    colls::emit(&mut m);
     Ok(m)
 }
 
@@ -7193,6 +8146,7 @@ fn ty_names<'a>(t: &'a TyExpr, out: &mut Vec<&'a String>) {
             ty_names(a, out);
             ty_names(b, out);
         }
+        TyExpr::Std(_, args, _) => args.iter().for_each(|a| ty_names(a, out)),
         TyExpr::Unit => {}
     }
 }

@@ -89,9 +89,10 @@
 //! a 16-byte header (a liveness tag and the size); `heap.free` pushes the
 //! block on a free list. Allocation takes the first free block that is big
 //! enough, else bumps a pointer through 1 MiB chunks from `mmap`. A failed
-//! `mmap` traps (RFC-0007 F3), and so does `heap.free` of a pointer that is
-//! not live from `heap.alloc` (double free, interior or stack pointer); both
-//! first write a `trap: ...` line to stderr. `cap(no_heap)` is the checker's
+//! `mmap` traps (RFC-0007 F3), except under `heap.try_alloc_n`, which gets
+//! a null pointer back and gives `false`. `heap.free` of a pointer that is
+//! not live from `heap.alloc*` (double free, interior or stack pointer)
+//! traps too; both first write a `trap: ...` line to stderr. `cap(no_heap)` is the checker's
 //! job.
 //!
 //! **Not supported** (rejected with an error): `volatile.*`, `inttoptr`,
@@ -123,7 +124,7 @@ const R10: Reg = Reg::R10;
 
 /// Data segment: input count, pointer to argv[1], heap bump pointer, end of
 /// the bump chunk, free-list head, listening socket, epoll fd, shutdown flag,
-/// clock origin, signalfd, accept-retry flag, the two constant parts of a `net_emit` message,
+/// clock origin, signalfd, accept-retry flag, the `heap.try_alloc_n` flag, the two constant parts of a `net_emit` message,
 /// the trap messages, then the IR globals.
 const D_LEN: i32 = DATA_VADDR as i32;
 const D_ARGV: i32 = D_LEN + 8;
@@ -136,7 +137,10 @@ const D_SHUT: i32 = D_LEN + 56;
 const D_T0: i32 = D_LEN + 64;
 const D_SIGFD: i32 = D_LEN + 72;
 const D_PEND: i32 = D_LEN + 80;
-const D_PRE: i32 = D_LEN + 88;
+/// Nonzero while `heap.try_alloc_n` calls the allocator: a failed `mmap` returns 0 instead of
+/// trapping.
+const D_TRY: i32 = D_LEN + 88;
+const D_PRE: i32 = D_LEN + 96;
 const D_MID: i32 = D_PRE + EMIT_PRE.len() as i32;
 const D_OOM: i32 = D_MID + EMIT_MID.len() as i32;
 const D_BAD_FREE: i32 = D_OOM + OOM.len() as i32;
@@ -306,6 +310,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
             "net_emit" => (vec![i32t, u32t.clone(), u32t], Ty::Unit),
             "net_reject" | "net_close" => (vec![i32t], Ty::Unit),
             "clock_now_ms" => (vec![], u64t.clone()),
+            "rand_seed" => (vec![], u64t.clone()),
             "net_wait" => (vec![ready, u32t.clone(), u64t], u32t),
             "net_try_recv" => (vec![i32t.clone(), buf, u32t], i32t),
             "net_send" => (vec![i32t, buf, u32t.clone()], u32t),
@@ -329,7 +334,22 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         );
     }
     // Internal routines; their names cannot clash with an accepted extern.
-    let mut internal = vec!["heap.alloc", "heap.free", "heap.oom", "dec", "prepend"];
+    let mut internal = vec!["dec", "prepend"];
+    // A module with no heap.* instruction links no allocator (RFC-0007, E1).
+    let heap = m
+        .fns
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| {
+            matches!(
+                i.op,
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_)
+            )
+        });
+    if heap {
+        internal.extend(["heap.alloc", "heap.free", "heap.oom"]);
+    }
     if cg.rt.keys().any(|n| n.starts_with("net_")) {
         internal.push("net.init");
     }
@@ -760,12 +780,29 @@ impl<'m> Cg<'m> {
             epilogue(self)?;
         }
         self.helpers()?;
-        self.heap()?;
+        if self.rt.contains_key("heap.alloc") {
+            self.heap()?;
+        }
         if self.rt.contains_key("net.init") {
             self.net()?;
         }
         if self.rt.contains_key("clock.raw") {
             self.clock()?;
+        }
+        if let Some(&l) = self.rt.get("rand_seed") {
+            // getrandom(buf, 8, 0): the `Map` hash seed (RFC-0007 4.2). Clobbers RCX, RDX, RSI,
+            // RDI, R11. A failed call keeps the buffer's zero; the seed is then fixed, not unsafe.
+            self.bind(l)?;
+            self.alu_imm(AluOp::Sub, RSP, 16)?;
+            self.imm(RAX, 0)?;
+            self.st(Mem::at(RSP, 0), RAX)?;
+            self.mov(RDI, RSP)?;
+            self.imm(RSI, 8)?;
+            self.imm(RDX, 0)?;
+            self.sys(318)?;
+            self.ld(RAX, Mem::at(RSP, 0))?;
+            self.alu_imm(AluOp::Add, RSP, 16)?;
+            self.e(Inst::Ret)?;
         }
         Ok(())
     }
@@ -855,7 +892,8 @@ impl<'m> Cg<'m> {
     // chunk is dropped when a block does not fit; size classes if heap-heavy
     // programs waste too much.
     fn heap(&mut self) -> R<()> {
-        let (top, take, bump, refill, big, bad) = (
+        let (top, take, bump, refill, big, bad, failed) = (
+            self.a.label(),
             self.a.label(),
             self.a.label(),
             self.a.label(),
@@ -935,13 +973,24 @@ impl<'m> Cg<'m> {
         self.sys(9)?;
         self.e(Inst::Pop(RSI))?;
         self.e(Inst::Pop(RDI))?;
-        // -4095..-1 is an error: allocation failure traps (RFC-0007 F3).
+        // -4095..-1 is an error: allocation failure traps (RFC-0007 F3), or gives a null
+        // pointer back to `heap.try_alloc_n`.
         self.alu_imm(AluOp::Cmp, RAX, -4096)?;
-        self.jcc(Cc::A, self.rt["heap.oom"])?;
+        self.jcc(Cc::A, failed)?;
         self.st(abs(D_CUR), RAX)?;
         self.alu(AluOp::Add, RAX, RSI)?;
         self.st(abs(D_END), RAX)?;
         self.jmp(bump)?;
+        self.bind(failed)?;
+        self.e(Inst::AluImm {
+            op: AluOp::Cmp,
+            w: B64,
+            dst: Rm::Mem(abs(D_TRY)),
+            imm: 0,
+        })?;
+        self.jcc(Cc::E, self.rt["heap.oom"])?;
+        self.imm(RAX, 0)?;
+        self.e(Inst::Ret)?;
         self.bind(self.rt["heap.oom"])?;
         self.trap_with(D_OOM, OOM.len())?;
 
@@ -1821,6 +1870,19 @@ impl<'m> Cg<'m> {
                 pointee: Box::new(t.clone()),
                 space: onuri_interp::ir::Space::Private,
             },
+            Op::HeapTryAllocN(_, n, d) => {
+                int(get(n)?)?;
+                pointee(get(d)?)?;
+                Ty::Bool
+            }
+            Op::HeapAllocN(t, n) => {
+                int(get(n)?)?;
+                Ty::Ptr {
+                    volatile: false,
+                    pointee: Box::new(t.clone()),
+                    space: onuri_interp::ir::Space::Private,
+                }
+            }
             Op::HeapFree(p) => {
                 pointee(get(p)?)?;
                 Ty::Unit
@@ -2168,6 +2230,71 @@ impl<'m> Cg<'m> {
                     }
                     _ => self.jmp(self.rt["heap.oom"])?,
                 }
+            }
+            Op::HeapAllocN(t, n) => {
+                // n * size, rounded up to 8 and at least 8; a size past 2^46 fails like a
+                // failed mmap (RFC-0007 F3).
+                let sz = size(t).max(1);
+                let ok = self.a.label();
+                self.ld(RDI, fr.at(n)?)?;
+                self.imm(RCX, ((1u64 << 46) / sz) as i64)?;
+                self.alu(AluOp::Cmp, RDI, RCX)?;
+                self.jcc(Cc::A, self.rt["heap.oom"])?;
+                if sz != 1 {
+                    self.imm(RCX, sz as i64)?;
+                    self.e(Inst::Imul {
+                        w: B64,
+                        dst: RDI,
+                        src: Rm::Reg(RCX),
+                    })?;
+                }
+                self.alu_imm(AluOp::Add, RDI, 7)?;
+                self.alu_imm(AluOp::And, RDI, -8)?;
+                self.alu_imm(AluOp::Cmp, RDI, 8)?;
+                self.jcc(Cc::Ae, ok)?;
+                self.imm(RDI, 8)?;
+                self.bind(ok)?;
+                self.call(self.rt["heap.alloc"])?;
+            }
+            Op::HeapTryAllocN(t, n, d) => {
+                // As `heap.alloc_n`, but a size past 2^46 or a failed mmap gives `false`.
+                let sz = size(t).max(1);
+                let (ok, fail, done) = (self.a.label(), self.a.label(), self.a.label());
+                self.ld(RDI, fr.at(n)?)?;
+                self.imm(RCX, ((1u64 << 46) / sz) as i64)?;
+                self.alu(AluOp::Cmp, RDI, RCX)?;
+                self.jcc(Cc::A, fail)?;
+                if sz != 1 {
+                    self.imm(RCX, sz as i64)?;
+                    self.e(Inst::Imul {
+                        w: B64,
+                        dst: RDI,
+                        src: Rm::Reg(RCX),
+                    })?;
+                }
+                self.alu_imm(AluOp::Add, RDI, 7)?;
+                self.alu_imm(AluOp::And, RDI, -8)?;
+                self.alu_imm(AluOp::Cmp, RDI, 8)?;
+                self.jcc(Cc::Ae, ok)?;
+                self.imm(RDI, 8)?;
+                self.bind(ok)?;
+                let flag = |v| Inst::MovImm {
+                    w: B64,
+                    dst: Rm::Mem(abs(D_TRY)),
+                    imm: v,
+                };
+                self.e(flag(1))?;
+                self.call(self.rt["heap.alloc"])?;
+                self.e(flag(0))?;
+                self.test(RAX)?;
+                self.jcc(Cc::E, fail)?;
+                self.ld(RCX, fr.at(d)?)?;
+                self.st(Mem::at(RCX, 0), RAX)?;
+                self.imm(RAX, 1)?;
+                self.jmp(done)?;
+                self.bind(fail)?;
+                self.imm(RAX, 0)?;
+                self.bind(done)?;
             }
             Op::HeapFree(p) => {
                 self.ld(RAX, fr.at(p)?)?;
