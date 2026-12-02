@@ -1,0 +1,8 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "User-mode AArch64 Linux subset simulator: the local runner for the Android backend"
+name = "a64-sim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
