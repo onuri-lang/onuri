@@ -734,6 +734,100 @@ fn a_joined_reference_borrows_a_reference_parameter() {
     .unwrap_or_else(|d| panic!("{}", d.to_json()));
 }
 
+/// Globals of #100's `data/global_loans/` programs, and calls that change them or not.
+const GL: &str = "extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var S: FixedString<8> = FixedString::new();
+fn bump() { critical { G.clear(); let _ = G.push(9); } }
+fn bumpr() -> u32 { critical { G.clear(); let _ = G.push(9); } return 3; }
+fn setr() -> u32 { critical { S.clear(); let _ = S.push_str(\"\\u{e9}\"); } return 3; }
+fn reset() { critical { S.clear(); let _ = S.push_str(\"\\u{e9}\"); } }
+fn bumpb() -> u32 { let x = { critical { G.clear(); } 3u32 }; return x; }
+fn quiet() -> u32 { return 1; }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn sum2(s: &[u32], n: u32) -> u32 { return sum(s) + n; }
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); let _ = S.push_str(\"abcd\"); } }
+fn which(k: u32) -> Option<u32> { if k == 0 { return Some(0); } return None; }
+";
+
+/// `#[entry]` with a local `FixedVec` `L` and `FixedString` `F`, `k == 0`, and `body` inside
+/// `critical`.
+fn gl_main(body: &str) -> String {
+    format!(
+        "{GL}#[entry] fn main() {{ fill(); var L: FixedVec<u32, 4> = FixedVec::new(); let _ = L.push(5);
+  var F: FixedString<8> = FixedString::new(); let _ = F.push_str(\"xy\"); let k = 0u32;
+  critical {{ {body} }} }}"
+    )
+}
+
+#[test]
+fn joined_views_of_a_mutable_global_follow_the_global_loan_rules() {
+    // #100's rules (loan roots, same-expression loans, loans to callees) see through a join.
+    for (name, body) in [
+        (
+            "index base, clearing index",
+            "output((if k == 0 { G.as_slice() } else { L.as_slice() })[bumpr()]);",
+        ),
+        (
+            "block index base, clearing index",
+            "output({ G.as_slice() }[bumpr()]);",
+        ),
+        (
+            "let of a join held across a clearing call",
+            "let v = if k == 0 { G.as_slice() } else { L.as_slice() }; bump(); output(v[3]);",
+        ),
+        (
+            "let of a join held across a call that clears in a block value",
+            "let v = if k == 0 { G.as_slice() } else { L.as_slice() }; let n = bumpb(); output(v[n]);",
+        ),
+        (
+            "joined FixedString view held across a clearing call",
+            "let v = if k == 0 { S.as_str() } else { F.as_str() }; reset(); output(v.as_bytes()[3] as u32);",
+        ),
+        (
+            "joined FixedString view as a receiver, clearing index",
+            "output((match which(k) { Some(_) => S.as_str(), None => F.as_str() }).as_bytes()[setr()] as u32);",
+        ),
+        (
+            "joined view argument, clearing later argument",
+            "output(sum2(if k == 0 { G.as_slice() } else { L.as_slice() }, bumpr()));",
+        ),
+    ] {
+        let src = gl_main(body);
+        let d = reject(&src);
+        assert!(
+            (d.msg.contains("`G`") || d.msg.contains("`S`"))
+                && (d.msg.contains("global var` viewed here")
+                    || d.msg.contains("is changed while `v` borrows it")
+                    || d.msg.contains("lent to an earlier argument")),
+            "{name}: {}",
+            d.to_json()
+        );
+    }
+    // The read-only variants are accepted.
+    for (name, body) in [
+        (
+            "index base",
+            "output((if k == 0 { G.as_slice() } else { L.as_slice() })[quiet()]);",
+        ),
+        (
+            "let of a join",
+            "let v = if k == 0 { G.as_slice() } else { L.as_slice() }; let n = quiet(); output(v[n] + sum(v));",
+        ),
+        (
+            "joined FixedString view",
+            "let v = if k == 0 { S.as_str() } else { F.as_str() }; output(v.byte_len() + quiet());",
+        ),
+        (
+            "joined view argument",
+            "output(sum2(if k == 0 { G.as_slice() } else { L.as_slice() }, quiet()));",
+        ),
+    ] {
+        let m = compile(&gl_main(body)).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        check(&m).unwrap_or_else(|ds| panic!("{name}: {}", ds[0].to_json()));
+    }
+}
+
 #[test]
 fn a_discarded_arm_or_tail_value_is_an_error() {
     // RFC-0012 10.8 item 4: in statement position an arm or a block tail must be `()`.
@@ -758,6 +852,15 @@ fn a_discarded_arm_or_tail_value_is_an_error() {
     let d = reject(&format!(
         "{pre} pub fn h() {{ f() }} #[entry] fn main() -> u32 {{ h(); return 1; }}"
     ));
+    assert!(d.to_json().contains("discarded_value"), "{}", d.to_json());
+    // An awaited scalar as the tail of an `async fn` that returns nothing (review of #105, s06).
+    let d = reject(
+        "global var out: u32 = 0;
+global var tk: u32 = 0;
+pub fn one(w: Waker) -> Option<u32> { tk = tk + 1; if tk % 2 == 1 { return None; } return Some(tk); }
+#[tasks(1)] async fn t(k: u32) { out = 1; await one() }
+#[entry] fn main() -> u32 { t::start(0, 1u32); var d = false; while !d { d = t::poll(0, Waker { slot: 0, gen: 1 }); } return out; }",
+    );
     assert!(d.to_json().contains("discarded_value"), "{}", d.to_json());
     // The fixes, unit arms and diverging arms are accepted.
     assert_eq!(

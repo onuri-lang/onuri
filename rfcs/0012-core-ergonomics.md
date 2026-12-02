@@ -544,6 +544,8 @@ The adversarial review of #105 (fix attempt 1) found two holes, both closed in t
 - **A part built in place by a join was not owned by the statement.** `take2(if k == 0 { open(1) } else { open(2) }, if k == 1 { return; } else { 5 })` (and the same with `?`, `break`, a struct field or a returned struct) leaked the `Conn`. A movable value that an `if`/`match`/block builds in an argument, field or return slot now counts as moved into the statement, so M1 rejects the later early exit.
 - **A joined reference did not borrow a reference parameter.** `let m = if k == 0 { p } else { &mut y };` with `p: &mut P` borrowed only `y`, which gave two live `&mut` and, through `FixedString::as_str`, a view of bytes changed under it. A branch that is a reference name (a reference parameter included) or a part of one now makes the joined binding borrow it.
 
+The second pass found no breaking program. On the rebase over #100 (global loans), joins follow #100's rules: its loan roots go into every branch of an `if`/`match`/block, so a joined view of a `global var` is checked as the view itself would be. That covers an index, range or receiver base followed by a call that changes the global, a `let` held across such a call, and an argument followed by one. A call is found to change a global even when it does so inside a `{ … }` branch value. An awaited scalar as the tail of a function that returns nothing is a `discarded_value` too.
+
 ## 11. Implementation plan
 
 Each step is one PR with tests. Order follows value and dependency.

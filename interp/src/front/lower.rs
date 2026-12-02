@@ -428,11 +428,38 @@ fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
                 each_expr(st, f);
                 ex(x, f);
             }
+            // RFC-0012 4.3: every branch of a joined value.
+            ExprKind::Block(st, tail) => {
+                each_expr(st, f);
+                if let Some(t) = tail {
+                    ex(t, f);
+                }
+            }
+            ExprKind::If(c, t, els) => {
+                ex(c, f);
+                ex(t, f);
+                if let Some(x) = els {
+                    ex(x, f);
+                }
+            }
+            ExprKind::Match(x, arms) => {
+                ex(x, f);
+                arms.iter().for_each(|(_, b)| ex(b, f));
+            }
+            ExprKind::Return(v) => {
+                if let Some(v) = v {
+                    ex(v, f);
+                }
+            }
+            ExprKind::Break(_) | ExprKind::Continue(_) => {}
         }
     }
     for s in stmts {
         match s {
-            Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e), _) => ex(e, f),
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Tail(e)
+            | Stmt::Return(Some(e), _) => ex(e, f),
             Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
                 ex(target, f);
                 ex(value, f);
@@ -609,11 +636,24 @@ fn global_touches(
                 }
                 _ => {}
             });
-            each_stmt(&f.body, &mut |s| {
-                if let Stmt::Let { ty: Some(t), .. } = s {
-                    may |= mentions(t, &names);
+            let mut lets = |st: &[Stmt]| {
+                each_stmt(st, &mut |s| {
+                    if let Stmt::Let { ty: Some(t), .. } = s {
+                        may |= mentions(t, &names);
+                    }
+                })
+            };
+            lets(&f.body);
+            // Statements of `{ … }` branch values (RFC-0012 4.3) are not reached by `each_stmt`.
+            let mut inner = Vec::new();
+            each_expr(&f.body, &mut |e| {
+                if let ExprKind::Block(st, _) = &e.kind {
+                    inner.push(st);
                 }
             });
+            for st in inner {
+                lets(st);
+            }
             if may {
                 drops.entry(f.name.clone()).or_default().insert(d.clone());
             }
@@ -676,7 +716,7 @@ fn global_touches(
             {
                 write(x, &mut w)
             }
-            ExprKind::UnsafeBlock(st, _) => targets(st, &mut w),
+            ExprKind::UnsafeBlock(st, _) | ExprKind::Block(st, _) => targets(st, &mut w),
             ExprKind::Call(n, _) => {
                 if known.contains_key(n.as_str()) {
                     c.insert(n.clone());
@@ -2239,7 +2279,7 @@ impl Fx<'_> {
                             }
                             vals.push(v);
                             if ps.by_ref {
-                                places.extend(self.arg_root(inner).map(|r| (r.to_string(), false)));
+                                places.extend(self.arg_roots(inner).map(|r| (r, false)));
                             }
                         }
                         PTy::Val(t) | PTy::Arr(t) => {
@@ -2254,7 +2294,7 @@ impl Fx<'_> {
                                 ));
                             }
                             vals.push(p);
-                            places.extend(self.arg_root(inner).map(|r| (r.to_string(), inout)));
+                            places.extend(self.arg_roots(inner).map(|r| (r, inout)));
                         }
                         PTy::Slice(et, k) => {
                             let (p, t, len, m, vk) = self.view(inner)?;
@@ -2275,7 +2315,7 @@ impl Fx<'_> {
                             }
                             vals.push(p);
                             vals.push(len);
-                            places.extend(self.arg_root(inner).map(|r| (r.to_string(), inout)));
+                            places.extend(self.arg_roots(inner).map(|r| (r, inout)));
                         }
                     }
                 }
@@ -3612,6 +3652,7 @@ impl Fx<'_> {
             match s {
                 Stmt::Let { init: e, .. }
                 | Stmt::Expr(e)
+                | Stmt::Tail(e)
                 | Stmt::Return(Some(e), _)
                 | Stmt::If { cond: e, .. }
                 | Stmt::While { cond: e, .. }
@@ -4309,7 +4350,40 @@ impl Fx<'_> {
             ExprKind::StructLit(_, fs) => fs.iter().try_for_each(|(_, x)| self.expr_loans(x)),
             // Its statements are checked as a block of their own.
             ExprKind::UnsafeBlock(_, x) => self.expr_loans(x),
+            // RFC-0012 4.3: the condition, the scrutinee and each branch's value; a branch's
+            // statements are checked as a block of their own when the branch is lowered.
+            ExprKind::If(c, t, els) => {
+                self.expr_loans(c)?;
+                self.expr_loans(t)?;
+                els.as_deref().map_or(Ok(()), |x| self.expr_loans(x))
+            }
+            ExprKind::Match(x, arms) => {
+                self.expr_loans(x)?;
+                arms.iter().try_for_each(|(_, b)| self.expr_loans(b))
+            }
+            ExprKind::Block(_, tail) => tail.as_deref().map_or(Ok(()), |t| self.expr_loans(t)),
+            ExprKind::Return(v) => v.as_deref().map_or(Ok(()), |v| self.expr_loans(v)),
+            ExprKind::Break(_) | ExprKind::Continue(_) => Ok(()),
         }
+    }
+
+    /// The places an argument lends: `arg_root`, or for a joined `if`/`match`/block every
+    /// variable any branch reaches into (`loan_roots`), so the argument checks see them all.
+    fn arg_roots(&self, e: &Expr) -> impl Iterator<Item = String> {
+        let mut out: Vec<String> = Vec::new();
+        if matches!(
+            e.kind,
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+        ) {
+            let mut rs = Vec::new();
+            self.loan_roots(e, &mut rs);
+            out.extend(rs.into_iter().map(str::to_string));
+            out.sort();
+            out.dedup();
+        } else {
+            out.extend(self.arg_root(e).map(str::to_string));
+        }
+        out.into_iter()
     }
 
     /// The variables a place, view or reference expression may reach into: like `arg_root`,
@@ -4334,6 +4408,14 @@ impl Fx<'_> {
                 self.loan_roots(r, out)
             }
             ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.loan_roots(x, out),
+            // RFC-0012 4.3: a joined view or reference reaches into whatever any branch does.
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let mut vs = Vec::new();
+                branch_values(e, false, &mut vs);
+                for (v, _) in vs {
+                    self.loan_roots(v, out);
+                }
+            }
             ExprKind::Call(f, args) => {
                 let Some(sig) = self.sigs.get(f) else { return };
                 if sig.ret_ref.is_some() || sig.ret_view || sig.ret_holds {
@@ -7693,10 +7775,10 @@ impl Fx<'_> {
             // position gives nothing, so its value must be `()`; a dropped value is a mistake.
             Stmt::Tail(e) => {
                 let (_, t) = match &e.kind {
-                    // An awaited tail is lowered as `x.await;` is (its IR type is not checked).
+                    // An awaited tail gives the leaf future's payload.
                     ExprKind::Await(call) => {
-                        self.lower_await(call, e.line)?;
-                        (None, Ty::Unit)
+                        let (v, t) = self.lower_await(call, e.line)?;
+                        (Some(v), t)
                     }
                     _ => self.expr(e, None)?,
                 };
@@ -7704,7 +7786,7 @@ impl Fx<'_> {
                     return Err(err(
                         e.line,
                         format!(
-                            "this branch gives a `{}`, but the `if`/`match`/block around it is a statement, so the value would be dropped",
+                            "this gives a `{}`, but it ends a block whose value is not used (an `if`/`match`/block used as a statement, or a function that returns nothing), so the value would be dropped",
                             ty_name(&t)
                         ),
                     )
@@ -9306,7 +9388,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             });
             let mut inner = Vec::new();
             each_expr(stmts, &mut |e| {
-                if let ExprKind::UnsafeBlock(st, _) = &e.kind {
+                if let ExprKind::UnsafeBlock(st, _) | ExprKind::Block(st, _) = &e.kind {
                     inner.push(st);
                 }
             });
