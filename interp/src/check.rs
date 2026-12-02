@@ -567,6 +567,284 @@ fn verify_err(f: &Func, line: usize, msg: impl Into<String>) -> Diag {
     Diag::new("verify", line, msg).with("fn", f.name.clone())
 }
 
+/// What the verifier knows of a pointer's address: it is `r` modulo `m` (`m` in 1, 2, 4, 8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Align {
+    r: u64,
+    m: u64,
+}
+
+impl Align {
+    /// Nothing known.
+    const ANY: Align = Align { r: 0, m: 1 };
+    /// A root object: globals, `stack.alloc` regions and heap blocks are 8-byte aligned.
+    const ROOT: Align = Align { r: 0, m: 8 };
+
+    fn add(self, c: u64) -> Align {
+        Align {
+            r: (self.r + c % self.m) % self.m,
+            m: self.m,
+        }
+    }
+
+    /// Plus an unknown multiple of `e`.
+    fn add_multiple(self, e: u64) -> Align {
+        let m = if e == 0 {
+            self.m
+        } else {
+            (1u64 << e.trailing_zeros().min(3)).min(self.m)
+        };
+        Align { r: self.r % m, m }
+    }
+
+    /// Whether an access of `n` bytes here is naturally aligned.
+    fn fits(self, n: u64) -> bool {
+        n <= 1 || (self.m.is_multiple_of(n) && self.r.is_multiple_of(n))
+    }
+}
+
+/// Alignment and, if it derives from one, the parameter of each pointer value of `f`.
+/// `req[(f, k)]` is the alignment assumed for pointer parameter `k`.
+fn pointer_facts<'f>(
+    f: &'f Func,
+    ty: &HashMap<&str, Ty>,
+    req: &HashMap<(String, usize), u64>,
+) -> HashMap<&'f str, (Align, Option<usize>)> {
+    let konst: HashMap<&str, i128> = insts(f)
+        .filter_map(|i| match (&i.dest, &i.op) {
+            (Some(d), Op::Const(_, Lit::Int(v))) => Some((d.as_str(), *v)),
+            _ => None,
+        })
+        .collect();
+    let pointee = |p: &str| match ty.get(p) {
+        Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+        _ => None,
+    };
+    let mut al: HashMap<&str, (Align, Option<usize>)> = HashMap::new();
+    for (k, (p, t)) in f.params.iter().enumerate() {
+        if matches!(t, Ty::Ptr { .. }) {
+            let m = req.get(&(f.name.clone(), k)).copied().unwrap_or(1);
+            al.insert(p.as_str(), (Align { r: 0, m }, Some(k)));
+        }
+    }
+    // Definitions may follow their uses in block order: repeat until nothing changes.
+    loop {
+        let mut progress = false;
+        for i in insts(f) {
+            let Some(d) = i.dest.as_deref() else { continue };
+            let a = match &i.op {
+                Op::GlobalAddr(_)
+                | Op::StackAlloc(_)
+                | Op::HeapAlloc(_)
+                | Op::HeapAllocN(..)
+                | Op::GpuSharedAlloc(_)
+                // `inttoptr` is unchecked (MMIO): its address is the program's claim.
+                | Op::IntToPtr(..) => Some((Align::ROOT, None)),
+                Op::FieldAddr(p, k) => match (al.get(p.as_str()), pointee(p)) {
+                    (Some(&(a, root)), Some(Ty::Struct(_, fs))) => fs
+                        .iter()
+                        .take(*k as usize)
+                        .map(Ty::size)
+                        .sum::<Option<u64>>()
+                        .map(|o| (a.add(o), root)),
+                    _ => None,
+                },
+                Op::ElemAddr(p, x) => match (al.get(p.as_str()), pointee(p)) {
+                    (Some(&(a, root)), Some(t)) => {
+                        let e = match t {
+                            Ty::Array(e, _) => e.size(),
+                            t => t.size(),
+                        };
+                        e.map(|e| match konst.get(x.as_str()) {
+                            Some(&c) => (a.add((c as u64).wrapping_mul(e) % 8), root),
+                            None => (a.add_multiple(e), root),
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(a) = a
+                && al.get(d) != Some(&a)
+            {
+                al.insert(d, a);
+                progress = true;
+            }
+        }
+        if !progress {
+            return al;
+        }
+    }
+}
+
+/// The pointer and access size of an atomic instruction.
+fn atomic_access<'i>(op: &'i Op, ty: &HashMap<&str, Ty>) -> Option<(&'static str, &'i str, u64)> {
+    let (name, p) = match op {
+        Op::AtomicLoad(p) => ("atomic.load", p),
+        Op::AtomicStore(p, _) => ("atomic.store", p),
+        Op::AtomicAdd { ptr, .. } => ("atomic.rmw", ptr),
+        _ => return None,
+    };
+    match ty.get(p.as_str()) {
+        Some(Ty::Ptr { pointee, .. }) => Some((name, p, pointee.size()?)),
+        _ => None,
+    }
+}
+
+/// Atomic accesses must be naturally aligned (AArch64 faults otherwise, and a locked x86
+/// access across a cache line is not guaranteed atomic everywhere). The layout is packed
+/// (spec/ir-v0.md section 3), so the verifier tracks each pointer's alignment within its
+/// function from its root:
+/// - a `global.addr`, `stack.alloc`, `heap.alloc*` or `gpu.shared_alloc` result is 8-byte
+///   aligned (every backend places them so), and so is an `inttoptr` result (unchecked:
+///   the address is the program's claim);
+/// - a pointer parameter is assumed aligned to the largest atomic access the function makes
+///   through it, directly or by passing it on to such a parameter; every `call` must then
+///   pass an argument provably aligned that much;
+/// - `field.addr` adds the field's packed offset and `elem.addr` the index times the element
+///   size.
+///
+/// An atomic access of more than one byte through a pointer not provably aligned this way
+/// (one from a load, a call result or a block parameter, or a misaligned field) is an error.
+fn atomic_alignment(m: &Module, errs: &mut Vec<Diag>) {
+    let types: Vec<HashMap<&str, Ty>> = m.fns.iter().map(|f| value_types(m, f)).collect();
+    // The requirement of each pointer parameter, grown to a fixed point (at most 8).
+    let mut req: HashMap<(String, usize), u64> = HashMap::new();
+    loop {
+        let mut grown = false;
+        for (f, ty) in m.fns.iter().zip(&types) {
+            let facts = pointer_facts(f, ty, &req);
+            let mut need = |root: Option<usize>, n: u64, req: &mut HashMap<_, u64>| {
+                if let Some(k) = root
+                    && n > 1
+                {
+                    let e = req.entry((f.name.clone(), k)).or_insert(1);
+                    if *e < n {
+                        *e = n;
+                        grown = true;
+                    }
+                }
+            };
+            for i in insts(f) {
+                if let Some((_, p, n)) = atomic_access(&i.op, ty) {
+                    let root = facts.get(p).and_then(|x| x.1);
+                    need(root, n.min(8), &mut req);
+                }
+                if let Op::Call(c, args) = &i.op {
+                    for (k, a) in args.iter().enumerate() {
+                        let n = req.get(&(c.clone(), k)).copied().unwrap_or(1);
+                        let root = facts.get(a.as_str()).and_then(|x| x.1);
+                        need(root, n, &mut req);
+                    }
+                }
+            }
+        }
+        if !grown {
+            break;
+        }
+    }
+    for (f, ty) in m.fns.iter().zip(&types) {
+        let facts = pointer_facts(f, ty, &req);
+        let align = |p: &str| facts.get(p).map_or(Align::ANY, |x| x.0);
+        for i in insts(f) {
+            if let Some((name, p, n)) = atomic_access(&i.op, ty)
+                && !align(p).fits(n)
+            {
+                errs.push(verify_err(
+                    f,
+                    i.line,
+                    format!(
+                        "{name} through {p}: the address is not provably {n}-byte aligned (an atomic needs a naturally aligned address: from global.addr, stack.alloc or heap.alloc in the same function, or a pointer parameter, through aligned field and element offsets)",
+                    ),
+                ));
+            }
+            if let Op::Call(c, args) = &i.op {
+                for (k, a) in args.iter().enumerate() {
+                    let n = req.get(&(c.clone(), k)).copied().unwrap_or(1);
+                    if !align(a).fits(n) {
+                        errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!(
+                                "call {c}: argument {k} ({a}) is not provably {n}-byte aligned, and {c} makes {n}-byte atomic accesses through it"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Types equal up to pointer address spaces: CPU memory is flat, so the frontend passes a
+/// `global` pointer where a `private` one is expected (the `gpu` capability checks spaces).
+fn same_but_space(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (
+            Ty::Ptr {
+                volatile: v1,
+                pointee: p1,
+                ..
+            },
+            Ty::Ptr {
+                volatile: v2,
+                pointee: p2,
+                ..
+            },
+        ) => v1 == v2 && same_but_space(p1, p2),
+        (Ty::Array(x, n), Ty::Array(y, k)) => n == k && same_but_space(x, y),
+        (Ty::Struct(n1, f1), Ty::Struct(n2, f2)) => {
+            n1 == n2 && f1.len() == f2.len() && f1.iter().zip(f2).all(|(x, y)| same_but_space(x, y))
+        }
+        _ => a == b,
+    }
+}
+
+/// Every `call` and `call_extern` passes as many arguments as the callee takes, each of the
+/// parameter's type (pointer address spaces aside).
+fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+    for i in insts(f) {
+        let (c, args, params): (&str, &Vec<String>, Vec<&Ty>) = match &i.op {
+            Op::Call(c, a) => match m.func(c) {
+                Some(g) => (c, a, g.params.iter().map(|(_, t)| t).collect()),
+                None => continue,
+            },
+            Op::CallExtern(c, a) => match m.ext(c) {
+                Some(e) => (c, a, e.params.iter().collect()),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if args.len() != params.len() {
+            errs.push(verify_err(
+                f,
+                i.line,
+                format!(
+                    "call {c}: takes {} argument(s), got {}",
+                    params.len(),
+                    args.len()
+                ),
+            ));
+            continue;
+        }
+        for (k, (a, p)) in args.iter().zip(params).enumerate() {
+            if let Some(t) = ty.get(a.as_str())
+                && !same_but_space(t, p)
+            {
+                errs.push(verify_err(
+                    f,
+                    i.line,
+                    format!(
+                        "call {c}: argument {k} ({a}) is {}, the parameter is {}",
+                        fmt_ty(t),
+                        fmt_ty(p)
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 /// Verifier rules (spec/ir-v0.md section 8) that keep the interpreter and the backends in step.
 /// Run by `check`, `Machine::new` and the backends before anything executes.
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
@@ -614,6 +892,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         rodata_stores(m, f, &mut errs);
         verify_ssa(f, &mut errs);
         let ty = value_types(m, f);
+        call_types(m, f, &ty, &mut errs);
         let mut names: Vec<&&str> = ty.keys().collect();
         names.sort();
         for v in names {
@@ -787,6 +1066,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
             }
         }
     }
+    atomic_alignment(m, &mut errs);
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 

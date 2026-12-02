@@ -363,3 +363,63 @@ fn duplicate_block_labels() {
     let dup = "onuri.ir 0\nextern fn @output(u32) -> unit\nfn @f(%p: u32) -> u32 {\n^entry:\n    %z = const u32 0\n    %c = eq %p, %z\n    cond_br %c, ^a, ^b\n^a:\n    %x = const u32 1\n    br ^j\n^b:\n    br ^j\n^j:\n    ret %x\n^j:\n    ret %p\n}\nentry\nfn @main() -> unit {\n^entry:\n    %x = const u32 1\n    %r = call @f(%x)\n    call_extern @output(%r)\n    ret\n}\n";
     rejects(dup, "block `^j` is defined more than once");
 }
+
+/// `call` and `call_extern` arguments have the callee's parameter types and count (pointer
+/// address spaces aside).
+#[test]
+fn call_arguments_match_the_signature() {
+    let with_f = |body: &str| {
+        format!(
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nfn @f(%x: u64, %p: ptr<u32, private>) -> unit {{\n^entry:\n    ret\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    %s = stack.alloc u32\n{body}\n    ret\n}}\n"
+        )
+    };
+    rejects(
+        &with_f("    %b = const bool true\n    call @f(%b, %s)"),
+        "argument 0 (%b) is bool, the parameter is u64",
+    );
+    rejects(
+        &with_f("    %x = const u64 1\n    call @f(%x)"),
+        "takes 2 argument(s), got 1",
+    );
+    rejects(
+        &with_f("    %x = const u64 1\n    call_extern @output(%x)"),
+        "argument 0 (%x) is u64, the parameter is u32",
+    );
+    accepts(&with_f("    %x = const u64 1\n    call @f(%x, %s)"));
+    // A `global` pointer may go where a `private` one is expected (flat CPU memory).
+    accepts(
+        "onuri.ir 0\nglobal @g: u32 = 0\nfn @f(%p: ptr<u32, private>) -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    %p = global.addr @g\n    call @f(%p)\n    ret\n}\n",
+    );
+}
+
+/// Atomic accesses need a provably naturally aligned address (spec/ir-v0.md section 4).
+#[test]
+fn atomics_need_aligned_addresses() {
+    let module = |body: &str| {
+        format!(
+            "onuri.ir 0\nfn @f(%p: ptr<u32, private>, %i: u32) -> u32 {{\n^entry:\n    %q = elem.addr %p, %i\n    %v = atomic.load %q, acquire, system\n    ret %v\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    %a = stack.alloc [u32; 4]\n    %pp = stack.alloc ptr<u32, private>\n    %z = const u32 0\n{body}\n    ret\n}}\n"
+        )
+    };
+    // Aligned: a root, an unknown index into u32 elements, and a parameter that callers
+    // pass aligned.
+    accepts(&module(
+        "    %e = elem.addr %a, %z\n    %v = atomic.load %e, acquire, system\n    %r = call @f(%e, %z)",
+    ));
+    // A pointer loaded from memory is not provably aligned, neither for an atomic here...
+    rejects(
+        &module("    %l = load %pp\n    %v = atomic.load %l, acquire, system"),
+        "atomic.load through %l: the address is not provably 4-byte aligned",
+    );
+    // ...nor as the argument of a parameter the callee uses atomically.
+    rejects(
+        &module("    %l = load %pp\n    %r = call @f(%l, %z)"),
+        "argument 0 (%l) is not provably 4-byte aligned",
+    );
+    // A block parameter carries no alignment.
+    rejects(
+        &module(
+            "    %e = elem.addr %a, %z\n    br ^b(%e)\n^b(%p: ptr<u32, private>):\n    %v = atomic.load %p, acquire, system",
+        ),
+        "not provably 4-byte aligned",
+    );
+}

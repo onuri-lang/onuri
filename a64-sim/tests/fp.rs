@@ -301,3 +301,17 @@ fn unsupported_fp_and_simd_words_stop() {
         assert_eq!(stop, Stop::Unsupported { pc: CODE, word: w }, "{w:#010x}");
     }
 }
+
+/// FP runs only under FPCR's reset value: writing 0 is fine, any mode or
+/// trap-enable bit (here RMode = toward zero, DN, and IOE) stops.
+#[test]
+fn fpcr_modes_other_than_the_reset_value_stop() {
+    const FPCR: (u32, u32, u32, u32, u32) = (3, 3, 4, 4, 0);
+    let m = run(&[msr(FPCR, XZR), mrs(1, FPCR)], &[(1, 7)], &[]);
+    assert_eq!(m.x[1], 0);
+    for v in [3u64 << 22, 1 << 25, 1 << 8] {
+        let w = msr(FPCR, 0);
+        let (_, stop) = stop_of(&[w], &[(0, v)]);
+        assert_eq!(stop, Stop::Unsupported { pc: CODE, word: w }, "{v:#x}");
+    }
+}

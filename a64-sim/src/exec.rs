@@ -461,11 +461,17 @@ impl Machine {
                 }
             }
             (3, 3, 4, 4, 0, _) => {
-                // FPCR (storage only: FP runs with its reset value)
+                // FPCR: FP runs only with the Linux reset value (round to
+                // nearest, no flush to zero, no default NaN, no traps), so
+                // writing any other mode or trap-enable bit stops.
                 if l {
                     self.wx(rt, true, self.fpcr);
                 } else {
-                    self.fpcr = self.rx(rt, true);
+                    let v = self.rx(rt, true);
+                    if v != 0 {
+                        return Err(Trap::Unsupported);
+                    }
+                    self.fpcr = v;
                 }
             }
             // TPIDRRO_EL0 reads as 0 on Linux user mode.

@@ -36,9 +36,15 @@
 //! (SIGSEGV) instead of reaching past it into other memory.
 //!
 //! **Traps.** `trap`, integer overflow in `.trap` mode, division by zero, a
-//! shift not less than the width, a failed `bounds.check` and an out-of-range
-//! float -> int conversion all branch to one `udf #0`: the process dies by
-//! SIGILL, as `ud2` does on x86-64.
+//! shift not less than the width, a failed `bounds.check`, an out-of-range
+//! float -> int conversion and the heap's failures end in `udf #k`: the
+//! process dies by SIGILL, as `ud2` does on x86-64. The immediate `k` names
+//! the kind ([`trap_kind`]), so a simulator or debugger can tell the traps
+//! apart, and a jump into zeroed memory (`udf #0`) is never taken for one.
+//! A conditional branch reaches only +-1 MiB, so the `udf` stubs are placed
+//! near their branches: a stub is reused while it is in reach, and pending
+//! stubs are emitted at the end of each function or, in a long one, behind
+//! a branch over them every 256 KiB.
 //!
 //! **Runtime.** `@input_len() -> u32`, `@input(u32) -> u32` and
 //! `@output(u32)` (the pilot `TaskHost` externs) are small assembly routines:
@@ -60,8 +66,8 @@
 //!
 //! **Atomics.** ARMv8.0 only (see the crate docs): `atomic.load` is LDAR,
 //! `atomic.store` STLR, `atomic.rmw add` an LDAXR/STLXR loop. They need a
-//! naturally aligned address (a misaligned one is SIGBUS); globals and
-//! `stack.alloc` regions are 8-byte aligned.
+//! naturally aligned address (a misaligned one is SIGBUS), which the IR
+//! verifier guarantees (spec/ir-v0.md, alignment of atomics).
 //!
 //! **Not supported** (rejected with an error): `volatile.*`, `inttoptr`,
 //! `gpu.*`, `handler(...)` functions, host.net and any other extern.
@@ -126,6 +132,60 @@ const LIVE: i64 = 0x5A3C_96E1_0F4B_D287u64 as i64;
 /// Bytes the heap takes from `mmap` at a time (more for a bigger block).
 const CHUNK: i64 = 1 << 20;
 const PAGE: i64 = 4096;
+
+/// The `udf` immediates of the trap kinds.
+pub mod trap {
+    /// The `trap` terminator.
+    pub const TRAP: u16 = 1;
+    /// Integer overflow in `.trap` mode.
+    pub const OVERFLOW: u16 = 2;
+    pub const DIV_ZERO: u16 = 3;
+    /// A shift amount not less than the width.
+    pub const SHIFT: u16 = 4;
+    /// A failed `bounds.check`.
+    pub const BOUNDS: u16 = 5;
+    /// A float -> int conversion of NaN or an out-of-range value.
+    pub const FCVT: u16 = 6;
+    /// A failed heap allocation (after its message on stderr).
+    pub const HEAP_OOM: u16 = 7;
+    /// `heap.free` of a pointer that is not live (after its message on stderr).
+    pub const BAD_FREE: u16 = 8;
+}
+
+/// The kind of trap a `udf` word stands for, in the oracle's words
+/// (`cg-x64/tests/corpus`), or `None` if the word is not one of the
+/// lowering's trap instructions (`udf #0`, zeroed memory, included).
+pub fn trap_kind(word: u32) -> Option<&'static str> {
+    if word >> 16 != 0 {
+        return None;
+    }
+    Some(match word as u16 {
+        trap::TRAP => "trap",
+        trap::OVERFLOW => "overflow",
+        trap::DIV_ZERO => "divide by zero",
+        trap::SHIFT => "shift amount",
+        trap::BOUNDS => "bounds",
+        trap::FCVT => "fcvt",
+        trap::HEAP_OOM => "heap allocation failed",
+        trap::BAD_FREE => "bad heap.free",
+        _ => return None,
+    })
+}
+
+/// A pending trap stub is emitted once its first branch is this far back.
+const STUB_FLUSH: usize = 256 << 10;
+/// An emitted stub is reused by branches at most this far after it
+/// (B.cond, CBZ and CBNZ reach 1 MiB).
+const STUB_REUSE: usize = 768 << 10;
+
+/// The trap stubs within reach of the code being emitted.
+#[derive(Default)]
+struct Stubs {
+    /// Kind -> (label, byte offset) of the last stub emitted.
+    bound: HashMap<u16, (Label, usize)>,
+    /// Stubs branched to but not emitted yet: (kind, label, first branch).
+    pending: Vec<(u16, Label, usize)>,
+}
 
 /// Linux AArch64 syscall numbers (asm-generic).
 mod nr {
@@ -267,14 +327,12 @@ fn arg_locs<'t>(tys: impl Iterator<Item = &'t Ty>) -> (Vec<ArgLoc>, u32) {
 /// Lowers `m` to a static Linux AArch64 executable.
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
-    let mut a = Asm::new();
-    let trap = a.label();
     let mut cg = Cg {
-        a,
+        a: Asm::new(),
         m,
         fns: HashMap::new(),
         globals: HashMap::new(),
-        trap,
+        stubs: Stubs::default(),
         rt: HashMap::new(),
     };
     for f in &m.fns {
@@ -367,7 +425,7 @@ struct Cg<'m> {
     fns: HashMap<String, Label>,
     /// Address and type of each global.
     globals: HashMap<String, (u64, Ty)>,
-    trap: Label,
+    stubs: Stubs,
     /// Runtime routines by extern name.
     rt: HashMap<String, Label>,
 }
@@ -444,6 +502,64 @@ impl<'m> Cg<'m> {
     }
     fn mov(&mut self, rd: Reg, rn: Reg) -> R<()> {
         self.e(alias::mov(X, rd, rn))
+    }
+    /// The branch `i` (B.cond, CBZ or CBNZ) to a trap stub of `kind`.
+    fn trap_if(&mut self, i: Inst, kind: u16) -> R<()> {
+        let here = self.a.here();
+        let l = match self.stubs.bound.get(&kind) {
+            Some(&(l, at)) if here - at < STUB_REUSE => l,
+            _ => match self.stubs.pending.iter().find(|p| p.0 == kind) {
+                Some(&(_, l, _)) => l,
+                None => {
+                    let l = self.a.label();
+                    self.stubs.pending.push((kind, l, here));
+                    l
+                }
+            },
+        };
+        self.a.branch(i, l)
+    }
+    fn trap_bc(&mut self, cond: Cond, kind: u16) -> R<()> {
+        self.trap_if(Inst::BCond { cond, offset: 0 }, kind)
+    }
+    fn trap_cbz(&mut self, nz: bool, rt: Reg, kind: u16) -> R<()> {
+        self.trap_if(
+            Inst::Cbz {
+                nz,
+                w: X,
+                rt,
+                offset: 0,
+            },
+            kind,
+        )
+    }
+    /// Emits the pending trap stubs: always at the end of a function
+    /// (`end`, where no code falls through), else once the oldest branch to
+    /// one is [`STUB_FLUSH`] back, behind a branch over them.
+    fn flush_stubs(&mut self, end: bool) -> R<()> {
+        let here = self.a.here();
+        let Some(oldest) = self.stubs.pending.iter().map(|p| p.2).min() else {
+            return Ok(());
+        };
+        if !end && here - oldest < STUB_FLUSH {
+            return Ok(());
+        }
+        let over = self.a.label();
+        if !end {
+            self.b(over)?;
+        }
+        for (kind, l, _) in std::mem::take(&mut self.stubs.pending) {
+            self.bind(l)?;
+            let at = self.a.here();
+            if kind == trap::HEAP_OOM {
+                // The allocator's failure path writes the message first.
+                self.b(self.rt["heap.oom"])?;
+            } else {
+                self.e(Inst::Udf { imm: kind })?;
+            }
+            self.stubs.bound.insert(kind, (l, at));
+        }
+        self.bind(over)
     }
     /// `rd = v`, in up to four instructions.
     fn imm(&mut self, rd: Reg, v: i64) -> R<()> {
@@ -659,14 +775,15 @@ impl<'m> Cg<'m> {
         }
     }
 
-    /// Traps unless T0 already fits an integer of `bits` bits. Uses T3.
-    fn check_fit(&mut self, signed: bool, bits: u8) -> R<()> {
+    /// Traps (as `kind`) unless T0 already fits an integer of `bits` bits.
+    /// Uses T3.
+    fn check_fit(&mut self, signed: bool, bits: u8, kind: u16) -> R<()> {
         if bits == 64 {
             return Ok(());
         }
         self.norm_to(T3, T0, signed, bits)?;
         self.e(alias::cmp(X, T3, T0))?;
-        self.bc(Cond::Ne, self.trap)
+        self.trap_bc(Cond::Ne, kind)
     }
 
     /// `rt = [base]` for a scalar of type `t`, into canonical form.
@@ -784,9 +901,7 @@ impl<'m> Cg<'m> {
             self.st(X0, T0, 0)?;
         }
         self.bl(entry)?;
-        self.exit(0)?;
-        self.bind(self.trap)?;
-        self.e(Inst::Udf { imm: 0 })
+        self.exit(0)
     }
 
     fn runtime(&mut self) -> R<()> {
@@ -923,13 +1038,13 @@ impl<'m> Cg<'m> {
         Ok(())
     }
 
-    /// `write(2, msg)` then trap.
-    fn trap_with(&mut self, msg: u64, len: usize) -> R<()> {
+    /// `write(2, msg)` then the trap `udf #kind`.
+    fn trap_with(&mut self, msg: u64, len: usize, kind: u16) -> R<()> {
         self.imm(X0, 2)?;
         self.addr(X1, msg)?;
         self.imm(X2, len as i64)?;
         self.sys(nr::WRITE)?;
-        self.b(self.trap)
+        self.e(Inst::Udf { imm: kind })
     }
 
     /// `heap.alloc` (X0 = size, a multiple of 8; returns X0) and `heap.free`
@@ -1015,7 +1130,7 @@ impl<'m> Cg<'m> {
         self.imm(X0, 0)?;
         self.e(alias::ret())?;
         self.bind(self.rt["heap.oom"])?;
-        self.trap_with(D_OOM, OOM.len())?;
+        self.trap_with(D_OOM, OOM.len(), trap::HEAP_OOM)?;
 
         // heap.free: trap unless the tag says `p` is live (a double free, an
         // interior pointer or a pointer from elsewhere).
@@ -1032,7 +1147,7 @@ impl<'m> Cg<'m> {
         self.st(X0, T0, 0)?;
         self.e(alias::ret())?;
         self.bind(bad)?;
-        self.trap_with(D_BAD_FREE, BAD_FREE.len())
+        self.trap_with(D_BAD_FREE, BAD_FREE.len(), trap::BAD_FREE)
     }
 
     /// Infers the type of every value, rejecting unsupported instructions.
@@ -1318,6 +1433,7 @@ impl<'m> Cg<'m> {
                     regions.get(&(bi, ii)).copied(),
                 )
                 .map_err(|e| format!("line {}: {e}", i.line))?;
+                self.flush_stubs(false)?;
             }
             let line = b.term_line;
             let target = |l: &str| {
@@ -1332,7 +1448,7 @@ impl<'m> Cg<'m> {
                 ))
             };
             match &b.term {
-                Term::Trap(_) => self.b(self.trap)?,
+                Term::Trap(_) => self.e(Inst::Udf { imm: trap::TRAP })?,
                 Term::Ret(v) => {
                     if let Some(v) = v {
                         let t = fr.ty(v)?.clone();
@@ -1394,7 +1510,7 @@ impl<'m> Cg<'m> {
                 }
             }
         }
-        Ok(())
+        self.flush_stubs(true)
     }
 
     /// Copies `args` to the block parameters `ps` (all loaded before any is
@@ -1538,7 +1654,7 @@ impl<'m> Cg<'m> {
                 self.get(fr, T0, i)?;
                 self.get(fr, T1, n)?;
                 self.e(alias::cmp(X, T0, T1))?;
-                self.bc(Cond::Hs, self.trap)?;
+                self.trap_bc(Cond::Hs, trap::BOUNDS)?;
             }
             Op::Call(f, args) => {
                 let g = self
@@ -1612,14 +1728,14 @@ impl<'m> Cg<'m> {
             Op::HeapAllocN(t, n) => {
                 // n * size, rounded up to 8 and at least 8; a size past 2^46 fails like a
                 // failed mmap (RFC-0007 F3).
-                self.alloc_size(fr, t, n, self.rt["heap.oom"])?;
+                self.alloc_size(fr, t, n, None)?;
                 self.bl(self.rt["heap.alloc"])?;
                 self.mov(T0, X0)?;
             }
             Op::HeapTryAllocN(t, n, d) => {
                 // As `heap.alloc_n`, but a size past 2^46 or a failed mmap gives `false`.
                 let (fail, done) = (self.a.label(), self.a.label());
-                self.alloc_size(fr, t, n, fail)?;
+                self.alloc_size(fr, t, n, Some(fail))?;
                 self.addr(T1, D_TRY)?;
                 self.imm(T2, 1)?;
                 self.st(T2, T1, 0)?;
@@ -1653,14 +1769,17 @@ impl<'m> Cg<'m> {
         Ok(())
     }
 
-    /// X0 = `n * size(t)` rounded up to 8 and at least 8; branches to `fail`
-    /// when that is past 2^46 bytes.
-    fn alloc_size(&mut self, fr: &Frame, t: &Ty, n: &str, fail: Label) -> R<()> {
+    /// X0 = `n * size(t)` rounded up to 8 and at least 8; when that is past
+    /// 2^46 bytes, branches to `fail`, or to the allocation-failure trap.
+    fn alloc_size(&mut self, fr: &Frame, t: &Ty, n: &str, fail: Option<Label>) -> R<()> {
         let sz = size(t).max(1);
         self.get(fr, X0, n)?;
         self.imm(T1, ((1u64 << 46) / sz) as i64)?;
         self.e(alias::cmp(X, X0, T1))?;
-        self.bc(Cond::Hi, fail)?;
+        match fail {
+            Some(l) => self.bc(Cond::Hi, l)?,
+            None => self.trap_bc(Cond::Hi, trap::HEAP_OOM)?,
+        }
         if sz != 1 {
             self.imm(T1, sz as i64)?;
             self.e(alias::mul(X, X0, X0, T1))?;
@@ -1749,7 +1868,7 @@ impl<'m> Cg<'m> {
                         (false, AddSub::Add) => Cond::Hs,
                         (false, AddSub::Sub) => Cond::Lo,
                     };
-                    self.bc(c, self.trap)?;
+                    self.trap_bc(c, trap::OVERFLOW)?;
                 }
             }
             BinOp::Mul => {
@@ -1768,16 +1887,16 @@ impl<'m> Cg<'m> {
                             shift: Shift::Asr,
                             amount: 63,
                         })?;
-                        self.bc(Cond::Ne, self.trap)?;
+                        self.trap_bc(Cond::Ne, trap::OVERFLOW)?;
                     } else {
-                        self.cbz(true, T2, self.trap)?;
+                        self.trap_cbz(true, T2, trap::OVERFLOW)?;
                     }
                 } else {
                     self.e(alias::mul(X, T0, T0, T1))?;
                 }
             }
             BinOp::Div | BinOp::Rem => {
-                self.cbz(false, T1, self.trap)?;
+                self.trap_cbz(false, T1, trap::DIV_ZERO)?;
                 if signed && op == BinOp::Div && trap && bits == 64 {
                     // MIN / -1 overflows (SDIV gives MIN).
                     let ok = self.a.label();
@@ -1785,7 +1904,7 @@ impl<'m> Cg<'m> {
                     self.bc(Cond::Ne, ok)?;
                     self.imm(T2, i64::MIN)?;
                     self.e(alias::cmp(X, T0, T2))?;
-                    self.bc(Cond::Eq, self.trap)?;
+                    self.trap_bc(Cond::Eq, trap::OVERFLOW)?;
                     self.bind(ok)?;
                 }
                 let d = if signed { Dp2Op::Sdiv } else { Dp2Op::Udiv };
@@ -1799,7 +1918,7 @@ impl<'m> Cg<'m> {
             }
             BinOp::Shl | BinOp::Shr => {
                 self.cmp_imm(T1, bits as i64)?;
-                self.bc(Cond::Hs, self.trap)?;
+                self.trap_bc(Cond::Hs, trap::SHIFT)?;
                 let s = match (op, signed) {
                     (BinOp::Shl, _) => Dp2Op::Lslv,
                     (_, true) => Dp2Op::Asrv,
@@ -1810,7 +1929,7 @@ impl<'m> Cg<'m> {
         }
         // T0 holds the exact result (or its low 64 bits for 64-bit types).
         if trap {
-            self.check_fit(signed, bits)?;
+            self.check_fit(signed, bits, trap::OVERFLOW)?;
         }
         self.norm(T0, signed, bits)
     }
@@ -2014,7 +2133,7 @@ impl<'m> Cg<'m> {
                     rn: V0,
                     rm: Some(V0),
                 })?;
-                self.bc(Cond::Vs, self.trap)?; // NaN
+                self.trap_bc(Cond::Vs, trap::FCVT)?; // NaN
                 match (*signed, *bits) {
                     (true, 64) => {
                         // -2^63 <= x < 2^63
@@ -2024,14 +2143,14 @@ impl<'m> Cg<'m> {
                             rn: V0,
                             rm: Some(V1),
                         })?;
-                        self.bc(Cond::Mi, self.trap)?;
+                        self.trap_bc(Cond::Mi, trap::FCVT)?;
                         self.fconst(s, 0x5F00_0000, 0x43E0_0000_0000_0000)?;
                         self.e(Inst::FpCmp {
                             size: s,
                             rn: V0,
                             rm: Some(V1),
                         })?;
-                        self.bc(Cond::Ge, self.trap)?;
+                        self.trap_bc(Cond::Ge, trap::FCVT)?;
                     }
                     (false, 64) => {
                         // -1 < x < 2^64
@@ -2041,14 +2160,14 @@ impl<'m> Cg<'m> {
                             rn: V0,
                             rm: Some(V1),
                         })?;
-                        self.bc(Cond::Ls, self.trap)?;
+                        self.trap_bc(Cond::Ls, trap::FCVT)?;
                         self.fconst(s, 0x5F80_0000, 0x43F0_0000_0000_0000)?;
                         self.e(Inst::FpCmp {
                             size: s,
                             rn: V0,
                             rm: Some(V1),
                         })?;
-                        self.bc(Cond::Ge, self.trap)?;
+                        self.trap_bc(Cond::Ge, trap::FCVT)?;
                     }
                     _ => {}
                 }
@@ -2060,7 +2179,7 @@ impl<'m> Cg<'m> {
                     rn: V0,
                 })?;
                 // Narrower types: an exact or saturated i64 that must fit.
-                self.check_fit(*signed, *bits)?;
+                self.check_fit(*signed, *bits, trap::FCVT)?;
                 self.norm(T0, *signed, *bits)
             }
             _ => Err(format!("fcvt from {src:?} to {t:?} is not supported")),

@@ -26,8 +26,9 @@
 //! - Scalar floating point, single and double precision: FADD, FSUB, FMUL,
 //!   FDIV, FNMUL, FMOV (register and general), FABS, FNEG, FSQRT, FCVT,
 //!   FCMP/FCMPE, FCSEL, SCVTF, UCVTF, FCVTZS, FCVTZU, with FPCR at its
-//!   Linux reset value (round to nearest even, IEEE NaN propagation; the
-//!   FPCR register is storage only) and no FPSR flags. No half precision,
+//!   Linux reset value (round to nearest even, IEEE NaN propagation;
+//!   writing FPCR with any nonzero value stops as unsupported) and no FPSR
+//!   flags. No half precision,
 //!   no FP loads or stores, no Advanced SIMD, no pointer authentication
 //!   beyond the hint-space no-ops, no MTE.
 //! - Any other word stops the machine with [`Stop::Unsupported`] naming the

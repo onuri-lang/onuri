@@ -14,8 +14,8 @@
 //!
 //! ```text
 //! 130/130 programs pass on <on>
-//! 102 passing programs make calls
-//! 0 programs skipped
+//! 102 passing programs make calls on <on>
+//! 0 programs skipped on <on>
 //! ```
 //!
 //! For example, on the arm64 runner:
@@ -28,8 +28,9 @@ mod corpus;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use a64_sim::mem::{PROT_EXEC, PROT_READ};
 use a64_sim::{Config, Machine, Signal, Stop};
-use cg_a64::lower::lower;
+use cg_a64::lower::{lower, trap_kind};
 use corpus::{End, Prog, check_coverage, interp, programs, root};
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::ir::{Module, Op};
@@ -41,9 +42,11 @@ const SKIP: &[(&str, &str)] = &[];
 /// At most this many instructions per run on the simulator.
 const STEP_LIMIT: u64 = 4_000_000_000;
 
-/// How a run ended natively: output lines and the end, or why it is not
-/// comparable (a signal other than SIGILL, an unsupported instruction...).
-type Run = Result<(Vec<u32>, End), String>;
+/// How a run ended: output lines, the end and, for a trap, its kind when the
+/// runner can tell (on `a64-sim`, from the `udf #k` the run stopped on); or
+/// why it is not comparable (a signal other than SIGILL, a SIGILL that is
+/// not a trap stub, an unsupported instruction...).
+type Run = Result<(Vec<u32>, End, Option<&'static str>), String>;
 
 /// Runs one case: (program name, executable, inputs).
 type Runner<'a> = &'a (dyn Fn(&str, &[u8], &[u32]) -> Run + Sync);
@@ -66,17 +69,29 @@ fn run_sim(elf: &[u8], args: &[u32], cfg: Config) -> (Stop, Machine) {
     (stop, m)
 }
 
+/// The trap kind of the `udf` a SIGILL stopped on, or why it is not a trap.
+fn stub_kind(m: &Machine, pc: u64) -> Result<&'static str, String> {
+    let mut w = [0u8; 4];
+    m.mem
+        .read(pc, &mut w, PROT_EXEC)
+        .map_err(|a| format!("SIGILL at {pc:#x}, unreadable {a:#x}"))?;
+    let word = u32::from_le_bytes(w);
+    trap_kind(word).ok_or_else(|| format!("SIGILL at {pc:#x} on {word:#010x}, not a trap stub"))
+}
+
 fn sim(elf: &[u8], args: &[u32]) -> Run {
     let (stop, m) = run_sim(elf, args, Config::default());
-    let end = match stop {
-        Stop::Exit(0) => End::Ok,
-        Stop::Exit(2) => End::Error,
+    let (end, kind) = match stop {
+        Stop::Exit(0) => (End::Ok, None),
+        Stop::Exit(2) => (End::Error, None),
         Stop::Signal {
-            sig: Signal::Ill, ..
-        } => End::Trap,
+            sig: Signal::Ill,
+            pc,
+            ..
+        } => (End::Trap, Some(stub_kind(&m, pc)?)),
         s => return Err(format!("{s}")),
     };
-    Ok((lines(&m.stdout)?, end))
+    Ok((lines(&m.stdout)?, end, kind))
 }
 
 /// Calls to IR functions (not only to the runtime's externs).
@@ -86,6 +101,15 @@ fn makes_calls(m: &Module) -> bool {
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
         .any(|i| matches!(i.op, Op::Call(..)))
+}
+
+/// Whether a run agrees with the interpreter: same output and end, and for a
+/// trap the same kind when the runner reports one.
+fn agrees(got: &Run, out: &[u32], end: &End, kind: &str) -> bool {
+    match got {
+        Ok((o, e, k)) => o == out && e == end && k.is_none_or(|k| k == kind),
+        Err(_) => false,
+    }
 }
 
 /// Runs every case of every program with `run`; returns the names of the
@@ -111,14 +135,14 @@ fn oracle(progs: &[Prog], run: Runner) -> (Vec<String>, Vec<String>) {
                     };
                     let mut ok = true;
                     for c in &p.cases {
-                        let (want_out, want_end, _) = interp(&p.module, c);
-                        let want = Ok((want_out, want_end));
+                        let (out, end, kind) = interp(&p.module, c);
                         let got = run(&p.name, &elf, c);
-                        if got != want {
+                        if !agrees(&got, &out, &end, kind) {
                             ok = false;
                             failed.lock().unwrap().push(format!(
-                                "{} {c:?}: got {got:?}, interpreter {want:?}",
-                                p.name
+                                "{} {c:?}: got {got:?}, interpreter {:?}",
+                                p.name,
+                                (out, end, kind)
                             ));
                             break;
                         }
@@ -148,8 +172,11 @@ fn corpus() -> (Vec<Prog>, Vec<Prog>) {
         .partition(|p| !SKIP.iter().any(|(n, _)| *n == p.name))
 }
 
-/// Checks the result of a backend's oracle run and prints the pass lines.
-fn report(progs: &[Prog], passed: &[String], failed: &[String], skipped: &[Prog], on: &str) {
+/// Runs the oracle on one backend, checks it and prints the pass lines; a
+/// skipped program that now passes there must leave [`SKIP`].
+fn check_backend(run: Runner, on: &str) {
+    let (progs, skipped) = corpus();
+    let (passed, failed) = oracle(&progs, run);
     assert!(
         failed.is_empty(),
         "{} of {} programs fail on {on}:\n{}",
@@ -157,17 +184,22 @@ fn report(progs: &[Prog], passed: &[String], failed: &[String], skipped: &[Prog]
         progs.len(),
         failed.join("\n")
     );
+    let (now, _) = oracle(&skipped, run);
+    assert!(
+        now.is_empty(),
+        "skipped programs that pass on {on} now; remove them from SKIP: {now:?}"
+    );
     let calls = progs
         .iter()
         .filter(|p| makes_calls(&p.module) && passed.contains(&p.name))
         .count();
-    for p in skipped {
+    for p in &skipped {
         let why = SKIP.iter().find(|(n, _)| *n == p.name).unwrap().1;
-        eprintln!("skipped {}: {why}", p.name);
+        eprintln!("skipped on {on}: {}: {why}", p.name);
     }
     eprintln!("{}/{} programs pass on {on}", passed.len(), progs.len());
-    eprintln!("{calls} passing programs make calls");
-    eprintln!("{} programs skipped", skipped.len());
+    eprintln!("{calls} passing programs make calls on {on}");
+    eprintln!("{} programs skipped on {on}", skipped.len());
 }
 
 /// Criterion 1a: at least 100 programs, and the ones that must pass cover
@@ -182,15 +214,32 @@ fn oracle_covers_every_supported_instruction() {
 
 #[test]
 fn sim_oracle() {
-    let (progs, skipped) = corpus();
-    let (passed, failed) = oracle(&progs, &|_, elf, c| sim(elf, c));
-    report(&progs, &passed, &failed, &skipped, "a64-sim");
-    // A skipped program that now passes must leave the list.
-    let (now, _) = oracle(&skipped, &|_, elf, c| sim(elf, c));
-    assert!(
-        now.is_empty(),
-        "skipped programs that pass now; remove them from SKIP: {now:?}"
-    );
+    check_backend(&|_, elf, c| sim(elf, c), "a64-sim");
+}
+
+/// A SIGILL counts as a trap only on one of the lowering's `udf #k` stubs,
+/// and the stub names the kind.
+#[test]
+fn only_trap_stubs_count_as_traps() {
+    assert_eq!(trap_kind(0), None, "udf #0 (zeroed memory) is not a trap");
+    assert_eq!(trap_kind(cg_a64::lower::trap::FCVT as u32), Some("fcvt"));
+    assert_eq!(trap_kind(0xD420_0000), None);
+    // A jump into zeroed memory stops with SIGILL on `udf #0`, which the
+    // oracle does not take for a trap.
+    let mut sim = Machine::new(Config::default());
+    assert!(sim.mem.map(0x1_0000, 4096, PROT_EXEC | PROT_READ));
+    assert!(stub_kind(&sim, 0x1_0000).is_err());
+}
+
+#[test]
+fn qemu_flag_is_a_boolean() {
+    // SAFETY: no other test reads or writes this variable.
+    unsafe { std::env::set_var("ONURI_TEST_FLAG_A64", "0") };
+    assert!(!flag("ONURI_TEST_FLAG_A64"));
+    unsafe { std::env::set_var("ONURI_TEST_FLAG_A64", "1") };
+    assert!(flag("ONURI_TEST_FLAG_A64"));
+    unsafe { std::env::remove_var("ONURI_TEST_FLAG_A64") };
+    assert!(!flag("ONURI_TEST_FLAG_A64"));
 }
 
 /// Writes executables and starts processes under one lock, so that no child
@@ -198,12 +247,20 @@ fn sim_oracle() {
 #[cfg(unix)]
 static EXEC_LOCK: Mutex<()> = Mutex::new(());
 
+/// The executable of `name` for a process runner (`tag`: native or qemu).
+#[cfg(unix)]
+fn exe_path(tag: &str, name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("cg-a64-oracle-{tag}-{}-{name}", std::process::id()))
+}
+
 /// Runs `elf` as a process: natively, or under `qemu-aarch64` when `qemu`.
+/// A process cannot report which `udf` it stopped on, so the trap kind is
+/// left to `a64-sim`.
 #[cfg(unix)]
 fn process(name: &str, elf: &[u8], args: &[u32], qemu: bool) -> Run {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
-    let path = std::env::temp_dir().join(format!("cg-a64-oracle-{}-{name}", std::process::id()));
+    let path = exe_path(if qemu { "qemu" } else { "native" }, name);
     let child = {
         let _g = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !path.exists() {
@@ -230,19 +287,16 @@ fn process(name: &str, elf: &[u8], args: &[u32], qemu: bool) -> Run {
         (_, Some(4)) => End::Trap,
         (code, sig) => return Err(format!("exit {code:?}, signal {sig:?}")),
     };
-    Ok((lines(&out.stdout)?, end))
+    Ok((lines(&out.stdout)?, end, None))
 }
 
 #[cfg(unix)]
 fn process_oracle(qemu: bool, on: &str) {
-    let (progs, skipped) = corpus();
-    let (passed, failed) = oracle(&progs, &|name, elf, c| process(name, elf, c, qemu));
-    for p in progs.iter().chain(&skipped) {
-        let path =
-            std::env::temp_dir().join(format!("cg-a64-oracle-{}-{}", std::process::id(), p.name));
-        let _ = std::fs::remove_file(path);
+    check_backend(&|name, elf, c| process(name, elf, c, qemu), on);
+    let tag = if qemu { "qemu" } else { "native" };
+    for p in programs() {
+        let _ = std::fs::remove_file(exe_path(tag, &p.name));
     }
-    report(&progs, &passed, &failed, &skipped, on);
 }
 
 /// The oracle on the arm64 CI runner (ADR-0010 decision 7).
@@ -252,11 +306,24 @@ fn native_oracle() {
     process_oracle(false, "native arm64");
 }
 
-/// The `qemu-aarch64` fallback (ADR-0010 decision 7), when asked for.
+/// Whether an environment flag is set: present and not empty, `0`, `false`
+/// or `no`.
+fn flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// The `qemu-aarch64` fallback (ADR-0010 decision 7), when asked for with
+/// `ONURI_QEMU_AARCH64=1`.
 #[cfg(unix)]
 #[test]
 fn qemu_oracle() {
-    if std::env::var_os("ONURI_QEMU_AARCH64").is_none() {
+    if !flag("ONURI_QEMU_AARCH64") {
+        eprintln!("skipped: set ONURI_QEMU_AARCH64=1 to run the oracle under qemu-aarch64");
         return;
     }
     process_oracle(true, "qemu-aarch64");
@@ -402,7 +469,8 @@ fn package_keeps_exported_symbols() {
     assert!(cases.len() >= 4);
     for c in &cases {
         let (want_out, want_end, _) = interp(&p.module, c);
-        assert_eq!(sim(&elf, c), Ok((want_out, want_end)), "{c:?}");
+        let got = sim(&elf, c);
+        assert!(agrees(&got, &want_out, &want_end, ""), "{c:?}: {got:?}");
     }
 }
 
@@ -456,4 +524,43 @@ fn rejects_unsupported_programs() {
             .unwrap_err()
             .contains("not supported by the native runtime")
     );
+}
+
+/// A function of more than 1 MiB of code (50,000 checked adds): every trap
+/// branch still reaches a stub (B.cond reaches only +-1 MiB), and the
+/// overflow deep in it traps as an overflow.
+#[test]
+fn traps_reach_their_stubs_in_a_huge_function() {
+    let mut src = String::from(
+        "onuri.ir 0\nextern fn @input(u32) -> u32\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %z = const u32 0\n    %x = call_extern @input(%z)\n    %v0 = zext.i32 %x\n",
+    );
+    const N: usize = 50_000;
+    for k in 1..=N {
+        src += &format!("    %v{k} = add.trap %v{}, %v0\n", k - 1);
+    }
+    src += &format!("    %r = zext.u32 %v{N}\n    call_extern @output(%r)\n    ret\n}}\n");
+    let m = compile_src(&src);
+    let elf = lower(&m).unwrap();
+    assert!(elf.len() > 2 << 20, "only {} bytes", elf.len());
+    for input in [1u32, 3, 100_000] {
+        let (out, end, kind) = interp(&m, &[input]);
+        let got = sim(&elf, &[input]);
+        assert!(agrees(&got, &out, &end, kind), "{input}: {got:?}");
+    }
+    assert!(matches!(
+        sim(&elf, &[100_000]),
+        Ok((_, End::Trap, Some("overflow")))
+    ));
+}
+
+/// An atomic access through a misaligned field of a packed struct is a
+/// verify error, not a SIGBUS at run time.
+#[test]
+fn misaligned_atomics_are_rejected() {
+    // [i8; 9999] stands for struct { u8, u16, i64 }: the i64 is at offset 3.
+    let src = "onuri.ir 0\n; struct [i8; 9999] = u8, u16, i64\nentry\nfn @main() -> unit {\n^entry:\n    %p = stack.alloc [i8; 9999]\n    %f = field.addr %p, 2\n    %one = const i64 1\n    atomic.store %f, %one, release, system\n    ret\n}\n";
+    let mut m = compile_src(src);
+    corpus::substitute_struct(src, &mut m);
+    let e = lower(&m).unwrap_err();
+    assert!(e.contains("not provably 8-byte aligned"), "{e}");
 }
