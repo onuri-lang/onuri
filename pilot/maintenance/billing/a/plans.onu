@@ -1,0 +1,116 @@
+// pkg::plans: rate plans, a daily fee and three usage tiers with prices in milli-cents per
+// unit.
+//
+// Of `u` units, the first `b1` are in tier 1, the units after them up to the `b2`-th in tier
+// 2, and the rest in tier 3. Example: with b1 = 50, b2 = 1000 and prices 1250, 750, 125, 104
+// units are 50 in tier 1 (62500 milli-cents, a line of 63 cents) and 54 in tier 2 (40500
+// milli-cents, a line of 41 cents): a usage charge of 104 cents. Each line is rounded to
+// cents on its own.
+//
+// The limits (fee, prices, units) keep every amount, also in milli-cents, below 2^32.
+use pkg::errors;
+
+pub global PLAN_COUNT: u32 = 4;
+pub global DAYS_PER_PERIOD: u32 = 30;
+pub global MAX_DAILY_FEE: u32 = 10000;     // cents
+pub global MAX_PRICE: u32 = 10000;         // milli-cents per unit
+pub global MAX_PRICED_UNITS: u32 = 12000;  // the most units PRICE accepts
+pub global TIERS: u32 = 3;
+
+// Plan p (1-4) lives in slot p; the price of its tier t (0-2) is rate[p * 3 + t].
+pub struct Plans {
+    defined: [bool; 5],
+    daily: [u32; 5],
+    b1: [u32; 5],
+    b2: [u32; 5],
+    rate: [u32; 15],
+}
+
+pub fn new_plans() -> Plans {
+    return Plans {
+        defined: [false; 5],
+        daily: [0u32; 5],
+        b1: [0u32; 5],
+        b2: [0u32; 5],
+        rate: [0u32; 15],
+    };
+}
+
+// Milli-cents to cents, half a cent rounding up.
+pub fn round_cents(millicents: u32) -> u32 {
+    return (millicents + 500) / 1000;
+}
+
+fn min(a: u32, b: u32) -> u32 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+// The fixed part of a period's amount on plan `p`, in cents.
+pub fn period_fee(ps: &Plans, p: u32) -> u32 {
+    return ps.daily[p] * DAYS_PER_PERIOD;
+}
+
+// How many of `units` fall in tier `t` of plan `p`.
+pub fn tier_units(ps: &Plans, p: u32, units: u32, t: u32) -> u32 {
+    let upto1 = min(units, ps.b1[p]);
+    let upto2 = min(units, ps.b2[p]);
+    if t == 0 {
+        return upto1;
+    }
+    if t == 1 {
+        return upto2 - upto1;
+    }
+    return units - upto2;
+}
+
+// The line of tier `t` for `units` on plan `p`, in milli-cents.
+pub fn line(ps: &Plans, p: u32, units: u32, t: u32) -> u32 {
+    return tier_units(ps, p, units, t) * ps.rate[p * TIERS + t];
+}
+
+// The usage charge of `units` on plan `p` in cents: each tier's line rounded on its own.
+pub fn usage_charge(ps: &Plans, p: u32, units: u32) -> u32 {
+    var total = 0u32;
+    for t in 0..TIERS {
+        total += round_cents(line(ps, p, units, t));
+    }
+    return total;
+}
+
+// BAD_PLAN unless `p` is a plan number.
+pub fn check_number(p: u32) -> Result<u32, u32> {
+    return errors::check(p >= 1 && p <= PLAN_COUNT, errors::BAD_PLAN);
+}
+
+// Plan `p`: BAD_PLAN or NO_PLAN if there is none.
+pub fn get(ps: &Plans, p: u32) -> Result<u32, u32> {
+    check_number(p)?;
+    errors::check(ps.defined[p], errors::NO_PLAN)?;
+    return Ok(p);
+}
+
+// BAD_ARG unless the fee, the bounds and the prices of a PLAN command are within the limits.
+// `x` holds the operands: p daily b1 b2 r1 r2 r3.
+pub fn validate(x: &[u32]) -> Result<u32, u32> {
+    errors::check(x[1] <= MAX_DAILY_FEE, errors::BAD_ARG)?;
+    errors::check(x[2] <= x[3], errors::BAD_ARG)?;
+    for t in 0..TIERS {
+        errors::check(x[4 + t] <= MAX_PRICE, errors::BAD_ARG)?;
+    }
+    return Ok(0);
+}
+
+// Defines plan x[0] from the operands of PLAN, replacing an older definition.
+pub fn define(ps: &mut Plans, x: &[u32]) {
+    let p = x[0];
+    ps.defined[p] = true;
+    ps.daily[p] = x[1];
+    ps.b1[p] = x[2];
+    ps.b2[p] = x[3];
+    for t in 0..TIERS {
+        ps.rate[p * TIERS + t] = x[4 + t];
+    }
+}

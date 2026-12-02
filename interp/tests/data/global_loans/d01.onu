@@ -1,0 +1,11 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+resource struct Scan { data: &[u32], at: u32 }
+fn bump() { critical { G.clear(); let _ = G.push(9); } }
+fn bumpr() -> u32 { critical { G.clear(); let _ = G.push(9); } return 3; }
+fn id(x: u32) -> u32 { return x; }
+fn rd(s: &[u32], i: u32) -> u32 { return s[i]; }
+fn sel(v: &FixedVec<u32, 4>) -> &[u32] { return v.as_slice(); }
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); } }
+
+#[entry] fn main() { fill(); critical { let h = Scan { data: G.as_slice(), at: bumpr() }; output(h.data[h.at]); } }

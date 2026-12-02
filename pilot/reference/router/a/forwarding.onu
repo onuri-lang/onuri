@@ -1,0 +1,111 @@
+// pkg::forwarding: what happens to a packet: header checks, local delivery, TTL, route, MTU,
+// neighbour.
+//
+// `receive` is the whole path of one PACKET command. The order of the steps is part of the
+// router's behaviour, because each verdict is counted in a different counter of the
+// interface the packet arrived on:
+//
+//   interface exists and is up, TTL and length in range   command errors, nothing counted
+//   (from here on the packet counts in rx)
+//   checksum                                               BAD_CHECKSUM, counted in bad
+//   access list                                            DENIED, counted in dropped
+//   addressed to the router                                LOCAL, counted in local
+//   TTL 0 or 1                                             TTL_EXCEEDED, counted in dropped
+//   route for the destination                              NO_ROUTE, counted in dropped
+//   length within the MTU of the outgoing interface        TOO_BIG, counted in dropped
+//   live neighbour entry for the next hop                  NO_NEIGHBOUR, counted in dropped
+//   forwarded                                              counted in tx of the outgoing one
+//
+// A packet for the router is delivered whatever its TTL: the TTL only matters to packets the
+// router passes on.
+use pkg::codes;
+use pkg::interfaces;
+use pkg::routes;
+use pkg::neighbours;
+use pkg::acl;
+use pkg::out::Out;
+use pkg::out;
+use pkg::state::Router;
+
+pub struct Header {
+    src: u32,
+    dst: u32,
+    ttl: u32,
+    len: u32,
+    chk: u32,
+}
+
+// NOT(src + dst + (ttl * 65536 + len)), the sum taken modulo 2^32.
+pub fn checksum(src: u32, dst: u32, ttl: u32, len: u32) -> u32 {
+    let sum = src +% dst +% ((ttl << 16) | len);
+    return sum ^ codes::ALL_ONES;
+}
+
+fn valid_checksum(h: &Header) -> bool {
+    return checksum(h.src, h.dst, h.ttl, h.len) == h.chk;
+}
+
+// Route a packet that is not for the router: TTL, route, MTU, neighbour. The verdict; for a
+// forwarded packet its outgoing interface, MAC, TTL and checksum go into `o`.
+fn forward(r: &mut Router, h: &Header, o: &mut Out) -> u32 {
+    if h.ttl <= 1 {
+        return codes::TTL_EXCEEDED;
+    }
+    var k = 0u32;
+    match routes::lookup(&r.rt, &r.ifs, h.dst) {
+        Some(i) => {
+            k = i;
+        }
+        None => {
+            return codes::NO_ROUTE;
+        }
+    }
+    let route = routes::route_at(&r.rt, k);
+    if h.len > interfaces::mtu(&r.ifs, route.ifc) {
+        return codes::TOO_BIG;
+    }
+    var mac = 0u32;
+    match neighbours::resolve(&r.nc, routes::next_hop(&route, h.dst)) {
+        Some(m) => {
+            mac = m;
+        }
+        None => {
+            return codes::NO_NEIGHBOUR;
+        }
+    }
+    let ttl = h.ttl - 1;
+    interfaces::count_tx(&mut r.ifs, route.ifc);
+    out::put(o, route.ifc);
+    out::put(o, mac);
+    out::put(o, ttl);
+    out::put(o, checksum(h.src, h.dst, ttl, h.len));
+    return codes::FORWARDED;
+}
+
+// PACKET: a packet with header `h` arrives on interface `n`. Err: a command error, nothing
+// counted. Ok: the verdict, which PACKET outputs as its status; a forwarded packet's words
+// go into `o`.
+pub fn receive(r: &mut Router, n: u32, h: &Header, o: &mut Out) -> Result<u32, u32> {
+    interfaces::receiving(&r.ifs, n)?;
+    if h.ttl > codes::MAX_TTL || h.len > codes::MAX_LEN {
+        return Err(codes::BAD_ARG);
+    }
+    interfaces::count_rx(&mut r.ifs, n);
+    if !valid_checksum(h) {
+        interfaces::count_bad(&mut r.ifs, n);
+        return Ok(codes::BAD_CHECKSUM);
+    }
+    if !acl::permits(&r.acl, h.src, h.dst) {
+        interfaces::count_dropped(&mut r.ifs, n);
+        return Ok(codes::DENIED);
+    }
+    if interfaces::is_local(&r.ifs, h.dst) {
+        interfaces::count_local(&mut r.ifs, n);
+        return Ok(codes::LOCAL);
+    }
+    let v = forward(r, h, o);
+    if v != codes::FORWARDED {
+        interfaces::count_dropped(&mut r.ifs, n);
+    }
+    return Ok(v);
+}

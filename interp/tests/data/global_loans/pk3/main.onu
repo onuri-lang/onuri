@@ -1,0 +1,4 @@
+use pkg::store::{G, fill};
+use pkg::mid::bump;
+extern fn output(v: u32);
+#[entry] fn main() { fill(); critical { let s = G.as_slice(); bump(); output(s[3]); } }

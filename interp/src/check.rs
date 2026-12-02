@@ -383,6 +383,7 @@ pub(crate) fn operands(op: &Op) -> Vec<&str> {
         Op::Call(_, a) | Op::CallExtern(_, a) => a.iter().map(String::as_str).collect(),
         Op::Const(..)
         | Op::GlobalAddr(_)
+        | Op::FuncAddr(_)
         | Op::StackAlloc(_)
         | Op::HeapAlloc(_)
         | Op::CriticalEnter
@@ -424,6 +425,7 @@ pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
         Op::Call(_, a) | Op::CallExtern(_, a) => a.iter_mut().collect(),
         Op::Const(..)
         | Op::GlobalAddr(_)
+        | Op::FuncAddr(_)
         | Op::StackAlloc(_)
         | Op::HeapAlloc(_)
         | Op::CriticalEnter
@@ -778,7 +780,7 @@ fn atomic_alignment(m: &Module, errs: &mut Vec<Diag>) {
 
 /// Types equal up to pointer address spaces: CPU memory is flat, so the frontend passes a
 /// `global` pointer where a `private` one is expected (the `gpu` capability checks spaces).
-fn same_but_space(a: &Ty, b: &Ty) -> bool {
+pub fn same_but_space(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (
             Ty::Ptr {
@@ -912,6 +914,17 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                         i.line,
                         "stack.alloc must be in the entry block",
                     )),
+                    Op::FuncAddr(g)
+                        if !m.func(g).is_some_and(|g| g.attrs.export.is_some()) =>
+                    {
+                        errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!(
+                                "func.addr `{g}`: only an exported function has a C address in IR v0"
+                            ),
+                        ))
+                    }
                     Op::CallExtern(c, _) if m.ext(c).is_none() => errs.push(verify_err(
                         f,
                         i.line,
@@ -1390,6 +1403,10 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
             ty.get(a.as_str())?.clone()
         }
         Op::Cmp(..) | Op::HeapTryAllocN(..) => Ty::Bool,
+        Op::FuncAddr(_) => Ty::Int {
+            signed: false,
+            bits: 64,
+        },
         Op::ElemAddr(p, _) => match pointee(p)? {
             (Ty::Array(e, _), s) => ptr(&e, s),
             (t, s) => ptr(&t, s),

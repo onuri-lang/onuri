@@ -187,11 +187,24 @@ in `bench::STAGE2`.
 
 **Build tasks** are packages of at least 4 files. The Onuri and Rust references are at least
 600 non-blank, non-comment lines (the test counts them); the text requires the package and
-suggests a split. **Maintenance tasks** give a working program of 500–1,000 lines in each
-language (the starting files are copied into `solution/` with `sandbox.py new --files`) and a
-change request: a feature, or a bug report with a failing case. Their cases are the new cases
-plus regression cases; a maintenance task adds a test that the starting program fails the new
-cases and passes the regression ones.
+suggests a split. **Maintenance tasks** give a working program and a change request: a feature, or a bug
+report with a failing case. Their format:
+- the text has a line `**Kind:** maintenance` (`bench::MAINTENANCE_MARK`); it describes the
+  program as it is, then the change. The agentic prompt then says that `solution/` already
+  holds the program (`pilot prompt <task> <lang> --agentic`);
+- the starting program, a package in each language, is in
+  `pilot/maintenance/<task>/{a,rust,python,ts}/`: at least 4 files and at most 1,000
+  non-blank lines in each language; the Onuri and Rust programs have at least 500 lines of
+  code (not blank, not only a comment), and the Python and TypeScript ones are their natural
+  translations, which may be shorter. An attempt starts with it in `solution/`
+  (`sandbox.py new --files pilot/maintenance/<task>/<lang dir>`);
+- `stage2::starting(<task>)` is the starting program's behaviour as a task named
+  `<task>.start` (same text and cases, the old expected outputs). Cases where the two agree are
+  regression cases; the others are new ones;
+- the references in `pilot/reference/<task>/` are the changed programs, with their mutations;
+- `interp/tests/stage2.rs` checks that every starting program passes `<task>.start` and fails
+  `<task>`, that there are at least 5 new and 5 regression cases, and that the visible cases
+  show the change first and include a regression case.
 
 ### Public build tasks (5)
 
@@ -214,8 +227,8 @@ is not flagged as `sys.` (in every task).
 
 | Task | The program | The change request | Why first tries fail |
 |---|---|---|---|
-| `billing` | Metered billing over 5 modules: accounts, rate plans with tiers, usage records, invoices, refunds (≈600 lines in Onuri and Rust). | A feature: mid-period plan changes with proration, and credits carried to the next invoice. | Proration must reuse the tier code without changing how unchanged accounts are billed (regression cases); rounding is fixed by the text (half up, at invoice level only) and the existing code rounds per line; credits must survive a refund that empties an invoice. |
-| `router` | A packet router over 5 modules: a longest-prefix-match table, TTL and checksum handling, ARP-like neighbour cache with timeouts, per-interface counters (≈700 lines). | A bug report with a failing case: a packet for the router itself has its TTL decremented and may be dropped. Plus a small feature: an ordered ACL checked before routing. | The symptom shows in the forwarding module but the cause is in the classification of local addresses; the ACL must be checked before the TTL rule but after the checksum check, so the error counters keep their regression values. |
+| `billing` (**authored**) | Metered billing over 9 files: accounts, rate plans with a daily fee and 3 usage tiers, usage records, invoices, refunds; 11 commands, 15 error codes (500-760 lines per language). | A feature: mid-period plan changes (CHANGE) with proration, and credit notes (CREDIT) carried to the next invoices. | Proration must reuse the tier code without changing how unchanged accounts are billed (regression cases); rounding is fixed by the text (half up, once per prorated invoice) and the existing code rounds per line; credits must survive a refund that empties an invoice; a plan an earlier part of the period is on stays in use. |
+| `router` (**authored**) | A packet router over 5 modules: a longest-prefix-match table, TTL and checksum handling, ARP-like neighbour cache with timeouts, per-interface counters (511–780 lines per language). | A bug report with a failing case: a packet for the router itself has its TTL decremented and may be dropped. Plus a small feature: an ordered ACL checked before routing. | The symptom shows in the forwarding module but the cause is in the classification of local addresses; the ACL must be checked after the checksum check but before local delivery and the TTL rule, so the error counters keep their regression values. |
 
 The 3 hidden build tasks and 2 hidden maintenance tasks follow the same shapes and rules;
 their names and content are only in the harness.

@@ -1,0 +1,28 @@
+// cases: 0 | 1 | 2
+// The safe forms left after the RFC-0013 review fix: through a `&mut` parameter, a stored view is
+// assigned only from a view field of the same holder (`o.cur = o.next`), and a holder's plain
+// fields change freely. Copying a view in from a parameter or a local is a compile error (it
+// could outlive its frame).
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+resource struct Pair { cur: &[u32], next: &[u32], at: u32 }
+
+fn advance(o: &mut Pair) { o.cur = o.next; o.at = 0; }
+fn step(o: &mut Pair) -> u32 { let v = o.cur[o.at]; o.at = o.at + 1; return v; }
+
+fn smash() -> u32 { let z = [99u32; 8]; return z[1] + z[2]; }
+
+#[entry]
+fn main() {
+    let mode = input(0);
+    var a = [0u32; 3];
+    a[0] = 1; a[1] = 2; a[2] = 3;
+    let b = [10u32; 2];
+    var p = Pair { cur: &a, next: &b, at: 0 };
+    output(step(&mut p));
+    if mode >= 1 { advance(&mut p); }
+    let q = smash();
+    output(step(&mut p) + q);
+    if mode == 2 { output(p.cur.len()); }
+}

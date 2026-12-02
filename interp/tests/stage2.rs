@@ -80,6 +80,10 @@ fn references_pass_every_case() {
     }
 }
 
+fn is_maintenance(task: &str) -> bool {
+    onuri_interp::bench::is_maintenance(find(task).unwrap())
+}
+
 #[test]
 fn references_are_packages_and_long_enough() {
     for task in STAGE2 {
@@ -92,9 +96,87 @@ fn references_are_packages_and_long_enough() {
             );
             let comment = if key == "python" { "#" } else { "//" };
             let n = code_lines(&files, comment);
-            if key == "A" || key == "rust" {
+            // Build tasks only: a maintenance task's size rule is on its starting program.
+            if (key == "A" || key == "rust") && !is_maintenance(task) {
                 assert!(n >= MIN_LINES, "{task} {key}: {n} lines");
             }
+        }
+    }
+}
+
+/// The starting program of maintenance task `task` in language `key`.
+fn starting_program(task: &str, key: &str) -> Vec<(String, String)> {
+    let dir = stage2::LANG_DIRS.iter().find(|(k, _)| *k == key).unwrap().1;
+    let path = root().join(stage2::STARTING_DIR).join(task).join(dir);
+    load_submission(&path, lang_of(key)).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// ADR-0010 decision 5: a working multi-file program of 500-1,000 lines. The Onuri and Rust
+/// programs have at least 500 lines of code (not blank, not only a comment); the Python and
+/// TypeScript ones are their natural translations, which may be shorter. None has more than
+/// 1,000 non-blank lines.
+const MAINTENANCE_MIN_CODE: usize = 500;
+const MAINTENANCE_MAX_LINES: usize = 1000;
+
+#[test]
+fn maintenance_tasks_start_from_a_working_program() {
+    let langs = langs();
+    for task in STAGE2.iter().copied().filter(|t| is_maintenance(t)) {
+        let start = stage2::starting(task).unwrap_or_else(|| panic!("{task}: no starting task"));
+        assert_eq!(start.name, format!("{task}.start"));
+        onuri_interp::bench::register(start);
+        // The change must matter, and must leave something to break.
+        let new = find(task).unwrap();
+        let (mut changed, mut kept) = (0, 0);
+        for (k, c) in cases(task, true).iter().enumerate() {
+            let differs = (new.expected)(c) != (start.expected)(c);
+            if k == 0 {
+                assert!(
+                    differs,
+                    "{task}: the first visible case must show the change"
+                );
+            }
+            if differs { changed += 1 } else { kept += 1 }
+        }
+        assert!(
+            changed >= 5 && kept >= 5,
+            "{task}: {changed} new cases, {kept} regression cases"
+        );
+        assert!(
+            cases(task, false)
+                .iter()
+                .any(|c| (new.expected)(c) == (start.expected)(c)),
+            "{task}: show a regression case among the visible ones"
+        );
+        for (key, _) in stage2::LANG_DIRS {
+            let files = starting_program(task, key);
+            assert!(
+                files.len() >= MIN_FILES,
+                "{task} start {key}: {} files",
+                files.len()
+            );
+            let n = files
+                .iter()
+                .flat_map(|(_, s)| s.lines())
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            assert!(n <= MAINTENANCE_MAX_LINES, "{task} start {key}: {n} lines");
+            if key == "A" || key == "rust" {
+                let code = code_lines(&files, "//");
+                assert!(
+                    code >= MAINTENANCE_MIN_CODE,
+                    "{task} start {key}: {code} lines of code"
+                );
+            }
+            if !langs.contains(&key) {
+                continue;
+            }
+            // It works: it passes every case as the old behaviour defines them...
+            let g = grade_files(start.name, lang_of(key), &files, true);
+            assert!(g.ok(), "{task} start {key}: {g:?}");
+            // ...and the change request is still to do.
+            let g = grade_files(task, lang_of(key), &files, true);
+            assert!(!g.ok(), "{task} start {key} already passes the new cases");
         }
     }
 }

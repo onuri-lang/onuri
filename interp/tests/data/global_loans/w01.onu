@@ -1,0 +1,15 @@
+extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+fn smash() -> u32 { let z = [99u32; 8]; return z[1] + z[2]; }
+fn f(o: &Scan) -> u32 {
+    let b = [5u32; 2];
+    var t = Scan { data: &b, at: 0 };
+    {
+        let a = [7u32; 3];
+        let k = unsafe { let o = Scan { data: &a, at: 0 }; t.data = o.data; 0u32 };
+        output(k);
+    }
+    let q = smash();
+    return t.data[0] + q + o.at;
+}
+#[entry] fn main() { let c = [1u32; 2]; let s = Scan { data: &c, at: 0 }; output(f(&s)); }

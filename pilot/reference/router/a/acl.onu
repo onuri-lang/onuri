@@ -1,0 +1,55 @@
+// pkg::acl: the access list, an ordered list of rules checked on every packet after its
+// checksum.
+//
+// A rule matches a packet whose source lies in `src/src_len` and whose destination lies in
+// `dst/dst_len`. The first rule that matches decides; a packet no rule matches is permitted.
+use pkg::codes;
+
+pub global PERMIT: u32 = 1;
+pub global DENY: u32 = 0;
+
+pub struct Rule {
+    action: u32,
+    src: u32,
+    src_len: u32,
+    dst: u32,
+    dst_len: u32,
+}
+
+pub struct Acl {
+    rules: Vec<Rule>,
+}
+
+pub fn new_acl() -> Acl {
+    return Acl { rules: Vec::new() };
+}
+
+fn matches(r: &Rule, src: u32, dst: u32) -> bool {
+    return codes::covers(r.src, r.src_len, src) && codes::covers(r.dst, r.dst_len, dst);
+}
+
+// ACL: checks in the order of the text, then appends the rule.
+pub fn add(l: &mut Acl, action: u32, src: u32, src_len: u32, dst: u32, dst_len: u32) -> Result<u32, u32> {
+    if action > PERMIT {
+        return Err(codes::BAD_ARG);
+    }
+    if !codes::valid_prefix(src, src_len) || !codes::valid_prefix(dst, dst_len) {
+        return Err(codes::BAD_ARG);
+    }
+    if l.rules.len() == codes::MAX_RULES {
+        return Err(codes::FULL);
+    }
+    l.rules.push(Rule { action: action, src: src, src_len: src_len, dst: dst, dst_len: dst_len });
+    return Ok(0);
+}
+
+// Whether a packet from `src` to `dst` may pass: the first matching rule decides.
+pub fn permits(l: &Acl, src: u32, dst: u32) -> bool {
+    for i in 0..l.rules.len() {
+        let r = l.rules[i];
+        if matches(&r, src, dst) {
+            return r.action == PERMIT;
+        }
+    }
+    return true;
+}

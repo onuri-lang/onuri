@@ -1,0 +1,78 @@
+// pkg::accounts: customer accounts and the plan each one is on. A closed account keeps its
+// number (it cannot be opened again) and its invoices.
+use pkg::errors;
+use pkg::usage;
+use pkg::usage::Usage;
+
+pub global ACCOUNT_COUNT: u32 = 8;
+
+// Account a (1-8) lives in slot a.
+pub struct Accounts {
+    used: [bool; 9],
+    open: [bool; 9],
+    plan: [u32; 9],
+    credit: [u32; 9],
+}
+
+pub fn new_accounts() -> Accounts {
+    return Accounts { used: [false; 9], open: [false; 9], plan: [0u32; 9], credit: [0u32; 9] };
+}
+
+// BAD_ACCOUNT unless `a` is an account number.
+pub fn check_number(a: u32) -> Result<u32, u32> {
+    return errors::check(a >= 1 && a <= ACCOUNT_COUNT, errors::BAD_ACCOUNT);
+}
+
+// The checks of OPEN for its account: a number never used before.
+pub fn check_free(ac: &Accounts, a: u32) -> Result<u32, u32> {
+    check_number(a)?;
+    return errors::check(!ac.used[a], errors::EXISTS);
+}
+
+// The open account `a`: BAD_ACCOUNT, NO_ACCOUNT or CLOSED otherwise.
+pub fn get(ac: &Accounts, a: u32) -> Result<u32, u32> {
+    check_number(a)?;
+    errors::check(ac.used[a], errors::NO_ACCOUNT)?;
+    errors::check(ac.open[a], errors::CLOSED)?;
+    return Ok(a);
+}
+
+// Opens account `a` on plan `p`; the checks have passed.
+pub fn open(ac: &mut Accounts, a: u32, p: u32) {
+    ac.used[a] = true;
+    ac.open[a] = true;
+    ac.plan[a] = p;
+    ac.credit[a] = 0;
+}
+
+// Closes account `a`; the checks have passed.
+pub fn close(ac: &mut Accounts, a: u32) {
+    ac.open[a] = false;
+}
+
+// Whether account `a` keeps plan `p` from being defined again: it is on it, or a part of its
+// current period is.
+pub fn uses_plan(ac: &Accounts, us: &Usage, a: u32, p: u32) -> bool {
+    if !ac.used[a] || !ac.open[a] {
+        return false;
+    }
+    return ac.plan[a] == p || usage::touches_plan(us, a, p);
+}
+
+// Whether an open account keeps plan `p` from being defined again.
+pub fn plan_in_use(ac: &Accounts, us: &Usage, p: u32) -> bool {
+    for a in 1..=ACCOUNT_COUNT {
+        if uses_plan(ac, us, a, p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 1 if account `a` is open, 0 if it is closed (the end report).
+pub fn open_flag(ac: &Accounts, a: u32) -> u32 {
+    if ac.open[a] {
+        return 1;
+    }
+    return 0;
+}

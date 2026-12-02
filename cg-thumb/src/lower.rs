@@ -1894,6 +1894,9 @@ impl<'m> E<'m> {
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 return Err(fx.err("GPU instructions have no meaning on Cortex-M"));
             }
+            Op::FuncAddr(_) => {
+                return Err(fx.err("func.addr is not supported by the Thumb backend"));
+            }
         }
         Ok(())
     }

@@ -1920,6 +1920,9 @@ impl<'m> Cg<'m> {
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 return Err("gpu.* instructions are not supported by the x86-64 backend".into());
             }
+            Op::FuncAddr(_) => {
+                return Err("func.addr is not supported by the x86-64 backend".into());
+            }
         })
     }
 
@@ -2167,7 +2170,9 @@ impl<'m> Cg<'m> {
             }
             Op::Store(p, v) | Op::AtomicStore(p, v) => {
                 let t = fr.ty(v)?.clone();
-                if pointee(fr.ty(p)?)? != &t {
+                // Address spaces aside: CPU memory is flat (a `global` pointer into a `private`
+                // pointer field, as for a view of a `global var` stored in a holder).
+                if !onuri_interp::check::same_but_space(pointee(fr.ty(p)?)?, &t) {
                     return Err("store: value type does not match the pointer".into());
                 }
                 self.ld(RCX, fr.at(p)?)?;
@@ -2331,7 +2336,8 @@ impl<'m> Cg<'m> {
             | Op::GpuLocalId(_)
             | Op::GpuWorkgroupId(_)
             | Op::GpuBarrier
-            | Op::GpuSharedAlloc(_) => unreachable!("rejected by types()"),
+            | Op::GpuSharedAlloc(_)
+            | Op::FuncAddr(_) => unreachable!("rejected by types()"),
         }
         if let Some(d) = dest {
             self.st(fr.at(d)?, RAX)?;
