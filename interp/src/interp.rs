@@ -262,6 +262,14 @@ pub struct Machine<'m, H: Host> {
     /// The most IR frames active at once; a call past it traps with `stack overflow`.
     /// `None`: `CALL_DEPTH_LIMIT`. Tests lower it to reach the trap on a small host stack.
     pub depth_limit: Option<u64>,
+    /// The most instructions one `call_export` may run; past it the call fails with
+    /// `step budget`. `None`: no budget. The Web tests set it so that an export that spins
+    /// (W1) fails instead of hanging.
+    pub step_limit: Option<u64>,
+    steps: u64,
+    /// The value `@rand_seed` gives (the `Map` hash seed). Tests vary it to show that a
+    /// program's output does not depend on it (domains/web/VALUES.md W7).
+    pub map_seed: u64,
 }
 
 /// The most IR frames active at once when the run sets no `depth_limit` (spec/ir-v0.md
@@ -432,6 +440,9 @@ impl<'m, H: Host> Machine<'m, H> {
             heap_limit: None,
             heap_live: 0,
             depth_limit: None,
+            step_limit: None,
+            steps: 0,
+            map_seed: MAP_SEED,
         };
         for g in &module.globals {
             if let Some(bs) = &g.bytes {
@@ -517,13 +528,17 @@ impl<'m, H: Host> Machine<'m, H> {
             ));
         }
         for ((p, t), a) in f.params.iter().zip(&args) {
+            // A value outside its type's range is one no Wasm caller can pass (the glue
+            // checks it, RFC-0011 section 4.6); `signed` integers are stored masked.
             let ok = match (t, a) {
                 (
                     Ty::Int { signed, bits },
                     Val::Int {
-                        signed: s, bits: b, ..
+                        v,
+                        signed: s,
+                        bits: b,
                     },
-                ) => signed == s && bits == b,
+                ) => signed == s && bits == b && mask(*v, *bits) == *v,
                 (Ty::Bool, Val::Bool(_)) => true,
                 (Ty::Float { bits }, Val::Float { bits: b, .. }) => bits == b,
                 _ => false,
@@ -539,10 +554,16 @@ impl<'m, H: Host> Machine<'m, H> {
                 ));
             }
         }
+        self.steps = 0;
         match self.call(&f.name, args, f.line) {
             Ok(v) => Ok(Outcome::Returned(v)),
             Err(Fault::Halt) => Ok(Outcome::Halted),
-            Err(Fault::Err(d)) => Err(d),
+            Err(Fault::Err(d)) => {
+                // A trap unwinds every frame: a `critical` section it left open is closed, as
+                // the next export call starts from a fresh stack.
+                self.critical = 0;
+                Err(d)
+            }
         }
     }
 
@@ -620,6 +641,15 @@ impl<'m, H: Host> Machine<'m, H> {
     /// Checks before `inst` runs, and a pending interrupt taken first. `true`: `inst` is a
     /// barrier of a kernel frame, which stops here.
     fn before(&mut self, inst: &Inst, kernel: bool) -> Result<bool, Fault> {
+        if let Some(limit) = self.step_limit {
+            self.steps += 1;
+            if self.steps > limit {
+                return Err(rt(
+                    inst.line,
+                    format!("step budget of {limit} instructions exceeded"),
+                ));
+            }
+        }
         if matches!(inst.op, Op::GpuSharedAlloc(_)) && !kernel {
             // Shared objects are keyed by result name, which is unique only within the kernel.
             return Err(rt(
@@ -1333,7 +1363,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     // RFC-0007: the `Map` hash seed. Every interpreter host gives the same fixed
                     // seed, so runs replay exactly; native hosted targets ask the OS.
                     return Ok(Val::Int {
-                        v: MAP_SEED,
+                        v: self.map_seed,
                         signed: false,
                         bits: 64,
                     });

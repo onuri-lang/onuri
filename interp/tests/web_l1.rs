@@ -15,6 +15,7 @@ const DOM_IMPORTS: &[&str] = &[
     "dom_append",
     "dom_replace",
     "dom_remove",
+    "dom_release",
     "dom_set_text",
     "dom_listen",
     "dom_get_value",
@@ -25,6 +26,13 @@ fn module() -> Module {
     let m = compile_with(L1, Candidate::A).unwrap();
     check(&m).unwrap();
     m
+}
+
+/// W1: every export call must return within a step budget.
+fn machine(m: &Module) -> Machine<'_, WebHost> {
+    let mut vm = Machine::new(m, WebHost::new()).unwrap();
+    vm.step_limit = Some(100_000);
+    vm
 }
 
 fn init(vm: &mut Machine<'_, WebHost>) {
@@ -64,11 +72,12 @@ fn script(vm: &mut Machine<'_, WebHost>) {
 #[test]
 fn l1_trace() {
     let m = module();
-    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    let mut vm = machine(&m);
     script(&mut vm);
     assert_eq!(
         vm.host.trace,
         [
+            "body 1",
             "create 2 span",
             "text 2 \"횟수: 0\"",
             "append 1 2",
@@ -109,7 +118,7 @@ fn no_start_work() {
     // W2: no entry (so no start function), and instantiating runs nothing and calls no import.
     let m = module();
     assert!(m.fns.iter().all(|f| !f.attrs.entry));
-    let vm = Machine::new(&m, WebHost::new()).unwrap();
+    let vm = machine(&m);
     assert_eq!(vm.host.calls, 0);
     assert!(vm.host.trace.is_empty());
     assert_eq!(vm.stats, Default::default());
@@ -157,8 +166,8 @@ fn exports_and_imports() {
 fn deterministic() {
     // W7: the same events give the same trace.
     let m = module();
-    let mut a = Machine::new(&m, WebHost::new()).unwrap();
-    let mut b = Machine::new(&m, WebHost::new()).unwrap();
+    let mut a = machine(&m);
+    let mut b = machine(&m);
     script(&mut a);
     script(&mut b);
     assert_eq!(a.host.trace, b.host.trace);
@@ -168,7 +177,7 @@ fn deterministic() {
 #[test]
 fn init_twice_does_nothing() {
     let m = module();
-    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    let mut vm = machine(&m);
     init(&mut vm);
     let n = vm.host.trace.len();
     init(&mut vm);
@@ -179,7 +188,7 @@ fn init_twice_does_nothing() {
 #[test]
 fn events_on_unknown_nodes_are_ignored() {
     let m = module();
-    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    let mut vm = machine(&m);
     init(&mut vm);
     let label = vm.host.find(tag::SPAN)[0];
     let n = vm.host.trace.len();
@@ -207,7 +216,7 @@ fn events_on_unknown_nodes_are_ignored() {
 #[test]
 fn export_arguments_are_type_checked() {
     let m = module();
-    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    let mut vm = machine(&m);
     let e = vm
         .call_export(
             "on_event",

@@ -4,7 +4,8 @@
 // each non-blank line as a block: "# x" as <h1>, "- x" as <li>, anything else as <p>. The
 // status line counts words and Unicode scalar values. The preview is updated in place: a block
 // whose kind and text did not change gets no DOM call, a changed text gets one `dom_set_text`,
-// a changed kind replaces the node, and blocks past the end are removed.
+// a changed kind replaces the node, and blocks past the end are removed. A node that leaves the
+// screen has its handle released (RFC-0011 owned handles; see `Elem`).
 //
 // State between events lives in globals (the text last shown and, per block, its node, kind
 // and byte range). The blocks of one event are parsed into a `Vec`, which is freed before
@@ -16,6 +17,7 @@ extern fn dom_create(tag: u32) -> i32;
 extern fn dom_append(parent: i32, child: i32);
 extern fn dom_replace(old: i32, new: i32);
 extern fn dom_remove(node: i32);
+extern fn dom_release(node: i32);
 extern fn dom_set_text(node: i32, p: *u8, n: u32);
 extern fn dom_listen(node: i32, kind: u32);
 extern fn dom_get_value(node: i32, p: *u8, cap: u32) -> u32;
@@ -48,6 +50,25 @@ global var PREV: [u8; 2048] = [0u8; 2048];
 
 struct Block { kind: u32, start: u32, end: u32 }
 
+// An owned node handle (RFC-0011 section 4.4): dropping it releases the handle. The handles on
+// screen are kept as plain `i32`s in `NODE`, because v0 stores no resource in a global or an
+// array; a block that leaves the screen is taken back into an `Elem`, so its handle is released
+// when that value is dropped.
+#[drop(release_elem)] resource struct Elem { id: i32 }
+
+fn release_elem(e: Elem) { dom_release(e.id); }
+
+// Takes node `old` off the screen, putting `new` in its place.
+fn replace_node(old: i32, new: i32) {
+    let e = Elem { id: old };
+    dom_replace(e.id, new);
+}
+
+fn remove_node(id: i32) {
+    let e = Elem { id: id };
+    dom_remove(e.id);
+}
+
 // One block per non-blank line of `t`, in order.
 fn parse(t: &str, blocks: &mut Vec<Block>) {
     let b = t.as_bytes();
@@ -57,7 +78,7 @@ fn parse(t: &str, blocks: &mut Vec<Block>) {
         var e = a;
         var blank = true;
         while e < n && b[e] != 10u8 {
-            if b[e] != 32u8 && b[e] != 9u8 && b[e] != 13u8 { blank = false; }
+            if b[e] != 32u8 && b[e] != 9u8 { blank = false; }
             e += 1;
         }
         if !blank {
@@ -77,7 +98,7 @@ fn words(t: &str) -> u32 {
     var count = 0u32;
     var inside = false;
     for c in t.chars() {
-        let space = c == 32u32 || c == 10u32 || c == 9u32 || c == 13u32;
+        let space = c == 32u32 || c == 10u32 || c == 9u32;
         if space {
             inside = false;
         } else if !inside {
@@ -177,7 +198,7 @@ fn render() {
                 unsafe { dom_set_text(node, addr_of(buf[b.start]), len); }
             }
             if i < SHOWN {
-                dom_replace(NODE[i], node);
+                replace_node(NODE[i], node);
             } else {
                 dom_append(PREVIEW, node);
             }
@@ -190,7 +211,7 @@ fn render() {
     }
     var j = i;
     while j < SHOWN {
-        dom_remove(NODE[j]);
+        remove_node(NODE[j]);
         j += 1;
     }
     SHOWN = i;

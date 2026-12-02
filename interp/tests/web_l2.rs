@@ -23,6 +23,8 @@ struct Page<'m> {
 impl<'m> Page<'m> {
     fn open(m: &'m Module) -> Self {
         let mut vm = Machine::new(m, WebHost::new()).unwrap();
+        // W1: every export call returns within a step budget.
+        vm.step_limit = Some(2_000_000);
         // W2: nothing runs before the first export call.
         assert_eq!(vm.host.calls, 0);
         assert_eq!(
@@ -68,6 +70,7 @@ fn l2_trace() {
     assert_eq!(
         p.vm.host.trace,
         [
+            "body 1",
             "create 2 textarea",
             "listen 2 input",
             "append 1 2",
@@ -129,6 +132,7 @@ fn l2_trace() {
             "create 9 li",
             "text 9 \"안녕 온누리\"",
             "replace 7 9",
+            "release 7",
         ]
     );
 
@@ -140,7 +144,9 @@ fn l2_trace() {
             "value? 2 13",
             "text 4 \"단어 2 · 글자 9\"",
             "remove 9",
+            "release 9",
             "remove 8",
+            "release 8",
         ]
     );
     assert_eq!(
@@ -158,6 +164,7 @@ fn l2_trace() {
             "value? 2 0",
             "text 4 \"단어 0 · 글자 0\"",
             "remove 6",
+            "release 6",
         ]
     );
     assert_eq!(p.shown(), "<span>단어 0 · 글자 0</span><div></div>");
@@ -176,6 +183,7 @@ fn text_round_trip() {
     let mut p = Page::open(&m);
     let corpus = [
         "한글",
+        "\u{FEFF}한글",
         "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}",
         "😀 𝄞 𠀀",
         "e\u{301} ñ Ω",
@@ -213,6 +221,73 @@ fn lone_surrogates_become_replacement_characters() {
         p.shown(),
         "<span>단어 2 · 글자 5</span><div><p>A\u{FFFD}B \u{FFFD}</p></div>"
     );
+}
+
+#[test]
+fn more_lone_surrogate_cases() {
+    let m = module(L2);
+    let mut p = Page::open(&m);
+    let cases: [(&[u16], &str); 4] = [
+        // A trailing high surrogate.
+        (&[0x41, 0xD800], "A\u{FFFD}"),
+        // Low before high: two lone surrogates, not a pair.
+        (&[0xDC00, 0xD800], "\u{FFFD}\u{FFFD}"),
+        // A lone high surrogate, then a valid pair.
+        (&[0xD800, 0xD800, 0xDC00], "\u{FFFD}\u{10000}"),
+        // A valid pair alone is one scalar.
+        (&[0xD83D, 0xDE00], "😀"),
+    ];
+    for (units, want) in cases {
+        p.type_units(units);
+        let n = want.chars().count();
+        assert_eq!(
+            p.shown(),
+            format!("<span>단어 1 · 글자 {n}</span><div><p>{want}</p></div>")
+        );
+    }
+    p.vm.host.finish().unwrap();
+}
+
+#[test]
+fn newlines_are_normalized_like_a_textarea() {
+    // CRLF and a lone CR reach the program as LF, so L2 needs no CR handling.
+    let m = module(L2);
+    let mut p = Page::open(&m);
+    let trace = p.type_str("# a\r\nb\rc\r");
+    assert_eq!(trace[1], "value? 2 8");
+    assert_eq!(
+        p.shown(),
+        "<span>단어 4 · 글자 8</span><div><h1>a</h1><p>b</p><p>c</p></div>"
+    );
+}
+
+#[test]
+fn markup_in_text_stays_text() {
+    // W9: text reaches the DOM as text; `html()` escapes it.
+    let m = module(L2);
+    let mut p = Page::open(&m);
+    p.type_str("- <b>x</b> & y");
+    assert!(
+        p.shown()
+            .ends_with("<div><li>&lt;b&gt;x&lt;/b&gt; &amp; y</li></div>")
+    );
+    assert!(p.vm.host.find(tag::LI).len() == 1);
+}
+
+#[test]
+fn a_handle_never_released_is_caught() {
+    // W6: a program that removes blocks but never drops their handles leaks them.
+    let leaky = L2.replace(
+        "fn release_elem(e: Elem) { dom_release(e.id); }",
+        "fn release_elem(e: Elem) { }",
+    );
+    assert_ne!(leaky, L2);
+    let m = module(&leaky);
+    let mut p = Page::open(&m);
+    p.type_str("a\nb\nc");
+    p.type_str("- a");
+    let e = p.vm.host.finish().unwrap_err();
+    assert!(e.contains("W6") && e.contains("[6, 7, 8]"), "{e}");
 }
 
 #[test]
