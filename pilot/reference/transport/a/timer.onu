@@ -1,0 +1,62 @@
+// pkg::timer: a sender's retransmission timer, its timeout with backoff and the retry count.
+
+pub global MAX_RTO: u32 = 32;
+// The timeout that makes the retry count reach this aborts the connection.
+pub global MAX_RETRIES: u32 = 5;
+
+// What a tick of the timer led to.
+pub global NOTHING: u32 = 0;
+pub global RETRANSMIT: u32 = 1;
+pub global ABORT: u32 = 2;
+
+// `left`: ticks until the timer expires, 0 while it is stopped. `rto`: the timeout, `r` from
+// OPEN doubled at each timeout. `retries`: timeouts since the last new ack.
+pub struct Timer {
+    left: u32,
+    rto: u32,
+    rto0: u32,
+    retries: u32,
+}
+
+pub fn new_timer(r: u32) -> Timer {
+    return Timer { left: 0, rto: r, rto0: r, retries: 0 };
+}
+
+// Starts the timer with `rto`, unless it is already running.
+pub fn start_if_stopped(t: &mut Timer) {
+    if t.left == 0 {
+        t.left = t.rto;
+    }
+}
+
+pub fn stop(t: &mut Timer) {
+    t.left = 0;
+}
+
+// A new ack: the timeout is `r` again and the retry count 0. The timer keeps counting.
+pub fn reset_backoff(t: &mut Timer) {
+    t.rto = t.rto0;
+    t.retries = 0;
+}
+
+// One tick: NOTHING, RETRANSMIT (the timer expired; `rto` doubled and the timer started
+// again with it) or ABORT (the retry limit).
+pub fn tick(t: &mut Timer) -> u32 {
+    if t.left == 0 {
+        return NOTHING;
+    }
+    t.left -= 1;
+    if t.left > 0 {
+        return NOTHING;
+    }
+    t.retries += 1;
+    if t.retries == MAX_RETRIES {
+        return ABORT;
+    }
+    t.rto = t.rto * 2;
+    if t.rto > MAX_RTO {
+        t.rto = MAX_RTO;
+    }
+    t.left = t.rto;
+    return RETRANSMIT;
+}

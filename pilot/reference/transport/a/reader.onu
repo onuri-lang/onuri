@@ -1,0 +1,98 @@
+// pkg::reader: splits the input words into events.
+use pkg::errors;
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+pub global OPEN: u32 = 1;
+pub global WRITE: u32 = 2;
+pub global ACK: u32 = 3;
+pub global DATA: u32 = 4;
+pub global FIN: u32 = 5;
+pub global CLOSE: u32 = 6;
+pub global TICK: u32 = 7;
+pub global STAT: u32 = 8;
+
+// The most bytes a WRITE can have without being out of range.
+pub global MAX_BYTES: u32 = 16;
+
+// One event: its opcode, its fixed operands (`a[0]` is the connection, or the tick count),
+// and for WRITE the byte count `n` and the bytes (the first 16; a longer WRITE is out of
+// range anyway).
+pub struct Event {
+    op: u32,
+    a: [u32; 5],
+    n: u32,
+    bytes: [u32; 16],
+}
+
+pub struct Reader {
+    pos: u32,
+    len: u32,
+}
+
+pub fn new_reader() -> Reader {
+    return Reader { pos: 0, len: input_len() };
+}
+
+pub fn new_event() -> Event {
+    return Event { op: 0, a: [0u32; 5], n: 0, bytes: [0u32; 16] };
+}
+
+pub fn done(r: &Reader) -> bool {
+    return r.pos >= r.len;
+}
+
+fn left(r: &Reader) -> u32 {
+    return r.len - r.pos;
+}
+
+// Operand words after the opcode (WRITE: the two before its bytes); 99 if unknown.
+fn arity(op: u32) -> u32 {
+    if op == OPEN {
+        return 5;
+    }
+    if op == WRITE || op == ACK || op == FIN {
+        return 2;
+    }
+    if op == DATA {
+        return 3;
+    }
+    if op == CLOSE || op == TICK || op == STAT {
+        return 1;
+    }
+    return 99;
+}
+
+// Reads the next event into `e`: 0, or the code that stops the program (9 or 10).
+pub fn next(r: &mut Reader, e: &mut Event) -> u32 {
+    let op = input(r.pos);
+    r.pos += 1;
+    let n = arity(op);
+    if n == 99 {
+        return errors::BAD_OPCODE;
+    }
+    if left(r) < n {
+        return errors::TRUNCATED;
+    }
+    e.op = op;
+    for i in 0..n {
+        e.a[i] = input(r.pos + i);
+    }
+    r.pos += n;
+    e.n = 0;
+    if op == WRITE {
+        let m = e.a[1];
+        if left(r) < m {
+            return errors::TRUNCATED;
+        }
+        for i in 0..m {
+            if i < MAX_BYTES {
+                e.bytes[i] = input(r.pos + i);
+            }
+        }
+        r.pos += m;
+        e.n = m;
+    }
+    return 0;
+}

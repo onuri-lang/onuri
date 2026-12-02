@@ -1,0 +1,195 @@
+// pkg::sender: the sending half of a connection: the byte buffer, the window, the timer,
+// cumulative acks and the FIN.
+use pkg::errors;
+use pkg::reply;
+use pkg::reply::Out;
+use pkg::seq;
+use pkg::stats;
+use pkg::timer;
+use pkg::timer::Timer;
+
+extern fn conn_send(h: i32, v: u32);
+
+// Bytes a sender keeps until they are acked.
+pub global BUFFER: u32 = 16;
+// The duplicate ack that triggers a fast retransmit.
+pub global FAST_RETRANSMIT: u32 = 3;
+
+// The bytes not yet acked are `buf[(head + i) % 16]` for `i < len`, the one with sequence
+// number `una` first; the first `sent` of them are in flight. The FIN is in flight once
+// `fin_sent` and until `done`.
+pub struct Sender {
+    una: u32,
+    nxt: u32,
+    window: u32,
+    buf: [u32; 16],
+    head: u32,
+    len: u32,
+    sent: u32,
+    timer: Timer,
+    dups: u32,
+    closing: bool,
+    fin_sent: bool,
+    done: bool,
+}
+
+pub fn new_sender(isn: u32, window: u32, r: u32) -> Sender {
+    return Sender {
+        una: isn,
+        nxt: isn,
+        window: window,
+        buf: [0u32; 16],
+        head: 0,
+        len: 0,
+        sent: 0,
+        timer: timer::new_timer(r),
+        dups: 0,
+        closing: false,
+        fin_sent: false,
+        done: false,
+    };
+}
+
+// The `i`-th byte not yet acked.
+fn byte_at(s: &Sender, i: u32) -> u32 {
+    return s.buf[(s.head + i) % BUFFER];
+}
+
+// Segments in flight: bytes sent and not acked, and the FIN once sent and not acked.
+pub fn in_flight(s: &Sender) -> u32 {
+    return seq::since(s.nxt, s.una);
+}
+
+// The checks of WRITE after the connection's own, in order: 5, 4, 6.
+pub fn check_write(s: &Sender, n: u32, bytes: &[u32]) -> u32 {
+    if s.closing {
+        return errors::CLOSING;
+    }
+    if n == 0 || n > BUFFER {
+        return errors::BAD_ARG;
+    }
+    for i in 0..n {
+        if bytes[i] > 255 {
+            return errors::BAD_ARG;
+        }
+    }
+    if s.len + n > BUFFER {
+        return errors::FULL;
+    }
+    return errors::OK;
+}
+
+// Adds checked bytes to the buffer and sends what the window allows.
+pub fn write(s: &mut Sender, h: i32, n: u32, bytes: &[u32]) {
+    for i in 0..n {
+        s.buf[(s.head + s.len) % BUFFER] = bytes[i];
+        s.len += 1;
+    }
+    pump(s, h);
+}
+
+// CLOSE: no more writes; the FIN goes out once every byte is acked.
+pub fn close(s: &mut Sender, h: i32) -> u32 {
+    if s.closing {
+        return errors::CLOSING;
+    }
+    s.closing = true;
+    pump(s, h);
+    return errors::OK;
+}
+
+// Sends a new segment: it takes the next sequence number and starts a stopped timer.
+fn send_new(s: &mut Sender, h: i32, word: u32) {
+    s.nxt = seq::next(s.nxt);
+    timer::start_if_stopped(&mut s.timer);
+    stats::sent_first();
+    conn_send(h, word);
+}
+
+// Sends the bytes the window allows, then the FIN once every byte is acked.
+fn pump(s: &mut Sender, h: i32) {
+    while s.sent < s.len && s.sent < s.window {
+        let word = seq::data_word(s.nxt, byte_at(s, s.sent));
+        s.sent += 1;
+        send_new(s, h, word);
+    }
+    if s.closing && s.len == 0 && !s.fin_sent {
+        s.fin_sent = true;
+        send_new(s, h, seq::fin_word(s.nxt));
+    }
+}
+
+// Sends the oldest segment in flight again: a byte, or the FIN.
+fn retransmit(s: &Sender, h: i32) {
+    var word = seq::fin_word(s.una);
+    if s.sent > 0 {
+        word = seq::data_word(s.una, byte_at(s, 0));
+    }
+    stats::sent_again();
+    conn_send(h, word);
+}
+
+// Drops the `n` oldest bytes, which the peer has acked.
+fn drop_acked(s: &mut Sender, n: u32) {
+    s.head = (s.head + n) % BUFFER;
+    s.len -= n;
+    s.sent -= n;
+}
+
+// A cumulative ack `a` (below 256): 0 for a new ack, 7 for a duplicate, 8 for a stale one.
+pub fn ack(s: &mut Sender, h: i32, a: u32) -> u32 {
+    let flight = in_flight(s);
+    let d = seq::since(a, s.una);
+    if d == 0 {
+        if flight > 0 {
+            s.dups += 1;
+            if s.dups == FAST_RETRANSMIT {
+                retransmit(s, h);
+            }
+        }
+        return errors::DUPLICATE;
+    }
+    if d > flight {
+        return errors::STALE;
+    }
+    var bytes = d;
+    if bytes > s.sent {
+        bytes = s.sent;
+    }
+    drop_acked(s, bytes);
+    s.una = a;
+    s.dups = 0;
+    timer::reset_backoff(&mut s.timer);
+    if d == flight {
+        timer::stop(&mut s.timer);
+    }
+    if d > bytes {
+        s.done = true;
+    } else {
+        pump(s, h);
+    }
+    return errors::OK;
+}
+
+// One tick of the clock: timer::NOTHING, timer::RETRANSMIT (done here) or timer::ABORT.
+pub fn tick(s: &mut Sender, h: i32) -> u32 {
+    let what = timer::tick(&mut s.timer);
+    if what == timer::RETRANSMIT {
+        retransmit(s, h);
+    }
+    return what;
+}
+
+// Whether the FIN has been acked.
+pub fn done(s: &Sender) -> bool {
+    return s.done;
+}
+
+// What STAT shows of the sender: una, nxt, the bytes in the buffer, rto, the ticks left.
+pub fn stat(s: &Sender, o: &mut Out) {
+    reply::push(o, s.una);
+    reply::push(o, s.nxt);
+    reply::push(o, s.len);
+    reply::push(o, s.timer.rto);
+    reply::push(o, s.timer.left);
+}

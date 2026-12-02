@@ -1,0 +1,44 @@
+// pkg::stats: the six totals reported at the end, counted over the whole run.
+
+extern fn output(v: u32);
+
+global var first: u32 = 0;
+global var retransmits: u32 = 0;
+global var acks: u32 = 0;
+global var delivered: u32 = 0;
+global var finished: u32 = 0;
+global var aborted: u32 = 0;
+
+pub fn sent_first() {
+    first += 1;
+}
+
+pub fn sent_again() {
+    retransmits += 1;
+}
+
+pub fn sent_ack() {
+    acks += 1;
+}
+
+pub fn delivered_bytes(n: u32) {
+    delivered += n;
+}
+
+pub fn finished_one() {
+    finished += 1;
+}
+
+pub fn aborted_one() {
+    aborted += 1;
+}
+
+// Outputs the six totals in the text's order.
+pub fn emit() {
+    output(first);
+    output(retransmits);
+    output(acks);
+    output(delivered);
+    output(finished);
+    output(aborted);
+}

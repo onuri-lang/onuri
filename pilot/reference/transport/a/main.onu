@@ -1,0 +1,33 @@
+// transport: reads events and runs them, each open connection as a task under the executor
+// of pkg::exec; at the end closes what is open and reports the totals.
+use pkg::exec;
+use pkg::net;
+use pkg::reader;
+use pkg::reply;
+use pkg::stats;
+
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var rd = reader::new_reader();
+    var e = reader::new_event();
+    var o = reply::new_out();
+    while !reader::done(&rd) {
+        let stop = reader::next(&mut rd, &mut e);
+        if stop != 0 {
+            output(stop);
+            break;
+        }
+        reply::clear(&mut o);
+        let status = net::run(&e, &mut o);
+        output(status);
+        if status == 0 {
+            for i in 0..o.n {
+                output(o.v[i]);
+            }
+        }
+    }
+    exec::cancel_all();
+    stats::emit();
+}

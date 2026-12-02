@@ -12,10 +12,11 @@ use crate::bench::Task;
 pub mod linker;
 pub mod minidb;
 pub mod regex;
+pub mod transport;
 
-pub const NAMES: [&str; 3] = ["minidb", "linker", "regex"];
+pub const NAMES: [&str; 4] = ["minidb", "linker", "regex", "transport"];
 
-pub static TASKS: [&Task; 3] = [&minidb::TASK, &linker::TASK, &regex::TASK];
+pub static TASKS: [&Task; 4] = [&minidb::TASK, &linker::TASK, &regex::TASK, &transport::TASK];
 
 /// The reference directory name of each language under `pilot/reference/<task>/`.
 pub const LANG_DIRS: [(&str, &str); 4] = [
@@ -31,6 +32,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "minidb" => minidb::within(c),
         "linker" => linker::within(c),
         "regex" => regex::within(c),
+        "transport" => transport::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -53,6 +55,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "minidb" => minidb::MUTATIONS,
         "linker" => linker::MUTATIONS,
         "regex" => regex::MUTATIONS,
+        "transport" => transport::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
