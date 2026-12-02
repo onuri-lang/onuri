@@ -39,9 +39,15 @@
 //!   runs repeat). Any other syscall stops with [`Stop::Syscall`]. The
 //!   exclusive monitor is cleared by every syscall, as by an exception
 //!   return.
+//! - Shared libraries: [`Machine::load_so`] is a minimal dynamic loader
+//!   for an `ET_DYN` with no startup work, and [`Machine::call`] calls its
+//!   exports with host functions written in Rust ([`dynload`]).
 
+pub mod dynload;
 mod exec;
 pub mod mem;
+
+pub use dynload::{CallError, HostFns, SharedLib};
 
 use exec::Trap;
 use mem::{Memory, PAGE, PROT_EXEC, PROT_READ, PROT_WRITE, page_down, page_up};
