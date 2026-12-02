@@ -200,7 +200,7 @@ fn generic_close_before_equals() {
 #[test]
 fn keywords_are_reserved() {
     assert!(compile_err("#[entry] fn main() { let while = 3u32; }").contains("reserved keyword"));
-    assert!(compile_err("#[entry] fn main() -> u32 { return return; }").contains("keyword"));
+    assert!(compile_err("#[entry] fn main() -> u32 { return return; }").contains("are statements"));
 }
 
 #[test]

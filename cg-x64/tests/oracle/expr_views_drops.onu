@@ -1,0 +1,57 @@
+// cases: 0 | 1 | 2 | 3 | 9
+// RFC-0012 4.3: views and references joined from two branches, a view holder joined from two
+// branches, movable values moved out of the branch that made them, and values with destructors
+// in conditions and scrutinees (dropped at the end of their arm, before the `if` body runs).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(1000 + c.id); }
+fn open(i: u32) -> Conn { return Conn { id: i }; }
+fn open_opt(i: u32) -> Option<Conn> { if i == 0 { return None; } return Some(Conn { id: i }); }
+fn peek(c: &Conn) -> u32 { return c.id; }
+fn take(c: Conn, x: u32) -> u32 { return c.id * 100 + x; }
+
+resource struct Scan { data: &[u32], at: u32 }
+struct Pt { x: u32 }
+
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t += x; } return t; }
+fn pick(a: &[u32], c: bool) -> &[u32] { return if c { &a[0..1] } else { &a[1..3] }; }
+fn word(s: &str, long: bool) -> &str { if long { &s[0..3] } else { &s[3..6] } }
+
+#[entry]
+fn main() {
+    let k = input(0);
+    var a = [0u32; 4];
+    var b = [0u32; 4];
+    for i in 0u32..4 { a[i] = i + 1; b[i] = 10 * (i + 1); }
+    let r = if k % 2 == 0 { &a[1..4] } else { &b[0..2] };
+    output(sum(r));
+    {
+        let w = if k > 1 { &mut a[0..2] } else { &mut b[2..4] };
+        for x in w { *x += 5; }
+    }
+    output(sum(&a) * 1000 + sum(&b));
+    let s = if k == 3 { Scan { data: &a[0..4], at: 1 } } else { Scan { data: &b[1..3], at: 0 } };
+    output(s.data[s.at] + s.data.len() * 100);
+    output(sum(pick(&b, k == 0)));
+    let t = if k > 2 { "on" } else { "off" };
+    output(t.byte_len() + word("abcdef", k < 2).byte_len() * 10);
+    var p = Pt { x: 1 }; var q = Pt { x: 2 };
+    {
+        let m = if k > 0 { &mut p } else { &mut q };
+        m.x = 70;
+    }
+    output(p.x * 100 + q.x);
+    {
+        let x = open(1);
+        let c = if k > 1 { let _ = x; open(2) } else { x };
+        let d = match open_opt(k) { Some(e) => e, None => open(9) };
+        output(peek(&c) * 10 + peek(&d));
+    }
+    if match open_opt(k + 3) { Some(e) => peek(&e) > 4, None => false } { output(5); } else { output(6); }
+    let n = match open_opt(k) { Some(e) => { output(7); peek(&e) } None => 0 };
+    output(take(open(8), if n > 1 { n } else { 2 }));
+    output(n);
+}
