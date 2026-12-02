@@ -1,6 +1,6 @@
 # RFC-0013: Borrow check over the lowered IR
 
-- **Status:** Draft (to be decided by ADR after review)
+- **Status:** Draft — blocked. Adversarial pass 4 found 3 blocking findings after soundness fix attempt 3 of 3 (section 17, pass 4). The ADR-0010 stop line is crossed; ADR-0013 is "Proposed — blocked" and the case is with Lumina.
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains with veto (Android, embedded, server, AI/GPU; CONSTITUTION 6.3); Web (advisory); security (6.6)
 - **Depends on:** RFC-0001 (candidate A, ADR-0003), RFC-0003 (a2), RFC-0007 (§11), RFC-0010, ADR-0010 (criterion 3c); RFC-0011 (draft, PR #87) and RFC-0012 (draft) for the parts that mention them
@@ -649,6 +649,29 @@ A third fresh agent attacked the text after fix attempt 2. It found 3 blocking f
 | 5 | ambiguity (non-blocking) | is an `Option<&T>` a holder for forwarding? | "any value whose stored origin contains `p`'s loan" (8.3.2) |
 
 **A stage-1 hole found on the way.** Stage 1, on `main`, accepts `fn put2(o: &mut Scan, s: Scan) { o.data = s.data; }`. A caller that passes a view of its own local array can then read it through `keep.data` after its frame is gone; the reviewer's run read 7 out of a dead frame (its scratch directory, `put_s1.onu`, `put_mv.onu`). The interpreter does not flag reads of dead frames (11.4 now asks for it). Under ADR-0007 principle 2 this is a memory-safety defect to track and block. It is reported in the PR for an issue and a stage-1 fix (reject storing a by-value parameter's view field through another parameter). The new check rejects it by 5.1 and 5.7.
+
+### Pass 4 (2026-12-02, on 18197fa) — not fixed: stop line reached
+
+A fourth fresh agent attacked the text after fix attempt 3. It found 3 blocking findings, 2 precision findings and 1 note. ADR-0010 decision 6 allows 3 fix attempts for the same class of finding ("new use-after-free programs"), so these are **recorded, not fixed**. The proposed fixes below are the reviewer's, written down for whoever takes the case next. The reviewer's files are in its scratch directory (`r4t/`).
+
+| # | Kind | Finding | Proposed fix (not applied) |
+|---|---|---|---|
+| 1 | hole | a view's length goes stale when a callee only writes content: `fn f(s: &[u32]) -> u32 { bump(); return s[3]; }` with `bump` running `G.clear(); G.push(9)`, called as `f(G.as_slice())`. 8.3.2 treats `clear` of `u32` elements as a content write, and a slice parameter's length is an integer parameter, not a length loan. **Stage 1 has this hole today** (FixedVec of `u32`; both programs run and read `s[3] = 4` after `G` was cleared to length 1) | any write that may lower a collection's length counts as invalidating its elements `[*]` (8.3.2); a whole-element write that contains a length counts the same way |
+| 2 | ambiguity | stage-1 lowering always copies `&ps[0]` into a temporary for a `&P` parameter, tied or not, so 5.5's "when tied, it is a view" is not what the IR says; after M3, `let r = id(&ps[0]); ps.clear(); *r` reads a stale copy | when the result is tied, lowering passes the element pointer with `borrow.shared`, not a temporary; say so in 5.5 and stage 4 of section 12 |
+| 3 | ambiguity | a by-value parameter's place is a `param^` root, but the callee owns and drops it: `fn f(x: &u32, v: Vec<u32>) -> Option<&u32> { return v.get_ref(0); }` | an owned (by-value) parameter's root counts as a local in 5.7; a returned or out-slot loan is allowed only if each of its paths lies under a tied reference parameter's root |
+| 4 | precision | entry origins on plain paths make `fn set(o: &mut P, p: P) { *o = p; }`, `o.push(p)` (stage-1 accepted) and generated `Vec<P>.push` escapes | entry origins only on borrowed (reference or view) paths, together with fix 3 |
+| 5 | precision | returning a text literal (`fn kw(i: u32) -> &str { … return "fn"; }`, stage-1 accepted, used by the lexer litmus) is rejected | loans on `rodata` roots are always allowed in returns and stores |
+| 6 | note | under finding 1's mechanism a shared view can observe a write by a callee through a global | backends must not assume `&T` is read-only until 8.3.2 treats content writes under a view argument as conflicts (next to 8.5's `noalias` note) |
+
+**What the four passes show.**
+- The core of the design held in every pass. The IR as the checked form, the closed action table, loans as pointer values, the evaluation-order rules and the #71 class were not broken.
+- Every blocking finding after pass 1 sits in one area: **interprocedural reasoning about globals and parameters** (8.3.2, 5.1, 5.6, 5.7, 5.9). That area is where the RFC departs from Rust: Rust makes mutable globals `unsafe` and has explicit lifetimes, and this RFC has neither.
+- Two of the holes (pass 3 #1 and pass 4 #1) are **holes in stage 1 on `main` today**, not only in the design. They need issues and stage-1 fixes regardless of this RFC (ADR-0007 principle 2).
+
+**Options for Lumina** (recorded in ADR-0013):
+- (a) apply pass 4's fixes and run passes 5 and 6 under a new stop line;
+- (b) narrow the scope: lift RFC-0007 §11 for local and parameter collections only, and keep views into **global** collections rejected (the §11 rule for globals), which removes the area where every late finding sits;
+- (c) make borrowing a `global var` across a call to code that may touch it `unsafe`, as Rust does, and drop 8.3.2.
 
 ## 18. References
 
