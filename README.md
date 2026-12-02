@@ -2,7 +2,7 @@
 
 Onuri (`.onu`) is a general-purpose programming language designed to be written mainly by AI agents and reviewed by humans. Its own compiler is meant to emit native code for every platform, without depending on another language or toolchain.
 
-**Status:** stage 1 — embedded and server backends, core language (docs/adr/0004-stage-1-plan.md). Stage 0 graduated on 2026-12-01. Nothing here is usable yet.
+**Status:** stage 1 graduated on 2026-12-02 (docs/adr/0009-stage-1-graduation.md); stage 2 scope is being planned. Stage 0 graduated on 2026-12-01. Nothing here is usable yet.
 
 ## What we are testing first
 
@@ -35,7 +35,7 @@ cargo run --bin oir -- run litmus/embedded/l1-blink.oir --ticks 6
 
 ## Stage 1 graduation criteria status
 
-Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fcee (#74), rows 3, 3a' and 4 at 1d573ce (#82); statuses for rows 1, 1a and 3a as read by ADR-0006 (2026-12-02), row 4 as scored by ADR-0008. All four criteria are met; the graduation declaration and the stage 2 scope are Lumina's. QEMU items run only in CI (job `qemu-thumb`; last main run 46740295271).
+Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fcee (#74), rows 3, 3a' and 4 at 1d573ce (#82); statuses for rows 1, 1a and 3a as read by ADR-0006 (2026-12-02), row 4 as scored by ADR-0008. All four criteria are met; stage 1 graduated on 2026-12-02 (ADR-0009). QEMU items run only in CI (job `qemu-thumb`; last main run 46740295271).
 
 | Criterion | Status | Evidence |
 |---|---|---|
