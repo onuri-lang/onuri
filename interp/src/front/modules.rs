@@ -2080,9 +2080,7 @@ impl Rw<'_> {
             }
             TyExpr::Std(g, args, n) => TyExpr::Std(
                 g.clone(),
-                args.iter()
-                    .map(|a| self.ty(a, line))
-                    .collect::<R<_>>()?,
+                args.iter().map(|a| self.ty(a, line)).collect::<R<_>>()?,
                 *n,
             ),
             TyExpr::Unit => TyExpr::Unit,
