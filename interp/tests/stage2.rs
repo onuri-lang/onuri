@@ -167,6 +167,24 @@ fn every_error_code_occurs_in_the_cases() {
 }
 
 #[test]
+fn every_linker_error_code_occurs_in_the_cases() {
+    // linker: every error code (1 to 9) is the first error of some case, a failed case's
+    // first word is its error count, and some cases link (0).
+    let t = find("linker").unwrap();
+    let outs: Vec<Vec<u32>> = cases("linker", true)
+        .iter()
+        .map(|c| (t.expected)(c))
+        .collect();
+    assert!(outs.iter().any(|o| o[0] == 0), "no case links");
+    for code in 1..=9 {
+        assert!(
+            outs.iter().any(|o| o[0] > 0 && o[1] == code),
+            "no case reports error {code}"
+        );
+    }
+}
+
+#[test]
 fn wrong_solutions_fail() {
     let langs = langs();
     for task in STAGE2 {

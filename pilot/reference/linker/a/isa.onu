@@ -1,0 +1,114 @@
+// pkg::isa: the sections, the directive codes, the instruction words and the unresolved words
+// the first pass stores.
+
+pub global TEXT: u32 = 0;
+pub global DATA: u32 = 1;
+pub global BSS: u32 = 2;
+
+// Directive codes.
+pub global D_OBJ: u32 = 1;
+pub global D_SECTION: u32 = 2;
+pub global D_ALIGN: u32 = 3;
+pub global D_LOCAL: u32 = 4;
+pub global D_GLOBAL: u32 = 5;
+pub global D_WORD: u32 = 6;
+pub global D_SPACE: u32 = 7;
+pub global D_ADDR: u32 = 8;
+pub global D_DIFF: u32 = 9;
+pub global D_NOP: u32 = 10;
+pub global D_BR: u32 = 11;
+pub global D_CALL: u32 = 12;
+pub global D_LDA: u32 = 13;
+pub global D_LEA: u32 = 14;
+
+// Instruction words.
+pub global NOP: u32 = 0x70000000;
+pub global BR_OP: u32 = 0x10000000;
+pub global CALL_OP: u32 = 0x20000000;
+pub global LDA_OP: u32 = 0x30000000;
+pub global LEA_OP: u32 = 0x40000000;
+pub global LDA_MAX: u32 = 0xFFFF;
+
+// Kinds of stored words. A literal keeps its value in `k`.
+pub global LIT: u32 = 0;
+pub global ABS: u32 = 1;
+pub global DIFF: u32 = 2;
+pub global BR: u32 = 3;
+pub global LDA: u32 = 4;
+pub global PCEND: u32 = 5;
+
+// One word of a text or data section before linking: what it is, its operands (register `r`,
+// symbols `s` and `t`, addend or value `k`), and where it is (object, section, offset).
+pub struct Item {
+    kind: u32,
+    r: u32,
+    s: u32,
+    t: u32,
+    k: u32,
+    obj: u32,
+    sec: u32,
+    off: u32,
+}
+
+pub fn item(kind: u32, r: u32, s: u32, t: u32, k: u32) -> Item {
+    return Item { kind: kind, r: r, s: s, t: t, k: k, obj: 0, sec: 0, off: 0 };
+}
+
+pub fn lit(v: u32) -> Item {
+    return item(LIT, 0, 0, 0, v);
+}
+
+// The padding word of a section kind.
+pub fn fill(sec: u32) -> u32 {
+    if sec == TEXT {
+        return NOP;
+    }
+    return 0;
+}
+
+pub fn is_instruction(code: u32) -> bool {
+    return code >= D_NOP && code <= D_LEA;
+}
+
+pub fn is_data_word(code: u32) -> bool {
+    return code == D_WORD || code == D_ADDR || code == D_DIFF;
+}
+
+// Whether directive `code` may appear in section `sec`.
+pub fn allowed(code: u32, sec: u32) -> bool {
+    if is_instruction(code) {
+        return sec == TEXT;
+    }
+    if is_data_word(code) {
+        return sec != BSS;
+    }
+    return true;
+}
+
+// Whether item `it` refers to symbol `s`.
+pub fn refers(it: &Item, s: u32) -> bool {
+    if it.kind == LIT {
+        return false;
+    }
+    if it.kind == DIFF {
+        return it.s == s || it.t == s;
+    }
+    return it.s == s;
+}
+
+// A BR offset `d` (modulo 2^32) fits 8 signed bits when d + 128 is below 256.
+pub fn br_fits(d: u32) -> bool {
+    return d +% 128u32 <= 255u32;
+}
+
+pub fn br_word(d: u32) -> u32 {
+    return BR_OP | (d & 0xFFu32);
+}
+
+pub fn lda_word(r: u32, x: u32) -> u32 {
+    return LDA_OP | (r << 16u32) | (x & LDA_MAX);
+}
+
+pub fn lea_word(r: u32) -> u32 {
+    return LEA_OP | (r << 16u32);
+}

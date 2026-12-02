@@ -1,0 +1,74 @@
+// pkg::layout: places every section of every object: text, then data, then bss, objects in
+// order, each at a multiple of its alignment.
+use pkg::isa;
+use pkg::objects;
+use pkg::objects::Prog;
+use pkg::symbols;
+
+pub global MAX_IMAGE: u32 = 160;
+
+// `starts[objects::slot(o, k)]` is where section `k` of object `o` is placed.
+pub struct Layout {
+    starts: Vec<u32>,
+    first: [u32; 3],
+    data_end: u32,
+    end: u32,
+}
+
+fn round_up(x: u32, a: u32) -> u32 {
+    let r = x % a;
+    if r == 0 {
+        return x;
+    }
+    return x + (a - r);
+}
+
+pub fn place(p: &Prog) -> Layout {
+    var l = Layout { starts: Vec::new(), first: [0u32; 3], data_end: p.base, end: p.base };
+    for _ in 0..p.nobj * 3 {
+        l.starts.push(0);
+    }
+    var at = p.base;
+    for k in 0u32..3u32 {
+        l.first[k] = p.base;
+        for o in 0..p.nobj {
+            at = round_up(at, objects::align_of(p, o, k));
+            l.starts[objects::slot(o, k)] = at;
+            if o == 0 {
+                l.first[k] = at;
+            }
+            at += objects::size_of(p, o, k);
+        }
+        if k == isa::DATA {
+            l.data_end = at;
+        }
+    }
+    l.end = at;
+    return l;
+}
+
+pub fn image_size(p: &Prog, l: &Layout) -> u32 {
+    return l.data_end - p.base;
+}
+
+pub fn start(l: &Layout, o: u32, k: u32) -> u32 {
+    return l.starts[objects::slot(o, k)];
+}
+
+// The address of definition `i`.
+pub fn def_address(p: &Prog, l: &Layout, i: u32) -> u32 {
+    let d = p.defs[i];
+    return start(l, d.obj, d.sec) + d.off;
+}
+
+// The address of symbol `s` as object `o` sees it (every reference is resolved by now).
+pub fn address(p: &Prog, l: &Layout, o: u32, s: u32) -> u32 {
+    match symbols::lookup(p, o, s) {
+        Some(i) => {
+            return def_address(p, l, i);
+        }
+        None => {
+            return 0;
+        }
+    }
+}
