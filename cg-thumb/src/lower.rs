@@ -2474,6 +2474,8 @@ fn fill(buf: &mut [u8], at: u32, t: &Ty, l: &Lit) -> Result<(), String> {
             };
             fill(buf, at + o, f, l)
         }),
+        // A `()` field (a unit payload in a task's state) is zero-sized: no bytes.
+        Ty::Unit => Ok(()),
         t => {
             let (lo, hi_) = lit_words(t, l)?;
             let bytes = (lo as u64 | (hi_ as u64) << 32).to_le_bytes();

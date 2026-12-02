@@ -67,6 +67,19 @@ fn is_copy(t: &Ty) -> bool {
     }
 }
 
+/// A struct or resource field of type `()` holds nothing; v0 has unit only as a payload.
+fn no_unit_field(t: &Ty, f: &str, line: usize) -> R<()> {
+    if *t == Ty::Unit {
+        return Err(err(
+            line,
+            format!(
+                "field `{f}`: `()` carries no value; leave the field out (v0 uses `()` only as a payload, `Result<(), E>`)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `()` used as a value anywhere but a `()` payload (v0 has no unit bindings or tuples).
 fn unit_value(line: usize) -> Diag {
     err(
@@ -659,6 +672,15 @@ fn ptr_to(t: Ty) -> Ty {
 }
 
 fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
+    if matches!(&p.ty, TyExpr::Unit) || matches!(&p.ty, TyExpr::Ref(_, t) if **t == TyExpr::Unit) {
+        return Err(err(
+            line,
+            format!(
+                "parameter `{}`: `()` carries no value; leave the parameter out (v0 uses `()` only as a payload, `Result<(), E>`)",
+                p.name
+            ),
+        ));
+    }
     // Candidate A spells the mode with the type: `&T` is `let`, `&mut T` is `inout`, and a
     // by-value resource is `sink`. Then both candidates share the lowering below.
     let (ty, mode, by_ref) = match (cand, &p.ty) {
@@ -3205,6 +3227,15 @@ impl Fx<'_> {
                         "push" | "clear" | "truncate" | "reserve" => self.method_ty(r, m),
                         _ => self.method_ty(r, m).filter(|t| *t != Ty::Unit),
                     };
+                }
+                // `o.is_some()` gives a `bool` that borrows nothing.
+                if matches!(m.as_str(), "is_some" | "is_none")
+                    && args.is_empty()
+                    && self
+                        .recv_ty(r)
+                        .is_some_and(|t| ty_name(&t).starts_with("Option<"))
+                {
+                    return Some(Ty::Bool);
                 }
                 match (self.view_kind(r)?, m.as_str(), args.len()) {
                     (VKind::Str, "as_bytes", 0) | (VKind::CStr, "to_bytes", 0) => {
@@ -6885,6 +6916,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             let (mut fts, mut copy, mut glue, mut no_heap) = (Vec::new(), true, false, true);
             for (f, t) in fields {
                 let t = ir_ty(t, *line)?;
+                no_unit_field(&t, f, *line)?;
                 check_member(&t, &format!("field `{f}`"), *line)?;
                 copy &= is_copy(&t);
                 if let Ty::Struct(n, _) = &t {
@@ -6990,6 +7022,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 },
                 t => ir_ty(t, *line)?,
             };
+            no_unit_field(&t, f, *line)?;
             match &t {
                 _ if view_field(&t).is_some() => {}
                 Ty::Struct(n, _) => {

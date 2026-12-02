@@ -1,0 +1,72 @@
+// cases: 0 | 1 | 2 | 5 | 9
+// random: 8 40
+// Unit payloads and `is_some()` in an `async fn` (RFC-0003 a2): a `Result<(), u32>` and the
+// `Result<(), u32>` of `FixedVec::push` live in the task state across an `await` (a zero-sized
+// `()` slot in the pool global), `let has = o.is_some();` is a plain `bool` (no borrow) used
+// after an `await`, and `match v[i]` copies a plain element before the collection changes.
+// No heap, so the embedded targets run it too.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Big { a: u64, c: u32 }
+enum It { P(Big), Q(u32), Z }
+global var tk: u32 = 0u32;
+
+fn one(w: Waker) -> Option<u32> {
+    tk = tk + 1u32;
+    if tk % 2u32 == 1u32 { return None; }
+    return Some(tk);
+}
+
+fn chk(x: u32) -> Result<(), u32> {
+    if x == 5 { return Err(9); }
+    return Ok(());
+}
+
+#[tasks(1)] async fn t(k: u32) {
+    var v: FixedVec<It, 24> = FixedVec::new();
+    let _ = v.push(It::P(Big { a: (k as u64) << 33, c: k + 1 }));
+    let _ = v.push(It::Q(k * 3));
+    var i = 0u32;
+    while i < v.len() {
+        var got = 0u32;
+        match v[i] {
+            It::P(b) => {
+                v.clear();
+                var j = 0u32;
+                while j < 20 { let _ = v.push(It::Z); j += 1; }
+                got = (b.a >> 32) as u32 + b.c;
+            }
+            It::Q(n) => { got = n; }
+            It::Z => { }
+        }
+        let y = await one();
+        output(got + y);
+        i += 1;
+    }
+    var o: Option<u32> = None;
+    if k > 1 { o = Some(k); }
+    let has = o.is_some();
+    let r = chk(k);
+    var fv: FixedVec<u32, 1> = FixedVec::new();
+    let y = await one();
+    if has { output(y + 1000); }
+    match r { Ok(()) => { output(1); } Err(e) => { output(e); } }
+    match fv.push(k) { Ok(()) => { output(2); } Err(x) => { output(x + 50); } }
+    let z = await one();
+    match fv.push(k) { Ok(_) => { output(3); } Err(x) => { output(x + 60); } }
+    output(v.len() + z);
+}
+
+#[entry]
+fn main() {
+    t::start(0, input(0));
+    var done = false;
+    var n = 0u32;
+    while !done {
+        done = t::poll(0, Waker { slot: 0, gen: 1 });
+        n = n + 1u32;
+    }
+    output(n);
+}

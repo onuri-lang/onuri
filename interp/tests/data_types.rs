@@ -408,3 +408,46 @@ fn match_on_a_plain_element_or_field_copies_it() {
     );
     assert!(e.contains("RFC-0007 section 11"), "{e}");
 }
+
+#[test]
+fn is_some_gives_a_bool_that_borrows_nothing() {
+    // The place may change after the test: `b` is a copy of the tag comparison.
+    assert_eq!(
+        run(
+            "var o: Option<u32> = Some(1); let b = o.is_none(); o = None;
+             if b { return 1; } return 2;"
+        ),
+        2
+    );
+    assert_eq!(
+        run(
+            "var v: Vec<Option<u32>> = Vec::new(); v.push(None); let b = v[0].is_none(); v.clear();
+             if b { return 1; } return 2;"
+        ),
+        1
+    );
+    let s = format!(
+        "{PRELUDE}
+        fn u(o: &mut Option<u32>) -> bool {{ let b = o.is_none(); *o = None; return b; }}
+        fn w(o: &mut Option<u32>) -> bool {{ let b = (*o).is_some(); *o = None; return b; }}
+        struct S {{ o: Option<u32> }}
+        #[entry] fn main() -> u32 {{
+            var o: Option<u32> = Some(1);
+            var r = 0u32;
+            if !u(&mut o) {{ r = 1; }}
+            if !w(&mut o) {{ r = r * 10 + 2; }}
+            var s = S {{ o: Some(1) }};
+            let b = s.o.is_none();
+            s.o = None;
+            if !b {{ r = r * 10 + 3; }}
+            return r;
+        }}"
+    );
+    let m = compile_with(&s, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    check(&m).unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert!(matches!(
+        vm.run_entry().unwrap(),
+        Outcome::Returned(Val::Int { v: 123, .. })
+    ));
+}

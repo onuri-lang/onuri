@@ -619,3 +619,66 @@ fn unit_is_only_a_unit_payload() {
         d.to_json()
     );
 }
+
+#[test]
+fn unit_payloads_live_in_task_state() {
+    // A `Result<(), u32>` (ours, and `FixedVec::push`'s) held across an `await`: the task's
+    // pool global has a zero-sized `()` slot, which starts as nothing.
+    let s = "
+        global var out: u32 = 0;
+        fn chk(x: u32) -> Result<(), u32> { if x == 5 { return Err(9); } return Ok(()); }
+        fn one(w: Waker) -> Option<u32> { return Some(1); }
+        #[tasks(1)] async fn t(k: u32) {
+            let r = chk(k);
+            var v: FixedVec<u32, 1> = FixedVec::new();
+            let y = await one();
+            match r { Ok(()) => { out = 1; } Err(e) => { out = e; } }
+            match v.push(k) { Ok(()) => { out = out * 10 + 2; } Err(_) => { } }
+            let z = await one();
+            match v.push(k) { Ok(_) => { } Err(x) => { out = out * 10 + x; } }
+        }
+        #[entry] fn main() -> u32 {
+            t::start(0, K);
+            var done = false;
+            while !done { done = t::poll(0, Waker { slot: 0, gen: 1 }); }
+            return out;
+        }";
+    assert_eq!(run_src(&s.replace('K', "3")).unwrap(), 123);
+    assert_eq!(run_src(&s.replace('K', "5")).unwrap(), 925);
+}
+
+#[test]
+fn unit_fields_and_parameters_are_rejected_at_the_declaration() {
+    for (src, what) in [
+        (
+            "struct S { a: (), b: u32 } #[entry] fn main() -> u32 { return 0; }",
+            "field `a`",
+        ),
+        (
+            "resource struct S { a: (), b: u32 } #[entry] fn main() -> u32 { return 0; }",
+            "field `a`",
+        ),
+        (
+            "fn g(u: ()) { } #[entry] fn main() -> u32 { return 0; }",
+            "parameter `u`",
+        ),
+        (
+            "fn g(u: &()) { } #[entry] fn main() -> u32 { return 0; }",
+            "parameter `u`",
+        ),
+    ] {
+        let d = reject_src(src);
+        assert!(
+            d.msg.contains(what) && d.msg.contains("`()` carries no value"),
+            "{}",
+            d.to_json()
+        );
+    }
+    // A `Result<(), E>` field is fine: `()` is its payload.
+    let s = format!(
+        "{PRELUDE} struct S {{ a: Result<(), u32>, b: u32 }}
+        fn mk() -> Result<(), u32> {{ return Ok(()); }}
+        #[entry] fn main() -> u32 {{ let s = S {{ a: mk(), b: 1 }}; match s.a {{ Ok(()) => {{ return s.b; }} Err(_) => {{ return 0; }} }} }}"
+    );
+    assert_eq!(run_src(&s).unwrap(), 1);
+}
