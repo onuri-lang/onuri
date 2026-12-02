@@ -220,17 +220,41 @@ fn routes_to_code_are_rejected_at_generation() {
     }
     // every allowlisted member is accepted in its form
     for c in shim::allow::CALLS {
-        let (ps, r): (&[ImportParam], _) = if *c == "document.createElement" {
-            (&[Str], Some(Handle))
-        } else {
-            (&[Str], None)
-        };
+        let (ps, r): (&[ImportParam], _) = shim::allow::SIGNATURES
+            .iter()
+            .find(|(p, _, _)| p == c)
+            .map_or((&[Str, Bytes, Val(U64)], None), |(_, ps, r)| (*ps, *r));
         let spec = ShimSpec {
             imports: vec![import("f", call(c), ps, r)],
             ..ShimSpec::default()
         };
         shim::generate(&spec).unwrap_or_else(|e| panic!("{c}: {e}"));
+        // and only in that form
+        let spec = ShimSpec {
+            imports: vec![import("f", call(c), &[Val(I32)], Some(I32))],
+            ..ShimSpec::default()
+        };
+        assert!(shim::generate(&spec).is_err(), "{c} with another signature");
     }
+    // querySelector and getElementById return Option (None: no match)
+    for c in ["document.querySelector", "document.getElementById"] {
+        let spec = ShimSpec {
+            imports: vec![import("f", call(c), &[Str], Some(Handle))],
+            ..ShimSpec::default()
+        };
+        assert!(shim::generate(&spec).is_err(), "{c} -> Handle");
+    }
+    // console calls never take a format string from the program
+    let spec = ShimSpec {
+        imports: vec![import("f", call("console.log"), &[Str], None)],
+        ..ShimSpec::default()
+    };
+    assert!(
+        shim::generate(&spec)
+            .unwrap()
+            .js
+            .contains("$g.console.log(\"%s\",$ts(a0,a1))")
+    );
     // createElement only as (&str) -> handle, so its tag can be checked
     let spec = ShimSpec {
         imports: vec![import(
@@ -274,6 +298,24 @@ fn routes_to_code_are_rejected_at_generation() {
         "TextDecoder",
         "TextEncoder",
         "document",
+        // protocol hooks: `then` would make the shim module a thenable
+        "then",
+        "catch",
+        "finally",
+        "constructor",
+        "__proto__",
+        "prototype",
+        "toString",
+        "valueOf",
+        "toJSON",
+        "toLocaleString",
+        "hasOwnProperty",
+        "iterator",
+        "asyncIterator",
+        "toPrimitive",
+        "toStringTag",
+        "hasInstance",
+        "species",
     ] {
         let spec = ShimSpec {
             exports: vec![export(n, &[], None)],
@@ -290,24 +332,31 @@ fn routes_to_code_are_rejected_at_generation() {
     assert!(shim::generate(&spec).is_err());
 }
 
-/// The spec of the Node.js test module.
+/// The spec of the Node.js test module. Every import uses an allowlisted
+/// operation in its allowed form; getters (whose result type the program
+/// declares) carry the result checks.
 fn full_spec() -> ShimSpec {
     ShimSpec {
         imports: vec![
-            import("say", call("document.createTextNode"), &[Str], None),
+            import("say", call("document.createTextNode"), &[Str], Some(Handle)),
             import(
                 "count",
-                call("document.getElementById"),
-                &[Val(I32)],
+                JsOp::Get("selectionStart".into()),
+                &[Val(Handle)],
                 Some(I32),
             ),
             import(
                 "ubig",
-                call("document.querySelector"),
+                call("console.log"),
                 &[Val(U64), Val(U32), Val(Bool)],
                 None,
             ),
-            import("big_back", call("document.querySelector"), &[], Some(I64)),
+            import(
+                "big_back",
+                JsOp::Get("value".into()),
+                &[Val(Handle)],
+                Some(I64),
+            ),
             import(
                 "push",
                 JsOp::Method("appendChild".into()),
@@ -334,9 +383,15 @@ fn full_spec() -> ShimSpec {
                 &[Str],
                 Some(OptHandle),
             ),
+            import(
+                "find",
+                call("document.getElementById"),
+                &[Str],
+                Some(OptHandle),
+            ),
             import("flag", call("document.hasFocus"), &[], Some(Bool)),
-            import("bytes", call("document.createTextNode"), &[Bytes], None),
-            import("find", call("document.getElementById"), &[], Some(Handle)),
+            import("bytes", call("console.log"), &[Bytes], None),
+            import("fmt", call("console.log"), &[Str], None),
         ],
         exports: vec![
             export("add", &[("a", I32), ("b", I32)], Some(I32)),
@@ -347,10 +402,10 @@ fn full_spec() -> ShimSpec {
             export("half", &[("x", F64)], Some(F64)),
             export("same", &[("h", Handle)], Some(Handle)),
             export("is_none", &[("h", OptHandle)], Some(Bool)),
-            export("say_at", &[("p", I32), ("n", I32)], None),
-            export("count_of", &[("x", I32)], Some(I32)),
+            export("say_at", &[("p", I32), ("n", I32)], Some(Handle)),
+            export("count_of", &[("h", Handle)], Some(I32)),
             export("ubig_neg1", &[], None),
-            export("big_back_of", &[], Some(I64)),
+            export("big_back_of", &[("h", Handle)], Some(I64)),
             export("push7", &[("h", Handle)], None),
             export("len_of", &[("h", Handle)], Some(U32)),
             export(
@@ -361,7 +416,8 @@ fn full_spec() -> ShimSpec {
             export("make", &[("n", U32)], Some(Handle)),
             export("flag_of", &[], Some(Bool)),
             export("bytes_at", &[("p", I32), ("n", I32)], None),
-            export("find_of", &[], Some(Handle)),
+            export("fmt_at", &[("p", I32), ("n", I32)], None),
+            export("find_at", &[("p", I32), ("n", I32)], Some(OptHandle)),
             export("create_at", &[("p", I32), ("n", I32)], Some(Handle)),
             export("lookup_at", &[("p", I32), ("n", I32)], Some(OptHandle)),
             export("units", &[("h", Handle)], Some(I32)),
@@ -391,7 +447,8 @@ const LOSSY_AT: i32 = 2048;
 const CAP: i32 = 64;
 const CORPUS_AT: i32 = 4096;
 const BAD_UTF8_AT: i32 = 8000;
-/// "divscript": two tags for `document.createElement`.
+/// "divscriptbody%cred": tags for `document.createElement` (div at +0,
+/// script at +3, body at +9) and a would-be format string at +13.
 const TAGS_AT: i32 = 8100;
 
 /// Builds the module the shim of [`full_spec`] drives. Each export forwards
@@ -437,7 +494,7 @@ fn full_module(spec: &ShimSpec) -> Module {
         mode: DataMode::Active {
             offset: ConstExpr::I32(TAGS_AT),
         },
-        bytes: b"divscript".to_vec(),
+        bytes: b"divscriptbody%cred".to_vec(),
     })
     .unwrap();
     let forward = |name: &str| -> Vec<Instr> { vec![Call(imp[name].0)] };
@@ -462,7 +519,8 @@ fn full_module(spec: &ShimSpec) -> Module {
             "make" => forward("mk"),
             "flag_of" => forward("flag"),
             "bytes_at" => forward("bytes"),
-            "find_of" => forward("find"),
+            "find_at" => forward("find"),
+            "fmt_at" => forward("fmt"),
             "create_at" => forward("create"),
             "lookup_at" => forward("lookup"),
             "units" => vec![I32Const(UNITS_AT), I32Const(CAP), Call(imp["read_units"].0)],
@@ -516,18 +574,24 @@ import assert from "node:assert/strict";
 import load, * as s from "./shim.mjs";
 const bytes = readFileSync(new URL("m.wasm", import.meta.url));
 assert.ok(WebAssembly.validate(bytes));
-// A test DOM host: a fake `document` with the allowlisted calls. Several
-// imports share a path with different declared types; the fake tells them
-// apart by their arguments.
-const said = [], got = [];
-let flagv = true, countv = null, findv = {{}}, bigv = 0n, lookv = null;
+// A test DOM host: a fake `document` with the allowlisted calls, elements
+// as plain objects with a namespace and a local name, and a recording
+// console.log.
+const said = [], logged = [];
+const XHTML = "http://www.w3.org/1999/xhtml";
+const SVG = "http://www.w3.org/2000/svg";
+const MATHML = "http://www.w3.org/1998/Math/MathML";
+const elem = (localName, namespaceURI = XHTML) => ({{ localName, namespaceURI }});
+let flagv = true, findv = null, lookv = null, createv;
 globalThis.document = {{
-  createTextNode: x => {{ (typeof x === "string" ? said : got).push(x); return {{}}; }},
-  getElementById: (...a) => a.length ? countv ?? a[0] * 2 : findv,
-  querySelector: (...a) => a.length === 3 ? (got.push(a), null) : a.length === 0 ? bigv : lookv,
+  createTextNode: x => {{ said.push(x); return {{ nodeType: 3 }}; }},
+  getElementById: () => findv,
+  querySelector: () => lookv,
   hasFocus: () => flagv,
-  createElement: t => ({{ localName: t }}),
+  createElement: t => createv === undefined ? elem(t) : createv,
 }};
+const realLog = console.log;
+console.log = (...a) => logged.push(a);
 await load(bytes);
 assert.deepEqual(said, []); // W2: loading calls nothing
 
@@ -600,20 +664,30 @@ s.set_text_at(el, corpus[0][0], corpus[0][1]);
 assert.equal(el.textContent, "﻿한글");
 const u8 = s.make(5);
 assert.ok(u8 instanceof Uint8Array && u8.length === 5);
-// arguments to JS: u64 and u32 unsigned, bool as boolean
+assert.equal(s.make(2 ** 20).length, 2 ** 20); // the documented cap
+// arguments to JS: u64 and u32 unsigned, bool as boolean; console calls
+// get "%s" first, so program text is never a format string
 s.ubig_neg1();
-assert.deepEqual(got.pop(), [2n ** 64n - 1n, 4294967295, true]);
+assert.deepEqual(logged.pop(), ["%s", 2n ** 64n - 1n, 4294967295, true]);
+s.fmt_at({TAGS_AT} + 13, 5);
+assert.deepEqual(logged.pop(), ["%s", "%cred"]);
 // &[u8]: a copy, not a view of memory
 s.bytes_at(corpus[1][0], 3);
-const copy = got.pop();
+const copy = logged.pop()[1];
 assert.ok(copy instanceof Uint8Array && copy.buffer.byteLength === 3);
 assert.deepEqual([...copy], [0xed, 0x9a, 0x9f]); // "횟"
 
-// createElement: allowlisted tags only; a looked-up <script> is refused
+// createElement: allowlisted tags only. Lookups: None when nothing
+// matches, an allowlisted XHTML element or body otherwise
 assert.equal(s.create_at({TAGS_AT}, 3).localName, "div");
 assert.equal(s.lookup_at({TAGS_AT}, 3), null);
-lookv = {{ localName: "span" }};
-assert.equal(s.lookup_at({TAGS_AT}, 3), lookv);
+assert.equal(s.find_at({TAGS_AT}, 3), null);
+for (const e of [elem("span"), elem("body"), elem("textarea")]) {{
+  lookv = findv = e;
+  assert.equal(s.lookup_at({TAGS_AT}, 3), e);
+  assert.equal(s.find_at({TAGS_AT}, 3), e);
+}}
+lookv = findv = null;
 
 // built-ins are captured at load: page code that replaces them later does
 // not change what the glue throws or checks
@@ -632,35 +706,52 @@ assert.equal(s.lookup_at({TAGS_AT}, 3), lookv);
 }}
 
 // import results: checked
-assert.equal(s.count_of(21), 42);
+assert.equal(s.count_of({{ selectionStart: 42 }}), 42);
 assert.equal(s.flag_of(), true);
-bigv = 2n ** 63n - 1n;
-assert.equal(s.big_back_of(), 2n ** 63n - 1n);
-assert.equal(s.find_of(), findv);
+assert.equal(s.big_back_of({{ value: 2n ** 63n - 1n }}), 2n ** 63n - 1n);
 
-// a failing result check stops the instance; later calls throw
+// a failing check stops the instance; later calls throw
 const stopped = {{ message: "onuri: instance stopped" }};
+const T = {TAGS_AT};
 const cases = [
-  ["count_of", () => {{ countv = 3.5; }}, "js_result_range"],
-  ["count_of", () => {{ countv = 2 ** 32; }}, "js_result_range"],
-  ["count_of", () => {{ countv = "1"; }}, "js_result_type"],
-  ["flag_of", () => {{ flagv = 1; }}, "js_result_type"],
-  ["big_back_of", () => {{ bigv = 1n << 64n; }}, "js_result_range"],
-  ["big_back_of", () => {{ bigv = 5; }}, "js_result_type"],
-  ["find_of", () => {{ findv = null; }}, "js_result_type"],
-  ["create_at", () => {{}}, "js_denied_tag"],
-  ["lookup_at", () => {{ lookv = {{ localName: "script" }}; }}, "js_denied_element"],
+  // import results
+  ["count_of", [{{ selectionStart: 3.5 }}], () => {{}}, "js_result_range"],
+  ["count_of", [{{ selectionStart: 2 ** 32 }}], () => {{}}, "js_result_range"],
+  ["count_of", [{{ selectionStart: "1" }}], () => {{}}, "js_result_type"],
+  ["flag_of", [], () => {{ flagv = 1; }}, "js_result_type"],
+  ["big_back_of", [{{ value: 1n << 64n }}], () => {{}}, "js_result_range"],
+  ["big_back_of", [{{ value: 5 }}], () => {{}}, "js_result_type"],
+  ["create_at", [T, 3], () => {{ createv = null; }}, "js_result_type"],
+  // tags the program may not create
+  ["create_at", [T + 3, 6], () => {{}}, "js_denied_tag"],
+  ["create_at", [T + 9, 4], () => {{}}, "js_denied_tag"],
+  // a page whose createElement hands back something else
+  ["create_at", [T, 3], () => {{ createv = elem("script"); }}, "js_denied_element"],
+  ["make", [2 ** 20 + 1], () => {{}}, "js_denied_size"],
 ];
-const argsOf = {{ count_of: [1], create_at: [{TAGS_AT} + 3, 6], lookup_at: [{TAGS_AT}, 3] }};
-for (const [f, setup, code] of cases) {{
+// elements a lookup may not hand to the program: each class of the review
+const denied = [
+  ...["script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext",
+      "object", "embed", "link", "meta", "base", "template", "a", "img", "form", "head",
+      "html", "title"].map(t => elem(t)),
+  elem("svg", SVG), elem("script", SVG), elem("a", SVG), elem("span", SVG),
+  elem("math", MATHML), elem("mi", MATHML),
+  elem("div", null), {{ nodeType: 3 }}, "div", 7, {{}},
+];
+for (const d of denied) {{
+  cases.push(["lookup_at", [T, 3], () => {{ lookv = d; }}, "js_denied_element"]);
+  cases.push(["find_at", [T, 3], () => {{ findv = d; }}, "js_denied_element"]);
+}}
+for (const [f, args, setup, code] of cases) {{
   await load(bytes);
-  countv = null; flagv = true; findv = {{}}; bigv = 0n; lookv = null;
+  flagv = true; findv = null; lookv = null; createv = undefined;
   setup();
-  assert.throws(() => s[f](...(argsOf[f] ?? [])), {{ code }});
+  assert.throws(() => s[f](...args), {{ code }}, `${{f}} ${{String(args.map(String))}} ${{code}}`);
   assert.throws(() => s.add(1, 2), stopped);
   // the dead flag comes before the argument checks
   assert.throws(() => s.add("x"), stopped);
 }}
+createv = undefined;
 
 // invalid UTF-8 going out: the fatal decoder throws, the instance stops
 await load(bytes);
@@ -676,7 +767,7 @@ await load(bytes);
 globalThis.document.createTextNode = () => {{ throw new Error("boom"); }};
 assert.throws(() => s.say_at(0, 0), {{ message: "boom" }});
 assert.throws(() => s.add(1, 2), stopped);
-console.log("DONE");
+realLog("DONE");
 "#
     );
     std::fs::write(dir.join("t.mjs"), js).unwrap();

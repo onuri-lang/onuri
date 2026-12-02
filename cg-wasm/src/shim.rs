@@ -19,10 +19,22 @@
 //! rejected when the shim is generated, so `setAttribute`, `innerHTML`,
 //! `outerHTML`, `insertAdjacentHTML`, `src`, `href`, `on*` handlers,
 //! `location`, `eval`, `Function`, `Reflect`, `open`, `Worker` and `import()`
-//! are not reachable. A handle that comes back from JS and is a `<script>`
-//! element stops the instance (`js_denied_element`), since changing its
-//! text while it is connected runs it. A name denylist is not a security
-//! boundary; the allowlist is, and only an RFC extends it. Event listeners
+//! are not reachable. An element handle from a `document` call must be an
+//! XHTML element whose tag is in [`allow::TAGS`] (or `body`); anything else
+//! (`script`, whose text runs if changed while connected; `style`; `xmp`;
+//! `iframe`; SVG; MathML; …) stops the instance (`js_denied_element`). The
+//! `document` calls have fixed signatures, `console` calls never take a
+//! format string from the program, and `new Uint8Array(n)` is capped. A
+//! name denylist is not a security boundary; the allowlist is, and only an
+//! RFC extends it.
+//!
+//! **Threat model.** The program (its text and its data) is untrusted; the
+//! page's own scripts are trusted. Handles that page code passes into an
+//! export, and page code that replaces globals (`document`, `console`,
+//! `Uint8Array`, …) before the shim module is evaluated, are outside the
+//! threat model: such code can already run anything. The shim captures the
+//! built-ins it uses when it is evaluated, so later replacements do not
+//! change its checks. Event listeners
 //! come later as a listener resource (RFC-0011 §4.6), not as a generic
 //! `addEventListener` method.
 //!
@@ -264,7 +276,13 @@ pub struct Shim {
 /// member here reads or writes text or structure and cannot run code.
 /// Extending it needs an RFC.
 pub mod allow {
-    /// `js = "…"`: paths called from `globalThis`.
+    use super::{ImportParam, JsType};
+
+    /// `js = "…"`: paths called from `globalThis`. Each `document` call
+    /// and the constructor have a fixed signature ([`SIGNATURES`]); the
+    /// `console` calls take any arguments and return nothing, and their
+    /// first argument is never a format string (the glue passes `"%s"`
+    /// first, so `%c` cannot load CSS).
     pub const CALLS: &[&str] = &[
         "document.createElement",
         "document.createTextNode",
@@ -276,6 +294,46 @@ pub mod allow {
         "console.error",
         "new Uint8Array",
     ];
+    /// The fixed signatures of the calls above, as (path, params, result).
+    pub const SIGNATURES: &[(&str, &[ImportParam], Option<JsType>)] = &[
+        (
+            "document.createElement",
+            &[ImportParam::Str],
+            Some(JsType::Handle),
+        ),
+        (
+            "document.createTextNode",
+            &[ImportParam::Str],
+            Some(JsType::Handle),
+        ),
+        (
+            "document.getElementById",
+            &[ImportParam::Str],
+            Some(JsType::OptHandle),
+        ),
+        (
+            "document.querySelector",
+            &[ImportParam::Str],
+            Some(JsType::OptHandle),
+        ),
+        ("document.hasFocus", &[], Some(JsType::Bool)),
+        (
+            "new Uint8Array",
+            &[ImportParam::Val(JsType::U32)],
+            Some(JsType::Handle),
+        ),
+    ];
+    /// The largest `new Uint8Array(n)` the glue makes; a larger `n` stops
+    /// the instance (`js_denied_size`). 1 MiB: a UI-thread allocation the
+    /// program asks for by number should stay small (W2, W8).
+    pub const NEW_UINT8ARRAY_MAX: u32 = 1 << 20;
+    /// Besides [`TAGS`], what a handle from `document.getElementById` or
+    /// `querySelector` may be. Every element handle from a `document` call
+    /// is checked at run time: an element in the XHTML namespace whose local
+    /// name is in [`TAGS`] or here. Anything else (a `style`, `xmp`,
+    /// `iframe`, `noscript`, `object`, `link`, `script`, an SVG or MathML
+    /// element, a non-element) stops the instance (`js_denied_element`).
+    pub const LOOKUP_EXTRA: &[&str] = &["body"];
     /// `js_method = "…"`, called on the first argument.
     pub const METHODS: &[&str] = &[
         "appendChild",
@@ -560,10 +618,63 @@ return t==5?+v:v}";
 const ENTRY: &str = "function $a(a,n,w){if($D)throw $s();\
 if(a.length!==n)throw new $TE(w+\": expected \"+n+\" argument(s), got \"+a.length)}";
 
-/// A handle that comes back from JS must not be a `<script>` element: its
-/// text would run if the program changed it while it is connected.
-const NO_SCRIPT: &str = "function $ns(r,w){if(r!==null&&typeof r==\"object\"&&r.localName===\"script\")\
+/// An element handle from a `document` call must be an XHTML element whose
+/// tag is allowlisted (or `body`): a `<script>` would run if its text
+/// changed while connected, a `<style>` takes CSS, SVG and MathML have
+/// their own scripts and links ([`allow::LOOKUP_EXTRA`]).
+const ELEMENT: &str = "function $el(r,w){if(r!==null&&!(typeof r==\"object\"&&\
+r.namespaceURI===\"http://www.w3.org/1999/xhtml\"&&$T[r.localName]===1))\
 $tr(\"js_denied_element\",w);return r}";
+
+/// Names an export may not take because JS treats them as protocol hooks:
+/// `then` would make the shim module a thenable (`await import()` would call
+/// it), and the others are looked up implicitly by conversions, JSON or the
+/// prototype chain. The well-known symbols' names are included too.
+const PROTOCOL: &[&str] = &[
+    "then",
+    "catch",
+    "finally",
+    "constructor",
+    "__proto__",
+    "prototype",
+    "toString",
+    "toLocaleString",
+    "valueOf",
+    "toJSON",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "asyncIterator",
+    "hasInstance",
+    "isConcatSpreadable",
+    "iterator",
+    "match",
+    "matchAll",
+    "replace",
+    "search",
+    "species",
+    "split",
+    "toPrimitive",
+    "toStringTag",
+    "unscopables",
+    "dispose",
+    "asyncDispose",
+    "length",
+    "name",
+    "caller",
+    "callee",
+];
+
+/// `document` calls whose handle results are checked by `$el`.
+const ELEMENT_CALLS: &[&str] = &[
+    "document.createElement",
+    "document.getElementById",
+    "document.querySelector",
+];
 
 /// Generates the shim. Fails on a description outside decision 10 or the
 /// W9 allowlist ([`allow`]): a JS operation not in the allowlist, a
@@ -593,14 +704,14 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
             .imports
             .iter()
             .any(|i| i.result.and_then(JsType::check_code).is_some());
-    let handle_results = spec
-        .imports
-        .iter()
-        .any(|i| matches!(i.result, Some(JsType::Handle | JsType::OptHandle)));
     let creates = spec
         .imports
         .iter()
-        .any(|i| i.op == JsOp::Call("document.createElement".into()));
+        .any(|i| matches!(&i.op, JsOp::Call(p) if ELEMENT_CALLS.contains(&p.as_str())));
+    let sized = spec
+        .imports
+        .iter()
+        .any(|i| i.op == JsOp::Call("new Uint8Array".into()));
 
     // Names: internal ones start with `$`, which export names may not have.
     let mut seen = Vec::new();
@@ -608,6 +719,12 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
         if !is_ident(&e.name) || e.name.contains('$') || RESERVED.contains(&e.name.as_str()) {
             return Err(Error::new(format!(
                 "export {:?}: not a plain JS identifier, so the shim cannot export it",
+                e.name
+            )));
+        }
+        if PROTOCOL.contains(&e.name.as_str()) {
+            return Err(Error::new(format!(
+                "export {:?}: a name JS looks up implicitly (a protocol hook such as `then`)",
                 e.name
             )));
         }
@@ -650,7 +767,11 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
         g.out.push_str("const $U16=Uint16Array;\n");
     }
     if creates {
-        let tags: Vec<String> = allow::TAGS.iter().map(|t| format!("{t}:1")).collect();
+        let tags: Vec<String> = allow::TAGS
+            .iter()
+            .chain(allow::LOOKUP_EXTRA)
+            .map(|t| format!("{t}:1"))
+            .collect();
         let _ = writeln!(g.out, "const $T={{__proto__:null,{}}};", tags.join(","));
     }
     g.func(
@@ -666,14 +787,14 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
             "function $x(f,a){if($D)throw $s();try{return f(...a)}catch(e){$D=1;throw e}}",
         );
     }
-    if checks || handle_results || creates {
+    if checks || creates || sized {
         g.func("$tr", ShimKind::Glue, TRAP);
     }
     if checks {
         g.func("$c", ShimKind::Glue, CHECK);
     }
-    if handle_results {
-        g.func("$ns", ShimKind::Glue, NO_SCRIPT);
+    if creates {
+        g.func("$el", ShimKind::Glue, ELEMENT);
     }
 
     // Text in.
@@ -745,17 +866,37 @@ return r.read<v.length?$te.encode(v).length:r.written}",
         let call = match &imp.op {
             JsOp::Call(path) => {
                 allowed("js path", path, allow::CALLS)?;
-                if path == "document.createElement" {
-                    if imp.params != [ImportParam::Str] || imp.result != Some(JsType::Handle) {
+                if let Some((_, ps, r)) = allow::SIGNATURES.iter().find(|(p, _, _)| p == path) {
+                    if imp.params != *ps || imp.result != *r {
                         return Err(Error::new(format!(
-                            "import {:?}: document.createElement is declared (&str) -> &JsValue, \
-                             so that its tag can be checked against the allowlist",
+                            "import {:?}: {path} is declared {ps:?} -> {r:?} (allow::SIGNATURES)",
                             imp.wasm_name
                         )));
                     }
-                    // the tag is program text: only allowlisted tags
-                    pre = format!("let t={};if($T[t]!==1)$tr(\"js_denied_tag\",{w});", args[0]);
+                } else if imp.result.is_some() {
+                    return Err(Error::new(format!(
+                        "import {:?}: {path} returns nothing",
+                        imp.wasm_name
+                    )));
+                }
+                if path == "document.createElement" {
+                    // the tag is program text: only allowlisted tags (not `body`)
+                    pre = format!(
+                        "let t={};if($T[t]!==1||t===\"body\")$tr(\"js_denied_tag\",{w});",
+                        args[0]
+                    );
                     args[0] = "t".into();
+                }
+                if path == "new Uint8Array" {
+                    pre = format!(
+                        "if({}>{})$tr(\"js_denied_size\",{w});",
+                        args[0],
+                        allow::NEW_UINT8ARRAY_MAX
+                    );
+                }
+                if path.starts_with("console.") && !args.is_empty() {
+                    // never a format string from the program
+                    args.insert(0, "\"%s\"".into());
                 }
                 match path.strip_prefix("new ") {
                     Some(ctor) => format!("new $g.{ctor}({})", args.join(",")),
@@ -787,10 +928,11 @@ return r.read<v.length?$te.encode(v).length:r.written}",
                 format!("{}.{p}={}", needs_recv("js_set")?, args[1])
             }
         };
+        let element = matches!(&imp.op, JsOp::Call(p) if ELEMENT_CALLS.contains(&p.as_str()));
         let ret = match imp.result {
             None => String::new(),
-            Some(JsType::OptHandle) => format!("return $ns(r,{w})"),
-            Some(JsType::Handle) => format!("return $ns($c(r,6,{w},1),{w})"),
+            Some(JsType::OptHandle) if element => format!("return $el(r,{w})"),
+            Some(JsType::Handle) if element => format!("return $el($c(r,6,{w},1),{w})"),
             Some(t) => match t.check_code() {
                 Some(c) => format!("return $c(r,{c},{w},1)"),
                 None => "return r".into(),
