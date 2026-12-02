@@ -1383,10 +1383,17 @@ fn cases() -> Vec<(Inst, u32)> {
             Inst::Mrs { rt: X5, sr },
             system(1, 0b11, op1, crn, crm, op2, 5),
         ));
-        c.push((
-            Inst::Msr { sr, rt: X30 },
-            system(0, 0b11, op1, crn, crm, op2, 30),
-        ));
+        // MSR only to the registers EL0 may write; the read-only ones are
+        // rejected (tests/errors.rs).
+        if !matches!(
+            sr,
+            SysReg::TpidrroEl0 | SysReg::CntvctEl0 | SysReg::CntfrqEl0
+        ) {
+            c.push((
+                Inst::Msr { sr, rt: X30 },
+                system(0, 0b11, op1, crn, crm, op2, 30),
+            ));
+        }
     }
 
     // FP data-processing (2 source). ftype 00 single, 01 double.

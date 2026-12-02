@@ -660,7 +660,15 @@ pub fn encode(inst: &Inst) -> Result<u32, Error> {
         Inst::Dmb { opt } => 0xd503_301f | (opt as u32) << 8 | 0b101 << 5,
         Inst::Isb => 0xd503_301f | (Barrier::Sy as u32) << 8 | 0b110 << 5,
         Inst::Mrs { rt, sr } => 0xd530_0000 | sysreg(sr) | c.zr("rt", rt)?,
-        Inst::Msr { sr, rt } => 0xd510_0000 | sysreg(sr) | c.zr("rt", rt)?,
+        Inst::Msr { sr, rt } => {
+            if matches!(
+                sr,
+                SysReg::TpidrroEl0 | SysReg::CntvctEl0 | SysReg::CntfrqEl0
+            ) {
+                return Err(c.bad("system register is read-only at EL0"));
+            }
+            0xd510_0000 | sysreg(sr) | c.zr("rt", rt)?
+        }
         Inst::FpDp2 {
             op,
             size,

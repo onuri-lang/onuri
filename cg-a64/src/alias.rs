@@ -313,29 +313,43 @@ pub fn bfxil(w: Width, rd: Reg, rn: Reg, lsb: u32, width: u32) -> Result<Inst, E
     Ok(bitfield(BitfieldOp::Bfm, w, rd, rn, lsb, lsb + width - 1))
 }
 
+/// `AL` and `NV` both mean "always", so their inverse is not "never": a
+/// CSET/CSETM on them would silently give the wrong value.
+fn check_cond(cond: Cond) -> Result<(), Error> {
+    if matches!(cond, Cond::Al | Cond::Nv) {
+        return Err(Error::Operand {
+            form: Form::CondSelect,
+            why: "CSET/CSETM need a condition other than AL or NV",
+        });
+    }
+    Ok(())
+}
+
 /// `CSET rd, cond`: `CSINC rd, ZR, ZR, !cond` (1 if `cond`, else 0).
 /// `cond` must not be `Al` or `Nv`.
-pub fn cset(w: Width, rd: Reg, cond: Cond) -> Inst {
-    Inst::CondSelect {
+pub fn cset(w: Width, rd: Reg, cond: Cond) -> Result<Inst, Error> {
+    check_cond(cond)?;
+    Ok(Inst::CondSelect {
         op: CondSelOp::Csinc,
         w,
         rd,
         rn: Reg::ZR,
         rm: Reg::ZR,
         cond: cond.invert(),
-    }
+    })
 }
 
 /// `CSETM rd, cond`: `CSINV rd, ZR, ZR, !cond` (all ones if `cond`).
-pub fn csetm(w: Width, rd: Reg, cond: Cond) -> Inst {
-    Inst::CondSelect {
+pub fn csetm(w: Width, rd: Reg, cond: Cond) -> Result<Inst, Error> {
+    check_cond(cond)?;
+    Ok(Inst::CondSelect {
         op: CondSelOp::Csinv,
         w,
         rd,
         rn: Reg::ZR,
         rm: Reg::ZR,
         cond: cond.invert(),
-    }
+    })
 }
 
 /// `RET` (to X30).

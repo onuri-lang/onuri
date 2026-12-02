@@ -143,6 +143,9 @@ fn cases() -> Vec<(Inst, Error)> {
         (Inst::Ret { rn: ZR }, reg(F::Ret, "rn", ZR, "x0-x30")),
         // System.
         (Inst::Mrs { rt: SP, sr: SysReg::TpidrEl0 }, reg(F::Mrs, "rt", SP, "x0-x30, zr")),
+        (Inst::Msr { sr: SysReg::CntvctEl0, rt: X0 }, operand(F::Msr, "system register is read-only at EL0")),
+        (Inst::Msr { sr: SysReg::TpidrroEl0, rt: X0 }, operand(F::Msr, "system register is read-only at EL0")),
+        (Inst::Msr { sr: SysReg::CntfrqEl0, rt: X0 }, operand(F::Msr, "system register is read-only at EL0")),
         // FP <-> integer.
         (Inst::IntToFp { signed: true, w: X, size: FpSize::D, rd: VReg::V0, rn: SP }, reg(F::FpIntConvert, "rn", SP, "x0-x30, zr")),
         (Inst::FpToInt { signed: true, w: X, size: FpSize::D, rd: SP, rn: VReg::V0 }, reg(F::FpIntConvert, "rd", SP, "x0-x30, zr")),
@@ -277,6 +280,14 @@ fn alias_argument_checks() {
         mov_imm(W, X0, 1 << 32),
         Err(range(Form::MoveWide, "value", 1 << 32, 0, u32::MAX as i64))
     );
+    for cond in [Cond::Al, Cond::Nv] {
+        let e = Err(operand(
+            Form::CondSelect,
+            "CSET/CSETM need a condition other than AL or NV",
+        ));
+        assert_eq!(cset(X, X0, cond), e);
+        assert_eq!(csetm(W, X0, cond), e);
+    }
     assert_eq!(
         mov_imm(X, SP, 1),
         Err(reg(Form::MoveWide, "rd", SP, "x0-x30"))

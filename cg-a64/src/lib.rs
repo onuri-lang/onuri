@@ -12,6 +12,16 @@
 //! - [`alias`] builds the usual assembler aliases (MOV, CMP, LSL, SXTW,
 //!   CSET, ...) and multi-instruction constant loads.
 //!
+//! # Atomics and the Android baseline
+//!
+//! Android's arm64 ABI baseline is ARMv8.0. The ARMv8.1 LSE instructions
+//! ([`Inst::Cas`] and [`Inst::AtomicRmw`]: CAS, LDADD, LDCLR, LDEOR, LDSET,
+//! SWP) fault with an undefined instruction on v8.0 cores, so lowering must
+//! not emit them unconditionally. The default is an exclusive loop
+//! (LDAXR/STLXR + CBNZ); LSE is used only behind a runtime check of
+//! `HWCAP_ATOMICS` (`getauxval(AT_HWCAP)`), or for an explicit target of
+//! ARMv8.1 or later. The encoder emits both; choosing is the lowering's job.
+//!
 //! Encodings follow the Arm Architecture Reference Manual for A-profile
 //! (DDI 0487), chapter C4. No external assembler is used to build or test
 //! this crate (CONSTITUTION 2.5): the tests derive every expected word from

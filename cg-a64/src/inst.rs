@@ -364,8 +364,9 @@ impl MemSize {
     }
 }
 
-/// Atomic read-modify-write operations (ARMv8.1 LSE). Each loads the old
-/// value into `rt` and stores `old op rs`.
+/// Atomic read-modify-write operations (ARMv8.1 LSE, not in Android's ARMv8.0 baseline: lowering must not
+/// emit it unconditionally (see the crate docs on atomics)). Each loads the old value into `rt` and stores
+/// `old op rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RmwOp {
     /// `old + rs`.
@@ -661,8 +662,10 @@ pub enum Inst {
     LoadAcquire { size: MemSize, rt: Reg, rn: Reg },
     /// `STLR{B,H} rt, [rn]`.
     StoreRelease { size: MemSize, rt: Reg, rn: Reg },
-    /// `CAS{A}{L}{B,H} rs, rt, [rn]` (ARMv8.1 LSE): compare `[rn]` with
-    /// `rs`, store `rt` if equal; `rs` gets the old value.
+    /// `CAS{A}{L}{B,H} rs, rt, [rn]`: compare `[rn]` with `rs`, store `rt`
+    /// if equal; `rs` gets the old value. ARMv8.1 LSE, not in Android's
+    /// ARMv8.0 baseline: lowering must not emit it unconditionally (see the
+    /// crate docs on atomics).
     Cas {
         acquire: bool,
         release: bool,
@@ -671,7 +674,9 @@ pub enum Inst {
         rt: Reg,
         rn: Reg,
     },
-    /// `LDADD/LDCLR/LDEOR/LDSET/SWP{A}{L}{B,H} rs, rt, [rn]` (ARMv8.1 LSE).
+    /// `LDADD/LDCLR/LDEOR/LDSET/SWP{A}{L}{B,H} rs, rt, [rn]`. ARMv8.1 LSE,
+    /// not in Android's ARMv8.0 baseline: lowering must not emit it
+    /// unconditionally (see the crate docs on atomics).
     AtomicRmw {
         op: RmwOp,
         acquire: bool,
@@ -722,7 +727,8 @@ pub enum Inst {
     Isb,
     /// `MRS rt, sysreg`.
     Mrs { rt: Reg, sr: SysReg },
-    /// `MSR sysreg, rt`.
+    /// `MSR sysreg, rt`. Only writable registers: TPIDR_EL0, NZCV, FPCR and
+    /// FPSR (TPIDRRO_EL0, CNTVCT_EL0 and CNTFRQ_EL0 are read-only at EL0).
     Msr { sr: SysReg, rt: Reg },
     /// FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL.
     FpDp2 {
