@@ -1,0 +1,49 @@
+// pkg::reader: splits the input words into the pattern, the step budget and the subjects.
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+pub global MAX_PATTERN: u32 = 40;
+pub global MAX_SUBJECTS: u32 = 8;
+
+// The pattern's bytes, then where each subject's bytes start in the input and how many.
+pub struct Input {
+    pattern: [u32; 40],
+    plen: u32,
+    budget: u32,
+    count: u32,
+    at: [u32; 8],
+    len: [u32; 8],
+}
+
+// Reads the whole frame; the text promises a well-formed input.
+pub fn read() -> Input {
+    var inp = Input {
+        pattern: [0u32; 40],
+        plen: 0,
+        budget: 0,
+        count: 0,
+        at: [0u32; 8],
+        len: [0u32; 8],
+    };
+    let plen = input(0);
+    inp.plen = plen;
+    for i in 0..plen {
+        inp.pattern[i] = input(1 + i);
+    }
+    inp.budget = input(1 + plen);
+    inp.count = input(2 + plen);
+    var pos = 3 + plen;
+    for k in 0..inp.count {
+        let n = input(pos);
+        inp.at[k] = pos + 1;
+        inp.len[k] = n;
+        pos = pos + 1 + n;
+    }
+    return inp;
+}
+
+// Byte `i` of subject `k`.
+pub fn subject_byte(inp: &Input, k: u32, i: u32) -> u32 {
+    return input(inp.at[k] + i);
+}

@@ -1,0 +1,142 @@
+// pkg::objects: the first pass. Builds the objects: section sizes and alignments, symbol
+// definitions, and the words of text and data (bss keeps only its size).
+use pkg::errors;
+use pkg::isa;
+use pkg::isa::Item;
+use pkg::reader::Dir;
+
+// A symbol definition.
+pub struct Def {
+    obj: u32,
+    sym: u32,
+    is_global: bool,
+    sec: u32,
+    off: u32,
+}
+
+// Every object of the input. Section `k` of object `o` has slot `o * 3 + k` in `size` and
+// `align`. `items` holds the text and data words of all objects in input order.
+pub struct Prog {
+    base: u32,
+    nobj: u32,
+    cur: u32,
+    size: Vec<u32>,
+    align: Vec<u32>,
+    items: Vec<Item>,
+    defs: Vec<Def>,
+}
+
+pub fn new_prog(base: u32) -> Prog {
+    return Prog {
+        base: base,
+        nobj: 0,
+        cur: 0,
+        size: Vec::new(),
+        align: Vec::new(),
+        items: Vec::new(),
+        defs: Vec::new(),
+    };
+}
+
+pub fn slot(o: u32, k: u32) -> u32 {
+    return o * 3 + k;
+}
+
+pub fn size_of(p: &Prog, o: u32, k: u32) -> u32 {
+    return p.size[slot(o, k)];
+}
+
+pub fn align_of(p: &Prog, o: u32, k: u32) -> u32 {
+    return p.align[slot(o, k)];
+}
+
+// OBJ: a new object, which starts in text with three empty sections.
+pub fn add_object(p: &mut Prog) {
+    for _ in 0u32..3u32 {
+        p.size.push(0);
+        p.align.push(1);
+    }
+    p.nobj += 1;
+    p.cur = isa::TEXT;
+}
+
+fn latest(p: &Prog) -> u32 {
+    return p.nobj - 1;
+}
+
+fn offset(p: &Prog) -> u32 {
+    return size_of(p, latest(p), p.cur);
+}
+
+// Appends one word to the current section of the latest object.
+fn emit(p: &mut Prog, it: Item) {
+    let o = latest(p);
+    let s = slot(o, p.cur);
+    if p.cur != isa::BSS {
+        var w = it;
+        w.obj = o;
+        w.sec = p.cur;
+        w.off = p.size[s];
+        p.items.push(w);
+    }
+    let n = p.size[s] + 1;
+    p.size[s] = n;
+}
+
+fn define(p: &mut Prog, sym: u32, is_global: bool) {
+    let d = Def { obj: latest(p), sym: sym, is_global: is_global, sec: p.cur, off: offset(p) };
+    p.defs.push(d);
+}
+
+// ALIGN p: padding up to a multiple of 2^p, and the section's alignment at least 2^p.
+fn align_to(p: &mut Prog, power: u32) {
+    let a = 1u32 << power;
+    let s = slot(latest(p), p.cur);
+    if p.align[s] < a {
+        p.align[s] = a;
+    }
+    let f = isa::fill(p.cur);
+    while offset(p) % a != 0 {
+        emit(p, isa::lit(f));
+    }
+}
+
+// Applies directive `d` (not OBJ) to the latest object: 0, or WRONG_SECTION.
+pub fn apply(p: &mut Prog, d: &Dir) -> u32 {
+    let c = d.code;
+    if !isa::allowed(c, p.cur) {
+        return errors::WRONG_SECTION;
+    }
+    if c == isa::D_SECTION {
+        p.cur = d.a[0];
+    } else if c == isa::D_ALIGN {
+        align_to(p, d.a[0]);
+    } else if c == isa::D_LOCAL {
+        define(p, d.a[0], false);
+    } else if c == isa::D_GLOBAL {
+        define(p, d.a[0], true);
+    } else if c == isa::D_WORD {
+        emit(p, isa::lit(d.a[0]));
+    } else if c == isa::D_SPACE {
+        for _ in 0..d.a[0] {
+            emit(p, isa::lit(0));
+        }
+    } else if c == isa::D_ADDR {
+        emit(p, isa::item(isa::ABS, 0, d.a[0], 0, d.a[1]));
+    } else if c == isa::D_DIFF {
+        emit(p, isa::item(isa::DIFF, 0, d.a[0], d.a[1], 0));
+    } else if c == isa::D_NOP {
+        emit(p, isa::lit(isa::NOP));
+    } else if c == isa::D_BR {
+        emit(p, isa::item(isa::BR, 0, d.a[0], 0, 0));
+    } else if c == isa::D_CALL {
+        emit(p, isa::lit(isa::CALL_OP));
+        emit(p, isa::item(isa::ABS, 0, d.a[0], 0, 0));
+    } else if c == isa::D_LDA {
+        emit(p, isa::item(isa::LDA, d.a[0], d.a[1], 0, d.a[2]));
+    } else {
+        emit(p, isa::lit(isa::lea_word(d.a[0])));
+        emit(p, isa::item(isa::PCEND, 0, d.a[1], 0, 0));
+    }
+    return 0;
+}

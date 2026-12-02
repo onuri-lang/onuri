@@ -496,6 +496,9 @@ fn rejects_unsupported_programs() {
         "onuri.ir 0\nhandler(interrupt(3))\nfn @h() -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "handler",
     );
+    // Extern declarations are checked on the module as written, before `ir::prune`: an
+    // unsupported or mistyped extern is an error even when nothing calls it (spec/ir-v0.md
+    // section 8.1).
     rejects(
         "onuri.ir 0\nextern fn @net_accept() -> i32\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "not supported by the native runtime",
@@ -503,6 +506,16 @@ fn rejects_unsupported_programs() {
     rejects(
         "onuri.ir 0\nextern fn @output(u64) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "wrong signature",
+    );
+    // A valid extern nothing calls lowers and is not emitted: the same image as without it.
+    let main = "entry\nfn @main() -> unit {\n^entry:\n    ret\n}\n";
+    let with = lower(&compile_src(&format!(
+        "onuri.ir 0\nextern fn @output(u32) -> unit\nextern fn @clock_now_ms() -> u64\n{main}"
+    )))
+    .unwrap();
+    assert_eq!(
+        with,
+        lower(&compile_src(&format!("onuri.ir 0\n{main}"))).unwrap()
     );
     rejects(
         "onuri.ir 0\nfn @main() -> unit {\n^entry:\n    ret\n}\n",

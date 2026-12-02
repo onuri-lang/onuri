@@ -1,0 +1,140 @@
+// pkg::reader: splits the input words into the base and directives, with the reading checks
+// of the task text in their order: 1, 2, 4, 3 (the section check, 5, is the assembler's).
+use pkg::errors;
+use pkg::isa;
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+pub global MAX_BASE: u32 = 0xFFFF;
+pub global MAX_SYMBOL: u32 = 31;
+pub global MAX_REGISTER: u32 = 15;
+pub global MAX_POWER: u32 = 4;
+pub global MAX_SPACE: u32 = 64;
+
+// One directive: its code, its position, and up to 3 operands.
+pub struct Dir {
+    code: u32,
+    pos: u32,
+    a: [u32; 3],
+}
+
+pub struct Reader {
+    pos: u32,
+    len: u32,
+    objects: u32,
+}
+
+pub fn new_reader() -> Reader {
+    return Reader { pos: 0, len: input_len(), objects: 0 };
+}
+
+pub fn new_dir() -> Dir {
+    return Dir { code: 0, pos: 0, a: [0u32; 3] };
+}
+
+pub fn done(r: &Reader) -> bool {
+    return r.pos >= r.len;
+}
+
+// Word 0: the base, or the error it gives (reported at position 0).
+pub fn base(r: &mut Reader) -> Result<u32, u32> {
+    if r.len == 0 {
+        return Err(errors::TRUNCATED);
+    }
+    let b = input(0);
+    if b > MAX_BASE {
+        return Err(errors::BAD_OPERAND);
+    }
+    r.pos = 1;
+    return Ok(b);
+}
+
+// Operand count of a directive code; 99 if the code is unknown.
+fn arity(code: u32) -> u32 {
+    if code == isa::D_OBJ || code == isa::D_NOP {
+        return 0;
+    }
+    if code >= isa::D_SECTION && code <= isa::D_SPACE {
+        return 1;
+    }
+    if code == isa::D_BR || code == isa::D_CALL {
+        return 1;
+    }
+    if code == isa::D_ADDR || code == isa::D_DIFF || code == isa::D_LEA {
+        return 2;
+    }
+    if code == isa::D_LDA {
+        return 3;
+    }
+    return 99;
+}
+
+fn symbol_ok(s: u32) -> bool {
+    return s <= MAX_SYMBOL;
+}
+
+fn register_ok(r: u32) -> bool {
+    return r <= MAX_REGISTER;
+}
+
+// Whether every operand of `d` is in its range.
+fn operands_ok(d: &Dir) -> bool {
+    let c = d.code;
+    if c == isa::D_SECTION {
+        return d.a[0] <= isa::BSS;
+    }
+    if c == isa::D_ALIGN {
+        return d.a[0] <= MAX_POWER;
+    }
+    if c == isa::D_LOCAL || c == isa::D_GLOBAL || c == isa::D_ADDR {
+        return symbol_ok(d.a[0]);
+    }
+    if c == isa::D_BR || c == isa::D_CALL {
+        return symbol_ok(d.a[0]);
+    }
+    if c == isa::D_SPACE {
+        return d.a[0] >= 1 && d.a[0] <= MAX_SPACE;
+    }
+    if c == isa::D_DIFF {
+        return symbol_ok(d.a[0]) && symbol_ok(d.a[1]);
+    }
+    if c == isa::D_LDA || c == isa::D_LEA {
+        return register_ok(d.a[0]) && symbol_ok(d.a[1]);
+    }
+    return true;
+}
+
+// Reads the next directive into `d`: 0, or the error code that stops reading (the position is
+// then `d.pos`).
+pub fn next(r: &mut Reader, d: &mut Dir) -> u32 {
+    d.pos = r.pos;
+    let code = input(r.pos);
+    r.pos += 1;
+    let n = arity(code);
+    if n == 99 {
+        return errors::BAD_DIRECTIVE;
+    }
+    if r.len - r.pos < n {
+        return errors::TRUNCATED;
+    }
+    d.code = code;
+    d.a[0] = 0;
+    d.a[1] = 0;
+    d.a[2] = 0;
+    for i in 0..n {
+        d.a[i] = input(r.pos + i);
+    }
+    r.pos += n;
+    if code == isa::D_OBJ {
+        r.objects += 1;
+        return 0;
+    }
+    if r.objects == 0 {
+        return errors::NO_OBJECT;
+    }
+    if !operands_ok(d) {
+        return errors::BAD_OPERAND;
+    }
+    return 0;
+}

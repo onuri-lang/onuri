@@ -1,0 +1,104 @@
+// pkg::tree: the pattern tree the parser builds, as parallel lists. Node `n` has a kind, up to
+// five numbers, a first child and a next sibling (children form a linked list).
+//
+//   BYTES    x: the byte set
+//   ASSERT   x: START, END, BOUNDARY or NOT_BOUNDARY
+//   BACKREF  x: the group
+//   GROUP    x: the group number; first: the body
+//   SEQ      first: the items, in order (none: matches empty)
+//   ALT      first: the alternatives, in order
+//   REPEAT   first: the body; x: min; y: max (NO_MAX: none); z: 1 greedy, 0 lazy;
+//            v .. w: the capture groups inside the body (v included, w excluded)
+
+pub global NONE: u32 = 4294967295;
+pub global NO_MAX: u32 = 4294967295;
+
+pub global BYTES: u32 = 1;
+pub global ASSERT: u32 = 2;
+pub global BACKREF: u32 = 3;
+pub global GROUP: u32 = 4;
+pub global SEQ: u32 = 5;
+pub global ALT: u32 = 6;
+pub global REPEAT: u32 = 7;
+
+pub global START: u32 = 0;
+pub global END: u32 = 1;
+pub global BOUNDARY: u32 = 2;
+pub global NOT_BOUNDARY: u32 = 3;
+
+pub struct Tree {
+    kind: Vec<u32>,
+    x: Vec<u32>,
+    y: Vec<u32>,
+    z: Vec<u32>,
+    v: Vec<u32>,
+    w: Vec<u32>,
+    first: Vec<u32>,
+    next: Vec<u32>,
+    // The last child of each node, to append in order.
+    last: Vec<u32>,
+}
+
+pub fn new_tree() -> Tree {
+    return Tree {
+        kind: Vec::new(),
+        x: Vec::new(),
+        y: Vec::new(),
+        z: Vec::new(),
+        v: Vec::new(),
+        w: Vec::new(),
+        first: Vec::new(),
+        next: Vec::new(),
+        last: Vec::new(),
+    };
+}
+
+// A new node with no children; its number.
+pub fn node(t: &mut Tree, kind: u32, x: u32) -> u32 {
+    let n = t.kind.len();
+    t.kind.push(kind);
+    t.x.push(x);
+    t.y.push(0u32);
+    t.z.push(0u32);
+    t.v.push(0u32);
+    t.w.push(0u32);
+    t.first.push(NONE);
+    t.next.push(NONE);
+    t.last.push(NONE);
+    return n;
+}
+
+// Appends `child` to the children of `parent`.
+pub fn append(t: &mut Tree, parent: u32, child: u32) {
+    let last = t.last[parent];
+    if last == NONE {
+        t.first[parent] = child;
+    } else {
+        t.next[last] = child;
+    }
+    t.last[parent] = child;
+}
+
+// The number of children of `n`.
+pub fn children(t: &Tree, n: u32) -> u32 {
+    var k = 0u32;
+    var c = t.first[n];
+    while c != NONE {
+        k += 1;
+        c = t.next[c];
+    }
+    return k;
+}
+
+// A repeat of `body` from `min` to `max` times over groups `g0 .. g1`.
+pub fn repeat(t: &mut Tree, body: u32, min: u32, max: u32, greedy: bool, g0: u32, g1: u32) -> u32 {
+    let n = node(t, REPEAT, min);
+    t.y[n] = max;
+    if greedy {
+        t.z[n] = 1;
+    }
+    t.v[n] = g0;
+    t.w[n] = g1;
+    append(t, n, body);
+    return n;
+}

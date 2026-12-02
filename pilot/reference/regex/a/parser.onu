@@ -1,0 +1,355 @@
+// pkg::parser: recursive descent from the pattern bytes to a tree, stopping at the first
+// syntax error met reading left to right.
+use pkg::errors;
+use pkg::errors::Fail;
+use pkg::bytes;
+use pkg::bytes::Sets;
+use pkg::tree;
+use pkg::tree::Tree;
+use pkg::reader::Input;
+
+pub global MAX_GROUPS: u32 = 9;
+
+// `peek` at the end of the pattern.
+global EOF: u32 = 256;
+// What `class_item` gives for a class escape (its bytes went straight into the set).
+global ITEM_SET: u32 = 1000;
+
+pub struct Parser {
+    p: [u32; 40],
+    n: u32,
+    i: u32,
+    groups: u32,
+    // Which groups have seen their `)`: a backreference may name only those.
+    closed: [bool; 10],
+    // Whether the atom just read may take a quantifier.
+    repeatable: bool,
+    // The quantifier just read.
+    qmin: u32,
+    qmax: u32,
+}
+
+pub fn new_parser(inp: &Input) -> Parser {
+    var ps = Parser {
+        p: [0u32; 40],
+        n: inp.plen,
+        i: 0,
+        groups: 0,
+        closed: [false; 10],
+        repeatable: false,
+        qmin: 0,
+        qmax: 0,
+    };
+    for k in 0..inp.plen {
+        ps.p[k] = inp.pattern[k];
+    }
+    return ps;
+}
+
+fn at_end(ps: &Parser) -> bool {
+    return ps.i >= ps.n;
+}
+
+fn peek(ps: &Parser) -> u32 {
+    if ps.i < ps.n {
+        return ps.p[ps.i];
+    }
+    return EOF;
+}
+
+fn peek_at(ps: &Parser, ahead: u32) -> u32 {
+    if ps.i + ahead < ps.n {
+        return ps.p[ps.i + ahead];
+    }
+    return EOF;
+}
+
+fn is_quantifier(c: u32) -> bool {
+    return c == 42 || c == 43 || c == 63 || c == 123;
+}
+
+// The whole pattern: its root node. The number of groups is left in `ps.groups`.
+pub fn parse(ps: &mut Parser, t: &mut Tree, s: &mut Sets) -> Result<u32, Fail> {
+    let root = alternation(ps, t, s)?;
+    if ps.i < ps.n {
+        // The top level stops early only at a `)`.
+        return errors::fail(errors::UNMATCHED_PAREN, ps.i);
+    }
+    return Ok(root);
+}
+
+fn alternation(ps: &mut Parser, t: &mut Tree, s: &mut Sets) -> Result<u32, Fail> {
+    let first = sequence(ps, t, s)?;
+    if peek(ps) != 124 {
+        return Ok(first);
+    }
+    let alt = tree::node(t, tree::ALT, 0);
+    tree::append(t, alt, first);
+    while peek(ps) == 124 {
+        ps.i += 1;
+        let next = sequence(ps, t, s)?;
+        tree::append(t, alt, next);
+    }
+    return Ok(alt);
+}
+
+fn sequence(ps: &mut Parser, t: &mut Tree, s: &mut Sets) -> Result<u32, Fail> {
+    let seq = tree::node(t, tree::SEQ, 0);
+    loop {
+        let c = peek(ps);
+        if c == EOF || c == 124 || c == 41 {
+            break;
+        }
+        if is_quantifier(c) {
+            return errors::fail(errors::NOTHING_TO_REPEAT, ps.i);
+        }
+        let g0 = ps.groups + 1;
+        var item = atom(ps, t, s)?;
+        if is_quantifier(peek(ps)) {
+            if !ps.repeatable {
+                return errors::fail(errors::NOTHING_TO_REPEAT, ps.i);
+            }
+            let _ = quantifier(ps)?;
+            var greedy = true;
+            if peek(ps) == 63 {
+                ps.i += 1;
+                greedy = false;
+            }
+            item = tree::repeat(t, item, ps.qmin, ps.qmax, greedy, g0, ps.groups + 1);
+        }
+        tree::append(t, seq, item);
+    }
+    return Ok(seq);
+}
+
+// `* + ?` or `{…}` at `ps.i`; leaves min and max in `ps.qmin`, `ps.qmax`.
+fn quantifier(ps: &mut Parser) -> Result<u32, Fail> {
+    let at = ps.i;
+    let q = ps.p[at];
+    ps.i += 1;
+    if q == 42 {
+        ps.qmin = 0;
+        ps.qmax = tree::NO_MAX;
+        return Ok(0);
+    }
+    if q == 43 {
+        ps.qmin = 1;
+        ps.qmax = tree::NO_MAX;
+        return Ok(0);
+    }
+    if q == 63 {
+        ps.qmin = 0;
+        ps.qmax = 1;
+        return Ok(0);
+    }
+    let lo = count(ps, at)?;
+    var hi = lo;
+    if peek(ps) == 44 {
+        ps.i += 1;
+        if peek(ps) == 125 {
+            hi = tree::NO_MAX;
+        } else {
+            hi = count(ps, at)?;
+        }
+    }
+    if peek(ps) != 125 {
+        return errors::fail(errors::BAD_REPEAT, at);
+    }
+    ps.i += 1;
+    if lo > 255 || (hi != tree::NO_MAX && hi > 255) {
+        return errors::fail(errors::BAD_REPEAT, at);
+    }
+    if hi != tree::NO_MAX && lo > hi {
+        return errors::fail(errors::REPEAT_ORDER, at);
+    }
+    ps.qmin = lo;
+    ps.qmax = hi;
+    return Ok(0);
+}
+
+// 1 to 3 decimal digits; error 4 at the `{` (position `at`) otherwise.
+fn count(ps: &mut Parser, at: u32) -> Result<u32, Fail> {
+    let start = ps.i;
+    var n = 0u32;
+    while bytes::is_digit(peek(ps)) {
+        if ps.i - start < 3 {
+            n = n * 10 + (peek(ps) - 48);
+        }
+        ps.i += 1;
+    }
+    let digits = ps.i - start;
+    if digits == 0 || digits > 3 {
+        return errors::fail(errors::BAD_REPEAT, at);
+    }
+    return Ok(n);
+}
+
+// One item; `ps.repeatable` says whether a quantifier may follow it.
+fn atom(ps: &mut Parser, t: &mut Tree, s: &mut Sets) -> Result<u32, Fail> {
+    let at = ps.i;
+    let c = ps.p[at];
+    ps.i += 1;
+    if c == 40 {
+        let g = group(ps, t, s, at)?;
+        ps.repeatable = true;
+        return Ok(g);
+    }
+    ps.repeatable = true;
+    if c == 91 {
+        let id = byte_class(ps, s, at)?;
+        return Ok(tree::node(t, tree::BYTES, id));
+    }
+    if c == 46 {
+        let id = bytes::all(s);
+        return Ok(tree::node(t, tree::BYTES, id));
+    }
+    if c == 94 {
+        ps.repeatable = false;
+        return Ok(tree::node(t, tree::ASSERT, tree::START));
+    }
+    if c == 36 {
+        ps.repeatable = false;
+        return Ok(tree::node(t, tree::ASSERT, tree::END));
+    }
+    if c == 92 {
+        return escape(ps, t, s, at);
+    }
+    let id = bytes::single(s, c);
+    return Ok(tree::node(t, tree::BYTES, id));
+}
+
+// The group whose `(` is at `at`.
+fn group(ps: &mut Parser, t: &mut Tree, s: &mut Sets, at: u32) -> Result<u32, Fail> {
+    var index = 0u32;
+    if peek(ps) == 63 {
+        if peek_at(ps, 1) != 58 {
+            return errors::fail(errors::BAD_GROUP, at);
+        }
+        ps.i += 2;
+    } else {
+        if ps.groups == MAX_GROUPS {
+            return errors::fail(errors::TOO_MANY_GROUPS, at);
+        }
+        ps.groups += 1;
+        index = ps.groups;
+    }
+    let body = alternation(ps, t, s)?;
+    if peek(ps) != 41 {
+        return errors::fail(errors::UNCLOSED_GROUP, at);
+    }
+    ps.i += 1;
+    if index == 0 {
+        return Ok(body);
+    }
+    ps.closed[index] = true;
+    let g = tree::node(t, tree::GROUP, index);
+    tree::append(t, g, body);
+    return Ok(g);
+}
+
+// The escape whose `\` is at `at` (outside a class).
+fn escape(ps: &mut Parser, t: &mut Tree, s: &mut Sets, at: u32) -> Result<u32, Fail> {
+    if at_end(ps) {
+        return errors::fail(errors::BAD_ESCAPE, at);
+    }
+    let e = ps.p[ps.i];
+    ps.i += 1;
+    if bytes::is_class_escape(e) {
+        let id = bytes::add_set(s);
+        bytes::add_escape(s, id, e);
+        return Ok(tree::node(t, tree::BYTES, id));
+    }
+    if e == 98 {
+        ps.repeatable = false;
+        return Ok(tree::node(t, tree::ASSERT, tree::BOUNDARY));
+    }
+    if e == 66 {
+        ps.repeatable = false;
+        return Ok(tree::node(t, tree::ASSERT, tree::NOT_BOUNDARY));
+    }
+    if e >= 49 && e <= 57 {
+        let k = e - 48;
+        if !ps.closed[k] {
+            return errors::fail(errors::BAD_BACKREF, at);
+        }
+        return Ok(tree::node(t, tree::BACKREF, k));
+    }
+    let b = bytes::control(e);
+    if b != 256 {
+        let id = bytes::single(s, b);
+        return Ok(tree::node(t, tree::BYTES, id));
+    }
+    if bytes::is_alnum(e) {
+        return errors::fail(errors::BAD_ESCAPE, at);
+    }
+    let id = bytes::single(s, e);
+    return Ok(tree::node(t, tree::BYTES, id));
+}
+
+// One item of class `id`: a byte, or ITEM_SET after adding a class escape's bytes to it.
+fn class_item(ps: &mut Parser, s: &mut Sets, id: u32) -> Result<u32, Fail> {
+    let at = ps.i;
+    let c = ps.p[at];
+    ps.i += 1;
+    if c != 92 {
+        return Ok(c);
+    }
+    if at_end(ps) {
+        return errors::fail(errors::BAD_ESCAPE, at);
+    }
+    let e = ps.p[ps.i];
+    ps.i += 1;
+    if bytes::is_class_escape(e) {
+        bytes::add_escape(s, id, e);
+        return Ok(ITEM_SET);
+    }
+    let b = bytes::control(e);
+    if b != 256 {
+        return Ok(b);
+    }
+    if bytes::is_alnum(e) {
+        return errors::fail(errors::BAD_ESCAPE, at);
+    }
+    return Ok(e);
+}
+
+// The class whose `[` is at `start`: the number of its byte set.
+fn byte_class(ps: &mut Parser, s: &mut Sets, start: u32) -> Result<u32, Fail> {
+    var negate = false;
+    if peek(ps) == 94 {
+        negate = true;
+        ps.i += 1;
+    }
+    let id = bytes::add_set(s);
+    var first = true;
+    loop {
+        if at_end(ps) {
+            return errors::fail(errors::UNCLOSED_CLASS, start);
+        }
+        if ps.p[ps.i] == 93 && !first {
+            ps.i += 1;
+            break;
+        }
+        first = false;
+        let at = ps.i;
+        let lo = class_item(ps, s, id)?;
+        if lo == ITEM_SET {
+            continue;
+        }
+        let after = peek_at(ps, 1);
+        if peek(ps) == 45 && after != EOF && after != 93 {
+            ps.i += 1;
+            let hi = class_item(ps, s, id)?;
+            if hi == ITEM_SET || hi < lo {
+                return errors::fail(errors::BAD_RANGE, at);
+            }
+            bytes::insert_range(s, id, lo, hi);
+        } else {
+            bytes::insert(s, id, lo);
+        }
+    }
+    if negate {
+        bytes::negate(s, id);
+    }
+    return Ok(id);
+}

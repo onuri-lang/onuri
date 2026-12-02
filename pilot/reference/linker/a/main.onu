@@ -1,0 +1,93 @@
+// linker: assembles the object files of the input, links them, and outputs the image and the
+// map of global symbols, or the errors.
+use pkg::errors;
+use pkg::errors::Errors;
+use pkg::isa;
+use pkg::reader;
+use pkg::objects;
+use pkg::symbols;
+use pkg::layout;
+use pkg::reloc;
+use pkg::symmap;
+
+extern fn output(v: u32);
+
+fn report(e: &Errors) {
+    let n = errors::count(e);
+    output(n);
+    for i in 0..n {
+        output(errors::code(e, i));
+        output(errors::value(e, i));
+    }
+}
+
+fn report_one(code: u32, value: u32) {
+    var e = errors::new_errors();
+    errors::add(&mut e, code, value);
+    report(&e);
+}
+
+#[entry]
+fn main() {
+    var rd = reader::new_reader();
+    var b = 0u32;
+    match reader::base(&mut rd) {
+        Ok(v) => {
+            b = v;
+        }
+        Err(code) => {
+            report_one(code, 0);
+            return;
+        }
+    }
+    // The first pass: every directive, stopping at the first reading error.
+    var prog = objects::new_prog(b);
+    var d = reader::new_dir();
+    while !reader::done(&rd) {
+        var err = reader::next(&mut rd, &mut d);
+        if err == 0 {
+            if d.code == isa::D_OBJ {
+                objects::add_object(&mut prog);
+            } else {
+                err = objects::apply(&mut prog, &d);
+            }
+        }
+        if err != 0 {
+            report_one(err, d.pos);
+            return;
+        }
+    }
+    var e = errors::new_errors();
+    symbols::check(&prog, &mut e);
+    if errors::any(&e) {
+        report(&e);
+        return;
+    }
+    let l = layout::place(&prog);
+    let n = layout::image_size(&prog, &l);
+    if n > layout::MAX_IMAGE {
+        report_one(errors::TOO_BIG, n);
+        return;
+    }
+    var image: Vec<u32> = Vec::new();
+    reloc::link(&prog, &l, &mut image, &mut e);
+    if errors::any(&e) {
+        report(&e);
+        return;
+    }
+    output(0);
+    output(n);
+    for i in 0..image.len() {
+        output(image[i]);
+    }
+    for k in 0u32..3u32 {
+        output(l.first[k]);
+    }
+    output(l.end);
+    let m = symmap::build(&prog, &l);
+    output(symmap::len(&m));
+    for i in 0..symmap::len(&m) {
+        output(symmap::sym(&m, i));
+        output(symmap::addr(&m, i));
+    }
+}
