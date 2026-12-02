@@ -494,6 +494,63 @@ impl<'m, H: Host> Machine<'m, H> {
         }
     }
 
+    /// Call the function exported as `sym` (`#[export("sym")]`, RFC-0008 9.1), as a platform
+    /// calls a module export: the Web test host drives a program only through its exports
+    /// (domains/web/VALUES.md). The arguments must have the parameter types exactly. Memory and
+    /// globals persist from one call to the next, as a Wasm instance's do.
+    pub fn call_export(&mut self, sym: &str, args: Vec<Val>) -> Result<Outcome, Diag> {
+        let f = self
+            .module
+            .fns
+            .iter()
+            .find(|f| f.attrs.export.as_deref() == Some(sym))
+            .ok_or_else(|| Diag::new("runtime", 0, format!("no export `{sym}`")))?;
+        if args.len() != f.params.len() {
+            return Err(Diag::new(
+                "runtime",
+                f.line,
+                format!(
+                    "export `{sym}` takes {} argument(s), got {}",
+                    f.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        for ((p, t), a) in f.params.iter().zip(&args) {
+            let ok = match (t, a) {
+                (
+                    Ty::Int { signed, bits },
+                    Val::Int {
+                        signed: s, bits: b, ..
+                    },
+                ) => signed == s && bits == b,
+                (Ty::Bool, Val::Bool(_)) => true,
+                (Ty::Float { bits }, Val::Float { bits: b, .. }) => bits == b,
+                _ => false,
+            };
+            if !ok {
+                return Err(Diag::new(
+                    "runtime",
+                    f.line,
+                    format!(
+                        "export `{sym}`: parameter `{}` is {t:?}, got {a:?}",
+                        p.trim_start_matches("%arg.")
+                    ),
+                ));
+            }
+        }
+        match self.call(&f.name, args, f.line) {
+            Ok(v) => Ok(Outcome::Returned(v)),
+            Err(Fault::Halt) => Ok(Outcome::Halted),
+            Err(Fault::Err(d)) => Err(d),
+        }
+    }
+
+    /// Heap slots allocated and not yet freed.
+    pub fn heap_live_slots(&self) -> u64 {
+        self.heap_live
+    }
+
     // `call`, `exec`, `run_frame` and `call_inst` are on the host stack once per IR call:
     // their error paths live in separate functions to keep these frames small, so that
     // `CALL_DEPTH_LIMIT` frames fit `STACK_BYTES` even unoptimized.
