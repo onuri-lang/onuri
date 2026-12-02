@@ -1,5 +1,5 @@
 [workspace]
-members = ["interp", "cg-x64", "cg-thumb", "thumb-sim", "a64-sim"]
+members = ["interp", "cg-x64", "cg-thumb", "thumb-sim", "a64-sim", "cg-a64"]
 resolver = "2"
 
 [profile.test]
