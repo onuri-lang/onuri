@@ -1,0 +1,233 @@
+// Web L2 (domains/web/VALUES.md), stage 0: a live Markdown-ish preview.
+// A textarea, a "지우기" (clear) button, a status line and a preview. On every `input` event
+// the program reads the whole text (UTF-16 in JS, UTF-8 here), splits it into lines, and shows
+// each non-blank line as a block: "# x" as <h1>, "- x" as <li>, anything else as <p>. The
+// status line counts words and Unicode scalar values. The preview is updated in place: a block
+// whose kind and text did not change gets no DOM call, a changed text gets one `dom_set_text`,
+// a changed kind replaces the node, and blocks past the end are removed.
+//
+// State between events lives in globals (the text last shown and, per block, its node, kind
+// and byte range). The blocks of one event are parsed into a `Vec`, which is freed before
+// `on_event` returns: nothing stays on the heap between events (W6). The UI strings are Korean
+// on purpose: they are test data for W4 (Hangul at the boundary).
+
+extern fn dom_body() -> i32;
+extern fn dom_create(tag: u32) -> i32;
+extern fn dom_append(parent: i32, child: i32);
+extern fn dom_replace(old: i32, new: i32);
+extern fn dom_remove(node: i32);
+extern fn dom_set_text(node: i32, p: *u8, n: u32);
+extern fn dom_listen(node: i32, kind: u32);
+extern fn dom_get_value(node: i32, p: *u8, cap: u32) -> u32;
+extern fn dom_set_value(node: i32, p: *u8, n: u32);
+
+// Tag and event codes of host.web (interp/src/web.rs). A block's kind is its tag.
+global DIV: u32 = 1;
+global SPAN: u32 = 2;
+global BUTTON: u32 = 3;
+global H1: u32 = 4;
+global P: u32 = 5;
+global LI: u32 = 6;
+global TEXTAREA: u32 = 7;
+global CLICK: u32 = 1;
+global INPUT: u32 = 2;
+
+global var EDITOR: i32 = 0;
+global var CLEAR: i32 = 0;
+global var STATUS: i32 = 0;
+global var PREVIEW: i32 = 0;
+
+// What the preview shows: `SHOWN` blocks (at most 64); block i is node `NODE[i]` of kind
+// `KIND[i]`, showing bytes `PREV[START[i]..END[i]]` of the text last rendered.
+global var SHOWN: u32 = 0;
+global var NODE: [i32; 64] = [0i32; 64];
+global var KIND: [u32; 64] = [0u32; 64];
+global var START: [u32; 64] = [0u32; 64];
+global var END: [u32; 64] = [0u32; 64];
+global var PREV: [u8; 2048] = [0u8; 2048];
+
+struct Block { kind: u32, start: u32, end: u32 }
+
+// One block per non-blank line of `t`, in order.
+fn parse(t: &str, blocks: &mut Vec<Block>) {
+    let b = t.as_bytes();
+    let n = t.byte_len();
+    var a = 0u32;
+    while a < n {
+        var e = a;
+        var blank = true;
+        while e < n && b[e] != 10u8 {
+            if b[e] != 32u8 && b[e] != 9u8 && b[e] != 13u8 { blank = false; }
+            e += 1;
+        }
+        if !blank {
+            if e - a >= 2 && b[a] == 35u8 && b[a + 1] == 32u8 {
+                blocks.push(Block { kind: H1, start: a + 2, end: e });
+            } else if e - a >= 2 && b[a] == 45u8 && b[a + 1] == 32u8 {
+                blocks.push(Block { kind: LI, start: a + 2, end: e });
+            } else {
+                blocks.push(Block { kind: P, start: a, end: e });
+            }
+        }
+        a = e + 1;
+    }
+}
+
+fn words(t: &str) -> u32 {
+    var count = 0u32;
+    var inside = false;
+    for c in t.chars() {
+        let space = c == 32u32 || c == 10u32 || c == 9u32 || c == 13u32;
+        if space {
+            inside = false;
+        } else if !inside {
+            inside = true;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn put_str(buf: &mut [u8; 64], at: u32, s: &str) -> u32 {
+    var len = at;
+    for b in s.as_bytes() {
+        buf[len] = b;
+        len += 1;
+    }
+    return len;
+}
+
+fn put_num(buf: &mut [u8; 64], at: u32, n: u32) -> u32 {
+    var digits = [0u8; 10];
+    var k = 0u32;
+    var v = n;
+    loop {
+        digits[k] = 48u8 + (v % 10) as u8;
+        k += 1;
+        v = v / 10;
+        if v == 0 { break; }
+    }
+    var len = at;
+    while k > 0 {
+        k -= 1;
+        buf[len] = digits[k];
+        len += 1;
+    }
+    return len;
+}
+
+fn status(t: &str) {
+    var buf = [0u8; 64];
+    var n = put_str(&mut buf, 0, "단어 ");
+    n = put_num(&mut buf, n, words(t));
+    n = put_str(&mut buf, n, " · 글자 ");
+    n = put_num(&mut buf, n, t.count_scalars());
+    unsafe { dom_set_text(STATUS, addr_of(buf[0]), n); }
+}
+
+fn status_text(s: &str) {
+    var buf = [0u8; 64];
+    let n = put_str(&mut buf, 0, s);
+    unsafe { dom_set_text(STATUS, addr_of(buf[0]), n); }
+}
+
+// Whether block `i` on screen shows exactly bytes `buf[a..e]`.
+fn same_text(i: u32, buf: &[u8; 2048], a: u32, e: u32) -> bool {
+    if END[i] - START[i] != e - a { return false; }
+    var k = 0u32;
+    while k < e - a {
+        if PREV[START[i] + k] != buf[a + k] { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+fn render() {
+    var buf = [0u8; 2048];
+    let n = unsafe { dom_get_value(EDITOR, addr_of(buf[0]), 2048) };
+    if n > 2048 {
+        status_text("너무 깁니다 (최대 2048바이트)");
+        return;
+    }
+    var blocks: Vec<Block> = Vec::new();
+    if let Ok(t) = text::from_utf8(&buf[0..n]) {
+        status(t);
+        parse(t, &mut blocks);
+    } else {
+        status_text("잘못된 텍스트");
+        return;
+    }
+    var i = 0u32;
+    while i < blocks.len() && i < 64 {
+        let b = blocks[i];
+        let len = b.end - b.start;
+        if i < SHOWN && KIND[i] == b.kind {
+            if !same_text(i, &buf, b.start, b.end) {
+                if len == 0 {
+                    unsafe { dom_set_text(NODE[i], addr_of(buf[0]), 0); }
+                } else {
+                    unsafe { dom_set_text(NODE[i], addr_of(buf[b.start]), len); }
+                }
+            }
+        } else {
+            let node = dom_create(b.kind);
+            if len == 0 {
+                unsafe { dom_set_text(node, addr_of(buf[0]), 0); }
+            } else {
+                unsafe { dom_set_text(node, addr_of(buf[b.start]), len); }
+            }
+            if i < SHOWN {
+                dom_replace(NODE[i], node);
+            } else {
+                dom_append(PREVIEW, node);
+            }
+            NODE[i] = node;
+            KIND[i] = b.kind;
+        }
+        START[i] = b.start;
+        END[i] = b.end;
+        i += 1;
+    }
+    var j = i;
+    while j < SHOWN {
+        dom_remove(NODE[j]);
+        j += 1;
+    }
+    SHOWN = i;
+    var k = 0u32;
+    while k < n {
+        PREV[k] = buf[k];
+        k += 1;
+    }
+}
+
+#[export("init")]
+pub fn init() {
+    if EDITOR != 0 { return; }
+    let body = dom_body();
+    EDITOR = dom_create(TEXTAREA);
+    dom_listen(EDITOR, INPUT);
+    dom_append(body, EDITOR);
+    CLEAR = dom_create(BUTTON);
+    var buf = [0u8; 64];
+    let n = put_str(&mut buf, 0, "지우기");
+    unsafe { dom_set_text(CLEAR, addr_of(buf[0]), n); }
+    dom_listen(CLEAR, CLICK);
+    dom_append(body, CLEAR);
+    STATUS = dom_create(SPAN);
+    dom_append(body, STATUS);
+    PREVIEW = dom_create(DIV);
+    dom_append(body, PREVIEW);
+    render();
+}
+
+#[export("on_event")]
+pub fn on_event(node: i32, kind: u32) {
+    if node == EDITOR && kind == INPUT {
+        render();
+    } else if node == CLEAR && kind == CLICK {
+        var none = [0u8; 1];
+        unsafe { dom_set_value(EDITOR, addr_of(none[0]), 0); }
+        render();
+    }
+}

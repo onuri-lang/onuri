@@ -1,0 +1,262 @@
+//! Web L1 litmus (domains/web/VALUES.md), stage 0: the click counter on `host.web`.
+
+use onuri_interp::check::check;
+use onuri_interp::front::{Candidate, compile_with};
+use onuri_interp::interp::{Machine, Outcome, Val};
+use onuri_interp::ir::{Module, Ty};
+use onuri_interp::web::{WebHost, dispatch, ev, tag};
+
+const L1: &str = include_str!("../../litmus/web/l1-counter.onu");
+
+/// The imports the shim may provide (decision 10): DOM calls only, so no clock or random source.
+const DOM_IMPORTS: &[&str] = &[
+    "dom_body",
+    "dom_create",
+    "dom_append",
+    "dom_replace",
+    "dom_remove",
+    "dom_set_text",
+    "dom_listen",
+    "dom_get_value",
+    "dom_set_value",
+];
+
+fn module() -> Module {
+    let m = compile_with(L1, Candidate::A).unwrap();
+    check(&m).unwrap();
+    m
+}
+
+fn init(vm: &mut Machine<'_, WebHost>) {
+    assert_eq!(
+        vm.call_export("init", vec![]).unwrap(),
+        Outcome::Returned(Val::Unit)
+    );
+}
+
+fn clicks(vm: &mut Machine<'_, WebHost>) -> i64 {
+    match vm.call_export("clicks", vec![]).unwrap() {
+        Outcome::Returned(Val::Int {
+            v,
+            signed: true,
+            bits: 64,
+        }) => v as i64,
+        other => panic!("clicks gave {other:?}"),
+    }
+}
+
+/// init, "+1" three times, "초기화", "+1" once.
+fn script(vm: &mut Machine<'_, WebHost>) {
+    init(vm);
+    let plus = vm.host.the(tag::BUTTON, "+1");
+    let reset = vm.host.the(tag::BUTTON, "초기화");
+    for _ in 0..3 {
+        dispatch(vm, plus, ev::CLICK).unwrap();
+    }
+    assert_eq!(
+        vm.host.html(),
+        "<span>횟수: 3</span><button>+1</button><button>초기화</button>"
+    );
+    dispatch(vm, reset, ev::CLICK).unwrap();
+    dispatch(vm, plus, ev::CLICK).unwrap();
+}
+
+#[test]
+fn l1_trace() {
+    let m = module();
+    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    script(&mut vm);
+    assert_eq!(
+        vm.host.trace,
+        [
+            "create 2 span",
+            "text 2 \"횟수: 0\"",
+            "append 1 2",
+            "create 3 button",
+            "text 3 \"+1\"",
+            "listen 3 click",
+            "append 1 3",
+            "create 4 button",
+            "text 4 \"초기화\"",
+            "listen 4 click",
+            "append 1 4",
+            "event 3 click",
+            "text 2 \"횟수: 1\"",
+            "event 3 click",
+            "text 2 \"횟수: 2\"",
+            "event 3 click",
+            "text 2 \"횟수: 3\"",
+            "event 4 click",
+            "text 2 \"횟수: 0\"",
+            "event 3 click",
+            "text 2 \"횟수: 1\"",
+        ]
+    );
+    assert_eq!(
+        vm.host.html(),
+        "<span>횟수: 1</span><button>+1</button><button>초기화</button>"
+    );
+    // W5: an i64 export (a BigInt in JS) gives the full count.
+    assert_eq!(clicks(&mut vm), 5);
+    vm.host.finish().unwrap();
+    // W1, W6: no heap and no runtime-inserted work at all.
+    assert_eq!(vm.stats.heap_ops, 0);
+    assert_eq!(vm.stats.runtime_steps, 0);
+}
+
+#[test]
+fn no_start_work() {
+    // W2: no entry (so no start function), and instantiating runs nothing and calls no import.
+    let m = module();
+    assert!(m.fns.iter().all(|f| !f.attrs.entry));
+    let vm = Machine::new(&m, WebHost::new()).unwrap();
+    assert_eq!(vm.host.calls, 0);
+    assert!(vm.host.trace.is_empty());
+    assert_eq!(vm.stats, Default::default());
+}
+
+#[test]
+fn exports_and_imports() {
+    let m = module();
+    // W7, W9: imports are DOM calls only (no markup call), and no clock or random source.
+    for e in &m.externs {
+        let name = e.name.trim_start_matches('@');
+        assert!(DOM_IMPORTS.contains(&name), "import {name}");
+    }
+    // W5: the exports and their types are what the shim generator sees (`i64` as BigInt).
+    let mut exports: Vec<(String, Vec<Ty>, Ty)> = m
+        .fns
+        .iter()
+        .filter_map(|f| {
+            f.attrs.export.as_ref().map(|s| {
+                (
+                    s.clone(),
+                    f.params.iter().map(|(_, t)| t.clone()).collect(),
+                    f.ret.clone(),
+                )
+            })
+        })
+        .collect();
+    exports.sort_by(|a, b| a.0.cmp(&b.0));
+    let int = |signed, bits| Ty::Int { signed, bits };
+    assert_eq!(
+        exports,
+        [
+            ("clicks".to_string(), vec![], int(true, 64)),
+            ("init".to_string(), vec![], Ty::Unit),
+            (
+                "on_event".to_string(),
+                vec![int(true, 32), int(false, 32)],
+                Ty::Unit
+            ),
+        ]
+    );
+}
+
+#[test]
+fn deterministic() {
+    // W7: the same events give the same trace.
+    let m = module();
+    let mut a = Machine::new(&m, WebHost::new()).unwrap();
+    let mut b = Machine::new(&m, WebHost::new()).unwrap();
+    script(&mut a);
+    script(&mut b);
+    assert_eq!(a.host.trace, b.host.trace);
+    assert_eq!(a.stats, b.stats);
+}
+
+#[test]
+fn init_twice_does_nothing() {
+    let m = module();
+    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    init(&mut vm);
+    let n = vm.host.trace.len();
+    init(&mut vm);
+    assert_eq!(vm.host.trace.len(), n);
+    assert_eq!(vm.host.live_nodes(), 4);
+}
+
+#[test]
+fn events_on_unknown_nodes_are_ignored() {
+    let m = module();
+    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    init(&mut vm);
+    let label = vm.host.find(tag::SPAN)[0];
+    let n = vm.host.trace.len();
+    // The shim only delivers events the program listens for; a direct call with another node
+    // or kind changes nothing.
+    let i32v = |v: i32| Val::Int {
+        v: v as u32 as u64,
+        signed: true,
+        bits: 32,
+    };
+    let u32v = |v: u32| Val::Int {
+        v: v as u64,
+        signed: false,
+        bits: 32,
+    };
+    for (node, kind) in [(label, ev::CLICK), (3, ev::INPUT), (99, ev::CLICK)] {
+        vm.call_export("on_event", vec![i32v(node), u32v(kind)])
+            .unwrap();
+    }
+    assert_eq!(vm.host.trace.len(), n);
+    assert_eq!(clicks(&mut vm), 0);
+    assert!(dispatch(&mut vm, label, ev::CLICK).is_err());
+}
+
+#[test]
+fn export_arguments_are_type_checked() {
+    let m = module();
+    let mut vm = Machine::new(&m, WebHost::new()).unwrap();
+    let e = vm
+        .call_export(
+            "on_event",
+            vec![
+                Val::Int {
+                    v: 3,
+                    signed: false,
+                    bits: 32,
+                },
+                Val::Int {
+                    v: 1,
+                    signed: false,
+                    bits: 32,
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(e.msg.contains("parameter `node`"), "{e:?}");
+    assert!(vm.call_export("main", vec![]).is_err());
+}
+
+#[test]
+fn unused_text_library_is_linked() {
+    // W8 known gap (RFC-0010 §3.7): the whole text library is linked into a program that uses
+    // text, though L1 reaches none of it. When unused items are removed, this test changes.
+    use onuri_interp::ir::Op;
+    let m = module();
+    let mut reached: Vec<&str> = m
+        .fns
+        .iter()
+        .filter(|f| f.attrs.export.is_some())
+        .map(|f| f.name.as_str())
+        .collect();
+    let mut i = 0;
+    while i < reached.len() {
+        for b in &m.func(reached[i]).unwrap().blocks {
+            for inst in &b.insts {
+                if let Op::Call(callee, _) = &inst.op
+                    && let Some(g) = m.func(callee)
+                    && !reached.contains(&g.name.as_str())
+                {
+                    reached.push(g.name.as_str());
+                }
+            }
+        }
+        i += 1;
+    }
+    let text_fns = m.fns.iter().filter(|f| f.name.contains("text.")).count();
+    let text_reached = reached.iter().filter(|n| n.contains("text.")).count();
+    assert_eq!((m.fns.len(), reached.len()), (21, 6));
+    assert_eq!((text_fns, text_reached), (15, 0));
+}
