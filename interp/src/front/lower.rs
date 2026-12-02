@@ -4095,7 +4095,7 @@ impl Fx<'_> {
                 // The value may come from a `let` of the block: everything its statements mention.
                 for s in st {
                     match s {
-                        Stmt::Let { init: y, .. } | Stmt::Expr(y) => sub(y, out),
+                        Stmt::Let { init: y, .. } | Stmt::Expr(y) | Stmt::Tail(y) => sub(y, out),
                         Stmt::Assign { target, value, .. }
                         | Stmt::OpAssign { target, value, .. } => {
                             sub(target, out);
@@ -4186,7 +4186,7 @@ impl Fx<'_> {
                 };
                 t.max(self.acc_expr(value, name))
             }
-            Stmt::Expr(e) => self.acc_expr(e, name),
+            Stmt::Expr(e) | Stmt::Tail(e) => self.acc_expr(e, name),
             Stmt::If { cond, then, els } => {
                 self.acc_expr(cond, name).max(block(then)).max(block(els))
             }
@@ -7148,6 +7148,7 @@ impl Fx<'_> {
         match s {
             Stmt::Let { init: e, .. }
             | Stmt::Expr(e)
+            | Stmt::Tail(e)
             | Stmt::Return(Some(e), _)
             | Stmt::If { cond: e, .. }
             | Stmt::While { cond: e, .. } => self.mark_used(e),
@@ -7197,7 +7198,7 @@ impl Fx<'_> {
                 "cannot assign over a `Result` part in v0: the old value would be dropped unused (RFC-0005 S4)",
             ));
         }
-        if let Stmt::Expr(e) = s
+        if let Stmt::Expr(e) | Stmt::Tail(e) = s
             && let Some(what) = self.expr_must_use(e)
         {
             return Err(unused(e.line, &what));
@@ -7668,6 +7669,32 @@ impl Fx<'_> {
             Stmt::Expr(e) => {
                 self.expr(e, None)?;
             }
+            // RFC-0012 4.3 (ADR-0012 step 3 review): a tail or `P => e,` arm in statement
+            // position gives nothing, so its value must be `()`; a dropped value is a mistake.
+            Stmt::Tail(e) => {
+                let (_, t) = match &e.kind {
+                    // An awaited tail is lowered as `x.await;` is (its IR type is not checked).
+                    ExprKind::Await(call) => {
+                        self.lower_await(call, e.line)?;
+                        (None, Ty::Unit)
+                    }
+                    _ => self.expr(e, None)?,
+                };
+                if t != Ty::Unit && !self.diverged {
+                    return Err(err(
+                        e.line,
+                        format!(
+                            "this branch gives a `{}`, but the `if`/`match`/block around it is a statement, so the value would be dropped",
+                            ty_name(&t)
+                        ),
+                    )
+                    .with("rule", "discarded_value")
+                    .with(
+                        "fix",
+                        "use it, or write `P => { f(); }` / end the block with `f();` to drop it, or `let _ = f();` to drop it explicitly",
+                    ));
+                }
+            }
             Stmt::If { cond, then, els } => {
                 let (c, _) = self.typed(cond, &Ty::Bool)?;
                 let (t, e, end) = (self.new_label(), self.new_label(), self.new_label());
@@ -8112,7 +8139,7 @@ fn stmt_exprs<'e>(s: &'e Stmt, out: &mut Vec<&'e Expr>) {
             out.push(target);
             out.push(value);
         }
-        Stmt::Expr(e) => out.push(e),
+        Stmt::Expr(e) | Stmt::Tail(e) => out.push(e),
         Stmt::If { cond, then, els } => {
             out.push(cond);
             block(then, out);
@@ -8217,7 +8244,7 @@ fn stmt_exits(
             es.push(target);
             es.push(value);
         }
-        Stmt::Expr(e) => es.push(e),
+        Stmt::Expr(e) | Stmt::Tail(e) => es.push(e),
         Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => {}
     }
     es.into_iter().find_map(|e| exits(e, inner))

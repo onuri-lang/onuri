@@ -122,6 +122,9 @@ pub enum Stmt {
         line: usize,
     },
     Expr(Expr),
+    /// A block's tail or a `P => e,` arm whose value is discarded (an `if`/`match`/block in
+    /// statement position, or a unit function's body): its value must be `()` (RFC-0012 4.3).
+    Tail(Expr),
     If {
         cond: Expr,
         then: Vec<Stmt>,
@@ -1505,7 +1508,7 @@ pub fn to_stmt(e: Expr) -> Stmt {
         ExprKind::Return(v) => Stmt::Return(v.map(|b| *b), line),
         ExprKind::Break(l) => Stmt::Break(l, line),
         ExprKind::Continue(l) => Stmt::Continue(l, line),
-        kind => Stmt::Expr(Expr { kind, line }),
+        kind => Stmt::Tail(Expr { kind, line }),
     }
 }
 

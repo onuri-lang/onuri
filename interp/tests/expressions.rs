@@ -442,7 +442,7 @@ pub fn f(bad: bool, o: Option<u32>) -> Result<u32, E> {{ let c = open(1); let n 
             d.msg
         );
     }
-    // `loop` is not an expression: `take(c, loop { break 1; })` is an error.
+    // `loop` stays a statement (RFC-0012 10.8): `take(c, loop { break 1; })` is an error.
     let d = reject(&format!(
         "{CONN}
 #[entry] fn main() -> u32 {{ let c = open(1); return take(c, loop {{ break 1; }}); }}"
@@ -575,4 +575,41 @@ fn statement_forms_are_unchanged() {
     assert!(compile(&src).is_err());
     let src = src.replace("Some(v) => s += v,", "Some(v) => { s += v; }");
     assert_eq!(run(&src), 3 + 20 + 100 + 3);
+}
+
+#[test]
+fn a_discarded_arm_or_tail_value_is_an_error() {
+    // RFC-0012 10.8 item 4: in statement position an arm or a block tail must be `()`.
+    let pre = "enum K { A, B } pub fn f() -> u32 { return 7; } pub fn g() { }";
+    for body in [
+        "match k { K::A => f(), K::B => 0 } return 1;",
+        "match k { K::A => f(), K::B => {} } return 1;",
+        "match k { K::A => { f() } K::B => {} } return 1;",
+        "if true { f() } else { 0 }; return 1;",
+        "{ f() } return 1;",
+    ] {
+        let d = reject(&format!(
+            "{pre} #[entry] fn main() -> u32 {{ let k = K::A; {body} }}"
+        ));
+        let j = d.to_json();
+        assert!(
+            j.contains("discarded_value") && j.contains("let _ ="),
+            "{body}: {j}"
+        );
+    }
+    // A unit function's tail is a statement too.
+    let d = reject(&format!(
+        "{pre} pub fn h() {{ f() }} #[entry] fn main() -> u32 {{ h(); return 1; }}"
+    ));
+    assert!(d.to_json().contains("discarded_value"), "{}", d.to_json());
+    // The fixes, unit arms and diverging arms are accepted.
+    assert_eq!(
+        run(&format!(
+            "{pre} #[entry] fn main() -> u32 {{ let k = K::B; \
+             match k {{ K::A => {{ f(); }} K::B => g(), }} \
+             match k {{ K::A => return 9, K::B => {{ let _ = f(); }} }} \
+             if true {{ g() }} {{ g() }} 1 }}"
+        )),
+        1
+    );
 }

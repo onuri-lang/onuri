@@ -2157,6 +2157,7 @@ impl Rw<'_> {
                 line: *line,
             },
             Stmt::Expr(e) => Stmt::Expr(self.expr(e)?),
+            Stmt::Tail(e) => Stmt::Tail(self.expr(e)?),
             Stmt::If { cond, then, els } => Stmt::If {
                 cond: self.expr(cond)?,
                 then: self.block(then)?,

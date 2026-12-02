@@ -380,7 +380,7 @@ Each implementation PR carries its tests. A form is not done until it runs on th
     - B3: a borrow of `G` live across a `std::js` call, a `JNIEnv` table call, and a call through an `unsafe fn` value, with an export touching `G`, is `foreign_call_under_global_borrow`; the same borrow across `@rand_seed` (a `Map`'s first insert) is accepted.
     - B4: `&NAMES`, `&NAMES[0..2]`, `NAMES.as_ptr()`, `for s in &NAMES`, a `let` of type `[&str; 2]` and `["a", "b"]` outside a const are `const_of_views`; `NAMES[i]` is accepted and gives the right text.
     - B5: `f::poll` reached from a non-`ui_thread` C export is `global_thread_shared`.
-    - M1: `take(c, if bad { return; } else { 1 })` and `take(c, loop { break 1; })` inside a loop with `continue` are errors; `(r1, f()?)` on the `Err` path drops `r1` once (a destructor counter); an array literal of resources likewise.
+    - M1: `take(c, if bad { return; } else { 1 })` and, inside a loop, `take(c, if i == 2 { continue } else { i })` are errors; `(r1, f()?)` on the `Err` path drops `r1` once (a destructor counter); an array literal of resources likewise.
     - M2: a condition temporary is dropped before the branch runs (destructor order trace); a scrutinee temporary lives through the arms; `a && g(&f())` runs `f`'s destructor only when `a` is true.
     - M3: `(-1i8).count_ones() == 8`, `(-1i8).leading_zeros() == 0`, `(-128i8).trailing_zeros() == 7`, `0x81u8.rotate_left(1) == 0x03`, `0x81u8.rotate_right(9) == 0xC0`, `(-2i16).swap_bytes() == -257`, `1u8.reverse_bits() == 0x80`, on the interpreter and every backend (oracle programs).
     - M4: `G.push(G.len())` and `M.insert(k, M.len())` are accepted; `G.push(G.as_str())`-style view-returning reads inside an access are rejected; the trace of `G[i] = f()` shows `f` before the index's bounds check.
@@ -528,6 +528,16 @@ Minor points fixed: `&mut` of a const removed from §4.5; consts with `&str` out
 ### 10.7 Soundness pass 4 (decides)
 
 A fourth independent pass on b8c164f checked every fix of §10.4–§10.6 and found them closed. It tried rules A and B with `match &mut G`, nested `mem::replace`, `render(&mut G)` reaching an import, destructors of temporaries and `?` exits, task edges, guard nesting, any-thread exports, interrupt globals, the panic hook, escapes through elision, `Option<&str>`, task state and `await`. **It found no blocking hole: no security veto.** Its eight minor points are in the text: how a queued event's owned slots become scoped slots at delivery; exported or address-taken handlers are never deferring, and the guard check is in the root's prologue; `#[entry]` marks the program active on Wasm; whole uses of a const that holds references are `const_of_views`; assignment drops are call edges; `checked_*` is exact, with −1 in the tests; kernels name no global, `Atomic` included; the delivery loop's liveness limit is documented.
+
+### 10.8 Implementation decisions for item 3 (ADR-0012 step 3, PR #105)
+
+Questions the implementation of §4.3 raised, decided by the core lane:
+
+1. **`loop` stays a statement.** Only `if`, `match` and blocks are expressions; the §7 M1 case that used `loop { break 1; }` now uses `if … { continue } else { … }`. `take(c, loop { break 1; })` is the error "`loop` is a statement".
+2. **M1 is stricter than "after a move" in stage 2.** A diverging expression (and `?`) is also an error after a movable value was moved into an earlier call argument or literal part of the same statement (`take(open(4), f()?)` leaked the `Conn` before). Conservative and sound; the §4.3 drops for partly built aggregates still apply to tuples, arrays and `vec!`.
+3. **`return`, `break` and `continue` are expressions only as a whole branch** (`None => return 0,`); elsewhere (`x + return 1`) they are an error.
+4. **A discarded value is an error.** A `P => e,` arm, or a block tail, of an `if`/`match`/block in statement position (or of a unit function's body) must have type `()`: `match k { A => f(), … }` with a non-unit `f` is `"rule": "discarded_value"`, with the fixes `A => { f(); }` and `let _ = f();`. This keeps statement forms consistent with must-use (principle 1: the AI writes what it means).
+5. **Joined views and references come only from borrow forms** (`&x`, `&mut x`, `&x[a..b]`, view names, view-returning calls). A by-value `if`/`match` as a `match` scrutinee is a documented stage-2 limitation.
 
 ## 11. Implementation plan
 
