@@ -31,6 +31,20 @@ pub fn within(name: &str, c: &[u32]) -> bool {
     }
 }
 
+/// Where the starting programs of maintenance tasks live: `<dir>/<task>/<lang dir>/`, packages
+/// like the references. An attempt starts with them in `solution/` (`sandbox.py new --files`).
+pub const STARTING_DIR: &str = "pilot/maintenance";
+
+/// For a maintenance task (`bench::is_maintenance`), the behaviour of its starting program, as
+/// a task named `<task>.start`: the same text and cases, the old expected outputs. Cases where
+/// the two tasks agree are regression cases; the others are new. `None` for build tasks.
+pub fn starting(name: &str) -> Option<&'static Task> {
+    #[allow(clippy::match_single_binding)] // one arm per maintenance task, none yet
+    match name {
+        _ => None,
+    }
+}
+
 /// A plausible mistake in one reference: in language `lang` (a key of [`LANG_DIRS`]), file
 /// `file` of the package, replace `from` by `to` once. Each one must make the reference fail.
 pub struct Mutation {

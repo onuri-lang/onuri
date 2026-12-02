@@ -1237,11 +1237,23 @@ pub fn prompt_agentic(
              for `store.rs`). In a module, reach the host functions as `crate::host::output(v)`."
         }
     };
+    let start = if crate::bench::find(task).is_some_and(crate::bench::is_maintenance) {
+        format!(
+            "This is a maintenance task: `solution/` already holds the working program the task \
+             describes, with `solution/main.{ext}` as its entry. Change it as the task asks; keep \
+             everything else working, as the program is also graded on cases the change must \
+             not break. {modules}"
+        )
+    } else {
+        format!(
+            "Write the program as files in the directory `solution/`; the entry file is \
+             `solution/main.{ext}`. Where the notes above say \"in one file\", this task asks \
+             for several: split the program into the files the task names, or into modules of \
+             your own choosing if it names none. {modules}"
+        )
+    };
     let ending = format!(
-        "Write the program as files in the directory `solution/`; the entry file is \
-         `solution/main.{ext}`. Where the notes above say \"in one file\", this task asks for \
-         several: split the program into the files the task names, or into modules of your own \
-         choosing if it names none. {modules}\n\n\
+        "{start}\n\n\
          The command `grade` grades `solution/` as it is on the task's visible cases and shows \
          only their results. You may run it at most {rounds} times. After you finish, the \
          program is graded once on every case, hidden ones included. When you are done, reply \

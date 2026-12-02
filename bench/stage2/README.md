@@ -187,11 +187,22 @@ in `bench::STAGE2`.
 
 **Build tasks** are packages of at least 4 files. The Onuri and Rust references are at least
 600 non-blank, non-comment lines (the test counts them); the text requires the package and
-suggests a split. **Maintenance tasks** give a working program of 500–1,000 lines in each
-language (the starting files are copied into `solution/` with `sandbox.py new --files`) and a
-change request: a feature, or a bug report with a failing case. Their cases are the new cases
-plus regression cases; a maintenance task adds a test that the starting program fails the new
-cases and passes the regression ones.
+suggests a split. **Maintenance tasks** give a working program and a change request: a feature, or a bug
+report with a failing case. Their format:
+- the text has a line `**Kind:** maintenance` (`bench::MAINTENANCE_MARK`); it describes the
+  program as it is, then the change. The agentic prompt then says that `solution/` already
+  holds the program (`pilot prompt <task> <lang> --agentic`);
+- the starting program, a package in each language, is in
+  `pilot/maintenance/<task>/{a,rust,python,ts}/`: at least 4 files and 500–1,000 non-blank
+  lines in each language. An attempt starts with it in `solution/`
+  (`sandbox.py new --files pilot/maintenance/<task>/<lang dir>`);
+- `stage2::starting(<task>)` is the starting program's behaviour as a task named
+  `<task>.start` (same text and cases, the old expected outputs). Cases where the two agree are
+  regression cases; the others are new ones;
+- the references in `pilot/reference/<task>/` are the changed programs, with their mutations;
+- `interp/tests/stage2.rs` checks that every starting program passes `<task>.start` and fails
+  `<task>`, that there are at least 5 new and 5 regression cases, and that the visible cases
+  show the change first and include a regression case.
 
 ### Public build tasks (5)
 
