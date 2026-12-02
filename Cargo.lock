@@ -14,6 +14,7 @@ version = "0.1.0"
 name = "cg-thumb"
 version = "0.1.0"
 dependencies = [
+ "cg-x64",
  "onuri-interp",
  "thumb-sim",
 ]
