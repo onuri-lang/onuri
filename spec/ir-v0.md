@@ -169,6 +169,26 @@ The interpreter also counts, per run: heap operations, byte copies (`copy.bytes`
 
 Before running, the interpreter verifies: SSA well-formedness, types, terminators at block ends, address-space consistency, `volatile` pointers used only by volatile instructions. Implemented so far (`check::verify`, run by `oir check`, `Machine::new` and the x86-64 and Thumb backends): SSA well-formedness — block labels are unique within a function; the entry block has no parameters or exactly the function's parameters (same names, types and order, as in section 2's example), which restate them rather than define new values; every value (function parameter, block parameter, instruction result) is defined once per function, and every use (instruction operand, terminator operand, block argument) is dominated by its definition over the `br`/`cond_br`/`switch` control-flow graph, where function parameters are defined everywhere, a block's parameters at its entry, and a use in the defining block must come after the definition; uses in blocks unreachable from the entry block are not checked for dominance (they never run) but must still name a value the function defines, and a definition in an unreachable block dominates no reachable use; `stack.alloc` only in the entry block; conversion widths (section 4); an `export("sym")` function named `@sym` and not also an extern; `bounds.check` operands of one integer type; `call_extern` only to an `extern fn`; an integer `elem.addr` index; a `rodata` type of `[u8; N]` with `N` its byte count; no store into `rodata`; every value and global has a type whose size (including the types it points to) fits in 64 bits. A verifier error is always a bug in whoever produced the IR.
 
+### 8.1 Pruning (`ir::prune`)
+
+Decided by RFC-0012 §4.9 (ADR-0012 decision 3). Every item that no root reaches is removed from the module before any consumer sees it. This is a language rule, not an optimization: a program's image does not depend on code it does not reach, and the pass changes no computed result.
+
+**Where.** `interp::ir::prune`, one IR-to-IR pass, after the frontend, the verifier and the capability checker, and before every consumer: `Machine::new` (the interpreter), `cg_x64::lower::lower` and `cg_thumb::lower::lower`, each of which calls it. Checking runs on the whole module first, so errors in unreached code are still reported.
+
+**Roots.**
+1. The `entry` function.
+2. Every `handler(..)` function (`interrupt(n)`, `kernel`).
+3. Every `export("sym")` function.
+4. Every IR symbol (function, global, `rodata` or extern) that the consumer names besides these: its runtime, its vector table, the generated shim, a host. Each consumer declares its list: `cg_x64::lower::IR_ROOTS`, `cg_thumb::lower::IR_ROOTS`, and `Host::ir_roots` for the interpreter's hosts. All are empty today: the runtimes are machine code that implements externs and calls only `entry`, and the vector table names handlers, which are roots already. A name the module does not define is ignored here; see `require` below.
+
+IR v0 has no `func.addr` and no panic hook. When they are added, an address-taken function and the hook become roots (RFC-0012 §4.9 roots 4 and 5) and `func.addr` an edge.
+
+**Edges.** From a kept function, every `call` target, every `call_extern` target and every `global.addr` target (a `global` or `rodata`). Destructors and the generated functions of a std collection are reached through these, because the frontend lowers every drop and every collection method to an explicit `call`. A global's initializer is a literal, so a global has no outgoing edge.
+
+**What is removed.** Every function, `global`, `rodata` and `extern fn` not reached. The survivors keep their order, so output stays deterministic. A removed `extern fn` gets no runtime routine, import entry or dynamic symbol. A module with nothing unused comes back unchanged, so its image is byte-identical.
+
+**Hard failure.** After pruning, the pass checks that every `call`, `call_extern` and `global.addr` in a surviving function names a surviving item. If one does not, it fails with an `internal` error that names both (`fn`, `ref`). A consumer that looks an IR symbol up by name calls `prune::require(module, by, syms)`, which fails the same way (`by`, `ref`) when a symbol is not in the pruned module. A miss in a root list is then a build failure, never a call to removed code. In the interpreter, calling a function the pass removed is a runtime error naming it, and a removed global is never allocated.
+
 ## 9. Versioning
 
 - This is IR v0. Breaking changes are allowed until IR v1 (design note section 7: repositories split at IR v1).

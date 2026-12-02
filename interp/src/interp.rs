@@ -1,6 +1,6 @@
 //! IR v0 interpreter (spec/ir-v0.md sections 4 and 7).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::Diag;
 use crate::ir::*;
@@ -55,6 +55,12 @@ pub trait Host {
     /// Asked before each main-context instruction outside `critical`: an interrupt to take now.
     fn poll_irq(&mut self) -> Option<u32> {
         None
+    }
+    /// IR symbols this host calls or reads by name besides `entry`, handlers and exports
+    /// (the generated shim's glue, a runtime's routines): roots of `ir::prune`
+    /// (RFC-0012 §4.9 root 5). None of today's hosts needs one.
+    fn ir_roots(&self) -> &[&str] {
+        &[]
     }
 }
 
@@ -242,6 +248,9 @@ impl Memory {
 
 pub struct Machine<'m, H: Host> {
     module: &'m Module,
+    /// The functions `ir::prune` keeps: only these may run (RFC-0012 §4.9, the interpreter
+    /// runs the pruned module).
+    kept: HashSet<&'m str>,
     pub host: H,
     pub stats: Stats,
     pub mem: Memory,
@@ -426,8 +435,14 @@ fn lit_val(t: &Ty, l: Lit, line: usize) -> Result<Val, Fault> {
 impl<'m, H: Host> Machine<'m, H> {
     pub fn new(module: &'m Module, host: H) -> Result<Self, Diag> {
         crate::check::verify(module).map_err(|mut e| e.remove(0))?;
+        // `ir::prune` runs after checking and before every consumer. The interpreter keeps
+        // the module it was given and runs only what the pass keeps; unreached globals are
+        // never allocated.
+        let kept = prune::reach(module, host.ir_roots());
+        prune::closed_in(module, &kept)?;
         let mut m = Machine {
             module,
+            kept: kept.fns,
             host,
             stats: Stats::default(),
             mem: Memory::default(),
@@ -444,7 +459,11 @@ impl<'m, H: Host> Machine<'m, H> {
             steps: 0,
             map_seed: MAP_SEED,
         };
-        for g in &module.globals {
+        for g in module
+            .globals
+            .iter()
+            .filter(|g| kept.globals.contains(g.name.as_str()))
+        {
             if let Some(bs) = &g.bytes {
                 let idx = m.mem.alloc(bs.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
@@ -591,6 +610,12 @@ impl<'m, H: Host> Machine<'m, H> {
         let f = module
             .func(name)
             .ok_or_else(|| rt(line, format!("unknown function `{name}`")))?;
+        if !self.kept.contains(name) {
+            return Err(rt(
+                line,
+                format!("internal: `{name}` was removed by ir::prune (a root is missing)"),
+            ));
+        }
         if n != f.params.len() {
             return Err(rt(
                 line,

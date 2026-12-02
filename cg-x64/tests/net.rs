@@ -201,18 +201,58 @@ fn l2_poll_lowers() {
 
 #[test]
 fn async_externs_with_wrong_signatures_are_rejected() {
+    // Each extern is called, or ir::prune (RFC-0012 §4.9) removes it before lowering.
+    let ptr = |t: &str| format!("stack.alloc {t}");
     let cases = [
-        "extern fn @net_wait(ptr<i32, private>, u32, u32) -> u32",
-        "extern fn @net_wait(ptr<u32, private>, u32, u64) -> u32",
-        "extern fn @net_try_recv(i32, ptr<u8, private>, u32) -> u32",
-        "extern fn @net_send(i32, ptr<u8, private>, i32) -> u32",
-        "extern fn @net_send(i32, ptr<u8, private>) -> u32",
-        "extern fn @clock_now_ms() -> u32",
+        (
+            "extern fn @net_wait(ptr<i32, private>, u32, u32) -> u32",
+            format!(
+                "%a = {}\n%b = const u32 1\n%c = const u32 0\n%r = call_extern @net_wait(%a, %b, %c)",
+                ptr("i32")
+            ),
+        ),
+        (
+            "extern fn @net_wait(ptr<u32, private>, u32, u64) -> u32",
+            format!(
+                "%a = {}\n%b = const u32 1\n%c = const u64 0\n%r = call_extern @net_wait(%a, %b, %c)",
+                ptr("u32")
+            ),
+        ),
+        (
+            "extern fn @net_try_recv(i32, ptr<u8, private>, u32) -> u32",
+            format!(
+                "%a = const i32 0\n%b = {}\n%c = const u32 1\n%r = call_extern @net_try_recv(%a, %b, %c)",
+                ptr("u8")
+            ),
+        ),
+        (
+            "extern fn @net_send(i32, ptr<u8, private>, i32) -> u32",
+            format!(
+                "%a = const i32 0\n%b = {}\n%c = const i32 1\n%r = call_extern @net_send(%a, %b, %c)",
+                ptr("u8")
+            ),
+        ),
+        (
+            "extern fn @net_send(i32, ptr<u8, private>) -> u32",
+            format!(
+                "%a = const i32 0\n%b = {}\n%r = call_extern @net_send(%a, %b)",
+                ptr("u8")
+            ),
+        ),
+        (
+            "extern fn @clock_now_ms() -> u32",
+            "%r = call_extern @clock_now_ms()".to_string(),
+        ),
     ];
-    for decl in cases {
-        let src = format!("onuri.ir 0\n{decl}\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}");
-        let e = lower(&parse(&src).unwrap()).unwrap_err();
+    for (decl, body) in cases {
+        let src = format!(
+            "onuri.ir 0\n{decl}\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}"
+        );
+        let e = lower(&parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()))).unwrap_err();
         assert!(e.contains("has the wrong signature"), "{decl}: {e}");
+        // Declared but never called: removed before lowering, so not checked.
+        let src = format!("onuri.ir 0\n{decl}\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}");
+        lower(&parse(&src).unwrap()).unwrap();
     }
     let mixed = "onuri.ir 0
 extern fn @net_wait(ptr<i32, private>, u32, u64) -> u32
@@ -220,6 +260,13 @@ extern fn @net_recv(i32, ptr<u8, private>, u32) -> u32
 entry
 fn @main() -> unit {
 ^entry:
+    %ready = stack.alloc i32
+    %cap = const u32 1
+    %until = const u64 0
+    %n = call_extern @net_wait(%ready, %cap, %until)
+    %c = const i32 0
+    %buf = stack.alloc u8
+    %m = call_extern @net_recv(%c, %buf, %cap)
     ret
 }";
     let e = lower(&parse(mixed).unwrap()).unwrap_err();

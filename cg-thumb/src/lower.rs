@@ -2505,8 +2505,20 @@ pub fn lower_traced(m: &Module, o: &Options) -> R<(Image, AsmTrace)> {
     lower_with(m, o, true).map(|(img, t)| (img, t.expect("traced")))
 }
 
+/// IR symbols this backend's runtime names besides `entry`, handlers and exports: roots of
+/// `ir::prune` (RFC-0012 §4.9 roots 5 and 6). The vector table names the interrupt handlers
+/// (roots by their attribute) and the runtime routines (`reset`, `fault`, `systick`,
+/// `uart_rx`, `wfi`, the 64-bit helpers; `front::modules::RESERVED_SYMBOLS`), which are
+/// machine code, not IR; the reset handler calls only `entry`. So the list is empty; a routine
+/// that calls or reads an IR item by name must add it here.
+pub const IR_ROOTS: &[&str] = &[];
+
 fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace>)> {
     onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
+    // `ir::prune` (RFC-0012 §4.9): an item no root reaches is not in the image.
+    let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;
+    onuri_interp::ir::prune::require(&pruned, "cg-thumb", IR_ROOTS)?;
+    let m = &pruned;
     // RAM image: runtime state, then globals.
     let mut init = vec![0u8; STATE_SIZE as usize];
     let mut globals = HashMap::new();
