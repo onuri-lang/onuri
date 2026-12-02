@@ -1,0 +1,4 @@
+pub global var G: FixedVec<u32, 4> = FixedVec::new();
+pub fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); } }
+pub fn grab() -> u32 { critical { output2(G.len()); } return 0; }
+fn output2(x: u32) {}

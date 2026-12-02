@@ -427,55 +427,228 @@ fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
     }
 }
 
-/// For each function, the mutable `global var`s it may name, itself or through any function it
-/// calls; every function may also run any destructor (a drop of a value it owns or of a
-/// collection's elements). A call of anything else that is not an extern or a built-in (whose
-/// body is not known here) may name any global: `*`. Stage 1 has no function pointers or
-/// interrupt-time calls within `critical`, so these are all the call edges.
+/// Every statement in `stmts`, nested ones included (not those of `unsafe { … }` value blocks).
+fn each_stmt<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Stmt)) {
+    for s in stmts {
+        f(s);
+        match s {
+            Stmt::If { then, els, .. } => {
+                each_stmt(then, f);
+                each_stmt(els, f);
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => each_stmt(body, f),
+            Stmt::Labeled(_, s) => each_stmt(std::slice::from_ref(s.as_ref()), f),
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => {
+                each_stmt(b, f)
+            }
+            Stmt::Match { arms, .. } => arms.iter().for_each(|(_, b)| each_stmt(b, f)),
+            _ => {}
+        }
+    }
+}
+
+/// The variable a place or view expression reaches into, by syntax alone (`G` for `G[i]`,
+/// `G.as_slice()`, `&mut G[a..b]`, `s.f.as_str().as_bytes()`).
+fn syn_root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Var(n) => Some(n),
+        ExprKind::Index(b, _)
+        | ExprKind::Range(b, ..)
+        | ExprKind::Field(b, _)
+        | ExprKind::Deref(b)
+        | ExprKind::Inout(b)
+        | ExprKind::MutBorrow(b) => syn_root(b),
+        ExprKind::Method(r, m, _)
+            if matches!(
+                m.as_str(),
+                "as_slice" | "as_mut_slice" | "as_str" | "as_bytes" | "to_bytes" | "get"
+            ) =>
+        {
+            syn_root(r)
+        }
+        ExprKind::UnsafeBlock(st, x) if st.is_empty() => syn_root(x),
+        _ => None,
+    }
+}
+
+/// What each function may do to the mutable `global var`s, itself or through any function it
+/// calls: name them at all (`reads`), and change them (`writes`: assign into one, lend it
+/// `&mut`, call a method that changes a collection, which includes dropping its elements).
+/// A function that may drop a value of a resource type (it builds one, binds, takes or returns
+/// a type that may contain one, calls a function whose signature has such a type, or names a
+/// global of such a type) may run its destructor: a call edge, also listed in `drops`. A call
+/// of anything else that is not an extern or a built-in (no body known here) may change any
+/// global: `*`. Stage 1 has no function pointers, and inside `critical` no interrupt handler
+/// runs, so these are all the call edges. A package is lowered whole at link, so all its
+/// functions are known there; and a call into an imported module cannot change the importer's
+/// globals anyway: a mutable global is never `pub` (RFC-0008 S1) and imports form a DAG (U2),
+/// so an imported function can neither name them nor call back into the importer.
+struct Touches {
+    reads: HashMap<String, HashSet<String>>,
+    writes: HashMap<String, HashSet<String>>,
+    drops: HashMap<String, HashSet<String>>,
+}
+
 fn global_touches(
+    items: &[Item],
     fns: &[&FnDecl],
     globals: &HashMap<String, GlobalInfo>,
     sigs: &HashMap<String, Sig>,
-    drops: &[String],
-) -> HashMap<String, HashSet<String>> {
-    let known: HashSet<&str> = fns.iter().map(|f| f.name.as_str()).collect();
-    let mut direct: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
-    for f in fns {
-        let (mut g, mut c) = (HashSet::new(), HashSet::new());
-        each_expr(&f.body, &mut |e| match &e.kind {
-            ExprKind::Var(n) if globals.get(n).is_some_and(|i| i.mutable && !i.atomic) => {
-                g.insert(n.clone());
+) -> Touches {
+    let mentions = |t: &TyExpr, names: &HashSet<String>| {
+        let d = format!("{t:?}");
+        names.iter().any(|n| d.contains(&format!("\"{n}\"")))
+    };
+    // Each type declaration's member types, to find the types that may contain a resource.
+    let mut members: Vec<(&str, Vec<&TyExpr>)> = Vec::new();
+    let mut global_tys: HashMap<&str, &TyExpr> = HashMap::new();
+    for it in items {
+        match it {
+            Item::Resource { name, fields, .. } | Item::Struct { name, fields, .. } => {
+                members.push((name, fields.iter().map(|(_, t)| t).collect()));
             }
-            ExprKind::Call(n, _) => {
-                if known.contains(n.as_str()) {
-                    c.insert(n.clone());
-                } else if !is_builtin_call(n) && !sigs.get(n).is_some_and(|s| s.ext) {
-                    g.insert("*".to_string());
+            Item::Enum { name, variants, .. } => {
+                members.push((name, variants.iter().flat_map(|(_, ts)| ts).collect()));
+            }
+            Item::Global { name, ty, .. } => {
+                global_tys.insert(name, ty);
+            }
+            _ => {}
+        }
+    }
+    let known: HashMap<&str, &FnDecl> = fns.iter().map(|f| (f.name.as_str(), *f)).collect();
+    let sig_mentions = |f: &FnDecl, names: &HashSet<String>| {
+        f.params.iter().any(|p| mentions(&p.ty, names)) || mentions(&f.ret, names)
+    };
+    let mut drops: HashMap<String, HashSet<String>> = HashMap::new();
+    for it in items {
+        let Item::Resource {
+            name,
+            drop: Some(d),
+            ..
+        } = it
+        else {
+            continue;
+        };
+        if !known.contains_key(d.as_str()) {
+            continue;
+        }
+        // The types whose values may hold a `name`.
+        let mut names: HashSet<String> = HashSet::from([name.clone()]);
+        loop {
+            let more: Vec<String> = members
+                .iter()
+                .filter(|(n, ts)| !names.contains(*n) && ts.iter().any(|t| mentions(t, &names)))
+                .map(|(n, _)| n.to_string())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            names.extend(more);
+        }
+        for f in fns {
+            let mut may = sig_mentions(f, &names);
+            each_expr(&f.body, &mut |e| match &e.kind {
+                ExprKind::StructLit(n, _) | ExprKind::Variant(Some(n), ..) => {
+                    may |= names.contains(n)
+                }
+                ExprKind::Static(t, ..) => may |= mentions(t, &names),
+                ExprKind::Call(c, _) => {
+                    may |= known
+                        .get(c.as_str())
+                        .is_some_and(|g| sig_mentions(g, &names))
+                }
+                ExprKind::Var(v) => {
+                    may |= global_tys
+                        .get(v.as_str())
+                        .is_some_and(|t| mentions(t, &names))
+                }
+                _ => {}
+            });
+            each_stmt(&f.body, &mut |s| {
+                if let Stmt::Let { ty: Some(t), .. } = s {
+                    may |= mentions(t, &names);
+                }
+            });
+            if may {
+                drops.entry(f.name.clone()).or_default().insert(d.clone());
+            }
+        }
+    }
+    let is_global = |n: &str| globals.get(n).is_some_and(|i| i.mutable && !i.atomic);
+    let write = |x: &Expr, w: &mut HashSet<String>| {
+        if let Some(g) = syn_root(x).filter(|g| is_global(g)) {
+            w.insert(g.to_string());
+        }
+    };
+    let targets = |st: &[Stmt], w: &mut HashSet<String>| {
+        each_stmt(st, &mut |s| match s {
+            Stmt::Assign { target, .. } | Stmt::OpAssign { target, .. } => write(target, w),
+            Stmt::For { iter, .. } => {
+                if let ExprKind::MutBorrow(x) = &iter.kind {
+                    write(x, w);
                 }
             }
             _ => {}
         });
-        c.extend(drops.iter().filter(|d| known.contains(d.as_str())).cloned());
-        direct.insert(f.name.clone(), g);
+    };
+    let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut writes: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
+    for f in fns {
+        let (mut r, mut w, mut c) = (HashSet::new(), HashSet::new(), HashSet::new());
+        each_expr(&f.body, &mut |e| match &e.kind {
+            ExprKind::Var(n) if is_global(n) => {
+                r.insert(n.clone());
+            }
+            ExprKind::MutBorrow(x) | ExprKind::Inout(x) => write(x, &mut w),
+            ExprKind::Method(x, m, _)
+                if colls::MUTATING.contains(&m.as_str()) || m == "as_mut_slice" =>
+            {
+                write(x, &mut w)
+            }
+            ExprKind::UnsafeBlock(st, _) => targets(st, &mut w),
+            ExprKind::Call(n, _) => {
+                if known.contains_key(n.as_str()) {
+                    c.insert(n.clone());
+                } else if !is_builtin_call(n) && !sigs.get(n).is_some_and(|s| s.ext) {
+                    w.insert("*".to_string());
+                }
+            }
+            _ => {}
+        });
+        targets(&f.body, &mut w);
+        c.extend(drops.get(&f.name).into_iter().flatten().cloned());
+        reads.insert(f.name.clone(), r);
+        writes.insert(f.name.clone(), w);
         calls.insert(f.name.clone(), c);
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for f in fns {
-            let add: Vec<String> = calls[&f.name]
-                .iter()
-                .flat_map(|c| direct[c].iter().cloned())
-                .filter(|g| !direct[&f.name].contains(g))
-                .collect();
-            if !add.is_empty() {
-                changed = true;
-                direct.get_mut(&f.name).unwrap().extend(add);
+    for map in [&mut reads, &mut writes] {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for f in fns {
+                let add: Vec<String> = calls[&f.name]
+                    .iter()
+                    .flat_map(|c| map[c].iter().cloned())
+                    .filter(|g| !map[&f.name].contains(g))
+                    .collect();
+                if !add.is_empty() {
+                    changed = true;
+                    map.get_mut(&f.name).unwrap().extend(add);
+                }
             }
         }
     }
-    direct
+    // What a function changes it also names.
+    for (f, w) in &writes {
+        reads.get_mut(f).unwrap().extend(w.iter().cloned());
+    }
+    Touches {
+        reads,
+        writes,
+        drops,
+    }
 }
 
 /// Whether a resource type holds a view (directly).
@@ -953,11 +1126,14 @@ struct GlobalInfo {
 struct Fx<'a> {
     sigs: &'a HashMap<String, Sig>,
     globals: &'a HashMap<String, GlobalInfo>,
-    /// The `global var`s each function may name, itself or through the functions it calls
-    /// (destructors included); `*` for any (see `global_touches`).
-    touches: &'a HashMap<String, HashSet<String>>,
-    /// The `global var`s some destructor may name: any drop may touch them.
-    drop_touch: &'a HashSet<String>,
+    /// The `global var`s each function may name or change, itself or through the functions and
+    /// destructors it runs (see `global_touches`).
+    touches: &'a Touches,
+    /// The `global var`s a destructor this function may run directly may change: a drop in its
+    /// body may change them.
+    drop_writes: HashSet<String>,
+    /// The parameters (name -> by reference) that no binding of the body shadows.
+    params: HashMap<String, bool>,
     blocks: Vec<ir::Block>,
     label: String,
     insts: Vec<Inst>,
@@ -1803,6 +1979,12 @@ impl Fx<'_> {
                                         | ExprKind::Method(..)
                                 )
                             {
+                                // A literal or call result holding views lends what they borrow
+                                // for the call, like a holder passed by name.
+                                if self.cand == Candidate::A && holds_ref(t) {
+                                    let bs = self.borrows(inner, name, a.line)?;
+                                    places.extend(bs.into_iter().map(|(r, m)| (r.to_string(), m)));
+                                }
                                 let tmp = self.slot(t.clone(), a.line);
                                 let before = self.moved.clone();
                                 self.move_into(&tmp, inner, t)?;
@@ -1979,18 +2161,19 @@ impl Fx<'_> {
                 // A `global var` lent to a callee that may itself reach that global (directly or
                 // through its calls and destructors) could change under the loan: a view of a
                 // `FixedVec` would keep its old length after a `clear` (ADR-0007 principle 2).
+                // A shared loan conflicts with a change only; a `&mut` one with any use.
                 if !ext {
-                    for (r, _) in &places {
+                    for (r, io) in &places {
                         let mut roots = vec![r.clone()];
                         roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
-                        if let Some(g) = roots
-                            .iter()
-                            .find(|g| self.mut_global(g) && self.call_touches(name, g))
-                        {
+                        let m = *io || self.ref_mut.get(r).copied().unwrap_or(false);
+                        if let Some(g) = roots.iter().find(|g| {
+                            self.mut_global(g) && self.call_touches(name, g) > u8::from(!m)
+                        }) {
                             return Err(err(
                                 line,
                                 format!(
-                                    "`{g}` is a `global var` lent to `{name}`{}, which may itself change `{g}` (directly, through a call or a destructor) while the loan is in use; copy what it needs out first, or pass an index and let it use `{g}` directly",
+                                    "`{g}` is a `global var` lent to `{name}`{}, which may itself change `{g}` (or read it, under a `&mut` loan) directly, through a call or a destructor while the loan is in use; copy what it needs out first, or pass an index and let it use `{g}` directly",
                                     if g == r { String::new() } else { format!(" (through `{r}`)") }
                                 ),
                             )
@@ -3191,6 +3374,25 @@ impl Fx<'_> {
             }
         }
         for (i, s) in stmts.iter().enumerate() {
+            match s {
+                Stmt::Let { init: e, .. }
+                | Stmt::Expr(e)
+                | Stmt::Return(Some(e), _)
+                | Stmt::If { cond: e, .. }
+                | Stmt::While { cond: e, .. }
+                | Stmt::Match { scrut: e, .. } => self.expr_loans(e)?,
+                Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+                    self.expr_loans(target)?;
+                    self.expr_loans(value)?;
+                }
+                Stmt::For { iter, end, .. } => {
+                    self.expr_loans(iter)?;
+                    if let Some((e, _)) = end {
+                        self.expr_loans(e)?;
+                    }
+                }
+                _ => {}
+            }
             let Stmt::Let {
                 mutable,
                 name,
@@ -3720,24 +3922,139 @@ impl Fx<'_> {
         }
     }
 
+    /// Loans of a `global var` inside one expression: a view of it formed as an index base, a
+    /// range base or a method receiver is held while the index, the bounds or the arguments
+    /// are evaluated, so none of those may change it (or, for a `&mut` view, use it). A view
+    /// lent to a call is checked at the call; one bound with `let` by `check_borrows`.
+    fn expr_loans(&self, e: &Expr) -> R<()> {
+        let held = |base: &Expr, later: &[&Expr]| -> R<()> {
+            let Some(g) = syn_root(base).filter(|g| self.mut_global(g)) else {
+                return Ok(());
+            };
+            let mut_view = {
+                let mut m = false;
+                each_expr(std::slice::from_ref(&Stmt::Expr(base.clone())), &mut |x| {
+                    m |= matches!(&x.kind, ExprKind::MutBorrow(_))
+                        || matches!(&x.kind, ExprKind::Method(_, k, _) if k == "as_mut_slice");
+                });
+                m
+            };
+            if let Some(x) = later
+                .iter()
+                .find(|x| self.acc_expr(x, g) > u8::from(!mut_view))
+            {
+                return Err(err(
+                    x.line,
+                    format!(
+                        "`{g}` is a `global var` viewed here, and a later part of the same expression may change it{} while the view is in use (it would keep the old length); bind that part with `let` first",
+                        if mut_view { " or use it" } else { "" }
+                    ),
+                )
+                .with("rule", "global_loan_across_call"));
+            }
+            Ok(())
+        };
+        match &e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => Ok(()),
+            // A plain place (`G[i]`) has its index evaluated before its address is taken.
+            ExprKind::Index(b, i) => {
+                if !plain_path(b) {
+                    held(b, &[i])?;
+                }
+                self.expr_loans(b)?;
+                self.expr_loans(i)
+            }
+            ExprKind::Range(b, lo, hi) => {
+                held(b, &[lo, hi])?;
+                self.expr_loans(b)?;
+                self.expr_loans(lo)?;
+                self.expr_loans(hi)
+            }
+            ExprKind::Method(r, _, xs) => {
+                held(r, &xs.iter().collect::<Vec<_>>())?;
+                self.expr_loans(r)?;
+                xs.iter().try_for_each(|x| self.expr_loans(x))
+            }
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::Inout(x)
+            | ExprKind::MutBorrow(x)
+            | ExprKind::Deref(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::Await(x) => self.expr_loans(x),
+            ExprKind::Bin(_, a, b) | ExprKind::Span(a, b) => {
+                self.expr_loans(a)?;
+                self.expr_loans(b)
+            }
+            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
+                xs.iter().try_for_each(|x| self.expr_loans(x))
+            }
+            ExprKind::StructLit(_, fs) => fs.iter().try_for_each(|(_, x)| self.expr_loans(x)),
+            // Its statements are checked as a block of their own.
+            ExprKind::UnsafeBlock(_, x) => self.expr_loans(x),
+        }
+    }
+
+    /// `place = value` copies a shared view the caller provided (a view field of a parameter
+    /// that no binding shadows) into a holder this frame owns (a local or by-value holder, not
+    /// reached through a reference): what the view borrows outlives this frame, so it outlives
+    /// the holder. A `&mut` view would be copied into a second `&mut` alias, so it is not.
+    fn view_of_caller(&self, place: &Expr, value: &Expr, t: &Ty) -> bool {
+        fn root(e: &Expr) -> Option<(&str, bool)> {
+            match &e.kind {
+                ExprKind::Var(n) => Some((n, false)),
+                ExprKind::Field(b, _) => root(b),
+                ExprKind::Deref(b) => root(b).map(|(n, _)| (n, true)),
+                _ => None,
+            }
+        }
+        let shared = view_field(t).is_some_and(|(m, ..)| !m);
+        let Some((v, _)) = root(value).filter(|_| matches!(value.kind, ExprKind::Field(..))) else {
+            return false;
+        };
+        let Some((p, deref)) = root(place) else {
+            return false;
+        };
+        let owned = !deref
+            && !self.ref_params.contains(p)
+            && !self.params.get(p).copied().unwrap_or(false)
+            && matches!(self.lookup(p), Some(Binding::Res { owner: Some(_), .. }));
+        shared && owned && self.params.contains_key(v)
+    }
+
     /// `n` names a mutable, non-atomic `global var` here (no local of that name).
     fn mut_global(&self, n: &str) -> bool {
         self.lookup(n).is_none() && self.globals.get(n).is_some_and(|g| g.mutable && !g.atomic)
     }
 
-    /// A call of `f` may name the `global var` `g` (see `global_touches`).
-    fn call_touches(&self, f: &str, g: &str) -> bool {
+    /// What a call of `f` may do to the `global var` `g` (see `global_touches`): 0 nothing,
+    /// 1 read it, 2 change it.
+    fn call_touches(&self, f: &str, g: &str) -> u8 {
         if is_builtin_call(f) || self.sigs.get(f).is_some_and(|s| s.ext) {
-            return false;
+            return 0;
         }
-        self.touches
-            .get(f)
-            .is_none_or(|t| t.contains(g) || t.contains("*"))
+        let has = |m: &HashMap<String, HashSet<String>>| {
+            m.get(f).is_none_or(|t| t.contains(g) || t.contains("*"))
+        };
+        if has(&self.touches.writes) {
+            2
+        } else {
+            u8::from(has(&self.touches.reads))
+        }
     }
 
-    /// Some destructor may name the `global var` `g`.
+    /// A drop in this function may run a destructor that changes the `global var` `g`.
     fn drops_touch(&self, g: &str) -> bool {
-        self.drop_touch.contains(g) || self.drop_touch.contains("*")
+        self.drop_writes.contains(g) || self.drop_writes.contains("*")
     }
 
     /// Whether `n` holds a resource (bound already, or found by `check_borrows`).
@@ -3760,15 +4077,21 @@ impl Fx<'_> {
         // back a value then dropped) whose destructor names it, another task at an `await`.
         let runs = match &e.kind {
             ExprKind::Call(f, _) => self.call_touches(f, name),
-            ExprKind::Await(_) => true,
+            ExprKind::Await(_) => 2,
             ExprKind::Method(_, m, _) => {
-                colls::MUTATING.contains(&m.as_str()) && self.drops_touch(name)
+                2 * u8::from(colls::MUTATING.contains(&m.as_str()) && self.drops_touch(name))
             }
-            _ => false,
+            _ => 0,
         };
-        if runs && self.mut_global(name) {
+        if runs == 2 && self.mut_global(name) {
             return 2;
         }
+        let runs = u8::from(runs > 0 && self.mut_global(name));
+        runs.max(self.acc_expr_parts(e, name))
+    }
+
+    /// `acc_expr` by the form of `e` and its parts.
+    fn acc_expr_parts(&self, e: &Expr, name: &str) -> u8 {
         let sub = |x: &Expr| self.acc_expr(x, name);
         let all = |xs: &[Expr]| xs.iter().map(|x| self.acc_expr(x, name)).max().unwrap_or(0);
         match &e.kind {
@@ -6339,7 +6662,10 @@ impl Fx<'_> {
                 // (a by-value or `&` parameter, a local, another holder) could outlive what it
                 // borrows, e.g. through a `&mut` parameter into the caller's frame (ADR-0007
                 // principle 2).
-                if view_field(&t).is_some() && !same_holder(place, value) {
+                if view_field(&t).is_some()
+                    && !same_holder(place, value)
+                    && !self.view_of_caller(place, value, &t)
+                {
                     return Err(err(
                         *line,
                         "v0 assigns a stored view only from another view field of the same holder (`r.a = r.b`): a view from elsewhere (a parameter, a local, another holder) may not outlive what it borrows; build a new holder with `let` instead",
@@ -7621,26 +7947,49 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         })
         .collect();
     fns.sort_by_key(|f| f.tasks.is_none());
-    let drops: Vec<String> = items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Resource { drop, .. } => drop.clone(),
-            _ => None,
-        })
-        .collect();
-    let touches = global_touches(&fns, &globals, &sigs, &drops);
-    let drop_touch: HashSet<String> = drops
-        .iter()
-        .flat_map(|d| touches.get(d).into_iter().flatten().cloned())
-        .collect();
+    let touches = global_touches(items, &fns, &globals, &sigs);
     for f in fns {
         IN_RC.with(|c| c.set(rc_fns.contains(&f.name)));
         let sig = &sigs[&f.name];
+        let drop_writes: HashSet<String> = touches
+            .drops
+            .get(&f.name)
+            .into_iter()
+            .flatten()
+            .flat_map(|d| touches.writes[d].iter().cloned())
+            .collect();
+        let mut bound = HashSet::new();
+        each_stmt(&f.body, &mut |s| match s {
+            Stmt::Let { name, .. } | Stmt::For { var: name, .. } => {
+                bound.insert(name.clone());
+            }
+            Stmt::Match { arms, .. } => {
+                fn pat_names(p: &Pat, out: &mut HashSet<String>) {
+                    match p {
+                        Pat::Bind(n) => {
+                            out.insert(n.clone());
+                        }
+                        Pat::Variant(_, _, ps) => ps.iter().for_each(|p| pat_names(p, out)),
+                        Pat::Wild | Pat::Unit => {}
+                    }
+                }
+                arms.iter().for_each(|(p, _)| pat_names(p, &mut bound));
+            }
+            _ => {}
+        });
+        let params: HashMap<String, bool> = f
+            .params
+            .iter()
+            .zip(&sig.params)
+            .filter(|(p, _)| !bound.contains(&p.name))
+            .map(|(p, ps)| (p.name.clone(), ps.by_ref))
+            .collect();
         let mut fx = Fx {
             sigs: &sigs,
             globals: &globals,
             touches: &touches,
-            drop_touch: &drop_touch,
+            drop_writes,
+            params,
             blocks: Vec::new(),
             label: "entry".into(),
             insts: Vec::new(),
