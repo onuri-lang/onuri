@@ -1,0 +1,192 @@
+//! A sparse 64-bit address space of 4 KiB pages with Linux `PROT_*`
+//! permissions. Page contents are allocated on first write, so large
+//! reservations (the stack, big `mmap`s) cost one table entry per page.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+pub const PAGE: u64 = 4096;
+pub const PROT_READ: u8 = 1;
+pub const PROT_WRITE: u8 = 2;
+pub const PROT_EXEC: u8 = 4;
+
+/// Mapped pages are capped (4 GiB of address space) so that a runaway
+/// `mmap` or `brk` loop fails with ENOMEM instead of exhausting the host.
+pub const MAX_PAGES: u64 = 1 << 20;
+
+/// The page number is already a good hash.
+#[derive(Default)]
+pub struct PageHasher(u64);
+
+impl Hasher for PageHasher {
+    fn finish(&self) -> u64 {
+        self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) | u64::from(b);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+struct Page {
+    prot: u8,
+    data: Option<Box<[u8; PAGE as usize]>>,
+}
+
+#[derive(Default)]
+pub struct Memory {
+    pages: HashMap<u64, Page, BuildHasherDefault<PageHasher>>,
+}
+
+/// Rounds `x` up to a page boundary (`None` on overflow).
+pub fn page_up(x: u64) -> Option<u64> {
+    x.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+}
+
+pub fn page_down(x: u64) -> u64 {
+    x & !(PAGE - 1)
+}
+
+/// The page numbers of `[start, start + len)`, both page-aligned.
+fn page_range(start: u64, len: u64) -> std::ops::Range<u64> {
+    start / PAGE..(start + len) / PAGE
+}
+
+impl Memory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mapped_pages(&self) -> u64 {
+        self.pages.len() as u64
+    }
+
+    /// The protection of the page holding `addr`, if it is mapped.
+    pub fn prot(&self, addr: u64) -> Option<u8> {
+        self.pages.get(&(addr / PAGE)).map(|p| p.prot)
+    }
+
+    /// True if no page of the aligned range is mapped.
+    pub fn is_free(&self, start: u64, len: u64) -> bool {
+        page_range(start, len).all(|p| !self.pages.contains_key(&p))
+    }
+
+    /// Maps the aligned range as fresh zero pages, replacing what was there.
+    /// False (and nothing changes) if it would pass [`MAX_PAGES`].
+    pub fn map(&mut self, start: u64, len: u64, prot: u8) -> bool {
+        let range = page_range(start, len);
+        let new = range
+            .clone()
+            .filter(|p| !self.pages.contains_key(p))
+            .count() as u64;
+        if self.mapped_pages() + new > MAX_PAGES {
+            return false;
+        }
+        for p in range {
+            self.pages.insert(p, Page { prot, data: None });
+        }
+        true
+    }
+
+    /// Like [`Memory::map`] but keeps existing pages and their contents,
+    /// adding `prot` to their permissions (two ELF segments may share a page).
+    pub fn map_merge(&mut self, start: u64, len: u64, prot: u8) -> bool {
+        let range = page_range(start, len);
+        let new = range
+            .clone()
+            .filter(|p| !self.pages.contains_key(p))
+            .count() as u64;
+        if self.mapped_pages() + new > MAX_PAGES {
+            return false;
+        }
+        for p in range {
+            self.pages
+                .entry(p)
+                .or_insert(Page {
+                    prot: 0,
+                    data: None,
+                })
+                .prot |= prot;
+        }
+        true
+    }
+
+    pub fn unmap(&mut self, start: u64, len: u64) {
+        for p in page_range(start, len) {
+            self.pages.remove(&p);
+        }
+    }
+
+    /// Changes the protection of the aligned range; false if any page in it
+    /// is unmapped (then nothing changes), as `mprotect` gives ENOMEM.
+    pub fn protect(&mut self, start: u64, len: u64, prot: u8) -> bool {
+        let range = page_range(start, len);
+        if range.clone().any(|p| !self.pages.contains_key(&p)) {
+            return false;
+        }
+        for p in range {
+            if let Some(page) = self.pages.get_mut(&p) {
+                page.prot = prot;
+            }
+        }
+        true
+    }
+
+    /// Reads `buf.len()` bytes at `addr` from pages that grant `need`.
+    /// On failure returns the first address that is unmapped or lacks the
+    /// permission (`buf` may then be partly filled).
+    pub fn read(&self, addr: u64, buf: &mut [u8], need: u8) -> Result<(), u64> {
+        let mut done = 0;
+        while done < buf.len() {
+            let a = addr.wrapping_add(done as u64);
+            let off = (a % PAGE) as usize;
+            let n = (PAGE as usize - off).min(buf.len() - done);
+            match self.pages.get(&(a / PAGE)) {
+                Some(p) if p.prot & need == need => match &p.data {
+                    Some(d) => buf[done..done + n].copy_from_slice(&d[off..off + n]),
+                    None => buf[done..done + n].fill(0),
+                },
+                _ => return Err(a),
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Writes `buf` at `addr`. With `force` the page permissions are ignored
+    /// (the loader filling a read-only segment); unmapped pages still fail.
+    /// On failure returns the first bad address; earlier pages are written.
+    pub fn write(&mut self, addr: u64, buf: &[u8], force: bool) -> Result<(), u64> {
+        // Check first so that a failing access is not partly done (enough
+        // for accesses of up to a page; longer syscall buffers may be).
+        let last = addr.wrapping_add(buf.len() as u64).wrapping_sub(1);
+        for a in [addr, last] {
+            if buf.is_empty() {
+                break;
+            }
+            match self.pages.get(&(a / PAGE)) {
+                Some(p) if force || p.prot & PROT_WRITE != 0 => {}
+                _ => return Err(page_down(a).max(addr)),
+            }
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let a = addr.wrapping_add(done as u64);
+            let off = (a % PAGE) as usize;
+            let n = (PAGE as usize - off).min(buf.len() - done);
+            match self.pages.get_mut(&(a / PAGE)) {
+                Some(p) if force || p.prot & PROT_WRITE != 0 => {
+                    let d = p.data.get_or_insert_with(|| Box::new([0; PAGE as usize]));
+                    d[off..off + n].copy_from_slice(&buf[done..done + n]);
+                }
+                _ => return Err(a),
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
