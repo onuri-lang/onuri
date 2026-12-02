@@ -2167,7 +2167,9 @@ impl<'m> Cg<'m> {
             }
             Op::Store(p, v) | Op::AtomicStore(p, v) => {
                 let t = fr.ty(v)?.clone();
-                if pointee(fr.ty(p)?)? != &t {
+                // Address spaces aside: CPU memory is flat (a `global` pointer into a `private`
+                // pointer field, as for a view of a `global var` stored in a holder).
+                if !onuri_interp::check::same_but_space(pointee(fr.ty(p)?)?, &t) {
                     return Err("store: value type does not match the pointer".into());
                 }
                 self.ld(RCX, fr.at(p)?)?;
