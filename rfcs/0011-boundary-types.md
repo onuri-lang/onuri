@@ -1,6 +1,6 @@
 # RFC-0011: Cross-target boundary types
 
-- **Status:** Decided (ADR-0011, 2026-12-02)
+- **Status:** Draft. ADR-0011 is proposed but blocked: soundness pass 3 found blocking holes (section 10.5)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** Android (core, veto); embedded, server, AI/GPU (core, veto on their own hard constraints); Web (advisory); security (CONSTITUTION 6.6)
 - **Depends on:** RFC-0001 (candidate A, ADR-0003), RFC-0003 (a2), RFC-0004 (`Option`/`Result`), RFC-0005 (P1, K1, must-use), RFC-0006 §4.9, RFC-0007, RFC-0008 §9.1, RFC-0010 §3.5 item 1
@@ -651,7 +651,29 @@ The largest changes:
 - foreign results are normalized and checked on both bindings (N2b, N7);
 - re-entrancy into borrowed globals is rejected (N9).
 
-**Pass 3.** (Recorded below after it runs.)
+**Pass 3.** A third fresh soundness reviewer read the text at `2c567ce`. **Verdict: 7 holes found, 6 of them blocking** (memory-unsafe or silently wrong). They are not fixed yet; the next fix would be attempt 3 of 3.
+
+| # | Hole | Smallest fix proposed |
+|---|---|---|
+| H1 | `MethodId<Sig>` and `FieldId<T>` are typed by signature but not by class or by static-ness. A call or field write on an object of the wrong class reads or writes out of bounds on ART, in safe code. `throw_new` accepts a class that is not `Throwable`. `RegisterNatives` does not check static against instance. | Class-typed ids: `MethodId<C, Sig>`, `StaticMethodId<C, Sig>`, `FieldId<C, T>` with receiver `&C`. `throw_new` takes a `Throwable` class. The generated `JNI_OnLoad` checks static-ness before registering. |
+| H2 | An `extern type` has no binding, so a `jobject` can be passed where an `ANativeWindow` is expected (`Window::acquire`). There is also no rule for which JNI descriptor a user's extern type gets. | Each extern type declares its binding (`#[jni_class("…")]`, C, JS) and appears only in positions of that binding. The JNI descriptor comes from the class name. |
+| H3 | JNI object results that may be null are typed `&T`: method and field results and `get_object_array_element`. `IsInstanceOf(null)` is true, so `cast_string` passes a null on. | Every JNI object result is `Option<&T>`, or `std` checks it and returns `Err`. |
+| H4 | Unsigned integers have no Java type. If `u32` maps to `I`, Java's `-1` arrives as 4294967295 (silently wrong). | JNI signatures allow only `i8`, `i16`, `u16` (as `char`), `i32`, `i64`, `f32`, `f64` and `bool`. |
+| H5 | Two concurrent-entry cases are missing. `#[jni_on_load]` can run at the same time as UI code. A single non-UI export that alone touches a global races with itself. | A concurrent entry is concurrent with itself, and `jni_on_load` is a concurrent entry. |
+| H6 | NativeActivity may load the library without running `JNI_OnLoad`, so the `Vm` cell can be empty. | The `onCreate` glue also stores `activity->vm` if the cell is empty, and `jni::vm()` traps `jni_no_vm` when it is still empty. |
+| H7 (minor) | The E3 bound leaves out frames that re-enter through foreign code. "Exports are not in the address-taken set" contradicts taking an export's address. | State it in the text. |
+
+The reviewer also listed wording issues:
+- `Js` must have no public constructor.
+- "O(1)" and "O(slots)" both describe the table reset.
+- The §4.4 example passes `&JObject` where a typed array is now expected.
+- N8 traps whenever a `?` propagates `Err(Exception)` out of `with_local_frame_on`; that should be stated.
+- On the Web, non-UI address-taken functions count as concurrent entries, which conflicts with N11.
+- The example uses `size: u32` for `size_t`.
+- What a JS import does with a `&S` or raw-pointer parameter is undefined.
+- N9 is reachable only in `unsafe` on hosted targets, and it does not mention implicit drops.
+
+What held: handle escape through function pointers, globals, UI slots, tasks, frame contexts and payloads; capability coercion and `ui_thread`; pending exceptions on every exit; Web nested entries, the dead flag and the result checks; attach counting and `Option` fields.
 
 ## 11. References
 
