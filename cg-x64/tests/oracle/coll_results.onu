@@ -1,0 +1,19 @@
+// cases: 0 | 3 | 9
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007: the `Result`s of fixed-collection methods matched with bindings: `Result<(), ()>` of
+// `FixedString::push_str` (a unit payload bound by name) and `Result<(), T>` of `FixedVec::push`
+// (the element given back). No heap, so it also runs on Thumb.
+#[entry]
+fn main() {
+    let n = input(0);
+    var s: FixedString<4> = FixedString::new();
+    for i in 0..n {
+        match s.push_str("ab") { Ok(u) => { output(1); } Err(x) => { output(2); } }
+    }
+    output(s.byte_len());
+    var f: FixedVec<u32, 2> = FixedVec::new();
+    for i in 0..n { match f.push(i + 10) { Ok(_) => { } Err(x) => { output(x); } } }
+    output(f.len());
+}

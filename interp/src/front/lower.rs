@@ -1081,6 +1081,8 @@ impl Fx<'_> {
                 ));
             }
             ExprKind::Var(n) => match self.lookup(n) {
+                // A `()` binding (a unit payload, `Err(x)` of `Result<(), ()>`) has no value.
+                Some(Binding::Value(_, Ty::Unit)) => (None, Ty::Unit),
                 Some(Binding::Value(v, t)) => (Some(v), t),
                 Some(Binding::Slot(_, Ty::Array(..), _)) => {
                     return Err(err(line, format!("`{n}` is an array; use `{n}[i]`")));
@@ -1605,6 +1607,19 @@ impl Fx<'_> {
                                 for o in self.moved.difference(&before) {
                                     places.push((self.owner_names[o].clone(), true));
                                 }
+                                continue;
+                            }
+                            // A plain-data element (`f(ps[0])`, `f(ps[i].p)`) is passed as a copy
+                            // taken now, like `let q = ps[0]`: no pointer into collection storage
+                            // outlives this argument (RFC-0007 section 11).
+                            if copy
+                                && !inout
+                                && matches!(inner.kind, ExprKind::Index(..) | ExprKind::Field(..))
+                                && !plain_path(inner)
+                            {
+                                let tmp = self.slot(t.clone(), a.line);
+                                self.move_into(&tmp, inner, t)?;
+                                vals.push(tmp);
                                 continue;
                             }
                             if let ExprKind::Field(..) = &inner.kind {
@@ -3764,10 +3779,22 @@ impl Fx<'_> {
         Ok(r)
     }
 
-    /// An expression whose evaluation changes nothing and calls nothing: literals, names, fields,
-    /// element reads, arithmetic, comparisons, casts and `len()`-like reads.
+    /// An expression whose evaluation changes nothing and calls no user code: literals, names,
+    /// `&x`, `*x`, fields, element reads, arithmetic, comparisons, casts, `len()`/`capacity()`/
+    /// `byte_len()`, struct literals and enum variants of such parts, and the constructors of an
+    /// empty collection (`Vec::new()`, `FixedVec::new()`, `Map::new_unseeded()`, …), which write
+    /// only the new value (RFC-0007 section 11).
     fn pure(&self, e: &Expr) -> bool {
         match &e.kind {
+            ExprKind::StructLit(_, fs) => fs.iter().all(|(_, x)| self.pure(x)),
+            ExprKind::Variant(Some(g), f, args) if STD_TYPES.contains(&g.as_str()) => {
+                match args.as_slice() {
+                    [] => matches!(f.as_str(), "new" | "new_unseeded"),
+                    [h] => f == "new_in" && matches!(&h.kind, ExprKind::Var(n) if n == "Heap"),
+                    _ => false,
+                }
+            }
+            ExprKind::Variant(_, _, args) => args.iter().all(|x| self.pure(x)),
             ExprKind::Int(..)
             | ExprKind::Float(..)
             | ExprKind::Bool(_)
@@ -4244,8 +4271,11 @@ impl Fx<'_> {
                 (None, _) if !is_copy(t) => self.own(n, &pp, t, false),
                 (None, Ty::Struct(..) | Ty::Array(..)) => {
                     let s = self.slot(t.clone(), line);
-                    let c = self.konst(u32t(), crate::interp::slots(t) as i128, line);
-                    self.emit_void(Op::CopyBytes(s.clone(), pp, c), line);
+                    // A zero-sized payload (`AllocError`) has nothing to copy.
+                    if crate::interp::slots(t) > 0 {
+                        let c = self.konst(u32t(), crate::interp::slots(t) as i128, line);
+                        self.emit_void(Op::CopyBytes(s.clone(), pp, c), line);
+                    }
                     if matches!(t, Ty::Array(..)) {
                         Binding::Slot(s, t.clone(), false)
                     } else if must_use(t) {
@@ -4259,11 +4289,16 @@ impl Fx<'_> {
                         }
                     }
                 }
+                // A `()` payload is nothing to load (no backend stores a unit value).
+                (None, Ty::Unit) => Binding::Value("%unit".into(), Ty::Unit),
                 (None, _) => Binding::Value(self.emit(Op::Load(pp), line), t.clone()),
             };
-            // RFC-0005 S4: a must-use payload taken out of the value must be used in turn.
+            // RFC-0005 S4: a must-use payload taken out of the value must be used in turn. An
+            // `AllocError` bound by `Err(e)` is the error being handled by this arm, not a new
+            // obligation (RFC-0007 4.3: it is must-use so it is never dropped unmatched).
             if let Binding::Res { owner: Some(o), .. } = &b
                 && must_use(t)
+                && !matches!(t, Ty::Struct(n, _) if n == "AllocError")
             {
                 self.must.insert(o.clone(), (format!("`{n}`"), line));
             }
@@ -6353,7 +6388,7 @@ fn storage_order(line: usize, what: &str) -> Diag {
     err(
         line,
         format!(
-            "this place lies in collection storage, so its {what} must be a simple expression (names, literals, arithmetic, `len()`); bind it with `let` first (RFC-0007 section 11)"
+            "this place lies in collection storage, so its {what} must be a simple expression (names, literals, arithmetic, element reads, `len()`, literals and variants of simple parts, `X::new()`); bind it with `let` first (RFC-0007 section 11)"
         ),
     )
 }

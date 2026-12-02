@@ -1426,7 +1426,6 @@ var fs: Vec<FixedString<8>> = Vec::new(); fs.push(FixedString::new());";
         ("let r = &v[0]; return *r;", "cannot borrow into"),
         ("let r = &mut v[0]; *r = 3; return 0;", "cannot borrow into"),
         ("wr(&mut v[0]); return 0;", "cannot borrow into"),
-        ("return rp(&ps[0]);", "by its name or field"),
         ("let r = &ps[0].x; return *r;", "cannot borrow into"),
         ("return n(&ws[0].a);", "cannot borrow into"),
         ("let r = &vv[0]; return r.len();", "cannot borrow into"),
@@ -1514,6 +1513,85 @@ fn take(s: S) -> u32 { return 0; }
 #[entry] fn main() -> u32 { var s = S { v: Vec::new() }; s.v.push(1); return s.v[take(s)]; }");
     assert!(
         d.msg.contains("moved") || d.msg.contains("the index changes `s`"),
+        "{}",
+        d.to_json()
+    );
+}
+
+/// Review fix (ADR-0007, silently wrong): `clear`/`truncate` read the length once and dropped in
+/// place, so a destructor that reached the same `global` FixedVec dropped an element twice or
+/// leaked one. They now drop from the back like repeated `pop`: each element exactly once, and
+/// elements a destructor pushes are dropped by the same call.
+#[test]
+fn clear_and_truncate_survive_reentrant_destructors() {
+    const PRE: &str = "global var log: [u32; 16] = [0u32; 16];
+global var n: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) {
+    critical { if n < 16 { log[n] = c.id; } n = n + 1; }
+    if c.id == 1 { critical { G.clear(); } }
+    if c.id == 3 { critical { let p = G.pop(); let _ = p; } }
+    if c.id == 5 { critical { match G.push(Conn { id: 9 }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+}
+fn fill(k: u32) { critical { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } } }
+fn logged() -> u32 { var r = 0u32; var i = 0u32; critical { while i < n { r = r * 10 + log[i]; i = i + 1; } } return r; }
+";
+    for (body, want) in [
+        // The reviewed case (s1): the destructor of 1 clears G while G is being cleared.
+        (
+            "fill(2); var l = 0u32; critical { G.clear(); l = G.len(); } return logged() * 10 + l;",
+            210,
+        ),
+        // truncate(1): 4, then 3, whose destructor pops and drops 2; 1 stays.
+        (
+            "fill(4); var l = 0u32; var f = 0u32; critical { G.truncate(1); l = G.len(); f = G[0].id; } return logged() * 100 + l * 10 + f;",
+            43211,
+        ),
+        // 5 pushes 9 during `clear`: 9 is dropped by the same call; nothing is left.
+        (
+            "fill(6); var l = 0u32; critical { G.clear(); l = G.len(); } return logged() * 10 + l;",
+            65943210,
+        ),
+    ] {
+        let src = format!("{PRE}#[entry] fn main() -> u32 {{ {body} }}");
+        assert_eq!(ret(&src), want, "{body}");
+    }
+}
+
+/// Review follow-ups (ADR-0007 principle 3, accept safe code when cheap): a plain-data struct
+/// element passed by value or as `&P` is a copy taken at that argument (a later argument may
+/// grow the collection), and struct literals, enum variants of simple parts and empty-collection
+/// constructors count as simple arguments next to a place in collection storage.
+#[test]
+fn element_copies_and_simple_constructors_as_arguments() {
+    let src = "struct P { x: u32, y: u32 }
+fn sum(p: P, k: u32) -> u32 { return p.x + p.y + k; }
+fn rp(p: &P) -> u32 { return p.x; }
+fn gp(v: &mut Vec<P>) -> u32 { for i in 0u32..100 { v.push(P { x: i, y: 0 }); } return 1000; }
+#[entry] fn main() -> u32 {
+    var ps: Vec<P> = Vec::new(); ps.push(P { x: 1, y: 2 });
+    let a = sum(ps[0], 4);
+    let b = sum(ps[0], gp(&mut ps));
+    let c = rp(&ps[1]);
+    var vp: Vec<Vec<P>> = Vec::new(); vp.push(Vec::new());
+    vp[0].push(P { x: 5, y: 6 });
+    var vo: Vec<Vec<Option<u32>>> = Vec::new(); vo.push(Vec::new());
+    vo[0].push(Some(7)); vo[0].push(None);
+    var vvv: Vec<Vec<Vec<u32>>> = Vec::new(); vvv.push(Vec::new());
+    vvv[0].push(Vec::new()); vvv[0][0].push(8);
+    var d = 0u32;
+    match vo[0].get(0) { Some(o) => { match o { Some(x) => { d = x; } None => { } } } None => { } }
+    return a * 1000000 + b + c * 100000 + vp[0][0].y * 10000 + d * 100 + vvv[0][0][0] + vo[0].len() * 0;
+}";
+    // a = 7; b = 1 + 2 + 1000; c = ps[1].x = 0; vp[0][0].y = 6; d = 7; vvv[0][0][0] = 8.
+    assert_eq!(ret(src), 7 * 1000000 + 1003 + 6 * 10000 + 7 * 100 + 8);
+    // `&mut` of an element is still a borrow, so it stays rejected.
+    let d = err("struct P { x: u32 }
+fn wp(p: &mut P) { p.x = 1; }
+#[entry] fn main() -> u32 { var ps: Vec<P> = Vec::new(); ps.push(P { x: 0 }); wp(&mut ps[0]); return 0; }");
+    assert!(
+        d.msg.contains("cannot borrow into") || d.msg.contains("by its name or field"),
         "{}",
         d.to_json()
     );

@@ -1038,22 +1038,34 @@ fn swap(c: &Coll) -> ir::Func {
     )
 }
 
-/// `truncate(n)`: drop elements `n..len` in index order (`clear` is `truncate(0)`).
+/// `truncate(n)`: drop elements `n..len` (`clear` is `truncate(0)`). With a destructor, the
+/// elements go from the back, one at a time, like repeated `pop`: the length is lowered and the
+/// element moved out before its destructor runs. A destructor that reaches the same collection
+/// (a `global` one, in `critical`) therefore sees only elements not yet dropped, and each element
+/// is dropped exactly once. The length is read again after every drop, so elements a destructor
+/// pushes past `n` are dropped too: when `truncate` returns, the length is at most `n`.
 fn truncate(c: &Coll) -> ir::Func {
     let t = &c.elem;
     let mut b = B::new();
-    let len = b.len("%v");
-    let less = b.cmp(CmpOp::Lt, "%n", &len);
-    let (c2, t2) = (c.clone(), t.clone());
-    b.if_(less, move |b| {
-        if glue_of(&t2).is_some() {
-            b.range("%n", &len, false, |b, j| {
-                let p = b.elem(&c2, "%v", &j);
-                b.drop_at(&p, &t2);
-            });
-        }
-        b.store_f("%v", 1, "%n".into());
-    });
+    if glue_of(t).is_some() {
+        let tmp = b.slot(t.clone());
+        let (head, body, exit) = (b.lbl(), b.lbl(), b.lbl());
+        b.br(&head, &head);
+        let len = b.len("%v");
+        let more = b.cmp(CmpOp::Lt, "%n", &len);
+        b.cond(more, &body, &exit, &body);
+        let one = b.u(1);
+        let last = b.bin(BinOp::Sub, &len, &one);
+        b.store_f("%v", 1, last.clone());
+        let p = b.elem(c, "%v", &last);
+        b.mv(&tmp, &p, t);
+        b.drop_at(&tmp, t);
+        b.br(&head, &exit);
+    } else {
+        let len = b.len("%v");
+        let less = b.cmp(CmpOp::Lt, "%n", &len);
+        b.if_(less, move |b| b.store_f("%v", 1, "%n".into()));
+    }
     b.finish(
         c.f("truncate"),
         vec![("%v", ptr_to(c.ty.clone())), ("%n", u32t())],

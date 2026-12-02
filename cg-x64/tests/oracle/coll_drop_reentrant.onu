@@ -1,0 +1,47 @@
+// cases: 0 | 1 | 2
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// RFC-0007: `clear` and `truncate` drop from the back, one element at a time, lowering the length
+// and moving the element out before its destructor runs (like `pop`). A destructor that reaches
+// the same `global` FixedVec (inside `critical`) sees only the elements not yet dropped: each
+// element is dropped exactly once, and elements a destructor pushes are dropped by the same call.
+// Destructor behaviour by id: 1 clears G again, 3 pops G (dropping the popped element at once),
+// 5 pushes 50 (and 50 pushes nothing).
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+global var DROPS: u32 = 0;
+
+fn close(c: Conn) {
+    output(1000 + c.id);
+    critical { DROPS = DROPS + 1; }
+    if c.id == 1 { critical { G.clear(); } }
+    if c.id == 3 { critical { let p = G.pop(); let _ = p; } }
+    if c.id == 5 { critical { match G.push(Conn { id: 50 }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+}
+
+fn fill(n: u32) {
+    critical { for i in 1..n + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+}
+
+#[entry]
+fn main() {
+    let mode = input(0);
+    if mode == 0 {
+        // The reviewed case: a destructor clears the collection being cleared.
+        fill(2);
+        critical { G.clear(); output(G.len()); }
+    }
+    if mode == 1 {
+        // `truncate(1)` while a destructor pops: 4, then 3 (which pops and drops 2), then stop.
+        fill(4);
+        critical { G.truncate(1); output(G.len()); }
+        critical { output(G[0].id); }
+    }
+    if mode == 2 {
+        // A destructor pushes during `clear`: the pushed element is dropped too.
+        fill(6);
+        critical { G.clear(); output(G.len()); }
+    }
+    critical { output(DROPS); }
+}
