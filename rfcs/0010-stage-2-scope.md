@@ -66,17 +66,19 @@ Crate `cg-a64`:
 
 No NDK toolchain, linker or `libc` header is used to build. Platform libraries are reached only through dynamic imports (CONSTITUTION 2.1).
 
-APK packaging (zip, binary XML manifest, signing) is not in stage 2. The `.so` is the deliverable.
+The local runner is `a64-sim`, an A64 subset simulator in Rust, as `thumb-sim` was for stage 1. An arm64 CI runner confirms its results (ADR-0010 decision 7).
+
+APK packaging (zip, binary XML manifest, signing) is not in stage 2. The `.so` is the deliverable. The VALUES.md rows that need an APK or an emulator are deferred to stage 3 (ADR-0010 decision 8).
 
 ### 3.4 Web lane
 
 Crate `cg-wasm`:
 - a Wasm binary module writer (sections, LEB128, validation by construction);
 - lowering from IR v0 to structured control flow on the Wasm stack machine;
-- a compiler-generated JS shim (CONSTITUTION 2.4): imports and exports, text across the boundary, the event loop. The shim is generated per program, never hand-written per program, and kept as small as possible;
+- a compiler-generated JS shim (CONSTITUTION 2.4): imports and exports, the text conversion DOM calls need, scheduling on the event loop, and nothing else (ADR-0010 decision 10). The shim is generated per program, never hand-written per program, and kept as small as possible;
 - `domains/web/VALUES.md` with hard constraints and two litmus programs. Web has none today.
 
-Web uses Wasm 1.0 plus only features that every major browser and Node.js LTS ship. The lane lists them in its first PR. Async uses RFC-0003 tasks polled by the host, so it does not need JS Promise Integration.
+Web uses Wasm 1.0 plus only features that Node.js LTS ships. Node.js is the gating runtime; a headless browser run is an optional measurement. The lane lists the features in its first PR. Async uses RFC-0003 tasks polled by the host, so it does not need JS Promise Integration.
 
 **Order.** Before the gate in ADR-0010 is met, the Web lane works only on: `VALUES.md` and the litmus programs on the interpreter; the module writer; the shim generator; the test host. IR lowering in `cg-wasm`, and any change to shared lowering code, starts after the gate.
 
@@ -120,7 +122,7 @@ Web uses Wasm 1.0 plus only features that every major browser and Node.js LTS sh
 | AI agents write it correctly | The benchmark is redesigned so that the claim can be tested at all; the core-hypothesis stop line stays. |
 | Own native code, no external toolchain | Both backends emit machine code and container formats directly: no NDK linker, no LLVM, no `wasm-ld`, no Emscripten. Official tools are used only as oracles (2.5). |
 | Fast progress | Two lanes run in parallel. The Web gate prevents conflicts in shared code, the most likely cause of rework. |
-| Small and fast binaries | Size limits and "no startup work" criteria for the `.so` and the `.wasm` (ADR-0010). |
+| Small and fast binaries | Size limits and "no startup work" criteria for the `.so` and the `.wasm`. Reference sizes and a speed figure from outside toolchains (NDK C, `clang`/`rustc` Wasm) are recorded for comparison, never used to build (ADR-0010 decision 9). |
 
 None of the four is traded away. The one cut in scope, APK packaging, is deferred, not dropped.
 

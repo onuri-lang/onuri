@@ -4,7 +4,8 @@
 - **Date:** 2026-12-02
 - **Decided by:**
   - Lumina (Claude Code session on 2026-12-02): the domains, the Web order, maintenance of embedded and server, the agents per lane, the money budget, and the three goals of the benchmark redesign.
-  - Agents under ADR-0007 principle 6: the graduation criteria, the stop lines, the benchmark design and the CI needs. Lumina accepted them with "이대로 진행" ("proceed as is").
+  - Agents under ADR-0007 principle 6: the graduation criteria, the stop lines, the benchmark design, the CI needs, and the readings in decisions 8–10. Lumina accepted the first draft with "이대로 진행" ("proceed as is"). The coordinator's review of #86 changed it under the same principle.
+  - Decision 10 (JS shim) is a reading of the constitution. Lumina is asked to confirm it; work proceeds under it until then.
 - **Required by:** CONSTITUTION 3.3 (budget, criteria and stop lines by ADR before a stage starts); ADR-0009 decision 3
 - **Scope:** RFC-0010
 
@@ -30,14 +31,16 @@ To revert: a later ADR reopens embedded or server. Under CONSTITUTION 3.1, one o
 
 | Lane | Deliverable |
 |---|---|
-| **Android** | `cg-a64` (RFC-0010 §3.3): A64 encoder, AAPCS64 lowering, static ELF executables for the oracle, `ET_DYN` shared library for the NDK, JNI and NativeActivity boundaries. |
+| **Android** | `cg-a64` (RFC-0010 §3.3): A64 encoder, AAPCS64 lowering, static ELF executables for the oracle, `ET_DYN` shared library for the NDK, JNI and NativeActivity boundaries. `a64-sim`, an A64 subset simulator in Rust, as the local runner (decision 7). |
 | **Web** | `cg-wasm` (RFC-0010 §3.4): `domains/web/VALUES.md` with L1 and L2, the module writer, the generated JS shim, the Node.js test host, then lowering. |
 | **Core** | (1) the cross-target boundary types RFC, implemented in the frontend and interpreter; (2) the Thumb-2 instruction encoder in Onuri, then the IR parser; (3) a borrow check over IR or typed HIR that lifts RFC-0007 §11. |
-| **Measurement** | The benchmark redesign (decision 5) and its run; domain measurements. |
+| **Measurement** | The benchmark redesign (decision 5) and its run; domain measurements and reference figures (decision 9). |
 
 **The Web gate.** Web lowers IR, or changes lowering code shared with another backend, only after both of these are on `main`:
 1. the A64 encoder, with an encoding test for every instruction form it emits;
-2. AAPCS64 calls (arguments, returns, callee-saved registers, stack frames), with at least 30 oracle programs that make calls passing on `qemu-aarch64` or a native arm64 runner.
+2. AAPCS64 calls (arguments, returns, callee-saved registers, stack frames), with at least 30 oracle programs that make calls passing.
+
+Item 2 may be shown on `a64-sim` locally. The arm64 CI runner must confirm the same programs before the gate counts as met.
 
 Before the gate, Web builders work only on the items RFC-0010 §3.4 lists for that phase. If those are done, they may write benchmark tasks with the measurement lane. They do not work in `cg-a64`.
 
@@ -48,29 +51,39 @@ To revert: drop the gate (both lanes lower at once) by a new ADR; or close Web a
 Each open domain graduates on its own criteria (CONSTITUTION 3.1). Stage 2 as a whole graduates when all four groups are met.
 
 **1. Android** (all required)
-- **1a. Oracle.** At least 100 IR/source programs, covering every IR instruction `cg-a64` supports, give the same results as static AArch64 executables (on `qemu-aarch64` or a native arm64 runner) and on the interpreter. Required pass rate: 100%. The stage-1 oracle programs of `cg-x64` are reused where they fit.
-- **1b. Litmus.** L1 (touch cycles the color, survives pause and resume) and L2 (background work, result posted to the UI thread) are built as `.so` files and driven by a test host through the NativeActivity callback table (A1). The framebuffer log and the event trace match the interpreter's. The A7 compile error (UI-only API called from a background task) still holds.
+- **1a. Oracle.** At least 100 IR/source programs, covering every IR instruction `cg-a64` supports, give the same results as static AArch64 executables and on the interpreter. Required pass rate: 100%, on `a64-sim` and on the arm64 CI runner. The stage-1 oracle programs of `cg-x64` are reused where they fit.
+- **1b. Litmus.** L1 (touch cycles the color, survives pause and resume) and L2 (background work, result posted to the UI thread) are built as `.so` files. A test host, built natively on the arm64 runner, loads each `.so` and drives it through the NativeActivity callback table (A1). `cg-a64`'s tests provide stub `libandroid` and `liblog` libraries for the imports. Checks:
+  - the framebuffer log and the event trace match the interpreter's;
+  - the A4 destroy variant: after the destroy event, the surface is released and no handle survives;
+  - the A7 compile error (UI-only API called from a background task) still holds.
 - **1c. JNI round trip.** An exported `Java_…` function, loaded by a real JVM with `System.loadLibrary`, takes a `jstring`, reads it through the `JNIEnv` function table, converts it with RFC-0006 §4.9, and returns a new `jstring`. The A5 corpus (precomposed and conjoining Hangul, an IME composition sequence, non-BMP) comes back identical. `JNI_OnLoad` runs.
-- **1d. Shared library form.** The L1 `.so` is `ET_DYN`, has no text relocations, aligns every load segment to 16 KiB, exports exactly its `#[export]` symbols, and is at most 16 KiB on disk. When the program uses no runtime feature, it has no `DT_INIT`/`DT_INIT_ARRAY` work (A6).
+- **1d. Shared library form.** The L1 `.so` is `ET_DYN`, has no text relocations, aligns every load segment to 16 KiB, and exports exactly its `#[export]` symbols. Its file size is at most 16 KiB. When the program uses no runtime feature, it has no `DT_INIT`/`DT_INIT_ARRAY` work (A6).
 - **1e. Frame budget (A2).** L1's touch callback runs no runtime-inserted routine. This is checked on the generated code, as embedded 1c was.
 
 **2. Web** (all required)
 - **2a. Values.** `domains/web/VALUES.md` exists with hard constraints, L1 and L2, and stage-0 pass criteria; L1 and L2 run on the interpreter with a simulated host. The other core domains reviewed it for conflicts with their own hard constraints.
 - **2b. Oracle.** The same 100-program rule as 1a, on Node.js. Every module passes `WebAssembly.validate`. Required pass rate: 100%.
 - **2c. Litmus.** L1 and L2 run on Node.js through the generated JS shim and a test DOM host (no third-party packages). The trace matches the interpreter's.
-- **2d. JS round trip.** Text from a JS string into Onuri and back is identical on the A5 corpus. Lone surrogates behave as the boundary types RFC says. `i64` crosses as `BigInt`.
+- **2d. JS round trip.** On Node.js, text from a JS string into Onuri and back is identical on the A5 corpus. Lone surrogates behave as the boundary types RFC says. `i64` crosses as `BigInt`.
 - **2e. Size and startup.** The L1 `.wasm` is at most 8 KiB. Its generated shim is at most 4 KiB. When the program uses no runtime feature, the module has no start function and runs nothing before the first export call.
 
+Node.js is the only gating runtime. A run in a headless browser is an optional measurement, recorded if a human adds it to CI.
+
 **3. Core** (all required)
-- **3a. Boundary types RFC** decided by ADR. Android (veto) reviewed it, with no unresolved veto. Web's advisory opinion is recorded. It is implemented in the frontend and interpreter, and 1c and 2d use it.
+- **3a. Boundary types RFC** decided by ADR, with no unresolved veto from any core domain. Web's advisory opinion is recorded. It is implemented in the frontend and interpreter, and 1c and 2d use it.
 - **3b. Thumb-2 encoder in Onuri.** For every program of the `cg-thumb` oracle suite (331 at the start of stage 2), the Onuri encoder gives image bytes identical to the Rust encoder. It runs on the interpreter and on `cg-x64`, and the test runs in CI.
-- **3c. Borrow check.** Views into `Vec` and `Map` buffers compile again (`as_slice`, `&v[a..b]`, `for x in &v`, `&v[i]`). Every use-after-free program found in the four review rounds of PR #71 is rejected and kept as a regression test. Then two independent adversarial reviews in a row find no new accepted program that reads or writes a freed buffer. No program accepted in stage 1 becomes rejected unless it is shown unsafe (ADR-0007 principle 3).
+- **3c. Borrow check.**
+  - The borrow check is specified by an RFC, or an amendment to RFC-0007 through an RFC, decided by ADR after core-domain review.
+  - Views into `Vec` and `Map` buffers compile again (`as_slice`, `&v[a..b]`, `for x in &v`, `&v[i]`).
+  - Every use-after-free program found in the four review rounds of PR #71 is rejected and kept as a regression test.
+  - Then two independent adversarial reviews in a row find no new accepted program that reads or writes a freed buffer.
+  - No program accepted in stage 1 becomes rejected unless it is shown unsafe (ADR-0007 principle 3).
 - The IR parser in Onuri is the next component. It is a stage-2 goal, not a criterion.
 
 **4. Benchmark** (all required)
 - **4a.** The redesigned benchmark (decision 5) is run, and the result is recorded in `bench/results/<date>/` with every measure.
-- **4b. The instrument separates something.** At least one measure separates the two models (decision 5, "Separation"). If even the models do not separate, the design has failed: it is not met, and a new design is written.
-- **4c. Core hypothesis.** For each model, Onuri's final success (after fix rounds) is not more than 20 points below the worst of Python, TypeScript and Rust.
+- **4b. The instrument separates something.** The primary test of decision 5 (final success, Opus 5.5 against the smaller model) gives p < 0.05. If even the models do not separate, the design has failed: 4b is not met, and a new design is written.
+- **4c. Core hypothesis.** With the primary model (Opus 5.5), Onuri's final success is not more than 20 points below the worst of Python, TypeScript and Rust. The smaller model's results are reported, not gated: its failures mostly measure the model's capacity.
 
 Separation between languages is reported as found. It is not a criterion: the result of an honest measurement cannot be required in advance.
 
@@ -81,12 +94,13 @@ To revert: a later ADR changes a criterion (ADR-0007 principle 4); the README ta
 | Item | Value |
 |---|---|
 | Money | USD 0 extra: Lumina's Claude Max subscription only (ADR-0007 principle 5) |
-| Agents | About 15 at once |
+| Standing agents | About 15 at once |
 | Android | 6: 4 build, 2 review |
 | Web | 4–5: 3 build, 1–2 review |
 | Core | 3: boundary types RFC, components in Onuri, borrow check |
 | Measurement | 2 |
 | Embedded, server | No standing agents. Maintenance fixes come from the lane whose change caused them, or from core. |
+| Benchmark attempts | Outside the ~15 standing agents. They run when the lanes are quiet, within the limit in decision 5. |
 | CI | GitHub Actions; the new jobs in decision 7, added by a human |
 
 Reviewers never review a design they argued for in the same round (CONSTITUTION 7.1). The harness records these worker counts (CONSTITUTION 7.6); this ADR is the decision it needs.
@@ -102,16 +116,23 @@ To revert: a new ADR with other numbers; the harness follows it.
 | Build | 5 | 3 | A package of at least 4 files (RFC-0008 modules). The Onuri and Rust references are at least 600 non-blank lines. Examples of the kind: an assembler with a linker pass, a small database with an index, a regular expression engine, a protocol state machine with async. |
 | Maintenance | 2 | 2 | A working multi-file program of 500–1,000 lines in each language, plus a change request (a new feature, or a bug report with a failing case). Graded on the new cases and on regression cases the change must not break. |
 
-- The rules of ADR-0008 apply: references pass in all four languages; the text's examples match the grader; at least 3 plausible mistakes in each reference fail; hidden tasks live only in `onuri-lang/harness`, and public records give per-language totals for them.
+- The task rules of ADR-0008 decision 1 apply: references pass in all four languages; the text's examples match the grader; at least 3 plausible mistakes in each reference fail.
+- Hidden tasks live only in `onuri-lang/harness`, and public records give per-language totals for them (ADR-0008 decision 2, as amended below).
 - Tasks may use collections. Views into growable collections are allowed only after 3c.
-- **Ceiling guard.** Before the full run, the smaller model writes Python for 3 build tasks, once each. If all 3 pass on the first try, the tasks are made harder before the run.
+
+**Ceiling and floor guards.** Before the full run, the smaller model writes Python for all 8 build tasks, once each, with fix rounds.
+- **Ceiling:** if all 8 reach final success, the tasks are made harder.
+- **Floor:** if the smaller model's final success is near 0% in every language in the pilot (below), the tasks are made easier.
 
 **Protocol.** One fresh agent per task × language × model × run.
-- The agent may write files and run the compiler and the grader on the **visible** cases only. Hidden cases are never shown.
+- Each attempt runs in its own sandbox directory. It holds the task text, the files of a maintenance task, and the compiler or interpreter for its language. It has no checkout of `onuri` or `onuri-lang/harness`, and no `pilot/` reference.
+- The agent may write files and run the compiler and the grader. During fix rounds the grader runs only the **visible** cases and shows only their results.
 - A **fix round** is one grader run on visible cases followed by an edit. At most 5 rounds.
-- After the last round, the program is graded on all cases.
+- After the last round, the program is graded on all cases, hidden ones included. Hidden-case results are never shown to the agent.
 
-**Models.** The current model (Claude Opus 5.5 at the time of writing) and a smaller one: the smallest Claude model that Claude Code offers under the subscription at the time of the run. The record names both.
+**ADR-0008 decision 2 is amended for this protocol.** Stage-1 hidden-task agents ran with no file or shell tools. Stage-2 attempts have tools, so the sandbox and the visible-only grader above take that place. The rest of decision 2 (where tasks and results live, retiring a leaked task) is unchanged.
+
+**Models.** The primary model is the current one (Claude Opus 5.5 at the time of writing). The smaller one is the smallest Claude model that Claude Code offers under the subscription at the time of the run. The record names both.
 
 **Runs.** 12 tasks × 4 languages × 2 models × 3 runs = 288 attempts.
 
@@ -119,23 +140,27 @@ To revert: a new ADR with other numbers; the harness follows it.
 
 | Measure | Definition |
 |---|---|
+| Final success | All cases pass after at most 5 rounds. **Primary.** |
 | First-try success | All cases pass before any fix round. |
-| Final success | All cases pass after at most 5 rounds. |
 | Rounds to pass | Fix rounds used until all visible cases pass; 6 if never. |
-| Reviewer bugs | A fresh reviewer agent, which is not told the hypothesis, reads each final program and lists bugs. A bug counts only if another agent writes an input on which the program and the reference differ. Reported per 1,000 lines. |
-| Cost | Tokens and wall-clock time per attempt. |
+| Bugs per program | Counted only for programs that pass all cases. Mainly by differential testing: random inputs, program against reference. A bug that a fresh reviewer agent reports (one not told the hypothesis) counts only if a failing input confirms it. |
+| Cost | Tokens and wall-clock time per attempt. Reported only; never a separation measure. |
 
-**Separation.** Two cells (two languages under one model, or two models under one language) are separated on a measure when:
-- for success rates: a two-sided Fisher exact test gives p < 0.05;
-- for rounds and reviewer bugs: the 95% bootstrap interval of the difference in means, resampling tasks, excludes 0.
+**Statistics, fixed before any data.**
+- **Primary test (criterion 4b):** final success, Opus 5.5 against the smaller model, pooled across languages, paired by task. The unit is the task (12 tasks): for each task, the difference in success rate between the models. A two-sided paired permutation test over tasks gives p < 0.05.
+- **Secondary tests:** every other comparison, including every language pair under each model, on final success, first-try success, rounds to pass and bugs per program. All are task-clustered: success rates and rounds by a paired permutation test over tasks, bugs by a bootstrap that resamples tasks. Holm correction across the whole secondary family.
+- **Power.** Results cluster by task, so the effective sample is closer to 12 tasks than to 36 attempts. Even unclustered, a cell at the ceiling (36/36) separates from another only if that one is at 30/36 or below. Clustering makes this harder. A secondary result that is not significant is recorded as "no separation shown", not as "equal".
+- The record reports every comparison, not only the significant ones.
 
-These tests are fixed now, before any data. The record reports every pair, not only the separated ones.
+**Pilot and budget.**
+- First, a 16-attempt pilot: 1 build task + 1 maintenance task × 4 languages × 2 models × 1 run. Its token use is extrapolated to the full run.
+- The full run must fit within 25% of one week's Max usage. If it does not, it is cut to 2 runs per cell. If that still does not fit, needs-human.
 
 **Limits stated in advance:**
 - The Onuri prompt carries the spec; the baselines rely on training data. This is unchanged from stage 1.
-- 3 runs per cell are few. One failure moves a 36-attempt rate by about 3 points.
+- 3 runs per cell are few (see "Power").
 
-To revert: run the stage-1 design (first try, one model) and record criterion 4 as not separating, as ADR-0009 decision 2 says.
+To revert: run the stage-1 design (first try, one model), and record criterion 4 as not separating, as ADR-0009 decision 2 says. ADR-0008 decision 2 then applies unamended.
 
 ### 6. Stop lines
 
@@ -145,42 +170,85 @@ To revert: run the stage-1 design (first try, one model) and record criterion 4 
 | Web gate wait | Web's pre-gate items are done and the gate is still not met after 20 more Android sessions | needs-human: Lumina decides whether to lift the order |
 | Fix attempts | The same oracle mismatch, or the same class of review finding (for example, new use-after-free programs), unresolved after 3 fix attempts | needs-human (Lumina) |
 | Usage | Weekly limit reached before half the week, 2 weeks in a row | About 10 agents: Android 4, Web 3, core 2, measurement 1 |
-| Benchmark size | The run does not fit in the measurement lane's share of one week | Cut to 2 runs per cell first; below 2 runs, needs-human |
-| Core hypothesis | Criterion 4c broken for either model | No stage 3 until a design-review ADR |
+| Benchmark size | The full run does not fit within 25% of a week's Max usage, even at 2 runs per cell | needs-human |
+| Benchmark design | 2 designs fail criterion 4b | needs-human |
+| Core hypothesis | Criterion 4c broken (primary model) | No stage 3 until a design-review ADR |
+| Missing CI | A CI job that decision 7 requires is absent when the first PR that needs it is ready | needs-human (CI is human-owned) |
+| Web promotion | Web records "cannot use this" on 2 or more stage-2 core decisions | needs-human: review for promotion to core (CONSTITUTION 6.3), a constitution change |
 | Maintenance | Embedded or server needs a change beyond RFC-0010 §3.2 | needs-human |
-| Constitution | A lane needs an amendment not covered here (for example, promoting Web to core, or a JS shim beyond 2.4) | needs-human |
+| JS shim | The shim needs more than decision 10 allows | needs-human |
+| Constitution | A lane needs an amendment not covered here | needs-human |
 
 A "work session" is one agent run on one issue, as logged in its PROGRESS.md (ADR-0001). A crossed stop line goes to Lumina (CONSTITUTION 3.4); ADR-0007 does not change that.
 
 To revert: a new ADR with other thresholds. Only Lumina can lift a crossed line.
 
-### 7. CI needs (human-owned)
+### 7. Runners and CI needs
 
-CI configuration is owned by humans (CONSTITUTION 7.4). No agent edits `.github/`. A human needs to add:
+**Local runner.** The agents' machine has Node.js v24 through nvm (`~/.nvm/versions/node/v24.11.1`, not on the non-interactive `PATH`, so tools call it by full path), an x86-64 OpenJDK 17, and no QEMU.
+- The Android lane builds `a64-sim`, an A64 subset simulator in Rust, as `thumb-sim` was for stage 1. It runs static AArch64 executables with the syscalls the runtime uses.
+- `a64-sim` counts locally for the oracle and for the Web gate's 30 programs. The arm64 CI runner confirms every result before a criterion or the gate counts as met.
+- The Web lane uses the local Node.js.
+- The JNI round trip (1c) and the `.so` test host (1b) need an arm64 machine, so they run only in CI.
+
+To revert: drop `a64-sim` and rely on CI alone, or on `qemu-user` if a human installs it.
+
+**CI.** CI configuration is owned by humans (CONSTITUTION 7.4). No agent edits `.github/`. A human needs to add:
 
 | Job | What it runs | For |
 |---|---|---|
-| `a64-native` (preferred) | On a GitHub-hosted arm64 runner (`ubuntu-24.04-arm`, free for public repositories): the `cg-a64` oracle natively, L1 and L2 through the test host, and the JNI round trip on an arm64 JDK (OpenJDK from apt) | 1a, 1b, 1c |
-| `qemu-aarch64` (fallback) | `qemu-user` from apt; the `cg-a64` oracle as static executables. Needed only if the arm64 runner is not available. | 1a |
+| `a64-native` | On a GitHub-hosted arm64 runner (`ubuntu-24.04-arm`, free for public repositories): the `cg-a64` oracle natively, the native test host for L1 and L2, and the JNI round trip on an arm64 OpenJDK from apt | 1a, 1b, 1c, the Web gate |
 | `wasm-node` | Node.js LTS (apt or `actions/setup-node`); the `cg-wasm` oracle, `WebAssembly.validate`, L1 and L2 through the shim, the JS round trip | 2b, 2c, 2d |
 | existing `test` | also runs the Onuri Thumb-2 encoder against the Rust one on the `cg-thumb` oracle | 3b |
 
-Like `qemu-thumb`, each job prints a fixed pass line, and the job greps for it, so that a skipped test cannot pass silently.
+Like `qemu-thumb`, each job prints a fixed pass line, and the job greps for it, so that a skipped test cannot pass silently. If the arm64 runner is not available, `qemu-aarch64` from apt `qemu-user` is the fallback for 1a; 1b and 1c then need a human decision.
 
-Locally, the agents' machine has neither `qemu-aarch64` nor Node.js. A human installing `qemu-user` and Node.js LTS there would let agents run the oracles before CI. Without them, the lanes write a local runner (as `thumb-sim` was for stage 1) or rely on CI.
-
-Not needed for graduation: an Android emulator job. If a human adds one, its results are recorded as measurements.
+Not needed for graduation: an Android emulator job, or a headless browser job. If a human adds one, its results are recorded as measurements.
 
 To revert: none needed; this lists requests, not decisions.
+
+### 8. Reading of the Android VALUES rows (ADR-0007 principle 4)
+
+Some stage "1+" rows of `domains/android/VALUES.md` need an APK and an emulator or device, which stage 2 does not build (RFC-0010 §3.3):
+- A2 frame budget measured on a device or emulator;
+- L1: frame timing and APK size against the Kotlin baseline;
+- L2: no ANR on an emulator.
+
+These rows are read as deferred to stage 3, when APK packaging is in scope. In stage 2, A2 is checked on the generated code (1e), A4 by the destroy variant (1b) and A6 by the `.so` form (1d).
+
+To revert: a later ADR puts APK packaging and an emulator job into stage 2 and adds these rows to criterion 1.
+
+### 9. Reference figures for the ideal (ADR-0007 principle 1)
+
+The measurement lane records, as figures and not as gates:
+- the size of an L1 `.so` built from C with the NDK, and of an L1 `.wasm` built with `clang` or `rustc`;
+- one speed figure: the time of an oracle program that does real work, Onuri against the same program in C (AArch64) and in Rust (Wasm).
+
+Those outside builds are references only (CONSTITUTION 2.5). They never enter the toolchain or a shipped program.
+
+To revert: stop recording them; nothing depends on them.
+
+### 10. Reading of CONSTITUTION 2.4 for the JS shim (to be confirmed by Lumina)
+
+CONSTITUTION 2.4 accepts "a thin, compiler-generated JS shim for web DOM access". This ADR reads it as allowing only:
+- imports and exports between the module and JS;
+- the text conversion that DOM calls need;
+- scheduling on the JS event loop (callbacks, timers, polling RFC-0003 tasks).
+
+Anything beyond that, such as program logic, a runtime, or a library in JS, crosses the "JS shim" stop line (section 6). This is a reading of the constitution, so it goes to Lumina for confirmation. Work proceeds under it until she answers.
+
+To revert: if Lumina reads 2.4 more narrowly or more widely, update this decision and RFC-0010 §3.4; the shim generator follows.
 
 ## Consequences
 
 - RFC-0010 is decided.
-- `domains/web/VALUES.md` is written by the Web lane in stage 2. Web stays advisory (CONSTITUTION 6.3).
+- `domains/web/VALUES.md` is written by the Web lane in stage 2. Web stays advisory (CONSTITUTION 6.3) unless the promotion stop line triggers a review.
+- ADR-0008 decision 2 is amended for stage-2 benchmark attempts (decision 5).
 - The harness needs an `expert-web` agent (advisory) and the worker counts of decision 4 (CONSTITUTION 7.6). That change is made in `onuri-lang/harness` and cites this ADR.
 - A third domain may open once Android or Web meets its criteria (CONSTITUTION 3.1), by a new ADR.
-- The README table of graduation criteria moves to these criteria once ADR-0009 is merged.
+- The README status line and its criteria table move to stage 2.
 - Known limitations carried from stage 1 are listed in RFC-0010 §3.7.
+- Waiting on Lumina: confirm the reading in decision 10.
 
 Dissent: none recorded.
 

@@ -2,7 +2,7 @@
 
 Onuri (`.onu`) is a general-purpose programming language designed to be written mainly by AI agents and reviewed by humans. Its own compiler is meant to emit native code for every platform, without depending on another language or toolchain.
 
-**Status:** stage 1 graduated on 2026-12-02 (docs/adr/0009-stage-1-graduation.md); stage 2 scope is being planned. Stage 0 graduated on 2026-12-01. Nothing here is usable yet.
+**Status:** stage 2 — Android (AArch64) and Web (Wasm) backends; embedded and server in maintenance (rfcs/0010-stage-2-scope.md, docs/adr/0010-stage-2-plan.md). Stage 1 graduated on 2026-12-02, stage 0 on 2026-12-01. Nothing here is usable yet.
 
 ## What we are testing first
 
@@ -33,7 +33,18 @@ cargo test
 cargo run --bin oir -- run litmus/embedded/l1-blink.oir --ticks 6
 ```
 
-## Stage 1 graduation criteria status
+## Stage 2 graduation criteria status
+
+Criteria are in `docs/adr/0010-stage-2-plan.md` (decision 3). Android and Web each graduate on their own criteria (CONSTITUTION 3.1). Stage 2 started on 2026-12-02.
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| **1. Android** (`cg-a64`, `.so`, JNI) | Not met | Not started |
+| **2. Web** (`cg-wasm`, JS shim) | Not met | Not started; lowering waits for the Web gate (ADR-0010 decision 2) |
+| **3. Core** (boundary types RFC, Thumb-2 encoder in Onuri, borrow check) | Not met | Not started |
+| **4. Benchmark** (redesigned run) | Not met | Not started |
+
+## Stage 1 (graduated 2026-12-02)
 
 Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fcee (#74), rows 3, 3a' and 4 at 1d573ce (#82); statuses for rows 1, 1a and 3a as read by ADR-0006 (2026-12-02), row 4 as scored by ADR-0008. All four criteria are met; stage 1 graduated on 2026-12-02 (ADR-0009). QEMU items run only in CI (job `qemu-thumb`; last main run 46740295271).
 
