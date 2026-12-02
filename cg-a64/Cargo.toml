@@ -1,11 +1,12 @@
 [package]
 license = "MIT OR Apache-2.0"
-description = "Onuri AArch64 (A64) instruction encoder"
+description = "Onuri AArch64 (A64) encoder, IR lowering (AAPCS64) and static ELF64 writer"
 name = "cg-a64"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+onuri-interp = { path = "../interp" }
 
 [dev-dependencies]
 a64-sim = { path = "../a64-sim" }

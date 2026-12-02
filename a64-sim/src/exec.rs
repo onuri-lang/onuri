@@ -263,6 +263,7 @@ impl Machine {
             0b1010 | 0b1011 => self.branch_sys(w, pc),
             0b0100 | 0b0110 | 0b1100 | 0b1110 => self.ldst(w, pc),
             0b0101 | 0b1101 => self.dp_reg(w),
+            0b0111 | 0b1111 => self.fp(w),
             _ => Err(Trap::Unsupported),
         }
     }
@@ -460,7 +461,7 @@ impl Machine {
                 }
             }
             (3, 3, 4, 4, 0, _) => {
-                // FPCR (storage only: there is no floating point)
+                // FPCR (storage only: FP runs with its reset value)
                 if l {
                     self.wx(rt, true, self.fpcr);
                 } else {

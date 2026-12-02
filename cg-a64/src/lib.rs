@@ -1,4 +1,6 @@
-//! AArch64 (A64) code generation, part 1: the instruction encoder.
+//! AArch64 (A64) code generation: the instruction encoder, an assembler
+//! with label fixups ([`asm`]), a static ELF64 writer ([`elf`]) and the IR
+//! lowering with the AAPCS64 calling convention ([`lower`]).
 //!
 //! - [`Inst`] is one machine instruction with typed operands: [`Reg`] for
 //!   general registers (ZR and SP are distinct values, and each operand
@@ -29,11 +31,14 @@
 //! the encoding diagrams, field by field, and from well-known encodings.
 
 pub mod alias;
+pub mod asm;
 mod bitmask;
+pub mod elf;
 pub mod elf_so;
 mod encode;
 mod form;
 mod inst;
+pub mod lower;
 mod reg;
 
 pub use bitmask::encode_bitmask;

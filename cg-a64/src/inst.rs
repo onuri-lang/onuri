@@ -717,6 +717,9 @@ pub enum Inst {
     Svc { imm: u16 },
     /// `BRK #imm`.
     Brk { imm: u16 },
+    /// `UDF #imm`: permanently undefined; Linux delivers SIGILL. Lowering
+    /// uses it as the trap instruction (x86-64 uses `ud2`).
+    Udf { imm: u16 },
     /// `NOP`.
     Nop,
     /// `DMB option`.
@@ -827,6 +830,7 @@ impl Inst {
             Ret { .. } => Form::Ret,
             Svc { .. } => Form::Svc,
             Brk { .. } => Form::Brk,
+            Udf { .. } => Form::Udf,
             Nop => Form::Nop,
             Dmb { .. } | Dsb { .. } | Isb => Form::Barrier,
             Mrs { .. } => Form::Mrs,

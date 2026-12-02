@@ -22,9 +22,14 @@
 //!   LDR/STR/LDP/STP and their widths, literals, exclusives, acquire/release,
 //!   LSE atomics and CAS, branches, `SVC #0`, `BRK`, `UDF`, hints and
 //!   barriers (no-ops), CLREX, and MRS/MSR of TPIDR_EL0, NZCV and FPCR (MRS
-//!   only: TPIDRRO_EL0, CNTFRQ_EL0, CNTVCT_EL0 = instructions retired). No
-//!   SIMD or floating point, no pointer authentication beyond the hint-space
-//!   no-ops, no MTE.
+//!   only: TPIDRRO_EL0, CNTFRQ_EL0, CNTVCT_EL0 = instructions retired).
+//! - Scalar floating point, single and double precision: FADD, FSUB, FMUL,
+//!   FDIV, FNMUL, FMOV (register and general), FABS, FNEG, FSQRT, FCVT,
+//!   FCMP/FCMPE, FCSEL, SCVTF, UCVTF, FCVTZS, FCVTZU, with FPCR at its
+//!   Linux reset value (round to nearest even, IEEE NaN propagation; the
+//!   FPCR register is storage only) and no FPSR flags. No half precision,
+//!   no FP loads or stores, no Advanced SIMD, no pointer authentication
+//!   beyond the hint-space no-ops, no MTE.
 //! - Any other word stops the machine with [`Stop::Unsupported`] naming the
 //!   word and PC; it is never skipped. Constrained-unpredictable forms
 //!   (writeback onto the base register, `LDP` of one register twice, an
@@ -45,6 +50,7 @@
 
 pub mod dynload;
 mod exec;
+mod fp;
 pub mod mem;
 
 pub use dynload::{CallError, HostFns, SharedLib};
@@ -185,6 +191,9 @@ pub struct ElfInfo {
 pub struct Machine {
     /// X0..X30.
     pub x: [u64; 31],
+    /// The low 64 bits of V0..V31 (S`n` is the low 32 bits of D`n`); the
+    /// upper half is always zero in this scalar-only model.
+    pub vreg: [u64; 32],
     pub sp: u64,
     pub pc: u64,
     pub n: bool,
@@ -235,6 +244,7 @@ impl Machine {
     pub fn new(cfg: Config) -> Self {
         Machine {
             x: [0; 31],
+            vreg: [0; 32],
             sp: 0,
             pc: 0,
             n: false,

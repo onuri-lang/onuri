@@ -1336,6 +1336,8 @@ fn cases() -> Vec<(Inst, u32)> {
     for imm in [0u16, 1, 0x80, 0xffff] {
         c.push((Inst::Svc { imm }, exception(0b000, imm as u32, 0b01)));
         c.push((Inst::Brk { imm }, exception(0b001, imm as u32, 0b00)));
+        // UDF: bits 31..16 all zero ("reserved, permanently undefined"), imm16 in 15..0.
+        c.push((Inst::Udf { imm }, imm as u32));
     }
 
     // System: NOP is HINT #0 (op0 00, op1 011, CRn 0010, CRm 0000, op2 000,

@@ -1029,9 +1029,9 @@ fn system_registers_hints_barriers() {
 #[test]
 fn unknown_encodings_stop_with_word_and_pc() {
     for w in [
-        0x1E22_0820u32, // fmul s0, s1, s2
+        0x1EE2_0820u32, // fmul h0, h1, h2 (half precision)
         0xFFFF_FFFF,
-        0x9E67_0000, // fmov d0, x0
+        0x4E20_8400, // add v0.16b, v0.16b, v0.16b (Advanced SIMD)
         0xD69F_03E0, // eret
         0x3D80_0000, // str q0, [x0]
         0xD500_401F, // cfinv (FEAT_FlagM)
