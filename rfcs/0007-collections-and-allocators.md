@@ -307,7 +307,6 @@ These are rules on the syntax of the later expression, not on what it borrows, s
 - A `match` whose scrutinee is a method call on a place in collection storage (`match vv[i].get(k(0))`) follows the simple-argument rule like any other such call, so a call in the argument is rejected even where it would be safe. Bind it with `let` first.
 - `gpu::atomic_add(place, v, …)` computes its place before `v` (`front/lower.rs`, the `gpu::atomic_add` arm), and the simple-expression rule is not applied there. R2 keeps `Vec` and `Map` out of `gpu` code, so no growable buffer can be reached; a fixed collection's inline storage is not freed.
 - `addr_of(x)` inside `unsafe { }` takes a raw pointer to any `var` place, including one in collection storage. It is outside the rule by design: raw pointers are `unsafe`.
-- Unbounded recursion (for example a destructor that, at every drop, creates and drops another value of its own type) overflows the interpreter's host stack and aborts the process instead of trapping. This holds for any unbounded recursion in v0, not only for destructors; the oracle runs the interpreter on a large stack, and native code faults on its stack guard.
 
 **Not changed.** References to a collection itself (`&v`, `&mut v`, `&s.v` as an argument) are ordinary references to a resource, checked as before. The borrow rules for views of arrays, text and fixed collections are those of v0.
 

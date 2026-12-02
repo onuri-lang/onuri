@@ -1423,10 +1423,11 @@ fn module(src: &Src) -> Module {
 
 /// The interpreter's run, rendered as the image prints it: (UART text, exit status).
 fn expected(m: &Module, input: Option<&[u32]>) -> (String, i32) {
-    // The interpreter recurses once per IR call: give deep programs room.
+    // The interpreter recurses once per IR call: give deep programs room, up to its
+    // call-depth limit.
     std::thread::scope(|s| {
         std::thread::Builder::new()
-            .stack_size(256 << 20)
+            .stack_size(onuri_interp::interp::STACK_BYTES)
             .spawn_scoped(s, || expected_on_this_thread(m, input))
             .unwrap()
             .join()
@@ -1480,6 +1481,11 @@ fn expected_on_this_thread(m: &Module, input: Option<&[u32]>) -> (String, i32) {
         Ok(Outcome::Halted) => {
             out += "halt\n";
             0
+        }
+        // The interpreter's call-depth limit: the fault handler's report for the stack guard.
+        Err(d) if d.kind == "trap" && d.msg == "stack overflow" => {
+            out += "stack overflow\n";
+            1
         }
         Err(d) if d.kind == "trap" => {
             out += "trap\n";
@@ -1780,6 +1786,7 @@ fn trap_kind(msg: &str) -> &'static str {
         m if m.starts_with("shift by") => "shift amount",
         m if m.contains("out of bounds") => "bounds",
         m if m.starts_with("trap ") => "trap",
+        "stack overflow" => "stack overflow",
         m => panic!("unknown trap `{m}`"),
     }
 }
@@ -1788,7 +1795,7 @@ fn trap_kind(msg: &str) -> &'static str {
 fn trap_msg(m: &Module, input: Option<&[u32]>) -> Option<String> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
-            .stack_size(256 << 20)
+            .stack_size(onuri_interp::interp::STACK_BYTES)
             .spawn_scoped(s, || {
                 let r = match input {
                     Some(i) => Machine::new(m, TaskHost::new(i.to_vec()))

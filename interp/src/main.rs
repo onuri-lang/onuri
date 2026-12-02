@@ -9,7 +9,12 @@
 use std::process::ExitCode;
 
 use onuri_interp::front::{Candidate, compile_with, modules::compile_dir};
-use onuri_interp::{check::check, host::EmbeddedHost, interp::Machine, parse::parse};
+use onuri_interp::{
+    check::check,
+    host::EmbeddedHost,
+    interp::{Machine, with_stack},
+    parse::parse,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -79,36 +84,39 @@ fn main() -> ExitCode {
         .and_then(|i| args.get(i + 1))
         .and_then(|t| t.parse().ok())
         .unwrap_or(10);
-    let mut vm = match Machine::new(&m, EmbeddedHost::new(ticks)) {
-        Ok(vm) => vm,
-        Err(d) => {
-            println!("{}", d.to_json());
-            return ExitCode::FAILURE;
+    // A large stack, so unbounded recursion ends in the `stack overflow` trap.
+    with_stack(|| {
+        let mut vm = match Machine::new(&m, EmbeddedHost::new(ticks)) {
+            Ok(vm) => vm,
+            Err(d) => {
+                println!("{}", d.to_json());
+                return ExitCode::FAILURE;
+            }
+        };
+        let out = vm.run_entry();
+        for e in &vm.host.mmio_log {
+            println!(
+                "{{\"t_ms\": {}, \"mmio\": \"{}\", \"addr\": \"0x{:x}\", \"value\": {}}}",
+                e.t_ms,
+                if e.write { "write" } else { "read" },
+                e.addr,
+                e.value
+            );
         }
-    };
-    let out = vm.run_entry();
-    for e in &vm.host.mmio_log {
+        let s = &vm.stats;
         println!(
-            "{{\"t_ms\": {}, \"mmio\": \"{}\", \"addr\": \"0x{:x}\", \"value\": {}}}",
-            e.t_ms,
-            if e.write { "write" } else { "read" },
-            e.addr,
-            e.value
+            "{{\"heap_ops\": {}, \"bounds_checks\": {}, \"byte_copies\": {}, \"max_call_depth\": {}, \"runtime_steps\": {}}}",
+            s.heap_ops, s.bounds_checks, s.byte_copies, s.max_call_depth, s.runtime_steps
         );
-    }
-    let s = &vm.stats;
-    println!(
-        "{{\"heap_ops\": {}, \"bounds_checks\": {}, \"byte_copies\": {}, \"max_call_depth\": {}, \"runtime_steps\": {}}}",
-        s.heap_ops, s.bounds_checks, s.byte_copies, s.max_call_depth, s.runtime_steps
-    );
-    match out {
-        Ok(o) => {
-            println!("{{\"outcome\": \"{o:?}\"}}");
-            ExitCode::SUCCESS
+        match out {
+            Ok(o) => {
+                println!("{{\"outcome\": \"{o:?}\"}}");
+                ExitCode::SUCCESS
+            }
+            Err(d) => {
+                println!("{}", d.to_json());
+                ExitCode::FAILURE
+            }
         }
-        Err(d) => {
-            println!("{}", d.to_json());
-            ExitCode::FAILURE
-        }
-    }
+    })
 }

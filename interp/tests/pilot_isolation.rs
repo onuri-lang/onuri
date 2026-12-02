@@ -39,8 +39,12 @@ fn unbounded_recursion_fails_instead_of_aborting() {
                fn main() {\n    output(f(0));\n}\n";
     let g = grade("conntrack", Candidate::A, src, true);
     assert!(g.compiled && !g.ok() && g.passed == 0, "{g:?}");
+    // The interpreter's call-depth limit ends it in a trap, not a crash or a timeout.
     let e = g.error.unwrap();
-    assert!(e.contains("crashed") || e.contains("timed out"), "{e}");
+    assert!(
+        e.contains("stack overflow") && !e.contains("crashed"),
+        "{e}"
+    );
 }
 
 #[test]
