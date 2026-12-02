@@ -262,11 +262,15 @@ pub enum RelocKind {
     /// `.text`, or to an import through its PLT stub.
     Branch26,
     /// A 64-bit pointer in `.data.rel.ro` or `.data` to a local address:
-    /// `R_AARCH64_RELATIVE` at load.
+    /// `R_AARCH64_RELATIVE` at load. A pointer to an import in data
+    /// (`R_AARCH64_ABS64` against a symbol) is not supported yet: it is
+    /// rejected; load the address through the GOT in code instead.
     Abs64,
 }
 
 /// One relocation: patch `at` with the address of `target` + `addend`.
+/// A local target is an offset in a non-empty section, up to one past its
+/// end. The addend must be 0 when the target is an import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reloc {
     pub at: Loc,
@@ -433,7 +437,13 @@ pub fn write_so(so: &SharedObject) -> Result<Vec<u8>, SoError> {
             Section::Bss => so.bss,
         }
     };
+    // A local target may be one past the end of its section (an end
+    // label), but the section must not be empty: an empty section has no
+    // header and no place of its own in the layout.
     let check_loc = |l: Loc, what: &str| -> Result<(), SoError> {
+        if sec_len(l.section) == 0 {
+            return err(format!("{what}: {:?} is empty", l.section));
+        }
         if l.offset > sec_len(l.section) {
             return err(format!(
                 "{what}: offset {:#x} is past the end of {:?} ({:#x} bytes)",
@@ -445,9 +455,12 @@ pub fn write_so(so: &SharedObject) -> Result<Vec<u8>, SoError> {
         Ok(())
     };
     for e in &so.exports {
-        check_loc(e.at, &format!("export {}", e.name))?;
-        if sec_len(e.at.section) == 0 {
-            return err(format!("export {}: {:?} is empty", e.name, e.at.section));
+        let len = sec_len(e.at.section);
+        if e.at.offset >= len || e.size > len - e.at.offset {
+            return err(format!(
+                "export {}: {:#x}+{:#x} does not fit in {:?} ({len:#x} bytes)",
+                e.name, e.at.offset, e.size, e.at.section
+            ));
         }
         match (e.kind, e.at.section) {
             (SymKind::Func, Section::Text) => {}
@@ -502,6 +515,19 @@ pub fn write_so(so: &SharedObject) -> Result<Vec<u8>, SoError> {
         match (r.kind, r.target) {
             (_, Target::Import(i)) if i >= so.imports.len() => {
                 return err(format!("{what}: import index {i} out of range"));
+            }
+            (_, Target::Import(i)) if r.addend != 0 => {
+                return err(format!(
+                    "{what}: addend {} on import {}: a GOT slot or PLT stub has no \
+                     offset; load the address and add it in code",
+                    r.addend, so.imports[i].name
+                ));
+            }
+            (RelocKind::Branch26, Target::Import(i)) if so.imports[i].kind == SymKind::Object => {
+                return err(format!(
+                    "{what}: import {} is an object, not a function",
+                    so.imports[i].name
+                ));
             }
             (RelocKind::GotPage | RelocKind::GotLo12, Target::Import(i)) => needs_got[i] = true,
             (RelocKind::Branch26, Target::Import(i)) => needs_plt[i] = true,
@@ -1316,7 +1342,78 @@ mod tests {
 
         let mut so = minimal();
         so.exports[0].at = Loc::text(8);
-        assert!(write_so(&so).unwrap_err().0.contains("past the end"));
+        assert!(write_so(&so).unwrap_err().0.contains("does not fit"));
+        let mut so = minimal();
+        so.exports[0].at = Loc::text(4); // offset == len
+        so.exports[0].size = 0;
+        assert!(write_so(&so).unwrap_err().0.contains("does not fit"));
+        let mut so = minimal();
+        so.exports[0].size = 8; // runs past the end
+        assert!(write_so(&so).unwrap_err().0.contains("does not fit"));
+
+        // A local target in an empty section.
+        let mut so = minimal();
+        so.text = vec![0, 0, 0, 0x90, 0xc0, 0x03, 0x5f, 0xd6]; // ADRP x0; RET
+        so.relocs.push(Reloc {
+            at: Loc::text(0),
+            kind: RelocKind::AdrpPage,
+            target: Target::Local(Loc::data(0)),
+            addend: 0,
+        });
+        assert!(write_so(&so).unwrap_err().0.contains("Data is empty"));
+        // One past the end of a non-empty section is allowed.
+        so.data = vec![0; 8];
+        so.relocs[0].target = Target::Local(Loc::data(8));
+        assert!(write_so(&so).is_ok());
+
+        // Addends on imports, and a call to an object import.
+        let import_reloc = |kind, word: u32, addend, ikind| {
+            let mut so = minimal();
+            so.text = [word, 0xd65f_03c0]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            so.imports.push(Import {
+                name: "g".into(),
+                kind: ikind,
+            });
+            so.relocs.push(Reloc {
+                at: Loc::text(0),
+                kind,
+                target: Target::Import(0),
+                addend,
+            });
+            write_so(&so)
+        };
+        for (kind, word) in [
+            (RelocKind::GotPage, 0x9000_0010),
+            (RelocKind::GotLo12, 0xf940_0210),
+            (RelocKind::Branch26, 0x9400_0000),
+        ] {
+            assert!(
+                import_reloc(kind, word, 0, SymKind::Func).is_ok(),
+                "{kind:?}"
+            );
+            let e = import_reloc(kind, word, 8, SymKind::Func).unwrap_err();
+            assert!(e.0.contains("addend 8 on import g"), "{kind:?}: {e}");
+        }
+        let e = import_reloc(RelocKind::Branch26, 0x9400_0000, 0, SymKind::Object).unwrap_err();
+        assert!(e.0.contains("is an object"), "{e}");
+
+        // Abs64 to an import is not supported.
+        let mut so = minimal();
+        so.data = vec![0; 8];
+        so.imports.push(Import {
+            name: "g".into(),
+            kind: SymKind::Func,
+        });
+        so.relocs.push(Reloc {
+            at: Loc::data(0),
+            kind: RelocKind::Abs64,
+            target: Target::Import(0),
+            addend: 0,
+        });
+        assert!(write_so(&so).unwrap_err().0.contains("through the GOT"));
 
         let mut so = minimal();
         so.relocs.push(Reloc {

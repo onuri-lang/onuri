@@ -178,6 +178,8 @@ impl Machine {
         let round_down = |x: u64| x & !(page - 1);
         let round_up = |x: u64| x.div_ceil(page) * page;
         let mut segments = Vec::new();
+        // (p_vaddr, p_memsz) of each PT_LOAD, to bound relocation targets.
+        let mut loads: Vec<(u64, u64)> = Vec::new();
         let mut dynamic = None;
         let mut relro = None;
         for i in 0..phnum {
@@ -236,6 +238,7 @@ impl Machine {
                 .write(start, &b[fstart as usize..(off + filesz) as usize], true)
                 .map_err(|a| format!("cannot write {a:#x}"))?;
             segments.push((start, end, prot));
+            loads.push((vaddr, memsz));
         }
         if segments.is_empty() {
             return Err("no PT_LOAD segment".into());
@@ -367,6 +370,13 @@ impl Machine {
                     }
                     t => return Err(format!("unsupported relocation type {t}")),
                 };
+                if !loads.iter().any(|&(v, m)| {
+                    r_offset >= v && r_offset.checked_add(8).is_some_and(|e| e <= v + m)
+                }) {
+                    return Err(format!(
+                        "relocation offset {r_offset:#x} is outside the library's segments"
+                    ));
+                }
                 let p = base + r_offset;
                 self.mem
                     .write(p, &value.to_le_bytes(), false)

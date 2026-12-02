@@ -122,6 +122,13 @@ fn refuses_text_relocations_and_startup_work() {
             .unwrap_err();
         assert!(e.contains(name), "{e}");
     }
+    // A relocation outside the library's own segments (here into the
+    // host stack's address range) is refused, not written.
+    let mut bad = lib(6, None);
+    bad[0x150..0x158].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+    let mut m = machine();
+    let e = m.load_so(&bad, BASE, 4096, &mut |_| None).unwrap_err();
+    assert!(e.contains("outside the library's segments"), "{e}");
     // p_align 4 KiB is too small for a 16 KiB-page kernel.
     let mut m = machine();
     let e = m
