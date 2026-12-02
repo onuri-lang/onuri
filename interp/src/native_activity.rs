@@ -213,6 +213,27 @@ pub fn check_externs(m: &Module) -> Result<(), String> {
     Ok(())
 }
 
+/// The host calls the export `sym` through a table or looper slot whose C signature is
+/// `sig`: the export must have that signature (an `int` flag taken as a `u64` reads junk).
+/// Both hosts check it before every call.
+pub fn check_callee(m: &Module, sym: &str, sig: (&[C], C)) -> Result<(), String> {
+    let f = m
+        .func(&format!("@{sym}"))
+        .ok_or_else(|| format!("`{sym}` is not a function of the library"))?;
+    let (ps, r) = sig;
+    let ok = f.params.len() == ps.len()
+        && f.params.iter().zip(ps).all(|((_, t), c)| c.admits(t))
+        && r.admits(&f.ret);
+    if !ok {
+        return Err(format!(
+            "`{sym}` is {:?} -> {:?}, but the host calls it as {ps:?} -> {r:?} (a C signature mismatch)",
+            f.params.iter().map(|p| &p.1).collect::<Vec<_>>(),
+            f.ret
+        ));
+    }
+    Ok(())
+}
+
 /// Window size in pixels (a small screen keeps the pixel check cheap on the simulator).
 pub const WIDTH: u32 = 8;
 pub const HEIGHT: u32 = 4;
@@ -1164,18 +1185,9 @@ impl Platform for Machine<'_, NativeActivityHost> {
         let sym = self
             .export_at(addr)
             .ok_or_else(|| format!("{addr:#x} is not the address of an export"))?;
+        check_callee(self.module(), sym, sig)?;
         let f = self.module().func(&format!("@{sym}")).unwrap();
-        let (ps, r) = sig;
-        let ok = f.params.len() == ps.len()
-            && f.params.iter().zip(ps).all(|((_, t), c)| c.admits(t))
-            && r.admits(&f.ret);
-        if !ok {
-            return Err(format!(
-                "`{sym}` is {:?} -> {:?}, but the host calls it as {ps:?} -> {r:?} (a C signature mismatch)",
-                f.params.iter().map(|p| &p.1).collect::<Vec<_>>(),
-                f.ret
-            ));
-        }
+        let r = sig.1;
         // The C caller passes registers; the callee sees them at its parameter types (an
         // `int` takes the low 32 bits).
         let vals = f

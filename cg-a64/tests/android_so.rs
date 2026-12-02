@@ -34,8 +34,8 @@ use onuri_interp::front::{Candidate, compile_library};
 use onuri_interp::interp::Machine as Vm;
 use onuri_interp::ir::Module;
 use onuri_interp::native_activity::{
-    Args, C, Ev, Foreign, NativeActivityHost, Platform, SIGNATURES, Script, World, check_externs,
-    destroy_while_shown_script, drive, l1_script,
+    Args, C, Ev, Foreign, NativeActivityHost, Platform, SIGNATURES, Script, World, check_callee,
+    check_externs, destroy_while_shown_script, drive, l1_script,
 };
 
 mod so_check;
@@ -183,8 +183,11 @@ impl Sim {
         };
         let lib = m.load_so(file, LIB_BASE, page, &mut resolve).unwrap();
         // The host's C memory: the activity, its callback table, window pixels (a page each).
+        // Each C object is bounded byte-exactly (experiment E): an access past its end
+        // faults as the interpreter's model reports it, not only one past its page.
         for (a, n) in World::regions() {
             map_rw(&mut m, a, n);
+            m.mem.bound_exact(a, n);
         }
         World::init_memory(&mut SimArgs {
             m: &mut m,
@@ -243,6 +246,16 @@ impl Platform for Sim {
         self.m.mem.unmap(start, end - start);
     }
     fn call(&mut self, addr: u64, args: &[u64], sig: (&[C], C)) -> Result<u64, String> {
+        // The export at `addr` must have the slot's C signature, as on the interpreter
+        // (experiment B).
+        let sym = self
+            .lib
+            .exports
+            .iter()
+            .find(|e| *e.1 == addr)
+            .map(|e| e.0.clone())
+            .ok_or_else(|| format!("{addr:#x} is not the address of an export"))?;
+        check_callee(&self.module, &sym, sig)?;
         let Sim { m, fns, world, .. } = self;
         let mut host = |m: &mut Machine, i: usize| -> Result<(), String> {
             let (name, params, ret) = SIGNATURES[i];
@@ -402,12 +415,84 @@ fn l1_so_a4_breaches_fail_as_on_the_interpreter() {
     }
 }
 
+/// Experiment B: a callback whose parameters differ from its slot's C signature (an `int`
+/// focus flag taken as a `u64`) is an error natively too, before the call, as on the
+/// interpreter.
+#[test]
+fn a_callback_with_the_wrong_c_signature_fails_natively() {
+    let bad = L1.replace(
+        "pub fn on_focus_changed(activity: u64, has_focus: i32)",
+        "pub fn on_focus_changed(activity: u64, has_focus: u64)",
+    );
+    assert_ne!(bad, L1);
+    let m = module(&bad);
+    let interp = interp_trace(&bad, &l1_script()).unwrap_err();
+    let native = sim_trace(&build_module(&m).file, m, 16384, &l1_script()).unwrap_err();
+    assert!(native.contains("C signature mismatch"), "{native}");
+    assert_eq!(native, interp);
+}
+
+/// Experiment E: the host's C objects are bounded byte-exactly on both runs. Reading the
+/// 8 bytes just past `ANativeActivity` (80 bytes, on a page of its own) fails natively,
+/// not only on the interpreter.
+#[test]
+fn c_memory_is_bounded_exactly_natively() {
+    let from =
+        "    let table = unsafe { Volatile<u64>::at(activity).read() }; // activity->callbacks";
+    let bad = L1.replace(
+        from,
+        &format!(
+            "{from}
+    let past = unsafe {{ Volatile<u64>::at(activity + 80u64).read() }};"
+        ),
+    );
+    assert_ne!(bad, L1);
+    let m = module(&bad);
+    let interp = interp_trace(&bad, &l1_script()).unwrap_err();
+    let native = sim_trace(&build_module(&m).file, m, 16384, &l1_script()).unwrap_err();
+    assert!(
+        native.contains("SIGSEGV") || native.contains("Segv"),
+        "{native}"
+    );
+    assert!(
+        native.contains("step 0") && interp.contains("step 0"),
+        "{interp} / {native}"
+    );
+    // The last byte of the object is still accessible.
+    let ok = L1.replace(
+        from,
+        &format!(
+            "{from}
+    let last = unsafe {{ Volatile<u64>::at(activity + 72u64).read() }};"
+        ),
+    );
+    let m = module(&ok);
+    assert_eq!(
+        sim_trace(&build_module(&m).file, m, 16384, &l1_script()).unwrap(),
+        interp_trace(&ok, &l1_script()).unwrap()
+    );
+}
+
 #[test]
 fn library_rules_are_required_and_executables_still_reject_c_memory() {
     // `lower_so` takes only a module compiled as a C library (RFC-0014).
     let plain = onuri_interp::front::compile_with(L1, Candidate::A).unwrap();
     let e = lower_so(
         &plain,
+        &SoOptions {
+            soname: "libx.so".into(),
+            needed: vec![],
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains("compiled as a C library"), "{e}");
+    // The mark is not in the IR text format: a parsed module is never a C library, so text
+    // cannot claim the frontend's checks (fails closed).
+    let text = "onuri.ir 0\nexport(\"cb\")\nfn @cb() -> unit {\n^entry:\n    ret\n}\n";
+    let parsed = onuri_interp::parse::parse(text).unwrap();
+    assert!(!parsed.c_library);
+    let e = lower_so(
+        &parsed,
         &SoOptions {
             soname: "libx.so".into(),
             needed: vec![],

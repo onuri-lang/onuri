@@ -50,6 +50,9 @@ fn readable(prot: u8) -> u8 {
 #[derive(Default)]
 pub struct Memory {
     pages: HashMap<u64, Page, BuildHasherDefault<PageHasher>>,
+    /// Pages narrowed by [`Memory::bound_exact`]: only these byte ranges of them
+    /// are accessible.
+    exact: HashMap<u64, Vec<(u64, u64)>, BuildHasherDefault<PageHasher>>,
 }
 
 /// Rounds `x` up to a page boundary (`None` on overflow).
@@ -98,6 +101,7 @@ impl Memory {
         }
         for p in range {
             self.pages.insert(p, Page { prot, data: None });
+            self.exact.remove(&p);
         }
         true
     }
@@ -128,7 +132,47 @@ impl Memory {
     pub fn unmap(&mut self, start: u64, len: u64) {
         for p in page_range(start, len) {
             self.pages.remove(&p);
+            self.exact.remove(&p);
         }
+    }
+
+    /// Makes `[start, start + len)` (on mapped pages) accessible byte-exactly: on
+    /// each page it touches, an access outside every such range faults, as an
+    /// access outside a C object would on a host with a byte-granular checker.
+    /// A test host uses it to bound foreign C objects smaller than a page.
+    pub fn bound_exact(&mut self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = start + len;
+        for p in start / PAGE..=(end - 1) / PAGE {
+            self.exact.entry(p).or_default().push((start, end));
+        }
+    }
+
+    /// The first address of `[addr, addr + len)` outside the exact ranges of a
+    /// narrowed page, if any.
+    fn outside_exact(&self, addr: u64, len: usize) -> Option<u64> {
+        if self.exact.is_empty() {
+            return None;
+        }
+        let mut done = 0;
+        while done < len {
+            let a = addr.wrapping_add(done as u64);
+            let n = (PAGE - a % PAGE).min((len - done) as u64);
+            if let Some(rs) = self.exact.get(&(a / PAGE)) {
+                // Cover `[a, a + n)` with the page's ranges.
+                let (mut x, end) = (a as u128, a as u128 + n as u128);
+                while x < end {
+                    match rs.iter().find(|&&(s, e)| s as u128 <= x && x < e as u128) {
+                        Some(&(_, e)) => x = e as u128,
+                        None => return Some(x as u64),
+                    }
+                }
+            }
+            done += n as usize;
+        }
+        None
     }
 
     /// Changes the protection of the aligned range; false if any page in it
@@ -150,6 +194,9 @@ impl Memory {
     /// On failure returns the first address that is unmapped or lacks the
     /// permission (`buf` may then be partly filled).
     pub fn read(&self, addr: u64, buf: &mut [u8], need: u8) -> Result<(), u64> {
+        if let Some(a) = self.outside_exact(addr, buf.len()) {
+            return Err(a);
+        }
         let mut done = 0;
         while done < buf.len() {
             let a = addr.wrapping_add(done as u64);
@@ -173,6 +220,9 @@ impl Memory {
     pub fn write(&mut self, addr: u64, buf: &[u8], force: bool) -> Result<(), u64> {
         // Check first so that a failing access is not partly done (enough
         // for accesses of up to a page; longer syscall buffers may be).
+        if let Some(a) = self.outside_exact(addr, buf.len()) {
+            return Err(a);
+        }
         let last = addr.wrapping_add(buf.len() as u64).wrapping_sub(1);
         for a in [addr, last] {
             if buf.is_empty() {
@@ -198,5 +248,28 @@ impl Memory {
             done += n;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_exact_narrows_a_page_to_its_objects() {
+        let mut m = Memory::new();
+        assert!(m.map(0x10000, PAGE, PROT_READ | PROT_WRITE));
+        m.bound_exact(0x10010, 16);
+        m.bound_exact(0x10020, 8);
+        let mut b = [0u8; 8];
+        assert!(m.write(0x10010, &[1; 24], false).is_ok());
+        assert!(m.read(0x10020, &mut b, PROT_READ).is_ok());
+        assert_eq!(m.read(0x10024, &mut b, PROT_READ), Err(0x10028));
+        assert_eq!(m.write(0x1000c, &[0; 8], false), Err(0x1000c));
+        assert_eq!(m.read(0x10800, &mut b, PROT_READ), Err(0x10800));
+        // Unmapping drops the bounds with the page; a fresh mapping is whole again.
+        m.unmap(0x10000, PAGE);
+        assert!(m.map(0x10000, PAGE, PROT_READ | PROT_WRITE));
+        assert!(m.read(0x10800, &mut b, PROT_READ).is_ok());
     }
 }
