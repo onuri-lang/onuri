@@ -129,3 +129,28 @@ fn the_oir_binary_reports_the_trap() {
         "{stdout}"
     );
 }
+
+/// Under an address-space limit too low for a `STACK_BYTES` thread, `oir run` still runs
+/// (`with_stack` retries with smaller stacks) instead of panicking.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_oir_binary_runs_under_an_address_space_limit() {
+    let dir = std::env::temp_dir().join(format!("oir-rlimit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ret.oir");
+    std::fs::write(
+        &file,
+        "onuri.ir 0\nentry\nfn @main() -> u32 {\n^entry:\n    %r = const u32 7\n    ret %r\n}\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -v 300000 && exec \"$0\" run \"$1\""])
+        .arg(env!("CARGO_BIN_EXE_oir"))
+        .arg(&file)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(stdout.contains("Returned"), "{stdout}");
+}

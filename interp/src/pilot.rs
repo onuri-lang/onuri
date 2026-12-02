@@ -419,8 +419,9 @@ fn not_compiled(total: usize, e: String) -> Grade {
 /// limit as the other languages (ADR-0008 decision 4): a program that loops forever fails
 /// that case instead of hanging the grader, and a crash fails it instead of aborting the
 /// grader. Unbounded recursion ends in the interpreter's `stack overflow` trap, a runtime
-/// error of its case, in or out of a child process. Once a case has timed out, the later cases are not run and count as failed. Without
-/// it (library use, unit tests), cases run in this process.
+/// error of its case, in or out of a child process. Once a case has timed out, the later
+/// cases are not run and count as failed. Without it (library use, unit tests), cases run in
+/// this process.
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     let cs = cases(task, hidden);
     let m = match compile_with(src, cand) {

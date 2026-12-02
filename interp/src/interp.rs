@@ -273,19 +273,48 @@ pub struct Machine<'m, H: Host> {
 pub const CALL_DEPTH_LIMIT: u64 = 1 << 16;
 
 /// Host stack, in bytes, that holds [`CALL_DEPTH_LIMIT`] interpreter frames with room to spare.
+/// It is address space the thread's pages fill only as the stack grows, as long as the host
+/// lets a process reserve memory it has not committed (Linux overcommit modes 0 and 1). Under
+/// strict overcommit (mode 2) or a low `RLIMIT_AS`, [`with_stack`] falls back to less.
 pub const STACK_BYTES: usize = 512 << 20;
+
+/// The smallest stack [`with_stack`] asks for before it runs `f` on the calling thread.
+const MIN_STACK_BYTES: usize = 8 << 20;
 
 /// Runs `f` on a thread with [`STACK_BYTES`] of stack, so a run that recurses up to
 /// [`CALL_DEPTH_LIMIT`] ends in the `stack overflow` trap instead of aborting the host. A
 /// panic in `f` is passed on.
+///
+/// When the host refuses a thread that large (strict overcommit, `RLIMIT_AS`), it retries
+/// with half the size down to 8 MiB, then runs `f` on the calling thread. The depth limit
+/// still applies, but a run that recurses deep enough may then overflow the host stack and
+/// abort before it reaches the limit (spec/ir-v0.md section 7, "Stack").
 pub fn with_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|s| {
-        let h = std::thread::Builder::new()
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(s, f)
-            .expect("spawn an interpreter thread");
-        h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
-    })
+    let sizes = std::iter::successors(Some(STACK_BYTES), |&n| Some(n / 2))
+        .take_while(|&n| n >= MIN_STACK_BYTES);
+    with_stack_sizes(sizes, f)
+}
+
+/// [`with_stack`] trying each of `sizes` in turn.
+fn with_stack_sizes<T: Send>(
+    sizes: impl IntoIterator<Item = usize>,
+    f: impl FnOnce() -> T + Send,
+) -> T {
+    // A failed spawn drops its closure: keep `f` outside it so the next try still has it.
+    let f = std::sync::Mutex::new(Some(f));
+    let take = || f.lock().unwrap().take().expect("`f` runs once");
+    for n in sizes {
+        let r = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(n)
+                .spawn_scoped(s, || take()())
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+        });
+        if let Ok(v) = r {
+            return v;
+        }
+    }
+    take()()
 }
 
 /// The largest heap object the interpreter makes, in slots (one slot per scalar). A slot is a
@@ -718,7 +747,14 @@ impl<'m, H: Host> Machine<'m, H> {
     }
 
     /// Run the handler for `irq` to completion.
+    ///
+    /// Handlers are not nested: `run_frame` polls only outside handlers, and `wfi` (whose
+    /// `Ext::Interrupts` comes back through `step`) is rejected inside one. So at most one
+    /// large `step` frame sits under the handlers on the host stack, and their calls go
+    /// through `call` and its depth limit like any other. GPU kernels are launched by the
+    /// host (`launch`), never from `step`.
     fn interrupt(&mut self, irq: u32, line: usize) -> Result<(), Fault> {
+        debug_assert_eq!(self.irq_depth, 0, "interrupt handlers do not nest");
         let h = self
             .module
             .fns
@@ -1344,5 +1380,27 @@ fn at_call(e: Fault, f: &str, line: usize) -> Fault {
             Fault::Err(d)
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_stack_sizes;
+
+    /// Too large for any 64-bit address space: the spawn fails.
+    const HUGE: usize = 1 << 46;
+
+    #[test]
+    fn with_stack_retries_with_smaller_stacks() {
+        let here = std::thread::current().id();
+        let ran = with_stack_sizes([HUGE, 8 << 20], || std::thread::current().id());
+        assert_ne!(ran, here);
+    }
+
+    #[test]
+    fn with_stack_falls_back_to_the_calling_thread() {
+        let here = std::thread::current().id();
+        let ran = with_stack_sizes([HUGE, HUGE], || std::thread::current().id());
+        assert_eq!(ran, here);
     }
 }
