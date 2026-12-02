@@ -180,7 +180,7 @@ into `solution/` and running `grade` once, to test the pipeline without tokens (
 
 Rules for every task (ADR-0010 decision 5, ADR-0008 decision 1): references pass in all four
 languages; the text's examples are the visible cases; at least 3 plausible mistakes in **each**
-reference fail; every hidden case is within the text's limits; no standard-library routine of
+reference fail, each on at least 2 cases; every hidden case is within the text's limits; no standard-library routine of
 a baseline solves the task. Inputs and outputs stay `u32` words through the pilot host (at most
 256 of each, the runtimes' limit). `interp/tests/stage2.rs` checks all of this for every task
 in `bench::STAGE2`.

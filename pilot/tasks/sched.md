@@ -45,9 +45,10 @@ work whatever runs.
 
 Each task has a **base priority** from 0 to 7 (7 is the most urgent), given at `SPAWN` and
 changed by `PRIO`. Its **effective priority** is the largest of its base priority and the
-effective priorities of all the tasks that wait for a mutex it holds. This is transitive: if
-task A waits for a mutex that B holds, and B waits for a mutex that C holds, C's effective
-priority is at least A's. Effective priorities are computed afresh whenever the tasks' states
+effective priorities of all the tasks that wait for a mutex it holds. Since it is the
+waiters' *effective* priorities that count, priority passes along chains of waiting: a task
+holding a mutex that a waiting task wants, whose own mutex an urgent task wants, runs at
+least at the urgent task's priority, however long the chain. Effective priorities are computed afresh whenever the tasks' states
 change, so they also go down again when a mutex is let go, one mutex at a time.
 
 ### The ready line
@@ -115,8 +116,8 @@ count from 0 to 15.
   the one that started waiting first) is woken and takes the unit (the count does not
   change); otherwise the count goes up by 1.
 
-A task that waits for a semaphore passes on priority like any task: it still holds its
-mutexes. Semaphores themselves pass on no priority.
+A task that waits for a semaphore still inherits priority through the mutexes it holds.
+Semaphores themselves pass on no priority.
 
 ## Status codes
 
@@ -138,7 +139,9 @@ mutexes. Semaphores themselves pass on no priority.
 
 Each command checks its errors **in the order listed for it** and reports the first one that
 applies. Statuses 12 and 13 **stop** the program: no later word is read, and the program goes
-on with "At the end" below.
+on with "At the end" below. A command is read whole before it is checked: an unknown opcode
+is 13, and a command whose operands do not all fit in the input is 12, before any check in
+its row.
 
 ## Commands
 

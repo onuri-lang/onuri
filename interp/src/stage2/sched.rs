@@ -472,7 +472,11 @@ fn visible() -> Vec<Vec<u32>> {
 fn edge() -> Vec<Vec<u32>> {
     vec![
         vec![],
-        // Unknown opcodes stop at once; truncated commands stop too.
+        // Unknown opcodes stop at once; truncated commands stop too, before any check (a
+        // SLEEP or LOCK with the CPU idle, a SPAWN of a bad task).
+        vec![3],
+        vec![5],
+        vec![1, 9],
         vec![0, 1, 1, 1],
         vec![1, 1, 1, 13, 1, 2, 1],
         vec![4294967295],
@@ -534,11 +538,15 @@ fn edge() -> Vec<Vec<u32>> {
         // A deadlock of three; a chain through a sleeping owner is no cycle; the refused task
         // keeps running.
         vec![
-            1, 1, 3, 5, 1, 3, 1, 1, 2, 3, 5, 2, 5, 1, 1, 3, 3, 5, 3, 5, 2, 4, 2, 5, 1, 12, 3, 10,
+            1, 1, 3, 5, 1, 3, 1, 1, 2, 3, 5, 2, 5, 1, 1, 3, 3, 5, 3, 5, 2, 4, 2, 5, 3, 12, 3, 10,
             12, 3,
         ],
         vec![
             1, 1, 3, 5, 1, 3, 10, 1, 2, 5, 5, 1, 12, 2, 4, 10, 4, 1, 12, 1,
+        ],
+        // Another cycle of three: 4 asks for 6's mutex, 6 waits for 5's, 5 waits for 4's.
+        vec![
+            1, 4, 2, 5, 1, 1, 5, 3, 5, 2, 5, 1, 1, 6, 5, 5, 3, 5, 2, 5, 3,
         ],
         // Time slices: three tasks of equal priority rotate every 4 ticks; a task that is
         // preempted starts a fresh slice when it runs again.
@@ -664,6 +672,13 @@ pub const MUTATIONS: &[Mutation] = &[
         file: "mutex.onu",
         from: "        x = s.owner[s.obj[x]];",
         to: "        s.res.clear();\n        return false;",
+        why: "no deadlock is detected",
+    },
+    Mutation {
+        lang: "A",
+        file: "mutex.onu",
+        from: "        x = s.owner[s.obj[x]];",
+        to: "        x = s.owner[s.obj[x]];\n        if x != r {\n            s.res.clear();\n            return false;\n        }",
         why: "only a cycle of two tasks is found",
     },
     Mutation {
@@ -692,6 +707,13 @@ pub const MUTATIONS: &[Mutation] = &[
         file: "mutex.rs",
         from: "let wanted = tasks.get(x).mutex_wanted()?;\n            x = self.owner[wanted]?;",
         to: "let _ = tasks.get(x).mutex_wanted()?;\n            return None;",
+        why: "no deadlock is detected",
+    },
+    Mutation {
+        lang: "rust",
+        file: "mutex.rs",
+        from: "x = self.owner[wanted]?;",
+        to: "x = self.owner[wanted]?;\n            if x != r {\n                return None;\n            }",
         why: "only a cycle of two tasks is found",
     },
     Mutation {
