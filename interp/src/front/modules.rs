@@ -2515,6 +2515,35 @@ impl Rw<'_> {
             }
             ExprKind::Try(a) => ExprKind::Try(b(self, a)?),
             ExprKind::Await(a) => ExprKind::Await(b(self, a)?),
+            ExprKind::Block(stmts, tail) => {
+                self.locals.push(Vec::new());
+                let r = stmts
+                    .iter()
+                    .map(|s| self.stmt(s))
+                    .collect::<R<Vec<_>>>()
+                    .and_then(|ss| Ok((ss, tail.as_ref().map(|t| b(self, t)).transpose()?)));
+                self.locals.pop();
+                let (ss, tail) = r?;
+                ExprKind::Block(ss, tail)
+            }
+            ExprKind::If(c, t, els) => ExprKind::If(
+                b(self, c)?,
+                b(self, t)?,
+                els.as_ref().map(|e| b(self, e)).transpose()?,
+            ),
+            ExprKind::Match(scrut, arms) => {
+                let scrut = b(self, scrut)?;
+                let mut out = Vec::new();
+                for (p, body) in arms {
+                    self.locals.push(Vec::new());
+                    let r = self.pat(p, line).and_then(|p| Ok((p, self.expr(body)?)));
+                    self.locals.pop();
+                    out.push(r?);
+                }
+                ExprKind::Match(scrut, out)
+            }
+            ExprKind::Return(v) => ExprKind::Return(v.as_ref().map(|v| b(self, v)).transpose()?),
+            ExprKind::Break(_) | ExprKind::Continue(_) => e.kind.clone(),
         };
         Ok(Expr { kind, line })
     }

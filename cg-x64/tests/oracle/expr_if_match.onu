@@ -1,0 +1,71 @@
+// cases: 0 | 1 | 7 | 8 | 13 | 255 | 4294967295
+// random: 8 0
+// RFC-0012 4.3: `if` and `match` as expressions and block values, in loops: else-if chains,
+// struct and enum joins, untyped literals typed by the other branch, diverging branches
+// (`return`, `break`, `continue`, `?`) that join with any type.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+enum Kind { Add, Sub, Mov(u16) }
+struct P { x: u32, y: u16 }
+enum E { Odd(u32) }
+
+fn kind_of(i: u32) -> Kind { if i % 3 == 0 { return Kind::Add; } if i % 3 == 1 { return Kind::Sub; } return Kind::Mov((i % 8) as u16); }
+
+fn op(k: Kind) -> u16 {
+    match k {
+        Kind::Add => 0x1800u16,
+        Kind::Sub => 0x1A00u16,
+        Kind::Mov(r) => { let base = 0x2000u16; base | (r << 8) }
+    }
+}
+
+fn width(imm: u32) -> u32 { if imm < 8 { 16 } else if imm < 256 { 32 } else { 64 } }
+
+fn point(n: u32) -> P { if n % 2 == 0 { P { x: n, y: 1 } } else { P { x: n / 2, y: 2 } } }
+
+fn half(x: u32) -> Result<u32, E> { if x % 2 == 1 { return Err(E::Odd(x)); } return Ok(x / 2); }
+
+fn halves(x: u32) -> Result<u32, E> {
+    let a = if x > 4 { half(x)? } else { 0 };
+    let b = if a == 0 { return Ok(77) } else { half(a)? };
+    Ok(a + b)
+}
+
+fn first_over(xs: &[u32], lim: u32) -> u32 {
+    var i = 0u32;
+    loop {
+        let at = if i < xs.len() { i } else { return 1000; };
+        if xs[at] > lim { break; }
+        i = if xs[at] == 0 { i + 2 } else { i + 1 };
+    }
+    i
+}
+
+#[entry]
+fn main() {
+    let n = input(0);
+    output(width(n));
+    var acc = 0u32;
+    for i in 0u32..12 {
+        acc = acc +% (op(kind_of(i +% n)) as u32);
+        let bump: u32 = match kind_of(i) { Kind::Add => 1, Kind::Sub => { 2 } Kind::Mov(r) => r as u32 };
+        acc = acc +% bump;
+        if i == 9 { continue; }
+        let s = if acc % 2 == 0 { acc / 2 } else { 3 *% acc +% 1 };
+        acc = acc ^ s;
+    }
+    output(acc);
+    let p = point(n);
+    output(p.x +% p.y as u32 * 1000000);
+    let o: Option<u32> = if n > 7 { Some(n -% 7) } else { None };
+    output(match o { Some(v) => v, None => 4242 });
+    let big = if n > 100 { 1 } else { n as u64 };
+    output((big * 3) as u32);
+    output(match halves(n) { Ok(v) => v, Err(E::Odd(x)) => 50000 +% x });
+    var xs = [0u32; 6];
+    for i in 0u32..6 { xs[i] = (n >> i) & 7; }
+    output(first_over(&xs, 4));
+    output({ let a = n % 10; let b = a * a; b + 1 });
+}

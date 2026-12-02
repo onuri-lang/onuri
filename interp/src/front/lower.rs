@@ -1301,6 +1301,16 @@ struct Fx<'a> {
     in_match: usize,
     /// Depth of `for` bodies being lowered (likewise).
     in_for: usize,
+    /// Depth of `if`/`match` expression branches being lowered (no `await` in them, RFC-0012 4.3).
+    in_value: usize,
+    /// A movable value was moved into a call argument or a literal earlier in the statement being
+    /// lowered: an early exit (`?`, `return`, …) would leak it (RFC-0012 4.3, M1).
+    stmt_owned: bool,
+    /// Parameters of the block being built (the join block of an `if`/`match` expression).
+    cur_params: Vec<(String, Ty)>,
+    /// Scope depth outside each `if`/`match` expression being lowered (its branches' own
+    /// bindings are deeper).
+    join_depth: Vec<usize>,
     /// SSA value -> the source name it was last bound to (diagnostics on the lowered IR).
     val_names: HashMap<String, String>,
     /// Length value of a view -> the element pointers of the views bound with it, so a length
@@ -1405,9 +1415,10 @@ impl Fx<'_> {
     fn finish(&mut self, term: Term, line: usize, next: String) {
         let insts = std::mem::take(&mut self.insts);
         let label = std::mem::replace(&mut self.label, next);
+        let params = std::mem::take(&mut self.cur_params);
         self.blocks.push(ir::Block {
             label,
-            params: Vec::new(),
+            params,
             insts,
             term,
             term_line: line,
@@ -2093,8 +2104,19 @@ impl Fx<'_> {
                                 _ => inner,
                             };
                             let copy = is_copy(t);
-                            // A by-value temporary (literal, enum value, call result): the callee owns it.
-                            if ps.mode == Mode::Sink
+                            // A by-value temporary (literal, enum value, call result, `if`/`match`
+                            // value): the callee owns it.
+                            let joined = matches!(
+                                inner.kind,
+                                ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+                            );
+                            if joined && inout {
+                                return Err(err(
+                                    a.line,
+                                    "an `inout` argument must be a place; bind the `if`/`match` value with `var` first",
+                                ));
+                            }
+                            if (ps.mode == Mode::Sink || joined)
                                 && matches!(
                                     inner.kind,
                                     ExprKind::StructLit(..)
@@ -2102,6 +2124,9 @@ impl Fx<'_> {
                                         | ExprKind::Call(..)
                                         | ExprKind::Try(..)
                                         | ExprKind::Method(..)
+                                        | ExprKind::If(..)
+                                        | ExprKind::Match(..)
+                                        | ExprKind::Block(..)
                                 )
                             {
                                 // A literal or call result holding views lends what they borrow
@@ -2419,6 +2444,28 @@ impl Fx<'_> {
                     other => return Err(err(line, format!("cannot cast {other:?} with `as`"))),
                 };
                 (Some(self.emit(op, line)), to)
+            }
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let sink = self.value_join(
+                    e,
+                    Sink::Val {
+                        want: want.cloned(),
+                        got: None,
+                    },
+                )?;
+                let Sink::Val { want, got } = sink.0 else {
+                    unreachable!()
+                };
+                match got.map(|g| g.0).or(want) {
+                    None | Some(Ty::Unit) => (None, Ty::Unit),
+                    Some(t) => (sink.1.into_iter().next(), t),
+                }
+            }
+            ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => {
+                return Err(err(
+                    line,
+                    "`return`, `break` and `continue` are statements, or a whole branch of an `if`/`match` expression (`None => return 0,`), in v0",
+                ));
             }
             ExprKind::UnsafeBlock(stmts, e) => {
                 if self.cand == Candidate::A {
@@ -2859,6 +2906,16 @@ impl Fx<'_> {
 
     fn is_slice(&self, e: &Expr) -> bool {
         match &e.kind {
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let mut vs = Vec::new();
+                branch_values(e, false, &mut vs);
+                vs.iter().any(|(v, _)| match &v.kind {
+                    ExprKind::Inout(x) | ExprKind::MutBorrow(x) => {
+                        matches!(x.kind, ExprKind::Range(..)) || self.is_slice(x)
+                    }
+                    _ => self.is_slice(v),
+                })
+            }
             ExprKind::Deref(x) => self.is_slice(x),
             ExprKind::Var(n) => matches!(self.lookup(n), Some(Binding::Slice(..))),
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_view),
@@ -2875,6 +2932,14 @@ impl Fx<'_> {
     /// not views here: they are bytes, never text.
     fn view_kind(&self, e: &Expr) -> Option<VKind> {
         match &e.kind {
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let mut vs = Vec::new();
+                branch_values(e, false, &mut vs);
+                vs.iter().find_map(|(v, _)| {
+                    self.view_kind(v)
+                        .or_else(|| Some(view_field(&self.chk_ty(v)?)?.2))
+                })
+            }
             ExprKind::Str(_) => Some(VKind::Str),
             ExprKind::Var(n) => match self.lookup(n)? {
                 Binding::Slice(.., k) => Some(k),
@@ -2913,6 +2978,12 @@ impl Fx<'_> {
     /// projection `a[lo..hi]` of either.
     fn view(&mut self, e: &Expr) -> R<(String, Ty, String, bool, VKind)> {
         let line = e.line;
+        if matches!(
+            e.kind,
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+        ) {
+            return self.view_join(e);
+        }
         if let ExprKind::Inout(x) = &e.kind {
             // `&v` / `&v[a..b]` as an operand (`&s[0..2] == "ab"`): a shared view.
             let (p, t, len, _, k) = self.view(x)?;
@@ -3277,6 +3348,11 @@ impl Fx<'_> {
     /// Candidate A: does this `let` initializer produce a reference?
     fn is_ref_init(&self, e: &Expr) -> bool {
         match &e.kind {
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let mut vs = Vec::new();
+                branch_values(e, false, &mut vs);
+                vs.iter().any(|(v, _)| self.is_ref_init(v))
+            }
             ExprKind::Inout(_) | ExprKind::MutBorrow(_) => true,
             ExprKind::Str(_)
             | ExprKind::Method(..)
@@ -3292,6 +3368,27 @@ impl Fx<'_> {
     /// Candidate A: lower a reference initializer to a binding (no copy of the referent).
     fn ref_binding(&mut self, e: &Expr) -> R<Binding> {
         let line = e.line;
+        if matches!(
+            e.kind,
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+        ) {
+            if self.is_slice(e) {
+                let (p, et, len, m, k) = self.view_join(e)?;
+                return Ok(Binding::Slice(p, et, len, m, k));
+            }
+            let (sink, ps) = self.value_join(e, Sink::Ref { got: None, m: true })?;
+            let Sink::Ref {
+                got: Some((t, _)),
+                m,
+            } = sink
+            else {
+                return Err(err(
+                    line,
+                    "every branch of this `if`/`match` leaves early: it gives no reference",
+                ));
+            };
+            return Ok(self.bind_ref_ptr(ps[0].clone(), t, m, line));
+        }
         let (x, m) = match &e.kind {
             ExprKind::Var(n) => {
                 return self
@@ -3501,6 +3598,9 @@ impl Fx<'_> {
                         .method_ty(r, m)
                         .is_some_and(|t| matches!(t, Ty::Struct(..)) && !is_copy(&t)),
                     ExprKind::Var(n) => self.is_res_name(n),
+                    ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => self
+                        .chk_ty(init)
+                        .is_some_and(|t| matches!(t, Ty::Struct(..)) && !is_copy(&t)),
                     _ => false,
                 };
                 if res {
@@ -3580,7 +3680,11 @@ impl Fx<'_> {
                 .find(|&j| matches!(&stmts[j], Stmt::Let { name: n, .. } if n == name))
                 .unwrap_or(stmts.len() - 1);
             // A holder with a destructor uses its views again when it is dropped (end of block).
-            let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()));
+            let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()))
+                || (matches!(
+                    init.kind,
+                    ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+                ) && matches!(self.chk_ty(init), Some(Ty::Struct(n, _)) if resource(&n).is_some_and(|r| r.glue.is_some())));
             let last = if dtor {
                 Some(stmts.len() - 1)
             } else {
@@ -3782,6 +3886,15 @@ impl Fx<'_> {
             }
             ExprKind::Try(x) => self.try_ty(x),
             ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.chk_ty(x),
+            // The type of the first branch whose value can be told without its own bindings.
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let mut vs = Vec::new();
+                branch_values(e, false, &mut vs);
+                vs.iter()
+                    .filter(|(v, local)| !local || names_free(v))
+                    .find_map(|(v, _)| self.chk_ty(v))
+            }
+            ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => None,
             ExprKind::Variant(..)
             | ExprKind::UnsafeBlock(..)
             | ExprKind::Static(..)
@@ -3892,6 +4005,22 @@ impl Fx<'_> {
             // is shared).
             ExprKind::Field(..) => self.arg_root(e).map(|r| vec![(r, false)]),
             ExprKind::UnsafeBlock(st, x) if st.is_empty() => Some(self.borrows(x, holder, line)?),
+            // RFC-0012 4.3 (pass 3, F2): a joined value borrows everything any branch's value
+            // borrows. A branch that names its own bindings is not understood exactly.
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let mut vs = Vec::new();
+                branch_values(e, false, &mut vs);
+                if vs.iter().any(|(_, local)| *local) {
+                    return Ok(None);
+                }
+                let mut out = Vec::new();
+                for (v, _) in vs {
+                    out.extend(self.borrows(v, holder, line)?);
+                }
+                out.sort();
+                out.dedup();
+                Some(out)
+            }
             ExprKind::Try(x) => Some(shared(self.borrows(x, holder, line)?)),
             ExprKind::StructLit(_, fs) => {
                 let parts: Vec<&Expr> = fs.iter().map(|(_, x)| x).collect();
@@ -3976,6 +4105,18 @@ impl Fx<'_> {
                     }
                 }
                 sub(x, out);
+            }
+            ExprKind::Block(..)
+            | ExprKind::If(..)
+            | ExprKind::Match(..)
+            | ExprKind::Return(_)
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_) => {
+                let mut all = Vec::new();
+                sub_exprs(e, &mut all);
+                for x in all {
+                    sub(x, out);
+                }
             }
         }
     }
@@ -4352,6 +4493,22 @@ impl Fx<'_> {
                 .unwrap_or(0)
                 .max(sub(x)),
             ExprKind::Await(x) => u8::from(name == AWAIT).max(sub(x)),
+            // A branch value is moved out of its branch (RFC-0012 4.3).
+            ExprKind::Block(stmts, tail) => stmts
+                .iter()
+                .map(|s| self.acc_stmt(s, name))
+                .max()
+                .unwrap_or(0)
+                .max(tail.as_ref().map_or(0, |t| self.acc_moved(t, name))),
+            ExprKind::If(c, t, els) => sub(c)
+                .max(self.acc_moved(t, name))
+                .max(els.as_ref().map_or(0, |x| self.acc_moved(x, name))),
+            ExprKind::Match(x, arms) => arms
+                .iter()
+                .map(|(_, b)| self.acc_moved(b, name))
+                .fold(self.acc_moved(x, name), u8::max),
+            ExprKind::Return(v) => v.as_ref().map_or(0, |v| self.acc_moved(v, name)),
+            ExprKind::Break(_) | ExprKind::Continue(_) => 0,
         }
     }
 
@@ -4454,7 +4611,16 @@ impl Fx<'_> {
                 }
                 (ExprKind::Var(n), true, _) if self.ref_params.contains(n) => Ok(a),
                 // A text literal, `s.as_bytes()` or `c.to_bytes()` is already a shared view (RFC-0006).
-                (ExprKind::Str(_) | ExprKind::Method(..) | ExprKind::UnsafeBlock(..), true, m)
+                (
+                    ExprKind::Str(_)
+                    | ExprKind::Method(..)
+                    | ExprKind::UnsafeBlock(..)
+                    | ExprKind::If(..)
+                    | ExprKind::Match(..)
+                    | ExprKind::Block(..),
+                    true,
+                    m,
+                )
                 | (ExprKind::Field(..), true, m @ false)
                     if matches!(ps.pty, PTy::Slice(..)) && self.view_kind(a).is_some() =>
                 {
@@ -4847,7 +5013,17 @@ impl Fx<'_> {
     /// `match` (and `if let`), RFC-0004. By value (`match x`, `match f()`), a non-copyable
     /// scrutinee is consumed and its payloads move into the arm's bindings. By reference
     /// (`match &x`, `match &mut x`, or a reference name) the bindings borrow the payloads.
-    fn lower_match(&mut self, scrut: &Expr, arms: &[(Pat, Vec<Stmt>)], line: usize) -> R<()> {
+    ///
+    /// Arms are statements (`Body::Stmts`, the statement form) or values that go to `sink`
+    /// (the expression form, RFC-0012 4.3). Every arm that finishes jumps to `end`.
+    fn lower_match(
+        &mut self,
+        scrut: &Expr,
+        arms: &[(&Pat, Body)],
+        line: usize,
+        mut sink: Option<&mut Sink>,
+        end: &str,
+    ) -> R<()> {
         if self.cand != Candidate::A {
             return Err(err(
                 line,
@@ -4969,8 +5145,8 @@ impl Fx<'_> {
                     format!("`{}` is bound twice in one pattern", w[0]),
                 ));
             }
-            let earlier = arms[..k].iter().map(|(q, _)| vec![q]).collect();
-            if !useful(earlier, vec![p], std::slice::from_ref(&ty)) {
+            let earlier = arms[..k].iter().map(|(q, _)| vec![*q]).collect();
+            if !useful(earlier, vec![*p], std::slice::from_ref(&ty)) {
                 return Err(err(
                     line,
                     format!(
@@ -4980,7 +5156,7 @@ impl Fx<'_> {
                 ));
             }
         }
-        let rows = arms.iter().map(|(p, _)| vec![p]).collect();
+        let rows = arms.iter().map(|(p, _)| vec![*p]).collect();
         if let Some(w) = missing(rows, std::slice::from_ref(&ty)) {
             return Err(err(
                 line,
@@ -4993,12 +5169,12 @@ impl Fx<'_> {
         // A value holding a view (RFC-0006: `match text::from_utf8(&b)`): its view bindings
         // borrow what the value borrows, like reference bindings.
         let holder = (borrow.is_none() && holds_view(&ty)).then(|| scrut.clone());
-        let end = self.new_label();
+        let end = end.to_string();
         let (outer, before) = (self.open_owners(), self.moved.clone());
         let used_before = self.used.clone();
         let mut used_outs: Vec<HashSet<String>> = Vec::new();
         let mut outs: Vec<HashSet<String>> = Vec::new();
-        for (pat, body) in arms {
+        for &(pat, ref body) in arms {
             let fail = self.new_label();
             self.pat_test(&sp, &ty, pat, &fail, line);
             if let Some(b) = borrow.as_ref().or(holder.as_ref()) {
@@ -5017,7 +5193,7 @@ impl Fx<'_> {
                         line,
                     })
                     .collect();
-                all.extend(body.iter().cloned());
+                all.extend(body.stmts());
                 self.check_borrows_typed(&all, &tys)?;
             }
             self.push_scope();
@@ -5026,7 +5202,14 @@ impl Fx<'_> {
                 self.own("_", &sp, &ty, false);
             }
             self.pat_bind(&sp, &ty, pat, by_ref, line)?;
-            self.block(body)?;
+            let args = match (body, sink.as_deref_mut()) {
+                (Body::Stmts(b), _) => {
+                    self.block(b)?;
+                    Vec::new()
+                }
+                (Body::Value(v), Some(sink)) => self.branch(v, sink)?.unwrap_or_default(),
+                (Body::Value(_), None) => unreachable!("a value arm has a sink"),
+            };
             if !self.diverged {
                 let depth = self.scope_res.len() - 1;
                 self.emit_drops(depth, line)?;
@@ -5038,8 +5221,14 @@ impl Fx<'_> {
                 outs.push(m);
                 used_outs.push(u);
             }
+            // A value arm that cannot finish ends in a block nothing reaches.
+            let term = if self.diverged && matches!(body, Body::Value(_)) {
+                Term::Trap(None)
+            } else {
+                Term::Br(end.clone(), args)
+            };
             self.diverged = false;
-            self.finish(Term::Br(end.clone(), vec![]), line, fail);
+            self.finish(term, line, fail);
         }
         // Unreachable: the arms are exhaustive.
         self.finish(Term::Trap(None), line, end);
@@ -5066,6 +5255,436 @@ impl Fx<'_> {
             .reduce(|a, b| a.intersection(&b).cloned().collect())
             .unwrap();
         Ok(())
+    }
+
+    /// Lower the `if`, `match` or block expression `e`, whose branch values go to `sink`, and
+    /// continue in the block where the branches join. Returns the sink and the join's values.
+    fn value_join(&mut self, e: &Expr, mut sink: Sink) -> R<(Sink, Vec<String>)> {
+        // M1 (RFC-0012 4.3): an early exit from a branch would leak what this statement already
+        // moved into an unfinished call or literal.
+        if let Some(how) = exits(e, &mut Vec::new()) {
+            let what = match &e.kind {
+                ExprKind::If(..) => "`if`",
+                ExprKind::Match(..) => "`match`",
+                _ => "block",
+            };
+            if let Some(o) = self.moved.difference(&self.stmt_moved).next() {
+                return Err(err(
+                    e.line,
+                    format!(
+                        "this {what} can leave early (`{how}`) after `{}` was moved earlier in the same statement; the early exit would leak it. Bind the {what} with `let` first",
+                        self.owner_names[o]
+                    ),
+                )
+                .with("rule", "diverge_after_move"));
+            }
+            if self.stmt_owned {
+                return Err(err(
+                    e.line,
+                    format!(
+                        "this {what} can leave early (`{how}`) after a value was moved into a call argument or a literal earlier in the same statement; the early exit would leak it. Bind the {what} with `let` first"
+                    ),
+                )
+                .with("rule", "diverge_after_move"));
+            }
+        }
+        if let Sink::Val { want: None, got } = &mut sink {
+            // An untyped literal takes its type from another branch that has one.
+            let mut vs = Vec::new();
+            branch_values(e, false, &mut vs);
+            *got = vs
+                .iter()
+                .filter(|(v, local)| !local && !untyped(v))
+                .find_map(|(v, _)| {
+                    self.chk_ty(v)
+                        .filter(|t| matches!(t, Ty::Int { .. } | Ty::Float { .. } | Ty::Bool))
+                        .map(|t| (t, v.line))
+                });
+        }
+        let depth = self.scopes.len();
+        self.in_value += 1;
+        let end = self.new_label();
+        let r = self.branches(e, &mut sink, &end, depth);
+        self.in_value -= 1;
+        let ps = r?;
+        Ok((sink, ps))
+    }
+
+    /// A view joined from the branches of `e`: pointer, element type, length, mutable, kind.
+    fn view_join(&mut self, e: &Expr) -> R<(String, Ty, String, bool, VKind)> {
+        let sink = Sink::View {
+            got: None,
+            m: true,
+            lit: None,
+        };
+        let (sink, ps) = self.value_join(e, sink)?;
+        let Sink::View { got, m, lit } = sink else {
+            unreachable!()
+        };
+        // The same text literal on every path stays a literal view (computed again after an
+        // `await`); any other join is a plain view (RFC-0012 4.3, a2).
+        if let Some(Some(t)) = lit {
+            let x = Expr {
+                kind: ExprKind::Str(t),
+                line: e.line,
+            };
+            return self.view(&x);
+        }
+        let Some((et, k, _)) = got else {
+            // Every branch left early: a view nothing reads.
+            let (p, et, len, _, k) = self.view(&Expr {
+                kind: ExprKind::Str(String::new()),
+                line: e.line,
+            })?;
+            return Ok((p, et, len, false, k));
+        };
+        Ok((ps[0].clone(), et, ps[1].clone(), m, k))
+    }
+
+    /// The branches of `e` into `sink`, joined at `end`, which becomes the current block (with
+    /// the join's parameters, returned). `depth` is the scope depth outside the expression.
+    fn branches(&mut self, e: &Expr, sink: &mut Sink, end: &str, depth: usize) -> R<Vec<String>> {
+        let line = e.line;
+        match &e.kind {
+            ExprKind::If(c, t, els) => {
+                let Some(els) = els else {
+                    return Err(err(
+                        line,
+                        "this `if` gives a value, so it needs an `else` branch (`if c { a } else { b }`)",
+                    ));
+                };
+                let (cv, _) = self.typed(c, &Ty::Bool)?;
+                let (tl, el) = (self.new_label(), self.new_label());
+                self.finish(
+                    Term::CondBr(cv, (tl.clone(), vec![]), (el.clone(), vec![])),
+                    c.line,
+                    tl,
+                );
+                let (outer, before) = (self.open_owners(), self.moved.clone());
+                let used_before = self.used.clone();
+                let a = self.branch_at(t, sink, depth)?;
+                let (moved_t, div_t) = (std::mem::replace(&mut self.moved, before), self.diverged);
+                let used_t = std::mem::replace(&mut self.used, used_before);
+                self.diverged = false;
+                self.finish(join_term(div_t, end, a), line, el);
+                let a = self.branch_at(els, sink, depth)?;
+                let (moved_e, div_e) = (std::mem::take(&mut self.moved), self.diverged);
+                let used_e = std::mem::take(&mut self.used);
+                self.finish(join_term(div_e, end, a), line, end.to_string());
+                self.used = match (div_t, div_e) {
+                    (true, _) => used_e,
+                    (false, true) => used_t,
+                    (false, false) => used_t.intersection(&used_e).cloned().collect(),
+                };
+                self.moved = match (div_t, div_e) {
+                    (true, _) => moved_e,
+                    (false, true) => moved_t,
+                    (false, false) => {
+                        if let Some(o) = outer
+                            .iter()
+                            .find(|o| moved_t.contains(*o) != moved_e.contains(*o))
+                        {
+                            return Err(err(
+                                line,
+                                format!(
+                                    "`{}` is moved in only one branch; move it in both or in neither",
+                                    self.owner_names[o]
+                                ),
+                            ));
+                        }
+                        moved_t
+                    }
+                };
+                self.diverged = div_t && div_e;
+            }
+            ExprKind::Match(scrut, arms) => {
+                let arms: Vec<(&Pat, Body)> =
+                    arms.iter().map(|(p, b)| (p, Body::Value(b))).collect();
+                self.join_depth.push(depth);
+                let r = self.lower_match(scrut, &arms, line, Some(sink), end);
+                self.join_depth.pop();
+                r?;
+            }
+            _ => {
+                let a = self.branch_at(e, sink, depth)?;
+                let div = self.diverged;
+                self.finish(join_term(div, end, a), line, end.to_string());
+                self.diverged = div;
+            }
+        }
+        let ps = sink.params(self);
+        self.cur_params = ps.clone();
+        Ok(ps.into_iter().map(|(p, _)| p).collect())
+    }
+
+    fn branch_at(&mut self, b: &Expr, sink: &mut Sink, depth: usize) -> R<Option<Vec<String>>> {
+        self.join_depth.push(depth);
+        let r = self.branch(b, sink);
+        self.join_depth.pop();
+        r
+    }
+
+    /// Lower one branch `b` (a block, a nested `if`/`match`, a diverging form or a value) and
+    /// give the values its jump to the join passes; `None` when it cannot finish.
+    fn branch(&mut self, b: &Expr, sink: &mut Sink) -> R<Option<Vec<String>>> {
+        // What the statement moved before this branch was checked when the expression began
+        // (`value_join`); inside the branch, statements own what they move.
+        let outer = std::mem::replace(&mut self.stmt_moved, self.moved.clone());
+        let owned = std::mem::replace(&mut self.stmt_owned, false);
+        let r = self.branch_inner(b, sink);
+        self.stmt_moved = outer;
+        self.stmt_owned = owned;
+        r
+    }
+
+    fn branch_inner(&mut self, b: &Expr, sink: &mut Sink) -> R<Option<Vec<String>>> {
+        let line = b.line;
+        match &b.kind {
+            ExprKind::Block(stmts, tail) => {
+                if self.cand == Candidate::A {
+                    let mut all = stmts.clone();
+                    all.extend(tail.iter().map(|t| Stmt::Expr((**t).clone())));
+                    self.check_borrows(&all)?;
+                }
+                self.push_scope();
+                let r = (|| {
+                    self.stmts(stmts)?;
+                    if self.diverged {
+                        return Ok(None);
+                    }
+                    match tail {
+                        Some(t) => self.branch(t, sink),
+                        None => sink.unit(line).map(Some),
+                    }
+                })();
+                let r = match r {
+                    Ok(a) if !self.diverged => {
+                        let depth = self.scope_res.len() - 1;
+                        self.emit_drops(depth, line).map(|_| a)
+                    }
+                    r => r,
+                };
+                self.pop_scope();
+                r
+            }
+            ExprKind::If(..) | ExprKind::Match(..) => {
+                let end = self.new_label();
+                let depth = *self.join_depth.last().expect("inside a join");
+                let ps = self.branches(b, sink, &end, depth)?;
+                Ok((!self.diverged).then_some(ps))
+            }
+            ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => {
+                self.stmt(&super::parse::to_stmt(b.clone()))?;
+                Ok(None)
+            }
+            _ => self.deliver(b, sink).map(Some),
+        }
+    }
+
+    /// Lower the value `e` of one branch into `sink`; the values its jump passes.
+    fn deliver(&mut self, e: &Expr, sink: &mut Sink) -> R<Vec<String>> {
+        let line = e.line;
+        self.mark_used(e);
+        let both = |t1: &Ty, l1: usize, t2: &Ty, l2: usize| {
+            err(
+                l2,
+                format!(
+                    "the branches have different types: {} (line {l1}) and {} (line {l2})",
+                    ty_name(t1),
+                    ty_name(t2)
+                ),
+            )
+            .with("rule", "branch_type_mismatch")
+        };
+        match sink {
+            Sink::Val { want, got } => {
+                let hint = got.as_ref().map(|g| g.0.clone()).or(want.clone());
+                if matches!(hint, Some(Ty::Struct(..)))
+                    || self.let_agg(e, None, "_", line).is_ok_and(|t| t.is_some())
+                {
+                    return Err(err(
+                        line,
+                        "this `if`/`match` gives a struct or enum: bind it with `let` and write its type (`let x: T = if …`), return it, or pass it by value",
+                    ));
+                }
+                let (v, t) = self.expr(e, hint.as_ref())?;
+                match (got.as_ref(), want.as_ref()) {
+                    (Some((g, gl)), _) if *g != t => return Err(both(g, *gl, &t, line)),
+                    (None, Some(w)) if *w != t => {
+                        return Err(err(
+                            line,
+                            format!("expected {}, found {}", ty_name(w), ty_name(&t)),
+                        ));
+                    }
+                    _ => {}
+                }
+                if got.is_none() {
+                    *got = Some((t, line));
+                }
+                Ok(v.into_iter().collect())
+            }
+            Sink::Mem { dst, ty, first } => {
+                if holds_ref(ty) {
+                    self.no_escape(e)?;
+                }
+                let (dst, ty) = (dst.clone(), ty.clone());
+                self.move_into(&dst, e, &ty).map_err(|d| match first {
+                    Some(l) if d.msg.starts_with("expected") => {
+                        let msg =
+                            format!("{} (the branch at line {l} gives {})", d.msg, ty_name(&ty));
+                        Diag { msg, ..d }.with("rule", "branch_type_mismatch")
+                    }
+                    _ => d,
+                })?;
+                first.get_or_insert(line);
+                Ok(Vec::new())
+            }
+            Sink::View { got, m, lit } => {
+                self.no_escape(e)?;
+                let (p, et, len, vm, k) = match &e.kind {
+                    ExprKind::MutBorrow(x) => {
+                        let (p, et, len, vm, k) = self.view(x)?;
+                        (p, et, len, vm, k)
+                    }
+                    _ => self.view(e)?,
+                };
+                *m &= vm && !matches!(e.kind, ExprKind::Inout(_));
+                match got {
+                    Some((gt, gk, gl)) if *gt != et || *gk != k => {
+                        return Err(err(
+                            line,
+                            format!(
+                                "the branches give different views: {} (line {gl}) and {} (line {line})",
+                                ty_name(&view_field_ty(false, gt.clone(), *gk)),
+                                ty_name(&view_field_ty(false, et, k))
+                            ),
+                        )
+                        .with("rule", "branch_type_mismatch"));
+                    }
+                    Some(_) => {}
+                    None => *got = Some((et, k, line)),
+                }
+                *lit = match (lit.take(), &e.kind) {
+                    (None, ExprKind::Str(t)) => Some(Some(t.clone())),
+                    (Some(Some(a)), ExprKind::Str(t)) if a == *t => Some(Some(a)),
+                    _ => Some(None),
+                };
+                Ok(vec![p, len])
+            }
+            Sink::Ref { got, m } => {
+                self.no_escape(e)?;
+                let (p, t, pm) = match &e.kind {
+                    ExprKind::Inout(x) => {
+                        let (p, t, _) = self.ref_place(x)?;
+                        (p, t, false)
+                    }
+                    ExprKind::MutBorrow(x) => {
+                        let (p, t, pm) = self.ref_place(x)?;
+                        if !pm {
+                            return Err(err(
+                                line,
+                                "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
+                            ));
+                        }
+                        (p, t, true)
+                    }
+                    ExprKind::Var(n) if self.ref_params.contains(n) => match self.lookup(n) {
+                        Some(Binding::Res {
+                            slot, ty, mutable, ..
+                        }) => (slot, ty, mutable),
+                        Some(Binding::Slot(p, t, mm)) => (p, t, mm),
+                        _ => {
+                            return Err(err(
+                                line,
+                                format!(
+                                    "v0 joins references to places: write `&*{n}`'s place (`&x`) in each branch"
+                                ),
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(err(
+                            line,
+                            "every branch of a reference-valued `if`/`match` gives a borrow (`&x`, `&mut x`, `&x[a..b]`) or a reference name",
+                        ));
+                    }
+                };
+                *m &= pm;
+                match got {
+                    Some((gt, gl)) if *gt != t => {
+                        return Err(err(
+                            line,
+                            format!(
+                                "the branches borrow different types: {} (line {gl}) and {} (line {line})",
+                                ty_name(gt),
+                                ty_name(&t)
+                            ),
+                        )
+                        .with("rule", "branch_type_mismatch"));
+                    }
+                    Some(_) => {}
+                    None => *got = Some((t, line)),
+                }
+                Ok(vec![p])
+            }
+        }
+    }
+
+    /// A branch value that borrows must not borrow a binding of its own branch: that binding
+    /// ends with the branch (RFC-0012 4.3).
+    fn no_escape(&self, e: &Expr) -> R<()> {
+        let depth = *self.join_depth.last().expect("inside a join");
+        for (n, _) in self.borrows(e, "the value", e.line)? {
+            let mut roots = vec![n.to_string()];
+            roots.extend(self.ref_roots.get(n).cloned().unwrap_or_default());
+            for r in roots {
+                let inner = self.scopes[depth.min(self.scopes.len())..]
+                    .iter()
+                    .any(|s| s.contains_key(&r));
+                if inner && !self.ref_params.contains(&r) {
+                    return Err(err(
+                        e.line,
+                        format!(
+                            "this branch's value borrows `{r}`, which is declared inside the branch and ends with it; declare `{r}` before the `if`/`match`"
+                        ),
+                    )
+                    .with("rule", "branch_borrow_escapes"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The aggregate type a `let` of the joined value `e` builds: the written type, or the
+    /// first branch value that tells it.
+    fn join_agg(&self, e: &Expr, want: Option<&Ty>, name: &str, line: usize) -> R<Option<Ty>> {
+        if let Some(w @ Ty::Struct(..)) = want {
+            return Ok(Some(w.clone()));
+        }
+        if want.is_some() {
+            return Ok(None);
+        }
+        let mut vs = Vec::new();
+        branch_values(e, false, &mut vs);
+        let mut first_err = None;
+        for (v, _) in vs {
+            if let ExprKind::Var(n) = &v.kind
+                && let Some(Binding::Res { ty, .. }) = self.lookup(n)
+            {
+                return Ok(Some(ty));
+            }
+            match self.let_agg(v, None, name, line) {
+                Ok(Some(t)) => return Ok(Some(t)),
+                Ok(None) => {}
+                Err(d) => {
+                    first_err.get_or_insert(d);
+                }
+            }
+        }
+        match first_err {
+            Some(d) => Err(d),
+            None => Ok(None),
+        }
     }
 
     /// Check a pattern against type `ty`: known variants, right number of payloads.
@@ -5388,6 +6007,9 @@ impl Fx<'_> {
             ExprKind::Call(f, _) if self.sigs.get(f).is_some_and(|s| s.ret_view) => {
                 (e, self.sigs[f].ret_ref == Some(true))
             }
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) if self.is_slice(e) => {
+                (e, true)
+            }
             _ => {
                 return Err(err(
                     line,
@@ -5514,6 +6136,27 @@ impl Fx<'_> {
     /// Move the resource value `e` of type `ty` into the memory at `dst`: build a literal there,
     /// let a call write its result there, or copy an owned binding there and mark it moved.
     fn move_into(&mut self, dst: &str, e: &Expr, ty: &Ty) -> R<()> {
+        if matches!(
+            e.kind,
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+        ) {
+            let sink = Sink::Mem {
+                dst: dst.to_string(),
+                ty: ty.clone(),
+                first: None,
+            };
+            self.value_join(e, sink)?;
+            return Ok(());
+        }
+        self.move_into_one(dst, e, ty)?;
+        // M1: an early exit later in this statement would leak what was just moved here.
+        if !is_copy(ty) {
+            self.stmt_owned = true;
+        }
+        Ok(())
+    }
+
+    fn move_into_one(&mut self, dst: &str, e: &Expr, ty: &Ty) -> R<()> {
         let line = e.line;
         match &e.kind {
             ExprKind::StructLit(n, inits) => {
@@ -5622,6 +6265,12 @@ impl Fx<'_> {
                     "`?` cannot follow the move of `{}` in the same statement in v0 (the early return would leak it); bind the `?` result with `let` first",
                     self.owner_names[o]
                 ),
+            ));
+        }
+        if self.stmt_owned {
+            return Err(err(
+                line,
+                "`?` cannot follow a value moved into a call argument or a literal earlier in the same statement (the early return would leak it); bind the `?` result with `let` first",
             ));
         }
         let ty = self
@@ -5762,6 +6411,71 @@ impl Fx<'_> {
         })
     }
 
+    /// The aggregate type (struct, enum, resource) `let name = init;` builds in a new slot, if it
+    /// builds one; `want` is the written type.
+    fn let_agg(&self, init: &Expr, want: Option<&Ty>, name: &str, line: usize) -> R<Option<Ty>> {
+        Ok(match &init.kind {
+            ExprKind::StructLit(tyname, _) => Some(
+                resource(tyname)
+                    .ok_or_else(|| err(line, format!("unknown resource type `{tyname}`")))?
+                    .ty,
+            ),
+            ExprKind::Call(f, _) => self
+                .sigs
+                .get(f)
+                .map(|s| s.ret.clone())
+                .filter(|t| matches!(t, Ty::Struct(..))),
+            ExprKind::Variant(Some(g), ..) if STD_TYPES.contains(&g.as_str()) => {
+                Some(want.cloned().ok_or_else(|| {
+                    err(
+                        line,
+                        format!("write the type of `{name}`: `let {name}: {g}<…> = {g}::…`"),
+                    )
+                })?)
+            }
+            ExprKind::Method(r, m, _) => self
+                .method_ty(r, m)
+                .filter(|t| matches!(t, Ty::Struct(..)))
+                .or_else(|| self.holder_ty(init)),
+            ExprKind::Variant(Some(e), ..) => Some(
+                resource(e)
+                    .filter(|i| i.variants.is_some())
+                    .ok_or_else(|| err(line, format!("unknown enum `{e}`")))?
+                    .ty,
+            ),
+            ExprKind::Variant(None, v, _) => Some(want.cloned().ok_or_else(|| {
+                err(
+                    line,
+                    format!(
+                        "write the type of `{name}`: `let {name}: {}<…> = {v}…`",
+                        if matches!(v.as_str(), "Some" | "None") {
+                            "Option"
+                        } else {
+                            "Result"
+                        }
+                    ),
+                )
+            })?),
+            ExprKind::Field(..) | ExprKind::Deref(..) => self
+                .field_type(init)
+                .filter(|t| matches!(t, Ty::Struct(..)) && view_field(t).is_none()),
+            // A copy of a plain-data struct element (RFC-0007 stage 1: elements are read
+            // by copy, never borrowed).
+            ExprKind::Index(..) => self
+                .place_ty(init)
+                .filter(|t| matches!(t, Ty::Struct(..)) && is_copy(t)),
+            ExprKind::Try(x) => self.try_ty(x).filter(|t| matches!(t, Ty::Struct(..))),
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(Binding::Res { ty, .. }) if is_copy(&ty) => Some(ty),
+                _ => None,
+            },
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                self.join_agg(init, want, name, line)?
+            }
+            _ => None,
+        })
+    }
+
     /// Copy one value of type `t` from `src` to `dst` (both pointers).
     fn copy_val(&mut self, dst: &str, src: &str, t: &Ty, line: usize) {
         if matches!(t, Ty::Struct(..) | Ty::Array(..)) {
@@ -5789,6 +6503,7 @@ impl Fx<'_> {
             ExprKind::Variant(Some(n), ..) => resource(n)?.ty,
             ExprKind::Method(r, m, _) => self.method_ty(r, m)?,
             ExprKind::Try(x) => self.try_ty(x)?,
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => self.chk_ty(e)?,
             _ => self.field_type(e)?,
         };
         must_use(&t).then(|| format!("a value of type {}", ty_name(&t)))
@@ -5857,6 +6572,16 @@ impl Fx<'_> {
                 xs.iter().for_each(|x| self.use_names(x, out))
             }
             ExprKind::StructLit(_, fs) => fs.iter().for_each(|(_, x)| self.use_names(x, out)),
+            // Branch values are used where their branch is lowered (S4: on that path only).
+            ExprKind::If(c, ..) => self.use_names(c, out),
+            ExprKind::Match(x, _) => match &x.kind {
+                ExprKind::Inout(y) | ExprKind::MutBorrow(y) => self.use_names(y, out),
+                _ => self.use_names(x, out),
+            },
+            ExprKind::Block(..)
+            | ExprKind::Return(_)
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_) => {}
         }
     }
 
@@ -6313,7 +7038,11 @@ impl Fx<'_> {
         if self.task.is_none() {
             return Err(err(line, "`await` is only allowed inside an `async fn`"));
         }
-        let place = if self.in_match > 0 {
+        let place = if self.in_value > 0 {
+            Some(
+                "a branch of an `if` or `match` expression (RFC-0012 4.3); bind the awaited value with `let` before it",
+            )
+        } else if self.in_match > 0 {
             Some("a `match` arm")
         } else if self.in_for > 0 {
             Some("a `for` loop (use `while`)")
@@ -6509,8 +7238,10 @@ impl Fx<'_> {
         }
         let scalar = matches!(s, Stmt::Let { init, .. } if self.scalar_must_use(init));
         let outer = std::mem::replace(&mut self.stmt_moved, self.moved.clone());
+        let owned = std::mem::replace(&mut self.stmt_owned, false);
         let r = self.stmt_inner(s);
         self.stmt_moved = outer;
+        self.stmt_owned = owned;
         r?;
         if let Stmt::Let { name, line, .. } = s {
             self.oblige(name, scalar, *line);
@@ -6613,65 +7344,7 @@ impl Fx<'_> {
                     return Ok(());
                 }
                 // A struct, enum or resource value built or copied into a new slot.
-                let agg = match &init.kind {
-                    ExprKind::StructLit(tyname, _) => Some(
-                        resource(tyname)
-                            .ok_or_else(|| err(*line, format!("unknown resource type `{tyname}`")))?
-                            .ty,
-                    ),
-                    ExprKind::Call(f, _) => self
-                        .sigs
-                        .get(f)
-                        .map(|s| s.ret.clone())
-                        .filter(|t| matches!(t, Ty::Struct(..))),
-                    ExprKind::Variant(Some(g), ..) if STD_TYPES.contains(&g.as_str()) => {
-                        Some(want.clone().ok_or_else(|| {
-                            err(
-                                *line,
-                                format!(
-                                    "write the type of `{name}`: `let {name}: {g}<…> = {g}::…`"
-                                ),
-                            )
-                        })?)
-                    }
-                    ExprKind::Method(r, m, _) => self
-                        .method_ty(r, m)
-                        .filter(|t| matches!(t, Ty::Struct(..)))
-                        .or_else(|| self.holder_ty(init)),
-                    ExprKind::Variant(Some(e), ..) => Some(
-                        resource(e)
-                            .filter(|i| i.variants.is_some())
-                            .ok_or_else(|| err(*line, format!("unknown enum `{e}`")))?
-                            .ty,
-                    ),
-                    ExprKind::Variant(None, v, _) => Some(want.clone().ok_or_else(|| {
-                        err(
-                            *line,
-                            format!(
-                                "write the type of `{name}`: `let {name}: {}<…> = {v}…`",
-                                if matches!(v.as_str(), "Some" | "None") {
-                                    "Option"
-                                } else {
-                                    "Result"
-                                }
-                            ),
-                        )
-                    })?),
-                    ExprKind::Field(..) | ExprKind::Deref(..) => self
-                        .field_type(init)
-                        .filter(|t| matches!(t, Ty::Struct(..)) && view_field(t).is_none()),
-                    // A copy of a plain-data struct element (RFC-0007 stage 1: elements are read
-                    // by copy, never borrowed).
-                    ExprKind::Index(..) => self
-                        .place_ty(init)
-                        .filter(|t| matches!(t, Ty::Struct(..)) && is_copy(t)),
-                    ExprKind::Try(x) => self.try_ty(x).filter(|t| matches!(t, Ty::Struct(..))),
-                    ExprKind::Var(n) => match self.lookup(n) {
-                        Some(Binding::Res { ty, .. }) if is_copy(&ty) => Some(ty),
-                        _ => None,
-                    },
-                    _ => None,
-                };
+                let agg = self.let_agg(init, want.as_ref(), name, *line)?;
                 if let Some(rt) = agg {
                     if *mutable && holds_view(&rt) && variants_of(&rt).is_some() {
                         return Err(err(
@@ -7178,6 +7851,17 @@ impl Fx<'_> {
                 }
                 // A path that returns ends here: its moves must not count for the code after it.
                 let moved_before = self.moved.clone();
+                if let Some(e) = v
+                    && self.ret_ref.is_some()
+                    && matches!(
+                        e.kind,
+                        ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+                    )
+                {
+                    // `return if c { &a[..] } else { &b[..] };` returns in each branch.
+                    let s = returns_in(e)?;
+                    return self.stmt(&s);
+                }
                 let r = match v {
                     Some(e) if matches!(self.ret, Ty::Struct(..)) => {
                         let t = self.ret.clone();
@@ -7235,7 +7919,10 @@ impl Fx<'_> {
             Stmt::Block(body) => self.block(body)?,
             Stmt::Match { scrut, arms, line } => {
                 self.in_match += 1;
-                let r = self.lower_match(scrut, arms, *line);
+                let arms: Vec<(&Pat, Body)> =
+                    arms.iter().map(|(p, b)| (p, Body::Stmts(b))).collect();
+                let end = self.new_label();
+                let r = self.lower_match(scrut, &arms, *line, None, &end);
                 self.in_match -= 1;
                 r?
             }
@@ -7259,6 +7946,395 @@ impl Fx<'_> {
         }
         Ok(())
     }
+}
+
+/// How the branch values of an `if`/`match` expression reach the join (RFC-0012 4.3).
+enum Sink {
+    /// A scalar or `()`: one join parameter. `want` is the type the context asks for; `got` the
+    /// type and line of the branch (or literal-free branch) that fixed it.
+    Val {
+        want: Option<Ty>,
+        got: Option<(Ty, usize)>,
+    },
+    /// An aggregate built at `dst` by every branch; `first` is the line of the first branch.
+    Mem {
+        dst: String,
+        ty: Ty,
+        first: Option<usize>,
+    },
+    /// A view: pointer and length parameters. `m`: every branch is `&mut`; `lit`: the one text
+    /// literal every branch gave so far (`Some(None)` once another value came).
+    View {
+        got: Option<(Ty, VKind, usize)>,
+        m: bool,
+        lit: Option<Option<String>>,
+    },
+    /// A reference to a place: a pointer parameter.
+    Ref { got: Option<(Ty, usize)>, m: bool },
+}
+
+impl Sink {
+    /// The join block's parameters.
+    fn params(&self, fx: &mut Fx) -> Vec<(String, Ty)> {
+        match self {
+            Sink::Val { want, got } => match got.as_ref().map(|g| &g.0).or(want.as_ref()) {
+                None | Some(Ty::Unit) => Vec::new(),
+                Some(t) => vec![(fx.fresh("%j"), t.clone())],
+            },
+            Sink::Mem { .. } => Vec::new(),
+            Sink::View { got, .. } => {
+                let et = got.as_ref().map_or_else(u8t, |g| g.0.clone());
+                vec![(fx.fresh("%j"), ptr_to(et)), (fx.fresh("%j"), u32t())]
+            }
+            Sink::Ref { got, .. } => {
+                let t = got.as_ref().map_or_else(u8t, |g| g.0.clone());
+                vec![(fx.fresh("%j"), ptr_to(t))]
+            }
+        }
+    }
+
+    /// A branch that ends without a value (`{ f(); }`): only a `()` join takes it.
+    fn unit(&mut self, line: usize) -> R<Vec<String>> {
+        match self {
+            Sink::Val { want, got } => {
+                match got.as_ref().map(|g| &g.0).or(want.as_ref()) {
+                    None => *got = Some((Ty::Unit, line)),
+                    Some(Ty::Unit) => {}
+                    Some(t) => {
+                        return Err(err(
+                            line,
+                            format!(
+                                "this branch ends without a value, but the others give {}: end it with an expression without `;`",
+                                ty_name(t)
+                            ),
+                        )
+                        .with("rule", "branch_type_mismatch"));
+                    }
+                }
+                Ok(Vec::new())
+            }
+            _ => Err(err(
+                line,
+                "this branch ends without a value: end it with an expression without `;`",
+            )
+            .with("rule", "branch_type_mismatch")),
+        }
+    }
+}
+
+/// A `match` arm: statements (the statement form) or a value (the expression form).
+enum Body<'a> {
+    Stmts(&'a [Stmt]),
+    Value(&'a Expr),
+}
+
+impl Body<'_> {
+    /// The arm as statements, for the borrow check of its bindings.
+    fn stmts(&self) -> Vec<Stmt> {
+        match self {
+            Body::Stmts(b) => b.to_vec(),
+            Body::Value(e) => match &e.kind {
+                ExprKind::Block(st, tail) => {
+                    let mut v = st.clone();
+                    v.extend(tail.iter().map(|t| Stmt::Expr((**t).clone())));
+                    v
+                }
+                _ => vec![Stmt::Expr((*e).clone())],
+            },
+        }
+    }
+}
+
+/// The jump from a branch to the join: none when the branch cannot finish.
+fn join_term(diverged: bool, end: &str, args: Option<Vec<String>>) -> Term {
+    match args {
+        Some(a) if !diverged => Term::Br(end.to_string(), a),
+        _ => Term::Trap(None),
+    }
+}
+
+/// The value expressions of the branches of an `if`, `match` or block expression, each with
+/// whether it may name a binding made inside its branch. Branches that end without a value
+/// (diverging ones included) give none.
+fn branch_values<'e>(e: &'e Expr, local: bool, out: &mut Vec<(&'e Expr, bool)>) {
+    match &e.kind {
+        ExprKind::Block(st, tail) => {
+            if let Some(t) = tail {
+                let lets = st.iter().any(|s| matches!(s, Stmt::Let { .. }));
+                branch_values(t, local || lets, out);
+            }
+        }
+        ExprKind::If(_, t, els) => {
+            branch_values(t, local, out);
+            if let Some(x) = els {
+                branch_values(x, local, out);
+            }
+        }
+        ExprKind::Match(_, arms) => {
+            for (p, b) in arms {
+                let mut ns = Vec::new();
+                pat_names(p, &mut ns);
+                branch_values(b, local || !ns.is_empty(), out);
+            }
+        }
+        ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => {}
+        _ => out.push((e, local)),
+    }
+}
+
+/// Every expression directly inside `e` and inside the statements it contains.
+fn sub_exprs<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match &e.kind {
+        ExprKind::Block(st, tail) => {
+            st.iter().for_each(|s| stmt_exprs(s, out));
+            out.extend(tail.as_deref());
+        }
+        ExprKind::If(c, t, els) => {
+            out.push(c);
+            out.push(t);
+            out.extend(els.as_deref());
+        }
+        ExprKind::Match(x, arms) => {
+            out.push(x);
+            out.extend(arms.iter().map(|(_, b)| b));
+        }
+        ExprKind::Return(v) => out.extend(v.as_deref()),
+        _ => {}
+    }
+}
+
+/// The expressions of a statement and of the statements nested in it.
+fn stmt_exprs<'e>(s: &'e Stmt, out: &mut Vec<&'e Expr>) {
+    let block = |b: &'e [Stmt], out: &mut Vec<&'e Expr>| b.iter().for_each(|s| stmt_exprs(s, out));
+    match s {
+        Stmt::Let { init, .. } => out.push(init),
+        Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+            out.push(target);
+            out.push(value);
+        }
+        Stmt::Expr(e) => out.push(e),
+        Stmt::If { cond, then, els } => {
+            out.push(cond);
+            block(then, out);
+            block(els, out);
+        }
+        Stmt::While { cond, body } => {
+            out.push(cond);
+            block(body, out);
+        }
+        Stmt::For {
+            iter, end, body, ..
+        } => {
+            out.push(iter);
+            out.extend(end.as_ref().map(|(e, _)| e));
+            block(body, out);
+        }
+        Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => block(b, out),
+        Stmt::Labeled(_, s) => stmt_exprs(s, out),
+        Stmt::Return(v, _) => out.extend(v.as_ref()),
+        Stmt::Match { scrut, arms, .. } => {
+            out.push(scrut);
+            arms.iter().for_each(|(_, b)| block(b, out));
+        }
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => {}
+    }
+}
+
+/// Whether evaluating `e` may leave the statement it is in: `return`, `?`, or a `break` /
+/// `continue` of a loop outside `e`. `inner` holds the labels of the loops `e` contains around
+/// the point being looked at (`None` for an unlabeled loop). Gives the form, for messages.
+fn exits(e: &Expr, inner: &mut Vec<Option<String>>) -> Option<&'static str> {
+    let leaves = |l: &Option<String>, inner: &[Option<String>]| match l {
+        None => inner.is_empty(),
+        Some(l) => !inner.iter().any(|x| x.as_ref() == Some(l)),
+    };
+    match &e.kind {
+        ExprKind::Try(_) => return Some("?"),
+        ExprKind::Return(_) => return Some("return"),
+        ExprKind::Break(l) if leaves(l, inner) => return Some("break"),
+        ExprKind::Continue(l) if leaves(l, inner) => return Some("continue"),
+        _ => {}
+    }
+    let mut kids = Vec::new();
+    expr_kids(e, &mut kids);
+    if let Some(x) = kids.into_iter().find_map(|x| exits(x, inner)) {
+        return Some(x);
+    }
+    let mut stmts: Vec<&Stmt> = Vec::new();
+    match &e.kind {
+        ExprKind::Block(st, _) | ExprKind::UnsafeBlock(st, _) => stmts.extend(st),
+        _ => {}
+    }
+    stmts.into_iter().find_map(|s| stmt_exits(s, inner, None))
+}
+
+fn stmt_exits(
+    s: &Stmt,
+    inner: &mut Vec<Option<String>>,
+    label: Option<String>,
+) -> Option<&'static str> {
+    let leaves = |l: &Option<String>, inner: &[Option<String>]| match l {
+        None => inner.is_empty(),
+        Some(l) => !inner.iter().any(|x| x.as_ref() == Some(l)),
+    };
+    let block = |b: &[Stmt], inner: &mut Vec<Option<String>>| {
+        b.iter().find_map(|s| stmt_exits(s, inner, None))
+    };
+    let in_loop = |b: &[Stmt], inner: &mut Vec<Option<String>>, label: Option<String>| {
+        inner.push(label);
+        let r = b.iter().find_map(|s| stmt_exits(s, inner, None));
+        inner.pop();
+        r
+    };
+    let mut es = Vec::new();
+    match s {
+        Stmt::Return(..) => return Some("return"),
+        Stmt::Break(l, _) if leaves(l, inner) => return Some("break"),
+        Stmt::Continue(l, _) if leaves(l, inner) => return Some("continue"),
+        Stmt::Labeled(l, s) => return stmt_exits(s, inner, Some(l.clone())),
+        Stmt::While { cond, body } => {
+            return exits(cond, inner).or_else(|| in_loop(body, inner, label));
+        }
+        Stmt::Loop(b, _) => return in_loop(b, inner, label),
+        Stmt::For {
+            iter, end, body, ..
+        } => {
+            return exits(iter, inner)
+                .or_else(|| end.as_ref().and_then(|(e, _)| exits(e, inner)))
+                .or_else(|| in_loop(body, inner, label));
+        }
+        Stmt::If { cond, then, els } => {
+            return exits(cond, inner)
+                .or_else(|| block(then, inner))
+                .or_else(|| block(els, inner));
+        }
+        Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => return block(b, inner),
+        Stmt::Match { scrut, arms, .. } => {
+            return exits(scrut, inner).or_else(|| arms.iter().find_map(|(_, b)| block(b, inner)));
+        }
+        Stmt::Let { init, .. } => es.push(init),
+        Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+            es.push(target);
+            es.push(value);
+        }
+        Stmt::Expr(e) => es.push(e),
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => {}
+    }
+    es.into_iter().find_map(|e| exits(e, inner))
+}
+
+/// `e` names no binding (its type does not depend on the scope it is in).
+fn names_free(e: &Expr) -> bool {
+    if matches!(e.kind, ExprKind::Var(_)) {
+        return false;
+    }
+    let mut kids = Vec::new();
+    expr_kids(e, &mut kids);
+    let mut stmts = Vec::new();
+    if let ExprKind::Block(st, _) | ExprKind::UnsafeBlock(st, _) = &e.kind {
+        st.iter().for_each(|s| stmt_exprs(s, &mut stmts));
+    }
+    kids.into_iter().chain(stmts).all(names_free)
+}
+
+/// The expressions directly inside `e` (not those in its statements).
+fn expr_kids<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match &e.kind {
+        ExprKind::Int(..)
+        | ExprKind::Float(..)
+        | ExprKind::Bool(_)
+        | ExprKind::Var(_)
+        | ExprKind::Unit
+        | ExprKind::Bytes(_)
+        | ExprKind::Str(_)
+        | ExprKind::Break(_)
+        | ExprKind::Continue(_) => {}
+        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) | ExprKind::Span(a, b) => {
+            out.push(a);
+            out.push(b);
+        }
+        ExprKind::Not(x)
+        | ExprKind::Neg(x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::Inout(x)
+        | ExprKind::MutBorrow(x)
+        | ExprKind::Deref(x)
+        | ExprKind::Field(x, _)
+        | ExprKind::Try(x)
+        | ExprKind::Await(x) => out.push(x),
+        ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
+            out.extend(xs)
+        }
+        ExprKind::Method(r, _, xs) => {
+            out.push(r);
+            out.extend(xs);
+        }
+        ExprKind::Range(a, b, c) => {
+            out.push(a);
+            out.push(b);
+            out.push(c);
+        }
+        ExprKind::StructLit(_, fs) => out.extend(fs.iter().map(|(_, x)| x)),
+        ExprKind::UnsafeBlock(_, x) => out.push(x),
+        ExprKind::Block(_, tail) => out.extend(tail.as_deref()),
+        ExprKind::If(c, t, els) => {
+            out.push(c);
+            out.push(t);
+            out.extend(els.as_deref());
+        }
+        ExprKind::Match(x, arms) => {
+            out.push(x);
+            out.extend(arms.iter().map(|(_, b)| b));
+        }
+        ExprKind::Return(v) => out.extend(v.as_deref()),
+    }
+}
+
+/// `return e` for an `if`/`match`/block `e` of a function that returns a reference: the same
+/// branches, each returning its value.
+fn returns_in(e: &Expr) -> R<Stmt> {
+    let line = e.line;
+    let block = |b: &Expr| -> R<Vec<Stmt>> {
+        Ok(match &b.kind {
+            ExprKind::Block(st, tail) => {
+                let mut v = st.clone();
+                if let Some(t) = tail {
+                    v.push(returns_in(t)?);
+                }
+                v
+            }
+            _ => vec![returns_in(b)?],
+        })
+    };
+    Ok(match &e.kind {
+        ExprKind::If(c, t, els) => {
+            let Some(els) = els else {
+                return Err(err(
+                    line,
+                    "this `if` gives a value, so it needs an `else` branch (`if c { a } else { b }`)",
+                ));
+            };
+            Stmt::If {
+                cond: (**c).clone(),
+                then: block(t)?,
+                els: block(els)?,
+            }
+        }
+        ExprKind::Match(x, arms) => Stmt::Match {
+            scrut: (**x).clone(),
+            arms: arms
+                .iter()
+                .map(|(p, b)| Ok((p.clone(), block(b)?)))
+                .collect::<R<_>>()?,
+            line,
+        },
+        ExprKind::Block(..) => Stmt::Block(block(e)?),
+        ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => {
+            super::parse::to_stmt(e.clone())
+        }
+        _ => Stmt::Return(Some(e.clone()), line),
+    })
 }
 
 /// Whether a place expression indexes (so naming it twice would evaluate the index twice).
@@ -8252,6 +9328,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             }),
             in_match: 0,
             in_for: 0,
+            in_value: 0,
+            stmt_owned: false,
+            cur_params: Vec::new(),
+            join_depth: Vec::new(),
             val_names: HashMap::new(),
             view_lens: HashMap::new(),
             c_ptr_result: c_library() && f.attrs.export.is_some() && c_pointer_sized(&sig.ret),
