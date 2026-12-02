@@ -90,6 +90,8 @@ pub enum Form {
     Svc,
     /// Breakpoint: BRK.
     Brk,
+    /// Permanently undefined: UDF (SIGILL on Linux).
+    Udf,
     /// Hint: NOP.
     Nop,
     /// Barriers: DSB, DMB, ISB.
@@ -114,7 +116,7 @@ pub enum Form {
 
 impl Form {
     /// Every form, in declaration order.
-    pub const ALL: [Form; 49] = [
+    pub const ALL: [Form; 50] = [
         Form::AddSubImm,
         Form::AddSubShifted,
         Form::AddSubExtended,
@@ -155,6 +157,7 @@ impl Form {
         Form::Ret,
         Form::Svc,
         Form::Brk,
+        Form::Udf,
         Form::Nop,
         Form::Barrier,
         Form::Mrs,
@@ -210,6 +213,7 @@ impl Form {
             Form::Ret => (0xffff_fc1f, 0xd65f_0000),
             Form::Svc => (0xffe0_001f, 0xd400_0001),
             Form::Brk => (0xffe0_001f, 0xd420_0000),
+            Form::Udf => (0xffff_0000, 0x0000_0000),
             Form::Nop => (0xffff_ffff, 0xd503_201f),
             Form::Barrier => (0xffff_f09f, 0xd503_309f),
             Form::Mrs => (0xfff0_0000, 0xd530_0000),
@@ -271,6 +275,7 @@ impl Form {
             Form::Ret => "RET",
             Form::Svc => "SVC",
             Form::Brk => "BRK",
+            Form::Udf => "UDF",
             Form::Nop => "NOP",
             Form::Barrier => "barrier",
             Form::Mrs => "MRS",

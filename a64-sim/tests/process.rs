@@ -124,7 +124,7 @@ fn binary_runs_the_elf() {
     assert_eq!(out.stdout, b"hi");
     assert_eq!(out.status.code(), Some(7));
     // an unsupported instruction: status 125 and a message naming it
-    let bad = elf(TEXT, &[(TEXT, PF_RX, words(&[0x1E22_0820]), 4)]);
+    let bad = elf(TEXT, &[(TEXT, PF_RX, words(&[0x0E20_8400]), 4)]); // add v0.8b, v0.8b, v0.8b
     std::fs::write(&path, bad).unwrap();
     let out = std::process::Command::new(bin)
         .arg("run")
@@ -134,7 +134,7 @@ fn binary_runs_the_elf() {
     assert_eq!(out.status.code(), Some(125));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("0x1e220820") && err.contains("0x401000"),
+        err.contains("0x0e208400") && err.contains("0x401000"),
         "{err}"
     );
     // udf: 128 + SIGILL
