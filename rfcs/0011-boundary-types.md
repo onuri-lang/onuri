@@ -1,6 +1,6 @@
 # RFC-0011: Cross-target boundary types
 
-- **Status:** Draft. ADR-0011 is proposed but blocked: soundness pass 3 found blocking holes (section 10.5)
+- **Status:** Draft. ADR-0011 is proposed; soundness fix attempt 3 applied, pass 4 pending (section 10.5)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** Android (core, veto); embedded, server, AI/GPU (core, veto on their own hard constraints); Web (advisory); security (CONSTITUTION 6.6)
 - **Depends on:** RFC-0001 (candidate A, ADR-0003), RFC-0003 (a2), RFC-0004 (`Option`/`Result`), RFC-0005 (P1, K1, must-use), RFC-0006 §4.9, RFC-0007, RFC-0008 §9.1, RFC-0010 §3.5 item 1
@@ -14,7 +14,7 @@ There is one boundary model with three bindings: `c`, `jni` and `js`. The core g
 
 1. **Boundary types.** A closed set of types that may appear in a foreign signature: scalars, `bool`, raw pointers, references to foreign or `#[layout(c)]` data, `Option` of a reference, and function pointers whose signatures use only boundary types (section 4.1).
 2. **Function pointers.** `fn(T) -> U` in the frontend, lowering to IR `fnptr` and `call_indirect`. A function pointer captures nothing. Calling a pointer made from an Onuri function is safe; a pointer from foreign data is an `unsafe fn` and calling it needs `unsafe` (sections 4.2, 4.11).
-3. **Opaque foreign types.** `extern type JString;` declares a type that Onuri code can only refer to, never read (section 4.3).
+3. **Opaque foreign types.** `#[jni_class("java/lang/String")] extern type JString;` declares a type of one binding that Onuri code can only refer to, never read (section 4.3).
 4. **One lifetime rule for handles.** A handle that foreign code gives Onuri is a borrow, `&JString`, valid only until the entry call returns. Keeping it longer needs an explicit promotion to an owned resource, `Global<JString>`, freed when it is dropped. The candidate A borrow checker enforces the rule; no new checker is needed (section 4.4).
 5. **Imports and exports.** `#[import(c = "libandroid.so")]`, `#[import(js = "document.getElementById")]`, `#[export("sym")]` and `#[export(jni = "dev.onuri.demo.Echo.echo")]`. The compiler generates every piece of glue: JNI name mangling, the JS shim, argument checks, error mapping (section 4.5).
 
@@ -106,7 +106,7 @@ let y = f(21);                        // call_indirect
   - `ui_thread` is a demand of the callee. A `ui_thread` function converts only to a `ui_thread` pointer type, never to a plain one. Only `ui_thread` code may call a `ui_thread` pointer. Code that is not `ui_thread` (a background task, a non-UI export) calling one is a `capability` error, as a direct call already is (A7, IR v0 §5).
   - There is no `gpu` pointer type at all (below).
   - **The conversion is a by-value coercion only**: a function name, or a pointer value, assigned or passed where a pointer type is expected. It never applies under `&mut`, inside an `Option` behind a reference, or to a generic argument. So `fn put(s: &mut Option<fn()>)` cannot be called with a `&mut Option<#[cap(no_heap)] fn()>`, and a `ui_thread` function never reaches a plain-typed slot. Pointer types with different capabilities are different types everywhere else. In particular the parameter and result types of a pointer type match exactly: `fn(fn())` and `fn(#[cap(no_heap)] fn())` are different, with no coercion between them.
-- **Stack bound (E3).** The whole program is one IR module (RFC-0008 §5.4), so the set of functions whose address is taken (`func.addr`, after unused items are removed) is known. Exports are not in the set: Onuri never calls them through a pointer. For a `no_heap` call through `fn(A) -> R`, the bound uses the largest bound among the address-taken `no_heap` functions of that signature. A cycle through a pointer is reported like a direct cycle. **A pointer from foreign data never has a `no_heap` type.** A `no_heap` function-pointer type may not appear, at any depth, in a boundary signature, a `#[layout(c)]` field or the pointee of a raw pointer (`capability` error). Converting foreign data to a `no_heap` pointer type is a compile error, even in `unsafe`. So every `no_heap` indirect call reaches an Onuri function with a known bound.
+- **Stack bound (E3).** The whole program is one IR module (RFC-0008 §5.4), so the set of functions whose address is taken (`func.addr`, after unused items are removed) is known. Taking the address of an export is an error (`export_address`): exports are entered only by foreign code, so they are never in the set. **Foreign re-entry** counts too: for a call that can reach foreign code (an import, a `std::jni` or `std::js` call, a foreign `unsafe fn`), the bound adds the largest bound among the exports and address-taken functions that foreign code could enter, since it may re-enter one of them; a cycle through re-entry is reported as unbounded. Foreign frames themselves are not counted, as for `extern fn` today. For a `no_heap` call through `fn(A) -> R`, the bound uses the largest bound among the address-taken `no_heap` functions of that signature. A cycle through a pointer is reported like a direct cycle. **A pointer from foreign data never has a `no_heap` type.** A `no_heap` function-pointer type may not appear, at any depth, in a boundary signature, a `#[layout(c)]` field or the pointee of a raw pointer (`capability` error). Converting foreign data to a `no_heap` pointer type is a compile error, even in `unsafe`. So every `no_heap` indirect call reaches an Onuri function with a known bound.
 - **`gpu`.** Function pointer types are rejected under `cap(gpu)`, as `fnptr` already is in IR v0 (G1).
 - **ABI.** A function whose address is taken, and every `#[export]`, uses the target's C calling convention: AAPCS64 on `cg-a64` and the Wasm function type on `cg-wasm`. IR-level signatures hold only scalars and pointers (structs pass by pointer, syntax-v0 §7), so this needs no new lowering for arguments.
 - **Backends in maintenance.** `cg-x64` and `cg-thumb` do not implement `func.addr`, `fnptr.*`, `call_indirect` or `import` in stage 2. Each rejects them with a structured `unsupported_target` error naming the instruction, as `cg-thumb` rejects `heap.*` today, and never miscompiles them. Their oracles stay green (RFC-0010 §3.2). SysV AMD64 is the convention `cg-x64` will use when server reopens and needs foreign calls.
@@ -123,13 +123,16 @@ let y = f(21);                        // call_indirect
 ### 4.3 Opaque foreign types
 
 ```
-extern type ANativeWindow;     // C: struct ANativeWindow, never read
-extern type JObject;           // JNI: jobject
+#[c_type] extern type ANativeWindow;                     // C: struct ANativeWindow, never read
+#[jni_class("java/lang/String")] extern type JString;    // JNI: a jstring
+#[js_type] extern type JsValue;                          // JS: any value
 ```
 
+- **Every `extern type` declares its binding** (soundness pass 3, H2): `#[c_type]`, `#[jni_class("binary/Name")]` or `#[js_type]`. A type appears only in positions of its binding: a `jni_class` type in JNI exports, `std::jni` ids, calls, `Global<T>` and `new_global_ref`; a `c_type` in C imports, C exports, `#[layout(c)]` fields and C function pointers; a `js_type` in JS imports, JS exports, `JsRef<T>` and `std::js`. One signature never mixes bindings. Anything else is `binding_mismatch`, whose fix names the binding the position needs. So a `jobject` can never reach `ANativeWindow_acquire`. The JNI descriptor of a `jni_class` type is `L` + its name + `;` (or the name itself for an array class such as `"[I"`); a `jni_class` type also declares `throwable` when it is a `Throwable` subclass (section 4.12).
 - An `extern type` has no size, no fields and no value. It exists only behind `&`, `&mut`, `Option<&…>`, `*`, and as the parameter of `Global<T>` or `JsRef<T>`. `*r`, a field access, a copy and `size_of` are errors.
-- Two `extern type`s are different types. JNI's class hierarchy is written as conversions in `std::jni`: `s.as_object() -> &JObject` is free; `env.cast_string(o) -> Result<&JString, JniError>` calls `IsInstanceOf`.
-- **Identity** is a foreign question: `env.is_same_object(a, b)` for JNI, `js::is(a, b)` (`Object.is`) for JS. `==` on references to an `extern type` is an error that names these functions.
+- Two `extern type`s are different types. For JNI, every `jni_class` reference converts to `&JObject` for free (`s.as_object()`), since every class extends `Object`. No other conversion between classes is in stage 2: downcasts (`IsInstanceOf`) and identity (`IsSameObject`) are future work (section 4.12).
+- **Identity** is a foreign question: `js::is(a, b)` (`Object.is`) for JS. `==` on references to an `extern type` is an error.
+- **Send and share** (section 4.11): an `extern type` is neither sendable nor shareable unless its declaration says `#[unsafe_send]` / `#[unsafe_share]`.
 - Lowering: a reference to an `extern type` is a pointer-sized integer in IR (`u64` on `cg-a64`, `u32` on `cg-wasm`), not an IR `ptr`. No IR `load` or `store` can reach it without `inttoptr`, which is `unsafe` in source. So safe code can never dereference a `jobject` or a JS slot number.
 
 ### 4.4 Handles and lifetimes
@@ -144,7 +147,7 @@ A **handle** is any reference to an `extern type`. There are three kinds, the sa
 
 **The entry context.** Every entry from managed foreign code receives a context that scoped handles borrow:
 - JNI: `env: &Env` (the `JNIEnv*`).
-- JS: `js: &Js`, a zero-size value made by the generated glue. It costs nothing at run time; it exists for the lifetime.
+- JS: `js: &Js`, a zero-size value made only by the generated glue. `Js` has no public constructor, so no `&'static Js` exists. It costs nothing at run time; it exists for the lifetime.
 - C has no managed references, so C entries have no context. A `&T` parameter of a C entry is valid for the call, by the same rule.
 
 Every handle the entry creates (`env.new_string(…)`, a JS import that returns a value) borrows the context. Elision follows candidate A: with one reference parameter, the result borrows it. In an `#[export(jni = …)]` or a JS export, every reference parameter and the result share the call's lifetime; this is the one extra elision rule.
@@ -164,7 +167,7 @@ Every handle the entry creates (`env.new_string(…)`, a JS import that returns 
 |---|---|---|
 | JNI local reference (`&JString`) | the JVM | when the native method returns, or when `with_local_frame`'s callee returns |
 | `Global<T>` | its destructor (`DeleteGlobalRef`) | at scope end; on the current thread, which must be attached (section 4.8) |
-| JS scoped value (`&JsValue`) | generated Wasm code | when the export returns: the table top is reset, O(1) |
+| JS scoped value (`&JsValue`) | generated Wasm code | when the export returns: its slots are nulled and the top is reset, O(slots used by the call) |
 | `JsRef<T>` | its destructor (frees the table slot) | at scope end |
 | C owned wrapper (`Window` holding `ANativeWindow`) | its destructor (`ANativeWindow_release`) | at scope end |
 | A value Onuri passes to foreign code | Onuri still owns it | ownership never crosses implicitly; an API that takes ownership is called through an `unsafe` `into_raw` |
@@ -172,8 +175,10 @@ Every handle the entry creates (`env.new_string(…)`, a JS import that returns 
 **Local frames (JNI).** A loop that creates local references fills the JVM's local table. JNI guarantees only 16 free entries per call. The form is a call through a function pointer:
 
 ```
-fn visit(env: &Env, arr: &JObject, cx: &mut Walk) -> Result<(), JniError> {
-    let item = env.get_object_array_element(arr, cx.i)?;   // a local of this call
+#[jni_class("java/util/List")] extern type JList;
+
+fn visit(env: &Env, list: &JList, cx: &mut Walk) -> Result<(), JniError> {
+    let item = cx.get.call(env, list, cx.i)?;   // Option<&JObject>, a local of this call
     …
     return Ok(());
 }
@@ -181,12 +186,12 @@ fn visit(env: &Env, arr: &JObject, cx: &mut Walk) -> Result<(), JniError> {
 var i = 0;
 while i < n {
     cx.i = i;
-    jni::with_local_frame(env, 4, items.as_object(), &mut cx, visit)?;   // PushLocalFrame, visit, PopLocalFrame
+    jni::with_local_frame(env, 4, list, &mut cx, visit)?;   // PushLocalFrame, visit, PopLocalFrame
     i += 1;
 }
 ```
 
-`with_local_frame<C>(env: &Env, capacity: i32, obj: &JObject, cx: &mut C, f: fn(&Env, &JObject, &mut C) -> Result<(), JniError>) -> Result<(), JniError>`. `obj` passes one outer handle in. **`C` holds no borrows**: it is plain data with no reference or handle anywhere in it (`frame_context_borrows` otherwise). That is a rule, not a v0 limit, so it stays when reference fields arrive. If `PushLocalFrame` fails, `with_local_frame` returns `Err` without calling `f` or `PopLocalFrame`. The call has the capabilities of `f`'s type: with a `#[cap(ui_thread)] fn` it is a `ui_thread` call (the std function is generic over the capability, checked at instantiation, RFC-0008 §9.2). Every local that `f` makes borrows `f`'s own `env` parameter, so it ends when `f` returns, which is inside the frame. `f` returns no handle, and its locals live shorter than `cx`, so none can leave. The rule is sound by construction and needs no run-time check. (A frame as a `resource` with `frame.env()` was in the first draft. Server review showed that a local made through the outer `env` inside such a frame outlives `PopLocalFrame`.)
+`with_local_frame<O, C>(env: &Env, capacity: i32, obj: &O, cx: &mut C, f: fn(&Env, &O, &mut C) -> Result<(), JniError>) -> Result<(), JniError>`, with `O` a `jni_class` type. `obj` passes one outer handle in. `cx.get` is a `MethodId<JList, fn(i32) -> Option<&JObject>>`, an owned value (section 4.12). **`C` holds no borrows**: no reference and no scoped handle anywhere in it (`frame_context_borrows` otherwise); owned values such as ids and `Global<T>` are allowed. That is a rule, not a v0 limit, so it stays when reference fields arrive. If `PushLocalFrame` fails, `with_local_frame` returns `Err` without calling `f` or `PopLocalFrame`. The call has the capabilities of `f`'s type: with a `#[cap(ui_thread)] fn` it is a `ui_thread` call (the std function is generic over the capability, checked at instantiation, RFC-0008 §9.2). Every local that `f` makes borrows `f`'s own `env` parameter, so it ends when `f` returns, which is inside the frame. `f` returns no handle, and its locals live shorter than `cx`, so none can leave. The rule is sound by construction and needs no run-time check. (A frame as a `resource` with `frame.env()` was in the first draft. Server review showed that a local made through the outer `env` inside such a frame outlives `PopLocalFrame`.)
 
 **Handles that live across callbacks (A4).** A surface lives from `onNativeWindowCreated` to `onNativeWindowDestroyed`. No lexical scope spans that, so "freed at scope end" needs a place to keep it. That place is a **UI slot**:
 
@@ -225,7 +230,7 @@ One attribute pair, one key per binding:
 
 - **No hand-written JNI names.** An `#[export("Java_…")]` or `#[export("JNI_OnLoad")]` is rejected with the `jni =` form as the fix: mangling by hand is error-prone (`_1` for `_`, `_00024` for `$`) and a symbol cannot be checked against the Java declaration. No `Java_…` symbol is exported; the methods are bound by `RegisterNatives`.
 - **JNI export signature.** `env: &Env` first, then the receiver (`this: &JObject`, or `class: &JClass` for a static method), then the parameters. Every object parameter after the receiver is `Option<&T>`, because Java can pass `null` for any of them. A bare `&JString` there is an error, `jni_nullable_param`, whose fix is "write `s: Option<&JString>`". The return is a boundary type or `Result<B, JniError>` (section 4.7).
-- **JS imports.** Parameters may also be `&str` and `&[u8]`: the shim decodes or copies them (section 4.9). An import that returns a handle takes `js: &Js` first, so the result has a lifetime; without it the error is `js_import_needs_context`. `&str` is not allowed as a JS export parameter: JS owns that string. Take `s: &JsValue` and read it with `js::read_str` (section 4.9); the error is `js_str_param`.
+- **JS imports.** Parameters are scalars, `bool`, `&Js`, `js_type` handles, function pointers (callbacks), `&str` and `&[u8]`; the shim decodes or copies the last two (section 4.9). A memory reference to anything else (`&S`, `&mut T`) or a raw pointer is `boundary_type`: JS never gets an Onuri address. An import that returns a handle takes `js: &Js` first, so the result has a lifetime; without it the error is `js_import_needs_context`. `&str` is not allowed as a JS export parameter: JS owns that string. Take `s: &JsValue` and read it with `js::read_str` (section 4.9); the error is `js_str_param`.
 - **JS export signature.** An export may take `js: &Js` first; the glue supplies it, and JS callers do not pass it.
 - **Fixed JS operations.** The four forms above (`js`, `js_method`, `js_get`, `js_set`) are the whole set. Constructors are `js = "new Uint8Array"`. There is no reflective `call(obj, "name", args)`: every import is typed, so its glue is generated and checked. A path is JS identifiers joined by `.`, with an optional `new ` prefix; anything else is a compile error. The shim emits it as property lookups from `globalThis`, never as code text.
 - **JS export parameters** are scalars, `bool`, `&Js` and references to `extern type`s (handles). Never a memory reference or a raw pointer: a JS caller could pass any address. On `cg-wasm` every `#[export]` is a JS export and follows this rule. Only the shim's wrapped exports are visible to JS; the raw Wasm exports (slot numbers, the trampoline) are not. A JS `null` passed to a plain `&JsValue` parameter is a `TypeError` from the glue that names the parameter; `Option<&JsValue>` takes it as `None`.
@@ -241,9 +246,9 @@ One attribute pair, one key per binding:
 - Callbacks: a `#[layout(c)]` struct of `Option<unsafe fn(…)>` fields, filled by Onuri (a `fn` coerces) and handed to C. NativeActivity's `ANativeActivityCallbacks` is declared this way in the Android extension, and `ANativeActivity_onCreate` fills it.
 
 **JNI.** `std::jni` wraps the `JNIEnv` function table.
-- Names mirror JNI in snake case, one method per JNI function used: `env.find_class(c"java/lang/String")`, `env.get_method_id(…)`, `env.get_string_length(s)`. Agents know these names from training data. Method and field ids are typed and calls take typed arguments (section 4.11, N3, N4): `let mid: MethodId<fn(i32) -> Option<&JString>> = env.get_method_id(cls, c"label")?;` then `mid.call(env, obj, 7)?`. The descriptor (`(I)Ljava/lang/String;`) is generated from the type.
+- The stage-2 surface is small and listed in section 4.12. Names follow JNI where they map one to one. Method and field ids are typed by class, static-ness and signature, and calls take typed arguments: `let mid = env.method_id::<JLabel, fn(i32) -> Option<&JString>>(c"label")?;` then `mid.call(env, obj, 7)?`. The descriptor (`(I)Ljava/lang/String;`) is generated from the types.
 - JNI names and signatures are `&CStr`. This RFC adds the C-string literal `c"…"` (type `&'static CStr`; an interior NUL or a `\0` escape is a compile error). It is static data, like a text literal (RFC-0006 §4.2).
-- Arrays are typed handles (`JIntArray`, `JByteArray`, …, `JObjectArray`) and are read and written by copies: `env.get_int_array_region(a: &JIntArray, start, dst: &mut [i32]) -> Result<(), JniError>` and `set_…_region`. No pinning, no `Release…` call to forget. `Get…ArrayCritical` is not wrapped in stage 2 (section 9, item 5).
+- Primitive arrays are typed handles (`JIntArray`, `JByteArray`, …) and are read and written by copies: `env.get_int_array_region(a: &JIntArray, start, dst: &mut [i32]) -> Result<(), JniError>` and `set_…_region`. No pinning, no `Release…` call to forget. `Get…ArrayCritical` is not wrapped in stage 2 (section 9, item 5).
 
 **JS / WebAssembly.**
 - Numbers. `i32`, `u32` and smaller ↔ `Number`; `i64`, `u64` ↔ `BigInt` (the JS-API BigInt integration); `f32`, `f64` ↔ `Number`; `bool` ↔ `boolean`. The glue of each export checks what JS passes: an integer parameter needs an integer `Number` in the range of its type, an `i64` or `u64` needs a `BigInt` with `BigInt.asIntN(64, v) === v` (or `asUintN`), a `bool` needs a `boolean`, a handle takes any value. Otherwise the glue throws `TypeError` or `RangeError`, naming the export and the parameter, before Onuri runs. So `2 ** 32` never wraps to 0 and `3.7` never becomes 3 silently. Results: `u32` leaves through `>>> 0`, `u64` through `BigInt.asUintN(64, …)`, `bool` as `true`/`false`.
@@ -283,7 +288,7 @@ One attribute pair, one key per binding:
 ### 4.8 Threads
 
 - **`Env` is not sendable.** A `JNIEnv` belongs to one thread (JNI spec). So `&Env` and every JNI local reference stay on their thread, checked at compile time (RFC-0001 4.7).
-- **`Vm` is sendable and shareable.** It is the `JavaVM*`. The generated `JNI_OnLoad` stores it in a write-once cell owned by `std::jni`, before it registers the natives; `jni::vm() -> Vm` reads it. The JVM runs `JNI_OnLoad` before any native method of the library can be called, so every later reader sees the stored value; it is not an `Atomic` the program manages, and user code never stores it. A program's own load work is `#[jni_on_load] fn f(env: &Env) -> Result<(), JniError>`, which the generated `JNI_OnLoad` calls after registration. Nothing else runs at load time (A6).
+- **`Vm` is sendable and shareable.** It is the `JavaVM*`. The generated `JNI_OnLoad` stores it in a write-once cell owned by `std::jni`, before it registers the natives. NativeActivity may load the library without running `JNI_OnLoad`, so the generated `ANativeActivity_onCreate` glue also stores `activity->vm` when the cell is empty (pass 3, H6). `jni::vm() -> Vm` reads it and traps `jni_no_vm` if it is still empty. The JVM runs `JNI_OnLoad` before any native method of the library can be called, so every later reader sees the stored value; it is not an `Atomic` the program manages, and user code never stores it. A program's own load work is `#[jni_on_load] fn f(env: &Env) -> Result<(), JniError>`, which the generated `JNI_OnLoad` calls after registration. Nothing else runs at load time (A6).
 - **`Global<T>` is sendable and shareable** (a JNI global reference may be used on any attached thread).
 - **Attaching.** A thread that Onuri code started must attach before it uses JNI:
   ```
@@ -299,8 +304,8 @@ One attribute pair, one key per binding:
   - A NativeActivity callback runs on the main thread, so its pointer type carries `#[cap(ui_thread)]` and the callback may call UI-only APIs.
   - A JNI export is **not** `ui_thread` by default: Java may call a native method from any thread. An export that Java calls on the UI thread (for example from an `InputConnection` for the IME) is declared `#[cap(ui_thread)]`. Its glue checks at entry that it runs on the UI thread and traps with `not_ui_thread` otherwise. The declaration is the rule; the check is the backstop. It is one system call and runs only on those exports (A2).
   - The same entry check is emitted for **every** `ui_thread` function that foreign code can enter: a `ui_thread` C export, and a `ui_thread` function whose address is taken. Only Onuri-to-Onuri calls skip it, since the compiler already checked them.
-- **Concurrent entries (S1).** A JNI export that is not `ui_thread`, a C export and an address-taken function handed to foreign code can each run on any thread, at the same time as another. Each such entry counts as its own thread for the shared-state rule (RFC-0001 4.7, IR v0 §6, which so far counted only interrupt handlers): a `global var` reached from one of them and from any other context must be `Atomic` (or another thread-safe cell). `critical` does not count here, because it masks interrupts and does not lock between threads (`thread_shared_global` otherwise). RFC-0003 task pools are static globals, so in a program with such entries a pool's `start`, `poll` and `cancel` must be `ui_thread` (the pool lives on the UI thread's executor); a background thread posts its result to the UI thread instead (Android L2).
-- **JS.** One thread; no attach. Wasm threads are not used in stage 2. The Web UI thread is that single JS thread: every JS entry (export, callback) is `ui_thread`, and needs no run-time check (section 4.11, N11).
+- **Concurrent entries (S1).** A JNI export that is not `ui_thread`, a C export, an address-taken function (on native targets) and a `#[jni_on_load]` function can each run on any thread, at the same time as another **and as another call of itself** (pass 3, H5: two Java threads may call the same native method; `System.loadLibrary` may run on a background thread while the UI runs). Each such entry counts as its own thread for the shared-state rule (RFC-0001 4.7, IR v0 §6, which so far counted only interrupt handlers): a `global var` reached from one of them at all (even from that entry alone) must be `Atomic` (or another thread-safe cell). `critical` does not count here, because it masks interrupts and does not lock between threads (`thread_shared_global` otherwise). RFC-0003 task pools are static globals, so in a program with such entries a pool's `start`, `poll` and `cancel` must be `ui_thread` (the pool lives on the UI thread's executor); a background thread posts its result to the UI thread instead (Android L2).
+- **JS.** One thread; no attach. Wasm threads are not used in stage 2. The Web UI thread is that single JS thread: every JS entry (export, callback) and every address-taken function on `cg-wasm` is `ui_thread`, needs no run-time check and is not a concurrent entry (section 4.11, N11).
 - **Callbacks into the event loop (A3).** Every callback is an entry: it runs, returns, and leaves no Onuri scheduler on the thread. RFC-0003 tasks are polled from these entries (`executor.run_ready(max)`).
 
 ### 4.9 Text
@@ -365,6 +370,13 @@ The shim does not use `TextEncoder`, because it replaces lone surrogates with U+
 | JS `null` for a plain `&JsValue` export parameter | — | JS `TypeError` from the glue |
 | Scoped JS table cannot grow | — | **trap** `js_table_full` |
 | Hand-written `Java_…` or `JNI_OnLoad` export | `jni_export_form` | — |
+| An `extern type` in a position of another binding; an `extern type` with no binding | `binding_mismatch` | — |
+| A non-Java type in a JNI signature (`u8`, `u32`, `u64`, …) | `boundary_type` | — |
+| A non-`Option` object result in a JNI signature or id | `jni_nullable_result` | — |
+| Taking the address of an export | `export_address` | — |
+| JNI static-ness differs from the Java declaration | — | the generated `JNI_OnLoad` fails before `RegisterNatives`; `System.loadLibrary` throws |
+| `throw_new` with a class that is not a `Throwable` | `capability` (not declared `throwable`) | **trap** `jni_not_throwable` if the declaration is wrong |
+| `jni::vm()` before any `JNI_OnLoad` or `onCreate` | — | **trap** `jni_no_vm` |
 | JNI descriptor differs from the Java declaration | — | `RegisterNatives` fails; `JNI_OnLoad` returns `JNI_ERR`; `System.loadLibrary` throws |
 | JS import that returns a handle without `js: &Js` | `js_import_needs_context` | — |
 | Ignored `Result` from any boundary call, or ignored non-`()` result of a raw import | `unused_result` (S4) | — |
@@ -395,23 +407,63 @@ A second soundness review of the decided text found more holes. These rules clos
 | N2b | The result of every import and every `call_indirect` is normalized like an entry argument: narrow integers are extended; a `bool` that is not 0 or 1 traps (`boundary_bool`). Entry arguments use the same `bool` rule. | T: a C stub returning `_Bool` 2 traps `boundary_bool`; a stub returning garbage upper bits gives the extended value |
 | N2c | A `#[layout(c)]` field may hold a function pointer only as `Option<unsafe fn(…)>`. | R `boundary_type`: a `fn(…)` field |
 | N2d | `boundary_null` covers non-`Option` function-pointer parameters of C entries too. | T `boundary_null`: C passes NULL for a `unsafe fn` parameter |
-| N3 | `#[export(jni = …)]` methods are registered by `RegisterNatives` in a generated `JNI_OnLoad`, with the descriptor generated from the Onuri signature; no `Java_…` symbol is exported. `std::jni` method and field ids are typed (`MethodId<Sig>`, `FieldId<T>`) and carry their descriptor; arrays are typed handles. The untyped forms (a descriptor string, a raw id, a raw array) are `unsafe`. | T: a Java `native` declaration that differs from the Onuri signature makes `System.loadLibrary` throw; R `unsafe_required`: an untyped method id in safe code |
+| N3 | `#[export(jni = …)]` methods are registered by `RegisterNatives` in a generated `JNI_OnLoad`, with the descriptor generated from the Onuri signature; no `Java_…` symbol is exported. `std::jni` method and field ids are typed and carry their descriptor (pass 3 adds class and static-ness: `MethodId<C, Sig>`, section 4.12); arrays are typed handles. The untyped forms (a descriptor string, a raw id, a raw array) are `unsafe`. | T: a Java `native` declaration that differs from the Onuri signature makes `System.loadLibrary` throw; R `unsafe_required`: an untyped method id in safe code |
 | N4 | `std::jni` calls take typed arguments and build the `jvalue` array themselves. `JValue` is private to `std`; no user code makes one. | R: naming `JValue` outside `std` (`private_item`) |
 | N5 | A `#[layout(c)]` struct with any reference or handle field has a lifetime and is not plain data: not a `global`, task parameter, `with_local_frame` context or UI-slot value. `Option<&mut T>` fields are banned; use `*mut T`. | R `boundary_handle_escapes` for each of the four places; R `boundary_type` for an `Option<&mut T>` field |
 | N6 | Every Web import's glue checks the dead-instance flag after the JS call returns or throws (a nested entry may have trapped meanwhile), and throws `Error("onuri: instance stopped")` instead of returning into Wasm. | T: an import whose JS callback traps in a nested export; the outer import does not return into Wasm |
 | N7 | The shim checks and converts import **results** as it does export arguments: integers must be exact integers in range, else trap (`js_result_range`); `bool` must be a `boolean`; `i64`/`u64` through `BigInt` with an exact range check; `u32` and `u64` arguments to JS are passed unsigned (`>>> 0`, `BigInt.asUintN`); a non-`Option` handle result must not be `null`/`undefined`. Part of ADR-0011 decision 6's closed list. | T for each: `3.5`, `2 ** 32`, `"1"`, `1n << 64n`, `null` for `&JsValue` |
-| N8 | `with_local_frame_on` and every C or own-thread entry that holds an `Env` check for a pending exception on exit and trap `jni_exception_pending` (nobody would ever see it). Dropping the last attach guard with an exception pending traps the same way. | T: an exception left pending in a `with_local_frame_on` callee; T: the last guard dropped with one pending |
-| N9 | While a borrow of a `global` is live, a call that can reach foreign code (an import, a `std::jni` or `std::js` call, a `call_indirect`) is an error: foreign code may re-enter Onuri and touch the same global. On hosted targets (`cg-a64`, `cg-wasm`) `critical` does not exist (there are no interrupt handlers to mask), so a global is borrowed only inside `unsafe`. | R `foreign_call_under_global_borrow`; R `critical_on_hosted` |
+| N8 | `with_local_frame_on` and every C or own-thread entry that holds an `Env` check for a pending exception on exit and trap `jni_exception_pending` (nobody would ever see it). So a `?` that carries `Err(Exception)` out of a `with_local_frame_on` callee traps; the callee handles it with `env.take_exception()` first. Dropping the last attach guard with an exception pending traps the same way. | T: an exception left pending in a `with_local_frame_on` callee; T: the last guard dropped with one pending |
+| N9 | While a borrow of a `global` is live, a call that can reach foreign code (an import, a `std::jni` or `std::js` call, a `call_indirect`) is an error: foreign code may re-enter Onuri and touch the same global. On hosted targets (`cg-a64`, `cg-wasm`) `critical` does not exist (there are no interrupt handlers to mask), so a global is borrowed only inside `unsafe`. An implicit drop counts as a call: a destructor that can reach foreign code may not run while the borrow is live. | R `foreign_call_under_global_borrow`; R `critical_on_hosted` |
 | N10 | `with_local_frame_on(activity, …)` is `ui_thread`. It gets the `Env` with `GetEnv` on the current thread and traps `jni_detached` if the thread is not attached. The `ANativeActivity_onCreate` glue is `ui_thread`. | R `capability`: the activity form from a non-UI function; T `jni_detached` from the interpreter host |
 | N11 | On the Web the UI thread is the single JS thread, so every JS entry is `ui_thread`. `add_event_listener` returns a `Listener` resource; its destructor removes the listener. | R: dropping the `Listener` result without binding (`unused_result`); T: after the drop, the event no longer reaches Onuri |
 
 **Partial items, closed the same way:**
 - A method call on an `Option<fn>`/`Option<&T>` field of a `#[layout(c)]` struct (`cb.f.is_some()`) borrows it, so it is `boundary_option_borrow`; copy the field out first. **R.**
 - An array `[Option<unsafe fn(…)>; N]` is copied element by element, each converted between the two layouts. **T:** a copied table calls the right functions.
-- "Handed to foreign code" means **every** address-taken function, whether or not the pointer reaches foreign code: each gets the entry glue (normalization, `ui_thread` check) and, unless it is `ui_thread`, counts as a concurrent entry for the shared-state rule. **R** `thread_shared_global` for a non-`Atomic` global used by an address-taken function and by `main`.
+- "Handed to foreign code" means **every** address-taken function, whether or not the pointer reaches foreign code: each gets the entry glue (normalization, `ui_thread` check) and, on native targets and unless it is `ui_thread`, counts as a concurrent entry for the shared-state rule. On `cg-wasm` it is `ui_thread` (N11). **R** `thread_shared_global` for a non-`Atomic` global used by an address-taken function and by `main`.
 - `env.delete_local_ref(r)` is `unsafe`: a borrowed `&T` may still be live. **R** `unsafe_required`.
 - `f32` export arguments: a JS `Number` is rounded to `f32` by IEEE round-to-nearest-even (Wasm's `f32.demote_f64`), and NaN passes. This is documented, not an error. **T:** `0.1` arrives as the nearest `f32`.
 - **Send and share of `extern type`s.** An `extern type` is neither sendable nor shareable by default. A declaration may say otherwise only with `#[unsafe_send]` / `#[unsafe_share]`, which are trust points like an import. `std` marks none of its JNI or NDK types; `Global<T>` and `Vm` are sendable by their own definitions. **R** `not_sendable`: a `&ANativeWindow` moved to another thread.
+
+### 4.12 The stage-2 `std::jni` surface (pass 3)
+
+Soundness pass 3 found its holes in the `std::jni` API surface. So stage 2 ships only what criteria 1b and 1c need, with the pass-3 rules (ADR-0011 decision 7). Everything else is raw JNI, `unsafe`, until a later RFC.
+
+**Types.**
+- Classes are `jni_class` extern types (section 4.3). `std::jni` declares `JObject` (`java/lang/Object`), `JClass`, `JString`, `JThrowable` (`throwable`) and the primitive arrays `JByteArray`, `JCharArray`, `JShortArray`, `JIntArray`, `JLongArray`, `JFloatArray`, `JDoubleArray`. A program declares its own classes the same way.
+- **JNI signature types** (H4): `i8` (`B`), `i16` (`S`), `u16` (`C`, Java `char`), `i32` (`I`), `i64` (`J`), `f32` (`F`), `f64` (`D`), `bool` (`Z`, checked 0 or 1), `()` (`V`), and object types. Anything else, such as `u8`, `u32` and `u64`, is `boundary_type`: Java has no unsigned types, so they could only cross silently wrong.
+- **Object results are `Option<&T>`** (H3): every object that Java code can make null (method and field results) is `Option<&T>`, never `&T` (`jni_nullable_result`). A `std` call whose JNI function returns null only on failure (`NewString`, `New<P>Array`) returns `Err` instead, with the exception pending. A non-`Option` `&T` from JNI is never null.
+
+**Ids** (H1). An id carries its class, its static-ness and its signature. It holds a global reference to its class, so the class cannot unload while the id lives. It is an owned value (a resource), not a borrow.
+
+| Id | Made by | Used by |
+|---|---|---|
+| `MethodId<C, Sig>` | `env.method_id::<C, Sig>(c"name")` (`FindClass` from `C`'s binding, `GetMethodID` with the generated descriptor) | `mid.call(env, obj: &C, args…)` |
+| `StaticMethodId<C, Sig>` | `env.static_method_id::<C, Sig>(c"name")` | `smid.call(env, args…)` |
+| `FieldId<C, T>` | `env.field_id::<C, T>(c"name")` | `fid.get(env, obj: &C)`, `fid.set(env, obj: &C, v)` |
+| `StaticFieldId<C, T>` | `env.static_field_id::<C, T>(c"name")` | `sfid.get(env)`, `sfid.set(env, v)` |
+
+- The receiver is typed `&C`. Every `&C` in safe code comes from a checked source: a JNI export parameter (its Java type is in the registered descriptor), a method or field result (the descriptor was checked by `GetMethodID`/`GetFieldID`), or a `Global<C>`. So a call never reaches an object of another class.
+- `GetMethodID` fails, with `Err`, when the name, descriptor or static-ness does not match the class. An id never exists for a member that is not there.
+- `FindClass` on a thread that Java did not start uses the system class loader and cannot see app classes. It then returns `Err` (the `NoClassDefFoundError` stays pending); the fix is to make ids in `#[jni_on_load]` or in a native method.
+
+**Natives** (H1). The generated `JNI_OnLoad` checks each `#[export(jni = …)]` with `GetMethodID` or `GetStaticMethodID`, as its Onuri receiver says (`this: &C` for instance, `class: &JClass` for static), before `RegisterNatives`. A mismatch fails the load.
+
+**Exceptions** (H1). `env.throw_new::<C>(c"message") -> JniError` needs `C` declared `throwable`. On first use `std` checks `IsAssignableFrom(C, java/lang/Throwable)` and traps `jni_not_throwable` if the declaration was wrong. `env.take_exception() -> Option<&JThrowable>`.
+
+**The whole stage-2 surface:**
+
+| Area | Entries |
+|---|---|
+| Strings | `jni::read_str`, `jni::read_str_lossy`, `jni::new_str` (section 4.9) |
+| Primitive arrays | `env.new_<p>_array(len)`, `env.get_array_length(a)`, `env.get_<p>_array_region`, `env.set_<p>_array_region`, for `p` in byte, char, short, int, long, float, double |
+| Ids and calls | the table above |
+| Exceptions | `env.take_exception`, `env.throw_new::<C>` |
+| References | `env.new_global_ref`, `Global::get`, `env.new_local_ref`, `s.as_object()` |
+| Frames | `jni::with_local_frame`, `jni::with_local_frame_on` |
+| VM and threads | `jni::vm`, `vm.attach_current_thread`, `#[jni_on_load]` |
+
+**Future work, raw and `unsafe` until a later RFC:** object arrays, boolean arrays, constructors (`NewObject`), downcasts (`IsInstanceOf`), `IsSameObject`, monitors, weak references, direct buffers, reflection, `Get…ArrayCritical`, `DefineClass`, hand-written `RegisterNatives`, `delete_local_ref`. Raw access is `unsafe { env.raw() }`, a `*JNINativeInterface`; every use states its invariant.
 
 ## 5. Examples
 
@@ -440,7 +492,7 @@ pub fn echo(env: &Env, class: &JClass, s: Option<&JString>) -> Result<Option<&JS
 fn on_resume(a: &ANativeActivity) { … }
 
 #[cap(ui_thread)] #[export("ANativeActivity_onCreate")]
-pub fn on_create(a: &mut ANativeActivity, state: *u8, size: u32) {
+pub fn on_create(a: &mut ANativeActivity, state: *u8, size: u64) {   // size_t is 64-bit on AArch64 (section 9, item 3)
     let cb = a.callbacks();                    // &mut ANativeActivityCallbacks, #[layout(c)]
     cb.on_resume = Some(on_resume);            // field: Option<#[cap(ui_thread)] unsafe fn(&ANativeActivity)>; `fn` coerces
 }
@@ -478,7 +530,7 @@ pub fn greet(js: &Js, name: &JsValue, visits: u64) -> Result<(), Fail> {   // `v
   | Java exception | `?` to rethrow; `env.take_exception()` to handle; `env.throw_new` to raise |
   | JS string in / out | `js::read_str` / a `&str` import parameter |
   | Callback | a named function as `fn(…)`, stored as `Option<unsafe fn(…)>` in a `#[layout(c)]` table |
-  | Call a Java method | a typed `MethodId<Sig>`: `mid.call(env, obj, args…)?` |
+  | Call a Java method | a typed `MethodId<C, Sig>`: `mid.call(env, obj, args…)?` |
   | JNI export name | `#[export(jni = "pkg.Class.method")]` |
   | JNI from a callback or own thread | `jni::with_local_frame_on(activity or &att, n, &mut cx, f)` |
   | Return a kept Java object | `env.new_local_ref(g)?` |
@@ -503,7 +555,7 @@ pub fn greet(js: &Js, name: &JsValue, visits: u64) -> Result<(), Fail> {   // `v
 
 **Language rule:** a `#[cap(ui_thread)] global var` may hold `Option<R>` for a resource `R` (section 4.4). This lifts one v0 limit; it is a core change, made here.
 
-**Types (pass 2):** `unsafe fn(…)` for pointers from foreign data; typed `MethodId<Sig>`, `FieldId<T>` and array handles in `std::jni`, a compiler-known form like `for`.
+**Types (pass 2):** `unsafe fn(…)` for pointers from foreign data; typed `MethodId<C, Sig>`, `StaticMethodId<C, Sig>`, `FieldId<C, T>`, `StaticFieldId<C, T>` and array handles in `std::jni`, a compiler-known form like `for` (section 4.12). Binding attributes on `extern type`: `#[c_type]`, `#[jni_class("…")]`, `#[js_type]`.
 
 **Library:** `std::jni` (Android extension) and `std::js` (Web extension), in Onuri source like `text.onu`; `text::utf16_to_utf8_lossy`; `CStr::as_ptr`.
 
@@ -517,7 +569,7 @@ Each step is one PR with tests. Core steps first; the lanes start as soon as the
 3. `#[import(…)]`, `#[export(jni = …)]` with mangling tests against the JNI specification's escapes.
 4. Interpreter hosts: `host.jni` (a `JNIEnv` table of host functions reached by `call_indirect`, a local-reference table with frames and JNI's 16-entry guarantee, a pending-exception flag, threads with attach state) and `host.js` (a value table, UTF-16 strings that may hold lone surrogates, `BigInt`, thrown values). The A1 callback table in `host.android` (today "not yet", spec/ir-v0.md §7).
 5. `std::jni` and `std::js` in Onuri; `text::utf16_to_utf8_lossy`.
-6. Conformance: every row of section 4.10 has a test (a program that must fail with that error, or a run that must trap with that code); A5 corpus through `host.jni` and `host.js`, including lone surrogates both strict and lossy and a leading U+FEFF; the A4 destroy variant through a UI slot; every round-2 soundness counterexample (section 10.3) and every pass-2 item N1–N11 and partial item of section 4.11 as a program that must be rejected or must trap (the list in section 4.11 names each test).
+6. Conformance: every row of section 4.10 has a test (a program that must fail with that error, or a run that must trap with that code); A5 corpus through `host.jni` and `host.js`, including lone surrogates both strict and lossy and a leading U+FEFF; the A4 destroy variant through a UI slot; every round-2 soundness counterexample (section 10.3) and every pass-2 item N1–N11 and partial item of section 4.11 as a program that must be rejected or must trap (the list in section 4.11 names each test); for pass 3: a wrong-class receiver (rejected by type), a `jobject` passed to a `c_type` parameter (`binding_mismatch`), a `u32` in a JNI signature (`boundary_type`), a `&JString` method result (`jni_nullable_result`), a static/instance mismatch (load fails), `throw_new` on a non-`throwable` class (rejected) and on a wrongly declared one (trap), a self-racing export global (`thread_shared_global`), `jni::vm()` with an empty cell (trap), `&export` (`export_address`).
 7. `cg-x64` and `cg-thumb`: the `unsupported_target` errors, with one test each. Their oracles stay green. A layout test for `#[layout(c)]` on AAPCS32 alongside AAPCS64 and wasm32.
 
 **Android lane (`cg-a64`).**
@@ -651,7 +703,7 @@ The largest changes:
 - foreign results are normalized and checked on both bindings (N2b, N7);
 - re-entrancy into borrowed globals is rejected (N9).
 
-**Pass 3.** A third fresh soundness reviewer read the text at `2c567ce`. **Verdict: 7 holes found, 6 of them blocking** (memory-unsafe or silently wrong). They are not fixed yet; the next fix would be attempt 3 of 3.
+**Pass 3.** A third fresh soundness reviewer read the text at `2c567ce`. **Verdict: 7 holes found, 6 of them blocking** (memory-unsafe or silently wrong). Fixed in soundness fix attempt 3 of 3 (the coordinator's decision, ADR-0011 decision 7): every hole as proposed below, plus the wording issues, plus a smaller stage-2 `std::jni` surface (section 4.12), so that fewer API entries can hold holes. Where each lands: H1 §4.12; H2 §4.3; H3, H4 §4.12; H5, H6 §4.8; H7 §4.2.
 
 | # | Hole | Smallest fix proposed |
 |---|---|---|
@@ -674,6 +726,18 @@ The reviewer also listed wording issues:
 - N9 is reachable only in `unsafe` on hosted targets, and it does not mention implicit drops.
 
 What held: handle escape through function pointers, globals, UI slots, tasks, frame contexts and payloads; capability coercion and `ui_thread`; pending exceptions on every exit; Web nested entries, the dead flag and the result checks; attach counting and `Option` fields.
+
+The wording issues are fixed too:
+- `Js` has no public constructor (§4.4).
+- The table reset is O(slots used by the call) everywhere (§4.4).
+- The frame example uses a typed `List` call (§4.4).
+- N8 states what happens to `?` (§4.11).
+- On `cg-wasm`, address-taken functions are `ui_thread` (§4.8).
+- `size_t` is `u64` in the example (§5).
+- The parameters a JS import may take are defined (§4.5).
+- N9 covers implicit drops, and is reached only in `unsafe` on hosted targets (§4.11).
+
+**Pass 4.** (Recorded below after it runs.)
 
 ## 11. References
 

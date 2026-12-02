@@ -1,6 +1,6 @@
 # ADR-0011: Cross-target boundary types
 
-- **Status:** Proposed — blocked. Soundness pass 3 found 6 blocking holes (RFC-0011 §10.5); this ADR must not be merged until they are closed.
+- **Status:** Proposed. Soundness fix attempt 3 of 3 applied; waiting for soundness pass 4 (RFC-0011 §10.5).
 - **Date:** 2026-12-02
 - **Decided by:** agents under ADR-0007 principle 6, after core-domain review with no unresolved veto (ADR-0010 criterion 3a). Decision 7 (soundness pass 2) was decided by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina is asked to confirm it together with ADR-0010 decision 10.
 - **Decides:** RFC-0011
@@ -14,7 +14,8 @@ Review (RFC-0011 §10):
 - **Round 1.** Five fresh domain reviewers (android, embedded, server, ai-gpu with veto; web advisory), paper review. Two conditional vetoes: server on S1 (a local reference could outlive its frame) and Android on A7/A4 (`ui_thread` through pointers; lifecycle handles). Both were resolved in the text.
 - **Round 2.** Five fresh domain reviewers checked the revised text against their round-1 conditions: all were met. They raised new blocking conditions; a sixth reviewer, for soundness, built counterexamples and found ten holes. Every condition and hole now has a rule in the RFC (§10.3).
 - **Soundness pass 2.** A second fresh soundness reviewer, on the text that first carried this ADR (`e8dc958`), found more holes (N1–N11 and partial items). This ADR was revised before merge; the fixes are RFC-0011 §4.11 (decision 7). It was soundness fix attempt 2 of 3: a third failure goes to Lumina (ADR-0010 stop line "Fix attempts").
-- **Soundness pass 3.** A third fresh reviewer read the revised text (`2c567ce`) and found 7 holes, 6 blocking (RFC-0011 §10.5: JNI ids not class-typed, extern types without a binding, nullable JNI results typed `&T`, unsigned integers in JNI descriptors, two missing concurrent entries, an empty `Vm` cell). Fixing them would be attempt 3 of 3.
+- **Soundness pass 3.** A third fresh reviewer read the revised text (`2c567ce`) and found 7 holes, 6 blocking (RFC-0011 §10.5: JNI ids not class-typed, extern types without a binding, nullable JNI results typed `&T`, unsigned integers in JNI descriptors, two missing concurrent entries, an empty `Vm` cell). They were fixed in soundness fix attempt 3 of 3 (decision 7).
+- **Soundness pass 4.** A fourth fresh reviewer reads the text after attempt 3; its verdict is in RFC-0011 §10.5.
 - **No veto is open.** Web recorded no "cannot use this".
 
 None of the decisions below is hard to reverse: no code depends on them yet. ADR-0007 principle 6 lets agents decide them.
@@ -77,7 +78,7 @@ The list is closed. Anything else in JS still crosses the "JS shim" stop line (A
 
 To revert: if Lumina reads decision 10 more narrowly, remove these checks from the shim. The argument checks then move into Wasm entry code, the dead flag becomes a Wasm global, and the byte copies become a code-unit-style copy loop. The language does not change.
 
-### 7. Soundness rules of pass 2
+### 7. Soundness rules of passes 2 and 3
 
 RFC-0011 §4.11 is part of the decision: N1–N11 and the partial items. Each is a must-reject or must-trap conformance test (RFC-0011 §8, core step 6). They were decided by the coordinator under ADR-0007 principle 2: memory unsafety and silently wrong values block a merge. The main points:
 - foreign function pointers are `unsafe fn`;
@@ -89,7 +90,19 @@ RFC-0011 §4.11 is part of the decision: N1–N11 and the partial items. Each is
 - no foreign call while a global is borrowed, and no `critical` on hosted targets;
 - the Web UI thread is defined, and listeners are resources.
 
-To revert: each rule can be relaxed only by an RFC that shows the relaxed form sound (ADR-0007 principle 3), and a new ADR.
+**Attempt 3 (after pass 3).** The coordinator decided, as the last fix attempt before the stop line, to apply every pass-3 fix and to shrink the stage-2 `std::jni` surface (RFC-0011 §4.3, §4.8, §4.12):
+- ids are typed by class, static-ness and signature (`MethodId<C, Sig>`, `StaticMethodId<C, Sig>`, `FieldId<C, T>`, `StaticFieldId<C, T>`); they hold a global reference to their class;
+- `throw_new` only for classes declared `throwable`, checked once at run time;
+- the generated `JNI_OnLoad` checks static-ness before `RegisterNatives`;
+- every `extern type` declares its binding (`#[c_type]`, `#[jni_class("…")]`, `#[js_type]`) and appears only in positions of that binding;
+- JNI object results are `Option<&T>`;
+- JNI signatures allow only `i8`, `i16`, `u16`, `i32`, `i64`, `f32`, `f64` and `bool`;
+- an entry is concurrent with itself, and `#[jni_on_load]` is a concurrent entry;
+- the `onCreate` glue stores the VM when `JNI_OnLoad` did not run; `jni::vm()` traps `jni_no_vm` otherwise;
+- the E3 bound includes foreign re-entry, and taking an export's address is an error;
+- the stage-2 `std::jni` surface is only what criteria 1b and 1c need: strings both ways, primitive arrays, typed calls and fields on declared classes, exceptions, global references and local frames. Everything else is raw `unsafe` JNI until a later RFC.
+
+To revert: each rule can be relaxed only by an RFC that shows the relaxed form sound (ADR-0007 principle 3), and a new ADR. A later RFC widens the `std::jni` surface entry by entry, each with its own soundness review.
 
 ### 8. Reading of criterion 1c (ADR-0007 principle 4)
 
