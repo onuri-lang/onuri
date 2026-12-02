@@ -2226,6 +2226,7 @@ impl Rw<'_> {
     fn pat(&mut self, p: &Pat, line: usize) -> R<Pat> {
         Ok(match p {
             Pat::Wild => Pat::Wild,
+            Pat::Unit => Pat::Unit,
             Pat::Bind(n) => {
                 self.bind(n);
                 Pat::Bind(n.clone())
@@ -2322,6 +2323,7 @@ impl Rw<'_> {
         let kind = match &e.kind {
             ExprKind::Int(..)
             | ExprKind::Bool(_)
+            | ExprKind::Unit
             | ExprKind::Float(..)
             | ExprKind::Bytes(_)
             | ExprKind::Str(_) => e.kind.clone(),

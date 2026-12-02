@@ -1,0 +1,55 @@
+// cases: 0 | 1 | 2 | 7 | 100
+// random: 12 64
+// `match v[i]` and `match p.items[k].kind` on plain-data elements: matched on a copy, so an arm
+// may change the collection (push, clear) while its bindings stay valid (RFC-0007 section 11).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Span { at: u32, len: u32 }
+enum Item { Inst(u32), Fixup(Span), Bind }
+struct Rec { kind: Item, n: u32 }
+struct Prog { items: Vec<Rec> }
+
+#[entry]
+fn main() {
+    let x = input(0);
+    var v: Vec<Item> = Vec::new();
+    v.push(Item::Inst(x));
+    v.push(Item::Fixup(Span { at: x % 5, len: 2 }));
+    v.push(Item::Bind);
+    var acc = 0u32;
+    var i = 0u32;
+    while i < v.len() {
+        match v[i] {
+            Item::Inst(n) => {
+                // Growing `v` may move its buffer; `n` is already a copy.
+                if n % 2 == 0 { v.push(Item::Bind); }
+                acc = acc *% 7 +% n;
+            }
+            Item::Fixup(s) => {
+                if s.at == 0 { v.clear(); }
+                acc = acc *% 7 +% s.at + s.len;
+            }
+            Item::Bind => { acc = acc *% 7 +% 1; }
+        }
+        i += 1;
+    }
+    output(acc);
+    output(v.len());
+    var p = Prog { items: Vec::new() };
+    for k in 0u32..3 {
+        p.items.push(Rec { kind: Item::Inst(x + k), n: k });
+    }
+    var total = 0u32;
+    for k in 0..p.items.len() {
+        match p.items[k].kind {
+            Item::Inst(n) => { total = total +% n; }
+            _ => { }
+        }
+    }
+    output(total);
+    var fixed: FixedVec<Option<u32>, 4> = FixedVec::new();
+    match fixed.push(Some(x)) { Ok(()) => { } Err(_) => { output(0); } }
+    match fixed[0] { Some(y) => { output(y); } None => { output(1); } }
+}

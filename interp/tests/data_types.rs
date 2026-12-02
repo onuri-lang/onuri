@@ -310,3 +310,101 @@ fn assigning_over_a_field_that_needs_a_drop_names_the_rule() {
         5
     );
 }
+
+#[test]
+fn option_of_plain_data_is_plain_data_with_is_some_and_is_none() {
+    // `Option<Point>` is copyable: `o` stays usable after a copy and a push.
+    assert_eq!(
+        run("var o: Option<Point> = None;
+             var r = 0u32;
+             if o.is_none() { r = 1; }
+             o = Some(Point { x: 3, y: 4 });
+             let c = o;
+             var v: Vec<Option<Point>> = Vec::new();
+             v.push(o);
+             v.push(None);
+             if o.is_some() && c.is_some() { r = r * 10 + 2; }
+             if v[0].is_some() && v[1].is_none() { r = r * 10 + 3; }
+             let xs = [1u32; 2];
+             if find(&xs, 1).is_some() { r = r * 10 + 4; }
+             match c { Some(p) => { r = r * 10 + p.x; } None => { } }
+             return r;"),
+        12343
+    );
+    // On an `Option` of a resource, the tests read the tag and consume nothing.
+    assert_eq!(
+        run("let c: Option<Conn> = Some(Conn { id: 7 });
+             let h = Holder { o: None };
+             var r = 0u32;
+             if c.is_some() && h.o.is_none() { r = 1; }
+             match c { Some(x) => { r = r * 10 + x.id; } None => { } }
+             return r * 100 + log;"),
+        1707
+    );
+    // A movable call result would be dropped by the test: bind it first.
+    let e = reject("if open(1).is_some() { return 1; } return 0;");
+    assert!(e.contains("bind it with `let` first"), "{e}");
+    // Other methods name the way to read the value; plain data is not called a resource.
+    let e = reject("let o: Option<u32> = None; if o.unwrap() == 0 { return 1; } return 0;");
+    assert!(
+        e.contains("`Option<u32>` has no method `unwrap()`") && e.contains("is_none()"),
+        "{e}"
+    );
+    let e = reject("let p = Point { x: 1, y: 2 }; return p.sum();");
+    assert!(
+        e.contains("`Point` has no method `sum()`: read its fields"),
+        "{e}"
+    );
+    let e = reject("let o: Option<u32> = None; if o == o { return 1; } return 0;");
+    assert!(e.contains("plain data") && !e.contains("resource"), "{e}");
+}
+
+#[test]
+fn match_on_a_plain_element_or_field_copies_it() {
+    // `match v[i]`: a copy, so the arm may grow or clear `v`.
+    assert_eq!(
+        run("var v: Vec<Shape> = Vec::new();
+             v.push(Shape::Rect(2, 3));
+             v.push(Shape::Circle(1));
+             var r = 0u32;
+             var i = 0u32;
+             while i < v.len() {
+                 match v[i] {
+                     Shape::Rect(w, h) => { v.push(Shape::Dot); r = r * 10 + w * h; }
+                     Shape::Circle(c) => { v.clear(); r = r * 10 + c; }
+                     Shape::Dot => { r = r * 10 + 9; }
+                 }
+                 i += 1;
+             }
+             return r;"),
+        61
+    );
+    // Through a field of an element.
+    assert_eq!(
+        run("var v: Vec<Tagged> = Vec::new();
+             v.push(Tagged { at: Point { x: 1, y: 2 }, shape: Shape::Circle(5) });
+             var r = 0u32;
+             match v[0].shape { Shape::Circle(c) => { v.clear(); r = c; } _ => { } }
+             return r + v.len();"),
+        5
+    );
+    // A movable element is not copied: the message names the fix (RFC-0007 section 11).
+    let e = reject(
+        "var v: Vec<Option<Conn>> = Vec::new();
+         v.push(Some(Conn { id: 1 }));
+         match v[0] { Some(c) => { take(c); } None => { } }
+         return 0;",
+    );
+    assert!(
+        e.contains("let x = v.remove(i);") && e.contains("RFC-0007 section 11"),
+        "{e}"
+    );
+    // `match &v[i]` would be a view into growable storage, which stage 1 rejects.
+    let e = reject(
+        "var v: Vec<Option<Conn>> = Vec::new();
+         v.push(Some(Conn { id: 1 }));
+         match &v[0] { Some(c) => { } None => { } }
+         return 0;",
+    );
+    assert!(e.contains("RFC-0007 section 11"), "{e}");
+}

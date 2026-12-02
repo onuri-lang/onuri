@@ -535,3 +535,87 @@ fn question_mark_inside_a_labeled_for() {
     let d = reject("var r = f(1); r += f(2); return 0;");
     assert_eq!(d.kind, "type", "{}", d.to_json());
 }
+
+#[test]
+fn unit_payloads_build_match_and_propagate() {
+    // `Ok(())` builds a `Result<(), E>`; `?` on one is a statement; `()` is a pattern.
+    let s = format!(
+        "{PRELUDE}
+        fn need(x: u32) -> Result<(), IoError> {{
+            if x == 0 {{ return Err(IoError::Short(x)); }}
+            return Ok(());
+        }}
+        fn both(a: u32, b: u32) -> Result<(), IoError> {{
+            need(a)?;
+            need(b)?;
+            return Ok(());
+        }}
+        fn odd(x: u32) -> Result<u32, ()> {{
+            if x % 2 == 0 {{ return Err(()); }}
+            return Ok(x);
+        }}
+        #[entry] fn main() -> u32 {{
+            var t = 0u32;
+            match both(1, 2) {{ Ok(()) => {{ t = 1; }} Err(_) => {{ t = 2; }} }}
+            match both(1, 0) {{ Ok(_) => {{ t = t * 10 + 1; }} Err(IoError::Short(n)) => {{ t = t * 10 + 3 + n; }} Err(_) => {{ }} }}
+            match odd(4) {{ Ok(v) => {{ t = t * 10 + v; }} Err(()) => {{ t = t * 10 + 5; }} }}
+            let r: Result<(), IoError> = Ok(());
+            match r {{ Ok(u) => {{ t = t * 10 + 6; }} Err(_) => {{ }} }}
+            return t;
+        }}"
+    );
+    assert_eq!(run_src(&s).unwrap(), 1356);
+    // `#[entry] fn main() -> Result<(), E>`: `Ok(())` returns, `Err` traps with code 1.
+    let entry = |x: u32| {
+        format!(
+            "{PRELUDE}
+            fn need(x: u32) -> Result<(), IoError> {{
+                if x == 0 {{ return Err(IoError::Closed); }}
+                return Ok(());
+            }}
+            #[entry] fn main() -> Result<(), IoError> {{ need({x})?; return Ok(()); }}"
+        )
+    };
+    let m = compile_with(&entry(1), Candidate::A).unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert!(matches!(vm.run_entry(), Ok(Outcome::Returned(_))));
+    let m = compile_with(&entry(0), Candidate::A).unwrap();
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert_eq!(vm.run_entry().unwrap_err().kind, "trap");
+}
+
+#[test]
+fn unit_is_only_a_unit_payload() {
+    let with =
+        |f: &str, body: &str| format!("{PRELUDE} {f} #[entry] fn main() -> u32 {{ {body} }}");
+    // Not a value of its own (no unit bindings or arguments in v0).
+    let d = reject_src(&with("", "let u = (); return 0;"));
+    assert!(
+        d.msg.contains("`()` is only a payload") && d.msg.contains("Ok(())"),
+        "{}",
+        d.to_json()
+    );
+    // `()` for a payload that is not `()`.
+    let d = reject_src(&with("", "let o: Option<u32> = Some(()); return 0;"));
+    assert!(
+        d.msg.contains("expected u32, found `()`"),
+        "{}",
+        d.to_json()
+    );
+    // A `()` payload takes `()`, not some other value.
+    let d = reject_src(&with(
+        "fn h() -> Result<(), u8> { return Ok(1); }",
+        "match h() { Ok(_) => { } Err(_) => { } } return 0;",
+    ));
+    assert!(d.msg.contains("write `Ok(())`"), "{}", d.to_json());
+    // `()` as a pattern only stands for a `()` payload.
+    let d = reject_src(&with(
+        "",
+        "match f(1) { Ok(()) => { } Err(_) => { } } return 0;",
+    ));
+    assert!(
+        d.msg.contains("expected u32, found `()`"),
+        "{}",
+        d.to_json()
+    );
+}
