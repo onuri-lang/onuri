@@ -462,6 +462,7 @@ pub fn elf_cases() -> Vec<Case> {
     // bases near the top that fit.
     for (base, irqs) in [
         (2, 2),
+        (64, 0),
         (64, 2),
         (128, 48),
         (0xFFFF_FF80, 16),
@@ -511,6 +512,23 @@ pub fn elf_cases() -> Vec<Case> {
         &table(reset, fault, vec![(7, irq)], MAX_IRQS + 1),
         none,
     ));
+    // Kind 8 (BAD_INPUT, no Rust error): a symbol name that runs past the end of the input.
+    // The Onuri parser stops at word 1 + 6 + 1 + 2 + 1000 / 4 = 260 of the input.
+    let mut elf_words = elf::to_words(
+        FLASH_BASE,
+        &table(reset, fault, vec![], 2),
+        &[("ab".into(), reset)],
+    );
+    assert_eq!(elf_words[8], 2, "the name length word");
+    elf_words[8] = 1000;
+    let input = image_input(&elf_words, &p().to_words());
+    assert!(input.len() < 260);
+    v.push(Case {
+        name: "elf-err-bad-input-name-overrun".into(),
+        input,
+        want: vec![1, 8, 260],
+        image: true,
+    });
     // No code: the vectors all point just past the table.
     let mut a = Asm::new();
     let at = a.label();
@@ -1127,7 +1145,8 @@ fn cases_cover_every_error() {
             }
         }
     }
-    assert_eq!(kinds, (1..=7).collect(), "error kinds reached");
+    // 1 to 7 as `cg_thumb::Error`, 8 the Onuri side's bad input.
+    assert_eq!(kinds, (1..=8).collect(), "error kinds reached");
     // The built images fail where their names say, and the two top bases fit.
     for c in elf_cases() {
         let fails = c.name.starts_with("elf-err-")

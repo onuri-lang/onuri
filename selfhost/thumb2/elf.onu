@@ -125,6 +125,15 @@ fn pad4(o: &mut Vec<u8>) {
     }
 }
 
+// The little-endian word at byte `at`.
+fn get_u32(b: &Vec<u8>, at: u32) -> u32 {
+    var x = 0u32;
+    for j in 0..4u32 {
+        x |= (b[at + j] as u32) << (8 * j);
+    }
+    x
+}
+
 // Overwrites the 2 or 4 bytes at `at` with `x`.
 fn set(o: &mut Vec<u8>, at: u32, n: u32, x: u32) {
     for j in 0..n {
@@ -181,7 +190,7 @@ fn write_plain(s: &Spec, c: &Code) -> Result<Vec<u8>, EncError> {
     let img = flash(s, c)?;
     let off = EHSIZE + PHENTSIZE;
     // The reset vector.
-    let entry = (img[4] as u32) | ((img[5] as u32) << 8) | ((img[6] as u32) << 16) | ((img[7] as u32) << 24);
+    let entry = get_u32(&img, 4);
     var o: Vec<u8> = Vec::with_capacity(off + img.len());
     put_bytes(&mut o, &b"\x7fELF");
     // ELFCLASS32, little-endian, EV_CURRENT, SYSV ABI, padding

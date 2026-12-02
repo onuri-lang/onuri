@@ -28,7 +28,7 @@ The whole `cg-thumb` back end after lowering: assembler, encoder and ELF writer 
 | code | `Asm::to_words` | the code bytes and every label offset | `Asm::finish` |
 | list | `0xFFFFFFFF <count>`, `inst_to_words` each | each instruction's bytes | `try_encode` |
 
-Every mode gives the first error as `1 <kind> <value>`, with `cg_thumb::Error`'s variant number as the kind. `lower::lower_traced` returns the two streams of the image mode (`AsmTrace`).
+Every mode gives the first error as `1 <kind> <value>`, with `cg_thumb::Error`'s variant number (1 to 7) as the kind. Kind 8 is not a `cg_thumb::Error` variant: it reports input the Rust serializers cannot produce (see `encode.onu`); the test reaches it with a symbol name that runs past the input. `lower::lower_traced` returns the two streams of the image mode (`AsmTrace`).
 
 The test runs every oracle image, the embedded litmus images (L1 from IR and from Onuri, L2) and the `calc` package (an exported symbol) in image mode, and reports a mismatch with its byte offset in the file. Image cases built in the test cover the ELF writer's other bases, table sizes, symbol tables and errors; assembler cases and an instruction sweep cover the other two modes.
 
