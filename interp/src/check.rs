@@ -405,6 +405,7 @@ pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
         | Op::AtomicStore(a, b)
         | Op::AtomicAdd { ptr: a, val: b, .. }
         | Op::BoundsCheck(a, b)
+        | Op::HeapTryAllocN(_, a, b)
         | Op::FBin(_, a, b) => vec![a, b],
         Op::Not(a)
         | Op::Zext(_, a)
@@ -413,6 +414,7 @@ pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
         | Op::IntToPtr(a, _)
         | Op::FieldAddr(a, _)
         | Op::HeapFree(a)
+        | Op::HeapAllocN(_, a)
         | Op::Load(a)
         | Op::VolatileLoad(a)
         | Op::AtomicLoad(a)
