@@ -1,0 +1,159 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn get_bit(base: u32, p: u32) -> u32 {
+    let b: u32 = input(base + p / 8);
+    let sh: u32 = 7 - p % 8;
+    return (b >> sh) & 1;
+}
+
+fn sext(u: u32, w: u32) -> i64 {
+    var s: i64 = u as i64;
+    if ((u >> (w - 1)) & 1) == 1 {
+        s = s - (1i64 << (w as i64));
+    }
+    return s;
+}
+
+#[entry]
+fn main() {
+    let f: u32 = input(0);
+    var kind: [u32; 8] = [0u32; 8];
+    var width: [u32; 8] = [0u32; 8];
+    var total_w: u32 = 0u32;
+    for j in 0..f {
+        let d: u32 = input(1 + j);
+        if d >= 129 {
+            kind[j] = 2;
+            width[j] = d - 128;
+        } else if d >= 65 {
+            kind[j] = 1;
+            width[j] = d - 64;
+        } else {
+            kind[j] = 0;
+            width[j] = d;
+        }
+        total_w += width[j];
+    }
+    let r: u32 = input(1 + f);
+    let base: u32 = 2 + f;
+    let n: u32 = input_len();
+    var nbytes: u32 = 0u32;
+    if n > base {
+        nbytes = n - base;
+    }
+    let nbits: u32 = nbytes * 8;
+    let need: u32 = r * total_w;
+    if nbits < need {
+        output(4294967295u32);
+        output(nbits / total_w);
+        return;
+    }
+
+    // decode
+    var vals: [u32; 96] = [0u32; 96];
+    var pos: u32 = 0u32;
+    for k in 0..r {
+        for j in 0..f {
+            let w: u32 = width[j];
+            var v: u32 = 0u32;
+            for b in 0..w {
+                v = (v << 1) | get_bit(base, pos);
+                pos += 1;
+            }
+            vals[k * 8 + j] = v;
+        }
+    }
+
+    // reserved check
+    for k in 0..r {
+        for j in 0..f {
+            if kind[j] == 2 {
+                if vals[k * 8 + j] != 0 {
+                    output(4294967294u32);
+                    output(k);
+                    output(j);
+                    return;
+                }
+            }
+        }
+    }
+
+    // ranges
+    if r > 0 {
+        for j in 0..f {
+            if kind[j] == 0 {
+                var mn: u32 = vals[j];
+                var mx: u32 = vals[j];
+                for k in 1..r {
+                    let v: u32 = vals[k * 8 + j];
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                output(mn);
+                output(mx);
+            } else if kind[j] == 1 {
+                let w: u32 = width[j];
+                var mn: i64 = sext(vals[j], w);
+                var mx: i64 = sext(vals[j], w);
+                for k in 1..r {
+                    let v: i64 = sext(vals[k * 8 + j], w);
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                output(mn as u32);
+                output(mx as u32);
+            }
+        }
+    }
+
+    // repack
+    var outb: [u32; 168] = [0u32; 168];
+    var opos: u32 = 0u32;
+    var prev: [u64; 8] = [0u64; 8];
+    for k in 0..r {
+        var jj: u32 = f;
+        while jj > 0 {
+            jj -= 1;
+            let j: u32 = jj;
+            if kind[j] != 2 {
+                let w: u32 = width[j];
+                let w64: u64 = w as u64;
+                let modv: u64 = 1u64 << w64;
+                let mask: u64 = modv - 1;
+                let u: u64 = vals[k * 8 + j] as u64;
+                let d: u64 = (u + modv - prev[j]) & mask;
+                prev[j] = u;
+                var z: u64 = d;
+                if kind[j] == 1 {
+                    if ((d >> (w64 - 1)) & 1) == 1 {
+                        z = ((d * 2) ^ mask) & mask;
+                    } else {
+                        z = (d * 2) & mask;
+                    }
+                }
+                for b in 0..w64 {
+                    if ((z >> b) & 1) == 1 {
+                        let idx: u32 = opos / 8;
+                        outb[idx] = outb[idx] | (1u32 << (opos % 8));
+                    }
+                    opos += 1;
+                }
+            }
+        }
+    }
+    let ob: u32 = (opos + 7) / 8;
+    for i in 0..ob {
+        output(outb[i]);
+    }
+    output(ob);
+}

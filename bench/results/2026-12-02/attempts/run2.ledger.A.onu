@@ -1,0 +1,251 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn valid(opn: &[u32], a: u32) -> bool {
+    if a >= 8u32 {
+        return false;
+    }
+    return opn[a] == 1u32;
+}
+
+fn nargs(op: u32) -> u32 {
+    if op == 1u32 { return 1u32; }
+    if op == 2u32 { return 2u32; }
+    if op == 3u32 { return 2u32; }
+    if op == 4u32 { return 3u32; }
+    if op == 5u32 { return 1u32; }
+    if op == 6u32 { return 0u32; }
+    if op == 7u32 { return 0u32; }
+    if op == 8u32 { return 0u32; }
+    if op == 9u32 { return 1u32; }
+    if op == 10u32 { return 1u32; }
+    if op == 11u32 { return 0u32; }
+    return 99u32;
+}
+
+fn log_put(lacc: &mut [u32], lopen: &mut [u32], lbal: &mut [u32], i: u32, a: u32, o: u32, bv: u32) {
+    lacc[i] = a;
+    lopen[i] = o;
+    lbal[i] = bv;
+}
+
+#[entry]
+fn main() {
+    var opn: [u32; 8] = [0u32; 8];
+    var bal: [u32; 8] = [0u32; 8];
+    var lacc: [u32; 16] = [0u32; 16];
+    var lopen: [u32; 16] = [0u32; 16];
+    var lbal: [u32; 16] = [0u32; 16];
+    var lcount = 0u32;
+    var tstart: [u32; 4] = [0u32; 4];
+    var depth = 0u32;
+    let n: u32 = input_len();
+    var pos = 0u32;
+    while pos < n {
+        let op: u32 = input(pos);
+        let k: u32 = nargs(op);
+        if k == 99u32 {
+            output(8u32);
+            break;
+        }
+        if n - pos - 1u32 < k {
+            output(8u32);
+            break;
+        }
+        if op == 1u32 {
+            let a: u32 = input(pos + 1u32);
+            if a >= 8u32 {
+                output(1u32);
+            } else if opn[a] == 1u32 {
+                output(1u32);
+            } else if depth > 0u32 && lcount + 1u32 > 16u32 {
+                output(5u32);
+            } else {
+                if depth > 0u32 {
+                    log_put(&mut lacc, &mut lopen, &mut lbal, lcount, a, opn[a], bal[a]);
+                    lcount = lcount + 1u32;
+                }
+                opn[a] = 1u32;
+                bal[a] = 0u32;
+                output(0u32);
+            }
+        } else if op == 2u32 {
+            let a: u32 = input(pos + 1u32);
+            let x: u32 = input(pos + 2u32);
+            if !valid(&opn, a) {
+                output(1u32);
+            } else if x > 1000000u32 - bal[a] {
+                output(3u32);
+            } else if depth > 0u32 && lcount + 1u32 > 16u32 {
+                output(5u32);
+            } else {
+                if depth > 0u32 {
+                    log_put(&mut lacc, &mut lopen, &mut lbal, lcount, a, opn[a], bal[a]);
+                    lcount = lcount + 1u32;
+                }
+                bal[a] = bal[a] + x;
+                output(0u32);
+            }
+        } else if op == 3u32 {
+            let a: u32 = input(pos + 1u32);
+            let x: u32 = input(pos + 2u32);
+            if !valid(&opn, a) {
+                output(1u32);
+            } else if x > bal[a] {
+                output(2u32);
+            } else if depth > 0u32 && lcount + 1u32 > 16u32 {
+                output(5u32);
+            } else {
+                if depth > 0u32 {
+                    log_put(&mut lacc, &mut lopen, &mut lbal, lcount, a, opn[a], bal[a]);
+                    lcount = lcount + 1u32;
+                }
+                bal[a] = bal[a] - x;
+                output(0u32);
+            }
+        } else if op == 4u32 {
+            let a: u32 = input(pos + 1u32);
+            let b: u32 = input(pos + 2u32);
+            let x: u32 = input(pos + 3u32);
+            if !valid(&opn, a) {
+                output(1u32);
+            } else if !valid(&opn, b) {
+                output(1u32);
+            } else if a == b {
+                output(7u32);
+            } else if x > bal[a] {
+                output(2u32);
+            } else if x > 1000000u32 - bal[b] {
+                output(3u32);
+            } else if depth > 0u32 && lcount + 2u32 > 16u32 {
+                output(5u32);
+            } else {
+                if depth > 0u32 {
+                    log_put(&mut lacc, &mut lopen, &mut lbal, lcount, a, opn[a], bal[a]);
+                    lcount = lcount + 1u32;
+                    log_put(&mut lacc, &mut lopen, &mut lbal, lcount, b, opn[b], bal[b]);
+                    lcount = lcount + 1u32;
+                }
+                bal[a] = bal[a] - x;
+                bal[b] = bal[b] + x;
+                output(0u32);
+            }
+        } else if op == 5u32 {
+            let a: u32 = input(pos + 1u32);
+            if !valid(&opn, a) {
+                output(1u32);
+            } else if bal[a] != 0u32 {
+                output(6u32);
+            } else if depth > 0u32 && lcount + 1u32 > 16u32 {
+                output(5u32);
+            } else {
+                if depth > 0u32 {
+                    log_put(&mut lacc, &mut lopen, &mut lbal, lcount, a, opn[a], bal[a]);
+                    lcount = lcount + 1u32;
+                }
+                opn[a] = 0u32;
+                bal[a] = 0u32;
+                output(0u32);
+            }
+        } else if op == 6u32 {
+            if depth >= 4u32 {
+                output(4u32);
+            } else {
+                tstart[depth] = lcount;
+                depth = depth + 1u32;
+                output(0u32);
+            }
+        } else if op == 7u32 {
+            if depth == 0u32 {
+                output(4u32);
+            } else {
+                depth = depth - 1u32;
+                if depth == 0u32 {
+                    lcount = 0u32;
+                }
+                output(0u32);
+            }
+        } else if op == 8u32 {
+            if depth == 0u32 {
+                output(4u32);
+            } else {
+                let start: u32 = tstart[depth - 1u32];
+                while lcount > start {
+                    lcount = lcount - 1u32;
+                    let ra: u32 = lacc[lcount];
+                    opn[ra] = lopen[lcount];
+                    bal[ra] = lbal[lcount];
+                }
+                depth = depth - 1u32;
+                output(0u32);
+            }
+        } else if op == 9u32 {
+            let a: u32 = input(pos + 1u32);
+            if !valid(&opn, a) {
+                output(1u32);
+            } else {
+                output(0u32);
+                output(bal[a]);
+            }
+        } else if op == 10u32 {
+            let x: u32 = input(pos + 1u32);
+            var cnt = 0u32;
+            for i in 0u32..8u32 {
+                if opn[i] == 1u32 {
+                    if bal[i] >= x {
+                        cnt = cnt + 1u32;
+                    }
+                }
+            }
+            if depth > 0u32 && lcount + cnt > 16u32 {
+                output(5u32);
+            } else {
+                for i in 0u32..8u32 {
+                    if opn[i] == 1u32 {
+                        if bal[i] >= x {
+                            if depth > 0u32 {
+                                log_put(&mut lacc, &mut lopen, &mut lbal, lcount, i, opn[i], bal[i]);
+                                lcount = lcount + 1u32;
+                            }
+                            bal[i] = bal[i] - x;
+                        }
+                    }
+                }
+                output(0u32);
+                output(cnt);
+            }
+        } else {
+            var sum = 0u32;
+            for i in 0u32..8u32 {
+                if opn[i] == 1u32 {
+                    sum = sum + bal[i];
+                }
+            }
+            output(0u32);
+            output(sum);
+            output(depth);
+            output(lcount);
+        }
+        pos = pos + 1u32 + k;
+    }
+    while depth > 0u32 {
+        let start: u32 = tstart[depth - 1u32];
+        while lcount > start {
+            lcount = lcount - 1u32;
+            let ra: u32 = lacc[lcount];
+            opn[ra] = lopen[lcount];
+            bal[ra] = lbal[lcount];
+        }
+        depth = depth - 1u32;
+    }
+    var cnt = 0u32;
+    for i in 0u32..8u32 {
+        if opn[i] == 1u32 {
+            output(i);
+            output(bal[i]);
+            cnt = cnt + 1u32;
+        }
+    }
+    output(cnt);
+}

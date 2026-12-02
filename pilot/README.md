@@ -82,8 +82,9 @@ The stage-0 run hit a ceiling (`bench/results/2026-12-01/`: every language at ab
 tasks of 10–70 lines). ADR-0004 criterion 4 asks for at least 10 more tasks of 150 lines or more
 that separate the languages. These are defined in `interp/src/stage1/` (one module per task; the
 list is `bench::STAGE1`), with texts in `tasks/` and references in `reference/` as above. The
-same host, graders, `pilot` commands and protocol apply. They are authored and checked, **not yet
-run**: when to run them is a separate decision.
+same host, graders, `pilot` commands and protocol apply. They were run on 2026-12-02 with the 5
+hidden stage-1 tasks (`bench/results/2026-12-02/`): every language at or near 100%, so the ceiling
+persists and no separation is shown.
 
 | Task | What it exercises | Onuri (A) | Rust | Python | TS |
 |---|---|---|---|---|---|
@@ -114,10 +115,11 @@ Caveats for reading results of these tasks:
   32 or more. In TypeScript, `<<`, `>>` and `|` work on signed 32-bit values and take the shift
   count modulo 32 (`x << 32` is `x`), so TS solutions need `>>> 0` and explicit width checks. A
   failure there is a real language cost, but it is a TS-specific one; report it as such.
-- **Ceiling risk.** Before these tasks were run, an independent model solved all 10 in Python on
-  the first try from the texts alone. Separation of the languages is therefore **not yet
-  demonstrated**: results must not claim that the languages separate on the strength of these
-  tasks alone, and a ceiling (every language near 100%) is a likely outcome to plan for.
+- **Ceiling.** Before these tasks were run, an independent model solved all 10 in Python on
+  the first try from the texts alone. The run confirmed it (`bench/results/2026-12-02/`: Onuri,
+  Python and TypeScript 30/30 on the public tasks, Rust 29/30). Separation of the languages is
+  **not demonstrated**: results must not claim that the languages separate on the strength of
+  these tasks.
 
 All 10 are public. ADR-0008 adds 5 hidden stage-1 tasks, kept in the private harness repository
 like the stage-0 hidden ones, and says how they are kept hidden and scored: criterion 4 is

@@ -1,0 +1,253 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn valid(a: u32, open: &[u32]) -> bool {
+    if a >= 8u32 {
+        return false;
+    }
+    return open[a] == 1u32;
+}
+
+fn need_ok(depth: u32, len: u32, need: u32) -> bool {
+    if depth == 0u32 {
+        return true;
+    }
+    return len + need <= 16u32;
+}
+
+fn rec(a: u32, depth: u32, open: &[u32], bal: &[u32], la: &mut [u32], lo: &mut [u32], lb: &mut [u32], n: u32) -> u32 {
+    if depth == 0u32 {
+        return n;
+    }
+    la[n] = a;
+    lo[n] = open[a];
+    lb[n] = bal[a];
+    return n + 1u32;
+}
+
+fn undo(start: u32, len: u32, open: &mut [u32], bal: &mut [u32], la: &[u32], lo: &[u32], lb: &[u32]) {
+    var i = len;
+    while i > start {
+        i = i - 1u32;
+        let a = la[i];
+        open[a] = lo[i];
+        bal[a] = lb[i];
+    }
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var open: [u32; 8] = [0u32; 8];
+    var bal: [u32; 8] = [0u32; 8];
+    var la: [u32; 16] = [0u32; 16];
+    var lo: [u32; 16] = [0u32; 16];
+    var lb: [u32; 16] = [0u32; 16];
+    var len = 0u32;
+    var txs: [u32; 4] = [0u32; 4];
+    var depth = 0u32;
+    var pos = 0u32;
+    loop {
+        if pos >= n {
+            break;
+        }
+        let op = input(pos);
+        pos = pos + 1u32;
+        var argc = 0u32;
+        if op == 1u32 || op == 5u32 || op == 9u32 || op == 10u32 {
+            argc = 1u32;
+        } else if op == 2u32 || op == 3u32 {
+            argc = 2u32;
+        } else if op == 4u32 {
+            argc = 3u32;
+        } else if op == 6u32 || op == 7u32 || op == 8u32 || op == 11u32 {
+            argc = 0u32;
+        } else {
+            output(8u32);
+            break;
+        }
+        if n - pos < argc {
+            output(8u32);
+            break;
+        }
+        var x0 = 0u32;
+        var x1 = 0u32;
+        var x2 = 0u32;
+        if argc >= 1u32 {
+            x0 = input(pos);
+        }
+        if argc >= 2u32 {
+            x1 = input(pos + 1u32);
+        }
+        if argc >= 3u32 {
+            x2 = input(pos + 2u32);
+        }
+        pos = pos + argc;
+
+        if op == 1u32 {
+            if x0 >= 8u32 {
+                output(1u32);
+            } else if open[x0] == 1u32 {
+                output(1u32);
+            } else if !need_ok(depth, len, 1u32) {
+                output(5u32);
+            } else {
+                len = rec(x0, depth, &open, &bal, &mut la, &mut lo, &mut lb, len);
+                open[x0] = 1u32;
+                bal[x0] = 0u32;
+                output(0u32);
+            }
+        } else if op == 2u32 {
+            if !valid(x0, &open) {
+                output(1u32);
+            } else if x1 > 1000000u32 - bal[x0] {
+                output(3u32);
+            } else if !need_ok(depth, len, 1u32) {
+                output(5u32);
+            } else {
+                len = rec(x0, depth, &open, &bal, &mut la, &mut lo, &mut lb, len);
+                bal[x0] = bal[x0] + x1;
+                output(0u32);
+            }
+        } else if op == 3u32 {
+            if !valid(x0, &open) {
+                output(1u32);
+            } else if x1 > bal[x0] {
+                output(2u32);
+            } else if !need_ok(depth, len, 1u32) {
+                output(5u32);
+            } else {
+                len = rec(x0, depth, &open, &bal, &mut la, &mut lo, &mut lb, len);
+                bal[x0] = bal[x0] - x1;
+                output(0u32);
+            }
+        } else if op == 4u32 {
+            if !valid(x0, &open) {
+                output(1u32);
+            } else if !valid(x1, &open) {
+                output(1u32);
+            } else if x0 == x1 {
+                output(7u32);
+            } else if x2 > bal[x0] {
+                output(2u32);
+            } else if x2 > 1000000u32 - bal[x1] {
+                output(3u32);
+            } else if !need_ok(depth, len, 2u32) {
+                output(5u32);
+            } else {
+                len = rec(x0, depth, &open, &bal, &mut la, &mut lo, &mut lb, len);
+                len = rec(x1, depth, &open, &bal, &mut la, &mut lo, &mut lb, len);
+                bal[x0] = bal[x0] - x2;
+                bal[x1] = bal[x1] + x2;
+                output(0u32);
+            }
+        } else if op == 5u32 {
+            if !valid(x0, &open) {
+                output(1u32);
+            } else if bal[x0] != 0u32 {
+                output(6u32);
+            } else if !need_ok(depth, len, 1u32) {
+                output(5u32);
+            } else {
+                len = rec(x0, depth, &open, &bal, &mut la, &mut lo, &mut lb, len);
+                open[x0] = 0u32;
+                output(0u32);
+            }
+        } else if op == 6u32 {
+            if depth >= 4u32 {
+                output(4u32);
+            } else {
+                txs[depth] = len;
+                depth = depth + 1u32;
+                output(0u32);
+            }
+        } else if op == 7u32 {
+            if depth == 0u32 {
+                output(4u32);
+            } else {
+                depth = depth - 1u32;
+                if depth == 0u32 {
+                    len = 0u32;
+                }
+                output(0u32);
+            }
+        } else if op == 8u32 {
+            if depth == 0u32 {
+                output(4u32);
+            } else {
+                depth = depth - 1u32;
+                let start = txs[depth];
+                undo(start, len, &mut open, &mut bal, &la, &lo, &lb);
+                len = start;
+                output(0u32);
+            }
+        } else if op == 9u32 {
+            if !valid(x0, &open) {
+                output(1u32);
+            } else {
+                output(0u32);
+                output(bal[x0]);
+            }
+        } else if op == 10u32 {
+            var count = 0u32;
+            var a = 0u32;
+            while a < 8u32 {
+                if open[a] == 1u32 {
+                    if bal[a] >= x0 {
+                        count = count + 1u32;
+                    }
+                }
+                a = a + 1u32;
+            }
+            if !need_ok(depth, len, count) {
+                output(5u32);
+            } else {
+                var b = 0u32;
+                while b < 8u32 {
+                    if open[b] == 1u32 {
+                        if bal[b] >= x0 {
+                            len = rec(b, depth, &open, &bal, &mut la, &mut lo, &mut lb, len);
+                            bal[b] = bal[b] - x0;
+                        }
+                    }
+                    b = b + 1u32;
+                }
+                output(0u32);
+                output(count);
+            }
+        } else {
+            var sum = 0u32;
+            var a = 0u32;
+            while a < 8u32 {
+                if open[a] == 1u32 {
+                    sum = sum + bal[a];
+                }
+                a = a + 1u32;
+            }
+            output(0u32);
+            output(sum);
+            output(depth);
+            output(len);
+        }
+    }
+
+    while depth > 0u32 {
+        depth = depth - 1u32;
+        let start = txs[depth];
+        undo(start, len, &mut open, &mut bal, &la, &lo, &lb);
+        len = start;
+    }
+
+    var count = 0u32;
+    var a = 0u32;
+    while a < 8u32 {
+        if open[a] == 1u32 {
+            output(a);
+            output(bal[a]);
+            count = count + 1u32;
+        }
+        a = a + 1u32;
+    }
+    output(count);
+}

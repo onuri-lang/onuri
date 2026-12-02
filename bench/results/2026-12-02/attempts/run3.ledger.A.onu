@@ -1,0 +1,315 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn valid(open: &[u32], a: u32) -> bool {
+    if a >= 8u32 {
+        return false;
+    }
+    return open[a] == 1u32;
+}
+
+fn undo(open: &mut [u32], bal: &mut [u32], la: &[u32], lo: &[u32], lb: &[u32], from: u32, to: u32) {
+    var i: u32 = from;
+    while i > to {
+        i = i - 1u32;
+        let acc: u32 = la[i];
+        open[acc] = lo[i];
+        bal[acc] = lb[i];
+    }
+}
+
+fn record(la: &mut [u32], lo: &mut [u32], lb: &mut [u32], i: u32, acc: u32, o: u32, b: u32) {
+    la[i] = acc;
+    lo[i] = o;
+    lb[i] = b;
+}
+
+#[entry]
+fn main() {
+    var open: [u32; 8] = [0u32; 8];
+    var bal: [u32; 8] = [0u32; 8];
+    var la: [u32; 16] = [0u32; 16];
+    var lo: [u32; 16] = [0u32; 16];
+    var lb: [u32; 16] = [0u32; 16];
+    var log_len: u32 = 0u32;
+    var tx_start: [u32; 4] = [0u32; 4];
+    var depth: u32 = 0u32;
+
+    let n: u32 = input_len();
+    var pos: u32 = 0u32;
+    while pos < n {
+        let op: u32 = input(pos);
+        var argc: u32 = 0u32;
+        var known: bool = true;
+        if op == 1u32 {
+            argc = 1u32;
+        } else if op == 2u32 {
+            argc = 2u32;
+        } else if op == 3u32 {
+            argc = 2u32;
+        } else if op == 4u32 {
+            argc = 3u32;
+        } else if op == 5u32 {
+            argc = 1u32;
+        } else if op == 6u32 {
+            argc = 0u32;
+        } else if op == 7u32 {
+            argc = 0u32;
+        } else if op == 8u32 {
+            argc = 0u32;
+        } else if op == 9u32 {
+            argc = 1u32;
+        } else if op == 10u32 {
+            argc = 1u32;
+        } else if op == 11u32 {
+            argc = 0u32;
+        } else {
+            known = false;
+        }
+        if !known {
+            output(8u32);
+            break;
+        }
+        if pos + 1u32 + argc > n {
+            output(8u32);
+            break;
+        }
+        var p1: u32 = 0u32;
+        var p2: u32 = 0u32;
+        var p3: u32 = 0u32;
+        if argc >= 1u32 {
+            p1 = input(pos + 1u32);
+        }
+        if argc >= 2u32 {
+            p2 = input(pos + 2u32);
+        }
+        if argc >= 3u32 {
+            p3 = input(pos + 3u32);
+        }
+        pos = pos + 1u32 + argc;
+
+        if op == 1u32 {
+            // OPEN a
+            let a: u32 = p1;
+            var code: u32 = 0u32;
+            if a >= 8u32 {
+                code = 1u32;
+            } else if open[a] == 1u32 {
+                code = 1u32;
+            } else if depth > 0u32 {
+                if log_len + 1u32 > 16u32 {
+                    code = 5u32;
+                }
+            }
+            if code == 0u32 {
+                if depth > 0u32 {
+                    record(&mut la, &mut lo, &mut lb, log_len, a, open[a], bal[a]);
+                    log_len = log_len + 1u32;
+                }
+                open[a] = 1u32;
+                bal[a] = 0u32;
+            }
+            output(code);
+        } else if op == 2u32 {
+            // DEPOSIT a x
+            let a: u32 = p1;
+            let x: u32 = p2;
+            var code: u32 = 0u32;
+            if !valid(&open, a) {
+                code = 1u32;
+            } else if x > 1000000u32 - bal[a] {
+                code = 3u32;
+            } else if depth > 0u32 {
+                if log_len + 1u32 > 16u32 {
+                    code = 5u32;
+                }
+            }
+            if code == 0u32 {
+                if depth > 0u32 {
+                    record(&mut la, &mut lo, &mut lb, log_len, a, open[a], bal[a]);
+                    log_len = log_len + 1u32;
+                }
+                bal[a] = bal[a] + x;
+            }
+            output(code);
+        } else if op == 3u32 {
+            // WITHDRAW a x
+            let a: u32 = p1;
+            let x: u32 = p2;
+            var code: u32 = 0u32;
+            if !valid(&open, a) {
+                code = 1u32;
+            } else if x > bal[a] {
+                code = 2u32;
+            } else if depth > 0u32 {
+                if log_len + 1u32 > 16u32 {
+                    code = 5u32;
+                }
+            }
+            if code == 0u32 {
+                if depth > 0u32 {
+                    record(&mut la, &mut lo, &mut lb, log_len, a, open[a], bal[a]);
+                    log_len = log_len + 1u32;
+                }
+                bal[a] = bal[a] - x;
+            }
+            output(code);
+        } else if op == 4u32 {
+            // TRANSFER a b x
+            let a: u32 = p1;
+            let b: u32 = p2;
+            let x: u32 = p3;
+            var code: u32 = 0u32;
+            if !valid(&open, a) {
+                code = 1u32;
+            } else if !valid(&open, b) {
+                code = 1u32;
+            } else if a == b {
+                code = 7u32;
+            } else if x > bal[a] {
+                code = 2u32;
+            } else if x > 1000000u32 - bal[b] {
+                code = 3u32;
+            } else if depth > 0u32 {
+                if log_len + 2u32 > 16u32 {
+                    code = 5u32;
+                }
+            }
+            if code == 0u32 {
+                if depth > 0u32 {
+                    record(&mut la, &mut lo, &mut lb, log_len, a, open[a], bal[a]);
+                    log_len = log_len + 1u32;
+                    record(&mut la, &mut lo, &mut lb, log_len, b, open[b], bal[b]);
+                    log_len = log_len + 1u32;
+                }
+                bal[a] = bal[a] - x;
+                bal[b] = bal[b] + x;
+            }
+            output(code);
+        } else if op == 5u32 {
+            // CLOSE a
+            let a: u32 = p1;
+            var code: u32 = 0u32;
+            if !valid(&open, a) {
+                code = 1u32;
+            } else if bal[a] != 0u32 {
+                code = 6u32;
+            } else if depth > 0u32 {
+                if log_len + 1u32 > 16u32 {
+                    code = 5u32;
+                }
+            }
+            if code == 0u32 {
+                if depth > 0u32 {
+                    record(&mut la, &mut lo, &mut lb, log_len, a, open[a], bal[a]);
+                    log_len = log_len + 1u32;
+                }
+                open[a] = 0u32;
+            }
+            output(code);
+        } else if op == 6u32 {
+            // BEGIN
+            if depth >= 4u32 {
+                output(4u32);
+            } else {
+                tx_start[depth] = log_len;
+                depth = depth + 1u32;
+                output(0u32);
+            }
+        } else if op == 7u32 {
+            // COMMIT
+            if depth == 0u32 {
+                output(4u32);
+            } else {
+                depth = depth - 1u32;
+                if depth == 0u32 {
+                    log_len = 0u32;
+                }
+                output(0u32);
+            }
+        } else if op == 8u32 {
+            // ROLLBACK
+            if depth == 0u32 {
+                output(4u32);
+            } else {
+                let target: u32 = tx_start[depth - 1u32];
+                undo(&mut open, &mut bal, &la, &lo, &lb, log_len, target);
+                log_len = target;
+                depth = depth - 1u32;
+                output(0u32);
+            }
+        } else if op == 9u32 {
+            // BALANCE a
+            let a: u32 = p1;
+            if !valid(&open, a) {
+                output(1u32);
+            } else {
+                output(0u32);
+                output(bal[a]);
+            }
+        } else if op == 10u32 {
+            // FEE x
+            let x: u32 = p1;
+            var count: u32 = 0u32;
+            for i in 0u32..8u32 {
+                if open[i] == 1u32 {
+                    if bal[i] >= x {
+                        count = count + 1u32;
+                    }
+                }
+            }
+            var code: u32 = 0u32;
+            if depth > 0u32 {
+                if log_len + count > 16u32 {
+                    code = 5u32;
+                }
+            }
+            if code == 0u32 {
+                for i in 0u32..8u32 {
+                    if open[i] == 1u32 {
+                        if bal[i] >= x {
+                            if depth > 0u32 {
+                                record(&mut la, &mut lo, &mut lb, log_len, i, open[i], bal[i]);
+                                log_len = log_len + 1u32;
+                            }
+                            bal[i] = bal[i] - x;
+                        }
+                    }
+                }
+                output(0u32);
+                output(count);
+            } else {
+                output(code);
+            }
+        } else {
+            // AUDIT
+            var sum: u32 = 0u32;
+            for i in 0u32..8u32 {
+                if open[i] == 1u32 {
+                    sum = sum + bal[i];
+                }
+            }
+            output(0u32);
+            output(sum);
+            output(depth);
+            output(log_len);
+        }
+    }
+
+    if depth > 0u32 {
+        undo(&mut open, &mut bal, &la, &lo, &lb, log_len, 0u32);
+        log_len = 0u32;
+        depth = 0u32;
+    }
+
+    var opened: u32 = 0u32;
+    for i in 0u32..8u32 {
+        if open[i] == 1u32 {
+            output(i);
+            output(bal[i]);
+            opened = opened + 1u32;
+        }
+    }
+    output(opened);
+}

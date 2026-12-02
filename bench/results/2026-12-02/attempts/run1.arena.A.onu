@@ -1,0 +1,363 @@
+#![cap(no_heap)]
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn mark(used: &mut [u32], live: &[u32], st: &[u32], sz: &[u32]) {
+    for c in 0u32..64u32 {
+        used[c] = 0u32;
+    }
+    for s in 0u32..16u32 {
+        if live[s] != 0u32 {
+            var k = 0u32;
+            while k < sz[s] {
+                used[st[s] + k] = 1u32;
+                k = k + 1u32;
+            }
+        }
+    }
+}
+
+fn first_fit(used: &[u32], n: u32) -> u32 {
+    var a = 0u32;
+    while a + n <= 64u32 {
+        var ok = true;
+        var k = 0u32;
+        while k < n {
+            if used[a + k] != 0u32 {
+                ok = false;
+                break;
+            }
+            k = k + 1u32;
+        }
+        if ok {
+            return a;
+        }
+        a = a + 1u32;
+    }
+    return 100u32;
+}
+
+fn valid(live: &[u32], gen: &[u32], h: u32) -> bool {
+    let s = h % 16u32;
+    if live[s] == 0u32 {
+        return false;
+    }
+    return gen[s] == h / 16u32;
+}
+
+fn largest_run(used: &[u32]) -> u32 {
+    var best = 0u32;
+    var cur = 0u32;
+    for c in 0u32..64u32 {
+        if used[c] == 0u32 {
+            cur = cur + 1u32;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0u32;
+        }
+    }
+    return best;
+}
+
+fn count_runs(used: &[u32]) -> u32 {
+    var runs = 0u32;
+    var prev_free = false;
+    for c in 0u32..64u32 {
+        if used[c] == 0u32 {
+            if !prev_free {
+                runs = runs + 1u32;
+            }
+            prev_free = true;
+        } else {
+            prev_free = false;
+        }
+    }
+    return runs;
+}
+
+fn count_used(used: &[u32]) -> u32 {
+    var n = 0u32;
+    for c in 0u32..64u32 {
+        if used[c] != 0u32 {
+            n = n + 1u32;
+        }
+    }
+    return n;
+}
+
+#[entry]
+fn main() {
+    var cells: [u32; 64] = [0u32; 64];
+    var used: [u32; 64] = [0u32; 64];
+    var live: [u32; 16] = [0u32; 16];
+    var st: [u32; 16] = [0u32; 16];
+    var sz: [u32; 16] = [0u32; 16];
+    var gen: [u32; 16] = [0u32; 16];
+    var done: [u32; 16] = [0u32; 16];
+
+    let len = input_len();
+    var pos = 0u32;
+    while pos < len {
+        let op = input(pos);
+        var argc = 0u32;
+        var known = false;
+        if op == 1u32 || op == 2u32 || op == 8u32 {
+            argc = 1u32;
+            known = true;
+        }
+        if op == 3u32 {
+            argc = 3u32;
+            known = true;
+        }
+        if op == 4u32 || op == 7u32 {
+            argc = 2u32;
+            known = true;
+        }
+        if op == 5u32 || op == 6u32 {
+            argc = 0u32;
+            known = true;
+        }
+        if !known {
+            output(9u32);
+            return;
+        }
+        if len - pos - 1u32 < argc {
+            output(9u32);
+            return;
+        }
+        var a0 = 0u32;
+        var a1 = 0u32;
+        var a2 = 0u32;
+        if argc >= 1u32 {
+            a0 = input(pos + 1u32);
+        }
+        if argc >= 2u32 {
+            a1 = input(pos + 2u32);
+        }
+        if argc >= 3u32 {
+            a2 = input(pos + 3u32);
+        }
+        pos = pos + 1u32 + argc;
+
+        if op == 1u32 {
+            // ALLOC
+            let n = a0;
+            if n < 1u32 || n > 64u32 {
+                output(5u32);
+            } else {
+                var s = 16u32;
+                for i in 0u32..16u32 {
+                    if s == 16u32 {
+                        if live[i] == 0u32 {
+                            s = i;
+                        }
+                    }
+                }
+                if s == 16u32 {
+                    output(1u32);
+                } else {
+                    mark(&mut used, &live, &st, &sz);
+                    let a = first_fit(&used, n);
+                    if a == 100u32 {
+                        output(2u32);
+                    } else {
+                        live[s] = 1u32;
+                        st[s] = a;
+                        sz[s] = n;
+                        var k = 0u32;
+                        while k < n {
+                            cells[a + k] = 0u32;
+                            k = k + 1u32;
+                        }
+                        output(0u32);
+                        output(s + 16u32 * gen[s]);
+                    }
+                }
+            }
+        }
+
+        if op == 2u32 {
+            // FREE
+            if !valid(&live, &gen, a0) {
+                output(3u32);
+            } else {
+                let s = a0 % 16u32;
+                live[s] = 0u32;
+                gen[s] = gen[s] + 1u32;
+                output(0u32);
+            }
+        }
+
+        if op == 3u32 {
+            // WRITE
+            if !valid(&live, &gen, a0) {
+                output(3u32);
+            } else {
+                let s = a0 % 16u32;
+                if a1 >= sz[s] {
+                    output(4u32);
+                } else {
+                    cells[st[s] + a1] = a2;
+                    output(0u32);
+                }
+            }
+        }
+
+        if op == 4u32 {
+            // READ
+            if !valid(&live, &gen, a0) {
+                output(3u32);
+            } else {
+                let s = a0 % 16u32;
+                if a1 >= sz[s] {
+                    output(4u32);
+                } else {
+                    output(0u32);
+                    output(cells[st[s] + a1]);
+                }
+            }
+        }
+
+        if op == 5u32 {
+            // COMPACT
+            for i in 0u32..16u32 {
+                done[i] = 0u32;
+            }
+            var next = 0u32;
+            loop {
+                var best = 16u32;
+                for i in 0u32..16u32 {
+                    if live[i] != 0u32 {
+                        if done[i] == 0u32 {
+                            if best == 16u32 {
+                                best = i;
+                            } else {
+                                if st[i] < st[best] {
+                                    best = i;
+                                }
+                            }
+                        }
+                    }
+                }
+                if best == 16u32 {
+                    break;
+                }
+                let old = st[best];
+                var k = 0u32;
+                while k < sz[best] {
+                    cells[next + k] = cells[old + k];
+                    k = k + 1u32;
+                }
+                st[best] = next;
+                next = next + sz[best];
+                done[best] = 1u32;
+            }
+            mark(&mut used, &live, &st, &sz);
+            output(0u32);
+            output(largest_run(&used));
+        }
+
+        if op == 6u32 {
+            // STATS
+            mark(&mut used, &live, &st, &sz);
+            output(0u32);
+            output(count_used(&used));
+            output(count_runs(&used));
+            output(largest_run(&used));
+        }
+
+        if op == 7u32 {
+            // RESIZE
+            if !valid(&live, &gen, a0) {
+                output(3u32);
+            } else {
+                let n = a1;
+                if n < 1u32 || n > 64u32 {
+                    output(5u32);
+                } else {
+                    let s = a0 % 16u32;
+                    let start = st[s];
+                    let size = sz[s];
+                    if n <= size {
+                        sz[s] = n;
+                        output(0u32);
+                        output(start);
+                    } else {
+                        mark(&mut used, &live, &st, &sz);
+                        var grow = false;
+                        if start + n <= 64u32 {
+                            grow = true;
+                            var k = start + size;
+                            while k < start + n {
+                                if used[k] != 0u32 {
+                                    grow = false;
+                                }
+                                k = k + 1u32;
+                            }
+                        }
+                        if grow {
+                            var k = start + size;
+                            while k < start + n {
+                                cells[k] = 0u32;
+                                k = k + 1u32;
+                            }
+                            sz[s] = n;
+                            output(0u32);
+                            output(start);
+                        } else {
+                            let a = first_fit(&used, n);
+                            if a == 100u32 {
+                                output(2u32);
+                            } else {
+                                var k = 0u32;
+                                while k < size {
+                                    cells[a + k] = cells[start + k];
+                                    k = k + 1u32;
+                                }
+                                while k < n {
+                                    cells[a + k] = 0u32;
+                                    k = k + 1u32;
+                                }
+                                st[s] = a;
+                                sz[s] = n;
+                                output(0u32);
+                                output(a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if op == 8u32 {
+            // SUM
+            if !valid(&live, &gen, a0) {
+                output(3u32);
+            } else {
+                let s = a0 % 16u32;
+                var sum = 0u32;
+                var k = 0u32;
+                while k < sz[s] {
+                    sum = sum +% cells[st[s] + k];
+                    k = k + 1u32;
+                }
+                output(0u32);
+                output(sum);
+            }
+        }
+    }
+
+    var nlive = 0u32;
+    var ncells = 0u32;
+    for i in 0u32..16u32 {
+        if live[i] != 0u32 {
+            nlive = nlive + 1u32;
+            ncells = ncells + sz[i];
+        }
+    }
+    output(nlive);
+    output(ncells);
+}

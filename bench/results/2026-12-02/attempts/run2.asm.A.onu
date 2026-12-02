@@ -1,0 +1,490 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn k2(a: u32, b: u32) -> u32 {
+    return a * 128 + b;
+}
+
+fn k3(a: u32, b: u32, c: u32) -> u32 {
+    return (a * 128 + b) * 128 + c;
+}
+
+fn k4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    return ((a * 128 + b) * 128 + c) * 128 + d;
+}
+
+fn is_name(src: &[u32], s: u32, e: u32) -> bool {
+    if e <= s {
+        return false;
+    }
+    if e - s > 8 {
+        return false;
+    }
+    let c0 = src[s];
+    if c0 < 97 {
+        return false;
+    }
+    if c0 > 122 {
+        return false;
+    }
+    var j = s + 1;
+    while j < e {
+        let c = src[j];
+        let lower: bool = c >= 97 && c <= 122;
+        let digit: bool = c >= 48 && c <= 57;
+        if !lower && !digit {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn name_key(src: &[u32], s: u32, e: u32) -> u64 {
+    var k = 0u64;
+    var j = s;
+    while j < e {
+        k = k * 128 + (src[j] as u64);
+        j = j + 1;
+    }
+    return k;
+}
+
+fn find(lk: &[u64], lv: &[u32], nl: u32, key: u64) -> u32 {
+    var i = 0u32;
+    while i < nl {
+        if lk[i] == key {
+            return lv[i];
+        }
+        i = i + 1;
+    }
+    return 0xFFFFFFFFu32;
+}
+
+fn parse_reg(src: &[u32], s: u32, e: u32) -> u32 {
+    if e - s != 2 {
+        return 0x10002u32;
+    }
+    if src[s] != 114 {
+        return 0x10002u32;
+    }
+    let c = src[s + 1];
+    if c < 48 {
+        return 0x10002u32;
+    }
+    if c > 55 {
+        return 0x10002u32;
+    }
+    return c - 48;
+}
+
+fn parse_imm(src: &[u32], s: u32, e: u32, lk: &[u64], lv: &[u32], nl: u32) -> u32 {
+    if e > s {
+        let c0 = src[s];
+        if c0 >= 48 && c0 <= 57 {
+            var v = 0u32;
+            var j = s;
+            while j < e {
+                let c = src[j];
+                if c < 48 || c > 57 {
+                    return 0x10001u32;
+                }
+                v = v * 10 + (c - 48);
+                if v > 1000 {
+                    v = 1000;
+                }
+                j = j + 1;
+            }
+            if v > 255 {
+                return 0x10003u32;
+            }
+            return v;
+        }
+    }
+    if is_name(src, s, e) {
+        let key = name_key(src, s, e);
+        let v = find(lk, lv, nl, key);
+        if v == 0xFFFFFFFFu32 {
+            return 0x10004u32;
+        }
+        if v > 255 {
+            return 0x10003u32;
+        }
+        return v;
+    }
+    return 0x10001u32;
+}
+
+fn parse_lab(src: &[u32], s: u32, e: u32, lk: &[u64], lv: &[u32], nl: u32) -> u32 {
+    if !is_name(src, s, e) {
+        return 0x10001u32;
+    }
+    let key = name_key(src, s, e);
+    let v = find(lk, lv, nl, key);
+    if v == 0xFFFFFFFFu32 {
+        return 0x10004u32;
+    }
+    return v;
+}
+
+fn assemble(src: &[u32], s: u32, e: u32, addr: u32, lk: &[u64], lv: &[u32], nl: u32) -> u32 {
+    var p = s;
+    loop {
+        if p >= e {
+            break;
+        }
+        if src[p] == 32 {
+            break;
+        }
+        p = p + 1;
+    }
+    let mlen = p - s;
+    var id = 99u32;
+    if mlen >= 2 && mlen <= 4 {
+        var code = 0u32;
+        var j = s;
+        while j < p {
+            code = code * 128 + src[j];
+            j = j + 1;
+        }
+        if mlen == 4 {
+            if code == k4(104, 97, 108, 116) {
+                id = 0;
+            }
+        }
+        if mlen == 3 {
+            if code == k3(110, 111, 112) {
+                id = 1;
+            }
+            if code == k3(108, 100, 105) {
+                id = 2;
+            }
+            if code == k3(97, 100, 100) {
+                id = 3;
+            }
+            if code == k3(115, 117, 98) {
+                id = 4;
+            }
+            if code == k3(97, 110, 100) {
+                id = 5;
+            }
+            if code == k3(109, 111, 118) {
+                id = 7;
+            }
+            if code == k3(106, 109, 112) {
+                id = 8;
+            }
+        }
+        if mlen == 2 {
+            if code == k2(111, 114) {
+                id = 6;
+            }
+            if code == k2(106, 122) {
+                id = 9;
+            }
+        }
+    }
+    if id == 99 {
+        return 0x10001u32;
+    }
+    var want = 0u32;
+    if id == 2 || id == 7 || id == 9 {
+        want = 2;
+    }
+    if id >= 3 && id <= 6 {
+        want = 3;
+    }
+    if id == 8 {
+        want = 1;
+    }
+    var any = false;
+    var j2 = p;
+    while j2 < e {
+        if src[j2] != 32 {
+            any = true;
+        }
+        j2 = j2 + 1;
+    }
+    var cnt = 0u32;
+    if any {
+        cnt = 1;
+        j2 = p;
+        while j2 < e {
+            if src[j2] == 44 {
+                cnt = cnt + 1;
+            }
+            j2 = j2 + 1;
+        }
+    }
+    if cnt != want {
+        return 0x10001u32;
+    }
+    var os: [u32; 4] = [0u32; 4];
+    var oe: [u32; 4] = [0u32; 4];
+    if cnt > 0 {
+        var k = 0u32;
+        var st = p + 1;
+        var j = p + 1;
+        while j <= e {
+            var split = false;
+            if j == e {
+                split = true;
+            } else {
+                if src[j] == 44 {
+                    split = true;
+                }
+            }
+            if split {
+                var a = st;
+                var b = j;
+                loop {
+                    if a >= b {
+                        break;
+                    }
+                    if src[a] != 32 {
+                        break;
+                    }
+                    a = a + 1;
+                }
+                loop {
+                    if b <= a {
+                        break;
+                    }
+                    if src[b - 1] != 32 {
+                        break;
+                    }
+                    b = b - 1;
+                }
+                if k < 4 {
+                    os[k] = a;
+                    oe[k] = b;
+                }
+                k = k + 1;
+                st = j + 1;
+            }
+            j = j + 1;
+        }
+    }
+    if id == 0 {
+        return 0u32;
+    }
+    if id == 1 {
+        return 0x5000u32;
+    }
+    if id == 2 {
+        let d = parse_reg(src, os[0], oe[0]);
+        if d >= 0x10000 {
+            return d;
+        }
+        let v = parse_imm(src, os[1], oe[1], lk, lv, nl);
+        if v >= 0x10000 {
+            return v;
+        }
+        return 0x1000u32 | (d << 8) | v;
+    }
+    if id >= 3 && id <= 6 {
+        let d = parse_reg(src, os[0], oe[0]);
+        if d >= 0x10000 {
+            return d;
+        }
+        let a = parse_reg(src, os[1], oe[1]);
+        if a >= 0x10000 {
+            return a;
+        }
+        let b = parse_reg(src, os[2], oe[2]);
+        if b >= 0x10000 {
+            return b;
+        }
+        var base = 0x2000u32;
+        if id == 4 {
+            base = 0x3000;
+        }
+        if id == 5 {
+            base = 0x4000;
+        }
+        if id == 6 {
+            base = 0x5000;
+        }
+        return base | (d << 8) | (a << 4) | b;
+    }
+    if id == 7 {
+        let d = parse_reg(src, os[0], oe[0]);
+        if d >= 0x10000 {
+            return d;
+        }
+        let a = parse_reg(src, os[1], oe[1]);
+        if a >= 0x10000 {
+            return a;
+        }
+        return 0x5000u32 | (d << 8) | (a << 4) | a;
+    }
+    if id == 8 {
+        let v = parse_lab(src, os[0], oe[0], lk, lv, nl);
+        if v >= 0x10000 {
+            return v;
+        }
+        return 0x6000u32 | v;
+    }
+    let ra = parse_reg(src, os[0], oe[0]);
+    if ra >= 0x10000 {
+        return ra;
+    }
+    let v = parse_lab(src, os[1], oe[1], lk, lv, nl);
+    if v >= 0x10000 {
+        return v;
+    }
+    let off: i32 = (v as i32) - ((addr as i32) + 1);
+    if off < -16 || off > 15 {
+        return 0x10006u32;
+    }
+    let low: u32 = (off & 31) as u32;
+    return 0x7000u32 | (ra << 8) | low;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var src: [u32; 256] = [0u32; 256];
+    for i in 0..n {
+        src[i] = input(i);
+    }
+    var lk: [u64; 256] = [0u64; 256];
+    var lv: [u32; 256] = [0u32; 256];
+    var nl = 0u32;
+    var ins_s: [u32; 256] = [0u32; 256];
+    var ins_e: [u32; 256] = [0u32; 256];
+    var ins_a: [u32; 256] = [0u32; 256];
+    var lerr: [u32; 256] = [0u32; 256];
+    var nlines = 0u32;
+    var addr = 0u32;
+    var ls = 0u32;
+    var i = 0u32;
+    while i <= n {
+        var endl = false;
+        if i == n {
+            endl = true;
+        } else {
+            if src[i] == 10 {
+                endl = true;
+            }
+        }
+        if endl {
+            let le = i;
+            var ce = ls;
+            while ce < le {
+                if src[ce] == 59 {
+                    break;
+                }
+                ce = ce + 1;
+            }
+            var c = ls;
+            while c < ce {
+                if src[c] == 58 {
+                    break;
+                }
+                c = c + 1;
+            }
+            var is = ls;
+            var err = 0u32;
+            if c < ce {
+                var a = ls;
+                var b = c;
+                loop {
+                    if a >= b {
+                        break;
+                    }
+                    if src[a] != 32 {
+                        break;
+                    }
+                    a = a + 1;
+                }
+                loop {
+                    if b <= a {
+                        break;
+                    }
+                    if src[b - 1] != 32 {
+                        break;
+                    }
+                    b = b - 1;
+                }
+                if is_name(&src, a, b) {
+                    let key = name_key(&src, a, b);
+                    let found = find(&lk, &lv, nl, key);
+                    if found != 0xFFFFFFFFu32 {
+                        err = 5;
+                    } else {
+                        lk[nl] = key;
+                        lv[nl] = addr;
+                        nl = nl + 1;
+                    }
+                } else {
+                    err = 1;
+                }
+                is = c + 1;
+            }
+            var a2 = is;
+            var b2 = ce;
+            loop {
+                if a2 >= b2 {
+                    break;
+                }
+                if src[a2] != 32 {
+                    break;
+                }
+                a2 = a2 + 1;
+            }
+            loop {
+                if b2 <= a2 {
+                    break;
+                }
+                if src[b2 - 1] != 32 {
+                    break;
+                }
+                b2 = b2 - 1;
+            }
+            ins_s[nlines] = a2;
+            ins_e[nlines] = b2;
+            ins_a[nlines] = addr;
+            lerr[nlines] = err;
+            if b2 > a2 {
+                addr = addr + 1;
+            }
+            nlines = nlines + 1;
+            ls = i + 1;
+        }
+        i = i + 1;
+    }
+
+    var words: [u32; 256] = [0u32; 256];
+    var nerr = 0u32;
+    for ln in 0..nlines {
+        if lerr[ln] == 0 && ins_e[ln] > ins_s[ln] {
+            let w = assemble(&src, ins_s[ln], ins_e[ln], ins_a[ln], &lk, &lv, nl);
+            if w >= 0x10000 {
+                lerr[ln] = w - 0x10000;
+            } else {
+                words[ins_a[ln]] = w;
+            }
+        }
+        if lerr[ln] != 0 {
+            nerr = nerr + 1;
+        }
+    }
+
+    if nerr == 0 {
+        for k in 0..addr {
+            output(words[k]);
+        }
+        output(addr);
+    } else {
+        output(65536);
+        for ln in 0..nlines {
+            if lerr[ln] != 0 {
+                output(ln + 1);
+                output(lerr[ln]);
+            }
+        }
+        output(nerr);
+    }
+}

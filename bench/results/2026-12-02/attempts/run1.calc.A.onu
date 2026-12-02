@@ -1,0 +1,345 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// token kinds:
+// 0 end, 1 number, 2 variable, 3 |, 4 ^, 5 &, 6 <<, 7 >>, 8 +, 9 -, 10 *, 11 /, 12 %,
+// 13 ~, 14 (, 15 ), 16 =, 20 bad (tv holds the error code)
+global var tk: [u32; 202] = [0u32; 202];
+global var tv: [u32; 202] = [0u32; 202];
+global var tp: [u32; 202] = [0u32; 202];
+global var src: [u32; 202] = [0u32; 202];
+global var vals: [u32; 26] = [0u32; 26];
+global var has: [bool; 26] = [false; 26];
+global var cur: u32 = 0u32;
+global var err: u32 = 0u32;
+global var errpos: u32 = 0u32;
+global var ev: bool = false;
+
+fn op_kind(c: u32) -> u32 {
+    if c == 124u32 { return 3u32; }
+    if c == 94u32 { return 4u32; }
+    if c == 38u32 { return 5u32; }
+    if c == 43u32 { return 8u32; }
+    if c == 45u32 { return 9u32; }
+    if c == 42u32 { return 10u32; }
+    if c == 47u32 { return 11u32; }
+    if c == 37u32 { return 12u32; }
+    if c == 126u32 { return 13u32; }
+    if c == 40u32 { return 14u32; }
+    if c == 41u32 { return 15u32; }
+    if c == 61u32 { return 16u32; }
+    return 0u32;
+}
+
+fn tokenize(a: u32, b: u32) {
+    var n = 0u32;
+    var i: u32 = a;
+    var done = false;
+    while !done && i < b {
+        let c: u32 = src[i];
+        if c == 32u32 {
+            i += 1u32;
+        } else if c >= 48u32 && c <= 57u32 {
+            let start: u32 = i;
+            var v = 0u64;
+            var over = false;
+            var going = true;
+            while going {
+                if i < b {
+                    let d: u32 = src[i];
+                    if d >= 48u32 && d <= 57u32 {
+                        if !over {
+                            v = v * 10u64 + ((d - 48u32) as u64);
+                            if v > 4294967295u64 { over = true; }
+                        }
+                        i += 1u32;
+                    } else {
+                        going = false;
+                    }
+                } else {
+                    going = false;
+                }
+            }
+            if over {
+                tk[n] = 20u32; tv[n] = 2u32; tp[n] = start; n += 1u32;
+                done = true;
+            } else {
+                tk[n] = 1u32; tv[n] = v as u32; tp[n] = start; n += 1u32;
+            }
+        } else if c >= 97u32 && c <= 122u32 {
+            tk[n] = 2u32; tv[n] = c - 97u32; tp[n] = i; n += 1u32;
+            i += 1u32;
+        } else if c == 60u32 || c == 62u32 {
+            var pair = false;
+            if i + 1u32 < b {
+                if src[i + 1u32] == c { pair = true; }
+            }
+            if pair {
+                if c == 60u32 { tk[n] = 6u32; } else { tk[n] = 7u32; }
+                tv[n] = 0u32; tp[n] = i; n += 1u32;
+                i += 2u32;
+            } else {
+                tk[n] = 20u32; tv[n] = 1u32; tp[n] = i; n += 1u32;
+                done = true;
+            }
+        } else {
+            let k: u32 = op_kind(c);
+            if k == 0u32 {
+                tk[n] = 20u32; tv[n] = 1u32; tp[n] = i; n += 1u32;
+                done = true;
+            } else {
+                tk[n] = k; tv[n] = 0u32; tp[n] = i; n += 1u32;
+                i += 1u32;
+            }
+        }
+    }
+    if !done {
+        tk[n] = 0u32; tv[n] = 0u32; tp[n] = b;
+    }
+}
+
+fn fail() {
+    if err == 0u32 {
+        if tk[cur] == 20u32 { err = tv[cur]; } else { err = 1u32; }
+        errpos = tp[cur];
+    }
+}
+
+fn p_primary() -> u32 {
+    let k: u32 = tk[cur];
+    if k == 1u32 {
+        let v: u32 = tv[cur];
+        cur += 1u32;
+        return v;
+    }
+    if k == 2u32 {
+        let idx: u32 = tv[cur];
+        let pos: u32 = tp[cur];
+        cur += 1u32;
+        if ev {
+            if !has[idx] {
+                err = 3u32;
+                errpos = pos;
+                return 0u32;
+            }
+            return vals[idx];
+        }
+        return 0u32;
+    }
+    if k == 14u32 {
+        cur += 1u32;
+        let v: u32 = p_or();
+        if err != 0u32 { return 0u32; }
+        if tk[cur] != 15u32 {
+            fail();
+            return 0u32;
+        }
+        cur += 1u32;
+        return v;
+    }
+    fail();
+    return 0u32;
+}
+
+fn p_unary() -> u32 {
+    if tk[cur] == 9u32 {
+        cur += 1u32;
+        let v: u32 = p_unary();
+        if err != 0u32 { return 0u32; }
+        return 0u32 -% v;
+    }
+    if tk[cur] == 13u32 {
+        cur += 1u32;
+        let v: u32 = p_unary();
+        if err != 0u32 { return 0u32; }
+        return v ^ 0xFFFFFFFFu32;
+    }
+    return p_primary();
+}
+
+fn p_mul() -> u32 {
+    var v: u32 = p_unary();
+    while err == 0u32 && (tk[cur] == 10u32 || tk[cur] == 11u32 || tk[cur] == 12u32) {
+        let op: u32 = tk[cur];
+        let opos: u32 = tp[cur];
+        cur += 1u32;
+        let r: u32 = p_unary();
+        if err != 0u32 { return 0u32; }
+        if ev {
+            if op == 10u32 {
+                v = v *% r;
+            } else {
+                if r == 0u32 {
+                    err = 4u32;
+                    errpos = opos;
+                    return 0u32;
+                }
+                if op == 11u32 { v = v / r; } else { v = v % r; }
+            }
+        }
+    }
+    if err != 0u32 { return 0u32; }
+    return v;
+}
+
+fn p_add() -> u32 {
+    var v: u32 = p_mul();
+    while err == 0u32 && (tk[cur] == 8u32 || tk[cur] == 9u32) {
+        let op: u32 = tk[cur];
+        cur += 1u32;
+        let r: u32 = p_mul();
+        if err != 0u32 { return 0u32; }
+        if ev {
+            if op == 8u32 { v = v +% r; } else { v = v -% r; }
+        }
+    }
+    if err != 0u32 { return 0u32; }
+    return v;
+}
+
+fn p_shift() -> u32 {
+    var v: u32 = p_add();
+    while err == 0u32 && (tk[cur] == 6u32 || tk[cur] == 7u32) {
+        let op: u32 = tk[cur];
+        cur += 1u32;
+        let r: u32 = p_add();
+        if err != 0u32 { return 0u32; }
+        if ev {
+            if r >= 32u32 {
+                v = 0u32;
+            } else if op == 6u32 {
+                v = v << r;
+            } else {
+                v = v >> r;
+            }
+        }
+    }
+    if err != 0u32 { return 0u32; }
+    return v;
+}
+
+fn p_and() -> u32 {
+    var v: u32 = p_shift();
+    while err == 0u32 && tk[cur] == 5u32 {
+        cur += 1u32;
+        let r: u32 = p_shift();
+        if err != 0u32 { return 0u32; }
+        if ev { v = v & r; }
+    }
+    if err != 0u32 { return 0u32; }
+    return v;
+}
+
+fn p_xor() -> u32 {
+    var v: u32 = p_and();
+    while err == 0u32 && tk[cur] == 4u32 {
+        cur += 1u32;
+        let r: u32 = p_and();
+        if err != 0u32 { return 0u32; }
+        if ev { v = v ^ r; }
+    }
+    if err != 0u32 { return 0u32; }
+    return v;
+}
+
+fn p_or() -> u32 {
+    var v: u32 = p_xor();
+    while err == 0u32 && tk[cur] == 3u32 {
+        cur += 1u32;
+        let r: u32 = p_xor();
+        if err != 0u32 { return 0u32; }
+        if ev { v = v | r; }
+    }
+    if err != 0u32 { return 0u32; }
+    return v;
+}
+
+fn stmt(assign: bool) -> u32 {
+    if assign { cur = 2u32; } else { cur = 0u32; }
+    let v: u32 = p_or();
+    if err != 0u32 { return 0u32; }
+    if tk[cur] != 0u32 {
+        fail();
+        return 0u32;
+    }
+    return v;
+}
+
+fn report() {
+    output(1u32);
+    output(err);
+    output(errpos);
+}
+
+fn run(a: u32, b: u32) -> bool {
+    tokenize(a, b);
+    err = 0u32;
+    errpos = 0u32;
+    ev = false;
+    var assign = false;
+    if tk[0u32] == 2u32 {
+        if tk[1u32] == 16u32 { assign = true; }
+    }
+    let chk: u32 = stmt(assign);
+    if err != 0u32 {
+        report();
+        return false;
+    }
+    ev = true;
+    let v: u32 = stmt(assign);
+    ev = false;
+    if err != 0u32 {
+        report();
+        return false;
+    }
+    if assign {
+        let idx: u32 = tv[0u32];
+        vals[idx] = v;
+        has[idx] = true;
+    } else {
+        output(0u32);
+        output(v);
+    }
+    return true;
+}
+
+#[entry]
+fn main() {
+    var len: u32 = input_len();
+    if len > 200u32 { len = 200u32; }
+    var i = 0u32;
+    while i < len {
+        src[i] = input(i);
+        i += 1u32;
+    }
+    var okc = 0u32;
+    var s = 0u32;
+    while s <= len {
+        var e: u32 = s;
+        var scanning = true;
+        while scanning {
+            if e < len {
+                let c: u32 = src[e];
+                if c == 59u32 || c == 10u32 {
+                    scanning = false;
+                } else {
+                    e += 1u32;
+                }
+            } else {
+                scanning = false;
+            }
+        }
+        var empty = true;
+        var j: u32 = s;
+        while j < e {
+            if src[j] != 32u32 { empty = false; }
+            j += 1u32;
+        }
+        if !empty {
+            if run(s, e) { okc += 1u32; }
+        }
+        s = e + 1u32;
+    }
+    output(okc);
+}

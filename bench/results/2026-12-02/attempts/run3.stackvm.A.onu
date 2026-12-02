@@ -1,0 +1,261 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn has_operand(op: u32) -> bool {
+    return op == 1u32 || op == 12u32 || op == 13u32 || op == 14u32 || op == 15u32
+        || op == 16u32 || op == 17u32 || op == 28u32;
+}
+
+fn pops_needed(op: u32) -> u32 {
+    if op == 2u32 || op == 8u32 || op == 13u32 || op == 14u32 || op == 16u32 || op == 19u32 || op == 29u32 {
+        return 1u32;
+    }
+    if (op >= 3u32 && op <= 7u32) || op == 9u32 || op == 10u32 || (op >= 21u32 && op <= 27u32) || op == 30u32 {
+        return 2u32;
+    }
+    if op == 11u32 {
+        return 3u32;
+    }
+    return 0u32;
+}
+
+fn grows(op: u32) -> bool {
+    return op == 1u32 || op == 8u32 || op == 10u32 || op == 15u32 || op == 20u32 || op == 28u32;
+}
+
+fn arith(op: u32, a: u32, b: u32) -> u32 {
+    var r = 0u32;
+    if op == 3u32 {
+        r = a +% b;
+    } else if op == 4u32 {
+        r = a -% b;
+    } else if op == 5u32 {
+        r = a *% b;
+    } else if op == 21u32 {
+        if a < b { r = 1u32; }
+    } else if op == 22u32 {
+        if a == b { r = 1u32; }
+    } else if op == 23u32 {
+        r = a & b;
+    } else if op == 24u32 {
+        r = a | b;
+    } else if op == 25u32 {
+        r = a ^ b;
+    } else if op == 26u32 {
+        if b < 32u32 { r = a << b; }
+    } else if op == 27u32 {
+        if b < 32u32 { r = a >> b; }
+    }
+    return r;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var l = 0u32;
+    if n > 0u32 {
+        l = input(0u32);
+    }
+    var prog: [u32; 200] = [0u32; 200];
+    var i = 0u32;
+    while i < l {
+        if i + 1u32 < n {
+            prog[i] = input(i + 1u32);
+        }
+        i = i + 1u32;
+    }
+    var ndata = 0u32;
+    if n > l + 1u32 {
+        ndata = n - l - 1u32;
+    }
+
+    var st: [u32; 16] = [0u32; 16];
+    var cs: [u32; 8] = [0u32; 8];
+    var mem: [u32; 16] = [0u32; 16];
+    var pc = 0u32;
+    var sp = 0u32;
+    var csp = 0u32;
+    var steps = 0u32;
+    var outc = 0u32;
+    var inp = 0u32;
+    var err = 0u32;
+
+    loop {
+        if pc >= l {
+            err = 5u32;
+            break;
+        }
+        if steps >= 1000u32 {
+            err = 9u32;
+            break;
+        }
+        let op = prog[pc];
+        if op > 30u32 {
+            err = 6u32;
+            break;
+        }
+        let hasop = has_operand(op);
+        var x = 0u32;
+        var next = pc + 1u32;
+        if hasop {
+            if pc + 1u32 >= l {
+                err = 5u32;
+                break;
+            }
+            x = prog[pc + 1u32];
+            next = pc + 2u32;
+        }
+        if op == 28u32 {
+            if x >= sp {
+                err = 1u32;
+                break;
+            }
+        } else {
+            if sp < pops_needed(op) {
+                err = 1u32;
+                break;
+            }
+        }
+        if grows(op) {
+            if sp >= 16u32 {
+                err = 2u32;
+                break;
+            }
+        }
+
+        if op == 0u32 {
+            steps = steps + 1u32;
+            break;
+        } else if op == 1u32 {
+            st[sp] = x;
+            sp = sp + 1u32;
+        } else if op == 2u32 {
+            sp = sp - 1u32;
+        } else if op == 6u32 || op == 7u32 {
+            let b = st[sp - 1u32];
+            let a = st[sp - 2u32];
+            if b == 0u32 {
+                err = 3u32;
+                break;
+            }
+            if op == 6u32 {
+                st[sp - 2u32] = a / b;
+            } else {
+                st[sp - 2u32] = a % b;
+            }
+            sp = sp - 1u32;
+        } else if (op >= 3u32 && op <= 5u32) || (op >= 21u32 && op <= 27u32) {
+            let b = st[sp - 1u32];
+            let a = st[sp - 2u32];
+            st[sp - 2u32] = arith(op, a, b);
+            sp = sp - 1u32;
+        } else if op == 8u32 {
+            st[sp] = st[sp - 1u32];
+            sp = sp + 1u32;
+        } else if op == 9u32 {
+            let t = st[sp - 1u32];
+            st[sp - 1u32] = st[sp - 2u32];
+            st[sp - 2u32] = t;
+        } else if op == 10u32 {
+            st[sp] = st[sp - 2u32];
+            sp = sp + 1u32;
+        } else if op == 11u32 {
+            let a = st[sp - 3u32];
+            let b = st[sp - 2u32];
+            let c = st[sp - 1u32];
+            st[sp - 3u32] = b;
+            st[sp - 2u32] = c;
+            st[sp - 1u32] = a;
+        } else if op == 12u32 {
+            next = x;
+        } else if op == 13u32 {
+            let v = st[sp - 1u32];
+            sp = sp - 1u32;
+            if v == 0u32 {
+                next = x;
+            }
+        } else if op == 14u32 {
+            let v = st[sp - 1u32];
+            sp = sp - 1u32;
+            if v != 0u32 {
+                next = x;
+            }
+        } else if op == 15u32 {
+            if x > 15u32 {
+                err = 4u32;
+                break;
+            }
+            st[sp] = mem[x];
+            sp = sp + 1u32;
+        } else if op == 16u32 {
+            if x > 15u32 {
+                err = 4u32;
+                break;
+            }
+            mem[x] = st[sp - 1u32];
+            sp = sp - 1u32;
+        } else if op == 17u32 {
+            if csp >= 8u32 {
+                err = 7u32;
+                break;
+            }
+            cs[csp] = pc + 2u32;
+            csp = csp + 1u32;
+            next = x;
+        } else if op == 18u32 {
+            if csp == 0u32 {
+                err = 8u32;
+                break;
+            }
+            csp = csp - 1u32;
+            next = cs[csp];
+        } else if op == 19u32 {
+            if outc >= 64u32 {
+                err = 11u32;
+                break;
+            }
+            output(st[sp - 1u32]);
+            outc = outc + 1u32;
+            sp = sp - 1u32;
+        } else if op == 20u32 {
+            if inp >= ndata {
+                err = 10u32;
+                break;
+            }
+            st[sp] = input(l + 1u32 + inp);
+            inp = inp + 1u32;
+            sp = sp + 1u32;
+        } else if op == 28u32 {
+            st[sp] = st[sp - 1u32 - x];
+            sp = sp + 1u32;
+        } else if op == 29u32 {
+            let a = st[sp - 1u32];
+            if a > 15u32 {
+                err = 4u32;
+                break;
+            }
+            st[sp - 1u32] = mem[a];
+        } else if op == 30u32 {
+            let a = st[sp - 1u32];
+            if a > 15u32 {
+                err = 4u32;
+                break;
+            }
+            mem[a] = st[sp - 2u32];
+            sp = sp - 2u32;
+        }
+        steps = steps + 1u32;
+        pc = next;
+    }
+
+    if err == 0u32 {
+        output(0u32);
+        output(sp);
+        output(steps);
+    } else {
+        output(err);
+        output(pc);
+        output(steps);
+    }
+}

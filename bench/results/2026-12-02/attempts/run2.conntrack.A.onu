@@ -1,0 +1,158 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn conn_open(id: u32) -> i32;   // gives a handle
+extern fn conn_send(h: i32, v: u32);
+extern fn conn_close(h: i32);
+
+// states: 0 CLOSED, 1 SYN_RCVD, 2 ESTABLISHED, 3 CLOSE_WAIT
+global var st: [u32; 8] = [0u32; 8];
+global var hd: [i32; 8] = [0i32; 8];
+global var tot: [u32; 8] = [0u32; 8];
+global var idle: [u32; 8] = [0u32; 8];
+global var bad: [u32; 8] = [0u32; 8];
+global var when: [u32; 8] = [0u32; 8];
+
+fn close_conn(id: u32, send_total: bool) {
+    if send_total {
+        conn_send(hd[id], tot[id]);
+    }
+    conn_close(hd[id]);
+    st[id] = 0u32;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var opened = 0u32;
+    var timeouts = 0u32;
+    var evicted = 0u32;
+    var viol = 0u32;
+    var i = 0u32;
+    while i + 3u32 <= n {
+        let kind = input(i);
+        let id = input(i + 1u32);
+        let arg = input(i + 2u32);
+        i = i + 3u32;
+        var status = 0u32;
+        if kind == 7u32 {
+            var c = 0u32;
+            for k in 0u32..8u32 {
+                if st[k] != 0u32 {
+                    idle[k] = idle[k] + 1u32;
+                    var to = false;
+                    if st[k] == 1u32 {
+                        if idle[k] >= 2u32 { to = true; }
+                    } else {
+                        if idle[k] >= 3u32 { to = true; }
+                    }
+                    if to {
+                        close_conn(k, st[k] == 3u32);
+                        c = c + 1u32;
+                        timeouts = timeouts + 1u32;
+                    }
+                }
+            }
+            status = c;
+        } else if kind < 1u32 || kind > 7u32 || id >= 8u32 {
+            status = 4u32;
+        } else {
+            if st[id] != 0u32 {
+                idle[id] = 0u32;
+            }
+            let s = st[id];
+            var valid = false;
+            if kind == 1u32 {
+                if s == 0u32 {
+                    valid = true;
+                    var cnt = 0u32;
+                    for k in 0u32..8u32 {
+                        if st[k] != 0u32 { cnt = cnt + 1u32; }
+                    }
+                    var ok = true;
+                    if cnt >= 4u32 {
+                        var best = 8u32;
+                        var bw = 0u32;
+                        for k in 0u32..8u32 {
+                            if st[k] == 1u32 {
+                                if best == 8u32 || when[k] < bw {
+                                    best = k;
+                                    bw = when[k];
+                                }
+                            }
+                        }
+                        if best == 8u32 {
+                            ok = false;
+                        } else {
+                            close_conn(best, false);
+                            evicted = evicted + 1u32;
+                        }
+                    }
+                    if ok {
+                        hd[id] = conn_open(id);
+                        st[id] = 1u32;
+                        tot[id] = 0u32;
+                        idle[id] = 0u32;
+                        bad[id] = 0u32;
+                        when[id] = opened;
+                        opened = opened + 1u32;
+                        status = 0u32;
+                    } else {
+                        status = 2u32;
+                    }
+                }
+            } else if kind == 2u32 {
+                if s == 1u32 {
+                    valid = true;
+                    st[id] = 2u32;
+                }
+            } else if kind == 3u32 {
+                if s == 2u32 {
+                    valid = true;
+                    conn_send(hd[id], arg);
+                    tot[id] = tot[id] + arg;
+                }
+            } else if kind == 4u32 {
+                if s == 2u32 {
+                    valid = true;
+                    st[id] = 3u32;
+                }
+            } else if kind == 5u32 {
+                if s == 3u32 {
+                    valid = true;
+                    close_conn(id, true);
+                }
+            } else {
+                // kind 6: RST
+                if s != 0u32 {
+                    valid = true;
+                    close_conn(id, false);
+                }
+            }
+            if !valid {
+                if s != 0u32 {
+                    bad[id] = bad[id] + 1u32;
+                    if bad[id] >= 3u32 {
+                        close_conn(id, false);
+                        viol = viol + 1u32;
+                        status = 3u32;
+                    } else {
+                        status = 1u32;
+                    }
+                } else {
+                    status = 1u32;
+                }
+            }
+        }
+        output(status);
+    }
+    for k in 0u32..8u32 {
+        if st[k] != 0u32 {
+            close_conn(k, st[k] == 3u32);
+        }
+    }
+    output(opened);
+    output(timeouts);
+    output(evicted);
+    output(viol);
+}

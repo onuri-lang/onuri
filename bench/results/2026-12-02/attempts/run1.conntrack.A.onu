@@ -1,0 +1,167 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+extern fn conn_open(id: u32) -> i32;   // gives a handle
+extern fn conn_send(h: i32, v: u32);
+extern fn conn_close(h: i32);
+
+// states: 0 CLOSED, 1 SYN_RCVD, 2 ESTABLISHED, 3 CLOSE_WAIT
+
+#[entry]
+fn main() {
+    var st: [u32; 8] = [0u32; 8];
+    var hd: [i32; 8] = [0i32; 8];
+    var tot: [u32; 8] = [0u32; 8];
+    var idle: [u32; 8] = [0u32; 8];
+    var bad: [u32; 8] = [0u32; 8];
+    var when: [u32; 8] = [0u32; 8];
+    var clock = 0u32;
+    var nopen = 0u32;
+    var opened = 0u32;
+    var timeouts = 0u32;
+    var evicted = 0u32;
+    var violations = 0u32;
+
+    let n = input_len();
+    var p = 0u32;
+    while p < n {
+        let kind = input(p);
+        let id = input(p + 1u32);
+        let arg = input(p + 2u32);
+        p = p + 3u32;
+        var status = 0u32;
+
+        if kind == 7u32 {
+            var closed = 0u32;
+            for i in 0u32..8u32 {
+                if st[i] != 0u32 {
+                    idle[i] = idle[i] + 1u32;
+                    var out = false;
+                    if st[i] == 1u32 {
+                        if idle[i] >= 2u32 { out = true; }
+                    } else {
+                        if idle[i] >= 3u32 { out = true; }
+                    }
+                    if out {
+                        if st[i] == 3u32 {
+                            conn_send(hd[i], tot[i]);
+                        }
+                        conn_close(hd[i]);
+                        st[i] = 0u32;
+                        nopen = nopen - 1u32;
+                        timeouts = timeouts + 1u32;
+                        closed = closed + 1u32;
+                    }
+                }
+            }
+            status = closed;
+        } else if kind < 1u32 || kind > 7u32 {
+            status = 4u32;
+        } else if id >= 8u32 {
+            status = 4u32;
+        } else {
+            if st[id] != 0u32 {
+                idle[id] = 0u32;
+            }
+            let s = st[id];
+            var valid = false;
+            if kind == 1u32 {
+                if s == 0u32 { valid = true; }
+            } else if kind == 2u32 {
+                if s == 1u32 { valid = true; }
+            } else if kind == 3u32 {
+                if s == 2u32 { valid = true; }
+            } else if kind == 4u32 {
+                if s == 2u32 { valid = true; }
+            } else if kind == 5u32 {
+                if s == 3u32 { valid = true; }
+            } else {
+                if s != 0u32 { valid = true; }
+            }
+
+            if valid {
+                if kind == 1u32 {
+                    if nopen >= 4u32 {
+                        var best = 8u32;
+                        var bw = 0u32;
+                        for j in 0u32..8u32 {
+                            if st[j] == 1u32 {
+                                if best == 8u32 {
+                                    best = j;
+                                    bw = when[j];
+                                } else if when[j] < bw {
+                                    best = j;
+                                    bw = when[j];
+                                }
+                            }
+                        }
+                        if best == 8u32 {
+                            status = 2u32;
+                        } else {
+                            conn_close(hd[best]);
+                            st[best] = 0u32;
+                            nopen = nopen - 1u32;
+                            evicted = evicted + 1u32;
+                        }
+                    }
+                    if status == 0u32 {
+                        hd[id] = conn_open(id);
+                        st[id] = 1u32;
+                        tot[id] = 0u32;
+                        idle[id] = 0u32;
+                        bad[id] = 0u32;
+                        when[id] = clock;
+                        clock = clock + 1u32;
+                        nopen = nopen + 1u32;
+                        opened = opened + 1u32;
+                    }
+                } else if kind == 2u32 {
+                    st[id] = 2u32;
+                } else if kind == 3u32 {
+                    conn_send(hd[id], arg);
+                    tot[id] = tot[id] + arg;
+                } else if kind == 4u32 {
+                    st[id] = 3u32;
+                } else if kind == 5u32 {
+                    conn_send(hd[id], tot[id]);
+                    conn_close(hd[id]);
+                    st[id] = 0u32;
+                    nopen = nopen - 1u32;
+                } else {
+                    conn_close(hd[id]);
+                    st[id] = 0u32;
+                    nopen = nopen - 1u32;
+                }
+            } else {
+                status = 1u32;
+                if s != 0u32 {
+                    bad[id] = bad[id] + 1u32;
+                    if bad[id] >= 3u32 {
+                        conn_close(hd[id]);
+                        st[id] = 0u32;
+                        nopen = nopen - 1u32;
+                        violations = violations + 1u32;
+                        status = 3u32;
+                    }
+                }
+            }
+        }
+        output(status);
+    }
+
+    for i in 0u32..8u32 {
+        if st[i] != 0u32 {
+            if st[i] == 3u32 {
+                conn_send(hd[i], tot[i]);
+            }
+            conn_close(hd[i]);
+            st[i] = 0u32;
+            nopen = nopen - 1u32;
+        }
+    }
+
+    output(opened);
+    output(timeouts);
+    output(evicted);
+    output(violations);
+}
