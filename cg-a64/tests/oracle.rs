@@ -496,14 +496,28 @@ fn rejects_unsupported_programs() {
         "onuri.ir 0\nhandler(interrupt(3))\nfn @h() -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "handler",
     );
+    // Each extern is called: `ir::prune` (RFC-0012 §4.9) removes one that no kept code calls
+    // before lowering, so it is neither linked nor checked (cg-a64 picks no runtime mode from
+    // declarations).
+    let ext = |decl: &str, body: &str| {
+        format!(
+            "onuri.ir 0\nextern fn {decl}\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}\n"
+        )
+    };
     rejects(
-        "onuri.ir 0\nextern fn @net_accept() -> i32\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
+        &ext("@net_accept() -> i32", "    %c = call_extern @net_accept()"),
         "not supported by the native runtime",
     );
     rejects(
-        "onuri.ir 0\nextern fn @output(u64) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
+        &ext(
+            "@output(u64) -> unit",
+            "    %v = const u64 1\n    call_extern @output(%v)",
+        ),
         "wrong signature",
     );
+    for decl in ["@net_accept() -> i32", "@output(u64) -> unit"] {
+        lower(&compile_src(&ext(decl, ""))).unwrap_or_else(|e| panic!("unused {decl}: {e}"));
+    }
     rejects(
         "onuri.ir 0\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "no `entry`",

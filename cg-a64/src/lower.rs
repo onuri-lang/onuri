@@ -324,9 +324,23 @@ fn arg_locs<'t>(tys: impl Iterator<Item = &'t Ty>) -> (Vec<ArgLoc>, u32) {
     (locs, nstack)
 }
 
+/// IR symbols this backend's runtime names besides `entry`, handlers and exports: roots of
+/// `ir::prune` (RFC-0012 §4.9 roots 5 and 6). The runtime is machine code that implements
+/// externs and calls only `entry`, so the list is empty; a routine that calls or reads an IR
+/// item by name must add it here.
+pub const IR_ROOTS: &[&str] = &[];
+
 /// Lowers `m` to a static Linux AArch64 executable.
+///
+/// The module is pruned first (`ir::prune`, RFC-0012 §4.9): an item no root reaches is not
+/// in the image, and an extern no kept code calls gets no runtime routine and is not checked.
+/// No runtime mode depends on which externs are declared (the clock origin set at start is
+/// read only by `@clock_now_ms`), so lowering the pruned module changes no behaviour.
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    let pruned = onuri_interp::ir::prune(m, IR_ROOTS).map_err(|d| d.to_json())?;
+    onuri_interp::ir::prune::require(&pruned, "cg-a64", IR_ROOTS).map_err(|d| d.to_json())?;
+    let m = &pruned;
     let mut cg = Cg {
         a: Asm::new(),
         m,

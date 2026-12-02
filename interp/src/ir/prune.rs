@@ -206,37 +206,37 @@ pub fn closed_in(m: &Module, k: &Kept) -> Result<(), Diag> {
 fn check_refs(m: &Module, k: &Kept, unknown: bool) -> Result<(), Diag> {
     for f in m.fns.iter().filter(|f| k.fns.contains(f.name.as_str())) {
         for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            let (kind, to, ok) = match refs(&i.op) {
+            let (kind, to, ok, defined) = match refs(&i.op) {
                 None => continue,
-                Some(Ref::Fn(t)) => ("function", t, k.fns.contains(t)),
-                Some(Ref::Extern(t)) => ("extern", t, k.externs.contains(t)),
-                Some(Ref::Global(t)) => ("global", t, k.globals.contains(t)),
+                Some(Ref::Fn(t)) => ("function", t, k.fns.contains(t), m.func(t).is_some()),
+                Some(Ref::Extern(t)) => ("extern", t, k.externs.contains(t), m.ext(t).is_some()),
+                Some(Ref::Global(t)) => (
+                    "global",
+                    t,
+                    k.globals.contains(t),
+                    m.globals.iter().any(|g| g.name == t),
+                ),
             };
-            let defined = match refs(&i.op) {
-                Some(Ref::Fn(t)) => m.func(t).is_some(),
-                Some(Ref::Extern(t)) => m.ext(t).is_some(),
-                Some(Ref::Global(t)) => m.globals.iter().any(|g| g.name == t),
-                None => true,
-            };
-            if !ok && unknown && !defined {
+            if ok {
+                continue;
+            }
+            if unknown && !defined {
                 return Err(
                     Diag::new("verify", i.line, format!("unknown {kind} `{to}`"))
                         .with("fn", f.name.clone()),
                 );
             }
-            if !ok {
-                return Err(Diag::new(
-                    "internal",
-                    i.line,
-                    format!(
-                        "ir::prune: `{}` refers to {kind} `{to}`, which is not in the pruned \
-                         module (a root is missing from the root list)",
-                        f.name
-                    ),
-                )
-                .with("fn", f.name.clone())
-                .with("ref", to));
-            }
+            return Err(Diag::new(
+                "internal",
+                i.line,
+                format!(
+                    "ir::prune: `{}` refers to {kind} `{to}`, which is not in the pruned \
+                     module (a root is missing from the root list)",
+                    f.name
+                ),
+            )
+            .with("fn", f.name.clone())
+            .with("ref", to));
         }
     }
     Ok(())
@@ -246,10 +246,21 @@ fn check_refs(m: &Module, k: &Kept, unknown: bool) -> Result<(), Diag> {
 /// table, a generated shim) looks up each of `syms` by name, so each must be in `m` after
 /// pruning. Pass every such symbol to [`prune`] as `runtime` so it is a root.
 pub fn require(m: &Module, by: &str, syms: &[&str]) -> Result<(), Diag> {
+    require_where(by, syms, |s| {
+        m.func(s).is_some() || m.ext(s).is_some() || m.globals.iter().any(|g| g.name == s)
+    })
+}
+
+/// [`require`] for the module restricted to the items of `k` (the interpreter's view).
+pub fn require_in(k: &Kept, by: &str, syms: &[&str]) -> Result<(), Diag> {
+    require_where(by, syms, |s| {
+        k.fns.contains(s) || k.externs.contains(s) || k.globals.contains(s)
+    })
+}
+
+fn require_where(by: &str, syms: &[&str], kept: impl Fn(&str) -> bool) -> Result<(), Diag> {
     for &s in syms {
-        let defined =
-            m.func(s).is_some() || m.ext(s).is_some() || m.globals.iter().any(|g| g.name == s);
-        if !defined {
+        if !kept(s) {
             return Err(Diag::new(
                 "internal",
                 0,

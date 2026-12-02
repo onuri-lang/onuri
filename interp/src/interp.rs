@@ -440,6 +440,7 @@ impl<'m, H: Host> Machine<'m, H> {
         // never allocated.
         let kept = prune::reach(module, host.ir_roots());
         prune::closed_in(module, &kept)?;
+        prune::require_in(&kept, "the interpreter host", host.ir_roots())?;
         let mut m = Machine {
             module,
             kept: kept.fns,

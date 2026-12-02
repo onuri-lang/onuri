@@ -272,9 +272,13 @@ pub const IR_ROOTS: &[&str] = &[];
 /// Lowers `m` to a static Linux x86-64 executable.
 ///
 /// The module is pruned first (`ir::prune`, RFC-0012 §4.9): an item no root reaches is not
-/// in the image, and an extern no kept code calls gets no runtime routine.
+/// in the image, and an extern no kept code calls gets no runtime routine. Pruning never
+/// changes what a program does, so everything the runtime decides from the externs a program
+/// *declares* (the extern checks, the async host.net mode, the listener set up at start, the
+/// clock) is read from the module as written, before pruning.
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    let declared = m;
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS).map_err(|d| d.to_json())?;
     onuri_interp::ir::prune::require(&pruned, "cg-x64", IR_ROOTS).map_err(|d| d.to_json())?;
     let m = &pruned;
@@ -299,7 +303,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         cg.fns.insert(f.name.clone(), l);
     }
     let data = cg.globals()?;
-    for e in &m.externs {
+    for e in &declared.externs {
         let name = e.name.trim_start_matches('@');
         let int = |signed, bits| Ty::Int { signed, bits };
         let (u32t, i32t) = (int(false, 32), int(true, 32));
@@ -336,10 +340,14 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         if (e.params.clone(), e.ret.clone()) != want {
             return Err(format!("extern @{name} has the wrong signature"));
         }
-        let l = cg.a.label();
-        cg.rt.insert(name.to_string(), l);
+        // A routine only for an extern that kept code calls.
+        if m.ext(&e.name).is_some() {
+            let l = cg.a.label();
+            cg.rt.insert(name.to_string(), l);
+        }
     }
-    let has = |n: &str| cg.rt.contains_key(n);
+    // The runtime's mode follows the declarations, not what survives pruning.
+    let has = |n: &str| declared.ext(&format!("@{n}")).is_some();
     let async_net = has("net_wait") || has("net_try_recv") || has("net_send");
     if async_net && has("net_recv") {
         return Err(
@@ -363,7 +371,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
     if heap {
         internal.extend(["heap.alloc", "heap.free", "heap.oom"]);
     }
-    if cg.rt.keys().any(|n| n.starts_with("net_")) {
+    if declared.externs.iter().any(|e| e.name.starts_with("@net_")) {
         internal.push("net.init");
     }
     if async_net {

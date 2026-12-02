@@ -176,15 +176,15 @@ Before running, the interpreter verifies: SSA well-formedness, types, terminator
 
 ### 8.1 Pruning (`ir::prune`)
 
-Decided by RFC-0012 §4.9 (ADR-0012 decision 3). Every item that no root reaches is removed from the module before any consumer sees it. This is a language rule, not an optimization: a program's image does not depend on code it does not reach, and the pass changes no computed result.
+Decided by RFC-0012 §4.9 (ADR-0012 decision 3). Every item that no root reaches is removed from the module before any consumer sees it. This is a language rule, not an optimization: a program's image does not depend on code it does not reach, and the pass never changes a program's observable behaviour (its results, traps, outputs, or the runtime mode it starts in). A backend that decides something from the externs a program *declares* (cg-x64: the extern checks, the async host.net mode, the listener set up at start, the clock) reads the module as written, before pruning; only the routines for externs that kept code calls are emitted.
 
-**Where.** `interp::ir::prune`, one IR-to-IR pass, after the frontend, the verifier and the capability checker, and before every consumer: `Machine::new` (the interpreter), `cg_x64::lower::lower` and `cg_thumb::lower::lower`, each of which calls it. Checking runs on the whole module first, so errors in unreached code are still reported.
+**Where.** `interp::ir::prune`, one IR-to-IR pass, after the frontend, the verifier and the capability checker, and before every consumer: `Machine::new` (the interpreter), `cg_x64::lower::lower`, `cg_thumb::lower::lower` and `cg_a64::lower::lower`, each of which calls it. Checking runs on the whole module first, so errors in unreached code are still reported.
 
 **Roots.**
 1. The `entry` function.
 2. Every `handler(..)` function (`interrupt(n)`, `kernel`).
 3. Every `export("sym")` function.
-4. Every IR symbol (function, global, `rodata` or extern) that the consumer names besides these: its runtime, its vector table, the generated shim, a host. Each consumer declares its list: `cg_x64::lower::IR_ROOTS`, `cg_thumb::lower::IR_ROOTS`, and `Host::ir_roots` for the interpreter's hosts. All are empty today: the runtimes are machine code that implements externs and calls only `entry`, and the vector table names handlers, which are roots already. A name the module does not define is ignored here; see `require` below.
+4. Every IR symbol (function, global, `rodata` or extern) that the consumer names besides these: its runtime, its vector table, the generated shim, a host. Each consumer declares its list: `cg_x64::lower::IR_ROOTS`, `cg_thumb::lower::IR_ROOTS`, `cg_a64::lower::IR_ROOTS`, and `Host::ir_roots` for the interpreter's hosts. All are empty today: the runtimes are machine code that implements externs and calls only `entry`, and the vector table names handlers, which are roots already. A name the module does not define is ignored here; see `require` below.
 
 IR v0 has no `func.addr` and no panic hook. When they are added, an address-taken function and the hook become roots (RFC-0012 §4.9 roots 4 and 5) and `func.addr` an edge.
 
@@ -192,7 +192,7 @@ IR v0 has no `func.addr` and no panic hook. When they are added, an address-take
 
 **What is removed.** Every function, `global`, `rodata` and `extern fn` not reached. The survivors keep their order, so output stays deterministic. A removed `extern fn` gets no runtime routine, import entry or dynamic symbol. A module with nothing unused comes back unchanged, so its image is byte-identical.
 
-**Hard failure.** After pruning, the pass checks that every `call`, `call_extern` and `global.addr` in a surviving function names a surviving item. If one does not, it fails with an `internal` error that names both (`fn`, `ref`). A consumer that looks an IR symbol up by name calls `prune::require(module, by, syms)`, which fails the same way (`by`, `ref`) when a symbol is not in the pruned module. A miss in a root list is then a build failure, never a call to removed code. In the interpreter, calling a function the pass removed is a runtime error naming it, and a removed global is never allocated.
+**Hard failure.** After pruning, the pass checks that every `call`, `call_extern` and `global.addr` in a surviving function names a surviving item. If one does not, it fails with an `internal` error that names both (`fn`, `ref`). A consumer that looks an IR symbol up by name calls `prune::require(module, by, syms)`, which fails the same way (`by`, `ref`) when a symbol is not in the pruned module; every backend calls it on its `IR_ROOTS`, and `Machine::new` on its host's `ir_roots` (`prune::require_in`). A miss in a root list is then a build failure, never a call to removed code. In the interpreter, calling a function the pass removed is a runtime error naming it, and a removed global is never allocated.
 
 ## 9. Versioning
 

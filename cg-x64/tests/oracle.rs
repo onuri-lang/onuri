@@ -114,41 +114,26 @@ fn rejects_unsupported_programs() {
         "onuri.ir 0\nhandler(kernel)\nfn @k() -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "handler",
     );
-    // Each extern is called: one no kept code calls is removed by ir::prune (RFC-0012 §4.9)
-    // before lowering, so it is not checked.
-    let ext = |decl: &str, body: &str| {
-        format!(
-            "onuri.ir 0\nextern fn {decl}\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}\n"
-        )
-    };
     rejects(
-        &ext(
-            "@ui_next_event() -> u32",
-            "    %r = call_extern @ui_next_event()",
-        ),
+        "onuri.ir 0\nextern fn @ui_next_event() -> u32\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
         "not supported by the native runtime",
     );
-    lower(&onuri_interp::parse::parse(&ext("@ui_next_event() -> u32", "")).unwrap()).unwrap();
-    for (sig, body) in [
-        (
-            "@output(u64) -> unit",
-            "    %a = const u64 1\n    call_extern @output(%a)",
-        ),
-        ("@net_accept() -> u32", "    %r = call_extern @net_accept()"),
-        (
-            "@net_recv(i32, ptr<u32, private>, u32) -> u32",
-            "    %c = const i32 0\n    %b = stack.alloc u32\n    %n = const u32 1\n    %r = call_extern @net_recv(%c, %b, %n)",
-        ),
-        (
-            "@net_emit(i32, u32) -> unit",
-            "    %c = const i32 0\n    %k = const u32 1\n    call_extern @net_emit(%c, %k)",
-        ),
-        (
-            "@net_close(u32) -> unit",
-            "    %c = const u32 0\n    call_extern @net_close(%c)",
-        ),
+    rejects(
+        "onuri.ir 0\nextern fn @output(u64) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
+        "wrong signature",
+    );
+    for sig in [
+        "@net_accept() -> u32",
+        "@net_recv(i32, ptr<u32, private>, u32) -> u32",
+        "@net_emit(i32, u32) -> unit",
+        "@net_close(u32) -> unit",
     ] {
-        rejects(&ext(sig, body), "wrong signature");
+        rejects(
+            &format!(
+                "onuri.ir 0\nextern fn {sig}\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}\n"
+            ),
+            "wrong signature",
+        );
     }
     rejects(
         "onuri.ir 0\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
@@ -475,29 +460,30 @@ fn package_keeps_exported_symbols() {
 }
 
 /// `ir::prune` (RFC-0012 §4.9) runs before lowering: an item no root reaches is not in the
-/// image, so the image is byte-identical to the one built without it. An extern no kept code
-/// calls links no runtime: here the unused `@net_accept` would otherwise bring the host.net
-/// listener (and its port argument) and the unused `heap.alloc` the allocator.
+/// image. The unused `heap.alloc` links no allocator and the unused `@input` no routine; the
+/// declaration of `@input` decides no runtime mode, so the image is byte-identical to the one
+/// built without the dead items. (Declarations that pick a runtime mode: net.rs,
+/// `prune_keeps_the_async_mode_of_the_declared_externs`.)
 #[test]
 fn unreached_items_are_not_in_the_image() {
     let used = "onuri.ir 0\nextern fn @output(u32) -> unit\nglobal @g: u32 = 5\n\
         entry\nfn @main() -> unit {\n^entry:\n  %p = global.addr @g\n  %v = load %p\n\
           call_extern @output(%v)\n  ret\n}\n";
-    let unused = "extern fn @net_accept() -> i32\nglobal @big: [u32; 300] = 7\n\
+    let unused = "extern fn @input(u32) -> u32\nglobal @big: [u32; 300] = 7\n\
         rodata @s: [u8; 3] = b\"abc\"\n\
-        fn @dead() -> i32 {\n^entry:\n  %p = global.addr @big\n  %q = global.addr @s\n\
-          %h = heap.alloc u32\n  %c = call_extern @net_accept()\n  ret %c\n}\n";
+        fn @dead() -> u32 {\n^entry:\n  %p = global.addr @big\n  %q = global.addr @s\n\
+          %h = heap.alloc u32\n  %i = const u32 0\n  %c = call_extern @input(%i)\n  ret %c\n}\n";
     let with = onuri_interp::parse::parse(&format!("{used}{unused}")).unwrap();
     let without = onuri_interp::parse::parse(used).unwrap();
     onuri_interp::check::check(&with).unwrap();
     let (a, b) = (lower(&with).unwrap(), lower(&without).unwrap());
     assert_eq!(a, b);
-    // Without pruning the same module would link the net runtime and the allocator.
+    // With `@dead` reached, the allocator and the input routine are linked.
     let all_used = format!(
         "onuri.ir 0\nextern fn @output(u32) -> unit\n{unused}entry\nfn @main() -> unit {{\n^entry:\n  %c = call @dead()\n  ret\n}}\n"
     );
     let big = lower(&onuri_interp::parse::parse(&all_used).unwrap()).unwrap();
-    assert!(big.len() > a.len() + 1024, "{} vs {}", big.len(), a.len());
+    assert!(big.len() > a.len(), "{} vs {}", big.len(), a.len());
 }
 
 /// The same package run natively matches the interpreter on every case of its root file.
