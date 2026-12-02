@@ -5,6 +5,64 @@
 use onuri_interp::check::check;
 use onuri_interp::front::{Candidate, compile_with};
 
+/// The programs of `data/expr_drops/` (review of #105, fix attempt 3): views of a `global var`
+/// held, or formed in the same expression, across an `if`/`match`/block value whose end runs a
+/// destructor that changes the global. Each is rejected for the reason given, except `k03`,
+/// whose destructor only reads the global.
+#[test]
+fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/expr_drops");
+    let held = "is changed while";
+    let same = "global var` viewed here";
+    let cases: &[(&str, Option<&str>)] = &[
+        ("j01", Some(same)),
+        ("j02", Some(same)),
+        // Literal patterns are not in v0.
+        ("j03", Some("expected a name")),
+        // The breakers: a block, `if` or `match` value whose scope end drops a resource.
+        ("j04", Some(same)),
+        ("j05", Some(held)),
+        ("j06", Some(held)),
+        ("j07", Some("`match` takes an enum")),
+        ("j08", Some(same)),
+        ("j09", Some("expected a place")),
+        ("j10", Some(held)),
+        ("j11", Some(same)),
+        ("j12", Some(held)),
+        ("j13", Some("expected a name")),
+        ("j14", Some(held)),
+        ("j15", Some(held)),
+        ("j16", Some("lent to an earlier argument")),
+        ("j17", Some("lent to an earlier argument")),
+        ("j18", Some("lent to `f`")),
+        ("j19", Some(held)),
+        // k01 made an invalid UTF-8 `&str`.
+        ("k01", Some(held)),
+        ("k02", Some(held)),
+        ("k03", None),
+        // A resource consumed by a `match` arm or an `if let` is dropped at the arm's end.
+        ("k04", Some(held)),
+        ("k05", Some(held)),
+    ];
+    for (name, want) in cases {
+        let src = std::fs::read_to_string(dir.join(format!("{name}.onu"))).unwrap();
+        match (compile(&src), want) {
+            (Err(d), Some(w)) => assert!(d.msg.contains(w), "{name}: {}", d.to_json()),
+            (Ok(_), Some(_)) => panic!("{name}: compiled, but must fail"),
+            (Err(d), None) => panic!("{name}: {}", d.to_json()),
+            (Ok(m), None) => {
+                check(&m).unwrap_or_else(|ds| panic!("{name}: {}", ds[0].to_json()));
+            }
+        }
+    }
+    let n = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(
+        n,
+        cases.len(),
+        "every program of data/expr_drops has a case"
+    );
+}
+
 fn compile(src: &str) -> Result<onuri_interp::ir::Module, onuri_interp::Diag> {
     compile_with(src, Candidate::A)
 }

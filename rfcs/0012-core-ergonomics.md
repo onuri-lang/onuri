@@ -546,6 +546,8 @@ The adversarial review of #105 (fix attempt 1) found two holes, both closed in t
 
 The second pass found no breaking program. On the rebase over #100 (global loans), joins follow #100's rules: its loan roots go into every branch of an `if`/`match`/block, so a joined view of a `global var` is checked as the view itself would be. That covers an index, range or receiver base followed by a call that changes the global, a `let` held across such a call, and an argument followed by one. A call is found to change a global even when it does so inside a `{ … }` branch value. An awaited scalar as the tail of a function that returns nothing is a `discarded_value` too.
 
+A targeted pass (fix attempt 3) found that the end of an `if`/`match`/block *value* was not treated like the end of a statement scope. When that value scope dropped a resource whose destructor changes a global, the change was missed, including resources consumed by an arm or an `if let`. A view of the global held across that value, or formed earlier in the same expression, then kept the old length; with a `FixedString` it gave an invalid UTF-8 `&str`. An `if`/`match`/block value, and an `unsafe { … }` with statements, is now a scope for the borrow check: when the function may drop something whose destructor changes a global, the value counts as a change to that global. This is the same rule the statement forms follow.
+
 ## 11. Implementation plan
 
 Each step is one PR with tests. Order follows value and dependency.

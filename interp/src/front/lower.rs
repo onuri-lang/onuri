@@ -4519,6 +4519,18 @@ impl Fx<'_> {
         if runs == 2 && self.mut_global(name) {
             return 2;
         }
+        // An `if`/`match`/block value (and `unsafe { … }` with statements) is a scope: at its end
+        // (and at the end of each branch or arm) it drops what it owns, its bindings and the
+        // resources its arms consume, and a destructor may change a global. The rule `acc_stmt`
+        // applies to the statement forms (RFC-0012 4.3; review of #105).
+        let scope = match &e.kind {
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => true,
+            ExprKind::UnsafeBlock(st, _) => !st.is_empty(),
+            _ => false,
+        };
+        if scope && self.drops_touch(name) && self.mut_global(name) {
+            return 2;
+        }
         let runs = u8::from(runs > 0 && self.mut_global(name));
         runs.max(self.acc_expr_parts(e, name))
     }
