@@ -2,22 +2,23 @@
 extern fn input(i: u32) -> u32;
 extern fn output(v: u32);
 
-// RFC-0007: views bound from names of the same block (a reference to an element, a holder
+// RFC-0007: views bound from names of the same block (a moved-out element's text, a holder
 // moved or lent, a `?` on a view holder, inline text), each used up before the collection
-// changes and bound again after it moved: the accepted forms of programs the borrow check
-// rejects when the use comes after the change.
+// changes and bound again after it changed: the accepted forms of programs the borrow check
+// rejects when the use comes after the change. Views are of inline plain-data storage only
+// (stage 1, section 11); a `Vec` element is moved out first.
 resource struct Scan { data: &[u32], at: u32 }
 
 fn eat(t: FixedString<8>) { }
-fn g(v: &mut Vec<u32>, n: u32) { for i in 0u32..n { v.push(i); } }
+fn g(v: &mut FixedVec<u32, 16>, n: u32) { for i in 0u32..n { let _ = v.push(i); } }
 
 fn first(n: u32) -> Result<u32, Utf8Error> {
-    var v: Vec<u8> = Vec::new();
-    v.push(97u8);
+    var v: FixedVec<u8, 8> = FixedVec::new();
+    let _ = v.push(97u8);
     let r = text::from_utf8(v.as_slice());
     let s = r?;
     let x = s.as_bytes()[0] as u32;
-    for i in 0u32..n { v.push(98u8); }
+    for i in 0u32..n { let _ = v.push(98u8); }
     let r2 = text::from_utf8(v.as_slice());
     let s2 = r2?;
     return Ok(x + s2.byte_len());
@@ -26,25 +27,24 @@ fn first(n: u32) -> Result<u32, Utf8Error> {
 #[entry]
 fn main() {
     let n = input(0);
-    // A reference to an element, then a view of its text.
+    // A Vec element moved out, then a view of its text.
     var vv: Vec<FixedString<8>> = Vec::new();
     var t: FixedString<8> = FixedString::new();
     let _ = t.push_str("ab");
     vv.push(t);
-    let e = &vv[0];
+    for i in 0u32..n { vv.push(FixedString::new()); }
+    let e = vv.swap_remove(0);
     let b = e.as_str().as_bytes();
     output(b[0] as u32);
     let o = e.as_str().get(0..1);
     match o { Some(s) => { output(s.as_bytes()[0] as u32); } None => { output(0); } }
-    for i in 0u32..n { vv.push(FixedString::new()); }
-    let e2 = &vv[0];
-    let b2 = e2.as_str().as_bytes();
-    output(b2[1] as u32 + vv.len());
+    output(b[1] as u32 + vv.len());
+    if vv.len() > 0 { output(vv[0].byte_len()); }
     // `?` on a view holder bound in the same block.
     match first(n) { Ok(x) => { output(x); } Err(_) => { output(9); } }
     // A view field read from a moved holder and from a reference to a holder.
-    var v: Vec<u32> = Vec::new();
-    v.push(42);
+    var v: FixedVec<u32, 16> = FixedVec::new();
+    let _ = v.push(42);
     let s = Scan { data: v.as_slice(), at: 0 };
     let s2 = s;
     let d = s2.data;

@@ -829,6 +829,10 @@ struct Fx<'a> {
     /// `place` is resolving the array of an element access (`g[i]` read or written right away),
     /// so a `global var` array may be named without borrowing it (E8).
     global_elem: bool,
+    /// Set by `place` when the place lies in collection storage that may be freed, moved or
+    /// dropped while a pointer to it is held: a `Vec`/`Map` buffer, or the element of any
+    /// collection whose elements are not plain data (RFC-0007 section 11, stage 1).
+    in_storage: bool,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
     /// RFC-0005 S4: owner ids that must be used before they go out of scope -> (what, line).
@@ -1411,7 +1415,7 @@ impl Fx<'_> {
                 if matches!(t, Ty::Struct(..)) && !is_copy(&t) {
                     return Err(err(
                         line,
-                        "cannot move a resource out of an index; use remove/pop/swap_remove or borrow &v[i]",
+                        "cannot move a resource out of an index; use remove/pop/swap_remove (stage 1 has no references into collection storage, RFC-0007 section 11)",
                     ));
                 }
                 if matches!(t, Ty::Array(..)) {
@@ -1611,7 +1615,7 @@ impl Fx<'_> {
                                         "cannot move a resource out of a field in v0",
                                     ));
                                 }
-                                let (p, ty, m) = self.place(inner)?;
+                                let (p, ty, m) = self.ref_place(inner)?;
                                 if &ty != t {
                                     return Err(err(
                                         a.line,
@@ -1680,7 +1684,7 @@ impl Fx<'_> {
                             }
                         }
                         PTy::Val(t) | PTy::Arr(t) => {
-                            let (p, pt, m) = self.place(inner)?;
+                            let (p, pt, m) = self.ref_place(inner)?;
                             if &pt != t {
                                 return Err(err(a.line, format!("expected {t:?}, found {pt:?}")));
                             }
@@ -2418,15 +2422,16 @@ impl Fx<'_> {
                 ));
             }
             if c.kind == colls::Kind::Ring || c.is_map() {
-                return Err(err(line, format!("{} has no `{mn}`; iterate `&m`", c.name)));
+                return Err(err(line, format!("{} has no `{mn}`", c.name)));
             }
+            no_storage_view(&c, mn, line)?;
             if text {
                 // A shared, read-only view: safe code never gets `&mut str` bytes (S7).
-                let (p, _, _) = self.place(r)?;
+                let (p, _, _) = self.ref_place(r)?;
                 let (first, et, len) = self.coll_view(&p, &c, line);
                 return Ok((first, et, len, false, VKind::Str));
             }
-            let (p, _, pm) = self.place(r)?;
+            let (p, _, pm) = self.ref_place(r)?;
             let m = mn == "as_mut_slice";
             if m && !pm {
                 return Err(err(
@@ -2437,8 +2442,9 @@ impl Fx<'_> {
             let (first, et, len) = self.coll_view(&p, &c, line);
             return Ok((first, et, len, m, VKind::Elems));
         }
-        let (p, t, m) = self.place(e)?;
+        let (p, t, m) = self.ref_place(e)?;
         if let Some(c) = colls::coll_of(&t) {
+            no_storage_view(&c, "", line)?;
             if c.kind == colls::Kind::Ring {
                 return Err(err(line, "`Ring` is not iterable; `pop` its elements"));
             }
@@ -2673,7 +2679,7 @@ impl Fx<'_> {
             }
             return Ok(Binding::Slice(p, et, len, m, k));
         }
-        let (p, t, pm) = self.place(x)?;
+        let (p, t, pm) = self.ref_place(x)?;
         if m && !pm {
             return Err(err(
                 line,
@@ -2775,7 +2781,7 @@ impl Fx<'_> {
             self.emit_void(Op::Store("%ret.len".into(), len), e.line);
             return Ok(p);
         }
-        let (p, t, pm) = self.place(x)?;
+        let (p, t, pm) = self.ref_place(x)?;
         if t != *pointee {
             return Err(err(
                 e.line,
@@ -3578,7 +3584,10 @@ impl Fx<'_> {
         let line = e.line;
         match &e.kind {
             ExprKind::Var(n) => match self.lookup(n) {
-                Some(Binding::Slot(s, t, m)) => Ok((s, t, m)),
+                Some(Binding::Slot(s, t, m)) => {
+                    self.in_storage = false;
+                    Ok((s, t, m))
+                }
                 Some(Binding::Res {
                     slot,
                     ty,
@@ -3586,6 +3595,7 @@ impl Fx<'_> {
                     owner,
                 }) => {
                     self.live(n, &owner, line)?;
+                    self.in_storage = false;
                     Ok((slot, ty, mutable))
                 }
                 None if self.globals.get(n).is_some_and(|g| !g.atomic) => {
@@ -3603,6 +3613,7 @@ impl Fx<'_> {
                             ),
                         ));
                     }
+                    self.in_storage = false;
                     Ok((self.emit(Op::GlobalAddr(format!("@{n}")), line), ty, m))
                 }
                 _ => Err(err(
@@ -3630,6 +3641,7 @@ impl Fx<'_> {
                     .iter()
                     .position(|x| x == f)
                     .ok_or_else(|| err(line, format!("`{cname}` has no field `{f}`")))?;
+                self.in_storage = false;
                 Ok((
                     self.emit(Op::FieldAddr(bp, (k + 1) as u32), line),
                     info.tys[k].clone(),
@@ -3663,11 +3675,33 @@ impl Fx<'_> {
                         ),
                     ));
                 }
-                let (bp, _, m) = self.place(base)?;
-                let outer = std::mem::replace(&mut self.global_elem, false);
-                let r = self.coll_index(&bp, &c, idx, line);
-                self.global_elem = outer;
-                let (p, t) = r?;
+                // RFC-0007 section 11: when the base is a plain path (a name, its fields, or a
+                // reference), the index runs first and the base's buffer is read after it, so
+                // nothing the index does can leave the element address dangling. Otherwise the
+                // base already points into collection storage, and the index must be a simple
+                // expression that changes nothing.
+                let (bp, m, i) = if plain_path(base) {
+                    let outer = std::mem::replace(&mut self.global_elem, false);
+                    let i = self.typed(idx, &u32t());
+                    self.global_elem = outer;
+                    let (i, _) = i?;
+                    let (bp, _, m) = self.place(base)?;
+                    (bp, m, i)
+                } else {
+                    let (bp, _, m) = self.place(base)?;
+                    let inner = self.in_storage;
+                    if inner && !self.pure(idx) {
+                        return Err(storage_order(idx.line, "index"));
+                    }
+                    let outer = std::mem::replace(&mut self.global_elem, false);
+                    let i = self.typed(idx, &u32t());
+                    self.global_elem = outer;
+                    self.in_storage = inner;
+                    (bp, m, i?.0)
+                };
+                let inner = self.in_storage;
+                let (p, t) = self.coll_index(&bp, &c, &i, line)?;
+                self.in_storage = inner || c.heap() || !is_copy(&c.elem);
                 Ok((p, t, m))
             }
             ExprKind::Index(base, idx) if self.is_slice(base) => {
@@ -3687,6 +3721,8 @@ impl Fx<'_> {
                 if !self.elided(base, idx) {
                     self.emit_void(Op::BoundsCheck(i.clone(), len), line);
                 }
+                // `view` never gives a view into collection storage that may be freed.
+                self.in_storage = false;
                 Ok((self.emit(Op::ElemAddr(sp, i), line), et, m))
             }
             ExprKind::Index(base, idx) => {
@@ -3694,6 +3730,10 @@ impl Fx<'_> {
                 let Ty::Array(elem, n) = bt else {
                     return Err(err(line, format!("cannot index {bt:?}")));
                 };
+                let inner = self.in_storage;
+                if inner && !self.pure(idx) {
+                    return Err(storage_order(idx.line, "index"));
+                }
                 let u32t = Ty::Int {
                     signed: false,
                     bits: 32,
@@ -3701,6 +3741,7 @@ impl Fx<'_> {
                 let outer = std::mem::replace(&mut self.global_elem, false);
                 let i = self.typed(idx, &u32t);
                 self.global_elem = outer;
+                self.in_storage = inner;
                 let (i, _) = i?;
                 if !self.elided(base, idx) {
                     let len = self.konst(u32t, n as i128, line);
@@ -3709,6 +3750,43 @@ impl Fx<'_> {
                 Ok((self.emit(Op::ElemAddr(bp, i), line), *elem, m))
             }
             _ => Err(err(line, "expected a place (a name or `a[i]`)")),
+        }
+    }
+
+    /// `place` for a reference or view that outlives the expression step: never into collection
+    /// storage that may be freed, moved or dropped (RFC-0007 section 11, stage 1).
+    fn ref_place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
+        self.in_storage = false;
+        let r = self.place(e)?;
+        if std::mem::take(&mut self.in_storage) {
+            return Err(storage_ref(e.line));
+        }
+        Ok(r)
+    }
+
+    /// An expression whose evaluation changes nothing and calls nothing: literals, names, fields,
+    /// element reads, arithmetic, comparisons, casts and `len()`-like reads.
+    fn pure(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => true,
+            // `&k` only reads `k` (a map key argument is copied).
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::Field(x, _)
+            | ExprKind::Deref(x)
+            | ExprKind::Inout(x) => self.pure(x),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => self.pure(a) && self.pure(b),
+            ExprKind::Method(r, m, a) => {
+                a.is_empty()
+                    && matches!(m.as_str(), "len" | "capacity" | "byte_len")
+                    && self.pure(r)
+            }
+            _ => false,
         }
     }
 
@@ -3858,7 +3936,7 @@ impl Fx<'_> {
         let (sp, ty, by_ref, borrow) = match &scrut.kind {
             ExprKind::Inout(x) | ExprKind::MutBorrow(x) => {
                 let m = matches!(scrut.kind, ExprKind::MutBorrow(_));
-                let (p, t, pm) = self.place(x)?;
+                let (p, t, pm) = self.ref_place(x)?;
                 if m && !pm {
                     return Err(err(
                         line,
@@ -4497,8 +4575,9 @@ impl Fx<'_> {
                 let x = self.deref_target(x, line)?;
                 self.move_into(dst, x, ty)
             }
-            ExprKind::Field(..) if is_copy(ty) => {
-                let (p, t, _) = self.place(e)?;
+            // A plain-data value copied out of a field or an element (`v[i]`, RFC-0007 stage 1).
+            ExprKind::Field(..) | ExprKind::Index(..) if is_copy(ty) => {
+                let (p, t, _) = self.elem_place(e)?;
                 if &t != ty {
                     return Err(err(line, format!("expected {ty:?}, found {t:?}")));
                 }
@@ -4979,7 +5058,7 @@ impl Fx<'_> {
                     _ => {
                         return Err(err(
                             line,
-                            "not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a collection (`&v`, `&mut v`, `&m` for `Vec`, `FixedVec`, `Map`, `FixedMap`); use `while` for anything else",
+                            "not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a fixed collection of plain data (`&v`, `&mut v`, `&m` for `FixedVec`, `FixedMap`; a `Vec` or `Map` by position: `for i in 0..v.len()`); use `while` for anything else",
                         ));
                     }
                 };
@@ -5194,7 +5273,13 @@ impl Fx<'_> {
                 None
             }
         };
+        self.in_storage = false;
         let (p, t, m) = self.elem_place(target)?;
+        // RFC-0007 section 11: the place was computed first, so the right side must not be able
+        // to change the collection storage it points into.
+        if std::mem::take(&mut self.in_storage) && rhs.is_none() && !self.pure(value) {
+            return Err(storage_order(value.line, "right side"));
+        }
         if !m {
             return Err(err(
                 line,
@@ -5606,6 +5691,11 @@ impl Fx<'_> {
                     ExprKind::Field(..) | ExprKind::Deref(..) => self
                         .field_type(init)
                         .filter(|t| matches!(t, Ty::Struct(..)) && view_field(t).is_none()),
+                    // A copy of a plain-data struct element (RFC-0007 stage 1: elements are read
+                    // by copy, never borrowed).
+                    ExprKind::Index(..) => self
+                        .place_ty(init)
+                        .filter(|t| matches!(t, Ty::Struct(..)) && is_copy(t)),
                     ExprKind::Try(x) => self.try_ty(x).filter(|t| matches!(t, Ty::Struct(..))),
                     ExprKind::Var(n) => match self.lookup(n) {
                         Some(Binding::Res { ty, .. }) if is_copy(&ty) => Some(ty),
@@ -5786,7 +5876,12 @@ impl Fx<'_> {
                         None
                     }
                 };
+                self.in_storage = false;
                 let (p, t, m) = self.elem_place(place)?;
+                // RFC-0007 section 11: as for `op=` above.
+                if std::mem::take(&mut self.in_storage) && pre.is_none() && !self.pure(value) {
+                    return Err(storage_order(value.line, "right side"));
+                }
                 if !m {
                     return Err(err(
                         *line,
@@ -6195,6 +6290,72 @@ fn untyped(e: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// A place reached from a name through fields and dereferences only: computing its address
+/// evaluates nothing and reads no collection buffer.
+fn plain_path(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field(b, _) | ExprKind::Deref(b) => plain_path(b),
+        _ => false,
+    }
+}
+
+/// RFC-0007 section 11 (stage 1): no reference or view into collection storage that may be
+/// freed, moved or dropped.
+fn storage_ref(line: usize) -> Diag {
+    err(
+        line,
+        "cannot borrow into a `Vec` or `Map` buffer, or an element of a collection whose elements are not plain data: stage 1 has no views into growable storage (RFC-0007 section 11); copy the value out (`v[i]`, `v.get(i)`, `m.get(&k)`, `m.entry_at(i)`) or move it out (`remove`, `pop`, `swap_remove`)",
+    )
+}
+
+/// RFC-0007 section 11 (stage 1): a view of a collection's own elements only when they live
+/// inline (a Fixed type) and are plain data; `m` is the method that asks (`as_slice`), or empty
+/// for `&v` / `&v[a..b]` / `for x in &v`.
+fn no_storage_view(c: &colls::Coll, m: &str, line: usize) -> R<()> {
+    let what = if m.is_empty() {
+        format!(
+            "{} cannot be viewed (`&v`, `&v[a..b]`, `for x in &v`)",
+            c.name
+        )
+    } else {
+        format!("{} has no `{m}`", c.name)
+    };
+    if c.heap() {
+        let fix = if c.is_map() {
+            "use `m.get(&k)` (a copy), or `for i in 0..m.len()` with `m.entry_at(i)`"
+        } else {
+            "use `v[i]` or `v.get(i)` (copies), or `for i in 0..v.len()`; pass a copy in a `FixedVec` or an array to code that takes `&[T]`"
+        };
+        return Err(err(
+            line,
+            format!(
+                "{what} in stage 1: views into growable storage wait for the stage 2 borrow check (RFC-0007 section 11); {fix}"
+            ),
+        ));
+    }
+    if !is_copy(&c.elem) {
+        return Err(err(
+            line,
+            format!(
+                "{what} in stage 1: its elements are not plain data, so a view could see one after it is moved out or dropped (RFC-0007 section 11); use `pop`, `remove`, `swap_remove` or `swap`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// RFC-0007 section 11: the place already points into collection storage, so what runs before
+/// it is used must change nothing.
+fn storage_order(line: usize, what: &str) -> Diag {
+    err(
+        line,
+        format!(
+            "this place lies in collection storage, so its {what} must be a simple expression (names, literals, arithmetic, `len()`); bind it with `let` first (RFC-0007 section 11)"
+        ),
+    )
 }
 
 /// A global's initializer: a literal, or for an array `[lit; N]` (nested for more dimensions).
@@ -7029,6 +7190,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
             global_elem: false,
+            in_storage: false,
             entry_allocs: Vec::new(),
             must: HashMap::new(),
             used: HashSet::new(),

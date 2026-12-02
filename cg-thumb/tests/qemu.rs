@@ -1010,11 +1010,11 @@ const PILOT: &[&str] = &[
 const SHARED_SKIP: &[(&str, &str)] = &[
     ("pilot_ema.a", NO_FPU),
     ("x64_atomics.oir", NO_FPU),
+    ("x64_coll_copy_access.onu", "no_heap"),
     ("x64_coll_eval_order.onu", "no_heap"),
     ("x64_coll_fixed.onu", "no_heap"),
     ("x64_coll_map.onu", "rand_seed"),
     ("x64_coll_vec.onu", "no_heap"),
-    ("x64_coll_view_holder.onu", "no_heap"),
     ("x64_coll_view_same_block.onu", "no_heap"),
     ("x64_fcvt.oir", NO_FPU),
     ("x64_fcvt_matrix.onu", NO_FPU),

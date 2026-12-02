@@ -1011,6 +1011,33 @@ fn remove(c: &Coll, swap: bool) -> ir::Func {
     )
 }
 
+/// `swap(i, j)`: exchange elements `i` and `j` in place (both bounds-checked). With no
+/// references into collection storage in stage 1 (RFC-0007 section 11), this is how elements
+/// that are not plain data are reordered.
+fn swap(c: &Coll) -> ir::Func {
+    let t = &c.elem;
+    let mut b = B::new();
+    let len = b.len("%v");
+    b.void(Op::BoundsCheck("%i".into(), len.clone()));
+    b.void(Op::BoundsCheck("%j".into(), len));
+    let p = b.elem(c, "%v", "%i");
+    let q = b.elem(c, "%v", "%j");
+    let tmp = b.slot(t.clone());
+    let differ = b.cmp(CmpOp::Ne, "%i", "%j");
+    let t2 = t.clone();
+    b.if_(differ, move |b| {
+        b.mv(&tmp, &p, &t2);
+        b.mv(&p, &q, &t2);
+        b.mv(&q, &tmp, &t2);
+    });
+    b.finish(
+        c.f("swap"),
+        vec![("%v", ptr_to(c.ty.clone())), ("%i", u32t()), ("%j", u32t())],
+        Ty::Unit,
+        c.no_heap(),
+    )
+}
+
 /// `truncate(n)`: drop elements `n..len` in index order (`clear` is `truncate(0)`).
 fn truncate(c: &Coll) -> ir::Func {
     let t = &c.elem;
@@ -1661,6 +1688,7 @@ fn generate() -> Vec<ir::Func> {
                     insert(c),
                     remove(c, false),
                     remove(c, true),
+                    swap(c),
                     truncate(c),
                 ]);
                 if is_copy(&c.elem) {
@@ -1812,12 +1840,13 @@ pub(super) fn check_r2(f: &ir::Func, ret: &Ty) -> R<()> {
         let named = ty_name(&outer);
         let c = coll(&h).unwrap();
         let fix = match (c.kind, cap) {
+            // A `Vec` cannot be lent as a slice in stage 1 (RFC-0007 section 11).
             (Kind::Vec, "gpu") => format!(
-                "take a `&[{}]` buffer (address space `global`) and pass `v.as_slice()`",
+                "take a `&[{}]` buffer (address space `global`) filled from an array",
                 ty_name(&c.elem)
             ),
             (Kind::Vec, _) => format!(
-                "take `&[{0}]` and pass `v.as_slice()`, or use `FixedVec<{0}, N>`",
+                "use `FixedVec<{0}, N>`, or take `&[{0}]` and pass an array",
                 ty_name(&c.elem)
             ),
             _ => format!(
@@ -1863,6 +1892,7 @@ pub(super) const MUTATING: &[&str] = &[
     "swap_remove",
     "clear",
     "truncate",
+    "swap",
     "reserve",
     "try_reserve",
     "as_mut_slice",
@@ -1876,6 +1906,9 @@ impl Fx<'_> {
             return coll_of(&t);
         }
         match &e.kind {
+            // An element that is itself a collection (`vv[i]` of a `Vec<Vec<T>>`): reached as a
+            // place for one method call or index, never borrowed (RFC-0007 section 11).
+            ExprKind::Index(..) => coll_of(&self.place_ty(e)?),
             ExprKind::Var(n) if self.lookup(n).is_none() => {
                 coll_of(&self.globals.get(n).filter(|g| !g.atomic)?.ty)
             }
@@ -1905,7 +1938,8 @@ impl Fx<'_> {
                 builtin_enum_ty("Result", vec![Ty::Unit, c.elem.clone()])
             }
             (Kind::Vec | Kind::FixedVec | Kind::Ring, "pop")
-            | (Kind::Vec | Kind::FixedVec, "get") => opt(&c.elem),
+            | (Kind::Vec | Kind::FixedVec, "get")
+            | (Kind::Map | Kind::FixedMap, "entry_at") => opt(&c.elem),
             (Kind::Vec | Kind::FixedVec, "remove" | "swap_remove") => c.elem.clone(),
             _ => Ty::Unit,
         })
@@ -2068,8 +2102,11 @@ impl Fx<'_> {
         self.arg_slot(k, t)
     }
 
-    /// The element view of the collection at `p`: first element, element type, length.
+    /// The element view of the fixed collection at `p`: first element, element type, length.
+    /// Only inline storage is ever viewed (RFC-0007 section 11: no views into a `Vec` or `Map`
+    /// buffer in stage 1; `no_storage_view` rejects them before this runs).
     pub(super) fn coll_view(&mut self, p: &str, c: &Coll, line: usize) -> (String, Ty, String) {
+        debug_assert!(!c.heap(), "stage 1 never views growable storage");
         let (sp, sc) = if c.is_map() {
             (self.emit(Op::FieldAddr(p.into(), 0), line), c.store())
         } else {
@@ -2077,32 +2114,9 @@ impl Fx<'_> {
         };
         let lp = self.emit(Op::FieldAddr(sp.clone(), 1), line);
         let len = self.emit(Op::Load(lp), line);
-        let first = if sc.kind == Kind::Vec {
-            // An empty `Vec` has no buffer yet: the view then points at a dummy slot (len 0).
-            let cell = self.slot(ptr_to(sc.elem.clone()), line);
-            let dummy = self.slot(sc.elem.clone(), line);
-            let cp = self.emit(Op::FieldAddr(sp.clone(), 2), line);
-            let cap = self.emit(Op::Load(cp), line);
-            let z = self.konst(u32t(), 0, line);
-            let none = self.emit(Op::Cmp(CmpOp::Eq, cap, z), line);
-            let (a, b2, j) = (self.new_label(), self.new_label(), self.new_label());
-            self.finish(
-                Term::CondBr(none, (a.clone(), vec![]), (b2.clone(), vec![])),
-                line,
-                a,
-            );
-            self.emit_void(Op::Store(cell.clone(), dummy), line);
-            self.finish(Term::Br(j.clone(), vec![]), line, b2);
-            let bp = self.emit(Op::FieldAddr(sp, 0), line);
-            let buf = self.emit(Op::Load(bp), line);
-            self.emit_void(Op::Store(cell.clone(), buf), line);
-            self.finish(Term::Br(j.clone(), vec![]), line, j);
-            self.emit(Op::Load(cell), line)
-        } else {
-            let a = self.emit(Op::FieldAddr(sp, 0), line);
-            let z = self.konst(u32t(), 0, line);
-            self.emit(Op::ElemAddr(a, z), line)
-        };
+        let a = self.emit(Op::FieldAddr(sp, 0), line);
+        let z = self.konst(u32t(), 0, line);
+        let first = self.emit(Op::ElemAddr(a, z), line);
         (first, sc.elem, len)
     }
 
@@ -2111,7 +2125,7 @@ impl Fx<'_> {
         &mut self,
         p: &str,
         c: &Coll,
-        idx: &Expr,
+        i: &str,
         line: usize,
     ) -> R<(String, Ty)> {
         if c.kind == Kind::FixedString {
@@ -2123,17 +2137,19 @@ impl Fx<'_> {
         if !matches!(c.kind, Kind::Vec | Kind::FixedVec) {
             return Err(err(line, format!("cannot index {}; use `get(&k)`", c.name)));
         }
-        let (i, _) = self.typed(idx, &u32t())?;
         let lp = self.emit(Op::FieldAddr(p.into(), 1), line);
         let len = self.emit(Op::Load(lp), line);
-        self.emit_void(Op::BoundsCheck(i.clone(), len), line);
+        self.emit_void(Op::BoundsCheck(i.into(), len), line);
         let bp = self.emit(Op::FieldAddr(p.into(), 0), line);
         let base = if c.kind == Kind::Vec {
             self.emit(Op::Load(bp), line)
         } else {
             bp
         };
-        Ok((self.emit(Op::ElemAddr(base, i), line), c.elem.clone()))
+        Ok((
+            self.emit(Op::ElemAddr(base, i.into()), line),
+            c.elem.clone(),
+        ))
     }
 
     /// A method call on a collection.
@@ -2147,6 +2163,7 @@ impl Fx<'_> {
         let dest = self.res_dest.take();
         let c = self.coll_of_expr(recv).expect("checked by the caller");
         if matches!(m, "as_slice" | "as_mut_slice" | "as_str") {
+            super::no_storage_view(&c, m, line)?;
             return Err(err(
                 line,
                 format!("bind the view (`let s = v.{m}();`), pass it, or iterate it"),
@@ -2177,7 +2194,15 @@ impl Fx<'_> {
                 }
             }
         } else {
+            self.in_storage = false;
             let (p, _, m) = self.place(recv)?;
+            // RFC-0007 section 11: a receiver inside collection storage (`vv[i].push(x)`) is
+            // used after the arguments run, so they must not be able to change that storage.
+            if std::mem::take(&mut self.in_storage)
+                && let Some(a) = args.iter().find(|a| !self.pure(a))
+            {
+                return Err(super::storage_order(a.line, "method's arguments"));
+            }
             (p, m)
         };
         if c.kind == Kind::Ring {
@@ -2295,7 +2320,7 @@ impl Fx<'_> {
                     return Err(err(
                         line,
                         format!(
-                            "`get` copies the element, and {} is not plain data; use `&v[i]`",
+                            "`get` copies the element, and {} is not plain data; move it out with `remove`, `pop` or `swap_remove` (stage 1 has no references into collection storage, RFC-0007 section 11)",
                             ty_name(&c.elem)
                         ),
                     ));
@@ -2303,6 +2328,29 @@ impl Fx<'_> {
                 let i = u(self, &args[0])?;
                 let o = out(self);
                 call(self, "get", vec![p, i, o]);
+            }
+            (Kind::Vec | Kind::FixedVec, "swap") => {
+                arity(2)?;
+                let i = u(self, &args[0])?;
+                let j = u(self, &args[1])?;
+                call(self, "swap", vec![p, i, j]);
+            }
+            (Kind::Map | Kind::FixedMap, "entry_at") => {
+                arity(1)?;
+                if !is_copy(&c.elem) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`entry_at` copies the entry, and {} is not plain data; use `remove(&k)` (stage 1 has no references into collection storage, RFC-0007 section 11)",
+                            ty_name(&c.elem)
+                        ),
+                    ));
+                }
+                // Entry `i` of the dense store, in iteration (insertion) order; `None` past the end.
+                let i = u(self, &args[0])?;
+                let o = out(self);
+                let sc = c.store();
+                self.emit_void(Op::Call(sc.f("get"), vec![sp.clone(), i, o]), line);
             }
             (Kind::Vec | Kind::FixedVec, "insert") => {
                 arity(2)?;
@@ -2361,7 +2409,7 @@ impl Fx<'_> {
                     return Err(err(
                         line,
                         format!(
-                            "`get` copies the value, and {} is not plain data; iterate `&m` to borrow it",
+                            "`get` copies the value, and {} is not plain data; move it out with `remove(&k)` (stage 1 has no references into collection storage, RFC-0007 section 11)",
                             ty_name(&c.val)
                         ),
                     ));
@@ -2379,15 +2427,15 @@ impl Fx<'_> {
             _ => {
                 let ms = match c.kind {
                     Kind::Vec => {
-                        "len, capacity, push, try_push, pop, get, insert, remove, swap_remove, truncate, clear, reserve, try_reserve, as_slice, as_mut_slice"
+                        "len, capacity, push, try_push, pop, get, insert, remove, swap_remove, swap, truncate, clear, reserve, try_reserve"
                     }
                     Kind::FixedVec => {
-                        "len, capacity, push, pop, get, insert, remove, swap_remove, truncate, clear, as_slice, as_mut_slice"
+                        "len, capacity, push, pop, get, insert, remove, swap_remove, swap, truncate, clear, as_slice, as_mut_slice"
                     }
                     Kind::Map => {
-                        "len, capacity, insert, try_insert, get, contains_key, remove, reserve, try_reserve"
+                        "len, capacity, insert, try_insert, get, entry_at, contains_key, remove, reserve, try_reserve"
                     }
-                    Kind::FixedMap => "len, capacity, insert, get, contains_key, remove",
+                    Kind::FixedMap => "len, capacity, insert, get, entry_at, contains_key, remove",
                     Kind::Ring => "len, push, pop",
                     Kind::FixedString => "byte_len, capacity, push_str, clear, as_str",
                 };

@@ -3,13 +3,18 @@ extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 extern fn output(v: u32);
 
-// RFC-0007: a resource holding a view of a Vec (`as_slice`, through a call), used only while the
-// Vec does not change, then rebuilt after the Vec grows (and its buffer moves).
+// RFC-0007: a resource holding a view of a FixedVec of plain data (`as_slice`, through a call),
+// used only while the FixedVec does not change, then rebuilt after it grows. The storage is
+// inline, so it never moves. (Stage 1, section 11: a `Vec` cannot be viewed at all.)
 resource struct Scan { data: &[u32], at: u32 }
 resource struct Pair { a: &[u32], b: &[u32] }
 
 fn id(x: &[u32]) -> &[u32] { return x; }
-fn grow(v: &mut Vec<u32>, n: u32) -> u32 { for i in 0..n { v.push(i * 7 + 1); } return n; }
+fn grow(v: &mut FixedVec<u32, 64>, n: u32) -> u32 {
+    var k = 0u32;
+    for i in 0..n { match v.push(i * 7 + 1) { Ok(_) => { k += 1; } Err(_) => { } } }
+    return k;
+}
 
 fn next(s: &mut Scan) -> Option<u32> {
     if s.at >= s.data.len() { return None; }
@@ -20,8 +25,8 @@ fn next(s: &mut Scan) -> Option<u32> {
 
 #[entry]
 fn main() {
-    var v: Vec<u32> = Vec::new();
-    v.push(42);
+    var v: FixedVec<u32, 64> = FixedVec::new();
+    let _ = v.push(42);
     var s = Scan { data: v.as_slice(), at: 0 };
     var first = 0u32;
     if let Some(x) = next(&mut s) { first = x; }

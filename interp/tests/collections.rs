@@ -51,7 +51,7 @@ fn vec_basics() {
              for i in 0u32..10 { v.push(i * i); }
              let n = v.len();
              v[2] = 100;
-             var s = 0u32; for x in &v { s += x; }
+             var s = 0u32; for i in 0..v.len() { s += v[i]; }
              return n * 10000 + s;"
         )),
         10 * 10000 + (0..10).map(|i| i * i).sum::<u64>() - 4 + 100
@@ -73,14 +73,14 @@ fn vec_methods() {
          match v.get(4) { Some(_) => { got = 0; } None => { } }
          var last = 0u32;
          if let Some(x) = v.pop() { last = x; }     // 9 6 3
-         for x in &mut v { *x += 1; }               // 10 7 4
-         let t = total(v.as_slice());
+         for i in 0..v.len() { v[i] += 1; }         // 10 7 4
+         let t = total(&v);
          let n = v.len();
          v.clear();
          return c0 * 100000000 + r * 10000000 + w * 1000000 + got * 100000 + last * 10000 + t * 10 + n + v.len();",
     );
     let src = format!(
-        "fn total(xs: &[u32]) -> u32 {{ var s = 0u32; for x in xs {{ s += x; }} return s; }}\n{src}"
+        "fn total(xs: &Vec<u32>) -> u32 {{ var s = 0u32; for i in 0..xs.len() {{ s += xs[i]; }} return s; }}\n{src}"
     );
     // `with_capacity(2)` rounds up to the minimum of 4.
     assert_eq!(
@@ -103,10 +103,16 @@ fn vec_index_and_removal_bounds_trap() {
         ))
         .contains("out of bounds")
     );
-    // An empty Vec has no buffer, and its view is still fine.
+    assert!(
+        trap(&main_u32(
+            "var v: Vec<u32> = Vec::new(); v.push(1); v.swap(0, 1); return 0;"
+        ))
+        .contains("out of bounds")
+    );
+    // An empty Vec has no buffer: reading it by position finds nothing.
     assert_eq!(
         ret(
-            "fn n(xs: &[u8]) -> u32 { return xs.len(); }\n#[entry] fn main() -> u32 { let v: Vec<u8> = Vec::new(); var k = 0u32; for _ in &v { k += 1; } return n(v.as_slice()) + k; }"
+            "#[entry] fn main() -> u32 { let v: Vec<u8> = Vec::new(); var k = 0u32; for i in 0..v.len() { k += v[i] as u32; } match v.get(0) { Some(_) => { return 9; } None => { } } return k; }"
         ),
         0
     );
@@ -189,7 +195,7 @@ fn out_of_memory_traps_or_is_reported_by_try() {
              var errs = 0u32;
              for i in 0u32..40 {{ {push} }}
              var sum = 0u32;
-             for x in &v {{ sum += x; }}
+             for j in 0..v.len() {{ sum += v[j]; }}
              return errs * 100000 + v.len() * 1000 + sum;"
         ))
     };
@@ -371,6 +377,7 @@ fn a_movable_element_cannot_be_copied_out_by_index() {
         "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); var c = v[0]; v.clear(); return n * 100 + c.id;",
         "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); let c = v[0]; return c.id;",
         "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); return first(v.as_slice());",
+        "var f: FixedVec<Conn, 2> = FixedVec::new(); let _ = f.push(Conn { id: 7 }); return first(f.as_slice());",
         "var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); consume(v[0]); return 0;",
         "var w: Vec<Vec<u32>> = Vec::new(); w.push(Vec::new()); let inner = w[0]; return 0;",
         "var f: FixedVec<Conn, 2> = FixedVec::new(); let _ = f.push(Conn { id: 7 }); let c = f[0]; return c.id;",
@@ -382,22 +389,25 @@ fn consume(c: Conn) {{ }}
         );
         let d = err(&src);
         assert!(
-            d.msg.contains("out of an index") || d.msg.contains("by its name or field"),
+            d.msg.contains("out of an index")
+                || d.msg.contains("by its name or field")
+                || d.msg.contains("stage 1"),
             "{body}: {}",
             d.to_json()
         );
     }
-    // Borrowing the element, and copying plain-data elements, still work.
+    // Copying plain-data elements, reading fields in place, and moving elements out still work.
     let src = format!(
         "{CONN}fn id(c: &Conn) -> u32 {{ return c.id; }}
 struct P {{ x: u32 }}
-#[entry] fn main() -> u32 {{ var v: Vec<Conn> = Vec::new(); v.push(Conn {{ id: 7 }});
+#[entry] fn main() -> u32 {{ var v: Vec<Conn> = Vec::new(); v.push(Conn {{ id: 7 }}); v.push(Conn {{ id: 8 }});
     var ps: Vec<P> = Vec::new(); ps.push(P {{ x: 3 }}); var p = ps[0];
-    let c = &v[0]; let k = c.id;
-    var s = 0u32; for e in &v {{ s += id(e); }}
+    let k = v[0].id;
+    v.swap(0, 1);
+    let c = v.remove(0); let s = id(&c);
     return k * 100 + s * 10 + p.x; }}"
     );
-    assert_eq!(ret(&src), 773);
+    assert_eq!(ret(&src), 783);
 }
 
 #[test]
@@ -414,7 +424,10 @@ fn map_basics_and_insertion_order() {
              match m.remove(&0u32) {{ Some(_) => {{ r = 0; }} None => {{ }} }}
              if m.contains_key(&74u32) && !m.contains_key(&0u32) {{ r += 7; }}
              var order = 0u32; var k = 0u32;
-             for e in &m {{ if k < 3 {{ order = order * 1000 + e.key; }} k += 1; }}
+             for i in 0..m.len() {{
+                 match m.entry_at(i) {{ Some(e) => {{ if k < 3 {{ order = order * 1000 + e.key; }} k += 1; }} None => {{ }} }}
+             }}
+             match m.entry_at(m.len()) {{ Some(_) => {{ r = 0; }} None => {{ }} }}
              return r * 0 + order * 0 + r + m.len() * 0 + order + k * 0;"
         ))
     };
@@ -665,16 +678,20 @@ fn r2_heap_types_cannot_be_named_under_no_heap_or_gpu() {
             d.to_json()
         );
     }
-    // The boundary type: a slice from `as_slice()` is accepted.
+    // The boundary type: a slice of a fixed collection or an array is accepted (stage 1 lends no
+    // `Vec` as a slice, RFC-0007 section 11).
     let ok = "#[cap(no_heap)] fn count(xs: &[u32]) -> u32 { var n = 0u32; for x in xs { if x > 1 { n += 1; } } return n; }
-#[entry] fn main() -> u32 { var v: Vec<u32> = Vec::new(); v.push(1); v.push(2); v.push(3); return count(v.as_slice()); }";
+#[entry] fn main() -> u32 { var v: Vec<u32> = Vec::new(); v.push(1); v.push(2); v.push(3);
+    var f: FixedVec<u32, 8> = FixedVec::new(); for i in 0..v.len() { let _ = f.push(v[i]); }
+    return count(f.as_slice()); }";
     assert_eq!(ret(ok), 2);
 }
 
 #[test]
 fn borrow_rule_a_no_push_while_iterating_or_borrowed() {
+    // Rule A on the fixed collections, the ones that can still be viewed in stage 1.
     let d = err(&main_u32(
-        "var v: Vec<u32> = Vec::new(); v.push(1); for x in &v { v.push(x); } return 0;",
+        "var v: FixedVec<u32, 4> = FixedVec::new(); let _ = v.push(1); for x in &v { let _ = v.push(x); } return 0;",
     ));
     assert!(
         d.msg.contains("borrowed") && d.msg.contains("`v`"),
@@ -682,20 +699,20 @@ fn borrow_rule_a_no_push_while_iterating_or_borrowed() {
         d.msg
     );
     let d = err(&main_u32(
-        "var m: Map<u32, u32> = Map::new(); for e in &m { let _ = m.insert(e.key, 1); } return 0;",
+        "var m: FixedMap<u32, u32, 4> = FixedMap::new(); for e in &m { let _ = m.insert(e.key, 1); } return 0;",
     ));
     assert!(d.msg.contains("borrowed"), "{}", d.msg);
     let d = err(&main_u32(
-        "var v: Vec<u32> = Vec::new(); v.push(1); let s = v.as_slice(); v.push(2); return s[0];",
+        "var v: FixedVec<u32, 4> = FixedVec::new(); let _ = v.push(1); let s = v.as_slice(); let _ = v.push(2); return s[0];",
     ));
     assert!(d.msg.contains("changed while"), "{}", d.msg);
     let d = err(&main_u32(
-        "var v: Vec<u32> = Vec::new(); for x in &mut v { let n = v.len(); *x = n; } return 0;",
+        "var v: FixedVec<u32, 4> = FixedVec::new(); for x in &mut v { let n = v.len(); *x = n; } return 0;",
     ));
     assert!(d.msg.contains("borrowed with `&mut`"), "{}", d.msg);
     // A map's entries are not lent mutably (the keys index the table).
     let d = err(&main_u32(
-        "var m: Map<u32, u32> = Map::new(); for e in &mut m { } return 0;",
+        "var m: FixedMap<u32, u32, 4> = FixedMap::new(); for e in &mut m { } return 0;",
     ));
     assert!(d.msg.contains("mutably"), "{}", d.msg);
     // Mutating through an immutable binding.
@@ -883,14 +900,10 @@ fn assignment_evaluates_the_right_side_before_the_place() {
 #[test]
 fn a_nested_mut_borrow_conflicts_with_a_live_view() {
     for (body, what) in [
-        (
-            "return rs(v.as_slice(), g(&mut v));",
-            "changed by a later one",
-        ),
-        (
-            "return rs(v.as_slice(), 1 + g(&mut v));",
-            "changed by a later one",
-        ),
+        // Stage 1 (RFC-0007 section 11): a `Vec` is never lent as a view at all.
+        ("return rs(v.as_slice(), g(&mut v));", "stage 1"),
+        ("return rs(v.as_slice(), 1 + g(&mut v));", "stage 1"),
+        ("return rs(&v[0..1], 1 + g(&mut v));", "stage 1"),
         ("v.push(g(&mut v)); return 0;", "receiver"),
         (
             "var w: Vec<u32> = Vec::new(); w.push(0); return w[g(&mut w)];",
@@ -904,15 +917,23 @@ fn a_nested_mut_borrow_conflicts_with_a_live_view() {
         let d = err(&src);
         assert!(d.msg.contains(what), "{body}: {}", d.to_json());
     }
-    // Growing first and viewing after is fine.
+    // The same rule for the views that stage 1 keeps (a fixed collection's inline storage).
+    let d = err(&format!(
+        "{GROW}fn gf(f: &mut FixedVec<u32, 4>) -> u32 {{ f.clear(); return 0; }}
+#[entry] fn main() -> u32 {{ var f: FixedVec<u32, 4> = FixedVec::new(); let _ = f.push(1); return rs(f.as_slice(), gf(&mut f)); }}"
+    ));
+    assert!(d.msg.contains("changed by a later one"), "{}", d.to_json());
+    // A copy taken before the growth is fine.
     let src = format!(
-        "{GROW}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); let k = g(&mut v); return rs(v.as_slice(), k) + v.len(); }}"
+        "{GROW}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); v.push(5); return v[0] + g(&mut v) + v.len(); }}"
     );
-    assert_eq!(ret(&src), 207);
+    assert_eq!(ret(&src), 5 + 7 + 101);
 }
 
-const SCAN: &str = "fn g(v: &mut Vec<u32>) -> u32 { for i in 0u32..1000 { v.push(i); } return 0; }
-fn consume(v: Vec<u32>) { }
+// The views stage 1 keeps are of fixed collections of plain data (RFC-0007 section 11); the
+// borrow check on them is what these tests exercise.
+const SCAN: &str = "fn g(v: &mut FixedVec<u32, 1024>) -> u32 { for i in 0u32..1000 { let _ = v.push(i); } return 0; }
+fn consume(v: FixedVec<u32, 1024>) { }
 fn id(x: &[u32]) -> &[u32] { return x; }
 fn idm(x: &mut [u32]) -> &mut [u32] { return x; }
 resource struct Scan { data: &[u32], at: u32 }
@@ -945,7 +966,7 @@ fn a_view_stored_in_a_literal_borrows_its_source() {
             "`v` is changed while `s` borrows it",
         ),
         (
-            "let s = Scan { data: v.as_slice(), at: 0 }; v.clear(); v.push(7); return s.data[0];",
+            "let s = Scan { data: v.as_slice(), at: 0 }; v.clear(); let _ = v.push(7); return s.data[0];",
             "`v` is changed while `s` borrows it",
         ),
         // The other view-producing forms.
@@ -983,7 +1004,7 @@ fn a_view_stored_in_a_literal_borrows_its_source() {
         ),
     ] {
         let src = format!(
-            "{SCAN}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); v.push(42); {body} }}"
+            "{SCAN}#[entry] fn main() -> u32 {{ var v: FixedVec<u32, 1024> = FixedVec::new(); let _ = v.push(42); {body} }}"
         );
         let d = err(&src);
         assert!(d.msg.contains(what), "{body}: {}", d.to_json());
@@ -1004,14 +1025,14 @@ fn a_view_stored_in_a_literal_borrows_its_source() {
         ),
     ] {
         let src = format!(
-            "{SCAN}#[entry] fn main() -> u32 {{ var v: Vec<u32> = Vec::new(); v.push(42); {body} }}"
+            "{SCAN}#[entry] fn main() -> u32 {{ var v: FixedVec<u32, 1024> = FixedVec::new(); let _ = v.push(42); {body} }}"
         );
         assert_eq!(ret(&src), want, "{body}");
     }
 }
 
 const SAME: &str = "fn eat(t: FixedString<8>) { }
-fn g(v: &mut Vec<u32>) { for i in 0u32..1000 { v.push(i); } }
+fn g(v: &mut FixedVec<u32, 1024>) { for i in 0u32..1000 { let _ = v.push(i); } }
 resource struct Scan { data: &[u32], at: u32 }
 ";
 
@@ -1023,19 +1044,21 @@ resource struct Scan { data: &[u32], at: u32 }
 fn names_of_the_same_block_are_typed_for_the_borrow_check() {
     let vv = "var vv: Vec<FixedString<8>> = Vec::new(); var t: FixedString<8> = FixedString::new(); let _ = t.push_str(\"ab\"); vv.push(t); let e = &vv[0];";
     let grow_vv = "for i in 0u32..1000 { vv.push(FixedString::new()); }";
-    let v = "var v: Vec<u32> = Vec::new(); v.push(42);";
+    let v = "var v: FixedVec<u32, 1024> = FixedVec::new(); let _ = v.push(42);";
     let t = "var t: FixedString<8> = FixedString::new(); let _ = t.push_str(\"ab\");";
     for (body, what) in [
-        // c08, c12: a view of an element's text, through a reference bound just before.
+        // c08, c12: a view of an element's text, through a reference bound just before. Stage 1
+        // has no reference into a `Vec` buffer, so `&vv[0]` itself is rejected.
+        // (The borrow check, which runs first, may report the growth instead.)
         (
             format!("{vv} let b = e.as_str().as_bytes(); {grow_vv} return b[0] as u32;"),
-            "`vv` is changed while `b` borrows it",
+            "stage 1|`vv` is changed while `b` borrows it",
         ),
         (
             format!(
                 "{vv} let b = e.as_str().get(0..1); {grow_vv} match b {{ Some(s) => {{ return s.as_bytes()[0] as u32; }} None => {{ return 0; }} }}"
             ),
-            "`vv` is changed while `b` borrows it",
+            "stage 1|`vv` is changed while `b` borrows it",
         ),
         // c15, c16: a view field read from a moved holder, and through a reference to one.
         (
@@ -1070,11 +1093,15 @@ fn names_of_the_same_block_are_typed_for_the_borrow_check() {
     ] {
         let src = format!("{SAME}#[entry] fn main() -> u32 {{ {body} }}");
         let d = err(&src);
-        assert!(d.msg.contains(what), "{body}: {}", d.to_json());
+        assert!(
+            what.split('|').any(|w| d.msg.contains(w)),
+            "{body}: {}",
+            d.to_json()
+        );
     }
     // c13: `?` on a view holder bound in the same block.
     let d = err(&format!(
-        "{SAME}fn f() -> Result<u32, Utf8Error> {{ var v: Vec<u8> = Vec::new(); v.push(97u8); let r = text::from_utf8(v.as_slice()); let s = r?; for i in 0u32..1000 {{ v.push(98u8); }} return Ok(s.as_bytes()[0] as u32); }}
+        "{SAME}fn f() -> Result<u32, Utf8Error> {{ var v: FixedVec<u8, 1024> = FixedVec::new(); let _ = v.push(97u8); let r = text::from_utf8(v.as_slice()); let s = r?; for i in 0u32..1000 {{ let _ = v.push(98u8); }} return Ok(s.as_bytes()[0] as u32); }}
 #[entry] fn main() -> u32 {{ match f() {{ Ok(x) => {{ return x; }} Err(_) => {{ return 9; }} }} }}"
     ));
     assert!(
@@ -1108,12 +1135,10 @@ fn names_of_the_same_block_are_typed_for_the_borrow_check() {
 #[test]
 fn every_view_binding_is_checked_against_every_invalidation() {
     const PRE: &str = "fn id(x: &[u32]) -> &[u32] { return x; }
-fn eatv(v: Vec<u32>) { }
-fn growv(v: &mut Vec<u32>) { for i in 0u32..1000 { v.push(i); } }
+fn eatv(v: FixedVec<u32, 1024>) { }
+fn growv(v: &mut FixedVec<u32, 1024>) { for i in 0u32..1000 { let _ = v.push(i); } }
 fn eatt(t: FixedString<8>) { }
 fn growt(t: &mut FixedString<8>) { t.clear(); let _ = t.push_str(\"zz\"); }
-fn eatvv(v: Vec<FixedString<8>>) { }
-fn growvv(v: &mut Vec<FixedString<8>>) { for i in 0u32..100 { v.push(FixedString::new()); } }
 resource struct HS { d: &[u32] }
 resource struct HB { d: &[u8] }
 resource struct HT { d: &str }
@@ -1126,7 +1151,7 @@ resource struct HT { d: &str }
     }
     let owners = [
         Owner {
-            setup: "var v: Vec<u32> = Vec::new(); v.push(42);",
+            setup: "var v: FixedVec<u32, 1024> = FixedVec::new(); let _ = v.push(42);",
             views: &[
                 ("v.as_slice()", "X[0]", "HS", 42),
                 ("&v[0..1]", "X[0]", "HS", 42),
@@ -1134,7 +1159,7 @@ resource struct HT { d: &str }
                 ("unsafe { v.as_slice() }", "X[0]", "HS", 42),
             ],
             acts: &[
-                "for i in 0u32..1000 { v.push(i); }",
+                "for i in 0u32..1000 { let _ = v.push(i); }",
                 "v.clear();",
                 "eatv(v);",
                 "growv(&mut v);",
@@ -1151,19 +1176,6 @@ resource struct HT { d: &str }
                 "t.clear();",
                 "eatt(t);",
                 "growt(&mut t);",
-            ],
-        },
-        Owner {
-            setup: "var vv: Vec<FixedString<8>> = Vec::new(); var t0: FixedString<8> = FixedString::new(); let _ = t0.push_str(\"ab\"); vv.push(t0); let e = &vv[0];",
-            views: &[
-                ("e.as_str().as_bytes()", "X[0] as u32", "HB", 97),
-                ("e.as_str()", "X.byte_len()", "HT", 2),
-            ],
-            acts: &[
-                "for i in 0u32..100 { vv.push(FixedString::new()); }",
-                "vv.clear();",
-                "eatvv(vv);",
-                "growvv(&mut vv);",
             ],
         },
     ];
@@ -1226,11 +1238,283 @@ resource struct HT { d: &str }
             }
         }
     }
+    // Stage 1 (RFC-0007 section 11): the same view forms of growable storage (a `Vec`, an
+    // element of one) are rejected bound every way, with no invalidating action at all.
+    let growable: [(&str, &[(&str, &str)]); 2] = [
+        (
+            "var v: Vec<u32> = Vec::new(); v.push(42);",
+            &[
+                ("v.as_slice()", "HS"),
+                ("&v[0..1]", "HS"),
+                ("id(v.as_slice())", "HS"),
+                ("unsafe { v.as_slice() }", "HS"),
+            ],
+        ),
+        (
+            "var vv: Vec<FixedString<8>> = Vec::new(); vv.push(FixedString::new());",
+            &[
+                ("vv[0].as_str().as_bytes()", "HB"),
+                ("vv[0].as_str()", "HT"),
+            ],
+        ),
+    ];
+    for (setup, views) in growable {
+        for (view, holder) in views {
+            for (bind, _) in binds {
+                let b = bind.replace('V', view).replace('H', holder);
+                let src = format!("{PRE}#[entry] fn main() -> u32 {{ {setup} {b} return 0; }}");
+                let d = err(&src);
+                n += 1;
+                // `unsafe { … }` is not a form a view field takes at all.
+                if !d.msg.contains("stage 1") && !d.msg.contains("a view field takes a borrow") {
+                    failures.push(format!("not a stage 1 rejection: {src}: {}", d.to_json()));
+                }
+            }
+        }
+    }
     assert!(
         failures.is_empty(),
         "{} of {n}:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    assert!(n > 1000, "{n}");
+    assert!(n > 500, "{n}");
+}
+
+/// The use-after-free programs found in review round 4 of PR #71 (h1–h13: a view of a `Vec` is
+/// formed, then an index, a range bound or an argument in the same expression grows the `Vec`;
+/// g1: a reference into a global `FixedVec` of resources while a callee pops and drops the
+/// element; ctl: the direct index form). Stage 1 (RFC-0007 section 11) has no views into
+/// growable storage, so each one is now a compile error.
+#[test]
+fn pr71_round4_reproducers_are_compile_errors() {
+    const H: &str = "extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+fn h(v: &mut Vec<u32>) -> u32 { for i in 0u32..100 { v.push(i); } return 0; }
+fn hb(v: &mut Vec<u8>) -> u32 { for i in 0u32..100 { v.push(97u8); } return 1; }
+fn f(a: &[u32]) -> u32 { return a[0]; }
+";
+    const V: &str = "var v: Vec<u32> = Vec::new(); v.push(42);";
+    let cases: [(&str, String, &str); 15] = [
+        (
+            "ctl",
+            format!("{H}#[entry] fn main() {{ {V} output(v[h(&mut v)]); }}"),
+            "the index changes `v`",
+        ),
+        (
+            "g1",
+            "extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(1000 + c.id); }
+global var G: FixedVec<Conn, 2> = FixedVec::new();
+fn ch() { critical { let c = G.pop(); match c { Some(x) => {} None => {} } } }
+#[entry] fn main() { critical { let _ = G.push(Conn { id: 7 }); let r = &G[0]; ch(); output(r.id); } }"
+                .to_string(),
+            "cannot borrow into",
+        ),
+        (
+            "h1",
+            format!("{H}#[entry] fn main() {{ {V} let x = &v[0..h(&mut v) + 1]; output(x[0]); }}"),
+            "stage 1",
+        ),
+        (
+            "h2",
+            format!("{H}#[entry] fn main() {{ {V} output(f(&v[0..h(&mut v) + 1])); }}"),
+            "stage 1",
+        ),
+        (
+            "h3",
+            format!("{H}#[entry] fn main() {{ {V} for x in &v[0..h(&mut v) + 1] {{ output(x); }} }}"),
+            "stage 1",
+        ),
+        (
+            "h4",
+            format!("{H}#[entry] fn main() {{ {V} output(v.as_slice()[h(&mut v)]); }}"),
+            "stage 1",
+        ),
+        (
+            "h5",
+            format!("{H}#[entry] fn main() {{ {V} let x = v.as_slice()[h(&mut v)]; output(x); }}"),
+            "stage 1",
+        ),
+        (
+            "h6",
+            format!(
+                "{H}#[entry] fn main() {{ {V} if v.as_slice()[h(&mut v)] == 0 {{ output(1); }} else {{ output(2); }} }}"
+            ),
+            "stage 1",
+        ),
+        (
+            "h7",
+            format!(
+                "{H}#[entry] fn main() {{ {V} var w: Vec<u32> = Vec::new(); w.push(v.as_slice()[h(&mut v)]); output(w[0]); }}"
+            ),
+            "stage 1",
+        ),
+        (
+            "h8",
+            format!("{H}#[entry] fn main() {{ {V} v.as_mut_slice()[h(&mut v)] = 5; output(v[0]); }}"),
+            "stage 1",
+        ),
+        (
+            "h9",
+            format!("{H}#[entry] fn main() {{ {V} v.as_mut_slice()[h(&mut v)] += 5; output(v[0]); }}"),
+            "stage 1",
+        ),
+        (
+            "h10",
+            format!(
+                "{H}#[entry] fn main() {{ {V} let m = &mut v.as_mut_slice()[0..h(&mut v) + 1]; m[0] = 7; output(v[0]); }}"
+            ),
+            "stage 1",
+        ),
+        (
+            "h11",
+            format!(
+                "{H}#[entry] fn main() {{ {V} for x in &mut v[0..h(&mut v) + 1] {{ *x = 7; }} output(v[0]); }}"
+            ),
+            "stage 1",
+        ),
+        (
+            "h12",
+            format!(
+                "{H}#[entry] fn main() {{ {V} let s = Scan {{ data: &v[0..h(&mut v) + 1], at: 0 }}; output(s.data[0]); }}"
+            ),
+            "stage 1",
+        ),
+        (
+            "h13",
+            format!(
+                "{H}#[entry] fn main() {{ var b: Vec<u8> = Vec::new(); b.push(98u8); match text::from_utf8(&b[0..hb(&mut b)]) {{ Ok(s) => {{ output(s.as_bytes()[0] as u32); }} Err(_) => {{ output(9); }} }} }}"
+            ),
+            "stage 1",
+        ),
+    ];
+    for (name, src, want) in cases {
+        let d = err(&src);
+        assert_eq!(d.kind, "type", "{name}: {}", d.to_json());
+        assert!(d.msg.contains(want), "{name}: {}", d.to_json());
+    }
+}
+
+/// RFC-0007 section 11 (stage 1): no reference or view may point into a `Vec`/`Map` buffer, or
+/// into a collection whose elements are not plain data, however it is formed; a place inside
+/// such storage is used at once, after everything else in the expression has run, or only next
+/// to simple expressions that cannot change it.
+#[test]
+fn no_reference_or_view_into_collection_storage() {
+    const PRE: &str = "struct P { x: u32 }
+struct W { a: [u32; 4] }
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { }
+
+fn wr(x: &mut u32) { *x = 1; }
+fn rp(p: &P) -> u32 { return p.x; }
+fn n(xs: &[u32]) -> u32 { return xs.len(); }
+fn k(x: u32) -> u32 { return x; }
+fn grow(v: &mut FixedVec<Vec<u32>, 2>) -> u32 { let _ = v.pop(); return 0; }
+";
+    const SETUP: &str = "var v: Vec<u32> = Vec::new(); v.push(1);
+var ps: Vec<P> = Vec::new(); ps.push(P { x: 2 });
+var ws: Vec<W> = Vec::new(); ws.push(W { a: [3u32; 4] });
+var vv: Vec<Vec<u32>> = Vec::new(); vv.push(Vec::new());
+var m: Map<u32, u32> = Map::new(); let _ = m.insert(1, 2);
+var fc: FixedVec<Conn, 2> = FixedVec::new(); let _ = fc.push(Conn { id: 4 });
+var fvv: FixedVec<Vec<u32>, 2> = FixedVec::new(); let _ = fvv.push(Vec::new());
+var fs: Vec<FixedString<8>> = Vec::new(); fs.push(FixedString::new());";
+    for (body, want) in [
+        ("let r = &v[0]; return *r;", "cannot borrow into"),
+        ("let r = &mut v[0]; *r = 3; return 0;", "cannot borrow into"),
+        ("wr(&mut v[0]); return 0;", "cannot borrow into"),
+        ("return rp(&ps[0]);", "by its name or field"),
+        ("let r = &ps[0].x; return *r;", "cannot borrow into"),
+        ("return n(&ws[0].a);", "cannot borrow into"),
+        ("let r = &vv[0]; return r.len();", "cannot borrow into"),
+        ("let r = &fc[0]; return r.id;", "cannot borrow into"),
+        ("let r = &fvv[0]; return r.len();", "cannot borrow into"),
+        ("return n(v.as_slice());", "stage 1"),
+        ("return n(&v);", "stage 1"),
+        ("for x in &v { } return 0;", "stage 1"),
+        ("for x in &mut v { } return 0;", "stage 1"),
+        ("for e in &m { } return 0;", "stage 1"),
+        ("for c in &fc { } return 0;", "not plain data"),
+        (
+            "let s = fs[0].as_str(); return s.byte_len();",
+            "cannot borrow into",
+        ),
+        ("let x = vv[0][k(0)]; return x;", "simple expression"),
+        ("let x = ws[0].a[k(0)]; return x;", "simple expression"),
+        ("vv[0].push(k(1)); return 0;", "simple expression"),
+        ("return fvv[0][grow(&mut fvv)];", "the index changes `fvv`"),
+        ("return fvv[0][k(0)];", "simple expression"),
+        (
+            "let x = vv[0][vv.len()]; vv[0].push(x); return 0;",
+            "out of bounds",
+        ),
+    ] {
+        let src = format!("{PRE}#[entry] fn main() -> u32 {{ {SETUP} {body} }}");
+        let msg = match compile_with(&src, Candidate::A) {
+            Ok(m) => match check(&m) {
+                Ok(_) => run(&src).map(|_| String::new()).unwrap_or_else(|d| d.msg),
+                Err(e) => e[0].msg.clone(),
+            },
+            Err(d) => d.msg,
+        };
+        assert!(msg.contains(want), "{body}: {msg}");
+    }
+    // A function returning a reference into a `Vec` is rejected where it is declared.
+    let d = err(&format!(
+        "{PRE}fn first(v: &Vec<u32>) -> &u32 {{ return &v[0]; }}\n#[entry] fn main() -> u32 {{ return 0; }}"
+    ));
+    assert!(d.msg.contains("cannot borrow into"), "{}", d.to_json());
+}
+
+/// What stage 1 offers instead: copies out (`v[i]`, `get`, `entry_at`, a plain-data struct
+/// element bound or pushed), places written at once (`v[i] = …`, `vs[i].f += …`), element
+/// methods with simple arguments (`vv[i].push(x)`), `swap`, and index expressions that may run
+/// anything when the collection is reached by a plain path (they run before its buffer is read).
+#[test]
+fn collections_are_used_by_copy_and_by_place() {
+    let src = "struct P { x: u32, y: u32 }
+struct W { a: [u32; 4] }
+fn g(v: &mut Vec<u32>) -> u32 { for i in 0u32..100 { v.push(i); } return 1; }
+fn k(x: u32) -> u32 { return x; }
+#[entry] fn main() -> u32 {
+    var v: Vec<u32> = Vec::new(); v.push(5); v.push(6);
+    let a = v[k(1)];
+    v[0] += g(&mut v);
+    var ps: Vec<P> = Vec::new(); ps.push(P { x: 1, y: 2 });
+    let p = ps[0];
+    ps.push(ps[0]);
+    ps[1].y += p.x + 10;
+    var ws: Vec<W> = Vec::new(); ws.push(W { a: [0u32; 4] });
+    let i = 2u32;
+    ws[0].a[i] = 7;
+    ws[0].a[i + 1] += ws[0].a[i];
+    var vv: Vec<Vec<u32>> = Vec::new(); vv.push(Vec::new()); vv.push(Vec::new());
+    let x = 9u32;
+    vv[1].push(x); vv[1].push(x + 1);
+    vv.swap(0, 1);
+    var m: Map<u32, P> = Map::new_unseeded();
+    let _ = m.insert(3, P { x: 4, y: 5 });
+    var e = 0u32;
+    for j in 0..m.len() { match m.entry_at(j) { Some(en) => { e = en.key * 10 + en.value.y; } None => { } } }
+    return a * 100000000 + v[0] * 1000000 + ps[1].y * 10000 + ws[0].a[3] * 1000 + vv[0][1] * 10 + vv[1].len() + e * 0 + (e - 35);
+}";
+    // a = 6; v[0] = 5 + 1; ps[1].y = 2 + 11 = 13; ws[0].a[3] = 7; vv[0] = [9, 10]; vv[1] empty;
+    // e = 35.
+    assert_eq!(
+        ret(src),
+        6 * 100000000 + 6 * 1000000 + 13 * 10000 + 7 * 1000 + 10 * 10
+    );
+    // An index that moves the collection is rejected (and would run first, so the place would
+    // see the move).
+    let d = err("resource struct S { v: Vec<u32> }
+fn take(s: S) -> u32 { return 0; }
+#[entry] fn main() -> u32 { var s = S { v: Vec::new() }; s.v.push(1); return s.v[take(s)]; }");
+    assert!(
+        d.msg.contains("moved") || d.msg.contains("the index changes `s`"),
+        "{}",
+        d.to_json()
+    );
 }
