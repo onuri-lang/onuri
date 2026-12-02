@@ -119,8 +119,9 @@ Caveats for reading results of these tasks:
   demonstrated**: results must not claim that the languages separate on the strength of these
   tasks alone, and a ceiling (every language near 100%) is a likely outcome to plan for.
 
-All 10 are public. Hidden tasks live in the private harness repository, whose README requires an
-ADR for changes; adding stage-1 hidden tasks is left to that decision.
+All 10 are public. ADR-0008 adds 5 hidden stage-1 tasks, kept in the private harness repository
+like the stage-0 hidden ones, and says how they are kept hidden and scored: criterion 4 is
+evaluated on all 15 tasks together, and the public and hidden sets are also reported apart.
 
 ## Protocol (per task, per candidate A, B, C, plus Rust as reference)
 
