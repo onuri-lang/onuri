@@ -51,7 +51,7 @@ Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fc
 | 3a. RFCs (1)–(5) decided, no unresolved veto | Met | ADR-0006 accepts RFC-0004 (data types) as implemented; domain review waived by ADR-0006. ADR-0005 decides RFC-0005 (errors), 0006 (text), 0007 (collections), 0008 (modules). No veto |
 | 3a'. RFCs implemented | Met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`), modules #75 (`modules.rs`), collections #71 (`collections.rs`). Collections are without views into growable storage, as ADR-0006 decided for stage 1 (the borrow check over IR/typed HIR moves to stage 2) |
 | 3b. Compiler litmus: Onuri lexer = Rust lexer on every `.onu`, interpreter and x86-64 | Met | `interp/tests/litmus_lexer.rs`: `lexer_on_the_interpreter_matches_rust`, `lexer_on_x86_64_matches_rust` (203 files, plus lexical-error cases). Float literals are compared as their digit strings. #74 |
-| **4. Benchmark** | **Met** | `bench/results/2026-12-02/`: 10 public stage-1 tasks of 150+ lines (#69) and 5 hidden ones (ADR-0008) × 4 languages × 3 runs. First try: Onuri 45/45, Python 45/45, TS 45/45, Rust 44/45, so Onuri is not more than 20 points below the worst baseline. Ceiling again: no separation shown (ADR-0008) |
+| **4. Benchmark** | **Met** | `bench/results/2026-12-02/`: 10 public stage-1 tasks of 150+ lines (#69) and 5 hidden ones (ADR-0008) × 4 languages × 3 runs, run at e6c3e83; the 30 public Onuri attempts regrade 30/30 at 1d573ce. First try: Onuri 45/45, Python 45/45, TS 45/45, Rust 44/45, so Onuri is not more than 20 points below the worst baseline. Ceiling again: no separation shown (ADR-0008) |
 
 ## Stage 0 (graduated 2026-12-01)
 

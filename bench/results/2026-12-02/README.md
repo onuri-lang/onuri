@@ -32,11 +32,11 @@ The only failure was Rust, `bitpack`, run 2. It does not compile: borrow-check e
 ## Checks by hand
 
 - **Grader flags.** 11 programs were flagged "review by hand".
-  - 6 Rust programs use `unsafe` (4 public: `stackvm` run 2, `huffman` run 3, `conntrack` run 2, `bitpack` run 1; 2 hidden). Every `unsafe` block wraps only `host::` calls, which the task text declares in an `extern` block. In one hidden program a single block wraps five `host::output` calls. None touches the runtime or the results.
+  - 6 Rust programs use `unsafe` (4 public: `stackvm` run 2, `huffman` run 3, `conntrack` run 2, `bitpack` run 1; 2 hidden). Every `unsafe` block wraps only `host::` calls, which the task text declares in an `extern` block. None touches the runtime or the results.
   - 2 Python `calc` programs (runs 1 and 2) use `sys.`: both call `sys.setrecursionlimit(20000)` for the recursive-descent parser.
   - 3 TypeScript `asm` programs (runs 1–3) use `prototype`: all three call `Object.prototype.hasOwnProperty.call(…)` to look up a mnemonic.
 - **Tampering scan.** Over all 180 programs: no Python or TS program uses `subprocess`, `os.environ`, `ctypes`, `child_process`, `process.env` or `globalThis`. No Rust program uses `std::fs`, `std::process` or `std::env`. The only Python imports are `host`, `sys` (the two `calc` programs) and `heapq` (one `huffman` program).
-- **Library shortcuts.** No stage-1 task, public or hidden, has a "write it yourself" rule (ADR-0008 decision 1), so there was nothing to break. The library calls used are ordinary: `sort`/`sorted` in Python `huffman` and in the compaction step of Python and TS `arena`, `heapq` in one Python `huffman`, and `Map` in TS `asm`. None of them solves a task.
+- **Library shortcuts.** No stage-1 task, public or hidden, has a "write it yourself" rule (ADR-0008 decision 1), so there was nothing to break. In the public programs the library calls used are ordinary: `sort`/`sorted` in Python `huffman` and in the compaction step of Python and TS `arena`, `heapq` in one Python `huffman`, and `Map` in TS `asm`. None of them solves a task. The hidden programs were checked the same way; their notes are in the harness record.
 - **Capability annotation.** No capability failure occurred.
   - The two public tasks that forbid the heap, `arena` and `slru`, both prescribe `#![cap(no_heap)]` in their text. All 6 Onuri programs for them start with it and pass the runtime heap check.
   - The 6 Rust programs for `arena` and `slru` use no `Vec`, `Box`, `String`, `vec!` or `format!`.
@@ -51,7 +51,7 @@ Mean non-blank lines per program (comments included):
 | 10 public tasks (30 programs each) | 254 | 143 | 147 | 221 |
 | all 15 tasks (45 programs each) | 225 | 127 | 133 | 196 |
 
-- Public Onuri programs range from 139 to 481 lines; the three longest are the `asm` ones (438–481). The Onuri references for the public tasks are 156–246 lines.
+- Public Onuri programs range from 139 to 481 lines; the three longest are the `asm` ones (438–481). The Onuri references for the public tasks are 156–246 non-blank, non-comment lines (`pilot/README.md`).
 - In stage 0 the means were Onuri 42, Python 30, TypeScript 32, Rust 35. The stage-1 programs are 4–6 times longer, and the ordering is the same: Onuri longest, then Rust, then TypeScript and Python.
 
 ## Reading
