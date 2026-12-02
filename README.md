@@ -39,10 +39,10 @@ Criteria are in `docs/adr/0010-stage-2-plan.md` (decision 3). Android and Web ea
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| **1. Android** (`cg-a64`, `.so`, JNI) | Not met | 1a in progress: IR -> AArch64 lowering with AAPCS64 calls (`cg-a64/src/lower.rs`); all 134 programs of the shared oracle corpus match the interpreter on `a64-sim`, none skipped (`cg-a64/tests/oracle.rs`); not yet confirmed on the arm64 CI runner (job `a64-native`, ADR-0010 decision 7, to be added by a human). 1b–1e not started |
-| **2. Web** (`cg-wasm`, JS shim) | Not met | 2a: core-domain review done (no conflicts; conditions recorded in `domains/web/VALUES.md`). VALUES W1–W10; L1 and L2 on the interpreter's `host.web` (`interp/tests/web_l1.rs`, `web_l2.rs`, `web_host.rs`). Lowering waits for the Web gate (ADR-0010 decision 2): gate item 1 (A64 encoder, #91) is on `main`; item 2 (AAPCS64 calls, at least 30 passing oracle programs that make calls) is shown on `a64-sim` (106 of the 134 make calls) and still needs the arm64 CI runner or `qemu-aarch64` to confirm |
-| **3. Core** (boundary types RFC, Thumb-2 encoder in Onuri, borrow check) | Not met | Not started |
-| **4. Benchmark** (redesigned run) | Not met | Not started |
+| **1. Android** (`cg-a64`, `.so`, JNI) | Not met | 1a: all 134 programs of the shared oracle corpus match the interpreter on `a64-sim`, none skipped (`cg-a64/tests/oracle.rs`, #97); pending confirmation on arm64 or `qemu-aarch64` in CI (job `a64-native`, ADR-0010 decision 7, to be added by a human). `ET_DYN` writer on `main` (#95). 1b–1e not met |
+| **2. Web** (`cg-wasm`, JS shim) | Not met | 2a: met. `domains/web/VALUES.md` (W1–W10, core-domain review: no conflicts); L1 and L2 on the interpreter's `host.web` (`interp/tests/web_l1.rs`, `web_l2.rs`, `web_host.rs`). Module writer and shim skeleton on `main` (#98). 2b–2e wait for the Web gate (ADR-0010 decision 2): item 1 (A64 encoder, #91) is on `main`; item 2 (AAPCS64 calls, at least 30 passing oracle programs that make calls) is shown on `a64-sim` (106 of 134, #97) and still needs the arm64 CI runner or `qemu-aarch64` |
+| **3. Core** (boundary types RFC, Thumb-2 encoder in Onuri, borrow check) | Not met | 3a: RFC-0011 (#87) stopped at the soundness stop line, waiting on Lumina. 3b: partly: the encoder and assembler are in Onuri (`selfhost/thumb2`, #88) and match the Rust encoder on every oracle image natively; the ELF writer is not moved yet, and the full interpreter run needs the `selfhost-thumb2` CI job. 3c: RFC-0013 (#94) stopped at the fix-attempts stop line, waiting on Lumina |
+| **4. Benchmark** (redesigned run) | Not met | Sandbox and visible-only grader on `main` (#93); no run yet |
 
 ## Stage 1 (graduated 2026-12-02)
 
