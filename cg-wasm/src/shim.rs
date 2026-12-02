@@ -626,10 +626,15 @@ const ELEMENT: &str = "function $el(r,w){if(r!==null&&!(typeof r==\"object\"&&\
 r.namespaceURI===\"http://www.w3.org/1999/xhtml\"&&$T[r.localName]===1))\
 $tr(\"js_denied_element\",w);return r}";
 
-/// Names an export may not take because JS treats them as protocol hooks:
-/// `then` would make the shim module a thenable (`await import()` would call
-/// it), and the others are looked up implicitly by conversions, JSON or the
-/// prototype chain. The well-known symbols' names are included too.
+/// Names an export may not take because JS looks them up **by string** on
+/// an object: `then`/`catch`/`finally` (promise duck-typing; `then` would
+/// make the shim module a thenable, so `await import()` would call it),
+/// `toString`/`valueOf`/`toLocaleString`/`toJSON` (conversions, JSON), and
+/// the `Object.prototype` names. Well-known symbol hooks (`iterator`,
+/// `toPrimitive`, `match`, …) are looked up by `Symbol`, never by string, and
+/// `length`/`name` are ordinary properties of a module namespace (null
+/// prototype), so exports with those names are allowed (ADR-0007
+/// principle 3: do not reject safe code).
 const PROTOCOL: &[&str] = &[
     "then",
     "catch",
@@ -648,25 +653,6 @@ const PROTOCOL: &[&str] = &[
     "__defineSetter__",
     "__lookupGetter__",
     "__lookupSetter__",
-    "asyncIterator",
-    "hasInstance",
-    "isConcatSpreadable",
-    "iterator",
-    "match",
-    "matchAll",
-    "replace",
-    "search",
-    "species",
-    "split",
-    "toPrimitive",
-    "toStringTag",
-    "unscopables",
-    "dispose",
-    "asyncDispose",
-    "length",
-    "name",
-    "caller",
-    "callee",
 ];
 
 /// `document` calls whose handle results are checked by `$el`.

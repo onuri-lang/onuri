@@ -310,12 +310,10 @@ fn routes_to_code_are_rejected_at_generation() {
         "toJSON",
         "toLocaleString",
         "hasOwnProperty",
-        "iterator",
-        "asyncIterator",
-        "toPrimitive",
-        "toStringTag",
-        "hasInstance",
-        "species",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "__defineGetter__",
+        "__lookupSetter__",
     ] {
         let spec = ShimSpec {
             exports: vec![export(n, &[], None)],
@@ -777,6 +775,85 @@ realLog("DONE");
             assert!(out.trim_end().ends_with("DONE"), "{out}");
             println!("shim bytes for this module: {}", s.js.len());
             println!("cg-wasm node shim: PASS");
+        }
+    }
+}
+
+/// Names of well-known symbol hooks and ordinary namespace properties are
+/// safe export names: JS looks the hooks up by `Symbol`, not by string.
+#[test]
+fn symbol_hook_names_are_ordinary_exports() {
+    let names = [
+        "match",
+        "matchAll",
+        "replace",
+        "search",
+        "split",
+        "iterator",
+        "asyncIterator",
+        "toPrimitive",
+        "toStringTag",
+        "hasInstance",
+        "species",
+        "isConcatSpreadable",
+        "unscopables",
+        "dispose",
+        "asyncDispose",
+        "length",
+        "name",
+        "caller",
+        "callee",
+    ];
+    let spec = ShimSpec {
+        exports: names
+            .iter()
+            .map(|n| export(n, &[("x", I32)], Some(I32)))
+            .collect(),
+        ..ShimSpec::default()
+    };
+    let s = shim::generate(&spec).unwrap();
+    check_inventory(&s);
+    let mut m = Module::new();
+    for (k, n) in names.iter().enumerate() {
+        let f = m
+            .define(spec.exports[k].wasm_type(), |f| {
+                f.ops([LocalGet(0), I32Const(k as i32), Num(I32Add)])
+            })
+            .unwrap();
+        m.export(n, ExportKind::Func(f)).unwrap();
+    }
+    let dir = common::work_dir("shim_names");
+    std::fs::write(dir.join("m.wasm"), m.encode().unwrap()).unwrap();
+    std::fs::write(dir.join("shim.mjs"), &s.js).unwrap();
+    let list: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    let js = format!(
+        r#"import {{readFileSync}} from "node:fs";
+import assert from "node:assert/strict";
+import load, * as s from "./shim.mjs";
+await load(readFileSync(new URL("m.wasm", import.meta.url)));
+const names = [{}];
+names.forEach((n, k) => assert.equal(s[n](100), 100 + k, n));
+// the namespace stays an ordinary, non-thenable module namespace
+assert.equal(typeof s.then, "undefined");
+// (a namespace has a null prototype, so String(s) throws with or without
+// these exports; its @@toStringTag is untouched)
+assert.equal(Object.prototype.toString.call(s), "[object Module]");
+assert.equal(s.length(1), 1 + names.indexOf("length"));
+// a dynamic import of it resolves to the namespace itself
+const again = await import("./shim.mjs");
+assert.equal(again, s);
+// string coercion and spreading do not call the exports
+assert.equal(`${{Object.keys(s).length}}`, String(names.length + 1));
+console.log("DONE");
+"#,
+        list.join(",")
+    );
+    std::fs::write(dir.join("t.mjs"), js).unwrap();
+    match common::run(&dir, "t.mjs") {
+        None => common::skip("cg-wasm node shim_names"),
+        Some(out) => {
+            assert!(out.trim_end().ends_with("DONE"), "{out}");
+            println!("cg-wasm node shim_names: PASS");
         }
     }
 }
