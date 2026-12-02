@@ -1,22 +1,29 @@
-//! ADR-0010 criterion 3b: the Thumb-2 encoder and assembler written in Onuri
-//! (`selfhost/thumb2`) must give the code the Rust `Asm::finish` gives, on
-//! the interpreter and as a native x86-64 executable (`cg-x64`).
+//! ADR-0010 criterion 3b: the Thumb-2 encoder, assembler and ELF writer
+//! written in Onuri (`selfhost/thumb2`) must give the image file the Rust
+//! back end gives, on the interpreter and as a native x86-64 executable
+//! (`cg-x64`).
 //!
-//! Inputs (`Case`) come from three places:
-//! - every image of the oracle suite (`common/oracle.rs`, `programs()`): the
-//!   stream lowering hands its assembler, from `lower_traced`;
+//! Inputs (`Case`) come from these places:
+//! - every image of the oracle suite (`common/oracle.rs`, `programs()`), the
+//!   embedded litmus images (L1 from IR and from Onuri, L2) and a package
+//!   with an exported function: the streams lowering hands its assembler and
+//!   its ELF writer, from `lower_traced`. The Onuri output is the whole ELF
+//!   file and must equal `Image::elf` byte for byte;
+//! - image cases built here: vector tables, bases, symbol tables and every
+//!   error the ELF writer reports;
 //! - assembler cases built here: relaxation, literal pools, data and every
-//!   error `finish` reports;
+//!   error `finish` reports (code and label offsets, as `Asm::finish`);
 //! - a sweep of single instructions over registers, immediates and offsets,
 //!   run in the encoder's list mode against `try_encode`, errors included.
 //!
-//! The Onuri output (see `selfhost/thumb2/asm.onu`) is compared word for
-//! word with the Rust result. A mismatch or a failed run fails the test;
+//! The Onuri output (see `selfhost/thumb2/main.onu`) is compared word for
+//! word with the Rust result; an image mismatch names the first differing
+//! byte offset of the file. A mismatch or a failed run fails the test;
 //! nothing is skipped.
 //!
 //! A plain `cargo test` runs every case natively, and on the interpreter the
-//! assembler cases, the sweep and every 16th oracle program (all its
-//! images). The full interpreter run (every image) is the CI job's:
+//! built cases, the litmus images, the sweep and every 16th oracle program
+//! (all its images). The full interpreter run (every image) is the CI job's:
 //!
 //! ```text
 //! ONURI_SELFHOST_FULL=1 cargo test --release -p cg-thumb --test selfhost -- --nocapture
@@ -29,18 +36,25 @@ mod common;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use cg_thumb::lower::{AsmTrace, IRQS, Image, lower_traced};
-use cg_thumb::{Addr, Asm, Code, Cond, DpOp, Error, Inst, MemOp, Operand, Reg, ShiftOp};
+use cg_thumb::elf::{self, FLASH_BASE, INITIAL_SP, MAX_IRQS, Vectors};
+use cg_thumb::lower::{AsmTrace, IRQS, Image, Options, lower_traced};
+use cg_thumb::{Addr, Asm, Code, Cond, DpOp, Error, Inst, Label, MemOp, Operand, Reg, ShiftOp};
 use cg_thumb::{inst_to_words, try_encode};
-use common::oracle::{input, module, opts_for, program_of, programs};
-use onuri_interp::front::Candidate;
+use common::oracle::{Src, input, module, opts, opts_for, program_of, programs};
 use onuri_interp::front::modules::compile_dir;
+use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::TaskHost;
 use onuri_interp::interp::{Machine, Outcome, STACK_BYTES};
 use onuri_interp::ir::Module;
 
 /// Printed by the full interpreter run when every case matched; the CI job greps for it.
 const PASS_LINE: &str = "selfhost thumb2: full interpreter run matches the Rust encoder";
+
+/// The embedded litmus programs (ADR-0009 L1 and L2), whose images the Onuri pipeline also
+/// builds.
+const L1_IR: &str = include_str!("../../litmus/embedded/l1-blink.oir");
+const L1_ONU: &str = include_str!("../../litmus/embedded/l1-blink.onu");
+const L2: &str = include_str!("../../litmus/embedded/l2-ring.a.onu");
 
 /// The interpreter's default sample: every this-many-th oracle program.
 const SAMPLE_EVERY: usize = 16;
@@ -50,10 +64,14 @@ pub struct Case {
     pub name: String,
     pub input: Vec<u32>,
     pub want: Vec<u32>,
+    /// Image mode: after `0 <byte count>`, each output word is one byte of the file.
+    pub image: bool,
 }
 
 /// First word of the list mode: encode each instruction on its own.
 const LIST_MODE: u32 = 0xFFFF_FFFF;
+/// First word of the image mode: assemble and write the ELF file.
+const IMAGE_MODE: u32 = 0xFFFF_FFFE;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -74,7 +92,7 @@ fn error_words(e: Error) -> [u32; 2] {
         Error::BadRegList(l) => [4, l as u32],
         Error::UnboundLabel(l) => [5, l.0 as u32],
         Error::LabelRebound(l) => [6, l.0 as u32],
-        Error::BadVector(v) => panic!("the assembler never reports BadVector({v})"),
+        Error::BadVector(v) => [7, v],
     }
 }
 
@@ -100,12 +118,29 @@ fn asm_case(name: &str, a: Asm) -> Case {
         name: name.into(),
         input,
         want: finish_words(a.finish()),
+        image: false,
     }
 }
 
-/// The case of one oracle image. The code must also be what the image holds:
-/// its loadable segment (file offset 84) is the vector table, then exactly
-/// this code.
+/// The image-mode output for an ELF file or the first error.
+fn file_words(r: Result<Vec<u8>, Error>) -> Vec<u32> {
+    match r {
+        Ok(f) => [0, f.len() as u32]
+            .into_iter()
+            .chain(f.iter().map(|&b| u32::from(b)))
+            .collect(),
+        Err(e) => [&[1][..], &error_words(e)].concat(),
+    }
+}
+
+/// The image-mode input: the ELF writer's words, then the assembler's.
+fn image_input(elf_words: &[u32], asm_words: &[u32]) -> Vec<u32> {
+    [&[IMAGE_MODE][..], elf_words, asm_words].concat()
+}
+
+/// The case of one lowered image: the Onuri pipeline must give `img.elf`. The trace must also
+/// be what the image holds: its loadable segment (file offset 84) is the vector table, then
+/// exactly this code.
 pub fn image_case(name: &str, img: &Image, t: AsmTrace) -> Case {
     let table = 4 * (16 + IRQS as usize);
     let seg = u32::from_le_bytes(img.elf[52 + 16..52 + 20].try_into().unwrap()) as usize;
@@ -117,8 +152,26 @@ pub fn image_case(name: &str, img: &Image, t: AsmTrace) -> Case {
     );
     Case {
         name: name.into(),
-        input: t.words,
-        want: code_words(&t.code),
+        input: image_input(&t.elf_words, &t.words),
+        want: file_words(Ok(img.elf.clone())),
+        image: true,
+    }
+}
+
+/// An image case on an assembler built here: the Rust result is `write_with_labels` of
+/// `finish`'s code, or the first error of either.
+fn elf_case(name: &str, a: Asm, base: u32, v: &Vectors, syms: &[(&str, Label)]) -> Case {
+    let syms: Vec<(String, Label)> = syms.iter().map(|(n, l)| (n.to_string(), *l)).collect();
+    let input = image_input(&elf::to_words(base, v, &syms), &a.to_words());
+    let want = file_words(
+        a.finish()
+            .and_then(|c| elf::write_with_labels(base, v, &c, &syms)),
+    );
+    Case {
+        name: name.into(),
+        input,
+        want,
+        image: true,
     }
 }
 
@@ -303,6 +356,226 @@ pub fn asm_cases() -> Vec<Case> {
 
     v.push(asm_case("empty", Asm::new()));
     v
+}
+
+// ---------------------------------------------------------------- ELF writer cases
+
+/// reset: cpsid i; b reset   fault: udf #0; ldr r0, =lit   irq: bx lr; and a label never
+/// bound. Gives the assembler and (reset, fault, irq, unbound).
+fn elf_program() -> (Asm, [Label; 4]) {
+    let mut a = Asm::new();
+    let ls = [a.label(), a.label(), a.label(), a.label()];
+    let [reset, fault, irq, _] = ls;
+    a.bind(reset);
+    a.inst(Inst::Cpsid);
+    a.b(Cond::Al, reset);
+    a.bind(fault);
+    a.inst(Inst::Udf(0));
+    a.ldr_lit(Reg::R0, 0x1234_5678);
+    a.bind(irq);
+    a.inst(Inst::Bx { rm: Reg::LR });
+    (a, ls)
+}
+
+fn table(reset: Label, fault: Label, handlers: Vec<(u32, Label)>, irq_count: u32) -> Vectors {
+    Vectors {
+        initial_sp: INITIAL_SP,
+        reset,
+        default: fault,
+        handlers,
+        irq_count,
+    }
+}
+
+/// Image-mode cases the lowered images may not reach: other bases and table sizes, symbol
+/// tables (names of every length mod 4, unbound labels), and every error `elf::flash` reports,
+/// after the assembler's.
+pub fn elf_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    let (_, [reset, fault, irq, unbound]) = elf_program();
+    let p = || elf_program().0;
+    let none: &[(&str, Label)] = &[];
+
+    v.push(elf_case(
+        "elf-irq-handler",
+        p(),
+        FLASH_BASE,
+        &table(reset, fault, vec![(17, irq), (3, irq)], 2),
+        none,
+    ));
+    for irqs in [0, 2, 16, 48, 49, MAX_IRQS] {
+        v.push(elf_case(
+            &format!("elf-irqs-{irqs}"),
+            p(),
+            FLASH_BASE,
+            &table(reset, fault, vec![(15, irq)], irqs),
+            none,
+        ));
+    }
+    v.push(elf_case(
+        "elf-other-base",
+        p(),
+        0x0800_0000,
+        &table(reset, fault, vec![], 2),
+        none,
+    ));
+    v.push(elf_case(
+        "elf-handler-twice",
+        p(),
+        FLASH_BASE,
+        &table(reset, fault, vec![(16, irq), (16, reset)], 2),
+        none,
+    ));
+    v.push(elf_case(
+        "elf-symbols",
+        p(),
+        0x0000_0200,
+        &table(reset, fault, vec![(16, irq)], 32),
+        &[
+            ("", reset),
+            ("a", irq),
+            ("on", fault),
+            ("not_bound", unbound),
+            ("abc", irq),
+            ("tick", reset),
+            ("onuri_mix", fault),
+            ("Java_org_onuri_Main_tick", irq),
+        ],
+    ));
+    v.push(elf_case(
+        "elf-symbols-all-unbound",
+        p(),
+        FLASH_BASE,
+        &table(reset, fault, vec![], 2),
+        &[("gone", unbound), ("far", Label(99))],
+    ));
+    for e in [0, 1, 7, 8, 9, 10, 13, 18, 1000] {
+        v.push(elf_case(
+            &format!("elf-err-vector-{e}"),
+            p(),
+            FLASH_BASE,
+            &table(reset, fault, vec![(16, irq), (e, irq)], 2),
+            none,
+        ));
+    }
+    // Misaligned bases (BadImm), a table that ends past 4 GiB, code that does, and two
+    // bases near the top that fit.
+    for (base, irqs) in [
+        (2, 2),
+        (64, 0),
+        (64, 2),
+        (128, 48),
+        (0xFFFF_FF80, 16),
+        (0xFFFF_FF80, 14),
+        (0xFFFF_FF00, 2),
+        (0xFFFF_FE00, 2),
+    ] {
+        v.push(elf_case(
+            &format!("elf-base-{base:#x}-{irqs}"),
+            p(),
+            base,
+            &table(reset, fault, vec![], irqs),
+            none,
+        ));
+    }
+    v.push(elf_case(
+        "elf-err-too-many-irqs",
+        p(),
+        FLASH_BASE,
+        &table(reset, fault, vec![], MAX_IRQS + 1),
+        none,
+    ));
+    for (name, vt) in [
+        ("reset", table(unbound, fault, vec![], 2)),
+        ("default", table(reset, unbound, vec![], 2)),
+        ("handler", table(reset, fault, vec![(17, unbound)], 2)),
+        (
+            "out-of-range",
+            table(reset, fault, vec![(17, Label(40))], 2),
+        ),
+    ] {
+        v.push(elf_case(
+            &format!("elf-err-unbound-{name}"),
+            p(),
+            FLASH_BASE,
+            &vt,
+            none,
+        ));
+    }
+    // The assembler's error comes first.
+    let mut a = p();
+    a.bind(irq);
+    v.push(elf_case(
+        "elf-err-assembler-first",
+        a,
+        FLASH_BASE,
+        &table(reset, fault, vec![(7, irq)], MAX_IRQS + 1),
+        none,
+    ));
+    // Kind 8 (BAD_INPUT, no Rust error): a symbol name that runs past the end of the input.
+    // The Onuri parser stops at word 1 + 6 + 1 + 2 + 1000 / 4 = 260 of the input.
+    let mut elf_words = elf::to_words(
+        FLASH_BASE,
+        &table(reset, fault, vec![], 2),
+        &[("ab".into(), reset)],
+    );
+    assert_eq!(elf_words[8], 2, "the name length word");
+    elf_words[8] = 1000;
+    let input = image_input(&elf_words, &p().to_words());
+    assert!(input.len() < 260);
+    v.push(Case {
+        name: "elf-err-bad-input-name-overrun".into(),
+        input,
+        want: vec![1, 8, 260],
+        image: true,
+    });
+    // No code: the vectors all point just past the table.
+    let mut a = Asm::new();
+    let at = a.label();
+    a.bind(at);
+    v.push(elf_case(
+        "elf-empty-code",
+        a,
+        FLASH_BASE,
+        &table(at, at, vec![], 2),
+        &[("end", at)],
+    ));
+    v
+}
+
+/// The embedded litmus images (L1 from IR and from Onuri, L2) and the `calc` package, whose
+/// exported function gives its image a symbol table.
+fn litmus_cases() -> Vec<Case> {
+    let l2 = Options {
+        uart_rx: 64,
+        ..opts()
+    };
+    let calc = compile_dir(&root().join("interp/tests/modules/calc"), Candidate::A)
+        .unwrap_or_else(|d| panic!("calc: {}", d.to_json()))
+        .module;
+    let l2_module =
+        compile_with(L2, Candidate::A).unwrap_or_else(|d| panic!("L2: {}", d.to_json()));
+    let mods = [
+        (
+            "litmus-l1-blink.oir",
+            module(&Src::Ir(L1_IR.into())),
+            Options::default(),
+        ),
+        (
+            "litmus-l1-blink.onu",
+            module(&Src::Onu(L1_ONU)),
+            Options::default(),
+        ),
+        ("litmus-l2-ring.a.onu", l2_module, l2),
+        ("package-calc", calc, opts_for(Some(&[2, 1_000_000, 3]))),
+    ];
+    mods.into_iter()
+        .map(|(name, m, o)| {
+            let (img, t) =
+                lower_traced(&m, &o).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+            image_case(name, &img, t)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- instruction sweep
@@ -610,6 +883,7 @@ pub fn sweep_cases(n: usize) -> Vec<Case> {
                 name: format!("sweep#{k}"),
                 input,
                 want,
+                image: false,
             }
         })
         .collect()
@@ -617,12 +891,22 @@ pub fn sweep_cases(n: usize) -> Vec<Case> {
 
 // ---------------------------------------------------------------- running
 
-/// The first differing word, for the failure message.
-fn first_diff(want: &[u32], got: &[u32]) -> String {
+/// The first differing word, for the failure message; in two image files, its byte offset.
+fn first_diff(want: &[u32], got: &[u32], image: bool) -> String {
     let i = (0..want.len().max(got.len()))
         .find(|&i| want.get(i) != got.get(i))
         .unwrap_or(0);
     let at = |v: &[u32]| v.get(i).map_or("<end>".into(), |x| format!("{x:#x}"));
+    if image && i >= 2 && want[0] == 0 && got.first() == Some(&0) {
+        return format!(
+            "file byte offset {:#x}: rust {} onuri {} (rust file {} bytes, onuri file {} bytes)",
+            i - 2,
+            at(want),
+            at(got),
+            want.len() - 2,
+            got.len().saturating_sub(2)
+        );
+    }
     let ctx = |v: &[u32]| {
         format!(
             "{:x?}",
@@ -639,11 +923,13 @@ fn first_diff(want: &[u32], got: &[u32]) -> String {
 }
 
 /// Asserts that every result matches; reports all mismatches at once.
-pub fn check(results: &[(String, Vec<u32>, Vec<u32>)], how: &str) {
-    let fails: Vec<String> = results
+pub fn check(cases: &[Case], results: &[(String, Vec<u32>, Vec<u32>)], how: &str) {
+    assert_eq!(cases.len(), results.len(), "{how}: one result per case");
+    let fails: Vec<String> = cases
         .iter()
-        .filter(|(_, want, got)| want != got)
-        .map(|(name, want, got)| format!("{name}: {}", first_diff(want, got)))
+        .zip(results)
+        .filter(|(_, (_, want, got))| want != got)
+        .map(|(c, (name, want, got))| format!("{name}: {}", first_diff(want, got, c.image)))
         .collect();
     assert!(
         fails.is_empty(),
@@ -786,17 +1072,22 @@ fn image_cases(sample: bool) -> (Vec<Case>, [usize; 3]) {
 /// The assembler cases and the sweep. A native run takes its input on the command line: keep
 /// each sweep part small.
 fn other_cases() -> Vec<Case> {
-    let mut v = asm_cases();
+    let mut v = litmus_cases();
+    v.extend(elf_cases());
+    v.extend(asm_cases());
     v.extend(sweep_cases(1000));
     v
 }
 
-fn report(how: &str, counts: [usize; 3], results: &[(String, Vec<u32>, Vec<u32>)]) {
-    check(results, how);
+fn report(how: &str, counts: [usize; 3], cases: &[Case], results: &[(String, Vec<u32>, Vec<u32>)]) {
+    check(cases, results, how);
     let [progs, images, insts] = counts;
     eprintln!(
-        "selfhost thumb2 ({how}): {images} images of {progs} oracle programs ({insts} \
-         instructions), {} assembler cases and {} swept instructions match the Rust encoder",
+        "selfhost thumb2 ({how}): the image files of {images} images of {progs} oracle programs \
+         ({insts} instructions), {} litmus and package images and {} built images, {} assembler \
+         cases and {} swept instructions match the Rust back end",
+        litmus_cases().len(),
+        elf_cases().len(),
         asm_cases().len(),
         sweep().len()
     );
@@ -808,7 +1099,7 @@ fn encoder_on_x86_64_matches_rust() {
     let (mut cases, counts) = image_cases(false);
     cases.extend(other_cases());
     let results = run_x86_64(&encoder(), &cases);
-    report("x86-64", counts, &results);
+    report("x86-64", counts, &cases, &results);
 }
 
 /// Every 16th program by default; every image with `ONURI_SELFHOST_FULL=1` (the CI job).
@@ -823,7 +1114,7 @@ fn encoder_on_the_interpreter_matches_rust() {
     } else {
         "interpreter, sample"
     };
-    report(how, counts, &results);
+    report(how, counts, &cases, &results);
     if full {
         let all = programs().len();
         assert_eq!(counts[1], all, "the full run assembles every image");
@@ -831,13 +1122,13 @@ fn encoder_on_the_interpreter_matches_rust() {
     }
 }
 
-/// The cases beyond the oracle images reach every error the Rust encoder and assembler report
-/// (the images themselves all assemble), and the sweep has both widths of every form that has
-/// two.
+/// The cases beyond the oracle images reach every error the Rust encoder, assembler and ELF
+/// writer report (the images themselves all build), and the sweep has both widths of every
+/// form that has two.
 #[test]
 fn cases_cover_every_error() {
     let mut kinds = HashSet::new();
-    for c in asm_cases() {
+    for c in asm_cases().into_iter().chain(elf_cases()) {
         if c.want[0] == 1 {
             kinds.insert(c.want[1]);
         }
@@ -854,7 +1145,21 @@ fn cases_cover_every_error() {
             }
         }
     }
-    assert_eq!(kinds, (1..=6).collect(), "error kinds reached");
+    // 1 to 7 as `cg_thumb::Error`, 8 the Onuri side's bad input.
+    assert_eq!(kinds, (1..=8).collect(), "error kinds reached");
+    // The built images fail where their names say, and the two top bases fit.
+    for c in elf_cases() {
+        let fails = c.name.starts_with("elf-err-")
+            || (c.name.starts_with("elf-base-")
+                && !c.name.starts_with("elf-base-0xffffff00")
+                && !c.name.starts_with("elf-base-0xfffffe00"));
+        assert_eq!(c.want[0] == 1, fails, "{}: {:?}", c.name, &c.want[..3]);
+    }
+    // The litmus images: the package's export gives its image a symbol table.
+    let calc = litmus_cases().pop().unwrap();
+    assert_eq!(calc.name, "package-calc");
+    let file: Vec<u8> = calc.want[2..].iter().map(|&b| b as u8).collect();
+    assert_eq!(elf::symbols(&file).len(), 1, "calc exports one function");
     assert!(ok > 10_000, "{ok} valid swept instructions");
     // Dp, Mov, Mvn, Shift, Mul, Cmp, B, Mem, LdrLit, Push and Pop have 16- and 32-bit forms.
     for v in [0, 1, 2, 5, 6, 11, 12, 16, 17, 18, 19] {

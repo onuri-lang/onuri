@@ -1,10 +1,8 @@
 // The label assembler with literal pools: `cg-thumb/src/asm.rs` (`Asm::finish`) in Onuri.
 //
-// Input: the words of `cg_thumb::Asm::to_words` (the format is documented there). Output,
-// through `output(v)`, one word per call:
-//
-//     0 <byte count> <byte>* <label count> <label offset>*     (an unbound label: 0xFFFFFFFF)
-//     1 <error kind> <error value>                              (kinds as in `encode.onu`)
+// Input: the words of `cg_thumb::Asm::to_words` (the format is documented there). `assemble`
+// gives the code and the label offsets (`Code`) or the first error (kinds as in `encode.onu`);
+// `finish` writes either through `output(v)`.
 //
 // Branches to labels start in their 16-bit form and grow to 32 bits only when the target is
 // out of range; literal loads likewise. Forms only ever grow, so the relaxation terminates.
@@ -168,13 +166,7 @@ fn layout(p: &Prog, wide: &Vec<bool>, lay: &mut Layout) {
             Item::Fixup(f) => {
                 match f {
                     Fixup::Bl(_) => { a += 4; }
-                    _ => {
-                        if wide[k] {
-                            a += 4;
-                        } else {
-                            a += 2;
-                        }
-                    }
+                    _ => { a += if wide[k] { 4 } else { 2 }; }
                 }
             }
             Item::Bind(l) => { lay.label[l] = a; }
@@ -220,21 +212,21 @@ fn encode_fixup(lay: &Layout, f: Fixup, at: u32, is_wide: bool) -> Result<Enc, E
     }
 }
 
-fn put_error(e: &EncError) {
+pub fn put_error(e: &EncError) {
     output(1);
     output(e.kind);
     output(e.value);
 }
 
-fn put_halfword(x: u32) {
-    output(x & 0xFF);
-    output(x >> 8);
+fn put_halfword(out: &mut Vec<u8>, x: u32) {
+    out.push((x & 0xFF) as u8);
+    out.push((x >> 8) as u8);
 }
 
-fn put_enc(e: &Enc) {
-    put_halfword(e.hw1);
+fn put_enc(out: &mut Vec<u8>, e: &Enc) {
+    put_halfword(out, e.hw1);
     if e.n == 2 {
-        put_halfword(e.hw2);
+        put_halfword(out, e.hw2);
     }
 }
 
@@ -289,9 +281,20 @@ fn fixups(p: &Prog, wide: &Vec<bool>, lay: &Layout) -> Result<Vec<Enc>, EncError
     return Ok(out);
 }
 
-// Lays out, resolves and encodes the stream; writes the code and the label offsets and gives
-// the code size.
-fn assemble(words: Vec<u32>) -> Result<u32, EncError> {
+// Finished code (`cg_thumb::Code`): the bytes, and the offset of every label (UNBOUND for a
+// label never bound).
+pub struct Code {
+    bytes: Vec<u8>,
+    labels: Vec<u32>,
+}
+
+// The offset of label `l`, if it is bound (`Code::offset`).
+pub fn offset(c: &Code, l: u32) -> Option<u32> {
+    if l < c.labels.len() && c.labels[l] != UNBOUND { Some(c.labels[l]) } else { None }
+}
+
+// Lays out, resolves and encodes the stream (`Asm::finish`).
+pub fn assemble(words: Vec<u32>) -> Result<Code, EncError> {
     let p = parse(words)?;
     let items = p.items.len();
     var wide: Vec<bool> = Vec::with_capacity(items);
@@ -303,59 +306,63 @@ fn assemble(words: Vec<u32>) -> Result<u32, EncError> {
     let fixed = fixups(&p, &wide, &lay)?;
     let pad = encode::encode(Inst::Nop)?;
 
-    output(0);
-    output(lay.end);
-    var written = 0u32;
+    var out: Vec<u8> = Vec::with_capacity(lay.end);
     var next_fixup = 0u32;
     for k in 0..items {
         let item = p.items[k];
         match item {
-            Item::Inst(e) => {
-                put_enc(&e);
-                written += 2 * e.n;
-            }
+            Item::Inst(e) => { put_enc(&mut out, &e); }
             Item::Fixup(_) => {
                 let e = fixed[next_fixup];
                 next_fixup += 1;
-                put_enc(&e);
-                written += 2 * e.n;
+                put_enc(&mut out, &e);
             }
             Item::Bind(_) => {}
             Item::Pool(pool) => {
                 let n = p.pool_len[pool];
                 if n > 0 {
-                    if written % 4 != 0 {
-                        put_enc(&pad);
-                        written += 2 * pad.n;
+                    if out.len() % 4 != 0 {
+                        put_enc(&mut out, &pad);
                     }
                     let at = p.pool_at[pool];
                     for j in 0..n {
                         let v = p.w[at + j];
-                        put_halfword(v & 0xFFFF);
-                        put_halfword(v >> 16);
+                        put_halfword(&mut out, v & 0xFFFF);
+                        put_halfword(&mut out, v >> 16);
                     }
-                    written += 4 * n;
                 }
             }
             Item::Data(n, at) => {
                 for j in 0..n {
-                    output((p.w[at + j / 4] >> (8 * (j % 4))) & 0xFF);
+                    out.push(((p.w[at + j / 4] >> (8 * (j % 4))) & 0xFF) as u8);
                 }
-                written += n;
             }
         }
     }
-    output(p.labels);
+    var labels: Vec<u32> = Vec::with_capacity(p.labels);
     for l in 0..p.labels {
-        output(lay.label[l]);
+        labels.push(lay.label[l]);
     }
-    return Ok(written);
+    Ok(Code { bytes: out, labels: labels })
 }
 
-// Assembles the stream and writes the code, or the first error.
+// Assembles the stream and writes the code and the label offsets, or the first error:
+//
+//     0 <byte count> <byte>* <label count> <label offset>*
+//     1 <error kind> <error value>
 pub fn finish(words: Vec<u32>) {
     match assemble(words) {
-        Ok(_) => {}
+        Ok(c) => {
+            output(0);
+            output(c.bytes.len());
+            for i in 0..c.bytes.len() {
+                output(c.bytes[i] as u32);
+            }
+            output(c.labels.len());
+            for l in 0..c.labels.len() {
+                output(c.labels[l]);
+            }
+        }
         Err(e) => { put_error(&e); }
     }
 }

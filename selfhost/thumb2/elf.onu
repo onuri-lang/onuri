@@ -1,0 +1,297 @@
+// The bare-metal image: `cg-thumb/src/elf.rs` (`write_with_labels`, and through it `flash`,
+// `write` and `write_with_symbols`) in Onuri.
+//
+// Input: the words of `cg_thumb::elf::to_words` (the format is documented there), read by
+// `parse`, and the code `asm::assemble` made. `write` gives the bytes of the ELF file, or the
+// first error `write_with_labels` reports (kinds as in `encode.onu`).
+
+use pkg::asm;
+use pkg::asm::Code;
+use pkg::encode;
+use pkg::encode::EncError;
+
+// Most IRQ vectors ARMv7-M allows (`elf::MAX_IRQS`).
+global MAX_IRQS: u32 = 496;
+// ELF header and program header sizes.
+global EHSIZE: u32 = 52;
+global PHENTSIZE: u32 = 32;
+
+// A vector: exception number and handler label.
+struct Handler { e: u32, label: u32 }
+
+// A symbol: its label and its name, `len` bytes packed 4 per word from `Spec::w[at]`.
+struct Sym { label: u32, len: u32, at: u32 }
+
+// The arguments of `write_with_labels` but the code. `end` is the index of the first word
+// after them in `w`.
+pub struct Spec {
+    w: Vec<u32>,
+    end: u32,
+    base: u32,
+    initial_sp: u32,
+    reset: u32,
+    fallback: u32,
+    irq_count: u32,
+    handlers: Vec<Handler>,
+    syms: Vec<Sym>,
+}
+
+fn error(kind: u32, value: u32) -> EncError {
+    EncError { kind: kind, value: value }
+}
+
+// Reads the words of `elf::to_words` that start at `words[from]`.
+pub fn parse(words: Vec<u32>, from: u32) -> Result<Spec, EncError> {
+    var s = Spec {
+        w: words,
+        end: 0,
+        base: 0,
+        initial_sp: 0,
+        reset: 0,
+        fallback: 0,
+        irq_count: 0,
+        handlers: Vec::new(),
+        syms: Vec::new(),
+    };
+    var k = from;
+    s.base = s.w[k];
+    s.initial_sp = s.w[k + 1];
+    s.reset = s.w[k + 2];
+    s.fallback = s.w[k + 3];
+    s.irq_count = s.w[k + 4];
+    let handlers = s.w[k + 5];
+    k += 6;
+    for _ in 0..handlers {
+        s.handlers.push(Handler { e: s.w[k], label: s.w[k + 1] });
+        k += 2;
+    }
+    let syms = s.w[k];
+    k += 1;
+    for _ in 0..syms {
+        let len = s.w[k + 1];
+        s.syms.push(Sym { label: s.w[k], len: len, at: k + 2 });
+        k += 2 + (len + 3) / 4;
+    }
+    if k > s.w.len() {
+        return Err(error(encode::BAD_INPUT, k));
+    }
+    s.end = k;
+    Ok(s)
+}
+
+// Alignment VTOR needs for a table of `16 + irq_count` entries (`elf::table_align`).
+fn table_align(irq_count: u32) -> u32 {
+    let size = 4 * (16 + if irq_count < MAX_IRQS { irq_count } else { MAX_IRQS });
+    var align = 128u32;
+    while align < size {
+        align *= 2;
+    }
+    align
+}
+
+// Exceptions 7 to 10 and 13 have no vector.
+fn reserved(e: u32) -> bool {
+    (e >= 7 && e <= 10) || e == 13
+}
+
+// The handler address of label `l` (Thumb bit set), or the UNBOUND_LABEL error.
+fn addr(c: &Code, code_at: u32, l: u32) -> Result<u32, EncError> {
+    match asm::offset(c, l) {
+        Some(o) => Ok((code_at + o) | 1),
+        None => Err(error(encode::UNBOUND_LABEL, l)),
+    }
+}
+
+fn put_u16(o: &mut Vec<u8>, x: u32) {
+    o.push((x & 0xFF) as u8);
+    o.push((x >> 8) as u8);
+}
+
+fn put_u32(o: &mut Vec<u8>, x: u32) {
+    put_u16(o, x & 0xFFFF);
+    put_u16(o, x >> 16);
+}
+
+fn put_bytes(o: &mut Vec<u8>, b: &[u8]) {
+    for x in b {
+        o.push(x);
+    }
+}
+
+// Pads `o` with zeros to a multiple of 4 bytes.
+fn pad4(o: &mut Vec<u8>) {
+    while o.len() % 4 != 0 {
+        o.push(0u8);
+    }
+}
+
+// The little-endian word at byte `at`.
+fn get_u32(b: &Vec<u8>, at: u32) -> u32 {
+    var x = 0u32;
+    for j in 0..4u32 {
+        x |= (b[at + j] as u32) << (8 * j);
+    }
+    x
+}
+
+// Overwrites the 2 or 4 bytes at `at` with `x`.
+fn set(o: &mut Vec<u8>, at: u32, n: u32, x: u32) {
+    for j in 0..n {
+        o[at + j] = ((x >> (8 * j)) & 0xFF) as u8;
+    }
+}
+
+// The vector table followed by the code (`elf::flash`).
+fn flash(s: &Spec, c: &Code) -> Result<Vec<u8>, EncError> {
+    if s.irq_count > MAX_IRQS {
+        return Err(error(encode::BAD_VECTOR, 16 +% s.irq_count));
+    }
+    if s.base % table_align(s.irq_count) != 0 {
+        return Err(error(encode::BAD_IMM, s.base));
+    }
+    let n = 16 + s.irq_count;
+    // The table and the code must end below 4 GiB.
+    if (s.base as u64) + 4 * (n as u64) + (c.bytes.len() as u64) > 0xFFFFFFFFu64 {
+        return Err(error(encode::BAD_IMM, s.base));
+    }
+    let code_at = s.base + 4 * n;
+    var table: Vec<u32> = Vec::with_capacity(n);
+    for _ in 0..n {
+        table.push(0);
+    }
+    table[0] = s.initial_sp;
+    table[1] = addr(c, code_at, s.reset)?;
+    let fallback = addr(c, code_at, s.fallback)?;
+    for e in 2..n {
+        if !reserved(e) {
+            table[e] = fallback;
+        }
+    }
+    for k in 0..s.handlers.len() {
+        let h = s.handlers[k];
+        if h.e < 2 || h.e >= n || reserved(h.e) {
+            return Err(error(encode::BAD_VECTOR, h.e));
+        }
+        table[h.e] = addr(c, code_at, h.label)?;
+    }
+    var out: Vec<u8> = Vec::with_capacity(4 * n + c.bytes.len());
+    for k in 0..n {
+        put_u32(&mut out, table[k]);
+    }
+    for i in 0..c.bytes.len() {
+        out.push(c.bytes[i]);
+    }
+    Ok(out)
+}
+
+// An ELF32 ARM executable with one R+X PT_LOAD segment holding `flash` at `base`
+// (`elf::write`).
+fn write_plain(s: &Spec, c: &Code) -> Result<Vec<u8>, EncError> {
+    let img = flash(s, c)?;
+    let off = EHSIZE + PHENTSIZE;
+    // The reset vector.
+    let entry = get_u32(&img, 4);
+    var o: Vec<u8> = Vec::with_capacity(off + img.len());
+    put_bytes(&mut o, &b"\x7fELF");
+    // ELFCLASS32, little-endian, EV_CURRENT, SYSV ABI, padding
+    put_bytes(&mut o, &b"\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    put_u16(&mut o, 2); // ET_EXEC
+    put_u16(&mut o, 40); // EM_ARM
+    put_u32(&mut o, 1); // e_version
+    put_u32(&mut o, entry);
+    put_u32(&mut o, EHSIZE); // e_phoff
+    put_u32(&mut o, 0); // e_shoff
+    put_u32(&mut o, 0x05000200); // EABI v5, soft-float
+    put_u16(&mut o, EHSIZE);
+    put_u16(&mut o, PHENTSIZE);
+    put_u16(&mut o, 1); // e_phnum
+    put_u16(&mut o, 40); // e_shentsize
+    put_u16(&mut o, 0); // e_shnum
+    put_u16(&mut o, 0); // e_shstrndx
+    // PT_LOAD, offset, vaddr, paddr, filesz, memsz, R+X, align
+    put_u32(&mut o, 1);
+    put_u32(&mut o, off);
+    put_u32(&mut o, s.base);
+    put_u32(&mut o, s.base);
+    put_u32(&mut o, img.len());
+    put_u32(&mut o, img.len());
+    put_u32(&mut o, 5);
+    put_u32(&mut o, 4);
+    for i in 0..img.len() {
+        o.push(img[i]);
+    }
+    Ok(o)
+}
+
+// One section header: name, type, flags, addr, offset, size, link, info, align, entsize.
+fn section(o: &mut Vec<u8>, name: u32, kind: u32, flags: u32, addr: u32, off: u32, size: u32, link: u32, info: u32, align: u32, entsize: u32) {
+    put_u32(o, name);
+    put_u32(o, kind);
+    put_u32(o, flags);
+    put_u32(o, addr);
+    put_u32(o, off);
+    put_u32(o, size);
+    put_u32(o, link);
+    put_u32(o, info);
+    put_u32(o, align);
+    put_u32(o, entsize);
+}
+
+// The ELF file (`elf::write_with_labels`): `write_plain`, plus a symbol table naming every
+// symbol whose label is bound as a global Thumb function at its code address.
+pub fn write(s: &Spec, c: &Code) -> Result<Vec<u8>, EncError> {
+    var o = write_plain(s, c)?;
+    // `flash` succeeded, so this is where the code is.
+    let code_at = s.base + 4 * (16 + s.irq_count);
+    var strtab: Vec<u8> = Vec::new();
+    strtab.push(0u8);
+    // The null symbol.
+    var symtab: Vec<u8> = Vec::new();
+    for _ in 0..16 {
+        symtab.push(0u8);
+    }
+    var named = 0u32;
+    for k in 0..s.syms.len() {
+        let sym = s.syms[k];
+        if let Some(at) = asm::offset(c, sym.label) {
+            named += 1;
+            put_u32(&mut symtab, strtab.len());
+            for j in 0..sym.len {
+                strtab.push(((s.w[sym.at + j / 4] >> (8 * (j % 4))) & 0xFF) as u8);
+            }
+            strtab.push(0u8);
+            put_u32(&mut symtab, (code_at +% at) | 1); // a Thumb function
+            put_u32(&mut symtab, 0);
+            put_u16(&mut symtab, 0x12); // STB_GLOBAL, STT_FUNC; STV_DEFAULT
+            put_u16(&mut symtab, 1); // .text
+        }
+    }
+    if named == 0 {
+        return Ok(o);
+    }
+    let text_off = EHSIZE + PHENTSIZE;
+    let text_size = o.len() - text_off;
+    pad4(&mut o);
+    let symtab_off = o.len();
+    for i in 0..symtab.len() {
+        o.push(symtab[i]);
+    }
+    let strtab_off = o.len();
+    for i in 0..strtab.len() {
+        o.push(strtab[i]);
+    }
+    let shstr_off = o.len();
+    let shstrtab = b"\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00";
+    put_bytes(&mut o, &shstrtab);
+    pad4(&mut o);
+    let shoff = o.len();
+    section(&mut o, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    section(&mut o, 1, 1, 6, s.base, text_off, text_size, 0, 0, 4, 0);
+    section(&mut o, 7, 2, 0, 0, symtab_off, symtab.len(), 3, 1, 4, 16);
+    section(&mut o, 15, 3, 0, 0, strtab_off, strtab.len(), 0, 0, 1, 0);
+    section(&mut o, 23, 3, 0, 0, shstr_off, shstrtab.len(), 0, 0, 1, 0);
+    set(&mut o, 32, 4, shoff); // e_shoff
+    set(&mut o, 48, 2, 5); // e_shnum
+    set(&mut o, 50, 2, 4); // e_shstrndx
+    Ok(o)
+}

@@ -1,19 +1,28 @@
-// The Thumb-2 encoder and assembler of `cg-thumb`, written in Onuri: the first compiler
-// component to move to Onuri (RFC-0002 section 3.2, ADR-0010 criterion 3b; see ../README.md).
+// The Thumb-2 encoder, assembler and ELF writer of `cg-thumb`, written in Onuri: the first
+// compiler component to move to Onuri (RFC-0002 section 3.2, ADR-0010 criterion 3b; see
+// ../README.md). Every output word goes through one `output(v)` call.
 //
-// Input, one word per `input(i)`: the words of `cg_thumb::Asm::to_words`, the instruction
-// stream that `cg-thumb` lowering hands its assembler. Output: the assembled code (see
-// `asm.onu`). It must equal the Rust `Asm::finish` on every image of the `cg-thumb` oracle
-// suite, on the interpreter and as a native x86-64 executable: cg-thumb/tests/selfhost.rs.
+// Image mode, the whole back end after lowering: the input `0xFFFFFFFE`, then the words of
+// `cg_thumb::elf::to_words`, then those of `cg_thumb::Asm::to_words` (the instruction stream
+// that `cg-thumb` lowering hands its assembler). Output: `0 <byte count> <byte>*`, the ELF
+// file, or `1 <error kind> <value>`. It must equal the Rust `elf::write_with_labels` of
+// `Asm::finish`'s code, which is `cg_thumb::lower::Image::elf`, byte for byte on every image
+// of the `cg-thumb` oracle suite, on the interpreter and as a native x86-64 executable:
+// cg-thumb/tests/selfhost.rs.
+//
+// Code mode, the assembler alone: the words of `cg_thumb::Asm::to_words`. Output: the
+// assembled code and every label offset (see `asm.onu`), as `Asm::finish` gives them.
 //
 // List mode, for testing the encoder alone: the input `0xFFFFFFFF <count>` and then `count`
 // instructions of seven words each (`cg_thumb::inst_to_words`). Each one is encoded on its
 // own, as `cg_thumb::try_encode` does: `0 <byte count> <byte>*` or `1 <error kind> <value>`.
 //
 // Modules: `encode` encodes one instruction (`cg-thumb/src/inst.rs`), `asm` lays the stream
-// out and resolves labels and literal pools (`cg-thumb/src/asm.rs`).
+// out and resolves labels and literal pools (`cg-thumb/src/asm.rs`), `elf` puts the vector
+// table in front of the code and wraps it in an ELF file (`cg-thumb/src/elf.rs`).
 
 use pkg::asm;
+use pkg::elf;
 use pkg::encode;
 use pkg::encode::{Enc, EncError};
 
@@ -22,6 +31,7 @@ extern fn input(i: u32) -> u32;
 extern fn output(v: u32);
 
 global LIST_MODE: u32 = 0xFFFFFFFF;
+global IMAGE_MODE: u32 = 0xFFFFFFFE;
 
 fn encode_at(at: u32) -> Result<Enc, EncError> {
     let i = encode::decode(
@@ -59,10 +69,35 @@ fn list_mode() {
     }
 }
 
+// The ELF file of the input of image mode.
+fn image(words: Vec<u32>) -> Result<Vec<u8>, EncError> {
+    let spec = elf::parse(words, 1)?;
+    var code_words: Vec<u32> = Vec::with_capacity(spec.w.len() - spec.end);
+    for i in spec.end..spec.w.len() {
+        code_words.push(spec.w[i]);
+    }
+    let code = asm::assemble(code_words)?;
+    elf::write(&spec, &code)
+}
+
+fn image_mode(words: Vec<u32>) {
+    match image(words) {
+        Ok(file) => {
+            output(0);
+            output(file.len());
+            for i in 0..file.len() {
+                output(file[i] as u32);
+            }
+        }
+        Err(e) => { asm::put_error(&e); }
+    }
+}
+
 #[entry]
 fn main() {
     let n = input_len();
-    if n > 0 && input(0) == LIST_MODE {
+    let mode = if n > 0 { input(0) } else { 0 };
+    if mode == LIST_MODE {
         list_mode();
         return;
     }
@@ -70,5 +105,9 @@ fn main() {
     for i in 0..n {
         words.push(input(i));
     }
-    asm::finish(words);
+    if mode == IMAGE_MODE {
+        image_mode(words);
+    } else {
+        asm::finish(words);
+    }
 }
