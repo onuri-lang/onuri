@@ -284,3 +284,55 @@ fn the_rules_are_scoped_to_c_libraries() {
     assert!(!m.c_library);
     assert!(compile_library(&relaxed, Candidate::A).is_err());
 }
+
+/// In a C library the host may call back into any export while an extern runs (framework
+/// and looper callbacks), so an extern call touches every global any export (or
+/// `export_addr` target) touches, transitively (RFC-0014 §4.3, with #100's global loans).
+/// A view of a global held across an extern call is rejected when some export clears it.
+#[test]
+fn an_extern_call_may_reenter_exports_that_change_globals() {
+    let lib = |clear: &str| {
+        format!(
+            "global var G: FixedVec<u32, 4> = FixedVec::new();
+extern fn host_poll(t: u64) -> i32;
+fn wipe() {{ {clear} }}
+#[export(\"lib_clear\")]
+pub fn on_clear(a: u64) {{ wipe(); }}
+#[export(\"lib_read\")]
+pub fn on_read(a: u64) -> i32 {{
+    var r = 0i32;
+    critical {{
+        let s = G.as_slice();
+        unsafe {{ host_poll(a); }}
+        r = s[0] as i32;
+    }}
+    return r;
+}}
+"
+        )
+    };
+    // `on_clear` (through `wipe`) clears `G` while `on_read` holds a view of it.
+    let bad = lib("critical { G.clear(); }");
+    let e = compile_library(&bad, Candidate::A).unwrap_err();
+    assert!(
+        e.msg.contains("`G` is changed while `s` borrows it"),
+        "{e:?}"
+    );
+    // Outside a C library, an extern call runs no Onuri code: accepted.
+    compile_with(&bad, Candidate::A).unwrap();
+    // An export that only reads `G` does not change it: accepted.
+    let ok = lib("critical { let _ = G.len(); }");
+    compile_library(&ok, Candidate::A).unwrap();
+    // The reader itself is an export the host may re-enter: if it changes `G`, it is
+    // rejected too.
+    let own = ok.replace(
+        "        let s = G.as_slice();",
+        "        let _ = G.push(7);\n        let s = G.as_slice();",
+    );
+    assert_ne!(own, ok);
+    let e = compile_library(&own, Candidate::A).unwrap_err();
+    assert!(
+        e.msg.contains("`G` is changed while `s` borrows it"),
+        "{e:?}"
+    );
+}

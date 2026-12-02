@@ -524,6 +524,9 @@ fn syn_root(e: &Expr) -> Option<&str> {
 /// functions are known there; and a call into an imported module cannot change the importer's
 /// globals anyway: a mutable global is never `pub` (RFC-0008 S1) and imports form a DAG (U2),
 /// so an imported function can neither name them nor call back into the importer.
+/// The `Touches` key of what an extern call may do through host callbacks (not a valid name).
+const REENTRY: &str = "%extern";
+
 struct Touches {
     reads: HashMap<String, HashSet<String>>,
     writes: HashMap<String, HashSet<String>>,
@@ -633,6 +636,31 @@ fn global_touches(
             _ => {}
         });
     };
+    // In a C library (RFC-0014), the host may call back into any export while an extern it
+    // was called through runs (framework and looper callbacks), so an extern call is a call
+    // edge to every export and every `export_addr` target: the roots of `REENTRY`.
+    let mut reentry: HashSet<String> = HashSet::new();
+    if c_library() {
+        for f in fns {
+            if f.attrs.export.is_some() {
+                reentry.insert(f.name.clone());
+            }
+            each_expr(&f.body, &mut |e| {
+                if let ExprKind::Call(n, args) = &e.kind
+                    && n == "export_addr"
+                    && let [
+                        Expr {
+                            kind: ExprKind::Var(t),
+                            ..
+                        },
+                    ] = args.as_slice()
+                    && known.contains_key(t.as_str())
+                {
+                    reentry.insert(t.clone());
+                }
+            });
+        }
+    }
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut writes: HashMap<String, HashSet<String>> = HashMap::new();
     let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
@@ -652,7 +680,9 @@ fn global_touches(
             ExprKind::Call(n, _) => {
                 if known.contains_key(n.as_str()) {
                     c.insert(n.clone());
-                } else if !is_builtin_call(n) && !sigs.get(n).is_some_and(|s| s.ext) {
+                } else if sigs.get(n).is_some_and(|s| s.ext) {
+                    c.extend(reentry.iter().cloned());
+                } else if !is_builtin_call(n) {
                     w.insert("*".to_string());
                 }
             }
@@ -684,6 +714,11 @@ fn global_touches(
     // What a function changes it also names.
     for (f, w) in &writes {
         reads.get_mut(f).unwrap().extend(w.iter().cloned());
+    }
+    // What an extern call may do through a callback (empty outside a C library).
+    for map in [&mut reads, &mut writes] {
+        let all: HashSet<String> = reentry.iter().flat_map(|f| map[f].clone()).collect();
+        map.insert(REENTRY.to_string(), all);
     }
     Touches {
         reads,
@@ -4187,9 +4222,16 @@ impl Fx<'_> {
     /// What a call of `f` may do to the `global var` `g` (see `global_touches`): 0 nothing,
     /// 1 read it, 2 change it.
     fn call_touches(&self, f: &str, g: &str) -> u8 {
-        if is_builtin_call(f) || self.sigs.get(f).is_some_and(|s| s.ext) {
+        if is_builtin_call(f) {
             return 0;
         }
+        // An extern touches only what the exports it may call back into touch: nothing
+        // outside a C library (RFC-0014 §4.3).
+        let f = if self.sigs.get(f).is_some_and(|s| s.ext) {
+            REENTRY
+        } else {
+            f
+        };
         let has = |m: &HashMap<String, HashSet<String>>| {
             m.get(f).is_none_or(|t| t.contains(g) || t.contains("*"))
         };

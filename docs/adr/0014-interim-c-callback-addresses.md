@@ -28,7 +28,7 @@ To revert: delete the instruction, the built-in and their tests. The L1 litmus t
 
 ### 2. C libraries (RFC-0014 §3.2)
 
-`front::compile_library` marks the IR `c_library`. In such a module, every extern call and every `Volatile` read and write must be inside `unsafe`. So must every pointer-sized result (64-bit integer or raw pointer) that an export returns to C (re-review of PR #104, experiment G, option (a)). `lower_so` requires the mark. The mark is not in the IR text format, so a parsed module fails closed. Other modules are unaffected: Web, embedded E7, server.
+`front::compile_library` marks the IR `c_library`. In such a module, every extern call and every `Volatile` read and write must be inside `unsafe`. So must every pointer-sized result (64-bit integer or raw pointer) that an export returns to C (re-review of PR #104, experiment G, option (a)). `lower_so` requires the mark. The mark is not in the IR text format, so a parsed module fails closed. Because the host may call back into any export during an extern call, the global-loan rules (#100) treat an extern call in a C library as touching every global that any export or `export_addr` target touches. Other modules are unaffected: Web, embedded E7, server.
 
 To revert: drop the mark and the two checks. This is not recommended while `lower_so` exists, because the security veto would reopen.
 
