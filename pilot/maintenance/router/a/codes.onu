@@ -1,0 +1,62 @@
+// pkg::codes: the status codes, verdicts and limits of the task text, and the prefix
+// arithmetic every module uses.
+//
+// Commands answer with a status word first. Codes 1-6 are command errors, 7 and 8 stop the
+// program, and 10-15 are the verdicts of a packet that was received (0: forwarded).
+
+pub global OK: u32 = 0;
+
+// Command errors.
+pub global BAD_IF: u32 = 1;
+pub global IF_DOWN: u32 = 2;
+pub global BAD_ARG: u32 = 3;
+pub global EXISTS: u32 = 4;
+pub global NOT_FOUND: u32 = 5;
+pub global FULL: u32 = 6;
+
+// Errors that stop the program.
+pub global TRUNCATED: u32 = 7;
+pub global BAD_OPCODE: u32 = 8;
+
+// Packet verdicts.
+pub global FORWARDED: u32 = 0;
+pub global LOCAL: u32 = 10;
+pub global BAD_CHECKSUM: u32 = 11;
+pub global TTL_EXCEEDED: u32 = 12;
+pub global NO_ROUTE: u32 = 13;
+pub global NO_NEIGHBOUR: u32 = 14;
+pub global TOO_BIG: u32 = 15;
+
+// Addresses and limits.
+pub global BROADCAST: u32 = 4294967295;
+pub global ALL_ONES: u32 = 4294967295;
+pub global INTERFACES: u32 = 4;
+pub global MAX_ROUTES: u32 = 8;
+pub global MAX_NEIGHBOURS: u32 = 4;
+pub global NEIGHBOUR_LIFETIME: u32 = 30;
+pub global MAX_TICK: u32 = 1000;
+pub global MIN_MTU: u32 = 68;
+pub global MAX_MTU: u32 = 65535;
+pub global MAX_TTL: u32 = 255;
+pub global MAX_LEN: u32 = 65535;
+
+// The netmask of a prefix of `len` bits (0 to 32).
+pub fn mask(len: u32) -> u32 {
+    if len == 0 {
+        return 0;
+    }
+    return ALL_ONES << (32 - len);
+}
+
+// Whether `prefix/len` is a prefix the router accepts: no bits outside the mask.
+pub fn valid_prefix(prefix: u32, len: u32) -> bool {
+    if len > 32 {
+        return false;
+    }
+    return (prefix & (mask(len) ^ ALL_ONES)) == 0;
+}
+
+// Whether `addr` lies inside `prefix/len`.
+pub fn covers(prefix: u32, len: u32, addr: u32) -> bool {
+    return (addr & mask(len)) == prefix;
+}

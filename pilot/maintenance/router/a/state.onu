@@ -1,0 +1,23 @@
+// pkg::state: the router's state, shared by the command handlers (pkg::router) and the
+// packet path (pkg::forwarding).
+use pkg::interfaces;
+use pkg::interfaces::Interfaces;
+use pkg::routes;
+use pkg::routes::RouteTable;
+use pkg::neighbours;
+use pkg::neighbours::Cache;
+
+// The interfaces, the routing table and the neighbour cache.
+pub struct Router {
+    ifs: Interfaces,
+    rt: RouteTable,
+    nc: Cache,
+}
+
+pub fn new_router() -> Router {
+    return Router {
+        ifs: interfaces::new_interfaces(),
+        rt: routes::new_table(),
+        nc: neighbours::new_cache(),
+    };
+}

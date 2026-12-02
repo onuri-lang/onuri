@@ -1,0 +1,107 @@
+// pkg::router: the dispatch of every command.
+//
+// Each command makes its checks in the order of the task text and returns the first error
+// before it changes anything. On success it returns its status (0, or for PACKET the
+// verdict) and puts the words that follow the status into an `Out`.
+use pkg::codes;
+use pkg::interfaces;
+use pkg::routes;
+use pkg::neighbours;
+use pkg::acl;
+use pkg::forwarding;
+use pkg::forwarding::Header;
+use pkg::state::Router;
+use pkg::reader::Cmd;
+use pkg::out::Out;
+use pkg::out;
+
+// STATS i: the counters of interface i.
+fn stats(r: &Router, n: u32, o: &mut Out) -> Result<u32, u32> {
+    interfaces::check(n)?;
+    var c = [0u32; 6];
+    interfaces::counters(&r.ifs, n, &mut c);
+    for k in 1u32..6u32 {
+        out::put(o, c[k]);
+    }
+    return Ok(0);
+}
+
+// LOOKUP addr: the interface and gateway of the route for addr.
+fn lookup(r: &Router, addr: u32, o: &mut Out) -> Result<u32, u32> {
+    match routes::lookup(&r.rt, &r.ifs, addr) {
+        Some(k) => {
+            let route = routes::route_at(&r.rt, k);
+            out::put(o, route.ifc);
+            out::put(o, route.gateway);
+            return Ok(0);
+        }
+        None => {
+            return Err(codes::NO_ROUTE);
+        }
+    }
+}
+
+// PACKET i src dst ttl len chk: a packet arrives on interface i.
+fn packet(r: &mut Router, c: &Cmd, o: &mut Out) -> Result<u32, u32> {
+    let h = Header { src: c.a[1], dst: c.a[2], ttl: c.a[3], len: c.a[4], chk: c.a[5] };
+    return forwarding::receive(r, c.a[0], &h, o);
+}
+
+// Runs command `c`. Ok: its status word; the words after it are in `o`. Err: its code.
+pub fn run(r: &mut Router, c: &Cmd, o: &mut Out) -> Result<u32, u32> {
+    let op = c.op;
+    let a0 = c.a[0];
+    let a1 = c.a[1];
+    let a2 = c.a[2];
+    let a3 = c.a[3];
+    let a4 = c.a[4];
+    if op == 1 {
+        return interfaces::configure(&mut r.ifs, a0, a1, a2);
+    }
+    if op == 2 {
+        return interfaces::shut(&mut r.ifs, a0);
+    }
+    if op == 3 {
+        return routes::add(&mut r.rt, a0, a1, a2, a3);
+    }
+    if op == 4 {
+        return routes::remove(&mut r.rt, a0, a1);
+    }
+    if op == 5 {
+        return neighbours::learn(&mut r.nc, a0, a1);
+    }
+    if op == 6 {
+        return neighbours::tick(&mut r.nc, a0);
+    }
+    if op == 7 {
+        return packet(r, c, o);
+    }
+    if op == 8 {
+        return stats(r, a0, o);
+    }
+    if op == 9 {
+        return lookup(r, a0, o);
+    }
+    if op == 10 {
+        routes::listing(&r.rt, o);
+        return Ok(0);
+    }
+    if op == 12 {
+        return acl::add(&mut r.acl, a0, a1, a2, a3, a4);
+    }
+    neighbours::listing(&mut r.nc, o);
+    return Ok(0);
+}
+
+// The report at the end: number and counters of every configured interface.
+pub fn report(r: &Router, o: &mut Out) {
+    var c = [0u32; 6];
+    for n in 1u32..5u32 {
+        if interfaces::configured(&r.ifs, n) {
+            interfaces::counters(&r.ifs, n, &mut c);
+            for k in 0u32..6u32 {
+                out::put(o, c[k]);
+            }
+        }
+    }
+}

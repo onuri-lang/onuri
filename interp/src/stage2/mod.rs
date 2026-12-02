@@ -11,10 +11,11 @@ use crate::bench::Task;
 
 pub mod billing;
 pub mod minidb;
+pub mod router;
 
-pub const NAMES: [&str; 2] = ["minidb", "billing"];
+pub const NAMES: [&str; 3] = ["minidb", "billing", "router"];
 
-pub static TASKS: [&Task; 2] = [&minidb::TASK, &billing::TASK];
+pub static TASKS: [&Task; 3] = [&minidb::TASK, &billing::TASK, &router::TASK];
 
 /// The reference directory name of each language under `pilot/reference/<task>/`.
 pub const LANG_DIRS: [(&str, &str); 4] = [
@@ -29,6 +30,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
     match name {
         "minidb" => minidb::within(c),
         "billing" => billing::within(c),
+        "router" => router::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -43,6 +45,7 @@ pub const STARTING_DIR: &str = "pilot/maintenance";
 pub fn starting(name: &str) -> Option<&'static Task> {
     match name {
         "billing" => Some(&billing::START),
+        "router" => Some(&router::START),
         _ => None,
     }
 }
@@ -64,6 +67,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
     match name {
         "minidb" => minidb::MUTATIONS,
         "billing" => billing::MUTATIONS,
+        "router" => router::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
