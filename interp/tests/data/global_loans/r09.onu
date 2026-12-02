@@ -1,0 +1,9 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bump() { critical { G.clear(); let _ = G.push(9); } }
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); } }
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { bump(); }
+fn take(c: Conn) -> u32 { return c.id; }
+fn ro(s: &[u32], c: Conn) -> u32 { return s[3] + take(c); }
+#[entry] fn main() { fill(); critical { let c = Conn { id: 1 }; output(ro(G.as_slice(), c)); } }

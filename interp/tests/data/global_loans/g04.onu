@@ -1,0 +1,9 @@
+extern fn output(v: u32);
+global var R: Ring<u32, 4> = Ring::new();
+global var M: FixedMap<u32, u32, 4> = FixedMap::new();
+fn rclr() -> u32 { critical { while R.len() > 0 { let _ = R.pop(); } let _ = R.push(9); } return 3; }
+fn mclr() -> u32 { critical { M.clear(); } return 3; }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn fill() { critical { let _ = R.push(1); let _ = R.push(2); let _ = R.push(3); let _ = R.push(4); let _ = M.insert(1, 10); let _ = M.insert(2, 20); } }
+fn sm(m: &FixedMap<u32, u32, 4>, z: u32) -> u32 { var t = 0u32; for (k, v) in m { t = t + v; } return t; }
+#[entry] fn main() { fill(); critical { output(sm(&M, mclr())); } }

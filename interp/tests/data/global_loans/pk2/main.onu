@@ -1,0 +1,3 @@
+use pkg::store::{G, bump, fill, f};
+extern fn output(v: u32);
+#[entry] fn main() { fill(); critical { output(f(G.as_slice())); } }

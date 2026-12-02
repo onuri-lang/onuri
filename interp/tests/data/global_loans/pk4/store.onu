@@ -1,0 +1,1 @@
+pub fn f(s: &[u32]) -> u32 { return s[3]; }

@@ -1,0 +1,9 @@
+extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+fn f(o: &Scan) -> u32 {
+    let b = [5u32; 2];
+    var t = Scan { data: &b, at: 0 };
+    t.data = o.data;
+    return t.data[0];
+}
+#[entry] fn main() { let c = [1u32; 2]; let s = Scan { data: &c, at: 0 }; output(f(&s)); }

@@ -1,0 +1,28 @@
+// cases: 0 | 1 | 4
+// The safe forms left after the RFC-0013 review fix: a view of a `global var` FixedVec is lent to
+// a callee that never reaches the global, and the clearing call comes after the view's last use.
+// Lending it to a callee that may clear it (directly, through a call or a destructor), or
+// holding it across such a call, is a compile error (the view would keep the old length).
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var G: FixedVec<u32, 4> = FixedVec::new();
+
+fn bump() { critical { G.clear(); let _ = G.push(9); } }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn last(s: &[u32]) -> u32 { if s.len() == 0 { return 0; } return s[s.len() - 1]; }
+
+#[entry]
+fn main() {
+    let n = input(0);
+    critical { var i = 0u32; while i < n { let _ = G.push(i + 1); i = i + 1; } }
+    critical {
+        output(sum(G.as_slice()));
+        let s = G.as_slice();
+        let x = last(s);
+        bump();
+        output(x);
+        output(last(G.as_slice()));
+        output(G.len());
+    }
+}

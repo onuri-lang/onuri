@@ -1,0 +1,11 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var S: FixedString<8> = FixedString::new();
+fn bumpr() -> u32 { critical { G.clear(); let _ = G.push(9); } return 3; }
+fn setr() -> u32 { critical { S.clear(); let _ = S.push_str("é"); } return 3; }
+fn setr1() -> u32 { critical { S.clear(); let _ = S.push_str("é"); } return 1; }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn width(t: &str) -> u32 { return t.byte_len() * 100 + t.count_scalars(); }
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); let _ = S.push_str("abcd"); } }
+
+#[entry] fn main() { fill(); critical { output(sum(&G[0..bumpr()])); } }
