@@ -205,7 +205,7 @@ To revert: drop `a64-sim` and rely on CI alone, or on `qemu-user` if a human ins
 |---|---|---|
 | `a64-native` | On a GitHub-hosted arm64 runner (`ubuntu-24.04-arm`, free for public repositories): the `cg-a64` oracle natively, the native test host for L1 and L2, and the JNI round trip on an arm64 OpenJDK from apt | 1a, 1b, 1c, the Web gate |
 | `wasm-node` | Node.js LTS (apt or `actions/setup-node`); the `cg-wasm` oracle, `WebAssembly.validate`, L1 and L2 through the shim, the JS round trip | 2b, 2c, 2d |
-| existing `test` | also runs the Onuri Thumb-2 encoder against the Rust one on the `cg-thumb` oracle | 3b |
+| `selfhost-thumb2` | `ONURI_SELFHOST_FULL=1 cargo test --release -p cg-thumb --test selfhost`: the Onuri Thumb-2 encoder against the Rust one on every `cg-thumb` oracle image, on the interpreter and natively (the plain `test` job runs it natively and on an interpreter sample) | 3b |
 
 Like `qemu-thumb`, each job prints a fixed pass line, and the job greps for it, so that a skipped test cannot pass silently. If the arm64 runner is not available, `qemu-aarch64` from apt `qemu-user` is the fallback for 1a; 1b and 1c then need a human decision.
 

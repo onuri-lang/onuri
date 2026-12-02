@@ -10,3 +10,5 @@ onuri-interp = { path = "../interp" }
 
 [dev-dependencies]
 thumb-sim = { path = "../thumb-sim" }
+# The Onuri encoder (selfhost/thumb2) is also checked as a native x86-64 executable.
+cg-x64 = { path = "../cg-x64" }

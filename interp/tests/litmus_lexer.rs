@@ -244,7 +244,7 @@ fn lexer_on_the_interpreter_matches_rust() {
             .map(|part| {
                 let m = &m;
                 std::thread::Builder::new()
-                    .stack_size(64 << 20)
+                    .stack_size(onuri_interp::interp::STACK_BYTES)
                     .spawn_scoped(s, move || {
                         part.iter()
                             .map(|(name, src)| {

@@ -11,6 +11,7 @@ pub mod parse;
 pub mod pilot;
 pub mod stage1;
 pub mod stage2;
+pub mod web;
 
 /// A structured diagnostic (CONSTITUTION 4.4). Rendered as one JSON object.
 #[derive(Debug, Clone, PartialEq)]

@@ -1,0 +1,796 @@
+// Thumb-2 instruction encodings (ARMv7-M ARM, chapter A7): `cg-thumb/src/inst.rs` in Onuri.
+//
+// `decode` turns the seven words of `cg_thumb::inst_to_words` into an `Inst`; `encode` gives
+// one or two halfwords, or the error `cg_thumb::try_encode` gives (same kind, same value).
+// Every rule (register checks, 16-bit forms first, the order in which errors are found)
+// follows the Rust encoder, which is the reference: the encodings must be byte-identical
+// (ADR-0010 criterion 3b).
+//
+// Registers are numbers (13 = SP, 14 = LR, 15 = PC). Signed offsets are `i32`.
+
+// Error kinds: 1 to 6 as `cg_thumb::Error`; BAD_INPUT is a word stream that
+// `cg_thumb::Asm::to_words` cannot produce (an unknown variant or flag).
+pub global BAD_REG: u32 = 1;
+pub global BAD_IMM: u32 = 2;
+pub global BAD_OFFSET: u32 = 3;
+pub global BAD_REG_LIST: u32 = 4;
+pub global UNBOUND_LABEL: u32 = 5;
+pub global LABEL_REBOUND: u32 = 6;
+pub global BAD_INPUT: u32 = 7;
+
+pub struct EncError { kind: u32, value: u32 }
+
+// An encoding: `n` halfwords (1 or 2), `hw1` first.
+pub struct Enc { n: u32, hw1: u32, hw2: u32 }
+
+// Register numbers.
+global SP: u32 = 13;
+global PC: u32 = 15;
+
+// `DpOp` (declaration order of `cg_thumb::DpOp`).
+global ADD: u32 = 0;
+global SUB: u32 = 1;
+global RSB: u32 = 2;
+global AND: u32 = 3;
+global ORR: u32 = 4;
+global EOR: u32 = 5;
+global ADC: u32 = 6;
+global SBC: u32 = 7;
+
+// `MemOp`.
+global LDR: u32 = 0;
+global LDRB: u32 = 1;
+global LDRH: u32 = 2;
+global LDRSB: u32 = 3;
+global LDRSH: u32 = 4;
+global STR: u32 = 5;
+global STRB: u32 = 6;
+global STRH: u32 = 7;
+
+// `Cond::Al`, the unconditional branch.
+pub global AL: u32 = 14;
+
+pub enum Operand { Reg(u32), Imm(u32) }
+
+pub enum Addr {
+    // `[rn, #off]`
+    Imm(u32, i32),
+    // `[rn, rm, LSL #shift]`
+    Reg(u32, u32, u32),
+}
+
+// One instruction, as `cg_thumb::Inst` (same variants, same field order; ops and conditions
+// are their numbers, `s` is the flag-setting bit).
+pub enum Inst {
+    Dp(u32, u32, u32, Operand, bool),
+    Mov(u32, Operand, bool),
+    Mvn(u32, Operand, bool),
+    Movw(u32, u32),
+    Movt(u32, u32),
+    Shift(u32, u32, u32, u32, bool),
+    Mul(u32, u32, u32, bool),
+    Umull(u32, u32, u32, u32),
+    Smull(u32, u32, u32, u32),
+    Sdiv(u32, u32, u32),
+    Udiv(u32, u32, u32),
+    Cmp(u32, Operand),
+    B(u32, i32),
+    Bl(i32),
+    Bx(u32),
+    Blx(u32),
+    Mem(u32, u32, Addr),
+    LdrLit(u32, i32),
+    Push(u32),
+    Pop(u32),
+    Ldrex(u32, u32, u32),
+    Strex(u32, u32, u32, u32),
+    Dmb,
+    Dsb,
+    Isb,
+    Cpsid,
+    Cpsie,
+    MrsPrimask(u32),
+    MsrPrimask(u32),
+    Udf(u32),
+    Nop,
+    Wfi,
+    Bkpt(u32),
+}
+
+// ---- decoding the wire format ----
+
+fn bad_input(v: u32) -> EncError {
+    return EncError { kind: BAD_INPUT, value: v };
+}
+
+fn flag(x: u32) -> Result<bool, EncError> {
+    if x > 1 {
+        return Err(bad_input(x));
+    }
+    return Ok(x == 1);
+}
+
+fn operand(kind: u32, x: u32) -> Result<Operand, EncError> {
+    if kind == 0 {
+        return Ok(Operand::Reg(x));
+    } else if kind == 1 {
+        return Ok(Operand::Imm(x));
+    }
+    return Err(bad_input(kind));
+}
+
+// The instruction of `cg_thumb::inst_to_words`: variant `v`, then fields `a` to `f`.
+pub fn decode(v: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> Result<Inst, EncError> {
+    if v == 0 {
+        let op2 = operand(d, e)?;
+        let s = flag(f)?;
+        return Ok(Inst::Dp(a, b, c, op2, s));
+    } else if v == 1 || v == 2 {
+        let op2 = operand(b, c)?;
+        let s = flag(d)?;
+        if v == 1 {
+            return Ok(Inst::Mov(a, op2, s));
+        }
+        return Ok(Inst::Mvn(a, op2, s));
+    } else if v == 3 {
+        return Ok(Inst::Movw(a, b));
+    } else if v == 4 {
+        return Ok(Inst::Movt(a, b));
+    } else if v == 5 {
+        let s = flag(e)?;
+        return Ok(Inst::Shift(a, b, c, d, s));
+    } else if v == 6 {
+        let s = flag(d)?;
+        return Ok(Inst::Mul(a, b, c, s));
+    } else if v == 7 {
+        return Ok(Inst::Umull(a, b, c, d));
+    } else if v == 8 {
+        return Ok(Inst::Smull(a, b, c, d));
+    } else if v == 9 {
+        return Ok(Inst::Sdiv(a, b, c));
+    } else if v == 10 {
+        return Ok(Inst::Udiv(a, b, c));
+    } else if v == 11 {
+        let op2 = operand(b, c)?;
+        return Ok(Inst::Cmp(a, op2));
+    } else if v == 12 {
+        return Ok(Inst::B(a, b as i32));
+    } else if v == 13 {
+        return Ok(Inst::Bl(a as i32));
+    } else if v == 14 {
+        return Ok(Inst::Bx(a));
+    } else if v == 15 {
+        return Ok(Inst::Blx(a));
+    } else if v == 16 {
+        if c == 0 {
+            return Ok(Inst::Mem(a, b, Addr::Imm(d, e as i32)));
+        } else if c == 1 {
+            return Ok(Inst::Mem(a, b, Addr::Reg(d, e, f)));
+        }
+        return Err(bad_input(c));
+    } else if v == 17 {
+        return Ok(Inst::LdrLit(a, b as i32));
+    } else if v == 18 {
+        return Ok(Inst::Push(a));
+    } else if v == 19 {
+        return Ok(Inst::Pop(a));
+    } else if v == 20 {
+        return Ok(Inst::Ldrex(a, b, c));
+    } else if v == 21 {
+        return Ok(Inst::Strex(a, b, c, d));
+    } else if v == 22 {
+        return Ok(Inst::Dmb);
+    } else if v == 23 {
+        return Ok(Inst::Dsb);
+    } else if v == 24 {
+        return Ok(Inst::Isb);
+    } else if v == 25 {
+        return Ok(Inst::Cpsid);
+    } else if v == 26 {
+        return Ok(Inst::Cpsie);
+    } else if v == 27 {
+        return Ok(Inst::MrsPrimask(a));
+    } else if v == 28 {
+        return Ok(Inst::MsrPrimask(a));
+    } else if v == 29 {
+        return Ok(Inst::Udf(a));
+    } else if v == 30 {
+        return Ok(Inst::Nop);
+    } else if v == 31 {
+        return Ok(Inst::Wfi);
+    } else if v == 32 {
+        return Ok(Inst::Bkpt(a));
+    }
+    return Err(bad_input(v));
+}
+
+// ---- encoding helpers ----
+
+fn half(x: u32) -> Result<Enc, EncError> {
+    return Ok(Enc { n: 1, hw1: x & 0xFFFF, hw2: 0 });
+}
+
+fn wide(a: u32, b: u32) -> Result<Enc, EncError> {
+    return Ok(Enc { n: 2, hw1: a & 0xFFFF, hw2: b & 0xFFFF });
+}
+
+pub fn fail(kind: u32, value: u32) -> Result<Enc, EncError> {
+    return Err(EncError { kind: kind, value: value });
+}
+
+// Spreads a 12-bit `i:imm3:imm8` field over a 32-bit encoding.
+fn imm12(hw1: u32, hw2: u32, f: u32) -> Result<Enc, EncError> {
+    return wide(hw1 | ((f >> 11) << 10), hw2 | (((f >> 8) & 7) << 12) | (f & 0xFF));
+}
+
+// The S bit of a 32-bit data-processing encoding.
+fn s_bit(s: bool) -> u32 {
+    if s {
+        return 1 << 4;
+    }
+    return 0;
+}
+
+fn bit(b: bool) -> u32 {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn lo(x: u32) -> bool {
+    return x < 8;
+}
+
+fn reg_error(x: u32) -> EncError {
+    return EncError { kind: BAD_REG, value: x };
+}
+
+// Any of r0..r15 (`any` in the Rust encoder).
+fn any(x: u32) -> Result<u32, EncError> {
+    if x >= 16 {
+        return Err(reg_error(x));
+    }
+    return Ok(x);
+}
+
+// Any register but PC.
+fn not_pc(x: u32) -> Result<u32, EncError> {
+    let r = any(x)?;
+    if r == PC {
+        return Err(reg_error(x));
+    }
+    return Ok(r);
+}
+
+// A general register: r0-r12 or LR (`gp`).
+fn gp(x: u32) -> Result<u32, EncError> {
+    let r = any(x)?;
+    if r == SP || r == PC {
+        return Err(reg_error(x));
+    }
+    return Ok(r);
+}
+
+// ThumbExpandImm inverse: the 12-bit `i:imm3:imm8` field for `v`, if any.
+fn mod_imm(v: u32) -> Option<u32> {
+    let b = v & 0xFF;
+    if v < 256 {
+        return Some(v);
+    }
+    if v == b * 0x00010001 {
+        return Some(0x100 | b);
+    }
+    let b1 = (v >> 8) & 0xFF;
+    if v == b1 * 0x01000100 {
+        return Some(0x200 | b1);
+    }
+    if v == b * 0x01010101 {
+        return Some(0x300 | b);
+    }
+    for rot in 8u32..32 {
+        let x = (v << rot) | (v >> (32 - rot));
+        if x >= 0x80 && x < 0x100 {
+            return Some((rot << 7) | (x & 0x7F));
+        }
+    }
+    return None;
+}
+
+fn movw(base: u32, rd: u32, imm: u32) -> Result<Enc, EncError> {
+    let _ = gp(rd)?;
+    return imm12(base | (imm >> 12), rd << 8, imm & 0xFFF);
+}
+
+// ---- data processing ----
+
+// The 16-bit encoding of `rd = rn op op2`, if there is one (after the commutative swap).
+fn dp_narrow(op: u32, rd: u32, rn: u32, op2: Operand, s: bool) -> Option<u32> {
+    let addsub = op == ADD || op == SUB;
+    let sub = bit(op == SUB);
+    match op2 {
+        Operand::Reg(rm) => {
+            if addsub && s && lo(rd) && lo(rn) && lo(rm) {
+                return Some(0x1800 | (sub << 9) | (rm << 6) | (rn << 3) | rd);
+            } else if op == ADD && !s && rd == rn {
+                return Some(0x4400 | ((rd & 8) << 4) | (rm << 3) | (rd & 7));
+            } else if (op == ADC || op == SBC) && s && lo(rd) && lo(rm) && rd == rn {
+                var base = 0x4140u32;
+                if op == SBC {
+                    base = 0x4180;
+                }
+                return Some(base | (rm << 3) | rd);
+            } else if (op == AND || op == ORR || op == EOR) && s && lo(rd) && lo(rm) && rd == rn {
+                var base = 0x4000u32;
+                if op == ORR {
+                    base = 0x4300;
+                } else if op == EOR {
+                    base = 0x4040;
+                }
+                return Some(base | (rm << 3) | rd);
+            }
+        }
+        Operand::Imm(i) => {
+            if addsub && s && lo(rd) && lo(rn) && i < 8 {
+                return Some(0x1C00 | (sub << 9) | (i << 6) | (rn << 3) | rd);
+            } else if addsub && s && lo(rd) && rd == rn && i < 256 {
+                return Some(0x3000 | (sub << 11) | (rd << 8) | i);
+            } else if addsub && !s && rd == SP && rn == SP && (i & 3) == 0 && i < 512 {
+                return Some(0xB000 | (sub << 7) | (i >> 2));
+            } else if op == ADD && !s && lo(rd) && rn == SP && (i & 3) == 0 && i < 1024 {
+                return Some(0xA800 | (rd << 8) | (i >> 2));
+            } else if op == RSB && i == 0 && s && lo(rd) && lo(rn) {
+                return Some(0x4240 | (rn << 3) | rd);
+            }
+        }
+    }
+    return None;
+}
+
+// The `op` field of the 32-bit data-processing encodings.
+fn dp_opcode(op: u32) -> u32 {
+    if op == AND {
+        return 0;
+    } else if op == ORR {
+        return 2;
+    } else if op == EOR {
+        return 4;
+    } else if op == ADD {
+        return 8;
+    } else if op == ADC {
+        return 10;
+    } else if op == SBC {
+        return 11;
+    } else if op == SUB {
+        return 13;
+    }
+    return 14;
+}
+
+// `ADD/SUB/RSB/AND/ORR/EOR/ADC/SBC{S} rd, rn, op2`.
+fn dp(op: u32, rd: u32, rn0: u32, op2_0: Operand, s: bool) -> Result<Enc, EncError> {
+    let addsub = op == ADD || op == SUB;
+    if addsub && rn0 == SP {
+        let _ = not_pc(rd)?;
+    } else {
+        let _ = gp(rd)?;
+        let _ = gp(rn0)?;
+    }
+    var rn = rn0;
+    var op2 = op2_0;
+    match op2_0 {
+        Operand::Reg(rm) => {
+            let _ = gp(rm)?;
+            // Commutative: put rd first so a two-operand 16-bit form can apply.
+            let comm = op == ADD || op == AND || op == ORR || op == EOR;
+            if comm && rm == rd && rn0 != SP {
+                rn = rm;
+                op2 = Operand::Reg(rn0);
+            }
+        }
+        Operand::Imm(_) => {}
+    }
+    if let Some(x) = dp_narrow(op, rd, rn, op2, s) {
+        return half(x);
+    }
+    let opc = dp_opcode(op);
+    match op2 {
+        Operand::Reg(rm) => {
+            return wide(0xEA00 | (opc << 5) | s_bit(s) | rn, (rd << 8) | rm);
+        }
+        Operand::Imm(i) => {
+            if let Some(m) = mod_imm(i) {
+                return imm12(0xF000 | (opc << 5) | s_bit(s) | rn, rd << 8, m);
+            }
+            if !s && addsub && i < 4096 {
+                // ADDW / SUBW
+                let sub = bit(op == SUB);
+                return imm12(0xF200 | (sub << 7) | (sub << 5) | rn, rd << 8, i);
+            }
+            return fail(BAD_IMM, i);
+        }
+    }
+}
+
+fn mov(rd: u32, op2: Operand, s: bool) -> Result<Enc, EncError> {
+    match op2 {
+        Operand::Reg(rm) => {
+            if !s {
+                let _ = not_pc(rd)?;
+                let _ = not_pc(rm)?;
+                return half(0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7));
+            }
+            let _ = gp(rd)?;
+            let _ = gp(rm)?;
+            if lo(rd) && lo(rm) {
+                return half((rm << 3) | rd);
+            }
+            return wide(0xEA5F, (rd << 8) | rm);
+        }
+        Operand::Imm(i) => {
+            let _ = gp(rd)?;
+            if s && lo(rd) && i < 256 {
+                return half(0x2000 | (rd << 8) | i);
+            }
+            if let Some(m) = mod_imm(i) {
+                return imm12(0xF04F | s_bit(s), rd << 8, m);
+            }
+            if !s && i <= 0xFFFF {
+                return movw(0xF240, rd, i);
+            }
+            return fail(BAD_IMM, i);
+        }
+    }
+}
+
+fn mvn(rd: u32, op2: Operand, s: bool) -> Result<Enc, EncError> {
+    let _ = gp(rd)?;
+    match op2 {
+        Operand::Reg(rm) => {
+            let _ = gp(rm)?;
+            if s && lo(rd) && lo(rm) {
+                return half(0x43C0 | (rm << 3) | rd);
+            }
+            return wide(0xEA6F | s_bit(s), (rd << 8) | rm);
+        }
+        Operand::Imm(i) => {
+            if let Some(m) = mod_imm(i) {
+                return imm12(0xF06F | s_bit(s), rd << 8, m);
+            }
+            return fail(BAD_IMM, i);
+        }
+    }
+}
+
+// `LSL/LSR/ASR{S} rd, rn, rm`: ops Lsl 0, Lsr 1, Asr 2 (`cg_thumb::ShiftOp`).
+fn shift(op: u32, rd: u32, rn: u32, rm: u32, s: bool) -> Result<Enc, EncError> {
+    let _ = gp(rd)?;
+    let _ = gp(rn)?;
+    let _ = gp(rm)?;
+    var n16 = 0x4080u32;
+    if op == 1 {
+        n16 = 0x40C0;
+    } else if op == 2 {
+        n16 = 0x4100;
+    }
+    if s && lo(rd) && lo(rm) && rd == rn {
+        return half(n16 | (rm << 3) | rd);
+    }
+    return wide(0xFA00 | (op << 5) | s_bit(s) | rn, 0xF000 | (rd << 8) | rm);
+}
+
+fn mul(rd: u32, rn0: u32, rm0: u32, s: bool) -> Result<Enc, EncError> {
+    let _ = gp(rd)?;
+    let _ = gp(rn0)?;
+    let _ = gp(rm0)?;
+    var rn = rn0;
+    var rm = rm0;
+    if rd == rn0 {
+        rn = rm0;
+        rm = rn0;
+    }
+    if s {
+        if !(lo(rd) && lo(rn)) || rd != rm {
+            return fail(BAD_REG, rd);
+        }
+        return half(0x4340 | (rn << 3) | rd);
+    }
+    return wide(0xFB00 | rn, 0xF000 | (rd << 8) | rm);
+}
+
+fn long_mul(base: u32, rlo: u32, rhi: u32, rn: u32, rm: u32) -> Result<Enc, EncError> {
+    let _ = gp(rlo)?;
+    let _ = gp(rhi)?;
+    let _ = gp(rn)?;
+    let _ = gp(rm)?;
+    if rlo == rhi {
+        return fail(BAD_REG, rhi);
+    }
+    return wide(base | rn, (rlo << 12) | (rhi << 8) | rm);
+}
+
+fn div(base: u32, rd: u32, rn: u32, rm: u32) -> Result<Enc, EncError> {
+    let _ = gp(rd)?;
+    let _ = gp(rn)?;
+    let _ = gp(rm)?;
+    return wide(base | rn, 0xF0F0 | (rd << 8) | rm);
+}
+
+fn cmp(rn: u32, op2: Operand) -> Result<Enc, EncError> {
+    let _ = not_pc(rn)?;
+    match op2 {
+        Operand::Reg(rm) => {
+            let _ = not_pc(rm)?;
+            if lo(rn) && lo(rm) {
+                return half(0x4280 | (rm << 3) | rn);
+            }
+            return half(0x4500 | ((rn & 8) << 4) | (rm << 3) | (rn & 7));
+        }
+        Operand::Imm(i) => {
+            if lo(rn) && i < 256 {
+                return half(0x2800 | (rn << 8) | i);
+            }
+            if let Some(m) = mod_imm(i) {
+                return imm12(0xF1B0 | rn, 0x0F00, m);
+            }
+            return fail(BAD_IMM, i);
+        }
+    }
+}
+
+// ---- branches and literals ----
+
+// Fields of the B.W/BL T4 encoding (±16 MiB), without the hw2 opcode bits.
+fn b_t4(off: i32) -> Result<Enc, EncError> {
+    if (off & 1) != 0 || off < -0x1000000 || off >= 0x1000000 {
+        return fail(BAD_OFFSET, off as u32);
+    }
+    let u = off as u32;
+    let s = (u >> 24) & 1;
+    let j1 = (((u >> 23) & 1) ^ 1) ^ s;
+    let j2 = (((u >> 22) & 1) ^ 1) ^ s;
+    return wide(0xF000 | (s << 10) | ((u >> 12) & 0x3FF), (j1 << 13) | (j2 << 11) | ((u >> 1) & 0x7FF));
+}
+
+// `B<cond>` with an explicit width (`is_wide` = 32-bit); `cond` AL is unconditional. The
+// assembler fixes sizes before it knows the final offsets, so it asks for a width.
+pub fn branch(cond: u32, off: i32, is_wide: bool) -> Result<Enc, EncError> {
+    if (off & 1) != 0 {
+        return fail(BAD_OFFSET, off as u32);
+    }
+    let halves = (off >> 1) as u32;
+    if !is_wide {
+        if cond == AL && off >= -2048 && off <= 2046 {
+            return half(0xE000 | (halves & 0x7FF));
+        } else if off >= -256 && off <= 254 {
+            return half(0xD000 | (cond << 8) | (halves & 0xFF));
+        }
+    } else if cond == AL {
+        let t = b_t4(off)?;
+        return wide(t.hw1, 0x9000 | t.hw2);
+    } else if off >= -0x100000 && off < 0x100000 {
+        let u = off as u32;
+        let s = (u >> 20) & 1;
+        let j2 = (u >> 19) & 1;
+        let j1 = (u >> 18) & 1;
+        return wide(
+            0xF000 | (s << 10) | (cond << 6) | ((u >> 12) & 0x3F),
+            0x8000 | (j1 << 13) | (j2 << 11) | ((u >> 1) & 0x7FF),
+        );
+    }
+    return fail(BAD_OFFSET, off as u32);
+}
+
+pub fn bl(off: i32) -> Result<Enc, EncError> {
+    let t = b_t4(off)?;
+    return wide(t.hw1, 0xD000 | t.hw2);
+}
+
+// `LDR rt, [pc, #off]` with an explicit width.
+pub fn ldr_lit(rt: u32, off: i32, is_wide: bool) -> Result<Enc, EncError> {
+    let _ = gp(rt)?;
+    if !is_wide && lo(rt) && (off & 3) == 0 && off >= 0 && off < 1024 {
+        return half(0x4800 | (rt << 8) | ((off >> 2) as u32));
+    } else if is_wide && off >= -4095 && off <= 4095 {
+        if off >= 0 {
+            return wide(0xF8DF, (rt << 12) | (off as u32));
+        }
+        return wide(0xF85F, (rt << 12) | ((0 - off) as u32));
+    }
+    return fail(BAD_OFFSET, off as u32);
+}
+
+// ---- memory ----
+
+// The encodings of a load or store: the 16-bit immediate form (0: none), log2 of the access
+// size, the 16-bit register form and the 32-bit form.
+struct MemForms { imm16: u32, size_log2: u32, reg16: u32, t32: u32 }
+
+fn mem_forms(op: u32) -> MemForms {
+    if op == STR {
+        return MemForms { imm16: 0x6000, size_log2: 2, reg16: 0x5000, t32: 0xF840 };
+    } else if op == LDR {
+        return MemForms { imm16: 0x6800, size_log2: 2, reg16: 0x5800, t32: 0xF850 };
+    } else if op == STRB {
+        return MemForms { imm16: 0x7000, size_log2: 0, reg16: 0x5400, t32: 0xF800 };
+    } else if op == LDRB {
+        return MemForms { imm16: 0x7800, size_log2: 0, reg16: 0x5C00, t32: 0xF810 };
+    } else if op == STRH {
+        return MemForms { imm16: 0x8000, size_log2: 1, reg16: 0x5200, t32: 0xF820 };
+    } else if op == LDRH {
+        return MemForms { imm16: 0x8800, size_log2: 1, reg16: 0x5A00, t32: 0xF830 };
+    } else if op == LDRSB {
+        return MemForms { imm16: 0, size_log2: 0, reg16: 0x5600, t32: 0xF910 };
+    }
+    return MemForms { imm16: 0, size_log2: 1, reg16: 0x5E00, t32: 0xF930 };
+}
+
+fn mem(op: u32, rt: u32, addr: Addr) -> Result<Enc, EncError> {
+    let _ = gp(rt)?;
+    let m = mem_forms(op);
+    match addr {
+        Addr::Reg(rn, rm, sh) => {
+            let _ = not_pc(rn)?;
+            let _ = gp(rm)?;
+            if sh > 3 {
+                return fail(BAD_IMM, sh);
+            }
+            if sh == 0 && lo(rt) && lo(rn) && lo(rm) {
+                return half(m.reg16 | (rm << 6) | (rn << 3) | rt);
+            }
+            return wide(m.t32 | rn, (rt << 12) | (sh << 4) | rm);
+        }
+        Addr::Imm(rn, off) => {
+            let _ = not_pc(rn)?;
+            let x = off as u32;
+            if m.imm16 != 0 && lo(rt) && lo(rn) && off >= 0 {
+                let scaled = x >> m.size_log2;
+                if (scaled << m.size_log2) == x && scaled < 32 {
+                    return half(m.imm16 | (scaled << 6) | (rn << 3) | rt);
+                }
+            }
+            let sp_form = op == LDR || op == STR;
+            if rn == SP && lo(rt) && sp_form && (x & 3) == 0 && off >= 0 && off < 1024 {
+                return half(0x9000 | (bit(op == LDR) << 11) | (rt << 8) | (x >> 2));
+            } else if off >= 0 && off < 4096 {
+                return wide(m.t32 | 0x80 | rn, (rt << 12) | x);
+            } else if off >= -255 && off < 0 {
+                return wide(m.t32 | rn, (rt << 12) | 0x0C00 | ((0 - off) as u32));
+            }
+            return fail(BAD_OFFSET, x);
+        }
+    }
+}
+
+fn ones(x: u32) -> u32 {
+    var n = 0u32;
+    var v = x;
+    while v != 0 {
+        n += v & 1;
+        v >>= 1;
+    }
+    return n;
+}
+
+fn trailing_zeros(x: u32) -> u32 {
+    var n = 0u32;
+    while n < 32 && ((x >> n) & 1) == 0 {
+        n += 1;
+    }
+    return n;
+}
+
+fn push(regs: u32) -> Result<Enc, EncError> {
+    if regs == 0 || (regs & 0xA000) != 0 {
+        return fail(BAD_REG_LIST, regs);
+    }
+    if (regs & 0xBF00) == 0 {
+        return half(0xB400 | ((regs & 0x4000) >> 6) | (regs & 0xFF));
+    } else if ones(regs) == 1 {
+        // STR rt, [sp, #-4]!
+        return wide(0xF84D, (trailing_zeros(regs) << 12) | 0x0D04);
+    }
+    return wide(0xE92D, regs);
+}
+
+fn pop(regs: u32) -> Result<Enc, EncError> {
+    if regs == 0 || (regs & 0x2000) != 0 || (regs & 0xC000) == 0xC000 {
+        return fail(BAD_REG_LIST, regs);
+    }
+    if (regs & 0x7F00) == 0 {
+        return half(0xBC00 | ((regs & 0x8000) >> 7) | (regs & 0xFF));
+    } else if ones(regs) == 1 {
+        // LDR rt, [sp], #4
+        return wide(0xF85D, (trailing_zeros(regs) << 12) | 0x0B04);
+    }
+    return wide(0xE8BD, regs);
+}
+
+// The offset field of LDREX/STREX.
+fn excl_off(off: u32) -> Result<u32, EncError> {
+    if (off & 3) == 0 && off < 1024 {
+        return Ok(off >> 2);
+    }
+    return Err(EncError { kind: BAD_IMM, value: off });
+}
+
+fn ldrex(rt: u32, rn: u32, off: u32) -> Result<Enc, EncError> {
+    let _ = gp(rt)?;
+    let _ = not_pc(rn)?;
+    let field = excl_off(off)?;
+    return wide(0xE850 | rn, (rt << 12) | 0x0F00 | field);
+}
+
+fn strex(rd: u32, rt: u32, rn: u32, off: u32) -> Result<Enc, EncError> {
+    let _ = gp(rd)?;
+    let _ = gp(rt)?;
+    let _ = not_pc(rn)?;
+    if rd == rt || rd == rn {
+        return fail(BAD_REG, rd);
+    }
+    let field = excl_off(off)?;
+    return wide(0xE840 | rn, (rt << 12) | (rd << 8) | field);
+}
+
+// ---- one instruction ----
+
+// Encodes `i` as `cg_thumb::try_encode` does: 2 or 4 bytes, or an error.
+pub fn encode(i: Inst) -> Result<Enc, EncError> {
+    match i {
+        Inst::Dp(op, rd, rn, op2, s) => { return dp(op, rd, rn, op2, s); }
+        Inst::Mov(rd, op2, s) => { return mov(rd, op2, s); }
+        Inst::Mvn(rd, op2, s) => { return mvn(rd, op2, s); }
+        Inst::Movw(rd, imm) => { return movw(0xF240, rd, imm); }
+        Inst::Movt(rd, imm) => { return movw(0xF2C0, rd, imm); }
+        Inst::Shift(op, rd, rn, rm, s) => { return shift(op, rd, rn, rm, s); }
+        Inst::Mul(rd, rn, rm, s) => { return mul(rd, rn, rm, s); }
+        Inst::Umull(rlo, rhi, rn, rm) => { return long_mul(0xFBA0, rlo, rhi, rn, rm); }
+        Inst::Smull(rlo, rhi, rn, rm) => { return long_mul(0xFB80, rlo, rhi, rn, rm); }
+        Inst::Sdiv(rd, rn, rm) => { return div(0xFB90, rd, rn, rm); }
+        Inst::Udiv(rd, rn, rm) => { return div(0xFBB0, rd, rn, rm); }
+        Inst::Cmp(rn, op2) => { return cmp(rn, op2); }
+        Inst::B(cond, off) => {
+            match branch(cond, off, false) {
+                Ok(e) => { return Ok(e); }
+                Err(_) => { return branch(cond, off, true); }
+            }
+        }
+        Inst::Bl(off) => { return bl(off); }
+        Inst::Bx(rm) => {
+            let _ = not_pc(rm)?;
+            return half(0x4700 | (rm << 3));
+        }
+        Inst::Blx(rm) => {
+            let _ = not_pc(rm)?;
+            return half(0x4780 | (rm << 3));
+        }
+        Inst::Mem(op, rt, addr) => { return mem(op, rt, addr); }
+        Inst::LdrLit(rt, off) => {
+            match ldr_lit(rt, off, false) {
+                Ok(e) => { return Ok(e); }
+                Err(_) => { return ldr_lit(rt, off, true); }
+            }
+        }
+        Inst::Push(regs) => { return push(regs); }
+        Inst::Pop(regs) => { return pop(regs); }
+        Inst::Ldrex(rt, rn, off) => { return ldrex(rt, rn, off); }
+        Inst::Strex(rd, rt, rn, off) => { return strex(rd, rt, rn, off); }
+        Inst::Dmb => { return wide(0xF3BF, 0x8F5F); }
+        Inst::Dsb => { return wide(0xF3BF, 0x8F4F); }
+        Inst::Isb => { return wide(0xF3BF, 0x8F6F); }
+        Inst::Cpsid => { return half(0xB672); }
+        Inst::Cpsie => { return half(0xB662); }
+        Inst::MrsPrimask(rd) => {
+            let _ = gp(rd)?;
+            return wide(0xF3EF, 0x8010 | (rd << 8));
+        }
+        Inst::MsrPrimask(rn) => {
+            let _ = gp(rn)?;
+            return wide(0xF380 | rn, 0x8810);
+        }
+        Inst::Udf(imm) => { return half(0xDE00 | imm); }
+        Inst::Nop => { return half(0xBF00); }
+        Inst::Wfi => { return half(0xBF30); }
+        Inst::Bkpt(imm) => { return half(0xBE00 | imm); }
+    }
+}

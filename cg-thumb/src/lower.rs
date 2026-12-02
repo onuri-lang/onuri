@@ -2488,6 +2488,24 @@ fn fill(buf: &mut [u8], at: u32, t: &Ty, l: &Lit) -> Result<(), String> {
 
 /// Lower a whole module to a bare-metal image.
 pub fn lower(m: &Module, o: &Options) -> R<Image> {
+    lower_with(m, o, false).map(|(img, _)| img)
+}
+
+/// What the assembler of [`lower_traced`] was given and what it made: the
+/// input of the Onuri encoder (`selfhost/thumb2`) and the Rust encoder's output.
+pub struct AsmTrace {
+    /// [`Asm::to_words`] just before [`Asm::finish`].
+    pub words: Vec<u32>,
+    /// The finished code; the image holds it right after the vector table.
+    pub code: crate::Code,
+}
+
+/// [`lower`], also returning the assembler's input and output (ADR-0010 3b).
+pub fn lower_traced(m: &Module, o: &Options) -> R<(Image, AsmTrace)> {
+    lower_with(m, o, true).map(|(img, t)| (img, t.expect("traced")))
+}
+
+fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace>)> {
     onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
     // RAM image: runtime state, then globals.
     let mut init = vec![0u8; STATE_SIZE as usize];
@@ -2616,6 +2634,7 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         .map(|f| (f.name.clone(), e.fns[f.name.as_str()]))
         .chain(named.iter().map(|(n, l)| (n.to_string(), *l)))
         .collect();
+    let words = trace.then(|| e.a.to_words());
     let code = e.a.finish().map_err(asm_err)?;
     // RFC-0008 9.1: an exported function keeps its symbol in the image.
     let exports: Vec<(String, u32)> = m
@@ -2637,10 +2656,11 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
         .into_iter()
         .filter_map(|(n, l)| code.offset(l).map(|o| (n, code_at + o)))
         .collect();
-    Ok(Image {
+    let img = Image {
         elf,
         symbols,
         ends,
         ram_bytes: init.len() as u32,
-    })
+    };
+    Ok((img, words.map(|words| AsmTrace { words, code })))
 }

@@ -20,7 +20,10 @@ mod inst;
 pub mod lower;
 
 pub use asm::{Asm, Code, Label};
-pub use inst::{Addr, Cond, DpOp, Inst, MemOp, Operand, Reg, ShiftOp, encode, try_encode};
+pub use inst::{
+    Addr, Cond, DpOp, Inst, MemOp, Operand, Reg, ShiftOp, encode, to_words as inst_to_words,
+    try_encode,
+};
 
 use std::fmt;
 

@@ -262,6 +262,83 @@ pub enum Inst {
     Bkpt(u8),
 }
 
+/// `i` as eight words for the Onuri encoder (`selfhost/thumb2`): its variant
+/// number (declaration order, `Dp` = 0 … `Bkpt` = 32), then up to six fields
+/// in declaration order, unused ones 0. Registers and enums are their numbers,
+/// `bool` is 0 or 1, an `i32` is its two's complement bits, an [`Operand`] is
+/// two fields (0 for a register, 1 for an immediate; then the value) and an
+/// [`Addr`] three (0 = `Imm`, `rn`, `off`; 1 = `Reg`, `rn`, `rm`, `shift`).
+pub fn to_words(i: &Inst) -> [u32; 7] {
+    use Inst::*;
+    let rg = |x: Reg| x.0 as u32;
+    let op2 = |o: Operand| match o {
+        Operand::Reg(x) => (0, rg(x)),
+        Operand::Imm(v) => (1, v),
+    };
+    let f: (u32, [u32; 6]) = match *i {
+        Dp {
+            op,
+            rd,
+            rn,
+            op2: o,
+            s,
+        } => {
+            let (k, v) = op2(o);
+            (0, [op as u32, rg(rd), rg(rn), k, v, s as u32])
+        }
+        Mov { rd, op2: o, s } => {
+            let (k, v) = op2(o);
+            (1, [rg(rd), k, v, s as u32, 0, 0])
+        }
+        Mvn { rd, op2: o, s } => {
+            let (k, v) = op2(o);
+            (2, [rg(rd), k, v, s as u32, 0, 0])
+        }
+        Movw { rd, imm } => (3, [rg(rd), imm as u32, 0, 0, 0, 0]),
+        Movt { rd, imm } => (4, [rg(rd), imm as u32, 0, 0, 0, 0]),
+        Shift { op, rd, rn, rm, s } => (5, [op as u32, rg(rd), rg(rn), rg(rm), s as u32, 0]),
+        Mul { rd, rn, rm, s } => (6, [rg(rd), rg(rn), rg(rm), s as u32, 0, 0]),
+        Umull { rdlo, rdhi, rn, rm } => (7, [rg(rdlo), rg(rdhi), rg(rn), rg(rm), 0, 0]),
+        Smull { rdlo, rdhi, rn, rm } => (8, [rg(rdlo), rg(rdhi), rg(rn), rg(rm), 0, 0]),
+        Sdiv { rd, rn, rm } => (9, [rg(rd), rg(rn), rg(rm), 0, 0, 0]),
+        Udiv { rd, rn, rm } => (10, [rg(rd), rg(rn), rg(rm), 0, 0, 0]),
+        Cmp { rn, op2: o } => {
+            let (k, v) = op2(o);
+            (11, [rg(rn), k, v, 0, 0, 0])
+        }
+        B { cond, offset } => (12, [cond as u32, offset as u32, 0, 0, 0, 0]),
+        Bl { offset } => (13, [offset as u32, 0, 0, 0, 0, 0]),
+        Bx { rm } => (14, [rg(rm), 0, 0, 0, 0, 0]),
+        Blx { rm } => (15, [rg(rm), 0, 0, 0, 0, 0]),
+        Mem { op, rt, addr } => {
+            let a = match addr {
+                Addr::Imm { rn, off } => [0, rg(rn), off as u32, 0],
+                Addr::Reg { rn, rm, shift } => [1, rg(rn), rg(rm), shift as u32],
+            };
+            (16, [op as u32, rg(rt), a[0], a[1], a[2], a[3]])
+        }
+        LdrLit { rt, offset } => (17, [rg(rt), offset as u32, 0, 0, 0, 0]),
+        Push { regs } => (18, [regs as u32, 0, 0, 0, 0, 0]),
+        Pop { regs } => (19, [regs as u32, 0, 0, 0, 0, 0]),
+        Ldrex { rt, rn, offset } => (20, [rg(rt), rg(rn), offset, 0, 0, 0]),
+        Strex { rd, rt, rn, offset } => (21, [rg(rd), rg(rt), rg(rn), offset, 0, 0]),
+        Dmb => (22, [0; 6]),
+        Dsb => (23, [0; 6]),
+        Isb => (24, [0; 6]),
+        Cpsid => (25, [0; 6]),
+        Cpsie => (26, [0; 6]),
+        MrsPrimask { rd } => (27, [rg(rd), 0, 0, 0, 0, 0]),
+        MsrPrimask { rn } => (28, [rg(rn), 0, 0, 0, 0, 0]),
+        Udf(imm) => (29, [imm as u32, 0, 0, 0, 0, 0]),
+        Nop => (30, [0; 6]),
+        Wfi => (31, [0; 6]),
+        Bkpt(imm) => (32, [imm as u32, 0, 0, 0, 0, 0]),
+    };
+    let mut w = [f.0; 7];
+    w[1..].copy_from_slice(&f.1);
+    w
+}
+
 /// Encodes `i`, panicking if it has no encoding. Use [`try_encode`] to get
 /// the error instead.
 pub fn encode(i: &Inst) -> Vec<u8> {

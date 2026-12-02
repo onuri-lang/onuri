@@ -1,0 +1,97 @@
+// Web L1 (domains/web/VALUES.md), stage 0: a click counter.
+// A label shows "횟수: N"; "+1" adds one, "초기화" sets it back to 0. The program is a module
+// with no `#[entry]`: the host calls `init` once, then `on_event` for each event, and may read
+// `clicks` (an i64, which crosses to JS as a BigInt; W5). State lives in globals between calls.
+// The UI strings are Korean on purpose: they are test data for W4 (Hangul at the boundary).
+#![cap(no_heap)]
+
+extern fn dom_body() -> i32;
+extern fn dom_create(tag: u32) -> i32;
+extern fn dom_append(parent: i32, child: i32);
+extern fn dom_set_text(node: i32, p: *u8, n: u32);
+extern fn dom_listen(node: i32, kind: u32);
+
+// Tag and event codes of host.web (interp/src/web.rs).
+global SPAN: u32 = 2;
+global BUTTON: u32 = 3;
+global CLICK: u32 = 1;
+
+global var LABEL: i32 = 0;
+global var PLUS: i32 = 0;
+global var RESET: i32 = 0;
+global var COUNT: u32 = 0;
+global var CLICKS: i64 = 0;
+
+// Writes `prefix` followed by `n` in decimal into `buf`; gives the byte length.
+fn format(buf: &mut [u8; 32], prefix: &str, n: u32) -> u32 {
+    var len = 0u32;
+    for b in prefix.as_bytes() {
+        buf[len] = b;
+        len += 1;
+    }
+    var digits = [0u8; 10];
+    var k = 0u32;
+    var v = n;
+    loop {
+        digits[k] = 48u8 + (v % 10) as u8;
+        k += 1;
+        v = v / 10;
+        if v == 0 { break; }
+    }
+    while k > 0 {
+        k -= 1;
+        buf[len] = digits[k];
+        len += 1;
+    }
+    return len;
+}
+
+fn show_count() {
+    var buf = [0u8; 32];
+    let n = format(&mut buf, "횟수: ", COUNT);
+    unsafe { dom_set_text(LABEL, addr_of(buf[0]), n); }
+}
+
+fn button(body: i32, label: &str) -> i32 {
+    var buf = [0u8; 32];
+    var n = 0u32;
+    for b in label.as_bytes() {
+        buf[n] = b;
+        n += 1;
+    }
+    let node = dom_create(BUTTON);
+    unsafe { dom_set_text(node, addr_of(buf[0]), n); }
+    dom_listen(node, CLICK);
+    dom_append(body, node);
+    return node;
+}
+
+#[export("init")]
+pub fn init() {
+    if LABEL != 0 { return; }
+    let body = dom_body();
+    LABEL = dom_create(SPAN);
+    show_count();
+    dom_append(body, LABEL);
+    PLUS = button(body, "+1");
+    RESET = button(body, "초기화");
+}
+
+#[export("on_event")]
+pub fn on_event(node: i32, kind: u32) {
+    if kind != CLICK { return; }
+    if node == PLUS {
+        COUNT += 1;
+    } else if node == RESET {
+        COUNT = 0;
+    } else {
+        return;
+    }
+    CLICKS += 1;
+    show_count();
+}
+
+#[export("clicks")]
+pub fn clicks() -> i64 {
+    return CLICKS;
+}

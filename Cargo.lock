@@ -3,9 +3,21 @@
 version = 4
 
 [[package]]
+name = "a64-sim"
+version = "0.1.0"
+
+[[package]]
+name = "cg-a64"
+version = "0.1.0"
+dependencies = [
+ "a64-sim",
+]
+
+[[package]]
 name = "cg-thumb"
 version = "0.1.0"
 dependencies = [
+ "cg-x64",
  "onuri-interp",
  "thumb-sim",
 ]
