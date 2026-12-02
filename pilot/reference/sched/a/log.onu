@@ -1,0 +1,40 @@
+// pkg::log: the log words of the task text, written into the current command's log.
+use pkg::state::Sched;
+
+global RUN: u32 = 100;
+global WAKE: u32 = 200;
+global WAIT: u32 = 300;
+global PRIORITY: u32 = 400;
+global IDLE: u32 = 500;
+
+// Task `t` starts running.
+pub fn started(s: &mut Sched, t: u32) {
+    s.switches += 1;
+    s.log.push(RUN + t);
+}
+
+// Task `t` is woken.
+pub fn woken(s: &mut Sched, t: u32) {
+    s.log.push(WAKE + t);
+}
+
+// Task `t` starts to wait for mutex `m`.
+pub fn waits_mutex(s: &mut Sched, t: u32, m: u32) {
+    s.log.push(WAIT + 10 * t + m);
+}
+
+// Task `t` starts to wait for semaphore `x`.
+pub fn waits_sem(s: &mut Sched, t: u32, x: u32) {
+    s.log.push(WAIT + 10 * t + 4 + x);
+}
+
+// Task `t`'s effective priority is now `p`.
+pub fn priority(s: &mut Sched, t: u32, p: u32) {
+    s.changes += 1;
+    s.log.push(PRIORITY + 10 * t + p);
+}
+
+// The CPU goes idle.
+pub fn idle(s: &mut Sched) {
+    s.log.push(IDLE);
+}

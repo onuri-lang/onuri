@@ -251,6 +251,26 @@ fn regex_library_use_is_flagged_for_review() {
 }
 
 #[test]
+fn sched_cases_reach_every_status_and_fit_the_output() {
+    // Every status the text defines (0 to 13) occurs, and every case's output stays within
+    // what the runtimes record (256 words).
+    let t = find("sched").unwrap();
+    let mut all = Vec::new();
+    for (k, c) in cases("sched", true).iter().enumerate() {
+        let out = (t.expected)(c);
+        assert!(
+            out.len() <= 250,
+            "sched case {k}: {} output words",
+            out.len()
+        );
+        all.extend(stage2::sched::statuses(c));
+    }
+    for code in 0..=13 {
+        assert!(all.contains(&code), "no sched command has status {code}");
+    }
+}
+
+#[test]
 fn wrong_solutions_fail() {
     let langs = langs();
     for task in STAGE2 {
