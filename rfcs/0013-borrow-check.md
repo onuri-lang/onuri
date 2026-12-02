@@ -80,7 +80,7 @@ Lowering emits six marker instructions. Each is an identity or a no-op at run ti
 |---|---|---|
 | `%r = borrow.shared %p` | `&p`, a view, an autoref for a `&self` method | a new shared loan on `p`'s paths; `%r` carries it |
 | `%r = borrow.unique %p` | `&mut p`, `as_mut_slice`, `for x in &mut v` | a new unique loan |
-| `%r = borrow.two_phase %p` | the receiver of a `&mut self` method call | a unique loan that acts as shared until its use as that call's argument (section 6.4) |
+| `%r = borrow.two_phase %p` | the receiver of a `&mut self` method call; a `&mut p` written as a call argument | a unique loan that acts as shared until its use as that call's argument (section 6.4) |
 | `move %p` | a resource moved out of a place (by-value argument, `let`, return, `pop`/`remove` result) | a write to every path under `p` |
 | `storage.dead %slot` | the end of a local's scope | a write to every path under the slot; later uses of loans on it are errors |
 | `suspend` | each `await` (the edge where the poll function returns `Pending`) | no loan on task state or on the poll frame may be live across it |
@@ -95,7 +95,8 @@ A **path** is a root and a list of projections.
 
 - **Roots:** a local (`stack.alloc`), a global (`global.addr`), a text literal (`rodata`), a pointer parameter (the caller's place, `param^`), a field of the task state.
 - **Parameter loans.** Each pointer parameter also carries one opaque loan, its **parameter loan**, standing for whatever the caller lent. So a pointer derived from a parameter, or a borrowed (view or reference) field loaded through one, never has an empty origin, and 5.7 sees it.
-- **Ownership moves carry no loan.** An owning pointer (a collection's buffer, as the side table marks it) is not a borrow. When a value is moved (a `move` marker on its source, or a by-value resource parameter), the copied bytes carry only the origins stored in its borrowed fields, not the parameter loan or the loan on the owning pointer. So the generated `push` of a `Vec<Vec<u32>>`, `fn mk(v: Vec<u32>) -> S { return S { items: v }; }` and `t::start` with a `Vec` argument are not escapes.
+- **Parameters start with a stored origin.** At function entry, every path under a pointer parameter's root, including a struct or enum passed by value (lowering passes it as a pointer to the caller's slot), has the stored origin {that parameter's loan}. A load, a `copy.bytes` or a move from such a path carries it. So `fn put2(o: &mut Scan, s: Scan) { let t = s; o.data = t.data; }` is `borrow_escapes`, and a by-value `Option<&T>` parameter is tracked like a reference parameter.
+- **Ownership moves carry no loan for owning pointers.** An owning pointer (a collection's buffer, as the side table marks it) is not a borrow. When a value is moved (a `move` marker on its source, or a by-value resource parameter), the copy drops only the loans on its owning-pointer fields. The stored origins of its borrowed fields, including a parameter's entry origin, move with it. So the generated `push` of a `Vec<Vec<u32>>`, `fn mk(v: Vec<u32>) -> S { return S { items: v }; }` and `t::start` with a `Vec` argument are not escapes.
 - **Projections:** `.f` (field `f`), `[*]` (any element), `^` (through a pointer loaded from memory).
 
 So `v.buf^[*]` is "any element of the buffer that `v`'s header points to", and `s.data` is the view field of a holder.
@@ -175,7 +176,7 @@ At each action `A` on paths `P` through access pointer `a` (or directly on a roo
 
 "`L` is in `a`'s origin" means the access goes through `L` or through a pointer derived from it. That is how `r.f = 1` is allowed while `r = &mut s` is live, and `s.f = 1` is not.
 
-**Within one call.** The arguments of one call act at the same time. Each argument's deep paths include the paths of every loan stored under it. Two arguments whose paths overlap conflict when either is unique. Derivation never excuses that: `f(r, r.as_slice())` and `f(r, r)` with `r = &mut v` are errors, as in Rust, because inside `f` the two parameters are separate roots. Two shared arguments never conflict. **Element references as arguments.** Where stage 1 passes `&v[i]` of a copyable plain-data element to a `&P` parameter as a copy in a temporary (RFC-0007 §11 table), it stays a copy, borrowed for the call. So `h(&ps[0], &mut ps)`, accepted in stage 1, stays accepted (R4). Everywhere else (`let r = &v[i];`, a holder field, a `&mut`, a non-copyable element) `&v[i]` is a view. This is the v0 argument-overlap rule, now on paths (`f(&mut s.v, &mut s)` and `f(&mut vv[0], &mut vv)` are errors; `f(&mut s.a, &s.b)` is allowed).
+**Within one call.** The arguments of one call act at the same time. Each argument's deep paths include the paths of every loan stored under it. Two arguments whose paths overlap conflict when either is unique. Derivation never excuses that: `f(r, r.as_slice())` and `f(r, r)` with `r = &mut v` are errors, as in Rust, because inside `f` the two parameters are separate roots. Two shared arguments never conflict. **Element references as arguments.** Where stage 1 passes `&v[i]` of a copyable plain-data element to a `&P` parameter as a copy in a temporary (RFC-0007 §11 table), it stays a copy, borrowed for the call, **but only when the call's result is not tied to that parameter** (5.6). When it is tied (`let r = id(&ps[0]);` with `fn id(p: &P) -> &u32`), `&ps[0]` is a view of `ps`, as stage 1 also treats it, and a later `ps.clear()` while `r` is live is rejected. So `h(&ps[0], &mut ps)` and `k(&mut ps, &ps[0])`, accepted in stage 1, stay accepted (R4); the second through the two-phase `&mut` argument (6.4). Everywhere else (`let r = &v[i];`, a holder field, a `&mut`, a non-copyable element) `&v[i]` is a view. This is the v0 argument-overlap rule, now on paths (`f(&mut s.v, &mut s)` and `f(&mut vv[0], &mut vv)` are errors; `f(&mut s.a, &s.b)` is allowed).
 
 ### 5.6 Calls
 
@@ -206,6 +207,16 @@ It keeps origins inside one function's frame. That is why the check is modular: 
 - **Volatile and MMIO.** `volatile.load` and `volatile.store` are only a read and a write for the check. The check never reorders, merges or removes them (E7). MMIO through `inttoptr` is raw and unchecked.
 - **DMA and other hardware readers.** A view turned into an integer address (to program a DMA engine) loses its loan, while the hardware keeps reading the buffer. Keeping the buffer alive until the transfer ends is the `unsafe` code's duty, as in Rust.
 
+### 5.9 Length loans
+
+An access is safe only if the index was checked against the current length. A length is an integer, so it has no origin of its own. The check therefore tracks lengths separately.
+
+- An integer loaded from memory through a pointer, and used (directly or through arithmetic) as the bound of a `bounds.check`, as the index of an `elem.addr` with no check, or as an elided bound (O6), carries a **length loan**: a shared loan on the path it was loaded from.
+- The length loan is live from the load to the last access it justifies.
+- A write or invalidation of that path while the length loan is live is an error, by the rule of 5.5, locally and through the stale-index record of 8.3.2.
+
+So a generated `truncate` that reads `self.len` once and then runs destructors that pop the same collection is rejected, whether its later accesses have a `bounds.check` or not. A view formed by `view()` reads its length with its base, so the length loan is live across any call in its bounds.
+
 ## 6. Evaluation order
 
 ### 6.1 The rules
@@ -216,7 +227,7 @@ These rules are part of the language. The spec (syntax-v0 §6, to be moved to th
 - **O2. Base before index.** For a place `b[i]`, `b[a..c]`, `b.f`: the base `b` is evaluated first, down to its address. For an element of a growable collection, that includes loading the buffer pointer. Then the index or bounds, then the bounds check, then the access.
 - **O3. A view is formed when its base is evaluated.** `&v[a..b]`, `v.as_slice()`, `&v[i]`, `for x in &v` form their loan at the base, before the indices and bounds.
 - **O4. Assignment: right side first.** For `p = e` and `p op= e`, `e` is evaluated first, then the place `p`, then the store. (This is stage 1's rule and Rust's.)
-- **O5. Two-phase receivers.** For a method that takes `&mut self` (`v.push(x)`, `vv[i].push(x)`), the receiver's place is evaluated first (O1) and its loan is reserved. The arguments are evaluated next. The loan is activated at the call. (`p op= e` needs no reservation: O4 evaluates `e` before `p`.)
+- **O5. Two-phase `&mut` at calls.** For a method that takes `&mut self` (`v.push(x)`, `vv[i].push(x)`), and for every `&mut p` written as a call argument, the place is evaluated in its position (O1) and its loan is reserved. The other arguments are evaluated next. The loan is activated at the call. (`p op= e` needs no reservation: O4 evaluates `e` before `p`.)
 - **O6. Loops over a view.** `for x in &v` and `for x in &mut v` form one marked loan before the loop. Each element pointer is derived from that loan in each iteration, so the loan is live for the whole loop. A bounds check elided by RFC-0009 4.4 is allowed only where the checker confirms that the view's loan is live from the length's read to the access; otherwise the check is kept and a test fails (lowering bug).
 
 ### 6.2 Why the #71 hole class is impossible
@@ -232,7 +243,7 @@ The holes of round 4 are `v.as_slice()[h(&mut v)]`, `&v[0..h(&mut v) + 1]`, `Sca
 
 `%b` carries a loan on `v.buf^`. It is live across `call @h`, which writes every path under `v`. Section 5.5 rejects it. This does not depend on which source form produced `%b`. Any form that holds a pointer into the buffer across the call is caught, and any form that does not hold one is safe.
 
-So the claim is not "the check models every construct". It is: **the check runs on the instructions that execute, so any pointer that is live across a conflicting action is found, whatever syntax made it.** The order rules only decide which programs are accepted. They cannot make an accepted program unsafe. If lowering broke an order rule, the check would still be sound for what lowering emitted; a test of the order rules (11.6) catches that drift as a behavior change.
+So the claim is not "the check models every construct". It is: **the check runs on the instructions that execute, so any pointer that is live across a conflicting action is found, whatever syntax made it.** The order rules only decide which programs are accepted. They cannot make an accepted program unsafe, provided every value that justifies an access is tracked: a pointer by its loan, and a length or index read from memory by its **length loan** (5.9). If lowering broke an order rule, the check would still be sound for what lowering emitted; a test of the order rules (11.6) catches that drift as a behavior change.
 
 ### 6.3 Accepted, rejected
 
@@ -246,7 +257,7 @@ So the claim is not "the check models every construct". It is: **the check runs 
 | `&v[0..h(&mut v) + 1]` and h1–h13 | rejected | O3 |
 | `f(&v[0..1], g(&mut v))` | rejected | the view is live at the call when `g`'s write happens |
 | `f(g(&mut v), &v[0..1])` | accepted | `g` returns before the view is formed |
-| `a[h(&mut a)]` on a local array | accepted | an array's base is a root, and its storage is never freed; no loan is live across `h` |
+| `a[h(&mut a)]` on a local array | accepted | an array local's base is a root (`stack.alloc`, `global.addr`), its storage is never freed, and its length is a constant; no loan is live across `h`. This does not cover the inline `data` field of a Fixed type: `&fv[0..h(&mut fv)]` is rejected, because the length read with the base is a length loan (5.9) live across `h`'s write |
 
 The last row is stricter in stage 1, which rejected it syntactically. Accepting it is ADR-0007 principle 3.
 
@@ -254,7 +265,7 @@ The last row is stricter in stage 1, which rejected it syntactically. Accepting 
 
 A `borrow.two_phase` loan is **reserved** from its marker to its activation. While reserved it behaves as shared: reads and shared loans of overlapping paths are allowed; writes, unique loans and moves are errors. Its parents are reserved with it: the internal pointers that computed the receiver's place (for `vv[0].push(..)`, the loaded buffer pointer of `vv`) count as shared until the activation, even though they are inferred unique. So `vv[0].push(vv[1].len())` is accepted, as in stage 1. It is **activated** at its use as the call's receiver argument. From then on it and its parents are unique.
 
-This is Rust's rule for autoref receivers. It is limited to method receivers. A `&mut p` written as an argument is an ordinary unique loan from where it is written.
+This is Rust's rule for autoref receivers, extended to `&mut` arguments so that stage 1's `k(&mut ps, &ps[0])` stays accepted. A reservation forbids every write and unique loan, so the extension accepts only reads during the remaining arguments: `f(&mut v, g(&mut v))` is still rejected. A `&mut p` bound with `let` is an ordinary unique loan from where it is written.
 
 ## 7. Invalidation
 
@@ -335,11 +346,11 @@ A call or a drop-glue call performs its callee's effects. So a pop inside a dest
 *Records per parameter.* For each pointer parameter `p` of `f`, and each global `G`, the summary records:
 - **held:** `f` holds a loan derived from `p` (directly, or stored in a holder reached from `p`) across an action that may write or invalidate under `G`;
 - **re-used:** `f` uses `p` itself, or a pointer freshly derived from it, after an action that may invalidate a path `Q` under `G`;
-- **stale index:** `f` uses an integer loaded through `p` (a length, a count) as the index of an `elem.addr` with no `bounds.check`, or as an elided bound (O6), after an action that may write under `G`, without loading it again after that action.
+- **stale index:** a length loan (5.9) taken through `p` is live across an action that may write or invalidate under `G`.
 
 "After" follows the control-flow graph, loop back edges included.
 
-*Forwarding.* When `f` passes a pointer derived from its parameter `p`, or a holder that stores one, to a parameter `q` of a callee, `f` inherits `q`'s records for `p`, with the path projections translated. Records are computed to a fixpoint with the summaries. So a one-line wrapper `fn w(x: &mut FixedVec<Conn, 2>) { x.clear(); }` carries `clear`'s records.
+*Forwarding.* When `f` passes a pointer derived from its parameter `p`, or any value whose stored origin contains `p`'s loan (a holder, an `Option<&T>` filled by `x.get_ref(0)`), to a parameter `q` of a callee, `f` inherits `q`'s records for `p`, with the path projections translated. Records are computed to a fixpoint with the summaries. So a one-line wrapper `fn w(x: &mut FixedVec<Conn, 2>) { x.clear(); }` carries `clear`'s records.
 
 *The call-site test.* At a call, or a drop-glue call, take each argument's **deep paths**: its own paths and the paths of every loan stored under it (the same set 5.5 uses). For each such path `P` rooted at a global `G`:
 - a **held** or **stale index** record for `G` is an error;
@@ -442,7 +453,7 @@ Every program found in #71's review rounds and in the later probes becomes a fil
 | Round 3: the eight named programs and the 1,224-program enumeration, now over `Vec` as well as `FixedVec` and `FixedString` | 1,232+ | reject with the action, run without it |
 | Round 4: h1–h13, `g1`, `ctl` | 15 | reject |
 | Later probes (`ca`, `cb`, `d`, `dd`, `e`, `f`, `g`, `h`, `i`, `j`, `k`, `r` and the rest; 175 files) | 175 | each classified: reject (a loan conflict), reject (move check), or run (safe; output checked) |
-| This RFC's paper adversarial rounds (section 17, `adversarial-r1/`, `adversarial-r2/`) | 19 | holes 1–5 reject; ambiguities as the fixed rules say; precision cases 11 and 12 run |
+| This RFC's paper adversarial rounds (section 17, `adversarial-r1/` to `adversarial-r3/`) | 24 | holes 1–5 reject; ambiguities as the fixed rules say; precision cases 11 and 12 run |
 
 R2 is read as follows: every program that was a use after free **under the evaluation order that stage 1 ships** is rejected. The four round-1 assignment programs are not, because stage 1's O4 made them safe and stage 1 accepts them; R4 requires that they stay accepted. They stay as run tests. The ADR that decides this RFC records this reading (ADR-0007 principle 4).
 
@@ -483,7 +494,8 @@ It catches what plain memory checks miss: a stale view into a buffer that was tr
 The tracker shares the rules of 5.4 and 5.5, so a mistake in those rules would pass both. The ground truth therefore also has a **physical** part that does not depend on the rules:
 - in test mode, every growth of a `Vec` or `Map` reallocates, and the old buffer is freed and poisoned, so any stale pointer into it is a memory error;
 - `truncate`, `clear`, `pop` and `remove` poison the slots past the new length;
-- the interpreter marks slots uninitialized after a move-out and after a destructor runs.
+- the interpreter marks slots uninitialized after a move-out and after a destructor runs;
+- the interpreter marks a call's stack objects dead when it returns, so a read through a pointer into a returned frame is a memory error. Today it is not (the third adversarial pass read 7 out of a dead frame), which also weakens the evidence that section 10 asks for.
 
 A generated or fuzzed program counts as safe only if both the tracker and the physical checks pass.
 
@@ -623,6 +635,20 @@ A second fresh agent attacked the revised text. It built today's `oir` to see wh
 | 7 | precision | `h(&ps[0], &mut ps)`, accepted in stage 1, would be rejected if `&ps[0]` became a view | element references as arguments keep stage 1's copy (5.5, 14.1 item 4) |
 
 The reviewer also checked and found sound: the two-phase parent reservation, the suspend edge (cancelling a running task traps), enum payload layout, and the frontend's `critical` rule for global borrows, which lives in place lowering and survives M3. Its test programs are in the reviewer's scratch directory, and they go into `adversarial-r2/` in 11.1.
+
+### Pass 3 (2026-12-02, on 8eb1d4d)
+
+A third fresh agent attacked the text after fix attempt 2. It found 3 blocking findings (2 holes and 1 soundness ambiguity) and 2 non-blocking ones. This was soundness fix attempt 3, the last one ADR-0010 decision 6 allows before the case goes to Lumina.
+
+| # | Kind | Finding | Fix (section) |
+|---|---|---|---|
+| 1 | hole | a view inside a by-value parameter (`fn put2(o: &mut Scan, s: Scan) { let t = s; o.data = t.data; }`, a by-value `Option<&Conn>`) lost its origin on a copy or move | every path under a parameter root starts with the parameter's stored origin; moves drop only owning-pointer loans (5.1) |
+| 2 | stale view | the element-copy exception applied when the result was tied to the copy (`let r = id(&ps[0]); ps.clear(); *r`) | the copy applies only when the result is not tied to that parameter (5.5) |
+| 3 | ambiguity | a length read once and used as the bound of a present `bounds.check` was not tracked (`truncate` with re-entrant destructors; `&fv[0..h(&mut fv)]` on a Fixed type) | length loans (5.9); the stale-index record uses them (8.3.2); 6.2 and 6.3 qualified |
+| 4 | precision | `k(&mut ps, &ps[0])`, accepted in stage 1, was rejected | `&mut` call arguments are two-phase (O5, 6.4) |
+| 5 | ambiguity (non-blocking) | is an `Option<&T>` a holder for forwarding? | "any value whose stored origin contains `p`'s loan" (8.3.2) |
+
+**A stage-1 hole found on the way.** Stage 1, on `main`, accepts `fn put2(o: &mut Scan, s: Scan) { o.data = s.data; }`. A caller that passes a view of its own local array can then read it through `keep.data` after its frame is gone; the reviewer's run read 7 out of a dead frame (its scratch directory, `put_s1.onu`, `put_mv.onu`). The interpreter does not flag reads of dead frames (11.4 now asks for it). Under ADR-0007 principle 2 this is a memory-safety defect to track and block. It is reported in the PR for an issue and a stage-1 fix (reject storing a by-value parameter's view field through another parameter). The new check rejects it by 5.1 and 5.7.
 
 ## 18. References
 
