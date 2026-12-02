@@ -1,0 +1,73 @@
+// pkg::reader: splits the input words into commands.
+use pkg::codes;
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+// One command: its opcode and its operands (at most 6, PACKET's).
+pub struct Cmd {
+    op: u32,
+    a: [u32; 6],
+}
+
+pub struct Reader {
+    pos: u32,
+    len: u32,
+}
+
+pub fn new_reader() -> Reader {
+    return Reader { pos: 0, len: input_len() };
+}
+
+pub fn new_cmd() -> Cmd {
+    return Cmd { op: 0, a: [0u32; 6] };
+}
+
+pub fn done(r: &Reader) -> bool {
+    return r.pos >= r.len;
+}
+
+// Operand words after the opcode; 99 if the opcode is unknown.
+//   1 IFUP i addr mtu      2 IFDOWN i          3 ROUTE p l i gw     4 UNROUTE p l
+//   5 NEIGH addr mac       6 TICK n            7 PACKET i src dst ttl len chk
+//   8 STATS i              9 LOOKUP addr       10 ROUTES            11 NEIGHBOURS
+fn arity(op: u32) -> u32 {
+    if op == 10 || op == 11 {
+        return 0;
+    }
+    if op == 2 || op == 6 || op == 8 || op == 9 {
+        return 1;
+    }
+    if op == 4 || op == 5 {
+        return 2;
+    }
+    if op == 1 {
+        return 3;
+    }
+    if op == 3 {
+        return 4;
+    }
+    if op == 7 {
+        return 6;
+    }
+    return 99;
+}
+
+// Reads the next command into `c`: 0, or the code that stops the program (7 or 8).
+pub fn next(r: &mut Reader, c: &mut Cmd) -> u32 {
+    let op = input(r.pos);
+    r.pos += 1;
+    let n = arity(op);
+    if n == 99 {
+        return codes::BAD_OPCODE;
+    }
+    if r.len - r.pos < n {
+        return codes::TRUNCATED;
+    }
+    c.op = op;
+    for i in 0..n {
+        c.a[i] = input(r.pos + i);
+    }
+    r.pos += n;
+    return 0;
+}

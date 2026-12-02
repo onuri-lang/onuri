@@ -1,0 +1,263 @@
+// pkg::commands: one function per command, with the checks in the documented order, then the
+// change or the query. A failed check returns its code before anything has changed, so a
+// failed command never leaves a half-made change behind. Results go into an `Out`; the
+// caller outputs them after the status 0.
+//
+// "The account's checks" are BAD_ACCOUNT, NO_ACCOUNT and CLOSED, in that order
+// (accounts::get).
+use pkg::errors;
+use pkg::reader;
+use pkg::reader::Cmd;
+use pkg::plans;
+use pkg::plans::Plans;
+use pkg::accounts;
+use pkg::accounts::Accounts;
+use pkg::usage;
+use pkg::usage::Usage;
+use pkg::invoices;
+use pkg::invoices::Ledger;
+use pkg::refunds;
+
+// Everything the commands work on.
+pub struct Billing {
+    plans: Plans,
+    accounts: Accounts,
+    usage: Usage,
+    ledger: Ledger,
+}
+
+pub fn new_billing() -> Billing {
+    return Billing {
+        plans: plans::new_plans(),
+        accounts: accounts::new_accounts(),
+        usage: usage::new_usage(),
+        ledger: invoices::new_ledger(),
+    };
+}
+
+// The results of one command (STATEMENT has the most, 7).
+pub struct Out {
+    n: u32,
+    v: [u32; 8],
+}
+
+pub fn new_out() -> Out {
+    return Out { n: 0, v: [0u32; 8] };
+}
+
+fn put(o: &mut Out, x: u32) {
+    o.v[o.n] = x;
+    o.n += 1;
+}
+
+fn min(a: u32, b: u32) -> u32 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+// PLAN p daily b1 b2 r1 r2 r3: defines or redefines plan `p`.
+// Checks, in order: BAD_PLAN, IN_USE (an open account is on the plan), BAD_ARG.
+fn plan(b: &mut Billing, x: &[u32]) -> Result<u32, u32> {
+    plans::check_number(x[0])?;
+    errors::check(!accounts::plan_in_use(&b.accounts, &b.usage, x[0]), errors::IN_USE)?;
+    plans::validate(x)?;
+    plans::define(&mut b.plans, x);
+    return Ok(0);
+}
+
+// OPEN a p: opens account `a` on plan `p`, with an empty period.
+// Checks, in order: BAD_ACCOUNT, EXISTS, BAD_PLAN, NO_PLAN.
+fn open(b: &mut Billing, a: u32, p: u32) -> Result<u32, u32> {
+    accounts::check_free(&b.accounts, a)?;
+    plans::get(&b.plans, p)?;
+    accounts::open(&mut b.accounts, a, p);
+    usage::clear(&mut b.usage, a, p);
+    return Ok(0);
+}
+
+// CLOSE a: the account keeps its number and its invoices.
+// Checks, in order: the account's, PENDING.
+fn close(b: &mut Billing, a: u32) -> Result<u32, u32> {
+    accounts::get(&b.accounts, a)?;
+    errors::check(usage::is_empty(&b.usage, a), errors::PENDING)?;
+    accounts::close(&mut b.accounts, a);
+    return Ok(0);
+}
+
+// USE a day units: one usage record; outputs the units of the period.
+// Checks, in order: the account's, BAD_ARG (units), BAD_DAY, FULL.
+fn use_units(b: &mut Billing, a: u32, day: u32, n: u32, o: &mut Out) -> Result<u32, u32> {
+    accounts::get(&b.accounts, a)?;
+    usage::check_use(&b.usage, a, day, n)?;
+    usage::add(&mut b.usage, a, day, n);
+    put(o, usage::units(&b.usage, a));
+    return Ok(0);
+}
+
+// QUOTE a: what BILL would charge now. Changes nothing.
+// Checks: the account's.
+fn quote(b: &Billing, a: u32, o: &mut Out) -> Result<u32, u32> {
+    accounts::get(&b.accounts, a)?;
+    let amount = invoices::period_amount(&b.plans, &b.accounts, &b.usage, a);
+    put(o, amount - min(b.accounts.credit[a], amount));
+    return Ok(0);
+}
+
+// BILL a: issues the invoice for the period and starts a new one on the same plan; outputs
+// the invoice number and its total.
+// Checks, in order: the account's, FULL (no invoice number left).
+fn bill(b: &mut Billing, a: u32, o: &mut Out) -> Result<u32, u32> {
+    accounts::get(&b.accounts, a)?;
+    invoices::check_room(&b.ledger)?;
+    let amount = invoices::period_amount(&b.plans, &b.accounts, &b.usage, a);
+    let used = min(b.accounts.credit[a], amount);
+    b.accounts.credit[a] -= used;
+    let i = invoices::issue(&mut b.ledger, a, amount - used, used);
+    let p = b.accounts.plan[a];
+    usage::clear(&mut b.usage, a, p);
+    put(o, i);
+    put(o, b.ledger.total[i]);
+    return Ok(0);
+}
+
+// REFUND i amount: pays money back on invoice `i`; outputs what is still refundable.
+// Checks, in order: NO_INVOICE, BAD_ARG (amount 0), TOO_MUCH.
+fn refund(b: &mut Billing, i: u32, amount: u32, o: &mut Out) -> Result<u32, u32> {
+    let back = refunds::refund(&mut b.ledger, i, amount)?;
+    let a = b.ledger.account[i];
+    b.accounts.credit[a] += back;
+    put(o, invoices::refundable(&b.ledger, i));
+    return Ok(0);
+}
+
+// INVOICE i: its account, total and refunded part.
+// Checks: NO_INVOICE.
+fn invoice(b: &Billing, i: u32, o: &mut Out) -> Result<u32, u32> {
+    invoices::get(&b.ledger, i)?;
+    put(o, b.ledger.account[i]);
+    put(o, b.ledger.total[i]);
+    put(o, b.ledger.refunded[i]);
+    return Ok(0);
+}
+
+// ACCOUNT a: plan, records, units, invoice count, sum of totals.
+// Checks: the account's.
+fn account(b: &Billing, a: u32, o: &mut Out) -> Result<u32, u32> {
+    accounts::get(&b.accounts, a)?;
+    put(o, b.accounts.plan[a]);
+    put(o, usage::record_count(&b.usage, a));
+    put(o, usage::units(&b.usage, a));
+    put(o, invoices::count_of(&b.ledger, a));
+    put(o, invoices::billed(&b.ledger, a));
+    return Ok(0);
+}
+
+// PRICE p units: the usage charge alone, without the daily fee.
+// Checks, in order: BAD_PLAN, NO_PLAN, BAD_ARG (more units than PRICE accepts).
+fn price(b: &Billing, p: u32, n: u32, o: &mut Out) -> Result<u32, u32> {
+    plans::get(&b.plans, p)?;
+    errors::check(n <= plans::MAX_PRICED_UNITS, errors::BAD_ARG)?;
+    put(o, plans::usage_charge(&b.plans, p, n));
+    return Ok(0);
+}
+
+// STATEMENT a: the account's invoice count, then (number, refundable) of its last 3
+// invoices, the most recent first.
+// Checks: the account's.
+fn statement(b: &Billing, a: u32, o: &mut Out) -> Result<u32, u32> {
+    accounts::get(&b.accounts, a)?;
+    put(o, invoices::count_of(&b.ledger, a));
+    var before = b.ledger.count + 1;
+    for _ in 0..invoices::STATEMENT_LINES {
+        match invoices::previous(&b.ledger, a, before) {
+            Some(i) => {
+                put(o, i);
+                put(o, invoices::refundable(&b.ledger, i));
+                before = i;
+            }
+            None => {
+                return Ok(0);
+            }
+        }
+    }
+    return Ok(0);
+}
+
+// CHANGE a p day: moves the account to plan `p` from `day` of its period.
+// Checks, in order: the account's, BAD_PLAN, NO_PLAN, BAD_ARG (already on the plan), BAD_DAY,
+// FULL.
+fn change(b: &mut Billing, a: u32, p: u32, day: u32) -> Result<u32, u32> {
+    accounts::get(&b.accounts, a)?;
+    plans::get(&b.plans, p)?;
+    errors::check(b.accounts.plan[a] != p, errors::BAD_ARG)?;
+    usage::check_day(&b.usage, a, day)?;
+    usage::check_room(&b.usage, a)?;
+    usage::add_change(&mut b.usage, a, day, p);
+    b.accounts.plan[a] = p;
+    return Ok(0);
+}
+
+// CREDIT i amount: a refund paid as credit to the invoice's account; outputs its credit.
+// Checks, in order: NO_INVOICE, CLOSED, BAD_ARG (amount 0), TOO_MUCH.
+fn credit(b: &mut Billing, i: u32, amount: u32, o: &mut Out) -> Result<u32, u32> {
+    invoices::get(&b.ledger, i)?;
+    let a = b.ledger.account[i];
+    errors::check(b.accounts.open[a], errors::CLOSED)?;
+    let back = refunds::refund(&mut b.ledger, i, amount)?;
+    b.accounts.credit[a] += amount + back;
+    put(o, b.accounts.credit[a]);
+    return Ok(0);
+}
+
+// Runs command `c`; its results go into `o`. Err: the code of the first failed check.
+pub fn run(b: &mut Billing, c: &Cmd, o: &mut Out) -> Result<u32, u32> {
+    let op = c.op;
+    let x0 = c.x[0];
+    let x1 = c.x[1];
+    let x2 = c.x[2];
+    if op == reader::PLAN {
+        return plan(b, &c.x);
+    }
+    if op == reader::OPEN {
+        return open(b, x0, x1);
+    }
+    if op == reader::CLOSE {
+        return close(b, x0);
+    }
+    if op == reader::USE {
+        return use_units(b, x0, x1, x2, o);
+    }
+    if op == reader::QUOTE {
+        return quote(b, x0, o);
+    }
+    if op == reader::BILL {
+        return bill(b, x0, o);
+    }
+    if op == reader::REFUND {
+        return refund(b, x0, x1, o);
+    }
+    if op == reader::INVOICE {
+        return invoice(b, x0, o);
+    }
+    if op == reader::ACCOUNT {
+        return account(b, x0, o);
+    }
+    if op == reader::PRICE {
+        return price(b, x0, x1, o);
+    }
+    if op == reader::CHANGE {
+        return change(b, x0, x1, x2);
+    }
+    if op == reader::CREDIT {
+        return credit(b, x0, x1, o);
+    }
+    if op == reader::STATEMENT {
+        return statement(b, x0, o);
+    }
+    // `reader` accepts only opcodes 1-13, so no other reaches here: trap (an index out of
+    // bounds) rather than run some other command.
+    let no_command = [0u32; 1];
+    return Ok(no_command[op]);
+}

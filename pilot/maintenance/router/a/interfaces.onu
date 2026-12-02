@@ -1,0 +1,139 @@
+// pkg::interfaces: the router's interfaces, their addresses, MTUs, state and counters.
+//
+// Interfaces are numbered 1 to 4; slot 0 of every array is unused. One is "configured" once
+// IFUP has succeeded on it (its address is then non-zero), and stays configured: IFDOWN only
+// takes it down. Counters are kept per interface for the whole run and are reported by STATS
+// and at the end.
+//
+// Which packets count where:
+//   rx       every packet that got past the interface and range checks of PACKET
+//   tx       counted on the outgoing interface when a packet is forwarded
+//   local    the packet was for the router (one of its addresses, or broadcast)
+//   bad      the packet's checksum was wrong
+//   dropped  TTL exceeded, no route, too big, no neighbour
+use pkg::codes;
+
+pub struct Interfaces {
+    addr: [u32; 5],
+    mtu: [u32; 5],
+    up: [bool; 5],
+    rx: [u32; 5],
+    tx: [u32; 5],
+    local: [u32; 5],
+    bad: [u32; 5],
+    dropped: [u32; 5],
+}
+
+pub fn new_interfaces() -> Interfaces {
+    return Interfaces {
+        addr: [0u32; 5],
+        mtu: [0u32; 5],
+        up: [false; 5],
+        rx: [0u32; 5],
+        tx: [0u32; 5],
+        local: [0u32; 5],
+        bad: [0u32; 5],
+        dropped: [0u32; 5],
+    };
+}
+
+// Error BAD_IF unless `n` names an interface.
+pub fn check(n: u32) -> Result<u32, u32> {
+    if n < 1 || n > codes::INTERFACES {
+        return Err(codes::BAD_IF);
+    }
+    return Ok(n);
+}
+
+// The interface a packet arrives on: it must exist and be up.
+pub fn receiving(ifs: &Interfaces, n: u32) -> Result<u32, u32> {
+    check(n)?;
+    if !ifs.up[n] {
+        return Err(codes::IF_DOWN);
+    }
+    return Ok(n);
+}
+
+pub fn is_up(ifs: &Interfaces, n: u32) -> bool {
+    if n < 1 || n > codes::INTERFACES {
+        return false;
+    }
+    return ifs.up[n];
+}
+
+pub fn configured(ifs: &Interfaces, n: u32) -> bool {
+    return ifs.addr[n] != 0;
+}
+
+pub fn mtu(ifs: &Interfaces, n: u32) -> u32 {
+    return ifs.mtu[n];
+}
+
+// IFUP: set the address and MTU and bring the interface up.
+pub fn configure(ifs: &mut Interfaces, n: u32, addr: u32, mtu: u32) -> Result<u32, u32> {
+    check(n)?;
+    if addr == 0 || addr == codes::BROADCAST {
+        return Err(codes::BAD_ARG);
+    }
+    if mtu < codes::MIN_MTU || mtu > codes::MAX_MTU {
+        return Err(codes::BAD_ARG);
+    }
+    for j in 1u32..5u32 {
+        if j != n && ifs.addr[j] == addr {
+            return Err(codes::EXISTS);
+        }
+    }
+    ifs.addr[n] = addr;
+    ifs.mtu[n] = mtu;
+    ifs.up[n] = true;
+    return Ok(0);
+}
+
+// IFDOWN: take an interface that is up down.
+pub fn shut(ifs: &mut Interfaces, n: u32) -> Result<u32, u32> {
+    check(n)?;
+    if !ifs.up[n] {
+        return Err(codes::IF_DOWN);
+    }
+    ifs.up[n] = false;
+    return Ok(0);
+}
+
+// Whether a packet that arrived on interface `arrived_on` is for the router.
+pub fn is_local(ifs: &Interfaces, arrived_on: u32, dst: u32) -> bool {
+    if dst == codes::BROADCAST {
+        return true;
+    }
+    return dst == ifs.addr[arrived_on];
+}
+
+// Interface `n` and its counters, in the order STATS and the report use:
+// n rx tx local bad dropped.
+pub fn counters(ifs: &Interfaces, n: u32, out: &mut [u32; 6]) {
+    out[0] = n;
+    out[1] = ifs.rx[n];
+    out[2] = ifs.tx[n];
+    out[3] = ifs.local[n];
+    out[4] = ifs.bad[n];
+    out[5] = ifs.dropped[n];
+}
+
+pub fn count_rx(ifs: &mut Interfaces, n: u32) {
+    ifs.rx[n] += 1;
+}
+
+pub fn count_tx(ifs: &mut Interfaces, n: u32) {
+    ifs.tx[n] += 1;
+}
+
+pub fn count_local(ifs: &mut Interfaces, n: u32) {
+    ifs.local[n] += 1;
+}
+
+pub fn count_bad(ifs: &mut Interfaces, n: u32) {
+    ifs.bad[n] += 1;
+}
+
+pub fn count_dropped(ifs: &mut Interfaces, n: u32) {
+    ifs.dropped[n] += 1;
+}
