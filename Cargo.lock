@@ -7,6 +7,10 @@ name = "a64-sim"
 version = "0.1.0"
 
 [[package]]
+name = "cg-a64"
+version = "0.1.0"
+
+[[package]]
 name = "cg-thumb"
 version = "0.1.0"
 dependencies = [
