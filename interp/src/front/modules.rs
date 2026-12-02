@@ -689,6 +689,31 @@ impl Parsed {
             used: RefCell::new(BTreeSet::new()),
         };
         rw.imports()?;
+        // The program's entry is in its root file `main.onu` (ADR-0006): a library root
+        // (`lib.onu`) and every other module have none.
+        if m.file != "main.onu"
+            && let Some(line) = entry_line(&m.f.items)
+        {
+            let library = self.modules.values().any(|r| r.file == "lib.onu");
+            let (msg, fix) = if library {
+                (
+                    format!(
+                        "`#[entry]` in {}: a library has no entry; `#[entry]` is allowed only in a program's root file `main.onu` (RFC-0008 4.4, ADR-0006)",
+                        m.file
+                    ),
+                    "remove `#[entry]`: a library has no entry; a program's entry goes in its `main.onu`",
+                )
+            } else {
+                (
+                    format!(
+                        "`#[entry]` in {}: `#[entry]` is allowed only in a program's root file `main.onu` (RFC-0008 4.4, ADR-0006)",
+                        m.file
+                    ),
+                    "move the `#[entry]` function to `main.onu`",
+                )
+            };
+            return Err(derr("module", line, &m.file, msg).with("fix", fix));
+        }
         if let Some((_, line)) = &m.f.panic
             && !has_entry(&m.f.items)
         {
@@ -696,7 +721,7 @@ impl Parsed {
                 "module",
                 *line,
                 &m.file,
-                "`#![panic(..)]` is allowed only in the module that holds `#[entry]`: one panic strategy per image (RFC-0008 9.4)",
+                "`#![panic(..)]` is allowed only in `main.onu`, the file that holds `#[entry]`: one panic strategy per image (RFC-0008 9.4)",
             ));
         }
         let items = m.f.items.iter().map(|it| rw.item(it)).collect::<R<_>>()?;
@@ -1117,7 +1142,7 @@ impl Parsed {
                     "module",
                     *line,
                     &m.file,
-                    "`#![panic(..)]` is allowed only in the module that holds `#[entry]`: one panic strategy per image (RFC-0008 9.4)",
+                    "`#![panic(..)]` is allowed only in `main.onu`, the file that holds `#[entry]`: one panic strategy per image (RFC-0008 9.4)",
                 ));
             }
         }
@@ -1319,6 +1344,15 @@ fn has_entry(items: &[Item]) -> bool {
         Item::Fn(f) => f.attrs.entry,
         Item::Mod { items, .. } => has_entry(items),
         _ => false,
+    })
+}
+
+/// The line of the first `#[entry]` function among `items` (inline modules included).
+fn entry_line(items: &[Item]) -> Option<usize> {
+    items.iter().find_map(|it| match it {
+        Item::Fn(f) if f.attrs.entry => Some(f.line),
+        Item::Mod { items, .. } => entry_line(items),
+        _ => None,
     })
 }
 
