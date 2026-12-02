@@ -249,6 +249,27 @@ fn c_library_needs_unsafe() {
     module(L1);
 }
 
+/// Experiment G: an export's pointer-sized C result reaches C as a pointer or handle
+/// (`onSaveInstanceState` returns `void*`), so safe code cannot forge one. Each `return`
+/// of such an export produces its value inside `unsafe` (RFC-0014 §3.2).
+#[test]
+fn a_pointer_sized_export_result_needs_unsafe() {
+    let from = "    return unsafe { 0u64 };";
+    for to in ["    return 0x4141u64;", "    return 0u64;"] {
+        let bad = L1.replace(from, to);
+        assert_ne!(bad, L1);
+        let e = compile_library(&bad, Candidate::A).unwrap_err();
+        assert!(e.msg.contains("pointer-sized"), "{to}: {e:?}");
+        // Not a C library: unchanged rules.
+        compile_with(&bad, Candidate::A).unwrap();
+    }
+    // `unsafe { return …; }` is accepted too.
+    let ok = L1.replace(from, "    unsafe { return 0x4141u64; }");
+    compile_library(&ok, Candidate::A).unwrap();
+    // An `int` result is not pointer-sized: `on_input` returns `1` from safe code.
+    assert!(L1.contains("pub fn on_input(fd: i32, events: i32, data: u64) -> i32 {"));
+}
+
 /// The rules are those of a C library, not of every program with exports: compiled as an
 /// ordinary module, safe `Volatile` access and integer-only extern calls stay allowed (Web
 /// modules call their imports safely; embedded E7 is unchanged), and the module is not

@@ -59,14 +59,24 @@ thread_local! {
 
 /// Runs `f` with C-library lowering on (RFC-0014 §3.2), restoring the old mode after.
 pub fn with_c_library<T>(f: impl FnOnce() -> T) -> T {
-    let old = C_LIBRARY.with(|c| c.replace(true));
-    let r = f();
-    C_LIBRARY.with(|c| c.set(old));
-    r
+    // Restores the old mode also when `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            C_LIBRARY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(C_LIBRARY.with(|c| c.replace(true)));
+    f()
 }
 
 fn c_library() -> bool {
     C_LIBRARY.with(|c| c.get())
+}
+
+/// A C result that C may use as a pointer or handle: a 64-bit integer or a raw pointer.
+fn c_pointer_sized(t: &Ty) -> bool {
+    matches!(t, Ty::Int { bits: 64, .. } | Ty::Ptr { .. })
 }
 
 /// RFC-0014 §3.2: in a C library, every `Volatile` read or write is written inside `unsafe`.
@@ -1261,6 +1271,9 @@ struct Fx<'a> {
     /// Length value of a view -> the element pointers of the views bound with it, so a length
     /// is kept across an `await` only with views of text literals (`keep_across_await`).
     view_lens: HashMap<String, Vec<String>>,
+    /// An export of a C library whose C result is pointer-sized: C may use the result as a
+    /// pointer or handle, so each `return` produces it inside `unsafe` (RFC-0014 §3.2).
+    c_ptr_result: bool,
 }
 
 /// An `async fn` being lowered to a state machine. Every local lives in a field of the state
@@ -7106,6 +7119,21 @@ impl Fx<'_> {
                 if self.critical_depth > 0 {
                     return Err(err(*line, "`return` cannot leave a `critical` block"));
                 }
+                if self.c_ptr_result
+                    && self.unsafe_depth == 0
+                    && !matches!(
+                        v,
+                        Some(Expr {
+                            kind: ExprKind::UnsafeBlock(..),
+                            ..
+                        })
+                    )
+                {
+                    return Err(err(
+                        *line,
+                        "this export's C result is pointer-sized, and C may use it as a pointer or handle: produce it inside `unsafe` (`return unsafe { … };`, RFC-0014)",
+                    ));
+                }
                 // A path that returns ends here: its moves must not count for the code after it.
                 let moved_before = self.moved.clone();
                 let r = match v {
@@ -8184,6 +8212,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             in_for: 0,
             val_names: HashMap::new(),
             view_lens: HashMap::new(),
+            c_ptr_result: c_library() && f.attrs.export.is_some() && c_pointer_sized(&sig.ret),
         };
         let mut params = Vec::new();
         if fx.task.is_some() {

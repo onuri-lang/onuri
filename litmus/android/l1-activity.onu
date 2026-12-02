@@ -131,7 +131,7 @@ pub fn on_resume(activity: u64) {
 #[export("onuri_l1_save_instance_state")]
 pub fn on_save_instance_state(activity: u64, out_size: u64) -> u64 {
     unsafe { Volatile<u64>::at(out_size).write(0u64); }
-    return 0u64;
+    return unsafe { 0u64 };
 }
 
 #[export("onuri_l1_pause")]
