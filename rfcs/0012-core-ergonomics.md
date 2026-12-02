@@ -539,6 +539,11 @@ Questions the implementation of §4.3 raised, decided by the core lane:
 4. **A discarded value is an error.** A `P => e,` arm, or a block tail, of an `if`/`match`/block in statement position (or of a unit function's body) must have type `()`: `match k { A => f(), … }` with a non-unit `f` is `"rule": "discarded_value"`, with the fixes `A => { f(); }` and `let _ = f();`. This keeps statement forms consistent with must-use (principle 1: the AI writes what it means).
 5. **Joined views and references come only from borrow forms** (`&x`, `&mut x`, `&x[a..b]`, view names, view-returning calls). A by-value `if`/`match` as a `match` scrutinee is a documented stage-2 limitation.
 
+The adversarial review of #105 (fix attempt 1) found two holes, both closed in the same PR:
+
+- **A part built in place by a join was not owned by the statement.** `take2(if k == 0 { open(1) } else { open(2) }, if k == 1 { return; } else { 5 })` (and the same with `?`, `break`, a struct field or a returned struct) leaked the `Conn`. A movable value that an `if`/`match`/block builds in an argument, field or return slot now counts as moved into the statement, so M1 rejects the later early exit.
+- **A joined reference did not borrow a reference parameter.** `let m = if k == 0 { p } else { &mut y };` with `p: &mut P` borrowed only `y`, which gave two live `&mut` and, through `FixedString::as_str`, a view of bytes changed under it. A branch that is a reference name (a reference parameter included) or a part of one now makes the joined binding borrow it.
+
 ## 11. Implementation plan
 
 Each step is one PR with tests. Order follows value and dependency.

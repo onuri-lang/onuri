@@ -577,6 +577,163 @@ fn statement_forms_are_unchanged() {
     assert_eq!(run(&src), 3 + 20 + 100 + 3);
 }
 
+/// Externs and helpers of the #105 review repros.
+const REV: &str = "extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(1000 + c.id); }
+fn open(i: u32) -> Conn { return Conn { id: i }; }
+fn take2(c: Conn, x: u32) -> u32 { return c.id * 100 + x; }
+fn takeo(c: Option<Conn>, x: u32) -> u32 { match c { Some(d) => { return take2(d, x); } None => { return x; } } }
+resource struct W { c: Conn, n: u32 }
+resource struct Scan { data: &[u32], at: u32 }
+struct P { x: u32, y: u32 }
+fn g(k: u32) -> Result<u32, u32> { if k == 1 { return Err(3); } return Ok(4); }
+";
+
+#[test]
+fn m1_a_part_built_in_place_by_a_join_is_owned() {
+    // Review of #105, hole 1: a resource built in place by a joined argument or field leaked
+    // when a later part of the statement left early.
+    for (name, items) in [
+        (
+            "a05 joined argument, then return",
+            "#[entry] fn main() { let k = input(0);
+  output(take2(if k == 0 { open(1) } else { open(2) }, if k == 1 { return; } else { 5 })); }",
+        ),
+        (
+            "e04 block argument, then return",
+            "#[entry] fn main() { let k = input(0);
+  output(take2({ open(1) }, if k == 1 { return; } else { 5 })); }",
+        ),
+        (
+            "a18 joined enum argument, then return",
+            "#[entry] fn main() { let k = input(0);
+  output(takeo(if k == 0 { Some(open(1)) } else { None }, if k == 1 { return; } else { 5 })); }",
+        ),
+        (
+            "a09 joined argument, then ?",
+            "fn run(k: u32) -> Result<u32, u32> { let r = take2(if k == 0 { open(1) } else { open(2) }, g(k)?); return Ok(r); }
+#[entry] fn main() { match run(input(0)) { Ok(v) => { output(v); } Err(e) => { output(e); } } }",
+        ),
+        (
+            "a15 joined argument, then break",
+            "#[entry] fn main() { let k = input(0); var i = 0u32;
+  while i < 2 { i += 1; output(take2(if k == 0 { open(1) } else { open(2) }, if k == 1 { break } else { 5 })); } }",
+        ),
+        (
+            "a07 joined struct field, then return",
+            "#[entry] fn main() { let k = input(0);
+  let w = W { c: if k == 0 { open(1) } else { open(2) }, n: if k == 1 { return; } else { 5 } };
+  output(w.n); }",
+        ),
+        (
+            "a19 joined struct field, then ?",
+            "fn mk(k: u32) -> Result<W, u32> { let w = W { c: if k == 0 { open(1) } else { open(2) }, n: g(k)? }; return Ok(w); }
+#[entry] fn main() { match mk(input(0)) { Ok(w) => { output(w.n); } Err(e) => { output(e); } } }",
+        ),
+        (
+            "a20 joined field of a returned struct, then return",
+            "fn mk(k: u32) -> W { return W { c: if k == 0 { open(1) } else { open(2) }, n: if k == 1 { return W { c: open(5), n: 0 }; } else { 5 } }; }
+#[entry] fn main() { let w = mk(input(0)); output(w.n); }",
+        ),
+    ] {
+        let d = reject(&format!("{REV}{items}"));
+        assert!(
+            d.msg.contains("call argument or a literal"),
+            "{name}: {}",
+            d.to_json()
+        );
+    }
+    // Bound with `let` first, the same programs are accepted.
+    compile(&format!(
+        "{REV}#[entry] fn main() {{ let k = input(0); let n = if k == 1 {{ return; }} else {{ 5u32 }};
+  output(take2(if k == 0 {{ open(1) }} else {{ open(2) }}, n)); }}"
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+#[test]
+fn a_joined_reference_borrows_a_reference_parameter() {
+    // Review of #105, hole 2: a branch that is a reference parameter (or a part of one) must
+    // make the joined binding borrow that parameter.
+    for (name, items, what) in [
+        (
+            "f02 two live &mut",
+            "fn h(p: &mut P, k: u32) -> u32 { var y = P { x: 1, y: 2 }; let m = if k == 0 { p } else { &mut y }; p.x = 3; m.x = 4; return p.x; }",
+            "`p` is used while `m`",
+        ),
+        (
+            "h04 view of a joined FixedString, owner changed",
+            "fn h(p: &mut FixedString<8>, k: u32) -> u32 {
+  var loc: FixedString<8> = FixedString::new();
+  let m = if k == 0 { p } else { &mut loc };
+  let v = m.as_str();
+  p.clear();
+  let _ = p.push_str(\"\\u{e9}\\u{e9}\");
+  let b = v.as_bytes();
+  return v.byte_len() * 1000 + (b[2] as u32); }",
+            "`p` is changed while `v`",
+        ),
+        (
+            "g03 chars of a joined FixedString, owner changed",
+            "fn h(p: &mut FixedString<8>, k: u32) -> u32 {
+  var loc: FixedString<8> = FixedString::new();
+  let m = if k == 0 { p } else { &mut loc };
+  let v = m.as_str();
+  p.clear();
+  let _ = p.push_str(\"\\u{e9}\\u{e9}\");
+  var n = 0u32; for c in v.chars() { n = n * 1000 + (c as u32); }
+  return v.byte_len() * 1000000 + n; }",
+            "`p` is changed while `v`",
+        ),
+        (
+            "slice parameter",
+            "fn h(a: &mut [u32], k: u32) -> u32 { var l = [0u32; 4]; let m = if k == 0 { a } else { &mut l[0..4] }; a[0] = 3; m[0] = 4; return a[0]; }",
+            "`a` is used while `m`",
+        ),
+        (
+            "part of a slice parameter",
+            "fn h(a: &mut [u32], k: u32) -> u32 { var l = [0u32; 4]; let m = if k == 0 { &mut a[0..2] } else { &mut l[0..2] }; a[0] = 3; m[0] = 4; return a[0]; }",
+            "`a` is used while `m`",
+        ),
+        (
+            "field of a reference parameter",
+            "fn h(p: &mut P, k: u32) -> u32 { var y = 0u32; let m = if k == 0 { &mut p.x } else { &mut y }; p.x = 3; *m = 4; return p.x; }",
+            "`p` is used while `m`",
+        ),
+        (
+            "match over a reference parameter",
+            "fn h(p: &mut P, k: u32) -> u32 { var y = P { x: 1, y: 2 }; let m = match k { 0 => p, _ => &mut y }; p.x = 3; m.x = 4; return p.x; }",
+            "`p` is used while `m`",
+        ),
+        (
+            "view holder built from a slice parameter",
+            "fn h(a: &mut [u32], k: u32) -> u32 { var l = [0u32; 4]; let s = if k == 0 { Scan { data: a, at: 0 } } else { Scan { data: &l[0..4], at: 0 } }; a[0] = 3; return s.data[s.at]; }",
+            "`a` is used while `s`",
+        ),
+    ] {
+        let src = format!("{REV}{items}\n#[entry] fn main() {{ output(0); }}");
+        // `match k { 0 => … }` needs literal patterns, which v0 does not have: use an enum.
+        let src = src.replace(
+            "match k { 0 => p, _ => &mut y }",
+            "match open_k(k) { Some(_) => p, None => &mut y }",
+        );
+        let src = src.replace(
+            "#[entry]",
+            "fn open_k(k: u32) -> Option<u32> { if k == 0 { return Some(0); } return None; }\n#[entry]",
+        );
+        let d = reject(&src);
+        assert!(d.msg.contains(what), "{name}: {}", d.to_json());
+    }
+    // A shared reference parameter joined with a local, only read: accepted.
+    compile(&format!(
+        "{REV}fn h(p: &P, k: u32) -> u32 {{ let y = P {{ x: 1, y: 2 }}; let m = if k == 0 {{ p }} else {{ &y }}; return m.x; }}
+#[entry] fn main() {{ let a = P {{ x: 5, y: 6 }}; output(h(&a, input(0))); }}"
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
 #[test]
 fn a_discarded_arm_or_tail_value_is_an_error() {
     // RFC-0012 10.8 item 4: in statement position an arm or a block tail must be `()`.

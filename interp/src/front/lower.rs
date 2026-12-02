@@ -3921,7 +3921,8 @@ impl Fx<'_> {
                 self.ref_mut.get(n).copied().unwrap_or(true),
             )]);
         }
-        let reference = matches!(e.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_));
+        let reference = matches!(e.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_))
+            || self.joins_reference(e);
         if !reference && self.chk_ty(e).is_some_and(|t| !holds_ref(&t)) {
             return Ok(Vec::new());
         }
@@ -3933,6 +3934,25 @@ impl Fx<'_> {
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    /// An `if`/`match`/block some branch of which gives a reference (`&x`, `&mut x`, or a
+    /// reference name such as a reference parameter): its checking type is the referent's
+    /// (`P`, not `&mut P`), so the type alone does not tell that it borrows (review of #105).
+    fn joins_reference(&self, e: &Expr) -> bool {
+        if !matches!(
+            e.kind,
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+        ) {
+            return false;
+        }
+        let mut vs = Vec::new();
+        branch_values(e, false, &mut vs);
+        vs.iter().any(|(v, _)| match &v.kind {
+            ExprKind::Inout(_) | ExprKind::MutBorrow(_) => true,
+            ExprKind::Var(n) => self.ref_roots.contains_key(n),
+            _ => false,
+        })
     }
 
     /// The forms `borrows` understands exactly; `None` for any other.
@@ -6146,9 +6166,9 @@ impl Fx<'_> {
                 first: None,
             };
             self.value_join(e, sink)?;
-            return Ok(());
+        } else {
+            self.move_into_one(dst, e, ty)?;
         }
-        self.move_into_one(dst, e, ty)?;
         // M1: an early exit later in this statement would leak what was just moved here.
         if !is_copy(ty) {
             self.stmt_owned = true;
