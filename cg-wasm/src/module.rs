@@ -169,10 +169,76 @@ pub struct Module {
     local_names: BTreeMap<u32, BTreeMap<u32, String>>,
     customs: Vec<(String, Vec<u8>)>,
     /// Identifies the module a [`Body`] was checked against.
-    id: u64,
+    id: ModuleId,
 }
 
 static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A module's identity. A clone gets a fresh one, so a body checked against
+/// one copy cannot be installed in another that may have diverged.
+#[derive(Debug)]
+struct ModuleId(u64);
+
+impl ModuleId {
+    fn fresh() -> ModuleId {
+        ModuleId(NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Clone for ModuleId {
+    fn clone(&self) -> ModuleId {
+        ModuleId::fresh()
+    }
+}
+
+/// Implementation limits of V8 (`src/wasm/wasm-limits.h`), the engine of
+/// Node.js, the gating runtime (W10). A module over any of them fails to
+/// compile on Node, so the writer rejects it when the item is added.
+pub mod limits {
+    pub const TYPES: usize = 1_000_000;
+    pub const FUNCTIONS: usize = 1_000_000;
+    pub const IMPORTS: usize = 100_000;
+    pub const EXPORTS: usize = 100_000;
+    pub const GLOBALS: usize = 1_000_000;
+    pub const TABLES: usize = 100_000;
+    pub const DATA_SEGMENTS: usize = 100_000;
+    /// Initial or maximum size of a table, in elements.
+    pub const TABLE_SIZE: u32 = 10_000_000;
+    /// Initial or maximum size of a 32-bit memory, in 64 KiB pages (4 GiB).
+    pub const MEMORY_PAGES: u32 = 65_536;
+    /// Locals of one function, parameters included.
+    pub const LOCALS: usize = 50_000;
+    pub const PARAMS: usize = 1_000;
+    pub const RESULTS: usize = 1_000;
+    /// Bytes of one function body.
+    pub const BODY_BYTES: usize = 7_654_321;
+    /// Elements of one element segment.
+    pub const SEGMENT_ELEMS: usize = 10_000_000;
+    /// Bytes of one string (names).
+    pub const STRING_BYTES: usize = 100_000;
+    /// Targets of one `br_table`.
+    pub const BR_TABLE_TARGETS: usize = 65_520;
+}
+
+fn cap(what: &str, n: usize, max: usize) -> Result<(), Error> {
+    if n >= max {
+        return err(format!(
+            "{what}: more than {max}, the V8 limit Node.js enforces (W10)"
+        ));
+    }
+    Ok(())
+}
+
+fn check_name(what: &str, s: &str) -> Result<(), Error> {
+    if s.len() > limits::STRING_BYTES {
+        return err(format!(
+            "{what}: a name of {} bytes exceeds V8's {} (W10)",
+            s.len(),
+            limits::STRING_BYTES
+        ));
+    }
+    Ok(())
+}
 
 impl Default for Module {
     fn default() -> Module {
@@ -196,7 +262,7 @@ impl Default for Module {
             func_names: BTreeMap::new(),
             local_names: BTreeMap::new(),
             customs: vec![],
-            id: NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed),
+            id: ModuleId::fresh(),
         }
     }
 }
@@ -274,11 +340,26 @@ impl Module {
         if let Some(i) = self.types.iter().position(|t| *t == ty) {
             return Ok(TypeIdx(i as u32));
         }
+        if ty.params.len() > limits::PARAMS {
+            return err(format!(
+                "function type with {} parameters exceeds V8's {} (W10)",
+                ty.params.len(),
+                limits::PARAMS
+            ));
+        }
+        cap("types", self.types.len(), limits::TYPES)?;
         self.types.push(ty);
         Ok(TypeIdx(self.types.len() as u32 - 1))
     }
 
     // ---- imports (must come before definitions of the same kind) ----
+
+    /// Checks the import count and names before an import is added.
+    fn check_import(&self, module: &str, name: &str) -> Result<(), Error> {
+        cap("imports", self.imports.len(), limits::IMPORTS)?;
+        check_name("import module name", module)?;
+        check_name("import name", name)
+    }
 
     fn import(&mut self, module: &str, name: &str, kind: ImportKind) {
         self.imports.push(Import {
@@ -286,6 +367,11 @@ impl Module {
             name: name.into(),
             kind,
         });
+    }
+
+    fn check_table(&self, ty: &TableType) -> Result<(), Error> {
+        cap("tables", self.tables.len(), limits::TABLES)?;
+        check_limits("table", ty.limits, limits::TABLE_SIZE)
     }
 
     pub fn import_func(
@@ -299,6 +385,8 @@ impl Module {
                 "import of function {module}.{name} after a defined function"
             ));
         }
+        self.check_import(module, name)?;
+        cap("functions", self.funcs.len(), limits::FUNCTIONS)?;
         let t = self.add_type(ty)?;
         self.import(module, name, ImportKind::Func(t));
         self.funcs.push(t);
@@ -317,7 +405,8 @@ impl Module {
                 "import of table {module}.{name} after a defined table"
             ));
         }
-        check_limits("table", ty.limits, u32::MAX)?;
+        self.check_import(module, name)?;
+        self.check_table(&ty)?;
         self.import(module, name, ImportKind::Table(ty));
         self.tables.push(ty);
         self.imported_tables += 1;
@@ -328,7 +417,8 @@ impl Module {
         if self.memory.is_some() {
             return err("a second memory: multi-memory is not emitted (W10 list)");
         }
-        check_limits("memory", ty.limits, MAX_PAGES)?;
+        self.check_import(module, name)?;
+        check_limits("memory", ty.limits, MAX_PAGES.min(limits::MEMORY_PAGES))?;
         self.import(module, name, ImportKind::Memory(ty));
         self.memory = Some((ty, true));
         Ok(())
@@ -345,6 +435,8 @@ impl Module {
                 "import of global {module}.{name} after a defined global"
             ));
         }
+        self.check_import(module, name)?;
+        cap("globals", self.globals.len(), limits::GLOBALS)?;
         self.import(module, name, ImportKind::Global(ty));
         self.globals.push(ty);
         self.imported_globals += 1;
@@ -356,6 +448,7 @@ impl Module {
     /// Declares a function defined in this module; give it a body with
     /// [`Self::func`] and [`Self::set_body`] before [`Self::encode`].
     pub fn declare_func(&mut self, ty: FuncType) -> Result<FuncIdx, Error> {
+        cap("functions", self.funcs.len(), limits::FUNCTIONS)?;
         let t = self.add_type(ty)?;
         self.funcs.push(t);
         self.bodies.push(None);
@@ -393,15 +486,19 @@ impl Module {
     }
 
     pub(crate) fn id(&self) -> u64 {
-        self.id
+        self.id.0
     }
 
-    /// Installs a body built by [`Self::func`] on this module.
+    /// Installs a body built by [`Self::func`] on this module. A body built
+    /// against another module, a clone of this one included, is rejected.
     pub fn set_body(&mut self, b: Body) -> Result<(), Error> {
-        if b.module != self.id {
-            return err("a body checked against another module");
+        if b.module != self.id.0 {
+            return err("a body checked against another module (or a clone of this one)");
         }
-        let i = (b.func.0 - self.imported_funcs) as usize;
+        let i = match b.func.0.checked_sub(self.imported_funcs) {
+            Some(i) if (i as usize) < self.bodies.len() => i as usize,
+            _ => return err(format!("function {} is not defined here", b.func.0)),
+        };
         if self.bodies[i].is_some() {
             return err(format!("function {} already has a body", b.func.0));
         }
@@ -410,7 +507,7 @@ impl Module {
     }
 
     pub fn add_table(&mut self, ty: TableType) -> Result<TableIdx, Error> {
-        check_limits("table", ty.limits, u32::MAX)?;
+        self.check_table(&ty)?;
         self.tables.push(ty);
         Ok(TableIdx(self.tables.len() as u32 - 1))
     }
@@ -419,7 +516,7 @@ impl Module {
         if self.memory.is_some() {
             return err("a second memory: multi-memory is not emitted (W10 list)");
         }
-        check_limits("memory", ty.limits, MAX_PAGES)?;
+        check_limits("memory", ty.limits, MAX_PAGES.min(limits::MEMORY_PAGES))?;
         self.memory = Some((ty, false));
         Ok(())
     }
@@ -461,6 +558,7 @@ impl Module {
         if t != ty.val {
             return err(format!("global of type {} initialized with {t}", ty.val));
         }
+        cap("globals", self.globals.len(), limits::GLOBALS)?;
         self.globals.push(ty);
         self.global_inits.push(init);
         Ok(GlobalIdx(self.globals.len() as u32 - 1))
@@ -470,6 +568,8 @@ impl Module {
         if self.exports.iter().any(|e| e.name == name) {
             return err(format!("duplicate export name {name:?}"));
         }
+        cap("exports", self.exports.len(), limits::EXPORTS)?;
+        check_name("export name", name)?;
         let ok = match kind {
             ExportKind::Func(f) => self.func_type(f).is_some(),
             ExportKind::Table(t) => (t.0 as usize) < self.tables.len(),
@@ -525,6 +625,13 @@ impl Module {
         if let Some(f) = seg.funcs.iter().find(|f| self.func_type(**f).is_none()) {
             return err(format!("element segment names missing function {}", f.0));
         }
+        if seg.funcs.len() > limits::SEGMENT_ELEMS {
+            return err(format!(
+                "element segment of {} functions exceeds V8's {} (W10)",
+                seg.funcs.len(),
+                limits::SEGMENT_ELEMS
+            ));
+        }
         self.elems.push(seg);
         Ok(ElemIdx(self.elems.len() as u32 - 1))
     }
@@ -538,6 +645,7 @@ impl Module {
                 return err("data segment offset must be i32");
             }
         }
+        cap("data segments", self.datas.len(), limits::DATA_SEGMENTS)?;
         self.datas.push(seg);
         Ok(DataIdx(self.datas.len() as u32 - 1))
     }

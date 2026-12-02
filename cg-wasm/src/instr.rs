@@ -383,6 +383,9 @@ impl Instr {
             RefNull(_) | RefIsNull | RefFunc(_) | TableGet(_) | TableSet(_) | TableGrow(_)
             | TableSize(_) | TableFill(_) => Feature::ReferenceTypes,
             Select(Some(_)) => Feature::ReferenceTypes,
+            // a table index other than 0 needs several tables
+            TableInit { table, .. } if *table != 0 => Feature::ReferenceTypes,
+            TableCopy { dst, src } if *dst != 0 || *src != 0 => Feature::ReferenceTypes,
             TableInit { .. }
             | ElemDrop(_)
             | TableCopy { .. }

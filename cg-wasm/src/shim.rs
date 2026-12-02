@@ -11,19 +11,38 @@
 //! emitted function is recorded with its [`ShimKind`] so a test can check
 //! that nothing else got in (W3).
 //!
+//! **W9: an allowlist.** The JS a program can reach is a fixed allowlist of
+//! DOM members that cannot run code ([`allow`]): calls such as
+//! `document.createElement` (with the tag checked at run time against
+//! [`allow::TAGS`]), methods such as `appendChild` and `classList.add`, and
+//! the properties `textContent`, `value`, `checked`, … Anything else is
+//! rejected when the shim is generated, so `setAttribute`, `innerHTML`,
+//! `outerHTML`, `insertAdjacentHTML`, `src`, `href`, `on*` handlers,
+//! `location`, `eval`, `Function`, `Reflect`, `open`, `Worker` and `import()`
+//! are not reachable. A handle that comes back from JS and is a `<script>`
+//! element stops the instance (`js_denied_element`), since changing its
+//! text while it is connected runs it. A name denylist is not a security
+//! boundary; the allowlist is, and only an RFC extends it. Event listeners
+//! come later as a listener resource (RFC-0011 §4.6), not as a generic
+//! `addEventListener` method.
+//!
 //! What it emits:
 //! - **Import glue** per import: arguments converted (`u32` through `>>> 0`,
 //!   `u64` through `BigInt.asUintN`, `bool` as `true`/`false`, `&str` decoded,
-//!   `&[u8]` copied), one fixed JS operation (call a path from `globalThis`,
-//!   call a method, get or set a property), the dead flag checked after the
-//!   call returns or throws, and the result checked (exact integer in range,
-//!   exact `BigInt`, strict `boolean`, non-`null` handle) or the instance
-//!   stopped with a `js_result_*` trap.
-//! - **Export glue** per export: arguments checked (`TypeError` or
-//!   `RangeError` naming the export and the parameter, before Wasm runs),
-//!   the dead flag checked, the call, the result converted. Any exception
-//!   that leaves Wasm marks the instance dead; later calls throw
-//!   `Error("onuri: instance stopped")`.
+//!   `&[u8]` copied), one allowlisted JS operation (call a path from
+//!   `globalThis`, call a method, get or set a property), the dead flag
+//!   checked after the call returns or throws, and the result checked
+//!   (exact integer in range, exact `BigInt`, strict `boolean`, non-`null`
+//!   handle, not a `<script>` element) or the instance stopped with a
+//!   `js_*` trap.
+//! - **Export glue** per export: the dead flag checked, then the argument
+//!   count and each argument (`TypeError` or `RangeError` naming the export
+//!   and the parameter, before Wasm runs), the call, the result converted.
+//!   Any exception that leaves Wasm marks the instance dead; later calls
+//!   throw `Error("onuri: instance stopped")`.
+//! - **Built-ins** the glue uses (`globalThis`, `Error`, `TypeError`,
+//!   `BigInt.asIntN`, `WebAssembly`, `Uint8Array`, …) are captured once at
+//!   load in `$`-prefixed constants; export names may not be JS globals.
 //! - **Text conversion**: Onuri to JS with
 //!   `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })` (W4: a leading
 //!   U+FEFF survives); JS to Onuri by copying UTF-16 code units into a
@@ -236,28 +255,186 @@ pub struct Shim {
     pub functions: Vec<(String, ShimKind)>,
 }
 
-/// Names that parse markup or evaluate code: never emitted (W9, W3). A
-/// `write`/`writeln` method is rejected whatever the receiver, since the
-/// receiver may be `document`; `setTimeout`/`setInterval` evaluate a string
-/// argument, and scheduling is generated separately.
-const DENIED: &[&str] = &[
-    "innerHTML",
-    "outerHTML",
-    "insertAdjacentHTML",
-    "setHTMLUnsafe",
-    "parseHTMLUnsafe",
-    "createContextualFragment",
-    "srcdoc",
-    "write",
-    "writeln",
-    "eval",
+/// The JS operations a stage-2 program may reach (W9 as decided in the
+/// review of #98). This is an **allowlist**, not a denylist: a name list of
+/// dangerous members is not a security boundary, because the platform has
+/// too many routes to code (`setAttribute("onclick")`, `src`/`href` with
+/// `javascript:`, `location`, `Reflect`, `open`, `Worker`, `import()`, a
+/// `<script>` element whose text changes while it is connected). Every
+/// member here reads or writes text or structure and cannot run code.
+/// Extending it needs an RFC.
+pub mod allow {
+    /// `js = "…"`: paths called from `globalThis`.
+    pub const CALLS: &[&str] = &[
+        "document.createElement",
+        "document.createTextNode",
+        "document.getElementById",
+        "document.querySelector",
+        "document.hasFocus",
+        "console.log",
+        "console.warn",
+        "console.error",
+        "new Uint8Array",
+    ];
+    /// `js_method = "…"`, called on the first argument.
+    pub const METHODS: &[&str] = &[
+        "appendChild",
+        "removeChild",
+        "replaceChild",
+        "insertBefore",
+        "remove",
+        "focus",
+        "blur",
+        "classList.add",
+        "classList.remove",
+    ];
+    /// `js_get = "…"`.
+    pub const GETS: &[&str] = &[
+        "textContent",
+        "value",
+        "checked",
+        "disabled",
+        "selectionStart",
+        "selectionEnd",
+        "isConnected",
+    ];
+    /// `js_set = "…"`.
+    pub const SETS: &[&str] = &["textContent", "value", "checked", "disabled", "hidden"];
+    /// Tags `document.createElement` may create, checked at run time (the
+    /// tag is program text). No `script`, `style`, `iframe`, `object`,
+    /// `embed`, `link`, `meta`, `base`, `svg`, `math`, `template`, `a`,
+    /// `img`, `form`.
+    pub const TAGS: &[&str] = &[
+        "div",
+        "span",
+        "p",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "ul",
+        "ol",
+        "li",
+        "button",
+        "label",
+        "textarea",
+        "input",
+        "select",
+        "option",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "nav",
+        "main",
+        "aside",
+        "strong",
+        "em",
+        "b",
+        "i",
+        "code",
+        "pre",
+        "br",
+        "hr",
+        "table",
+        "thead",
+        "tbody",
+        "tr",
+        "td",
+        "th",
+        "caption",
+        "small",
+        "blockquote",
+    ];
+}
+
+/// JS global names an export may not take: a module-level `export function`
+/// of that name would shadow the global inside the shim (and is confusing
+/// for callers). The shim also captures the built-ins it uses once, at
+/// load, in `$`-prefixed constants.
+const JS_GLOBALS: &[&str] = &[
+    "globalThis",
+    "Object",
     "Function",
-    "constructor",
-    "__proto__",
-    "prototype",
+    "Array",
+    "Number",
+    "BigInt",
+    "String",
+    "Boolean",
+    "Symbol",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+    "AggregateError",
+    "Math",
+    "JSON",
+    "Reflect",
+    "Proxy",
+    "Promise",
+    "WebAssembly",
+    "ArrayBuffer",
+    "SharedArrayBuffer",
+    "DataView",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Uint16Array",
+    "Uint32Array",
+    "Int8Array",
+    "Int16Array",
+    "Int32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+    "TextDecoder",
+    "TextEncoder",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "WeakRef",
+    "FinalizationRegistry",
+    "Date",
+    "RegExp",
+    "Intl",
+    "Atomics",
+    "console",
+    "undefined",
+    "NaN",
+    "Infinity",
+    "isNaN",
+    "isFinite",
+    "parseInt",
+    "parseFloat",
+    "encodeURI",
+    "decodeURI",
+    "encodeURIComponent",
+    "decodeURIComponent",
+    "queueMicrotask",
+    "structuredClone",
     "setTimeout",
     "setInterval",
-    "importScripts",
+    "clearTimeout",
+    "clearInterval",
+    "window",
+    "self",
+    "document",
+    "location",
+    "navigator",
+    "process",
+    "require",
+    "module",
+    "exports",
+    "Event",
+    "EventTarget",
+    "fetch",
+    "performance",
 ];
 
 const RESERVED: &[&str] = &[
@@ -317,30 +494,14 @@ fn is_ident(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-fn check_path(path: &str, allow_new: bool) -> Result<(bool, Vec<&str>), Error> {
-    let (is_new, rest) = match path.strip_prefix("new ") {
-        Some(r) if allow_new => (true, r),
-        Some(_) => {
-            return Err(Error::new(format!(
-                "js path {path:?}: `new` only in a call path"
-            )));
-        }
-        None => (false, path),
-    };
-    let segs: Vec<&str> = rest.split('.').collect();
-    for s in &segs {
-        if !is_ident(s) {
-            return Err(Error::new(format!(
-                "js path {path:?}: {s:?} is not a JS identifier (js_path)"
-            )));
-        }
-        if DENIED.contains(s) {
-            return Err(Error::new(format!(
-                "js path {path:?}: {s:?} parses markup or evaluates code (W9, W3)"
-            )));
-        }
+fn allowed(what: &str, name: &str, list: &[&str]) -> Result<(), Error> {
+    if list.contains(&name) {
+        return Ok(());
     }
-    Ok((is_new, segs))
+    Err(Error::new(format!(
+        "{what} {name:?} is not in the stage-2 allowlist of DOM members that cannot run code \
+         (W9; cg_wasm::shim::allow, extended only by RFC)"
+    )))
 }
 
 /// A JS string literal.
@@ -373,21 +534,42 @@ impl Gen {
     }
 }
 
+/// Built-ins, captured once when the shim loads, so neither an export name
+/// nor later changes to these globals by page code change what the glue
+/// calls.
+const CAPTURE: &str = "const $g=globalThis,$Er=Error,$TE=TypeError,$RE=RangeError,\
+$isI=Number.isInteger,$aI=BigInt.asIntN,$aU=BigInt.asUintN,$W=WebAssembly,$U8=Uint8Array;\n";
+
+/// Stops the instance with a trap code (`js_result_range`, …).
+const TRAP: &str =
+    "function $tr(c,w){$D=1;let e=new $Er(\"onuri: \"+c+\" in \"+w);e.code=c;throw e}";
+
 /// The checker shared by export arguments and import results. `t` is a
 /// [`JsType::check_code`]; `w` names the export and parameter, or the
 /// import; `r` is 1 for an import result (a failure stops the instance) and
 /// 0 for an export argument (a failure throws before Wasm runs).
 const CHECK: &str = "function $c(v,t,w,r){let k=typeof v,o,g=1;\
-if(t<2){o=k==\"number\";g=Number.isInteger(v)&&(t?v>=0&&v<=4294967295:v>=-2147483648&&v<=2147483647)}\
-else if(t<4){o=k==\"bigint\";g=o&&(t>2?BigInt.asUintN(64,v):BigInt.asIntN(64,v))===v}\
+if(t<2){o=k==\"number\";g=$isI(v)&&(t?v>=0&&v<=4294967295:v>=-2147483648&&v<=2147483647)}\
+else if(t<4){o=k==\"bigint\";g=o&&(t>2?$aU(64,v):$aI(64,v))===v}\
 else if(t<5)o=k==\"number\";else if(t<6)o=k==\"boolean\";else o=v!==null;\
-if(!o||!g){if(r){$D=1;let e=new Error(\"onuri: \"+(o?\"js_result_range\":\"js_result_type\")+\" in \"+w);e.code=o?\"js_result_range\":\"js_result_type\";throw e}\
-throw new(o?RangeError:TypeError)(w+(o?\": out of range\":\": wrong type\"))}\
+if(!o||!g){if(r)$tr(o?\"js_result_range\":\"js_result_type\",w);\
+throw new(o?$RE:$TE)(w+(o?\": out of range\":\": wrong type\"))}\
 return t==5?+v:v}";
 
-/// Generates the shim. Fails on a description outside decision 10: a path
-/// that is not identifiers, a denied name (W9), an export name that is not a
-/// plain JS identifier, a `Method`/`Get`/`Set` without a receiver handle.
+/// Entry of every export: the dead flag first, then the argument count.
+const ENTRY: &str = "function $a(a,n,w){if($D)throw $s();\
+if(a.length!==n)throw new $TE(w+\": expected \"+n+\" argument(s), got \"+a.length)}";
+
+/// A handle that comes back from JS must not be a `<script>` element: its
+/// text would run if the program changed it while it is connected.
+const NO_SCRIPT: &str = "function $ns(r,w){if(r!==null&&typeof r==\"object\"&&r.localName===\"script\")\
+$tr(\"js_denied_element\",w);return r}";
+
+/// Generates the shim. Fails on a description outside decision 10 or the
+/// W9 allowlist ([`allow`]): a JS operation not in the allowlist, a
+/// `document.createElement` import that is not `(&str) -> handle`, an
+/// export name that is not a plain JS identifier or is a JS global, a
+/// `Method`/`Get`/`Set` without a receiver handle.
 pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
     let mut g = Gen {
         out: String::from("// Generated by cg-wasm. Do not edit.\n"),
@@ -411,6 +593,14 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
             .imports
             .iter()
             .any(|i| i.result.and_then(JsType::check_code).is_some());
+    let handle_results = spec
+        .imports
+        .iter()
+        .any(|i| matches!(i.result, Some(JsType::Handle | JsType::OptHandle)));
+    let creates = spec
+        .imports
+        .iter()
+        .any(|i| i.op == JsOp::Call("document.createElement".into()));
 
     // Names: internal ones start with `$`, which export names may not have.
     let mut seen = Vec::new();
@@ -418,6 +608,12 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
         if !is_ident(&e.name) || e.name.contains('$') || RESERVED.contains(&e.name.as_str()) {
             return Err(Error::new(format!(
                 "export {:?}: not a plain JS identifier, so the shim cannot export it",
+                e.name
+            )));
+        }
+        if JS_GLOBALS.contains(&e.name.as_str()) {
+            return Err(Error::new(format!(
+                "export {:?}: the name of a JS global, which the export would shadow",
                 e.name
             )));
         }
@@ -437,6 +633,7 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
         wasm_names.push(&i.wasm_name);
     }
 
+    g.out.push_str(CAPTURE);
     g.out.push_str(if uses_mem {
         "let $I,$M,$D=0;\n"
     } else {
@@ -449,20 +646,34 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
     if spec.text_in.contains(&TextIn::Utf8Lossy) {
         g.out.push_str("const $te=new TextEncoder();\n");
     }
+    if spec.text_in.contains(&TextIn::Units) {
+        g.out.push_str("const $U16=Uint16Array;\n");
+    }
+    if creates {
+        let tags: Vec<String> = allow::TAGS.iter().map(|t| format!("{t}:1")).collect();
+        let _ = writeln!(g.out, "const $T={{__proto__:null,{}}};", tags.join(","));
+    }
     g.func(
         "$s",
         ShimKind::Glue,
-        "function $s(){return new Error(\"onuri: instance stopped\")}",
+        "function $s(){return new $Er(\"onuri: instance stopped\")}",
     );
     if !spec.exports.is_empty() {
+        g.func("$a", ShimKind::Glue, ENTRY);
         g.func(
             "$x",
             ShimKind::Glue,
             "function $x(f,a){if($D)throw $s();try{return f(...a)}catch(e){$D=1;throw e}}",
         );
     }
+    if checks || handle_results || creates {
+        g.func("$tr", ShimKind::Glue, TRAP);
+    }
     if checks {
         g.func("$c", ShimKind::Glue, CHECK);
+    }
+    if handle_results {
+        g.func("$ns", ShimKind::Glue, NO_SCRIPT);
     }
 
     // Text in.
@@ -472,12 +683,12 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
             TextIn::Units => (
                 "$tu",
                 "function $tu(v,p,c){if(typeof v!=\"string\")return -1;let n=v.length;\
-if(n<=c>>>0){let a=new Uint16Array($M.buffer,p>>>0,n);for(let i=0;i<n;i++)a[i]=v.charCodeAt(i)}return n}",
+if(n<=c>>>0){let a=new $U16($M.buffer,p>>>0,n);for(let i=0;i<n;i++)a[i]=v.charCodeAt(i)}return n}",
             ),
             TextIn::Utf8Lossy => (
                 "$t8",
                 "function $t8(v,p,c){if(typeof v!=\"string\")return -1;\
-let r=$te.encodeInto(v,new Uint8Array($M.buffer,p>>>0,c>>>0));\
+let r=$te.encodeInto(v,new $U8($M.buffer,p>>>0,c>>>0));\
 return r.read<v.length?$te.encode(v).length:r.written}",
             ),
         };
@@ -488,13 +699,14 @@ return r.read<v.length?$te.encode(v).length:r.written}",
         g.func(
             "$ts",
             ShimKind::Text,
-            "function $ts(p,n){return $td.decode(new Uint8Array($M.buffer,p>>>0,n>>>0))}",
+            "function $ts(p,n){return $td.decode(new $U8($M.buffer,p>>>0,n>>>0))}",
         );
     }
 
     // Imports.
     for (k, imp) in spec.imports.iter().enumerate() {
         let fname = format!("$i{k}");
+        let w = js_str(&format!("import {}", imp.wasm_name));
         let mut params = Vec::new();
         let mut args = Vec::new();
         let mut n = 0;
@@ -504,7 +716,7 @@ return r.read<v.length?$te.encode(v).length:r.written}",
             params.push(a.clone());
             let arg = match p {
                 ImportParam::Val(JsType::U32) => format!("{a}>>>0"),
-                ImportParam::Val(JsType::U64) => format!("BigInt.asUintN(64,{a})"),
+                ImportParam::Val(JsType::U64) => format!("$aU(64,{a})"),
                 ImportParam::Val(JsType::Bool) => format!("{a}!==0"),
                 ImportParam::Val(_) => a,
                 ImportParam::Str | ImportParam::Bytes => {
@@ -514,7 +726,7 @@ return r.read<v.length?$te.encode(v).length:r.written}",
                     if *p == ImportParam::Str {
                         format!("$ts({a},{b})")
                     } else {
-                        format!("new Uint8Array($M.buffer,{a}>>>0,{b}>>>0).slice()")
+                        format!("new $U8($M.buffer,{a}>>>0,{b}>>>0).slice()")
                     }
                 }
             };
@@ -529,40 +741,46 @@ return r.read<v.length?$te.encode(v).length:r.written}",
                 ))),
             }
         };
+        let mut pre = String::new();
         let call = match &imp.op {
             JsOp::Call(path) => {
-                let (is_new, segs) = check_path(path, true)?;
-                format!(
-                    "{}globalThis.{}({})",
-                    if is_new { "new " } else { "" },
-                    segs.join("."),
-                    args.join(",")
-                )
+                allowed("js path", path, allow::CALLS)?;
+                if path == "document.createElement" {
+                    if imp.params != [ImportParam::Str] || imp.result != Some(JsType::Handle) {
+                        return Err(Error::new(format!(
+                            "import {:?}: document.createElement is declared (&str) -> &JsValue, \
+                             so that its tag can be checked against the allowlist",
+                            imp.wasm_name
+                        )));
+                    }
+                    // the tag is program text: only allowlisted tags
+                    pre = format!("let t={};if($T[t]!==1)$tr(\"js_denied_tag\",{w});", args[0]);
+                    args[0] = "t".into();
+                }
+                match path.strip_prefix("new ") {
+                    Some(ctor) => format!("new $g.{ctor}({})", args.join(",")),
+                    None => format!("$g.{path}({})", args.join(",")),
+                }
             }
             JsOp::Method(m) => {
-                check_path(m, false)?;
-                if m.contains('.') {
-                    return Err(Error::new(format!(
-                        "method name {m:?} must be one identifier"
-                    )));
-                }
+                allowed("js_method", m, allow::METHODS)?;
                 format!("{}.{m}({})", needs_recv("js_method")?, args[1..].join(","))
             }
             JsOp::Get(p) => {
-                check_path(p, false)?;
-                if imp.params.len() != 1 || p.contains('.') {
+                allowed("js_get", p, allow::GETS)?;
+                if imp.params.len() != 1 {
                     return Err(Error::new(format!(
-                        "import {:?}: js_get takes the receiver only, and one property name",
+                        "import {:?}: js_get takes the receiver only",
                         imp.wasm_name
                     )));
                 }
                 format!("{}.{p}", needs_recv("js_get")?)
             }
             JsOp::Set(p) => {
-                check_path(p, false)?;
-                if imp.params.len() != 2 || imp.result.is_some() || p.contains('.') {
+                allowed("js_set", p, allow::SETS)?;
+                if imp.params.len() != 2 || imp.result.is_some() {
                     return Err(Error::new(format!(
-                        "import {:?}: js_set takes the receiver and one value, returns nothing, and names one property",
+                        "import {:?}: js_set takes the receiver and one value and returns nothing",
                         imp.wasm_name
                     )));
                 }
@@ -571,11 +789,10 @@ return r.read<v.length?$te.encode(v).length:r.written}",
         };
         let ret = match imp.result {
             None => String::new(),
+            Some(JsType::OptHandle) => format!("return $ns(r,{w})"),
+            Some(JsType::Handle) => format!("return $ns($c(r,6,{w},1),{w})"),
             Some(t) => match t.check_code() {
-                Some(c) => format!(
-                    "return $c(r,{c},{},1)",
-                    js_str(&format!("import {}", imp.wasm_name))
-                ),
+                Some(c) => format!("return $c(r,{c},{w},1)"),
                 None => "return r".into(),
             },
         };
@@ -585,7 +802,7 @@ return r.read<v.length?$te.encode(v).length:r.written}",
             &fname,
             ShimKind::Glue,
             &format!(
-                "function {fname}({}){{{decl}try{{{assign}{call}}}catch(e){{$D=1;throw e}}if($D)throw $s();{ret}}}",
+                "function {fname}({}){{{decl}try{{{pre}{assign}{call}}}catch(e){{$D=1;throw e}}if($D)throw $s();{ret}}}",
                 params.join(",")
             ),
         );
@@ -606,35 +823,40 @@ return r.read<v.length?$te.encode(v).length:r.written}",
         "$load",
         ShimKind::Glue,
         &format!(
-            "export default async function $load(s){{let r=await WebAssembly.instantiate(s,{import_arg});$I=(r.instance||r).exports;$D=0;{}}}",
+            "export default async function $load(s){{let r=await $W.instantiate(s,{import_arg});$I=(r.instance||r).exports;$D=0;{}}}",
             if uses_mem { "$M=$I.memory" } else { "" }
         ),
     );
 
-    // Exports.
+    // Exports: dead flag and arity first, then the argument checks, then the
+    // call.
     for e in &spec.exports {
-        let ps: Vec<String> = (0..e.params.len()).map(|i| format!("a{i}")).collect();
         let args: Vec<String> = e
             .params
             .iter()
             .enumerate()
             .map(|(i, (pn, t))| match t.check_code() {
-                Some(c) => format!("$c(a{i},{c},{},0)", js_str(&format!("{}: {pn}", e.name))),
-                None => format!("a{i}"),
+                Some(c) => format!("$c(a[{i}],{c},{},0)", js_str(&format!("{}: {pn}", e.name))),
+                None => format!("a[{i}]"),
             })
             .collect();
         let call = format!("$x($I.{},[{}])", e.name, args.join(","));
         let body = match e.result {
             None => call,
             Some(JsType::U32) => format!("return {call}>>>0"),
-            Some(JsType::U64) => format!("return BigInt.asUintN(64,{call})"),
+            Some(JsType::U64) => format!("return $aU(64,{call})"),
             Some(JsType::Bool) => format!("return {call}!==0"),
             Some(_) => format!("return {call}"),
         };
         g.func(
             &e.name,
             ShimKind::Glue,
-            &format!("export function {}({}){{{body}}}", e.name, ps.join(",")),
+            &format!(
+                "export function {}(...a){{$a(a,{},{});{body}}}",
+                e.name,
+                e.params.len(),
+                js_str(&e.name)
+            ),
         );
     }
 

@@ -159,20 +159,49 @@ fn inventory_and_size() {
     }
 }
 
+/// W9 as an allowlist: every route to code or markup that the review of #98
+/// named is rejected when the shim is generated.
 #[test]
-fn markup_and_code_paths_are_rejected() {
-    let bad_paths = [
-        call("document.write"),
-        call("eval"),
-        call("Function"),
-        call("document.body.constructor.constructor"),
-        call("setTimeout"),
+fn routes_to_code_are_rejected_at_generation() {
+    let blocked = [
+        // markup parsers
         JsOp::Set("innerHTML".into()),
         JsOp::Set("outerHTML".into()),
         JsOp::Method("insertAdjacentHTML".into()),
         JsOp::Method("setHTMLUnsafe".into()),
-        JsOp::Method("write".into()),
-        // not identifiers joined by `.`
+        call("document.write"),
+        call("document.writeln"),
+        // attributes that run code or navigate
+        JsOp::Method("setAttribute".into()),
+        JsOp::Method("setAttributeNS".into()),
+        JsOp::Set("src".into()),
+        JsOp::Set("href".into()),
+        JsOp::Set("srcdoc".into()),
+        JsOp::Set("onclick".into()),
+        JsOp::Set("onerror".into()),
+        JsOp::Set("location".into()),
+        JsOp::Get("location".into()),
+        JsOp::Method("addEventListener".into()),
+        JsOp::Method("style.setProperty".into()),
+        // evaluators and other realms
+        call("eval"),
+        call("Function"),
+        call("new Function"),
+        call("Reflect.apply"),
+        call("Reflect.construct"),
+        call("open"),
+        call("window.open"),
+        call("location.assign"),
+        call("location.replace"),
+        call("new Worker"),
+        call("new SharedWorker"),
+        call("import"),
+        call("setTimeout"),
+        call("setInterval"),
+        call("document.createElementNS"),
+        call("document.body.constructor.constructor"),
+        call("globalThis.eval"),
+        // not even a path
         call("document[\"body\"]"),
         call("a..b"),
         call("a.b()"),
@@ -181,18 +210,43 @@ fn markup_and_code_paths_are_rejected() {
         JsOp::Method("a.b".into()),
         JsOp::Get("new X".into()),
     ];
-    for op in bad_paths {
+    for op in blocked {
         let spec = ShimSpec {
             imports: vec![import("f", op.clone(), &[Val(Handle), Str], None)],
             ..ShimSpec::default()
         };
-        assert!(shim::generate(&spec).is_err(), "{op:?} accepted");
+        let e = shim::generate(&spec).expect_err(&format!("{op:?} accepted"));
+        assert!(e.msg.contains("allowlist"), "{op:?}: {e}");
     }
+    // every allowlisted member is accepted in its form
+    for c in shim::allow::CALLS {
+        let (ps, r): (&[ImportParam], _) = if *c == "document.createElement" {
+            (&[Str], Some(Handle))
+        } else {
+            (&[Str], None)
+        };
+        let spec = ShimSpec {
+            imports: vec![import("f", call(c), ps, r)],
+            ..ShimSpec::default()
+        };
+        shim::generate(&spec).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    // createElement only as (&str) -> handle, so its tag can be checked
+    let spec = ShimSpec {
+        imports: vec![import(
+            "f",
+            call("document.createElement"),
+            &[Val(I32)],
+            Some(Handle),
+        )],
+        ..ShimSpec::default()
+    };
+    assert!(shim::generate(&spec).is_err());
     // a method or property needs a receiver handle first
     let spec = ShimSpec {
         imports: vec![import(
             "f",
-            JsOp::Get("length".into()),
+            JsOp::Get("value".into()),
             &[Val(I32)],
             Some(U32),
         )],
@@ -200,8 +254,27 @@ fn markup_and_code_paths_are_rejected() {
     };
     assert!(shim::generate(&spec).is_err());
     // export names must be plain identifiers: no `$` (internal names), no
-    // reserved word, nothing to inject
-    for n in ["$I", "default", "a-b", "x(){}", "", "await"] {
+    // reserved word, no JS global the export would shadow, nothing to inject
+    for n in [
+        "$I",
+        "default",
+        "a-b",
+        "x(){}",
+        "",
+        "await",
+        "globalThis",
+        "TypeError",
+        "Error",
+        "RangeError",
+        "Number",
+        "BigInt",
+        "WebAssembly",
+        "Uint8Array",
+        "Uint16Array",
+        "TextDecoder",
+        "TextEncoder",
+        "document",
+    ] {
         let spec = ShimSpec {
             exports: vec![export(n, &[], None)],
             ..ShimSpec::default()
@@ -210,7 +283,7 @@ fn markup_and_code_paths_are_rejected() {
     }
     // import names are quoted, so any Wasm name is safe, but unique
     let spec = ShimSpec {
-        imports: vec![import("read_units", call("f"), &[], None)],
+        imports: vec![import("read_units", call("console.log"), &[], None)],
         text_in: vec![TextIn::Units],
         ..ShimSpec::default()
     };
@@ -221,22 +294,27 @@ fn markup_and_code_paths_are_rejected() {
 fn full_spec() -> ShimSpec {
     ShimSpec {
         imports: vec![
-            import("say", call("host.say"), &[Str], None),
-            import("count", call("host.count"), &[Val(I32)], Some(I32)),
+            import("say", call("document.createTextNode"), &[Str], None),
+            import(
+                "count",
+                call("document.getElementById"),
+                &[Val(I32)],
+                Some(I32),
+            ),
             import(
                 "ubig",
-                call("host.ubig"),
+                call("document.querySelector"),
                 &[Val(U64), Val(U32), Val(Bool)],
                 None,
             ),
-            import("big_back", call("host.big_back"), &[], Some(I64)),
+            import("big_back", call("document.querySelector"), &[], Some(I64)),
             import(
                 "push",
-                JsOp::Method("push".into()),
+                JsOp::Method("appendChild".into()),
                 &[Val(Handle), Val(I32)],
                 None,
             ),
-            import("len", JsOp::Get("length".into()), &[Val(Handle)], Some(U32)),
+            import("len", JsOp::Get("value".into()), &[Val(Handle)], Some(U32)),
             import(
                 "set_text",
                 JsOp::Set("textContent".into()),
@@ -244,9 +322,21 @@ fn full_spec() -> ShimSpec {
                 None,
             ),
             import("mk", call("new Uint8Array"), &[Val(U32)], Some(Handle)),
-            import("flag", call("host.flag"), &[], Some(Bool)),
-            import("bytes", call("host.bytes"), &[Bytes], None),
-            import("find", call("host.find"), &[], Some(Handle)),
+            import(
+                "create",
+                call("document.createElement"),
+                &[Str],
+                Some(Handle),
+            ),
+            import(
+                "lookup",
+                call("document.querySelector"),
+                &[Str],
+                Some(OptHandle),
+            ),
+            import("flag", call("document.hasFocus"), &[], Some(Bool)),
+            import("bytes", call("document.createTextNode"), &[Bytes], None),
+            import("find", call("document.getElementById"), &[], Some(Handle)),
         ],
         exports: vec![
             export("add", &[("a", I32), ("b", I32)], Some(I32)),
@@ -272,6 +362,8 @@ fn full_spec() -> ShimSpec {
             export("flag_of", &[], Some(Bool)),
             export("bytes_at", &[("p", I32), ("n", I32)], None),
             export("find_of", &[], Some(Handle)),
+            export("create_at", &[("p", I32), ("n", I32)], Some(Handle)),
+            export("lookup_at", &[("p", I32), ("n", I32)], Some(OptHandle)),
             export("units", &[("h", Handle)], Some(I32)),
             export("unit", &[("i", I32)], Some(U32)),
             export("lossy", &[("h", Handle)], Some(I32)),
@@ -299,6 +391,8 @@ const LOSSY_AT: i32 = 2048;
 const CAP: i32 = 64;
 const CORPUS_AT: i32 = 4096;
 const BAD_UTF8_AT: i32 = 8000;
+/// "divscript": two tags for `document.createElement`.
+const TAGS_AT: i32 = 8100;
 
 /// Builds the module the shim of [`full_spec`] drives. Each export forwards
 /// its parameters to one import, or does one small thing.
@@ -339,6 +433,13 @@ fn full_module(spec: &ShimSpec) -> Module {
         bytes: vec![b'o', b'k', 0xff],
     })
     .unwrap();
+    m.add_data(DataSegment {
+        mode: DataMode::Active {
+            offset: ConstExpr::I32(TAGS_AT),
+        },
+        bytes: b"divscript".to_vec(),
+    })
+    .unwrap();
     let forward = |name: &str| -> Vec<Instr> { vec![Call(imp[name].0)] };
     for e in &spec.exports {
         let n_params = e.params.len() as u32;
@@ -362,6 +463,8 @@ fn full_module(spec: &ShimSpec) -> Module {
             "flag_of" => forward("flag"),
             "bytes_at" => forward("bytes"),
             "find_of" => forward("find"),
+            "create_at" => forward("create"),
+            "lookup_at" => forward("lookup"),
             "units" => vec![I32Const(UNITS_AT), I32Const(CAP), Call(imp["read_units"].0)],
             "unit" => vec![
                 I32Const(1),
@@ -413,16 +516,17 @@ import assert from "node:assert/strict";
 import load, * as s from "./shim.mjs";
 const bytes = readFileSync(new URL("m.wasm", import.meta.url));
 assert.ok(WebAssembly.validate(bytes));
+// A test DOM host: a fake `document` with the allowlisted calls. Several
+// imports share a path with different declared types; the fake tells them
+// apart by their arguments.
 const said = [], got = [];
-let flagv = true, countv = null, findv = {{}}, bigv = 0n;
-globalThis.host = {{
-  say: t => said.push(t),
-  count: x => countv ?? x * 2,
-  ubig: (u64, u32, b) => got.push([u64, u32, b]),
-  big_back: () => bigv,
-  flag: () => flagv,
-  bytes: b => got.push(b),
-  find: () => findv,
+let flagv = true, countv = null, findv = {{}}, bigv = 0n, lookv = null;
+globalThis.document = {{
+  createTextNode: x => {{ (typeof x === "string" ? said : got).push(x); return {{}}; }},
+  getElementById: (...a) => a.length ? countv ?? a[0] * 2 : findv,
+  querySelector: (...a) => a.length === 3 ? (got.push(a), null) : a.length === 0 ? bigv : lookv,
+  hasFocus: () => flagv,
+  createElement: t => ({{ localName: t }}),
 }};
 await load(bytes);
 assert.deepEqual(said, []); // W2: loading calls nothing
@@ -434,7 +538,9 @@ assert.throws(() => s.add(-(2 ** 31) - 1, 0), RangeError);
 assert.throws(() => s.add(1.5, 0), RangeError);
 assert.throws(() => s.add("1", 0), TypeError);
 assert.throws(() => s.add(1n, 0), TypeError);
-assert.throws(() => s.add(1), TypeError); // missing is undefined
+assert.throws(() => s.add(1), {{ name: "TypeError", message: "add: expected 2 argument(s), got 1" }});
+assert.throws(() => s.add(), TypeError);
+assert.throws(() => s.add(1, 2, 3), TypeError); // arity is exact
 assert.throws(() => s.add(NaN, 0), {{ name: "RangeError", message: "add: a: out of range" }});
 assert.equal(s.addu(4294967295, 0), 4294967295); // u32 leaves unsigned
 assert.equal(s.addu(4294967295, 1), 0);
@@ -479,16 +585,16 @@ assert.equal(s.units("x".repeat(100)), 100); // too long: the length, nothing co
 
 // text in, lossy (only when chosen in source): TextEncoder.encodeInto
 assert.equal(s.lossy("a\ud800"), 4);
-assert.deepEqual([0, 1, 2, 3].map(s.byte), [0x61, 0xef, 0xbf, 0xbd]);
+assert.deepEqual([0, 1, 2, 3].map(i => s.byte(i)), [0x61, 0xef, 0xbf, 0xbd]);
 assert.equal(s.lossy("한"), 3);
 assert.equal(s.lossy("é".repeat(40)), 80); // needs 80 bytes, cap is {CAP}
 assert.equal(s.lossy({{}}), -1);
 
 // the four JS operations
-const arr = [];
-s.push7(arr);
-assert.deepEqual(arr, [7]);
-assert.equal(s.len_of("abc"), 3);
+const kids = [];
+s.push7({{ appendChild: x => kids.push(x) }});
+assert.deepEqual(kids, [7]);
+assert.equal(s.len_of({{ value: 3 }}), 3);
 const el = {{ textContent: "" }};
 s.set_text_at(el, corpus[0][0], corpus[0][1]);
 assert.equal(el.textContent, "﻿한글");
@@ -502,6 +608,28 @@ s.bytes_at(corpus[1][0], 3);
 const copy = got.pop();
 assert.ok(copy instanceof Uint8Array && copy.buffer.byteLength === 3);
 assert.deepEqual([...copy], [0xed, 0x9a, 0x9f]); // "횟"
+
+// createElement: allowlisted tags only; a looked-up <script> is refused
+assert.equal(s.create_at({TAGS_AT}, 3).localName, "div");
+assert.equal(s.lookup_at({TAGS_AT}, 3), null);
+lookv = {{ localName: "span" }};
+assert.equal(s.lookup_at({TAGS_AT}, 3), lookv);
+
+// built-ins are captured at load: page code that replaces them later does
+// not change what the glue throws or checks
+{{
+  const RealTypeError = TypeError, asIntN = BigInt.asIntN;
+  globalThis.TypeError = function Fake() {{}};
+  BigInt.asIntN = () => 0n;
+  try {{
+    assert.throws(() => s.add("1", 0), e => e instanceof RealTypeError);
+    assert.throws(() => s.big(2n ** 63n), RangeError);
+    assert.equal(s.big(5n), 6n);
+  }} finally {{
+    globalThis.TypeError = RealTypeError;
+    BigInt.asIntN = asIntN;
+  }}
+}}
 
 // import results: checked
 assert.equal(s.count_of(21), 42);
@@ -520,13 +648,18 @@ const cases = [
   ["big_back_of", () => {{ bigv = 1n << 64n; }}, "js_result_range"],
   ["big_back_of", () => {{ bigv = 5; }}, "js_result_type"],
   ["find_of", () => {{ findv = null; }}, "js_result_type"],
+  ["create_at", () => {{}}, "js_denied_tag"],
+  ["lookup_at", () => {{ lookv = {{ localName: "script" }}; }}, "js_denied_element"],
 ];
+const argsOf = {{ count_of: [1], create_at: [{TAGS_AT} + 3, 6], lookup_at: [{TAGS_AT}, 3] }};
 for (const [f, setup, code] of cases) {{
   await load(bytes);
-  countv = null; flagv = true; findv = {{}}; bigv = 0n;
+  countv = null; flagv = true; findv = {{}}; bigv = 0n; lookv = null;
   setup();
-  assert.throws(() => s[f](...(f === "count_of" ? [1] : [])), {{ code }});
+  assert.throws(() => s[f](...(argsOf[f] ?? [])), {{ code }});
   assert.throws(() => s.add(1, 2), stopped);
+  // the dead flag comes before the argument checks
+  assert.throws(() => s.add("x"), stopped);
 }}
 
 // invalid UTF-8 going out: the fatal decoder throws, the instance stops
@@ -540,7 +673,7 @@ assert.throws(() => s.unit(40000), WebAssembly.RuntimeError);
 assert.throws(() => s.add(1, 2), stopped);
 // an exception thrown by JS inside an import does the same
 await load(bytes);
-globalThis.host.say = () => {{ throw new Error("boom"); }};
+globalThis.document.createTextNode = () => {{ throw new Error("boom"); }};
 assert.throws(() => s.say_at(0, 0), {{ message: "boom" }});
 assert.throws(() => s.add(1, 2), stopped);
 console.log("DONE");

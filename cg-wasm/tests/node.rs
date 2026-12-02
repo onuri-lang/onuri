@@ -630,3 +630,36 @@ console.log("features: mvp mutable_globals sign_ext sat_float_to_int bulk_memory
 "#,
     );
 }
+
+/// Modules at the V8 limits the writer enforces (W10) validate on Node.js;
+/// one past each limit the writer refuses (`builder.rs`), and so does V8.
+#[test]
+fn v8_limits_at_the_edge() {
+    use cg_wasm::module::limits;
+    let mut m = Module::new();
+    m.add_table(TableType {
+        elem: RefType::ExternRef,
+        limits: Limits::new(0, Some(limits::TABLE_SIZE)),
+    })
+    .unwrap();
+    m.add_memory(MemoryType {
+        limits: Limits::new(0, Some(limits::MEMORY_PAGES)),
+    })
+    .unwrap();
+    m.define(ty(&vec![I32; limits::PARAMS], &[]), |f| {
+        for _ in limits::PARAMS..limits::LOCALS {
+            f.local(I64);
+        }
+        Ok(())
+    })
+    .unwrap();
+    run(
+        "v8_limits",
+        &[("edge", &m)],
+        r#"
+// a table of 10,000,000 externrefs as its minimum would allocate; the
+// maximum is checked here, and instantiation is not needed
+new WebAssembly.Module(edge_bytes);
+"#,
+    );
+}

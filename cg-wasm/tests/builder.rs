@@ -555,3 +555,150 @@ fn module_level_checks() {
         .is_err()
     );
 }
+
+#[test]
+fn a_clone_is_another_module() {
+    let mut m = Module::new();
+    let f = m.declare_func(v()).unwrap();
+    let mut c = m.clone();
+    // a body checked against the original does not go into the clone, and
+    // the other way round; neither panics
+    let body = m.func(f).unwrap().finish().unwrap();
+    let e = c.set_body(body).unwrap_err();
+    assert!(e.msg.contains("another module"), "{e}");
+    let body = c.func(f).unwrap().finish().unwrap();
+    assert!(m.set_body(body).is_err());
+    // each still takes its own
+    let body = c.func(f).unwrap().finish().unwrap();
+    c.set_body(body).unwrap();
+    c.encode().unwrap();
+}
+
+#[test]
+fn a_rejected_op_leaves_features_unchanged() {
+    let mut m = Module::new();
+    let f = m.declare_func(v()).unwrap();
+    let mut b = m.func(f).unwrap();
+    // `if (result externref)` with no condition: rejected after the block
+    // type was looked at
+    assert!(b.op(If(BlockType::Value(ValType::EXTERNREF))).is_err());
+    // so is a ref.func of a missing function
+    assert!(b.op(RefFunc(7)).is_err());
+    let body = b.finish().unwrap();
+    m.set_body(body).unwrap();
+    assert!(m.features().is_empty(), "{:?}", m.features());
+    m.encode().unwrap();
+}
+
+#[test]
+fn labels_belong_to_their_builder() {
+    let mut m = Module::new();
+    let f = m.declare_func(v()).unwrap();
+    let g = m.declare_func(v()).unwrap();
+    let mut a = m.func(f).unwrap();
+    let mut b = m.func(g).unwrap();
+    let la = a.block(BlockType::Empty).unwrap();
+    let _lb = b.block(BlockType::Empty).unwrap();
+    // same index and frame id in `b`, but not its label
+    let e = b.br(la).unwrap_err();
+    assert!(e.msg.contains("another function builder"), "{e}");
+    a.br(la).unwrap();
+}
+
+#[test]
+fn v8_limits_are_enforced() {
+    use cg_wasm::module::limits;
+    let mut m = Module::new();
+    let big = |min| TableType {
+        elem: RefType::ExternRef,
+        limits: Limits::new(min, None),
+    };
+    assert!(m.add_table(big(limits::TABLE_SIZE)).is_ok());
+    let e = m.add_table(big(limits::TABLE_SIZE + 1)).unwrap_err();
+    assert!(e.msg.contains("exceed"), "{e}");
+    assert!(
+        m.add_table(TableType {
+            elem: RefType::FuncRef,
+            limits: Limits::new(0, Some(limits::TABLE_SIZE + 1)),
+        })
+        .is_err()
+    );
+    // memory pages
+    assert!(
+        Module::new()
+            .add_memory(MemoryType {
+                limits: Limits::new(0, Some(limits::MEMORY_PAGES + 1)),
+            })
+            .is_err()
+    );
+    // parameters of a function type
+    let params = vec![ValType::I32; limits::PARAMS + 1];
+    let e = m.add_type(FuncType::new(&params, &[])).unwrap_err();
+    assert!(e.msg.contains("V8"), "{e}");
+    // locals of a function
+    let f = m.declare_func(v()).unwrap();
+    let mut b = m.func(f).unwrap();
+    for _ in 0..=limits::LOCALS {
+        b.local(ValType::I32);
+    }
+    let e = b.finish().unwrap_err();
+    assert!(e.msg.contains("locals"), "{e}");
+    let mut b = m.func(f).unwrap();
+    for _ in 0..limits::LOCALS {
+        b.local(ValType::I32);
+    }
+    let body = b.finish().unwrap();
+    m.set_body(body).unwrap();
+    // br_table targets
+    let g = m.declare_func(v()).unwrap();
+    let mut b = m.func(g).unwrap();
+    b.op(I32Const(0)).unwrap();
+    let e = b
+        .op(BrTable(vec![0; limits::BR_TABLE_TARGETS + 1], 0))
+        .unwrap_err();
+    assert!(e.msg.contains("br_table"), "{e}");
+    // long names
+    let long = "x".repeat(limits::STRING_BYTES + 1);
+    assert!(m.export(&long, ExportKind::Func(f)).is_err());
+}
+
+#[test]
+fn instruction_features() {
+    assert_eq!(
+        TableInit { elem: 0, table: 0 }.feature(),
+        Feature::BulkMemory
+    );
+    assert_eq!(TableCopy { dst: 0, src: 0 }.feature(), Feature::BulkMemory);
+    assert_eq!(
+        TableInit { elem: 0, table: 1 }.feature(),
+        Feature::ReferenceTypes
+    );
+    assert_eq!(
+        TableCopy { dst: 0, src: 1 }.feature(),
+        Feature::ReferenceTypes
+    );
+    assert_eq!(
+        CallIndirect { ty: 0, table: 1 }.feature(),
+        Feature::ReferenceTypes
+    );
+    // a body with table.copy on table 1 reports both
+    let mut m = Module::new();
+    for _ in 0..2 {
+        m.add_table(TableType {
+            elem: RefType::FuncRef,
+            limits: Limits::new(1, None),
+        })
+        .unwrap();
+    }
+    m.define(v(), |b| {
+        b.ops([
+            I32Const(0),
+            I32Const(0),
+            I32Const(0),
+            TableCopy { dst: 1, src: 1 },
+        ])
+    })
+    .unwrap();
+    let fs = m.features();
+    assert!(fs.contains(&Feature::BulkMemory) && fs.contains(&Feature::ReferenceTypes));
+}

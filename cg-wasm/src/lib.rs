@@ -23,6 +23,12 @@
 //! feature, and [`Module::features`] reports which of the listed ones a
 //! module uses. The Node.js test (`tests/node.rs`) validates one module per
 //! feature with `WebAssembly.validate` on the local Node.js LTS.
+//!
+//! V8's implementation limits are W10 caps too ([`module::limits`]: table
+//! size, memory pages, locals, parameters, counts of functions, imports,
+//! exports, globals and segments, name and body sizes, `br_table` targets).
+//! The writer rejects a module past one with an error that names it, rather
+//! than producing a module Node.js would refuse to compile.
 
 pub mod func;
 pub mod instr;

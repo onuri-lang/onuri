@@ -6,10 +6,11 @@
 //! so an invalid body cannot be built silently.
 
 use crate::instr::Instr;
-use crate::module::{FuncIdx, GlobalIdx, LocalIdx, Module};
+use crate::module::{FuncIdx, GlobalIdx, LocalIdx, Module, limits};
 use crate::types::{BlockType, FuncType, RefType, ValType};
 use crate::{Error, Feature, leb128};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameKind {
@@ -46,9 +47,13 @@ impl Frame {
 /// sits at that depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label {
+    builder: u64,
     index: usize,
     id: u64,
 }
+
+/// Each builder gets a nonce, so a label from another builder is rejected.
+static NEXT_BUILDER: AtomicU64 = AtomicU64::new(1);
 
 /// A finished, valid function body, ready for [`Module::set_body`].
 #[derive(Clone, Debug)]
@@ -79,6 +84,7 @@ pub struct FuncBuilder<'m> {
     vals: Vec<Option<ValType>>,
     ctrls: Vec<Frame>,
     next_id: u64,
+    nonce: u64,
     count: usize,
     refs: BTreeSet<u32>,
     uses_data_count: bool,
@@ -105,6 +111,7 @@ impl<'m> FuncBuilder<'m> {
             vals: Vec::new(),
             ctrls: vec![frame],
             next_id: 1,
+            nonce: NEXT_BUILDER.fetch_add(1, Ordering::Relaxed),
             count: 0,
             refs: BTreeSet::new(),
             uses_data_count: false,
@@ -141,6 +148,9 @@ impl<'m> FuncBuilder<'m> {
     pub fn op(&mut self, i: Instr) -> Result<(), Error> {
         let saved_vals = self.vals.clone();
         let saved_ctrls = self.ctrls.clone();
+        let saved_features = self.features.clone();
+        let saved_refs = self.refs.clone();
+        let saved_data_count = self.uses_data_count;
         match self.check(&i) {
             Ok(()) => {
                 i.encode(&mut self.code);
@@ -148,12 +158,19 @@ impl<'m> FuncBuilder<'m> {
                 if f != Feature::Mvp {
                     self.features.insert(f);
                 }
+                // table.init/table.copy on a table other than 0 need both
+                if matches!(i, Instr::TableInit { .. } | Instr::TableCopy { .. }) {
+                    self.features.insert(Feature::BulkMemory);
+                }
                 self.count += 1;
                 Ok(())
             }
             Err(msg) => {
                 self.vals = saved_vals;
                 self.ctrls = saved_ctrls;
+                self.features = saved_features;
+                self.refs = saved_refs;
+                self.uses_data_count = saved_data_count;
                 Err(Error::new(format!(
                     "function {}, instruction {} ({:?}): {msg}",
                     self.func.0, self.count, i
@@ -174,6 +191,7 @@ impl<'m> FuncBuilder<'m> {
         self.op(i)?;
         let index = self.ctrls.len() - 1;
         Ok(Label {
+            builder: self.nonce,
             index,
             id: self.ctrls[index].id,
         })
@@ -201,6 +219,12 @@ impl<'m> FuncBuilder<'m> {
     }
 
     fn depth(&self, l: Label) -> Result<u32, Error> {
+        if l.builder != self.nonce {
+            return Err(Error::new(format!(
+                "function {}, instruction {}: a label from another function builder",
+                self.func.0, self.count
+            )));
+        }
         match self.ctrls.get(l.index) {
             Some(f) if f.id == l.id && l.index > 0 => Ok((self.ctrls.len() - 1 - l.index) as u32),
             _ => Err(Error::new(format!(
@@ -268,6 +292,22 @@ impl<'m> FuncBuilder<'m> {
             .and_then(|_| self.expect_height())
             .map_err(|msg| Error::new(format!("function {}, at the end: {msg}", self.func.0)))?;
         self.code.push(0x0b);
+        if self.locals.len() > limits::LOCALS {
+            return Err(Error::new(format!(
+                "function {}: {} locals (parameters included) exceed V8's {} (W10)",
+                self.func.0,
+                self.locals.len(),
+                limits::LOCALS
+            )));
+        }
+        if self.code.len() > limits::BODY_BYTES {
+            return Err(Error::new(format!(
+                "function {}: a body of {} bytes exceeds V8's {} (W10)",
+                self.func.0,
+                self.code.len(),
+                limits::BODY_BYTES
+            )));
+        }
         if self
             .ty
             .params
@@ -466,6 +506,13 @@ impl<'m> FuncBuilder<'m> {
                 self.push_vals(&ts);
             }
             BrTable(ls, d) => {
+                if ls.len() > limits::BR_TABLE_TARGETS {
+                    return Err(format!(
+                        "br_table with {} targets exceeds V8's {} (W10)",
+                        ls.len(),
+                        limits::BR_TABLE_TARGETS
+                    ));
+                }
                 self.pop_expect(I32)?;
                 let def = self.label(*d)?;
                 for l in ls {
