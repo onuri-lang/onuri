@@ -1,0 +1,55 @@
+// pkg::txn: nested transactions, a copy of the whole database at each BEGIN.
+use pkg::errors;
+use pkg::schema::Db;
+
+pub global MAX_DEPTH: u32 = 3;
+
+pub struct Txn {
+    saved: Vec<Db>,
+}
+
+pub fn new_txn() -> Txn {
+    return Txn { saved: Vec::new() };
+}
+
+pub fn begin(tx: &mut Txn, db: &Db) -> Result<u32, u32> {
+    if tx.saved.len() == MAX_DEPTH {
+        return Err(errors::TXN);
+    }
+    tx.saved.push(*db);
+    return Ok(0);
+}
+
+// Keeps the changes: they now belong to the enclosing transaction, if any.
+pub fn commit(tx: &mut Txn) -> Result<u32, u32> {
+    match tx.saved.pop() {
+        Some(_) => {
+            return Ok(0);
+        }
+        None => {
+            return Err(errors::TXN);
+        }
+    }
+}
+
+pub fn rollback(tx: &mut Txn, db: &mut Db) -> Result<u32, u32> {
+    match tx.saved.pop() {
+        Some(old) => {
+            *db = old;
+            return Ok(0);
+        }
+        None => {
+            return Err(errors::TXN);
+        }
+    }
+}
+
+// Rolls back every open transaction, innermost first; how many there were.
+pub fn rollback_all(tx: &mut Txn, db: &mut Db) -> u32 {
+    var n = 0u32;
+    while tx.saved.len() > 0 {
+        let _ = rollback(tx, db);
+        n += 1;
+    }
+    return n;
+}

@@ -1,0 +1,84 @@
+// pkg::table: changes to tables and rows that keep every index up to date. The callers have
+// made every check already.
+use pkg::schema;
+use pkg::schema::Db;
+use pkg::index;
+
+pub fn create(db: &mut Db, t: u32, n: u32) {
+    db.live[t] = true;
+    db.ncols[t] = n;
+    db.nrows[t] = 0;
+    for c in 0u32..4u32 {
+        index::clear(db, t, c);
+    }
+}
+
+pub fn drop_table(db: &mut Db, t: u32) {
+    db.live[t] = false;
+    db.nrows[t] = 0;
+    for c in 0u32..4u32 {
+        index::clear(db, t, c);
+    }
+}
+
+// Adds the row `row[0 .. n]`.
+pub fn insert(db: &mut Db, t: u32, row: &[u32]) {
+    let r = db.nrows[t];
+    let n = db.ncols[t];
+    for c in 0..n {
+        db.cells[schema::cell(t, r, c)] = row[c];
+    }
+    db.nrows[t] = r + 1;
+    for c in 1..n {
+        if index::has(db, t, c) {
+            index::add(db, t, c, row[c], row[0]);
+        }
+    }
+}
+
+// Removes the row in slot `r`; the last row moves into its slot.
+pub fn delete(db: &mut Db, t: u32, r: u32) {
+    let k = schema::key(db, t, r);
+    for c in 1..db.ncols[t] {
+        if index::has(db, t, c) {
+            let v = schema::value(db, t, r, c);
+            index::remove(db, t, c, v, k);
+        }
+    }
+    let last = db.nrows[t] - 1;
+    for c in 0u32..4u32 {
+        db.cells[schema::cell(t, r, c)] = db.cells[schema::cell(t, last, c)];
+    }
+    db.nrows[t] = last;
+}
+
+// Sets column `c` of the row in slot `r` to `v`.
+pub fn set(db: &mut Db, t: u32, r: u32, c: u32, v: u32) {
+    let k = schema::key(db, t, r);
+    if c == 0 {
+        // A new key: every index entry of the row moves.
+        for col in 1..db.ncols[t] {
+            if index::has(db, t, col) {
+                let x = schema::value(db, t, r, col);
+                index::remove(db, t, col, x, k);
+                index::add(db, t, col, x, v);
+            }
+        }
+    } else if index::has(db, t, c) {
+        let old = schema::value(db, t, r, c);
+        index::remove(db, t, c, old, k);
+        index::add(db, t, c, v, k);
+    }
+    db.cells[schema::cell(t, r, c)] = v;
+}
+
+// The sum of every value of every row, modulo 2^32.
+pub fn checksum(db: &Db, t: u32) -> u32 {
+    var s = 0u32;
+    for r in 0..db.nrows[t] {
+        for c in 0..db.ncols[t] {
+            s = s +% schema::value(db, t, r, c);
+        }
+    }
+    return s;
+}

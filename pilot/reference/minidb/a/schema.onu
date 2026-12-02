@@ -1,0 +1,112 @@
+// pkg::schema: how the database is stored (fixed arrays), and the lookups every command uses.
+use pkg::errors;
+
+pub global TABLES: u32 = 4;
+pub global MAX_ROWS: u32 = 8;
+pub global MAX_TOTAL: u32 = 20;
+
+// Table t (1-4) lives in slot t. Row r of table t, column c: cells[cell(t, r, c)]; rows
+// 0 .. nrows[t] are in use, in no particular order.
+// The index of table t on column c: kind[slot(t, c)] (0 none, 1 plain, 2 unique) and its
+// entries, sorted by (value, key): ixval / ixkey[slot(t, c) * 8 + i], i < ixlen[slot(t, c)].
+pub struct Db {
+    live: [bool; 5],
+    ncols: [u32; 5],
+    nrows: [u32; 5],
+    cells: [u32; 160],
+    kind: [u32; 20],
+    ixlen: [u32; 20],
+    ixval: [u32; 160],
+    ixkey: [u32; 160],
+}
+
+pub fn new_db() -> Db {
+    return Db {
+        live: [false; 5],
+        ncols: [0u32; 5],
+        nrows: [0u32; 5],
+        cells: [0u32; 160],
+        kind: [0u32; 20],
+        ixlen: [0u32; 20],
+        ixval: [0u32; 160],
+        ixkey: [0u32; 160],
+    };
+}
+
+pub fn cell(t: u32, r: u32, c: u32) -> u32 {
+    return (t * 8 + r) * 4 + c;
+}
+
+pub fn slot(t: u32, c: u32) -> u32 {
+    return t * 4 + c;
+}
+
+pub fn value(db: &Db, t: u32, r: u32, c: u32) -> u32 {
+    return db.cells[cell(t, r, c)];
+}
+
+pub fn key(db: &Db, t: u32, r: u32) -> u32 {
+    return value(db, t, r, 0);
+}
+
+// Error 1 or 2 unless table `t` exists.
+pub fn table(db: &Db, t: u32) -> Result<u32, u32> {
+    if t < 1 || t > TABLES {
+        return Err(errors::BAD_TABLE);
+    }
+    if !db.live[t] {
+        return Err(errors::NO_TABLE);
+    }
+    return Ok(t);
+}
+
+// Error 4 unless `c` is a column of table `t`.
+pub fn column(db: &Db, t: u32, c: u32) -> Result<u32, u32> {
+    if c >= db.ncols[t] {
+        return Err(errors::BAD_ARG);
+    }
+    return Ok(c);
+}
+
+// The row slot that holds key `k`.
+pub fn find(db: &Db, t: u32, k: u32) -> Option<u32> {
+    for r in 0..db.nrows[t] {
+        if key(db, t, r) == k {
+            return Some(r);
+        }
+    }
+    return None;
+}
+
+// Error 6 unless a row has key `k`; its slot.
+pub fn find_row(db: &Db, t: u32, k: u32) -> Result<u32, u32> {
+    match find(db, t, k) {
+        Some(r) => {
+            return Ok(r);
+        }
+        None => {
+            return Err(errors::NO_ROW);
+        }
+    }
+}
+
+pub fn has_key(db: &Db, t: u32, k: u32) -> bool {
+    match find(db, t, k) {
+        Some(_) => {
+            return true;
+        }
+        None => {
+            return false;
+        }
+    }
+}
+
+pub fn total_rows(db: &Db) -> u32 {
+    var n = 0u32;
+    for t in 1u32..5u32 {
+        if db.live[t] {
+            n += db.nrows[t];
+        }
+    }
+    return n;
+}
