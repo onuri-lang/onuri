@@ -55,21 +55,26 @@ check fails does not start. `sandbox.py selftest` shows that the check and the r
 4. from inside the sandbox it plants symbolic links to a host file at every name the runner
    uses (`/work/.grade/<id>.tmp`, `<id>.reply`, `.<id>.tmp`, `<id>`) and in `solution/`, then
    asks for a round: the host file stays untouched and the round is refused, not read;
-5. it replaces `/work/.grade` with a link to a host directory: the runner does not follow it.
+5. it replaces `/work/.grade` with a link to a host directory: the runner does not follow it;
+6. it nests 1100 directories in `solution/`: the round is refused without using a round, a
+   later round still grades, and `final` still writes `final.json` (failed) with them present.
 
 Result on the agents' machine (2026-12-02): `check` passes in both views (every protected path
 `FileNotFoundError`, no exposing mount, host loopback and abstract socket
 `ConnectionRefusedError`, no route out, proxy refuses `example.com`, allows the API);
-`selftest` passes all 8 cases.
+`selftest` passes all 11 cases.
 
 **What the runner trusts.** Everything under `work/` is made by the sandbox, so the runner
 never follows a path there. It reads `work/` only through directory descriptors opened with
 `O_NOFOLLOW` (the request queue, the snapshots of `solution/`, which also refuse links, devices
-and FIFOs and stop at 500 files or 16 MB), takes request names only if they match
+and FIFOs and stop at 500 files and directories, 16 MB or 16 levels), takes request names only if they match
 `[A-Za-z0-9_-]{1,64}.req`, removes them with `unlinkat`, and never writes into `work/` while
 the sandbox runs. Replies go to `replies/`, which only the runner writes (with
 `O_CREAT|O_EXCL|O_NOFOLLOW`, then a rename) and the sandbox sees read-only. Snapshots,
-logs and results also go to runner-only directories.
+logs and results also go to runner-only directories. Whatever a request causes, the runner
+answers it and keeps serving: a failed snapshot is removed and uses no round, `final` counts
+only graded rounds, and `guard.py` records an attempt that broke as failed, goes on, and gives
+the verdict "incomplete" so the run is repeated rather than counted.
 
 **Two views.** The grader binaries are *not* in the agent's view. A `pilot` or `bench-hidden`
 binary prints hidden-case detail on stderr when run without `--visible-only`, and a
@@ -109,6 +114,7 @@ sub-agents, no slash commands).
   `CLAUDE_CODE_OAUTH_TOKEN` or `--token-file`, never from or into a command line: it reaches
   the sandbox through a pipe as the read-only file `/opt/secret/token`, is removed from the
   environment bwrap itself gets, and the launcher puts it in the environment of `claude` alone.
+  `agent.json` is written with the token replaced by `<token>` wherever it appears.
   **The agent can still read its own token** (the file, or its process's environment): the
   isolation keeps it from sending it anywhere but the API, but a run's token must be treated as
   exposed to the model. **Revoke it after each run** (claude.ai settings) and make a new one for

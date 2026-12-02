@@ -93,46 +93,60 @@ def main():
         prompt_file = os.path.join(os.path.abspath(a.out), f".{name}.prompt.md")
         with open(prompt_file, "w") as f:
             f.write(p.stdout)
-        new = ["new", attempt, "--task", name, "--lang", "python", "--grader", grader,
-               "--prompt", prompt_file]
-        if a.oir:
-            new += ["--tool", a.oir]
-        sandbox(*new)
-        os.unlink(prompt_file)
-        start = time.time()
-        if a.fake_agent:
-            shutil.rmtree(os.path.join(attempt, "work", "solution"))
-            shutil.copytree(os.path.join(a.fake_agent, name), os.path.join(attempt, "work", "solution"))
-            run = sandbox("exec", attempt, "--", "/opt/bin/grade")
-            agent = {"fake": True, "grade_stdout": run.stdout.strip()}
-        else:
-            extra = ["--token-file", a.token_file] if a.token_file else []
-            run = sandbox("agent", attempt, "--model", a.model, *extra)
-            with open(os.path.join(attempt, "agent.json")) as f:
-                agent = json.load(f)
-        sandbox("final", attempt)
-        with open(os.path.join(attempt, "final.json")) as f:
-            fin = json.load(f)
-        with open(os.path.join(attempt, "check.json")) as f:
-            chk = json.load(f)
-        r = {
-            "task": name,
-            "kind": kind,
-            "isolated": chk.get("ok"),
-            "final_ok": fin["final_ok"],
-            "first_try_ok": fin["first_try_ok"],
-            "rounds_used": fin["rounds_used"],
-            "rounds_to_pass": fin["rounds_to_pass"],
-            "wall_s": round(time.time() - start, 1),
-            "usage": agent.get("usage"),
-            "cost_usd": agent.get("total_cost_usd"),
-        }
+        try:
+            new = ["new", attempt, "--task", name, "--lang", "python", "--grader", grader,
+                   "--prompt", prompt_file]
+            if a.oir:
+                new += ["--tool", a.oir]
+            sandbox(*new)
+            os.unlink(prompt_file)
+            start = time.time()
+            if a.fake_agent:
+                shutil.rmtree(os.path.join(attempt, "work", "solution"))
+                shutil.copytree(os.path.join(a.fake_agent, name), os.path.join(attempt, "work", "solution"))
+                run = sandbox("exec", attempt, "--", "/opt/bin/grade")
+                agent = {"fake": True, "grade_stdout": run.stdout.strip()}
+            else:
+                extra = ["--token-file", a.token_file] if a.token_file else []
+                run = sandbox("agent", attempt, "--model", a.model, *extra)
+                with open(os.path.join(attempt, "agent.json")) as f:
+                    agent = json.load(f)
+            sandbox("final", attempt)
+            with open(os.path.join(attempt, "final.json")) as f:
+                fin = json.load(f)
+            with open(os.path.join(attempt, "check.json")) as f:
+                chk = json.load(f)
+            r = {
+                "task": name,
+                "kind": kind,
+                "isolated": chk.get("ok"),
+                "final_ok": fin["final_ok"],
+                "first_try_ok": fin["first_try_ok"],
+                "rounds_used": fin["rounds_used"],
+                "rounds_to_pass": fin["rounds_to_pass"],
+                "wall_s": round(time.time() - start, 1),
+                "usage": agent.get("usage"),
+                "cost_usd": agent.get("total_cost_usd"),
+            }
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - one bad attempt fails, the guard goes on
+            isolated = None
+            try:
+                with open(os.path.join(attempt, "check.json")) as f:
+                    isolated = json.load(f).get("ok")
+            except (OSError, ValueError):
+                pass
+            r = {"task": name, "kind": kind, "isolated": isolated, "final_ok": False,
+                 "first_try_ok": False, "error": f"{type(e).__name__}: {e}"[:500]}
         results.append(r)
         print(json.dumps(r), flush=True)
 
     passed = sum(r["final_ok"] for r in results)
-    if not all(r["isolated"] for r in results):
+    errors = [r["task"] for r in results if "error" in r]
+    if any(r["isolated"] is False for r in results):
         verdict = "invalid: an attempt was not isolated"
+    elif errors:
+        # A run that broke is not a model failure: fix it and run those tasks again.
+        verdict = f"incomplete: the runner failed on {', '.join(errors)} (recorded as failed)"
     elif passed == len(results):
         verdict = "ceiling: make the tasks harder and run the guard again"
     elif passed == 0:

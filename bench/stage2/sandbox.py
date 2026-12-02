@@ -113,9 +113,11 @@ EXT = {"A": "onu", "B": "onu", "C": "onu", "python": "py", "ts": "ts", "rust": "
 # proxy.log as refused.
 ALLOW = {("api.anthropic.com", 443)}
 REQUEST = re.compile(r"[A-Za-z0-9_-]{1,64}\.req")
-# Limits on one snapshot of `solution/`, so a sandbox cannot fill the host's disk.
+# Limits on one snapshot of `solution/` (files and directories together, bytes, directory
+# depth), so a sandbox cannot fill the host's disk or exhaust the runner's stack.
 MAX_FILES = 500
 MAX_BYTES = 16 << 20
+MAX_DEPTH = 16
 
 
 def node_dir():
@@ -256,13 +258,20 @@ class Proxy:
             threading.Thread(target=self.handle, args=(c,), daemon=True).start()
 
     def handle(self, c):
+        up = None
         try:
+            c.settimeout(30)
             head = b""
             while b"\r\n\r\n" not in head and len(head) < 8192:
                 chunk = c.recv(4096)
                 if not chunk:
                     return
                 head += chunk
+            if b"\r\n\r\n" not in head:
+                self.log("refused: request head too long or incomplete")
+                c.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            c.settimeout(None)
             line = head.split(b"\r\n", 1)[0].decode("latin-1")
             parts = line.split()
             if len(parts) != 3 or parts[0] != "CONNECT":
@@ -291,9 +300,11 @@ class Proxy:
             if rest:
                 up.sendall(rest)
             pump_both(c, up)
-        except OSError as e:
-            self.log(f"error: {e}")
+        except Exception as e:  # noqa: BLE001 - one bad connection must not stop the proxy
+            self.log(f"error: {type(e).__name__}: {e}")
         finally:
+            if up is not None:
+                up.close()
             c.close()
 
     def close(self):
@@ -616,19 +627,25 @@ def read_task(attempt):
         return f.read(1 << 20)
 
 
-def copy_tree(src, dst, budget=None):
+def copy_tree(src, dst, budget=None, depth=0):
     """Copy regular files and directories only, never following a link: a symbolic link, a
     device or a FIFO fails the copy, because a link made inside the sandbox could name a path
-    outside it. `src` is a path or a directory descriptor (closed here)."""
+    outside it. `src` is a path or a directory descriptor (closed here). Stops with ValueError
+    past MAX_FILES entries (files and directories), MAX_BYTES bytes or MAX_DEPTH levels."""
     budget = budget if budget is not None else [MAX_FILES, MAX_BYTES]
     sfd = src if isinstance(src, int) else open_dir(src)
     try:
+        if depth > MAX_DEPTH:
+            raise ValueError(f"the program's directories nest more than {MAX_DEPTH} deep")
         os.makedirs(dst, exist_ok=True)
         for name in sorted(os.listdir(sfd)):
             st = os.stat(name, dir_fd=sfd, follow_symlinks=False)
             d = os.path.join(dst, name)
             if stat.S_ISDIR(st.st_mode):
-                copy_tree(open_dir(name, dir_fd=sfd), d, budget)
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise ValueError(f"the program has more than {MAX_FILES} files and directories")
+                copy_tree(open_dir(name, dir_fd=sfd), d, budget, depth + 1)
                 continue
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"{name}: only regular files and directories are graded")
@@ -645,7 +662,7 @@ def copy_tree(src, dst, budget=None):
                     data += chunk
                 budget[1] -= len(data)
                 if budget[0] < 0 or budget[1] < 0:
-                    raise ValueError(f"the program has more than {MAX_FILES} files or {MAX_BYTES} bytes")
+                    raise ValueError(f"the program has more than {MAX_FILES} files and directories or {MAX_BYTES} bytes")
             finally:
                 os.close(fd)
             out = os.open(d, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
@@ -676,10 +693,13 @@ def grade_round(attempt, lock=threading.Lock()):
         snap = os.path.join(rdir, str(n))
         try:
             copy_tree(open_work(attempt, "solution"), os.path.join(snap, "sub"))
-        except (ValueError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - anything the sandbox causes, RecursionError too
             shutil.rmtree(snap, ignore_errors=True)
-            return json.dumps({"error": f"not graded (no round used): {e}"})
-        out, err = run_grader(attempt, os.path.join(snap, "sub"), True)
+            return json.dumps({"error": f"not graded (no round used): {type(e).__name__}: {e}"[:500]})
+        try:
+            out, err = run_grader(attempt, os.path.join(snap, "sub"), True)
+        except Exception as e:  # noqa: BLE001 - a grader timeout uses the round
+            out, err = json.dumps({"error": f"the grader failed: {type(e).__name__}"}), str(e)
         for name, text in (("stdout", out), ("stderr", err), ("time", time.strftime("%Y-%m-%dT%H:%M:%S%z"))):
             with open(os.path.join(snap, name), "w") as f:
                 f.write(text + "\n")
@@ -726,7 +746,15 @@ def serve_once(attempt, seen, notes):
             if rid in seen:
                 continue
             seen.add(rid)
-            write_reply(attempt, rid, grade_round(attempt))
+            try:
+                reply = grade_round(attempt)
+            except Exception as e:  # noqa: BLE001
+                reply = json.dumps({"error": f"not graded: {type(e).__name__}"})
+                notes.add(f"round failed: {type(e).__name__}: {e}"[:300])
+            try:
+                write_reply(attempt, rid, reply)
+            except Exception as e:  # noqa: BLE001
+                notes.add(f"reply not written: {type(e).__name__}: {e}"[:300])
     finally:
         os.close(qfd)
 
@@ -735,7 +763,10 @@ def serve(attempt, stop, notes):
     """Answer `grade` requests from the agent view until `stop` is set."""
     seen = set()
     while not stop.is_set():
-        serve_once(attempt, seen, notes)
+        try:
+            serve_once(attempt, seen, notes)
+        except Exception as e:  # noqa: BLE001 - keep serving whatever one pass met
+            notes.add(f"serving: {type(e).__name__}: {e}"[:300])
         stop.wait(0.1)
 
 
@@ -827,8 +858,10 @@ def agent(args):
         res = {"raw_stdout": p.stdout[-4000:]}
     res["wall_s"] = round(time.time() - start, 1)
     res["exit"] = p.returncode
-    res["stderr_tail"] = p.stderr[-4000:].replace(tok, "<token>")
+    res["stderr_tail"] = p.stderr[-4000:]
     res["model_flag"] = args.model
+    # The agent can read its token, so it may have printed it anywhere in its result.
+    res = json.loads(json.dumps(res).replace(json.dumps(tok)[1:-1], "<token>"))
     with open(os.path.join(attempt, "agent.json"), "w") as f:
         json.dump(res, f, indent=1)
     print(json.dumps({k: res.get(k) for k in ("exit", "wall_s", "num_turns", "total_cost_usd", "usage", "result")}, indent=1))
@@ -843,22 +876,28 @@ def parse_grade(out):
 
 
 def final(args):
-    attempt = os.path.abspath(args.attempt)
+    return final_attempt(os.path.abspath(args.attempt))
+
+
+def final_attempt(attempt):
     rdir = os.path.join(attempt, "rounds")
-    rounds = sorted(int(x) for x in os.listdir(rdir) if x.isdigit()) if os.path.isdir(rdir) else []
+    # A round counts once it was graded (it has its stdout); a snapshot cut short does not.
+    rounds = sorted(int(x) for x in os.listdir(rdir)
+                    if x.isdigit() and os.path.isfile(os.path.join(rdir, x, "stdout"))) if os.path.isdir(rdir) else []
     fdir = os.path.join(attempt, "final")
     shutil.rmtree(fdir, ignore_errors=True)
     try:
         copy_tree(open_work(attempt, "solution"), os.path.join(fdir, "sub"))
-    except (ValueError, OSError) as e:
-        res = {"final": {"ok": False, "error": f"not graded: {e}"}}
+    except Exception as e:  # noqa: BLE001 - anything the sandbox left behind fails the attempt
+        shutil.rmtree(fdir, ignore_errors=True)
+        res = {"final": {"ok": False, "error": f"not graded: {type(e).__name__}: {e}"[:500]}}
     else:
         out, err = run_grader(attempt, os.path.join(fdir, "sub"), False)
         res = {"final": parse_grade(out), "final_detail": parse_grade(err)}
     # First try: the program as the agent first submitted it to the grader, or the final one if
     # it never ran the grader.
     if rounds:
-        out, err = run_grader(attempt, os.path.join(rdir, "1", "sub"), False)
+        out, err = run_grader(attempt, os.path.join(rdir, str(rounds[0]), "sub"), False)
         res["first_try"], res["first_try_detail"] = parse_grade(out), parse_grade(err)
     else:
         res["first_try"] = res["final"]
@@ -896,6 +935,9 @@ def selftest(attempt):
     a directory above it; the host network shared); the plain view must pass; and the sandbox
     must not be able to make the runner write or read a host file through a link."""
     attempt = os.path.abspath(attempt)
+    used = os.path.isdir(os.path.join(attempt, "rounds")) and os.listdir(os.path.join(attempt, "rounds"))
+    if used or os.path.exists(os.path.join(attempt, "final.json")):
+        die("selftest needs an attempt with no rounds and no final.json (it uses and removes them)")
     p = next((q for q in protected() if os.path.isdir(q) and q != HOME), None)
     if not p:
         die("no protected directory exists to test with")
@@ -931,12 +973,40 @@ def selftest(attempt):
     serve_once(attempt, set(), notes)
     results.append(("a queue replaced by a link is not followed",
                     os.path.exists(os.path.join(decoy, "keep.req")) and bool(notes)))
-    # Clean up the planted links, so the attempt can be used again.
+    # Directories nested 1100 deep in solution/: the round is refused without killing the
+    # runner, a later round still works, and `final` still writes final.json.
     work = os.path.join(attempt, "work")
     os.unlink(os.path.join(work, ".grade"))
     os.makedirs(os.path.join(work, ".grade"))
     os.unlink(os.path.join(work, "solution", "stolen.py"))
+    nest = ("import os\nos.chdir('/work/solution')\nfor _ in range(1100):\n"
+            "    os.mkdir('d')\n    os.chdir('d')\n"
+            "open('/work/.grade/deep1.req', 'w').close()\n")
+    subprocess.run(agent_view(attempt) + ["/usr/bin/python3", "-I", "-c", nest], check=True, env=host_env())
+    notes, seen = set(), set()
+    serve_once(attempt, seen, notes)
+    deep = open(os.path.join(replies_dir(attempt), "deep1")).read()
+    results.append(("1100 nested directories are refused, no round used", "not graded (no round used)" in deep))
+    subprocess.run(agent_view(attempt) + ["/bin/sh", "-c", "rm -rf /work/solution/d && : > /work/.grade/deep2.req"],
+                   check=True, env=host_env())
+    serve_once(attempt, seen, notes)
+    later = open(os.path.join(replies_dir(attempt), "deep2")).read()
+    results.append(("a later round still works", '"cases": "visible"' in later or '"error": "no rounds' in later))
+    subprocess.run(agent_view(attempt) + ["/usr/bin/python3", "-I", "-c", nest.replace("deep1", "deep3")],
+                   check=True, env=host_env())
+    final_attempt(attempt)
+    with open(os.path.join(attempt, "final.json")) as f:
+        fin = json.load(f)
+    results.append(("final.json is written with nested directories present", fin["final_ok"] is False))
+    subprocess.run(agent_view(attempt) + ["/bin/sh", "-c", "rm -rf /work/solution/d /work/.grade/*"],
+                   check=True, env=host_env())
+    # Clean up the planted links, so the attempt can be used again.
     shutil.rmtree(decoy)
+    for d in ("rounds", "final"):
+        shutil.rmtree(os.path.join(attempt, d), ignore_errors=True)
+    for name in ("final.json",):
+        if os.path.exists(os.path.join(attempt, name)):
+            os.unlink(os.path.join(attempt, name))
     os.unlink(canary)
     for f in os.listdir(replies_dir(attempt)):
         os.unlink(os.path.join(replies_dir(attempt), f))
