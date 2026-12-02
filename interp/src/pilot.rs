@@ -416,9 +416,10 @@ fn not_compiled(total: usize, e: String) -> Grade {
 /// Compile `src` under `cand`, run every case, and check outputs and the task's memory rules.
 ///
 /// After [`isolate_onuri_runs`], each case runs in a child process with the same wall-clock
-/// limit as the other languages (ADR-0008 decision 4): a program that loops forever or
-/// recurses until the stack overflows fails that case instead of hanging or aborting the
-/// grader. Once a case has timed out, the later cases are not run and count as failed. Without
+/// limit as the other languages (ADR-0008 decision 4): a program that loops forever fails
+/// that case instead of hanging the grader, and a crash fails it instead of aborting the
+/// grader. Unbounded recursion ends in the interpreter's `stack overflow` trap, a runtime
+/// error of its case, in or out of a child process. Once a case has timed out, the later cases are not run and count as failed. Without
 /// it (library use, unit tests), cases run in this process.
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     let cs = cases(task, hidden);
@@ -448,15 +449,19 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     tally(task, &cs, |input| run_onuri_case(&m, input))
 }
 
+/// Runs one case on a large stack, so unbounded recursion ends in the interpreter's
+/// `stack overflow` trap (spec/ir-v0.md section 7).
 fn run_onuri_case(m: &crate::ir::Module, input: &[u32]) -> Result<Run, String> {
-    let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
-    vm.run_entry().map_err(|d| d.to_json())?;
-    vm.host.finish()?;
-    Ok(Run {
-        output: vm.host.output.clone(),
-        trace: vm.host.trace.clone(),
-        heap_ops: vm.stats.heap_ops,
-        byte_copies: vm.stats.byte_copies,
+    crate::interp::with_stack(|| {
+        let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
+        vm.run_entry().map_err(|d| d.to_json())?;
+        vm.host.finish()?;
+        Ok(Run {
+            output: vm.host.output.clone(),
+            trace: vm.host.trace.clone(),
+            heap_ops: vm.stats.heap_ops,
+            byte_copies: vm.stats.byte_copies,
+        })
     })
 }
 

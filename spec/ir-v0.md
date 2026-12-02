@@ -153,7 +153,13 @@ The interpreter simulates each domain's environment through **hosts**. A host pr
 
 Every host records a **trace** (MMIO log, framebuffer log, socket log). Litmus tests compare traces against expected output.
 
-**Stack (native).** The interpreter has no stack limit. To stay close to it, cg-x64 programs raise their soft `RLIMIT_STACK` to the hard limit at start (`setrlimit`), as the async runtime does for `RLIMIT_NOFILE`, and allocate frames over one page with stack probes, so running out of stack always faults (SIGSEGV) instead of reaching other memory.
+**Stack.** Running out of stack is a trap, reported as `stack overflow`, never a silent overwrite of other memory. Each target reaches it its own way:
+
+- **Interpreter.** At most `interp::CALL_DEPTH_LIMIT` (2^16 = 65,536) IR frames are active at once, counting the `entry` function and interrupt handlers. A call that would go past it traps with the message `stack overflow` (error kind `trap`, at the call's line), so unbounded recursion, including recursion through destructors (RFC-0007), ends deterministically. The limit counts frames, not bytes. The interpreter itself recurses on the host stack once per IR call (about 1 KiB per frame, 4 KiB unoptimized), so it runs on a thread with `interp::STACK_BYTES` (512 MiB, reserved, not committed) of stack (`interp::with_stack`; `oir run`, the pilot grader and the oracle tests do), which holds the limit with room to spare. `Machine::depth_limit` lowers it for tests.
+- **x86-64.** cg-x64 programs raise their soft `RLIMIT_STACK` to the hard limit at start (`setrlimit`), as the async runtime does for `RLIMIT_NOFILE`, and allocate frames over one page with stack probes, so running out of stack always faults on the guard page (SIGSEGV).
+- **Thumb.** The stack sits below the globals with an MPU guard under it; overflowing it ends in the fault handler's `stack overflow` report with the trap exit status (cg-thumb `lower.rs`).
+
+The limit is an allowed divergence between the interpreter and native code, like the heap limits in section 4: a native program whose frames are small and whose stack limit is large can go deeper than 65,536 frames, and one with large frames or a small stack (the 28 KiB Thumb stack) overflows sooner. A program whose result depends on where the stack runs out is not a conformance (oracle) program; the deepest oracle program (`deep_recursion.onu`, about 50,000 frames) stays below the limit and within an 8 MiB native stack.
 
 Every host also gives `@rand_seed() -> u64`, the hash seed of a seeded RFC-0007 `Map`. The interpreter returns a fixed seed (`interp::MAP_SEED`), so runs replay exactly; x86-64 calls `getrandom`. Map output never depends on it (iteration follows insertion order).
 

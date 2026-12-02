@@ -216,10 +216,11 @@ enum End {
 
 /// Output, end and, for a trap, its kind (see `trap_kind`).
 fn interp(m: &Module, input: &[u32]) -> (Vec<u32>, End, &'static str) {
-    // The interpreter recurses once per IR call: give deep programs room.
+    // The interpreter recurses once per IR call: give deep programs room, up to its
+    // call-depth limit.
     std::thread::scope(|s| {
         std::thread::Builder::new()
-            .stack_size(256 << 20)
+            .stack_size(onuri_interp::interp::STACK_BYTES)
             .spawn_scoped(s, || {
                 let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).unwrap();
                 let (end, kind) = match vm.run_entry() {
@@ -244,6 +245,7 @@ fn trap_kind(msg: &str) -> &'static str {
         m if m.starts_with("shift by") => "shift amount",
         m if m.contains("out of bounds") => "bounds",
         m if m.contains("does not fit") => "fcvt",
+        "stack overflow" => "stack overflow",
         m => panic!("unknown trap `{m}`"),
     }
 }

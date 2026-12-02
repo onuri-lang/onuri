@@ -259,6 +259,33 @@ pub struct Machine<'m, H: Host> {
     /// Tests lower it to reach RFC-0007's failure paths.
     pub heap_limit: Option<u64>,
     heap_live: u64,
+    /// The most IR frames active at once; a call past it traps with `stack overflow`.
+    /// `None`: `CALL_DEPTH_LIMIT`. Tests lower it to reach the trap on a small host stack.
+    pub depth_limit: Option<u64>,
+}
+
+/// The most IR frames active at once when the run sets no `depth_limit` (spec/ir-v0.md
+/// section 7, "Stack"). A call that would go deeper traps with `stack overflow`, the kind
+/// native code reports when it runs out of stack, instead of overflowing the host's stack.
+/// The interpreter recurses on the host stack once per IR call (about 1 KiB a frame, 4 KiB
+/// unoptimized), so a run that can reach the limit needs [`STACK_BYTES`] of host stack: see
+/// [`with_stack`].
+pub const CALL_DEPTH_LIMIT: u64 = 1 << 16;
+
+/// Host stack, in bytes, that holds [`CALL_DEPTH_LIMIT`] interpreter frames with room to spare.
+pub const STACK_BYTES: usize = 512 << 20;
+
+/// Runs `f` on a thread with [`STACK_BYTES`] of stack, so a run that recurses up to
+/// [`CALL_DEPTH_LIMIT`] ends in the `stack overflow` trap instead of aborting the host. A
+/// panic in `f` is passed on.
+pub fn with_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let h = std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(s, f)
+            .expect("spawn an interpreter thread");
+        h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
 }
 
 /// The largest heap object the interpreter makes, in slots (one slot per scalar). A slot is a
@@ -375,6 +402,7 @@ impl<'m, H: Host> Machine<'m, H> {
             critical: 0,
             heap_limit: None,
             heap_live: 0,
+            depth_limit: None,
         };
         for g in &module.globals {
             if let Some(bs) = &g.bytes {
@@ -437,26 +465,35 @@ impl<'m, H: Host> Machine<'m, H> {
         }
     }
 
+    // `call`, `exec`, `run_frame` and `call_inst` are on the host stack once per IR call:
+    // their error paths live in separate functions to keep these frames small, so that
+    // `CALL_DEPTH_LIMIT` frames fit `STACK_BYTES` even unoptimized.
     fn call(&mut self, name: &str, args: Vec<Val>, line: usize) -> Result<Val, Fault> {
-        let module = self.module;
-        let f = module
-            .func(name)
-            .ok_or_else(|| rt(line, format!("unknown function `{name}`")))?;
-        if args.len() != f.params.len() {
-            return Err(rt(
-                line,
-                format!(
-                    "`{name}` takes {} argument(s), got {}",
-                    f.params.len(),
-                    args.len()
-                ),
-            ));
-        }
+        let f = self.callee(name, args.len(), line)?;
         self.depth += 1;
         self.stats.max_call_depth = self.stats.max_call_depth.max(self.depth);
         let r = self.exec(f, args);
         self.depth -= 1;
         r
+    }
+
+    /// The function a call to `name` with `n` arguments at `line` runs, or why it cannot run;
+    /// past the call-depth limit, the `stack overflow` trap.
+    fn callee(&self, name: &str, n: usize, line: usize) -> Result<&'m Func, Fault> {
+        let module = self.module;
+        let f = module
+            .func(name)
+            .ok_or_else(|| rt(line, format!("unknown function `{name}`")))?;
+        if n != f.params.len() {
+            return Err(rt(
+                line,
+                format!("`{name}` takes {} argument(s), got {n}", f.params.len()),
+            ));
+        }
+        if self.depth >= self.depth_limit.unwrap_or(CALL_DEPTH_LIMIT) {
+            return Err(Fault::Err(Diag::new("trap", line, "stack overflow")));
+        }
+        Ok(f)
     }
 
     fn exec(&mut self, f: &'m Func, args: Vec<Val>) -> Result<Val, Fault> {
@@ -475,89 +512,114 @@ impl<'m, H: Host> Machine<'m, H> {
             while fr.inst < b.insts.len() {
                 let inst = &b.insts[fr.inst];
                 fr.inst += 1;
-                if matches!(inst.op, Op::GpuSharedAlloc(_)) && !kernel {
-                    // Shared objects are keyed by result name, which is unique only within the kernel.
-                    return Err(rt(
-                        inst.line,
-                        "gpu.shared_alloc is only allowed directly in a kernel",
-                    ));
-                }
-                if matches!(inst.op, Op::GpuBarrier) {
-                    if !kernel {
-                        return Err(rt(
-                            inst.line,
-                            "gpu.barrier is only allowed directly in a kernel",
-                        ));
-                    }
+                if self.before(inst, kernel)? {
                     return Ok(Stop::Barrier);
                 }
-                if self.irq_depth == 0
-                    && self.critical == 0
-                    && let Some(irq) = self.host.poll_irq()
-                {
-                    self.interrupt(irq, inst.line)?;
-                }
-                let v = self.step(inst, &fr.env)?;
+                // A call skips `step`: unoptimized, its frame is tens of KiB, and every IR
+                // call would put one on the host stack (see `CALL_DEPTH_LIMIT`).
+                let v = match &inst.op {
+                    Op::Call(g, a) => self.call_inst(g, a, &fr.env, inst.line)?,
+                    _ => self.step(inst, &fr.env)?,
+                };
                 if let Some(d) = &inst.dest {
                     fr.env.insert(d.as_str(), v);
                 }
             }
-            let line = b.term_line;
-            let env = &fr.env;
-            let get = |n: &str| {
-                env.get(n)
-                    .cloned()
-                    .ok_or_else(|| rt(line, format!("undefined value `{n}`")))
-            };
-            let (label, targs) = match &b.term {
-                Term::Ret(None) => return Ok(Stop::Returned(Val::Unit)),
-                Term::Ret(Some(n)) => return Ok(Stop::Returned(get(n)?)),
-                Term::Trap(code) => {
-                    let d = Diag::new("trap", line, "trap");
-                    return Err(Fault::Err(match code {
-                        Some(c) if *c != 0 => d.with("code", c.to_string()),
-                        _ => d,
-                    }));
-                }
-                Term::Br(l, a) => (l, a),
-                Term::Switch(v, d, cases) => match get(v)? {
-                    Val::Int { v, signed, bits } => {
-                        let x = to_i128(v, signed, bits);
-                        let (l, a) = cases.iter().find(|c| c.0 == x).map_or(d, |c| &c.1);
-                        (l, a)
-                    }
-                    other => {
-                        return Err(rt(line, format!("switch needs an integer, got {other:?}")));
-                    }
-                },
-                Term::CondBr(c, t, e) => match get(c)? {
-                    Val::Bool(true) => (&t.0, &t.1),
-                    Val::Bool(false) => (&e.0, &e.1),
-                    other => return Err(rt(line, format!("cond_br needs bool, got {other:?}"))),
-                },
-            };
-            let next = f
-                .blocks
-                .iter()
-                .position(|x| &x.label == label)
-                .ok_or_else(|| rt(line, format!("unknown block `^{label}`")))?;
-            let nb = &f.blocks[next];
-            if nb.params.len() != targs.len() {
+            if let Some(stop) = self.terminate(f, fr)? {
+                return Ok(stop);
+            }
+        }
+    }
+
+    /// Checks before `inst` runs, and a pending interrupt taken first. `true`: `inst` is a
+    /// barrier of a kernel frame, which stops here.
+    fn before(&mut self, inst: &Inst, kernel: bool) -> Result<bool, Fault> {
+        if matches!(inst.op, Op::GpuSharedAlloc(_)) && !kernel {
+            // Shared objects are keyed by result name, which is unique only within the kernel.
+            return Err(rt(
+                inst.line,
+                "gpu.shared_alloc is only allowed directly in a kernel",
+            ));
+        }
+        if matches!(inst.op, Op::GpuBarrier) {
+            if !kernel {
                 return Err(rt(
-                    line,
-                    format!("`^{label}` takes {} argument(s)", nb.params.len()),
+                    inst.line,
+                    "gpu.barrier is only allowed directly in a kernel",
                 ));
             }
-            let vals = targs
-                .iter()
-                .map(|a| get(a))
-                .collect::<Result<Vec<_>, _>>()?;
-            for ((n, _), v) in nb.params.iter().zip(vals) {
-                fr.env.insert(n.as_str(), v);
-            }
-            fr.block = next;
-            fr.inst = 0;
+            return Ok(true);
         }
+        if self.irq_depth == 0
+            && self.critical == 0
+            && let Some(irq) = self.host.poll_irq()
+        {
+            self.interrupt(irq, inst.line)?;
+        }
+        Ok(false)
+    }
+
+    /// Run the terminator of `fr`'s block: the frame's result, or `None` after moving `fr` to
+    /// the start of the next block. Kept out of `run_frame`, which is on the host stack once
+    /// per IR call.
+    fn terminate(&mut self, f: &'m Func, fr: &mut Frame<'m>) -> Result<Option<Stop>, Fault> {
+        let b = &f.blocks[fr.block];
+        let line = b.term_line;
+        let env = &fr.env;
+        let get = |n: &str| {
+            env.get(n)
+                .cloned()
+                .ok_or_else(|| rt(line, format!("undefined value `{n}`")))
+        };
+        let (label, targs) = match &b.term {
+            Term::Ret(None) => return Ok(Some(Stop::Returned(Val::Unit))),
+            Term::Ret(Some(n)) => return Ok(Some(Stop::Returned(get(n)?))),
+            Term::Trap(code) => {
+                let d = Diag::new("trap", line, "trap");
+                return Err(Fault::Err(match code {
+                    Some(c) if *c != 0 => d.with("code", c.to_string()),
+                    _ => d,
+                }));
+            }
+            Term::Br(l, a) => (l, a),
+            Term::Switch(v, d, cases) => match get(v)? {
+                Val::Int { v, signed, bits } => {
+                    let x = to_i128(v, signed, bits);
+                    let (l, a) = cases.iter().find(|c| c.0 == x).map_or(d, |c| &c.1);
+                    (l, a)
+                }
+                other => {
+                    return Err(rt(line, format!("switch needs an integer, got {other:?}")));
+                }
+            },
+            Term::CondBr(c, t, e) => match get(c)? {
+                Val::Bool(true) => (&t.0, &t.1),
+                Val::Bool(false) => (&e.0, &e.1),
+                other => return Err(rt(line, format!("cond_br needs bool, got {other:?}"))),
+            },
+        };
+        let next = f
+            .blocks
+            .iter()
+            .position(|x| &x.label == label)
+            .ok_or_else(|| rt(line, format!("unknown block `^{label}`")))?;
+        let nb = &f.blocks[next];
+        if nb.params.len() != targs.len() {
+            return Err(rt(
+                line,
+                format!("`^{label}` takes {} argument(s)", nb.params.len()),
+            ));
+        }
+        let vals = targs
+            .iter()
+            .map(|a| get(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        for ((n, _), v) in nb.params.iter().zip(vals) {
+            fr.env.insert(n.as_str(), v);
+        }
+        fr.block = next;
+        fr.inst = 0;
+        Ok(None)
     }
 
     /// Launch a `handler(kernel)` function over `groups` workgroups of `size` invocations
@@ -696,6 +758,18 @@ impl<'m, H: Host> Machine<'m, H> {
             volatile: false,
             pointee: t.clone(),
         }
+    }
+
+    /// `call @f(args)`.
+    fn call_inst(
+        &mut self,
+        f: &str,
+        a: &[String],
+        env: &HashMap<&str, Val>,
+        line: usize,
+    ) -> Result<Val, Fault> {
+        let args = call_args(a, env, line)?;
+        self.call(f, args, line).map_err(|e| at_call(e, f, line))
     }
 
     fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
@@ -1158,21 +1232,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 self.critical -= 1;
                 Val::Unit
             }
-            Op::Call(f, a) => {
-                let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
-                // Compiler-generated functions (RFC-0007 `@Vec<T>.push`, …) have no source
-                // lines: a fault in one is reported at the call that reached it, naming it.
-                self.call(f, args, line).map_err(|e| match e {
-                    Fault::Err(mut d) if d.line == 0 => {
-                        d.line = line;
-                        if !d.extra.iter().any(|(k, _)| *k == "in") {
-                            d.extra.push(("in", f.clone()));
-                        }
-                        Fault::Err(d)
-                    }
-                    other => other,
-                })?
-            }
+            Op::Call(f, a) => self.call_inst(f, a, env, line)?,
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
@@ -1257,5 +1317,32 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
             }
         })
+    }
+}
+
+/// The values of a call's arguments.
+fn call_args(a: &[String], env: &HashMap<&str, Val>, line: usize) -> Result<Vec<Val>, Fault> {
+    a.iter()
+        .map(|n| {
+            env.get(n.as_str())
+                .cloned()
+                .ok_or_else(|| rt(line, format!("undefined value `{n}`")))
+        })
+        .collect()
+}
+
+/// A fault from a call to `f` at `line`. Compiler-generated functions (RFC-0007
+/// `@Vec<T>.push`, …) have no source lines: a fault in one is reported at the call that
+/// reached it, naming it.
+fn at_call(e: Fault, f: &str, line: usize) -> Fault {
+    match e {
+        Fault::Err(mut d) if d.line == 0 => {
+            d.line = line;
+            if !d.extra.iter().any(|(k, _)| *k == "in") {
+                d.extra.push(("in", f.to_string()));
+            }
+            Fault::Err(d)
+        }
+        other => other,
     }
 }
