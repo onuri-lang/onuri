@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
-- **Decided by:** agents under ADR-0007 principle 6, after core-domain review with no unresolved veto (ADR-0010 criterion 3a). Decision 6 is a reading of the constitution; Lumina is asked to confirm it together with ADR-0010 decision 10.
+- **Decided by:** agents under ADR-0007 principle 6, after core-domain review with no unresolved veto (ADR-0010 criterion 3a). Decision 7 (soundness pass 2) was decided by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina is asked to confirm it together with ADR-0010 decision 10.
 - **Decides:** RFC-0011
 - **Required by:** RFC-0010 §3.5 item 1; ADR-0010 criterion 3a
 
@@ -13,6 +13,8 @@ Stage 2 opens Android (JNI, NativeActivity) and Web (Wasm with a JS shim). Both 
 Review (RFC-0011 §10):
 - **Round 1.** Five fresh domain reviewers (android, embedded, server, ai-gpu with veto; web advisory), paper review. Two conditional vetoes: server on S1 (a local reference could outlive its frame) and Android on A7/A4 (`ui_thread` through pointers; lifecycle handles). Both were resolved in the text.
 - **Round 2.** Five fresh domain reviewers checked the revised text against their round-1 conditions: all were met. They raised new blocking conditions; a sixth reviewer, for soundness, built counterexamples and found ten holes. Every condition and hole now has a rule in the RFC (§10.3).
+- **Soundness pass 2.** A second fresh soundness reviewer, on the text that first carried this ADR (`e8dc958`), found more holes (N1–N11 and partial items). This ADR was revised before merge; the fixes are RFC-0011 §4.11 (decision 7). It was soundness fix attempt 2 of 3: a third failure goes to Lumina (ADR-0010 stop line "Fix attempts").
+- **Soundness pass 3.** A third fresh reviewer read the revised text; its verdict is in RFC-0011 §10.5.
 - **No veto is open.** Web recorded no "cannot use this".
 
 None of the decisions below is hard to reverse: no code depends on them yet. ADR-0007 principle 6 lets agents decide them.
@@ -23,9 +25,9 @@ None of the decisions below is hard to reverse: no code depends on them yet. ADR
 
 RFC-0011 is accepted as written at the commit that carries this ADR:
 - the closed set of boundary types (§4.1), `#[layout(c)]` with one layout rule on every target, and trust at the declaration, where calling a non-`std` C import is `unsafe`;
-- function pointers as one type `fn(T) -> U` (candidate F1), capabilities in the type, coercion by value only, no `no_heap` pointer type in foreign positions (§4.2);
+- function pointers as one type `fn(T) -> U` (candidate F1), narrowed by pass 2: a pointer from foreign data is an `unsafe fn`, called only inside `unsafe`; capabilities in the type, coercion by value only, no `no_heap` pointer type in foreign positions (§4.2);
 - `extern type` and three handle kinds: scoped (a borrow of the entry context), owned (a resource), raw (§4.3, §4.4); JNI locals through native-method returns and `with_local_frame` only; UI slots for lifecycle handles;
-- the import and export forms, with compiler-generated JNI mangling and JS glue (§4.5);
+- the import and export forms, with JNI natives registered by `RegisterNatives` from generated descriptors, typed method and field ids, and generated JS glue (§4.5, §4.6);
 - the C, JNI and JS bindings, with the JS handle tables in Wasm (candidate H2) (§4.6);
 - errors as `Result` both ways, with Java exceptions kept pending, and no unwinding (§4.7);
 - the thread rules, including concurrent foreign entries under the shared-state check (§4.8);
@@ -67,12 +69,33 @@ To revert: a later RFC decides the item.
 
 ADR-0010 decision 10 reads CONSTITUTION 2.4 ("a thin, compiler-generated JS shim for web DOM access") as allowing only imports and exports, the text conversion DOM calls need, and scheduling on the event loop. This ADR reads the following as part of that DOM-access glue, because each is a safety check on the same calls:
 - **argument checks** of each export (type and range of numbers, exact `BigInt`, strict `boolean`, `null` for a plain handle);
-- the **dead-instance flag** after a trap or an escaping exception;
+- **result checks** of each import (exact integers in range, strict `boolean`, exact `BigInt`, non-`null` for a plain handle), and unsigned passing of `u32`/`u64` arguments to JS (RFC-0011 §4.11 N7);
+- the **dead-instance flag**, set after a trap or an escaping exception, and checked after every import's JS call returns or throws (N6);
 - **`&[u8]` copies** into a new JS array for imports.
 
 The list is closed. Anything else in JS still crosses the "JS shim" stop line (ADR-0010 §6): a registry, a queue, a handle table, program logic or a library. Lumina is asked to confirm this together with decision 10. Work proceeds under it until she answers.
 
 To revert: if Lumina reads decision 10 more narrowly, remove these checks from the shim. The argument checks then move into Wasm entry code, the dead flag becomes a Wasm global, and the byte copies become a code-unit-style copy loop. The language does not change.
+
+### 7. Soundness rules of pass 2
+
+RFC-0011 §4.11 is part of the decision: N1–N11 and the partial items. Each is a must-reject or must-trap conformance test (RFC-0011 §8, core step 6). They were decided by the coordinator under ADR-0007 principle 2: memory unsafety and silently wrong values block a merge. The main points:
+- foreign function pointers are `unsafe fn`;
+- foreign results are normalized, and a bad `bool` traps;
+- JNI natives are registered from generated descriptors, method ids are typed, and `jvalue` is hidden;
+- C structs with references have lifetimes;
+- the Web shim checks import results and the dead flag;
+- pending exceptions are checked on every exit;
+- no foreign call while a global is borrowed, and no `critical` on hosted targets;
+- the Web UI thread is defined, and listeners are resources.
+
+To revert: each rule can be relaxed only by an RFC that shows the relaxed form sound (ADR-0007 principle 3), and a new ADR.
+
+### 8. Reading of criterion 1c (ADR-0007 principle 4)
+
+ADR-0010 criterion 1c says "an exported `Java_…` function". Under decision 7 (N3), no `Java_…` symbol is exported: the method is a native method registered by `RegisterNatives` in the generated `JNI_OnLoad`. Criterion 1c is read as "a native method of the `.so`, bound at `System.loadLibrary`". Everything else in 1c stays: a real JVM, a `jstring` read through the `JNIEnv` table, the A5 corpus, `JNI_OnLoad` runs. Criterion 1d's "exports exactly its `#[export]` symbols" then includes the generated `JNI_OnLoad`.
+
+To revert: also export the `Java_…` symbol, generated from the same descriptor, if a test needs symbol lookup.
 
 ## Criterion 3a
 
@@ -86,7 +109,7 @@ ADR-0010 criterion 3a needs three things. This ADR gives the first:
 - RFC-0011 moves to "Decided (ADR-0011)".
 - The core lane implements RFC-0011 §8. Each step is one PR with its conformance tests and an independent review. Every soundness counterexample of RFC-0011 §10.3 becomes a test that must be rejected or must trap.
 - The Android lane builds on §4.6–4.8 (AAPCS64, ELF imports, JNI glue, NativeActivity table). The Web lane's pre-gate work builds on §4.6 (shim generator, two `externref` tables, the `funcref` table).
-- The fixes made after round 2 were not reviewed in a third round. The implementing PRs' independent reviews check them against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole.
+- Soundness review ran three times (RFC-0011 §10.3, §10.5). The implementing PRs' independent reviews check the rules again against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
 - Waiting on Lumina: confirm decision 6, together with ADR-0010 decision 10.
 
 ## Dissent
