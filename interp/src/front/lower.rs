@@ -67,6 +67,27 @@ fn is_copy(t: &Ty) -> bool {
     }
 }
 
+/// A struct or resource field of type `()` holds nothing; v0 has unit only as a payload.
+fn no_unit_field(t: &Ty, f: &str, line: usize) -> R<()> {
+    if *t == Ty::Unit {
+        return Err(err(
+            line,
+            format!(
+                "field `{f}`: `()` carries no value; leave the field out (v0 uses `()` only as a payload, `Result<(), E>`)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `()` used as a value anywhere but a `()` payload (v0 has no unit bindings or tuples).
+fn unit_value(line: usize) -> Diag {
+    err(
+        line,
+        "`()` is only a payload in v0: `Ok(())` for a `Result<(), E>` (a function without a result type returns with `return;`)",
+    )
+}
+
 /// A `Result`, or a struct or enum that holds one: a value that must be used (RFC-0005 S4).
 fn must_use(t: &Ty) -> bool {
     match t {
@@ -359,7 +380,7 @@ fn chk_binding(t: Ty, mutable: bool) -> Binding {
 fn pat_tys(p: &Pat, ty: &Ty, out: &mut Vec<Option<Ty>>) {
     match p {
         Pat::Bind(_) => out.push(Some(ty.clone())),
-        Pat::Wild => {}
+        Pat::Wild | Pat::Unit => {}
         Pat::Variant(_, v, subs) => {
             let ts = variants_of(ty)
                 .and_then(|vs| vs.into_iter().find(|(x, _)| x == v))
@@ -651,6 +672,15 @@ fn ptr_to(t: Ty) -> Ty {
 }
 
 fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
+    if matches!(&p.ty, TyExpr::Unit) || matches!(&p.ty, TyExpr::Ref(_, t) if **t == TyExpr::Unit) {
+        return Err(err(
+            line,
+            format!(
+                "parameter `{}`: `()` carries no value; leave the parameter out (v0 uses `()` only as a payload, `Result<(), E>`)",
+                p.name
+            ),
+        ));
+    }
     // Candidate A spells the mode with the type: `&T` is `let`, `&mut T` is `inout`, and a
     // by-value resource is `sink`. Then both candidates share the lowering below.
     let (ty, mode, by_ref) = match (cand, &p.ty) {
@@ -1080,6 +1110,7 @@ impl Fx<'_> {
                 Some(self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(*b)), line)),
                 Ty::Bool,
             ),
+            ExprKind::Unit => return Err(unit_value(line)),
             ExprKind::Var(n)
                 if self.cand == Candidate::A
                     && self.ref_params.contains(n)
@@ -1107,11 +1138,21 @@ impl Fx<'_> {
                 Some(Binding::Class { slot, ty, .. }) => {
                     (Some(self.emit(Op::Load(slot), line)), ty)
                 }
-                Some(Binding::Res { .. }) => {
+                Some(Binding::Res { ty, .. }) if is_copy(&ty) => {
                     return Err(err(
                         line,
                         format!(
-                            "`{n}` is a resource; move it with `let`, pass it, or read a field"
+                            "`{n}` is a `{}` (plain data, copied): bind it with `let`, pass it, read a field or `match` it",
+                            ty_name(&ty)
+                        ),
+                    ));
+                }
+                Some(Binding::Res { ty, .. }) => {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{n}` is a resource (`{}`, moved): move it with `let`, pass it, read a field or `match` it",
+                            ty_name(&ty)
                         ),
                     ));
                 }
@@ -1965,6 +2006,12 @@ impl Fx<'_> {
             };
             return Ok((Some(self.konst(u32t.clone(), len as i128, line)), u32t));
         }
+        if let Some(t) = self
+            .recv_ty(recv)
+            .filter(|t| matches!(t, Ty::Struct(..)) && view_field(t).is_none())
+        {
+            return self.enum_method(recv, &t, m, args, line);
+        }
         let (p, t) = self.value(recv, None)?;
         match (&t, m, args) {
             (
@@ -1995,6 +2042,99 @@ impl Fx<'_> {
             }
             _ => Err(err(line, format!("no method `{m}` on {t:?}"))),
         }
+    }
+
+    /// Methods on a struct or enum value. `Option` has `is_some()` and `is_none()`, which read
+    /// the tag in place and consume nothing, so they work on movable payloads too.
+    fn enum_method(
+        &mut self,
+        recv: &Expr,
+        t: &Ty,
+        m: &str,
+        args: &[Expr],
+        line: usize,
+    ) -> R<(Option<String>, Ty)> {
+        self.enum_method_check(t, m, args, line)?;
+        let name = ty_name(t);
+        let p = match &recv.kind {
+            ExprKind::Call(..) | ExprKind::Method(..) => {
+                if !is_copy(t) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{m}()` on a call would drop its `{name}` (not plain data): bind it with `let` first"
+                        ),
+                    ));
+                }
+                let tmp = self.slot(t.clone(), line);
+                self.move_into(&tmp, recv, t)?;
+                tmp
+            }
+            _ => {
+                let (p, _, _) = self.place(recv)?;
+                self.in_storage = false;
+                p
+            }
+        };
+        Ok((Some(self.option_test(p, t, m, line)), Ty::Bool))
+    }
+
+    /// The type of a method receiver that is a call or a place (names, fields, elements of
+    /// arrays and collections), before lowering it.
+    fn recv_ty(&self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::Index(b, _) => match self.coll_of_expr(b) {
+                Some(c) => Some(c.elem),
+                None => match self.recv_ty(b)? {
+                    Ty::Array(t, _) => Some(*t),
+                    _ => None,
+                },
+            },
+            ExprKind::Field(b, f) => {
+                let Ty::Struct(name, fts) = self.recv_ty(b)? else {
+                    return None;
+                };
+                let k = resource(&name)?.fields.iter().position(|x| x == f)?;
+                fts.get(k).cloned()
+            }
+            _ => self.try_operand_ty(e),
+        }
+    }
+
+    /// `is_some()` / `is_none()` of the `Option` at `p`: a tag comparison.
+    fn option_test(&mut self, p: String, t: &Ty, m: &str, line: usize) -> String {
+        let tp = self.emit(Op::FieldAddr(p, 0), line);
+        let tag = self.emit(Op::Load(tp), line);
+        let k = variants_of(t)
+            .unwrap()
+            .iter()
+            .position(|(v, _)| v == "Some")
+            .unwrap();
+        let kv = self.konst(u32t(), k as i128, line);
+        let op = if m == "is_some" { CmpOp::Eq } else { CmpOp::Ne };
+        self.emit(Op::Cmp(op, tag, kv), line)
+    }
+
+    /// The methods a struct or enum value has: only `Option`'s `is_some()` and `is_none()`.
+    fn enum_method_check(&self, t: &Ty, m: &str, args: &[Expr], line: usize) -> R<()> {
+        let name = ty_name(t);
+        if name.starts_with("Option<") && matches!(m, "is_some" | "is_none") && args.is_empty() {
+            return Ok(());
+        }
+        let hint = if name.starts_with("Option<") {
+            "it has `is_some()` and `is_none()`; read the payload with `match` or `if let`"
+        } else if name.starts_with("Result<") {
+            "read it with `match`, `if let` or `?`"
+        } else if variants_of(t).is_some() {
+            "read it with `match` or `if let`"
+        } else {
+            "read its fields (`x.f`)"
+        };
+        let dots = if args.is_empty() { "" } else { "…" };
+        Err(err(
+            line,
+            format!("`{name}` has no method `{m}({dots})`: {hint}"),
+        ))
     }
 
     /// Methods of text (`&str`) and C-string (`&CStr`) views (RFC-0006). Text has no bare
@@ -3051,6 +3191,7 @@ impl Fx<'_> {
             }),
             ExprKind::Float(..) => Some(Ty::Float { bits: 64 }),
             ExprKind::Bool(_) | ExprKind::Not(_) => Some(Ty::Bool),
+            ExprKind::Unit => Some(Ty::Unit),
             ExprKind::Neg(x) => self.chk_ty(x),
             ExprKind::Bin(op, a, _) => {
                 if matches!(*op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
@@ -3086,6 +3227,15 @@ impl Fx<'_> {
                         "push" | "clear" | "truncate" | "reserve" => self.method_ty(r, m),
                         _ => self.method_ty(r, m).filter(|t| *t != Ty::Unit),
                     };
+                }
+                // `o.is_some()` gives a `bool` that borrows nothing.
+                if matches!(m.as_str(), "is_some" | "is_none")
+                    && args.is_empty()
+                    && self
+                        .recv_ty(r)
+                        .is_some_and(|t| ty_name(&t).starts_with("Option<"))
+                {
+                    return Some(Ty::Bool);
                 }
                 match (self.view_kind(r)?, m.as_str(), args.len()) {
                     (VKind::Str, "as_bytes", 0) | (VKind::CStr, "to_bytes", 0) => {
@@ -3252,6 +3402,7 @@ impl Fx<'_> {
             ExprKind::Int(..)
             | ExprKind::Float(..)
             | ExprKind::Bool(_)
+            | ExprKind::Unit
             | ExprKind::Bytes(_)
             | ExprKind::Str(_) => {}
             ExprKind::Inout(x) => {
@@ -3394,6 +3545,7 @@ impl Fx<'_> {
             ExprKind::Int(..)
             | ExprKind::Float(..)
             | ExprKind::Bool(_)
+            | ExprKind::Unit
             | ExprKind::Bytes(_)
             | ExprKind::Str(_) => 0,
             ExprKind::Span(a, b) => sub(a).max(sub(b)),
@@ -3805,6 +3957,7 @@ impl Fx<'_> {
             ExprKind::Int(..)
             | ExprKind::Float(..)
             | ExprKind::Bool(_)
+            | ExprKind::Unit
             | ExprKind::Str(_)
             | ExprKind::Var(_) => true,
             // `&k` only reads `k` (a map key argument is copied).
@@ -4005,15 +4158,25 @@ impl Fx<'_> {
                 }
                 (slot, ty, None, None)
             }
-            ExprKind::Field(..) | ExprKind::Deref(..) => {
+            ExprKind::Field(..) | ExprKind::Deref(..) | ExprKind::Index(..) => {
                 let (p, t, _) = self.place(scrut)?;
+                let stored = std::mem::take(&mut self.in_storage);
                 if !is_copy(&t) {
-                    return Err(err(
-                        line,
-                        "cannot move a value out of a field or reference in v0; match on `&…`",
-                    ));
+                    return Err(err(line, move_out_of_place(scrut, &t, stored)));
                 }
-                (p, t, None, None)
+                // Plain data in an element (or anywhere in collection storage) is matched on a
+                // copy: the arms may change the collection, and nothing may point into it
+                // (RFC-0007 section 11).
+                if stored || matches!(scrut.kind, ExprKind::Index(..)) {
+                    let tmp = self.slot(t.clone(), line);
+                    if crate::interp::slots(&t) > 0 {
+                        let c = self.konst(u32t(), crate::interp::slots(&t) as i128, line);
+                        self.emit_void(Op::CopyBytes(tmp.clone(), p, c), line);
+                    }
+                    (tmp, t, None, None)
+                } else {
+                    (p, t, None, None)
+                }
             }
             ExprKind::Method(r, m, _) if matches!(self.method_ty(r, m), Some(Ty::Struct(..))) => {
                 let t = self.method_ty(r, m).unwrap();
@@ -4041,7 +4204,7 @@ impl Fx<'_> {
             _ => {
                 return Err(err(
                     line,
-                    "`match` takes an enum: a name, a field, `&x`, `&mut x` or a call",
+                    "`match` takes an enum: a name, a field, an element `v[i]`, `&x`, `&mut x` or a call",
                 ));
             }
         };
@@ -4165,6 +4328,8 @@ impl Fx<'_> {
     fn check_pat(&self, p: &Pat, ty: &Ty, line: usize, top: bool) -> R<()> {
         match p {
             Pat::Wild => Ok(()),
+            Pat::Unit if *ty == Ty::Unit => Ok(()),
+            Pat::Unit => Err(err(line, format!("expected {}, found `()`", ty_name(ty)))),
             Pat::Bind(n) if top => Err(err(
                 line,
                 format!("a `match` arm starts with a variant or `_`, not a name (`{n}`)"),
@@ -4235,6 +4400,9 @@ impl Fx<'_> {
         let k = vs.iter().position(|(x, _)| x == v).unwrap();
         let off = payload_offset(&vs, k);
         for (j, (sub, t)) in subs.iter().zip(&vs[k].1).enumerate() {
+            if *sub == Pat::Unit {
+                continue;
+            }
             if *sub == Pat::Wild {
                 if by_ref.is_none() && !is_copy(t) {
                     return Err(err(
@@ -4397,6 +4565,20 @@ impl Fx<'_> {
         self.emit_void(Op::Store(tp, tag), line);
         let off = payload_offset(&vs, k);
         for (j, (a, t)) in args.iter().zip(ps).enumerate() {
+            // A `()` payload (`Ok(())`) has a slot of type `()`, which holds nothing.
+            match (&a.kind, t) {
+                (ExprKind::Unit, Ty::Unit) => continue,
+                (ExprKind::Unit, t) => {
+                    return Err(err(a.line, format!("expected {}, found `()`", ty_name(t))));
+                }
+                (_, Ty::Unit) => {
+                    return Err(err(
+                        a.line,
+                        format!("`{}` holds `()`: write `{v}(())`", variant_name(ty, v)),
+                    ));
+                }
+                _ => {}
+            }
             if view_field(t).is_some() && !matches!(a.kind, ExprKind::Str(_)) {
                 // ponytail: only static literals, so no borrow needs tracking; allow `Some(&x[..])`
                 // when the borrow checker follows views stored in enum literals.
@@ -4903,6 +5085,7 @@ impl Fx<'_> {
             ExprKind::Int(..)
             | ExprKind::Float(..)
             | ExprKind::Bool(_)
+            | ExprKind::Unit
             | ExprKind::Bytes(_)
             | ExprKind::Str(_) => {}
             ExprKind::Span(a, b) | ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => {
@@ -6733,6 +6916,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             let (mut fts, mut copy, mut glue, mut no_heap) = (Vec::new(), true, false, true);
             for (f, t) in fields {
                 let t = ir_ty(t, *line)?;
+                no_unit_field(&t, f, *line)?;
                 check_member(&t, &format!("field `{f}`"), *line)?;
                 copy &= is_copy(&t);
                 if let Ty::Struct(n, _) = &t {
@@ -6838,6 +7022,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 },
                 t => ir_ty(t, *line)?,
             };
+            no_unit_field(&t, f, *line)?;
             match &t {
                 _ if view_field(&t).is_some() => {}
                 Ty::Struct(n, _) => {
@@ -8405,6 +8590,29 @@ fn s_ty(s: &Stmt) -> Option<Ty> {
     }
 }
 
+/// Why `match place` cannot take a movable value out of a field, element or reference, and the fix.
+fn move_out_of_place(scrut: &Expr, t: &Ty, stored: bool) -> String {
+    let t = ty_name(t);
+    if stored {
+        // RFC-0007 section 11: no `&v[i]` either, so the value has to come out first.
+        let take = match &scrut.kind {
+            ExprKind::Index(..) => "`let x = v.remove(i);` (or `pop`/`swap_remove`)",
+            _ => "`remove`/`pop`/`swap_remove` on the collection",
+        };
+        format!(
+            "`match` cannot move `{t}` (not plain data) out of collection storage, and stage 1 has no view into it (`&v[i]`, RFC-0007 section 11): take it out with {take}, then `match x`"
+        )
+    } else if matches!(scrut.kind, ExprKind::Index(..)) {
+        format!(
+            "`match` cannot move `{t}` (not plain data) out of an element in v0: match on `&a[i]` (or `&mut a[i]`)"
+        )
+    } else {
+        format!(
+            "`match` cannot move `{t}` (not plain data) out of a field or reference in v0: match on `&…`"
+        )
+    }
+}
+
 /// `E::V` for a user enum, `V` for a built-in one.
 fn variant_name(ty: &Ty, v: &str) -> String {
     let n = ty_name(ty);
@@ -8453,7 +8661,7 @@ fn pat_names(p: &Pat, out: &mut Vec<String>) {
     match p {
         Pat::Bind(n) => out.push(n.clone()),
         Pat::Variant(_, _, subs) => subs.iter().for_each(|s| pat_names(s, out)),
-        Pat::Wild => {}
+        Pat::Wild | Pat::Unit => {}
     }
 }
 
