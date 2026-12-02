@@ -1,6 +1,6 @@
 # RFC-0004: Data types: `struct`, `enum`, `Option`/`Result`, `match`
 
-- **Status:** Accepted ([ADR-0006](../docs/adr/0006-stage-1-decisions.md), 2026-12-02), as implemented (section 10)
+- **Status:** Decided ([ADR-0006](../docs/adr/0006-stage-1-decisions.md), 2026-12-02); implemented in the v0 frontend (section 10)
 - **Author:** `core-language` (core lane, stage 1)
 - **Reviewers:** core domains (embedded, server, Android, AI/GPU) with veto
 - **Depends on:** RFC-0001 and ADR-0003 (memory model, candidate A)
