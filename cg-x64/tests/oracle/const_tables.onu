@@ -1,0 +1,67 @@
+// cases: 0 0 | 1 2 | 3 7 | 2 5 | 4 0 | 0 8
+// random: 8 5 9
+// `const` tables (RFC-0012 4.1): each array const is one typed, naturally aligned rodata object,
+// read by index like an immutable global array. An odd-length text literal comes first, so a
+// backend that packed the tables below their element alignment would misplace them. Index 4
+// (or 8) is past the end of some tables and traps.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+const N: u32 = 4;
+const WIDE: u32 = N * 2;
+const BYTES: [u8; N] = [0x11, 0xFF, 0x80, 7];
+const HALVES: [u16; 3] = [0x4000, 0x4300, 0xFFFF];
+const WORDS: [u32; N] = [1, 0xDEADBEEF, 0x80000000, 42];
+const LONGS: [u64; 2] = [0x0123456789ABCDEF, 0xFFFFFFFF00000001];
+const SIGNED: [i8; N] = [-128, -1, 0, 127];
+const SHORTS: [i16; 2] = [-32768, 12345];
+const INTS: [i32; 3] = [-2147483648, -7, 2147483647];
+const BIGS: [i64; 2] = [-9223372036854775808, -2];
+const BITS: [bool; 3] = [true, false, true];
+const GRID: [[u16; 3]; 2] = [[1, 2, 3], [0x100, 0x200, 0x300]];
+const FILL: [u32; WIDE] = [0x5A5A5A5Au32; WIDE];
+const NAMES: [&str; N] = ["zero", "one", "", "three!"];
+const SUM: u32 = WORDS[0] + WORDS[3] + BYTES[1] as u32;
+
+fn out64(v: u64) {
+    output((v >> 32) as u32);
+    output(v as u32);
+}
+
+fn len(s: &str) -> u32 {
+    return s.byte_len();
+}
+
+fn total(xs: &[u32]) -> u32 {
+    var t = 0u32;
+    for x in xs {
+        t = t +% x;
+    }
+    return t;
+}
+
+#[entry]
+fn main() {
+    // An odd-length literal before the tables in read-only data.
+    output(len("odd"));
+    let i = input(0);
+    let j = input(1);
+    output(SUM);
+    output(total(&WORDS));
+    output(total(&FILL[1..3]));
+    output(GRID[1][j % 3] as u32);
+    output(len(NAMES[i % N]));
+    if BITS[(i + j) % 3] {
+        output(1);
+    }
+    output(BYTES[i] as u32);
+    output(HALVES[j % 3] as u32);
+    output(WORDS[i]);
+    out64(LONGS[j % 2]);
+    output(SIGNED[i] as i32 as u32);
+    output(SHORTS[j % 2] as i32 as u32);
+    output(INTS[i % 3] as u32);
+    out64(BIGS[i % 2] as u64);
+    output(FILL[j]);
+}

@@ -11,6 +11,8 @@ pub enum TyExpr {
     /// `Atomic<bool>`, `Volatile<u32>`
     Generic(String, Box<TyExpr>),
     Array(Box<TyExpr>, u64),
+    /// `[T; N]` with a `const` length `N` (RFC-0012 4.1); replaced by `Array` before lowering.
+    ArrayN(Box<TyExpr>, String),
     /// `[T]`: a slice view, only as a parameter type (candidates B/C)
     Slice(Box<TyExpr>),
     /// `&T` / `&mut T` (candidate A)
@@ -22,6 +24,9 @@ pub enum TyExpr {
     /// A std collection (RFC-0007): `Vec<T>`, `Map<K, V>`, `FixedVec<T, N>`,
     /// `FixedMap<K, V, N>`, `Ring<T, N>`: type arguments and the capacity `N`, if written.
     Std(String, Vec<TyExpr>, Option<u64>),
+    /// A std collection whose capacity is a `const` (`FixedVec<T, N>`); replaced by `Std`
+    /// before lowering.
+    StdN(String, Vec<TyExpr>, String),
     Unit,
 }
 
@@ -49,6 +54,9 @@ pub struct FnDecl {
     pub line: usize,
     /// `#[tasks(N)] async fn` (RFC-0003 a2): the number of task slots in its pool.
     pub tasks: Option<u64>,
+    /// `#[tasks(N)]` with a `const` `N` (RFC-0012 4.1): its name, until it is replaced by its
+    /// value (`tasks` is `Some(0)` meanwhile).
+    pub tasks_n: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +74,13 @@ pub enum Item {
     Global {
         name: String,
         mutable: bool,
+        ty: TyExpr,
+        init: Expr,
+        line: usize,
+    },
+    /// `const NAME: T = e;` (RFC-0012 4.1): a value computed at compile time.
+    Const {
+        name: String,
         ty: TyExpr,
         init: Expr,
         line: usize,
@@ -214,6 +229,13 @@ pub enum ExprKind {
     Span(Box<Expr>, Box<Expr>),
     /// `[e; N]`
     ArrayRepeat(Box<Expr>, u64),
+    /// `[e; N]` with a `const` `N`; replaced by `ArrayRepeat` before lowering.
+    ArrayRepeatN(Box<Expr>, String),
+    /// `[e1, …, en]`, `n >= 1` (RFC-0012 4.2)
+    ArrayList(Vec<Expr>),
+    /// `NAMES[i]` of a `const` table of text (RFC-0012 4.1): made by the const pass, never
+    /// parsed. Gives the `&str` at index `i` (bounds-checked) from the table's blob.
+    ConstText(String, Box<Expr>),
     /// `a[lo..hi]`, a projection (candidates B/C: only as a call argument)
     Range(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `&place` at a call site: passes an `inout` argument (candidates B/C)
@@ -262,7 +284,7 @@ pub const KEYWORDS: &[&str] = &[
     "fn", "extern", "global", "let", "var", "if", "else", "while", "loop", "break", "continue",
     "return", "unsafe", "critical", "struct", "resource", "as", "inout", "sink", "class", "mod",
     "self", "Self", "shared", "Some", "None", "Ok", "Err", "enum", "match", "for", "async",
-    "await", "pub", "use",
+    "await", "pub", "use", "const",
 ];
 
 /// Variants of the built-in `Option` and `Result`, written without an enum name.
@@ -397,6 +419,11 @@ impl P {
                 return Ok(TyExpr::Slice(Box::new(t)));
             }
             self.expect(";")?;
+            if let Tok::Ident(n) = self.peek().clone() {
+                self.next();
+                self.expect("]")?;
+                return Ok(TyExpr::ArrayN(Box::new(t), n));
+            }
             let n = self.int()? as u64;
             self.expect("]")?;
             return Ok(TyExpr::Array(Box::new(t), n));
@@ -417,12 +444,28 @@ impl P {
         if STD_TYPES.contains(&name.as_str()) {
             self.expect("<")?;
             let (mut args, mut n) = (Vec::new(), None);
+            // The capacity of a fixed collection may name a `const` (RFC-0012 4.1): the
+            // argument after the element types.
+            let types = match name.as_str() {
+                "FixedVec" | "Ring" => 1,
+                "FixedMap" => 2,
+                "FixedString" => 0,
+                _ => usize::MAX,
+            };
             loop {
                 if let Tok::Int(v, None) = self.peek().clone() {
                     self.next();
                     n = Some(v as u64);
                     self.expect(">")?;
                     break;
+                }
+                if args.len() == types
+                    && matches!(self.peek_at(1), Tok::Punct(">"))
+                    && let Tok::Ident(c) = self.peek().clone()
+                {
+                    self.next();
+                    self.next();
+                    return Ok(TyExpr::StdN(name, args, c));
                 }
                 args.push(self.ty()?);
                 if !self.eat(",") {
@@ -448,8 +491,9 @@ impl P {
 
     /// Parses attributes; returns the destructor named by `#[drop(f)]`, if any, whether
     /// `#[must_use]` was written, and the `#[tasks(N)]` slot count.
-    fn attrs(&mut self, a: &mut Attrs) -> R<(Option<String>, bool, Option<u64>)> {
-        let (mut drop, mut must_use, mut tasks) = (None, false, None);
+    #[allow(clippy::type_complexity)]
+    fn attrs(&mut self, a: &mut Attrs) -> R<(Option<String>, bool, Option<u64>, Option<String>)> {
+        let (mut drop, mut must_use, mut tasks, mut tasks_n) = (None, false, None, None);
         while self.eat("#[") {
             let name = self.ident()?;
             if name != "entry" && name != "must_use" {
@@ -482,7 +526,13 @@ impl P {
                     self.expect(")")?;
                 }
                 "tasks" => {
-                    tasks = Some(self.int()? as u64);
+                    if let Tok::Ident(n) = self.peek().clone() {
+                        self.next();
+                        tasks = Some(0);
+                        tasks_n = Some(n);
+                    } else {
+                        tasks = Some(self.int()? as u64);
+                    }
                     self.expect(")")?;
                 }
                 "handler" => {
@@ -507,7 +557,7 @@ impl P {
             }
             self.expect("]")?;
         }
-        Ok((drop, must_use, tasks))
+        Ok((drop, must_use, tasks, tasks_n))
     }
 
     /// Parses `#![memory(rc)]` / `#![cap(no_heap)]`; returns `(rc, no_heap)`.
@@ -569,7 +619,7 @@ impl P {
 
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
-        let (drop, must_use, tasks) = self.attrs(&mut attrs)?;
+        let (drop, must_use, tasks, tasks_n) = self.attrs(&mut attrs)?;
         self.last_pub = self.eat_kw("pub");
         let line = self.line();
         if self.is_kw("use") {
@@ -728,6 +778,28 @@ impl P {
                 line,
             });
         }
+        if self.eat_kw("const") {
+            if attrs != Attrs::default() || must_use || tasks.is_some() {
+                return Err(self.err("a `const` takes no attributes"));
+            }
+            let name = self.ident()?;
+            self.expect(":")?;
+            if self.is_kw("fn") {
+                return Err(self.err(format!(
+                    "`const {name}` cannot hold a function pointer: no const or global initializer holds a code address (RFC-0012 4.1); build a function table at run time"
+                )));
+            }
+            let ty = self.ty()?;
+            self.expect("=")?;
+            let init = self.expr(0)?;
+            self.expect(";")?;
+            return Ok(Item::Const {
+                name,
+                ty,
+                init,
+                line,
+            });
+        }
         if self.eat_kw("global") {
             let mutable = self.eat_kw("var");
             let name = self.ident()?;
@@ -772,10 +844,11 @@ impl P {
                 body,
                 line,
                 tasks,
+                tasks_n,
             }));
         }
         Err(self.err(format!(
-            "expected `fn`, `extern` or `global`, found {:?}",
+            "expected `fn`, `extern`, `global` or `const`, found {:?}",
             self.peek()
         )))
     }
@@ -1286,12 +1359,33 @@ impl P {
             }
             Tok::Punct("[") => {
                 self.next();
+                if self.is("]") {
+                    return Err(self.err(
+                        "an array needs at least one element: `[a, b]` or `[x; N]` (RFC-0012 4.2)",
+                    ));
+                }
                 let v = self.expr(0)?;
-                self.expect(";")?;
-                let n = self.int()? as u64;
+                if self.eat(";") {
+                    let kind = if let Tok::Ident(n) = self.peek().clone() {
+                        self.next();
+                        ExprKind::ArrayRepeatN(Box::new(v), n)
+                    } else {
+                        ExprKind::ArrayRepeat(Box::new(v), self.int()? as u64)
+                    };
+                    self.expect("]")?;
+                    return Ok(Expr { kind, line });
+                }
+                // `[a, b, c]` (RFC-0012 4.2); a trailing comma is allowed, as in Rust.
+                let mut es = vec![v];
+                while self.eat(",") {
+                    if self.is("]") {
+                        break;
+                    }
+                    es.push(self.expr(0)?);
+                }
                 self.expect("]")?;
                 Ok(Expr {
-                    kind: ExprKind::ArrayRepeat(Box::new(v), n),
+                    kind: ExprKind::ArrayList(es),
                     line,
                 })
             }
@@ -1715,9 +1809,11 @@ fn heap_named(t: &TyExpr) -> Option<&str> {
         TyExpr::Std(n, _, _) if matches!(n.as_str(), "Vec" | "Map") => Some(n),
         TyExpr::Generic(n, _) if n == "Box" => Some(n),
         TyExpr::Named(n) if n == "String" => Some(n),
-        TyExpr::Std(_, args, _) => args.iter().find_map(heap_named),
+        TyExpr::StdN(n, _, _) if matches!(n.as_str(), "Vec" | "Map") => Some(n),
+        TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => args.iter().find_map(heap_named),
         TyExpr::Generic(_, t)
         | TyExpr::Array(t, _)
+        | TyExpr::ArrayN(t, _)
         | TyExpr::Slice(t)
         | TyExpr::Ref(_, t)
         | TyExpr::Ptr(_, t) => heap_named(t),

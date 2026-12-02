@@ -1,0 +1,80 @@
+// cases: 0 0 | 1 2 | 2 1 | 255 65535 | 4294967295 7
+// random: 8 0 0
+// Array list literals `[a, b, c]` (RFC-0012 4.2) of every element type: integers of each
+// width, `bool`, plain structs, enums and nested arrays; as `let`/`var` initializers, struct
+// fields and arguments to array parameters. Elements are evaluated left to right.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Pair { lo: u8, hi: u64 }
+struct Box3 { tag: u16, cells: [u32; 3] }
+enum Shape { Dot, Circle(u32), Rect(u16, u16) }
+
+fn out64(v: u64) {
+    output((v >> 32) as u32);
+    output(v as u32);
+}
+
+fn trace(v: u32) -> u32 {
+    output(1000 + v);
+    return v;
+}
+
+fn sum3(a: [u32; 3]) -> u32 {
+    return a[0] +% a[1] +% a[2];
+}
+
+fn area(s: Shape) -> u32 {
+    match s {
+        Shape::Dot => { return 0; }
+        Shape::Circle(r) => { return r *% r *% 3; }
+        Shape::Rect(w, h) => { return w as u32 *% h as u32; }
+    }
+}
+
+#[entry]
+fn main() {
+    let x = input(0);
+    let y = input(1);
+    let k = x % 3;
+    let bytes = [x as u8, y as u8, 0xFFu8];
+    let halves: [u16; 2] = [x as u16, (y as u16) ^ 0xA5A5];
+    var words = [x, y, x +% y, 7];
+    words[3] = words[3] +% 1;
+    let longs = [(x as u64) << 32 | y as u64, 0xFFFFFFFFFFFFFFFFu64];
+    let signed: [i8; 3] = [x as i8, -128, 127];
+    let shorts = [y as i16, -1i16];
+    let ints: [i32; 2] = [x as i32, -2147483648];
+    let bigs = [-(x as i64), 9223372036854775807i64];
+    let flags = [x > y, x == y, true];
+    let grid: [[u8; 2]; 3] = [[1, 2], [x as u8, y as u8], [0xFF, 0]];
+    let pairs = [Pair { lo: x as u8, hi: y as u64 * 3 }, Pair { lo: 9, hi: 0xFFFFFFFF00 }];
+    let boxed = Box3 { tag: y as u16, cells: [x, 2, y] };
+    let shapes = [Shape::Dot, Shape::Circle(x % 100), Shape::Rect(x as u16, y as u16)];
+    let ordered = [trace(1), trace(2), trace(3)];
+    output(bytes[k] as u32);
+    output(halves[1] as u32);
+    output(sum3([x, y, 5]));
+    output(sum3(ordered));
+    output(words[0] +% words[1] +% words[2] +% words[3]);
+    out64(longs[0]);
+    out64(longs[1]);
+    output(signed[k] as i32 as u32);
+    output(shorts[0] as i32 as u32);
+    output(shorts[1] as i32 as u32);
+    output(ints[1] as u32);
+    out64(bigs[0] as u64);
+    out64(bigs[1] as u64);
+    if flags[0] {
+        output(11);
+    }
+    if flags[1] {
+        output(12);
+    }
+    output(grid[1][0] as u32 + grid[2][0] as u32 + grid[k][1] as u32);
+    output(pairs[0].lo as u32);
+    out64(pairs[1].hi +% pairs[0].hi);
+    output(boxed.cells[0] +% boxed.cells[2] +% boxed.tag as u32);
+    output(area(shapes[0]) +% area(shapes[1]) +% area(shapes[2]));
+}

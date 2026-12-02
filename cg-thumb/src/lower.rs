@@ -2573,7 +2573,7 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
     // RAM image: runtime state, then globals.
     let mut init = vec![0u8; STATE_SIZE as usize];
     let mut globals = HashMap::new();
-    for g in m.globals.iter().filter(|g| g.bytes.is_none()) {
+    for g in m.globals.iter().filter(|g| !g.is_rodata()) {
         no_float(&g.ty).map_err(|e| cg(0, "", format!("global `{}`: {e}", g.name)))?;
         let at = (init.len() as u32).next_multiple_of(align(&g.ty).max(4));
         init.resize((at + size(&g.ty)) as usize, 0);
@@ -2631,11 +2631,16 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
     e.a.data(&init);
     let (mut rodata, mut rodata_at) = (Vec::new(), Vec::new());
     for g in &m.globals {
-        if let Some(bs) = &g.bytes {
-            let at = code_at + init.len() as u32 + rodata.len() as u32;
+        if let Some(bs) = g.rodata_le() {
+            // A typed array (RFC-0012 `const` tables) has its element type's natural alignment
+            // (E10: an unaligned word load faults on Cortex-M0+). Text literals are bytes.
+            no_float(&g.ty).map_err(|e| cg(0, "", format!("rodata `{}`: {e}", g.name)))?;
+            let base = code_at + init.len() as u32;
+            let at = (base + rodata.len() as u32).next_multiple_of(g.rodata_align() as u32);
+            rodata.resize((at - base) as usize, 0);
             e.globals.insert(g.name.as_str(), at);
             rodata_at.push((g.name.clone(), at));
-            rodata.extend_from_slice(bs);
+            rodata.extend_from_slice(&bs);
         }
     }
     rodata.resize(rodata.len().next_multiple_of(4), 0);

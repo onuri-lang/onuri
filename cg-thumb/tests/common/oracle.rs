@@ -1081,6 +1081,7 @@ pub const SHARED_SKIP: &[(&str, &str)] = &[
     ("x64_many_args.oir", NO_FPU),
     ("x64_many_args_float.oir", NO_FPU),
     ("x64_many_args_src.onu", NO_FPU),
+    ("x64_list_floats.onu", NO_FPU),
     ("x64_match_elem.onu", "no_heap"),
     ("x64_trap_fcvt.onu", NO_FPU),
 ];

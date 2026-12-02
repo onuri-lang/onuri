@@ -630,6 +630,7 @@ pub fn parse(src: &str) -> R<Module> {
                 ty: ty(t, line)?,
                 init: lit(init, line)?,
                 bytes: None,
+                elems: None,
             });
         } else if let Some(rest) = s.strip_prefix("rodata ") {
             let (lhs, init) = rest
@@ -638,11 +639,26 @@ pub fn parse(src: &str) -> R<Module> {
             let (name, t) = lhs
                 .split_once(':')
                 .ok_or_else(|| err(line, "rodata needs `@g: [u8; N]`"))?;
+            // `= b"…"` (bytes) or `= [lit, …]` (a typed array: its scalar leaves in order).
+            let (bytes, elems) = match init.trim().strip_prefix('[') {
+                Some(list) => {
+                    let list = list
+                        .strip_suffix(']')
+                        .ok_or_else(|| err(line, "rodata needs `= [lit, …]`"))?;
+                    let es = list
+                        .split(',')
+                        .map(|l| lit(l, line))
+                        .collect::<R<Vec<_>>>()?;
+                    (None, Some(es))
+                }
+                None => (Some(byte_string(init, line)?), None),
+            };
             m.globals.push(Global {
                 name: global_name(name, line)?,
                 ty: ty(t, line)?,
                 init: Lit::Int(0),
-                bytes: Some(byte_string(init, line)?),
+                bytes,
+                elems,
             });
         } else if let Some(rest) = s.strip_prefix("fn ") {
             let rest = rest

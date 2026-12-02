@@ -654,9 +654,9 @@ impl<'m> Cg<'m> {
             let in_struct = matches!(el, Ty::Struct(..));
             let mut bytes = Vec::new();
             // rodata sits in the writable data segment; the IR verifier rejects stores into it.
-            if let Some(bs) = &g.bytes {
+            if let Some(bs) = g.rodata_le() {
                 elems.clear();
-                bytes.clone_from(bs);
+                bytes = bs;
             }
             for e in elems {
                 // A `()` field (a unit payload in a task's state) is zero-sized: no bytes.
@@ -1836,11 +1836,7 @@ impl<'m> Cg<'m> {
                     .ok_or_else(|| format!("unknown global {g}"))?;
                 // `rodata` (text literals) is reached through `private` pointers, like a stack
                 // buffer: a `&str` field holds either (spec/ir-v0.md section 2, `rodata`).
-                let rodata = self
-                    .m
-                    .globals
-                    .iter()
-                    .any(|x| &x.name == g && x.bytes.is_some());
+                let rodata = self.m.globals.iter().any(|x| &x.name == g && x.is_rodata());
                 Ty::Ptr {
                     volatile: false,
                     pointee: Box::new(t.clone()),

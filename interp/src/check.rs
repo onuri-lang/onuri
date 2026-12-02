@@ -163,7 +163,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         let rodata: HashSet<&str> = m
             .globals
             .iter()
-            .filter(|g| g.bytes.is_some())
+            .filter(|g| g.is_rodata())
             .map(|g| g.name.as_str())
             .collect();
         for f in &m.fns {
@@ -519,7 +519,7 @@ fn rodata_stores(m: &Module, f: &Func, errs: &mut Vec<Diag>) {
         let n = ro.len();
         for i in insts() {
             let derived = match &i.op {
-                Op::GlobalAddr(g) => m.globals.iter().any(|x| &x.name == g && x.bytes.is_some()),
+                Op::GlobalAddr(g) => m.globals.iter().any(|x| &x.name == g && x.is_rodata()),
                 Op::ElemAddr(p, _) | Op::FieldAddr(p, _) => ro.contains(p.as_str()),
                 _ => false,
             };
@@ -864,6 +864,39 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                 0,
                 format!("rodata {}: the type must be [u8; {}]", g.name, bs.len()),
             ));
+        }
+        if let Some(es) = &g.elems {
+            // A typed `rodata` array: scalar leaves, one literal each (RFC-0012 section 5).
+            let leaves = {
+                let (mut t, mut n) = (&g.ty, 1u64);
+                while let Ty::Array(e, k) = t {
+                    (t, n) = (e, n.saturating_mul(*k));
+                }
+                n
+            };
+            let t = g.leaf_ty();
+            let fits = |l: &Lit| match (t, l) {
+                (Ty::Int { signed, bits }, Lit::Int(v)) => {
+                    let (lo, hi) = if *signed {
+                        (-(1i128 << (bits - 1)), 1i128 << (bits - 1))
+                    } else {
+                        (0, 1i128 << bits)
+                    };
+                    *v >= lo && *v < hi
+                }
+                (Ty::Bool, Lit::Bool(_)) | (Ty::Float { .. }, Lit::Float(..)) => true,
+                _ => false,
+            };
+            if !matches!(g.ty, Ty::Array(..)) || es.len() as u64 != leaves || !es.iter().all(fits) {
+                errs.push(Diag::new(
+                    "verify",
+                    0,
+                    format!(
+                        "rodata {}: a typed rodata array is `[T; N]` of a scalar `T` (or arrays of one) with one literal of `T` per element",
+                        g.name
+                    ),
+                ));
+            }
         }
         if !g.ty.sized() {
             errs.push(Diag::new(
@@ -1419,7 +1452,7 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
             // `rodata` (text literals) is viewed like any other memory, through `private`
             // pointers: a `&str` may point at a literal or at a validated stack buffer.
             let g = m.globals.iter().find(|x| &x.name == g)?;
-            let space = if g.bytes.is_some() {
+            let space = if g.is_rodata() {
                 Space::Private
             } else {
                 Space::Global

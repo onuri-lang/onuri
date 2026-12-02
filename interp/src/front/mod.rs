@@ -1,6 +1,7 @@
 //! v0 frontend: temporary surface syntax → IR v0 (spec/syntax-v0.md).
 //! The ownership rules differ per RFC-0001 candidate (spec/syntax-v0.md section 6).
 
+pub mod consts;
 pub mod lex;
 pub mod lower;
 pub mod modules;
@@ -112,6 +113,7 @@ fn check_reserved(items: &[parse::Item]) -> Result<(), Diag> {
             }
             Item::Extern { name, line, .. }
             | Item::Global { name, line, .. }
+            | Item::Const { name, line, .. }
             | Item::Resource { name, line, .. }
             | Item::Class { name, line, .. }
             | Item::Struct { name, line, .. }
