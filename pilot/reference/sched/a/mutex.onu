@@ -1,0 +1,99 @@
+// pkg::mutex: owners, waiters, priority inheritance and deadlock detection. Also the choice
+// of the first waiter, which semaphores share.
+use pkg::state;
+use pkg::state::Sched;
+
+// The effective priority of live task `t`: its base priority, raised to the effective
+// priority of every task waiting for a mutex it holds. Following the waiters' own mutexes
+// makes it transitive; waiting chains have no cycles, since a lock that would close one is
+// refused.
+pub fn effective(s: &Sched, t: u32) -> u32 {
+    var e = s.base[t];
+    for m in 1u32..5u32 {
+        if s.owner[m] == t {
+            for w in 1u32..9u32 {
+                if state::waits_for_mutex(s, w, m) {
+                    let ew = effective(s, w);
+                    if ew > e {
+                        e = ew;
+                    }
+                }
+            }
+        }
+    }
+    return e;
+}
+
+// Whether waiter `a` goes before waiter `b`: higher effective priority, then the one that
+// started waiting first.
+fn before(s: &Sched, a: u32, b: u32) -> bool {
+    let pa = effective(s, a);
+    let pb = effective(s, b);
+    if pa != pb {
+        return pa > pb;
+    }
+    return s.since[a] < s.since[b];
+}
+
+// The first task waiting for mutex `m` (`sem` false) or semaphore `m` (`sem` true), or
+// NOBODY.
+pub fn first_waiter(s: &Sched, m: u32, sem: bool) -> u32 {
+    var best = state::NOBODY;
+    for t in 1u32..9u32 {
+        var waits = false;
+        if sem {
+            waits = state::waits_for_sem(s, t, m);
+        } else {
+            waits = state::waits_for_mutex(s, t, m);
+        }
+        if waits {
+            if best == state::NOBODY {
+                best = t;
+            } else if before(s, t, best) {
+                best = t;
+            }
+        }
+    }
+    return best;
+}
+
+// The mutexes `t` holds, as STAT gives them: bit m - 1 for mutex m.
+pub fn held_bits(s: &Sched, t: u32) -> u32 {
+    var bits = 0u32;
+    var bit = 1u32;
+    for m in 1u32..5u32 {
+        if s.owner[m] == t {
+            bits += bit;
+        }
+        bit = bit * 2;
+    }
+    return bits;
+}
+
+// Whether `r` waiting for mutex `m` would close a cycle. If so, the cycle is in `s.res`:
+// `r`, then the owners reached from `m`'s owner along the mutexes they wait for.
+pub fn closes_cycle(s: &mut Sched, r: u32, m: u32) -> bool {
+    s.res.clear();
+    s.res.push(r);
+    var x = s.owner[m];
+    loop {
+        if x == r {
+            return true;
+        }
+        s.res.push(x);
+        if s.state[x] != state::WAIT_MUTEX {
+            s.res.clear();
+            return false;
+        }
+        x = s.owner[s.obj[x]];
+    }
+    return false;
+}
+
+// Mutex `m` is let go: its first waiter becomes the owner (returned, to be woken), or it is
+// free (NOBODY).
+pub fn hand_over(s: &mut Sched, m: u32) -> u32 {
+    let w = first_waiter(s, m, false);
+    s.owner[m] = w;
+    return w;
+}

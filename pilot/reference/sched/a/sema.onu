@@ -1,0 +1,54 @@
+// pkg::sema: the counting semaphores (they pass on no priority).
+use pkg::errors;
+use pkg::state;
+use pkg::state::Sched;
+use pkg::mutex;
+
+global MAX_COUNT: u32 = 15;
+
+// What DOWN does to the running task.
+pub global TOOK: u32 = 0;
+pub global WAITS: u32 = 1;
+
+// SEM: creates semaphore `x` with count `n` (both checked for range already).
+pub fn create(s: &mut Sched, x: u32, n: u32) -> Result<u32, u32> {
+    if s.sem_live[x] {
+        return Err(errors::SEM_EXISTS);
+    }
+    s.sem_live[x] = true;
+    s.count[x] = n;
+    return Ok(0);
+}
+
+// Error 6 unless semaphore `x` exists.
+pub fn exists(s: &Sched, x: u32) -> Result<u32, u32> {
+    if !s.sem_live[x] {
+        return Err(errors::NO_SEM);
+    }
+    return Ok(x);
+}
+
+// DOWN: takes a unit if there is one (TOOK); otherwise the task must wait (WAITS).
+pub fn down(s: &mut Sched, x: u32) -> Result<u32, u32> {
+    let _ = exists(s, x)?;
+    if s.count[x] > 0 {
+        s.count[x] -= 1;
+        return Ok(TOOK);
+    }
+    return Ok(WAITS);
+}
+
+// UP: the first waiter takes the unit (returned, to be woken); otherwise the count goes up
+// (NOBODY returned), unless it is at its limit.
+pub fn up(s: &mut Sched, x: u32) -> Result<u32, u32> {
+    let _ = exists(s, x)?;
+    let w = mutex::first_waiter(s, x, true);
+    if w != state::NOBODY {
+        return Ok(w);
+    }
+    if s.count[x] == MAX_COUNT {
+        return Err(errors::OVERFLOW);
+    }
+    s.count[x] += 1;
+    return Ok(state::NOBODY);
+}

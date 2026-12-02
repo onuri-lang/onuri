@@ -1,0 +1,47 @@
+// pkg::errors: the status codes of the task text.
+
+pub global BAD_TASK: u32 = 1;
+pub global LIVE: u32 = 2;
+pub global NOT_LIVE: u32 = 3;
+pub global BAD_ARG: u32 = 4;
+pub global IDLE: u32 = 5;
+pub global NO_SEM: u32 = 6;
+pub global SEM_EXISTS: u32 = 7;
+pub global RELOCK: u32 = 8;
+pub global NOT_OWNER: u32 = 9;
+pub global OVERFLOW: u32 = 10;
+pub global DEADLOCK: u32 = 11;
+pub global TRUNCATED: u32 = 12;
+pub global BAD_OPCODE: u32 = 13;
+
+// Error 1 unless `t` is a task number.
+pub fn task_number(t: u32) -> Result<u32, u32> {
+    if t < 1 || t > 8 {
+        return Err(BAD_TASK);
+    }
+    return Ok(t);
+}
+
+// Error 4 unless `x` is a mutex or semaphore number.
+pub fn object_number(x: u32) -> Result<u32, u32> {
+    if x < 1 || x > 4 {
+        return Err(BAD_ARG);
+    }
+    return Ok(x);
+}
+
+// Error 4 unless `p` is a priority.
+pub fn priority(p: u32) -> Result<u32, u32> {
+    if p > 7 {
+        return Err(BAD_ARG);
+    }
+    return Ok(p);
+}
+
+// Error 4 unless `k` is a number of ticks.
+pub fn ticks(k: u32) -> Result<u32, u32> {
+    if k < 1 || k > 50 {
+        return Err(BAD_ARG);
+    }
+    return Ok(k);
+}

@@ -375,6 +375,38 @@ fn edge() -> Vec<Vec<u32>> {
     ]);
     // A stop inside transactions still rolls them back.
     v.push(vec![1, 4, 2, 13, 3, 4, 2, 8, 8, 13, 4, 4, 8, 3, 4, 2, 1]);
+    // Second cases, so that no plausible mistake is caught by one case only.
+    // A key change moves the row in the index of another column too; DELETE by the new key.
+    v.push(vec![
+        1, 1, 2, 7, 1, 1, 0, 3, 1, 2, 5, 10, 6, 1, 5, 0, 7, 9, 1, 1, 0, 99, 4, 1, 7, 9, 1, 1, 0, 99,
+    ]);
+    // The 20-row limit across four tables of 5 rows; room again after DROP.
+    let mut total = vec![1, 1, 1, 1, 2, 1, 1, 3, 1, 1, 4, 1];
+    for t in 1..=4 {
+        for k in 1..=5 {
+            total.extend([3, t, 1, k]);
+        }
+    }
+    total.extend([3, 4, 1, 99, 2, 1, 3, 4, 1, 99, 12, 4]);
+    v.push(total);
+    // SET of a uniquely indexed value, and of a key, to what it already is.
+    v.push(vec![
+        1, 1, 2, 7, 1, 1, 1, 3, 1, 2, 1, 5, 3, 1, 2, 2, 6, 6, 1, 1, 1, 5, 6, 1, 2, 1, 5, 5, 1, 1,
+        1, 2, 1, 3, 2, 1, 4, 6, 2, 4, 0, 4, 5, 2, 4,
+    ]);
+    // JOIN in key order over rows inserted in another order.
+    v.push(vec![
+        1, 1, 2, 1, 2, 1, 3, 2, 1, 1, 3, 2, 1, 2, 3, 1, 2, 9, 1, 3, 1, 2, 3, 2, 3, 1, 2, 6, 1, 11,
+        1, 1, 2,
+    ]);
+    // INSERT takes its m values when m is 5 or 6 (more than any table has).
+    v.push(vec![
+        1, 1, 4, 3, 1, 5, 1, 2, 3, 4, 5, 12, 1, 3, 1, 6, 1, 2, 3, 4, 5, 6, 12, 1,
+    ]);
+    // ROLLBACK undoes a SET of a value and then of the key of the same row.
+    v.push(vec![
+        1, 1, 2, 3, 1, 2, 1, 10, 13, 6, 1, 1, 1, 20, 6, 1, 1, 0, 3, 15, 5, 1, 1, 4, 1, 3,
+    ]);
     v
 }
 

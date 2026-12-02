@@ -575,6 +575,17 @@ fn edge() -> Vec<Vec<u32>> {
         many.extend([6, 1 + k % 2]);
     }
     v.push(many);
+    // Credit left over is carried over several invoices: 3700 of credit, then bills of 3000.
+    v.push(with_plans(&[
+        2, 1, 1, 4, 1, 0, 1000, 6, 1, 13, 1, 3700, 6, 1, 6, 1, 9, 1,
+    ]));
+    // A plan change is the 12th record; a second change finds the period full.
+    let mut twelfth = with_plans(&[2, 2, 1]);
+    for _ in 0..11 {
+        twelfth.extend([4, 2, 0, 1]);
+    }
+    twelfth.extend([12, 2, 2, 0, 12, 2, 1, 1, 9, 2]);
+    v.push(twelfth);
     for c in &v {
         assert!(c.len() <= MAX_INPUT);
     }

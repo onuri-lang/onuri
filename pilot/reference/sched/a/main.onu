@@ -1,0 +1,48 @@
+// sched: reads commands, runs them on the simulated scheduler, then reports.
+use pkg::reader;
+use pkg::state;
+use pkg::commands;
+
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var s = state::new_sched();
+    var rd = reader::new_reader();
+    var cmd = reader::new_cmd();
+    while !reader::done(&rd) {
+        let stop = reader::next(&mut rd, &mut cmd);
+        if stop != 0 {
+            output(stop);
+            break;
+        }
+        match commands::run(&mut s, &cmd) {
+            Ok(_) => {
+                output(0);
+                output(s.log.len());
+                for i in 0..s.log.len() {
+                    output(s.log[i]);
+                }
+                for i in 0..s.res.len() {
+                    output(s.res[i]);
+                }
+            }
+            Err(e) => {
+                output(e);
+                if s.res.len() > 0 {
+                    output(s.res.len());
+                    for i in 0..s.res.len() {
+                        output(s.res[i]);
+                    }
+                }
+            }
+        }
+    }
+    output(s.switches);
+    output(s.changes);
+    output(s.deadlocks);
+    output(s.clock);
+    for m in 1u32..5u32 {
+        output(s.owner[m]);
+    }
+}

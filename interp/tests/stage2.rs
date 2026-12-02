@@ -1,6 +1,6 @@
-//! Stage-2 benchmark tasks (ADR-0010 decision 5): every reference is a package that passes
-//! every case in every language, the texts match the graders, the cases stay within the
-//! texts' limits, at least 3 plausible mistakes fail in each reference, the Onuri and Rust
+//! Stage-2 benchmark tasks (ADR-0010 decision 5): every reference is a package that passes every
+//! case in every language, the texts match the graders, the cases stay within the texts' limits, at
+//! least 3 plausible mistakes fail in each reference (each on at least 2 cases), the Onuri and Rust
 //! references are at least 600 lines long and every reference has at least 4 files. Also the
 //! grader's visible-only mode, used in fix rounds.
 
@@ -333,6 +333,26 @@ fn regex_library_use_is_flagged_for_review() {
 }
 
 #[test]
+fn sched_cases_reach_every_status_and_fit_the_output() {
+    // Every status the text defines (0 to 13) occurs, and every case's output stays within
+    // what the runtimes record (256 words).
+    let t = find("sched").unwrap();
+    let mut all = Vec::new();
+    for (k, c) in cases("sched", true).iter().enumerate() {
+        let out = (t.expected)(c);
+        assert!(
+            out.len() <= 250,
+            "sched case {k}: {} output words",
+            out.len()
+        );
+        all.extend(stage2::sched::statuses(c));
+    }
+    for code in 0..=13 {
+        assert!(all.contains(&code), "no sched command has status {code}");
+    }
+}
+
+#[test]
 fn transport_cases_reach_every_status_and_fit_the_trace() {
     // Every status the text defines (0 to 10) is the status of some event, and the whole
     // trace (outputs, opens, sends, closes) stays within what the runtimes record.
@@ -373,9 +393,11 @@ fn wrong_solutions_fail() {
             );
             f.1 = f.1.replacen(m.from, m.to, 1);
             let g = grade_files(task, lang_of(m.lang), &files, true);
+            // At least two cases catch every mutation, so none rests on a single case.
+            let failed = g.total - g.passed;
             assert!(
-                !g.ok(),
-                "{task} {} ({}): `{}` -> `{}` still passes",
+                failed >= 2,
+                "{task} {} ({}): `{}` -> `{}` fails {failed} case(s), not 2 or more",
                 m.lang,
                 m.why,
                 m.from,

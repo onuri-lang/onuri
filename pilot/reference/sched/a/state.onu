@@ -1,0 +1,113 @@
+// pkg::state: everything the scheduler knows, in one struct of parallel arrays (task `t` in
+// slot `t`, 1-8; mutex and semaphore `x` in slot `x`, 1-4). The other modules read and change
+// it through free functions.
+
+// Task states, numbered as STAT gives them.
+pub global FREE: u32 = 0;
+pub global READY: u32 = 1;
+pub global RUNNING: u32 = 2;
+pub global SLEEPING: u32 = 3;
+pub global WAIT_MUTEX: u32 = 4;
+pub global WAIT_SEM: u32 = 5;
+
+// No running task (the CPU is idle), no owner.
+pub global NOBODY: u32 = 0;
+
+pub struct Sched {
+    // Per task.
+    state: [u32; 9],
+    base: [u32; 9],
+    // The effective priority last logged.
+    shown: [u32; 9],
+    // Place in the ready line: smaller goes first among equal priorities.
+    place: [u32; 9],
+    // The tick a sleeping task wakes at.
+    wake: [u32; 9],
+    // The mutex or semaphore a waiting task waits for, and when it started waiting.
+    obj: [u32; 9],
+    since: [u32; 9],
+    // The CPU.
+    cur: u32,
+    used: u32,
+    clock: u32,
+    // Mutexes and semaphores.
+    owner: [u32; 5],
+    sem_live: [bool; 5],
+    count: [u32; 5],
+    // Counters for places and waits.
+    front: u32,
+    back: u32,
+    waits: u32,
+    // Over the whole run: tasks started, priority changes logged, deadlocks refused.
+    switches: u32,
+    changes: u32,
+    deadlocks: u32,
+    // The log of the current command, its results, and a refused lock's cycle.
+    log: Vec<u32>,
+    res: Vec<u32>,
+}
+
+pub fn new_sched() -> Sched {
+    return Sched {
+        state: [0u32; 9],
+        base: [0u32; 9],
+        shown: [0u32; 9],
+        place: [0u32; 9],
+        wake: [0u32; 9],
+        obj: [0u32; 9],
+        since: [0u32; 9],
+        cur: 0,
+        used: 0,
+        clock: 0,
+        owner: [0u32; 5],
+        sem_live: [false; 5],
+        count: [0u32; 5],
+        front: 1000000,
+        back: 1000000,
+        waits: 0,
+        switches: 0,
+        changes: 0,
+        deadlocks: 0,
+        log: Vec::new(),
+        res: Vec::new(),
+    };
+}
+
+pub fn live(s: &Sched, t: u32) -> bool {
+    return s.state[t] != FREE;
+}
+
+pub fn waits_for_mutex(s: &Sched, t: u32, m: u32) -> bool {
+    return s.state[t] == WAIT_MUTEX && s.obj[t] == m;
+}
+
+pub fn waits_for_sem(s: &Sched, t: u32, x: u32) -> bool {
+    return s.state[t] == WAIT_SEM && s.obj[t] == x;
+}
+
+// Makes task `t` live with base priority `p` (not yet in the ready line).
+pub fn spawn(s: &mut Sched, t: u32, p: u32) {
+    s.base[t] = p;
+    s.shown[t] = p;
+    s.place[t] = 0;
+    s.wake[t] = 0;
+    s.obj[t] = 0;
+    s.since[t] = 0;
+}
+
+// Makes task `t` free again.
+pub fn free(s: &mut Sched, t: u32) {
+    s.state[t] = FREE;
+    s.base[t] = 0;
+    s.shown[t] = 0;
+    s.place[t] = 0;
+    s.wake[t] = 0;
+    s.obj[t] = 0;
+    s.since[t] = 0;
+}
+
+// Starts a new command: empty log and results.
+pub fn begin(s: &mut Sched) {
+    s.log.clear();
+    s.res.clear();
+}
