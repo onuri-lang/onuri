@@ -2043,6 +2043,14 @@ impl Fx<'_> {
                                 owner,
                             }) = self.lookup(n)
                             else {
+                                if self.lookup(n).is_none() && self.globals.contains_key(n) {
+                                    return Err(err(
+                                        a.line,
+                                        format!(
+                                            "`{n}` is a `global`: v0 passes a global collection to a function only as a view (`{n}.as_slice()`, `&{n}[a..b]`) or element by element, not as `&{n}` or by value"
+                                        ),
+                                    ));
+                                }
                                 return Err(err(a.line, format!("`{n}` is not a resource")));
                             };
                             self.live(n, &owner, a.line)?;
@@ -3721,6 +3729,15 @@ impl Fx<'_> {
                         .map(|r| vec![(r, false)])
                         .unwrap_or_default();
                 }
+                // Conservatively, the result also borrows what any other reference or view
+                // argument reaches (elision names one, but a view argument still lends).
+                for (x, p) in args.iter().zip(&sig.params) {
+                    if !std::ptr::eq(x, a) && (p.by_ref || matches!(p.pty, PTy::Slice(..))) {
+                        let mut roots = Vec::new();
+                        self.loan_roots(x, &mut roots);
+                        bs.extend(roots.into_iter().map(|r| (r, false)));
+                    }
+                }
                 // The result is as mutable as the returned reference says.
                 if let Some(m) = sig.ret_ref {
                     for b in &mut bs {
@@ -3928,7 +3945,9 @@ impl Fx<'_> {
     /// lent to a call is checked at the call; one bound with `let` by `check_borrows`.
     fn expr_loans(&self, e: &Expr) -> R<()> {
         let held = |base: &Expr, later: &[&Expr]| -> R<()> {
-            let Some(g) = syn_root(base).filter(|g| self.mut_global(g)) else {
+            let mut roots = Vec::new();
+            self.loan_roots(base, &mut roots);
+            let Some(g) = roots.into_iter().find(|g| self.mut_global(g)) else {
                 return Ok(());
             };
             let mut_view = {
@@ -4001,6 +4020,42 @@ impl Fx<'_> {
             ExprKind::StructLit(_, fs) => fs.iter().try_for_each(|(_, x)| self.expr_loans(x)),
             // Its statements are checked as a block of their own.
             ExprKind::UnsafeBlock(_, x) => self.expr_loans(x),
+        }
+    }
+
+    /// The variables a place, view or reference expression may reach into: like `arg_root`,
+    /// and through a call returning a reference or a view (`sels(G.as_slice())`,
+    /// `pass(S.as_str())`), into every reference or view argument of that call, recursively.
+    fn loan_roots<'e>(&self, e: &'e Expr, out: &mut Vec<&'e str>) {
+        match &e.kind {
+            ExprKind::Var(n) => out.push(n),
+            ExprKind::Index(b, _)
+            | ExprKind::Range(b, ..)
+            | ExprKind::Inout(b)
+            | ExprKind::Field(b, _)
+            | ExprKind::Deref(b)
+            | ExprKind::MutBorrow(b)
+            | ExprKind::Try(b) => self.loan_roots(b, out),
+            ExprKind::Method(r, m, _)
+                if matches!(
+                    m.as_str(),
+                    "as_slice" | "as_mut_slice" | "as_str" | "as_bytes" | "to_bytes" | "get"
+                ) =>
+            {
+                self.loan_roots(r, out)
+            }
+            ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.loan_roots(x, out),
+            ExprKind::Call(f, args) => {
+                let Some(sig) = self.sigs.get(f) else { return };
+                if sig.ret_ref.is_some() || sig.ret_view || sig.ret_holds {
+                    for (a, p) in args.iter().zip(&sig.params) {
+                        if p.by_ref || matches!(p.pty, PTy::Slice(..)) {
+                            self.loan_roots(a, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -7958,25 +8013,36 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             .flatten()
             .flat_map(|d| touches.writes[d].iter().cloned())
             .collect();
-        let mut bound = HashSet::new();
-        each_stmt(&f.body, &mut |s| match s {
-            Stmt::Let { name, .. } | Stmt::For { var: name, .. } => {
-                bound.insert(name.clone());
-            }
-            Stmt::Match { arms, .. } => {
-                fn pat_names(p: &Pat, out: &mut HashSet<String>) {
-                    match p {
-                        Pat::Bind(n) => {
-                            out.insert(n.clone());
-                        }
-                        Pat::Variant(_, _, ps) => ps.iter().for_each(|p| pat_names(p, out)),
-                        Pat::Wild | Pat::Unit => {}
+        // Every name the body binds anywhere, `unsafe { … }` value blocks included.
+        fn bound_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+            fn pat_names(p: &Pat, out: &mut HashSet<String>) {
+                match p {
+                    Pat::Bind(n) => {
+                        out.insert(n.clone());
                     }
+                    Pat::Variant(_, _, ps) => ps.iter().for_each(|p| pat_names(p, out)),
+                    Pat::Wild | Pat::Unit => {}
                 }
-                arms.iter().for_each(|(p, _)| pat_names(p, &mut bound));
             }
-            _ => {}
-        });
+            each_stmt(stmts, &mut |s| match s {
+                Stmt::Let { name, .. } | Stmt::For { var: name, .. } => {
+                    out.insert(name.clone());
+                }
+                Stmt::Match { arms, .. } => arms.iter().for_each(|(p, _)| pat_names(p, out)),
+                _ => {}
+            });
+            let mut inner = Vec::new();
+            each_expr(stmts, &mut |e| {
+                if let ExprKind::UnsafeBlock(st, _) = &e.kind {
+                    inner.push(st);
+                }
+            });
+            for st in inner {
+                bound_names(st, out);
+            }
+        }
+        let mut bound = HashSet::new();
+        bound_names(&f.body, &mut bound);
         let params: HashMap<String, bool> = f
             .params
             .iter()

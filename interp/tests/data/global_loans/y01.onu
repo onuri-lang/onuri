@@ -1,0 +1,9 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn leaf(s: &[u32]) -> u32 { return s[3]; }
+#[tasks(2)]
+async fn t(k: u32) {
+    critical { let s = G.as_slice(); let x = await nap(k); output(s[3] + x); }
+}
+fn nap(k: u32) -> u32 { return k; }
+#[entry] fn main() { }
