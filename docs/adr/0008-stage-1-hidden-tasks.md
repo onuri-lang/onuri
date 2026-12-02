@@ -23,12 +23,7 @@ The stage-0 hidden tasks (ADR-0001 criterion 4) are kept the same way in `onuri-
 
 - **Format.** Each uses the same format and host as the public stage-1 tasks: a `bench::Task` with a text, cases, an expected-output function and, where needed, a trace check. They use the same graders and the same Python, TypeScript and Rust baselines.
 - **Size.** The 150-line rule applies, as for the public tasks: the Onuri (A) and Rust references are 150 lines or more.
-- **Harder than the public ones.** Each text is long and complete, and a careful reading settles every case. The difficulty comes from rules that first-try solutions typically get wrong:
-  - 32-bit wrap-around and 64-bit intermediate values;
-  - all-or-nothing capacity checks;
-  - error checks in a fixed order;
-  - transitive state;
-  - exact boundary conditions.
+- **Harder than the public ones.** Each text is long and complete, and a careful reading settles every case. The difficulty comes from rules that first-try solutions typically get wrong. The kinds of rule are described only in the harness, so that this public record does not hint at the tasks.
 - **Language subset.** Each task fits what Onuri A supports on `main`: no feature of the language is needed beyond the public stage-1 tasks. Text and async are allowed but not required, and no task depends on `Vec`/`Map` or views into collections (RFC-0007 is being reworked, #71).
 - **Library shortcuts.** No standard-library routine of any baseline solves a task (for example, no task is a date calculation or a big-integer one), so there is no "write it yourself" rule to check by hand.
 
