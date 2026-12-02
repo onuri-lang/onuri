@@ -334,18 +334,18 @@ fn regex_library_use_is_flagged_for_review() {
 
 #[test]
 fn transport_cases_reach_every_status_and_fit_the_trace() {
-    // Every status the text defines (0 to 10) occurs, and the whole trace (outputs, opens,
-    // sends, closes) stays within what the runtimes record.
+    // Every status the text defines (0 to 10) is the status of some event, and the whole
+    // trace (outputs, opens, sends, closes) stays within what the runtimes record.
     let t = find("transport").unwrap();
     let trace = t.trace.unwrap();
     let mut all = Vec::new();
     for (k, c) in cases("transport", true).iter().enumerate() {
         let tr = trace(c);
         assert!(tr.len() <= 250, "transport case {k}: trace of {}", tr.len());
-        all.extend((t.expected)(c));
+        all.extend(stage2::transport::statuses(c));
     }
     for code in 0..=10 {
-        assert!(all.contains(&code), "no case outputs {code}");
+        assert!(all.contains(&code), "no transport event has status {code}");
     }
 }
 

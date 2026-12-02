@@ -81,7 +81,7 @@ at `OPEN`, the next one `isn + 1`, and so on.
     if it reaches **5**, the connection is **aborted**: it is closed at once (nothing is
     sent). Otherwise `rto` doubles, but not above **32**, the oldest segment in flight (the
     one with sequence number `una`: a byte, or the FIN) is retransmitted, and the timer is
-    started again with the new `rto`.
+    started again with the new `rto` (the duplicate count does not change).
 - **A retransmission** sends the same word as the first time: `una * 256 + byte` for a byte,
   `65536 + una` for the FIN.
 - **Acks** (`ACK c a`) are cumulative: `a` is the sequence number the peer expects next. Let
@@ -142,7 +142,9 @@ peer's FIN it still sends.
 
 Each event checks its errors **in the order listed for it** and reports the first one that
 applies. Statuses 9 and 10 **stop** the program: the event has no effect, no later word is
-read, and the program goes on with "At the end" below.
+read, and the program goes on with "At the end" below. An event is TRUNCATED (9) before
+any other check: if the input ends before its last operand, the status is 9 whatever its
+operands are. An unknown opcode is 10 at once.
 
 ## Events
 

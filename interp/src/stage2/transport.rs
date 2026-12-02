@@ -27,7 +27,8 @@ pub const MAX_INPUT: usize = 200;
 
 /// Bytes a sender holds that are not yet acked (sent or not).
 const BUF: usize = 16;
-/// Out-of-order bytes a receiver holds: sequence numbers `rcv_nxt + 1 .. rcv_nxt + 8`.
+/// The receive window: a receiver holds bytes with sequence numbers `rcv_nxt` to
+/// `rcv_nxt + 7`.
 const RWIN: u32 = 8;
 const MAX_RTO: u32 = 32;
 /// The timeout that aborts instead of retransmitting.
@@ -314,12 +315,24 @@ fn arity(op: u32) -> Option<usize> {
 }
 
 fn trace(input: &[u32]) -> Trace {
+    run_script(input).0
+}
+
+/// The status of every event of a script, in order (for the tests).
+pub fn statuses(input: &[u32]) -> Vec<u32> {
+    run_script(input).1
+}
+
+/// Runs a script: its trace, and the status of every event in order.
+fn run_script(input: &[u32]) -> (Trace, Vec<u32>) {
     let mut sim = Sim::default();
+    let mut statuses = Vec::new();
     let mut pos = 0;
     while pos < input.len() {
         let op = input[pos];
         let Some(mut n) = arity(op) else {
             sim.t.push(("out", 10));
+            statuses.push(10);
             break;
         };
         if op == 2 && pos + 3 <= input.len() {
@@ -327,12 +340,14 @@ fn trace(input: &[u32]) -> Trace {
         }
         if pos + 1 + n > input.len() {
             sim.t.push(("out", 9));
+            statuses.push(9);
             break;
         }
         let out = match sim.run(op, &input[pos + 1..pos + 1 + n]) {
             Ok(r) => [vec![0], r].concat(),
             Err(e) => vec![e],
         };
+        statuses.push(out[0]);
         sim.t.extend(out.into_iter().map(|v| ("out", v)));
         pos += 1 + n;
     }
@@ -343,7 +358,7 @@ fn trace(input: &[u32]) -> Trace {
     }
     let totals = sim.totals;
     sim.t.extend(totals.map(|v| ("out", v)));
-    sim.t
+    (sim.t, statuses)
 }
 
 pub fn expected(input: &[u32]) -> Vec<u32> {
@@ -403,6 +418,16 @@ fn edge() -> Vec<Vec<u32>> {
         vec![1, 0, 0, 0, 1],
         vec![1, 1, 5, 5, 1, 1, 2, 1, 1, 7, 7],
         vec![1, 1, 5, 5, 1, 1, 4, 1, 5],
+        // TRUNCATED comes before every other check: a short OPEN of an open connection, a
+        // short ACK, CLOSE and STAT.
+        vec![1, 0, 0, 0, 1, 1, 1, 0, 0, 0],
+        vec![1, 0, 0, 0, 1, 1, 3, 0],
+        vec![1, 0, 0, 0, 1, 1, 6],
+        vec![1, 0, 0, 0, 1, 1, 8],
+        // CLOSE of a connection that is not open, then of a bad one.
+        vec![6, 2, 6, 4, 1, 2, 0, 0, 1, 1, 6, 2, 6, 2],
+        // A duplicate segment keeps the byte held: 7 (not 9) is delivered after 5.
+        vec![1, 0, 0, 0, 1, 1, 4, 0, 1, 7, 4, 0, 1, 9, 4, 0, 0, 5],
         // OPEN checks: 1 before 3 before 4, and every operand range.
         vec![
             1, 4, 0, 0, 1, 1, 1, 9, 300, 0, 0, 0, 1, 0, 256, 0, 1, 1, 1, 0, 0, 256, 1, 1, 1, 0, 0,
