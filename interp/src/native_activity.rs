@@ -1,15 +1,15 @@
 //! `host.native_activity`: Android's NativeActivity as a C host (ADR-0010 criterion 1b,
-//! domains/android/VALUES.md A1, A3, A4, A6).
+//! domains/android/VALUES.md A1, A3, A4, A6; RFC-0014).
 //!
-//! The program is a library: it has no `#[entry]`. The host calls its export
-//! `ANativeActivity_onCreate(activity, saved_state, saved_state_size)`, which fills the
-//! callback table that `activity->callbacks` points at with the C addresses of its other
-//! exports (`export_addr`). From then on the host calls only through that table, as the
-//! Android framework does, and through the looper callback the program registers for its
-//! input queue. The program reaches the host's C structs (`ANativeActivity`, the callback
-//! table, a window's pixels) by address, as `Volatile` memory: v0 has no `#[layout(c)]`
-//! structs or raw-pointer dereference yet (RFC-0011, blocked), and a volatile access is one
-//! load or store of its width, which is exactly a C struct field access.
+//! The program is a C library (`front::compile_library`): it has no `#[entry]`. The host
+//! calls its export `ANativeActivity_onCreate(activity, saved_state, saved_state_size)`,
+//! which fills the callback table that `activity->callbacks` points at with the C addresses
+//! of its other exports (`export_addr`). From then on the host calls only through that table,
+//! as the Android framework does, and through the looper callback the program registers for
+//! its input queue. The program reaches the host's C structs (`ANativeActivity`, the callback
+//! table, a window's pixels) by address, as `Volatile` memory inside `unsafe` (RFC-0014): v0
+//! has no `#[layout(c)]` structs or raw-pointer dereference yet (RFC-0011, blocked), and a
+//! volatile access is one load or store of its width, which is exactly a C field access.
 //!
 //! The platform model ([`World`]) is written once and shared by every way of running the
 //! program: [`NativeActivityHost`] runs it on the interpreter, and `cg-a64`'s test host runs
@@ -17,28 +17,27 @@
 //! its stub `libandroid` and `liblog`. [`drive`] plays a [`Script`] through either, so the
 //! two traces are comparable event by event.
 //!
-//! Functions of the model (the NDK's names and C signatures; handles are `u64`):
-//! - `__android_log_write(prio, tag, text)`: recorded as [`Ev::Log`];
-//! - `ANativeWindow_acquire(w)`, `ANativeWindow_release(w)`: a reference count, recorded;
-//! - `ANativeWindow_lock(w, out, dirty)`: writes an `ANativeWindow_Buffer` (48 bytes:
-//!   `width, height, stride, format: i32`, `bits: *u32`, `reserved: [u32; 6]`) to `out`;
-//!   `ANativeWindow_unlockAndPost(w)` reads the pixels back and records [`Ev::Post`];
-//! - `ALooper_forThread()`, `AInputQueue_attachLooper(q, looper, ident, callback, data)`,
-//!   `AInputQueue_detachLooper(q)`;
-//! - `AInputQueue_getEvent(q, out)`, `AInputQueue_preDispatchEvent(q, e)`,
-//!   `AInputQueue_finishEvent(q, e, handled)`, `AInputEvent_getType(e)`,
-//!   `AMotionEvent_getAction(e)`.
+//! **C signatures.** The model holds the NDK's C signature of every function it provides
+//! ([`SIGNATURES`]) and of every callback it calls ([`callback_sig`]). Both hosts check the
+//! program's extern declarations against them before the first call ([`check_externs`]),
+//! and the interpreter also checks each callback's parameter and result types. [`C::I32`]
+//! is C `int`; [`C::Ptr`] is a pointer, a `size_t` or a handle (64 bits on arm64; `u64` or a
+//! raw pointer in Onuri); [`C::Void`] is no result. The bits of an `int` argument or result
+//! above bit 31 are unspecified in AAPCS64: [`drive`] passes junk there, and the native host
+//! returns junk there.
 //!
 //! **Lifecycle rules (A4).** A window may be used only between its `onNativeWindowCreated`
 //! and the return of its `onNativeWindowDestroyed`; when that callback returns, every
-//! reference the program acquired must be released and no buffer may be locked. The input
-//! queue must be detached when `onInputQueueDestroyed` returns. After `onDestroy` nothing is
-//! left: no window reference, no queue. A breach is an error naming the rule.
+//! reference the program acquired must be released and no buffer may be locked, and the
+//! window's pixel buffer is freed. The input queue must be detached when
+//! `onInputQueueDestroyed` returns. After `onDestroy` nothing is left: no window reference,
+//! no queue, and the activity and its callback table are freed. Any later access to freed C
+//! memory fails. A breach is an error naming the rule.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::interp::{Ext, Host, Machine, Memory, Outcome, Val};
-use crate::ir::Ty;
+use crate::ir::{Module, Ty};
 
 /// Slots of `ANativeActivityCallbacks` (android/native_activity.h), in order; each is a
 /// 64-bit function pointer on arm64.
@@ -61,28 +60,27 @@ pub mod slot {
     pub const ON_LOW_MEMORY: u64 = 15;
     pub const COUNT: u64 = 16;
 
+    pub const NAMES: [&str; COUNT as usize] = [
+        "onStart",
+        "onResume",
+        "onSaveInstanceState",
+        "onPause",
+        "onStop",
+        "onDestroy",
+        "onWindowFocusChanged",
+        "onNativeWindowCreated",
+        "onNativeWindowResized",
+        "onNativeWindowRedrawNeeded",
+        "onNativeWindowDestroyed",
+        "onInputQueueCreated",
+        "onInputQueueDestroyed",
+        "onContentRectChanged",
+        "onConfigurationChanged",
+        "onLowMemory",
+    ];
+
     pub fn name(k: u64) -> &'static str {
-        [
-            "onStart",
-            "onResume",
-            "onSaveInstanceState",
-            "onPause",
-            "onStop",
-            "onDestroy",
-            "onWindowFocusChanged",
-            "onNativeWindowCreated",
-            "onNativeWindowResized",
-            "onNativeWindowRedrawNeeded",
-            "onNativeWindowDestroyed",
-            "onInputQueueCreated",
-            "onInputQueueDestroyed",
-            "onContentRectChanged",
-            "onConfigurationChanged",
-            "onLowMemory",
-        ]
-        .get(k as usize)
-        .copied()
-        .unwrap_or("?")
+        NAMES.get(k as usize).copied().unwrap_or("?")
     }
 }
 
@@ -94,7 +92,9 @@ pub mod addr {
     pub const ACTIVITY_SIZE: u64 = 80;
     /// `ANativeActivityCallbacks` (16 pointers).
     pub const CALLBACKS: u64 = 0x7100_1000;
-    /// The pixels of window `k` (1-based): `WIDTH * HEIGHT` RGBA_8888 words.
+    /// The `size_t` that `onSaveInstanceState` writes its state's size to.
+    pub const SAVE_SIZE: u64 = 0x7100_2000;
+    /// The pixels of window `k` (1-based): `WIDTH * HEIGHT` RGBA_8888 words, one page each.
     pub const PIXELS: u64 = 0x7200_0000;
     pub const PIXELS_STRIDE: u64 = 0x1000;
     /// Handles: `ANativeWindow*` of window `k` is `WINDOW + 0x100 * k`.
@@ -105,22 +105,113 @@ pub mod addr {
     pub const EVENT: u64 = 0x7600_0000;
 }
 
-/// The C functions of the model: stub `liblog` first, then stub `libandroid`.
-pub const FUNCTIONS: &[&str] = &[
-    "__android_log_write",
-    "ANativeWindow_acquire",
-    "ANativeWindow_release",
-    "ANativeWindow_lock",
-    "ANativeWindow_unlockAndPost",
-    "ALooper_forThread",
-    "AInputQueue_attachLooper",
-    "AInputQueue_detachLooper",
-    "AInputQueue_getEvent",
-    "AInputQueue_preDispatchEvent",
-    "AInputQueue_finishEvent",
-    "AInputEvent_getType",
-    "AMotionEvent_getAction",
+/// A C parameter or result type of the model's functions and callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum C {
+    /// `int` (32 bits; the upper half of its register is unspecified).
+    I32,
+    /// A pointer, a `size_t` or a handle: 64 bits on arm64.
+    Ptr,
+    /// `void`: no result.
+    Void,
+}
+
+impl C {
+    /// Whether an Onuri IR type passes or returns this C type on arm64.
+    pub fn admits(self, t: &Ty) -> bool {
+        match self {
+            C::I32 => {
+                *t == Ty::Int {
+                    signed: true,
+                    bits: 32,
+                }
+            }
+            C::Ptr => matches!(
+                t,
+                Ty::Int {
+                    signed: false,
+                    bits: 64
+                } | Ty::Ptr { .. }
+            ),
+            C::Void => *t == Ty::Unit,
+        }
+    }
+}
+
+/// The C functions of the model with their NDK signatures: stub `liblog` first, then stub
+/// `libandroid` (android/log.h, native_window.h, looper.h, input.h).
+pub const SIGNATURES: &[(&str, &[C], C)] = &[
+    ("__android_log_write", &[C::I32, C::Ptr, C::Ptr], C::I32),
+    ("ANativeWindow_acquire", &[C::Ptr], C::Void),
+    ("ANativeWindow_release", &[C::Ptr], C::Void),
+    ("ANativeWindow_lock", &[C::Ptr, C::Ptr, C::Ptr], C::I32),
+    ("ANativeWindow_unlockAndPost", &[C::Ptr], C::I32),
+    ("ALooper_forThread", &[], C::Ptr),
+    (
+        "AInputQueue_attachLooper",
+        &[C::Ptr, C::Ptr, C::I32, C::Ptr, C::Ptr],
+        C::Void,
+    ),
+    ("AInputQueue_detachLooper", &[C::Ptr], C::Void),
+    ("AInputQueue_getEvent", &[C::Ptr, C::Ptr], C::I32),
+    ("AInputQueue_preDispatchEvent", &[C::Ptr, C::Ptr], C::I32),
+    (
+        "AInputQueue_finishEvent",
+        &[C::Ptr, C::Ptr, C::I32],
+        C::Void,
+    ),
+    ("AInputEvent_getType", &[C::Ptr], C::I32),
+    ("AMotionEvent_getAction", &[C::Ptr], C::I32),
 ];
+
+/// The model's C signature of `name`.
+pub fn signature(name: &str) -> Option<(&'static [C], C)> {
+    SIGNATURES
+        .iter()
+        .find(|s| s.0 == name)
+        .map(|&(_, p, r)| (p, r))
+}
+
+/// The C signature of a callback slot (android/native_activity.h).
+pub fn callback_sig(s: u64) -> (&'static [C], C) {
+    match s {
+        slot::ON_SAVE_INSTANCE_STATE => (&[C::Ptr, C::Ptr], C::Ptr),
+        slot::ON_WINDOW_FOCUS_CHANGED => (&[C::Ptr, C::I32], C::Void),
+        slot::ON_NATIVE_WINDOW_CREATED
+        | slot::ON_NATIVE_WINDOW_RESIZED
+        | slot::ON_NATIVE_WINDOW_REDRAW_NEEDED
+        | slot::ON_NATIVE_WINDOW_DESTROYED
+        | slot::ON_INPUT_QUEUE_CREATED
+        | slot::ON_INPUT_QUEUE_DESTROYED
+        | slot::ON_CONTENT_RECT_CHANGED => (&[C::Ptr, C::Ptr], C::Void),
+        _ => (&[C::Ptr], C::Void),
+    }
+}
+
+/// `ANativeActivity_onCreate(ANativeActivity*, void* savedState, size_t savedStateSize)`.
+pub const ON_CREATE_SIG: (&[C], C) = (&[C::Ptr, C::Ptr, C::Ptr], C::Void);
+/// `ALooper_callbackFunc`: `int (*)(int fd, int events, void* data)`.
+pub const LOOPER_CALLBACK_SIG: (&[C], C) = (&[C::I32, C::I32, C::Ptr], C::I32);
+
+/// Every extern the program declares is a model function with the same C signature. A
+/// mismatch (`AInputQueue_getEvent -> i64`) is the error an NDK link or call would not catch.
+pub fn check_externs(m: &Module) -> Result<(), String> {
+    for e in &m.externs {
+        let name = e.name.trim_start_matches('@');
+        let (ps, r) = signature(name)
+            .ok_or_else(|| format!("extern `{name}` is not a function of the NDK model"))?;
+        let ok = ps.len() == e.params.len()
+            && ps.iter().zip(&e.params).all(|(c, t)| c.admits(t))
+            && r.admits(&e.ret);
+        if !ok {
+            return Err(format!(
+                "extern `{name}` is declared as {:?} -> {:?}; its C signature is {ps:?} -> {r:?}",
+                e.params, e.ret
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Window size in pixels (a small screen keeps the pixel check cheap on the simulator).
 pub const WIDTH: u32 = 8;
@@ -130,33 +221,52 @@ pub const FORMAT_RGBA_8888: i32 = 1;
 /// The most windows one script may create.
 pub const MAX_WINDOWS: u64 = 8;
 
+pub const AINPUT_EVENT_TYPE_KEY: i32 = 1;
 pub const AINPUT_EVENT_TYPE_MOTION: i32 = 2;
 pub const AMOTION_EVENT_ACTION_DOWN: i32 = 0;
 pub const AMOTION_EVENT_ACTION_UP: i32 = 1;
 /// `ALOOPER_EVENT_INPUT`.
 pub const ALOOPER_EVENT_INPUT: u64 = 1;
+/// The file descriptor the looper reports for the input queue (distinct from `ident`).
+pub const QUEUE_FD: u64 = 37;
+/// Junk the host puts in the unspecified upper half of an `int` argument (AAPCS64).
+pub const JUNK_HI: u64 = 0xa5a5_5a5a_0000_0000;
 
-/// One step of a [`Script`]: a lifecycle callback through the table, or a touch (a DOWN and
-/// an UP motion event queued, then the looper callback, as the main thread's looper would).
+/// One step of a [`Script`]: a lifecycle callback through the table, or input. Input is
+/// queued and delivered by the looper callback when the queue is attached, after any step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Create,
     Start,
     Resume,
+    /// `onSaveInstanceState`: the host checks the returned state against its size.
+    SaveState,
     Pause,
     Stop,
+    /// `onWindowFocusChanged(activity, hasFocus)`.
+    Focus(bool),
     WindowCreated,
+    WindowResized,
+    RedrawNeeded,
     WindowDestroyed,
     QueueCreated,
     QueueDestroyed,
+    ConfigChanged,
+    LowMemory,
+    /// A touch: a DOWN and an UP motion event. Before the queue exists they wait for it.
     Touch,
+    /// A key event that the IME consumes: `preDispatchEvent` gives nonzero, and the program
+    /// must neither read nor finish it.
+    ImeKey,
     Destroy,
 }
 
 pub type Script = Vec<Step>;
 
-/// The L1 script: create, show, three touches, background (window destroyed) and back, one
-/// more touch, then the full teardown (ADR-0010 1b "survives pause and resume").
+/// The L1 script: create, show, touches (one before the input queue exists, delivered once
+/// the program attaches it), a redraw, an IME key, a resize, configuration and low-memory
+/// events, focus changes, background (save, window destroyed) and back, one more touch, then
+/// the full teardown (ADR-0010 1b "survives pause and resume").
 pub fn l1_script() -> Script {
     use Step::*;
     vec![
@@ -164,11 +274,19 @@ pub fn l1_script() -> Script {
         Start,
         Resume,
         WindowCreated,
+        Focus(true),
+        Touch,
         QueueCreated,
+        RedrawNeeded,
         Touch,
+        ImeKey,
         Touch,
-        Touch,
+        WindowResized,
+        ConfigChanged,
+        LowMemory,
+        Focus(false),
         Pause,
+        SaveState,
         Stop,
         WindowDestroyed,
         Start,
@@ -207,12 +325,14 @@ pub fn destroy_while_shown_script() -> Script {
 /// log (each posted frame) in one sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ev {
-    /// The host called this callback slot (or `onCreate`, as [`slot::COUNT`]).
+    /// The host called this callback slot (or `onCreate`).
     Callback(&'static str),
     /// The table held no function for this slot, so the host skipped it.
     Skipped(&'static str),
-    /// The looper called the input callback.
-    Input,
+    /// The looper called the input callback; it returned nonzero (keep) or 0 (unregister).
+    Input {
+        keep: bool,
+    },
     Log(i32, String, String),
     Acquire(u32),
     Release(u32),
@@ -231,6 +351,12 @@ pub enum Ev {
         event: u32,
         handled: bool,
     },
+    /// `preDispatchEvent` gave the event to the IME.
+    ImeConsumed(u32),
+    /// `onSaveInstanceState` returned no state (a null pointer) and wrote this size.
+    Saved {
+        size: u64,
+    },
     AttachLooper,
     DetachLooper,
 }
@@ -244,7 +370,7 @@ pub trait Foreign {
 /// The arguments of one call into the model, as the caller's machine holds them, and the
 /// host's C memory.
 pub trait Args: Foreign {
-    /// Argument `i` as a C integer or pointer value.
+    /// Argument `i` as a C integer or pointer value (an `int` already narrowed).
     fn int(&self, i: usize) -> Result<u64, String>;
     /// The NUL-terminated bytes argument `i` points at.
     fn cstr(&self, i: usize) -> Result<Vec<u8>, String>;
@@ -265,8 +391,18 @@ struct Queue {
     alive: bool,
     /// (looper, ident, callback, data)
     attached: Option<(u64, i32, u64, u64)>,
+    /// The callback returned 0: the looper no longer calls it (Android removes the fd).
+    unregistered: bool,
     pending: VecDeque<u64>,
     in_flight: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Event {
+    ty: i32,
+    action: i32,
+    /// Consumed by the IME at `preDispatchEvent`.
+    ime: bool,
 }
 
 /// The simulated platform: the activity, its windows, its input queue and the trace.
@@ -277,8 +413,9 @@ pub struct World {
     /// The window currently shown, if any.
     shown: Option<u64>,
     queue: Queue,
-    /// Motion events by handle: action.
-    events: BTreeMap<u64, i32>,
+    /// Input that arrived before any queue existed: it waits for the next queue.
+    early: VecDeque<u64>,
+    events: BTreeMap<u64, Event>,
     created: bool,
     destroyed: bool,
 }
@@ -294,6 +431,7 @@ impl World {
         let mut r = vec![
             (addr::ACTIVITY, addr::ACTIVITY_SIZE),
             (addr::CALLBACKS, 8 * slot::COUNT),
+            (addr::SAVE_SIZE, 8),
         ];
         for k in 1..=MAX_WINDOWS {
             r.push((
@@ -338,175 +476,212 @@ impl World {
         Ok(())
     }
 
-    fn event(&self, e: u64, what: &str) -> Result<i32, String> {
+    fn event(&self, e: u64, what: &str) -> Result<Event, String> {
         if !self.queue.in_flight.contains(&e) {
+            let consumed = self.events.get(&e).is_some_and(|ev| ev.ime);
             return Err(format!(
-                "{what} on {e:#x}, which is not an event taken from the queue and not finished"
+                "{what} on {e:#x}, which is {}",
+                if consumed {
+                    "an event preDispatchEvent gave to the IME"
+                } else {
+                    "not an event taken from the queue and not finished"
+                }
             ));
         }
         Ok(self.events[&e])
     }
 
+    fn new_event(&mut self, ev: Event) -> u64 {
+        let e = addr::EVENT + 0x100 * (self.events.len() as u64 + 1);
+        self.events.insert(e, ev);
+        if self.queue.alive {
+            self.queue.pending.push_back(e);
+        } else {
+            self.early.push_back(e);
+        }
+        e
+    }
+
     /// One call of a stub `libandroid` or `liblog` function. `None`: the model has no
     /// function of that name. The result is the C return value (0 for `void`).
     pub fn call(&mut self, name: &str, a: &mut dyn Args) -> Option<Result<u64, String>> {
-        Some(
-            self.call_inner(name, a)?
-                .map_err(|e| format!("{name}: {e}")),
-        )
+        signature(name)?;
+        Some(self.call_inner(name, a).map_err(|e| format!("{name}: {e}")))
     }
 
-    fn call_inner(&mut self, name: &str, a: &mut dyn Args) -> Option<Result<u64, String>> {
-        if !FUNCTIONS.contains(&name) {
-            return None;
+    fn call_inner(&mut self, name: &str, a: &mut dyn Args) -> Result<u64, String> {
+        if self.destroyed {
+            return Err("called after onDestroy returned".into());
         }
-        let r = (|| -> Result<u64, String> {
-            if self.destroyed {
-                return Err("called after onDestroy returned".into());
+        Ok(match name {
+            "__android_log_write" => {
+                let prio = a.int(0)? as i32;
+                let tag = String::from_utf8_lossy(&a.cstr(1)?).into_owned();
+                let text = String::from_utf8_lossy(&a.cstr(2)?).into_owned();
+                self.trace.push(Ev::Log(prio, tag, text));
+                1
             }
-            Ok(match name {
-                "__android_log_write" => {
-                    let prio = a.int(0)? as i32;
-                    let tag = String::from_utf8_lossy(&a.cstr(1)?).into_owned();
-                    let text = String::from_utf8_lossy(&a.cstr(2)?).into_owned();
-                    self.trace.push(Ev::Log(prio, tag, text));
-                    1
+            "ANativeWindow_acquire" => {
+                let w = self.window_mut(a.int(0)?, "acquire")?;
+                w.refs += 1;
+                let id = w.id;
+                self.trace.push(Ev::Acquire(id));
+                0
+            }
+            "ANativeWindow_release" => {
+                let w = self.window_mut(a.int(0)?, "release")?;
+                if w.refs == 0 {
+                    return Err(format!("window {} is not acquired", w.id));
                 }
-                "ANativeWindow_acquire" => {
-                    let w = self.window_mut(a.int(0)?, "acquire")?;
-                    w.refs += 1;
-                    let id = w.id;
-                    self.trace.push(Ev::Acquire(id));
-                    0
+                w.refs -= 1;
+                let id = w.id;
+                self.trace.push(Ev::Release(id));
+                0
+            }
+            "ANativeWindow_lock" => {
+                let w = self.window_mut(a.int(0)?, "lock")?;
+                if w.locked {
+                    return Err(format!("window {} is already locked", w.id));
                 }
-                "ANativeWindow_release" => {
-                    let w = self.window_mut(a.int(0)?, "release")?;
-                    if w.refs == 0 {
-                        return Err(format!("window {} is not acquired", w.id));
-                    }
-                    w.refs -= 1;
-                    let id = w.id;
-                    self.trace.push(Ev::Release(id));
-                    0
+                w.locked = true;
+                let id = w.id as u64;
+                if a.int(2)? != 0 {
+                    return Err("inOutDirtyBounds must be null in this model".into());
                 }
-                "ANativeWindow_lock" => {
-                    let w = self.window_mut(a.int(0)?, "lock")?;
-                    if w.locked {
-                        return Err(format!("window {} is already locked", w.id));
-                    }
-                    w.locked = true;
-                    let id = w.id as u64;
-                    if a.int(2)? != 0 {
-                        return Err("inOutDirtyBounds must be null in this model".into());
-                    }
-                    let mut b = Vec::with_capacity(48);
-                    for v in [WIDTH as i32, HEIGHT as i32, WIDTH as i32, FORMAT_RGBA_8888] {
-                        b.extend_from_slice(&v.to_le_bytes());
-                    }
-                    b.extend_from_slice(&(addr::PIXELS + addr::PIXELS_STRIDE * id).to_le_bytes());
-                    b.extend_from_slice(&[0; 24]);
-                    a.write_out(1, &b)?;
-                    0
+                let mut b = Vec::with_capacity(48);
+                for v in [WIDTH as i32, HEIGHT as i32, WIDTH as i32, FORMAT_RGBA_8888] {
+                    b.extend_from_slice(&v.to_le_bytes());
                 }
-                "ANativeWindow_unlockAndPost" => {
-                    let w = self.window_mut(a.int(0)?, "unlockAndPost")?;
-                    if !w.locked {
-                        return Err(format!("window {} is not locked", w.id));
-                    }
-                    w.locked = false;
-                    let id = w.id;
-                    let mut px = vec![0u8; 4 * (WIDTH * HEIGHT) as usize];
-                    a.read(addr::PIXELS + addr::PIXELS_STRIDE * id as u64, &mut px)?;
-                    let words: Vec<u32> = px
-                        .chunks(4)
-                        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                        .collect();
-                    let differ = words.iter().filter(|&&p| p != words[0]).count() as u32;
-                    self.trace.push(if differ == 0 {
-                        Ev::Post {
-                            window: id,
-                            color: words[0],
-                        }
-                    } else {
-                        Ev::PostMixed {
-                            window: id,
-                            first: words[0],
-                            differ,
-                        }
-                    });
-                    0
+                b.extend_from_slice(&(addr::PIXELS + addr::PIXELS_STRIDE * id).to_le_bytes());
+                b.extend_from_slice(&[0; 24]);
+                a.write_out(1, &b)?;
+                0
+            }
+            "ANativeWindow_unlockAndPost" => {
+                let w = self.window_mut(a.int(0)?, "unlockAndPost")?;
+                if !w.locked {
+                    return Err(format!("window {} is not locked", w.id));
                 }
-                "ALooper_forThread" => addr::LOOPER,
-                "AInputQueue_attachLooper" => {
-                    self.queue(a.int(0)?, "attachLooper")?;
-                    if a.int(1)? != addr::LOOPER {
-                        return Err("the looper is not this thread's (ALooper_forThread)".into());
+                w.locked = false;
+                let id = w.id;
+                let mut px = vec![0u8; 4 * (WIDTH * HEIGHT) as usize];
+                a.read(addr::PIXELS + addr::PIXELS_STRIDE * id as u64, &mut px)?;
+                let words: Vec<u32> = px
+                    .chunks(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let differ = words.iter().filter(|&&p| p != words[0]).count() as u32;
+                self.trace.push(if differ == 0 {
+                    Ev::Post {
+                        window: id,
+                        color: words[0],
                     }
-                    if self.queue.attached.is_some() {
-                        return Err("the queue is already attached".into());
+                } else {
+                    Ev::PostMixed {
+                        window: id,
+                        first: words[0],
+                        differ,
                     }
-                    if a.int(3)? == 0 {
-                        return Err("a null callback; this model needs the callback form".into());
-                    }
-                    self.queue.attached = Some((a.int(1)?, a.int(2)? as i32, a.int(3)?, a.int(4)?));
-                    self.trace.push(Ev::AttachLooper);
-                    0
+                });
+                0
+            }
+            "ALooper_forThread" => addr::LOOPER,
+            "AInputQueue_attachLooper" => {
+                self.queue(a.int(0)?, "attachLooper")?;
+                if a.int(1)? != addr::LOOPER {
+                    return Err("the looper is not this thread's (ALooper_forThread)".into());
                 }
-                "AInputQueue_detachLooper" => {
-                    self.queue(a.int(0)?, "detachLooper")?;
-                    if self.queue.attached.take().is_none() {
-                        return Err("the queue is not attached".into());
+                if self.queue.attached.is_some() {
+                    return Err("the queue is already attached".into());
+                }
+                if a.int(3)? == 0 {
+                    return Err("a null callback; this model needs the callback form".into());
+                }
+                self.queue.attached = Some((a.int(1)?, a.int(2)? as i32, a.int(3)?, a.int(4)?));
+                self.queue.unregistered = false;
+                self.trace.push(Ev::AttachLooper);
+                0
+            }
+            "AInputQueue_detachLooper" => {
+                self.queue(a.int(0)?, "detachLooper")?;
+                if self.queue.attached.take().is_none() {
+                    return Err("the queue is not attached".into());
+                }
+                self.trace.push(Ev::DetachLooper);
+                0
+            }
+            "AInputQueue_getEvent" => {
+                self.queue(a.int(0)?, "getEvent")?;
+                match self.queue.pending.pop_front() {
+                    Some(e) => {
+                        self.queue.in_flight.push(e);
+                        a.write_out(1, &e.to_le_bytes())?;
+                        0
                     }
-                    self.trace.push(Ev::DetachLooper);
-                    0
+                    None => -11i64 as u64, // -EAGAIN
                 }
-                "AInputQueue_getEvent" => {
-                    self.queue(a.int(0)?, "getEvent")?;
-                    match self.queue.pending.pop_front() {
-                        Some(e) => {
-                            self.queue.in_flight.push(e);
-                            a.write_out(1, &e.to_le_bytes())?;
-                            0
-                        }
-                        None => -11i64 as u64, // -EAGAIN
-                    }
-                }
-                "AInputQueue_preDispatchEvent" => {
-                    self.queue(a.int(0)?, "preDispatchEvent")?;
-                    self.event(a.int(1)?, "preDispatchEvent")?;
-                    0 // no IME: the app handles every event
-                }
-                "AInputQueue_finishEvent" => {
-                    self.queue(a.int(0)?, "finishEvent")?;
-                    let e = a.int(1)?;
-                    self.event(e, "finishEvent")?;
+            }
+            "AInputQueue_preDispatchEvent" => {
+                self.queue(a.int(0)?, "preDispatchEvent")?;
+                let e = a.int(1)?;
+                if self.event(e, "preDispatchEvent")?.ime {
+                    // The IME owns it now: the app must not finish it.
                     self.queue.in_flight.retain(|&x| x != e);
-                    self.trace.push(Ev::Finish {
-                        event: ((e - addr::EVENT) / 0x100) as u32,
-                        handled: a.int(2)? as i32 != 0,
-                    });
+                    self.trace
+                        .push(Ev::ImeConsumed(((e - addr::EVENT) / 0x100) as u32));
+                    1
+                } else {
                     0
                 }
-                "AInputEvent_getType" => {
-                    self.event(a.int(0)?, "AInputEvent_getType")?;
-                    AINPUT_EVENT_TYPE_MOTION as u64
+            }
+            "AInputQueue_finishEvent" => {
+                self.queue(a.int(0)?, "finishEvent")?;
+                let e = a.int(1)?;
+                self.event(e, "finishEvent")?;
+                self.queue.in_flight.retain(|&x| x != e);
+                self.trace.push(Ev::Finish {
+                    event: ((e - addr::EVENT) / 0x100) as u32,
+                    handled: a.int(2)? as i32 != 0,
+                });
+                0
+            }
+            "AInputEvent_getType" => self.event(a.int(0)?, "AInputEvent_getType")?.ty as u64,
+            "AMotionEvent_getAction" => {
+                let ev = self.event(a.int(0)?, "AMotionEvent_getAction")?;
+                if ev.ty != AINPUT_EVENT_TYPE_MOTION {
+                    return Err("not a motion event".into());
                 }
-                "AMotionEvent_getAction" => self.event(a.int(0)?, "AMotionEvent_getAction")? as u64,
-                _ => unreachable!("every name in FUNCTIONS has a case"),
-            })
-        })();
-        Some(r)
+                ev.action as u64
+            }
+            _ => unreachable!("every name in SIGNATURES has a case"),
+        })
     }
 
-    /// Checks before the host calls `step`'s callback; gives the extra argument it takes.
-    fn before(&mut self, step: Step) -> Result<Option<u64>, String> {
+    /// Checks before the host calls `step`'s callback; gives the slot and its arguments
+    /// after the activity, or `None` for a step that calls no slot.
+    fn before(&mut self, step: Step) -> Result<Option<(u64, Vec<u64>)>, String> {
         if self.destroyed {
             return Err(format!("{step:?} after onDestroy"));
         }
+        let self_shown = self.shown;
         if !self.created && step != Step::Create {
             return Err(format!("{step:?} before onCreate"));
         }
-        Ok(match step {
+        let shown = || self_shown.ok_or("no window is shown");
+        Ok(Some(match step {
+            Step::Create | Step::Touch | Step::ImeKey => return Ok(None),
+            Step::Start => (slot::ON_START, vec![]),
+            Step::Resume => (slot::ON_RESUME, vec![]),
+            Step::SaveState => (slot::ON_SAVE_INSTANCE_STATE, vec![addr::SAVE_SIZE]),
+            Step::Pause => (slot::ON_PAUSE, vec![]),
+            Step::Stop => (slot::ON_STOP, vec![]),
+            Step::Focus(f) => (slot::ON_WINDOW_FOCUS_CHANGED, vec![JUNK_HI | f as u64]),
+            Step::ConfigChanged => (slot::ON_CONFIGURATION_CHANGED, vec![]),
+            Step::LowMemory => (slot::ON_LOW_MEMORY, vec![]),
+            Step::WindowResized => (slot::ON_NATIVE_WINDOW_RESIZED, vec![shown()?]),
+            Step::RedrawNeeded => (slot::ON_NATIVE_WINDOW_REDRAW_NEEDED, vec![shown()?]),
+            Step::WindowDestroyed => (slot::ON_NATIVE_WINDOW_DESTROYED, vec![shown()?]),
+            Step::Destroy => (slot::ON_DESTROY, vec![]),
             Step::WindowCreated => {
                 if self.shown.is_some() {
                     return Err("a second window while one is shown".into());
@@ -526,31 +701,31 @@ impl World {
                     },
                 );
                 self.shown = Some(w);
-                Some(w)
+                (slot::ON_NATIVE_WINDOW_CREATED, vec![w])
             }
-            Step::WindowDestroyed => Some(self.shown.ok_or("no window is shown")?),
             Step::QueueCreated => {
                 if self.queue.alive {
                     return Err("a second input queue".into());
                 }
                 self.queue = Queue {
                     alive: true,
+                    pending: std::mem::take(&mut self.early),
                     ..Queue::default()
                 };
-                Some(addr::QUEUE)
+                (slot::ON_INPUT_QUEUE_CREATED, vec![addr::QUEUE])
             }
             Step::QueueDestroyed => {
                 if !self.queue.alive {
                     return Err("no input queue".into());
                 }
-                Some(addr::QUEUE)
+                (slot::ON_INPUT_QUEUE_DESTROYED, vec![addr::QUEUE])
             }
-            _ => None,
-        })
+        }))
     }
 
-    /// Checks after `step`'s callback returned (A4).
-    fn after(&mut self, step: Step) -> Result<(), String> {
+    /// Checks after `step`'s callback returned (A4); gives the C memory the host frees now.
+    fn after(&mut self, step: Step) -> Result<Vec<(u64, u64)>, String> {
+        let mut freed = Vec::new();
         match step {
             Step::Create => self.created = true,
             Step::WindowDestroyed => {
@@ -569,6 +744,11 @@ impl World {
                     ));
                 }
                 win.alive = false;
+                // The window's buffer goes with it: a pointer the program kept is stale.
+                freed.push((
+                    addr::PIXELS + addr::PIXELS_STRIDE * win.id as u64,
+                    4 * (WIDTH * HEIGHT) as u64,
+                ));
             }
             Step::QueueDestroyed => {
                 if self.queue.attached.is_some() {
@@ -580,15 +760,19 @@ impl World {
                 if !self.queue.in_flight.is_empty() {
                     return Err("an input event was never finished".into());
                 }
-                self.queue.alive = false;
+                // Undelivered input goes with the queue.
+                self.queue = Queue::default();
             }
             Step::Destroy => {
                 self.destroyed = true;
                 self.finish()?;
+                freed.push((addr::ACTIVITY, addr::ACTIVITY_SIZE));
+                freed.push((addr::CALLBACKS, 8 * slot::COUNT));
+                freed.push((addr::SAVE_SIZE, 8));
             }
             _ => {}
         }
-        Ok(())
+        Ok(freed)
     }
 
     /// No handle survives: no window reference or lock, no queue (A4). [`drive`] calls it
@@ -608,80 +792,117 @@ impl World {
         Ok(())
     }
 
-    /// Queues one touch: a DOWN and an UP motion event. Gives the looper callback to run
-    /// (callback, fd, events, data), or `None` when no queue is attached (the events wait).
-    fn touch(&mut self) -> Result<Option<(u64, u64, u64, u64)>, String> {
-        if !self.queue.alive {
-            return Err("a touch with no input queue".into());
-        }
-        for action in [AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_UP] {
-            let e = addr::EVENT + 0x100 * (self.events.len() as u64 + 1);
-            self.events.insert(e, action);
-            self.queue.pending.push_back(e);
-        }
-        Ok(self
-            .queue
-            .attached
-            .map(|(_, ident, cb, data)| (cb, ident as u64, ALOOPER_EVENT_INPUT, data)))
+    /// The looper callback to run now (callback, data), if the queue is attached, the
+    /// callback is registered and input is pending.
+    fn ready(&self) -> Option<(u64, u64)> {
+        let (_, _, cb, data) = self.queue.attached?;
+        (!self.queue.unregistered && !self.queue.pending.is_empty()).then_some((cb, data))
     }
 }
 
 /// A machine that runs the program: the interpreter or a simulated CPU.
 pub trait Platform {
     fn world(&mut self) -> &mut World;
+    /// Checks the program's extern declarations against the model ([`check_externs`]).
+    fn check_imports(&mut self) -> Result<(), String>;
     /// Reads the host's C memory.
     fn read_u64(&mut self, addr: u64) -> Result<u64, String>;
+    /// Writes the host's C memory.
+    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String>;
     /// The C address of export `sym`, as `dlsym` gives it.
     fn dlsym(&mut self, sym: &str) -> Result<u64, String>;
-    /// Calls the C function at `addr` with integer arguments; gives X0 (or 0 for `void`).
-    fn call(&mut self, addr: u64, args: &[u64]) -> Result<u64, String>;
+    /// The host frees this C memory (a destroyed window's buffer, the activity after
+    /// `onDestroy`): a later access by the program must fail (A4).
+    fn free(&mut self, addr: u64, len: u64);
+    /// Calls the C function at `addr` with the C signature `sig` (an `int` argument may hold
+    /// junk above bit 31); gives the result as C sees it: an `int` sign-extended from 32
+    /// bits, a pointer as is, 0 for `void`.
+    fn call(&mut self, addr: u64, args: &[u64], sig: (&[C], C)) -> Result<u64, String>;
+}
+
+/// Runs the looper: while the attached queue has input and its callback is registered,
+/// calls it as `ALooper_callbackFunc(fd, events, data)`. A nonzero result keeps it, 0
+/// unregisters it (Android removes the fd); input then waits.
+fn pump(p: &mut dyn Platform) -> Result<(), String> {
+    for _ in 0..16 {
+        let Some((cb, data)) = p.world().ready() else {
+            return Ok(());
+        };
+        let r = p.call(
+            cb,
+            &[JUNK_HI | QUEUE_FD, JUNK_HI | ALOOPER_EVENT_INPUT, data],
+            LOOPER_CALLBACK_SIG,
+        )?;
+        let keep = r as i32 != 0;
+        p.world().trace.push(Ev::Input { keep });
+        if !keep {
+            p.world().queue.unregistered = true;
+        }
+    }
+    Err("the input callback keeps returning with input pending (it never drains the queue)".into())
 }
 
 /// Plays `script` through `p`: `onCreate` by its symbol, every other callback through the
-/// table, touches through the looper callback. Ends with [`World::finish`].
+/// table, input through the looper callback. Ends with [`World::finish`].
 pub fn drive(p: &mut dyn Platform, script: &[Step]) -> Result<(), String> {
+    p.check_imports()?;
     for (k, &step) in script.iter().enumerate() {
         let r = (|| -> Result<(), String> {
-            let extra = p.world().before(step)?;
-            if step == Step::Create {
-                let f = p.dlsym("ANativeActivity_onCreate")?;
-                p.world().trace.push(Ev::Callback("onCreate"));
-                p.call(f, &[addr::ACTIVITY, 0, 0])?;
-                return p.world().after(step);
-            }
-            if step == Step::Touch {
-                if let Some((cb, fd, events, data)) = p.world().touch()? {
-                    p.world().trace.push(Ev::Input);
-                    // Android removes the callback when it returns 0; the model keeps it, so
-                    // a 0 is recorded as an error instead.
-                    if p.call(cb, &[fd, events, data])? as i32 != 1 {
-                        return Err("the input callback did not return 1".into());
+            let call = p.world().before(step)?;
+            match (step, call) {
+                (Step::Create, _) => {
+                    let f = p.dlsym("ANativeActivity_onCreate")?;
+                    p.world().trace.push(Ev::Callback("onCreate"));
+                    p.call(f, &[addr::ACTIVITY, 0, 0], ON_CREATE_SIG)?;
+                }
+                (Step::Touch, _) => {
+                    let w = p.world();
+                    for action in [AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_UP] {
+                        w.new_event(Event {
+                            ty: AINPUT_EVENT_TYPE_MOTION,
+                            action,
+                            ime: false,
+                        });
                     }
                 }
-                return Ok(());
+                (Step::ImeKey, _) => {
+                    p.world().new_event(Event {
+                        ty: AINPUT_EVENT_TYPE_KEY,
+                        action: 0,
+                        ime: true,
+                    });
+                }
+                (_, Some((s, extra))) => {
+                    let f = p.read_u64(addr::CALLBACKS + 8 * s)?;
+                    if f == 0 {
+                        p.world().trace.push(Ev::Skipped(slot::name(s)));
+                    } else {
+                        p.world().trace.push(Ev::Callback(slot::name(s)));
+                        if s == slot::ON_SAVE_INSTANCE_STATE {
+                            p.write_u64(addr::SAVE_SIZE, 0xdead_beef)?;
+                        }
+                        let mut args = vec![addr::ACTIVITY];
+                        args.extend(extra);
+                        let r = p.call(f, &args, callback_sig(s))?;
+                        if s == slot::ON_SAVE_INSTANCE_STATE {
+                            // A state is malloc'd by the app and freed by the framework;
+                            // the model has no malloc, so only "no state" is accepted.
+                            if r != 0 {
+                                return Err(format!(
+                                    "onSaveInstanceState returned {r:#x}; this model accepts only a null state"
+                                ));
+                            }
+                            let size = p.read_u64(addr::SAVE_SIZE)?;
+                            p.world().trace.push(Ev::Saved { size });
+                        }
+                    }
+                }
+                (_, None) => unreachable!("every other step calls a slot"),
             }
-            let s = match step {
-                Step::Start => slot::ON_START,
-                Step::Resume => slot::ON_RESUME,
-                Step::Pause => slot::ON_PAUSE,
-                Step::Stop => slot::ON_STOP,
-                Step::WindowCreated => slot::ON_NATIVE_WINDOW_CREATED,
-                Step::WindowDestroyed => slot::ON_NATIVE_WINDOW_DESTROYED,
-                Step::QueueCreated => slot::ON_INPUT_QUEUE_CREATED,
-                Step::QueueDestroyed => slot::ON_INPUT_QUEUE_DESTROYED,
-                Step::Destroy => slot::ON_DESTROY,
-                Step::Create | Step::Touch => unreachable!(),
-            };
-            let f = p.read_u64(addr::CALLBACKS + 8 * s)?;
-            if f == 0 {
-                p.world().trace.push(Ev::Skipped(slot::name(s)));
-            } else {
-                p.world().trace.push(Ev::Callback(slot::name(s)));
-                let mut args = vec![addr::ACTIVITY];
-                args.extend(extra);
-                p.call(f, &args)?;
+            for (a, n) in p.world().after(step)? {
+                p.free(a, n);
             }
-            p.world().after(step)
+            pump(p)
         })();
         r.map_err(|e| format!("step {k} ({step:?}): {e}"))?;
     }
@@ -692,6 +913,7 @@ pub fn drive(p: &mut dyn Platform, script: &[Step]) -> Result<(), String> {
 #[derive(Debug)]
 pub struct ForeignMem {
     regions: Vec<(u64, Vec<u8>)>,
+    freed: Vec<(u64, u64)>,
 }
 
 impl Default for ForeignMem {
@@ -701,16 +923,32 @@ impl Default for ForeignMem {
                 .into_iter()
                 .map(|(a, n)| (a, vec![0; n as usize]))
                 .collect(),
+            freed: Vec::new(),
         }
     }
 }
 
 impl ForeignMem {
+    /// Frees the region that starts at `addr`.
+    pub fn free(&mut self, addr: u64, len: u64) {
+        self.regions.retain(|r| r.0 != addr);
+        self.freed.push((addr, len));
+    }
+
     fn find(&self, addr: u64, n: usize) -> Result<(usize, usize), String> {
         for (k, (a, b)) in self.regions.iter().enumerate() {
             if addr >= *a && addr + n as u64 <= a + b.len() as u64 {
                 return Ok((k, (addr - a) as usize));
             }
+        }
+        if self
+            .freed
+            .iter()
+            .any(|&(a, l)| addr < a + l && addr + n as u64 > a)
+        {
+            return Err(format!(
+                "access of {n} byte(s) at {addr:#x}, in host C memory already freed (A4)"
+            ));
         }
         Err(format!(
             "access of {n} byte(s) at {addr:#x}, outside the host's C memory"
@@ -733,7 +971,8 @@ impl Foreign for ForeignMem {
 
 /// [`World`] as an interpreter host. Externs are the model's functions; `volatile` accesses
 /// reach [`ForeignMem`]. A fault there cannot stop the instruction (the `Host` interface has
-/// no error for it), so it is kept and reported by the next extern call and by [`drive`].
+/// no error for it), so it is kept and reported by the next extern call and when the
+/// callback returns.
 #[derive(Debug, Default)]
 pub struct NativeActivityHost {
     pub world: World,
@@ -843,6 +1082,8 @@ impl Args for InterpArgs<'_> {
 impl Host for NativeActivityHost {
     fn call(&mut self, name: &str, args: &[Val], mem: &mut Memory) -> Result<Ext, String> {
         self.take_fault()?;
+        let (_, ret_ty) = signature(name)
+            .ok_or_else(|| format!("host.native_activity has no extern `{name}`"))?;
         let ret = self
             .world
             .call(
@@ -853,20 +1094,17 @@ impl Host for NativeActivityHost {
                     foreign: &mut self.mem,
                 },
             )
-            .unwrap_or_else(|| Err(format!("host.native_activity has no extern `{name}`")))?;
-        // The C return types of the NDK functions; a program declares its externs with them.
-        Ok(Ext::Ret(match name {
-            "ALooper_forThread" => Val::Int {
+            .expect("a model function")?;
+        // The result at the C type the model declares (the program's extern was checked
+        // against it by `check_externs`).
+        Ok(Ext::Ret(match ret_ty {
+            C::Ptr => Val::Int {
                 v: ret,
                 signed: false,
                 bits: 64,
             },
-            "ANativeWindow_acquire"
-            | "ANativeWindow_release"
-            | "AInputQueue_attachLooper"
-            | "AInputQueue_detachLooper"
-            | "AInputQueue_finishEvent" => Val::Unit,
-            _ => Val::Int {
+            C::Void => Val::Unit,
+            C::I32 => Val::Int {
                 v: ret & 0xffff_ffff,
                 signed: true,
                 bits: 32,
@@ -899,10 +1137,19 @@ impl Platform for Machine<'_, NativeActivityHost> {
     fn world(&mut self) -> &mut World {
         &mut self.host.world
     }
+    fn check_imports(&mut self) -> Result<(), String> {
+        check_externs(self.module())
+    }
     fn read_u64(&mut self, addr: u64) -> Result<u64, String> {
         let mut b = [0u8; 8];
         self.host.mem.read(addr, &mut b)?;
         Ok(u64::from_le_bytes(b))
+    }
+    fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), String> {
+        self.host.mem.write(addr, &v.to_le_bytes())
+    }
+    fn free(&mut self, addr: u64, len: u64) {
+        self.host.mem.free(addr, len)
     }
     fn dlsym(&mut self, sym: &str) -> Result<u64, String> {
         let k = self
@@ -911,27 +1158,32 @@ impl Platform for Machine<'_, NativeActivityHost> {
             .iter()
             .position(|f| f.attrs.export.as_deref() == Some(sym))
             .ok_or_else(|| format!("no export `{sym}`"))?;
-        Ok(crate::interp::CODE_BASE + 16 * k as u64)
+        Ok(crate::interp::code_addr(k))
     }
-    fn call(&mut self, addr: u64, args: &[u64]) -> Result<u64, String> {
+    fn call(&mut self, addr: u64, args: &[u64], sig: (&[C], C)) -> Result<u64, String> {
         let sym = self
             .export_at(addr)
             .ok_or_else(|| format!("{addr:#x} is not the address of an export"))?;
         let f = self.module().func(&format!("@{sym}")).unwrap();
-        if f.params.len() != args.len() {
+        let (ps, r) = sig;
+        let ok = f.params.len() == ps.len()
+            && f.params.iter().zip(ps).all(|((_, t), c)| c.admits(t))
+            && r.admits(&f.ret);
+        if !ok {
             return Err(format!(
-                "`{sym}` takes {} argument(s); the host passes {} (a C signature mismatch)",
-                f.params.len(),
-                args.len()
+                "`{sym}` is {:?} -> {:?}, but the host calls it as {ps:?} -> {r:?} (a C signature mismatch)",
+                f.params.iter().map(|p| &p.1).collect::<Vec<_>>(),
+                f.ret
             ));
         }
-        // The C caller passes registers; the callee sees them at its parameter types.
+        // The C caller passes registers; the callee sees them at its parameter types (an
+        // `int` takes the low 32 bits).
         let vals = f
             .params
             .iter()
             .zip(args)
             .map(|((_, t), &v)| match t {
-                Ty::Int { signed, bits } => Ok(Val::Int {
+                Ty::Int { signed, bits } => Val::Int {
                     v: if *bits == 64 {
                         v
                     } else {
@@ -939,16 +1191,17 @@ impl Platform for Machine<'_, NativeActivityHost> {
                     },
                     signed: *signed,
                     bits: *bits,
-                }),
-                t => Err(format!("`{sym}` takes a {t:?}; the host passes integers")),
+                },
+                _ => unreachable!("C::admits allows integers and pointers only"),
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         let out = self.call_export(sym, vals).map_err(|d| d.to_json())?;
         self.host.take_fault()?;
-        match out {
-            Outcome::Returned(Val::Int { v, .. }) => Ok(v),
-            Outcome::Returned(_) => Ok(0),
-            Outcome::Halted => Err(format!("`{sym}` halted")),
+        match (out, r) {
+            (Outcome::Returned(Val::Int { v, .. }), C::I32) => Ok(v as u32 as i32 as i64 as u64),
+            (Outcome::Returned(Val::Int { v, .. }), C::Ptr) => Ok(v),
+            (Outcome::Returned(_), _) => Ok(0),
+            (Outcome::Halted, _) => Err(format!("`{sym}` halted")),
         }
     }
 }

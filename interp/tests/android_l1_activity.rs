@@ -1,9 +1,10 @@
 //! Android L1 in the NativeActivity form (litmus/android/l1-activity.onu) on the interpreter,
 //! through `host.native_activity`: the reference trace for criterion 1b, which
-//! `cg-a64/tests/android_so.rs` compares the `.so` against on a64-sim.
+//! `cg-a64/tests/android_so.rs` compares the `.so` against on a64-sim; and the RFC-0014
+//! rules of a C library.
 
 use onuri_interp::check::check;
-use onuri_interp::front::{Candidate, compile_with};
+use onuri_interp::front::{Candidate, compile_library, compile_with};
 use onuri_interp::interp::Machine;
 use onuri_interp::ir::Module;
 use onuri_interp::native_activity::{
@@ -12,13 +13,18 @@ use onuri_interp::native_activity::{
 
 const L1: &str = include_str!("../../litmus/android/l1-activity.onu");
 
+#[path = "android_l1_breaches/mod.rs"]
+mod breaches;
+use breaches::{A4_BREACHES, breach};
+
 const RED: u32 = 0xff00_00ff;
 const GREEN: u32 = 0xff00_ff00;
 const BLUE: u32 = 0xffff_0000;
 const WHITE: u32 = 0xffff_ffff;
 
 fn module(src: &str) -> Module {
-    let m = compile_with(src, Candidate::A).unwrap();
+    let m = compile_library(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert!(m.c_library);
     check(&m).unwrap();
     m
 }
@@ -45,13 +51,17 @@ fn posts(t: &[Ev]) -> Vec<(u32, u32)> {
 #[test]
 fn l1_cycles_colors_and_survives_pause_and_resume() {
     let t = run(L1, &l1_script()).unwrap();
-    // Window 1: red at first, then a frame per touch; window 2 after resume keeps the color.
+    // Window 1: red at first; the touch made before the queue existed arrives once the
+    // program attaches it (green); a redraw; two touches around an IME key; a resize. Window 2
+    // after resume keeps the color, then one more touch.
     assert_eq!(
         posts(&t),
         vec![
             (1, RED),
             (1, GREEN),
+            (1, GREEN),
             (1, BLUE),
+            (1, WHITE),
             (1, WHITE),
             (2, WHITE),
             (2, RED)
@@ -60,16 +70,25 @@ fn l1_cycles_colors_and_survives_pause_and_resume() {
     assert_eq!(t[0], Ev::Callback("onCreate"));
     assert_eq!(t[1], Ev::Log(4, "onuri".into(), "L1 created".into()));
     assert_eq!(t[2], Ev::Skipped("onStart"));
+    for skipped in ["onConfigurationChanged", "onLowMemory", "onStop"] {
+        assert!(t.contains(&Ev::Skipped(skipped)), "{skipped}");
+    }
+    assert!(t.contains(&Ev::Callback("onWindowFocusChanged")));
+    assert!(t.contains(&Ev::Saved { size: 0 }));
     // Every frame acquires the window and releases it again (A4).
     let acq = t.iter().filter(|e| matches!(e, Ev::Acquire(_))).count();
     let rel = t.iter().filter(|e| matches!(e, Ev::Release(_))).count();
-    assert_eq!((acq, rel), (6, 6));
-    // Each touch is a DOWN and an UP, both finished as handled.
+    assert_eq!((acq, rel), (8, 8));
+    // Each touch is a DOWN and an UP, both finished as handled; the IME key is not finished.
     let fin = t
         .iter()
         .filter(|e| matches!(e, Ev::Finish { handled: true, .. }))
         .count();
     assert_eq!(fin, 8);
+    assert_eq!(
+        t.iter().filter(|e| matches!(e, Ev::ImeConsumed(_))).count(),
+        1
+    );
     assert_eq!(t.last(), Some(&Ev::Callback("onDestroy")));
 }
 
@@ -105,23 +124,11 @@ fn touch_while_paused_draws_nothing() {
 }
 
 #[test]
-fn a_window_reference_kept_past_its_destroy_is_caught() {
-    // Without the destructor the reference taken for a frame is never released (A4).
-    let leaky = L1.replace("#[drop(release)] resource struct", "resource struct");
-    assert_ne!(leaky, L1);
-    let e = run(&leaky, &l1_script()).unwrap_err();
-    assert!(
-        e.contains("onNativeWindowDestroyed") && e.contains("A4"),
-        "{e}"
-    );
-}
-
-#[test]
-fn a_queue_left_attached_is_caught() {
-    let leaky = L1.replace("    AInputQueue_detachLooper(queue);\n", "");
-    assert_ne!(leaky, L1);
-    let e = run(&leaky, &l1_script()).unwrap_err();
-    assert!(e.contains("still attached") && e.contains("A4"), "{e}");
+fn a4_breaches_are_caught() {
+    for (k, (_, _, want)) in A4_BREACHES.iter().enumerate() {
+        let e = run(&breach(k), &l1_script()).unwrap_err();
+        assert!(e.contains(want) && e.contains("A4"), "{k}: {e}");
+    }
 }
 
 #[test]
@@ -138,21 +145,62 @@ fn a_missing_callback_is_skipped_and_shows_in_the_trace() {
 }
 
 #[test]
-fn export_addr_needs_an_export() {
-    let bad = L1.replace("export_addr(on_resume)", "export_addr(draw)");
-    let e = compile_with(&bad, Candidate::A).unwrap_err();
-    assert!(e.msg.contains("`draw` is not exported"), "{e:?}");
-    let bad = L1.replace("export_addr(on_resume)", "export_addr(nowhere)");
-    let e = compile_with(&bad, Candidate::A).unwrap_err();
-    assert!(e.msg.contains("not a function in scope"), "{e:?}");
+fn finishing_an_ime_event_is_caught() {
+    let bad = L1.replace(
+        "if unsafe { AInputQueue_preDispatchEvent(QUEUE, e) } != 0 { continue; }",
+        "unsafe { AInputQueue_preDispatchEvent(QUEUE, e); }",
+    );
+    assert_ne!(bad, L1);
+    let e = run(&bad, &l1_script()).unwrap_err();
+    assert!(e.contains("gave to the IME"), "{e}");
 }
 
-/// RFC-0014 safety: every source form that reaches C memory is written inside `unsafe`.
-/// Taking the address of C memory (`Volatile::at`, which lowers to `inttoptr`), the address
-/// of a local for an out-parameter (`addr_of`) and an extern call that passes a raw pointer
-/// are each rejected outside it. `export_addr` stays safe: it only yields an integer.
 #[test]
-fn c_memory_needs_unsafe() {
+fn an_extern_with_the_wrong_c_signature_is_caught() {
+    // Experiment A: `int AInputQueue_getEvent(...)` declared as returning a 64-bit value.
+    let bad = L1.replace(
+        "extern fn AInputQueue_getEvent(queue: u64, out: *u64) -> i32;",
+        "extern fn AInputQueue_getEvent(queue: u64, out: *u64) -> i64;",
+    );
+    assert_ne!(bad, L1);
+    let e = run(&bad, &l1_script()).unwrap_err();
+    assert!(
+        e.contains("AInputQueue_getEvent") && e.contains("C signature"),
+        "{e}"
+    );
+    // A callback whose C signature differs (an `int` focus flag taken as a u64).
+    let bad = L1.replace(
+        "pub fn on_focus_changed(activity: u64, has_focus: i32)",
+        "pub fn on_focus_changed(activity: u64, has_focus: u64)",
+    );
+    let e = run(&bad, &l1_script()).unwrap_err();
+    assert!(e.contains("C signature mismatch"), "{e}");
+}
+
+#[test]
+fn export_addr_needs_an_export() {
+    let bad = L1.replace("export_addr(on_resume)", "export_addr(draw)");
+    let e = compile_library(&bad, Candidate::A).unwrap_err();
+    assert!(e.msg.contains("`draw` is not exported"), "{e:?}");
+    let bad = L1.replace("export_addr(on_resume)", "export_addr(nowhere)");
+    let e = compile_library(&bad, Candidate::A).unwrap_err();
+    assert!(e.msg.contains("not a function in scope"), "{e:?}");
+    // A local named like a function is not the function.
+    let bad = L1.replace(
+        "    set_callback(table, ON_RESUME, export_addr(on_resume));",
+        "    let on_pause = 5u64;\n    set_callback(table, ON_RESUME, export_addr(on_pause));",
+    );
+    let e = compile_library(&bad, Candidate::A).unwrap_err();
+    assert!(e.msg.contains("is a local, not a function"), "{e:?}");
+}
+
+/// RFC-0014 §3.2: in a C library every source form that reaches C memory or calls C is
+/// written inside `unsafe`: taking an address (`Volatile::at`, which lowers to `inttoptr`),
+/// reading or writing through it, `addr_of` for an out-parameter, and every extern call
+/// (C trusts its arguments, `u64` handles and code addresses included). `export_addr`
+/// stays safe: it only yields an integer.
+#[test]
+fn c_library_needs_unsafe() {
     let cases = [
         (
             "    unsafe {\n        let p = Volatile<u64>::at(table + 8 * slot);\n        p.write(f);\n    }",
@@ -160,9 +208,14 @@ fn c_memory_needs_unsafe() {
             "`Volatile::at` needs `unsafe`",
         ),
         (
+            "    unsafe {\n        let p = Volatile<u64>::at(table + 8 * slot);\n        p.write(f);\n    }",
+            "    let p = unsafe { Volatile<u64>::at(table + 8 * slot) };\n    p.write(f);",
+            "`Volatile::write` needs `unsafe` in a C library",
+        ),
+        (
             "let table = unsafe { Volatile<u64>::at(activity).read() };",
-            "let table = Volatile<u64>::at(activity).read();",
-            "`Volatile::at` needs `unsafe`",
+            "let table = unsafe { Volatile<u64>::at(activity) }.read();",
+            "`Volatile::read` needs `unsafe` in a C library",
         ),
         (
             "while unsafe { AInputQueue_getEvent(QUEUE, addr_of(e)) } >= 0 {",
@@ -170,18 +223,43 @@ fn c_memory_needs_unsafe() {
             "needs `unsafe`",
         ),
         (
-            "if unsafe { ANativeWindow_lock(s.window, addr_of(b), 0u64) } != 0 { return; }",
-            "if ANativeWindow_lock(s.window, addr_of(b), 0u64) != 0 { return; }",
-            "needs `unsafe`",
+            "    unsafe { AInputQueue_detachLooper(queue); }",
+            "    AInputQueue_detachLooper(queue);",
+            "calling the C function `AInputQueue_detachLooper` needs `unsafe` in a C library",
+        ),
+        (
+            "    unsafe {\n        AInputQueue_attachLooper(queue, ALooper_forThread(), 1, export_addr(on_input), 0u64);\n    }",
+            "    AInputQueue_attachLooper(queue, 0u64, 1, 0x4141u64, 0u64);",
+            "calling the C function `AInputQueue_attachLooper` needs `unsafe`",
+        ),
+        (
+            "    unsafe { ANativeWindow_acquire(WINDOW); }",
+            "    ANativeWindow_acquire(12345u64);",
+            "calling the C function `ANativeWindow_acquire` needs `unsafe`",
         ),
     ];
     for (from, to, want) in cases {
         let bad = L1.replace(from, to);
         assert_ne!(bad, L1, "{from}");
-        let e = compile_with(&bad, Candidate::A).unwrap_err();
+        let e = compile_library(&bad, Candidate::A).unwrap_err();
         assert!(e.msg.contains(want), "{to}: {e:?}");
     }
     // `export_addr` outside `unsafe` is accepted.
     assert!(L1.contains("set_callback(table, ON_RESUME, export_addr(on_resume));"));
     module(L1);
+}
+
+/// The rules are those of a C library, not of every program with exports: compiled as an
+/// ordinary module, safe `Volatile` access and integer-only extern calls stay allowed (Web
+/// modules call their imports safely; embedded E7 is unchanged), and the module is not
+/// marked `c_library`, so `lower_so` refuses it.
+#[test]
+fn the_rules_are_scoped_to_c_libraries() {
+    let relaxed = L1.replace(
+        "    unsafe { AInputQueue_detachLooper(queue); }",
+        "    AInputQueue_detachLooper(queue);",
+    );
+    let m = compile_with(&relaxed, Candidate::A).unwrap();
+    assert!(!m.c_library);
+    assert!(compile_library(&relaxed, Candidate::A).is_err());
 }
