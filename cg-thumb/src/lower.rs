@@ -2496,11 +2496,15 @@ pub fn lower(m: &Module, o: &Options) -> R<Image> {
     lower_with(m, o, false).map(|(img, _)| img)
 }
 
-/// What the assembler of [`lower_traced`] was given and what it made: the
-/// input of the Onuri encoder (`selfhost/thumb2`) and the Rust encoder's output.
+/// What the assembler and the ELF writer of [`lower_traced`] were given and what the
+/// assembler made: the input of the Onuri pipeline (`selfhost/thumb2`) and the Rust
+/// assembler's output.
 pub struct AsmTrace {
     /// [`Asm::to_words`] just before [`Asm::finish`].
     pub words: Vec<u32>,
+    /// [`elf::to_words`] of the [`elf::write_with_labels`] call that wraps the code into
+    /// [`Image::elf`].
+    pub elf_words: Vec<u32>,
     /// The finished code; the image holds it right after the vector table.
     pub code: crate::Code,
 }
@@ -2693,19 +2697,15 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
         .map(|f| (f.name.clone(), e.fns[f.name.as_str()]))
         .chain(named.iter().map(|(n, l)| (n.to_string(), *l)))
         .collect();
-    let words = trace.then(|| e.a.to_words());
-    let code = e.a.finish().map_err(asm_err)?;
     // RFC-0008 9.1: an exported function keeps its symbol in the image.
-    let exports: Vec<(String, u32)> = m
+    let exports: Vec<(String, Label)> = m
         .fns
         .iter()
-        .filter_map(|f| {
-            let sym = f.attrs.export.as_ref()?;
-            let at = code.offset(e.fns[f.name.as_str()])?;
-            Some((sym.clone(), code_at + at))
-        })
+        .filter_map(|f| Some((f.attrs.export.clone()?, e.fns[f.name.as_str()])))
         .collect();
-    let elf = elf::write_with_symbols(elf::FLASH_BASE, &v, &code, &exports).map_err(asm_err)?;
+    let words = trace.then(|| (e.a.to_words(), elf::to_words(elf::FLASH_BASE, &v, &exports)));
+    let code = e.a.finish().map_err(asm_err)?;
+    let elf = elf::write_with_labels(elf::FLASH_BASE, &v, &code, &exports).map_err(asm_err)?;
     let symbols = fn_labels
         .into_iter()
         .filter_map(|(n, l)| code.offset(l).map(|o| (n, code_at + o)))
@@ -2721,5 +2721,12 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
         ends,
         ram_bytes: init.len() as u32,
     };
-    Ok((img, words.map(|words| AsmTrace { words, code })))
+    Ok((
+        img,
+        words.map(|(words, elf_words)| AsmTrace {
+            words,
+            elf_words,
+            code,
+        }),
+    ))
 }

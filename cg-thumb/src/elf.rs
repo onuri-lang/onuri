@@ -187,6 +187,62 @@ pub fn write_with_symbols(
     Ok(o)
 }
 
+/// Where [`flash`] places the code: right after the `16 + irq_count` vectors. Wraps on
+/// overflow; [`flash`] rejects such a table.
+pub fn code_at(base: u32, v: &Vectors) -> u32 {
+    base.wrapping_add(v.irq_count.wrapping_add(16).wrapping_mul(4))
+}
+
+/// [`write_with_symbols`] with each symbol at the code address ([`code_at`] plus the label's
+/// offset) of a label. A label that is not bound names no symbol.
+pub fn write_with_labels(
+    base: u32,
+    v: &Vectors,
+    code: &Code,
+    syms: &[(String, Label)],
+) -> Result<Vec<u8>, Error> {
+    let at = code_at(base, v);
+    let syms: Vec<(String, u32)> = syms
+        .iter()
+        .filter_map(|(name, l)| Some((name.clone(), at.wrapping_add(code.offset(*l)?))))
+        .collect();
+    write_with_symbols(base, v, code, &syms)
+}
+
+/// The arguments of [`write_with_labels`] but the code, as words, for the Onuri ELF writer
+/// (`selfhost/thumb2/elf.onu`), which must give the same file:
+///
+/// ```text
+/// base initial_sp reset default irq_count
+/// handlers  (exception label)*
+/// symbols   (label len word*)*      name bytes, 4 per word, little-endian
+/// ```
+///
+/// `handlers` and `symbols` are counts. Labels are [`Label`] numbers.
+pub fn to_words(base: u32, v: &Vectors, syms: &[(String, Label)]) -> Vec<u32> {
+    let mut w = vec![
+        base,
+        v.initial_sp,
+        v.reset.0 as u32,
+        v.default.0 as u32,
+        v.irq_count,
+        v.handlers.len() as u32,
+    ];
+    for &(e, l) in &v.handlers {
+        w.extend([e, l.0 as u32]);
+    }
+    w.push(syms.len() as u32);
+    for (name, l) in syms {
+        w.extend([l.0 as u32, name.len() as u32]);
+        w.extend(name.as_bytes().chunks(4).map(|c| {
+            c.iter()
+                .rev()
+                .fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
+        }));
+    }
+    w
+}
+
 /// The global function symbols of an ELF32 file: (name, value).
 pub fn symbols(f: &[u8]) -> Vec<(String, u32)> {
     let u16_at = |at: usize| u16::from_le_bytes([f[at], f[at + 1]]) as usize;
@@ -308,6 +364,47 @@ mod tests {
         let elf = write(0x0800_0000, &vectors(reset, fault, vec![]), &code).unwrap();
         assert_eq!(u32_at(&elf, 52 + 8), 0x0800_0000);
         assert_eq!(u32_at(&elf, 24), (0x0800_0000 + 4 * 18) | 1);
+    }
+
+    #[test]
+    fn labels_name_code_addresses() {
+        let (code, reset, fault, irq) = program();
+        let v = vectors(reset, fault, vec![(17, irq)]);
+        let mut a = Asm::new();
+        let unbound = Label(a.label().0 + 3);
+        let syms = [("go".to_string(), reset), ("gone".to_string(), unbound)];
+        let at = code_at(FLASH_BASE, &v);
+        assert_eq!(at, 4 * 18);
+        let by_addr = [("go".to_string(), at + code.offset(reset).unwrap())];
+        assert_eq!(
+            write_with_labels(FLASH_BASE, &v, &code, &syms),
+            write_with_symbols(FLASH_BASE, &v, &code, &by_addr)
+        );
+        assert_eq!(
+            write_with_labels(FLASH_BASE, &v, &code, &syms[1..]),
+            write(FLASH_BASE, &v, &code)
+        );
+        // base sp reset default irqs, 1 handler, 2 symbols with their names packed.
+        assert_eq!(
+            to_words(FLASH_BASE, &v, &syms),
+            [
+                0,
+                INITIAL_SP,
+                0,
+                1,
+                2,
+                1,
+                17,
+                2,
+                2,
+                0,
+                2,
+                0x6F67,
+                unbound.0 as u32,
+                4,
+                0x656E_6F67
+            ]
+        );
     }
 
     #[test]

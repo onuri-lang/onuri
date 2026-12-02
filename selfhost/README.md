@@ -4,7 +4,7 @@ The Rust compiler is the bootstrap. Its components move to Onuri one at a time (
 
 | Package | Mirrors | Checked by |
 |---|---|---|
-| `thumb2/` | `cg-thumb/src/inst.rs` (`try_encode`) and `cg-thumb/src/asm.rs` (`Asm::finish`) | `cg-thumb/tests/selfhost.rs` |
+| `thumb2/` | `cg-thumb/src/inst.rs` (`try_encode`), `cg-thumb/src/asm.rs` (`Asm::finish`) and `cg-thumb/src/elf.rs` (`write_with_labels`) | `cg-thumb/tests/selfhost.rs` |
 
 ## The contract for a component
 
@@ -15,14 +15,22 @@ The Rust compiler is the bootstrap. Its components move to Onuri one at a time (
    - compares the output with the Rust module's output word for word.
 
    A mismatch or a failed run fails the test. No case is skipped. Long interpreter runs may be sampled in the default `cargo test`, but a CI job runs them in full and greps a fixed pass line.
-3. **The wire format is documented on the Rust side.** The function that serializes the Rust component's input (for `thumb2`: `Asm::to_words` and `inst_to_words`) carries the format in its doc comment. The Onuri side refers to it and does not restate it.
+3. **The wire format is documented on the Rust side.** The function that serializes the Rust component's input (for `thumb2`: `Asm::to_words`, `inst_to_words` and `elf::to_words`) carries the format in its doc comment. The Onuri side refers to it and does not restate it.
 4. **Packages are ordinary Onuri programs.** They use the language as it is: v0 syntax, candidate A, the stage-1 collections without views into `Vec`. Where the language falls short, the PR records the friction as a finding and does not hack around it.
 
 ## thumb2
 
-- **Input:** the words of `Asm::to_words`, given through `input(i)`. The first word `0xFFFFFFFF` selects list mode, which encodes single instructions (`inst_to_words`) on their own.
-- **Output:** the code bytes and every label offset, or the first error with `cg_thumb::Error`'s kind and value.
-- **Not yet moved:** the ELF writer (`cg-thumb/src/elf.rs`: header, vector table, symbol table). The label offsets in the output are what the vector table needs.
+The whole `cg-thumb` back end after lowering: assembler, encoder and ELF writer (header, vector table, symbol table). Words come in through `input(i)`; the first one picks the mode.
+
+| Mode | Input | Output | Compared with |
+|---|---|---|---|
+| image | `0xFFFFFFFE`, `elf::to_words`, `Asm::to_words` | `0 <byte count> <byte>*`: the ELF file | `lower::Image::elf` (`elf::write_with_labels` of `Asm::finish`'s code) |
+| code | `Asm::to_words` | the code bytes and every label offset | `Asm::finish` |
+| list | `0xFFFFFFFF <count>`, `inst_to_words` each | each instruction's bytes | `try_encode` |
+
+Every mode gives the first error as `1 <kind> <value>`, with `cg_thumb::Error`'s variant number as the kind. `lower::lower_traced` returns the two streams of the image mode (`AsmTrace`).
+
+The test runs every oracle image, the embedded litmus images (L1 from IR and from Onuri, L2) and the `calc` package (an exported symbol) in image mode, and reports a mismatch with its byte offset in the file. Image cases built in the test cover the ELF writer's other bases, table sizes, symbol tables and errors; assembler cases and an instruction sweep cover the other two modes.
 
 ```sh
 cargo test -p cg-thumb --test selfhost                     # natively in full, interpreter sample

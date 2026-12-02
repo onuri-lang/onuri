@@ -8,15 +8,17 @@
 //
 // Registers are numbers (13 = SP, 14 = LR, 15 = PC). Signed offsets are `i32`.
 
-// Error kinds: 1 to 6 as `cg_thumb::Error`; BAD_INPUT is a word stream that
-// `cg_thumb::Asm::to_words` cannot produce (an unknown variant or flag).
+// Error kinds: 1 to 7 as `cg_thumb::Error` (BAD_VECTOR comes from the ELF writer only);
+// BAD_INPUT is a word stream that `cg_thumb::Asm::to_words` or `cg_thumb::elf::to_words`
+// cannot produce (an unknown variant or flag, a stream that ends early or too late).
 pub global BAD_REG: u32 = 1;
 pub global BAD_IMM: u32 = 2;
 pub global BAD_OFFSET: u32 = 3;
 pub global BAD_REG_LIST: u32 = 4;
 pub global UNBOUND_LABEL: u32 = 5;
 pub global LABEL_REBOUND: u32 = 6;
-pub global BAD_INPUT: u32 = 7;
+pub global BAD_VECTOR: u32 = 7;
+pub global BAD_INPUT: u32 = 8;
 
 pub struct EncError { kind: u32, value: u32 }
 
