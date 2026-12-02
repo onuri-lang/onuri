@@ -16,6 +16,7 @@ RFC-0012 decides all ten items. Review (RFC-0012 §10):
 - **Round 2.** The four core reviewers confirmed their conditions are met and lifted their vetoes.
 - **Soundness pass 1.** A fresh adversarial reviewer cast a security veto (CONSTITUTION 6.6) on four holes in the global-state rules and asked for three more fixes. All are resolved in the text and the reviewer lifted the veto (§10.4).
 - **Soundness pass 2.** A second independent pass found five blocking holes (moves out of globals, export threading, foreign-reaching calls vs RFC-0011 N9, views of text consts, task pools) and five must-fix points. The coordinator decided the fixes (fix attempt 2 of 3); all are in the text (§10.5).
+- **Soundness pass 3.** A third independent pass found three blocking holes (`resize` with a movable value, borrows lost inside view-holding values, queued Web events holding scoped handles) and eight minor points. Fixed in attempt 3 of 3 (§10.6). Pass 4 decides.
 - **No veto is open.** Web recorded no "cannot use this".
 
 Nothing here is hard to reverse: no code depends on it yet. ADR-0007 principle 6 lets agents decide it.
