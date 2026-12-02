@@ -51,7 +51,7 @@ Criteria are in `docs/adr/0004-stage-1-plan.md`. Checked against `main` at e54fc
 | 3a. RFCs (1)–(5) decided, no unresolved veto | Met | ADR-0006 accepts RFC-0004 (data types) as implemented; domain review waived by ADR-0006. ADR-0005 decides RFC-0005 (errors), 0006 (text), 0007 (collections), 0008 (modules). No veto |
 | 3a'. RFCs implemented | Partly met | On main: data types #42 (`interp/tests/data_types.rs`), errors #62 (`errors.rs`), text #64 (`text.rs`), modules #75 (`modules.rs`). Collections #71 is pending its rework: ADR-0006 drops views into growable storage for stage 1 (the borrow check over IR/typed HIR moves to stage 2) |
 | 3b. Compiler litmus: Onuri lexer = Rust lexer on every `.onu`, interpreter and x86-64 | Met | `interp/tests/litmus_lexer.rs`: `lexer_on_the_interpreter_matches_rust`, `lexer_on_x86_64_matches_rust` (203 files, plus lexical-error cases). Float literals are compared as their digit strings. #74 |
-| **4. Benchmark** | **Not met** | 10 stage-1 tasks of 150+ lines authored (`pilot/tasks/`, #69); not run. Ceiling risk: an independent model solved all 10 in Python on the first try (`pilot/README.md`). Next (ADR-0006): add hidden stage-1 tasks (harness ADR), then run |
+| **4. Benchmark** | **Not met** | 10 stage-1 tasks of 150+ lines authored (`pilot/tasks/`, #69); not run. Ceiling risk: an independent model solved all 10 in Python on the first try (`pilot/README.md`). Next (ADR-0006): add hidden stage-1 tasks, then run. ADR-0008 adds 5 hidden tasks in the private harness repo, scored with the 10 public ones |
 
 ## Stage 0 (graduated 2026-12-01)
 

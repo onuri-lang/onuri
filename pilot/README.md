@@ -119,8 +119,9 @@ Caveats for reading results of these tasks:
   demonstrated**: results must not claim that the languages separate on the strength of these
   tasks alone, and a ceiling (every language near 100%) is a likely outcome to plan for.
 
-All 10 are public. Hidden tasks live in the private harness repository, whose README requires an
-ADR for changes; adding stage-1 hidden tasks is left to that decision.
+All 10 are public. ADR-0008 adds 5 hidden stage-1 tasks, kept in the private harness repository
+like the stage-0 hidden ones, and says how they are kept hidden and scored: criterion 4 is
+evaluated on all 15 tasks together, and the public and hidden sets are also reported apart.
 
 ## Protocol (per task, per candidate A, B, C, plus Rust as reference)
 
@@ -206,3 +207,7 @@ cargo run -q --bin pilot -- grade <task> <A|B|C|rust|python|ts> <file>    # grad
 
 `grade` prints on stdout one JSON line (`compiled`, `ok`, `error`) that may be given to the
 agent as is in a retry round, and on stderr the researchers' data (`passed`, `total`, `detail`).
+
+Onuri cases run one per child process of `pilot`, with the same 30 s limit per case as the other
+languages: a program that never ends or overflows the stack fails that case, and after a timeout
+the remaining cases are not run (ADR-0008 decision 4).
