@@ -94,7 +94,8 @@ Each marker carries a side-table entry: the source line, the source text of the 
 A **path** is a root and a list of projections.
 
 - **Roots:** a local (`stack.alloc`), a global (`global.addr`), a text literal (`rodata`), a pointer parameter (the caller's place, `param^`), a field of the task state.
-- **Parameter loans.** Each pointer parameter also carries one opaque loan, its **parameter loan**, standing for whatever the caller lent. So a value loaded from, or derived from, a parameter never has an empty origin, and 5.7 sees it.
+- **Parameter loans.** Each pointer parameter also carries one opaque loan, its **parameter loan**, standing for whatever the caller lent. So a pointer derived from a parameter, or a borrowed (view or reference) field loaded through one, never has an empty origin, and 5.7 sees it.
+- **Ownership moves carry no loan.** An owning pointer (a collection's buffer, as the side table marks it) is not a borrow. When a value is moved (a `move` marker on its source, or a by-value resource parameter), the copied bytes carry only the origins stored in its borrowed fields, not the parameter loan or the loan on the owning pointer. So the generated `push` of a `Vec<Vec<u32>>`, `fn mk(v: Vec<u32>) -> S { return S { items: v }; }` and `t::start` with a `Vec` argument are not escapes.
 - **Projections:** `.f` (field `f`), `[*]` (any element), `^` (through a pointer loaded from memory).
 
 So `v.buf^[*]` is "any element of the buffer that `v`'s header points to", and `s.data` is the view field of a holder.
@@ -174,7 +175,7 @@ At each action `A` on paths `P` through access pointer `a` (or directly on a roo
 
 "`L` is in `a`'s origin" means the access goes through `L` or through a pointer derived from it. That is how `r.f = 1` is allowed while `r = &mut s` is live, and `s.f = 1` is not.
 
-**Within one call.** The arguments of one call act at the same time. Each argument's deep paths include the paths of every loan stored under it. Two arguments whose paths overlap conflict when either is unique. Derivation never excuses that: `f(r, r.as_slice())` and `f(r, r)` with `r = &mut v` are errors, as in Rust, because inside `f` the two parameters are separate roots. Two shared arguments never conflict. This is the v0 argument-overlap rule, now on paths (`f(&mut s.v, &mut s)` and `f(&mut vv[0], &mut vv)` are errors; `f(&mut s.a, &s.b)` is allowed).
+**Within one call.** The arguments of one call act at the same time. Each argument's deep paths include the paths of every loan stored under it. Two arguments whose paths overlap conflict when either is unique. Derivation never excuses that: `f(r, r.as_slice())` and `f(r, r)` with `r = &mut v` are errors, as in Rust, because inside `f` the two parameters are separate roots. Two shared arguments never conflict. **Element references as arguments.** Where stage 1 passes `&v[i]` of a copyable plain-data element to a `&P` parameter as a copy in a temporary (RFC-0007 §11 table), it stays a copy, borrowed for the call. So `h(&ps[0], &mut ps)`, accepted in stage 1, stays accepted (R4). Everywhere else (`let r = &v[i];`, a holder field, a `&mut`, a non-copyable element) `&v[i]` is a view. This is the v0 argument-overlap rule, now on paths (`f(&mut s.v, &mut s)` and `f(&mut vv[0], &mut vv)` are errors; `f(&mut s.a, &s.b)` is allowed).
 
 ### 5.6 Calls
 
@@ -184,7 +185,7 @@ At each action `A` on paths `P` through access pointer `a` (or directly on a roo
 
 **Results.** A call result that may hold a reference carries the origin of each argument its signature ties it to, together with every loan stored under that argument's paths. So `pick(&sc)`, returning `&sc.data[0..1]`, carries the loan on `v`'s buffer that `sc.data` holds. Without lifetime annotations (syntax-v0 §6), the elision rule applies: with one reference parameter, the result is tied to it. Generated collection methods state their ties exactly (`get_ref(&self, i)` ties the result to `self` only). A result tied to nothing may not hold a reference, and the callee is checked for that (5.7).
 
-**Out-slot returns.** Lowering returns a struct or enum through a hidden out pointer (`%ret.out`, `front/lower.rs`). A store through it is a return for 5.7, checked against the signature's ties. In the caller, the call updates the origin of the destination slot with the tie origin (a strong update when the destination is one exact local path, 5.3). So `let r = v.get_ref(0); v.push(9); match r { Some(x) => … }` is rejected.
+**Out-slot returns.** Lowering returns a struct or enum through a hidden out pointer (`%ret.out`, `front/lower.rs`). A store through it is a return for 5.7, checked against the signature's ties. In the caller, the call updates the origin of the destination slot with the tie origin (a strong update when the destination is one exact local path, 5.3). So `let r = v.get_ref(0); v.push(9); match r { Some(x) => … }` is rejected. Lowering may also let a callee write the result straight into `%ret.out` (`return v.get_ref(0);` passes the caller's out slot to `get_ref`). A call whose result destination is not a local path (`%ret.out`, a parameter, a global) is therefore itself an out-slot store of the result's tie origin, and 5.7 checks it at that call. So `fn first(x: &u32) -> Option<&u32> { let v = …; return v.get_ref(0); }` is `borrow_escapes`: the tie names `v`, a local.
 
 **Generated code is checked.** The methods that lowering generates for `Vec`, `Map` and the Fixed types are IR like any other and pass the same check. This is what makes re-entrant destructors safe by construction (7.2).
 
@@ -283,7 +284,7 @@ A destructor is user code that runs inside `drop`, `clear`, `truncate`, a reassi
 Three rules make this safe:
 
 1. **The destructor's effects belong to the dropping action.** `drop`, and every call whose callee runs a destructor, carry the destructor's summary. A loan on `G` that is live across `G.clear()` (or across any drop that may touch `G`) conflicts.
-2. **Generated methods hold no loan across a destructor call.** #71's fix (685feca) made `clear` and `truncate` drop like repeated `pop`: lower the length, move the element out, run the destructor, read the length again. Under this RFC that property is checked, not assumed. The generated method's IR is checked with rule 8.3.2 (a parameter may alias a global its callees write). A generated method that held a buffer pointer across the destructor call would be rejected at build time of the frontend's own tests.
+2. **Generated methods hold no loan across a destructor call.** #71's fix (685feca) made `clear` and `truncate` drop like repeated `pop`: lower the length, move the element out, run the destructor, read the length again. Under this RFC that property is checked, not assumed. The generated method's IR is checked with rule 8.3.2 (a parameter may alias a global its callees write or invalidate). A generated method that held a buffer pointer across the destructor call, kept using a `self` whose place a destructor may drop, or indexed with a length read before the destructor ran, would get a record that rejects its calls on a global, in the frontend's own tests.
 3. **Drop order follows declaration order in reverse.** A holder declared after its source is dropped first, so a holder's destructor never sees a freed source. A holder declared before its source would make the source's `drop` conflict with the holder's later `drop` (a use of the holder's loans). The error names both.
 
 ## 8. Interactions
@@ -323,16 +324,30 @@ Nothing in RFC-0011 needs a new rule here. Its implementation may land before th
 - **The handler side** is the same rule. A handler forms loans on the global only inside its own `critical`. Sharing between two handlers of different priority (nested preemption) is a question for the E8 rule itself, not for this RFC; it is recorded as open question 14.2, item 6.
 - **`Ring`** passes unchanged: every access its generated methods make, to the head, the tail and the slots, is an `atomic.*` (syntax-v0 §3, `front/colls.rs`). Atomics conflict only with unique loans (8.3.4), and no unique loan on a ring is formed outside `critical`. Embedded L2 with its 10,000-interrupt run is an explicit test in 11.2. Inside the section, interrupts are masked, so only main-context code can change the global: that is the conflict rule plus call summaries. #71's `g1` (`let r = &G[0]; ch(); output(r.id);` where `ch` pops `G`) is rejected: `ch`'s summary writes `G` while `r` is live.
 
-**8.3.2 Aliasing through parameters.** A function can reach a global by name and also through a parameter that points to it. `fn f(x: &mut Vec<u32>) { let s = x.as_slice(); bump(); use(s); }` is safe unless `bump` writes `G` and someone calls `f(&mut G)`. The check handles this in two steps, whole program:
-- In `f`, each pointer parameter's summary records two things for each global `G`:
-  - **held:** `f` holds a loan derived from the parameter across an action that may write `G`;
-  - **re-used:** `f` uses the parameter itself, or a pointer freshly derived from it, after an action that may **invalidate a place** under `G`: move an element out, drop it, or free a buffer, at a path `Q` under `G`. (A plain content write, such as a new length, is not a place invalidation.)
-- At a call `f(…)` with an argument whose path `P` is rooted at `G`:
-  - a **held** record for `G` is an error;
-  - a **re-used** record is an error when `Q` is equal to `P` or a prefix of it (the place the argument points to may be gone), and allowed when `Q` lies strictly under `P` (only content of the argument changed).
-- The error is `param_alias_global`, naming the call, the parameter, the loan or re-use inside `f` and the action on `G`.
+**8.3.2 Aliasing through parameters.** A function can reach a global by name and also through a parameter that points to it, or through a view stored in a holder it received. `fn f(x: &mut Vec<u32>) { let s = x.as_slice(); bump(); use(s); }` is safe unless `bump` writes `G` and someone calls `f(&mut G)`. The check handles this whole program, in four parts.
 
-So `G.clear()` on a global `FixedVec<Conn, N>` whose destructor pops `G` is accepted: the pops invalidate `G.data[*]`, strictly under the argument `G`, and `clear` re-reads the length (7.2). `G[0].clear()` on a `FixedVec<FixedVec<Conn, 2>, 2>` whose inner destructor pops `G` is rejected: the pop invalidates `G.data[*]`, which equals the argument's path, and `clear` keeps using its `self`.
+*Global effects in summaries.* Each function's summary (5.6) records, per global `G`, through every callee, destructor and generated method, mapped through parameters:
+- the paths under `G` it may **write** (content: a length, an element value);
+- the paths under `G` it may **invalidate**: move an element out, drop it, or free a buffer.
+
+A call or a drop-glue call performs its callee's effects. So a pop inside a destructor, reached through three calls, is an invalidation at the outermost call.
+
+*Records per parameter.* For each pointer parameter `p` of `f`, and each global `G`, the summary records:
+- **held:** `f` holds a loan derived from `p` (directly, or stored in a holder reached from `p`) across an action that may write or invalidate under `G`;
+- **re-used:** `f` uses `p` itself, or a pointer freshly derived from it, after an action that may invalidate a path `Q` under `G`;
+- **stale index:** `f` uses an integer loaded through `p` (a length, a count) as the index of an `elem.addr` with no `bounds.check`, or as an elided bound (O6), after an action that may write under `G`, without loading it again after that action.
+
+"After" follows the control-flow graph, loop back edges included.
+
+*Forwarding.* When `f` passes a pointer derived from its parameter `p`, or a holder that stores one, to a parameter `q` of a callee, `f` inherits `q`'s records for `p`, with the path projections translated. Records are computed to a fixpoint with the summaries. So a one-line wrapper `fn w(x: &mut FixedVec<Conn, 2>) { x.clear(); }` carries `clear`'s records.
+
+*The call-site test.* At a call, or a drop-glue call, take each argument's **deep paths**: its own paths and the paths of every loan stored under it (the same set 5.5 uses). For each such path `P` rooted at a global `G`:
+- a **held** or **stale index** record for `G` is an error;
+- a **re-used** record is an error when `Q` is equal to `P` or a prefix of it (the place the argument points to may be gone). It is allowed when `Q` lies strictly under `P` (only content of the argument changed).
+
+The error is `param_alias_global`, naming the call, the parameter, the loan, re-use or index inside `f`, and the action on `G`.
+
+So `G.clear()` on a global `FixedVec<Conn, N>` whose destructor pops `G` is accepted. The pops invalidate `G.data[*]`, strictly under the argument `G`, and `clear` loads the length again after each destructor (7.2). A `clear` that read the length once would have a stale-index record and be rejected. `G[0].clear()`, or `w(&mut G[0])`, on a `FixedVec<FixedVec<Conn, 2>, 2>` whose inner destructor pops `G` is rejected: the pop invalidates `G.data[*]`, which equals the argument's path. `f(&sc)`, where `sc` holds a view of `G` and `f` calls a function that pops `G` while it uses the view, is rejected through the deep path `G.data[*]`.
 
 `call_indirect` merges the records of every possible callee, as it merges their summaries.
 
@@ -427,7 +442,7 @@ Every program found in #71's review rounds and in the later probes becomes a fil
 | Round 3: the eight named programs and the 1,224-program enumeration, now over `Vec` as well as `FixedVec` and `FixedString` | 1,232+ | reject with the action, run without it |
 | Round 4: h1–h13, `g1`, `ctl` | 15 | reject |
 | Later probes (`ca`, `cb`, `d`, `dd`, `e`, `f`, `g`, `h`, `i`, `j`, `k`, `r` and the rest; 175 files) | 175 | each classified: reject (a loan conflict), reject (move check), or run (safe; output checked) |
-| This RFC's paper adversarial round (section 17) | 12 | holes 1–5 reject; ambiguities as the fixed rules say; precision cases 11 and 12 run |
+| This RFC's paper adversarial rounds (section 17, `adversarial-r1/`, `adversarial-r2/`) | 19 | holes 1–5 reject; ambiguities as the fixed rules say; precision cases 11 and 12 run |
 
 R2 is read as follows: every program that was a use after free **under the evaluation order that stage 1 ships** is rejected. The four round-1 assignment programs are not, because stage 1's O4 made them safe and stage 1 accepts them; R4 requires that they stay accepted. They stay as run tests. The ADR that decides this RFC records this reading (ADR-0007 principle 4).
 
@@ -529,6 +544,8 @@ About 21–25 sessions, inside the core lane's ADR-0010 budget. Each stage is on
 2. **The four round-1 assignment programs are safe.** `v[0] = g(&mut v)`, `v[0] += …`, `s.v[0] = g(&mut s.v)` and `s.v[0] = gs(&mut s)` were use after free only under the evaluation order before 27524a7. Under the order stage 1 ships (O4), they are safe. They stay accepted and are kept as run tests (11.1). The deciding ADR records this reading of criterion 3c.
 3. **Cross-RFC notes for RFC-0012.** Once this check is implemented, RFC-0012 rule B's entry-guard set comes from this RFC's loans, including loans held through parameters (8.3.3). Generated collection methods do run user code: drop glue, through `clear`, `truncate`, `pop` results dropped, and reassignment. RFC-0012's statement that they call no user function does not hold for those methods; 7.2 and 8.3.2 cover them here.
 
+4. **`&v[i]` as an argument keeps stage 1's copy** for copyable plain-data elements passed to a `&P` parameter (5.5). This was found by the second adversarial pass: making it a view would reject `h(&ps[0], &mut ps)`, which stage 1 accepts (R4). Decided by the RFC author under ADR-0007 principle 6, recorded in the deciding ADR.
+
 ### 14.2 Open
 
 1. **Markers in IR v1?** They are frontend-only here. Keeping them in IR v1 would let a second frontend reuse the check. Letting backends assume no aliasing from them is a separate step: it is not allowed for kernel parameters until ADR-0003's kernel-aliasing condition is decided (8.5). That is an IR decision for later.
@@ -590,6 +607,22 @@ One fresh agent tried to write programs the first draft's rules accept and that 
 | 12 | precision | `let d = sc.data; consume(sc); output(d[0]);` was rejected | borrowed fields load the stored loans' paths, not `P^` (5.2) |
 
 This round was against the design, not code. It does not count toward R3: R3's two clean adversarial reviews run against the implementation after M2 (11.9). The number of holes found in one paper round is itself a signal. Stage 2 implements against the text above, and the reviewers of each stage PR should repeat this exercise on the code.
+
+### Pass 2 (2026-12-02, on 8c8182d)
+
+A second fresh agent attacked the revised text. It built today's `oir` to see what stage 1 accepts. It found 4 blocking findings (3 holes and 1 soundness ambiguity) and 3 non-blocking ones. This was soundness fix attempt 2 (ADR-0010 decision 6 counts attempts).
+
+| # | Kind | Finding | Fix (section) |
+|---|---|---|---|
+| 1 | hole | 8.3.2 tested only the argument's own path: a holder `&sc` with a view of `G`, an `Option<&Conn>` from `get_ref`, or a holder's destructor, passed into a function that pops `G` | the call-site test uses deep paths, including stored loans, and applies to drop-glue calls (8.3.2) |
+| 2 | hole | records did not pass through a forwarding function (`fn w(x) { x.clear(); }`, `w(&mut G[0])`) | forwarding inherits callee records, to a fixpoint; "after" includes back edges (8.3.2) |
+| 3 | hole | `return v.get_ref(0);` lets the callee write `%ret.out` directly; no escape check | a call whose result destination is not local is an out-slot store, checked by 5.7 (5.6) |
+| 4 | ambiguity | summaries did not record place-invalidation paths across calls, so 8.3.2 could not see a pop inside a destructor | summaries carry per-global write and invalidate path sets (8.3.2) |
+| 5 | ambiguity (non-blocking) | a stale length in generated code (`truncate` reading the length once) passed | the **stale index** record (8.3.2, 7.2) |
+| 6 | precision | moving an owning `Vec` out of a parameter counted as an escape (generated `push` of `Vec<Vec<u32>>`, `t::start` with a `Vec`) | ownership moves carry no loan (5.1) |
+| 7 | precision | `h(&ps[0], &mut ps)`, accepted in stage 1, would be rejected if `&ps[0]` became a view | element references as arguments keep stage 1's copy (5.5, 14.1 item 4) |
+
+The reviewer also checked and found sound: the two-phase parent reservation, the suspend edge (cancelling a running task traps), enum payload layout, and the frontend's `critical` rule for global borrows, which lives in place lowering and survives M3. Its test programs are in the reviewer's scratch directory, and they go into `adversarial-r2/` in 11.1.
 
 ## 18. References
 
