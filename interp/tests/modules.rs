@@ -533,7 +533,7 @@ fn one_panic_strategy_per_image() {
 
 #[test]
 fn entry_only_in_main_onu() {
-    // ADR-0006: the entry is in the program's root file, nowhere else.
+    // ADR-0006: the entry is in a program's root file, nowhere else.
     let p = pkg(&[
         (
             "main.onu",
@@ -550,7 +550,7 @@ fn entry_only_in_main_onu() {
     ]);
     assert!(
         d.msg
-            .contains("allowed only in the program's root file `main.onu`"),
+            .contains("allowed only in a program's root file `main.onu`"),
         "{}",
         d.to_json()
     );
@@ -580,12 +580,25 @@ fn entry_only_in_main_onu() {
     let d = err(&[("lib.onu", "#[entry]\nfn main() {}")]);
     assert!(d.msg.contains("a library has no entry"), "{}", d.to_json());
     assert_eq!((field(&d, "file"), d.line), ("lib.onu", 2));
+    assert_eq!(
+        field(&d, "fix"),
+        "remove `#[entry]`: a library has no entry; a program's entry goes in its `main.onu`"
+    );
     // Nor does any other module of a library.
     let d = err(&[
         ("lib.onu", "use pkg::a::f;\npub fn g() { f(); }"),
         ("a.onu", "pub fn f() {}\n#[entry]\nfn main() {}"),
     ]);
     assert_eq!((field(&d, "file"), d.line), ("a.onu", 3), "{}", d.to_json());
+    assert!(d.msg.contains("a library has no entry"), "{}", d.to_json());
+    assert_eq!(
+        field(&d, "fix"),
+        "remove `#[entry]`: a library has no entry; a program's entry goes in its `main.onu`"
+    );
+    // An inline module of `main.onu` is still `main.onu` (inline modules are candidate C).
+    let files = [("main.onu", "mod m {\n    #[entry]\n    fn main() {}\n}")]
+        .map(|(f, s)| (f.to_string(), s.to_string()));
+    compile_package(&files, Candidate::C).unwrap_or_else(|d| panic!("{}", d.to_json()));
 }
 
 #[test]
