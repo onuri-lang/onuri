@@ -1,8 +1,8 @@
 // cases: 0 | 1 | 4 | 5
 // RFC-0006 text in an RFC-0003 a2 task: views of a text literal (a copy, its bytes, slices at
 // offsets known only at run time) used after `await`. The leaf suspends on every other poll, so
-// each `await` resumes from the task state, which keeps the offsets but no pointer. Case 5
-// slices off a character boundary and traps.
+// each `await` resumes from the task state, which keeps the offsets but no pointer (one comes
+// from a call). Case 5 slices off a character boundary and traps.
 extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 extern fn output(v: u32);
@@ -15,15 +15,19 @@ fn one(w: Waker) -> Option<u32> {
     return Some(tk);
 }
 
+fn pos(k: u32) -> u32 { return 13u32 + k % 2u32; }
+
 #[tasks(1)] async fn t(k: u32) {
     let s = "let 한글 = ok;";
     let u = s;
     let b = s.as_bytes();
     var a = k;
     let w = &s[a..a + 3u32];
+    let z = &s[pos(k)..pos(k) + 1u32];
     a = 0u32;
     let x = await one();
     output(x);
+    output(z.as_bytes()[0] as u32);
     output(u.byte_len());
     output(u.count_scalars());
     output(b[k] as u32);
