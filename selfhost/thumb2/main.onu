@@ -1,10 +1,10 @@
 // The Thumb-2 encoder and assembler of `cg-thumb`, written in Onuri: the first compiler
-// component to move to Onuri (RFC-0002 section 3.2, ADR-0010 criterion 3b).
+// component to move to Onuri (RFC-0002 section 3.2, ADR-0010 criterion 3b; see ../README.md).
 //
 // Input, one word per `input(i)`: the words of `cg_thumb::Asm::to_words`, the instruction
 // stream that `cg-thumb` lowering hands its assembler. Output: the assembled code (see
 // `asm.onu`). It must equal the Rust `Asm::finish` on every image of the `cg-thumb` oracle
-// suite, on the interpreter and as a native x86-64 executable: cg-thumb/tests/selfhost/mod.rs.
+// suite, on the interpreter and as a native x86-64 executable: cg-thumb/tests/selfhost.rs.
 //
 // List mode, for testing the encoder alone: the input `0xFFFFFFFF <count>` and then `count`
 // instructions of seven words each (`cg_thumb::inst_to_words`). Each one is encoded on its
@@ -15,38 +15,45 @@
 
 use pkg::asm;
 use pkg::encode;
-use pkg::encode::Inst;
+use pkg::encode::{Enc, EncError};
 
 extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 extern fn output(v: u32);
 
+global LIST_MODE: u32 = 0xFFFFFFFF;
+
+fn encode_at(at: u32) -> Result<Enc, EncError> {
+    let i = encode::decode(
+        input(at),
+        input(at + 1),
+        input(at + 2),
+        input(at + 3),
+        input(at + 4),
+        input(at + 5),
+        input(at + 6),
+    )?;
+    return encode::encode(i);
+}
+
 fn list_mode() {
     let count = input(1);
     for k in 0..count {
-        let at = 2 + 7 * k;
-        let i = Inst {
-            v: input(at),
-            a: input(at + 1),
-            b: input(at + 2),
-            c: input(at + 3),
-            d: input(at + 4),
-            e: input(at + 5),
-            f: input(at + 6),
-        };
-        let e = encode::encode(&i);
-        if e.n == 0 {
-            output(1);
-            output(e.err);
-            output(e.val);
-        } else {
-            output(0);
-            output(2 * e.n);
-            output(e.hw1 & 0xFF);
-            output(e.hw1 >> 8);
-            if e.n == 2 {
-                output(e.hw2 & 0xFF);
-                output(e.hw2 >> 8);
+        match encode_at(2 + 7 * k) {
+            Ok(e) => {
+                output(0);
+                output(2 * e.n);
+                output(e.hw1 & 0xFF);
+                output(e.hw1 >> 8);
+                if e.n == 2 {
+                    output(e.hw2 & 0xFF);
+                    output(e.hw2 >> 8);
+                }
+            }
+            Err(e) => {
+                output(1);
+                output(e.kind);
+                output(e.value);
             }
         }
     }
@@ -55,7 +62,7 @@ fn list_mode() {
 #[entry]
 fn main() {
     let n = input_len();
-    if n > 0 && input(0) == 0xFFFFFFFF {
+    if n > 0 && input(0) == LIST_MODE {
         list_mode();
         return;
     }

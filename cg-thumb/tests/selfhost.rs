@@ -3,8 +3,8 @@
 //! the interpreter and as a native x86-64 executable (`cg-x64`).
 //!
 //! Inputs (`Case`) come from three places:
-//! - every image of the oracle suite (`qemu.rs`, `programs()`): the stream
-//!   lowering hands its assembler, from `lower_traced`;
+//! - every image of the oracle suite (`common/oracle.rs`, `programs()`): the
+//!   stream lowering hands its assembler, from `lower_traced`;
 //! - assembler cases built here: relaxation, literal pools, data and every
 //!   error `finish` reports;
 //! - a sweep of single instructions over registers, immediates and offsets,
@@ -13,17 +13,37 @@
 //! The Onuri output (see `selfhost/thumb2/asm.onu`) is compared word for
 //! word with the Rust result. A mismatch or a failed run fails the test;
 //! nothing is skipped.
+//!
+//! A plain `cargo test` runs every case natively, and on the interpreter the
+//! assembler cases, the sweep and every 16th oracle program (all its
+//! images). The full interpreter run (every image) is the CI job's:
+//!
+//! ```text
+//! ONURI_SELFHOST_FULL=1 cargo test --release -p cg-thumb --test selfhost -- --nocapture
+//! ```
+//!
+//! which prints [`PASS_LINE`] when every case matched.
 
+mod common;
+
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use cg_thumb::lower::{AsmTrace, IRQS, Image};
+use cg_thumb::lower::{AsmTrace, IRQS, Image, lower_traced};
 use cg_thumb::{Addr, Asm, Code, Cond, DpOp, Error, Inst, MemOp, Operand, Reg, ShiftOp};
 use cg_thumb::{inst_to_words, try_encode};
+use common::oracle::{input, module, opts_for, program_of, programs};
 use onuri_interp::front::Candidate;
 use onuri_interp::front::modules::compile_dir;
 use onuri_interp::host::TaskHost;
-use onuri_interp::interp::Machine;
+use onuri_interp::interp::{Machine, Outcome, STACK_BYTES};
 use onuri_interp::ir::Module;
+
+/// Printed by the full interpreter run when every case matched; the CI job greps for it.
+const PASS_LINE: &str = "selfhost thumb2: full interpreter run matches the Rust encoder";
+
+/// The interpreter's default sample: every this-many-th oracle program.
+const SAMPLE_EVERY: usize = 16;
 
 /// One input of the Onuri encoder and the output the Rust encoder implies.
 pub struct Case {
@@ -634,7 +654,7 @@ pub fn check(results: &[(String, Vec<u32>, Vec<u32>)], how: &str) {
     );
 }
 
-/// Runs every case on the interpreter, on a few big-stack threads.
+/// Runs every case on the interpreter, on a few threads with the interpreter's stack.
 pub fn run_interpreter(m: &Module, cases: &[Case]) -> Vec<(String, Vec<u32>, Vec<u32>)> {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let chunk = cases.len().div_ceil(workers).max(1);
@@ -643,14 +663,16 @@ pub fn run_interpreter(m: &Module, cases: &[Case]) -> Vec<(String, Vec<u32>, Vec
             .chunks(chunk)
             .map(|part| {
                 std::thread::Builder::new()
-                    .stack_size(64 << 20)
+                    .stack_size(STACK_BYTES)
                     .spawn_scoped(s, move || {
                         part.iter()
                             .map(|c| {
                                 let mut vm = Machine::new(m, TaskHost::new(c.input.clone()))
                                     .unwrap_or_else(|d| panic!("{}: {}", c.name, d.to_json()));
-                                if let Err(d) = vm.run_entry() {
-                                    panic!("{}: {}", c.name, d.to_json());
+                                match vm.run_entry() {
+                                    Ok(Outcome::Returned(_)) => {}
+                                    Ok(other) => panic!("{}: ended with {other:?}", c.name),
+                                    Err(d) => panic!("{}: {}", c.name, d.to_json()),
                                 }
                                 (c.name.clone(), c.want.clone(), vm.host.output.clone())
                             })
@@ -672,17 +694,26 @@ pub fn run_x86_64(m: &Module, cases: &[Case]) -> Vec<(String, Vec<u32>, Vec<u32>
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
 
+    /// Removes the executable however the run ends, a failed assertion included.
+    struct TempExe(PathBuf);
+    impl Drop for TempExe {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let elf = cg_x64::lower::lower(m).expect("selfhost/thumb2 lowers to x86-64");
-    let path = std::env::temp_dir().join(format!("onuri-selfhost-thumb2-{}", std::process::id()));
-    std::fs::write(&path, elf).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe =
+        TempExe(std::env::temp_dir().join(format!("onuri-selfhost-thumb2-{}", std::process::id())));
+    let path = &exe.0;
+    std::fs::write(path, elf).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let chunk = cases.len().div_ceil(workers).max(1);
-    let results = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let handles: Vec<_> = cases
             .chunks(chunk)
             .map(|part| {
-                let path = &path;
                 s.spawn(move || {
                     part.iter()
                         .map(|c| {
@@ -714,7 +745,131 @@ pub fn run_x86_64(m: &Module, cases: &[Case]) -> Vec<(String, Vec<u32>, Vec<u32>
             .into_iter()
             .flat_map(|h| h.join().unwrap())
             .collect()
-    });
-    std::fs::remove_file(&path).unwrap();
-    results
+    })
+}
+
+// ---------------------------------------------------------------- the tests
+
+/// The oracle images to assemble: every image of every program, or (`sample`) every image of
+/// every [`SAMPLE_EVERY`]th program in suite order. Returns the cases and (programs, images,
+/// instructions in the images).
+fn image_cases(sample: bool) -> (Vec<Case>, [usize; 3]) {
+    let ps = programs();
+    let mut order: Vec<&str> = Vec::new();
+    for (n, _) in &ps {
+        if !order.contains(&program_of(n)) {
+            order.push(program_of(n));
+        }
+    }
+    let keep: HashSet<&str> = order
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| !sample || k % SAMPLE_EVERY == 0)
+        .map(|(_, n)| *n)
+        .collect();
+    let mut insts = 0;
+    let cases: Vec<Case> = ps
+        .iter()
+        .filter(|(n, _)| keep.contains(program_of(n)))
+        .map(|(name, src)| {
+            let m = module(src);
+            let (img, t) = lower_traced(&m, &opts_for(input(src)))
+                .unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+            insts += instructions(&t.words);
+            image_case(name, &img, t)
+        })
+        .collect();
+    let counts = [keep.len(), cases.len(), insts];
+    (cases, counts)
+}
+
+/// The assembler cases and the sweep. A native run takes its input on the command line: keep
+/// each sweep part small.
+fn other_cases() -> Vec<Case> {
+    let mut v = asm_cases();
+    v.extend(sweep_cases(1000));
+    v
+}
+
+fn report(how: &str, counts: [usize; 3], results: &[(String, Vec<u32>, Vec<u32>)]) {
+    check(results, how);
+    let [progs, images, insts] = counts;
+    eprintln!(
+        "selfhost thumb2 ({how}): {images} images of {progs} oracle programs ({insts} \
+         instructions), {} assembler cases and {} swept instructions match the Rust encoder",
+        asm_cases().len(),
+        sweep().len()
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn encoder_on_x86_64_matches_rust() {
+    let (mut cases, counts) = image_cases(false);
+    cases.extend(other_cases());
+    let results = run_x86_64(&encoder(), &cases);
+    report("x86-64", counts, &results);
+}
+
+/// Every 16th program by default; every image with `ONURI_SELFHOST_FULL=1` (the CI job).
+#[test]
+fn encoder_on_the_interpreter_matches_rust() {
+    let full = std::env::var("ONURI_SELFHOST_FULL").is_ok_and(|v| v == "1");
+    let (mut cases, counts) = image_cases(!full);
+    cases.extend(other_cases());
+    let results = run_interpreter(&encoder(), &cases);
+    let how = if full {
+        "interpreter, full"
+    } else {
+        "interpreter, sample"
+    };
+    report(how, counts, &results);
+    if full {
+        let all = programs().len();
+        assert_eq!(counts[1], all, "the full run assembles every image");
+        eprintln!("{PASS_LINE} ({all} images)");
+    }
+}
+
+/// The cases beyond the oracle images reach every error the Rust encoder and assembler report
+/// (the images themselves all assemble), and the sweep has both widths of every form that has
+/// two.
+#[test]
+fn cases_cover_every_error() {
+    let mut kinds = HashSet::new();
+    for c in asm_cases() {
+        if c.want[0] == 1 {
+            kinds.insert(c.want[1]);
+        }
+    }
+    let (mut ok, mut sizes) = (0, HashSet::new());
+    for i in sweep() {
+        match try_encode(&i) {
+            Ok(b) => {
+                ok += 1;
+                sizes.insert((inst_to_words(&i)[0], b.len()));
+            }
+            Err(e) => {
+                kinds.insert(error_words(e)[0]);
+            }
+        }
+    }
+    assert_eq!(kinds, (1..=6).collect(), "error kinds reached");
+    assert!(ok > 10_000, "{ok} valid swept instructions");
+    // Dp, Mov, Mvn, Shift, Mul, Cmp, B, Mem, LdrLit, Push and Pop have 16- and 32-bit forms.
+    for v in [0, 1, 2, 5, 6, 11, 12, 16, 17, 18, 19] {
+        assert!(
+            sizes.contains(&(v, 2)) && sizes.contains(&(v, 4)),
+            "variant {v}"
+        );
+    }
+}
+
+/// The interpreter's default sample is every 16th program, all its images.
+#[test]
+fn interpreter_sample_is_every_16th_program() {
+    let (_, [progs, images, _]) = image_cases(true);
+    let (_, [all, ..]) = image_cases(false);
+    assert_eq!(progs, all.div_ceil(SAMPLE_EVERY));
+    assert!(images >= progs);
 }

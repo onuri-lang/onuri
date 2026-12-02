@@ -1,44 +1,50 @@
 // The label assembler with literal pools: `cg-thumb/src/asm.rs` (`Asm::finish`) in Onuri.
 //
-// Input: the words of `cg_thumb::Asm::to_words` (see there for the format). Output, through
-// `output(v)`, one word per call:
+// Input: the words of `cg_thumb::Asm::to_words` (the format is documented there). Output,
+// through `output(v)`, one word per call:
 //
 //     0 <byte count> <byte>* <label count> <label offset>*     (an unbound label: 0xFFFFFFFF)
-//     1 <error kind> <error value>                              (kinds as `encode::fail`)
+//     1 <error kind> <error value>                              (kinds as in `encode.onu`)
 //
 // Branches to labels start in their 16-bit form and grow to 32 bits only when the target is
 // out of range; literal loads likewise. Forms only ever grow, so the relaxation terminates.
 // The first error is the one `Asm::finish` reports.
 
 use pkg::encode;
-use pkg::encode::{Enc, Inst};
+use pkg::encode::{Enc, EncError, Inst};
 
 extern fn output(v: u32);
 
-// Item kinds of the input stream.
-global INST: u32 = 0;
-global B: u32 = 1;
-global BL: u32 = 2;
-global LIT: u32 = 3;
-global BIND: u32 = 4;
-global POOL: u32 = 5;
-global DATA: u32 = 6;
-
 global UNBOUND: u32 = 0xFFFFFFFF;
 
-// The parsed stream. Items are parallel vectors: kind, the index of the item's first field in
-// `w`, and (instructions) the encoding found up front.
+// A branch or literal load: its encoding depends on where things land.
+enum Fixup {
+    // `B<cond> label`
+    B(u32, u32),
+    // `BL label`
+    Bl(u32),
+    // `LDR rt, =pools[pool][entry]`
+    Lit(u32, u32, u32),
+}
+
+// One item of the stream (`cg_thumb::asm::Item`).
+enum Item {
+    // An instruction, encoded once up front (its size never changes).
+    Inst(Enc),
+    Fixup(Fixup),
+    Bind(u32),
+    Pool(u32),
+    // Raw bytes: their count and the index in the input of their first word.
+    Data(u32, u32),
+}
+
+// The parsed stream. Pool `p` holds `w[pool_at[p] .. pool_at[p] + pool_len[p]]`.
 struct Prog {
     w: Vec<u32>,
     labels: u32,
-    // Pool `p` holds `pool_vals[pool_at[p] .. pool_at[p] + pool_len[p]]`.
     pool_at: Vec<u32>,
     pool_len: Vec<u32>,
-    kind: Vec<u32>,
-    at: Vec<u32>,
-    enc: Vec<Enc>,
-    // The first label bound twice, or UNBOUND.
-    rebound: u32,
+    items: Vec<Item>,
 }
 
 // Addresses of one layout pass.
@@ -49,27 +55,17 @@ struct Layout {
     end: u32,
 }
 
-fn none() -> Enc {
-    return Enc { n: 0, hw1: 0, hw2: 0, err: 0, val: 0 };
+fn error(kind: u32, value: u32) -> EncError {
+    return EncError { kind: kind, value: value };
 }
 
-fn inst_at(w: &Vec<u32>, k: u32) -> Inst {
-    return Inst { v: w[k], a: w[k + 1], b: w[k + 2], c: w[k + 3], d: w[k + 4], e: w[k + 5], f: w[k + 6] };
-}
-
-fn parse(words: Vec<u32>) -> Prog {
-    var p = Prog {
-        w: words,
-        labels: 0,
-        pool_at: Vec::new(),
-        pool_len: Vec::new(),
-        kind: Vec::new(),
-        at: Vec::new(),
-        enc: Vec::new(),
-        rebound: UNBOUND,
-    };
+// Parses the stream and encodes its instructions. The errors come in `finish`'s order: a
+// label bound twice (recorded by `Asm::bind`), then the first instruction that has no
+// encoding.
+fn parse(words: Vec<u32>) -> Result<Prog, EncError> {
+    var p = Prog { w: words, labels: 0, pool_at: Vec::new(), pool_len: Vec::new(), items: Vec::new() };
     p.labels = p.w[0];
-    var bound: Vec<bool> = Vec::new();
+    var bound: Vec<bool> = Vec::with_capacity(p.labels);
     for _ in 0..p.labels {
         bound.push(false);
     }
@@ -79,46 +75,74 @@ fn parse(words: Vec<u32>) -> Prog {
         let n = p.w[k];
         p.pool_at.push(k + 1);
         p.pool_len.push(n);
-        k = k + 1 + n;
+        k += 1 + n;
     }
-    let items = p.w[k];
-    k = k + 1;
-    for _ in 0..items {
+    let count = p.w[k];
+    k += 1;
+    var rebound = UNBOUND;
+    // The first instruction without an encoding: its error, once `failed` is set.
+    var failed = false;
+    var first_error = error(0, 0);
+    for _ in 0..count {
         let kind = p.w[k];
-        p.kind.push(kind);
-        p.at.push(k + 1);
-        if kind == INST {
-            let i = inst_at(&p.w, k + 1);
-            p.enc.push(encode::encode(&i));
-            k = k + 8;
-        } else {
-            p.enc.push(none());
-            if kind == B { k = k + 3; }
-            if kind == BL { k = k + 2; }
-            if kind == LIT { k = k + 4; }
-            if kind == BIND {
-                let l = p.w[k + 1];
-                if bound[l] && p.rebound == UNBOUND {
-                    p.rebound = l;
+        if kind == 0 {
+            let i = encode::decode(p.w[k + 1], p.w[k + 2], p.w[k + 3], p.w[k + 4], p.w[k + 5], p.w[k + 6], p.w[k + 7])?;
+            match encode::encode(i) {
+                Ok(e) => { p.items.push(Item::Inst(e)); }
+                Err(e) => {
+                    if !failed {
+                        failed = true;
+                        first_error = e;
+                    }
+                    p.items.push(Item::Inst(Enc { n: 0, hw1: 0, hw2: 0 }));
                 }
-                bound[l] = true;
-                k = k + 2;
             }
-            if kind == POOL { k = k + 2; }
-            if kind == DATA { k = k + 2 + (p.w[k + 1] + 3) / 4; }
+            k += 8;
+        } else if kind == 1 {
+            p.items.push(Item::Fixup(Fixup::B(p.w[k + 1], p.w[k + 2])));
+            k += 3;
+        } else if kind == 2 {
+            p.items.push(Item::Fixup(Fixup::Bl(p.w[k + 1])));
+            k += 2;
+        } else if kind == 3 {
+            p.items.push(Item::Fixup(Fixup::Lit(p.w[k + 1], p.w[k + 2], p.w[k + 3])));
+            k += 4;
+        } else if kind == 4 {
+            let l = p.w[k + 1];
+            if bound[l] && rebound == UNBOUND {
+                rebound = l;
+            }
+            bound[l] = true;
+            p.items.push(Item::Bind(l));
+            k += 2;
+        } else if kind == 5 {
+            p.items.push(Item::Pool(p.w[k + 1]));
+            k += 2;
+        } else if kind == 6 {
+            let n = p.w[k + 1];
+            p.items.push(Item::Data(n, k + 2));
+            k += 2 + (n + 3) / 4;
+        } else {
+            return Err(error(encode::BAD_INPUT, kind));
         }
     }
+    if k != p.w.len() {
+        return Err(error(encode::BAD_INPUT, k));
+    }
+    if rebound != UNBOUND {
+        return Err(error(encode::LABEL_REBOUND, rebound));
+    }
+    if failed {
+        return Err(first_error);
+    }
     // `finish` places the pending pool after the last item.
-    p.kind.push(POOL);
-    p.at.push(k);
-    p.enc.push(none());
-    p.w.push(pools - 1);
-    return p;
+    p.items.push(Item::Pool(pools - 1));
+    return Ok(p);
 }
 
 fn new_layout(p: &Prog) -> Layout {
     var lay = Layout { addr: Vec::new(), label: Vec::new(), pool: Vec::new(), end: 0 };
-    for _ in 0..p.kind.len() {
+    for _ in 0..p.items.len() {
         lay.addr.push(0);
     }
     for _ in 0..p.labels {
@@ -136,185 +160,202 @@ fn layout(p: &Prog, wide: &Vec<bool>, lay: &mut Layout) {
         lay.label[l] = UNBOUND;
     }
     var a = 0u32;
-    for k in 0..p.kind.len() {
+    for k in 0..p.items.len() {
         lay.addr[k] = a;
-        let kind = p.kind[k];
-        let f = p.at[k];
-        if kind == INST {
-            a = a + 2 * p.enc[k].n;
-        }
-        if kind == B || kind == LIT {
-            var n = 2u32;
-            if wide[k] { n = 4; }
-            a = a + n;
-        }
-        if kind == BL {
-            a = a + 4;
-        }
-        if kind == DATA {
-            a = a + p.w[f];
-        }
-        if kind == BIND {
-            lay.label[p.w[f]] = a;
-        }
-        if kind == POOL {
-            let n = p.pool_len[p.w[f]];
-            if n > 0 {
-                let pad = a % 4;
-                lay.pool[p.w[f]] = a + pad;
-                a = a + pad + 4 * n;
+        let item = p.items[k];
+        match item {
+            Item::Inst(e) => { a += 2 * e.n; }
+            Item::Fixup(f) => {
+                match f {
+                    Fixup::Bl(_) => { a += 4; }
+                    _ => {
+                        if wide[k] {
+                            a += 4;
+                        } else {
+                            a += 2;
+                        }
+                    }
+                }
             }
+            Item::Bind(l) => { lay.label[l] = a; }
+            Item::Pool(pool) => {
+                let n = p.pool_len[pool];
+                if n > 0 {
+                    let pad = a % 4;
+                    lay.pool[pool] = a + pad;
+                    a += pad + 4 * n;
+                }
+            }
+            Item::Data(n, _) => { a += n; }
         }
     }
     lay.end = a;
 }
 
-// A branch or literal load at its laid-out address, with the given width. An unbound label
-// is the error UNBOUND_LABEL; every other item encodes to nothing.
-fn encode_item(p: &Prog, lay: &Layout, k: u32, wide: bool) -> Enc {
-    let kind = p.kind[k];
-    let f = p.at[k];
-    let pc = lay.addr[k] + 4;
-    if kind == B || kind == BL {
-        var l = p.w[f];
-        if kind == B { l = p.w[f + 1]; }
-        let t = lay.label[l];
-        if t == UNBOUND {
-            return encode::fail(encode::UNBOUND_LABEL, l);
-        }
-        let off = (t -% pc) as i32;
-        if kind == B {
-            return encode::branch(p.w[f], off, wide);
-        }
-        return encode::bl(off);
+// The address of label `l`, or the UNBOUND_LABEL error.
+fn target(lay: &Layout, l: u32) -> Result<u32, EncError> {
+    let t = lay.label[l];
+    if t == UNBOUND {
+        return Err(error(encode::UNBOUND_LABEL, l));
     }
-    if kind == LIT {
-        let pool = p.w[f + 1];
-        let entry = p.w[f + 2];
-        let off = ((lay.pool[pool] + 4 * entry) -% (pc & 0xFFFFFFFC)) as i32;
-        return encode::ldr_lit(p.w[f], off, wide);
-    }
-    return Enc { n: 1, hw1: 0, hw2: 0, err: 0, val: 0 };
+    return Ok(t);
 }
 
-fn is_label_item(kind: u32) -> bool {
-    return kind == B || kind == BL || kind == LIT;
+// A fixup at its laid-out address `at`, with the given width.
+fn encode_fixup(lay: &Layout, f: Fixup, at: u32, is_wide: bool) -> Result<Enc, EncError> {
+    let pc = at + 4;
+    match f {
+        Fixup::B(cond, l) => {
+            let t = target(lay, l)?;
+            return encode::branch(cond, (t -% pc) as i32, is_wide);
+        }
+        Fixup::Bl(l) => {
+            let t = target(lay, l)?;
+            return encode::bl((t -% pc) as i32);
+        }
+        Fixup::Lit(rt, pool, entry) => {
+            let lit = lay.pool[pool] + 4 * entry;
+            return encode::ldr_lit(rt, (lit -% (pc & 0xFFFFFFFC)) as i32, is_wide);
+        }
+    }
 }
 
-fn put_error(e: &Enc) {
+fn put_error(e: &EncError) {
     output(1);
-    output(e.err);
-    output(e.val);
+    output(e.kind);
+    output(e.value);
 }
 
-fn put_half(x: u32) {
+fn put_halfword(x: u32) {
     output(x & 0xFF);
     output(x >> 8);
 }
 
 fn put_enc(e: &Enc) {
-    put_half(e.hw1);
+    put_halfword(e.hw1);
     if e.n == 2 {
-        put_half(e.hw2);
+        put_halfword(e.hw2);
     }
 }
 
-// Assembles the stream and writes the code (or the first error).
-pub fn finish(words: Vec<u32>) {
-    let p = parse(words);
-    if p.rebound != UNBOUND {
-        let e = encode::fail(encode::LABEL_REBOUND, p.rebound);
-        put_error(&e);
-        return;
-    }
-    let items = p.kind.len();
-    for k in 0..items {
-        if p.kind[k] == INST && p.enc[k].n == 0 {
-            put_error(&p.enc[k]);
-            return;
+// Widens every short fixup whose target is out of range and lays out again, until nothing
+// changes. Leaves the final layout in `lay` and gives the number of passes; an unbound label
+// is an error.
+fn relax(p: &Prog, wide: &mut Vec<bool>, lay: &mut Layout) -> Result<u32, EncError> {
+    var passes = 0u32;
+    loop {
+        passes += 1;
+        layout(p, wide, lay);
+        var changed = false;
+        for k in 0..p.items.len() {
+            let item = p.items[k];
+            match item {
+                Item::Fixup(f) => {
+                    if !wide[k] {
+                        match encode_fixup(lay, f, lay.addr[k], false) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                if e.kind == encode::UNBOUND_LABEL {
+                                    return Err(e);
+                                }
+                                wide[k] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return Ok(passes);
         }
     }
+}
 
-    // Relaxation: widen any short form whose target is out of range and lay out again.
-    var wide: Vec<bool> = Vec::new();
+// The final encoding of every fixup, in item order; the first error wins.
+fn fixups(p: &Prog, wide: &Vec<bool>, lay: &Layout) -> Result<Vec<Enc>, EncError> {
+    var out: Vec<Enc> = Vec::new();
+    for k in 0..p.items.len() {
+        let item = p.items[k];
+        match item {
+            Item::Fixup(f) => {
+                let e = encode_fixup(lay, f, lay.addr[k], wide[k])?;
+                out.push(e);
+            }
+            _ => {}
+        }
+    }
+    return Ok(out);
+}
+
+// Lays out, resolves and encodes the stream; writes the code and the label offsets and gives
+// the code size.
+fn assemble(words: Vec<u32>) -> Result<u32, EncError> {
+    let p = parse(words)?;
+    let items = p.items.len();
+    var wide: Vec<bool> = Vec::with_capacity(items);
     for _ in 0..items {
         wide.push(false);
     }
     var lay = new_layout(&p);
-    loop {
-        layout(&p, &wide, &mut lay);
-        var changed = false;
-        for k in 0..items {
-            if !wide[k] && is_label_item(p.kind[k]) {
-                let e = encode_item(&p, &lay, k, false);
-                if e.n == 0 {
-                    if e.err == encode::UNBOUND_LABEL {
-                        put_error(&e);
-                        return;
-                    }
-                    wide[k] = true;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let _ = relax(&p, &mut wide, &mut lay)?;
+    let fixed = fixups(&p, &wide, &lay)?;
+    let pad = encode::encode(Inst::Nop)?;
 
-    // Every item at its final address; the first encoding error wins.
-    for k in 0..items {
-        let kind = p.kind[k];
-        if is_label_item(kind) {
-            let e = encode_item(&p, &lay, k, wide[k]);
-            if e.n == 0 {
-                put_error(&e);
-                return;
-            }
-        }
-    }
     output(0);
     output(lay.end);
     var written = 0u32;
+    var next_fixup = 0u32;
     for k in 0..items {
-        let kind = p.kind[k];
-        let f = p.at[k];
-        if kind == INST {
-            put_enc(&p.enc[k]);
-            written = written + 2 * p.enc[k].n;
-        }
-        if is_label_item(kind) {
-            let e = encode_item(&p, &lay, k, wide[k]);
-            put_enc(&e);
-            written = written + 2 * e.n;
-        }
-        if kind == DATA {
-            let n = p.w[f];
-            for j in 0..n {
-                output((p.w[f + 1 + j / 4] >> (8 * (j % 4))) & 0xFF);
+        let item = p.items[k];
+        match item {
+            Item::Inst(e) => {
+                put_enc(&e);
+                written += 2 * e.n;
             }
-            written = written + n;
-        }
-        if kind == POOL {
-            let pool = p.w[f];
-            let n = p.pool_len[pool];
-            if n > 0 {
-                if written % 4 != 0 {
-                    put_half(0xBF00);
-                    written = written + 2;
+            Item::Fixup(_) => {
+                let e = fixed[next_fixup];
+                next_fixup += 1;
+                put_enc(&e);
+                written += 2 * e.n;
+            }
+            Item::Bind(_) => {}
+            Item::Pool(pool) => {
+                let n = p.pool_len[pool];
+                if n > 0 {
+                    if written % 4 != 0 {
+                        put_enc(&pad);
+                        written += 2 * pad.n;
+                    }
+                    let at = p.pool_at[pool];
+                    for j in 0..n {
+                        let v = p.w[at + j];
+                        put_halfword(v & 0xFFFF);
+                        put_halfword(v >> 16);
+                    }
+                    written += 4 * n;
                 }
-                let at = p.pool_at[pool];
+            }
+            Item::Data(n, at) => {
                 for j in 0..n {
-                    let v = p.w[at + j];
-                    put_half(v & 0xFFFF);
-                    put_half(v >> 16);
+                    output((p.w[at + j / 4] >> (8 * (j % 4))) & 0xFF);
                 }
-                written = written + 4 * n;
+                written += n;
             }
         }
     }
     output(p.labels);
     for l in 0..p.labels {
         output(lay.label[l]);
+    }
+    return Ok(written);
+}
+
+// Assembles the stream and writes the code, or the first error.
+pub fn finish(words: Vec<u32>) {
+    match assemble(words) {
+        Ok(_) => {}
+        Err(e) => { put_error(&e); }
     }
 }
