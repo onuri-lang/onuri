@@ -869,6 +869,38 @@ fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1; } 
         "src_text_trap",
         r#"#[entry] fn main() -> u32 { let s = "한글"; let t = &s[0..4]; return t.byte_len(); }"#,
     );
+    // RFC-0006 text in an RFC-0003 a2 task: views of a literal in flash (a copy, its bytes, a
+    // slice at an offset kept in the task state) used after `await`s that really suspend.
+    onu(
+        "src_async_text_literal",
+        r#"global var tk: u32 = 0u32;
+global var out: u32 = 0u32;
+fn one(w: Waker) -> Option<u32> { tk = tk + 1u32; if tk % 2u32 == 1u32 { return None; } return Some(tk); }
+#[tasks(1)] async fn t(k: u32) {
+    let s = "fn 한글 ok";
+    let u = s;
+    let b = s.as_bytes();
+    var a = k;
+    let w = &s[a..a + 6u32];
+    a = 0u32;
+    let x = await one();
+    if w == "한글" { out = 100000u32; }
+    out = out + u.byte_len() * 1000u32 + (b[1] as u32) + x;
+    var i = 0u32;
+    while i < 2u32 {
+        let v = &w[i * 3u32..i * 3u32 + 3u32];
+        let y = await one();
+        out = out + v.count_scalars() * 10u32 + y;
+        i = i + 1u32;
+    }
+}
+#[entry] fn main() -> u32 {
+    t::start(0, 3u32);
+    var done = false;
+    while !done { done = t::poll(0, Waker { slot: 0, gen: 1 }); }
+    return out;
+}"#,
+    );
     onu(
         "src_short_circuit",
         "#[entry] fn main() -> u32 {

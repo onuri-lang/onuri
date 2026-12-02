@@ -787,9 +787,10 @@ fn scalars(b: &[u8]) -> Result<u32, Utf8Error> { return Ok(text::from_utf8(b)?.c
     );
 }
 
-/// RFC-0006 text inside an RFC-0003 a2 `async fn`: a view is a pointer, and a task keeps only
-/// plain values and owned resources across `await`, so a view (even of a static literal, which
-/// borrows nothing) cannot be used after an `await`. Before or after one it works.
+/// RFC-0006 text inside an RFC-0003 a2 `async fn`: a task keeps plain values, owned resources
+/// and views of text literals across `await`. A literal is read-only static data, so a view of
+/// it (a copy, `as_bytes`, a slice of it) stays valid while the task is suspended; any other view
+/// borrows something and cannot be used after an `await`.
 #[test]
 fn text_in_async_fn() {
     let src = r#"
@@ -818,41 +819,153 @@ fn later(w: Waker) -> Option<u32> {
 "#;
     // 9 + 3 + 4 + 100 + 5 scalars, done on the third poll.
     assert_eq!(ret(src), 1213);
-    // A leaf that really suspends: `None` on every other poll, so each `await` resumes.
-    let prog = |body: &str| {
-        format!(
-            "global var out: u32 = 0u32;
+    let e = rejected("#[tasks(1)] async fn t(s: &str) { }");
+    assert!(e.contains("cannot hold a borrow"), "{e}");
+}
+
+/// A task whose leaf really suspends (`None` on every other poll, so each `await` resumes from
+/// the task state) and returns `out`; the task gets `k`.
+fn suspending(k: u32, body: &str) -> String {
+    format!(
+        "global var out: u32 = 0u32;
 global var tk: u32 = 0u32;
 fn one(w: Waker) -> Option<u32> {{ tk = tk + 1u32; if tk % 2u32 == 1u32 {{ return None; }} return Some(1u32); }}
 fn kw() -> &str {{ return \"fn\"; }}
+fn pick(k: u32, t: &str) -> &str {{ if k == 0u32 {{ return \"lit\"; }} return t; }}
 #[tasks(1)] async fn t(k: u32) {{ {body} }}
-#[entry] fn main() -> u32 {{ t::start(0, 1u32); var d = false; while !d {{ d = t::poll(0, Waker {{ slot: 0, gen: 1 }}); }} return out; }}"
-        )
-    };
-    for body in [
-        // A literal view, a function returning one, and a copy of one, used after `await`.
-        "let s = \"hi\"; let x = await one(); if s == \"hi\" { out = x; }",
-        "let s = kw(); let x = await one(); out = s.byte_len() + x;",
-        "let s = \"hi\"; let u = s; let x = await one(); out = u.byte_len() + x;",
-        // Views derived from a literal, a copy of one, and a use after an `await` in a loop.
-        "let s = \"hi\"; let b = s.as_bytes(); let x = await one(); out = b.len() + x;",
-        "let s = \"hi\"; let b = s.as_bytes(); let c = b; let x = await one(); out = c.len() + x;",
-        "let s = \"hi\"; let b = s.as_bytes(); var i = 0u32; while i < 2u32 { let x = await one(); out = out + b.len() + x; i = i + 1u32; }",
-        // A view validated from a task local.
-        "var b = [104u8; 4]; let r = text::from_utf8(&b); let x = await one(); match r { Ok(v) => { out = v.byte_len(); } Err(e) => { } }",
-        // Unreachable straight through (after `return` or `break`), but its resume block is
-        // reachable from the task's entry switch.
-        "let s = \"ab\"; out = 7u32; return; let x = await one(); out = s.byte_len() + x;",
-        "let s = \"ab\"; while true { out = 3u32; break; let x = await one(); out = s.byte_len() + x; }",
+#[entry] fn main() -> u32 {{ t::start(0, {k}u32); var d = false; while !d {{ d = t::poll(0, Waker {{ slot: 0, gen: 1 }}); }} return out; }}"
+    )
+}
+
+/// Views of text literals live across `await`: the literal, copies of it, its bytes, slices of
+/// it at offsets known only at run time (kept in the task state), in loops and after several
+/// suspensions. Each result is the one the same body gives without suspending.
+#[test]
+fn literal_views_live_across_await() {
+    for (k, body, want) in [
+        // A literal view, a copy of it, its bytes and a copy of those.
+        (
+            0,
+            "let s = \"hi\"; let x = await one(); if s == \"hi\" { out = x; }",
+            1,
+        ),
+        (
+            0,
+            "let s = \"hi\"; let u = s; let x = await one(); out = u.byte_len() + x;",
+            3,
+        ),
+        (
+            0,
+            "let s = \"hi\"; let b = s.as_bytes(); let x = await one(); out = b.len() + (b[1] as u32) + x;",
+            108,
+        ),
+        (
+            0,
+            "let s = \"hi\"; let b = s.as_bytes(); let c = b; let x = await one(); out = c.len() + x;",
+            3,
+        ),
+        // Used in a loop that suspends on every iteration.
+        (
+            0,
+            "let s = \"hi\"; let b = s.as_bytes(); var i = 0u32; while i < 2u32 { let x = await one(); out = out + b.len() + x; i = i + 1u32; }",
+            6,
+        ),
+        // Non-ASCII text, two suspensions in a row.
+        (
+            0,
+            "let s = \"한글 ok\"; let x = await one(); let y = await one(); out = s.count_scalars() * 100u32 + s.byte_len() + x + y;",
+            511,
+        ),
+        // A slice at a run-time offset; changing the offset afterwards does not move it.
+        (
+            1,
+            "let s = \"hello\"; var a = k; let u = &s[a..4u32]; a = 0u32; let x = await one(); if u == \"ell\" { out = u.byte_len() * 10u32 + x; }",
+            31,
+        ),
+        (
+            2,
+            "let s = \"hello\"; var a = k; let u = &s[a..4u32]; a = 0u32; let x = await one(); if u == \"ll\" { out = u.byte_len() * 10u32 + x; }",
+            21,
+        ),
+        // A slice of a slice, then its bytes.
+        (
+            1,
+            "let s = \"abcdef\"; let u = &s[k..5u32]; let v = &u[1u32..3u32]; let b = v.as_bytes(); let x = await one(); out = (b[0] as u32) * 1000u32 + (b[1] as u32) + x;",
+            99101,
+        ),
+        // A new slice on every iteration, each used after its own `await`.
+        (
+            0,
+            "let s = \"abc\"; var i = 0u32; while i < 3u32 { let u = &s[i..i + 1u32]; let x = await one(); out = out * 10u32 + (u.as_bytes()[0] as u32) - 96u32 + x - 1u32; i = i + 1u32; }",
+            123,
+        ),
+        // The view is bound before an `if` whose block suspends.
+        (
+            3,
+            "let s = \"xyz\"; if k == 3u32 { let x = await one(); out = s.byte_len() + x; }",
+            4,
+        ),
+        // Unreachable straight through (after `return` or `break`): never runs.
+        (
+            0,
+            "let s = \"ab\"; out = 7u32; return; let x = await one(); out = s.byte_len() + x;",
+            7,
+        ),
+        (
+            0,
+            "let s = \"ab\"; while true { out = 3u32; break; let x = await one(); out = s.byte_len() + x; }",
+            3,
+        ),
+        // Bound again after the `await` (shadowing, also inside an `if`).
+        (
+            0,
+            "let s = \"a\"; let x = await one(); let s = \"bbb\"; out = s.byte_len() + x;",
+            4,
+        ),
+        (
+            0,
+            "let s = \"a\"; let x = await one(); if x == 1u32 { let s = \"bbbb\"; out = s.byte_len() + x; }",
+            5,
+        ),
     ] {
-        let e = rejected(&prog(body));
+        let src = suspending(k, body);
+        assert_eq!(ret(&src), want, "{body}");
+        // The same body without suspending.
+        let straight = src.replace("if tk % 2u32 == 1u32", "if false");
+        assert_eq!(ret(&straight), want, "{body} (not suspending)");
+    }
+    // The task state keeps only plain values: the slice offset (a `u32`), never a pointer.
+    let m = onuri_interp::front::compile_with(
+        &suspending(
+            1,
+            "let s = \"hello\"; let u = &s[k..4u32]; let x = await one(); out = u.byte_len() + x;",
+        ),
+        Candidate::A,
+    )
+    .unwrap();
+    let g = m.globals.iter().find(|g| g.name == "@t.tasks").unwrap();
+    assert!(!format!("{:?}", g.ty).contains("Ptr"), "{:?}", g.ty);
+}
+
+/// Views that are not provably of a literal stay rejected after an `await`: views of the task's
+/// own bytes, and any view that comes out of a call (even one that can only return literals:
+/// provenance is not followed through calls), including one that is a literal on some paths
+/// and an argument on others.
+#[test]
+fn other_views_are_rejected_across_await() {
+    for body in [
+        "let s = kw(); let x = await one(); out = s.byte_len() + x;",
+        "let s = \"hi\"; let t = pick(k, s); let x = await one(); out = t.byte_len() + x;",
+        "var b = [104u8; 4]; let r = text::from_utf8(&b); let x = await one(); match r { Ok(v) => { out = v.byte_len(); } Err(e) => { } }",
+        "var b = [104u8; 4]; let v = &b[0..2]; let x = await one(); out = v.len() + x;",
+        "var b = [104u8; 4]; match text::from_utf8(&b) { Ok(v) => { let w = v; } Err(e) => { } } let s = kw(); let u = &s[0..1]; let x = await one(); out = u.byte_len() + x;",
+        // A slice of a call's result, and a copy of one: still not a literal.
+        "let s = kw(); let u = s; let x = await one(); out = u.byte_len() + x;",
+        "let s = kw(); let b = s.as_bytes(); let x = await one(); out = b.len() + x;",
+        // Unreachable straight through, but rejected all the same.
+        "let s = kw(); out = 7u32; return; let x = await one(); out = s.byte_len() + x;",
+    ] {
+        let e = rejected(&suspending(0, body));
         assert!(e.contains("after an `await`"), "{body}: {e}");
     }
-    // A view bound again after the `await` (shadowing, also inside an `if`) is fine.
-    let body = "let s = \"a\"; let x = await one(); let s = \"bbb\"; out = s.byte_len() + x;";
-    assert_eq!(ret(&prog(body)), 4);
-    let body = "let s = \"a\"; let x = await one(); if x == 1u32 { let s = \"bbbb\"; out = s.byte_len() + x; }";
-    assert_eq!(ret(&prog(body)), 5);
-    let e = rejected("#[tasks(1)] async fn t(s: &str) { }");
-    assert!(e.contains("cannot hold a borrow"), "{e}");
 }

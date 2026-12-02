@@ -1,0 +1,54 @@
+// cases: 0 | 1 | 4 | 5
+// RFC-0006 text in an RFC-0003 a2 task: views of a text literal (a copy, its bytes, slices at
+// offsets known only at run time) used after `await`. The leaf suspends on every other poll, so
+// each `await` resumes from the task state, which keeps the offsets but no pointer. Case 5
+// slices off a character boundary and traps.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var tk: u32 = 0u32;
+
+fn one(w: Waker) -> Option<u32> {
+    tk = tk + 1u32;
+    if tk % 2u32 == 1u32 { return None; }
+    return Some(tk);
+}
+
+#[tasks(1)] async fn t(k: u32) {
+    let s = "let 한글 = ok;";
+    let u = s;
+    let b = s.as_bytes();
+    var a = k;
+    let w = &s[a..a + 3u32];
+    a = 0u32;
+    let x = await one();
+    output(x);
+    output(u.byte_len());
+    output(u.count_scalars());
+    output(b[k] as u32);
+    output(w.byte_len());
+    output(w.count_scalars());
+    if w == "let" { output(1u32); }
+    if w == "한" { output(2u32); }
+    var i = 0u32;
+    if w == "한" { i = 3u32; }
+    while i < 3u32 {
+        let v = &w[i..i + 1u32];
+        let y = await one();
+        output((v.as_bytes()[0] as u32) * 1000u32 + y);
+        i = i + 1u32;
+    }
+}
+
+#[entry]
+fn main() {
+    t::start(0, input(0));
+    var done = false;
+    var n = 0u32;
+    while !done {
+        done = t::poll(0, Waker { slot: 0, gen: 1 });
+        n = n + 1u32;
+    }
+    output(n);
+}

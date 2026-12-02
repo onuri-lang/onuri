@@ -392,6 +392,45 @@ pub(crate) fn operands(op: &Op) -> Vec<&str> {
     }
 }
 
+/// The operands of `op`, in the order of [`operands`], to rename them.
+pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
+    match op {
+        Op::Bin(_, _, a, b)
+        | Op::Cmp(_, a, b)
+        | Op::ElemAddr(a, b)
+        | Op::Store(a, b)
+        | Op::VolatileStore(a, b)
+        | Op::AtomicStore(a, b)
+        | Op::AtomicAdd { ptr: a, val: b, .. }
+        | Op::BoundsCheck(a, b)
+        | Op::FBin(_, a, b) => vec![a, b],
+        Op::Not(a)
+        | Op::Zext(_, a)
+        | Op::Sext(_, a)
+        | Op::Trunc(_, a)
+        | Op::IntToPtr(a, _)
+        | Op::FieldAddr(a, _)
+        | Op::HeapFree(a)
+        | Op::Load(a)
+        | Op::VolatileLoad(a)
+        | Op::AtomicLoad(a)
+        | Op::FNeg(a)
+        | Op::FCvt(_, a) => vec![a],
+        Op::CopyBytes(a, b, c) => vec![a, b, c],
+        Op::Call(_, a) | Op::CallExtern(_, a) => a.iter_mut().collect(),
+        Op::Const(..)
+        | Op::GlobalAddr(_)
+        | Op::StackAlloc(_)
+        | Op::HeapAlloc(_)
+        | Op::CriticalEnter
+        | Op::CriticalExit
+        | Op::GpuLocalId(_)
+        | Op::GpuWorkgroupId(_)
+        | Op::GpuBarrier
+        | Op::GpuSharedAlloc(_) => vec![],
+    }
+}
+
 fn frame(f: &Func) -> u64 {
     insts(f)
         .map(|i| match &i.op {
