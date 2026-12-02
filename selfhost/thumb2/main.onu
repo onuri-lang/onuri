@@ -1,0 +1,67 @@
+// The Thumb-2 encoder and assembler of `cg-thumb`, written in Onuri: the first compiler
+// component to move to Onuri (RFC-0002 section 3.2, ADR-0010 criterion 3b).
+//
+// Input, one word per `input(i)`: the words of `cg_thumb::Asm::to_words`, the instruction
+// stream that `cg-thumb` lowering hands its assembler. Output: the assembled code (see
+// `asm.onu`). It must equal the Rust `Asm::finish` on every image of the `cg-thumb` oracle
+// suite, on the interpreter and as a native x86-64 executable: cg-thumb/tests/selfhost/mod.rs.
+//
+// List mode, for testing the encoder alone: the input `0xFFFFFFFF <count>` and then `count`
+// instructions of seven words each (`cg_thumb::inst_to_words`). Each one is encoded on its
+// own, as `cg_thumb::try_encode` does: `0 <byte count> <byte>*` or `1 <error kind> <value>`.
+//
+// Modules: `encode` encodes one instruction (`cg-thumb/src/inst.rs`), `asm` lays the stream
+// out and resolves labels and literal pools (`cg-thumb/src/asm.rs`).
+
+use pkg::asm;
+use pkg::encode;
+use pkg::encode::Inst;
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+fn list_mode() {
+    let count = input(1);
+    for k in 0..count {
+        let at = 2 + 7 * k;
+        let i = Inst {
+            v: input(at),
+            a: input(at + 1),
+            b: input(at + 2),
+            c: input(at + 3),
+            d: input(at + 4),
+            e: input(at + 5),
+            f: input(at + 6),
+        };
+        let e = encode::encode(&i);
+        if e.n == 0 {
+            output(1);
+            output(e.err);
+            output(e.val);
+        } else {
+            output(0);
+            output(2 * e.n);
+            output(e.hw1 & 0xFF);
+            output(e.hw1 >> 8);
+            if e.n == 2 {
+                output(e.hw2 & 0xFF);
+                output(e.hw2 >> 8);
+            }
+        }
+    }
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    if n > 0 && input(0) == 0xFFFFFFFF {
+        list_mode();
+        return;
+    }
+    var words: Vec<u32> = Vec::with_capacity(n);
+    for i in 0..n {
+        words.push(input(i));
+    }
+    asm::finish(words);
+}

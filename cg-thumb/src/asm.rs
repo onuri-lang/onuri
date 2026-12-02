@@ -45,6 +45,11 @@ impl Code {
     pub fn offset(&self, l: Label) -> Option<u32> {
         self.labels.get(l.0).copied().flatten()
     }
+
+    /// How many labels the assembler created, bound or not.
+    pub fn label_count(&self) -> usize {
+        self.labels.len()
+    }
 }
 
 impl Asm {
@@ -115,6 +120,53 @@ impl Asm {
     pub fn pool(&mut self) {
         self.items.push(Item::Pool(self.pools.len() - 1));
         self.pools.push(vec![]);
+    }
+
+    /// The input of [`Asm::finish`] as words, for the Onuri encoder
+    /// (`selfhost/thumb2`), which must turn them into the same [`Code`]:
+    ///
+    /// ```text
+    /// labels
+    /// pools  (len value*)*           every pool, the pending one last
+    /// items  item*
+    /// item = 0 inst[7]               crate::inst::to_words
+    ///      | 1 cond label            B<cond> label
+    ///      | 2 label                 BL label
+    ///      | 3 rt pool entry         LDR rt, =pools[pool][entry]
+    ///      | 4 label                 bind
+    ///      | 5 pool                  place a pool
+    ///      | 6 len word*             raw bytes (len even), 4 per word, little-endian
+    /// ```
+    ///
+    /// The final pool that `finish` places after the last item is not an item.
+    pub fn to_words(&self) -> Vec<u32> {
+        let mut w = vec![self.labels as u32, self.pools.len() as u32];
+        for p in &self.pools {
+            w.push(p.len() as u32);
+            w.extend(p);
+        }
+        w.push(self.items.len() as u32);
+        for it in &self.items {
+            match it {
+                Item::Inst(i) => {
+                    w.push(0);
+                    w.extend(inst::to_words(i));
+                }
+                Item::B(c, l) => w.extend([1, *c as u32, l.0 as u32]),
+                Item::Bl(l) => w.extend([2, l.0 as u32]),
+                Item::Lit(rt, p, e) => w.extend([3, rt.0 as u32, *p as u32, *e as u32]),
+                Item::Bind(l) => w.extend([4, l.0 as u32]),
+                Item::Pool(p) => w.extend([5, *p as u32]),
+                Item::Data(d) => {
+                    w.extend([6, d.len() as u32]);
+                    w.extend(
+                        d.chunks(4)
+                            .map(|c| c.iter().rev().fold(0u32, |acc, &b| acc << 8 | u32::from(b))),
+                    );
+                }
+            }
+        }
+        w
     }
 
     /// Lays out the code, resolves labels and literals, and encodes it.

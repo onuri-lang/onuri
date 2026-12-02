@@ -42,12 +42,14 @@ use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cg_thumb::lower::{Image, Options, lower};
+use cg_thumb::lower::{Image, Options, lower, lower_traced};
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::{EmbeddedHost, TaskHost};
 use onuri_interp::interp::{Machine, Outcome, Val};
 use onuri_interp::ir::{Func, Module, Op, Space, Term, Ty};
 use onuri_interp::parse::parse;
+
+mod selfhost;
 
 const TICKS: u64 = 6;
 
@@ -3203,5 +3205,97 @@ fn shared_skips_are_rejected() {
             (Ok(_), Some(_)) => panic!("{name} lowers now: remove it from SHARED_SKIP"),
             (Err(d), None) => panic!("{name}: {}", d.msg),
         }
+    }
+}
+
+// ---------------------------------------------------------------- the encoder in Onuri
+
+/// ADR-0010 criterion 3b: the inputs of the Onuri encoder (`selfhost/thumb2`): the assembler
+/// stream of every oracle image, then the assembler cases and the instruction sweep. Returns
+/// the cases and (programs, images, instructions in the images).
+fn selfhost_cases() -> (Vec<selfhost::Case>, [usize; 3]) {
+    let ps = programs();
+    let progs: HashSet<&str> = ps.iter().map(|(n, _)| program_of(n)).collect();
+    let mut insts = 0;
+    let mut cases: Vec<selfhost::Case> = ps
+        .iter()
+        .map(|(name, src)| {
+            let m = module(src);
+            let (img, t) = lower_traced(&m, &opts_for(input(src)))
+                .unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+            insts += selfhost::instructions(&t.words);
+            selfhost::image_case(name, &img, t)
+        })
+        .collect();
+    let counts = [progs.len(), ps.len(), insts];
+    cases.extend(selfhost::asm_cases());
+    // A native run takes its input on the command line: keep each sweep part small.
+    cases.extend(selfhost::sweep_cases(1000));
+    (cases, counts)
+}
+
+fn selfhost_report(how: &str, counts: [usize; 3], results: &[(String, Vec<u32>, Vec<u32>)]) {
+    selfhost::check(results, how);
+    let [progs, images, insts] = counts;
+    eprintln!(
+        "selfhost thumb2 ({how}): {images} images of {progs} oracle programs ({insts} instructions), \
+         {} other cases and {} swept instructions match the Rust encoder",
+        results.len() - images,
+        selfhost::sweep().len()
+    );
+}
+
+#[test]
+fn selfhost_encoder_on_the_interpreter_matches_rust() {
+    let (cases, counts) = selfhost_cases();
+    let results = selfhost::run_interpreter(&selfhost::encoder(), &cases);
+    selfhost_report("interpreter", counts, &results);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn selfhost_encoder_on_x86_64_matches_rust() {
+    let (cases, counts) = selfhost_cases();
+    let results = selfhost::run_x86_64(&selfhost::encoder(), &cases);
+    selfhost_report("x86-64", counts, &results);
+}
+
+/// The cases beyond the oracle images reach every error the Rust encoder and assembler report
+/// (the images themselves all assemble), and the sweep has both widths of every form that has
+/// two.
+#[test]
+fn selfhost_cases_cover_every_error() {
+    let mut kinds = HashSet::new();
+    for c in selfhost::asm_cases() {
+        if c.want[0] == 1 {
+            kinds.insert(c.want[1]);
+        }
+    }
+    let (mut ok, mut sizes) = (0, HashSet::new());
+    for i in selfhost::sweep() {
+        match cg_thumb::try_encode(&i) {
+            Ok(b) => {
+                ok += 1;
+                sizes.insert((cg_thumb::inst_to_words(&i)[0], b.len()));
+            }
+            Err(e) => {
+                kinds.insert(match e {
+                    cg_thumb::Error::BadReg(_) => 1,
+                    cg_thumb::Error::BadImm(_) => 2,
+                    cg_thumb::Error::BadOffset(_) => 3,
+                    cg_thumb::Error::BadRegList(_) => 4,
+                    other => panic!("{other:?}"),
+                });
+            }
+        }
+    }
+    assert_eq!(kinds, (1..=6).collect(), "error kinds reached");
+    assert!(ok > 10_000, "{ok} valid swept instructions");
+    // Dp, Mov, Mvn, Shift, Mul, Cmp, B, Mem, LdrLit, Push and Pop have 16- and 32-bit forms.
+    for v in [0, 1, 2, 5, 6, 11, 12, 16, 17, 18, 19] {
+        assert!(
+            sizes.contains(&(v, 2)) && sizes.contains(&(v, 4)),
+            "variant {v}"
+        );
     }
 }

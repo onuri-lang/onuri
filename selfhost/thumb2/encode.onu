@@ -1,0 +1,535 @@
+// Thumb-2 instruction encodings (ARMv7-M ARM, chapter A7): `cg-thumb/src/inst.rs` in Onuri.
+//
+// An instruction comes in as an `Inst`: its variant number and up to six fields, as
+// `cg_thumb::inst_to_words` writes them. `encode` gives an `Enc`: one or two halfwords, or an
+// error with the same kind and value as `cg_thumb::Error`. Every rule (register checks, 16-bit
+// forms first, the order in which errors are found) follows the Rust encoder, which is the
+// reference: the encodings must be byte-identical (ADR-0010 criterion 3b).
+//
+// Registers are numbers (13 = SP, 14 = LR, 15 = PC). Signed offsets come in as the bits of an
+// `i32` and are compared as `i32`.
+
+// Error kinds, as `cg_thumb::Error`.
+pub global BAD_REG: u32 = 1;
+pub global BAD_IMM: u32 = 2;
+pub global BAD_OFFSET: u32 = 3;
+pub global BAD_REG_LIST: u32 = 4;
+pub global UNBOUND_LABEL: u32 = 5;
+pub global LABEL_REBOUND: u32 = 6;
+
+// One instruction: variant number (`Dp` = 0 … `Bkpt` = 32) and fields.
+pub struct Inst { v: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32 }
+
+// The encoding: `n` halfwords (1 or 2), or `n == 0` and the error `err` with value `val`.
+pub struct Enc { n: u32, hw1: u32, hw2: u32, err: u32, val: u32 }
+
+fn h(x: u32) -> Enc {
+    return Enc { n: 1, hw1: x & 0xFFFF, hw2: 0, err: 0, val: 0 };
+}
+
+fn w(a: u32, b: u32) -> Enc {
+    return Enc { n: 2, hw1: a & 0xFFFF, hw2: b & 0xFFFF, err: 0, val: 0 };
+}
+
+pub fn fail(err: u32, val: u32) -> Enc {
+    return Enc { n: 0, hw1: 0, hw2: 0, err: err, val: val };
+}
+
+// Spreads a 12-bit `i:imm3:imm8` field over a 32-bit encoding.
+fn imm12(hw1: u32, hw2: u32, f: u32) -> Enc {
+    return w(hw1 | ((f >> 11) << 10), hw2 | (((f >> 8) & 7) << 12) | (f & 0xFF));
+}
+
+fn sb(s: u32) -> u32 {
+    return s << 4;
+}
+
+fn lo(x: u32) -> bool {
+    return x < 8;
+}
+
+// Any of r0..r15 (`any` in the Rust encoder).
+fn bad_any(x: u32) -> bool {
+    return x >= 16;
+}
+
+// Not a general register: r0-r12 and LR are (`gp`).
+fn bad_gp(x: u32) -> bool {
+    return x >= 16 || x == 13 || x == 15;
+}
+
+// Not a load/store base: anything but PC is (`base`).
+fn bad_base(x: u32) -> bool {
+    return x >= 16 || x == 15;
+}
+
+// ThumbExpandImm inverse: the 12-bit `i:imm3:imm8` field for `v`, if any.
+fn mod_imm(v: u32) -> Option<u32> {
+    let b = v & 0xFF;
+    if v < 256 {
+        return Some(v);
+    }
+    if v == b * 0x00010001 {
+        return Some(0x100 | b);
+    }
+    let b1 = (v >> 8) & 0xFF;
+    if v == b1 * 0x01000100 {
+        return Some(0x200 | b1);
+    }
+    if v == b * 0x01010101 {
+        return Some(0x300 | b);
+    }
+    for rot in 8u32..32 {
+        let x = (v << rot) | (v >> (32 - rot));
+        if x >= 0x80 && x < 0x100 {
+            return Some((rot << 7) | (x & 0x7F));
+        }
+    }
+    return None;
+}
+
+fn movw(base: u32, rd: u32, imm: u32) -> Enc {
+    if bad_gp(rd) { return fail(BAD_REG, rd); }
+    return imm12(base | (imm >> 12), rd << 8, imm & 0xFFF);
+}
+
+// ---- data processing ----
+
+// `ADD/SUB/RSB/AND/ORR/EOR/ADC/SBC{S} rd, rn, op2`; `imm` says whether `op2` is an immediate.
+// Ops: Add 0, Sub 1, Rsb 2, And 3, Orr 4, Eor 5, Adc 6, Sbc 7.
+fn dp(op: u32, rd: u32, rn0: u32, imm: bool, op2: u32, s: u32) -> Enc {
+    let addsub = op <= 1;
+    if addsub && rn0 == 13 {
+        if bad_any(rd) || rd == 15 { return fail(BAD_REG, rd); }
+    } else {
+        if bad_gp(rd) { return fail(BAD_REG, rd); }
+        if bad_gp(rn0) { return fail(BAD_REG, rn0); }
+    }
+    var rn = rn0;
+    var rm = op2;
+    if !imm {
+        if bad_gp(rm) { return fail(BAD_REG, rm); }
+        // Commutative: put rd first so a two-operand 16-bit form can apply.
+        let comm = op == 0 || op == 3 || op == 4 || op == 5;
+        if comm && rm == rd && rn != 13 {
+            rm = rn;
+            rn = rd;
+        }
+    }
+    let sub = op == 1;
+    var subb = 0u32;
+    if sub { subb = 1; }
+    let i = op2;
+    let fl = s == 1;
+    // The 16-bit forms, in the Rust encoder's order.
+    if addsub && !imm && fl && lo(rd) && lo(rn) && lo(rm) {
+        return h(0x1800 | (subb << 9) | (rm << 6) | (rn << 3) | rd);
+    }
+    if op == 0 && !imm && !fl && rd == rn {
+        return h(0x4400 | ((rd & 8) << 4) | (rm << 3) | (rd & 7));
+    }
+    if addsub && imm && fl && lo(rd) && lo(rn) && i < 8 {
+        return h(0x1C00 | (subb << 9) | (i << 6) | (rn << 3) | rd);
+    }
+    if addsub && imm && fl && lo(rd) && rd == rn && i < 256 {
+        return h(0x3000 | (subb << 11) | (rd << 8) | i);
+    }
+    if addsub && imm && !fl && rd == 13 && rn == 13 && (i & 3) == 0 && i < 512 {
+        return h(0xB000 | (subb << 7) | (i >> 2));
+    }
+    if op == 0 && imm && !fl && lo(rd) && rn == 13 && (i & 3) == 0 && i < 1024 {
+        return h(0xA800 | (rd << 8) | (i >> 2));
+    }
+    if op == 2 && imm && i == 0 && fl && lo(rd) && lo(rn) {
+        return h(0x4240 | (rn << 3) | rd);
+    }
+    if (op == 6 || op == 7) && !imm && fl && lo(rd) && lo(rm) && rd == rn {
+        var base = 0x4140u32;
+        if op == 7 { base = 0x4180; }
+        return h(base | (rm << 3) | rd);
+    }
+    if op >= 3 && op <= 5 && !imm && fl && lo(rd) && lo(rm) && rd == rn {
+        var base = 0x4000u32;
+        if op == 4 { base = 0x4300; }
+        if op == 5 { base = 0x4040; }
+        return h(base | (rm << 3) | rd);
+    }
+    // The 32-bit forms.
+    var opc = 0u32;
+    if op == 4 { opc = 2; }
+    if op == 5 { opc = 4; }
+    if op == 0 { opc = 8; }
+    if op == 6 { opc = 10; }
+    if op == 7 { opc = 11; }
+    if op == 1 { opc = 13; }
+    if op == 2 { opc = 14; }
+    if !imm {
+        return w(0xEA00 | (opc << 5) | sb(s) | rn, (rd << 8) | rm);
+    }
+    if let Some(m) = mod_imm(i) {
+        return imm12(0xF000 | (opc << 5) | sb(s) | rn, rd << 8, m);
+    }
+    if !fl && addsub && i < 4096 {
+        // ADDW / SUBW
+        return imm12(0xF200 | (subb << 7) | (subb << 5) | rn, rd << 8, i);
+    }
+    return fail(BAD_IMM, i);
+}
+
+fn mov(rd: u32, imm: bool, op2: u32, s: u32) -> Enc {
+    if !imm && s == 0 {
+        if bad_any(rd) || rd == 15 { return fail(BAD_REG, rd); }
+        if bad_any(op2) || op2 == 15 { return fail(BAD_REG, op2); }
+        return h(0x4600 | ((rd & 8) << 4) | (op2 << 3) | (rd & 7));
+    }
+    if !imm {
+        if bad_gp(rd) { return fail(BAD_REG, rd); }
+        if bad_gp(op2) { return fail(BAD_REG, op2); }
+        if lo(rd) && lo(op2) {
+            return h((op2 << 3) | rd);
+        }
+        return w(0xEA5F, (rd << 8) | op2);
+    }
+    if bad_gp(rd) { return fail(BAD_REG, rd); }
+    let i = op2;
+    if s == 1 && lo(rd) && i < 256 {
+        return h(0x2000 | (rd << 8) | i);
+    }
+    if let Some(m) = mod_imm(i) {
+        return imm12(0xF04F | sb(s), rd << 8, m);
+    }
+    if s == 0 && i <= 0xFFFF {
+        return movw(0xF240, rd, i);
+    }
+    return fail(BAD_IMM, i);
+}
+
+fn mvn(rd: u32, imm: bool, op2: u32, s: u32) -> Enc {
+    if bad_gp(rd) { return fail(BAD_REG, rd); }
+    if !imm {
+        if bad_gp(op2) { return fail(BAD_REG, op2); }
+        if s == 1 && lo(rd) && lo(op2) {
+            return h(0x43C0 | (op2 << 3) | rd);
+        }
+        return w(0xEA6F | sb(s), (rd << 8) | op2);
+    }
+    if let Some(m) = mod_imm(op2) {
+        return imm12(0xF06F | sb(s), rd << 8, m);
+    }
+    return fail(BAD_IMM, op2);
+}
+
+// `LSL/LSR/ASR{S} rd, rn, rm`: ops Lsl 0, Lsr 1, Asr 2.
+fn shift(op: u32, rd: u32, rn: u32, rm: u32, s: u32) -> Enc {
+    if bad_gp(rd) { return fail(BAD_REG, rd); }
+    if bad_gp(rn) { return fail(BAD_REG, rn); }
+    if bad_gp(rm) { return fail(BAD_REG, rm); }
+    var n16 = 0x4080u32;
+    if op == 1 { n16 = 0x40C0; }
+    if op == 2 { n16 = 0x4100; }
+    if s == 1 && lo(rd) && lo(rm) && rd == rn {
+        return h(n16 | (rm << 3) | rd);
+    }
+    return w(0xFA00 | (op << 5) | sb(s) | rn, 0xF000 | (rd << 8) | rm);
+}
+
+fn mul(rd: u32, rn0: u32, rm0: u32, s: u32) -> Enc {
+    if bad_gp(rd) { return fail(BAD_REG, rd); }
+    if bad_gp(rn0) { return fail(BAD_REG, rn0); }
+    if bad_gp(rm0) { return fail(BAD_REG, rm0); }
+    var rn = rn0;
+    var rm = rm0;
+    if rd == rn0 {
+        rn = rm0;
+        rm = rn0;
+    }
+    if s == 1 {
+        if !(lo(rd) && lo(rn)) || rd != rm {
+            return fail(BAD_REG, rd);
+        }
+        return h(0x4340 | (rn << 3) | rd);
+    }
+    return w(0xFB00 | rn, 0xF000 | (rd << 8) | rm);
+}
+
+fn long_mul(base: u32, rlo: u32, rhi: u32, rn: u32, rm: u32) -> Enc {
+    if bad_gp(rlo) { return fail(BAD_REG, rlo); }
+    if bad_gp(rhi) { return fail(BAD_REG, rhi); }
+    if bad_gp(rn) { return fail(BAD_REG, rn); }
+    if bad_gp(rm) { return fail(BAD_REG, rm); }
+    if rlo == rhi {
+        return fail(BAD_REG, rhi);
+    }
+    return w(base | rn, (rlo << 12) | (rhi << 8) | rm);
+}
+
+fn div(base: u32, rd: u32, rn: u32, rm: u32) -> Enc {
+    if bad_gp(rd) { return fail(BAD_REG, rd); }
+    if bad_gp(rn) { return fail(BAD_REG, rn); }
+    if bad_gp(rm) { return fail(BAD_REG, rm); }
+    return w(base | rn, 0xF0F0 | (rd << 8) | rm);
+}
+
+fn cmp(rn: u32, imm: bool, op2: u32) -> Enc {
+    if bad_any(rn) || rn == 15 { return fail(BAD_REG, rn); }
+    if !imm {
+        if bad_any(op2) || op2 == 15 { return fail(BAD_REG, op2); }
+        if lo(rn) && lo(op2) {
+            return h(0x4280 | (op2 << 3) | rn);
+        }
+        return h(0x4500 | ((rn & 8) << 4) | (op2 << 3) | (rn & 7));
+    }
+    if lo(rn) && op2 < 256 {
+        return h(0x2800 | (rn << 8) | op2);
+    }
+    if let Some(m) = mod_imm(op2) {
+        return imm12(0xF1B0 | rn, 0x0F00, m);
+    }
+    return fail(BAD_IMM, op2);
+}
+
+// ---- branches and literals ----
+
+// Fields of the B.W/BL T4 encoding (±16 MiB), without the hw2 opcode bits.
+fn b_t4(off: i32) -> Enc {
+    if (off & 1) != 0 || off < -0x1000000 || off >= 0x1000000 {
+        return fail(BAD_OFFSET, off as u32);
+    }
+    let u = off as u32;
+    let s = (u >> 24) & 1;
+    let j1 = (((u >> 23) & 1) ^ 1) ^ s;
+    let j2 = (((u >> 22) & 1) ^ 1) ^ s;
+    return w(0xF000 | (s << 10) | ((u >> 12) & 0x3FF), (j1 << 13) | (j2 << 11) | ((u >> 1) & 0x7FF));
+}
+
+// `B<cond>` with an explicit width (`wide` = 32-bit); `cond` 14 is unconditional. The
+// assembler fixes sizes before it knows the final offsets, so it asks for a width.
+pub fn branch(cond: u32, off: i32, wide: bool) -> Enc {
+    if (off & 1) != 0 {
+        return fail(BAD_OFFSET, off as u32);
+    }
+    let half = (off >> 1) as u32;
+    if cond == 14 && !wide && off >= -2048 && off <= 2046 {
+        return h(0xE000 | (half & 0x7FF));
+    }
+    if !wide && off >= -256 && off <= 254 {
+        return h(0xD000 | (cond << 8) | (half & 0xFF));
+    }
+    if cond == 14 && wide {
+        let t = b_t4(off);
+        if t.n == 0 { return t; }
+        return w(t.hw1, 0x9000 | t.hw2);
+    }
+    if wide && off >= -0x100000 && off < 0x100000 {
+        let u = off as u32;
+        let s = (u >> 20) & 1;
+        let j2 = (u >> 19) & 1;
+        let j1 = (u >> 18) & 1;
+        return w(
+            0xF000 | (s << 10) | (cond << 6) | ((u >> 12) & 0x3F),
+            0x8000 | (j1 << 13) | (j2 << 11) | ((u >> 1) & 0x7FF),
+        );
+    }
+    return fail(BAD_OFFSET, off as u32);
+}
+
+pub fn bl(off: i32) -> Enc {
+    let t = b_t4(off);
+    if t.n == 0 { return t; }
+    return w(t.hw1, 0xD000 | t.hw2);
+}
+
+// `LDR rt, [pc, #off]` with an explicit width.
+pub fn ldr_lit(rt: u32, off: i32, wide: bool) -> Enc {
+    if bad_gp(rt) { return fail(BAD_REG, rt); }
+    if !wide && lo(rt) && (off & 3) == 0 && off >= 0 && off < 1024 {
+        return h(0x4800 | (rt << 8) | ((off >> 2) as u32));
+    }
+    if wide && off >= -4095 && off <= 4095 {
+        if off >= 0 {
+            return w(0xF8DF, (rt << 12) | (off as u32));
+        }
+        return w(0xF85F, (rt << 12) | ((0 - off) as u32));
+    }
+    return fail(BAD_OFFSET, off as u32);
+}
+
+// ---- memory ----
+
+// Loads and stores: ops Ldr 0, Ldrb 1, Ldrh 2, Ldrsb 3, Ldrsh 4, Str 5, Strb 6, Strh 7.
+// `reg` picks the address form: `[rn, #x]` (`x` the bits of an `i32`) or
+// `[rn, x, LSL #shift]`.
+fn mem(op: u32, rt: u32, reg: bool, rn: u32, x: u32, shift: u32) -> Enc {
+    if bad_gp(rt) { return fail(BAD_REG, rt); }
+    // The 16-bit immediate form (0: none), log2 of the access size, the 16-bit register
+    // form and the 32-bit form.
+    var n16 = 0u32;
+    var sz = 0u32;
+    var reg16 = 0u32;
+    var t32 = 0u32;
+    if op == 5 { n16 = 0x6000; sz = 2; reg16 = 0x5000; t32 = 0xF840; }
+    if op == 0 { n16 = 0x6800; sz = 2; reg16 = 0x5800; t32 = 0xF850; }
+    if op == 6 { n16 = 0x7000; sz = 0; reg16 = 0x5400; t32 = 0xF800; }
+    if op == 1 { n16 = 0x7800; sz = 0; reg16 = 0x5C00; t32 = 0xF810; }
+    if op == 7 { n16 = 0x8000; sz = 1; reg16 = 0x5200; t32 = 0xF820; }
+    if op == 2 { n16 = 0x8800; sz = 1; reg16 = 0x5A00; t32 = 0xF830; }
+    if op == 3 { n16 = 0; sz = 0; reg16 = 0x5600; t32 = 0xF910; }
+    if op == 4 { n16 = 0; sz = 1; reg16 = 0x5E00; t32 = 0xF930; }
+    if bad_base(rn) { return fail(BAD_REG, rn); }
+    if reg {
+        let rm = x;
+        if bad_gp(rm) { return fail(BAD_REG, rm); }
+        if shift > 3 {
+            return fail(BAD_IMM, shift);
+        }
+        if shift == 0 && lo(rt) && lo(rn) && lo(rm) {
+            return h(reg16 | (rm << 6) | (rn << 3) | rt);
+        }
+        return w(t32 | rn, (rt << 12) | (shift << 4) | rm);
+    }
+    let off = x as i32;
+    if n16 != 0 && lo(rt) && lo(rn) && off >= 0 {
+        let scaled = x >> sz;
+        if (scaled << sz) == x && scaled < 32 {
+            return h(n16 | (scaled << 6) | (rn << 3) | rt);
+        }
+    }
+    if rn == 13 && lo(rt) && (op == 0 || op == 5) && (x & 3) == 0 && off >= 0 && off < 1024 {
+        var ld = 0u32;
+        if op == 0 { ld = 1; }
+        return h(0x9000 | (ld << 11) | (rt << 8) | (x >> 2));
+    }
+    if off >= 0 && off < 4096 {
+        return w(t32 | 0x80 | rn, (rt << 12) | x);
+    }
+    if off >= -255 && off < 0 {
+        return w(t32 | rn, (rt << 12) | 0x0C00 | ((0 - off) as u32));
+    }
+    return fail(BAD_OFFSET, x);
+}
+
+fn ones(x: u32) -> u32 {
+    var n = 0u32;
+    var v = x;
+    while v != 0 {
+        n = n + (v & 1);
+        v = v >> 1;
+    }
+    return n;
+}
+
+fn trailing_zeros(x: u32) -> u32 {
+    var n = 0u32;
+    while n < 32 && ((x >> n) & 1) == 0 {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn push(regs: u32) -> Enc {
+    if regs == 0 || (regs & 0xA000) != 0 {
+        return fail(BAD_REG_LIST, regs);
+    }
+    if (regs & 0xBF00) == 0 {
+        return h(0xB400 | ((regs & 0x4000) >> 6) | (regs & 0xFF));
+    }
+    if ones(regs) == 1 {
+        // STR rt, [sp, #-4]!
+        return w(0xF84D, (trailing_zeros(regs) << 12) | 0x0D04);
+    }
+    return w(0xE92D, regs);
+}
+
+fn pop(regs: u32) -> Enc {
+    if regs == 0 || (regs & 0x2000) != 0 || (regs & 0xC000) == 0xC000 {
+        return fail(BAD_REG_LIST, regs);
+    }
+    if (regs & 0x7F00) == 0 {
+        return h(0xBC00 | ((regs & 0x8000) >> 7) | (regs & 0xFF));
+    }
+    if ones(regs) == 1 {
+        // LDR rt, [sp], #4
+        return w(0xF85D, (trailing_zeros(regs) << 12) | 0x0B04);
+    }
+    return w(0xE8BD, regs);
+}
+
+fn excl_ok(off: u32) -> bool {
+    return (off & 3) == 0 && off < 1024;
+}
+
+fn ldrex(rt: u32, rn: u32, off: u32) -> Enc {
+    if bad_gp(rt) { return fail(BAD_REG, rt); }
+    if bad_base(rn) { return fail(BAD_REG, rn); }
+    if !excl_ok(off) { return fail(BAD_IMM, off); }
+    return w(0xE850 | rn, (rt << 12) | 0x0F00 | (off >> 2));
+}
+
+fn strex(rd: u32, rt: u32, rn: u32, off: u32) -> Enc {
+    if bad_gp(rd) { return fail(BAD_REG, rd); }
+    if bad_gp(rt) { return fail(BAD_REG, rt); }
+    if bad_base(rn) { return fail(BAD_REG, rn); }
+    if rd == rt || rd == rn {
+        return fail(BAD_REG, rd);
+    }
+    if !excl_ok(off) { return fail(BAD_IMM, off); }
+    return w(0xE840 | rn, (rt << 12) | (rd << 8) | (off >> 2));
+}
+
+// ---- one instruction ----
+
+// Encodes `i` as `cg_thumb::try_encode` does: 2 or 4 bytes, or an error.
+pub fn encode(i: &Inst) -> Enc {
+    let v = i.v;
+    if v == 0 { return dp(i.a, i.b, i.c, i.d == 1, i.e, i.f); }
+    if v == 1 { return mov(i.a, i.b == 1, i.c, i.d); }
+    if v == 2 { return mvn(i.a, i.b == 1, i.c, i.d); }
+    if v == 3 { return movw(0xF240, i.a, i.b); }
+    if v == 4 { return movw(0xF2C0, i.a, i.b); }
+    if v == 5 { return shift(i.a, i.b, i.c, i.d, i.e); }
+    if v == 6 { return mul(i.a, i.b, i.c, i.d); }
+    if v == 7 { return long_mul(0xFBA0, i.a, i.b, i.c, i.d); }
+    if v == 8 { return long_mul(0xFB80, i.a, i.b, i.c, i.d); }
+    if v == 9 { return div(0xFB90, i.a, i.b, i.c); }
+    if v == 10 { return div(0xFBB0, i.a, i.b, i.c); }
+    if v == 11 { return cmp(i.a, i.b == 1, i.c); }
+    if v == 12 {
+        let short = branch(i.a, i.b as i32, false);
+        if short.n != 0 { return short; }
+        return branch(i.a, i.b as i32, true);
+    }
+    if v == 13 { return bl(i.a as i32); }
+    if v == 14 || v == 15 {
+        if bad_any(i.a) || i.a == 15 { return fail(BAD_REG, i.a); }
+        var base = 0x4700u32;
+        if v == 15 { base = 0x4780; }
+        return h(base | (i.a << 3));
+    }
+    if v == 16 { return mem(i.a, i.b, i.c == 1, i.d, i.e, i.f); }
+    if v == 17 {
+        let short = ldr_lit(i.a, i.b as i32, false);
+        if short.n != 0 { return short; }
+        return ldr_lit(i.a, i.b as i32, true);
+    }
+    if v == 18 { return push(i.a); }
+    if v == 19 { return pop(i.a); }
+    if v == 20 { return ldrex(i.a, i.b, i.c); }
+    if v == 21 { return strex(i.a, i.b, i.c, i.d); }
+    if v == 22 { return w(0xF3BF, 0x8F5F); }
+    if v == 23 { return w(0xF3BF, 0x8F4F); }
+    if v == 24 { return w(0xF3BF, 0x8F6F); }
+    if v == 25 { return h(0xB672); }
+    if v == 26 { return h(0xB662); }
+    if v == 27 {
+        if bad_gp(i.a) { return fail(BAD_REG, i.a); }
+        return w(0xF3EF, 0x8010 | (i.a << 8));
+    }
+    if v == 28 {
+        if bad_gp(i.a) { return fail(BAD_REG, i.a); }
+        return w(0xF380 | i.a, 0x8810);
+    }
+    if v == 29 { return h(0xDE00 | i.a); }
+    if v == 30 { return h(0xBF00); }
+    if v == 31 { return h(0xBF30); }
+    return h(0xBE00 | i.a);
+}
