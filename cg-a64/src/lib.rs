@@ -9,6 +9,7 @@
 //!   [`Error`] that names the form, the operand and the allowed range.
 //! - [`Form`] lists every encoding form the encoder emits, with its fixed
 //!   bits, for decoders that want to cross-check (`a64-sim`).
+//! - [`elf_so`] writes an `ET_DYN` shared library for the NDK.
 //! - [`alias`] builds the usual assembler aliases (MOV, CMP, LSL, SXTW,
 //!   CSET, ...) and multi-instruction constant loads.
 //!
@@ -29,6 +30,7 @@
 
 pub mod alias;
 mod bitmask;
+pub mod elf_so;
 mod encode;
 mod form;
 mod inst;
