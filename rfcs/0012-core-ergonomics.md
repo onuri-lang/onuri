@@ -1,6 +1,6 @@
 # RFC-0012: Core ergonomics from stage-2 friction
 
-- **Status:** Draft (to be decided by ADR after review)
+- **Status:** Decided ([ADR-0012](../docs/adr/0012-core-ergonomics.md), 2026-12-02); not implemented yet (section 11)
 - **Author:** core lane (drafted for Lumina)
 - **Reviewers:** core domains with veto (Android, embedded, server, AI/GPU; CONSTITUTION 6.3); Web (advisory); security (6.6)
 - **Depends on:** RFC-0001 (candidate A, ADR-0003), RFC-0003 (a2), RFC-0004, RFC-0005, RFC-0006, RFC-0007, RFC-0008, RFC-0010; RFC-0011 (draft, PR #87) for the boundary forms it mentions
@@ -65,9 +65,10 @@ var buf: [u8; MAX_TOKENS] = [0u8; MAX_TOKENS];
 ```
 
 - **Form.** `const NAME: T = e;` at item level. The type is always written (as in Rust). `pub const` is visible to the package (RFC-0008 visibility) and is part of the module interface.
-- **Types.** Integers, floats, `bool`, arrays of these, plain copyable structs, tuples (4.4) and enums of these, `&str` (a text literal). Not: resources, collections, references other than text literals, raw pointers.
+- **Types.** Integers, floats, `bool`, arrays of these, plain copyable structs, tuples (4.4) and enums of these, `&str` (a text literal). Not: resources, collections, references other than text literals, raw pointers, function pointers (directly or in a field). So no const or global initializer holds a code address: no table that `ir::prune` cannot see, and no load-time relocation (A6). A function-pointer table is built at run time, or waits for RFC-0011 §9 item 11.
 - **Constant expressions.** Literals; other `const` items; arithmetic, bit, comparison and logical operators; `as` casts; array list and repeat literals (4.2); struct, tuple and enum literals; the integer built-ins of 4.6; `if` and `match` expressions (4.3) over constant parts. No function calls. Evaluation follows the run-time rules exactly: an operation that would trap (overflow of `+`, division by zero, shift past the width) is a compile error that names the operation. Cycles between consts are errors that name every const in the cycle.
 - **Use.** A const is a value, not a place. It has no address of its own: `&N` on a scalar const borrows a temporary (4.5), as in Rust. `&OPS` and `&OPS[a..b]` of an array const are views of read-only static data, like a text literal: `'static`, usable across `await` (the a2 literal rule extends to them).
+- **Exact folding.** Float operations fold bit-exactly by the run-time rules of the target width (IEEE 754, round-to-nearest-even, no fast-math, G4). A length or capacity from a const whose object would not fit the target's 32-bit sizes (`[u64; N]` past 2^31 bytes, `#[tasks(N)]` with too large a state) is a compile error. `&mut CONST` is an error (it would change a copy); `&CONST` is allowed.
 - **Array lengths and capacities.** A `u32` const may be used where a length is written: `[u8; N]`, `FixedVec<T, N>`, `FixedString<N>`, `Ring<T, N>`, `#[tasks(N)]`. This is the main reason for consts on embedded.
 - **Lowering.** A scalar const is folded into each use. An array, struct or tuple const lowers to one read-only static (IR `rodata`, generalized in section 5), and a use reads it. Address identity of a const is not promised, so identical array consts may be merged (embedded preference: flash). An array or struct const that holds `&str` values lowers to one byte blob plus a table of offsets and lengths, so it needs no load-time relocation (A6, Android). Under `gpu` a const array lowers to the device's constant data, and `&OPS` there has that address space (G2); a host `rodata` pointer is never valid on the device.
 - **Immutable globals.** Today an immutable `global x: T = lit;` is how agents wrote constants (PR #88: error kinds are `pub global`; PR #89: codes are immutable globals). With `const`, that form has no remaining purpose and is two ways to do one thing (CONSTITUTION 4.3). A `global` that is neither `var` nor `Atomic<T>` becomes an error with the fix "write `const NAME: T = …;`". The first implementation PR converts every existing source file. `global var`, `Atomic` globals and RFC-0011's UI slots are unchanged.
@@ -85,6 +86,7 @@ let words = vec!["fn", "let", "if"]; // Vec<&str>
   - `vec![e1, …, en]` (`n ≥ 1`): a `Vec<T>` of these elements in order. Movable elements are moved in.
   - `vec![x; n]`: a `Vec<T>` of `n` copies of `x`. `n` is a `u32` expression evaluated once. When `n` times the element size overflows or passes the buffer limit, it traps (F3); it never wraps. `x` must be copyable (there is no `clone`); a movable `x` is an error that suggests a `for` loop with `push`.
   - `vec![]` is an error with the fix `Vec::new()` (one way to make an empty `Vec`).
+  - In `vec![a, f()?]` the elements are evaluated into the new buffer and the length is set only after the last store; on an early exit (`?`, a trap) the elements already written are dropped and the buffer is freed.
   - Both allocate once, the exact length (`with_capacity` then stores). They trap when allocation fails, like `with_capacity` (F3). There is no `try_` form; write `Vec::try_with_capacity(n)?` and `push` for that.
   - `vec!` is not a general macro facility. It is one built-in literal form, written like Rust's so that agents need no new spelling. `vec` stays a usable identifier; only `vec!` followed by `[` is the literal.
 - **`v.resize(n, x)`** (Rust) is added: grow with copies of `x` or truncate to `n`. Growth follows `push`'s rules; truncation drops like `truncate`.
@@ -111,6 +113,7 @@ return match s.get(0..3) { Some(t) => t.byte_len(), None => 0 };
 - **Positions.** Anywhere an expression is allowed: initializers, assignments, `return`, arguments, operands, struct fields. As a statement (`if c { f(); } else { g(); }`, `match … { }`) nothing changes.
 - **Ownership.** A movable result is moved out of the branch that produced it. Values that a branch moves from outside follow the existing join rule (moved in all branches that finish, or in none). A reference-typed result (a view) borrows from every place that any branch borrows from; the borrow check treats it as live borrows of all of them. This is sound and simple; it is stricter than Rust only where branches borrow different places.
 - **Must-use.** A `Result` value from a branch must be used like any other (S4).
+- **Literal views and `await`.** A view joined from two different text literals or consts (`if c { "on" } else { &OPS_TXT[..] }`) is not a literal view under the a2 rule (syntax-v0 §5): the task state keeps only offsets, so it could not recover which object the view was in. Using it after an `await` is the ordinary a2 error. A view joined from the same literal on every path stays a literal view.
 - **Async and sections.** `await` stays a statement and is not allowed inside a branch of an expression `if`/`match` (as today for `match` arms). `?` is allowed.
 - **Lowering.** A result slot (or a block parameter for a scalar) and the same branches as the statement form. No IR change.
 
@@ -126,7 +129,7 @@ var m: Map<(u32, u32), u32> = Map::new();
 match (a, b) { (Some(x), Some(y)) => x + y, _ => 0 }
 ```
 
-- **Types** `(T1, …, Tn)` with `n ≥ 2`. `()` is the existing unit type. A one-element tuple `(T,)` is an error ("use the value"): it has no use that a plain value lacks.
+- **Types** `(T1, …, Tn)` with `n ≥ 2`. In stage 2 an element is never a reference or a view (`(&mut x, 0)` is an error): a copyable tuple would otherwise copy a `&mut` (soundness review, finding 6). Return the values, or a struct with a view field under syntax-v0 §6. `()` is the existing unit type. A one-element tuple `(T,)` is an error ("use the value"): it has no use that a plain value lacks.
 - **Values** `(e1, …, en)`, elements evaluated left to right. A tuple is a plain struct with fields `.0`, `.1`, …: copyable when every element is copyable, movable otherwise, with RFC-0004 §4.1's rules for both.
 - **Destructuring** `let (a, b) = e;` and `var (a, b) = e;` with names and `_`, nested (`let ((a, b), c) = …`). This is the only irrefutable pattern form added. A movable tuple moves its elements into the names; `_` follows RFC-0004's rule (it may not stand for a movable element).
 - **Patterns in `match`.** A tuple pattern `(P1, …, Pn)` nests like a variant's payloads. Exhaustiveness treats a tuple as a type with one constructor (Maranget 2007 handles this directly).
@@ -204,14 +207,22 @@ pub fn on_input(node: i32) { BLOCKS.clear(); … BLOCKS.push(b); }
 
 Today the frontend asks for `critical { }` around every borrow of every `global var` (syntax-v0 §3). The IR checker is already precise: it applies E8 only "when any `handler(interrupt(n))` exists", to globals reached from both contexts (spec/ir-v0.md@96c5848 §6). The frontend rule is replaced by a precise one, checked on the whole program (code generation is whole-program, RFC-0008 U3).
 
-**Contexts.** Every function belongs to the contexts it is reachable from (over direct calls; an indirect call reaches every address-taken function of its signature, RFC-0011 §4.2):
+**Call edges.** Reachability, here and in rule B, follows every edge on which code can run, not only written calls (soundness review, finding 1):
+- direct calls; an indirect call reaches every address-taken function of its signature (RFC-0011 §4.2);
+- **implicit drops**: a `drop` at scope end, at `return`/`break`/`continue`/`?`, at the end of a temporary's statement (§4.5), and the drop glue of a type, which reaches its destructor;
+- **drops inside generated methods**: `clear`, `truncate`, `resize`, `remove`, assignment over a value, and a collection's drop run the element type's drop glue;
+- **task operations**: `f::start`, `f::poll` and `f::cancel` reach the body of `f` and the drop glue of its state.
+
+**Contexts.** Every function belongs to the contexts it is reachable from over these edges:
 
 | Context | Roots | Concurrency |
 |---|---|---|
 | main | `#[entry]`; `#[export]`; `#[handler(event(..))]`; RFC-0011 `ui_thread` exports and NativeActivity callbacks (UI thread only); Wasm exports (one thread, W10) | one at a time, on one thread |
 | interrupt *n* | `#[handler(interrupt(n))]`, one context per *n* | preempts main and lower priorities |
-| any thread | an RFC-0011 JNI export without `#[cap(ui_thread)]` (none exist yet); a function whose address is passed to an extern or stored where foreign code can reach it, unless it is `#[cap(ui_thread)]` (a `pthread_create` start routine, a callback a C library may call from its own thread); any root that a runtime may run on more than one OS thread (tasks of a multi-threaded scheduler, a glue-style `android_main` on its own thread) | may run on several threads at once |
+| any thread | an RFC-0011 JNI export without `#[cap(ui_thread)]`; every address-taken function whose address reaches an argument to an extern or import, a store to memory, or a global, followed through Onuri parameters and returns to the `call_indirect` that uses it (so `visit` passed to `jni::with_local_frame` and called there through Onuri code is not any-thread for that reason alone), unless it is `#[cap(ui_thread)]` (a `pthread_create` start routine, a callback a C library may call from its own thread); any root that a runtime may run on more than one OS thread (tasks of a multi-threaded scheduler, a glue-style `android_main` on its own thread) | may run on several threads at once |
 | kernel | `#[handler(kernel)]` | many lanes at once |
+
+**Foreign callbacks are roots.** Every function whose address reaches foreign code, as defined in the any-thread row, is a root: of the main context if it is `#[cap(ui_thread)]` (a NativeActivity callback in `ANativeActivityCallbacks`, a `ui_thread` comparator passed to C, RFC-0011's JS callback trampoline), of the any-thread context otherwise; a root for guard placement (below); and a root for §4.9.
 
 A runtime may not run main-context roots in parallel. A scheduler that spreads tasks over several threads (for S2) puts those roots in the any-thread context.
 
@@ -229,7 +240,8 @@ When any interrupt handler is present, E8 keeps failing exactly as today for eve
 **Rule B (no hidden alias).** A reference to a non-shared `global var`, or into it (`&G`, `&mut G`, `&G.f`, `&mut G[a..b]`, passing it by reference, a `for` over it), must not be live across a call that can touch `G`:
 - a direct call to a function whose reachable set touches `G`: error `global_borrow_call`, naming the call, the global and the borrow's line, with the fix "pass the reference on (`render(&mut G)`, when `render`'s reachable set does not touch `G` by name), or end the borrow before the call";
 - an indirect call, through the same reachable set;
-- an extern call (an import), only if `G` is touched by a main-context root that the host can call during that import (a **nested entry**: a JS callback, a JNI up-call; RFC-0011 §4.6). That cannot be seen at compile time. So every export and event root whose reachable set touches a global that some function borrows across an extern call gets a one-word **entry guard**. A nested entry into such a root, while another entry of the program is active on the thread, traps with `reentrant_entry`, naming the global. Roots that touch no such global get no guard, and a program that never holds a global borrow across an import (Web L1) has no guard at all.
+- an implicit drop or a task operation (the edges above), through the reachable set of the destructor or task body; the error names the dropped value;
+- an extern call (an import), or a call to a function whose reachable set contains an extern call (a callee that calls an import while the caller's borrow is live, including `jni::with_local_frame(env, n, obj, &mut G, visit)`), only if `G` is touched by a main-context root that the host can call during that import (a **nested entry**: a JS callback, a JNI up-call; RFC-0011 §4.6). That cannot be seen at compile time. So every root (export, event handler or foreign callback) whose reachable set touches a global that is borrowed across an extern call, directly or through a callee as above, gets a one-word **entry guard**. A nested entry into such a root, while another entry of the program is active on the thread, traps with `reentrant_entry`, naming the global. Roots that touch no such global get no guard, and a program that never holds a global borrow across an import (Web L1) has no guard at all.
 
 **Global borrows stay local.** A reference to or into a non-shared `global var` may not be returned, stored in a struct, tuple, collection or task state, or be live across `await` (another entry can run during the suspension). The error is `global_borrow_escapes`. Shared globals keep IR v0 §6's rule that their address never escapes a function or a section. So rule B, which checks calls within one function, sees every live borrow of a global.
 
@@ -239,7 +251,9 @@ When any interrupt handler is present, E8 keeps failing exactly as today for eve
 
 **Guard placement is visible.** The guard flag is one zero-initialized word in `.bss` (or Wasm linear memory) with no init step (A6, W2). The compiler reports each guarded root as a note at compile time, so an author knows where a `reentrant_entry` trap can happen.
 
-A method call on a global place (`G.push(x)`, `G[i] = v`, `G.len()`) is a borrow that ends when the method returns. The generated collection methods call no user function and no import (only the allocator), so these calls never meet rule B.
+**Accesses to a global collection are borrows for their whole statement part** (soundness review, finding 4). In `G[i] = e`, `G[i] op= e`, `G[i].f = e` and a method call `G.m(args)`, the global is borrowed from the first evaluation in that access (the receiver or the index) to the store or the method's return. Every call in the index, the arguments or the right side is checked by rule B. So `G[i] = grow();` and `G.push(f());`, where `grow` or `f` touches `G`, are `global_borrow_call` errors with the fix "bind the value first: `let x = f(); G.push(x);`". A read-only method of the same global inside the access (`len`, `capacity`, `byte_len`, `get`, `contains_key`, a `G[j]` read) is evaluated before the access's borrow starts and is not a rule-B call, so `G.push(G.len())`, `G[G.len() - 1] = x` and `M.insert(k, M.len())` are accepted, as in Rust. A method that changes `G` there (`G[i] = G.pop()`) stays an error. This is stricter than the local rule (where the right side runs first) on purpose: a callee can reach a global by name, so the order alone would not protect the buffer.
+
+The generated methods of a **global** collection call no user function and no import (only the allocator), because a global's elements hold no resource (4.7.1). Their only implicit edges are drops of plain data and nested collections, which run no user code. A local collection of resources is different: its `clear` runs user destructors, which are edges above.
 
 Why rule B: rule A of candidate A says a place is not changed while a `&` to it is live, and is not used while a `&mut` to it is live (syntax-v0 §6). For a local, the borrow check sees every use. For a global, a callee can use it by name, out of sight. Rule B closes exactly that gap. It is needed for memory safety once criterion 3c brings views into `Vec` buffers back: a view into `G`'s buffer, then a callee's `G.push`, would dangle. In stage 2 before 3c, no such view exists (RFC-0007 §11), so rule B there protects the `&mut` exclusivity that the language promises (and that a later optimizer may rely on).
 
@@ -272,13 +286,17 @@ RFC-0008 §9.5 promises: "every item not reachable from `#[entry]`, a handler or
 1. The `#[entry]` function.
 2. Every `#[handler(..)]` function (interrupt, event, kernel).
 3. Every `#[export]` function (RFC-0008 §9.1; RFC-0011's `jni =` exports and `JNI_OnLoad`).
-4. Functions and globals the target's runtime names (`front::modules::RESERVED_SYMBOLS`: `_start`, `reset`, `fault`, …). Each backend lists its own: the Thumb vector table and every handler it names; on Android `ANativeActivity_onCreate`, `JNI_OnLoad` and `android_main`.
+4. Every function whose address reaches foreign code (§4.7.3, "Foreign callbacks are roots").
+5. The panic hook, when `#![panic(..)]` names one (it belongs to every context, since it runs wherever a trap happens, interrupt context included, and may name only `Atomic` globals), and every symbol that a backend or the generated shim references (trampolines, the JS callback trampoline, glue).
+6. Functions and globals the target's runtime names (`front::modules::RESERVED_SYMBOLS`: `_start`, `reset`, `fault`, …). Each backend lists its own: the Thumb vector table and every handler it names; on Android `ANativeActivity_onCreate`, `JNI_OnLoad` and `android_main`.
 
 **Reachability.** From the roots, follow every reference in a kept function:
 - `call` targets, `func.addr` targets (RFC-0011; so an address-taken function is kept even if only a table holds it), and `call_extern` targets;
 - `global.addr` targets (globals and `rodata`);
 - the destructors that a kept `drop` or a kept type's drop glue can run;
 - the generated functions of a std collection instance that kept code calls.
+
+**Hard failure.** After pruning, the pass checks that no surviving function, global or `rodata` initializer refers to a removed item. If one does, compilation fails with an internal error that names both. A miss in the root list is then a build failure, never a call to removed code.
 
 **What is removed.** Every function, global, `rodata` object and `extern fn` declaration not reached. Type definitions are not emitted as code, so they need no rule. A removed `extern fn` emits no import: no Wasm import entry, no `.dynsym` entry and no `DT_NEEDED` for a library that only it used. The survivors keep their original order, so the output stays deterministic. The Wasm shim is generated from the pruned module, so a removed `extern fn` has no shim function. The `@rand_seed` import exists only if a `Map`'s first allocation is reachable.
 
@@ -335,6 +353,7 @@ Each implementation PR carries its tests. A form is not done until it runs on th
   - 6: every method at every width with 0, 1, the maximum and the minimum, against a table computed by Rust in the test (an oracle, CONSTITUTION 2.5).
   - 7: a global `Vec` and `Map` across export calls (`Machine::call_export`); `heap_held_by_globals`; `Map::new()` makes no host call; a task holding a `Vec` is cancelled and frees it; rule S with and without handlers (embedded L1's E8 variant must still fail); `global_thread_shared`; rule B's `global_borrow_call`; a nested entry that trips `reentrant_entry`, and a program with no guard at all (count the guard instructions: zero).
   - Review additions: a kernel touching a `global var` (`global_in_kernel`); a tuple as a kernel parameter; a function passed to `pthread_create` that touches a global (any-thread, so `global_thread_shared`); a returned `&G`, a stored `&G` and a `&G` live across `await` (`global_borrow_escapes`); the two must-fail temporaries of 4.5; `let r = id(&G); reset(); use(r);` with `id` returning its reference parameter is `global_borrow_call` (elision keeps `&G` live through `r`, syntax-v0 §6); `vec![x; n]` with an overflowing size traps; `rodata` alignment after an odd-length text literal; the Web event queue (a synchronous `focus()` event is delivered after the export returns, with no trap); a trap ends the instance; `heap_held_by_globals` is reported after every event, and the Web L2 rewrite asserts it does not grow across repeated identical events (W6).
+  - Soundness review (§10.4), each as a must-fail program unless stated: a destructor that changes a global `FixedString` while `as_str()` of it is live; an interrupt handler whose local's destructor writes a global (E8 still required); a callee that calls an import while the caller lends it `&G`, and a nested `poke` export (guard placed, `reentrant_entry`); a `ui_thread` callback stored in a C table that touches a global borrowed across an import (guarded); `G[i] = grow()` and `G.push(f())` with `f` touching `G`; a view joined from two literals used after `await`; `(&mut x, 0)`; a const holding a function pointer; `&mut CONST`; a const length too large for 32-bit sizes; a float const folded bit-exactly; `vec![a, f()?]` on the `Err` path drops `a` once and frees the buffer; prune's hard failure on a deliberately broken root list.
   - 8: `as_ptr()` on empty text passes `(p, 0)` and does not trap.
   - 9: one test per root kind; a function reached only from an unreached function is removed; a `func.addr` target is kept; drop glue is kept; an uncalled `extern fn` emits no import.
 - **Oracle.** New programs in the `cg-x64` and `cg-thumb` oracles (and `cg-a64`/`cg-wasm` when they reach the 100-program rule): the bit operations at every width, `const` tables, tuples returned through slots, `if`/`match` expressions in loops.
@@ -420,7 +439,27 @@ The same four core reviewers re-read the revised text. All four confirmed their 
 - Server: `let r = id(&G); reset(); use(r);` must stay rejected through elision; added as a test (§7).
 - Embedded: a callback handed to a vendor C HAL is now any-thread, so its shared globals must be `Atomic<T>`; on Cortex-M0+ that fits only word-sized values. A later RFC may let such a callback be declared as interrupt context (§9 item 6).
 
-**No veto is open.** Web's advisory conditions are folded in; Web records no "cannot use this".
+**No domain veto is open.** Web's advisory conditions are folded in; Web records no "cannot use this".
+
+### 10.4 Soundness review (security, CONSTITUTION 6.6)
+
+One fresh adversarial reviewer tried to build safe programs that the rules accept and that break memory safety, race, or give a silent wrong result. It cast a **security veto** on four findings and asked for three more fixes. Stage 2 has no `Vec` views, but `FixedString::as_str()` on a global already turned each rule-B gap into an invalid `&str` in safe code (RFC-0006's UTF-8 invariant); after criterion 3c the same gaps would be use-after-free.
+
+| # | Finding | Severity | Resolved in |
+|---|---|---|---|
+| 1 | Implicit calls not seen: destructors at scope end, element drops in `clear`/`truncate`, task `poll`/`cancel`. A destructor that rewrites a global `FixedString` while a view of it is live; an interrupt handler's drop that writes a global bypasses E8 | veto | §4.7.3 "Call edges"; rule B's implicit-drop item; generated-method sentence limited to global collections |
+| 2 | Transitive nested entry: `render(&LOG)` where `render` calls an import and JS calls an export that rewrites `LOG`; also `with_local_frame(…, &mut G, …)` | veto | rule B: a call whose reachable set contains an extern call counts as an extern call, for the error and for guard placement |
+| 3 | Foreign callbacks that are not roots (`ui_thread` callbacks in C tables, the JS trampoline) get no context and no guard | veto | §4.7.3 "Foreign callbacks are roots"; §4.9 root 4; the any-thread row now covers every escaping address |
+| 4 | `G[i] = grow()` where `grow` reallocates `G`: a store into a freed buffer if the address comes first | veto | §4.7.3: an access to a global collection is a borrow for its whole statement part, so calls in it meet rule B |
+| 5 | A view joined from two literals is ambiguous for the a2 rule after `await` | must fix | §4.3 "Literal views and `await`" |
+| 6 | A copyable tuple holding `&mut` would copy it | must fix | §4.4: no reference elements in stage 2 |
+| 7 | Function pointers in consts or global initializers are invisible to `ir::prune`; panic hook and shim symbols not roots | must fix | §4.1 (no code addresses in consts or initializers), §4.9 roots 5–6 and the hard failure |
+| 8 | Minor: oversized const lengths, exact float folding, `&mut CONST`, `vec!` with `?`, undecidable "reachable by foreign code", borrow start in `G.push(f())` | minor | §4.1, §4.2, §4.7.3 |
+
+Each finding has a test in §7.
+
+**Re-check.** The same reviewer re-read the revised text: all four veto findings and findings 5–8 are closed, and it **lifted the security veto**. It raised three non-blocking refinements, now in the text: read-only methods of the same global inside an access are not rule-B calls (`G.push(G.len())` is accepted); the any-thread row follows a function address through Onuri parameters instead of treating every argument as escaping; the panic hook belongs to every context and names only `Atomic` globals.
+
 
 ## 11. Implementation plan
 
