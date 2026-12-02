@@ -478,6 +478,13 @@ fn multiply() {
     assert_eq!(run2(smulh, ONES, 1).0, ONES);
     assert_eq!(run2(smulh, MIN, MIN).0, 0x4000_0000_0000_0000);
     assert_eq!(run2(smulh, MIN, MAX).0, 0xC000_0000_0000_0000);
+    // SMULH/UMULH with Ra != 31 are constrained unpredictable
+    for w in [dp3(T, 2, F, 0, 1, 2, 3), dp3(T, 6, F, 0, 1, 2, 0)] {
+        assert_eq!(
+            stop_of(&[w], &[]).1,
+            Stop::Unpredictable { pc: CODE, word: w }
+        );
+    }
     // SMULH with sf = 0 is unallocated
     let w = dp3(F, 2, F, 0, 1, 2, XZR);
     assert_eq!(
@@ -1027,7 +1034,7 @@ fn unknown_encodings_stop_with_word_and_pc() {
         0x9E67_0000, // fmov d0, x0
         0xD69F_03E0, // eret
         0x3D80_0000, // str q0, [x0]
-        0xD500_401F, // msr spsel-ish (pstate)
+        0xD500_401F, // cfinv (FEAT_FlagM)
         0xD538_0000, // mrs x0, midr_el1
         0xD400_0002, // hvc #0
     ] {
@@ -1160,4 +1167,39 @@ fn faults_and_traps() {
         }
     );
     assert_eq!(m.x[0], 3);
+}
+
+#[test]
+fn write_only_pages_are_readable() {
+    // arm64 Linux maps PROT_WRITE alone as read/write.
+    let at = DATA + DATA_LEN;
+    let mut m = machine(&[ldst_uimm(3, 0, 2, 1, 0), ldst_uimm(3, 1, 3, 1, 0)]);
+    assert!(m.mem.map(at, 0x1000, a64_sim::mem::PROT_WRITE));
+    m.x[1] = at;
+    m.x[2] = 0x55;
+    assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
+    assert_eq!(m.x[3], 0x55);
+    // ...but not executable
+    let (_, stop) = stop_of(&[br(0, 1)], &[(1, DATA)]);
+    assert!(matches!(
+        stop,
+        Stop::Signal {
+            sig: Signal::Segv,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn unsupported_syscall_keeps_the_monitor() {
+    // ldxr; svc (openat: unsupported, stops); the host skips it; stxr succeeds.
+    let a = DATA + 0x800;
+    let mut m = machine(&[ldxr(3, 2, 1), SVC0, stxr(3, 3, 2, 1)]);
+    m.x[1] = a;
+    m.x[8] = 56;
+    assert!(matches!(m.run(10), Stop::Syscall { nr: 56, .. }));
+    assert_eq!(m.pc, CODE + 4);
+    m.pc += 4;
+    assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
+    assert_eq!(m.x[3], 0, "store-exclusive succeeded");
 }

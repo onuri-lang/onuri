@@ -37,6 +37,16 @@ struct Page {
     data: Option<Box<[u8; PAGE as usize]>>,
 }
 
+/// The effective permissions of a page: on arm64 Linux a writable page is
+/// also readable (PROT_WRITE alone maps as read/write).
+fn readable(prot: u8) -> u8 {
+    if prot & PROT_WRITE != 0 {
+        prot | PROT_READ
+    } else {
+        prot
+    }
+}
+
 #[derive(Default)]
 pub struct Memory {
     pages: HashMap<u64, Page, BuildHasherDefault<PageHasher>>,
@@ -146,7 +156,7 @@ impl Memory {
             let off = (a % PAGE) as usize;
             let n = (PAGE as usize - off).min(buf.len() - done);
             match self.pages.get(&(a / PAGE)) {
-                Some(p) if p.prot & need == need => match &p.data {
+                Some(p) if readable(p.prot) & need == need => match &p.data {
                     Some(d) => buf[done..done + n].copy_from_slice(&d[off..off + n]),
                     None => buf[done..done + n].fill(0),
                 },

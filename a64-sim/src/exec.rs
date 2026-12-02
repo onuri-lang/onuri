@@ -975,6 +975,11 @@ impl Machine {
                         acc.wrapping_add(p)
                     }
                 };
+                // SMULH and UMULH: Ra is "should be 11111"; other values
+                // are constrained unpredictable.
+                if matches!(bits(w, 23, 21), 0b010 | 0b110) && !sub && sf && bits(w, 14, 10) != 31 {
+                    return Err(Trap::Unpredictable);
+                }
                 let r = match (bits(w, 23, 21), sub, sf) {
                     (0b000, _, _) => addsub(ra, a.wrapping_mul(b)),
                     (0b001, _, true) => addsub(

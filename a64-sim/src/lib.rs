@@ -9,7 +9,8 @@
 //!   ([`Machine::load_raw`]), with a Linux initial stack (argc, argv, envp,
 //!   auxv with `AT_PAGESZ`, `AT_RANDOM`, `AT_PHDR`, `AT_ENTRY`).
 //! - Memory: 4 KiB pages with `PROT_*` permissions (`AT_PAGESZ` is 4096).
-//!   Fetch needs `PROT_EXEC`, a load `PROT_READ`, a store `PROT_WRITE`; a
+//!   Fetch needs `PROT_EXEC`, a load `PROT_READ` (or `PROT_WRITE`, which
+//!   implies read on arm64 Linux), a store `PROT_WRITE`; a
 //!   miss is SIGSEGV. Normal accesses may be unaligned (Linux user mode);
 //!   exclusives, load-acquire/store-release and atomics must be naturally
 //!   aligned and SP used as a base must be 16-byte aligned (SCTLR_EL1.SA0),
@@ -559,7 +560,6 @@ impl Machine {
 
     /// `SVC #0`: number in X8, arguments in X0..X5, result in X0.
     pub(crate) fn syscall(&mut self) -> Result<(), Trap> {
-        self.monitor = None;
         let nr = self.x[8];
         let a = [
             self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5],
@@ -696,7 +696,7 @@ impl Machine {
                 _ => err(EINVAL),
             },
             // mmap
-            222 => return self.sys_mmap(a).map(|r| self.x[0] = r),
+            222 => self.sys_mmap(a)?,
             // mprotect
             226 => match page_up(a[1]) {
                 Some(len) if a[0].is_multiple_of(PAGE) && a[0].checked_add(len).is_some() => {
@@ -719,6 +719,9 @@ impl Machine {
             }
             _ => return Self::syscall_unsupported(nr, "not implemented"),
         };
+        // A completed syscall is an exception return, which clears the
+        // local monitor. A stopped one changes nothing.
+        self.monitor = None;
         self.x[0] = r;
         Ok(())
     }
