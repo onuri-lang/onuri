@@ -66,7 +66,7 @@ Crate `cg-a64`:
 
 No NDK toolchain, linker or `libc` header is used to build. Platform libraries are reached only through dynamic imports (CONSTITUTION 2.1).
 
-The local runner is `a64-sim`, an A64 subset simulator in Rust, as `thumb-sim` was for stage 1. An arm64 CI runner confirms its results (ADR-0010 decision 7).
+The local runner is `a64-sim`, an A64 subset simulator in Rust, as `thumb-sim` was for stage 1. An arm64 CI runner, or the `qemu-aarch64` fallback, confirms its results (ADR-0010 decision 7).
 
 APK packaging (zip, binary XML manifest, signing) is not in stage 2. The `.so` is the deliverable. The VALUES.md rows that need an APK or an emulator are deferred to stage 3 (ADR-0010 decision 8).
 

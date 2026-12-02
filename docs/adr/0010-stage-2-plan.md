@@ -40,7 +40,7 @@ To revert: a later ADR reopens embedded or server. Under CONSTITUTION 3.1, one o
 1. the A64 encoder, with an encoding test for every instruction form it emits;
 2. AAPCS64 calls (arguments, returns, callee-saved registers, stack frames), with at least 30 oracle programs that make calls passing.
 
-Item 2 may be shown on `a64-sim` locally. The arm64 CI runner must confirm the same programs before the gate counts as met.
+Item 2 may be shown on `a64-sim` locally. The arm64 CI runner, or the `qemu-aarch64` fallback of decision 7, must confirm the same programs before the gate counts as met.
 
 Before the gate, Web builders work only on the items RFC-0010 §3.4 lists for that phase. If those are done, they may write benchmark tasks with the measurement lane. They do not work in `cg-a64`.
 
@@ -51,7 +51,7 @@ To revert: drop the gate (both lanes lower at once) by a new ADR; or close Web a
 Each open domain graduates on its own criteria (CONSTITUTION 3.1). Stage 2 as a whole graduates when all four groups are met.
 
 **1. Android** (all required)
-- **1a. Oracle.** At least 100 IR/source programs, covering every IR instruction `cg-a64` supports, give the same results as static AArch64 executables and on the interpreter. Required pass rate: 100%, on `a64-sim` and on the arm64 CI runner. The stage-1 oracle programs of `cg-x64` are reused where they fit.
+- **1a. Oracle.** At least 100 IR/source programs, covering every IR instruction `cg-a64` supports, give the same results as static AArch64 executables as on the interpreter. Required pass rate: 100%, on `a64-sim` and on the arm64 CI runner (or the `qemu-aarch64` fallback of decision 7). The stage-1 oracle programs of `cg-x64` are reused where they fit.
 - **1b. Litmus.** L1 (touch cycles the color, survives pause and resume) and L2 (background work, result posted to the UI thread) are built as `.so` files. A test host, built natively on the arm64 runner, loads each `.so` and drives it through the NativeActivity callback table (A1). `cg-a64`'s tests provide stub `libandroid` and `liblog` libraries for the imports. Checks:
   - the framebuffer log and the event trace match the interpreter's;
   - the A4 destroy variant: after the destroy event, the surface is released and no handle survives;
@@ -82,7 +82,7 @@ Node.js is the only gating runtime. A run in a headless browser is an optional m
 
 **4. Benchmark** (all required)
 - **4a.** The redesigned benchmark (decision 5) is run, and the result is recorded in `bench/results/<date>/` with every measure.
-- **4b. The instrument separates something.** The primary test of decision 5 (final success, Opus 5.5 against the smaller model) gives p < 0.05. If even the models do not separate, the design has failed: 4b is not met, and a new design is written.
+- **4b. The instrument separates something.** The primary test of decision 5 (final success, Opus 5.5 against the smaller model) gives p < 0.05. If even the models do not separate, the design has failed: 4b is not met, and a new design is written. 4b tests the instrument, using two models. A passed 4b does not mean that the languages separate.
 - **4c. Core hypothesis.** With the primary model (Opus 5.5), Onuri's final success is not more than 20 points below the worst of Python, TypeScript and Rust. The smaller model's results are reported, not gated: its failures mostly measure the model's capacity.
 
 Separation between languages is reported as found. It is not a criterion: the result of an honest measurement cannot be required in advance.
@@ -120,17 +120,21 @@ To revert: a new ADR with other numbers; the harness follows it.
 - Hidden tasks live only in `onuri-lang/harness`, and public records give per-language totals for them (ADR-0008 decision 2, as amended below).
 - Tasks may use collections. Views into growable collections are allowed only after 3c.
 
-**Ceiling and floor guards.** Before the full run, the smaller model writes Python for all 8 build tasks, once each, with fix rounds.
-- **Ceiling:** if all 8 reach final success, the tasks are made harder.
-- **Floor:** if the smaller model's final success is near 0% in every language in the pilot (below), the tasks are made easier.
+**Ceiling and floor guard.** This runs first, before the pilot. The smaller model writes Python for all 8 build tasks, once each, with fix rounds.
+- **Ceiling:** 8/8 final success: the tasks are made harder, and the guard runs again.
+- **Floor:** 0/8 final success: the tasks are made easier, and the guard runs again.
+- Otherwise the pilot (below) follows.
 
 **Protocol.** One fresh agent per task × language × model × run.
 - Each attempt runs in its own sandbox directory. It holds the task text, the files of a maintenance task, and the compiler or interpreter for its language. It has no checkout of `onuri` or `onuri-lang/harness`, and no `pilot/` reference.
-- The agent may write files and run the compiler and the grader. During fix rounds the grader runs only the **visible** cases and shows only their results.
+- **The isolation is real, not by instruction.** The attempt runs in a container, a namespace sandbox (bubblewrap style), as a separate OS user, or in a Claude Code sandbox with read limits. Before the run, a check confirms that an attempt cannot read `~/onuri` or `~/onuri-harness`. The record names the mechanism and the check.
+- The agent may write files and run the compiler and the grader. During fix rounds the grader runs only the **visible** cases and shows only their results. For hidden tasks, the split between visible and hidden cases is defined in the harness.
 - A **fix round** is one grader run on visible cases followed by an edit. At most 5 rounds.
 - After the last round, the program is graded on all cases, hidden ones included. Hidden-case results are never shown to the agent.
 
-**ADR-0008 decision 2 is amended for this protocol.** Stage-1 hidden-task agents ran with no file or shell tools. Stage-2 attempts have tools, so the sandbox and the visible-only grader above take that place. The rest of decision 2 (where tasks and results live, retiring a leaked task) is unchanged.
+**ADR-0008 decision 2 is amended for this protocol.** Stage-1 hidden-task agents ran with no file or shell tools. Stage-2 attempts have tools, so the isolated sandbox and the visible-only grader above take that place. The rest of decision 2 (where tasks and results live, retiring a leaked task) is unchanged.
+
+**Fallback without isolation.** If no isolation mechanism is available, hidden tasks keep ADR-0008's protocol: no file or shell tools, first try only, graded only at the end. Public tasks still use fix rounds. Hidden and public results are then reported apart, and the hidden set gives first-try success only.
 
 **Models.** The primary model is the current one (Claude Opus 5.5 at the time of writing). The smaller one is the smallest Claude model that Claude Code offers under the subscription at the time of the run. The record names both.
 
@@ -149,7 +153,9 @@ To revert: a new ADR with other numbers; the harness follows it.
 **Statistics, fixed before any data.**
 - **Primary test (criterion 4b):** final success, Opus 5.5 against the smaller model, pooled across languages, paired by task. The unit is the task (12 tasks): for each task, the difference in success rate between the models. A two-sided paired permutation test over tasks gives p < 0.05.
 - **Secondary tests:** every other comparison, including every language pair under each model, on final success, first-try success, rounds to pass and bugs per program. All are task-clustered: success rates and rounds by a paired permutation test over tasks, bugs by a bootstrap that resamples tasks. Holm correction across the whole secondary family.
-- **Power.** Results cluster by task, so the effective sample is closer to 12 tasks than to 36 attempts. Even unclustered, a cell at the ceiling (36/36) separates from another only if that one is at 30/36 or below. Clustering makes this harder. A secondary result that is not significant is recorded as "no separation shown", not as "equal".
+- **Power.** Results cluster by task, so the effective sample is closer to 12 tasks than to 36 attempts.
+  - The primary test needs at least 6 tasks that differ, all in the same direction, for p < 0.05 (2/64 ≈ 0.031 when only those 6 differ).
+  - For comparison, an unclustered Fisher exact test (not the primary test) separates a cell at the ceiling (36/36) from another only if that one is at 30/36 or below. Clustering makes this harder. A secondary result that is not significant is recorded as "no separation shown", not as "equal".
 - The record reports every comparison, not only the significant ones.
 
 **Pilot and budget.**
@@ -187,7 +193,7 @@ To revert: a new ADR with other thresholds. Only Lumina can lift a crossed line.
 
 **Local runner.** The agents' machine has Node.js v24 through nvm (`~/.nvm/versions/node/v24.11.1`, not on the non-interactive `PATH`, so tools call it by full path), an x86-64 OpenJDK 17, and no QEMU.
 - The Android lane builds `a64-sim`, an A64 subset simulator in Rust, as `thumb-sim` was for stage 1. It runs static AArch64 executables with the syscalls the runtime uses.
-- `a64-sim` counts locally for the oracle and for the Web gate's 30 programs. The arm64 CI runner confirms every result before a criterion or the gate counts as met.
+- `a64-sim` counts locally for the oracle and for the Web gate's 30 programs. The arm64 CI runner, or the `qemu-aarch64` fallback below, confirms every result before a criterion or the gate counts as met.
 - The Web lane uses the local Node.js.
 - The JNI round trip (1c) and the `.so` test host (1b) need an arm64 machine, so they run only in CI.
 
@@ -243,7 +249,8 @@ To revert: if Lumina reads 2.4 more narrowly or more widely, update this decisio
 
 - RFC-0010 is decided.
 - `domains/web/VALUES.md` is written by the Web lane in stage 2. Web stays advisory (CONSTITUTION 6.3) unless the promotion stop line triggers a review.
-- ADR-0008 decision 2 is amended for stage-2 benchmark attempts (decision 5).
+- ADR-0008 decision 2 is amended for stage-2 benchmark attempts (decision 5). ADR-0008 carries a note saying so.
+- The harness README (lines 15–16, the hidden-task protocol) is updated by a harness PR that cites this ADR.
 - The harness needs an `expert-web` agent (advisory) and the worker counts of decision 4 (CONSTITUTION 7.6). That change is made in `onuri-lang/harness` and cites this ADR.
 - A third domain may open once Android or Web meets its criteria (CONSTITUTION 3.1), by a new ADR.
 - The README status line and its criteria table move to stage 2.
