@@ -1242,7 +1242,8 @@ pub fn prompt_agentic(
             "This is a maintenance task: `solution/` already holds the working program the task \
              describes, with `solution/main.{ext}` as its entry. Change it as the task asks; keep \
              everything else working, as the program is also graded on cases the change must \
-             not break. {modules}"
+             not break. Where the notes above say \"in one file\", keep the program a package \
+             of several files as it is in `solution/`. {modules}"
         )
     } else {
         format!(
@@ -1295,8 +1296,13 @@ fn prompt_with(
             spec_for(&read("spec/syntax-v0.md")?, c)
         ),
     };
+    let verb = if crate::bench::find(task).is_some_and(crate::bench::is_maintenance) {
+        "changing"
+    } else {
+        "writing"
+    };
     Ok(format!(
-        "You are writing one program for a programming task.\n\n{material}\n\n---\n\n{}\n---\n\n\
+        "You are {verb} one program for a programming task.\n\n{material}\n\n---\n\n{}\n---\n\n\
          {ending}",
         match crate::bench::find(task) {
             Some(t) => t.text.to_string(),

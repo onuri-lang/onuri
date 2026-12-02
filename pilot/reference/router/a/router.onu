@@ -89,8 +89,14 @@ pub fn run(r: &mut Router, c: &Cmd, o: &mut Out) -> Result<u32, u32> {
     if op == 12 {
         return acl::add(&mut r.acl, a0, a1, a2, a3, a4);
     }
-    neighbours::listing(&mut r.nc, o);
-    return Ok(0);
+    if op == 11 {
+        neighbours::listing(&mut r.nc, o);
+        return Ok(0);
+    }
+    // `reader` accepts only opcodes 1-12, so no other reaches here: trap (an index out of
+    // bounds) rather than run some other command.
+    let no_command = [0u32; 1];
+    return Ok(no_command[op]);
 }
 
 // The report at the end: number and counters of every configured interface.

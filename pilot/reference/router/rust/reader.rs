@@ -102,13 +102,14 @@ impl Reader {
             9 => Command::Lookup { addr: a[0] },
             10 => Command::Routes,
             11 => Command::Neighbours,
-            _ => Command::Acl(Rule {
+            12 => Command::Acl(Rule {
                 permit: a[0],
                 src: a[1],
                 src_len: a[2],
                 dst: a[3],
                 dst_len: a[4],
             }),
+            _ => unreachable!("arity() accepts only opcodes 1-12"),
         })
     }
 }

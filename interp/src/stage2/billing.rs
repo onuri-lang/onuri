@@ -470,7 +470,7 @@ fn edge() -> Vec<Vec<u32>> {
         with_plans(&[
             2, 1, 1, 4, 1, 2, 5, 12, 1, 2, 9, 9, 1, 3, 1, 4, 1, 8, 5, 4, 1, 9, 5, 12, 1, 1, 9, 12,
             1, 2, 9, 4, 1, 9, 1, 4, 1, 10, 1, 4, 1, 11, 1, 4, 1, 12, 1, 12, 1, 1, 13, 4, 1, 14, 1,
-            4, 1, 15, 1, 12, 1, 2, 16, 4, 1, 17, 1, 9, 1, 6, 1, 3, 1,
+            4, 1, 15, 1, 12, 1, 2, 16, 4, 1, 17, 1, 12, 1, 2, 14, 9, 1, 6, 1, 3, 1,
         ]),
         // Each part prices its units from the first tier of its own plan, and the invoice is
         // rounded once: 3 parts, back to plan 1.
@@ -507,13 +507,14 @@ fn edge() -> Vec<Vec<u32>> {
         // cannot be refunded.
         vec![
             1, 1, 10, 0, 0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 6, 1, 6, 2, 13, 0, 5, 13, 3, 5, 13, 1, 0,
-            13, 1, 301, 13, 1, 300, 3, 2, 13, 2, 5, 6, 1, 7, 3, 1, 13, 3, 1, 8, 3, 5, 1,
+            13, 1, 301, 13, 1, 300, 3, 2, 13, 2, 0, 13, 2, 999, 6, 1, 7, 3, 1, 13, 3, 1, 8, 3, 5,
+            1,
         ],
         // A refund that empties an invoice gives back its credit; a partial one does not; a
         // credit note that empties it gives back both.
         vec![
             1, 1, 10, 0, 0, 0, 0, 0, 2, 1, 1, 6, 1, 13, 1, 250, 6, 1, 7, 2, 40, 5, 1, 7, 2, 10, 5,
-            1, 6, 1, 13, 3, 300, 5, 1, 6, 1, 8, 4, 11, 1,
+            1, 6, 1, 13, 3, 50, 5, 1, 6, 1, 8, 4, 11, 1,
         ],
         // Credit is applied after the prorated total is rounded.
         with_plans(&[

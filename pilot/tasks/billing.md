@@ -189,7 +189,8 @@ Opcodes 12 and 13 are now valid commands; error 15 is now for an opcode that is 
 - **CREDIT** `i amount` is a refund paid as credit instead of money: it has the checks of
   `REFUND` plus error 6, adds `amount` to the refunded part of invoice `i` like `REFUND`
   does, and adds `amount` to the credit of the invoice's account. It outputs that account's
-  credit.
+  credit after any give-back below (when the `CREDIT` empties the invoice, the output already
+  includes the credit `BILL` took for it).
 - **BILL** uses credit: with `T` the amount of the period, it takes `c = min(credit, T)` from
   the account's credit, and the invoice's **total is `T - c`**. Credit left over is carried to
   the account's next invoices. Wherever the text above says "total" (`INVOICE`, `ACCOUNT`,

@@ -98,7 +98,8 @@ impl Reader {
             8 => Command::Stats { i: a[0] },
             9 => Command::Lookup { addr: a[0] },
             10 => Command::Routes,
-            _ => Command::Neighbours,
+            11 => Command::Neighbours,
+            _ => unreachable!("arity() accepts only opcodes 1-11"),
         })
     }
 }

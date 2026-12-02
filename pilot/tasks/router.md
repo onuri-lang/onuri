@@ -122,8 +122,8 @@ checks, in order:
    forwarded, else a code from 10 to 15, after which the packet is gone. Every verdict but
    0, 10 and 11 counts in `dropped` of `i`.
 3. 11 if `chk` is not the checksum of `src dst ttl len` (counts in `bad`).
-4. 10 if `dst` is one of the router's own addresses or the broadcast address (counts in
-   `local`). The packet is delivered whatever its TTL.
+4. 10 if `dst` is one of the router's own addresses (see the bug report) or the broadcast
+   address (counts in `local`). The packet is delivered whatever its TTL.
 5. 12 if `ttl` is 0 or 1.
 6. 13 if there is no route for `dst`.
 7. 15 if `len` is greater than the MTU of the route's interface.

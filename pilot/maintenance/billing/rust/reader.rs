@@ -125,7 +125,8 @@ impl Reader {
                 p: x[0],
                 units: x[1],
             },
-            _ => Command::Statement { a: x[0] },
+            11 => Command::Statement { a: x[0] },
+            _ => unreachable!("arity() accepts only opcodes 1-11"),
         })
     }
 }

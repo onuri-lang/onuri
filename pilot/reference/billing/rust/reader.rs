@@ -142,10 +142,11 @@ impl Reader {
                 p: x[1],
                 day: x[2],
             },
-            _ => Command::Credit {
+            13 => Command::Credit {
                 i: x[0],
                 amount: x[1],
             },
+            _ => unreachable!("arity() accepts only opcodes 1-13"),
         })
     }
 }

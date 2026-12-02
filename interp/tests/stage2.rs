@@ -111,8 +111,12 @@ fn starting_program(task: &str, key: &str) -> Vec<(String, String)> {
     load_submission(&path, lang_of(key)).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// ADR-0010 decision 5: a working multi-file program of 500-1,000 lines in each language.
-const MAINTENANCE_LINES: std::ops::RangeInclusive<usize> = 500..=1000;
+/// ADR-0010 decision 5: a working multi-file program of 500-1,000 lines. The Onuri and Rust
+/// programs have at least 500 lines of code (not blank, not only a comment); the Python and
+/// TypeScript ones are their natural translations, which may be shorter. None has more than
+/// 1,000 non-blank lines.
+const MAINTENANCE_MIN_CODE: usize = 500;
+const MAINTENANCE_MAX_LINES: usize = 1000;
 
 #[test]
 fn maintenance_tasks_start_from_a_working_program() {
@@ -156,10 +160,14 @@ fn maintenance_tasks_start_from_a_working_program() {
                 .flat_map(|(_, s)| s.lines())
                 .filter(|l| !l.trim().is_empty())
                 .count();
-            assert!(
-                MAINTENANCE_LINES.contains(&n),
-                "{task} start {key}: {n} lines"
-            );
+            assert!(n <= MAINTENANCE_MAX_LINES, "{task} start {key}: {n} lines");
+            if key == "A" || key == "rust" {
+                let code = code_lines(&files, "//");
+                assert!(
+                    code >= MAINTENANCE_MIN_CODE,
+                    "{task} start {key}: {code} lines of code"
+                );
+            }
             if !langs.contains(&key) {
                 continue;
             }

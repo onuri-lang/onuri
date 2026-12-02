@@ -253,5 +253,11 @@ pub fn run(b: &mut Billing, c: &Cmd, o: &mut Out) -> Result<u32, u32> {
     if op == reader::CREDIT {
         return credit(b, x0, x1, o);
     }
-    return statement(b, x0, o);
+    if op == reader::STATEMENT {
+        return statement(b, x0, o);
+    }
+    // `reader` accepts only opcodes 1-13, so no other reaches here: trap (an index out of
+    // bounds) rather than run some other command.
+    let no_command = [0u32; 1];
+    return Ok(no_command[op]);
 }

@@ -193,8 +193,10 @@ report with a failing case. Their format:
   program as it is, then the change. The agentic prompt then says that `solution/` already
   holds the program (`pilot prompt <task> <lang> --agentic`);
 - the starting program, a package in each language, is in
-  `pilot/maintenance/<task>/{a,rust,python,ts}/`: at least 4 files and 500–1,000 non-blank
-  lines in each language. An attempt starts with it in `solution/`
+  `pilot/maintenance/<task>/{a,rust,python,ts}/`: at least 4 files and at most 1,000
+  non-blank lines in each language; the Onuri and Rust programs have at least 500 lines of
+  code (not blank, not only a comment), and the Python and TypeScript ones are their natural
+  translations, which may be shorter. An attempt starts with it in `solution/`
   (`sandbox.py new --files pilot/maintenance/<task>/<lang dir>`);
 - `stage2::starting(<task>)` is the starting program's behaviour as a task named
   `<task>.start` (same text and cases, the old expected outputs). Cases where the two agree are
@@ -218,8 +220,8 @@ report with a failing case. Their format:
 
 | Task | The program | The change request | Why first tries fail |
 |---|---|---|---|
-| `billing` (**authored**) | Metered billing over 5 modules: accounts, rate plans with a daily fee and 3 usage tiers, usage records, invoices, refunds; 11 commands, 15 error codes (500-760 lines per language). | A feature: mid-period plan changes (CHANGE) with proration, and credit notes (CREDIT) carried to the next invoices. | Proration must reuse the tier code without changing how unchanged accounts are billed (regression cases); rounding is fixed by the text (half up, once per prorated invoice) and the existing code rounds per line; credits must survive a refund that empties an invoice; a plan an earlier part of the period is on stays in use. |
-| `router` (**authored**) | A packet router over 5 modules: a longest-prefix-match table, TTL and checksum handling, ARP-like neighbour cache with timeouts, per-interface counters (≈700 lines). | A bug report with a failing case: a packet for the router itself has its TTL decremented and may be dropped. Plus a small feature: an ordered ACL checked before routing. | The symptom shows in the forwarding module but the cause is in the classification of local addresses; the ACL must be checked before the TTL rule but after the checksum check, so the error counters keep their regression values. |
+| `billing` (**authored**) | Metered billing over 9 files: accounts, rate plans with a daily fee and 3 usage tiers, usage records, invoices, refunds; 11 commands, 15 error codes (500-760 lines per language). | A feature: mid-period plan changes (CHANGE) with proration, and credit notes (CREDIT) carried to the next invoices. | Proration must reuse the tier code without changing how unchanged accounts are billed (regression cases); rounding is fixed by the text (half up, once per prorated invoice) and the existing code rounds per line; credits must survive a refund that empties an invoice; a plan an earlier part of the period is on stays in use. |
+| `router` (**authored**) | A packet router over 5 modules: a longest-prefix-match table, TTL and checksum handling, ARP-like neighbour cache with timeouts, per-interface counters (511–780 lines per language). | A bug report with a failing case: a packet for the router itself has its TTL decremented and may be dropped. Plus a small feature: an ordered ACL checked before routing. | The symptom shows in the forwarding module but the cause is in the classification of local addresses; the ACL must be checked after the checksum check but before local delivery and the TTL rule, so the error counters keep their regression values. |
 
 The 3 hidden build tasks and 2 hidden maintenance tasks follow the same shapes and rules;
 their names and content are only in the harness.
