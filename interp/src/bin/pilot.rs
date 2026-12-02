@@ -3,7 +3,8 @@
 //!   pilot prompt <task> <lang> [--agentic]             the agent's first prompt
 //!   pilot grade <task> <lang> <file|dir> [--visible-only]   grade a submission
 //!
-//! `<lang>` is one of `A`, `B`, `C`, `rust`, `python`, `ts`. A directory is a program of
+//! `<lang>` is one of `A`, `B`, `C`, `rust`, `python`, `ts`. `<task>.start` is a maintenance
+//! task's starting behaviour (for checking a starting program by hand). A directory is a program of
 //! several files (`main.<ext>` is the entry). `grade` prints on stdout one JSON line that may be
 //! shown to the agent as is, and on stderr one with the researchers' data (case counts include
 //! hidden cases). With `--visible-only` (fix rounds of ADR-0010 decision 5), only the visible
@@ -32,6 +33,12 @@ fn main() -> ExitCode {
     }
     if let Ok(exe) = std::env::current_exe() {
         isolate_onuri_runs(exe);
+    }
+    // Maintenance tasks: `<task>.start` grades a starting program on the old behaviour.
+    for t in onuri_interp::bench::STAGE2 {
+        if let Some(start) = onuri_interp::stage2::starting(t) {
+            onuri_interp::bench::register(start);
+        }
     }
     let args: Vec<String> = std::env::args().collect();
     let usage = || {

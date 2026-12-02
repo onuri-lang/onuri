@@ -1,0 +1,51 @@
+// router: reads commands, runs them, then reports the counters of every interface.
+//
+// The package:
+//   codes       status codes, limits, prefix arithmetic
+//   reader      splits the input words into commands
+//   state       the router's state
+//   router      the dispatch of every command
+//   interfaces  interfaces, their counters, which addresses are the router's own
+//   routes      the routing table and longest-prefix match
+//   neighbours  the neighbour cache and its clock
+//   forwarding  the path of a packet through the router
+//   out         the words a command outputs after its status
+//   acl         the access list
+use pkg::reader;
+use pkg::router;
+use pkg::state;
+use pkg::out;
+
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var rt = state::new_router();
+    var rd = reader::new_reader();
+    var cmd = reader::new_cmd();
+    while !reader::done(&rd) {
+        let stop = reader::next(&mut rd, &mut cmd);
+        if stop != 0 {
+            // A cut-off command or an unknown opcode ends the run; the report still follows.
+            output(stop);
+            break;
+        }
+        var o = out::new_out();
+        match router::run(&mut rt, &cmd, &mut o) {
+            Ok(status) => {
+                output(status);
+                for i in 0..o.n {
+                    output(o.v[i]);
+                }
+            }
+            Err(e) => {
+                output(e);
+            }
+        }
+    }
+    var o = out::new_out();
+    router::report(&rt, &mut o);
+    for i in 0..o.n {
+        output(o.v[i]);
+    }
+}

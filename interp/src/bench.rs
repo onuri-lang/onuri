@@ -84,6 +84,16 @@ pub fn find(name: &str) -> Option<&'static Task> {
         })
 }
 
+/// The line that marks a maintenance task's text (ADR-0010 decision 5): the attempt starts from
+/// a working program and changes it. Its agentic prompt says so (`pilot::prompt_agentic`).
+pub const MAINTENANCE_MARK: &str = "**Kind:** maintenance";
+
+/// Whether `t` is a maintenance task: its text has a line that is exactly
+/// [`MAINTENANCE_MARK`]. Hidden tasks use the same mark, so no list needs to name them.
+pub fn is_maintenance(t: &Task) -> bool {
+    t.text.lines().any(|l| l.trim() == MAINTENANCE_MARK)
+}
+
 /// Visible cases, then (if `hidden`) the edge cases and 8 cases from a seed derived from `name`.
 pub fn build(
     name: &str,

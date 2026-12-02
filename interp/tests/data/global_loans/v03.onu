@@ -1,0 +1,5 @@
+extern fn output(v: u32);
+fn smash() -> u32 { let z = [99u32; 8]; return z[1] + z[2]; }
+resource struct S { vs: [&[u32]; 2] }
+fn fill(o: &mut S) { let a = [7u32; 3]; o.vs[0] = &a; }
+#[entry] fn main() -> u32 { let b = [2u32; 2]; var keep = S { vs: [&b, &b] }; fill(&mut keep); let q = smash(); return keep.vs[0][0] + q; }

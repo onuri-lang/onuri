@@ -9,14 +9,30 @@
 
 use crate::bench::Task;
 
+pub mod billing;
 pub mod linker;
 pub mod minidb;
 pub mod regex;
+pub mod router;
 pub mod transport;
 
-pub const NAMES: [&str; 4] = ["minidb", "linker", "regex", "transport"];
+pub const NAMES: [&str; 6] = [
+    "minidb",
+    "linker",
+    "regex",
+    "billing",
+    "router",
+    "transport",
+];
 
-pub static TASKS: [&Task; 4] = [&minidb::TASK, &linker::TASK, &regex::TASK, &transport::TASK];
+pub static TASKS: [&Task; 6] = [
+    &minidb::TASK,
+    &linker::TASK,
+    &regex::TASK,
+    &billing::TASK,
+    &router::TASK,
+    &transport::TASK,
+];
 
 /// The reference directory name of each language under `pilot/reference/<task>/`.
 pub const LANG_DIRS: [(&str, &str); 4] = [
@@ -32,8 +48,25 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "minidb" => minidb::within(c),
         "linker" => linker::within(c),
         "regex" => regex::within(c),
+        "billing" => billing::within(c),
+        "router" => router::within(c),
         "transport" => transport::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
+    }
+}
+
+/// Where the starting programs of maintenance tasks live: `<dir>/<task>/<lang dir>/`, packages
+/// like the references. An attempt starts with them in `solution/` (`sandbox.py new --files`).
+pub const STARTING_DIR: &str = "pilot/maintenance";
+
+/// For a maintenance task (`bench::is_maintenance`), the behaviour of its starting program, as
+/// a task named `<task>.start`: the same text and cases, the old expected outputs. Cases where
+/// the two tasks agree are regression cases; the others are new. `None` for build tasks.
+pub fn starting(name: &str) -> Option<&'static Task> {
+    match name {
+        "billing" => Some(&billing::START),
+        "router" => Some(&router::START),
+        _ => None,
     }
 }
 
@@ -55,6 +88,8 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "minidb" => minidb::MUTATIONS,
         "linker" => linker::MUTATIONS,
         "regex" => regex::MUTATIONS,
+        "billing" => billing::MUTATIONS,
+        "router" => router::MUTATIONS,
         "transport" => transport::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }

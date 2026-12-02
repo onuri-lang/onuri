@@ -778,7 +778,7 @@ fn atomic_alignment(m: &Module, errs: &mut Vec<Diag>) {
 
 /// Types equal up to pointer address spaces: CPU memory is flat, so the frontend passes a
 /// `global` pointer where a `private` one is expected (the `gpu` capability checks spaces).
-fn same_but_space(a: &Ty, b: &Ty) -> bool {
+pub fn same_but_space(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (
             Ty::Ptr {

@@ -1,0 +1,8 @@
+extern fn output(v: u32);
+global var S: FixedString<8> = FixedString::new();
+fn setr() -> u32 { critical { S.clear(); let _ = S.push_str("a"); } return 3; }
+fn pass(t: &str) -> &str { return t; }
+#[entry] fn main() {
+    critical { let _ = S.push_str("abcd"); }
+    critical { output(pass(S.as_str()).as_bytes()[setr()] as u32); output(S.byte_len()); }
+}

@@ -1,0 +1,80 @@
+// pkg::usage: the usage records of each account's current billing period, in day order.
+use pkg::errors;
+use pkg::plans;
+
+pub global MAX_RECORDS: u32 = 12;   // records per period
+pub global MAX_UNITS: u32 = 1000;   // units per record
+
+// Account a (1-8) has count[a] records; its record k is day / units[a * 12 + k].
+pub struct Usage {
+    count: [u32; 9],
+    day: [u32; 108],
+    units: [u32; 108],
+}
+
+pub fn new_usage() -> Usage {
+    return Usage { count: [0u32; 9], day: [0u32; 108], units: [0u32; 108] };
+}
+
+fn slot(a: u32, k: u32) -> u32 {
+    return a * MAX_RECORDS + k;
+}
+
+// Empties the period of account `a` (a new account, or after BILL).
+pub fn clear(us: &mut Usage, a: u32) {
+    us.count[a] = 0;
+}
+
+// How many records the period of `a` holds (ACCOUNT outputs it).
+pub fn record_count(us: &Usage, a: u32) -> u32 {
+    return us.count[a];
+}
+
+// Whether the period of `a` holds no record (CLOSE needs an empty one).
+pub fn is_empty(us: &Usage, a: u32) -> bool {
+    return us.count[a] == 0;
+}
+
+// The day of the last record of `a`, or 0 for an empty period.
+pub fn last_day(us: &Usage, a: u32) -> u32 {
+    let n = us.count[a];
+    if n == 0 {
+        return 0;
+    }
+    return us.day[slot(a, n - 1)];
+}
+
+// The units of every record of the period of `a`.
+pub fn units(us: &Usage, a: u32) -> u32 {
+    var total = 0u32;
+    for k in 0..us.count[a] {
+        total += us.units[slot(a, k)];
+    }
+    return total;
+}
+
+// BAD_DAY unless a record of `a` may be made on `day`.
+pub fn check_day(us: &Usage, a: u32, day: u32) -> Result<u32, u32> {
+    errors::check(day < plans::DAYS_PER_PERIOD, errors::BAD_DAY)?;
+    return errors::check(day >= last_day(us, a), errors::BAD_DAY);
+}
+
+// FULL if the period of `a` holds as many records as it may.
+pub fn check_room(us: &Usage, a: u32) -> Result<u32, u32> {
+    return errors::check(us.count[a] < MAX_RECORDS, errors::FULL);
+}
+
+// The checks of USE, in order: the unit count, the day, the room.
+pub fn check_use(us: &Usage, a: u32, day: u32, n: u32) -> Result<u32, u32> {
+    errors::check(n >= 1 && n <= MAX_UNITS, errors::BAD_ARG)?;
+    check_day(us, a, day)?;
+    return check_room(us, a);
+}
+
+// Records `n` units on `day` for `a`; the checks have passed.
+pub fn add(us: &mut Usage, a: u32, day: u32, n: u32) {
+    let k = slot(a, us.count[a]);
+    us.day[k] = day;
+    us.units[k] = n;
+    us.count[a] += 1;
+}

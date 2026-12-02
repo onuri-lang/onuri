@@ -1,0 +1,148 @@
+// pkg::routes: the routing table, at most 8 routes, looked up by longest prefix match.
+//
+// A route says that the addresses inside `prefix/len` are reached out of interface `ifc`,
+// either directly (gateway 0: the destination itself is the next hop) or through the router
+// at `gateway`. The table keeps the routes in the order they were added; that order is never
+// visible, because lookups pick by prefix length and ROUTES sorts.
+//
+// Routes over an interface that is down (or not configured yet) stay in the table but are
+// skipped by lookups, so a shorter route over an interface that is up can take over until
+// the interface comes back.
+use pkg::codes;
+use pkg::interfaces;
+use pkg::interfaces::Interfaces;
+use pkg::out::Out;
+use pkg::out;
+
+pub struct Route {
+    prefix: u32,
+    len: u32,
+    ifc: u32,
+    gateway: u32,
+}
+
+pub struct RouteTable {
+    routes: Vec<Route>,
+}
+
+pub fn new_table() -> RouteTable {
+    return RouteTable { routes: Vec::new() };
+}
+
+// The address a packet for `dst` is handed to: the gateway, or `dst` itself.
+pub fn next_hop(r: &Route, dst: u32) -> u32 {
+    if r.gateway != 0 {
+        return r.gateway;
+    }
+    return dst;
+}
+
+// The position of the route to `prefix/len`.
+fn position(t: &RouteTable, prefix: u32, len: u32) -> Option<u32> {
+    for i in 0..t.routes.len() {
+        let r = t.routes[i];
+        if r.prefix == prefix && r.len == len {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+// ROUTE: checks in the order of the text, then adds the route.
+pub fn add(t: &mut RouteTable, prefix: u32, len: u32, ifc: u32, gw: u32) -> Result<u32, u32> {
+    if !codes::valid_prefix(prefix, len) {
+        return Err(codes::BAD_ARG);
+    }
+    interfaces::check(ifc)?;
+    match position(t, prefix, len) {
+        Some(_) => {
+            return Err(codes::EXISTS);
+        }
+        None => {}
+    }
+    if t.routes.len() == codes::MAX_ROUTES {
+        return Err(codes::FULL);
+    }
+    t.routes.push(Route { prefix: prefix, len: len, ifc: ifc, gateway: gw });
+    return Ok(0);
+}
+
+// UNROUTE.
+pub fn remove(t: &mut RouteTable, prefix: u32, len: u32) -> Result<u32, u32> {
+    if len > 32 {
+        return Err(codes::BAD_ARG);
+    }
+    match position(t, prefix, len) {
+        Some(i) => {
+            let _ = t.routes.remove(i);
+            return Ok(0);
+        }
+        None => {
+            return Err(codes::NOT_FOUND);
+        }
+    }
+}
+
+// The position of the route for `dst`: the longest prefix that covers it, over interfaces
+// that are up. Two routes never have the same prefix and length, so there is no tie.
+pub fn lookup(t: &RouteTable, ifs: &Interfaces, dst: u32) -> Option<u32> {
+    var best = 0u32;
+    var found = false;
+    for i in 0..t.routes.len() {
+        let r = t.routes[i];
+        if interfaces::is_up(ifs, r.ifc) && codes::covers(r.prefix, r.len, dst) {
+            if !found || r.len > t.routes[best].len {
+                best = i;
+                found = true;
+            }
+        }
+    }
+    if found {
+        return Some(best);
+    }
+    return None;
+}
+
+pub fn route_at(t: &RouteTable, i: u32) -> Route {
+    return t.routes[i];
+}
+
+// Whether route `a` comes before route `b` in ROUTES: longer prefix, then smaller prefix.
+fn before(a: &Route, b: &Route) -> bool {
+    if a.len != b.len {
+        return a.len > b.len;
+    }
+    return a.prefix < b.prefix;
+}
+
+// ROUTES: the number of routes, then each one in order, four words each.
+pub fn listing(t: &RouteTable, o: &mut Out) {
+    let n = t.routes.len();
+    out::put(o, n);
+    // Selection: each round puts the first route not yet listed. `done[i]` marks listed ones.
+    var done = [false; 8];
+    for _ in 0..n {
+        var pick = 0u32;
+        var found = false;
+        for i in 0..n {
+            if !done[i] {
+                let r = t.routes[i];
+                if !found {
+                    pick = i;
+                    found = true;
+                } else {
+                    let p = t.routes[pick];
+                    if before(&r, &p) {
+                        pick = i;
+                    }
+                }
+            }
+        }
+        done[pick] = true;
+        let r = t.routes[pick];
+        out::put(o, r.prefix);
+        out::put(o, r.len);
+        out::put(o, r.ifc);
+        out::put(o, r.gateway);
+    }
+}

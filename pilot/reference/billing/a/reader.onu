@@ -1,0 +1,83 @@
+// pkg::reader: splits the input words into commands.
+use pkg::errors;
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+// Opcodes.
+pub global PLAN: u32 = 1;
+pub global OPEN: u32 = 2;
+pub global CLOSE: u32 = 3;
+pub global USE: u32 = 4;
+pub global QUOTE: u32 = 5;
+pub global BILL: u32 = 6;
+pub global REFUND: u32 = 7;
+pub global INVOICE: u32 = 8;
+pub global ACCOUNT: u32 = 9;
+pub global PRICE: u32 = 10;
+pub global STATEMENT: u32 = 11;
+pub global CHANGE: u32 = 12;
+pub global CREDIT: u32 = 13;
+
+// One command: its opcode and its operands (PLAN has the most, 7).
+pub struct Cmd {
+    op: u32,
+    x: [u32; 7],
+}
+
+pub struct Reader {
+    pos: u32,
+    len: u32,
+}
+
+pub fn new_reader() -> Reader {
+    return Reader { pos: 0, len: input_len() };
+}
+
+pub fn new_cmd() -> Cmd {
+    return Cmd { op: 0, x: [0u32; 7] };
+}
+
+// Whether every word has been read.
+pub fn done(r: &Reader) -> bool {
+    return r.pos >= r.len;
+}
+
+// The number of operand words after `op`; 99 if the opcode is unknown.
+fn arity(op: u32) -> u32 {
+    if op == PLAN {
+        return 7;
+    }
+    if op == OPEN || op == REFUND || op == PRICE || op == CREDIT {
+        return 2;
+    }
+    if op == USE || op == CHANGE {
+        return 3;
+    }
+    if op == CLOSE || op == QUOTE || op == BILL || op == INVOICE {
+        return 1;
+    }
+    if op == ACCOUNT || op == STATEMENT {
+        return 1;
+    }
+    return 99;
+}
+
+// Reads the next command into `c`: 0, or the code that stops the program (14 or 15).
+pub fn next(r: &mut Reader, c: &mut Cmd) -> u32 {
+    let op = input(r.pos);
+    r.pos += 1;
+    let n = arity(op);
+    if n == 99 {
+        return errors::BAD_OPCODE;
+    }
+    if r.len - r.pos < n {
+        return errors::TRUNCATED;
+    }
+    c.op = op;
+    for i in 0..n {
+        c.x[i] = input(r.pos + i);
+    }
+    r.pos += n;
+    return 0;
+}

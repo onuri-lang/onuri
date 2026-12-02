@@ -1,0 +1,10 @@
+extern fn output(v: u32);
+resource struct Scan { data: &mut [u32], at: u32 }
+fn f(o: &mut Scan) -> u32 {
+    var b = [5u32; 2];
+    var t = Scan { data: &mut b, at: 0 };
+    t.data = o.data;
+    t.data[0] = 8;
+    return o.data[0];
+}
+#[entry] fn main() { var c = [1u32; 2]; var s = Scan { data: &mut c, at: 0 }; output(f(&mut s)); }

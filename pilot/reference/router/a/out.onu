@@ -1,0 +1,16 @@
+// pkg::out: the words a command outputs after its status, collected before they are written
+// (a command that fails writes only its code).
+
+pub struct Out {
+    n: u32,
+    v: [u32; 40],
+}
+
+pub fn new_out() -> Out {
+    return Out { n: 0, v: [0u32; 40] };
+}
+
+pub fn put(o: &mut Out, x: u32) {
+    o.v[o.n] = x;
+    o.n += 1;
+}
