@@ -190,6 +190,10 @@ pub enum Op {
     FieldAddr(String, u32),
     CopyBytes(String, String, String),
     GlobalAddr(String),
+    /// `func.addr @f`: the C-ABI code address of the exported function `@f`, as a `u64`
+    /// (spec/ir-v0.md section 4). Foreign code calls it (a NativeActivity callback table);
+    /// IR v0 has no `call_indirect` of it.
+    FuncAddr(String),
     StackAlloc(Ty),
     HeapAlloc(Ty),
     /// `heap.alloc_n T, %n`: `%n` consecutive `T`s (RFC-0007 growable buffers); gives `ptr<T>`.

@@ -2348,6 +2348,35 @@ impl Rw<'_> {
             ExprKind::Bin(op, a, c) => ExprKind::Bin(op, b(self, a)?, b(self, c)?),
             ExprKind::Not(a) => ExprKind::Not(b(self, a)?),
             ExprKind::Neg(a) => ExprKind::Neg(b(self, a)?),
+            // `export_addr(f)` names a function, not a value: resolve it as one.
+            ExprKind::Call(name, args)
+                if name == lower::BUILTIN_FNS[1]
+                    && matches!(args.as_slice(), [Expr { kind: ExprKind::Var(n), .. }] if !self.is_local(n)) =>
+            {
+                let ExprKind::Var(n) = &args[0].kind else {
+                    unreachable!()
+                };
+                let f = match self.resolve(std::slice::from_ref(n), line)? {
+                    Some(f @ Found::Item { kind: Kind::Fn, .. }) => f,
+                    _ => {
+                        return Err(self.err(
+                            line,
+                            format!("`export_addr({n})`: `{n}` is not a function in scope"),
+                        ));
+                    }
+                };
+                self.cross_call(&f, line)?;
+                let Found::Item { ir, .. } = f else {
+                    unreachable!()
+                };
+                ExprKind::Call(
+                    name.clone(),
+                    vec![Expr {
+                        kind: ExprKind::Var(ir),
+                        line: args[0].line,
+                    }],
+                )
+            }
             ExprKind::Call(name, args) => {
                 let args = self.exprs(args)?;
                 if let Some((t, op)) = name.split_once("::") {

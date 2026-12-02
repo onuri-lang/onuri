@@ -1920,6 +1920,9 @@ impl<'m> Cg<'m> {
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 return Err("gpu.* instructions are not supported by the x86-64 backend".into());
             }
+            Op::FuncAddr(_) => {
+                return Err("func.addr is not supported by the x86-64 backend".into());
+            }
         })
     }
 
@@ -2333,7 +2336,8 @@ impl<'m> Cg<'m> {
             | Op::GpuLocalId(_)
             | Op::GpuWorkgroupId(_)
             | Op::GpuBarrier
-            | Op::GpuSharedAlloc(_) => unreachable!("rejected by types()"),
+            | Op::GpuSharedAlloc(_)
+            | Op::FuncAddr(_) => unreachable!("rejected by types()"),
         }
         if let Some(d) = dest {
             self.st(fr.at(d)?, RAX)?;

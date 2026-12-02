@@ -769,7 +769,7 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 /// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
 /// Built-in functions called by a bare name (`addr_of(x)`): lowering treats a call of one of
 /// these names as the built-in, so no function, extern or exported symbol may take the name.
-pub const BUILTIN_FNS: &[&str] = &["addr_of"];
+pub const BUILTIN_FNS: &[&str] = &["addr_of", "export_addr"];
 
 /// Built-in types a program may define itself: lowering supplies one only when no item of
 /// the program has its name. In a package the root's items keep bare IR names, so a root
@@ -980,6 +980,13 @@ fn u32t() -> Ty {
     Ty::Int {
         signed: false,
         bits: 32,
+    }
+}
+
+fn u64t() -> Ty {
+    Ty::Int {
+        signed: false,
+        bits: 64,
     }
 }
 
@@ -1739,6 +1746,29 @@ impl Fx<'_> {
                         ));
                     }
                 }
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[1] => {
+                // The C address of an exported function, for a foreign callback table
+                // (spec/syntax-v0.md section 5; IR `func.addr`).
+                let [
+                    Expr {
+                        kind: ExprKind::Var(f),
+                        ..
+                    },
+                ] = args.as_slice()
+                else {
+                    return Err(err(
+                        line,
+                        "`export_addr` takes the name of an `#[export]` function",
+                    ));
+                };
+                if !self.sigs.get(f.as_str()).is_some_and(|s| !s.ext) {
+                    return Err(err(
+                        line,
+                        format!("`export_addr({f})`: `{f}` is not a function"),
+                    ));
+                }
+                (Some(self.emit(Op::FuncAddr(format!("@{f}")), line)), u64t())
             }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[0] => {
                 if self.unsafe_depth == 0 {
@@ -3590,6 +3620,7 @@ impl Fx<'_> {
             ExprKind::Bytes(bs) => Some(Ty::Array(Box::new(u8t()), bs.len() as u64)),
             ExprKind::ArrayRepeat(x, n) => Some(Ty::Array(Box::new(self.chk_ty(x)?), *n)),
             ExprKind::Var(n) => self.name_ty(n),
+            ExprKind::Call(f, _) if f == BUILTIN_FNS[1] => Some(u64t()),
             ExprKind::Call(f, _) => {
                 let s = self.sigs.get(f)?;
                 if s.ret_view {
@@ -8342,6 +8373,22 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         });
     }
     colls::emit(&mut m);
+    // `export_addr(f)`: only an export has a C address (IR `func.addr`).
+    for f in &m.fns {
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let Op::FuncAddr(g) = &i.op
+                && !m.func(g).is_some_and(|g| g.attrs.export.is_some())
+            {
+                return Err(err(
+                    i.line,
+                    format!(
+                        "`export_addr` needs an `#[export(\"sym\")]` function, and `{}` is not exported: foreign code calls it by the C ABI (RFC-0008 9.1)",
+                        g.trim_start_matches('@')
+                    ),
+                ));
+            }
+        }
+    }
     Ok(m)
 }
 

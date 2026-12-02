@@ -45,6 +45,10 @@ pub enum Ext {
     Halt,
 }
 
+/// The interpreter's code addresses: `func.addr` of the `k`-th function of the module gives
+/// `CODE_BASE + 16 * k` ([`Machine::export_at`] maps it back). No memory object lives there.
+pub const CODE_BASE: u64 = 0x00c0_de00_0000_0000;
+
 /// The seed `@rand_seed` gives in the interpreter (fixed, so a run can be replayed).
 pub const MAP_SEED: u64 = 0x0123_4567_89ab_cdef;
 
@@ -52,6 +56,11 @@ pub trait Host {
     fn call(&mut self, name: &str, args: &[Val], mem: &mut Memory) -> Result<Ext, String>;
     fn mmio_read(&mut self, addr: u64, bits: u8) -> u64;
     fn mmio_write(&mut self, addr: u64, value: u64);
+    /// A `volatile.store` of a `bits`-wide integer. Hosts that model byte-addressed memory
+    /// (foreign C memory, `host.native_activity`) need the width; the default ignores it.
+    fn mmio_store(&mut self, addr: u64, _bits: u8, value: u64) {
+        self.mmio_write(addr, value)
+    }
     /// Asked before each main-context instruction outside `critical`: an interrupt to take now.
     fn poll_irq(&mut self) -> Option<u32> {
         None
@@ -590,6 +599,22 @@ impl<'m, H: Host> Machine<'m, H> {
                 Err(d)
             }
         }
+    }
+
+    /// The module being run.
+    pub fn module(&self) -> &'m Module {
+        self.module
+    }
+
+    /// The export symbol whose `func.addr` is `addr`, as a foreign caller that was handed a
+    /// code address (a NativeActivity callback table) finds the function it calls.
+    pub fn export_at(&self, addr: u64) -> Option<&'m str> {
+        let off = addr.checked_sub(CODE_BASE)?;
+        if !off.is_multiple_of(16) {
+            return None;
+        }
+        let module = self.module;
+        module.fns.get((off / 16) as usize)?.attrs.export.as_deref()
     }
 
     /// Heap slots allocated and not yet freed.
@@ -1156,6 +1181,19 @@ impl<'m, H: Host> Machine<'m, H> {
                     pointee: ty,
                 }
             }
+            Op::FuncAddr(g) => {
+                let k = self
+                    .module
+                    .fns
+                    .iter()
+                    .position(|f| &f.name == g)
+                    .ok_or_else(|| rt(line, format!("unknown function `{g}`")))?;
+                Val::Int {
+                    v: CODE_BASE + 16 * k as u64,
+                    signed: false,
+                    bits: 64,
+                }
+            }
             Op::StackAlloc(t) => self.new_obj(t),
             Op::HeapAlloc(t) => {
                 self.stats.heap_ops += 1;
@@ -1361,9 +1399,9 @@ impl<'m, H: Host> Machine<'m, H> {
                         volatile: true,
                         ..
                     },
-                    Val::Int { v, .. },
+                    Val::Int { v, bits, .. },
                 ) => {
-                    self.host.mmio_write(addr, v);
+                    self.host.mmio_store(addr, bits, v);
                     Val::Unit
                 }
                 (p, v) => {

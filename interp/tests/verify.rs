@@ -423,3 +423,28 @@ fn atomics_need_aligned_addresses() {
         "not provably 4-byte aligned",
     );
 }
+
+#[test]
+fn func_addr_only_of_an_export() {
+    rejects(
+        &main_fn("    %f = func.addr @g"),
+        "only an exported function has a C address",
+    );
+    let src = main_fn("    %f = func.addr @cb").replace(
+        "entry\n",
+        "export(\"cb\")\nfn @cb() -> unit {\n^entry:\n    ret\n}\nentry\n",
+    );
+    accepts(&src);
+    // The interpreter's code address maps back to the export's symbol.
+    let m = parse(&src).unwrap();
+    let k = m.fns.iter().position(|f| f.name == "@cb").unwrap() as u64;
+    let vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    let f = onuri_interp::interp::CODE_BASE + 16 * k;
+    assert_eq!(vm.export_at(f), Some("cb"));
+    assert_eq!(vm.export_at(f + 4), None);
+    assert_eq!(
+        vm.export_at(onuri_interp::interp::CODE_BASE),
+        None,
+        "@g is not exported"
+    );
+}

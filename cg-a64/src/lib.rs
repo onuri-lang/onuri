@@ -1,6 +1,7 @@
 //! AArch64 (A64) code generation: the instruction encoder, an assembler
-//! with label fixups ([`asm`]), a static ELF64 writer ([`elf`]) and the IR
-//! lowering with the AAPCS64 calling convention ([`lower`]).
+//! with label fixups ([`asm`]), a static ELF64 writer ([`elf`]), a shared
+//! library writer ([`elf_so`]) and the IR lowering with the AAPCS64 calling
+//! convention ([`lower`]) to either.
 //!
 //! - [`Inst`] is one machine instruction with typed operands: [`Reg`] for
 //!   general registers (ZR and SP are distinct values, and each operand
