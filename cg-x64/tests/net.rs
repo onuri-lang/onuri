@@ -226,6 +226,80 @@ fn @main() -> unit {
     assert!(e.contains("cannot be used with the async"), "{e}");
 }
 
+/// Declares the async host.net externs but reaches only `net_accept`: it returns 0 when
+/// `net_accept` gives -1 ("none pending now", async mode) and traps otherwise.
+const ASYNC_DECLARED_ACCEPT_ONLY: &str = "onuri.ir 0
+extern fn @net_wait(ptr<i32, private>, u32, u64) -> u32
+extern fn @net_try_recv(i32, ptr<u8, private>, u32) -> i32
+extern fn @net_send(i32, ptr<u8, private>, u32) -> u32
+extern fn @net_accept() -> i32
+extern fn @net_close(i32) -> unit
+fn @serve(%c: i32) -> unit {
+^entry(%c: i32):
+    %r = stack.alloc [i32; 4]
+    %z = const u32 0
+    %p = elem.addr %r, %z
+    %four = const u32 4
+    %never = const u64 0
+    %n = call_extern @net_wait(%p, %four, %never)
+    call_extern @net_close(%c)
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %c = call_extern @net_accept()
+    %none = const i32 -1
+    %e = eq %c, %none
+    cond_br %e, ^ok, ^bad
+^ok:
+    ret
+^bad:
+    trap
+}";
+
+/// `ir::prune` removes `@serve` and the externs only it calls, but the runtime's mode
+/// follows the declarations (spec/ir-v0.md §8.1: prune never changes observable behaviour),
+/// so this stays an async-mode program.
+#[test]
+fn prune_keeps_the_async_mode_of_the_declared_externs() {
+    let m = parse(ASYNC_DECLARED_ACCEPT_ONLY).unwrap();
+    onuri_interp::check::check(&m).unwrap();
+    let p = onuri_interp::ir::prune(&m, &[]).unwrap();
+    assert_eq!(p.externs.len(), 1);
+    assert!(p.func("@serve").is_none());
+    // Lowering the pruned module as written would pick the blocking mode: a different image.
+    assert_ne!(lower(&m).unwrap(), lower(&p).unwrap());
+    // Async mode on blocking-only declarations is still rejected with `net_recv`.
+    let mixed = ASYNC_DECLARED_ACCEPT_ONLY.replace(
+        "extern fn @net_close(i32) -> unit",
+        "extern fn @net_close(i32) -> unit\nextern fn @net_recv(i32, ptr<u8, private>, u32) -> u32",
+    );
+    let e = lower(&parse(&mixed).unwrap()).unwrap_err();
+    assert!(e.contains("cannot be used with the async"), "{e}");
+}
+
+/// The same natively: with no client, async `net_accept` gives -1 at once and the program
+/// exits 0; the blocking mode would wait for a connection forever.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_async_mode_survives_prune() {
+    use std::net::TcpListener;
+    use std::process::Command;
+    let m = parse(ASYNC_DECLARED_ACCEPT_ONLY).unwrap();
+    let path = std::env::temp_dir().join(format!("cg-x64-async-pruned-{}", std::process::id()));
+    write_exe(&path, &lower(&m).unwrap());
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = spawn(Command::new(&path).arg(port.to_string()));
+    let st = wait_timeout(&mut child, 10);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(st.code(), Some(0), "{st:?}");
+}
+
 /// Real-time run of the L2 scenario at 1/5 scale in time (timeout 400 ms,
 /// shutdown 800 ms by SIGTERM) with 30 connections: every connection must see
 /// what it sees on the interpreter, and closes must come on time.

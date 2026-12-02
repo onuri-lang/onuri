@@ -717,6 +717,24 @@ fn rejects_unsupported_programs() {
         )
         .contains("no implementation on mps2-an385")
     );
+    // Extern declarations are checked on the module as written, before `ir::prune`: an
+    // unsupported or mistyped extern is an error even when nothing calls it (spec/ir-v0.md
+    // section 8.1). A valid one nothing calls is not emitted (`unreached_items_are_not_in_the_image`).
+    let unused = |decl: &str| {
+        format!("onuri.ir 0\nextern fn {decl}\nentry\nfn @main() -> unit {{\n^entry:\n  ret\n}}\n")
+    };
+    assert!(lower_err(&unused("@net_accept() -> i32")).contains("no implementation on mps2-an385"));
+    for decl in [
+        "@output(u64) -> unit",
+        "@input(u32) -> u64",
+        "@timer_start(u32) -> unit",
+        "@wfi() -> u32",
+    ] {
+        assert!(
+            lower_err(&unused(decl)).contains("wrong signature"),
+            "{decl}"
+        );
+    }
     let handler = |n: u32, params: &str| {
         format!(
             "onuri.ir 0\nhandler(interrupt({n}))\nfn @h({params}) -> unit {{\n^entry:\n  ret\n}}\nentry\nfn @main() -> unit {{\n^entry:\n  ret\n}}\n"
@@ -796,11 +814,11 @@ fn rejects_unsupported_programs() {
         panic!("a mixed copy with a computed count lowered")
     };
     assert!(e.msg.contains("needs a constant count"), "{}", e.msg);
-    // Globals must fit RAM beside the stack.
+    // Globals must fit RAM beside the stack (`@main` uses `@g`, or ir::prune removes it).
     assert!(
         lower_err(&format!(
             "onuri.ir 0\nglobal @g: [u32; 10000] = 0\n{}",
-            &main_ir("unit", "  ret")[11..]
+            &main_ir("unit", "  %p = global.addr @g\n  ret")[11..]
         ))
         .contains("at most")
     );
@@ -1632,7 +1650,7 @@ fn l1_ram_is_at_most_1_kib() {
         assert!(stat + stack <= 1024, "{name}");
     }
     // Negative: the measure sees globals and the stack.
-    let tail = &main_ir("unit", "  ret")[11..];
+    let tail = &main_ir("unit", "  %p = global.addr @g\n  ret")[11..];
     let globals = format!("onuri.ir 0\nglobal @g: [u32; 300] = 0\n{tail}");
     let (stat, _) = ram_use(&lower(&parse(&globals).unwrap(), &opts()).unwrap());
     assert!(stat > 1024, "{stat}");
@@ -1820,4 +1838,30 @@ fn shared_skips_are_rejected() {
             (Err(d), None) => panic!("{name}: {}", d.msg),
         }
     }
+}
+
+/// `ir::prune` (RFC-0012 §4.9) runs before lowering: a function, global, `rodata` or extern
+/// no root reaches is not in the image, and the image is byte-identical to the one built
+/// without it.
+#[test]
+fn unreached_items_are_not_in_the_image() {
+    let used = "onuri.ir 0\nglobal @g: u32 = 5\n\
+        entry\nfn @main() -> u32 {\n^entry:\n  %p = global.addr @g\n  %v = load %p\n  ret %v\n}\n";
+    let unused = "extern fn @input(u32) -> u32\nglobal @big: [u32; 300] = 7\n\
+        rodata @s: [u8; 3] = b\"abc\"\n\
+        fn @dead() -> u32 {\n^entry:\n  %p = global.addr @big\n  %q = global.addr @s\n\
+          %i = const u32 0\n  %v = call_extern @input(%i)\n  ret %v\n}\n";
+    let with = checked(parse(&format!("{used}{unused}")).unwrap());
+    let without = checked(parse(used).unwrap());
+    let (a, b) = (
+        lower(&with, &opts()).unwrap(),
+        lower(&without, &opts()).unwrap(),
+    );
+    assert_eq!(a.elf, b.elf);
+    assert_eq!(a.ram_bytes, b.ram_bytes);
+    assert!(a.symbol("@dead").is_none());
+    assert!(a.symbol("@s").is_none());
+    assert!(a.symbol("@main").is_some());
+    // The interpreter gives the same result on both (the oracle).
+    assert_eq!(expected(&with, None), expected(&without, None));
 }

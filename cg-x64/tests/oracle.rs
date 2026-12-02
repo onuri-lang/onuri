@@ -459,6 +459,33 @@ fn package_keeps_exported_symbols() {
     assert_eq!(syms[0].0, "onuri_mix");
 }
 
+/// `ir::prune` (RFC-0012 §4.9) runs before lowering: an item no root reaches is not in the
+/// image. The unused `heap.alloc` links no allocator and the unused `@input` no routine; the
+/// declaration of `@input` decides no runtime mode, so the image is byte-identical to the one
+/// built without the dead items. (Declarations that pick a runtime mode: net.rs,
+/// `prune_keeps_the_async_mode_of_the_declared_externs`.)
+#[test]
+fn unreached_items_are_not_in_the_image() {
+    let used = "onuri.ir 0\nextern fn @output(u32) -> unit\nglobal @g: u32 = 5\n\
+        entry\nfn @main() -> unit {\n^entry:\n  %p = global.addr @g\n  %v = load %p\n\
+          call_extern @output(%v)\n  ret\n}\n";
+    let unused = "extern fn @input(u32) -> u32\nglobal @big: [u32; 300] = 7\n\
+        rodata @s: [u8; 3] = b\"abc\"\n\
+        fn @dead() -> u32 {\n^entry:\n  %p = global.addr @big\n  %q = global.addr @s\n\
+          %h = heap.alloc u32\n  %i = const u32 0\n  %c = call_extern @input(%i)\n  ret %c\n}\n";
+    let with = onuri_interp::parse::parse(&format!("{used}{unused}")).unwrap();
+    let without = onuri_interp::parse::parse(used).unwrap();
+    onuri_interp::check::check(&with).unwrap();
+    let (a, b) = (lower(&with).unwrap(), lower(&without).unwrap());
+    assert_eq!(a, b);
+    // With `@dead` reached, the allocator and the input routine are linked.
+    let all_used = format!(
+        "onuri.ir 0\nextern fn @output(u32) -> unit\n{unused}entry\nfn @main() -> unit {{\n^entry:\n  %c = call @dead()\n  ret\n}}\n"
+    );
+    let big = lower(&onuri_interp::parse::parse(&all_used).unwrap()).unwrap();
+    assert!(big.len() > a.len(), "{} vs {}", big.len(), a.len());
+}
+
 /// The same package run natively matches the interpreter on every case of its root file.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

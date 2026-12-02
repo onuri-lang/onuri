@@ -324,9 +324,26 @@ fn arg_locs<'t>(tys: impl Iterator<Item = &'t Ty>) -> (Vec<ArgLoc>, u32) {
     (locs, nstack)
 }
 
+/// IR symbols this backend's runtime names besides `entry`, handlers and exports: roots of
+/// `ir::prune` (RFC-0012 §4.9 roots 5 and 6). The runtime is machine code that implements
+/// externs and calls only `entry`, so the list is empty; a routine that calls or reads an IR
+/// item by name must add it here.
+pub const IR_ROOTS: &[&str] = &[];
+
 /// Lowers `m` to a static Linux AArch64 executable.
+///
+/// The module is pruned first (`ir::prune`, RFC-0012 §4.9): an item no root reaches is not
+/// in the image, and an extern no kept code calls gets no runtime routine. Extern
+/// declarations are checked on the module as written, so an unsupported or mistyped extern is
+/// an error even when nothing calls it (spec/ir-v0.md section 8.1). No runtime mode depends
+/// on which externs are declared (the clock origin set at start is read only by
+/// `@clock_now_ms`).
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    let declared = m;
+    let pruned = onuri_interp::ir::prune(m, IR_ROOTS).map_err(|d| d.to_json())?;
+    onuri_interp::ir::prune::require(&pruned, "cg-a64", IR_ROOTS).map_err(|d| d.to_json())?;
+    let m = &pruned;
     let mut cg = Cg {
         a: Asm::new(),
         m,
@@ -346,7 +363,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         cg.fns.insert(f.name.clone(), l);
     }
     let data = cg.globals()?;
-    for e in &m.externs {
+    for e in &declared.externs {
         let name = e.name.trim_start_matches('@');
         let int = |signed, bits| Ty::Int { signed, bits };
         let (u32t, u64t) = (int(false, 32), int(false, 64));
@@ -364,8 +381,11 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         if (e.params.clone(), e.ret.clone()) != want {
             return Err(format!("extern @{name} has the wrong signature"));
         }
-        let l = cg.a.label();
-        cg.rt.insert(name.to_string(), l);
+        // A routine only for an extern that kept code calls.
+        if m.ext(&e.name).is_some() {
+            let l = cg.a.label();
+            cg.rt.insert(name.to_string(), l);
+        }
     }
     // A module with no heap.* instruction links no allocator (RFC-0007, E1).
     let heap = m

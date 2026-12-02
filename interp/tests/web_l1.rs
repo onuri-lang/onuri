@@ -239,33 +239,35 @@ fn export_arguments_are_type_checked() {
 }
 
 #[test]
-fn unused_text_library_is_linked() {
-    // W8 known gap (RFC-0010 §3.7): the whole text library is linked into a program that uses
-    // text, though L1 reaches none of it. When unused items are removed, this test changes.
-    use onuri_interp::ir::Op;
+fn unused_text_library_is_removed() {
+    // W8 (RFC-0012 §4.9, ADR-0012 step 1): the v0 frontend still links the whole text library
+    // into a program that uses text, but `ir::prune` removes what no export reaches before
+    // the interpreter and every backend see the module. L1 reaches none of the library.
+    use onuri_interp::ir::prune;
     let m = module();
-    let mut reached: Vec<&str> = m
-        .fns
-        .iter()
-        .filter(|f| f.attrs.export.is_some())
-        .map(|f| f.name.as_str())
-        .collect();
-    let mut i = 0;
-    while i < reached.len() {
-        for b in &m.func(reached[i]).unwrap().blocks {
-            for inst in &b.insts {
-                if let Op::Call(callee, _) = &inst.op
-                    && let Some(g) = m.func(callee)
-                    && !reached.contains(&g.name.as_str())
-                {
-                    reached.push(g.name.as_str());
-                }
-            }
-        }
-        i += 1;
-    }
     let text_fns = m.fns.iter().filter(|f| f.name.contains("text.")).count();
-    let text_reached = reached.iter().filter(|n| n.contains("text.")).count();
-    assert_eq!((m.fns.len(), reached.len()), (21, 6));
-    assert_eq!((text_fns, text_reached), (15, 0));
+    assert_eq!((m.fns.len(), text_fns), (21, 15));
+    let p = prune(&m, &[]).unwrap();
+    assert_eq!(p.fns.len(), 6);
+    assert!(
+        p.fns.iter().all(|f| !f.name.contains("text.")),
+        "{:?}",
+        p.fns.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    // Every export survives, and every import left is one a kept function calls.
+    let exports =
+        |m: &onuri_interp::ir::Module| m.fns.iter().filter(|f| f.attrs.export.is_some()).count();
+    assert_eq!(exports(&p), exports(&m));
+    assert!(
+        p.externs
+            .iter()
+            .all(|e| DOM_IMPORTS.contains(&e.name.trim_start_matches('@')))
+    );
+    // Running the pruned module gives the same trace.
+    let run = |m: &onuri_interp::ir::Module| {
+        let mut vm = machine(m);
+        script(&mut vm);
+        (vm.host.trace.clone(), clicks(&mut vm))
+    };
+    assert_eq!(run(&m), run(&p));
 }
