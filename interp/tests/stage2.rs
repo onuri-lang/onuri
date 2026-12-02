@@ -185,6 +185,29 @@ fn every_linker_error_code_occurs_in_the_cases() {
 }
 
 #[test]
+fn every_regex_outcome_occurs_in_the_cases() {
+    // Every syntax error code (as `code position`), and every subject result after a parsed
+    // pattern (0 no match, 1 match, 2 out of steps).
+    let t = find("regex").unwrap();
+    let outs: Vec<Vec<u32>> = cases("regex", true)
+        .iter()
+        .map(|c| (t.expected)(c))
+        .collect();
+    for code in 1..=11 {
+        assert!(
+            outs.iter().any(|o| o.len() == 2 && o[0] == code),
+            "no case reports syntax error {code}"
+        );
+    }
+    for r in 0..=2 {
+        assert!(
+            outs.iter().any(|o| o[0] == 0 && o.len() > 2 && o[2] == r),
+            "no case's first subject has result {r}"
+        );
+    }
+}
+
+#[test]
 fn wrong_solutions_fail() {
     let langs = langs();
     for task in STAGE2 {

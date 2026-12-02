@@ -1,0 +1,147 @@
+// pkg::compile: the tree to a program for the backtracking machine in `vm`.
+//
+// A repeat becomes a loop with its own counter, so `{m,n}` needs no copies of its body:
+//
+//        REPINIT r
+// test:  REPTEST r body exit
+// body:  REPBEGIN r          one step; unsets the groups inside; records the start
+//        … the body …
+//        REPEND r test        fails an empty iteration past the minimum
+// exit:
+use pkg::tree;
+use pkg::tree::Tree;
+
+pub global OP_BYTES: u32 = 1;
+pub global OP_ASSERT: u32 = 2;
+pub global OP_BACKREF: u32 = 3;
+pub global OP_OPEN: u32 = 4;
+pub global OP_CLOSE: u32 = 5;
+// Go to `a`; on failure come back and go to `b`.
+pub global OP_SPLIT: u32 = 6;
+pub global OP_JUMP: u32 = 7;
+pub global OP_REPINIT: u32 = 8;
+pub global OP_REPTEST: u32 = 9;
+pub global OP_REPBEGIN: u32 = 10;
+pub global OP_REPEND: u32 = 11;
+pub global OP_MATCH: u32 = 12;
+
+// Instruction `pc` is op[pc] with operands a[pc], b[pc], c[pc]. Loop `r` has min, max
+// (tree::NO_MAX: none), greedy (1 or 0) and the groups first .. end inside its body.
+pub struct Prog {
+    op: Vec<u32>,
+    a: Vec<u32>,
+    b: Vec<u32>,
+    c: Vec<u32>,
+    lmin: Vec<u32>,
+    lmax: Vec<u32>,
+    lgreedy: Vec<u32>,
+    lfirst: Vec<u32>,
+    lend: Vec<u32>,
+    groups: u32,
+}
+
+pub fn compile(t: &Tree, root: u32, groups: u32) -> Prog {
+    var p = Prog {
+        op: Vec::new(),
+        a: Vec::new(),
+        b: Vec::new(),
+        c: Vec::new(),
+        lmin: Vec::new(),
+        lmax: Vec::new(),
+        lgreedy: Vec::new(),
+        lfirst: Vec::new(),
+        lend: Vec::new(),
+        groups: groups,
+    };
+    gen(&mut p, t, root);
+    let _ = emit(&mut p, OP_MATCH, 0, 0, 0);
+    return p;
+}
+
+pub fn loops(p: &Prog) -> u32 {
+    return p.lmin.len();
+}
+
+fn emit(p: &mut Prog, op: u32, a: u32, b: u32, c: u32) -> u32 {
+    let at = p.op.len();
+    p.op.push(op);
+    p.a.push(a);
+    p.b.push(b);
+    p.c.push(c);
+    return at;
+}
+
+fn here(p: &Prog) -> u32 {
+    return p.op.len();
+}
+
+fn gen(p: &mut Prog, t: &Tree, n: u32) {
+    let kind = t.kind[n];
+    if kind == tree::BYTES {
+        let _ = emit(p, OP_BYTES, t.x[n], 0, 0);
+    } else if kind == tree::ASSERT {
+        let _ = emit(p, OP_ASSERT, t.x[n], 0, 0);
+    } else if kind == tree::BACKREF {
+        let _ = emit(p, OP_BACKREF, t.x[n], 0, 0);
+    } else if kind == tree::GROUP {
+        let _ = emit(p, OP_OPEN, t.x[n], 0, 0);
+        gen(p, t, t.first[n]);
+        let _ = emit(p, OP_CLOSE, t.x[n], 0, 0);
+    } else if kind == tree::SEQ {
+        var c = t.first[n];
+        while c != tree::NONE {
+            gen(p, t, c);
+            c = t.next[c];
+        }
+    } else if kind == tree::ALT {
+        alternation(p, t, n);
+    } else {
+        repeat(p, t, n);
+    }
+}
+
+// `SPLIT a next; a; JUMP end; next: SPLIT b next2; b; JUMP end; …; last` with `end` after it.
+fn alternation(p: &mut Prog, t: &Tree, n: u32) {
+    let total = tree::children(t, n);
+    var jumps: Vec<u32> = Vec::new();
+    var c = t.first[n];
+    var k = 0u32;
+    while c != tree::NONE {
+        if k + 1 == total {
+            gen(p, t, c);
+        } else {
+            let split = emit(p, OP_SPLIT, 0, 0, 0);
+            gen(p, t, c);
+            let j = emit(p, OP_JUMP, 0, 0, 0);
+            jumps.push(j);
+            let next = here(p);
+            p.a[split] = split + 1;
+            p.b[split] = next;
+        }
+        c = t.next[c];
+        k += 1;
+    }
+    let end = here(p);
+    for i in 0..jumps.len() {
+        let j = jumps[i];
+        p.a[j] = end;
+    }
+}
+
+fn repeat(p: &mut Prog, t: &Tree, n: u32) {
+    let rep = p.lmin.len();
+    p.lmin.push(t.x[n]);
+    p.lmax.push(t.y[n]);
+    p.lgreedy.push(t.z[n]);
+    p.lfirst.push(t.v[n]);
+    p.lend.push(t.w[n]);
+    let _ = emit(p, OP_REPINIT, rep, 0, 0);
+    let test = emit(p, OP_REPTEST, rep, 0, 0);
+    let body = here(p);
+    let _ = emit(p, OP_REPBEGIN, rep, 0, 0);
+    gen(p, t, t.first[n]);
+    let _ = emit(p, OP_REPEND, rep, test, 0);
+    let exit = here(p);
+    p.b[test] = body;
+    p.c[test] = exit;
+}

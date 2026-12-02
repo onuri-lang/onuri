@@ -1,0 +1,48 @@
+// regex: parses the pattern, compiles it to a backtracking program, then searches each
+// subject with the step budget.
+use pkg::reader;
+use pkg::errors;
+use pkg::bytes;
+use pkg::tree;
+use pkg::parser;
+use pkg::compile;
+use pkg::vm;
+
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    let inp = reader::read();
+    var sets = bytes::new_sets();
+    var t = tree::new_tree();
+    var ps = parser::new_parser(&inp);
+    var root = 0u32;
+    match parser::parse(&mut ps, &mut t, &mut sets) {
+        Ok(r) => {
+            root = r;
+        }
+        Err(e) => {
+            output(e.code);
+            output(e.pos);
+            return;
+        }
+    }
+    let groups = ps.groups;
+    let prog = compile::compile(&t, root, groups);
+    output(0);
+    output(groups);
+    var m = vm::new_machine(&prog, inp.budget);
+    for k in 0..inp.count {
+        vm::load(&mut m, &inp, k);
+        let r = vm::search(&mut m, &prog, &sets);
+        output(r);
+        if r == vm::MATCHED {
+            output(m.from);
+            output(m.end);
+            for g in 1u32..=groups {
+                output(m.caps_s[g]);
+                output(m.caps_e[g]);
+            }
+        }
+    }
+}
