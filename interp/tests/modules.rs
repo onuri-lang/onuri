@@ -532,11 +532,68 @@ fn one_panic_strategy_per_image() {
 }
 
 #[test]
-fn program_wide_uniqueness() {
+fn entry_only_in_main_onu() {
+    // ADR-0006: the entry is in the program's root file, nowhere else.
+    let p = pkg(&[
+        (
+            "main.onu",
+            "use pkg::a::f;\n#[entry]\nfn main() -> u32 { return f(); }",
+        ),
+        ("a.onu", "pub fn f() -> u32 { return 7; }"),
+    ])
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert!(p.module.func("@main").is_some());
+    // In a submodule, with none in `main.onu`.
     let d = err(&[
-        ("main.onu", "#[entry]\nfn main() {}"),
-        ("a.onu", "#[entry]\nfn start() {}"),
+        ("main.onu", "use pkg::a::f;\nfn helper() { f(); }"),
+        ("a.onu", "pub fn f() {}\n#[entry]\nfn start() {}"),
     ]);
+    assert!(
+        d.msg
+            .contains("allowed only in the program's root file `main.onu`"),
+        "{}",
+        d.to_json()
+    );
+    assert_eq!((field(&d, "file"), d.line), ("a.onu", 3));
+    assert_eq!(
+        field(&d, "fix"),
+        "move the `#[entry]` function to `main.onu`"
+    );
+    // In a submodule's inline module, next to one in `main.onu`.
+    let d = err(&[
+        (
+            "main.onu",
+            "use pkg::a::b::f;\n#[entry]\nfn main() { f(); }",
+        ),
+        (
+            "a/b.onu",
+            "pub fn f() {}\nmod inner {\n    #[entry]\n    fn start() {}\n}",
+        ),
+    ]);
+    assert_eq!(
+        (field(&d, "file"), d.line),
+        ("a/b.onu", 4),
+        "{}",
+        d.to_json()
+    );
+    // A library root has none.
+    let d = err(&[("lib.onu", "#[entry]\nfn main() {}")]);
+    assert!(d.msg.contains("a library has no entry"), "{}", d.to_json());
+    assert_eq!((field(&d, "file"), d.line), ("lib.onu", 2));
+    // Nor does any other module of a library.
+    let d = err(&[
+        ("lib.onu", "use pkg::a::f;\npub fn g() { f(); }"),
+        ("a.onu", "pub fn f() {}\n#[entry]\nfn main() {}"),
+    ]);
+    assert_eq!((field(&d, "file"), d.line), ("a.onu", 3), "{}", d.to_json());
+}
+
+#[test]
+fn program_wide_uniqueness() {
+    let d = err(&[(
+        "main.onu",
+        "#[entry]\nfn main() {}\n#[entry]\nfn start() {}",
+    )]);
     assert!(d.msg.contains("second `#[entry]`"), "{}", d.to_json());
     let d = err(&[
         (
@@ -1273,7 +1330,7 @@ fn unimported_enum_path_gets_the_import_hint() {
         ),
         (
             "app.onu",
-            "use pkg::mke;\nextern fn output(v: u32);\n#[entry]\nfn main() { match mke() { E::B(v) => { output(v); } E::A => { output(0); } } }",
+            "use pkg::mke;\nextern fn output(v: u32);\n// `#[entry]` is only in `main.onu` (ADR-0006), and `main.onu` cannot import this\npub fn run() { match mke() { E::B(v) => { output(v); } E::A => { output(0); } } }",
         ),
     ]);
     assert!(d.msg.contains("`E` is not in scope"), "{}", d.to_json());
