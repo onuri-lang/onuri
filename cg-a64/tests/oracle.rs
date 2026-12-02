@@ -13,8 +13,8 @@
 //! `--nocapture`), `<on>` being `a64-sim`, `native arm64` or `qemu-aarch64`:
 //!
 //! ```text
-//! 130/130 programs pass on <on>
-//! 102 passing programs make calls on <on>
+//! 134/134 programs pass on <on>
+//! 106 passing programs make calls on <on>
 //! 0 programs skipped on <on>
 //! ```
 //!

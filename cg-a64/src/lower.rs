@@ -857,6 +857,10 @@ impl<'m> Cg<'m> {
                 bytes.clone_from(bs);
             }
             for e in elems {
+                // A `()` field (a unit payload in a task's state) is zero-sized: no bytes.
+                if *e == Ty::Unit {
+                    continue;
+                }
                 // `0` also makes a `bool` field of a struct false, as in the interpreter.
                 let zero_bool = *e == Ty::Bool && g.init == Lit::Int(0) && in_struct;
                 let v = lit_bits(e, g.init)
