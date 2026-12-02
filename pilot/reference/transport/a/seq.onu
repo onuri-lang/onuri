@@ -1,0 +1,31 @@
+// pkg::seq: 8-bit sequence numbers (adding 1 to 255 gives 0; distances modulo 256) and the
+// words segments are sent as.
+
+// `s` plus `n`, modulo 256.
+pub fn plus(s: u32, n: u32) -> u32 {
+    return (s + n) % 256;
+}
+
+pub fn next(s: u32) -> u32 {
+    return plus(s, 1);
+}
+
+// `a` minus `b`, modulo 256: how far `a` is ahead of `b` (both below 256).
+pub fn since(a: u32, b: u32) -> u32 {
+    return (a + 256 - b) % 256;
+}
+
+// A data segment: its sequence number and its byte.
+pub fn data_word(s: u32, byte: u32) -> u32 {
+    return s * 256 + byte;
+}
+
+// A FIN with sequence number `s`.
+pub fn fin_word(s: u32) -> u32 {
+    return 65536 + s;
+}
+
+// A receiver's ack: the sequence number it expects next.
+pub fn ack_word(rcv: u32) -> u32 {
+    return 131072 + rcv;
+}

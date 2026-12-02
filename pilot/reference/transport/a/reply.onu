@@ -1,0 +1,19 @@
+// pkg::reply: the result words of one event (after its status), at most 16.
+
+pub struct Out {
+    n: u32,
+    v: [u32; 16],
+}
+
+pub fn new_out() -> Out {
+    return Out { n: 0, v: [0u32; 16] };
+}
+
+pub fn push(o: &mut Out, x: u32) {
+    o.v[o.n] = x;
+    o.n += 1;
+}
+
+pub fn clear(o: &mut Out) {
+    o.n = 0;
+}

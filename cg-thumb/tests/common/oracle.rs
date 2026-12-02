@@ -768,6 +768,92 @@ pub fn add(k: u32) { critical { count = count + k; hist[k % 4] = hist[k % 4] + 1
     return led.read();
 }",
     );
+    // RFC-0012 4.3: `if`/`match` expressions and block values in loops, struct and enum joins,
+    // diverging branches (`return`, `break`, `continue`, `?`), views and references joined
+    // from two branches, a view holder join, and values with destructors in conditions and
+    // scrutinees (the trace records the drop order).
+    onu(
+        "src_expr_if_match",
+        "enum Kind { Add, Sub, Mov(u32) }
+struct P { x: u32, y: u32 }
+enum E { Odd(u32) }
+fn kind_of(i: u32) -> Kind { if i % 3 == 0 { return Kind::Add; } if i % 3 == 1 { return Kind::Sub; } return Kind::Mov(i % 8); }
+fn op(k: Kind) -> u32 { match k { Kind::Add => 0x1800, Kind::Sub => 0x1A00, Kind::Mov(r) => { let base = 0x2000u32; base | (r << 8) } } }
+fn width(imm: u32) -> u32 { if imm < 8 { 16 } else if imm < 256 { 32 } else { 64 } }
+fn point(n: u32) -> P { if n % 2 == 0 { P { x: n, y: 1 } } else { P { x: n / 2, y: 2 } } }
+fn half(x: u32) -> Result<u32, E> { if x % 2 == 1 { return Err(E::Odd(x)); } return Ok(x / 2); }
+fn halves(x: u32) -> Result<u32, E> {
+    let a = if x > 4 { half(x)? } else { 0 };
+    let b = if a == 0 { return Ok(77) } else { half(a)? };
+    Ok(a + b)
+}
+fn code(r: Result<u32, E>) -> u32 { match r { Ok(v) => v, Err(E::Odd(x)) => 500 + x } }
+fn first_over(xs: &[u32], lim: u32) -> u32 {
+    var i = 0u32;
+    loop {
+        let at = if i < xs.len() { i } else { return 99; };
+        if xs[at] > lim { break; }
+        i = if xs[at] == 0 { i + 2 } else { i + 1 };
+    }
+    i
+}
+#[entry] fn main() -> u32 {
+    var acc = width(3) + width(100) + width(1000);
+    for i in 0u32..12 {
+        acc = acc +% op(kind_of(i));
+        if i == 9 { continue; }
+        let s = if acc % 2 == 0 { acc / 2 } else { 3 *% acc +% 1 };
+        acc = acc ^ s;
+    }
+    let p = point(7);
+    let o: Option<u32> = if acc > 7 { Some(3) } else { None };
+    var xs = [0u32; 4]; xs[0] = 1; xs[2] = 9;
+    let big = if acc > 1 { 2 } else { acc as u64 };
+    (acc % 1000) * 1000000 + p.x * 100000 + p.y * 10000 + match o { Some(v) => v, None => 4 } * 1000
+        + code(halves(12)) + code(halves(10)) + code(halves(3)) + first_over(&xs, 4) * 10 + (big as u32)
+}",
+    );
+    onu(
+        "src_expr_views_drops",
+        "global var trace: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { trace = trace * 10 + c.id; }
+fn open(i: u32) -> Conn { return Conn { id: i }; }
+fn open_opt(i: u32) -> Option<Conn> { if i == 0 { return None; } return Some(Conn { id: i }); }
+fn peek(c: &Conn) -> u32 { return c.id; }
+fn take(c: Conn, x: u32) -> u32 { return c.id * 10 + x; }
+resource struct Scan { data: &[u32], at: u32 }
+struct Pt { x: u32 }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t += x; } return t; }
+fn pick(a: &[u32], c: bool) -> &[u32] { return if c { &a[0..1] } else { &a[1..3] }; }
+fn word(s: &str, long: bool) -> &str { if long { &s[0..3] } else { &s[3..5] } }
+#[entry] fn main() -> u32 {
+    let k = 2u32;
+    var a = [0u32; 4]; var b = [0u32; 4];
+    for i in 0u32..4 { a[i] = i + 1; b[i] = 10 * (i + 1); }
+    let r = if k % 2 == 0 { &a[1..4] } else { &b[0..2] };
+    var acc = sum(r);
+    { let w = if k > 1 { &mut a[0..2] } else { &mut b[2..4] }; for x in w { *x += 5; } }
+    acc = acc * 100 + sum(&a);
+    let s = if k == 3 { Scan { data: &a[0..4], at: 1 } } else { Scan { data: &b[1..3], at: 0 } };
+    acc = acc * 10 + s.data.len() + sum(pick(&b, false)) * 0 + s.data[s.at] / 10;
+    let t = if k > 2 { \"on\" } else { \"off\" };
+    acc = acc * 10 + t.byte_len() + word(\"abcde\", false).byte_len();
+    var p = Pt { x: 1 }; var q = Pt { x: 2 };
+    { let m = if k > 0 { &mut p } else { &mut q }; m.x = 7; }
+    acc = acc * 10 + p.x + q.x;
+    {
+        let x = open(1);
+        let c = if k > 1 { let _ = x; open(2) } else { x };
+        let d = match open_opt(k + 1) { Some(e) => e, None => open(9) };
+        trace = trace * 10 + peek(&c) + peek(&d);
+    }
+    if match open_opt(4) { Some(e) => peek(&e) > 3, None => false } { trace = trace * 10 + 5; }
+    let n = match open_opt(6) { Some(e) => { trace = trace * 10 + 8; peek(&e) } None => 0 };
+    let z = take(open(7), if n > 1 { n } else { 2 });
+    (acc % 100000) * 10000 + (trace % 10000) + z * 0
+}",
+    );
     // RFC-0009: `for`, labels and compound assignment.
     onu(
         "src_for_ranges",

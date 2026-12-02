@@ -15,15 +15,25 @@ pub mod minidb;
 pub mod regex;
 pub mod router;
 pub mod sched;
+pub mod transport;
 
-pub const NAMES: [&str; 6] = ["minidb", "linker", "regex", "billing", "router", "sched"];
+pub const NAMES: [&str; 7] = [
+    "minidb",
+    "linker",
+    "regex",
+    "billing",
+    "router",
+    "transport",
+    "sched",
+];
 
-pub static TASKS: [&Task; 6] = [
+pub static TASKS: [&Task; 7] = [
     &minidb::TASK,
     &linker::TASK,
     &regex::TASK,
     &billing::TASK,
     &router::TASK,
+    &transport::TASK,
     &sched::TASK,
 ];
 
@@ -43,6 +53,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "regex" => regex::within(c),
         "billing" => billing::within(c),
         "router" => router::within(c),
+        "transport" => transport::within(c),
         "sched" => sched::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
@@ -83,6 +94,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "regex" => regex::MUTATIONS,
         "billing" => billing::MUTATIONS,
         "router" => router::MUTATIONS,
+        "transport" => transport::MUTATIONS,
         "sched" => sched::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }

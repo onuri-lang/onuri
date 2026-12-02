@@ -1,0 +1,79 @@
+// pkg::conn: what one open connection does with an event that names it (after the checks
+// of the connection number), on its sender and receiver.
+use pkg::errors;
+use pkg::reader;
+use pkg::reader::Event;
+use pkg::receiver;
+use pkg::receiver::Receiver;
+use pkg::reply;
+use pkg::reply::Out;
+use pkg::sender;
+use pkg::sender::Sender;
+
+// WRITE: checks 5, 4, 6, then the bytes go to the sender.
+fn write(tx: &mut Sender, h: i32, e: &Event) -> u32 {
+    let status = sender::check_write(tx, e.n, &e.bytes);
+    if status != errors::OK {
+        return status;
+    }
+    sender::write(tx, h, e.n, &e.bytes);
+    return errors::OK;
+}
+
+fn ack(tx: &mut Sender, h: i32, e: &Event) -> u32 {
+    let a = e.a[1];
+    if a > 255 {
+        return errors::BAD_ARG;
+    }
+    return sender::ack(tx, h, a);
+}
+
+fn data(rx: &mut Receiver, h: i32, e: &Event, o: &mut Out) -> u32 {
+    let s = e.a[1];
+    let b = e.a[2];
+    if s > 255 || b > 255 {
+        return errors::BAD_ARG;
+    }
+    return receiver::data(rx, h, s, b, o);
+}
+
+fn fin(rx: &mut Receiver, h: i32, e: &Event) -> u32 {
+    let s = e.a[1];
+    if s > 255 {
+        return errors::BAD_ARG;
+    }
+    return receiver::fin(rx, h, s);
+}
+
+fn stat(tx: &Sender, rx: &Receiver, o: &mut Out) -> u32 {
+    sender::stat(tx, o);
+    reply::push(o, receiver::rcv(rx));
+    return errors::OK;
+}
+
+// Runs event `e` on the connection with handle `h`; gives its status, and its results in
+// `o` when the status is 0.
+pub fn handle(tx: &mut Sender, rx: &mut Receiver, h: i32, e: &Event, o: &mut Out) -> u32 {
+    let op = e.op;
+    if op == reader::WRITE {
+        return write(tx, h, e);
+    }
+    if op == reader::ACK {
+        return ack(tx, h, e);
+    }
+    if op == reader::DATA {
+        return data(rx, h, e, o);
+    }
+    if op == reader::FIN {
+        return fin(rx, h, e);
+    }
+    if op == reader::CLOSE {
+        return sender::close(tx, h);
+    }
+    return stat(tx, rx, o);
+}
+
+// The handshake is done: our FIN is acked and the peer's FIN has arrived.
+pub fn finished(tx: &Sender, rx: &Receiver) -> bool {
+    return sender::done(tx) && receiver::peer_fin(rx);
+}

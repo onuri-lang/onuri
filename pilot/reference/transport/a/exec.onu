@@ -1,0 +1,214 @@
+// pkg::exec: each open connection is a task (RFC-0003, candidate a2) that owns its link and
+// awaits one message at a time from its mailbox; the executor (slots, generations, a ready
+// queue, wakers, cancel) is ordinary code below. The task type and its operations must live
+// in one file, so the mailbox and the executor are here too.
+//
+// Slot `c` holds the task of connection `c`. The main loop posts a message (an event, or one
+// tick of the clock) to a slot, runs the ready tasks, and reads the reply the task left.
+use pkg::conn;
+use pkg::reader;
+use pkg::reader::Event;
+use pkg::receiver;
+use pkg::reply;
+use pkg::reply::Out;
+use pkg::sender;
+use pkg::stats;
+use pkg::timer;
+
+extern fn conn_open(id: u32) -> i32;
+extern fn conn_close(h: i32);
+
+pub global SLOTS: u32 = 4;
+// The message kind of one tick; event messages use their opcode.
+global TICK_MSG: u32 = 100;
+
+// An open connection of the host; dropping it closes it, exactly once.
+#[drop(close_link)] resource struct Link { h: i32 }
+
+fn close_link(l: Link) {
+    conn_close(l.h);
+}
+
+// --- The mailbox: one message and one reply per slot ---
+
+// The message waiting for slot `s` (kind 0: none), with the event's operands.
+global var msg_kind: [u32; 4] = [0u32; 4];
+global var msg_a: [u32; 20] = [0u32; 20];
+global var msg_n: [u32; 4] = [0u32; 4];
+global var msg_bytes: [u32; 64] = [0u32; 64];
+// The task's reply to its last message: a status, then result words.
+global var rep_status: [u32; 4] = [0u32; 4];
+global var rep_n: [u32; 4] = [0u32; 4];
+global var rep_v: [u32; 64] = [0u32; 64];
+// The task that waits for a message in slot `s`, if `waiting[s]`.
+global var waiting: [bool; 4] = [false; 4];
+global var waiter_gen: [u32; 4] = [0u32; 4];
+
+// Leaf future: ready with the kind of the message posted to slot `s`; otherwise it arranges
+// for `w` to be woken by the next post.
+fn next_msg(w: Waker, s: u32) -> Option<u32> {
+    let kind = msg_kind[s];
+    if kind != 0 {
+        msg_kind[s] = 0;
+        return Some(kind);
+    }
+    waiting[s] = true;
+    waiter_gen[s] = w.gen;
+    return None;
+}
+
+// The event posted to slot `s`.
+fn load_event(s: u32, e: &mut Event) {
+    for i in 0..5u32 {
+        e.a[i] = msg_a[s * 5 + i];
+    }
+    e.n = msg_n[s];
+    for i in 0..reader::MAX_BYTES {
+        e.bytes[i] = msg_bytes[s * 16 + i];
+    }
+}
+
+fn store_reply(s: u32, status: u32, o: &Out) {
+    rep_status[s] = status;
+    rep_n[s] = o.n;
+    for i in 0..o.n {
+        rep_v[s * 16 + i] = o.v[i];
+    }
+}
+
+// --- The task ---
+
+// One open connection. It ends when the handshake is done or the retry limit is reached;
+// then (or when it is cancelled) `link` is dropped, which closes the connection.
+#[tasks(4)]
+async fn connection(link: Link, s: u32, isn: u32, irs: u32, window: u32, r: u32) {
+    var tx = sender::new_sender(isn, window, r);
+    var rx = receiver::new_receiver(irs);
+    var e = reader::new_event();
+    var o = reply::new_out();
+    loop {
+        let kind = await next_msg(s);
+        reply::clear(&mut o);
+        if kind == TICK_MSG {
+            let what = sender::tick(&mut tx, link.h);
+            store_reply(s, what, &o);
+            if what == timer::ABORT {
+                stats::aborted_one();
+                return;
+            }
+        } else {
+            e.op = kind;
+            load_event(s, &mut e);
+            let status = conn::handle(&mut tx, &mut rx, link.h, &e, &mut o);
+            store_reply(s, status, &o);
+            if conn::finished(&tx, &rx) {
+                stats::finished_one();
+                return;
+            }
+        }
+    }
+}
+
+// --- The executor ---
+
+global var task_gen: [u32; 4] = [0u32; 4];
+global var task_live: [bool; 4] = [false; 4];
+global var task_queued: [bool; 4] = [false; 4];
+global var ready_q: [u32; 4] = [0u32; 4];
+global var q_head: u32 = 0;
+global var q_len: u32 = 0;
+
+// Queues the task `w` names, once. A waker of an ended task (an older generation) does
+// nothing. Gives whether it named a live task.
+fn wake(w: Waker) -> bool {
+    if !task_live[w.slot] || task_gen[w.slot] != w.gen {
+        return false;
+    }
+    if !task_queued[w.slot] {
+        task_queued[w.slot] = true;
+        ready_q[(q_head + q_len) % SLOTS] = w.slot;
+        q_len += 1;
+    }
+    return true;
+}
+
+fn finish(s: u32) {
+    task_live[s] = false;
+    waiting[s] = false;
+}
+
+// Polls ready tasks until none is ready.
+fn run_ready() {
+    while q_len > 0 {
+        let s = ready_q[q_head];
+        q_head = (q_head + 1) % SLOTS;
+        q_len -= 1;
+        task_queued[s] = false;
+        if task_live[s] {
+            if connection::poll(s, Waker { slot: s, gen: task_gen[s] }) {
+                finish(s);
+            }
+        }
+    }
+}
+
+// Whether slot `s` holds a live task.
+pub fn live(s: u32) -> bool {
+    return task_live[s];
+}
+
+// OPEN, checked by the caller: opens the link, starts the task in slot `c` and runs it to
+// its first `await`.
+pub fn open(c: u32, isn: u32, irs: u32, window: u32, r: u32) {
+    let link = Link { h: conn_open(c) };
+    task_gen[c] += 1;
+    task_live[c] = true;
+    connection::start(c, link, c, isn, irs, window, r);
+    wake(Waker { slot: c, gen: task_gen[c] });
+    run_ready();
+}
+
+// Puts a message in slot `s`, wakes the task waiting for it, and runs the ready tasks.
+fn deliver(s: u32, kind: u32) {
+    msg_kind[s] = kind;
+    if waiting[s] {
+        waiting[s] = false;
+        wake(Waker { slot: s, gen: waiter_gen[s] });
+    }
+    run_ready();
+}
+
+// Posts event `e` to the live task of connection `c`; gives its status, and its results in
+// `o` when the status is 0.
+pub fn post(c: u32, e: &Event, o: &mut Out) -> u32 {
+    for i in 0..5u32 {
+        msg_a[c * 5 + i] = e.a[i];
+    }
+    msg_n[c] = e.n;
+    for i in 0..reader::MAX_BYTES {
+        msg_bytes[c * 16 + i] = e.bytes[i];
+    }
+    deliver(c, e.op);
+    if rep_status[c] == 0 {
+        for i in 0..rep_n[c] {
+            reply::push(o, rep_v[c * 16 + i]);
+        }
+    }
+    return rep_status[c];
+}
+
+// One tick for the live task of connection `c`: gives whether its timer expired.
+pub fn tick(c: u32) -> bool {
+    deliver(c, TICK_MSG);
+    return rep_status[c] != timer::NOTHING;
+}
+
+// At the end: cancels every live task in order of connection number, which closes its link.
+pub fn cancel_all() {
+    for s in 0..SLOTS {
+        if task_live[s] {
+            connection::cancel(s);
+            finish(s);
+        }
+    }
+}

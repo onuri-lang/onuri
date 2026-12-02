@@ -122,6 +122,9 @@ pub enum Stmt {
         line: usize,
     },
     Expr(Expr),
+    /// A block's tail or a `P => e,` arm whose value is discarded (an `if`/`match`/block in
+    /// statement position, or a unit function's body): its value must be `()` (RFC-0012 4.3).
+    Tail(Expr),
     If {
         cond: Expr,
         then: Vec<Stmt>,
@@ -231,6 +234,21 @@ pub enum ExprKind {
     Await(Box<Expr>),
     /// `()`: the unit value, only as a `()` payload (`Ok(())`, RFC-0005)
     Unit,
+    /// `{ stmts; tail }` in expression position (RFC-0012 4.3): a block whose last item is an
+    /// expression without `;` has that value, otherwise `()`.
+    Block(Vec<Stmt>, Option<Box<Expr>>),
+    /// `if c { a } else { b }` as an expression; the branches are `Block`s, an `else if` chain
+    /// an `If`. `else` is required where a value is needed.
+    If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
+    /// `match e { P => e, … }` as an expression (`if let` is a `match` with a `_` arm). An arm
+    /// is any expression, a `Block` included.
+    Match(Box<Expr>, Vec<(Pat, Expr)>),
+    /// `return e` as an `if`/`match` branch value (it never gives a value).
+    Return(Option<Box<Expr>>),
+    /// `break 'l` as an `if`/`match` branch value.
+    Break(Option<String>),
+    /// `continue 'l` as an `if`/`match` branch value.
+    Continue(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -730,7 +748,15 @@ impl P {
             let name = self.ident()?;
             let params = self.params()?;
             let ret = self.ret()?;
-            let body = self.block()?;
+            let (mut body, tail) = self.block_val()?;
+            if let Some(t) = tail {
+                body.push(if ret == TyExpr::Unit {
+                    to_stmt(t)
+                } else {
+                    let l = t.line;
+                    Stmt::Return(Some(t), l)
+                });
+            }
             if is_async && tasks.is_none() {
                 return Err(Diag::new(
                     "parse",
@@ -754,20 +780,115 @@ impl P {
         )))
     }
 
+    /// A block in statement position: a tail expression becomes the last statement.
     fn block(&mut self) -> R<Vec<Stmt>> {
+        let (mut stmts, tail) = self.block_val()?;
+        stmts.extend(tail.map(to_stmt));
+        Ok(stmts)
+    }
+
+    /// `{ items }`: its statements, and the tail expression when the last item is an
+    /// expression without `;` (RFC-0012 4.3, Rust's rule).
+    fn block_val(&mut self) -> R<(Vec<Stmt>, Option<Expr>)> {
         self.expect("{")?;
         let mut out = Vec::new();
-        while !self.eat("}") {
+        loop {
+            if self.eat("}") {
+                return Ok((out, None));
+            }
             if matches!(self.peek(), Tok::Eof) {
                 return Err(self.err("unclosed `{`"));
             }
-            out.push(self.stmt()?);
+            match self.stmt_or_tail()? {
+                Ok(s) => out.push(s),
+                Err(e) => {
+                    self.expect("}")?;
+                    return Ok((out, Some(e)));
+                }
+            }
         }
-        Ok(out)
+    }
+
+    /// `{ items }` as an expression.
+    fn block_expr(&mut self) -> R<Expr> {
+        let line = self.line();
+        let (stmts, tail) = self.block_val()?;
+        Ok(Expr {
+            kind: ExprKind::Block(stmts, tail.map(Box::new)),
+            line,
+        })
     }
 
     fn stmt(&mut self) -> R<Stmt> {
+        Ok(self.stmt_or_tail()?.unwrap_or_else(to_stmt))
+    }
+
+    /// One statement, or (`Err`) the expression that ends a block without `;`.
+    fn stmt_or_tail(&mut self) -> R<Result<Stmt, Expr>> {
         let line = self.line();
+        // `if`, `match` and `{ … }` are statements, or the block's value when they come last
+        // and a branch has a value.
+        if self.is_kw("if") || self.is_kw("match") || self.is("{") {
+            let e = if self.eat_kw("if") {
+                self.if_expr(line)?
+            } else if self.eat_kw("match") {
+                self.match_expr(line)?
+            } else {
+                self.block_expr()?
+            };
+            if self.is("}") && has_value(&e) {
+                return Ok(Err(e));
+            }
+            self.eat(";");
+            return Ok(Ok(to_stmt(e)));
+        }
+        const KWS: &[&str] = &[
+            "let", "var", "while", "loop", "for", "shared", "critical", "break", "continue",
+            "return",
+        ];
+        if KWS.iter().any(|k| self.is_kw(k))
+            || matches!(self.peek(), Tok::Label(_))
+            || (self.is_kw("unsafe") && matches!(self.peek_at(1), Tok::Punct("{")))
+        {
+            return self.stmt_kw(line).map(Ok);
+        }
+        let e = self.expr(0)?;
+        if self.eat("=") {
+            let value = self.expr(0)?;
+            self.expect(";")?;
+            return Ok(Ok(Stmt::Assign {
+                target: e,
+                value,
+                line,
+            }));
+        }
+        if let Tok::Punct(p) = *self.peek()
+            && let Some(op) = p.strip_suffix('=').filter(|_| COMPOUND.contains(&p))
+        {
+            self.next();
+            let value = self.expr(0)?;
+            self.expect(";")?;
+            let op = PUNCT_OPS
+                .iter()
+                .copied()
+                .find(|o| *o == op)
+                .expect("listed");
+            return Ok(Ok(Stmt::OpAssign {
+                op,
+                target: e,
+                value,
+                line,
+            }));
+        }
+        if self.is("}") {
+            return Ok(Err(e));
+        }
+        self.expect(";")?;
+        Ok(Ok(Stmt::Expr(e)))
+    }
+
+    /// A statement that starts with a keyword or a label.
+    fn stmt_kw(&mut self, line: usize) -> R<Stmt> {
         if self.is_kw("let") || self.is_kw("var") {
             let mutable = matches!(self.next(), Tok::Ident(k) if k == "var");
             let name = self.ident()?;
@@ -786,12 +907,6 @@ impl P {
                 init,
                 line,
             });
-        }
-        if self.is("{") {
-            return Ok(Stmt::Block(self.block()?));
-        }
-        if self.eat_kw("if") {
-            return self.if_rest();
         }
         if self.eat_kw("while") {
             let cond = self.expr(0)?;
@@ -846,71 +961,43 @@ impl P {
         if self.eat_kw("critical") {
             return Ok(Stmt::Critical(self.block()?, line));
         }
-        if self.eat_kw("match") {
-            let scrut = self.expr(0)?;
-            self.expect("{")?;
-            let mut arms = Vec::new();
-            while !self.eat("}") {
-                let p = self.pat()?;
-                self.expect("=>")?;
-                arms.push((p, self.block()?));
-                self.eat(",");
-            }
-            return Ok(Stmt::Match { scrut, arms, line });
-        }
         if self.is_kw("unsafe") && matches!(self.peek_at(1), Tok::Punct("{")) {
             self.next();
             return Ok(Stmt::Unsafe(self.block()?));
         }
+        // `;` may be left out before the `}` that closes the block (Rust).
         if self.eat_kw("break") {
             let l = self.label();
-            self.expect(";")?;
+            self.end_stmt()?;
             return Ok(Stmt::Break(l, line));
         }
         if self.eat_kw("continue") {
             let l = self.label();
-            self.expect(";")?;
+            self.end_stmt()?;
             return Ok(Stmt::Continue(l, line));
         }
         if self.eat_kw("return") {
-            let v = if self.is(";") {
+            let v = if self.ends_expr() {
                 None
             } else {
                 Some(self.expr(0)?)
             };
-            self.expect(";")?;
+            self.end_stmt()?;
             return Ok(Stmt::Return(v, line));
         }
-        let e = self.expr(0)?;
-        if self.eat("=") {
-            let value = self.expr(0)?;
-            self.expect(";")?;
-            return Ok(Stmt::Assign {
-                target: e,
-                value,
-                line,
-            });
+        Err(self.err("expected a statement"))
+    }
+
+    fn end_stmt(&mut self) -> R<()> {
+        if self.is("}") {
+            return Ok(());
         }
-        if let Tok::Punct(p) = *self.peek()
-            && let Some(op) = p.strip_suffix('=').filter(|_| COMPOUND.contains(&p))
-        {
-            self.next();
-            let value = self.expr(0)?;
-            self.expect(";")?;
-            let op = PUNCT_OPS
-                .iter()
-                .copied()
-                .find(|o| *o == op)
-                .expect("listed");
-            return Ok(Stmt::OpAssign {
-                op,
-                target: e,
-                value,
-                line,
-            });
-        }
-        self.expect(";")?;
-        Ok(Stmt::Expr(e))
+        self.expect(";")
+    }
+
+    /// The next token ends an expression (a `return` without a value).
+    fn ends_expr(&self) -> bool {
+        matches!(self.peek(), Tok::Punct(";" | "," | ")" | "}" | "]"))
     }
 
     fn label(&mut self) -> Option<String> {
@@ -923,8 +1010,8 @@ impl P {
         }
     }
 
-    fn if_rest(&mut self) -> R<Stmt> {
-        let line = self.line();
+    /// After `if`: `if c { … } else …` or `if let P = e { … } else …` (a `match` with a `_` arm).
+    fn if_expr(&mut self, line: usize) -> R<Expr> {
         let pat = if self.eat_kw("let") {
             let p = self.pat()?;
             self.expect("=")?;
@@ -933,23 +1020,52 @@ impl P {
             None
         };
         let cond = self.expr(0)?;
-        let then = self.block()?;
+        let then = self.block_expr()?;
         let els = if self.eat_kw("else") {
-            if self.eat_kw("if") {
-                vec![self.if_rest()?]
+            if self.is_kw("if") {
+                let l = self.line();
+                self.next();
+                Some(self.if_expr(l)?)
             } else {
-                self.block()?
+                Some(self.block_expr()?)
             }
         } else {
-            Vec::new()
+            None
         };
-        Ok(match pat {
-            Some(p) => Stmt::Match {
-                scrut: cond,
-                arms: vec![(p, then), (Pat::Wild, els)],
-                line,
-            },
-            None => Stmt::If { cond, then, els },
+        let kind = match pat {
+            Some(p) => {
+                let els = els.unwrap_or(Expr {
+                    kind: ExprKind::Block(Vec::new(), None),
+                    line,
+                });
+                ExprKind::Match(Box::new(cond), vec![(p, then), (Pat::Wild, els)])
+            }
+            None => ExprKind::If(Box::new(cond), Box::new(then), els.map(Box::new)),
+        };
+        Ok(Expr { kind, line })
+    }
+
+    /// After `match`: the scrutinee and the arms `P => e,` (a block arm needs no comma).
+    fn match_expr(&mut self, line: usize) -> R<Expr> {
+        let scrut = self.expr(0)?;
+        self.expect("{")?;
+        let mut arms = Vec::new();
+        while !self.eat("}") {
+            let p = self.pat()?;
+            self.expect("=>")?;
+            if self.is("{") {
+                arms.push((p, self.block_expr()?));
+                self.eat(",");
+            } else {
+                arms.push((p, self.expr(0)?));
+                if !self.is("}") {
+                    self.expect(",")?;
+                }
+            }
+        }
+        Ok(Expr {
+            kind: ExprKind::Match(Box::new(scrut), arms),
+            line,
         })
     }
 
@@ -1192,6 +1308,40 @@ impl P {
                 self.expect(")")?;
                 Ok(e)
             }
+            Tok::Punct("{") => self.block_expr(),
+            Tok::Ident(k) if k == "if" => {
+                self.next();
+                self.if_expr(line)
+            }
+            Tok::Ident(k) if k == "match" => {
+                self.next();
+                self.match_expr(line)
+            }
+            Tok::Ident(k) if k == "return" => {
+                self.next();
+                let v = if self.ends_expr() {
+                    None
+                } else {
+                    Some(Box::new(self.expr(0)?))
+                };
+                Ok(Expr {
+                    kind: ExprKind::Return(v),
+                    line,
+                })
+            }
+            Tok::Ident(k) if k == "break" || k == "continue" => {
+                self.next();
+                let l = self.label();
+                let kind = if k == "break" {
+                    ExprKind::Break(l)
+                } else {
+                    ExprKind::Continue(l)
+                };
+                Ok(Expr { kind, line })
+            }
+            Tok::Ident(k) if matches!(k.as_str(), "loop" | "while" | "for") => Err(self.err(format!(
+                "`{k}` is a statement, not an expression, in v0 (RFC-0012 4.3 makes only `if` and `match` expressions); bind the value with `var` in the loop and read it after"
+            ))),
             Tok::Ident(name) => {
                 if name == "unsafe" {
                     self.next();
@@ -1336,6 +1486,50 @@ impl P {
             }
             t => Err(self.err(format!("expected an expression, found {t:?}"))),
         }
+    }
+}
+
+/// A block-like expression in statement position: the statement form, whose tails are
+/// expression statements (`if c { f() } else { g() }` is `if c { f(); } else { g(); }`).
+pub fn to_stmt(e: Expr) -> Stmt {
+    let line = e.line;
+    match e.kind {
+        ExprKind::If(c, t, els) => Stmt::If {
+            cond: *c,
+            then: block_stmts(*t),
+            els: els.map(|e| block_stmts(*e)).unwrap_or_default(),
+        },
+        ExprKind::Match(s, arms) => Stmt::Match {
+            scrut: *s,
+            arms: arms.into_iter().map(|(p, b)| (p, block_stmts(b))).collect(),
+            line,
+        },
+        ExprKind::Block(..) => Stmt::Block(block_stmts(e)),
+        ExprKind::Return(v) => Stmt::Return(v.map(|b| *b), line),
+        ExprKind::Break(l) => Stmt::Break(l, line),
+        ExprKind::Continue(l) => Stmt::Continue(l, line),
+        kind => Stmt::Tail(Expr { kind, line }),
+    }
+}
+
+/// A branch or arm as statements.
+fn block_stmts(e: Expr) -> Vec<Stmt> {
+    match e.kind {
+        ExprKind::Block(mut st, tail) => {
+            st.extend(tail.map(|t| to_stmt(*t)));
+            st
+        }
+        _ => vec![to_stmt(e)],
+    }
+}
+
+/// Whether a block-like expression gives a value: some branch ends in an expression.
+fn has_value(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::If(_, t, els) => has_value(t) || els.as_ref().is_some_and(|e| has_value(e)),
+        ExprKind::Match(_, arms) => arms.iter().any(|(_, b)| has_value(b)),
+        ExprKind::Block(_, tail) => tail.is_some(),
+        _ => true,
     }
 }
 

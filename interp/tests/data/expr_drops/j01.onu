@@ -1,0 +1,12 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var S: FixedString<8> = FixedString::new();
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { critical { G.clear(); let _ = G.push(9); } }
+fn bump() { critical { G.clear(); let _ = G.push(9); } }
+fn bumpr() -> u32 { critical { G.clear(); let _ = G.push(9); } return 3; }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn sels(v: &[u32]) -> &[u32] { return v; }
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); } }
+
+#[entry] fn main() { fill(); let k = 0u32; critical { output(G.as_slice()[if k == 0 { bumpr() } else { 1 }]); } }
