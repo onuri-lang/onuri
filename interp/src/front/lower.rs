@@ -770,6 +770,9 @@ struct Fx<'a> {
     in_for: usize,
     /// SSA value -> the source name it was last bound to (diagnostics on the lowered IR).
     val_names: HashMap<String, String>,
+    /// Length value of a view -> the element pointers of the views bound with it, so a length
+    /// is kept across an `await` only with views of text literals (`keep_across_await`).
+    view_lens: HashMap<String, Vec<String>>,
 }
 
 /// An `async fn` being lowered to a state machine. Every local lives in a field of the state
@@ -898,6 +901,10 @@ impl Fx<'_> {
             Binding::Slice(p, _, len, ..) => {
                 self.val_names.insert(p.clone(), name.to_string());
                 self.val_names.insert(len.clone(), name.to_string());
+                self.view_lens
+                    .entry(len.clone())
+                    .or_default()
+                    .push(p.clone());
             }
             _ => {}
         }
@@ -2709,7 +2716,7 @@ impl Fx<'_> {
                 }
             }
             // A view that borrows nothing (a text literal, a `&'static str`) is still a pointer
-            // SSA value: `check_suspend_live` rejects one that is used after an `await`.
+            // SSA value: `keep_across_await` keeps one used after an `await` or rejects it.
             if bases.is_empty() {
                 continue;
             }
@@ -2739,11 +2746,17 @@ impl Fx<'_> {
                 continue;
             }
             // RFC-0003 a2: a task never holds a borrow across a suspension (its state would point
-            // into itself).
+            // into itself). A view that borrows only views of text literals (`&s[a..b]`,
+            // `s.as_bytes()`) borrows nothing of the task: `keep_across_await` decides on the
+            // lowered code whether it can be kept.
             if self.task.is_some()
                 && stmts[i + 1..=last]
                     .iter()
                     .any(|s2| self.acc_stmt(s2, AWAIT) > 0)
+                && !roots
+                    .iter()
+                    .filter(|r| *r != name)
+                    .all(|r| self.literal_view(stmts, i, r))
             {
                 return Err(err(
                     *line,
@@ -2895,6 +2908,51 @@ impl Fx<'_> {
 
     /// The variable an argument reaches into; for a call returning a reference, what that
     /// reference borrows from (its reference argument).
+    /// `r`, as statement `i` of the block `stmts` sees it, is a view of a text literal: bound in
+    /// this block by an earlier `let` to a literal or to a view of one, or bound before the block
+    /// to a view whose lowered pointer is the address of a literal. Anything else (a call result,
+    /// a parameter, a local's bytes) is not, whatever it may hold.
+    fn literal_view(&self, stmts: &[Stmt], i: usize, r: &str) -> bool {
+        let earlier = (0..i).rev().find_map(|j| match &stmts[j] {
+            Stmt::Let { name, init, .. } if name == r => Some((j, init)),
+            _ => None,
+        });
+        if let Some((j, init)) = earlier {
+            return match &init.kind {
+                ExprKind::Str(_) => true,
+                ExprKind::Var(n) => self.literal_view(stmts, j, n),
+                ExprKind::Inout(_) | ExprKind::UnsafeBlock(..) => self
+                    .arg_root(init)
+                    .is_some_and(|b| self.literal_view(stmts, j, b)),
+                ExprKind::Method(_, m, _) if matches!(m.as_str(), "as_bytes" | "get") => self
+                    .arg_root(init)
+                    .is_some_and(|b| self.literal_view(stmts, j, b)),
+                _ => false,
+            };
+        }
+        match self.lookup(r) {
+            Some(Binding::Slice(p, ..)) => self.literal_value(&p),
+            _ => false,
+        }
+    }
+
+    /// The lowered value `v` is the address of a text literal or derived from one by
+    /// `elem.addr` / `field.addr` (see `literal_ptr`).
+    fn literal_value(&self, v: &str) -> bool {
+        let op = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .chain(&self.insts)
+            .find(|i| i.dest.as_deref() == Some(v))
+            .map(|i| &i.op);
+        match op {
+            Some(Op::GlobalAddr(g)) => g.starts_with("@str."),
+            Some(Op::ElemAddr(p, _) | Op::FieldAddr(p, _)) => self.literal_value(p),
+            _ => false,
+        }
+    }
+
     fn arg_root<'e>(&self, e: &'e Expr) -> Option<&'e str> {
         match &e.kind {
             ExprKind::Var(n) => Some(n),
@@ -6232,6 +6290,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             in_match: 0,
             in_for: 0,
             val_names: HashMap::new(),
+            view_lens: HashMap::new(),
         };
         let mut params = Vec::new();
         if fx.task.is_some() {
@@ -6344,25 +6403,8 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         let end_line = f.line;
         fx.finish(term, end_line, String::new());
         let allocs = std::mem::take(&mut fx.entry_allocs);
-        if let Some(cx) = fx.task.take() {
-            let mut fields = vec![u32t()];
-            fields.extend(cx.fields);
-            let state = Ty::Struct(format!("{}.state", f.name), fields);
-            if has_ptr(&state) {
-                return Err(err(
-                    f.line,
-                    format!(
-                        "async fn `{}`: a pointer or a view would be part of the task's state; in this slice a task keeps only plain values and owned resources",
-                        f.name
-                    ),
-                ));
-            }
-            let n = TASKS.with(|t| {
-                let mut t = t.borrow_mut();
-                let info = t.get_mut(&f.name).unwrap();
-                info.state = Some(state.clone());
-                info.slots
-            });
+        if let Some(mut cx) = fx.task.take() {
+            let n = TASKS.with(|t| t.borrow()[&f.name].slots);
             let names: Vec<String> = cx.states.iter().map(|(l, _)| l.clone()).collect();
             let mut entry = task_entry(&f.name, n, &names, f.line);
             entry.insts.splice(5..5, allocs);
@@ -6381,7 +6423,23 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ));
             fx.blocks.insert(0, entry);
             fx.blocks.push(trap_block(f.line));
-            check_suspend_live(&fx.blocks, &fx.val_names)?;
+            // May add plain fields to the state (the values it keeps for views of literals).
+            keep_across_await(&mut fx.blocks, &fx.val_names, &fx.view_lens, &mut cx)?;
+            let mut fields = vec![u32t()];
+            fields.extend(cx.fields.iter().cloned());
+            let state = Ty::Struct(format!("{}.state", f.name), fields);
+            if has_ptr(&state) {
+                return Err(err(
+                    f.line,
+                    format!(
+                        "async fn `{}`: a pointer or a view would be part of the task's state; in this slice a task keeps only plain values and owned resources",
+                        f.name
+                    ),
+                ));
+            }
+            TASKS.with(|t| {
+                t.borrow_mut().get_mut(&f.name).unwrap().state = Some(state.clone());
+            });
             let attrs = ir::Attrs {
                 nonblocking: true,
                 ..f.attrs.clone()
@@ -6588,108 +6646,163 @@ fn task_entry(name: &str, n: u64, states: &[String], line: usize) -> ir::Block {
 
 /// RFC-0003 a2 on the lowered poll function of a task. Its entry switches on the state tag to
 /// the start block or to the block that resumes a suspension. Locals live in the task state,
-/// but an SSA value (a pointer, a view of a text literal) does not: one defined before an
-/// `await` and used after it is undefined when the task resumes. Such a value is defined on
-/// every path when the body runs straight through (the entry goes only to the start block) but
-/// not once the entry may also jump to a resume block. Comparing the two finds exactly the
-/// values a suspension loses, whatever names, copies or shadowing the source used.
-fn check_suspend_live(blocks: &[ir::Block], names: &HashMap<String, String>) -> R<()> {
-    let idx: HashMap<&str, usize> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.label.as_str(), i))
-        .collect();
-    let succ = |b: &ir::Block, straight: bool| -> Vec<usize> {
-        let labels: Vec<&str> = match &b.term {
-            Term::Br(l, _) => vec![l],
-            Term::CondBr(_, (a, _), (c, _)) => vec![a, c],
-            Term::Switch(_, (d, _), cases) => {
-                let mut v = vec![d.as_str()];
-                v.extend(cases.iter().map(|(_, (l, _))| l.as_str()));
-                // The entry's default traps; its first case is the start state.
-                if straight && b.label == "entry" {
-                    v.truncate(2);
-                }
-                v
-            }
-            Term::Ret(_) | Term::Trap(_) => vec![],
-        };
-        labels
-            .into_iter()
-            .filter_map(|l| idx.get(l).copied())
-            .collect()
-    };
-    fn defs(b: &ir::Block) -> HashSet<&str> {
-        b.params
+/// but an SSA value (a pointer, a view's length) does not: one defined before an `await` and
+/// used after it is undefined when the task resumes. Such a value is defined on every path when
+/// the body runs straight through (the entry goes only to the start block) but not once the
+/// entry may also jump to a resume block. Comparing the two finds exactly the values a
+/// suspension loses, whatever names, copies or shadowing the source used.
+///
+/// A lost value is kept, not rejected, when it belongs to a view of a text literal (RFC-0006):
+/// such a view points into read-only static data, which outlives every task and never changes.
+/// Its pointer must be derived from the literal's `global.addr` through `elem.addr` /
+/// `field.addr` alone (see `literal_ptr`: no block parameter, so a value that may come from
+/// another view on some path is rejected, and no call or load); it is computed again after the
+/// `await`. Its length, and the offsets the pointer was computed with, are plain integers: a
+/// constant is computed again, any other is stored in a new field of the task state where it is
+/// defined and loaded after the `await`. The state keeps no pointer. A length is kept only if
+/// every view bound with it is a view of a literal. Any other lost value is rejected
+/// (`a2_borrow_across_await`).
+///
+/// Why the kept values are exact: execution across polls follows a path of the straight-through
+/// graph, on which every definition dominates its uses. So between the last definition of a
+/// pointer and its use no operand of that definition is defined again (the pointer would be
+/// too), and `elem.addr p, i` computed again from the latest `p` and `i`, or the latest stored
+/// `i`, is the value the straight-through run uses.
+fn keep_across_await(
+    blocks: &mut [ir::Block],
+    names: &HashMap<String, String>,
+    view_lens: &HashMap<String, Vec<String>>,
+    cx: &mut TaskCx,
+) -> R<()> {
+    // (block, instruction or `None` for the terminator, lost value, line)
+    let mut lost: Vec<(usize, Option<usize>, String, usize)> = Vec::new();
+    // Per block: values defined on every path into it once the entry may resume (`None`: not
+    // reached).
+    let full: Vec<Option<HashSet<String>>>;
+    {
+        let idx: HashMap<&str, usize> = blocks
             .iter()
-            .map(|(p, _)| p.as_str())
-            .chain(b.insts.iter().filter_map(|i| i.dest.as_deref()))
-            .collect()
-    }
-    // Values defined on every path into each block (`None`: not reached).
-    let defined_in = |straight: bool| -> Vec<Option<HashSet<&str>>> {
-        let mut ins: Vec<Option<HashSet<&str>>> = vec![None; blocks.len()];
-        ins[0] = Some(HashSet::new());
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (i, b) in blocks.iter().enumerate() {
-                let Some(mut out) = ins[i].clone() else {
-                    continue;
-                };
-                out.extend(defs(b));
-                for s in succ(b, straight) {
-                    let next = match &ins[s] {
-                        None => out.clone(),
-                        Some(cur) => cur.intersection(&out).copied().collect(),
+            .enumerate()
+            .map(|(i, b)| (b.label.as_str(), i))
+            .collect();
+        let succ = |b: &ir::Block, straight: bool| -> Vec<usize> {
+            let labels: Vec<&str> = match &b.term {
+                Term::Br(l, _) => vec![l],
+                Term::CondBr(_, (a, _), (c, _)) => vec![a, c],
+                Term::Switch(_, (d, _), cases) => {
+                    let mut v = vec![d.as_str()];
+                    v.extend(cases.iter().map(|(_, (l, _))| l.as_str()));
+                    // The entry's default traps; its first case is the start state.
+                    if straight && b.label == "entry" {
+                        v.truncate(2);
+                    }
+                    v
+                }
+                Term::Ret(_) | Term::Trap(_) => vec![],
+            };
+            labels
+                .into_iter()
+                .filter_map(|l| idx.get(l).copied())
+                .collect()
+        };
+        // Values defined on every path into each block (`None`: not reached).
+        let defined_in = |straight: bool| -> Vec<Option<HashSet<&str>>> {
+            let mut ins: Vec<Option<HashSet<&str>>> = vec![None; blocks.len()];
+            // The poll function's parameters are defined everywhere.
+            ins[0] = Some(HashSet::from(["%task.slot", "%task.w"]));
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (i, b) in blocks.iter().enumerate() {
+                    let Some(mut out) = ins[i].clone() else {
+                        continue;
                     };
-                    if ins[s].as_ref() != Some(&next) {
-                        ins[s] = Some(next);
-                        changed = true;
+                    out.extend(block_defs(b));
+                    for s in succ(b, straight) {
+                        let next = match &ins[s] {
+                            None => out.clone(),
+                            Some(cur) => cur.intersection(&out).copied().collect(),
+                        };
+                        if ins[s].as_ref() != Some(&next) {
+                            ins[s] = Some(next);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            ins
+        };
+        let (straight, fl) = (defined_in(true), defined_in(false));
+        for (i, b) in blocks.iter().enumerate() {
+            let Some(fu) = &fl[i] else {
+                continue;
+            };
+            // Not reached straight through (code after a `return` or `break`) but reached from
+            // a resume block: every value defined before it counts as defined straight through,
+            // so a use the full graph does not define is one a suspension loses.
+            let st = straight[i].as_ref();
+            // A value defined in this block is defined before its uses here (SSA order).
+            let here = block_defs(b);
+            let uses = b
+                .insts
+                .iter()
+                .enumerate()
+                .map(|(k, i)| (Some(k), crate::check::operands(&i.op), i.line))
+                .chain(std::iter::once((None, term_uses(&b.term), b.term_line)));
+            for (at, ops, line) in uses {
+                for v in ops {
+                    if !here.contains(v)
+                        && st.is_none_or(|st| st.contains(v))
+                        && !fu.contains(v)
+                        && !lost
+                            .iter()
+                            .any(|(bi, a, w, _)| *bi == i && *a == at && w == v)
+                    {
+                        lost.push((i, at, v.to_string(), line));
                     }
                 }
             }
         }
-        ins
-    };
-    let (straight, full) = (defined_in(true), defined_in(false));
-    for (i, b) in blocks.iter().enumerate() {
-        let Some(fu) = &full[i] else {
-            continue;
+        full = fl
+            .into_iter()
+            .map(|s| s.map(|s| s.into_iter().map(str::to_string).collect()))
+            .collect();
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+
+    // Where each value is defined: block and instruction (`None`: a block parameter).
+    let mut def: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+    for (bi, b) in blocks.iter().enumerate() {
+        for (p, _) in &b.params {
+            def.insert(p.clone(), (bi, None));
+        }
+        for (k, i) in b.insts.iter().enumerate() {
+            if let Some(d) = &i.dest {
+                def.insert(d.clone(), (bi, Some(k)));
+            }
+        }
+    }
+    let mut spill: Vec<(String, Ty)> = Vec::new();
+    let mut inserts: Vec<(usize, usize, Vec<Inst>)> = Vec::new();
+    let mut renames: Vec<(usize, Option<usize>, String, String)> = Vec::new();
+    {
+        let bl: &[ir::Block] = blocks;
+        let d = Defs {
+            blocks: bl,
+            def: &def,
         };
-        // Not reached straight through (code after a `return` or `break`) but reached from a
-        // resume block: every value defined before it counts as defined straight through, so a
-        // use the full graph does not define is one a suspension loses.
-        let st = straight[i].as_ref();
-        let term_uses: Vec<&str> = match &b.term {
-            Term::Br(_, a) => a.iter().map(String::as_str).collect(),
-            Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c.as_str())
-                .chain(a.iter().chain(d).map(String::as_str))
-                .collect(),
-            Term::Switch(c, (_, a), cases) => std::iter::once(c.as_str())
-                .chain(a.iter().map(String::as_str))
-                .chain(
-                    cases
-                        .iter()
-                        .flat_map(|(_, (_, a))| a.iter().map(String::as_str)),
-                )
-                .collect(),
-            Term::Ret(r) => r.iter().map(String::as_str).collect(),
-            Term::Trap(_) => vec![],
+        // A view's length whose every view is a view of a literal.
+        let literal_len = |v: &str| {
+            view_lens
+                .get(v)
+                .is_some_and(|ps| ps.iter().all(|p| literal_ptr(p, &d)))
         };
-        let uses = b
-            .insts
-            .iter()
-            .map(|i| (crate::check::operands(&i.op), i.line))
-            .chain(std::iter::once((term_uses, b.term_line)));
-        // A value defined in this block is defined before its uses here (SSA order).
-        let here = defs(b);
-        for (ops, line) in uses {
-            let Some(v) = ops.into_iter().find(|v| {
-                !here.contains(v) && st.is_none_or(|st| st.contains(v)) && !fu.contains(v)
-            }) else {
+        for (_, _, v, line) in &lost {
+            if literal_ptr(v, &d) || literal_len(v) {
                 continue;
-            };
+            }
             let what = names
                 .get(v)
                 .map_or("a value".to_string(), |n| format!("`{n}`"));
@@ -6698,22 +6811,251 @@ fn check_suspend_live(blocks: &[ir::Block], names: &HashMap<String, String>) -> 
             } else {
                 "is"
             };
-            let from = blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .find(|i| i.dest.as_deref() == Some(v))
+            let from = def
+                .get(v)
+                .and_then(|(b, k)| bl[*b].insts.get((*k)?))
                 .map(|i| format!(" (bound on line {})", i.line))
                 .unwrap_or_default();
             return Err(err(
-                line,
+                *line,
                 format!(
-                    "{what}{from} {kind} still in use after an `await`; a task keeps only plain values and owned resources across `await` (RFC-0003 a2), even a view of a text literal. Bind it again after the `await`, or keep the length or an index instead"
+                    "{what}{from} {kind} still in use after an `await`; a task keeps only plain values, owned resources and views of text literals across `await` (RFC-0003 a2). Bind it again after the `await`, or keep the length or an index instead"
                 ),
             )
             .with("rule", "a2_borrow_across_await"));
         }
+        let int_of = |v: &str| int_ty(v, cx, &d).or_else(|| literal_len(v).then(u32t));
+        let mut fresh = 0usize;
+        let mut sites: Vec<(usize, Option<usize>)> =
+            lost.iter().map(|(b, a, ..)| (*b, *a)).collect();
+        sites.dedup();
+        for (bi, at) in sites {
+            let b = &bl[bi];
+            let pos = at.unwrap_or(b.insts.len());
+            let before: HashSet<&str> = b
+                .params
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .chain(b.insts[..pos].iter().filter_map(|i| i.dest.as_deref()))
+                .collect();
+            let fu = full[bi].as_ref().expect("a lost use is reached");
+            let avail = |v: &str| before.contains(v) || fu.contains(v);
+            let mut s = Site {
+                avail: &avail,
+                d: &d,
+                int_ty: &int_of,
+                memo: HashMap::new(),
+                out: Vec::new(),
+                line: at.map_or(b.term_line, |k| b.insts[k].line),
+            };
+            for (_, _, v, _) in lost.iter().filter(|(b2, a2, ..)| *b2 == bi && *a2 == at) {
+                let r = regen(v, &mut s, &mut spill, &mut fresh)?;
+                renames.push((bi, at, v.clone(), r));
+            }
+            inserts.push((bi, pos, s.out));
+        }
+    }
+    for (v, t) in &spill {
+        cx.fields.push(t.clone());
+        let k = cx.fields.len() as u32;
+        let line = blocks[0].term_line;
+        blocks[0].insts.push(inst(
+            &keep_slot(v),
+            Op::FieldAddr("%task.st".into(), k),
+            line,
+        ));
+        let (bi, at) = def[v];
+        let (pos, line) = match at {
+            Some(k) => (k + 1, blocks[bi].insts[k].line),
+            None => (0, blocks[bi].term_line),
+        };
+        inserts.push((
+            bi,
+            pos,
+            vec![inst("", Op::Store(keep_slot(v), v.clone()), line)],
+        ));
+    }
+    for (bi, at, from, to) in renames {
+        let ops: Vec<&mut String> = match at {
+            Some(k) => crate::check::operands_mut(&mut blocks[bi].insts[k].op),
+            None => term_uses_mut(&mut blocks[bi].term),
+        };
+        for o in ops {
+            if *o == from {
+                o.clone_from(&to);
+            }
+        }
+    }
+    // Last position first, so the earlier positions stay valid.
+    inserts.sort_by_key(|(b, p, _)| std::cmp::Reverse((*b, *p)));
+    for (bi, pos, is) in inserts {
+        blocks[bi].insts.splice(pos..pos, is);
     }
     Ok(())
+}
+
+/// One use of lost values in `keep_across_await`: the instructions that compute them again
+/// before it.
+struct Site<'a> {
+    avail: &'a dyn Fn(&str) -> bool,
+    d: &'a Defs<'a>,
+    int_ty: &'a dyn Fn(&str) -> Option<Ty>,
+    memo: HashMap<String, String>,
+    out: Vec<Inst>,
+    line: usize,
+}
+
+/// `v` at a use after an `await`: itself if it is defined there, else computed again (a
+/// constant, the address of a literal and addresses derived from it) or loaded from the state
+/// (any other integer; it is added to `spill`).
+fn regen(v: &str, s: &mut Site, spill: &mut Vec<(String, Ty)>, fresh: &mut usize) -> R<String> {
+    if (s.avail)(v) {
+        return Ok(v.to_string());
+    }
+    if let Some(r) = s.memo.get(v) {
+        return Ok(r.clone());
+    }
+    let op = match s.d.op(v) {
+        Some(op @ (Op::Const(..) | Op::GlobalAddr(_))) => op.clone(),
+        Some(Op::ElemAddr(p, i)) if literal_ptr(v, s.d) => {
+            let (p, i) = (p.clone(), i.clone());
+            Op::ElemAddr(regen(&p, s, spill, fresh)?, regen(&i, s, spill, fresh)?)
+        }
+        Some(Op::FieldAddr(p, k)) if literal_ptr(v, s.d) => {
+            let (p, k) = (p.clone(), *k);
+            Op::FieldAddr(regen(&p, s, spill, fresh)?, k)
+        }
+        _ => {
+            let Some(t) = (s.int_ty)(v) else {
+                return Err(err(
+                    s.line,
+                    format!(
+                        "a value a view of a text literal is computed from ({v}) cannot be kept across `await`; bind the view again after the `await`"
+                    ),
+                )
+                .with("rule", "a2_borrow_across_await"));
+            };
+            if !spill.iter().any(|(w, _)| w == v) {
+                spill.push((v.to_string(), t));
+            }
+            Op::Load(keep_slot(v))
+        }
+    };
+    *fresh += 1;
+    let r = format!("%keep.{fresh}");
+    s.out.push(inst(&r, op, s.line));
+    s.memo.insert(v.to_string(), r.clone());
+    Ok(r)
+}
+
+/// Where each value of a function is defined: block and instruction (`None`: a block parameter).
+struct Defs<'a> {
+    blocks: &'a [ir::Block],
+    def: &'a HashMap<String, (usize, Option<usize>)>,
+}
+
+impl<'a> Defs<'a> {
+    /// The instruction that defines `v` (`None` for a block parameter).
+    fn op(&self, v: &str) -> Option<&'a Op> {
+        let (b, k) = self.def.get(v)?;
+        Some(&self.blocks[*b].insts[(*k)?].op)
+    }
+    fn param_ty(&self, v: &str) -> Option<Ty> {
+        let (b, None) = self.def.get(v)? else {
+            return None;
+        };
+        let p = self.blocks[*b].params.iter().find(|(p, _)| p == v)?;
+        Some(p.1.clone())
+    }
+}
+
+/// The state field that keeps the integer `v` across an `await`.
+fn keep_slot(v: &str) -> String {
+    format!("%keep.slot.{}", v.trim_start_matches('%'))
+}
+
+/// A pointer into a text literal (read-only static data): `global.addr @str.k` through
+/// `elem.addr` / `field.addr` only. A block parameter, a call result or a loaded pointer is not
+/// one, even if it points at a literal on every path.
+fn literal_ptr(v: &str, d: &Defs) -> bool {
+    match d.op(v) {
+        Some(Op::GlobalAddr(g)) => g.starts_with("@str."),
+        Some(Op::ElemAddr(p, _) | Op::FieldAddr(p, _)) => literal_ptr(p, d),
+        _ => false,
+    }
+}
+
+/// The type of what `p` points at, for a state field or an element or field of one.
+fn pointee(p: &str, cx: &TaskCx, d: &Defs) -> Option<Ty> {
+    if let Some(k) = cx.field_of.get(p) {
+        return cx.fields.get(*k as usize - 1).cloned();
+    }
+    match d.op(p)? {
+        Op::ElemAddr(q, _) => match pointee(q, cx, d)? {
+            Ty::Array(e, _) => Some(*e),
+            t => Some(t),
+        },
+        Op::FieldAddr(q, k) => match pointee(q, cx, d)? {
+            Ty::Struct(_, fs) => fs.get(*k as usize).cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The integer type of `v`, if the lowered code tells it.
+fn int_ty(v: &str, cx: &TaskCx, d: &Defs) -> Option<Ty> {
+    let t = match d.op(v) {
+        None => d.param_ty(v)?,
+        Some(Op::Const(t, _) | Op::Zext(t, _) | Op::Sext(t, _) | Op::Trunc(t, _)) => t.clone(),
+        Some(Op::Bin(_, _, a, _)) => int_ty(a, cx, d)?,
+        Some(Op::Load(p)) => pointee(p, cx, d)?,
+        Some(_) => return None,
+    };
+    matches!(t, Ty::Int { .. }).then_some(t)
+}
+
+fn block_defs(b: &ir::Block) -> HashSet<&str> {
+    b.params
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .chain(b.insts.iter().filter_map(|i| i.dest.as_deref()))
+        .collect()
+}
+
+fn term_uses(t: &Term) -> Vec<&str> {
+    match t {
+        Term::Br(_, a) => a.iter().map(String::as_str).collect(),
+        Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c.as_str())
+            .chain(a.iter().chain(d).map(String::as_str))
+            .collect(),
+        Term::Switch(c, (_, a), cases) => std::iter::once(c.as_str())
+            .chain(a.iter().map(String::as_str))
+            .chain(
+                cases
+                    .iter()
+                    .flat_map(|(_, (_, a))| a.iter().map(String::as_str)),
+            )
+            .collect(),
+        Term::Ret(r) => r.iter().map(String::as_str).collect(),
+        Term::Trap(_) => vec![],
+    }
+}
+
+fn term_uses_mut(t: &mut Term) -> Vec<&mut String> {
+    match t {
+        Term::Br(_, a) => a.iter_mut().collect(),
+        Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c)
+            .chain(a.iter_mut())
+            .chain(d.iter_mut())
+            .collect(),
+        Term::Switch(c, (_, a), cases) => std::iter::once(c)
+            .chain(a.iter_mut())
+            .chain(cases.iter_mut().flat_map(|(_, (_, a))| a.iter_mut()))
+            .collect(),
+        Term::Ret(r) => r.iter_mut().collect(),
+        Term::Trap(_) => vec![],
+    }
 }
 
 /// `T::cancel(slot)`: destroys the task at its current suspension point (RFC-0003 decision 4):
@@ -7160,5 +7502,94 @@ fn useful<'a>(rows: Vec<Vec<&'a Pat>>, q: Vec<&'a Pat>, tys: &[Ty]) -> bool {
                 .collect();
             useful(sub, q[1..].to_vec(), rest)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A poll function whose `^resume` block uses `{used}` with nothing defined on the way from
+    /// the entry: `%p` is a literal view's pointer, `%q` a pointer into `{other}`, and `%v`
+    /// merges the two at a block parameter.
+    fn poll(other: &str, used: &str) -> Vec<ir::Block> {
+        let src = format!(
+            "onuri.ir 0
+rodata @str.0: [u8; 2] = b\"hi\"
+rodata @str.1: [u8; 2] = b\"yo\"
+global @buf: [u8; 2] = 0
+fn @t(%c: bool) -> u32 {{
+^entry:
+  %tag = const u32 1
+  switch %tag, ^bad, 1: ^start, 2: ^resume
+^start:
+  %g = global.addr @str.0
+  %z = const u32 0
+  %p = elem.addr %g, %z
+  %h = global.addr {other}
+  %q = elem.addr %h, %z
+  cond_br %c, ^a, ^b
+^a:
+  br ^join(%p)
+^b:
+  br ^join(%q)
+^join(%v: ptr<u8, private>):
+  %one = const u32 1
+  ret %one
+^resume:
+  %x = load {used}
+  %y = zext.u32 %x
+  ret %y
+^bad:
+  trap
+}}
+"
+        );
+        crate::parse::parse(&src)
+            .unwrap_or_else(|d| panic!("{}", d.to_json()))
+            .fns
+            .remove(0)
+            .blocks
+    }
+
+    fn keep(blocks: &mut [ir::Block]) -> R<()> {
+        let mut cx = TaskCx {
+            fields: Vec::new(),
+            field_of: HashMap::new(),
+            states: Vec::new(),
+        };
+        let r = keep_across_await(blocks, &HashMap::new(), &HashMap::new(), &mut cx);
+        assert!(cx.fields.is_empty());
+        r
+    }
+
+    /// Provenance is followed through instructions only: a block parameter that may carry a
+    /// literal or another pointer is rejected, and so is one that carries a literal on every
+    /// path (it is not computed again).
+    #[test]
+    fn a_merged_view_is_not_a_literal() {
+        for other in ["@buf", "@str.1"] {
+            let e = keep(&mut poll(other, "%v")).unwrap_err();
+            assert!(e.msg.contains("after an `await`"), "{other}: {}", e.msg);
+        }
+        let e = keep(&mut poll("@buf", "%q")).unwrap_err();
+        assert!(e.msg.contains("after an `await`"), "{}", e.msg);
+    }
+
+    /// A literal's pointer is computed again where it is used after the `await`.
+    #[test]
+    fn a_literal_view_is_computed_again() {
+        let mut b = poll("@buf", "%p");
+        keep(&mut b).unwrap();
+        let resume = b.iter().find(|b| b.label == "resume").unwrap();
+        let ops: Vec<&Op> = resume.insts.iter().map(|i| &i.op).collect();
+        assert!(
+            matches!(ops[0], Op::GlobalAddr(g) if g == "@str.0"),
+            "{ops:?}"
+        );
+        assert!(matches!(ops[1], Op::Const(..)), "{ops:?}");
+        assert!(matches!(ops[2], Op::ElemAddr(..)), "{ops:?}");
+        let p = resume.insts[2].dest.clone().unwrap();
+        assert!(matches!(ops[3], Op::Load(x) if *x == p), "{ops:?}");
     }
 }
