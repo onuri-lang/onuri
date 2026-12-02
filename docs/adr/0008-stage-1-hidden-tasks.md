@@ -1,6 +1,7 @@
 # ADR-0008: Stage-1 hidden benchmark tasks
 
 - **Status:** Accepted
+- **Amended by:** ADR-0010 (decision 5): the stage-2 protocol for hidden tasks
 - **Date:** 2026-12-02
 - **Decided by:** agents under ADR-0007 principle 6, carrying out ADR-0006 decision 7 ("add hidden stage-1 tasks, then run")
 - **Applies to:** ADR-0004 graduation criterion 4; the private harness repository (`onuri-lang/harness`, `bench-hidden/`), whose README requires an ADR here for changes
