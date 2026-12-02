@@ -1,0 +1,46 @@
+// minidb: reads commands, runs them, then rolls back open transactions and reports.
+use pkg::reader;
+use pkg::schema;
+use pkg::index;
+use pkg::table;
+use pkg::query;
+use pkg::exec;
+use pkg::txn;
+
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var db = schema::new_db();
+    var tx = txn::new_txn();
+    var rd = reader::new_reader();
+    var cmd = reader::new_cmd();
+    while !reader::done(&rd) {
+        let stop = reader::next(&mut rd, &mut cmd);
+        if stop != 0 {
+            output(stop);
+            break;
+        }
+        var out = query::new_out();
+        match exec::run(&mut db, &mut tx, &cmd, &mut out) {
+            Ok(_) => {
+                output(0);
+                for i in 0..out.n {
+                    output(out.v[i]);
+                }
+            }
+            Err(e) => {
+                output(e);
+            }
+        }
+    }
+    output(txn::rollback_all(&mut tx, &mut db));
+    for t in 1u32..5u32 {
+        if db.live[t] {
+            output(t);
+            output(db.nrows[t]);
+            output(index::count(&db, t));
+            output(table::checksum(&db, t));
+        }
+    }
+}

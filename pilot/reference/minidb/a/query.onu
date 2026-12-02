@@ -1,0 +1,173 @@
+// pkg::query: the commands that only read: GET, COUNT, SCAN, SUM, JOIN. Each one checks,
+// then puts its results into an `Out`; the caller outputs them after the status.
+use pkg::errors;
+use pkg::schema;
+use pkg::schema::Db;
+use pkg::index;
+
+pub struct Out {
+    n: u32,
+    v: [u32; 8],
+}
+
+pub fn new_out() -> Out {
+    return Out { n: 0, v: [0u32; 8] };
+}
+
+pub fn put(o: &mut Out, x: u32) {
+    o.v[o.n] = x;
+    o.n += 1;
+}
+
+pub fn get(db: &Db, t: u32, k: u32, o: &mut Out) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    let r = schema::find_row(db, t, k)?;
+    for c in 0..db.ncols[t] {
+        put(o, schema::value(db, t, r, c));
+    }
+    return Ok(0);
+}
+
+pub fn count(db: &Db, t: u32, o: &mut Out) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    put(o, db.nrows[t]);
+    return Ok(0);
+}
+
+// The row slot with the smallest key above `after` (any key if `first`) within lo ..= hi.
+fn next_key(db: &Db, t: u32, lo: u32, hi: u32, after: u32, first: bool) -> Option<u32> {
+    var best = 0u32;
+    var found = false;
+    for r in 0..db.nrows[t] {
+        let k = schema::key(db, t, r);
+        let fresh = first || k > after;
+        if fresh && lo <= k && k <= hi && (!found || k < schema::key(db, t, best)) {
+            best = r;
+            found = true;
+        }
+    }
+    if found {
+        return Some(best);
+    }
+    return None;
+}
+
+// SCAN on column 0: the keys themselves, smallest first.
+fn scan_keys(db: &Db, t: u32, lo: u32, hi: u32, o: &mut Out) -> Result<u32, u32> {
+    var n = 0u32;
+    for r in 0..db.nrows[t] {
+        let k = schema::key(db, t, r);
+        if lo <= k && k <= hi {
+            n += 1;
+        }
+    }
+    put(o, n);
+    var after = 0u32;
+    var first = true;
+    for _ in 0u32..4u32 {
+        match next_key(db, t, lo, hi, after, first) {
+            Some(r) => {
+                after = schema::key(db, t, r);
+                first = false;
+                put(o, after);
+            }
+            None => {
+                return Ok(0);
+            }
+        }
+    }
+    return Ok(0);
+}
+
+pub fn scan(db: &Db, t: u32, c: u32, lo: u32, hi: u32, o: &mut Out) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    schema::column(db, t, c)?;
+    if c == 0 {
+        return scan_keys(db, t, lo, hi, o);
+    }
+    if !index::has(db, t, c) {
+        return Err(errors::INDEX);
+    }
+    // The entries from the first value at least `lo` up to the last one at most `hi`.
+    let start = index::lower(db, t, c, lo, 0);
+    var end = start;
+    let len = index::len(db, t, c);
+    while end < len && index::value_at(db, t, c, end) <= hi {
+        end += 1;
+    }
+    if lo > hi {
+        end = start;
+    }
+    put(o, end - start);
+    var i = start;
+    while i < end && i < start + 4 {
+        put(o, index::key_at(db, t, c, i));
+        i += 1;
+    }
+    return Ok(0);
+}
+
+pub fn sum(db: &Db, t: u32, c: u32, lo: u32, hi: u32, o: &mut Out) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    schema::column(db, t, c)?;
+    var s = 0u32;
+    for r in 0..db.nrows[t] {
+        let k = schema::key(db, t, r);
+        if lo <= k && k <= hi {
+            s = s +% schema::value(db, t, r, c);
+        }
+    }
+    put(o, s);
+    return Ok(0);
+}
+
+// Whether the row in slot `r` of `t` has a partner in `s`.
+fn pairs(db: &Db, t: u32, c: u32, s: u32, r: u32) -> bool {
+    return schema::has_key(db, s, schema::value(db, t, r, c));
+}
+
+// The row slot of `t` with a partner and the smallest key above `after` (any if `first`).
+fn next_pair(db: &Db, t: u32, c: u32, s: u32, after: u32, first: bool) -> Option<u32> {
+    var best = 0u32;
+    var found = false;
+    for r in 0..db.nrows[t] {
+        let k = schema::key(db, t, r);
+        if (first || k > after) && pairs(db, t, c, s, r) && (!found || k < schema::key(db, t, best)) {
+            best = r;
+            found = true;
+        }
+    }
+    if found {
+        return Some(best);
+    }
+    return None;
+}
+
+pub fn join(db: &Db, t: u32, c: u32, s: u32, o: &mut Out) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    schema::table(db, s)?;
+    schema::column(db, t, c)?;
+    var n = 0u32;
+    for r in 0..db.nrows[t] {
+        if pairs(db, t, c, s, r) {
+            n += 1;
+        }
+    }
+    put(o, n);
+    var after = 0u32;
+    var first = true;
+    for _ in 0u32..3u32 {
+        match next_pair(db, t, c, s, after, first) {
+            Some(r) => {
+                after = schema::key(db, t, r);
+                first = false;
+                put(o, after);
+                put(o, schema::value(db, t, r, c));
+            }
+            None => {
+                return Ok(0);
+            }
+        }
+    }
+    return Ok(0);
+}

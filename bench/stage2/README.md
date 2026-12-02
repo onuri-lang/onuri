@@ -1,0 +1,236 @@
+# Stage-2 benchmark: tasks, sandbox and guard (ADR-0010 decision 5)
+
+This directory holds the tools of the stage-2 benchmark and the design of its public tasks.
+The 5 hidden tasks (3 build, 2 maintenance) are specified only in `onuri-lang/harness`
+(`bench-hidden/stage2/DESIGN.md`); this file names none of them.
+
+| File | What it does |
+|---|---|
+| `sandbox.py` | Lays out an attempt, proves it isolated, runs commands or one Claude Code agent inside it, answers `grade` requests on the visible cases, grades first try and final state on all cases. |
+| `guard.py` | The ceiling and floor guard: the smaller model writes Python for the 8 build tasks, then the verdict (ceiling, floor or proceed). |
+
+## Isolation (ADR-0010 decision 5, "The isolation is real")
+
+**Mechanism: bubblewrap (`bwrap` 0.6.1 on the agents' machine), no root needed.** The kernel
+allows unprivileged user namespaces, so `bwrap --unshare-all` gives each attempt its own user,
+mount, PID, IPC, UTS, cgroup **and network** namespaces, in every mode. The sandbox's root is
+an empty tmpfs; only these host paths are mounted:
+
+| Inside | From the host | |
+|---|---|---|
+| `/usr`, `/etc` (and the `/bin`, `/lib*` links) | the system | read-only |
+| `/opt/node` | `~/.nvm/versions/node/v24.11.1` | read-only |
+| `/opt/rust` | the `stable` toolchain under `~/.rustup/toolchains` | read-only |
+| `/opt/bin` | the attempt's `tools/`: the `grade` client and public tools such as `oir` | read-only |
+| `/opt/replies` | the attempt's `replies/`: the grader's answers | read-only |
+| `/work` | the attempt's `work/`: the task text, `solution/`, the `grade` request queue | writable |
+| `/home/agent` | a fresh tmpfs (`HOME`) | writable |
+| `/opt/claude/claude` | the Claude Code binary, in `agent` mode only | read-only |
+| `/opt/proxy/sock` | the egress proxy's Unix socket, in `agent` mode only | read-only mount |
+| `/opt/secret/token` | the run's token, from a pipe (`--ro-bind-data`), in `agent` mode only | read-only, 0400 |
+
+The user's home directory is not mounted, so `~/onuri`, `~/onuri-harness`, `~/.claude`
+(sessions, transcripts, memory), `~/.config` (the `gh` login) and `~/.ssh` do not exist inside.
+`/proc` is the sandbox's own PID namespace, so `/proc/<pid>/root` cannot reach the host. The
+network namespace has only its own loopback: host loopback services and the host's abstract
+Unix sockets (which belong to the network namespace) are out of reach, and there is no route
+out.
+
+**The check.** Before every `exec` and `agent`, `sandbox.py check` runs a probe inside the
+same sandbox:
+- for each protected path, `lstat` on the path itself and on `/proc/*/root/<path>`;
+- `/proc/self/mountinfo`: no mount is a protected path, lies inside one, or is a directory
+  above one;
+- a TCP listener the check opens on the host's `127.0.0.1` and an abstract Unix socket it
+  opens on the host: both must be unreachable; a direct connection to `1.1.1.1:443` must fail;
+- in agent mode, `CONNECT example.com:443` through the proxy must be refused (and whether
+  `api.anthropic.com:443` is allowed is recorded).
+
+The result, with the mechanism and every mount, is written to `check.json`; an attempt whose
+check fails does not start. `sandbox.py selftest` shows that the check and the runner hold:
+1. the plain view passes;
+2. `~/onuri` mounted in place, `~/onuri` mounted elsewhere, and the home directory mounted
+   elsewhere are each caught;
+3. a view sharing the host network (`--share-net`) is caught;
+4. from inside the sandbox it plants symbolic links to a host file at every name the runner
+   uses (`/work/.grade/<id>.tmp`, `<id>.reply`, `.<id>.tmp`, `<id>`) and in `solution/`, then
+   asks for a round: the host file stays untouched and the round is refused, not read;
+5. it replaces `/work/.grade` with a link to a host directory: the runner does not follow it;
+6. it nests 1100 directories in `solution/`: the round is refused without using a round, a
+   later round still grades, and `final` still writes `final.json` (failed) with them present.
+
+Result on the agents' machine (2026-12-02): `check` passes in both views (every protected path
+`FileNotFoundError`, no exposing mount, host loopback and abstract socket
+`ConnectionRefusedError`, no route out, proxy refuses `example.com`, allows the API);
+`selftest` passes all 11 cases.
+
+**What the runner trusts.** Everything under `work/` is made by the sandbox, so the runner
+never follows a path there. It reads `work/` only through directory descriptors opened with
+`O_NOFOLLOW` (the request queue, the snapshots of `solution/`, which also refuse links, devices
+and FIFOs and stop at 500 files and directories, 16 MB or 16 levels), takes request names only if they match
+`[A-Za-z0-9_-]{1,64}.req`, removes them with `unlinkat`, and never writes into `work/` while
+the sandbox runs. Replies go to `replies/`, which only the runner writes (with
+`O_CREAT|O_EXCL|O_NOFOLLOW`, then a rename) and the sandbox sees read-only. Snapshots,
+logs and results also go to runner-only directories. Whatever a request causes, the runner
+answers it and keeps serving: a failed snapshot is removed and uses no round, `final` counts
+only graded rounds, and `guard.py` records an attempt that broke as failed, goes on, and gives
+the verdict "incomplete" so the run is repeated rather than counted.
+
+**Two views.** The grader binaries are *not* in the agent's view. A `pilot` or `bench-hidden`
+binary prints hidden-case detail on stderr when run without `--visible-only`, and a
+`bench-hidden` binary contains every hidden task's text. So the agent's `grade` is a client:
+it drops a request in `/work/.grade/`, and `sandbox.py`, outside, snapshots `/work/solution`,
+grades the snapshot in a second sandbox (the frozen grader binary, the toolchains, a read-only
+copy of the submission, no network) with `--visible-only`, and writes only that stdout line to
+`/opt/replies/<id>`. After 5 rounds `grade` answers "no rounds left". Every snapshot and its
+full output stay in `rounds/<n>/`, outside the agent's view.
+
+**Claude Code agents.** Sub-agents of a running Claude Code session (the Agent tool, workflow
+agents) share their parent's process and file access, so no OS mechanism can confine them;
+"isolation: worktree" is a separate checkout, not a sandbox. An attempt therefore runs as its
+own `claude -p` process *inside* the sandbox (`sandbox.py agent`), with a fresh `HOME` and the
+built-in tools `Bash, Read, Write, Edit, Glob, Grep` only (no web tools, no MCP servers, no
+sub-agents, no slash commands).
+
+- **Permission mode: `bypassPermissions`.** Inside the sandbox the agent runs every tool call
+  without asking: shell commands, file writes, anything. This is acceptable **only because of
+  the isolation above**: what the agent can reach is the attempt's `work/`, read-only
+  toolchains, and the API through the proxy. The same mode outside the sandbox would give an
+  unattended agent the user's whole account; never run attempts that way.
+- **Network: an allowlisting egress proxy, not the host network.** The sandbox has its own
+  network namespace. A small CONNECT proxy in `sandbox.py`, on the host, listens on a Unix
+  socket that is bind-mounted into the sandbox (`/opt/proxy/sock`). A launcher inside bridges
+  a loopback port to it and starts `claude` with `HTTPS_PROXY` pointing there. The proxy
+  allows only `api.anthropic.com:443`, resolves the name on the host, refuses addresses that
+  are not global, and logs every decision to `proxy.log`. Claude Code needs only that host with
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, telemetry, error reporting and the updater off
+  and no MCP servers: a run with an invalid token (2026-12-02) started, contacted
+  `api.anthropic.com` four times, tried no other host, and stopped with "401 Invalid bearer
+  token". If a later version needs another host, it shows as `refused` in `proxy.log`; allow it
+  for a run with `ONURI_PROXY_ALLOW=host:443` after checking what it is. Without the proxy (for
+  example if it cannot start), agent mode does not run.
+- **The token.** Use a token made for the benchmark with `claude setup-token`, never the user's
+  own login (`~/.claude` is never read or mounted). `sandbox.py` takes it from
+  `CLAUDE_CODE_OAUTH_TOKEN` or `--token-file`, never from or into a command line: it reaches
+  the sandbox through a pipe as the read-only file `/opt/secret/token`, is removed from the
+  environment bwrap itself gets, and the launcher puts it in the environment of `claude` alone.
+  `agent.json` is written with the token replaced by `<token>` wherever it appears.
+  **The agent can still read its own token** (the file, or its process's environment): the
+  isolation keeps it from sending it anywhere but the API, but a run's token must be treated as
+  exposed to the model. **Revoke it after each run** (claude.ai settings) and make a new one for
+  the next.
+
+**Not yet run with a model.** On 2026-12-02 no agent ran with a valid token: that needs a
+`claude setup-token` token from a human. Everything else was run: both checks, `selftest`,
+toolchains inside (`python3` 3.10, `node` v24.11.1, `rustc` compiling and running), `grade`
+rounds, the round limit, the link refusals, `final`, and Claude Code inside the sandbox with an
+invalid token (above).
+
+**Fallback (ADR-0010 decision 5).** If `bwrap` is missing or user namespaces are disabled,
+`sandbox.py` stops with an error and `check` fails. Hidden tasks then keep ADR-0008's
+protocol (no file or shell tools, first try only, graded at the end), public tasks keep fix
+rounds, and the two sets are reported apart.
+
+## Running an attempt
+
+```
+cargo build --release --bin pilot --bin oir
+cp target/release/{pilot,oir} RUN/bin/            # frozen graders and tools for the run
+target/release/pilot prompt minidb python --agentic > RUN/minidb.python.md
+bench/stage2/sandbox.py new RUN/minidb.python.1 --task minidb --lang python \
+    --grader RUN/bin/pilot --prompt RUN/minidb.python.md [--tool RUN/bin/oir] [--files START]
+bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku --token-file RUN/token   # 0600, revoke after
+bench/stage2/sandbox.py final RUN/minidb.python.1
+```
+
+`final.json` gives `final_ok` (primary measure), `first_try_ok` (the first program sent to
+`grade`, graded on every case), `rounds_used` and `rounds_to_pass` (6 if the visible cases
+never passed). `agent.json` gives tokens, cost and turns as Claude Code reports them, and
+`wall_s`. Attempts of hidden tasks are stored in the harness, as ADR-0008 decision 2 says.
+
+## The ceiling and floor guard
+
+```
+bench/stage2/guard.py --out GUARD --model haiku --onuri . --pilot RUN/bin/pilot \
+    --bench-hidden RUN/bin/bench-hidden public:minidb public:… hidden:… (8 build tasks)
+```
+
+`GUARD/guard.json` gives the verdict: **ceiling** (8/8: make the tasks harder, run again),
+**floor** (0/8: make them easier, run again) or **proceed** (to the 16-attempt pilot). A guard
+with hidden tasks writes its per-task results under the harness; the public record carries the
+verdict and the count only. `--fake-agent DIR` replaces the model by copying `DIR/<task>/`
+into `solution/` and running `grade` once, to test the pipeline without tokens (done with the
+`minidb` Python reference: isolated, visible round 4/4, final 39/39).
+
+## Grader changes for stage 2
+
+- `pilot grade <task> <lang> <file|dir> [--visible-only]`. A directory is a program of several
+  files: `main.<ext>` is the entry; Onuri packages compile with RFC-0008 modules, Rust crates
+  with `mod`, Python modules import each other, TypeScript modules import `./x.ts`. Symbolic
+  links in a submission are refused.
+- `--visible-only` runs only the visible cases. Its stdout line says so
+  (`"cases": "visible"`) and gives their pass count; neither line can hold a hidden case.
+  Without the flag, grading is unchanged (the stage-1 stdout line, every case).
+- `pilot prompt <task> <lang> --agentic` asks for files under `solution/` and explains
+  `grade` and the 5 rounds, instead of "reply with one code block".
+- A task's visible cases are its first `cases(false)`; stage-2 tasks have 3 or more (stage-0
+  and stage-1 tasks keep 2).
+
+## Task design
+
+Rules for every task (ADR-0010 decision 5, ADR-0008 decision 1): references pass in all four
+languages; the text's examples are the visible cases; at least 3 plausible mistakes in **each**
+reference fail; every hidden case is within the text's limits; no standard-library routine of
+a baseline solves the task. Inputs and outputs stay `u32` words through the pilot host (at most
+256 of each, the runtimes' limit). `interp/tests/stage2.rs` checks all of this for every task
+in `bench::STAGE2`.
+
+**Build tasks** are packages of at least 4 files. The Onuri and Rust references are at least
+600 non-blank, non-comment lines (the test counts them); the text requires the package and
+suggests a split. **Maintenance tasks** give a working program of 500–1,000 lines in each
+language (the starting files are copied into `solution/` with `sandbox.py new --files`) and a
+change request: a feature, or a bug report with a failing case. Their cases are the new cases
+plus regression cases; a maintenance task adds a test that the starting program fails the new
+cases and passes the regression ones.
+
+### Public build tasks (5)
+
+| Task | What it exercises | Why first tries fail |
+|---|---|---|
+| `minidb` (**authored**, the template) | An in-memory database: tables of `u32` rows, plain and unique secondary indexes, range scans, joins, nested transactions with rollback, capacity per table and in total, 11 error codes in per-command order, a stop on bad input with open transactions rolled back. | INSERT takes its `m` values even when it fails; the total capacity across tables; check order (a wrong value count before a duplicate key, a duplicate before FULL); changing a key must move the row's entries in every index; SET to the same value in a unique column is not a duplicate; ROLLBACK must restore rows changed in place (a shallow snapshot shares them); SUM wraps modulo 2^32 (Python and TypeScript do not wrap); open transactions are rolled back at the end, also after a stop. |
+| `linker` | A two-pass assembler for several object files in one input, then a linker: sections with alignment, local and global symbols, relocations (absolute and PC-relative), a symbol map. | PC-relative offsets from the end of the instruction after alignment padding; a local symbol shadowing a global one only in its own file; duplicate and undefined symbol errors reported once per symbol in a fixed order; relocation overflow checked after linking, not during assembly. |
+| `regex` | A regular-expression engine over bytes: parser (alternation, groups, `* + ?`, `{m,n}`, classes with ranges and negation, anchors) and a backtracking matcher with leftmost-first priority, group captures and a step budget. | Leftmost-first is not leftmost-longest; a group inside a repeat captures its last iteration only, and is unset when that iteration did not match it; an empty loop body (`(a*)*`) must not loop forever; `{m,n}` with `m > n` and other syntax errors at the right position; the step budget counts a defined unit. |
+| `transport` | A reliable transport over a lossy simulated link, written with RFC-0003 tasks in Onuri (`async` and an executor in the program; other languages use their own async or a state machine): a sliding window with 8-bit sequence numbers, cumulative acks, a retransmission timer, a close handshake; sends and closes checked as a trace. | Sequence numbers wrap at 256 inside the window; a duplicate ack restarts nothing; the timer restarts on retransmission, not on every ack; the close waits for every byte to be acked; trace order of sends and closes. |
+| `sched` | A cooperative scheduler simulation: tasks with priorities, sleep and wake-up ticks, mutexes with priority inheritance, counting semaphores, deadlock detection; one log word per event. | Inheritance is transitive (A waits on B waits on C) and is undone in steps when locks are released in another order; among equal priorities a preempted task goes to the front, a yielding one to the back; wake-up order on unlock; a deadlock cycle is reported on the request that closes it. |
+
+### Public maintenance tasks (2)
+
+| Task | The program | The change request | Why first tries fail |
+|---|---|---|---|
+| `billing` | Metered billing over 5 modules: accounts, rate plans with tiers, usage records, invoices, refunds (≈600 lines in Onuri and Rust). | A feature: mid-period plan changes with proration, and credits carried to the next invoice. | Proration must reuse the tier code without changing how unchanged accounts are billed (regression cases); rounding is fixed by the text (half up, at invoice level only) and the existing code rounds per line; credits must survive a refund that empties an invoice. |
+| `router` | A packet router over 5 modules: a longest-prefix-match table, TTL and checksum handling, ARP-like neighbour cache with timeouts, per-interface counters (≈700 lines). | A bug report with a failing case: a packet for the router itself has its TTL decremented and may be dropped. Plus a small feature: an ordered ACL checked before routing. | The symptom shows in the forwarding module but the cause is in the classification of local addresses; the ACL must be checked before the TTL rule but after the checksum check, so the error counters keep their regression values. |
+
+The 3 hidden build tasks and 2 hidden maintenance tasks follow the same shapes and rules;
+their names and content are only in the harness.
+
+### Authoring a task (from the `minidb` template)
+
+1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files), states every
+   limit, lists every error code and the order of checks per command, and has at least 3
+   examples as `| input | output |` rows.
+2. The grader's model: `interp/src/stage2/<task>.rs`, a `bench::Task` with `cases` (the
+   visible ones first, then hand-written edge cases for every rule, then seeded ones),
+   `expected` (short and plainly correct: filter and sort rather than clever structures),
+   `within` and `MUTATIONS`. Register it in `interp/src/stage2/mod.rs`. Write the examples
+   into the text with `cargo test -p onuri-interp --test stage2 print_visible -- --ignored
+   --nocapture` and check them by hand.
+3. The references: `pilot/reference/<task>/{a,rust,python,ts}/`, each a package with
+   `main.<ext>`. Write them the natural way for each language; the Onuri and Rust ones must
+   reach 600 code lines without padding, which is a reason to make the task richer, not the
+   code longer.
+4. The mutations: at least 3 per language, each a mistake a first try plausibly makes (see
+   "Why first tries fail"). When a mutation still passes, the cases miss a rule: add an edge
+   case (for `minidb` this found three gaps: a key change on an indexed table, JOIN over rows
+   inserted out of key order, ROLLBACK of an in-place SET).
+5. `cargo test -p onuri-interp --test stage2` checks all of it. Hidden tasks do the same in the
+   harness (`bench-hidden/tests/stage2.rs`).

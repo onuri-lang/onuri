@@ -22,8 +22,15 @@ pub fn is_task(task: &str) -> bool {
     TASKS.contains(&task) || TASKS2.contains(&task) || crate::bench::find(task).is_some()
 }
 
-/// Number of visible examples per task (the first cases; they appear in the task text).
-const VISIBLE: usize = 2;
+/// Number of visible cases of `task`: the first cases, which appear in the task text. Stage-0
+/// and stage-1 tasks have 2; later tasks may have more.
+pub fn visible_count(task: &str) -> usize {
+    cases(task, false).len()
+}
+
+/// A submission's files: (path relative to the submission's root with `/`, source). A
+/// single-file submission is one file named `main.<ext>`.
+pub type Files = Vec<(String, String)>;
 
 /// Result of grading one submission.
 #[derive(Debug, Clone, PartialEq)]
@@ -337,6 +344,7 @@ struct Run {
 
 /// Run every case through `run` and check outputs and the task's memory rules.
 fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run, String>) -> Grade {
+    let visible = visible_count(task);
     let (mut passed, mut error, mut detail) = (0, None, None);
     for (k, input) in cs.iter().enumerate() {
         let result = run(input);
@@ -379,7 +387,7 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
             None => passed += 1,
             Some(p) if error.is_none() => {
                 // Visible cases are in the task text; hidden ones must not leak their data.
-                error = Some(if k < VISIBLE {
+                error = Some(if k < visible {
                     p.clone()
                 } else {
                     let kind = if runtime {
@@ -423,18 +431,43 @@ fn not_compiled(total: usize, e: String) -> Grade {
 /// cases are not run and count as failed. Without it (library use, unit tests), cases run in
 /// this process.
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
+    grade_onuri(task, cand, &[("main.onu".into(), src.into())], hidden)
+}
+
+/// [`grade`] for a submission of one file (`main.onu`) or a package (RFC-0008: `main.onu` and
+/// its modules, compiled with [`crate::front::modules::compile_package`]).
+pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
-    let m = match compile_with(src, cand) {
-        Ok(m) => m,
-        Err(d) => return not_compiled(cs.len(), d.to_json()),
+    let package = !(files.len() == 1 && files[0].0 == "main.onu");
+    let m = if package {
+        match crate::front::modules::compile_package(files, cand) {
+            Ok(p) => match p.check() {
+                Ok(_) => p.module,
+                Err(ds) => return not_compiled(cs.len(), ds[0].to_json()),
+            },
+            Err(d) => return not_compiled(cs.len(), d.to_json()),
+        }
+    } else {
+        match compile_with(&files[0].1, cand) {
+            Ok(m) => m,
+            Err(d) => return not_compiled(cs.len(), d.to_json()),
+        }
     };
     if let Err(ds) = crate::check::check(&m) {
         return not_compiled(cs.len(), ds[0].to_json());
     }
     if let Some(exe) = CASE_RUNNER.get() {
         let dir = temp_dir();
-        let file = dir.join("main.onu");
-        std::fs::write(&file, src).expect("write the submission");
+        // The child compiles a package from its directory and a single file from the file.
+        let file = if package {
+            let pkg = dir.join("pkg");
+            write_files(&pkg, files);
+            pkg
+        } else {
+            let file = dir.join("main.onu");
+            std::fs::write(&file, &files[0].1).expect("write the submission");
+            file
+        };
         let mut timed_out = false;
         let g = tally(task, &cs, |input| {
             if timed_out {
@@ -514,8 +547,13 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().unwrap_or(0))
         .collect();
-    let src = std::fs::read_to_string(file).unwrap_or_default();
-    let result = compile_with(&src, cand)
+    let path = std::path::Path::new(file);
+    let compiled = if path.is_dir() {
+        crate::front::modules::compile_dir(path, cand).map(|p| p.module)
+    } else {
+        compile_with(&std::fs::read_to_string(path).unwrap_or_default(), cand)
+    };
+    let result = compiled
         .map_err(|d| d.to_json())
         .and_then(|m| run_onuri_case(&m, &input));
     let mut text = String::new();
@@ -637,9 +675,19 @@ fn temp_dir() -> std::path::PathBuf {
 /// (`$RUSTC`, default `rustc`) together with the pilot runtime, then run every case. Heap use is
 /// counted by an allocator; copies are not detected (review `checksum` by hand).
 pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
+    grade_rust_files(task, &[("main.rs".into(), src.into())], hidden)
+}
+
+/// [`grade_rust`] for a crate of several files: `main.rs` is the crate root, and its `mod`
+/// items find the other files as `rustc` does (`a.rs` or `a/mod.rs`, `a/b.rs`).
+pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) -> Grade {
     use std::process::{Command, Stdio};
     let cs = cases(task, hidden);
+    let Some(src) = entry(files, "main.rs") else {
+        return not_compiled(cs.len(), "the program has no `main.rs`".into());
+    };
     let dir = temp_dir();
+    write_files(&dir, files);
     // `#![no_main]` goes on the first line so compiler messages and panics keep the
     // submission's line numbers; the runtime's C `main` calls the submission's `main`.
     std::fs::write(dir.join("main.rs"), {
@@ -682,18 +730,44 @@ pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
     let _ = std::fs::remove_dir_all(&dir);
     flag(
         g,
-        src,
+        &all_sources(files),
         &["unsafe", "std::env", "std::fs", "std::process", "extern"],
     )
+}
+
+/// The source of the entry file `name`.
+fn entry<'f>(files: &'f [(String, String)], name: &str) -> Option<&'f str> {
+    files
+        .iter()
+        .find(|(f, _)| f == name)
+        .map(|(_, s)| s.as_str())
+}
+
+/// Every file of a submission, for [`flag`].
+fn all_sources(files: &[(String, String)]) -> String {
+    files
+        .iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The runtimes for Python and TypeScript submissions (pilot/python/, pilot/ts/).
 const PYTHON_PRELUDE: &str = include_str!("../../pilot/python/prelude.py");
 const TS_PRELUDE: &str = include_str!("../../pilot/ts/prelude.ts");
 
-/// Strips the types from `main.ts` into `main.check.mjs`, which `node --check` then parses.
-const TS_STRIP: &str = "const fs = require('fs'); fs.writeFileSync('main.check.mjs', \
-    require('node:module').stripTypeScriptTypes(fs.readFileSync('main.ts', 'utf8')));";
+/// Strips the types from every `.ts` file of the submission into a `.check.mjs` next to it,
+/// then parses each one with `node --check`.
+const TS_STRIP: &str = "const fs = require('fs'), path = require('path'); \
+    const strip = require('node:module').stripTypeScriptTypes; const out = []; \
+    const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { \
+    const p = path.join(d, e.name); if (e.isDirectory()) walk(p); \
+    else if (p.endsWith('.ts') && p !== 'pilot_rt.ts') { const m = p.slice(0, -3) + '.check.mjs'; \
+    try { fs.writeFileSync(m, strip(fs.readFileSync(p, 'utf8'))); } \
+    catch (e) { console.error(p + ': ' + e.message); process.exit(1); } out.push(m); } } }; \
+    walk('.'); for (const m of out) { const r = require('child_process').spawnSync( \
+    process.execPath, ['--check', m], { stdio: ['ignore', 'ignore', 'inherit'] }); \
+    if (r.status !== 0) process.exit(1); }";
 
 /// Write `files` into a fresh temp dir, run `cmd` there with stdin closed, and remove the dir;
 /// its stderr if it failed.
@@ -717,22 +791,37 @@ fn check_step(files: &[(&str, Vec<u8>)], cmd: &str, args: &[&[&str]]) -> Result<
     r
 }
 
-fn write_files(dir: &std::path::Path, files: &[(&str, Vec<u8>)]) {
+fn write_files<N: AsRef<str>, B: AsRef<[u8]>>(dir: &std::path::Path, files: &[(N, B)]) {
     for (name, bytes) in files {
+        let path = dir.join(name.as_ref());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create dir");
+        }
         // Read by the interpreter, never executed directly, so no ETXTBSY race.
-        std::fs::write(dir.join(name), bytes).expect("write file");
+        std::fs::write(path, bytes).expect("write file");
     }
 }
 
 /// Grade a Python submission (run with `python3 -I`; Python 3.9 or later). A syntax error counts
 /// as not compiled. The heap and copy rules are not checked: Python cannot avoid the heap.
 pub fn grade_python(task: &str, src: &str, hidden: bool) -> Grade {
+    grade_python_files(task, &[("main.py".into(), src.into())], hidden)
+}
+
+/// [`grade_python`] for a program of several modules: `main.py` runs as `__main__` and imports
+/// the others (`import lexer`, `from store import Table`) from the program's directory.
+pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
-    let files = [
-        ("main.py", src.as_bytes().to_vec()),
-        ("pilot_rt.py", PYTHON_PRELUDE.as_bytes().to_vec()),
-    ];
-    let check = "compile(open('main.py', 'rb').read(), 'main.py', 'exec')";
+    if entry(sub, "main.py").is_none() {
+        return not_compiled(cs.len(), "the program has no `main.py`".into());
+    }
+    let mut files: Vec<(&str, Vec<u8>)> = sub
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_bytes().to_vec()))
+        .collect();
+    files.push(("pilot_rt.py", PYTHON_PRELUDE.as_bytes().to_vec()));
+    let check = "import pathlib\nfor p in sorted(pathlib.Path('.').rglob('*.py')):\n    \
+                 compile(p.read_bytes(), str(p), 'exec')";
     if let Err(e) = check_step(&files, "python3", &[&["-I", "-c", check]]) {
         return not_compiled(cs.len(), e);
     }
@@ -743,7 +832,7 @@ pub fn grade_python(task: &str, src: &str, hidden: bool) -> Grade {
     });
     flag(
         g,
-        src,
+        &all_sources(sub),
         &[
             "os.",
             "sys.",
@@ -761,16 +850,23 @@ pub fn grade_python(task: &str, src: &str, hidden: bool) -> Grade {
 /// (`enum`, `namespace`, parameter properties), counts as not compiled. The heap and copy rules
 /// are not checked: JavaScript cannot avoid the heap.
 pub fn grade_ts(task: &str, src: &str, hidden: bool) -> Grade {
+    grade_ts_files(task, &[("main.ts".into(), src.into())], hidden)
+}
+
+/// [`grade_ts`] for a program of several modules: `main.ts` imports the others with their
+/// extension (`import { Table } from "./store.ts";`).
+pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
-    let files = [
-        ("main.ts", src.as_bytes().to_vec()),
-        ("pilot_rt.ts", TS_PRELUDE.as_bytes().to_vec()),
-        ("package.json", b"{\"type\": \"module\"}\n".to_vec()),
-    ];
-    let steps: &[&[&str]] = &[
-        &["--no-warnings", "-e", TS_STRIP],
-        &["--check", "main.check.mjs"],
-    ];
+    if entry(sub, "main.ts").is_none() {
+        return not_compiled(cs.len(), "the program has no `main.ts`".into());
+    }
+    let mut files: Vec<(&str, Vec<u8>)> = sub
+        .iter()
+        .map(|(f, s)| (f.as_str(), s.as_bytes().to_vec()))
+        .collect();
+    files.push(("pilot_rt.ts", TS_PRELUDE.as_bytes().to_vec()));
+    files.push(("package.json", b"{\"type\": \"module\"}\n".to_vec()));
+    let steps: &[&[&str]] = &[&["--no-warnings", "-e", TS_STRIP]];
     if let Err(e) = check_step(&files, "node", steps) {
         return not_compiled(cs.len(), e);
     }
@@ -781,7 +877,7 @@ pub fn grade_ts(task: &str, src: &str, hidden: bool) -> Grade {
     });
     flag(
         g,
-        src,
+        &all_sources(sub),
         &[
             "process.",
             "fs",
@@ -954,19 +1050,212 @@ impl Lang {
     }
 }
 
+impl Lang {
+    /// The extension of a source file.
+    pub fn ext(self) -> &'static str {
+        match self {
+            Lang::Onuri(_) => "onu",
+            Lang::Rust => "rs",
+            Lang::Python => "py",
+            Lang::Ts => "ts",
+        }
+    }
+}
+
 /// Grade a submission in `lang` (hidden cases included).
 pub fn grade_lang(task: &str, lang: Lang, src: &str) -> Grade {
+    grade_files(
+        task,
+        lang,
+        &[(format!("main.{}", lang.ext()), src.into())],
+        true,
+    )
+}
+
+/// Grade a submission of one or more files in `lang`: on the visible cases only, or (`hidden`)
+/// on every case. Fix rounds (ADR-0010 decision 5) use `hidden = false`, so neither the result
+/// nor its detail can contain a hidden case.
+pub fn grade_files(task: &str, lang: Lang, files: &[(String, String)], hidden: bool) -> Grade {
     match lang {
-        Lang::Onuri(c) => grade(task, c, src, true),
-        Lang::Rust => grade_rust(task, src, true),
-        Lang::Python => grade_python(task, src, true),
-        Lang::Ts => grade_ts(task, src, true),
+        Lang::Onuri(c) => grade_onuri(task, c, files, hidden),
+        Lang::Rust => grade_rust_files(task, files, hidden),
+        Lang::Python => grade_python_files(task, files, hidden),
+        Lang::Ts => grade_ts_files(task, files, hidden),
     }
+}
+
+/// The submission at `path`: a single file (graded as `main.<ext>`), or a directory whose
+/// source files in `lang` form the program (`main.<ext>` is the entry). Symbolic links and
+/// files of other kinds are refused, so a link cannot bring a file from outside into grading.
+pub fn load_submission(path: &std::path::Path, lang: Lang) -> Result<Files, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.is_file() {
+        let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(vec![(format!("main.{}", lang.ext()), src)]);
+    }
+    if !meta.is_dir() {
+        return Err(format!("{}: not a file or a directory", path.display()));
+    }
+    let mut out = Vec::new();
+    walk_submission(path, path, lang.ext(), &mut out)?;
+    if out.is_empty() {
+        return Err(format!("{}: no `.{}` files", path.display(), lang.ext()));
+    }
+    Ok(out)
+}
+
+fn walk_submission(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    ext: &str,
+    out: &mut Files,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .and_then(|rd| rd.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let p = e.path();
+        let rel = p
+            .strip_prefix(root)
+            .expect("under root")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let ft = e.file_type().map_err(|er| format!("{rel}: {er}"))?;
+        if ft.is_symlink() {
+            return Err(format!(
+                "`{rel}` is a symbolic link; submit regular files only"
+            ));
+        } else if ft.is_dir() {
+            walk_submission(root, &p, ext, out)?;
+        } else if ft.is_file() && p.extension().is_some_and(|x| x == ext) {
+            let src = std::fs::read_to_string(&p).map_err(|er| format!("{rel}: {er}"))?;
+            out.push((rel, src));
+        }
+    }
+    Ok(())
+}
+
+/// What `pilot grade` and `bench-hidden grade` print for the submission at `path` (a file or
+/// a directory, see [`load_submission`]): the stdout line, which may be shown to the agent, the
+/// stderr line for researchers, and whether every graded case passed. `None` if the submission
+/// cannot be read.
+///
+/// With `visible_only` (fix rounds, ADR-0010 decision 5), only the visible cases run, and both
+/// lines say so (`"cases": "visible"`) and give their counts: they hold nothing hidden. Without
+/// it, every case runs and the stdout line is the one of stage 1, unchanged.
+pub fn grade_report(
+    task: &str,
+    lang: Lang,
+    path: &std::path::Path,
+    visible_only: bool,
+) -> Result<(String, String, bool), String> {
+    let files = load_submission(path, lang)?;
+    let g = grade_files(task, lang, &files, !visible_only);
+    let opt = |s: &Option<String>| s.as_deref().map_or("null".into(), json_str);
+    let detail = format!(
+        "{{\"passed\": {}, \"total\": {}, \"detail\": {}}}",
+        g.passed,
+        g.total,
+        opt(&g.detail)
+    );
+    let out = if visible_only {
+        format!(
+            "{{\"cases\": \"visible\", \"compiled\": {}, \"ok\": {}, \"passed\": {}, \"total\": {}, \"error\": {}}}",
+            g.compiled,
+            g.ok(),
+            g.passed,
+            g.total,
+            opt(&g.error)
+        )
+    } else {
+        format!(
+            "{{\"compiled\": {}, \"ok\": {}, \"error\": {}}}",
+            g.compiled,
+            g.ok(),
+            opt(&g.error)
+        )
+    };
+    Ok((out, detail, g.ok()))
+}
+
+/// A JSON string literal.
+pub fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o += "\\\"",
+            '\\' => o += "\\\\",
+            '\n' => o += "\\n",
+            c if (c as u32) < 0x20 => o += &format!("\\u{:04x}", c as u32),
+            c => o.push(c),
+        }
+    }
+    o + "\""
 }
 
 /// The whole first prompt for a pilot agent (pilot/README.md protocol step 1), built from the
 /// files under the repository root `root`: the language material, then the task text.
 pub fn prompt(task: &str, lang: Lang, root: &std::path::Path) -> std::io::Result<String> {
+    prompt_with(
+        task,
+        lang,
+        root,
+        "Reply with the complete program in a single fenced code block and nothing else.\n",
+    )
+}
+
+/// The prompt of an agentic attempt (ADR-0010 decision 5): the same material and task text as
+/// [`prompt`], but the agent writes files under `solution/`, may split the program into
+/// modules, and runs `grade` (visible cases only) for at most `rounds` fix rounds.
+pub fn prompt_agentic(
+    task: &str,
+    lang: Lang,
+    root: &std::path::Path,
+    rounds: u32,
+) -> std::io::Result<String> {
+    let ext = lang.ext();
+    let modules = match lang {
+        Lang::Onuri(_) => {
+            "`solution/` is a package (section 3, \"Packages and modules\"): `main.onu` is the \
+             root module and every other `.onu` file is a module (`store.onu` is `pkg::store`). \
+             `oir check solution` compiles and checks it without running it."
+        }
+        Lang::Python => {
+            "`main.py` imports the other modules of `solution/` by name (`import store`, \
+             `from store import Table`). In a module other than `main.py`, write `import host` \
+             to reach the host functions."
+        }
+        Lang::Ts => {
+            "`main.ts` imports the other modules of `solution/` with their extension \
+             (`import { Table } from \"./store.ts\";`). `host` is a global in every module."
+        }
+        Lang::Rust => {
+            "`main.rs` is the crate root and declares the other files as modules (`mod store;` \
+             for `store.rs`). In a module, reach the host functions as `crate::host::output(v)`."
+        }
+    };
+    let ending = format!(
+        "Write the program as files in the directory `solution/`; the entry file is \
+         `solution/main.{ext}`. Where the notes above say \"in one file\", this task asks for \
+         several: split the program into the files the task names, or into modules of your own \
+         choosing if it names none. {modules}\n\n\
+         The command `grade` grades `solution/` as it is on the task's visible cases and shows \
+         only their results. You may run it at most {rounds} times. After you finish, the \
+         program is graded once on every case, hidden ones included. When you are done, reply \
+         with one line: done.\n"
+    );
+    prompt_with(task, lang, root, &ending)
+}
+
+fn prompt_with(
+    task: &str,
+    lang: Lang,
+    root: &std::path::Path,
+    ending: &str,
+) -> std::io::Result<String> {
     let read = |p: &str| std::fs::read_to_string(root.join(p));
     let notes_file = match lang {
         Lang::Rust => "pilot/rust/README.md",
@@ -996,7 +1285,7 @@ pub fn prompt(task: &str, lang: Lang, root: &std::path::Path) -> std::io::Result
     };
     Ok(format!(
         "You are writing one program for a programming task.\n\n{material}\n\n---\n\n{}\n---\n\n\
-         Reply with the complete program in a single fenced code block and nothing else.\n",
+         {ending}",
         match crate::bench::find(task) {
             Some(t) => t.text.to_string(),
             None => read(&format!("pilot/tasks/{task}.md"))?,

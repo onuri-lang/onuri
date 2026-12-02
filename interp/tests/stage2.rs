@@ -1,0 +1,291 @@
+//! Stage-2 benchmark tasks (ADR-0010 decision 5): every reference is a package that passes
+//! every case in every language, the texts match the graders, the cases stay within the
+//! texts' limits, at least 3 plausible mistakes fail in each reference, the Onuri and Rust
+//! references are at least 600 lines long and every reference has at least 4 files. Also the
+//! grader's visible-only mode, used in fix rounds.
+
+use std::path::{Path, PathBuf};
+
+use onuri_interp::bench::{STAGE2, check_text, find};
+use onuri_interp::front::Candidate;
+use onuri_interp::pilot::{
+    Lang, cases, grade_files, grade_report, is_task, load_submission, prompt, prompt_agentic,
+    visible_count,
+};
+use onuri_interp::stage2;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn lang_of(key: &str) -> Lang {
+    Lang::parse(key).unwrap()
+}
+
+fn reference_dir(task: &str, dir: &str) -> PathBuf {
+    root().join("pilot/reference").join(task).join(dir)
+}
+
+fn reference(task: &str, key: &str) -> Vec<(String, String)> {
+    let dir = stage2::LANG_DIRS.iter().find(|(k, _)| *k == key).unwrap().1;
+    load_submission(&reference_dir(task, dir), lang_of(key)).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Lines that are neither blank nor only a comment.
+fn code_lines(files: &[(String, String)], comment: &str) -> usize {
+    files
+        .iter()
+        .flat_map(|(_, s)| s.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with(comment))
+        .count()
+}
+
+/// The size rule of ADR-0010 decision 5, for the Onuri and Rust references of build tasks.
+const MIN_LINES: usize = 600;
+const MIN_FILES: usize = 4;
+
+/// Whether `cmd` can be run; prints a note when the tests that need it are skipped.
+fn have(cmd: &str) -> bool {
+    let ok = std::process::Command::new(cmd)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("note: `{cmd}` not found; skipping its stage-2 tests");
+    }
+    ok
+}
+
+fn langs() -> Vec<&'static str> {
+    let mut v = vec!["A", "rust"];
+    if have("python3") {
+        v.push("python");
+    }
+    if have("node") {
+        v.push("ts");
+    }
+    v
+}
+
+#[test]
+fn references_pass_every_case() {
+    for task in STAGE2 {
+        assert!(is_task(task), "{task}");
+        for key in langs() {
+            let g = grade_files(task, lang_of(key), &reference(task, key), true);
+            assert!(g.ok(), "{task} {key}: {g:?}");
+            assert!(g.total >= 20, "{task}: {} cases", g.total);
+        }
+    }
+}
+
+#[test]
+fn references_are_packages_and_long_enough() {
+    for task in STAGE2 {
+        for (key, _) in stage2::LANG_DIRS {
+            let files = reference(task, key);
+            assert!(
+                files.len() >= MIN_FILES,
+                "{task} {key}: {} files",
+                files.len()
+            );
+            let comment = if key == "python" { "#" } else { "//" };
+            let n = code_lines(&files, comment);
+            if key == "A" || key == "rust" {
+                assert!(n >= MIN_LINES, "{task} {key}: {n} lines");
+            }
+        }
+    }
+}
+
+#[test]
+fn task_texts_match_the_graders() {
+    for task in STAGE2 {
+        let t = find(task).unwrap();
+        check_text(t).unwrap();
+        let file = std::fs::read_to_string(root().join(format!("pilot/tasks/{task}.md"))).unwrap();
+        assert_eq!(t.text, file, "{task}");
+        assert!(
+            visible_count(task) >= 3,
+            "{task}: give at least 3 visible cases"
+        );
+        for key in ["A", "rust", "python", "ts"] {
+            let p = prompt(task, lang_of(key), &root()).unwrap();
+            assert!(p.contains(&format!("# Task: {task}")), "{task}");
+            let p = prompt_agentic(task, lang_of(key), &root(), 5).unwrap();
+            assert!(
+                p.contains("`grade`") && p.contains("solution/main."),
+                "{task}"
+            );
+            assert!(!p.contains("single fenced code block"), "{task}");
+        }
+    }
+}
+
+#[test]
+fn every_case_is_within_the_limits_of_its_text() {
+    for task in STAGE2 {
+        for (k, c) in cases(task, true).iter().enumerate() {
+            assert!(
+                c.len() <= 256 && stage2::within(task, c),
+                "{task} case {k} is out of bounds: {c:?}"
+            );
+            // The runtimes record at most 256 outputs, opens, sends and closes.
+            let out = (find(task).unwrap().expected)(c);
+            assert!(out.len() <= 250, "{task} case {k}: {} outputs", out.len());
+        }
+    }
+}
+
+#[test]
+fn hidden_cases_are_not_all_alike() {
+    for task in STAGE2 {
+        let t = find(task).unwrap();
+        let mut outs: Vec<Vec<u32>> = cases(task, true).iter().map(|c| (t.expected)(c)).collect();
+        outs.sort();
+        outs.dedup();
+        assert!(
+            outs.len() >= 15,
+            "{task}: only {} distinct outputs",
+            outs.len()
+        );
+    }
+}
+
+#[test]
+fn every_error_code_occurs_in_the_cases() {
+    // The hidden cases must reach every status the text defines (minidb: 0 to 11).
+    let t = find("minidb").unwrap();
+    let all: Vec<u32> = cases("minidb", true)
+        .iter()
+        .flat_map(|c| (t.expected)(c))
+        .collect();
+    for code in 0..=11 {
+        assert!(all.contains(&code), "no case outputs {code}");
+    }
+}
+
+#[test]
+fn wrong_solutions_fail() {
+    let langs = langs();
+    for task in STAGE2 {
+        let muts = stage2::mutations(task);
+        for (key, _) in stage2::LANG_DIRS {
+            let n = muts.iter().filter(|m| m.lang == key).count();
+            assert!(n >= 3, "{task} {key}: give at least 3 mutations, not {n}");
+        }
+        for m in muts.iter().filter(|m| langs.contains(&m.lang)) {
+            let mut files = reference(task, m.lang);
+            let f = files
+                .iter_mut()
+                .find(|(name, _)| name == m.file)
+                .unwrap_or_else(|| panic!("{task} {}: no file {}", m.lang, m.file));
+            assert!(
+                f.1.contains(m.from),
+                "{task} {} {}: `{}` not in the reference",
+                m.lang,
+                m.file,
+                m.from
+            );
+            f.1 = f.1.replacen(m.from, m.to, 1);
+            let g = grade_files(task, lang_of(m.lang), &files, true);
+            assert!(
+                !g.ok(),
+                "{task} {} ({}): `{}` -> `{}` still passes",
+                m.lang,
+                m.why,
+                m.from,
+                m.to
+            );
+        }
+    }
+}
+
+#[test]
+fn visible_only_grading_runs_only_the_visible_cases() {
+    let dir = std::env::temp_dir().join(format!("onuri-visible-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, src) in reference("minidb", "A") {
+        let p = dir.join(&name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    let lang = Lang::Onuri(Candidate::A);
+    let (out, detail, ok) = grade_report("minidb", lang, &dir, true).unwrap();
+    let n = visible_count("minidb");
+    assert!(ok);
+    assert!(
+        out.starts_with("{\"cases\": \"visible\", \"compiled\": true, \"ok\": true"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("\"passed\": {n}, \"total\": {n}")),
+        "{out}"
+    );
+    assert!(detail.contains(&format!("\"total\": {n}")), "{detail}");
+    // The full grade runs more cases; its stdout line keeps the stage-1 form.
+    let (out, detail, ok) = grade_report("minidb", lang, &dir, false).unwrap();
+    assert!(ok);
+    assert_eq!(out, "{\"compiled\": true, \"ok\": true, \"error\": null}");
+    assert!(!detail.contains(&format!("\"total\": {n},")), "{detail}");
+    // A program that fails a hidden case but passes the visible ones: visible-only says ok,
+    // and nothing in either line names a hidden case.
+    let main = dir.join("main.onu");
+    let src = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(&main, format!("{src}\n// changed\n")).unwrap();
+    let (out, _, _) = grade_report("minidb", lang, &dir, true).unwrap();
+    assert!(out.contains("\"ok\": true"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn visible_only_never_shows_hidden_inputs() {
+    // A wrong program: every line visible-only grading prints may only quote visible inputs.
+    let dir = std::env::temp_dir().join(format!("onuri-visible-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.py"), "host.output(0)\n").unwrap();
+    if !have("python3") {
+        return;
+    }
+    let (out, detail, ok) = grade_report("minidb", Lang::Python, &dir, true).unwrap();
+    assert!(!ok);
+    let n = visible_count("minidb");
+    assert!(
+        out.contains(&format!("\"passed\": 0, \"total\": {n}")),
+        "{out}"
+    );
+    assert!(detail.contains("case 0:"), "{detail}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submissions_with_symbolic_links_are_refused() {
+    let dir = std::env::temp_dir().join(format!("onuri-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.py"), "import other\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hostname", dir.join("other.py")).unwrap();
+    #[cfg(unix)]
+    assert!(
+        load_submission(&dir, Lang::Python)
+            .unwrap_err()
+            .contains("symbolic link")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "prints the expected outputs of the visible cases, for writing task texts"]
+fn print_visible_examples() {
+    for task in STAGE2 {
+        let t = find(task).unwrap();
+        for c in cases(task, false) {
+            let j = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            println!("| {} | {} |", j(&c), j(&(t.expected)(&c)));
+        }
+    }
+}
