@@ -72,6 +72,6 @@ To revert: if Lumina reads 2.4 more narrowly, the checks of item 2 move into Was
 - **#94:** RFC-0013 and ADR-0013 are narrowed under decision 3, and #94 drops `needs-human`. (agent, ADR-0007 principle 4) Criterion 3c (ADR-0010: "views into `Vec` and `Map` buffers compile again") is checked against local and parameter collections; its other conditions are unchanged (#71's use-after-free programs rejected, then two clean adversarial reviews in a row, no stage-1 program newly rejected unless shown unsafe). ADR-0013 records this reading under ADR-0007 principle 4. Views into global collections are a known limitation until a later RFC adds them.
 - **ADR-0006** decision 3 and **ADR-0010** decision 10 get a note pointing here (this PR). ADR-0011 decision 6 got the same note in #87 (d587c26).
 - **The shim:** the "tentative" note in `cg-wasm/src/shim.rs` (ADR-0011 decision 6) can be dropped by the next cg-wasm PR. W3 and W9 in `domains/web/VALUES.md` already describe the approved reading.
-- **Status page:** "Waiting on Lumina" in `docs/status/2026-12-02.md` keeps only the CI jobs a human must add. The benchmark token was provided on 2026-12-03.
+- **Status page:** "Waiting on Lumina" in `docs/status/2026-12-02.md` is empty. The benchmark token was provided on 2026-12-03, and the CI jobs were added by Lumina on 2026-12-03 (14c223b).
 
 Dissent: none recorded.
