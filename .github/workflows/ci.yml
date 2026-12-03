@@ -44,3 +44,62 @@ jobs:
           ONURI_QEMU=1 cargo test -p cg-thumb --test qemu -- --nocapture 2>&1 | tee qemu.log
           grep -E '^[0-9]+/[0-9]+ programs pass on QEMU$' qemu.log
           grep -E '^L2 passes on QEMU \(10000 bytes; overflow run: 8 echoed, 12 dropped\)' qemu.log
+  a64-native:
+    # ADR-0010 decision 7 (1a and the Web gate): the cg-a64 oracle as real
+    # AArch64 Linux processes, here under qemu-aarch64 user mode (the
+    # decision-7 fallback; the test calls `qemu-aarch64` from PATH). The
+    # same corpus runs on a64-sim in the `test` job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - run: rustup toolchain install stable --profile minimal
+      # The generated `_start` raises its soft RLIMIT_STACK to the hard limit
+      # (spec/ir-v0.md); qemu-user sizes the guest stack once, at load, and
+      # does not follow that. QEMU_STACK_SIZE gives the guest the room the
+      # raised limit gives natively (large_frame.oir case 7 needs > 8 MiB).
+      # Fail if the oracle was skipped instead of run, if any program is in
+      # SKIP, or if fewer than 30 passing programs make calls (Web gate).
+      - run: |
+          set -o pipefail
+          ONURI_QEMU_AARCH64=1 QEMU_STACK_SIZE=64M cargo test -p cg-a64 --test oracle qemu_oracle -- --nocapture 2>&1 | tee a64.log
+          grep -E '^([0-9]+)/\1 programs pass on qemu-aarch64$' a64.log
+          grep -E '^0 programs skipped on qemu-aarch64$' a64.log
+          grep -E '^([3-9][0-9]|[1-9][0-9]{2,}) passing programs make calls on qemu-aarch64$' a64.log
+  wasm-node:
+    # ADR-0010 decision 7 (2b-2d): the cg-wasm tests that run modules and the
+    # generated JS shim on Node.js LTS. Each prints `cg-wasm node <name>: PASS`
+    # when it ran and a `skipped:` line when Node.js was not found.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - run: rustup toolchain install stable --profile minimal
+      # Fail if any of the 9 Node.js tests (node.rs: add, factorial, memory,
+      # tables, imports, w10_features, v8_limits; shim.rs: shim, shim_names)
+      # was skipped instead of run. libtest may print `test <name> ... ` on
+      # the same line before the pass line, so the grep is not anchored at ^.
+      - run: |
+          set -o pipefail
+          node --version
+          cargo test -p cg-wasm -- --nocapture 2>&1 | tee wasm.log
+          if grep -E '^skipped: cg-wasm node' wasm.log; then exit 1; fi
+          test "$(grep -oE 'cg-wasm node [a-z0-9_]+: PASS$' wasm.log | sort -u | wc -l)" -ge 9
+  selfhost-thumb2:
+    # ADR-0010 criterion 3b: the Thumb-2 encoder, assembler and ELF writer
+    # written in Onuri give the Rust back end's image file on every cg-thumb
+    # oracle image, on the interpreter (in full) and natively on x86-64.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      # Fail if the full interpreter run or the native run was skipped
+      # instead of run.
+      - run: |
+          set -o pipefail
+          ONURI_SELFHOST_FULL=1 cargo test --release -p cg-thumb --test selfhost -- --nocapture 2>&1 | tee selfhost.log
+          grep -E '^selfhost thumb2: full interpreter run matches the Rust encoder \([0-9]+ images\)$' selfhost.log
+          grep -E '^selfhost thumb2 \(interpreter, full\): the image files of [0-9]+ images of [0-9]+ oracle programs .* match the Rust back end$' selfhost.log
+          grep -E '^selfhost thumb2 \(x86-64\): the image files of [0-9]+ images of [0-9]+ oracle programs .* match the Rust back end$' selfhost.log
