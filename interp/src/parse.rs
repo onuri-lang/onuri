@@ -67,7 +67,8 @@ pub fn ty(s: &str, line: usize) -> R<Ty> {
         return Ok(Ty::Array(Box::new(ty(t, line)?), n));
     }
     if let Some(inner) = s.strip_prefix("fnptr<").and_then(|r| r.strip_suffix('>')) {
-        // `fnptr<(P, …) -> R>` or `fnptr<(P, …) -> R, cap(no_heap)>` (RFC-0011 section 7).
+        // `fnptr<(P, …) -> R>`, then `cap(no_heap)` and/or `cap(ui_thread)` in that order
+        // (RFC-0011 section 7).
         let parts = split_top(inner, ',');
         let bad = || {
             err(
@@ -75,10 +76,13 @@ pub fn ty(s: &str, line: usize) -> R<Ty> {
                 format!("function pointer type needs `fnptr<(T, …) -> R>`: {s}"),
             )
         };
-        let no_heap = match parts.get(1).map(String::as_str) {
-            None => false,
-            Some("cap(no_heap)") if parts.len() == 2 => true,
-            Some(_) => return Err(bad()),
+        let caps: Vec<&str> = parts[1..].iter().map(String::as_str).collect();
+        let (no_heap, ui_thread) = match caps[..] {
+            [] => (false, false),
+            ["cap(no_heap)"] => (true, false),
+            ["cap(ui_thread)"] => (false, true),
+            ["cap(no_heap)", "cap(ui_thread)"] => (true, true),
+            _ => return Err(bad()),
         };
         let (ps, ret) = split_arrow(&parts[0]).ok_or_else(bad)?;
         let ps = ps
@@ -93,6 +97,7 @@ pub fn ty(s: &str, line: usize) -> R<Ty> {
                 .collect::<R<_>>()?,
             ret: ty(ret, line)?,
             no_heap,
+            ui_thread,
         })));
     }
     if let Some(inner) = s.strip_prefix("ptr<").and_then(|r| r.strip_suffix('>')) {

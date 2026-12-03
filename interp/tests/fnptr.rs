@@ -110,6 +110,7 @@ fn @apply(%f: fnptr<(u32, fnptr<(u32) -> u32>) -> u32, cap(no_heap)>, %g: fnptr<
         params: vec![U32],
         ret: U32,
         no_heap: false,
+        ui_thread: false,
     }));
     assert_eq!(
         f.params[0].1,
@@ -117,6 +118,7 @@ fn @apply(%f: fnptr<(u32, fnptr<(u32) -> u32>) -> u32, cap(no_heap)>, %g: fnptr<
             params: vec![U32, inner.clone()],
             ret: U32,
             no_heap: true,
+            ui_thread: false,
         }))
     );
     assert_eq!(
@@ -125,6 +127,7 @@ fn @apply(%f: fnptr<(u32, fnptr<(u32) -> u32>) -> u32, cap(no_heap)>, %g: fnptr<
             params: vec![],
             ret: Ty::Unit,
             no_heap: false,
+            ui_thread: false,
         }))
     );
     assert_eq!(f.ret, inner);
@@ -338,7 +341,7 @@ fn no_heap_pointer_types_never_cross_a_boundary() {
         "onuri.ir 0\nexport(\"cb\")\nfn @cb(%f: fnptr<({nh}) -> unit>) -> unit {{\n^entry:\n    ret\n}}\n"
     );
     assert!(
-        errors(&export).contains("an export has a `cap(no_heap)` function pointer"),
+        errors(&export).contains("an export or address-taken function has a `cap(no_heap)`"),
         "{}",
         errors(&export)
     );
@@ -482,4 +485,408 @@ fn @main() -> unit {
 ";
     let e = run(src).unwrap_err();
     assert!(e.contains("points at no function"), "{e}");
+}
+
+// ---------------------------------------------------------------- fix attempt 1 of #128
+
+/// The functions the review's programs share: `@nh` is `no_heap`, `@plain` allocates, `@two`
+/// takes two arguments, `@blocks` calls a blocking extern.
+const DEFS: &str = "onuri.ir 0
+extern fn @output(u32) -> unit
+extern fn @net_wait() -> unit
+cap(no_heap)
+fn @nh(%x: u32) -> u32 {
+^entry:
+    ret %x
+}
+fn @plain(%x: u32) -> u32 {
+^entry:
+    %p = heap.alloc u32
+    heap.free %p
+    ret %x
+}
+fn @two(%x: u32, %y: u32) -> u32 {
+^entry:
+    ret %x
+}
+fn @blocks() -> unit {
+^entry:
+    call_extern @net_wait()
+    ret
+}
+";
+
+fn with_defs(rest: &str) -> String {
+    format!("{DEFS}{rest}")
+}
+
+/// B1: a plain pointer laundered into a `no_heap` type through `ret`.
+#[test]
+fn b1_ret_keeps_the_pointer_type() {
+    let src = with_defs(
+        "fn @launder(%p: fnptr<(u32) -> u32>) -> fnptr<(u32) -> u32, cap(no_heap)> {
+^entry:
+    ret %p
+}
+cap(no_heap)
+fn @use(%p: fnptr<(u32) -> u32, cap(no_heap)>) -> u32 {
+^entry:
+    %one = const u32 1
+    %r = call_indirect %p(%one)
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = func.addr @plain
+    %q = call @launder(%p)
+    %r = call @use(%q)
+    ret
+}
+",
+    );
+    let e = errors(&src);
+    assert!(
+        e.contains("ret %p: fnptr<(u32) -> u32> where fnptr<(u32) -> u32, cap(no_heap)>"),
+        "{e}"
+    );
+    // Dropping the promise through `ret` is the allowed direction.
+    let ok = with_defs(
+        "fn @drop(%p: fnptr<(u32) -> u32, cap(no_heap)>) -> fnptr<(u32) -> u32> {
+^entry:
+    ret %p
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = func.addr @nh
+    %q = call @drop(%p)
+    ret
+}
+",
+    );
+    assert_eq!(errors(&ok), "");
+}
+
+/// B2: the same laundering through a block argument (`br`, `cond_br`, `switch`).
+#[test]
+fn b2_block_arguments_keep_the_pointer_type() {
+    let src = with_defs(
+        "cap(no_heap)
+fn @use(%p: fnptr<(u32) -> u32>) -> u32 {
+^entry:
+    br ^b(%p)
+^b(%q: fnptr<(u32) -> u32, cap(no_heap)>):
+    %one = const u32 1
+    %r = call_indirect %q(%one)
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    ret
+}
+",
+    );
+    let e = errors(&src);
+    assert!(e.contains("block argument %p to ^b(%q)"), "{e}");
+    for term in [
+        "%c = const bool true\n    cond_br %c, ^b(%p), ^b(%p)",
+        "%k = const u32 0\n    switch %k, ^b(%p), 1: ^b(%p)",
+    ] {
+        let e = errors(&src.replace("br ^b(%p)", term));
+        assert!(e.contains("block argument %p to ^b(%q)"), "{term}: {e}");
+    }
+}
+
+/// B3: a pointer stored as another signature and loaded back, so `call_indirect` would call
+/// `@two` through a one-argument type that `indirect_targets` never matches with it (the E3
+/// bound misses it, a recursion through it goes unseen).
+#[test]
+fn b3_store_keeps_the_pointer_type() {
+    let src = with_defs(
+        "entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc fnptr<(u32) -> u32>
+    %p = func.addr @two
+    store %s, %p
+    %q = load %s
+    %one = const u32 1
+    %r = call_indirect %q(%one)
+    ret
+}
+",
+    );
+    let e = errors(&src);
+    assert!(
+        e.contains("store to %s: fnptr<(u32, u32) -> u32> where fnptr<(u32) -> u32>"),
+        "{e}"
+    );
+    // Through an array element and an integer slot as well.
+    let field = with_defs(
+        "entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc [fnptr<(u32) -> u32>; 2]
+    %i = const u32 1
+    %f = elem.addr %s, %i
+    %p = func.addr @two
+    store %f, %p
+    ret
+}
+",
+    );
+    assert!(errors(&field).contains("store to %f"), "{}", errors(&field));
+    let int = with_defs(
+        "entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc u64
+    %p = func.addr @two
+    store %s, %p
+    ret
+}
+",
+    );
+    assert!(errors(&int).contains("store to %s"), "{}", errors(&int));
+    // `copy.bytes` between memory of different pointer types.
+    let copy = with_defs(
+        "entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc fnptr<(u32) -> u32>
+    %b = stack.alloc fnptr<(u32, u32) -> u32>
+    %n = const u32 1
+    copy.bytes %a, %b, %n
+    ret
+}
+",
+    );
+    assert!(
+        errors(&copy).contains("copy.bytes %b to %a"),
+        "{}",
+        errors(&copy)
+    );
+}
+
+/// B4: a pointer whose arity changes on the way (the interpreter and a64 would disagree).
+#[test]
+fn b4_arity_never_changes() {
+    let src = with_defs(
+        "entry
+fn @main() -> unit {
+^entry:
+    %p = func.addr @nh
+    br ^b(%p)
+^b(%q: fnptr<(u32, u32) -> u32>):
+    %one = const u32 1
+    %r = call_indirect %q(%one, %one)
+    ret
+}
+",
+    );
+    let e = errors(&src);
+    assert!(e.contains("block argument %p to ^b(%q)"), "{e}");
+}
+
+/// The `nonblocking` hole: a pointer to a blocking function stored in a slot of another type
+/// and called from async code, which the reachability rule would not follow.
+#[test]
+fn nonblocking_hole_through_memory_is_closed() {
+    let src = with_defs(
+        "cap(nonblocking)
+fn @poll(%s: ptr<fnptr<(u32) -> unit>, private>) -> unit {
+^entry:
+    %q = load %s
+    %z = const u32 0
+    call_indirect %q(%z)
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc fnptr<(u32) -> unit>
+    %p = func.addr @blocks
+    store %s, %p
+    call @poll(%s)
+    ret
+}
+",
+    );
+    let e = errors(&src);
+    assert!(e.contains("store to %s"), "{e}");
+    // With the pointer's own type, the reachability rule follows it.
+    let typed = src
+        .replace(
+            "ptr<fnptr<(u32) -> unit>, private>",
+            "ptr<fnptr<() -> unit>, private>",
+        )
+        .replace(
+            "stack.alloc fnptr<(u32) -> unit>",
+            "stack.alloc fnptr<() -> unit>",
+        )
+        .replace(
+            "    %z = const u32 0\n    call_indirect %q(%z)",
+            "    call_indirect %q()",
+        );
+    let e = errors(&typed);
+    assert!(e.contains("blocking extern `@net_wait`"), "{e}");
+}
+
+#[test]
+fn globals_hold_no_function_pointer() {
+    for t in [
+        "fnptr<() -> unit>",
+        "[fnptr<() -> unit>; 2]",
+        "[[fnptr<(u32) -> u32, cap(no_heap)>; 2]; 2]",
+    ] {
+        let src = format!(
+            "onuri.ir 0\nglobal @g: {t} = 0\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}\n"
+        );
+        let e = errors(&src);
+        assert!(e.contains("may not hold a function pointer"), "{t}: {e}");
+    }
+}
+
+/// An address-taken function is a foreign entry: its signature may not hold a `no_heap`
+/// pointer type either.
+#[test]
+fn address_taken_signatures_hold_no_no_heap_pointer() {
+    let src = "onuri.ir 0
+fn @cb(%f: fnptr<(u32) -> u32, cap(no_heap)>) -> unit {
+^entry:
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = func.addr @cb
+    ret
+}
+";
+    assert!(
+        errors(src).contains("an export or address-taken function has a `cap(no_heap)`"),
+        "{}",
+        errors(src)
+    );
+}
+
+/// A7 through pointers: a `ui_thread` function's address has a `cap(ui_thread)` type and never
+/// converts to a plain one, so it cannot be handed to code that runs it on another thread
+/// (the review's `spawn(cb)` program).
+#[test]
+fn ui_thread_functions_have_only_ui_thread_pointers() {
+    let spawn = "onuri.ir 0
+global @counter: u32 = 0
+extern fn @spawn(fnptr<() -> unit>) -> unit
+cap(ui_thread)
+fn @cb() -> unit {
+^entry:
+    %g = global.addr @counter
+    %v = load %g
+    %one = const u32 1
+    %w = add.wrap %v, %one
+    store %g, %w
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = func.addr @cb
+    call_extern @spawn(%p)
+    ret
+}
+";
+    let e = errors(spawn);
+    assert!(
+        e.contains(
+            "argument 0 (%p) is fnptr<() -> unit, cap(ui_thread)>, the parameter is fnptr<() -> unit>"
+        ),
+        "{e}"
+    );
+    let m = parse(spawn).unwrap();
+    assert!(m.func("@cb").unwrap().sig().ui_thread);
+    // A plain function may stand behind a ui_thread pointer (the demand is only added).
+    let widen = "onuri.ir 0
+fn @any() -> unit {
+^entry:
+    ret
+}
+cap(ui_thread)
+fn @run(%p: fnptr<() -> unit, cap(ui_thread)>) -> unit {
+^entry:
+    call_indirect %p()
+    ret
+}
+cap(ui_thread)
+fn @main_ui() -> unit {
+^entry:
+    %p = func.addr @any
+    call @run(%p)
+    ret
+}
+";
+    assert_eq!(errors(widen), "");
+    // Only ui_thread code calls a ui_thread pointer.
+    let e = errors(&widen.replace("cap(ui_thread)\nfn @run", "fn @run"));
+    assert!(
+        e.contains("a `cap(ui_thread)` pointer, from code that is not `cap(ui_thread)`"),
+        "{e}"
+    );
+    // Both capabilities parse, in this order only.
+    let both = "onuri.ir 0\nfn @f(%p: fnptr<() -> unit, cap(no_heap), cap(ui_thread)>) -> unit {\n^entry:\n    ret\n}\n";
+    let m = parse(both).unwrap();
+    assert!(matches!(&m.fns[0].params[0].1, Ty::FnPtr(s) if s.no_heap && s.ui_thread));
+    assert!(
+        parse(&both.replace(
+            "cap(no_heap), cap(ui_thread)",
+            "cap(ui_thread), cap(no_heap)"
+        ))
+        .is_err()
+    );
+}
+
+/// An address-taken function that is not `ui_thread` may run on any thread (foreign code
+/// calls the pointer), so it is a root of the thread rule; a `ui_thread` one is not.
+#[test]
+fn address_taken_functions_are_any_thread_roots() {
+    let src = |ui: bool| {
+        format!(
+            "onuri.ir 0
+global @counter: u32 = 0
+{}fn @cb() -> unit {{
+^entry:
+    %g = global.addr @counter
+    %v = load %g
+    %one = const u32 1
+    %w = add.wrap %v, %one
+    store %g, %w
+    ret
+}}
+entry
+fn @main() -> unit {{
+^entry:
+    %p = func.addr @cb
+    %g = global.addr @counter
+    %v = load %g
+    ret
+}}
+",
+            if ui { "cap(ui_thread)\n" } else { "" },
+        )
+    };
+    let m = parse(&src(false)).unwrap();
+    check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    assert!(
+        e.iter()
+            .any(|d| d.extra.contains(&("rule", "thread_shared_global".into()))),
+        "{e:?}"
+    );
+    // One thread (Wasm, the interpreter): no rule.
+    assert!(onuri_interp::check::threads(&m, true).is_ok());
+    let m = parse(&src(true)).unwrap();
+    check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    onuri_interp::check::threads(&m, false).unwrap_or_else(|e| panic!("{e:?}"));
 }
