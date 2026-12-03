@@ -1,0 +1,8 @@
+// As d01 without the value scope: the index of `v.as_slice()` clears `v` (accepted on main, which read a stale slot).
+extern fn output(v: u32);
+fn pushr(v: &mut FixedVec<u32, 4>) -> u32 { v.clear(); return 0u32; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32); let _ = v.push(2u32);
+    output(v.as_slice()[pushr(&mut v)]);
+}

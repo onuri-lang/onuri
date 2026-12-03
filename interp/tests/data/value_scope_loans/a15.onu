@@ -1,0 +1,8 @@
+// A `match` arm's scalar binding used as a range bound: the arm still views `a`, which the body clears.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32); let _ = a.push(2u32);
+    let o: Option<u32> = Some(1u32);
+    for e in match o { Some(k) => &a.as_slice()[0u32..k], None => a.as_slice() } { a.clear(); output(e); }
+}

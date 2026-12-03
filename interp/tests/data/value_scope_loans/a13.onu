@@ -1,0 +1,9 @@
+// A block's own `let` that shadows an outer scalar of the same name holds a view of a global, indexed by a call that clears it (as expr_drops/j09).
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bumpr() -> u32 { G.clear(); let _ = G.push(9u32); return 3u32; }
+#[entry] fn main() {
+    let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32);
+    let t = 5u32;
+    output({ let t = G.as_slice(); t }[bumpr()] + t);
+}

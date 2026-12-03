@@ -1,0 +1,6 @@
+// Value scopes nested inside calls inside value scopes, iterated; a call in the body changes the global.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bump() { G.clear(); let _ = G.push(9u32); }
+fn idv(s: &[u32]) -> &[u32] { return s; }
+#[entry] fn main() { let _ = G.push(1u32); let _ = G.push(2u32); for e in idv(if G.len() > 9u32 { G.as_slice() } else { idv({ G.as_slice() }) }) { bump(); output(e); } }

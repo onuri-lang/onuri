@@ -785,7 +785,7 @@ reject type line=13 msg=`match` takes an enum: a name, a field, an element `v[i]
 reject type rule=global_borrow_call line=13
 
 == global_loans/adv5_j09.onu
-reject type line=13 msg=expected a place (a name or `a[i]`)
+reject type rule=global_borrow_call line=13
 
 == global_loans/adv5_j10.onu
 reject type rule=global_borrow_call line=13

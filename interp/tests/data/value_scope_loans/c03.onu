@@ -1,0 +1,11 @@
+// A holder literal storing a block value through a view-returning call; the local is cleared, then the holder read.
+extern fn output(v: u32);
+resource struct H { d: &[u32], at: u32 }
+fn idv(s: &[u32]) -> &[u32] { return s; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32); let _ = v.push(2u32);
+    let h = H { d: idv({ v.as_slice() }), at: 0u32 };
+    v.clear();
+    output(h.d[1]);
+}

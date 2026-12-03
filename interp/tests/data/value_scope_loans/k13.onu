@@ -1,0 +1,8 @@
+// Accepted: as a15, but the body changes only the scrutinee (the scalar binding lends nothing).
+extern fn output(v: u32);
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32); let _ = a.push(2u32);
+    var o: Option<u32> = Some(1u32);
+    for e in match o { Some(k) => &a.as_slice()[0u32..k], None => a.as_slice() } { o = None; output(e); }
+}

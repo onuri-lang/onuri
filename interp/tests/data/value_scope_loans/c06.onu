@@ -1,0 +1,9 @@
+// Returning a view of a local through a value scope and a view-returning call.
+extern fn output(v: u32);
+fn idv(s: &[u32]) -> &[u32] { return s; }
+fn bad(x: &[u32]) -> &[u32] {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32);
+    return idv(if x.len() > 0u32 { v.as_slice() } else { v.as_slice() });
+}
+#[entry] fn main() { let a = [1u32; 2]; output(bad(&a)[0]); }
