@@ -493,11 +493,38 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
     }
 
-    // A7 through pointers (RFC-0011 section 4.2): only `ui_thread` code calls a `ui_thread`
-    // pointer, as only it may call a `ui_thread` function.
+    // A7 (domains/android/VALUES.md; spec/ir-v0.md section 5): a `ui_thread` function or extern
+    // may be called only from `ui_thread` code. Code that is not `ui_thread` may run on a
+    // background thread (a `pthread_create` start routine, an any-thread export), so a call
+    // from it to a UI-only API is a compile error, not a run-time hope (criterion 1b, L2).
+    // Through pointers, the same rule follows. The `#[entry]` function is the main context
+    // (RFC-0012 §4.7.3), which is the UI thread of a program that has one (RFC-0011 §4.8: the
+    // `native_app_glue` loop's thread), so it may call UI-only code.
     for f in m.fns.iter().filter(|f| !f.attrs.ui_thread) {
+        let main = f.attrs.entry;
         let ty = value_types(m, f);
         for i in insts(f) {
+            let callee = match &i.op {
+                Op::Call(c, _) => m.func(c).filter(|g| g.attrs.ui_thread).map(|_| c),
+                Op::CallExtern(c, _) => m.ext(c).filter(|e| e.attrs.ui_thread).map(|_| c),
+                _ => None,
+            };
+            if let Some(c) = callee.filter(|_| !main) {
+                errs.push(
+                    cap_err(
+                        "ui_thread",
+                        f,
+                        i.line,
+                        format!(
+                            "calls `{}`, which is `#[cap(ui_thread)]` (UI thread only), from `{}`, which is not; code that is not `ui_thread` may run on a background thread (A7). Mark `{}` `#[cap(ui_thread)]` if only the UI thread runs it, or post the work to the UI thread",
+                            c.trim_start_matches('@'),
+                            f.name.trim_start_matches('@'),
+                            f.name.trim_start_matches('@')
+                        ),
+                    )
+                    .with("via", format!("{} -> {c}", f.name)),
+                );
+            }
             if let Op::CallIndirect(p, _) = &i.op
                 && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
                 && s.ui_thread

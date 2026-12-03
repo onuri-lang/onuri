@@ -130,7 +130,7 @@ Floats: `fadd fsub fmul fdiv` round to the operand width (IEEE 754 round-to-near
 |---|---|---|
 | `cap(no_heap)` | fn, module | No `heap.*`; no calls to functions without `no_heap`; recursion only with `bound(N)` (E1–E3) |
 | `cap(gpu)` | fn | `no_heap` + no recursion, no `call_indirect`, no `trap` unwinding, only `global`/`shared`/`private` pointers (G1) |
-| `cap(ui_thread)` | fn | May be called only from functions with `ui_thread` (A7; not enforced yet). On an `export`, the platform calls it only on the UI thread, so it is main context, not any-thread (RFC-0012 §4.7.3, section 6) |
+| `cap(ui_thread)` | fn, extern | May be called only from functions with `ui_thread` (A7): a `call` or `call_extern` of a `ui_thread` function or extern from a function without it is a `capability` error (`cap` = `ui_thread`), as is a `call_indirect` through a `cap(ui_thread)` pointer. An extern with it is a UI-thread-only C function (criterion 1b, L2). On an `export`, the platform calls it only on the UI thread, so it is main context, not any-thread (RFC-0012 §4.7.3, section 6) |
 | `cap(nonblocking)` | fn | No blocking extern (`net_recv`, `net_wait`, `wfi`, `ui_next_event`) reachable through calls (RFC-0003 decision 13). The frontend puts it on the functions it generates for an `async fn` |
 | `bound(N)` | fn | At most N active frames of this function at once, for stack bounds |
 | `entry` | fn | Program entry point |

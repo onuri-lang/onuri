@@ -55,6 +55,16 @@ pub enum Ext {
     /// see), then return `unit` to the caller. Test hosts use it for the entry guard
     /// (RFC-0012 §4.7.3).
     Reenter(String),
+    /// Call the function whose code address (`func.addr`, [`code_addr`]) is `addr` with
+    /// `args` during the extern call, as a platform function that runs program code before it
+    /// returns would (`pthread_join` of a thread that has not run yet: the thread runs to
+    /// completion first, `host.native_activity`), give its result to [`Host::reentered`], then
+    /// return `ret` to the caller.
+    Call {
+        addr: u64,
+        args: Vec<Val>,
+        ret: Val,
+    },
 }
 
 /// The region of the interpreter's code addresses ([`code_addr`]). No memory object lives
@@ -95,6 +105,10 @@ pub trait Host {
     /// (RFC-0012 §4.9 root 5). None of today's hosts needs one.
     fn ir_roots(&self) -> &[&str] {
         &[]
+    }
+    /// The function an [`Ext::Call`] asked for returned `ret`.
+    fn reentered(&mut self, _ret: &Val) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -906,6 +920,50 @@ impl<'m, H: Host> Machine<'m, H> {
             Err(Fault::Err(d)) => {
                 // A trap unwinds every frame: a `critical` section it left open is closed, as
                 // the next export call starts from a fresh stack.
+                self.critical = 0;
+                Err(d)
+            }
+        }
+    }
+
+    /// The function at code address `addr` that foreign code may call: an export, or a
+    /// function whose address the program takes (`func.addr`), as a C caller that was handed
+    /// a code address (a thread's start routine) reaches it. Only exact [`code_addr`] values.
+    pub fn fn_at(&self, addr: u64) -> Option<&'m Func> {
+        let module = self.module;
+        let k = (0..module.fns.len()).find(|&k| code_addr(k) == addr)?;
+        let f = &module.fns[k];
+        (f.attrs.export.is_some() || module.address_taken().iter().any(|g| g.name == f.name))
+            .then_some(f)
+    }
+
+    /// Calls the function at code address `addr` ([`Machine::fn_at`]) as foreign code would,
+    /// with arguments of its parameter types; otherwise as [`Machine::call_export`].
+    pub fn call_at(&mut self, addr: u64, args: Vec<Val>) -> Result<Outcome, Diag> {
+        let f = self.fn_at(addr).ok_or_else(|| {
+            Diag::new(
+                "runtime",
+                0,
+                format!("{addr:#x} is not the address of a function foreign code may call"),
+            )
+        })?;
+        if args.len() != f.params.len() {
+            return Err(Diag::new(
+                "runtime",
+                f.line,
+                format!(
+                    "`{}` takes {} argument(s), got {}",
+                    f.name,
+                    f.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        (self.steps, self.moved, self.raw) = (0, 0, 0);
+        match self.call(&f.name, args, f.line) {
+            Ok(v) => Ok(Outcome::Returned(v)),
+            Err(Fault::Halt) => Ok(Outcome::Halted),
+            Err(Fault::Err(d)) => {
                 self.critical = 0;
                 Err(d)
             }
@@ -1974,6 +2032,19 @@ impl<'m, H: Host> Machine<'m, H> {
                     Ext::Reenter(f) => {
                         self.call(&f, Vec::new(), line)?;
                         Val::Unit
+                    }
+                    Ext::Call { addr, args, ret } => {
+                        let f = self.fn_at(addr).ok_or_else(|| {
+                            rt(
+                                line,
+                                format!(
+                                    "{addr:#x} is not the address of a function whose address the program took"
+                                ),
+                            )
+                        })?;
+                        let v = self.call(&f.name, args, line)?;
+                        self.host.reentered(&v).map_err(|m| rt(line, m))?;
+                        ret
                     }
                 }
             }
