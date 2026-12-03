@@ -748,7 +748,7 @@ reject type rule=foreign_call_under_global_borrow line=7
 
 == global_loans/adv4_l05.onu
 accept
-[]: interp [] error (runtime: no `entry` function) | x64 n/a | a64 n/a | thumb n/a | wasm same
+host: interp [] trap index 0 out of bounds 0 calls=["host_poll", "host_poll"] live=0 held=0 | a64-so n/a
 
 == global_loans/adv4_l06.onu
 reject type rule=foreign_call_under_global_borrow line=7
@@ -761,7 +761,7 @@ reject type line=6 msg=`G` is borrowed by this `for` loop for the whole loop, so
 
 == global_loans/adv4_l09.onu
 accept
-[]: interp [] error (runtime: no `entry` function) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+host: interp [] trap index 0 out of bounds 0 calls=["host_two"] live=0 held=0 | a64-so n/a
 
 == global_loans/adv5_j01.onu
 reject type rule=global_borrow_call line=13
@@ -871,7 +871,7 @@ reject type rule=foreign_call_under_global_borrow line=5
 
 == global_loans/adv6_n03.onu
 accept
-[]: interp [] error (runtime: no `entry` function) | x64 n/a | a64 n/a | thumb n/a | wasm same
+host: interp [] trap index 0 out of bounds 0 calls=["host_poll"] live=0 held=0 | a64-so n/a
 
 == global_loans/adv6_n04.onu
 reject type rule=foreign_call_under_global_borrow line=5
@@ -2130,7 +2130,7 @@ reject type rule=move_out_of_global line=5
 == ir/adv_backedge_bad.oir
 verify-reject verify line=12 msg=`^d` branches to the entry block `^entry`, which runs once per call
 
-== ir/adv_backedge_ok.oir
+== ir/adv_backedge_to_entry.oir
 verify-reject verify line=12 msg=`^d` branches to the entry block `^entry`, which runs once per call
 
 == ir/adv_big.oir
@@ -3380,11 +3380,11 @@ accept
 
 == scope_drops/h12_c06.onu
 accept
-[]: interp [] error (runtime: no `entry` function) | x64 n/a | a64 n/a | thumb n/a | wasm same
+host: interp [] ok ret=0 live=0 held=0 | a64-so n/a
 
 == scope_drops/h12_c07.onu
 accept
-[]: interp [] error (runtime: no `entry` function) | x64 n/a | a64 n/a | thumb n/a | wasm same
+host: interp [] trap index 1 out of bounds 0 calls=["host_poll"] live=0 held=0 | a64-so n/a
 
 == scope_drops/h12_n06.onu
 reject type line=7 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead

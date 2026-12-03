@@ -14,9 +14,12 @@
 //! `output``, or an `ext_call` extern), run on the interpreter with a host that re-enters the
 //! program the way foreign code would; the native backends cannot model that host, so only the
 //! interpreter run (and, for a library, whether `cg-a64` builds the `.so`) is recorded.
+//! `// export: sym 0` calls that export with those arguments; the program's `host_*` externs
+//! return zero and are logged (`calls=[…]`).
 //!
-//! Wasm (`cg-wasm`, the Web L1 subset) runs on Node.js when it is installed; without it the
-//! column is `?` and not compared.
+//! Wasm (`cg-wasm`, the Web L1 subset) runs on Node.js when it is installed. Without Node.js
+//! (and for x64 off Linux x86-64) a column says only `lowered` or `n/a`: the runner compares
+//! that much and skips the run result.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,7 +28,7 @@ use onuri_interp::Diag;
 use onuri_interp::front::{Candidate, compile_library, compile_with};
 use onuri_interp::host::TaskHost;
 use onuri_interp::interp::{Ext, Host, Machine, Memory, Outcome, Val};
-use onuri_interp::ir::Module;
+use onuri_interp::ir::{Module, Ty};
 
 /// One corpus entry: a `.onu` source file, a `.oir` IR file or a package directory (a
 /// directory with a `main.onu`), named by its path relative to the corpus root.
@@ -146,12 +149,16 @@ pub fn observe(path: &Path) -> String {
     for (k, c) in cases.iter().enumerate() {
         let want = interp(&m, c);
         let mut line = format!("{c:?}: interp {}", want.show());
-        line += &format!(" | x64 {}", vs(&want, x64.as_ref().map(|e| run_x64(e, c))));
+        let x = match &x64 {
+            Some(_) if !NATIVE_X64 => "lowered".to_string(),
+            x => vs(&want, x.as_ref().map(|e| run_x64(e, c))),
+        };
+        line += &format!(" | x64 {x}");
         line += &format!(" | a64 {}", vs(&want, a64.as_ref().map(|e| run_a64(e, c))));
         line += &format!(" | thumb {}", vs(&want, run_thumb(&m, c)));
         let w = match &wasm {
             Wasm::Unsupported => "n/a".to_string(),
-            Wasm::NoNode => "?".to_string(),
+            Wasm::NoNode => "lowered".to_string(),
             Wasm::Ran(runs) => vs(&want, runs.get(k).cloned()),
         };
         line += &format!(" | wasm {w}");
@@ -303,14 +310,15 @@ fn run_x64(elf: &[u8], input: &[u32]) -> Run {
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn run_x64(_elf: &[u8], _input: &[u32]) -> Run {
-    // Elsewhere the executable cannot run: report agreement only for what was checked.
-    Run {
-        out: Vec::new(),
-        end: End::Other("not run on this host".into()),
-        heap: None,
-        why: None,
-    }
+    unreachable!("the x64 column is `lowered` on this host")
 }
+
+/// Whether this host runs the x86-64 executables. Elsewhere the `x64` column says only
+/// whether the program lowers (`lowered` or `n/a`).
+pub const NATIVE_X64: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+/// How long one Node.js run (all cases of one program) may take.
+const NODE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn run_a64(elf: &[u8], input: &[u32]) -> Run {
     use a64_sim::{Config, Machine, Signal, Stop};
@@ -489,7 +497,7 @@ fn run_wasm(m: &Module, cases: &[Vec<u32>]) -> Wasm {
             .join(",")
     );
     // Forked under the lock, so it cannot inherit an x64 executable still open for writing.
-    let child = {
+    let mut child = {
         let _g = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::process::Command::new(node)
             .arg(dir.join("run.mjs"))
@@ -500,9 +508,26 @@ fn run_wasm(m: &Module, cases: &[Vec<u32>]) -> Wasm {
             .spawn()
             .unwrap()
     };
-    let out = child.wait_with_output().unwrap();
+    // Read stdout on a thread (a full pipe would block the child) and kill a run that hangs.
+    let mut pipe = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut pipe, &mut s).map(|_| s)
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s.to_string();
+        }
+        if start.elapsed() > NODE_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break format!("a time-out after {} s", NODE_TIMEOUT.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let stdout = reader.join().unwrap().unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let mut runs: Vec<Run> = stdout
         .lines()
         .map(|l| {
@@ -524,7 +549,7 @@ fn run_wasm(m: &Module, cases: &[Vec<u32>]) -> Wasm {
     while runs.len() < cases.len() {
         runs.push(Run {
             out: Vec::new(),
-            end: End::Other(format!("node exited with {}", out.status)),
+            end: End::Other(format!("node ended with {status}")),
             heap: None,
             why: None,
         });
@@ -543,6 +568,36 @@ struct Reentry {
     at: Option<usize>,
     ext_calls: usize,
     out_reenter: bool,
+    /// The program's `host_*` externs (a C library's host callbacks) and their result types:
+    /// each call is logged and returns zero.
+    host_fns: std::collections::HashMap<String, Ty>,
+    calls: Vec<String>,
+}
+
+/// The zero value of a scalar type.
+fn zero(t: &Ty) -> Val {
+    match t {
+        Ty::Int { signed, bits } => Val::Int {
+            v: 0,
+            signed: *signed,
+            bits: *bits,
+        },
+        Ty::Bool => Val::Bool(false),
+        _ => Val::Unit,
+    }
+}
+
+/// `n` as an argument of type `t`.
+fn arg(t: &Ty, n: u64) -> Val {
+    match t {
+        Ty::Int { signed, bits } => Val::Int {
+            v: n,
+            signed: *signed,
+            bits: *bits,
+        },
+        Ty::Bool => Val::Bool(n != 0),
+        t => panic!("`// export:` argument of type {t:?}"),
+    }
 }
 
 impl Host for Reentry {
@@ -566,6 +621,10 @@ impl Host for Reentry {
                     _ => Ext::Ret(Val::Unit),
                 })
             }
+            _ if self.host_fns.contains_key(name) => {
+                self.calls.push(name.to_string());
+                Ok(Ext::Ret(zero(&self.host_fns[name])))
+            }
             _ => Err(format!("unknown extern `{name}`")),
         }
     }
@@ -585,13 +644,35 @@ fn host_run(m: &Module, src: &str, lib: bool) -> String {
         }
     }
     host.out_reenter = src.contains("// host re-enters on `output`");
-    let export = src
-        .lines()
-        .find_map(|l| l.strip_prefix("// export: ").map(|s| s.trim().to_string()));
+    host.host_fns = m
+        .externs
+        .iter()
+        .filter_map(|e| {
+            let n = e.name.trim_start_matches('@');
+            n.starts_with("host_")
+                .then(|| (n.to_string(), e.ret.clone()))
+        })
+        .collect();
+    // `// export: sym 1 2` calls the export `sym` with those arguments, typed as its parameters.
+    let export = src.lines().find_map(|l| {
+        let mut it = l.strip_prefix("// export: ")?.split_whitespace();
+        let sym = it.next()?.to_string();
+        let f = m
+            .fns
+            .iter()
+            .find(|f| f.attrs.export.as_deref() == Some(sym.as_str()))
+            .unwrap_or_else(|| panic!("no export `{sym}`"));
+        let args: Vec<Val> = it
+            .zip(&f.params)
+            .map(|(n, (_, t))| arg(t, n.parse().unwrap()))
+            .collect();
+        assert_eq!(args.len(), f.params.len(), "`// export: {sym}` arguments");
+        Some((sym, args))
+    });
     let mut line = onuri_interp::interp::with_stack(|| {
         let mut vm = Machine::new(m, host).unwrap();
         let r = match &export {
-            Some(e) => vm.call_export(e, vec![]),
+            Some((e, args)) => vm.call_export(e, args.clone()),
             None => vm.run_entry(),
         };
         let r = match r {
@@ -602,7 +683,15 @@ fn host_run(m: &Module, src: &str, lib: bool) -> String {
             Err(d) => format!("error {}", d.kind),
         };
         let (live, held) = (vm.heap_live_slots(), vm.heap_held_by_globals());
-        format!("host: interp {:?} {r} live={live} held={held}", vm.host.out)
+        let calls = if vm.host.calls.is_empty() {
+            String::new()
+        } else {
+            format!(" calls={:?}", vm.host.calls)
+        };
+        format!(
+            "host: interp {:?} {r}{calls} live={live} held={held}",
+            vm.host.out
+        )
     });
     if lib {
         let so = cg_a64::lower::lower_so(

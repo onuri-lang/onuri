@@ -1,5 +1,5 @@
 onuri.ir 0
-; Adversarial corpus (IR verifier): reviewers' scratch adv/backedge_ok.oir
+; Adversarial corpus (IR verifier): reviewers' scratch adv/backedge_ok.oir. Accepted when written; a loop back to the entry block has been a verify error since #129, so it is renamed (was adv_backedge_ok.oir).
 extern fn @output(u32) -> unit
 fn @f(%p: u32) -> u32 {
 ^entry(%p: u32):

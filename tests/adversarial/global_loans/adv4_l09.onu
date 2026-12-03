@@ -1,4 +1,6 @@
 // Adversarial corpus (#100): reviewers' scratch adv4/l09.onu
+// lib
+// export: lib_read 0
 global var G: FixedVec<u32, 4> = FixedVec::new();
 extern fn host_poll(t: u64) -> i32;
 extern fn host_idx() -> u32;

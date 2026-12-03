@@ -1,4 +1,6 @@
 // Adversarial corpus (#100): reviewers' scratch adv6/n03.onu
+// lib
+// export: lib_read 0
 global var G: FixedVec<u32, 4> = FixedVec::new();
 extern fn host_poll(t: u64) -> i32;
 #[export("lib_len")] pub fn on_len(a: u64) -> u32 { var n = 0u32; critical { n = G.len(); } return n; }
