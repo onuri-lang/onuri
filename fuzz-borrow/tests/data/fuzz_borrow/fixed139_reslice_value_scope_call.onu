@@ -1,0 +1,11 @@
+// Found by oir-fuzz-borrow on main before #139 (#145): a re-slice of a block value viewing `G` was lent to `f0`, which
+// changes `G`.
+// Accepted and faulting then; must be rejected now.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn shrink() { G.clear(); let _ = G.push(9u32); }
+fn f0(s: &[u32]) -> u32 { shrink(); return s[2]; }
+#[entry] fn main() {
+    let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32);
+    output(f0(&{ G.as_slice() }[0u32..3]));
+}
