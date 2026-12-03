@@ -1,0 +1,9 @@
+// Inside an async fn: a `for` over a block value of a global; a call in the body changes it.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bump() { G.clear(); let _ = G.push(9u32); }
+#[tasks(2)]
+async fn t(k: u32) {
+    critical { for e in { G.as_slice() } { bump(); output(e + k); } }
+}
+#[entry] fn main() { }

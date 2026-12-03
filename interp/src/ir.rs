@@ -24,6 +24,24 @@ pub enum Ty {
         pointee: Box<Ty>,
         space: Space,
     },
+    /// `fnptr<(P, …) -> R>`, optionally with `, cap(no_heap)` and `, cap(ui_thread)`: the code address of a
+    /// function with this signature (RFC-0011 section 4.2, IR `func.addr`, `call_indirect`).
+    /// It may be null only through `fnptr.null` (the `Option<fn>` layout at a boundary).
+    FnPtr(Box<FnSig>),
+}
+
+/// The signature a function pointer type carries, with its capabilities (RFC-0011 section 4.2:
+/// capabilities are part of the type). Two pointer types are the same type only when all of
+/// it is equal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnSig {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    /// `cap(no_heap)`: a promise of the callee, so `no_heap` code may call through it (E1, E2).
+    pub no_heap: bool,
+    /// `cap(ui_thread)`: a demand of the callee (A7), so only `ui_thread` code may call
+    /// through it, and a `ui_thread` function's address has only this type.
+    pub ui_thread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,7 +63,18 @@ impl Ty {
             Ty::Unit => Some(0),
             Ty::Array(t, n) => t.size()?.checked_mul(*n),
             Ty::Struct(_, fs) => fs.iter().try_fold(0u64, |a, f| a.checked_add(f.size()?)),
-            Ty::Ptr { .. } => Some(8),
+            Ty::Ptr { .. } | Ty::FnPtr(_) => Some(8),
+        }
+    }
+
+    /// Whether this type holds a function pointer type at any depth (in a field, an element,
+    /// a pointee or a pointer's signature).
+    pub fn has_fnptr(&self) -> bool {
+        match self {
+            Ty::FnPtr(_) => true,
+            Ty::Ptr { pointee, .. } | Ty::Array(pointee, _) => pointee.has_fnptr(),
+            Ty::Struct(_, fs) => fs.iter().any(Ty::has_fnptr),
+            _ => false,
         }
     }
 
@@ -242,10 +271,19 @@ pub enum Op {
     FieldAddr(String, u32),
     CopyBytes(String, String, String),
     GlobalAddr(String),
-    /// `func.addr @f`: the C-ABI code address of the exported function `@f`, as a `u64`
-    /// (spec/ir-v0.md section 4). Foreign code calls it (a NativeActivity callback table);
-    /// IR v0 has no `call_indirect` of it.
+    /// `func.addr @f`: the code address of `@f` (spec/ir-v0.md section 4). For a function that
+    /// is not exported it is a `fnptr` of `@f`'s signature and capabilities (RFC-0011 section
+    /// 4.2), called with `call_indirect`. For an exported function it is still the interim
+    /// `u64` of RFC-0014 (ADR-0014), which only foreign code calls; [`Module::func_addr_ty`].
     FuncAddr(String),
+    /// `fnptr.null T`: the null function pointer of the `fnptr` type `T`, for the `Option<fn>`
+    /// layout at a boundary (RFC-0011 section 7). Only frontend-generated code makes one.
+    FnPtrNull(Ty),
+    /// `fnptr.is_null %p`: whether `%p` is null (a `bool`).
+    FnPtrIsNull(String),
+    /// `call_indirect %p(args)`: calls the function `%p` points at, with the C ABI (RFC-0011
+    /// section 4.2). The arguments and result follow `%p`'s `fnptr` type.
+    CallIndirect(String, Vec<String>),
     StackAlloc(Ty),
     HeapAlloc(Ty),
     /// `heap.alloc_n T, %n`: `%n` consecutive `T`s (RFC-0007 growable buffers); gives `ptr<T>`.
@@ -320,7 +358,118 @@ pub struct Module {
     pub c_library: bool,
 }
 
+impl Func {
+    /// The signature a `fnptr` to this function has (RFC-0011 section 4.2).
+    pub fn sig(&self) -> FnSig {
+        FnSig {
+            params: self.params.iter().map(|(_, t)| t.clone()).collect(),
+            ret: self.ret.clone(),
+            no_heap: self.attrs.is_no_heap(),
+            ui_thread: self.attrs.ui_thread,
+        }
+    }
+}
+
 impl Module {
+    /// The type of `func.addr @f`, or `None` when `@f` is not a function of the module: the
+    /// interim `u64` of RFC-0014 for an exported function (removed when the frontend's
+    /// function pointers replace `export_addr`, RFC-0014 section 5), a `fnptr` of `@f`'s
+    /// signature for any other.
+    pub fn func_addr_ty(&self, f: &str) -> Option<Ty> {
+        let g = self.func(f)?;
+        Some(if g.attrs.export.is_some() {
+            Ty::Int {
+                signed: false,
+                bits: 64,
+            }
+        } else {
+            Ty::FnPtr(Box::new(g.sig()))
+        })
+    }
+
+    /// Every function that `call_indirect` may reach: the targets of `func.addr` of a
+    /// non-exported function, in module order (each once).
+    pub fn address_taken(&self) -> Vec<&Func> {
+        let named: std::collections::HashSet<&str> = self
+            .fns
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match &i.op {
+                Op::FuncAddr(g) => Some(g.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.fns
+            .iter()
+            .filter(|f| named.contains(f.name.as_str()) && f.attrs.export.is_none())
+            .collect()
+    }
+
+    /// The first use of RFC-0011's function-pointer IR in the module, as (item, line,
+    /// instruction): `func.addr`, `call_indirect`, `fnptr.null` or `fnptr.is_null`, else a
+    /// `fnptr` type anywhere (`"fnptr"`). A backend that does not implement them (`cg-x64` and
+    /// `cg-thumb` in stage 2, RFC-0011 section 4.2) rejects the module with
+    /// `unsupported_target` naming it, before lowering anything.
+    pub fn fnptr_use(&self) -> Option<(String, usize, &'static str)> {
+        for f in &self.fns {
+            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                let what = match &i.op {
+                    Op::FuncAddr(_) => "func.addr",
+                    Op::CallIndirect(..) => "call_indirect",
+                    Op::FnPtrNull(_) => "fnptr.null",
+                    Op::FnPtrIsNull(_) => "fnptr.is_null",
+                    _ => continue,
+                };
+                return Some((f.name.clone(), i.line, what));
+            }
+        }
+        for g in &self.globals {
+            if g.ty.has_fnptr() {
+                return Some((g.name.clone(), 0, "fnptr"));
+            }
+        }
+        for e in &self.externs {
+            if e.params.iter().chain([&e.ret]).any(Ty::has_fnptr) {
+                return Some((e.name.clone(), 0, "fnptr"));
+            }
+        }
+        for f in &self.fns {
+            let found = |line, what| Some((f.name.clone(), line, what));
+            if f.params
+                .iter()
+                .map(|p| &p.1)
+                .chain([&f.ret])
+                .any(Ty::has_fnptr)
+            {
+                return found(f.line, "fnptr");
+            }
+            for b in &f.blocks {
+                if b.params.iter().any(|p| p.1.has_fnptr()) {
+                    return found(b.term_line, "fnptr");
+                }
+                for i in &b.insts {
+                    let what = match &i.op {
+                        Op::Const(t, _)
+                        | Op::IntToPtr(_, t)
+                        | Op::StackAlloc(t)
+                        | Op::HeapAlloc(t)
+                        | Op::HeapAllocN(t, _)
+                        | Op::HeapTryAllocN(t, _, _)
+                        | Op::GpuSharedAlloc(t)
+                            if t.has_fnptr() =>
+                        {
+                            "fnptr"
+                        }
+                        _ => continue,
+                    };
+                    return found(i.line, what);
+                }
+            }
+        }
+        None
+    }
+
     pub fn func(&self, name: &str) -> Option<&Func> {
         self.fns.iter().find(|f| f.name == name)
     }

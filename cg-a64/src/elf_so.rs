@@ -83,6 +83,14 @@
 //! reserved `.got.plt` words of the psABI are kept (24 bytes), so a loader
 //! that writes them anyway corrupts nothing.
 //!
+//! **The library is never unmapped** (`DT_FLAGS_1` also has
+//! `DF_1_NODELETE`, RFC-0011 section 4.5, pass 6 B6-1). Onuri hands C code
+//! pointers into its `.text` (a NativeActivity callback table, a looper
+//! callback) and a JVM may `dlclose` a library whose `JNI_OnLoad` failed
+//! or whose class loader was collected while such a pointer, or a thread
+//! inside one of its functions, is still live. With the flag, `dlclose`
+//! never unmaps it (glibc; bionic from API level 23).
+//!
 //! # No startup work (A6)
 //!
 //! The writer never emits `DT_INIT`, `DT_INIT_ARRAY`, `DT_PREINIT_ARRAY`,
@@ -135,6 +143,8 @@ pub const DT_RELACOUNT: u64 = 0x6fff_fff9;
 pub const DT_FLAGS_1: u64 = 0x6fff_fffb;
 pub const DF_BIND_NOW: u64 = 0x8;
 pub const DF_1_NOW: u64 = 0x1;
+/// `dlclose` never unmaps the object (RFC-0011 section 4.5, pass 6 B6-1).
+pub const DF_1_NODELETE: u64 = 0x8;
 
 // AArch64 dynamic relocation types.
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
@@ -1143,7 +1153,7 @@ pub fn write_so(so: &SharedObject) -> Result<Vec<u8>, SoError> {
     }
     dynamic.extend([
         (DT_FLAGS, DF_BIND_NOW),
-        (DT_FLAGS_1, DF_1_NOW),
+        (DT_FLAGS_1, DF_1_NOW | DF_1_NODELETE),
         (DT_NULL, 0),
     ]);
     debug_assert_eq!(dynamic.len() as u64, n_dyn);
