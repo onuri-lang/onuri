@@ -1736,6 +1736,20 @@ fn compare(src: &str, sh: borrowck::Shadow) -> Shadow {
     }
 }
 
+/// RFC-0013 §14.4 item 13: whether the IR check differs on `src` from its first version's
+/// pipeline (summaries by whole-program rounds, then a fresh analysis per function), which
+/// must give the same errors. `None` when they agree or there is no IR to check.
+pub fn reference_mismatch(src: &str) -> Option<String> {
+    let sh = borrowck::shadow(src, Candidate::A, is_library(src));
+    let (ir, mk) = (sh.ir?, sh.marked?);
+    let fast: Vec<String> = ir.iter().map(Diag::to_json).collect();
+    let slow: Vec<String> = onuri_interp::front::loans::reference_check(&mk)
+        .iter()
+        .map(Diag::to_json)
+        .collect();
+    (fast != slow).then(|| format!("check {fast:?}\nreference {slow:?}"))
+}
+
 /// Every `.onu` file under `root` (recursively), sorted; package directories (with a
 /// `main.onu`) and IR files are left out: the IR check needs one source file's marked IR.
 pub fn onu_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
