@@ -1,0 +1,153 @@
+// pkg::record: the byte layouts of the task text (superblock slots, segment headers and
+// records), built into a buffer of little-endian words, and the checks that read them back
+// from the device. Every layout is a whole number of words, and its numbers fall on word
+// boundaries except the bytes and `u16`s packed into its first words.
+use pkg::crc;
+use pkg::device;
+use pkg::device::Dev;
+
+// Record types.
+pub const PUT: u32 = 1;
+pub const DEL: u32 = 2;
+pub const COMMIT: u32 = 3;
+
+pub const MAX_LEN: u32 = 32;
+// The biggest record: 12 + 32 + 4 bytes, in words.
+pub const MAX_WORDS: u32 = 12;
+pub const HEADER: u32 = 12;
+pub const SUPER: u32 = 16;
+pub const VERSION: u32 = 2;
+pub const MAX_CAP: u32 = 4096;
+
+// "KVLG" and "SG" as they sit in the first word.
+const MAGIC_SUPER: u32 = 0x474C564B;
+const MAGIC_SEG: u32 = 0x4753;
+
+// The bytes a record with an `l`-byte value takes.
+pub fn size_of(l: u32) -> u32 {
+    return 16 + (l + 3) / 4 * 4;
+}
+
+// The first word of a record: type, `L`, batch number.
+pub fn head_word(typ: u32, l: u32, batch: u32) -> u32 {
+    return typ | (l << 8) | (batch << 16);
+}
+
+pub fn typ_of(w0: u32) -> u32 {
+    return w0 & 0xFF;
+}
+
+pub fn len_of(w0: u32) -> u32 {
+    return (w0 >> 8) & 0xFF;
+}
+
+pub fn batch_of(w0: u32) -> u32 {
+    return w0 >> 16;
+}
+
+// Puts the CRC-32 of the bytes before the last word in the last word of a `size`-byte layout.
+pub fn seal(buf: &mut [u32], size: u32) {
+    let nw = size / 4 - 1;
+    let c = crc::of_words(buf, nw);
+    buf[nw] = c;
+}
+
+// Builds a record in `buf` and gives its size. The value of a PUT is `l` bytes whose byte `i`
+// is byte `i mod 4` of `w`, so each whole word of it is `w`; zero bytes pad the last one.
+pub fn build(buf: &mut [u32], typ: u32, l: u32, batch: u32, key: u32, seq: u32, w: u32) -> u32 {
+    let size = size_of(l);
+    buf[0] = head_word(typ, l, batch);
+    buf[1] = key;
+    buf[2] = seq;
+    let nv = (l + 3) / 4;
+    for j in 0..nv {
+        buf[3 + j] = w;
+    }
+    let part = l % 4;
+    if part != 0 {
+        buf[2 + nv] = w & ((1u32 << (part * 8)) - 1);
+    }
+    seal(buf, size);
+    return size;
+}
+
+// A segment header for segment `s` with segment sequence `seq`.
+pub fn build_header(buf: &mut [u32], s: u32, seq: u32) {
+    buf[0] = MAGIC_SEG | (s << 16);
+    buf[1] = seq;
+    seal(buf, HEADER);
+}
+
+// A superblock slot.
+pub fn build_super(buf: &mut [u32], n: u32, cap: u32, gen: u32) {
+    buf[0] = MAGIC_SUPER;
+    buf[1] = VERSION | (n << 8) | (cap << 16);
+    buf[2] = gen;
+    seal(buf, SUPER);
+}
+
+// The superblock slot at byte `a`, if it is valid: its generation and capacity.
+pub struct Super {
+    ok: bool,
+    gen: u32,
+    cap: u32,
+}
+
+pub fn read_super(d: &Dev, a: u32) -> Super {
+    var s = Super { ok: false, gen: 0, cap: 0 };
+    if device::word(d, a) != MAGIC_SUPER {
+        return s;
+    }
+    let w1 = device::word(d, a + 4);
+    if (w1 & 0xFF) != VERSION || ((w1 >> 8) & 0xFF) != d.nseg {
+        return s;
+    }
+    let cap = w1 >> 16;
+    if cap < 1 || cap > MAX_CAP {
+        return s;
+    }
+    if device::crc_range(d, a, 12) != device::word(d, a + 12) {
+        return s;
+    }
+    s.ok = true;
+    s.gen = device::word(d, a + 8);
+    s.cap = cap;
+    return s;
+}
+
+// Whether log segment `s` has a valid header.
+pub fn header_ok(d: &Dev, s: u32) -> bool {
+    let a = s * device::SEG;
+    if device::word(d, a) != (MAGIC_SEG | (s << 16)) {
+        return false;
+    }
+    return device::crc_range(d, a, 8) == device::word(d, a + 8);
+}
+
+pub fn header_seq(d: &Dev, s: u32) -> u32 {
+    return device::word(d, s * device::SEG + 4);
+}
+
+// The size of the valid record at offset `off` (a multiple of 4) of segment `s`, or 0 if the
+// record there is not valid: its type is 1-3, its `L` is 0-32 (0 unless a PUT), it fits before
+// the segment's end and its CRC is right.
+pub fn valid_at(d: &Dev, s: u32, off: u32) -> u32 {
+    let a = s * device::SEG + off;
+    let w0 = device::word(d, a);
+    let typ = typ_of(w0);
+    if typ < PUT || typ > COMMIT {
+        return 0;
+    }
+    let l = len_of(w0);
+    if l > MAX_LEN || (l != 0 && typ != PUT) {
+        return 0;
+    }
+    let size = size_of(l);
+    if off + size > device::SEG {
+        return 0;
+    }
+    if device::crc_range(d, a, size - 4) != device::word(d, a + size - 4) {
+        return 0;
+    }
+    return size;
+}

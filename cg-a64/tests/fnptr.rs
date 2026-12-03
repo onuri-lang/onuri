@@ -436,6 +436,7 @@ fn fnptr(no_heap: bool, ui_thread: bool) -> Ty {
         ret: Ty::Unit,
         no_heap,
         ui_thread,
+        src: Default::default(),
     }))
 }
 

@@ -1,0 +1,109 @@
+// pkg::compact: choosing a victim and compacting it.
+//
+// A candidate is a sealed segment with at least one dead record; candidates go fewest live
+// bytes first, then lowest segment sequence. The victim is the first candidate whose live bytes
+// fit in the active segment after the write pointer, or any candidate while a log segment is
+// free. Since the order puts the fewest live bytes first, only the first candidate can be it.
+use pkg::store;
+use pkg::store::Store;
+use pkg::segs;
+use pkg::device;
+use pkg::record;
+use pkg::index;
+
+// The first candidate in the order above, or NONE.
+fn first_candidate(st: &Store) -> u32 {
+    var best = segs::NONE;
+    for s in 1..st.g.n {
+        if segs::sealed(&st.g, s) && segs::dead(&st.g, s) > 0 {
+            if best == segs::NONE {
+                best = s;
+            } else if st.g.live_bytes[s] < st.g.live_bytes[best] {
+                best = s;
+            } else if st.g.live_bytes[s] == st.g.live_bytes[best] && st.g.seq[s] < st.g.seq[best] {
+                best = s;
+            }
+        }
+    }
+    return best;
+}
+
+// The victim, or NONE.
+pub fn victim(st: &Store) -> u32 {
+    let c = first_candidate(st);
+    if c == segs::NONE {
+        return segs::NONE;
+    }
+    if st.g.live_bytes[c] <= segs::room(&st.g) || st.g.nfree >= 1 {
+        return c;
+    }
+    return segs::NONE;
+}
+
+// Compacts segment `v`: copies its live records to the log (batch number 0, new CRC), erases
+// it, removes the entries of its dead DEL records, and counts one compaction.
+pub fn compact(st: &mut Store, v: u32) -> Result<(), u32> {
+    let n = st.g.nrec[v];
+    // Which records to copy, and which entries go away with the segment: decided before any copy.
+    var copy = [false; 32];
+    var gone = [false; 32];
+    for i in 0..n {
+        if store::is_entry(st, v, i) {
+            let r = segs::at(v, i);
+            if st.x.live[st.g.r_slot[r]] {
+                copy[i] = true;
+            } else if st.g.r_typ[r] == record::DEL {
+                gone[i] = true;
+            }
+        }
+    }
+    for i in 0..n {
+        if copy[i] {
+            store::copy_live(st, v, i)?;
+        }
+    }
+    device::erase(&mut st.dev, v)?;
+    // The segment's counted records are gone from the device; the keys that had them may have
+    // DEL entries elsewhere that nothing older needs now.
+    var slots = [0u32; 32];
+    var nk = 0u32;
+    for i in 0..n {
+        let slot = st.g.r_slot[segs::at(v, i)];
+        if slot != segs::NO_SLOT {
+            st.x.cnt[slot] -= 1;
+            if gone[i] {
+                store::set_live(st, slot, false);
+                index::set_kind(&mut st.x, slot, index::NO_ENTRY);
+                if st.x.cnt[slot] == 0 {
+                    index::release(&mut st.x, slot);
+                }
+            } else {
+                slots[nk] = slot;
+                nk += 1;
+            }
+        }
+    }
+    segs::release(&mut st.g, v);
+    // Only a DEL entry's liveness depends on other segments (a PUT entry is always live).
+    for j in 0..nk {
+        let slot = slots[j];
+        if st.x.kind[slot] == record::DEL {
+            store::refresh(st, slot);
+        }
+    }
+    st.compactions += 1;
+    return Ok(());
+}
+
+// Before a user write: while fewer than 2 log segments are free and there is a victim,
+// compacts it.
+pub fn make_room(st: &mut Store) -> Result<(), u32> {
+    while st.g.nfree < 2 {
+        let v = victim(st);
+        if v == segs::NONE {
+            break;
+        }
+        compact(st, v)?;
+    }
+    return Ok(());
+}

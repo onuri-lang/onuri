@@ -43,6 +43,37 @@ pub struct FnSig {
     /// `cap(ui_thread)`: a demand of the callee (A7), so only `ui_thread` code may call
     /// through it, and a `ui_thread` function's address has only this type.
     pub ui_thread: bool,
+    /// Source-only parts of the type, which the frontend uses to check it and erases before
+    /// it hands the module out ([`Module::erase_source_types`]): always the default in IR.
+    pub src: SrcFn,
+}
+
+/// What a source function-pointer type has beyond its IR signature (RFC-0011 section 4.2):
+/// `unsafe fn`, and the source spelling of its parameter and result
+/// types (`&u32` and `&mut u32` are both `ptr<u32>` in IR, but different types in source).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SrcFn {
+    /// `unsafe fn(…)`: a pointer from foreign data; calling it needs `unsafe`.
+    pub unsafe_fn: bool,
+    /// The source spelling of the parameter and result types, `(&mut u32) -> u32`.
+    pub sig: String,
+}
+
+impl Ty {
+    /// Sets every [`SrcFn`] inside this type to its default (see [`Module::erase_source_types`]).
+    pub fn erase_source(&mut self) {
+        match self {
+            Ty::FnPtr(s) => {
+                s.src = SrcFn::default();
+                s.params.iter_mut().for_each(Ty::erase_source);
+                s.ret.erase_source();
+            }
+            Ty::Array(t, _) => t.erase_source(),
+            Ty::Ptr { pointee, .. } => pointee.erase_source(),
+            Ty::Struct(_, fs) => fs.iter_mut().for_each(Ty::erase_source),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -367,11 +398,48 @@ impl Func {
             ret: self.ret.clone(),
             no_heap: self.attrs.is_no_heap(),
             ui_thread: self.attrs.ui_thread,
+            src: SrcFn::default(),
         }
     }
 }
 
 impl Module {
+    /// Erases the source-only parts of every function-pointer type in the module ([`SrcFn`]):
+    /// the frontend calls it last, so IR types are only what the IR text format can say.
+    pub fn erase_source_types(&mut self) {
+        for e in &mut self.externs {
+            e.params.iter_mut().for_each(Ty::erase_source);
+            e.ret.erase_source();
+        }
+        for g in &mut self.globals {
+            g.ty.erase_source();
+        }
+        for f in &mut self.fns {
+            f.params.iter_mut().for_each(|(_, t)| t.erase_source());
+            f.ret.erase_source();
+            for b in &mut f.blocks {
+                b.params.iter_mut().for_each(|(_, t)| t.erase_source());
+                for i in &mut b.insts {
+                    match &mut i.op {
+                        Op::Const(t, _)
+                        | Op::Zext(t, _)
+                        | Op::Sext(t, _)
+                        | Op::Trunc(t, _)
+                        | Op::IntToPtr(_, t)
+                        | Op::FnPtrNull(t)
+                        | Op::StackAlloc(t)
+                        | Op::HeapAlloc(t)
+                        | Op::HeapAllocN(t, _)
+                        | Op::HeapTryAllocN(t, ..)
+                        | Op::GpuSharedAlloc(t)
+                        | Op::FCvt(t, _) => t.erase_source(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// The type of `func.addr @f`, or `None` when `@f` is not a function of the module: the
     /// interim `u64` of RFC-0014 for an exported function (removed when the frontend's
     /// function pointers replace `export_addr`, RFC-0014 section 5), a `fnptr` of `@f`'s

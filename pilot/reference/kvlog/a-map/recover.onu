@@ -1,0 +1,224 @@
+// pkg::recover: RECOVER rebuilds the store from the device bytes alone, in the steps of the task
+// text: superblock, erase, scan, batches, entries, counters, active segment.
+use pkg::errors;
+use pkg::device;
+use pkg::record;
+use pkg::segs;
+use pkg::segs::Rec;
+use pkg::index;
+use pkg::store;
+use pkg::store::Store;
+
+// What RECOVER outputs.
+pub struct Report {
+    in_use: u32,
+    counted: u32,
+    dropped: u32,
+    erased: u32,
+}
+
+// Step 1: the valid slot with the higher generation (slot 0 on a tie). Sets the capacity and
+// the generation; false if neither slot is valid.
+fn superblock(st: &mut Store) -> bool {
+    let a = record::read_super(&st.dev, 0);
+    let b = record::read_super(&st.dev, 256);
+    if a.ok && (!b.ok || a.gen >= b.gen) {
+        st.cap = a.cap;
+        st.gen = a.gen;
+        return true;
+    }
+    if b.ok {
+        st.cap = b.cap;
+        st.gen = b.gen;
+        return true;
+    }
+    return false;
+}
+
+// Step 2: erases every log segment whose header is not valid but which holds a byte that is not
+// 0xFF, in order of number. The number erased.
+fn erase_junk(st: &mut Store) -> Result<u32, u32> {
+    var erased = 0u32;
+    for s in 1..st.dev.nseg {
+        if !record::header_ok(&st.dev, s) && device::used_end(&st.dev, s) > 0 {
+            device::erase(&mut st.dev, s)?;
+            erased += 1;
+        }
+    }
+    return Ok(erased);
+}
+
+// Step 3 for segment `s` (in use): lists its valid records, not counted yet. Whether its log
+// ends cleanly, and where it ends.
+struct Scan {
+    clean: bool,
+    end: u32,
+}
+
+fn scan(st: &mut Store, s: u32) -> Scan {
+    let last = device::used_end(&st.dev, s);
+    var p = record::HEADER;
+    loop {
+        if p >= last {
+            return Scan { clean: true, end: p };
+        }
+        let size = record::valid_at(&st.dev, s, p);
+        if size == 0 {
+            return Scan { clean: false, end: p };
+        }
+        let a = s * device::SEG + p;
+        let w0 = device::word(&st.dev, a);
+        let r = Rec {
+            off: p,
+            typ: record::typ_of(w0),
+            key: device::word(&st.dev, a + 4),
+            size: size,
+            seq: device::word(&st.dev, a + 8),
+            batch: record::batch_of(w0),
+            counted: false,
+        };
+        let _ = segs::add(&mut st.g, s, r);
+        p += size;
+    }
+}
+
+// Step 4 for segment `s`: a PUT or DEL with batch number 0 is counted; one with batch number `b`
+// only if a later COMMIT of batch `b` in the segment has as key field the number of valid PUT
+// and DEL records of batch `b` before that COMMIT. Adds to the counted and dropped numbers.
+fn count_batches(st: &mut Store, s: u32, rep: &mut Report) {
+    let n = segs::nrec(&st.g, s);
+    // Forward: the PUT and DEL records of each batch so far, and whether each COMMIT is right.
+    var seen: Map<u32, u32> = Map::new();
+    var good: Vec<bool> = Vec::new();
+    for i in 0..n {
+        let r = st.g.recs[s][i];
+        var ok = false;
+        var c = 0u32;
+        match seen.get(&r.batch) {
+            Some(k) => {
+                c = k;
+            }
+            None => {}
+        }
+        if r.typ == record::COMMIT {
+            ok = c == r.key;
+        } else {
+            let _ = seen.insert(r.batch, c + 1);
+        }
+        good.push(ok);
+    }
+    // Backward: a batch record is counted if a right COMMIT of its batch comes after it.
+    var committed: Map<u32, bool> = Map::new();
+    var i = n;
+    while i > 0 {
+        i -= 1;
+        let r = st.g.recs[s][i];
+        if r.typ == record::COMMIT {
+            if good[i] {
+                let _ = committed.insert(r.batch, true);
+            }
+        } else {
+            let counted = r.batch == 0 || committed.contains_key(&r.batch);
+            st.g.recs[s][i].counted = counted;
+            if counted {
+                rep.counted += 1;
+            } else {
+                rep.dropped += 1;
+            }
+        }
+    }
+}
+
+// Step 5 for the counted records of segment `s`: a key's entry is its counted record with the
+// highest record sequence; on a tie, the one in the segment with the higher segment sequence.
+fn choose_entries(st: &mut Store, s: u32) {
+    for i in 0..segs::nrec(&st.g, s) {
+        let r = st.g.recs[s][i];
+        if segs::counted_change(&r) {
+            var e = index::get_or_new(&st.x, r.key);
+            e.cnt += 1;
+            var take = e.kind == index::NO_ENTRY;
+            if !take {
+                let cur_seq = st.g.recs[e.seg][e.ri].seq;
+                if r.seq > cur_seq {
+                    take = true;
+                } else if r.seq == cur_seq && st.g.seq[s] > st.g.seq[e.seg] {
+                    take = true;
+                }
+            }
+            if take {
+                e.seg = s;
+                e.ri = i;
+                index::set_kind(&mut st.x, r.key, &mut e, r.typ);
+            }
+            index::set(&mut st.x, r.key, e);
+        }
+    }
+}
+
+// RECOVER: the four numbers it outputs, or CORRUPT or CRASHED. The caller takes the store down
+// on an error.
+pub fn recover(st: &mut Store) -> Result<Report, u32> {
+    st.up = false;
+    if !superblock(st) {
+        return Err(errors::CORRUPT);
+    }
+    var rep = Report { in_use: 0, counted: 0, dropped: 0, erased: 0 };
+    rep.erased = erase_junk(st)?;
+    store::forget(st);
+    let n = st.dev.nseg;
+    var clean = [false; 64];
+    var end = [0u32; 64];
+    var max_rec = 0u32;
+    var max_seg = 0u32;
+    var max_batch = 0u32;
+    for s in 1..n {
+        if record::header_ok(&st.dev, s) {
+            let seq = record::header_seq(&st.dev, s);
+            segs::take(&mut st.g, s, seq);
+            rep.in_use += 1;
+            if seq > max_seg {
+                max_seg = seq;
+            }
+            let sc = scan(st, s);
+            clean[s] = sc.clean;
+            end[s] = sc.end;
+            for i in 0..segs::nrec(&st.g, s) {
+                let r = st.g.recs[s][i];
+                if r.seq > max_rec {
+                    max_rec = r.seq;
+                }
+                if r.batch > max_batch {
+                    max_batch = r.batch;
+                }
+            }
+            count_batches(st, s, &mut rep);
+        }
+    }
+    for s in 1..n {
+        if st.g.used[s] {
+            choose_entries(st, s);
+        }
+    }
+    let keys = index::keys(&st.x);
+    for i in 0..keys.len() {
+        store::refresh(st, keys[i]);
+    }
+    st.next_rec = max_rec +% 1;
+    st.next_seg = max_seg +% 1;
+    st.next_batch = store::next_batch_after(max_batch);
+    // Step 7: the segment in use with the highest segment sequence is active if its log ended
+    // cleanly.
+    var top = segs::NONE;
+    for s in 1..n {
+        if st.g.used[s] && (top == segs::NONE || st.g.seq[s] > st.g.seq[top]) {
+            top = s;
+        }
+    }
+    if top != segs::NONE && clean[top] {
+        st.g.active = top;
+        st.g.wp = end[top];
+    }
+    st.up = true;
+    return Ok(rep);
+}

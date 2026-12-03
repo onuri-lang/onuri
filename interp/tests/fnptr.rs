@@ -111,6 +111,7 @@ fn @apply(%f: fnptr<(u32, fnptr<(u32) -> u32>) -> u32, cap(no_heap)>, %g: fnptr<
         ret: U32,
         no_heap: false,
         ui_thread: false,
+        src: Default::default(),
     }));
     assert_eq!(
         f.params[0].1,
@@ -119,6 +120,7 @@ fn @apply(%f: fnptr<(u32, fnptr<(u32) -> u32>) -> u32, cap(no_heap)>, %g: fnptr<
             ret: U32,
             no_heap: true,
             ui_thread: false,
+            src: Default::default(),
         }))
     );
     assert_eq!(
@@ -128,6 +130,7 @@ fn @apply(%f: fnptr<(u32, fnptr<(u32) -> u32>) -> u32, cap(no_heap)>, %g: fnptr<
             ret: Ty::Unit,
             no_heap: false,
             ui_thread: false,
+            src: Default::default(),
         }))
     );
     assert_eq!(f.ret, inner);
@@ -931,12 +934,14 @@ fn h1_no_step_out_of_a_field() {
         ret: Ty::Unit,
         no_heap: false,
         ui_thread: false,
+        src: Default::default(),
     }));
     let nh = Ty::FnPtr(Box::new(FnSig {
         params: vec![],
         ret: Ty::Unit,
         no_heap: true,
         ui_thread: false,
+        src: Default::default(),
     }));
     let u64t = Ty::Int {
         signed: false,

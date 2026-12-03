@@ -25,6 +25,7 @@
 #[path = "../../cg-x64/tests/corpus/mod.rs"]
 mod corpus;
 mod fnptr_corpus;
+mod fnptr_src_corpus;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -328,7 +329,25 @@ fn process_oracle(qemu: bool, on: &str) {
             ));
         }
     }
+    // The same features from source (RFC-0011 core steps 1-2).
+    for (name, src, _, _) in fnptr_src_corpus::programs() {
+        let m = compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let (out, end, kind) = interp(&m, &[]);
+        let name = format!("fnsrc-{name}");
+        let got = process(&name, &lower(&m).unwrap(), &[], qemu);
+        let _ = std::fs::remove_file(exe_path(tag, &name));
+        if !agrees(&got, &out, &end, kind) {
+            failed.push(format!(
+                "{name}: got {got:?}, interpreter {:?}",
+                (out, end, kind)
+            ));
+        }
+    }
     assert!(failed.is_empty(), "on {on}:\n{}", failed.join("\n"));
+    eprintln!(
+        "{} function-pointer source programs pass on {on}",
+        fnptr_src_corpus::programs().len()
+    );
     eprintln!(
         "{}/{} function-pointer programs pass on {on}",
         fn_progs.len() + relabel.len(),

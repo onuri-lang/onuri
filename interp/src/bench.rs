@@ -6,11 +6,76 @@
 //! (the hidden benchmark) are added with [`register`].
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::pilot::Lcg;
 
 /// Outputs, opens, sends and closes in order, as the pilot host records them.
 pub type Trace = Vec<(&'static str, u32)>;
+
+/// The per-case time limits a task's text states (ADR-0020), in a paragraph that starts with
+/// [`LIMITS_MARK`]: `Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.` Onuri runs
+/// on the reference interpreter, so its limit is a deterministic step budget; the other languages
+/// get wall-clock limits. Each is set to about 10 times that language's reference on the task's
+/// largest case, so that the limit measures the algorithm, not the language's runtime speed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub onuri_steps: u64,
+    pub rust: Duration,
+    pub python: Duration,
+    pub ts: Duration,
+}
+
+/// The start of the paragraph that states a task's [`Limits`].
+pub const LIMITS_MARK: &str = "**Time limit per case:**";
+
+/// The limits task `t`'s text states, if it states any. `Err` if the paragraph is malformed.
+pub fn limits(t: &Task) -> Result<Option<Limits>, String> {
+    let Some(at) = t.text.find(LIMITS_MARK) else {
+        return Ok(None);
+    };
+    let rest = &t.text[at + LIMITS_MARK.len()..];
+    let para = rest.split("\n\n").next().unwrap_or("");
+    // The first sentence: up to a full stop that ends a word (not the one in `0.5`).
+    let b = para.as_bytes();
+    let end = (0..b.len())
+        .find(|&i| b[i] == b'.' && b.get(i + 1).is_none_or(|c| c.is_ascii_whitespace()))
+        .unwrap_or(b.len());
+    let first = para[..end].replace('\n', " ");
+    let bad = || format!("{}: malformed time limits `{}`", t.name, first.trim());
+    let (mut steps, mut rust, mut python, mut ts) = (None, None, None, None);
+    for part in first.split(';') {
+        let w: Vec<&str> = part.split_whitespace().collect();
+        let n: f64 = w
+            .get(1)
+            .and_then(|x| x.replace(',', "").parse().ok())
+            .ok_or_else(bad)?;
+        match (w.first().copied(), w.get(2).copied()) {
+            (Some("Onuri"), Some("interpreter")) if n.fract() == 0.0 && n >= 1.0 => {
+                steps = Some(n as u64)
+            }
+            (Some(l), Some("s")) if n > 0.0 => {
+                let d = Some(Duration::from_secs_f64(n));
+                match l {
+                    "Rust" => rust = d,
+                    "Python" => python = d,
+                    "TypeScript" => ts = d,
+                    _ => return Err(bad()),
+                }
+            }
+            _ => return Err(bad()),
+        }
+    }
+    match (steps, rust, python, ts) {
+        (Some(onuri_steps), Some(rust), Some(python), Some(ts)) => Ok(Some(Limits {
+            onuri_steps,
+            rust,
+            python,
+            ts,
+        })),
+        _ => Err(bad()),
+    }
+}
 
 /// One benchmark task. Inputs and outputs are `u32` lists, as in the pilot host.
 pub struct Task {
@@ -45,7 +110,8 @@ pub const BENCH: [&str; 10] = [
 pub const STAGE1: [&str; 10] = crate::stage1::NAMES;
 
 /// Stage-2 benchmark tasks (ADR-0010 decision 5): packages of several files, graded with fix
-/// rounds on the visible cases. Defined in `crate::stage2`.
+/// rounds on the visible cases. Defined in `crate::stage2`. Candidates of the harder set
+/// (`stage2::CANDIDATES`, ADR-0020) are included; a run uses `stage2::active()`.
 pub const STAGE2: [&str; crate::stage2::NAMES.len()] = crate::stage2::NAMES;
 
 static REGISTERED: Mutex<Vec<&'static Task>> = Mutex::new(Vec::new());
@@ -126,6 +192,7 @@ pub fn any_u32(rng: &mut Lcg) -> u32 {
 /// and the heap rule in the text matches `no_heap`. When the heap is forbidden, every extern
 /// in the text must be usable from `#[cap(no_heap)]` code (pilot runs 1 and 2 failed on this).
 pub fn check_text(t: &Task) -> Result<(), String> {
+    limits(t)?;
     let join = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
     for input in (t.cases)(false) {
         let row = format!("| {} | {} |", join(&input), join(&(t.expected)(&input)));

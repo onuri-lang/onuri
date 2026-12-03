@@ -1,0 +1,153 @@
+// pkg::index: the entries, a `Map` from key to what the store knows about it: its latest
+// record (segment, index in that segment's list, kind), whether that record counts as live in
+// its segment's bookkeeping, and how many counted PUT and DEL records of the key the segments in
+// use hold. A key stays in the map while it has an entry or a counted record on the device. The
+// live keys are also kept sorted, for SCAN.
+use pkg::record;
+
+// Kinds: no entry, or the type of the entry's record.
+pub const NO_ENTRY: u32 = 0;
+
+pub struct Entry {
+    kind: u32,
+    seg: u32,
+    ri: u32,
+    live: bool,
+    cnt: u32,
+}
+
+pub struct Index {
+    map: Map<u32, Entry>,
+    sorted: Vec<u32>,
+    nlive: u32,
+    ntomb: u32,
+}
+
+pub fn new_index() -> Index {
+    return Index { map: Map::new(), sorted: Vec::new(), nlive: 0, ntomb: 0 };
+}
+
+pub fn reset(x: &mut Index) {
+    // `Map` has no `clear`, and a field that owns a `Map` cannot be assigned over: remove the
+    // keys one by one, last first.
+    while x.map.len() > 0 {
+        match x.map.entry_at(x.map.len() - 1) {
+            Some(e) => {
+                let _ = x.map.remove(&e.key);
+            }
+            None => {}
+        }
+    }
+    x.sorted.clear();
+    x.nlive = 0;
+    x.ntomb = 0;
+}
+
+pub fn empty_entry() -> Entry {
+    return Entry { kind: NO_ENTRY, seg: 0, ri: 0, live: false, cnt: 0 };
+}
+
+// What the store knows about `key`, if anything.
+pub fn get(x: &Index, key: u32) -> Option<Entry> {
+    return x.map.get(&key);
+}
+
+// What the store knows about `key`, or a fresh entry with no record.
+pub fn get_or_new(x: &Index, key: u32) -> Entry {
+    match x.map.get(&key) {
+        Some(e) => {
+            return e;
+        }
+        None => {
+            return empty_entry();
+        }
+    }
+}
+
+pub fn set(x: &mut Index, key: u32, e: Entry) {
+    let _ = x.map.insert(key, e);
+}
+
+// The key is no longer known at all.
+pub fn forget(x: &mut Index, key: u32) {
+    let _ = x.map.remove(&key);
+}
+
+// Every known key, in the map's order.
+pub fn keys(x: &Index) -> Vec<u32> {
+    var ks: Vec<u32> = Vec::new();
+    for i in 0..x.map.len() {
+        match x.map.entry_at(i) {
+            Some(e) => {
+                ks.push(e.key);
+            }
+            None => {}
+        }
+    }
+    return ks;
+}
+
+pub fn is_live(x: &Index, key: u32) -> bool {
+    match x.map.get(&key) {
+        Some(e) => {
+            return e.kind == record::PUT;
+        }
+        None => {
+            return false;
+        }
+    }
+}
+
+// The first position of `sorted` whose key is not below `key`.
+pub fn lower(x: &Index, key: u32) -> u32 {
+    var lo = 0u32;
+    var hi = x.sorted.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if x.sorted[mid] < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// The first position of `sorted` whose key is above `key`.
+pub fn upper(x: &Index, key: u32) -> u32 {
+    var lo = 0u32;
+    var hi = x.sorted.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if x.sorted[mid] <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Changes the kind of `key`'s entry `e`, keeping the live and tombstone counts and the sorted
+// live keys. The caller stores `e` back.
+pub fn set_kind(x: &mut Index, key: u32, e: &mut Entry, kind: u32) {
+    let old = e.kind;
+    if old == kind {
+        return;
+    }
+    if old == record::PUT {
+        x.nlive -= 1;
+        let p = lower(x, key);
+        let _ = x.sorted.remove(p);
+    } else if old == record::DEL {
+        x.ntomb -= 1;
+    }
+    if kind == record::PUT {
+        x.nlive += 1;
+        let p = lower(x, key);
+        x.sorted.insert(p, key);
+    } else if kind == record::DEL {
+        x.ntomb += 1;
+    }
+    e.kind = kind;
+}

@@ -1,0 +1,214 @@
+// pkg::device: the simulated flash device. Its bytes, the write budget that `CRASH` sets, and
+// the only two ways the store changes it: writing bytes and erasing a segment. `POKE` and
+// `FORMAT` change it too, but they are not writes and spend nothing.
+//
+// The bytes are kept four to a little-endian word (byte `a` is byte `a mod 4` of word `a / 4`):
+// everything the store writes starts at a multiple of 4 and is a whole number of words, so
+// copies, erases and CRCs go a word at a time. A write cut short by the budget keeps the bytes
+// before the cut, as a byte-at-a-time write would.
+use pkg::errors;
+use pkg::crc;
+
+pub const SEG: u32 = 512;
+pub const SEG_WORDS: u32 = 128;
+pub const ERASED: u32 = 0xFFFFFFFF;
+
+pub const MAX_WORDS: u32 = 8192;
+
+pub struct Dev {
+    // 64 segments at most; only the first `size` bytes are the device.
+    words: [u32; 8192],
+    // Bytes and segments of the device.
+    size: u32,
+    nseg: u32,
+    // The write budget: on while a `CRASH` budget has not run out.
+    budget_on: bool,
+    budget: u32,
+    // The CRC-32 of the whole device, while no byte has changed since it was computed.
+    crc_ok: bool,
+    crc: u32,
+}
+
+pub fn new_dev() -> Dev {
+    return Dev {
+        words: [ERASED; 8192],
+        size: 0,
+        nseg: 0,
+        budget_on: false,
+        budget: 0,
+        crc_ok: false,
+        crc: 0,
+    };
+}
+
+// A new device of `n` segments, every byte 0xFF. The budget stays.
+pub fn format(d: &mut Dev, n: u32) {
+    fill(&mut d.words, 0, n * SEG_WORDS);
+    d.size = n * SEG;
+    d.nseg = n;
+    d.crc_ok = false;
+}
+
+pub fn set_budget(d: &mut Dev, b: u32) {
+    d.budget_on = true;
+    d.budget = b;
+}
+
+// Spends up to `n` units: how many of them may happen. Fewer than `n` means the budget ran
+// out, and it is gone.
+fn spend(d: &mut Dev, n: u32) -> u32 {
+    if !d.budget_on {
+        return n;
+    }
+    if d.budget >= n {
+        d.budget -= n;
+        return n;
+    }
+    let k = d.budget;
+    d.budget_on = false;
+    d.budget = 0;
+    return k;
+}
+
+// The low `k` bytes (k < 4) of `v` over the same bytes of `old`.
+fn merge(old: u32, v: u32, k: u32) -> u32 {
+    let mask = (1u32 << (k * 8)) - 1;
+    return (old & !mask) | (v & mask);
+}
+
+// Writes the `n` bytes of `buf` (words, low byte first) at byte `a` (a multiple of 4), one byte
+// at a time in increasing address order: the bytes before the one that finds the budget spent
+// stay written.
+pub fn write(d: &mut Dev, a: u32, buf: &[u32], n: u32) -> Result<(), u32> {
+    let k = spend(d, n);
+    let w = a / 4;
+    let full = k / 4;
+    put_words(&mut d.words, w, buf, full);
+    let rest = k % 4;
+    if rest > 0 {
+        d.words[w + full] = merge(d.words[w + full], buf[full], rest);
+    }
+    if k > 0 {
+        d.crc_ok = false;
+    }
+    if k < n {
+        return Err(errors::CRASHED);
+    }
+    return Ok(());
+}
+
+// Writes a copy of the `n` device bytes at `from` to byte `a` (both multiples of 4), as `write`.
+pub fn copy(d: &mut Dev, from: u32, a: u32, n: u32) -> Result<(), u32> {
+    let k = spend(d, n);
+    let w = a / 4;
+    let f = from / 4;
+    let full = k / 4;
+    move_words(&mut d.words, f, w, full);
+    let rest = k % 4;
+    if rest > 0 {
+        d.words[w + full] = merge(d.words[w + full], d.words[f + full], rest);
+    }
+    if k > 0 {
+        d.crc_ok = false;
+    }
+    if k < n {
+        return Err(errors::CRASHED);
+    }
+    return Ok(());
+}
+
+// Sets the 512 bytes of segment `s` to 0xFF, for one unit.
+pub fn erase(d: &mut Dev, s: u32) -> Result<(), u32> {
+    if spend(d, 1) == 0 {
+        return Err(errors::CRASHED);
+    }
+    fill(&mut d.words, s * SEG_WORDS, SEG_WORDS);
+    d.crc_ok = false;
+    return Ok(());
+}
+
+// Damage: sets one byte without spending anything.
+pub fn poke(d: &mut Dev, a: u32, v: u32) {
+    let sh = (a % 4) * 8;
+    let w = d.words[a / 4];
+    d.words[a / 4] = (w & !(0xFFu32 << sh)) | (v << sh);
+    d.crc_ok = false;
+}
+
+// The word at byte `a`, a multiple of 4.
+pub fn word(d: &Dev, a: u32) -> u32 {
+    return d.words[a / 4];
+}
+
+// Copies the `n` bytes (a multiple of 4) at byte `a` into `buf`.
+pub fn read(d: &Dev, a: u32, buf: &mut [u32], n: u32) {
+    get_words(&d.words, a / 4, buf, n / 4);
+}
+
+// The CRC-32 of the `n` device bytes from `a` (both multiples of 4).
+pub fn crc_range(d: &Dev, a: u32, n: u32) -> u32 {
+    return crc::of_words_at(&d.words, a / 4, n / 4);
+}
+
+// The CRC-32 of the whole device (kept until a byte changes).
+pub fn crc_all(d: &mut Dev) -> u32 {
+    if !d.crc_ok {
+        d.crc = crc_range(d, 0, d.size);
+        d.crc_ok = true;
+    }
+    return d.crc;
+}
+
+// The offset in segment `s` just past its last byte that is not 0xFF (0 if it is all 0xFF).
+pub fn used_end(d: &Dev, s: u32) -> u32 {
+    let base = s * SEG_WORDS;
+    var e = SEG_WORDS;
+    while e > 0 {
+        let v = d.words[base + e - 1];
+        if v != ERASED {
+            var b = 4u32;
+            while (v >> ((b - 1) * 8)) & 0xFF == 0xFF {
+                b -= 1;
+            }
+            return (e - 1) * 4 + b;
+        }
+        e -= 1;
+    }
+    return 0;
+}
+
+// Word loops over the device array, on a slice (the cheapest way the interpreter indexes).
+// `n` is a multiple of 8.
+fn fill(ws: &mut [u32], from: u32, n: u32) {
+    var i = from;
+    let end = from + n;
+    while i < end {
+        ws[i] = ERASED;
+        ws[i + 1] = ERASED;
+        ws[i + 2] = ERASED;
+        ws[i + 3] = ERASED;
+        ws[i + 4] = ERASED;
+        ws[i + 5] = ERASED;
+        ws[i + 6] = ERASED;
+        ws[i + 7] = ERASED;
+        i += 8;
+    }
+}
+
+fn put_words(ws: &mut [u32], at: u32, buf: &[u32], n: u32) {
+    for j in 0..n {
+        ws[at + j] = buf[j];
+    }
+}
+
+fn get_words(ws: &[u32], at: u32, buf: &mut [u32], n: u32) {
+    for j in 0..n {
+        buf[j] = ws[at + j];
+    }
+}
+
+fn move_words(ws: &mut [u32], from: u32, to: u32, n: u32) {
+    for j in 0..n {
+        ws[to + j] = ws[from + j];
+    }
+}
