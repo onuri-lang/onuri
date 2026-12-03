@@ -1014,7 +1014,7 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
 /// depth in an extern's signature, an export's signature or the target of `inttoptr` (memory
 /// foreign code shares), or **stored to memory** (`store`, `copy.bytes`), where other code may
 /// read its bits as an integer and hand them on (ADR-0022).
-fn foreign_route(m: &Module, g: &Func) -> Option<String> {
+pub(crate) fn foreign_route(m: &Module, g: &Func) -> Option<String> {
     if m.c_library {
         return Some("is in a C library, where foreign code may hold it".into());
     }

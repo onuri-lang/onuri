@@ -1,0 +1,14 @@
+// Adversarial corpus: #161, any address-taken function of a C library is an entry
+// lib
+// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+#[export("go")] pub fn go() {
+    let _ = G.push(1);
+    let f: unsafe fn() = cb;
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    unsafe { output(s[0]); }
+}

@@ -760,6 +760,22 @@ fn global_touches(
     // and looper callbacks), and into every function whose C address it was given
     // (`export_addr`). A foreign-reaching call counts as what these may do (`entered_*`).
     let mut reentry: HashSet<String> = HashSet::new();
+    // #161 (ADR-0022's routes, as the frontend can see them): a function pointer may reach
+    // foreign code in a C library, when an extern's or an export's signature has a function
+    // pointer type at any depth, or when it is stored into a value (a struct, enum or array,
+    // whose memory may be handed on). Then every function used as a value is an enterable
+    // root; otherwise only the ones stored into a value are.
+    let has_fn = |t: &TyExpr| format!("{t:?}").contains("Fn {");
+    let fnptr_escapes = c_library()
+        || items.iter().any(|it| match it {
+            Item::Extern { params, ret, .. } => params.iter().any(|p| has_fn(&p.ty)) || has_fn(ret),
+            Item::Fn(f) => {
+                f.attrs.export.is_some()
+                    && (f.params.iter().any(|p| has_fn(&p.ty)) || has_fn(&f.ret))
+            }
+            _ => false,
+        });
+    let mut stored_fns: HashSet<String> = HashSet::new();
     {
         for f in fns {
             if f.attrs.export.is_some() {
@@ -778,9 +794,34 @@ fn global_touches(
                 {
                     reentry.insert(t.clone());
                 }
+                // #161: a function used as a value (a function pointer) that may reach foreign
+                // code may be called by it during an extern call, like an export.
+                if let ExprKind::Var(t) = &e.kind
+                    && known.contains_key(t.as_str())
+                    && fnptr_escapes
+                {
+                    reentry.insert(t.clone());
+                }
+                if !fnptr_escapes {
+                    let stored = match &e.kind {
+                        ExprKind::StructLit(_, fs) => fs.iter().map(|(_, x)| x).collect(),
+                        ExprKind::ArrayList(xs) | ExprKind::Variant(_, _, xs) => {
+                            xs.iter().collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    for x in stored {
+                        if let ExprKind::Var(t) = &x.kind
+                            && known.contains_key(t.as_str())
+                        {
+                            stored_fns.insert(t.clone());
+                        }
+                    }
+                }
             });
         }
     }
+    reentry.extend(stored_fns);
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut writes: HashMap<String, HashSet<String>> = HashMap::new();
     let mut any: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1094,7 +1135,7 @@ fn foreign_err(g: &str, line: usize, rule: &str) -> Diag {
     err(
         line,
         format!(
-            "`{g}` is borrowed across a call that may run foreign code (an `extern fn`, or a function that calls one), and foreign code may re-enter the program through an `#[export]` that uses `{g}`; end the borrow before the call, or copy what the call needs first"
+            "`{g}` is borrowed across a call that may run foreign code (an `extern fn`, or a function that calls one), and foreign code may re-enter the program through an `#[export]`, or a function whose address it was given, that uses `{g}`; end the borrow before the call, or copy what the call needs first"
         ),
     )
     .with("rule", rule)
@@ -1106,7 +1147,7 @@ fn foreign_err(g: &str, line: usize, rule: &str) -> Diag {
 fn drop_how(rule: &str, g: &str) -> String {
     if rule == "foreign_call_under_global_borrow" {
         format!(
-            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that may change `{g}`"
+            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]`, or a function whose address it was given, that may change `{g}`"
         )
     } else {
         format!("may change `{g}`")

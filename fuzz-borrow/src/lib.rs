@@ -870,7 +870,15 @@ impl<'r> Gen<'r> {
                             let Some(v) = self.of_m(K::U32) else { continue };
                             format!("{} = {};", v.name, self.u32e(0))
                         }
-                        12 if self.cfg.exports => self.ext("ext_call()", false),
+                        12 if self.cfg.exports => {
+                            // #161: hand foreign code the callback `cbk` (it may call it
+                            // during a later `ext_call`, as it may call the export).
+                            if self.r.below(3) == 0 {
+                                "unsafe { register(cbk); }".to_string()
+                            } else {
+                                self.ext("ext_call()", false)
+                            }
+                        }
                         _ => {
                             // A helper call as a statement.
                             let ss: Vec<Sig> = self
@@ -1202,6 +1210,7 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     g.line("extern fn input(i: u32) -> u32;");
     if cfg.exports {
         g.line("extern fn ext_call();");
+        g.line("extern fn register(f: unsafe fn());");
     }
     g.line("global var G: FixedVec<u32, 4> = FixedVec::new();");
     g.line("global var GS: FixedString<8> = FixedString::new();");
@@ -1237,6 +1246,22 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
         g.r.pick(&opts).clone()
     };
     g.line(format!("fn dd(d: D) {{ {} }}", crit(&dtor)));
+    if cfg.exports {
+        // A callback foreign code may get (`register`) and call during `ext_call` (#161).
+        let opts = [
+            "G.clear();",
+            "let _ = G.push(7u32);",
+            "GS.clear();",
+            "bump();",
+        ];
+        let mut o: Vec<String> = opts.iter().map(|x| x.to_string()).collect();
+        if !cfg.legacy {
+            o.push("GV.clear();".into());
+            o.push("let _ = GM.remove(&1u32);".into());
+        }
+        let body = g.r.pick(&o).clone();
+        g.line(format!("fn cbk() {{ {} }}", crit(&body)));
+    }
     g.line(format!(
         "fn bump() {{ {} }}",
         crit("G.clear(); let _ = G.push(9u32); GS.clear(); let _ = GS.push_str(\"z\");")
@@ -1287,6 +1312,10 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     let n = 3 + g.r.below(8);
     g.line("#[entry] fn main() {");
     g.ind += 1;
+    if cfg.exports && g.r.below(3) == 0 {
+        // #161: foreign code gets the callback first; a later `ext_call` may call it.
+        g.line("unsafe { register(cbk); }");
+    }
     if cfg.legacy {
         g.line("critical {");
         g.ind += 1;
@@ -1375,6 +1404,9 @@ struct FuzzHost {
     reenter: String,
     ext_calls: usize,
     outputs: usize,
+    /// The code address foreign code was handed with `register` (#161): a re-entry calls it
+    /// instead of the export.
+    registered: Option<u64>,
 }
 
 impl Host for FuzzHost {
@@ -1395,10 +1427,21 @@ impl Host for FuzzHost {
             ("ext_call", []) => {
                 let k = self.ext_calls;
                 self.ext_calls += 1;
-                Ok(match self.reenter_at {
-                    Some(a) if a == k || a == usize::MAX => Ext::Reenter(self.reenter.clone()),
+                Ok(match (self.reenter_at, self.registered) {
+                    (Some(a), Some(addr)) if a == k || a == usize::MAX => Ext::Call {
+                        addr,
+                        args: Vec::new(),
+                        ret: Val::Unit,
+                    },
+                    (Some(a), None) if a == k || a == usize::MAX => {
+                        Ext::Reenter(self.reenter.clone())
+                    }
                     _ => Ext::Ret(Val::Unit),
                 })
+            }
+            ("register", [Val::Int { v, .. }]) => {
+                self.registered = Some(*v);
+                Ok(Ext::Ret(Val::Unit))
             }
             _ => Err(format!("the fuzz host has no extern `{name}`")),
         }
@@ -1466,6 +1509,7 @@ fn run_source_as(src: &str) -> Verdict {
             reenter: reenter.clone(),
             ext_calls: 0,
             outputs: 0,
+            registered: None,
         };
         let mut vm = match Machine::new(&m, host) {
             Ok(vm) => vm,

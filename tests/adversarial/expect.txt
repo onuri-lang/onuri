@@ -1988,6 +1988,33 @@ reject type rule=global_borrow_call line=7
 == global_state/att109r_x11.onu
 reject type rule=global_borrow_call line=7
 
+== global_state/att161_copy.onu
+accept
+host: interp [1] ok calls=["host_register"] live=0 held=0
+
+== global_state/att161_internal.onu
+accept
+host: interp [1] ok live=0 held=0
+
+== global_state/att161_lib.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== global_state/att161_quiet.onu
+accept
+host: interp [5, 1] ok calls=["host_register"] live=0 held=0
+
+== global_state/att161_register.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att161_table.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att161_table_field.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/att161_wrapper.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
 == global_state/attf_a01.onu
 reject type rule=foreign_call_under_global_borrow line=13
 
@@ -2221,6 +2248,27 @@ accept
 == ir/probes129b_q02_zero_array.onu
 accept
 []: interp [3] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/att159r_chain_bad.onu
+reject type rule=global_borrow_call line=306
+
+== loan_alias/att159r_chain_ok.onu
+accept
+[]: interp [1, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/att159r_cycle_fwd_bad.onu
+reject type rule=global_borrow_call line=306
+
+== loan_alias/att159r_cycle_fwd_ok.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/att159r_cycle_rev_bad.onu
+reject type rule=global_borrow_call line=306
+
+== loan_alias/att159r_cycle_rev_ok.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
 
 == loan_alias/judge0018_holder_disjoint.onu
 accept
