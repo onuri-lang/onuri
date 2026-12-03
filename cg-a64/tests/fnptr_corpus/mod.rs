@@ -309,6 +309,7 @@ pub fn relabel_programs(blocking: bool) -> Vec<(&'static str, onuri_interp::ir::
             ret,
             no_heap: false,
             ui_thread,
+            src: Default::default(),
         }))
     };
     let u32t = Ty::Int {

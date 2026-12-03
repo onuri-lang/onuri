@@ -2030,3 +2030,20 @@ fn unreached_items_are_not_in_the_image() {
     // The interpreter gives the same result on both (the oracle).
     assert_eq!(expected(&with, None), expected(&without, None));
 }
+
+#[path = "../../cg-a64/tests/fnptr_src_corpus/mod.rs"]
+mod fnptr_src_corpus;
+
+/// RFC-0011 section 8 core step 7: the source programs that use function pointers and
+/// `#[layout(c)]` structs (core steps 1-2) are `unsupported_target` here, never miscompiled.
+#[test]
+fn function_pointer_programs_from_source_are_unsupported_target() {
+    for (name, src, _, _) in fnptr_src_corpus::programs() {
+        let m = onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::A)
+            .unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        let Err(e) = lower(&m, &opts()) else {
+            panic!("{name}: lowered, but must fail");
+        };
+        assert_eq!(e.kind, "unsupported_target", "{name}: {}", e.to_json());
+    }
+}

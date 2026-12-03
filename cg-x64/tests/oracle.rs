@@ -619,3 +619,18 @@ fn function_pointers_are_unsupported_target() {
         assert!(e.contains(&format!("\"inst\": \"{inst}\"")), "{inst}: {e}");
     }
 }
+
+#[path = "../../cg-a64/tests/fnptr_src_corpus/mod.rs"]
+mod fnptr_src_corpus;
+
+/// RFC-0011 section 8 core step 7: the source programs that use function pointers and
+/// `#[layout(c)]` structs (core steps 1-2) are `unsupported_target` here, never miscompiled.
+#[test]
+fn function_pointer_programs_from_source_are_unsupported_target() {
+    for (name, src, _, _) in fnptr_src_corpus::programs() {
+        let m = onuri_interp::front::compile_with(src, onuri_interp::front::Candidate::A)
+            .unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        let e = cg_x64::lower::lower(&m).expect_err(name);
+        assert!(e.contains("unsupported_target"), "{name}: {e}");
+    }
+}

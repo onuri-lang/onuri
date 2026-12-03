@@ -190,7 +190,7 @@ v02	reject references are only parameter types in this vers
 v03	reject global_holds_resource
 v04	reject global_holds_resource
 v05	reject global_holds_resource
-v06	reject expected `>`, found Ident("u32")
+v06	reject `Vec` element: raw pointers are not supported as
 x01	ok [1] threads:thread_shared_global
 x02	ok [] threads:thread_shared_global
 x03	ok [0] threads:thread_shared_global

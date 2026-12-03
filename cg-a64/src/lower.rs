@@ -2173,8 +2173,11 @@ impl<'m> Cg<'m> {
             Op::Store(p, v) | Op::AtomicStore(p, v) => {
                 let t = fr.ty(v)?.clone();
                 // Address spaces aside: CPU memory is flat (a `global` pointer into a `private`
-                // pointer field, as for a view of a `global var` stored in a holder).
-                if !onuri_interp::check::same_but_space(pointee(fr.ty(p)?)?, &t) {
+                // pointer field, as for a view of a `global var` stored in a holder). A function
+                // pointer may be stored with the by-value coercion of RFC-0011 4.2 (dropping
+                // `no_heap`, gaining `ui_thread`), as the verifier allows: what is called through
+                // memory is checked at the call (ADR-0022).
+                if !onuri_interp::check::coerces(&t, pointee(fr.ty(p)?)?) {
                     return Err("store: value type does not match the pointer".into());
                 }
                 self.get(fr, T1, p)?;

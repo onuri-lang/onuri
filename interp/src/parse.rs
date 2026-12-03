@@ -98,6 +98,7 @@ pub fn ty(s: &str, line: usize) -> R<Ty> {
             ret: ty(ret, line)?,
             no_heap,
             ui_thread,
+            src: Default::default(),
         })));
     }
     if let Some(inner) = s.strip_prefix("ptr<").and_then(|r| r.strip_suffix('>')) {

@@ -8,6 +8,10 @@ use std::collections::{HashMap, HashSet};
 #[path = "colls.rs"]
 mod colls;
 
+#[path = "boundary.rs"]
+mod boundary;
+pub use boundary::TRAP_BOUNDARY_NULL;
+
 /// Collection methods that change their receiver (for the temporaries pass, RFC-0012 4.5).
 pub(crate) const MUTATING_METHODS: &[&str] = colls::MUTATING;
 
@@ -195,11 +199,49 @@ fn ty_name(t: &Ty) -> String {
         Ty::Array(e, n) => format!("[{}; {n}]", ty_name(e)),
         Ty::Struct(n, _) => n.clone(),
         Ty::Ptr { pointee, .. } => format!("*{}", ty_name(pointee)),
+        Ty::FnPtr(s) if !s.src.sig.is_empty() => boundary::fn_name(s),
         Ty::FnPtr(s) => format!(
             "fn({}) -> {}",
             s.params.iter().map(ty_name).collect::<Vec<_>>().join(", "),
             ty_name(&s.ret)
         ),
+    }
+}
+
+/// The signatures a function body may call: the program's functions and externs, and the
+/// function pointers being called (pushed for the call, RFC-0011 4.2).
+struct SigMap<'a> {
+    base: &'a HashMap<String, Sig>,
+    extra: Vec<(String, Sig)>,
+}
+
+impl SigMap<'_> {
+    fn get<Q: AsRef<str> + ?Sized>(&self, k: &Q) -> Option<&Sig> {
+        let k = k.as_ref();
+        self.extra
+            .iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, s)| s)
+            .or_else(|| self.base.get(k))
+    }
+    fn base_has(&self, k: &str) -> bool {
+        self.base.contains_key(k)
+    }
+    fn push(&mut self, k: &str, s: Sig) {
+        self.extra.push((k.to_string(), s));
+    }
+    fn pop(&mut self, k: &str) {
+        if let Some(i) = self.extra.iter().rposition(|(n, _)| n == k) {
+            self.extra.remove(i);
+        }
+    }
+}
+
+impl<Q: AsRef<str> + ?Sized> std::ops::Index<&Q> for SigMap<'_> {
+    type Output = Sig;
+    fn index(&self, k: &Q) -> &Sig {
+        self.get(k).expect("a known signature")
     }
 }
 
@@ -1437,6 +1479,13 @@ fn ir_ty_of(t: &TyExpr, line: usize) -> R<Ty> {
             return Err(err(line, "a view `[T]` can only be a parameter type"));
         }
         TyExpr::Generic(g, inner) if g == "Option" => builtin_enum(g, &[inner], line)?,
+        TyExpr::Fn {
+            params,
+            ret,
+            unsafe_fn,
+            no_heap,
+            ui_thread,
+        } => boundary::fn_ptr_ty(params, ret, *unsafe_fn, *no_heap, *ui_thread, line)?,
         TyExpr::Std(g, args, n) => colls::std_ty(g, args, *n, line)?,
         TyExpr::Result(a, b) => builtin_enum("Result", &[a, b], line)?,
         TyExpr::Generic(g, _) => {
@@ -1624,6 +1673,9 @@ fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
             t => PTy::Slice(t, VKind::Elems),
         },
         t @ TyExpr::Array(..) => PTy::Arr(ir_ty(t, line)?),
+        // RFC-0011 section 10.7, C1: a raw pointer that a function receives may be null, and
+        // IR `ptr` never is, so it is an address (`u64`).
+        t @ TyExpr::Ptr(Space::Private, _) if !by_ref => PTy::Val(boundary::raw_word(t, line)?),
         t => match ir_ty(t, line)? {
             rt @ Ty::Struct(..) => PTy::Res(rt),
             t => PTy::Val(t),
@@ -1702,7 +1754,15 @@ struct Fx<'a> {
     /// The line the function's own end-of-body drops (its locals, then its by-value
     /// parameters) are emitted on: its declaration line.
     end_line: usize,
-    sigs: &'a HashMap<String, Sig>,
+    sigs: SigMap<'a>,
+    /// Lowering a `no_heap` function, and a `ui_thread` one (calls through pointers check
+    /// both, RFC-0011 4.2).
+    no_heap: bool,
+    ui_thread: bool,
+    /// The pointer a call being lowered goes through (`call_indirect`, RFC-0011 4.2).
+    pending_indirect: Option<String>,
+    /// Reaching an `Option` field of a `#[layout(c)]` struct to copy it whole (RFC-0011 4.1).
+    c_copy: bool,
     globals: &'a HashMap<String, GlobalInfo>,
     /// The `global var`s each function may name or change, itself or through the functions and
     /// destructors it runs (see `global_touches`).
@@ -2374,6 +2434,13 @@ impl Fx<'_> {
             ),
             ExprKind::Unit => return Err(unit_value(line)),
             ExprKind::Var(n)
+                if self.lookup(n).is_none()
+                    && !self.globals.contains_key(n)
+                    && boundary::fn_item(n).is_some() =>
+            {
+                self.fn_value(n, line)?
+            }
+            ExprKind::Var(n)
                 if self.cand == Candidate::A
                     && self.ref_params.contains(n)
                     && !self.reading_ref
@@ -2721,6 +2788,17 @@ impl Fx<'_> {
                         format!("`export_addr({f})`: `{f}` is not a function"),
                     ));
                 }
+                if !matches!(
+                    boundary::fn_item(f),
+                    Some(boundary::FnItem::Fn(Err(("export_address", _))))
+                ) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`export_addr` needs an `#[export(\"sym\")]` function, and `{f}` is not exported: foreign code calls it by the C ABI (RFC-0008 9.1); for a plain function, use it as a function pointer value (RFC-0011 4.2)"
+                        ),
+                    ));
+                }
                 (Some(self.emit(Op::FuncAddr(format!("@{f}")), line)), u64t())
             }
             ExprKind::Call(name, args) if MEM_FNS.contains(&name.as_str()) => {
@@ -2876,7 +2954,20 @@ impl Fx<'_> {
                 let n = st.size().expect("verified sizes");
                 (Some(self.konst(u32t(), n as i128, line)), u32t())
             }
+            ExprKind::Call(name, _)
+                if self.pending_indirect.is_none() && self.fn_ptr_local(name).is_some() =>
+            {
+                let s = self.fn_ptr_local(name).unwrap();
+                let p = self.indirect_callee(name, &s, line)?;
+                self.pending_indirect = Some(p);
+                let r = self.expr(e, want);
+                self.pending_indirect = None;
+                self.sigs.pop(name);
+                r?
+            }
             ExprKind::Call(name, args) => {
+                // A call through a function pointer (set just above).
+                let indirect = self.pending_indirect.take();
                 if self.gpu && name.contains("::") {
                     return Err(Diag::new(
                         "capability",
@@ -3225,6 +3316,25 @@ impl Fx<'_> {
                         ));
                     }
                 }
+                // Through a pointer, the callee may be any address-taken function or foreign
+                // code: no `global var` may be lent to it (RFC-0011 N9, RFC-0012 rule B).
+                if indirect.is_some()
+                    && let Some((g, _)) = places.iter().find(|(r, _)| {
+                        self.mut_global(r)
+                            || self
+                                .ref_roots
+                                .get(r)
+                                .is_some_and(|rs| rs.iter().any(|g| self.mut_global(g)))
+                    })
+                {
+                    return Err(err(
+                        line,
+                        format!(
+                            "`{g}` lends a `global var` to a call through the function pointer `{name}`, which may reach any address-taken function or foreign code that changes it; copy what it needs out first"
+                        ),
+                    )
+                    .with("rule", "global_borrow_call"));
+                }
                 // A `global var` lent to a callee that may itself reach that global (directly or
                 // through its calls and destructors) could change under the loan: a view of a
                 // `FixedVec` would keep its old length after a `clear` (ADR-0007 principle 2).
@@ -3287,7 +3397,10 @@ impl Fx<'_> {
                     bk_kinds.push(borrowck::ArgKind::Out);
                 }
                 self.bk_call(super::modules::src_names(name), bk_kinds);
-                let op = if ext {
+                let foreign = ext || indirect.is_some();
+                let op = if let Some(p) = indirect {
+                    Op::CallIndirect(p, vals)
+                } else if ext {
                     Op::CallExtern(format!("@{name}"), vals)
                 } else {
                     Op::Call(format!("@{}", name.replace("::", ".")), vals)
@@ -3298,6 +3411,14 @@ impl Fx<'_> {
                 } else {
                     Some(self.emit(op, line))
                 };
+                // A function pointer that foreign code (or a pointer from it) returned is
+                // checked for null, unless its type is an `Option` (N2b, N2d).
+                if foreign
+                    && matches!(ret, Ty::FnPtr(_))
+                    && let Some(v) = &result
+                {
+                    self.null_check(v, line);
+                }
                 for (p, cn) in held {
                     self.release(p, &cn, line);
                 }
@@ -6426,6 +6547,7 @@ impl Fx<'_> {
                 ))
             }
             ExprKind::Field(base, f) => {
+                let copy = std::mem::take(&mut self.c_copy);
                 let (bp, bt, m) = self.place(base)?;
                 let Ty::Struct(name, fts) = &bt else {
                     return Err(err(line, format!("{bt:?} has no field `{f}`")));
@@ -6434,8 +6556,22 @@ impl Fx<'_> {
                 let k = info
                     .fields
                     .iter()
-                    .position(|x| x == f)
+                    .position(|x| x == f && !x.starts_with('.'))
                     .ok_or_else(|| err(line, format!("`{name}` has no field `{f}`")))?;
+                match boundary::c_field(name, k) {
+                    Some(boundary::CField::Raw) if self.unsafe_depth == 0 => {
+                        return Err(boundary::unsafe_required(
+                            line,
+                            format!(
+                                "`{f}` is a raw-pointer field of the `#[layout(c)]` struct `{name}`: its address is a `u64` read and written only inside `unsafe` (RFC-0011 section 10.7, I3)"
+                            ),
+                        ));
+                    }
+                    Some(boundary::CField::OptRef | boundary::CField::OptFn(_)) if !copy => {
+                        return Err(boundary::option_borrow(line, f));
+                    }
+                    _ => {}
+                }
                 let ft = fts[k].clone();
                 Ok((self.emit(Op::FieldAddr(bp, k as u32), line), ft, m))
             }
@@ -6614,6 +6750,12 @@ impl Fx<'_> {
 
     fn typed(&mut self, e: &Expr, t: &Ty) -> R<(String, Ty)> {
         let (v, got) = self.value(e, Some(t))?;
+        if let (Ty::FnPtr(a), Ty::FnPtr(b)) = (&got, t)
+            && a != b
+        {
+            let v = self.coerce_fn(v, a, b, e.line)?;
+            return Ok((v, t.clone()));
+        }
         if &got != t {
             return Err(err(e.line, format!("expected {t:?}, found {got:?}")));
         }
@@ -7333,7 +7475,16 @@ impl Fx<'_> {
                         "this `if`/`match` gives a struct or enum: bind it with `let` and write its type (`let x: T = if …`), return it, or pass it by value",
                     ));
                 }
-                let (v, t) = self.expr(e, hint.as_ref())?;
+                let (mut v, mut t) = self.expr(e, hint.as_ref())?;
+                // A function pointer coerces by value in a branch too (RFC-0011 4.2): to the
+                // written type, else to the type of the first branch.
+                let to = want.as_ref().or(got.as_ref().map(|(g, _)| g)).cloned();
+                if let (Some(Ty::FnPtr(to)), Ty::FnPtr(from), Some(pv)) = (&to, &t, &v)
+                    && to != from
+                {
+                    v = Some(self.coerce_fn(pv.clone(), from, to, line)?);
+                    t = Ty::FnPtr(to.clone());
+                }
                 match (got.as_ref(), want.as_ref()) {
                     (Some((g, gl)), _) if *g != t => return Err(both(g, *gl, &t, line)),
                     (None, Some(w)) if *w != t => {
@@ -7700,6 +7851,9 @@ impl Fx<'_> {
     ) -> R<()> {
         let info = resource(tyname)
             .ok_or_else(|| err(line, format!("unknown resource type `{tyname}`")))?;
+        if let Some(l) = boundary::layout_c(tyname) {
+            return self.construct_c(dst, tyname, &info, &l, inits, line);
+        }
         let Ty::Struct(_, fts) = &info.ty else {
             unreachable!()
         };
@@ -9377,6 +9531,33 @@ impl Fx<'_> {
 
     fn stmt_inner(&mut self, s: &Stmt) -> R<()> {
         match s {
+            // An `Option` field of a `#[layout(c)]` struct is copied out or written whole,
+            // converting between the C layout and Onuri's (RFC-0011 4.1).
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                init,
+                line,
+            } if matches!(
+                self.c_field_of(init),
+                Some(boundary::CField::OptFn(_) | boundary::CField::OptRef)
+            ) =>
+            {
+                let want = ty.as_ref().map(|t| ir_ty(t, *line)).transpose()?;
+                let (slot, t) = self.c_option_read(init, want.as_ref())?;
+                let b = self.own(name, &slot, &t, *mutable);
+                self.bind(name, b);
+            }
+            Stmt::Assign { target, value, .. }
+                if matches!(
+                    self.c_field_of(target),
+                    Some(boundary::CField::OptFn(_) | boundary::CField::OptRef)
+                ) =>
+            {
+                let k = self.c_field_of(target).unwrap();
+                self.c_option_assign(target, &k, value)?;
+            }
             Stmt::Let {
                 mutable,
                 name,
@@ -11054,6 +11235,8 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     }
     CAND_A.with(|c| c.set(cand == Candidate::A));
     TEXTS.with(|t| t.borrow_mut().clear());
+    boundary::reset();
+    boundary::set_items(items);
     // Classes and resources first, so every signature can name them.
     CLASSES.with(|c| c.borrow_mut().clear());
     for it in items {
@@ -11189,7 +11372,26 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             .all(|n| !(res_names.contains(n) && resource(n).is_none()))
     }) {
         let it = pending.remove(k);
-        if let Item::Struct { name, fields, line } = it {
+        if let Item::Struct {
+            name,
+            fields,
+            line,
+            layout_c: true,
+        } = it
+        {
+            if cand != Candidate::A {
+                return Err(err(
+                    *line,
+                    "`#[layout(c)]` structs are candidate A only in v0",
+                ));
+            }
+            boundary::register_layout_c(name, fields, *line)?;
+            continue;
+        }
+        if let Item::Struct {
+            name, fields, line, ..
+        } = it
+        {
             let (mut fts, mut copy, mut glue, mut no_heap) = (Vec::new(), true, false, true);
             for (f, t) in fields {
                 let t = ir_ty(t, *line)?;
@@ -11389,6 +11591,64 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ));
         }
     }
+    // RFC-0011: each function as a value, and the boundary types of foreign signatures.
+    for it in items {
+        match it {
+            Item::Fn(f) => {
+                boundary::set_fn_item(&f.name, boundary::FnItem::Fn(boundary::fn_value_ty(f)));
+                if let Some(sym) = &f.attrs.export {
+                    for p in &f.params {
+                        boundary::check_boundary(
+                            &p.ty,
+                            &format!("parameter `{}` of the export `{sym}`", p.name),
+                            true,
+                            f.line,
+                        )?;
+                    }
+                    boundary::check_result(
+                        &f.ret,
+                        &format!("the result of the export `{sym}`"),
+                        f.line,
+                    )?;
+                }
+                if f.tasks.is_some()
+                    && let Some(p) = f
+                        .params
+                        .iter()
+                        .find(|p| ir_ty(&p.ty, f.line).is_ok_and(|t| boundary::holds_c_ref(&t)))
+                {
+                    return Err(boundary::handle_escapes(
+                        f.line,
+                        &format!("parameter `{}` of the `async fn` `{}`", p.name, f.name),
+                    ));
+                }
+            }
+            Item::Extern {
+                name,
+                params,
+                ret,
+                line,
+                ..
+            } => {
+                boundary::set_fn_item(name, boundary::FnItem::Extern);
+                for p in params {
+                    boundary::check_extern(
+                        &p.ty,
+                        &format!("parameter `{}` of the C function `{name}`", p.name),
+                        true,
+                        *line,
+                    )?;
+                }
+                boundary::check_extern(
+                    ret,
+                    &format!("the result of the C function `{name}`"),
+                    false,
+                    *line,
+                )?;
+            }
+            _ => {}
+        }
+    }
     for it in items {
         if let Item::Fn(FnDecl { name, line, .. }) | Item::Extern { name, line, .. } = it
             && is_builtin_call(name)
@@ -11424,7 +11684,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 };
                 let (ret, ret_ref) = match &f.ret {
                     TyExpr::Ref(m, inner) => (ref_return(f, &params, *m, inner, cand)?, Some(*m)),
-                    t => (ir_ty(t, f.line)?, None),
+                    t => (boundary::raw_word(t, f.line)?, None),
                 };
                 if matches!(ret, Ty::Array(..)) {
                     return Err(err(f.line, "functions cannot return arrays in v0"));
@@ -11554,7 +11814,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         "extern parameters are plain values or raw pointers",
                     ));
                 }
-                let ret = ir_ty(ret, *line)?;
+                let ret = boundary::raw_word(ret, *line)?;
                 m.externs.push(ir::Extern {
                     name: format!("@{name}"),
                     params: ps.clone(),
@@ -11602,6 +11862,12 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     }
                     t => (false, ir_ty(t, *line)?),
                 };
+                if boundary::holds_c_ref(&inner) {
+                    return Err(boundary::handle_escapes(
+                        *line,
+                        &format!("the global `{name}`"),
+                    ));
+                }
                 let lit = global_init(init, &inner)?;
                 m.globals.push(ir::Global {
                     name: format!("@{name}"),
@@ -11805,7 +12071,14 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             guard_lines: HashSet::new(),
             guarded: HashSet::new(),
             end_line: f.line,
-            sigs: &sigs,
+            sigs: SigMap {
+                base: &sigs,
+                extra: Vec::new(),
+            },
+            no_heap: f.attrs.is_no_heap(),
+            ui_thread: f.attrs.ui_thread,
+            pending_indirect: None,
+            c_copy: false,
             globals: &globals,
             touches: &touches,
             drop_writes,
@@ -12049,7 +12322,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 &mut fx.blocks,
                 &fx.val_names,
                 &fx.view_lens,
-                fx.sigs,
+                fx.sigs.base,
                 fx.globals,
                 &mut cx,
             )?;
@@ -12190,22 +12463,10 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         guard_roots(&mut m, &checked);
     }
     m.c_library = c_library();
-    // `export_addr(f)`: only an export has a C address (IR `func.addr`).
-    for f in &m.fns {
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Op::FuncAddr(g) = &i.op
-                && !m.func(g).is_some_and(|g| g.attrs.export.is_some())
-            {
-                return Err(err(
-                    i.line,
-                    format!(
-                        "`export_addr` needs an `#[export(\"sym\")]` function, and `{}` is not exported: foreign code calls it by the C ABI (RFC-0008 9.1)",
-                        g.trim_start_matches('@')
-                    ),
-                ));
-            }
-        }
-    }
+    boundary::gpu_layout_check(&m)?;
+    // N2d: foreign code may pass null for a function-pointer parameter.
+    boundary::entry_null_checks(&mut m);
+    m.erase_source_types();
     Ok(m)
 }
 
@@ -13002,6 +13263,10 @@ fn ty_names<'a>(t: &'a TyExpr, out: &mut Vec<&'a String>) {
         }
         TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => {
             args.iter().for_each(|a| ty_names(a, out))
+        }
+        TyExpr::Fn { params, ret, .. } => {
+            params.iter().for_each(|a| ty_names(a, out));
+            ty_names(ret, out);
         }
         TyExpr::Unit => {}
     }

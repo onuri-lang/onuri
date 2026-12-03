@@ -502,7 +502,8 @@ fn export_collisions_are_rejected() {
             "pub struct P { x: u32 }\n#[export(\"sym\")]\npub fn f(p: P) {}",
         ),
     ]);
-    assert!(d.msg.contains("C-ABI"), "{}", d.to_json());
+    // RFC-0011 4.1: a plain struct is not a boundary type.
+    assert!(d.msg.contains("not a boundary type"), "{}", d.to_json());
 }
 
 #[test]

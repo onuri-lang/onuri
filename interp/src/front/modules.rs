@@ -1302,7 +1302,7 @@ fn source_diag(mut d: Diag) -> Diag {
 }
 
 /// A type as written in source: IR names of other modules read as paths (`pkg::a::S`).
-fn ty_src(t: &TyExpr) -> String {
+pub(crate) fn ty_src(t: &TyExpr) -> String {
     match t {
         TyExpr::Named(n) => src_names(n),
         TyExpr::Generic(g, t) => format!("{g}<{}>", ty_src(t)),
@@ -1320,6 +1320,26 @@ fn ty_src(t: &TyExpr) -> String {
             format!("*{s}{}", ty_src(t))
         }
         TyExpr::Result(a, b) => format!("Result<{}, {}>", ty_src(a), ty_src(b)),
+        TyExpr::Fn {
+            params,
+            ret,
+            unsafe_fn,
+            no_heap,
+            ui_thread,
+        } => {
+            let ps: Vec<String> = params.iter().map(ty_src).collect();
+            format!(
+                "{}{}{}fn({}){}",
+                if *no_heap { "#[cap(no_heap)] " } else { "" },
+                if *ui_thread { "#[cap(ui_thread)] " } else { "" },
+                if *unsafe_fn { "unsafe " } else { "" },
+                ps.join(", "),
+                match &**ret {
+                    TyExpr::Unit => String::new(),
+                    r => format!(" -> {}", ty_src(r)),
+                }
+            )
+        }
         TyExpr::Std(g, args, n) => {
             let mut parts: Vec<String> = args.iter().map(ty_src).collect();
             if let Some(n) = n {
@@ -1529,6 +1549,7 @@ fn rename_item(it: &mut Item, map: &BTreeMap<String, String>) {
             TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => {
                 args.iter_mut().for_each(|a| ty(a, map))
             }
+            TyExpr::Fn { .. } => t.parts_mut().into_iter().for_each(|a| ty(a, map)),
             TyExpr::Unit => {}
         }
     }
@@ -1625,6 +1646,7 @@ fn ty_names(t: &TyExpr, out: &mut Vec<String>) {
         TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => {
             args.iter().for_each(|a| ty_names(a, out))
         }
+        TyExpr::Fn { .. } => t.parts().into_iter().for_each(|a| ty_names(a, out)),
         TyExpr::Unit => {}
     }
 }
@@ -1634,20 +1656,13 @@ fn ty_names(t: &TyExpr, out: &mut Vec<String>) {
 fn c_abi(f: &FnDecl, file: &str) -> R<()> {
     fn scalar(t: &TyExpr) -> bool {
         match t {
-            TyExpr::Named(n) => matches!(
-                n.as_str(),
-                "i8" | "i16"
-                    | "i32"
-                    | "i64"
-                    | "u8"
-                    | "u16"
-                    | "u32"
-                    | "u64"
-                    | "bool"
-                    | "f32"
-                    | "f64"
-            ),
-            TyExpr::Ptr(..) | TyExpr::Unit => true,
+            // RFC-0011 4.1: named types, function pointers and references are checked by the
+            // lowering, which knows `#[layout(c)]` structs (`boundary_type`).
+            TyExpr::Ptr(..)
+            | TyExpr::Unit
+            | TyExpr::Fn { .. }
+            | TyExpr::Ref(..)
+            | TyExpr::Named(_) => true,
             _ => false,
         }
     }
@@ -2077,10 +2092,16 @@ impl Rw<'_> {
                 fields: self.fields(fields, *line)?,
                 line: *line,
             },
-            Item::Struct { name, fields, line } => Item::Struct {
+            Item::Struct {
+                name,
+                fields,
+                line,
+                layout_c,
+            } => Item::Struct {
                 name: ir_of(name),
                 fields: self.fields(fields, *line)?,
                 line: *line,
+                layout_c: *layout_c,
             },
             Item::Enum {
                 name,
@@ -2168,6 +2189,19 @@ impl Rw<'_> {
                 args.iter().map(|a| self.ty(a, line)).collect::<R<_>>()?,
                 *n,
             ),
+            TyExpr::Fn {
+                params,
+                ret,
+                unsafe_fn,
+                no_heap,
+                ui_thread,
+            } => TyExpr::Fn {
+                params: params.iter().map(|a| self.ty(a, line)).collect::<R<_>>()?,
+                ret: Box::new(self.ty(ret, line)?),
+                unsafe_fn: *unsafe_fn,
+                no_heap: *no_heap,
+                ui_thread: *ui_thread,
+            },
             TyExpr::Unit => TyExpr::Unit,
         })
     }
@@ -2450,6 +2484,10 @@ impl Rw<'_> {
                             kind: Kind::Global,
                             ir,
                             ..
+                        }) => ExprKind::Var(ir),
+                        // A function as a value: its address (RFC-0011 4.2).
+                        Some(Found::Item {
+                            kind: Kind::Fn, ir, ..
                         }) => ExprKind::Var(ir),
                         Some(_) => e.kind.clone(),
                         None => {

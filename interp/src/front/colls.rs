@@ -162,6 +162,23 @@ fn key_check(t: &Ty) -> Result<(), String> {
 
 /// An element type a collection can hold.
 fn elem_check(t: &Ty, what: &str, line: usize) -> R<()> {
+    // RFC-0011: the generated methods step element pointers over memory, which the verifier
+    // does not allow where a function pointer lies (ADR-0022). Until they index from the
+    // buffer's base (issue #147), function pointers are not collection elements.
+    if t.has_fnptr() {
+        return Err(crate::Diag::new(
+            "type",
+            line,
+            format!(
+                "{what}: a function pointer (or a value that holds one) is not a collection element in v0"
+            ),
+        )
+        .with("rule", "fnptr_in_collection")
+        .with(
+            "fix",
+            "keep the pointers in a fixed array `[fn(…) -> R; N]` or a struct field (support is tracked in issue #147)",
+        ));
+    }
     let bad = match t {
         Ty::Unit => Some("`()`"),
         Ty::Array(..) => Some("arrays (wrap the array in a struct)"),

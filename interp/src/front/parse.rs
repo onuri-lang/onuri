@@ -28,6 +28,51 @@ pub enum TyExpr {
     /// before lowering.
     StdN(String, Vec<TyExpr>, String),
     Unit,
+    /// `fn(T, …) -> R` or `unsafe fn(T, …) -> R`, optionally with `#[cap(no_heap)]` and
+    /// `#[cap(ui_thread)]` written before it: a function pointer type (RFC-0011 4.2). The
+    /// capabilities are part of the type.
+    Fn {
+        params: Vec<TyExpr>,
+        ret: Box<TyExpr>,
+        unsafe_fn: bool,
+        no_heap: bool,
+        ui_thread: bool,
+    },
+}
+
+impl TyExpr {
+    /// The types this type is made of (element, pointee, payloads, a function type's
+    /// parameters and result), for walks over every type a type mentions.
+    pub fn parts(&self) -> Vec<&TyExpr> {
+        match self {
+            TyExpr::Generic(_, t)
+            | TyExpr::Array(t, _)
+            | TyExpr::ArrayN(t, _)
+            | TyExpr::Slice(t)
+            | TyExpr::Ref(_, t)
+            | TyExpr::Ptr(_, t) => vec![t],
+            TyExpr::Result(a, b) => vec![a, b],
+            TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => args.iter().collect(),
+            TyExpr::Fn { params, ret, .. } => params.iter().chain([&**ret]).collect(),
+            TyExpr::Named(_) | TyExpr::Unit => Vec::new(),
+        }
+    }
+
+    /// [`TyExpr::parts`], mutably.
+    pub fn parts_mut(&mut self) -> Vec<&mut TyExpr> {
+        match self {
+            TyExpr::Generic(_, t)
+            | TyExpr::Array(t, _)
+            | TyExpr::ArrayN(t, _)
+            | TyExpr::Slice(t)
+            | TyExpr::Ref(_, t)
+            | TyExpr::Ptr(_, t) => vec![t],
+            TyExpr::Result(a, b) => vec![a, b],
+            TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => args.iter_mut().collect(),
+            TyExpr::Fn { params, ret, .. } => params.iter_mut().chain([&mut **ret]).collect(),
+            TyExpr::Named(_) | TyExpr::Unit => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,6 +148,8 @@ pub enum Item {
         name: String,
         fields: Vec<(String, TyExpr)>,
         line: usize,
+        /// `#[layout(c)]`: the C layout, for foreign code (RFC-0011 4.1)
+        layout_c: bool,
     },
     /// `enum Name { A, B(T, U), … }` (RFC-0004), candidate A only
     Enum {
@@ -340,6 +387,8 @@ struct P {
     tasks: std::collections::HashSet<String>,
     /// Whether the item just parsed was written `pub`.
     last_pub: bool,
+    /// `#[layout(c)]` was written before the item being parsed (RFC-0011 4.1).
+    layout_c: bool,
 }
 
 type R<T> = Result<T, Diag>;
@@ -429,6 +478,49 @@ impl P {
     }
 
     fn ty(&mut self) -> R<TyExpr> {
+        // A function pointer type (RFC-0011 4.2): `#[cap(…)]`, then `unsafe fn` or `fn`.
+        if self.is("#[") || self.is_kw("fn") || self.is_kw("unsafe") {
+            let (mut no_heap, mut ui_thread) = (false, false);
+            while self.eat("#[") {
+                if self.ident()? != "cap" {
+                    return Err(self.err(
+                        "a function pointer type takes only `#[cap(no_heap)]` and `#[cap(ui_thread)]`",
+                    ));
+                }
+                self.expect("(")?;
+                match self.ident()?.as_str() {
+                    "no_heap" => no_heap = true,
+                    "ui_thread" => ui_thread = true,
+                    c => {
+                        return Err(self.err(format!(
+                            "a function pointer type cannot carry `cap({c})`: only `no_heap` and `ui_thread` are part of it (RFC-0011 4.2)"
+                        )));
+                    }
+                }
+                self.expect(")")?;
+                self.expect("]")?;
+            }
+            let unsafe_fn = self.eat_kw("unsafe");
+            if !self.eat_kw("fn") {
+                return Err(self.err("expected `fn(…) -> T` (a function pointer type)"));
+            }
+            self.expect("(")?;
+            let mut params = Vec::new();
+            while !self.eat(")") {
+                params.push(self.ty()?);
+                if !self.is(")") {
+                    self.expect(",")?;
+                }
+            }
+            let ret = Box::new(self.ret()?);
+            return Ok(TyExpr::Fn {
+                params,
+                ret,
+                unsafe_fn,
+                no_heap,
+                ui_thread,
+            });
+        }
         if self.eat("&") {
             let m = self.eat_kw("mut");
             return Ok(TyExpr::Ref(m, Box::new(self.ty()?)));
@@ -441,6 +533,10 @@ impl P {
             } else {
                 crate::ir::Space::Private
             };
+            // `*mut T` (RFC-0011's spelling) is the v0 raw pointer `*T`.
+            if space == crate::ir::Space::Private {
+                self.eat_kw("mut");
+            }
             return Ok(TyExpr::Ptr(space, Box::new(self.ty()?)));
         }
         if self.eat("[") {
@@ -554,6 +650,16 @@ impl P {
                 }
                 "drop" => {
                     drop = Some(self.ident()?);
+                    self.expect(")")?;
+                }
+                "layout" => {
+                    let l = self.ident()?;
+                    if l != "c" {
+                        return Err(self.err(format!(
+                            "`#[layout({l})]` is not in v0: `#[layout(c)]` is the one layout (RFC-0011 4.1; packed layouts are RFC-0011 section 9 item 10)"
+                        )));
+                    }
+                    self.layout_c = true;
                     self.expect(")")?;
                 }
                 "tasks" => {
@@ -706,7 +812,15 @@ impl P {
 
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
+        self.layout_c = false;
         let (drop, must_use, tasks, tasks_n) = self.attrs(&mut attrs)?;
+        let layout_c = std::mem::take(&mut self.layout_c);
+        if layout_c
+            && !self.is_kw("struct")
+            && !(self.is_kw("pub") && matches!(self.peek_at(1), Tok::Ident(s) if s == "struct"))
+        {
+            return Err(self.err("`#[layout(c)]` belongs on a `struct` (RFC-0011 4.1)"));
+        }
         self.last_pub = self.eat_kw("pub");
         let line = self.line();
         if self.is_kw("use") {
@@ -809,7 +923,12 @@ impl P {
                     self.expect(",")?;
                 }
             }
-            return Ok(Item::Struct { name, fields, line });
+            return Ok(Item::Struct {
+                name,
+                fields,
+                line,
+                layout_c,
+            });
         }
         if self.eat_kw("enum") {
             let name = self.ident()?;
@@ -1854,6 +1973,7 @@ pub fn parse_file_src(toks: Vec<Token>, src: Option<&str>) -> R<File> {
         src: src.map(std::rc::Rc::from),
         tasks,
         last_pub: false,
+        layout_c: false,
     };
     let mut panic = None;
     while p.is("#![") && matches!(p.peek_at(1), Tok::Ident(a) if a == "panic") {
@@ -2064,6 +2184,7 @@ fn heap_named(t: &TyExpr) -> Option<&str> {
         | TyExpr::Ref(_, t)
         | TyExpr::Ptr(_, t) => heap_named(t),
         TyExpr::Result(a, b) => heap_named(a).or_else(|| heap_named(b)),
+        TyExpr::Fn { .. } => t.parts().into_iter().find_map(heap_named),
         TyExpr::Named(_) | TyExpr::Unit => None,
     }
 }
