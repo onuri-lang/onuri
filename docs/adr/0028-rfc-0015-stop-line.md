@@ -1,16 +1,23 @@
 # ADR-0028: RFC-0015 after pass 3: a closed v0 device profile, mandatory defensive lowering, a mechanized gate
 
-- **Status:** Proposed. The ADR-0017 judge run is pending. The security part (decision 3, and decision 7 item 1) goes to Lumina (ADR-0017 decision 2: "A security objection goes to Lumina").
+- **Status:** Proposed, revised once after judge run 1 refuted it (ground 3). A fresh judge re-checks this revision (ADR-0017 decision 2, step 3). The security part (decision 3, and decision 7 item 1) goes to Lumina (ADR-0017 decision 2: "A security objection goes to Lumina").
 - **Date:** 2026-12-04
 - **Decided by:** (agent) the coordinator, under ADR-0017 decision 2, step 1, after consulting an advisor. Text drafted by the AI/GPU lane's RFC author.
-- **Judge runs:** none yet. The judge writes its verdict to `debates/stop-lines/0028/judge.md`, and this header then names the model, the judge prompt's commit and the verdict.
+- **Judge runs:**
+  1. **Refuted, ground 3** (three defects), no ground 1, with a security note. Model `claude-fable-5-1`; judge prompt `onuri-lang/harness` `agents/judge/AGENT.md@1fdd88a`; on the first version at `960aa46`. Verdict: `debates/stop-lines/0028/judge.md`.
+     - **3a.** The gate's property ("if the verifier accepts") needs `check::gpu`, rules G/S, trapped mode and the zero-fill. RFC-0015 §16.3 placed all of these after acceptance, while §16.1 called the gate "test code" before it.
+     - **3b.** The gate had no number (CONSTITUTION 3.3).
+     - **3c.** Decision 6 row 1 had no number, and it removed the judged per-case ADR that ADR-0025 decision 7 requires, without amending it.
+     - **Security note.** Row T10's out-of-binding access was skipped silently on the device, so the launch succeeded while the interpreter's run failed.
+
+     This revision answers all three and the security note (decisions 3, 5 and 6), uses "answered" for the objections, and gives decisions 1 and 3 real revert notes. The coordinator made each choice. A fresh judge re-checks.
 - **Required by:** ADR-0025 decision 7, "RFC acceptance" row ("RFC-A or RFC-B has a blocking finding after 3 adversarial passes → a per-case ADR under ADR-0017 decision 2, which decides scope or the next step. It cannot accept an RFC while a blocking finding is open (CONSTITUTION 6.2)"); CONSTITUTION 3.4
 - **Amends:** RFC-0015 (PR #157), at `1356158`: §3.1 (new), §5.2, §6.3, §8.3, §8.6, §11, §12, §13, §14, §15.1, §16
 - **Applies to:** PR #157
 
 ## Context
 
-RFC-0015 (RFC-A of ADR-0025) went through three adversarial passes and one security review:
+RFC-0015 (RFC-A of ADR-0025) went through three adversarial passes and one security review. The review records, as delivered to the coordinator, are `debates/rfc-0015/pass3.md` (pass 3) and `debates/rfc-0015/security-6.6.md` (the 6.6 review), with an index in `debates/rfc-0015/README.md` (CONSTITUTION 5.4):
 - **Pass 1** (`6c89226`): 5 blocking findings, applied.
 - **Pass 2** (`0c507e7`): 4 new blocking findings, applied.
 - **Pass 3** (`1356158`): 3 new blocking findings and 11 non-blocking ones:
@@ -51,7 +58,7 @@ So a profile that excludes the open forms costs L1 and L2 nothing.
 
 ### 1. Scope: a closed v0 device profile
 
-Under `cap(gpu)` the verifier accepts only:
+This is a scope cut at a crossed stop line: CONSTITUTION 3.3 (a stop line is where "scope is cut") and ADR-0025 decision 7 (the per-case ADR "decides scope or the next step"). Under `cap(gpu)` the verifier accepts only the forms below. RFC-0015 §3.1 lists them as an explicit **instruction whitelist**: anything it does not name is `gpu_form`, including instructions IR gains later, such as `bitcast` or a pointer `select`.
 - **Kernel parameters:** scalars, and pointers `ptr<S, global>` to a scalar element type `S`, each with its `u32` length.
 - **Pointers in memory:** no pointer-typed `load` or `store`, except through promotable private slots.
 - **Address arithmetic:** on `global` and `shared` memory, `elem.addr` only; no `field.addr` in v0.
@@ -67,9 +74,9 @@ Everything else is a named error (`gpu_form` from the verifier, or `unsupported_
 
 RFC-0015 §5.2 (b), R4, attack T10 and §13.1 are restated so they claim no more than this: "IR from any producer is either rejected by the profile or the rules hold for it".
 
-**ADR-0007 principle 3.** Principle 3 asks for precision "when code is actually safe but a checker cannot tell". The excluded forms are a *capability gap*: the RFC has no rule yet that says when they are safe, such as a span guard for `field.addr`, span classification for `copy.bytes`, or an oracle for atomic reads. They are not code that is safe and that an imprecise checker rejects. The RFC already treats such gaps this way: `fdiv` was `unsupported_spirv` until a correct sequence existed (ADR-0025 decision 5), `f64` stays `unsupported_spirv` (RFC-0015 §10.2), and the ticket pattern is rejected (attack R31).
+**ADR-0007 principle 3: a recorded debt.** Some excluded forms are safe programs that a more precise checker could admit, for example a struct buffer written at `c[gid].x`, or a `copy.bytes` into an own strided range. Excluding them is principle 3's "reject now, relax later". The cut rests on the constitution and ADR-0025 decision 7, not on principle 3. ADR-0007's Consequences say the constitution wins. The debt is recorded per form in RFC-0015 §8.6 item 3, each with an issue.
 
-To revert: re-admit a form by an RFC-0015 amendment with its own adversarial pass.
+To revert: restore RFC-0015's scope as it was at `1356158`, and reopen pass 3's B1–B3 as open blocking findings. That re-crosses ADR-0025 decision 7's row.
 
 ### 2. Defensive lowering is mandatory in v0
 
@@ -82,19 +89,21 @@ To revert: re-admit a form by an RFC-0015 amendment with its own adversarial pas
 
 To revert: an ADR showing that guard elision on global memory is sound, with its own adversarial pass.
 
-### 3. The five security objections are closed explicitly, and the hardening notes adopted
+### 3. The five security objections are answered explicitly, and the hardening notes adopted
 
-| Objection | Closed by |
+A mapping by the coordinator *answers* an objection. Closure is the security re-review's (decision 5) and Lumina's.
+
+| Objection | Answered by |
 |---|---|
-| 1. elision trusting the length or a `bounds.check` | decision 2 (no elision on global; `OpArrayLength`, not the length) |
+| 1. elision trusting the length or a `bounds.check` | decision 2 (no elision on global; `OpArrayLength`, not the length). Also judge run 1's security line on row T10: a guard failure in an untrapped invocation records a trap of a new kind `extent` (lowest index or first-wins, as other traps), so the launch fails as the interpreter's run does, instead of succeeding silently (RFC-0015 §6.3) |
 | 2. guard granularity | decision 2 (whole span, unsigned 64-bit, atomics, one flat form) and decision 1 (no `copy.bytes` or `field.addr` on `global`/`shared`) |
 | 3. uninitialized private memory | decision 1 (zero-initialized `stack.alloc`) |
 | 4. pointers loaded from global memory | decision 1 (closed parameter types; no pointer-typed load or store except promotable slots) |
-| 5. RFC-B boundary rows | RFC-0015 §12: (a) exact descriptor ranges, (b) initialized bytes, (c) trap-record isolation, reset and host validation, (d) borrows until the fence, including concurrent launches, all required of RFC-B; (e) read-back validation and (f) the code split as RFC-B duties |
+| 5. RFC-B boundary rows | **Deferred to RFC-B (hard requirement).** RFC-0015 §12: (a) exact descriptor ranges, (b) initialized bytes, (c) trap-record isolation, reset and host validation, (d) borrows until the fence, including concurrent launches, all required of RFC-B; (e) read-back validation and (f) the code split as RFC-B duties |
 
 The hardening notes are adopted as listed in Context (RFC-0015 §6.3, §6.5, §9.1, §13.1, §14.2).
 
-To revert: by Lumina, who decides the security part.
+To revert: Lumina reopens any of the five objections, or the `extent` trap; acceptance of RFC-0015 then waits on its new resolution.
 
 ### 4. Pass 3's non-blocking findings
 
@@ -102,29 +111,47 @@ All 11 are applied inside the profile (RFC-0015 §15.1). Item 7 (global guard el
 
 To revert: none needed; these are corrections inside the profile.
 
-### 5. A gate before pass 4: a mechanized adversary
+### 5. A gate before pass 4: a mechanized adversary, against the real implementation
 
-- **Generator:** the `irsmith` `gpu` profile, small-scope exhaustive and random, on 2 workgroups × 2–4 invocations.
-- **Interpreter:** a schedule-permutation mode (forward, reverse, random), with outputs compared across schedules, and a span-aware exact race detector.
-- **Device:** a lavapipe differential on hand-written profile IR.
-- **Property:** if the verifier accepts a kernel, then it has no race and no out-of-bounds access, its result is the same under every schedule, and the interpreter equals lavapipe.
+**Where it runs** (answers judge run 1, 3a). The gate runs against the code that would ship. That code is built on one implementation PR, which stays unmerged and lands only together with RFC-0015's acceptance. This respects CONSTITUTION 6.2 (nothing core merges before its RFC is accepted) and ADR-0025 decision 4 (lowering the frontend's L1/L2 output waits for acceptance). The PR holds:
+- in `check::gpu`: the analysed form, uniformity, G3, the space rules, and the profile's whitelist;
+- rules G and S;
+- in the interpreter: the span-aware race detector, bindings, zero-fill of shared and private memory, and trapped mode (with the `extent` trap, propagation at barriers, and the step budget);
+- as test infrastructure on the same PR: `irsmith`'s `gpu` generator and the schedule-permutation mode.
 
-Zero failures are required. Then one adversarial pass 4, and a security re-review limited to the profile (RFC-0015 §16.1).
+RFC-0015 §16.1 and §16.3 now say the same: built before acceptance, merged after.
+
+**Numbers** (answers 3b; CONSTITUTION 3.3).
+- **Small-scope exhaustive:** every profile kernel of up to 6 IR instructions in the body, over the whitelist, on grids of 2 workgroups × {2, 4} invocations.
+- **Random:** at least 10,000 programs (as ADR-0025 5b).
+- **Schedules:** forward, reverse and 8 random seeds per program.
+- **Device leg on lavapipe:** every row P1–P9, T10, M1–M4 and T1–T6 of RFC-0015 §13.2, as hand-written profile IR.
+- **Property violations: 0.**
+
+The property: if the verifier accepts a kernel, then it has no race and no unrecorded access outside a binding; its result is the same under every schedule (except launches flagged `order_dependent`); and the interpreter equals lavapipe.
+
+Then one adversarial pass 4, and a security re-review limited to the profile.
 
 To revert: drop the gate by a new ADR.
 
-### 6. The new stop line
+
+### 6. The stop line after this ADR (answers judge run 1, 3c)
+
+ADR-0028 **does not amend ADR-0025 decision 7.** That row governs: each blocking finding after pass 3 goes to a judged per-case ADR under ADR-0017 decision 2, which may narrow the profile.
+
+This ADR adds a number for RFC-0015 only:
 
 | Signal | Action |
 |---|---|
-| A blocking finding in pass 4, inside the profile | Narrow the profile again |
-| The narrowing would break L1/L2 (RFC-0015 R5) or ADR-0003's kernel-aliasing condition | Lumina |
+| The first blocking finding inside the profile after this revision (pass 4 or the security re-review) | A judged per-case ADR, which may narrow once more: at most **one** further narrowing for RFC-0015 |
+| A second blocking finding inside the profile, or a narrowing that would break L1/L2 (RFC-0015 R5) or ADR-0003's kernel-aliasing condition | Lumina |
 
-To revert: a new ADR with another line.
+To revert: a new ADR with another number.
+
 
 ### 7. For Lumina
 
-1. The resolutions of the five security objections (decision 3; CONSTITUTION 6.6). Acceptance of RFC-0015 waits on her; the gate of decision 5 does not.
+1. The answers to the five security objections and the `extent` trap that answers judge run 1's security line (decision 3; CONSTITUTION 6.6). Acceptance of RFC-0015 waits on her. The gate of decision 5 does not wait, because its implementation PR stays unmerged.
 2. The reading of ADR-0003's kernel-aliasing condition that RFC-0015 §14.3 already lists. It is not changed here, but decision 6 names it as a reason to escalate.
 
 Nothing else here amends a decision of hers.
@@ -133,7 +160,7 @@ Nothing else here amends a decision of hers.
 
 - RFC-0015 is revised in PR #157, in the same commit as this ADR.
 - The implementing PRs open one issue per excluded form (RFC-0015 §8.6 item 3).
-- `irsmith` gains the generator of decision 5 before pass 4, and the interpreter gains its schedule-permutation mode as test infrastructure.
+- The implementation PR of decision 5 is built before pass 4 and stays unmerged until acceptance. `irsmith`'s generator and the interpreter's schedule-permutation mode are test infrastructure on it.
 - `cg-spirv` work before acceptance (ADR-0025 decision 4) already stays inside the profile.
 
 Dissent: none recorded.
