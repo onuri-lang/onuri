@@ -14,8 +14,54 @@ pub fn programs() -> Vec<(&'static str, &'static str, Vec<u32>, bool)> {
         ),
         ("fn_table", FN_TABLE, vec![42, 1, 43, 0, 2, 4, 3, 32], false),
         ("fn_trap", FN_TRAP, vec![7], true),
+        (
+            "fn_store_coerced",
+            FN_STORE_COERCED,
+            vec![9, 16, 25, 36, 49, 14, 4, 64, 12],
+            false,
+        ),
     ]
 }
+
+/// Coerced function pointers stored to memory (review of #131, B1): a `no_heap` function in a
+/// plain `var`, a reassignment, a struct field, an `Option`, an array, an `if`-joined
+/// `Option`, and the callback-table shapes of criterion 1c: a `#[layout(c)]`
+/// `Option<unsafe fn>` field holding a `no_heap` function and a `ui_thread` field holding a
+/// plain one. Each store converts by value (RFC-0011 4.2); the call through memory is checked
+/// by class at run time (ADR-0022).
+const FN_STORE_COERCED: &str = "
+extern fn output(v: u32);
+#[cap(no_heap)] fn sq(x: u32) -> u32 { return x * x; }
+fn double(x: u32) -> u32 { return x * 2; }
+struct S { f: fn(u32) -> u32 }
+#[layout(c)] struct T { cb: Option<unsafe fn(u32) -> u32> }
+#[layout(c)] struct U { cb: Option<#[cap(ui_thread)] unsafe fn(u32) -> u32> }
+#[entry] fn main() {
+    var g: fn(u32) -> u32 = sq;
+    output(g(3));
+    g = sq;
+    output(g(4));
+    let s = S { f: sq };
+    let h = s.f;
+    output(h(5));
+    let o: Option<fn(u32) -> u32> = Some(sq);
+    match o { Some(k) => { output(k(6)); } None => { output(0); } }
+    let a: [fn(u32) -> u32; 2] = [double, sq];
+    let a1 = a[1];
+    output(a1(7));
+    let a0 = a[0];
+    output(a0(7));
+    let b = true;
+    let j: Option<fn(u32) -> u32> = if b { Some(sq) } else { None };
+    match j { Some(k) => { output(k(2)); } None => { output(0); } }
+    var t = T { cb: Some(sq) };
+    let c = t.cb;
+    match c { Some(f) => { output(unsafe { f(8) }); } None => { output(0); } }
+    var u = U { cb: Some(double) };
+    let d = u.cb;
+    match d { Some(f) => { output(6 + 6); } None => { output(0); } }
+}
+";
 
 const FN_VALUES: &str = "
 extern fn output(v: u32);

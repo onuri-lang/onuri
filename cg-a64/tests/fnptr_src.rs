@@ -83,8 +83,22 @@ fn seven() -> u32 { return 7; }
     let h = unsafe { g() };
     return unsafe { h() };
 }
+#[layout(c)] pub struct U { cb: Option<#[cap(ui_thread)] unsafe fn(u32) -> u32> }
+#[layout(c)] pub struct P { cb: Option<unsafe fn(u32) -> u32> }
+#[export(\"run_ui\")] #[cap(ui_thread)] pub fn run_ui(u: &U) -> u32 {
+    let c = u.cb;
+    match c { Some(f) => { return unsafe { f(1) }; } None => { return 0; } }
+}
+#[export(\"run_plain\")] pub fn run_plain(p: &P) -> u32 {
+    let c = p.cb;
+    match c { Some(f) => { return unsafe { f(1) }; } None => { return 0; } }
+}
 #[entry] fn main() { }
 ";
+
+/// Where `enter` puts a one-field `#[layout(c)]` table that holds the stub's address, as C
+/// would install a callback.
+const TABLE_AT: u64 = STUB_AT + 0x800;
 
 /// Enters the export `sym` with `x0`, as C would, with a stub at `STUB_AT` that returns
 /// `stub_x0`: the value in X0, or the trap kind.
@@ -100,6 +114,7 @@ fn enter(sym: &str, x0: u64, stub_x0: u64) -> Result<u64, &'static str> {
     code.push(0xD65F_03C0); // ret
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     m.mem.write(STUB_AT, &bytes, true).unwrap();
+    m.mem.write(TABLE_AT, &STUB_AT.to_le_bytes(), true).unwrap();
     m.sp -= 64;
     m.pc = cg_a64::elf::symbols(&elf)
         .into_iter()
@@ -215,4 +230,15 @@ global var COUNT: u32 = 0;
     );
     let m = compile(&ui);
     lower(&m).unwrap_or_else(|e| panic!("{e}\n{ui}"));
+}
+
+/// RFC-0011 §10.7 C10 / ADR-0022: a C function installed in an
+/// `Option<#[cap(ui_thread)] unsafe fn>` field and called from Onuri traps `fnptr_class`: the
+/// field's type promises an Onuri `ui_thread` function, and the C function is in no class
+/// table. The same C function behind a plain `Option<unsafe fn>` field is foreign code and
+/// runs.
+#[test]
+fn c_installed_function_behind_a_ui_thread_field_traps() {
+    assert_eq!(enter("run_ui", TABLE_AT, 5), Err("fnptr_class"));
+    assert_eq!(enter("run_plain", TABLE_AT, 5), Ok(5));
 }

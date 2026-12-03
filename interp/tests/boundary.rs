@@ -734,3 +734,42 @@ fn branches_coerce_function_pointers() {
         "capability no_heap",
     );
 }
+
+/// Review of #131, B2: std collections of function pointers (or values that hold one) are
+/// `fnptr_in_collection`, a source diagnostic instead of a raw IR verify error from the
+/// generated methods (issue #147 tracks support). Fixed arrays and struct fields keep working.
+#[test]
+fn function_pointers_are_not_collection_elements() {
+    for (decl, init) in [
+        ("Vec<fn(u32) -> u32>", "Vec::new()"),
+        ("Vec<Option<fn(u32) -> u32>>", "Vec::new()"),
+        ("FixedVec<fn(u32) -> u32, 4>", "FixedVec::new()"),
+        ("Map<u32, fn(u32) -> u32>", "Map::new()"),
+        ("FixedMap<u32, fn(u32) -> u32, 4>", "FixedMap::new()"),
+        ("Vec<H>", "Vec::new()"),
+    ] {
+        let src = format!(
+            "{FNS}
+struct H {{ f: fn(u32) -> u32 }}
+#[entry] fn main() -> u32 {{
+    var v: {decl} = {init};
+    return 0;
+}}
+"
+        );
+        rejects(&src, "fnptr_in_collection");
+    }
+    let ok = format!(
+        "{FNS}
+struct H {{ f: fn(u32) -> u32 }}
+#[entry] fn main() -> u32 {{
+    let a: [fn(u32) -> u32; 2] = [double, triple];
+    let hs = [H {{ f: double }}, H {{ f: sq }}];
+    let f = a[1];
+    let g = hs[1].f;
+    return f(2) + g(3);
+}}
+"
+    );
+    assert_eq!(run(&ok), 15);
+}
