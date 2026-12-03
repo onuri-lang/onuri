@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-03 (proposed 2026-12-02)
-- **Decided by:** Lumina (2026-12-03), recommendation accepted. The recommendation was the one recorded at the stop line (RFC-0011 §10.5, option 2): drop typed JNI member access from the v0 surface and keep the rest (decision 9). The rules in decision 9 that close the remaining holes were decided by the coordinator under ADR-0007 principle 2, and are marked there. The decisions below were prepared by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto (ADR-0010 criterion 3a); decision 7 was prepared by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina confirmed it together with ADR-0010 decision 10 on 2026-12-03 (recorded in ADR-0015).
+- **Decided by:** Lumina (2026-12-03), recommendation accepted. The recommendation was the one recorded at the stop line (RFC-0011 §10.5, option 2): drop typed JNI member access from the v0 surface and keep the rest (decision 9). The rules in decision 9 that close the remaining holes were decided by the coordinator under ADR-0007 principle 2, and are marked there. The decisions below were prepared by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto (ADR-0010 criterion 3a); decision 7 was prepared by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina confirmed it together with ADR-0010 decision 10 on 2026-12-03 (recorded in ADR-0015). Decisions 11 and 12 (pass-5 and pass-6 rules) are the coordinator's, under ADR-0007 principle 2. **Acceptance after pass 6: Lumina 2026-12-03 (ADR-0016).**
 - **Decides:** RFC-0011
 - **Required by:** RFC-0010 §3.5 item 1; ADR-0010 criterion 3a
 
@@ -18,6 +18,8 @@ Review (RFC-0011 §10):
 - **Soundness pass 4.** A fourth fresh reviewer read the text after attempt 3 (`a883bcb`) and found 3 blocking holes, all in typed JNI member access: multi-descriptor `jni_class` names, unchecked export receiver classes, and ids that ignore access control and `final` (RFC-0011 §10.5). Not fixed by an agent: the stop line was reached, and the case went to Lumina (CONSTITUTION 3.4).
 - **Lumina's decision (2026-12-03).** Accept the recommendation: cut typed JNI member access from v0, keep the rest (decision 9). RFC-0011 §10.6 lists every hole of passes 1–4 with its status: each is closed by the cut or by a rule. No hole is open.
 - **Soundness pass 5.** A fifth fresh reviewer read the text after the cut (`067f911`) and found 3 blocking holes (JS reaching Wasm memory; natives left registered by a failed `JNI_OnLoad`; `throw_new` strings that are not Modified UTF-8), 4 medium and 9 minor items. Each is closed by a rule in decision 11; RFC-0011 §10.6 lists them.
+- **Soundness pass 6.** A sixth reviewer found 2 blocking holes (HotSpot unmapping the library; the address of a `std` C import in safe code), 3 medium and 10 minor items. Each is closed by a rule in decision 12 (RFC-0011 §10.6).
+- **Lumina's acceptance (2026-12-03, evening; ADR-0016).** Apply the pass-6 fixes, then accept RFC-0011. Further soundness checking moves to the implementing PRs, each with its own adversarial review and device tests; no more text-only passes.
 - **Decided on `main` meanwhile.** RFC-0012 (ADR-0012) refines RFC-0011's N9 for safe global borrows, and RFC-0014 (ADR-0014) is an interim C-callback binding that this ADR must replace (decision 10).
 - **No veto is open.** Web recorded no "cannot use this".
 
@@ -146,6 +148,19 @@ The coordinator decided these rules after soundness pass 5, under ADR-0007 princ
 
 To revert: each rule can be relaxed only by an RFC that shows the relaxed form sound and a new ADR (ADR-0007 principle 3). The m1 addition to decision 6's list is reverted by moving those checks into Wasm entry code, as decision 6's own revert note describes.
 
+### 12. Soundness rules of pass 6 (agent, ADR-0007 principle 2)
+
+The coordinator decided these after soundness pass 6, under ADR-0007 principle 2. The acceptance of RFC-0011 that follows them is Lumina's (ADR-0016). Each has its row and test in RFC-0011 §10.6:
+- **(agent, ADR-0007 principle 2) B6-1.** The generated `.so` sets `DF_1_NODELETE` in `DT_FLAGS_1`, so `dlclose` never unmaps it: neither after a failed `JNI_OnLoad` with a thread already inside a native, nor when HotSpot unloads its class loader (RFC-0011 §4.5). The implementing PR tests both routes on HotSpot and checks the flag.
+- **(agent, ADR-0007 principle 2) B6-2.** The address of any C import, in `std` or not, is `unsafe fn` and is taken only inside `unsafe` (RFC-0011 N1, §4.2).
+- **(agent, ADR-0007 principle 2) M6-1.** `JNI_OnLoad`'s failure path is `ExceptionOccurred` → `ExceptionClear` → `UnregisterNatives` → `Throw` → return `JNI_ERR`; `IsInstanceOf` parameter checks stop at the first mismatch (RFC-0011 §4.5).
+- **(agent, ADR-0007 principle 2) M6-2.** Each target's loader is neither the boot nor the platform loader, and all targets share one loader (`IsSameObject`); the platform deny list gains `com.sun.`, `org.w3c.`, `org.xml.`, `org.ietf.`, `org.json.`, `org.apache.http.` and `org.apache.harmony.` (RFC-0011 §4.5).
+- **(agent, ADR-0007 principle 2) M6-3.** `throw_new`'s run-time class name is the one named exemption from the constant-name rule, guarded by the B5-3 check; generic-dependent constants are not constants; `std` macro expansions count as `std` code (RFC-0011 §4.12).
+- **(agent, ADR-0007 principle 2) Minor items 1–10.** The `js_path` row names the W9 allowlist; a null non-`Option` `&T` result traps `boundary_null`; the class cache is published with release/acquire and deleted on a failed load; overloads are distinct targets; the `pthread` key is made with `pthread_once` and its destructor order is stated; child modules count as outside a `std` module; notes on `ui_thread_changed` and `throw_new`'s bound; RFC-0011 §9 item 9 is decided; the duplicate sentence in Consequences is removed.
+- **(agent, ADR-0007 principle 2) Engine limit.** V8's `CallSite.getThis()` on a Wasm frame is recorded in RFC-0011 §4.6 as a known engine limit, partly mitigated by #120; the two routes left open are reachable only by page code.
+
+To revert: as for decision 11, each rule is relaxed only by an RFC that shows the relaxed form sound and a new ADR (ADR-0007 principle 3). `DF_1_NODELETE` could be dropped only together with a design that makes unmapping safe on HotSpot.
+
 ## Criterion 3a
 
 ADR-0010 criterion 3a needs three things. This ADR gives the first:
@@ -158,7 +173,7 @@ ADR-0010 criterion 3a needs three things. This ADR gives the first:
 - RFC-0011 moves to "Decided (ADR-0011)".
 - The core lane implements RFC-0011 §8. Each step is one PR with its conformance tests and an independent review. Every soundness hole of RFC-0011 §10.6 that has a test there becomes a test that must be rejected or must trap.
 - The Android lane builds on §4.6–4.8 (AAPCS64, ELF imports, JNI glue, NativeActivity table). The Web lane's pre-gate work builds on §4.6 (shim generator, two `externref` tables, the `funcref` table).
-- Soundness review ran five times (RFC-0011 §10.3, §10.5); pass 5 read the v0 surface after decision 9, and its rules are decision 11. The implementing PRs' independent reviews check them against the text. The implementing PRs' independent reviews check the rules again against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
+- Soundness review ran six times (RFC-0011 §10.3, §10.5); passes 5 and 6 read the v0 surface after decision 9, and their rules are decisions 11 and 12. By Lumina's decision (ADR-0016) there are no more text-only passes: each implementing PR has its own adversarial review and device tests, which check the rules against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
 - Android code that needs a Java call (an IME or View call, for example) writes raw `unsafe` JNI or waits for a `std::android` wrapper (RFC-0011 §9 item 14) until typed member access is designed (RFC-0011 §11).
 - Decision 6 was confirmed by Lumina on 2026-12-03, together with ADR-0010 decision 10 (recorded in ADR-0015). Nothing in this ADR waits on Lumina.
 
