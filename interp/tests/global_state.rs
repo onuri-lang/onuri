@@ -766,6 +766,98 @@ fn close(t: Tok) { ext_call(); }
     assert!(d.to_json().contains("\"code\": \"2\""), "{}", d.to_json());
 }
 
+/// The scope-end drop rules of #122 (RFC-0012 10.8: `for_body_drop`, `view_holder_drop`, the
+/// drop order of H3) under rule B: a destructor that reaches an extern changes what the exports
+/// foreign code may re-enter change. With `ex` an export that clears `G` it is
+/// `foreign_call_under_global_borrow`; with no export touching `G` it compiles and the
+/// destructor is guarded (`at` the `k`-th `ext_call`), so an unseen re-entry of `main` traps.
+const SCOPE_END: &str = "extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { ext_call(); }
+#[drop(look)] resource struct Scan { data: &[u32], at: u32 }
+fn look(s: Scan) { ext_call(); output(s.data.len()); }
+#[drop(nop)] resource struct Scan0 { data: &[u32], at: u32 }
+fn nop(s: Scan0) { output(s.data.len()); }
+EX
+#[entry] fn main() {
+    let _ = G.push(5);
+    let _ = G.push(6);
+    BODY
+}
+";
+
+const EX: &str = "#[cap(ui_thread)] #[export(\"ex\")] pub fn ex() { G.clear(); }";
+
+#[test]
+fn scope_end_drops_that_reach_foreign_code_follow_rule_b() {
+    let bodies = [
+        // H1: a resource the `for` body owns, dropped at the end of every iteration.
+        "for x in G.as_slice() {\n        output(x);\n        let t = Tok { id: x };\n    }",
+        // H2: a holder whose own destructor reaches foreign code, at function-body level.
+        "let sc = Scan { data: G.as_slice(), at: 0 };\n    output(sc.at);",
+        // H3: a resource bound after a holder, so dropped before it.
+        "let sc = Scan0 { data: G.as_slice(), at: 0 };\n    let t = Tok { id: 1 };\n    output(sc.at);",
+        // The same in a nested block.
+        "{\n        let sc = Scan0 { data: G.as_slice(), at: 0 };\n        let t = Tok { id: 1 };\n    }\n    output(G.len());",
+    ];
+    for body in bodies {
+        let src = SCOPE_END.replace("EX", EX).replace("BODY", body);
+        let d = assert_rule(&src, "foreign_call_under_global_borrow");
+        assert!(d.msg.contains("may run foreign code"), "{body}: {}", d.msg);
+        // No export touches `G`: an unseen entry could, so the drop is guarded.
+        let src = SCOPE_END.replace("EX", "").replace("BODY", body);
+        let m = module(&src);
+        assert!(guard_insts(&m) > 0, "{body}");
+        let mut vm = Machine::new(&m, T::default()).unwrap();
+        vm.run_entry()
+            .unwrap_or_else(|d| panic!("{body}: {}", d.to_json()));
+        let host = T {
+            reenter: Some("@main".into()),
+            at: Some(0),
+            ..T::default()
+        };
+        let mut vm = Machine::new(&m, host).unwrap();
+        let d = vm.run_entry().unwrap_err();
+        assert!(
+            d.to_json().contains("\"code\": \"2\""),
+            "{body}: {}",
+            d.to_json()
+        );
+    }
+}
+
+#[test]
+fn a_holder_at_function_body_level_drops_before_by_value_parameters() {
+    // Review of #109: a function's end drops its locals (latest first) and then its by-value
+    // parameters (the later first), so a parameter whose destructor clears `G` runs after the
+    // holder's destructor has read its view. Also run on every native
+    // backend by the oracle (cg-x64/tests/oracle/global_holder_param.onu).
+    assert_eq!(
+        run_oracle("global_holder_param.onu", vec![0]),
+        [6, 3, 7, 101, 0, 5, 3, 7, 103, 102, 0]
+    );
+    assert_eq!(
+        run_oracle("global_holder_param.onu", vec![1]),
+        [6, 3, 7, 101, 0, 6, 3, 7, 103, 102, 0]
+    );
+    // A resource bound after the holder in the body is dropped before it: rejected.
+    let src = "extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { G.clear(); }
+#[drop(look)] resource struct Scan { data: &[u32], at: u32 }
+fn look(s: Scan) { output(s.data.len()); }
+fn run(t: Tok) {
+    let sc = Scan { data: G.as_slice(), at: 1 };
+    let u = Tok { id: 3 };
+    output(sc.at);
+}
+#[entry] fn main() { let _ = G.push(5); run(Tok { id: 1 }); }";
+    assert_rule(src, "view_holder_drop");
+}
+
 #[test]
 fn a_program_with_no_such_borrow_has_no_guard() {
     let m = module(&foreign("", "let x = G[0]; ext_call(); return x;"));

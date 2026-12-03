@@ -9,14 +9,14 @@ a06	reject global_borrow_call
 a07	reject global_borrow_call
 a08	reject global_borrow_call
 a12	reject global_borrow_call
-b01	reject pass a resource by its name or field
+b01	reject `VV[…]` is an element that gives `Vec<u32>`: pas
 b02	reject cannot borrow into a `Vec` or `Map` buffer, or a
 b03	ok [2, 1, 0]
-b04	reject pass a resource by its name or field
-b05	reject pass a resource by its name or field
-b06	reject pass a resource by its name or field
-b07	reject pass a resource by its name or field
-b08	reject pass a resource by its name or field
+b04	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b05	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b06	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b07	reject `loc[…]` is an element that gives `Vec<u32>`: pa
+b08	reject `VV[…]` is an element that gives `Vec<u32>`: pas
 b09	reject global_borrow_call
 b10	reject `get` copies the value, and Vec<u32> is not plai
 b11	trap - [0]
@@ -97,7 +97,7 @@ m09	reject move_out_of_global
 m10	reject move_out_of_global
 m11	reject expected a name, found Int(0, None)
 m12	reject move_out_of_global
-m12b	reject pass a resource by its name or field
+m12b	reject `…` is an `unsafe` block that gives `Vec<u32>`: 
 m12c	reject move_out_of_global
 m12d	reject move_out_of_global
 m12e	reject move_out_of_global
@@ -125,7 +125,7 @@ n_m09	reject move_out_of_global
 n_m10	reject move_out_of_global
 n_m11	reject expected a name, found Int(0, None)
 n_m12	reject move_out_of_global
-n_m12b	reject pass a resource by its name or field
+n_m12b	reject `…` is an `unsafe` block that gives `Vec<u32>`: 
 n_m12c	reject move_out_of_global
 n_m12d	reject move_out_of_global
 n_m12e	reject move_out_of_global

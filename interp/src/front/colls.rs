@@ -14,7 +14,7 @@ use super::{
     Fx, R, ResInfo, builtin_enum_ty, check_member, class_of, drop_glue, err, holds_view, is_copy,
     payload_offset, ptr_to, resource, ty_name, u32t, variants_of, view_field,
 };
-use crate::front::parse::{Expr, ExprKind, TyExpr};
+use crate::front::parse::{Expr, ExprKind, Stmt, TyExpr};
 use crate::ir::{self, BinOp, CmpOp, Inst, Op, Overflow, Term, Ty};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2235,18 +2235,38 @@ impl Fx<'_> {
                 matches!(&recv.kind, ExprKind::Var(n) if n == r && self.lookup(n).is_none());
             let mut roots = vec![r.to_string()];
             roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
-            if !direct
-                && let Some(g) = roots
-                    .iter()
-                    .find(|g| self.mut_global(g) && self.drop_of_touches(&c.elem, g))
-            {
+            // Rule B (RFC-0012 §4.7.3): a destructor that may reach foreign code changes what
+            // foreign code re-entering the program may change, and is guarded when only an entry
+            // the compiler cannot see could.
+            let gs: Vec<String> = if direct {
+                Vec::new()
+            } else {
+                roots.into_iter().filter(|g| self.mut_global(g)).collect()
+            };
+            let part = [Stmt::Expr(recv.clone())];
+            for g in gs {
+                let Some(rule) = self.rule_b_as(
+                    &g,
+                    |fx| fx.drop_of_touches(&c.elem, &g),
+                    &part,
+                    "global_reentrant_drop",
+                ) else {
+                    continue;
+                };
+                let how = if rule == "global_reentrant_drop" {
+                    format!("may itself change `{g}`")
+                } else {
+                    format!(
+                        "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that changes `{g}`"
+                    )
+                };
                 return Err(err(
                     line,
                     format!(
-                        "`{m}` drops elements stored inside the `global var` `{g}`, and their destructor may itself change `{g}` (and so free or move the storage being dropped); take the elements out first (`pop` in a loop), or keep the destructor from changing `{g}`"
+                        "`{m}` drops elements stored inside the `global var` `{g}`, and their destructor {how} (and so free or move the storage being dropped); take the elements out first (`pop` in a loop), or keep the destructor from changing `{g}`"
                     ),
                 )
-                .with("rule", "global_reentrant_drop"));
+                .with("rule", rule));
             }
         }
         let rt = self.method_ty(recv, m).unwrap();

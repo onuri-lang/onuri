@@ -1046,6 +1046,19 @@ fn foreign_err(g: &str, line: usize, rule: &str) -> Diag {
     .with("rule", rule)
 }
 
+/// What a scope-end drop's destructor may do to the `global var` `g`, for the message of a
+/// scope-end drop rule (`for_body_drop`, `view_holder_drop`) or, under rule B, of
+/// `foreign_call_under_global_borrow` (RFC-0012 §4.7.3 B3).
+fn drop_how(rule: &str, g: &str) -> String {
+    if rule == "foreign_call_under_global_borrow" {
+        format!(
+            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that may change `{g}`"
+        )
+    } else {
+        format!("may change `{g}`")
+    }
+}
+
 /// Every source line the statements `st` span: the lines of their expressions and of their
 /// `break`, `continue` and `return` statements (where a scope's drops are emitted), nested
 /// blocks and block values included. The entry guard brackets the foreign-reaching calls on
@@ -1680,6 +1693,9 @@ struct Fx<'a> {
     /// entry guard brackets, and the globals so borrowed.
     guard_lines: HashSet<usize>,
     guarded: HashSet<String>,
+    /// The line the function's own end-of-body drops (its locals, then its by-value
+    /// parameters) are emitted on: its declaration line.
+    end_line: usize,
     sigs: &'a HashMap<String, Sig>,
     globals: &'a HashMap<String, GlobalInfo>,
     /// The `global var`s each function may name or change, itself or through the functions and
@@ -2077,21 +2093,15 @@ impl Fx<'_> {
                             "cannot use a whole array as a value; index it further",
                         ));
                     }
-                    // A whole global collection is never moved or copied out (`let w = G;`,
-                    // `return G;`, `S { f: G }`): the global would keep its elements too, so a
-                    // resource would have two owners and the copy would alias its storage. It is
-                    // used in place, as a view, or element by element, as when it is passed to a
-                    // function (ADR-0007 principle 2). Its value is taken with `mem::take` or
-                    // `mem::replace` (B1, RFC-0012 §4.7).
+                    // A whole global collection (or any movable global) is never moved or
+                    // copied out as a value (`let w = G;`, a branch or block value, `let _ = G;`):
+                    // the global would keep its elements too, so a resource would have two owners
+                    // and the copy would alias its storage (B1, RFC-0012 §4.7; #121's
+                    // `global_whole_value` programs). Its value is taken with `mem::take` or
+                    // `mem::replace`; a plain-data struct is copied by `let` or a field read.
                     if matches!(g.ty, Ty::Struct(..)) {
                         if !is_copy(&g.ty) {
-                            return Err(err(
-                                line,
-                                format!(
-                                    "`{n}` is a `global` collection: v0 does not move or copy a whole one out (`let w = {n};`, `return {n};`); use it in place (`{n}.len()`, `{n}[i]`), as a view (`{n}.as_slice()`) or element by element, or take its value with `mem::take(&mut {n})` (leaving it empty) or `mem::replace(&mut {n}, v)`"
-                                ),
-                            )
-                            .with("rule", "global_whole_value"));
+                            return Err(move_out_of_global(n, line));
                         }
                         return Err(err(
                             line,
@@ -4286,22 +4296,31 @@ impl Fx<'_> {
                         (None, _) => self.chk_ty(init),
                     },
                 };
-                let changes = |g: &str| match &owned {
-                    Some(Ty::Struct(n, _)) => self.drop_changes(n, g),
+                let changes = |fx: &Self, g: &str| match &owned {
+                    Some(Ty::Struct(n, _)) => fx.drop_changes(n, g),
                     Some(_) => false,
-                    None => self.drops_touch(g),
+                    None => fx.drops_touch(g),
                 };
-                if let Some((h, g)) = holders
+                // It is dropped at the scope's end or at an early exit after it (rule B: the
+                // entry guard brackets a foreign-reaching destructor there).
+                let pairs: Vec<(String, String)> = holders
                     .iter()
-                    .find_map(|(h, gs)| gs.iter().find(|g| changes(g)).map(|g| (h, g)))
-                {
+                    .flat_map(|(h, gs)| gs.iter().map(move |g| (h.clone(), g.clone())))
+                    .collect();
+                for (h, g) in pairs {
+                    let Some(rule) =
+                        self.rule_b_as(&g, |fx| changes(fx, &g), &stmts[i..], "view_holder_drop")
+                    else {
+                        continue;
+                    };
                     return Err(err(
                         *line,
                         format!(
-                            "`{g}` is changed while `{h}` borrows it: `{name}` is bound after `{h}`, which holds a view of `{g}`, so it is dropped first at the end of their scope, and its destructor may change `{g}` before `{h}`'s destructor runs with that view. Fix: bind `{name}` before `{h}`"
+                            "`{g}` is changed while `{h}` borrows it: `{name}` is bound after `{h}`, which holds a view of `{g}`, so it is dropped first at the end of their scope, and its destructor {} before `{h}`'s destructor runs with that view. Fix: bind `{name}` before `{h}`",
+                            drop_how(rule, &g)
                         ),
                     )
-                    .with("rule", "view_holder_drop"));
+                    .with("rule", rule));
                 }
             }
             // Only now is the name bound: its initializer still sees an earlier binding of it.
@@ -4355,18 +4374,34 @@ impl Fx<'_> {
             .filter(|n| resource(n).is_some_and(|r| r.glue.is_some()));
             // RFC-0012 10.8: the drop lends the views to the destructor, as a move into a call
             // would. One that changes a `global var` they view would read it stale.
-            if let Some(t) = &holder
-                && let Some(g) = roots
+            // Under rule B a destructor that may reach foreign code changes what foreign code
+            // re-entering the program may change; the entry guard brackets it where it is
+            // dropped (the scope's end, an early exit, or a call it is moved into) when only an
+            // entry the compiler cannot see could.
+            if let Some(t) = &holder {
+                let gs: Vec<String> = roots
                     .iter()
-                    .find(|r| *r != name && self.mut_global(r) && self.drop_changes(t, r))
-            {
-                return Err(err(
-                    *line,
-                    format!(
-                        "`{g}` is changed while `{name}` borrows it: `{name}` holds a view of `{g}`, and its destructor, which runs with that view when `{name}` is dropped, may change `{g}`. Fix: change `{g}` outside the destructor, or keep an index into `{g}` in `{name}` instead of a view"
-                    ),
-                )
-                .with("rule", "view_holder_drop"));
+                    .filter(|r| *r != name && self.mut_global(r))
+                    .cloned()
+                    .collect();
+                for g in gs {
+                    let Some(rule) = self.rule_b_as(
+                        &g,
+                        |fx| fx.drop_changes(t, &g),
+                        &stmts[i..],
+                        "view_holder_drop",
+                    ) else {
+                        continue;
+                    };
+                    return Err(err(
+                        *line,
+                        format!(
+                            "`{g}` is changed while `{name}` borrows it: `{name}` holds a view of `{g}`, and its destructor, which runs with that view when `{name}` is dropped, {}. Fix: change `{g}` outside the destructor, or keep an index into `{g}` in `{name}` instead of a view",
+                            drop_how(rule, &g)
+                        ),
+                    )
+                    .with("rule", rule));
+                }
             }
             let dtor = holder.is_some();
             if dtor {
@@ -5364,9 +5399,14 @@ impl Fx<'_> {
             let mut lines = Vec::new();
             stmt_lines(calls, &mut lines);
             // The drops at the end of a nested block carry no line (0): guard those too when a
-            // destructor this function may run reaches foreign code (conservative).
+            // destructor this function may run reaches foreign code (conservative). A view
+            // holder (and what is bound after it) lives to its scope's end, which may be the
+            // function body's, whose drops carry the declaration line.
             if !self.drop_foreign.is_empty() {
                 lines.push(0);
+                if own_rule == "view_holder_drop" {
+                    lines.push(self.end_line);
+                }
             }
             self.guard_lines.extend(lines);
             self.guarded.insert(g.to_string());
@@ -6130,11 +6170,13 @@ impl Fx<'_> {
     }
 
     /// Dropping a value of the resource type `tyname` may change the `global var` `g`: its
-    /// destructor (or, through a host callback in a C library, an export it re-enters: RFC-0014
-    /// §4 item 3) changes it. A type whose drop glue runs more than one destructor (resource
-    /// fields, an enum payload) counts every destructor this function may run (`drops_touch`).
-    /// Outside a C library an extern call runs no Onuri code: main's interim host contract,
-    /// until RFC-0012 §4.7's foreign-reaching call rules (rule B) replace it.
+    /// destructor changes it, by name or, when it may reach foreign code, through an enterable
+    /// root that foreign code may re-enter (rule B, RFC-0012 §4.7.3 B3: every export and
+    /// `export_addr` target; in a C library the host callbacks of RFC-0014 §4 item 3), as
+    /// `call_touches` counts it under the current `ChkMode`. A type whose drop glue runs more
+    /// than one destructor (resource fields, an enum payload) counts every destructor this
+    /// function may run (`drops_touch`). Callers run it through `rule_b_as`, which names the
+    /// breach and places the entry guard.
     fn drop_changes(&self, tyname: &str, g: &str) -> bool {
         let Some(i) = resource(tyname) else {
             return false;
@@ -7980,7 +8022,7 @@ impl Fx<'_> {
     /// `block`, with `end` called on the block's own scope (its depth in `scope_res`) once its
     /// statements are lowered, before its end-of-scope drops: also when it ends diverged, as
     /// the drops of a `continue` are those of its end.
-    fn block_then(&mut self, stmts: &[Stmt], end: impl FnOnce(&Self, usize) -> R<()>) -> R<()> {
+    fn block_then(&mut self, stmts: &[Stmt], end: impl FnOnce(&mut Self, usize) -> R<()>) -> R<()> {
         if self.cand == Candidate::A {
             self.check_borrows(stmts)?;
         }
@@ -8010,7 +8052,7 @@ impl Fx<'_> {
         &mut self,
         body: &[Stmt],
         line: usize,
-        end: impl FnOnce(&Self, usize) -> R<()>,
+        end: impl FnOnce(&mut Self, usize) -> R<()>,
     ) -> R<()> {
         let (outer, before) = (self.open_owners(), self.moved.clone());
         let used_before = self.used.clone();
@@ -8042,23 +8084,36 @@ impl Fx<'_> {
     /// at the end of every iteration (and at each `continue`), while the loop still holds its
     /// view of the `global var`s in `held`. A destructor that changes one of them would leave the
     /// view stale for the next iteration (ADR-0007 principle 2), as a nested block's drops would
-    /// (`acc_stmt`); the borrow check before lowering cannot see the body's own bindings.
-    fn for_body_end(&self, depth: usize, held: &[String], line: usize) -> R<()> {
-        for (owner, tyname) in self.scope_drops(depth) {
-            if let Some(g) = held.iter().find(|g| self.drop_changes(tyname, g)) {
-                let name = &self.owner_names[owner];
+    /// (`acc_stmt`); the borrow check before lowering cannot see the body's own bindings. Under
+    /// rule B (RFC-0012 §4.7.3) a destructor that may reach foreign code changes what foreign
+    /// code re-entering the program may change (`foreign_call_under_global_borrow`), and one that
+    /// an entry the compiler cannot see could make change it is guarded (`rule_b_as`).
+    fn for_body_end(&mut self, depth: usize, held: &[String], body: &[Stmt], line: usize) -> R<()> {
+        let drops: Vec<(String, String)> = self
+            .scope_drops(depth)
+            .map(|(o, t)| (o.clone(), t.clone()))
+            .collect();
+        for (owner, tyname) in drops {
+            for g in held {
+                let Some(rule) =
+                    self.rule_b_as(g, |fx| fx.drop_changes(&tyname, g), body, "for_body_drop")
+                else {
+                    continue;
+                };
+                let name = &self.owner_names[&owner];
                 let what = if name == "_" {
                     "the value bound by `let _ =`".to_string()
                 } else {
                     format!("`{name}`")
                 };
+                let how = drop_how(rule, g);
                 return Err(err(
                     line,
                     format!(
-                        "`{g}` is borrowed by this `for` loop for the whole loop, and {what} is a resource dropped at the end of each iteration whose destructor may change `{g}` (the loop would go on with a stale view). Fix: iterate `0..n` by index instead, or keep the resource outside the loop"
+                        "`{g}` is borrowed by this `for` loop for the whole loop, and {what} is a resource dropped at the end of each iteration whose destructor {how} (the loop would go on with a stale view). Fix: iterate `0..n` by index instead, or keep the resource outside the loop"
                     ),
                 )
-                .with("rule", "for_body_drop"));
+                .with("rule", rule));
             }
         }
         Ok(())
@@ -8261,8 +8316,8 @@ impl Fx<'_> {
                 self.scoped_refs.last_mut().unwrap().push(var.to_string());
             }
         }
-        let r = self.loop_body_then(body, line, |fx: &Self, depth| {
-            fx.for_body_end(depth, &held, line)
+        let r = self.loop_body_then(body, line, |fx: &mut Self, depth| {
+            fx.for_body_end(depth, &held, body, line)
         });
         self.pop_scope();
         self.loops.pop();
@@ -11003,6 +11058,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             chk_mode: std::cell::Cell::new(ChkMode::Normal),
             guard_lines: HashSet::new(),
             guarded: HashSet::new(),
+            end_line: f.line,
             sigs: &sigs,
             globals: &globals,
             touches: &touches,

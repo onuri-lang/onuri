@@ -88,8 +88,10 @@ fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
 /// the global owns is dropped at the end of each iteration (`for_body_drop`). `b*`: a resource
 /// that holds a view of the global is dropped, lending the view to its destructor
 /// (`view_holder_drop`), or a resource bound after such a holder in the same scope, so dropped
-/// before it, changes the global first (b06-b13, review of #122). A program whose first line starts `// library:` is compiled as a C
-/// library, where an extern call may re-enter an export that changes the global. `c*` are
+/// before it, changes the global first (b06-b13, review of #122). In a program whose first
+/// line starts `// library:` the destructor changes the global only through an extern that may
+/// re-enter an export that changes it: rule B's `foreign_call_under_global_borrow` (RFC-0012
+/// §4.7.3 B3), compiled as a C library or not, as for any foreign-reaching call. `c*` are
 /// accepted forms. Each must-reject program ran with a stale view on main, inside `critical`.
 #[test]
 fn a_scope_end_drop_counts_as_a_change_to_the_global_a_view_borrows() {
@@ -110,6 +112,7 @@ fn a_scope_end_drop_counts_as_a_change_to_the_global_a_view_borrows() {
             compile(&src)
         };
         let want = match f.as_bytes()[0] {
+            b'a' | b'b' if lib => Some("foreign_call_under_global_borrow"),
             b'a' => Some("for_body_drop"),
             b'b' => Some("view_holder_drop"),
             _ => None,
@@ -125,9 +128,15 @@ fn a_scope_end_drop_counts_as_a_change_to_the_global_a_view_borrows() {
                 check(&m).unwrap_or_else(|ds| panic!("{f}: {}", ds[0].to_json()));
             }
         }
-        // Outside a C library an extern call runs no Onuri code: the library programs compile.
+        // Outside a C library the same extern is foreign-reaching too (rule B replaces main's
+        // interim host contract): the same verdict.
         if lib {
-            compile(&src).unwrap_or_else(|d| panic!("{f}: {}", d.to_json()));
+            match (compile(&src), want) {
+                (Err(d), Some(w)) => assert!(d.to_json().contains(w), "{f}: {}", d.to_json()),
+                (Ok(_), None) => {}
+                (Ok(_), Some(_)) => panic!("{f}: compiled outside a C library, but must fail"),
+                (Err(d), None) => panic!("{f}: {}", d.to_json()),
+            }
         }
     }
 }
