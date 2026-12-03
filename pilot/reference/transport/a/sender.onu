@@ -11,9 +11,9 @@ use pkg::timer::Timer;
 extern fn conn_send(h: i32, v: u32);
 
 // Bytes a sender keeps until they are acked.
-pub global BUFFER: u32 = 16;
+pub const BUFFER: u32 = 16;
 // The duplicate ack that triggers a fast retransmit.
-pub global FAST_RETRANSMIT: u32 = 3;
+pub const FAST_RETRANSMIT: u32 = 3;
 
 // The bytes not yet acked are `buf[(head + i) % 16]` for `i < len`, the one with sequence
 // number `una` first; the first `sent` of them are in flight. The FIN is in flight once

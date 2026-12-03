@@ -3,8 +3,8 @@
 extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 
-pub global MAX_PATTERN: u32 = 40;
-pub global MAX_SUBJECTS: u32 = 8;
+pub const MAX_PATTERN: u32 = 40;
+pub const MAX_SUBJECTS: u32 = 8;
 
 // The pattern's bytes, then where each subject's bytes start in the input and how many.
 pub struct Input {

@@ -11,10 +11,10 @@ use pkg::encode;
 use pkg::encode::EncError;
 
 // Most IRQ vectors ARMv7-M allows (`elf::MAX_IRQS`).
-global MAX_IRQS: u32 = 496;
+const MAX_IRQS: u32 = 496;
 // ELF header and program header sizes.
-global EHSIZE: u32 = 52;
-global PHENTSIZE: u32 = 32;
+const EHSIZE: u32 = 52;
+const PHENTSIZE: u32 = 32;
 
 // A vector: exception number and handler label.
 struct Handler { e: u32, label: u32 }

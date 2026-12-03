@@ -8,7 +8,7 @@ extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 extern fn output(v: u32);
 
-global SEED: u32 = 7;
+const SEED: u32 = 7;
 
 fn lexer_new(len: u32) -> Lexer {
     return Lexer { pos: 0, len: len };

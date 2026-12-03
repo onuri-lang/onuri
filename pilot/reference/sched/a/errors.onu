@@ -1,18 +1,18 @@
 // pkg::errors: the status codes of the task text.
 
-pub global BAD_TASK: u32 = 1;
-pub global LIVE: u32 = 2;
-pub global NOT_LIVE: u32 = 3;
-pub global BAD_ARG: u32 = 4;
-pub global IDLE: u32 = 5;
-pub global NO_SEM: u32 = 6;
-pub global SEM_EXISTS: u32 = 7;
-pub global RELOCK: u32 = 8;
-pub global NOT_OWNER: u32 = 9;
-pub global OVERFLOW: u32 = 10;
-pub global DEADLOCK: u32 = 11;
-pub global TRUNCATED: u32 = 12;
-pub global BAD_OPCODE: u32 = 13;
+pub const BAD_TASK: u32 = 1;
+pub const LIVE: u32 = 2;
+pub const NOT_LIVE: u32 = 3;
+pub const BAD_ARG: u32 = 4;
+pub const IDLE: u32 = 5;
+pub const NO_SEM: u32 = 6;
+pub const SEM_EXISTS: u32 = 7;
+pub const RELOCK: u32 = 8;
+pub const NOT_OWNER: u32 = 9;
+pub const OVERFLOW: u32 = 10;
+pub const DEADLOCK: u32 = 11;
+pub const TRUNCATED: u32 = 12;
+pub const BAD_OPCODE: u32 = 13;
 
 // Error 1 unless `t` is a task number.
 pub fn task_number(t: u32) -> Result<u32, u32> {

@@ -5,7 +5,7 @@ use pkg::objects;
 use pkg::objects::Prog;
 use pkg::symbols;
 
-pub global MAX_IMAGE: u32 = 160;
+pub const MAX_IMAGE: u32 = 160;
 
 // `starts[objects::slot(o, k)]` is where section `k` of object `o` is placed.
 pub struct Layout {

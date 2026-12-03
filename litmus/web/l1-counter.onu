@@ -12,9 +12,9 @@ extern fn dom_set_text(node: i32, p: *u8, n: u32);
 extern fn dom_listen(node: i32, kind: u32);
 
 // Tag and event codes of host.web (interp/src/web.rs).
-global SPAN: u32 = 2;
-global BUTTON: u32 = 3;
-global CLICK: u32 = 1;
+const SPAN: u32 = 2;
+const BUTTON: u32 = 3;
+const CLICK: u32 = 1;
 
 global var LABEL: i32 = 0;
 global var PLUS: i32 = 0;

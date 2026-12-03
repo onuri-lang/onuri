@@ -3,8 +3,8 @@
 use pkg::errors;
 use pkg::plans;
 
-pub global MAX_RECORDS: u32 = 12;   // records per period
-pub global MAX_UNITS: u32 = 1000;   // units per record
+pub const MAX_RECORDS: u32 = 12;   // records per period
+pub const MAX_UNITS: u32 = 1000;   // units per record
 
 // Account a (1-8) has count[a] records; its record k is day / units / plan[a * 12 + k], where
 // plan is 0 for usage and the new plan for a plan change. start[a] is the plan the period

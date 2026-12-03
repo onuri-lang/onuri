@@ -3,15 +3,15 @@
 // it through free functions.
 
 // Task states, numbered as STAT gives them.
-pub global FREE: u32 = 0;
-pub global READY: u32 = 1;
-pub global RUNNING: u32 = 2;
-pub global SLEEPING: u32 = 3;
-pub global WAIT_MUTEX: u32 = 4;
-pub global WAIT_SEM: u32 = 5;
+pub const FREE: u32 = 0;
+pub const READY: u32 = 1;
+pub const RUNNING: u32 = 2;
+pub const SLEEPING: u32 = 3;
+pub const WAIT_MUTEX: u32 = 4;
+pub const WAIT_SEM: u32 = 5;
 
 // No running task (the CPU is idle), no owner.
-pub global NOBODY: u32 = 0;
+pub const NOBODY: u32 = 0;
 
 pub struct Sched {
     // Per task.

@@ -4,17 +4,17 @@ use pkg::errors;
 extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 
-pub global OPEN: u32 = 1;
-pub global WRITE: u32 = 2;
-pub global ACK: u32 = 3;
-pub global DATA: u32 = 4;
-pub global FIN: u32 = 5;
-pub global CLOSE: u32 = 6;
-pub global TICK: u32 = 7;
-pub global STAT: u32 = 8;
+pub const OPEN: u32 = 1;
+pub const WRITE: u32 = 2;
+pub const ACK: u32 = 3;
+pub const DATA: u32 = 4;
+pub const FIN: u32 = 5;
+pub const CLOSE: u32 = 6;
+pub const TICK: u32 = 7;
+pub const STAT: u32 = 8;
 
 // The most bytes a WRITE can have without being out of range.
-pub global MAX_BYTES: u32 = 16;
+pub const MAX_BYTES: u32 = 16;
 
 // One event: its opcode, its fixed operands (`a[0]` is the connection, or the tick count),
 // and for WRITE the byte count `n` and the bytes (the first 16; a longer WRITE is out of

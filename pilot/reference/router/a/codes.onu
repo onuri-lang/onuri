@@ -4,43 +4,43 @@
 // Commands answer with a status word first. Codes 1-6 are command errors, 7 and 8 stop the
 // program, and 10-16 are the verdicts of a packet that was received (0: forwarded).
 
-pub global OK: u32 = 0;
+pub const OK: u32 = 0;
 
 // Command errors.
-pub global BAD_IF: u32 = 1;
-pub global IF_DOWN: u32 = 2;
-pub global BAD_ARG: u32 = 3;
-pub global EXISTS: u32 = 4;
-pub global NOT_FOUND: u32 = 5;
-pub global FULL: u32 = 6;
+pub const BAD_IF: u32 = 1;
+pub const IF_DOWN: u32 = 2;
+pub const BAD_ARG: u32 = 3;
+pub const EXISTS: u32 = 4;
+pub const NOT_FOUND: u32 = 5;
+pub const FULL: u32 = 6;
 
 // Errors that stop the program.
-pub global TRUNCATED: u32 = 7;
-pub global BAD_OPCODE: u32 = 8;
+pub const TRUNCATED: u32 = 7;
+pub const BAD_OPCODE: u32 = 8;
 
 // Packet verdicts.
-pub global FORWARDED: u32 = 0;
-pub global LOCAL: u32 = 10;
-pub global BAD_CHECKSUM: u32 = 11;
-pub global TTL_EXCEEDED: u32 = 12;
-pub global NO_ROUTE: u32 = 13;
-pub global NO_NEIGHBOUR: u32 = 14;
-pub global TOO_BIG: u32 = 15;
-pub global DENIED: u32 = 16;
+pub const FORWARDED: u32 = 0;
+pub const LOCAL: u32 = 10;
+pub const BAD_CHECKSUM: u32 = 11;
+pub const TTL_EXCEEDED: u32 = 12;
+pub const NO_ROUTE: u32 = 13;
+pub const NO_NEIGHBOUR: u32 = 14;
+pub const TOO_BIG: u32 = 15;
+pub const DENIED: u32 = 16;
 
 // Addresses and limits.
-pub global BROADCAST: u32 = 4294967295;
-pub global ALL_ONES: u32 = 4294967295;
-pub global INTERFACES: u32 = 4;
-pub global MAX_ROUTES: u32 = 8;
-pub global MAX_RULES: u32 = 6;
-pub global MAX_NEIGHBOURS: u32 = 4;
-pub global NEIGHBOUR_LIFETIME: u32 = 30;
-pub global MAX_TICK: u32 = 1000;
-pub global MIN_MTU: u32 = 68;
-pub global MAX_MTU: u32 = 65535;
-pub global MAX_TTL: u32 = 255;
-pub global MAX_LEN: u32 = 65535;
+pub const BROADCAST: u32 = 4294967295;
+pub const ALL_ONES: u32 = 4294967295;
+pub const INTERFACES: u32 = 4;
+pub const MAX_ROUTES: u32 = 8;
+pub const MAX_RULES: u32 = 6;
+pub const MAX_NEIGHBOURS: u32 = 4;
+pub const NEIGHBOUR_LIFETIME: u32 = 30;
+pub const MAX_TICK: u32 = 1000;
+pub const MIN_MTU: u32 = 68;
+pub const MAX_MTU: u32 = 65535;
+pub const MAX_TTL: u32 = 255;
+pub const MAX_LEN: u32 = 65535;
 
 // The netmask of a prefix of `len` bits (0 to 32).
 pub fn mask(len: u32) -> u32 {

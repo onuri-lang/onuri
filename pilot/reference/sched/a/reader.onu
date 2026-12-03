@@ -4,18 +4,18 @@ use pkg::errors;
 extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 
-pub global SPAWN: u32 = 1;
-pub global YIELD: u32 = 2;
-pub global SLEEP: u32 = 3;
-pub global TICK: u32 = 4;
-pub global LOCK: u32 = 5;
-pub global UNLOCK: u32 = 6;
-pub global SEM: u32 = 7;
-pub global DOWN: u32 = 8;
-pub global UP: u32 = 9;
-pub global EXIT: u32 = 10;
-pub global PRIO: u32 = 11;
-pub global STAT: u32 = 12;
+pub const SPAWN: u32 = 1;
+pub const YIELD: u32 = 2;
+pub const SLEEP: u32 = 3;
+pub const TICK: u32 = 4;
+pub const LOCK: u32 = 5;
+pub const UNLOCK: u32 = 6;
+pub const SEM: u32 = 7;
+pub const DOWN: u32 = 8;
+pub const UP: u32 = 9;
+pub const EXIT: u32 = 10;
+pub const PRIO: u32 = 11;
+pub const STAT: u32 = 12;
 
 // One command: its opcode and up to two operands.
 pub struct Cmd {

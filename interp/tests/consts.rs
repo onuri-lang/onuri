@@ -1,6 +1,7 @@
 //! RFC-0012 items 1 and 2 (ADR-0012 step 4): `const` items and array list literals.
 //! Conformance programs of RFC-0012 section 7 (item 1, item 2, and the review additions for
-//! them: §10.4 finding 7 and 8, §10.5 B4, §10.6 and §10.7), plus typed `rodata` (section 5).
+//! them: §10.4 finding 7 and 8, §10.5 B4, §10.6 and §10.7), plus typed `rodata` (section 5),
+//! and step 5: an immutable `global` is an error whose fix is the `const`.
 
 use onuri_interp::Diag;
 use onuri_interp::check::check;
@@ -528,7 +529,7 @@ fn a_const_holds_plain_data_only() {
         ("const V: *u8 = 0;", "raw pointer"),
         ("const V: Atomic<u32> = 0;", "Atomic"),
         (
-            "global G: u32 = 1;\nconst V: u32 = G;",
+            "global var G: u32 = 1;\nconst V: u32 = G;",
             "`G` is not a const",
         ),
         ("const V: Option<u32> = Some(1);", "Option"),
@@ -834,4 +835,87 @@ fn a_length_never_silently_uses_a_const_a_local_hides() {
         "{}",
         d.to_json()
     );
+}
+
+// ---- ADR-0012 step 5: an immutable `global` is a `const` ----
+
+/// A `global` that is neither `var` nor `Atomic` is `"rule": "immutable_global"` (RFC-0012
+/// 4.1), and its fix, pasted over the item, compiles to the same program.
+#[test]
+fn an_immutable_global_is_an_error_whose_fix_compiles() {
+    let main = "#[entry] fn main() -> u32 { return USE; }";
+    for (item, fixed, uses) in [
+        ("global N: u32 = 7;", "const N: u32 = 7;", "N"),
+        (
+            "pub global E: i32 = -3;",
+            "pub const E: i32 = -3;",
+            "(E + 10) as u32",
+        ),
+        (
+            "global H: u64 = 0x10u64;",
+            "const H: u64 = 16u64;",
+            "H as u32",
+        ),
+        (
+            "global T:[u8;4]=[9u8;  4];",
+            "const T: [u8;4] = [9u8; 4];",
+            "T[3] as u32",
+        ),
+        (
+            "global F: f32 = 1.5f32;",
+            "const F: f32 = 1.5f32;",
+            "(F * 2.0f32) as u32",
+        ),
+        ("global D: f64 = 2.0;", "const D: f64 = 2.0;", "D as u32"),
+        (
+            "global B: bool = true;",
+            "const B: bool = true;",
+            "B as u32",
+        ),
+    ] {
+        let src = format!("{item}\n{}", main.replace("USE", uses));
+        let d = reject(&src);
+        assert_eq!(
+            extra(&d, "rule"),
+            Some("immutable_global"),
+            "{}",
+            d.to_json()
+        );
+        assert_eq!(d.line, 1);
+        assert!(d.msg.contains("const"), "{}", d.to_json());
+        let fix = extra(&d, "fix").unwrap();
+        assert_eq!(fix, format!("write `{fixed}`"), "{item}");
+        let pasted = fix
+            .strip_prefix("write `")
+            .and_then(|f| f.strip_suffix('`'))
+            .unwrap();
+        run(&format!("{pasted}\n{}", main.replace("USE", uses)));
+    }
+    // `global var` and `Atomic` globals are unchanged.
+    assert_eq!(
+        run(
+            "global var G: u32 = 4;\nglobal A: Atomic<u32> = 1;\n#[entry] fn main() -> u32 { G = G + 1; A.store(A.load() + G); return A.load(); }"
+        ),
+        6
+    );
+    // In a package as well, naming the file.
+    let files: Vec<(String, String)> = [
+        (
+            "main.onu",
+            "use pkg::cfg::K;\n#[entry] fn main() -> u32 { return K; }\n",
+        ),
+        ("cfg.onu", "\npub global K: u32 = 5;\n"),
+    ]
+    .iter()
+    .map(|(f, s)| (f.to_string(), s.to_string()))
+    .collect();
+    let d = compile_package(&files, Candidate::A).unwrap_err();
+    assert_eq!(
+        extra(&d, "rule"),
+        Some("immutable_global"),
+        "{}",
+        d.to_json()
+    );
+    assert_eq!((extra(&d, "file"), d.line), (Some("cfg.onu"), 2));
+    assert_eq!(extra(&d, "fix"), Some("write `pub const K: u32 = 5;`"));
 }

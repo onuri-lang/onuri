@@ -18,9 +18,9 @@ use pkg::timer;
 extern fn conn_open(id: u32) -> i32;
 extern fn conn_close(h: i32);
 
-pub global SLOTS: u32 = 4;
+pub const SLOTS: u32 = 4;
 // The message kind of one tick; event messages use their opcode.
-global TICK_MSG: u32 = 100;
+const TICK_MSG: u32 = 100;
 
 // An open connection of the host; dropping it closes it, exactly once.
 #[drop(close_link)] resource struct Link { h: i32 }

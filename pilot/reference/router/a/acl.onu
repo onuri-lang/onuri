@@ -5,8 +5,8 @@
 // `dst/dst_len`. The first rule that matches decides; a packet no rule matches is permitted.
 use pkg::codes;
 
-pub global PERMIT: u32 = 1;
-pub global DENY: u32 = 0;
+pub const PERMIT: u32 = 1;
+pub const DENY: u32 = 0;
 
 pub struct Rule {
     action: u32,

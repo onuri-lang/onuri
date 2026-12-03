@@ -52,21 +52,21 @@ global var FOCUSED: bool = false;
 global var COLOR: u32 = 0;
 
 // ANativeActivityCallbacks slots (android/native_activity.h).
-global ON_RESUME: u64 = 1;
-global ON_SAVE_INSTANCE_STATE: u64 = 2;
-global ON_PAUSE: u64 = 3;
-global ON_DESTROY: u64 = 5;
-global ON_WINDOW_FOCUS_CHANGED: u64 = 6;
-global ON_WINDOW_CREATED: u64 = 7;
-global ON_WINDOW_RESIZED: u64 = 8;
-global ON_WINDOW_REDRAW_NEEDED: u64 = 9;
-global ON_WINDOW_DESTROYED: u64 = 10;
-global ON_QUEUE_CREATED: u64 = 11;
-global ON_QUEUE_DESTROYED: u64 = 12;
+const ON_RESUME: u64 = 1;
+const ON_SAVE_INSTANCE_STATE: u64 = 2;
+const ON_PAUSE: u64 = 3;
+const ON_DESTROY: u64 = 5;
+const ON_WINDOW_FOCUS_CHANGED: u64 = 6;
+const ON_WINDOW_CREATED: u64 = 7;
+const ON_WINDOW_RESIZED: u64 = 8;
+const ON_WINDOW_REDRAW_NEEDED: u64 = 9;
+const ON_WINDOW_DESTROYED: u64 = 10;
+const ON_QUEUE_CREATED: u64 = 11;
+const ON_QUEUE_DESTROYED: u64 = 12;
 
-global LOG_INFO: i32 = 4;
-global MOTION: i32 = 2;
-global ACTION_DOWN: i32 = 0;
+const LOG_INFO: i32 = 4;
+const MOTION: i32 = 2;
+const ACTION_DOWN: i32 = 0;
 
 // RGBA_8888 as a little-endian word: red, green, blue, white.
 fn rgba(c: u32) -> u32 {

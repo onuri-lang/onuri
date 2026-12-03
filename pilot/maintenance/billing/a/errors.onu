@@ -1,21 +1,21 @@
 // pkg::errors: the error codes of the billing program. A command that fails outputs only its
 // code and changes nothing; TRUNCATED and BAD_OPCODE also stop the reading of the input.
 
-pub global BAD_PLAN: u32 = 1;      // a plan number is not 1-4
-pub global BAD_ACCOUNT: u32 = 2;   // an account number is not 1-8
-pub global EXISTS: u32 = 3;        // OPEN of an account number that was opened before
-pub global NO_PLAN: u32 = 4;       // the plan has not been defined
-pub global NO_ACCOUNT: u32 = 5;    // the account has not been opened
-pub global CLOSED: u32 = 6;        // the account is closed
-pub global BAD_ARG: u32 = 7;       // an amount, price, fee, bound or unit count out of range
-pub global BAD_DAY: u32 = 8;       // a day past the period, or before the last record's day
-pub global FULL: u32 = 9;          // the period is full, or no invoice number is left
-pub global IN_USE: u32 = 10;       // PLAN for a plan an open account is on
-pub global PENDING: u32 = 11;      // CLOSE of an account whose period holds records
-pub global NO_INVOICE: u32 = 12;   // the invoice number has not been issued
-pub global TOO_MUCH: u32 = 13;     // a refund larger than what is refundable
-pub global TRUNCATED: u32 = 14;    // the input ends inside a command
-pub global BAD_OPCODE: u32 = 15;   // an opcode the program does not know
+pub const BAD_PLAN: u32 = 1;      // a plan number is not 1-4
+pub const BAD_ACCOUNT: u32 = 2;   // an account number is not 1-8
+pub const EXISTS: u32 = 3;        // OPEN of an account number that was opened before
+pub const NO_PLAN: u32 = 4;       // the plan has not been defined
+pub const NO_ACCOUNT: u32 = 5;    // the account has not been opened
+pub const CLOSED: u32 = 6;        // the account is closed
+pub const BAD_ARG: u32 = 7;       // an amount, price, fee, bound or unit count out of range
+pub const BAD_DAY: u32 = 8;       // a day past the period, or before the last record's day
+pub const FULL: u32 = 9;          // the period is full, or no invoice number is left
+pub const IN_USE: u32 = 10;       // PLAN for a plan an open account is on
+pub const PENDING: u32 = 11;      // CLOSE of an account whose period holds records
+pub const NO_INVOICE: u32 = 12;   // the invoice number has not been issued
+pub const TOO_MUCH: u32 = 13;     // a refund larger than what is refundable
+pub const TRUNCATED: u32 = 14;    // the input ends inside a command
+pub const BAD_OPCODE: u32 = 15;   // an opcode the program does not know
 
 // Err(code) unless `condition` holds.
 pub fn check(condition: bool, code: u32) -> Result<u32, u32> {

@@ -2,7 +2,7 @@
 use pkg::errors;
 use pkg::schema::Db;
 
-pub global MAX_DEPTH: u32 = 3;
+pub const MAX_DEPTH: u32 = 3;
 
 pub struct Txn {
     saved: Vec<Db>,

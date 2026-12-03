@@ -6,11 +6,11 @@ use pkg::isa;
 extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 
-pub global MAX_BASE: u32 = 0xFFFF;
-pub global MAX_SYMBOL: u32 = 31;
-pub global MAX_REGISTER: u32 = 15;
-pub global MAX_POWER: u32 = 4;
-pub global MAX_SPACE: u32 = 64;
+pub const MAX_BASE: u32 = 0xFFFF;
+pub const MAX_SYMBOL: u32 = 31;
+pub const MAX_REGISTER: u32 = 15;
+pub const MAX_POWER: u32 = 4;
+pub const MAX_SPACE: u32 = 64;
 
 // One directive: its code, its position, and up to 3 operands.
 pub struct Dir {

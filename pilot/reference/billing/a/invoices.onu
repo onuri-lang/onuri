@@ -9,8 +9,8 @@ use pkg::accounts::Accounts;
 use pkg::usage;
 use pkg::usage::Usage;
 
-pub global MAX_INVOICES: u32 = 24;
-pub global STATEMENT_LINES: u32 = 3;
+pub const MAX_INVOICES: u32 = 24;
+pub const STATEMENT_LINES: u32 = 3;
 
 // Invoice i (1-24) lives in slot i.
 pub struct Ledger {

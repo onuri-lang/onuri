@@ -162,7 +162,8 @@ fn loop_slots_are_allocated_once_per_call() {
 fn duplicate_items_are_rejected() {
     assert!(compile_err("fn f() {} fn f() {} #[entry] fn main() {}").contains("more than once"));
     assert!(
-        compile_err("global g: u8 = 1; fn g() {} #[entry] fn main() {}").contains("more than once")
+        compile_err("global var g: u8 = 1; fn g() {} #[entry] fn main() {}")
+            .contains("more than once")
     );
 }
 
@@ -183,11 +184,12 @@ fn literal_expressions_on_the_left_take_the_other_side_type() {
 #[test]
 fn global_initializers_are_checked() {
     assert!(
-        compile_err("global g: u8 = 5u32; #[entry] fn main() {}").contains("initializer has type")
+        compile_err("global var g: u8 = 5u32; #[entry] fn main() {}")
+            .contains("initializer has type")
     );
-    assert!(compile_err("global g: u8 = 300; #[entry] fn main() {}").contains("does not fit"));
+    assert!(compile_err("global var g: u8 = 300; #[entry] fn main() {}").contains("does not fit"));
     assert_eq!(
-        ret_u32("global g: i8 = -1; #[entry] fn main() -> i8 { return g; }"),
+        ret_u32("global var g: i8 = -1; #[entry] fn main() -> i8 { return g; }"),
         0xFF
     );
 }
@@ -1359,15 +1361,15 @@ fn float_volatile_and_global_suffixes_are_rejected() {
             .contains("hold integers")
     );
     assert!(
-        compile_err("global g: f32 = -1.5u8; #[entry] fn main() {}")
+        compile_err("global var g: f32 = -1.5u8; #[entry] fn main() {}")
             .contains("initializer has type")
     );
     assert!(
-        compile_err("global g: f64 = -1.5f32; #[entry] fn main() {}")
+        compile_err("global var g: f64 = -1.5f32; #[entry] fn main() {}")
             .contains("initializer has type")
     );
     assert_eq!(
-        ret_f("global g: f64 = -1.5; #[entry] fn main() -> f64 { return g; }"),
+        ret_f("global var g: f64 = -1.5; #[entry] fn main() -> f64 { return g; }"),
         -1.5
     );
 }

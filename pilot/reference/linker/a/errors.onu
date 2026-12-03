@@ -1,14 +1,14 @@
 // pkg::errors: the error codes of the task text, and the list of errors a stage reports.
 
-pub global BAD_DIRECTIVE: u32 = 1;
-pub global TRUNCATED: u32 = 2;
-pub global BAD_OPERAND: u32 = 3;
-pub global NO_OBJECT: u32 = 4;
-pub global WRONG_SECTION: u32 = 5;
-pub global DUPLICATE: u32 = 6;
-pub global UNDEFINED: u32 = 7;
-pub global TOO_BIG: u32 = 8;
-pub global OVERFLOW: u32 = 9;
+pub const BAD_DIRECTIVE: u32 = 1;
+pub const TRUNCATED: u32 = 2;
+pub const BAD_OPERAND: u32 = 3;
+pub const NO_OBJECT: u32 = 4;
+pub const WRONG_SECTION: u32 = 5;
+pub const DUPLICATE: u32 = 6;
+pub const UNDEFINED: u32 = 7;
+pub const TOO_BIG: u32 = 8;
+pub const OVERFLOW: u32 = 9;
 
 // The errors of one stage, in the order they are reported: a code and a value each.
 pub struct Errors {

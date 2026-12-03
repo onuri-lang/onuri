@@ -572,6 +572,18 @@ Review of #114 (decided by the coordinator under ADR-0007 principle 2: a silentl
 13. **A length never silently means a const a local hides.** Where a length names a const and a local (a parameter included) of that name is in scope, it is an error (`"rule": "length_shadowed"`), in one file and across modules.
 14. **Const tables in GPU code** (issue #115): a kernel or `cap(gpu)` function can still read `rodata`, a host address on a real device. No behavior change yet; the `cap(gpu)` rules in `check` name the issue.
 
+### 10.10 Implementation decisions for the migration (ADR-0012 step 5)
+
+§4.1 settles the rule (an immutable `global` is an error with the `const` fix; every source is converted in the same PR). Decided by the core lane for the parts it leaves open (spec/syntax-v0.md §3):
+
+1. **An error, with no warning phase.** §4.1 says error, and the same PR converts every `.onu` source in the repository, so `main` never holds a rejected program; a warning would keep two ways to write a constant for nothing (CONSTITUTION 4.3). The error is raised by the parser: `{"error": "parse", "rule": "immutable_global", "fix": "write `const N: u32 = 7;`"}`, at the item's line, with the file named in a package.
+2. **The fix compiles.** It is the item itself as a `const`, built from the item's own tokens: `pub` kept, one space where the source had whitespace, literals in a form the lexer reads to the same value (`0x10u64` becomes `16u64`). Pasted over the item, it compiles to the same values (a test pastes it back for integer, negative, hex, float, `bool` and array items, and in a package).
+3. **What stays a `global`:** `global var`, and `global` of type `Atomic<T>` (no `var`). IR v0's immutable `global` is unchanged: array consts still lower to `rodata` and tables of text to immutable IR globals (§10.9 items 3 and 4).
+4. **The conversion.** 378 items in 50 files (pilot references and maintenance starting programs, litmus Android and Web, `selfhost/thumb2`, the module test packages); every one was a scalar (`u32`, `u64`, `i32`), so each now folds into its uses. No program needed any other change, and every grader, litmus and self-hosting test passes unchanged.
+5. **Images.** A folded scalar is an immediate instead of a load from a RAM global, so a program that had immutable globals gets a different image. On cg-thumb that is exactly the four programs that had them and lower on Thumb: `interp/tests/modules/calc` and `calc.flat.onu` (3240 to 3228 bytes, one global `SEED`), `pilot/maintenance/billing/a` (22298 to 21772) and `pilot/reference/billing/a` (28216 to 27630). Every other Thumb image (the whole oracle suite with the embedded litmus programs, and every other program in the repository that lowers) is byte-identical.
+
+To revert: remove the `immutable_global` check in `interp/src/front/parse.rs`. Nothing else depends on it; the converted sources stay valid, since `const` is the step-4 form.
+
 ## 11. Implementation plan
 
 Each step is one PR with tests. Order follows value and dependency.

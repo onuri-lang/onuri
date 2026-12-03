@@ -1,13 +1,13 @@
 // pkg::timer: a sender's retransmission timer, its timeout with backoff and the retry count.
 
-pub global MAX_RTO: u32 = 32;
+pub const MAX_RTO: u32 = 32;
 // The timeout that makes the retry count reach this aborts the connection.
-pub global MAX_RETRIES: u32 = 5;
+pub const MAX_RETRIES: u32 = 5;
 
 // What a tick of the timer led to.
-pub global NOTHING: u32 = 0;
-pub global RETRANSMIT: u32 = 1;
-pub global ABORT: u32 = 2;
+pub const NOTHING: u32 = 0;
+pub const RETRANSMIT: u32 = 1;
+pub const ABORT: u32 = 2;
 
 // `left`: ticks until the timer expires, 0 while it is stopped. `rto`: the timeout, `r` from
 // OPEN doubled at each timeout. `retries`: timeouts since the last new ack.

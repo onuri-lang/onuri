@@ -7,9 +7,9 @@ use pkg::reader::Event;
 use pkg::reply;
 use pkg::reply::Out;
 
-global MAX_TICKS: u32 = 100;
-global MAX_WINDOW: u32 = 8;
-global MAX_R: u32 = 8;
+const MAX_TICKS: u32 = 100;
+const MAX_WINDOW: u32 = 8;
+const MAX_R: u32 = 8;
 
 // OPEN c isn irs w r: checks 1, 3, 4.
 fn open(e: &Event) -> u32 {

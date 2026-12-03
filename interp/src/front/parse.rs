@@ -804,10 +804,33 @@ impl P {
             let mutable = self.eat_kw("var");
             let name = self.ident()?;
             self.expect(":")?;
+            let ty_at = self.pos;
             let ty = self.ty()?;
+            let ty_end = self.pos;
             self.expect("=")?;
+            let init_at = self.pos;
             let init = self.expr(0)?;
+            let init_end = self.pos;
             self.expect(";")?;
+            // RFC-0012 4.1 (ADR-0012 step 5): a constant is a `const`; a `global` is `var`
+            // state or an `Atomic` cell.
+            if !mutable && !matches!(&ty, TyExpr::Generic(g, _) if g == "Atomic") {
+                let pubs = if self.last_pub { "pub " } else { "" };
+                let fix = format!(
+                    "write `{pubs}const {name}: {} = {};`",
+                    render(&self.toks[ty_at..ty_end]),
+                    render(&self.toks[init_at..init_end])
+                );
+                return Err(Diag::new(
+                    "parse",
+                    line,
+                    format!(
+                        "`global {name}` is neither `var` nor `Atomic`: a value that never changes is a `const` (RFC-0012 4.1)"
+                    ),
+                )
+                .with("rule", "immutable_global")
+                .with("fix", fix));
+            }
             return Ok(Item::Global {
                 name,
                 mutable,
@@ -1770,6 +1793,62 @@ pub fn parse_file(toks: Vec<Token>) -> R<File> {
         no_heap,
         panic,
     })
+}
+
+/// Source text for a run of tokens, for a fix that is pasted back: one space where the
+/// source had whitespace or a comment, literals in a form the lexer reads to the same value.
+fn render(toks: &[Token]) -> String {
+    let mut s = String::new();
+    for (i, t) in toks.iter().enumerate() {
+        if i > 0 && toks[i - 1].end < t.start {
+            s.push(' ');
+        }
+        match &t.tok {
+            Tok::Ident(n) => s += n,
+            Tok::Int(v, suf) => s += &format!("{v}{}", suf.as_deref().unwrap_or("")),
+            Tok::Float(d, f, suf) => {
+                let mut v = if suf.as_deref() == Some("f32") {
+                    format!("{f}")
+                } else {
+                    format!("{d}")
+                };
+                if !v.contains('.') {
+                    v += ".0";
+                }
+                s += &v;
+                s += suf.as_deref().unwrap_or("");
+            }
+            Tok::Str(x) => {
+                s.push('"');
+                for c in x.chars() {
+                    match c {
+                        '"' => s += "\\\"",
+                        '\\' => s += "\\\\",
+                        '\n' => s += "\\n",
+                        '\r' => s += "\\r",
+                        '\t' => s += "\\t",
+                        c => s.push(c),
+                    }
+                }
+                s.push('"');
+            }
+            Tok::Bytes(b) => {
+                s += "b\"";
+                for &c in b {
+                    if c.is_ascii_graphic() && c != b'"' && c != b'\\' || c == b' ' {
+                        s.push(c as char);
+                    } else {
+                        s += &format!("\\x{c:02x}");
+                    }
+                }
+                s.push('"');
+            }
+            Tok::Punct(p) => s += p,
+            Tok::Label(l) => s += &format!("'{l}"),
+            Tok::Eof => {}
+        }
+    }
+    s
 }
 
 /// `#![cap(no_heap)]`: every fn and extern declaration under it is `no_heap`. The programmer
