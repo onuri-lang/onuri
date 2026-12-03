@@ -318,9 +318,18 @@ fn minimized_findings() {
 /// - hole 4: #145, a re-slice of a value-scope view of a global may be lent to a callee that
 ///   changes it.
 fn known_hole(src: &str, v: &Verdict) -> bool {
-    let Verdict::Hole { diag, .. } = v else {
+    let Verdict::Hole { class, diag, .. } = v else {
         return false;
     };
+    // Every known hole is a read past a collection's current length or of memory changed under
+    // a shared view; any other class (alias of a unique borrow, write through a shared view,
+    // use after scope end or free, uninitialized load, out-of-bounds) is new, whatever its shape.
+    if !matches!(
+        class.as_str(),
+        "stale read" | "stale read through a shared view"
+    ) {
+        return false;
+    }
     let lines: Vec<&str> = src.lines().collect();
     let Some(fault) = diag
         .split("\"line\": ")
@@ -504,6 +513,49 @@ fn rd(s: &[u32], i: u32) -> u32 { return s[i]; }
     let off_path =
         format!("{unrelated}fn other() {{ var b = [1u32; 4]; for e in {{ &b }} {{ }} }}\n");
     assert!(!known_hole(&off_path, &hole(3)));
+}
+
+/// A known shape on the faulting path does not cover a fault of another class.
+#[test]
+fn known_hole_needs_a_known_class() {
+    let fault = |class: &str, line: usize| Verdict::Hole {
+        class: class.into(),
+        diag: format!("{{\"error\": \"runtime\", \"msg\": \"debug check\", \"line\": {line}}}"),
+        run: String::new(),
+    };
+    // A use after scope end in `main`, after a harmless hole-2 line.
+    let scope_end = "extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn idv(s: &[u32]) -> &[u32] { return s; }
+fn rd2v(s: &[u32], i: u32) -> u32 { if s.len() > i { return s[i]; } return 0u32; }
+#[entry] fn main() {
+    output(rd2v(idv(if G.len() > 9 { G.as_slice() } else { G.as_slice() }), 0u32));
+    output(rd2v(G.as_slice(), 1u32));
+}
+";
+    assert!(known_hole(scope_end, &fault("stale read", 7)));
+    assert!(!known_hole(scope_end, &fault("use after scope end", 7)));
+    // An alias of a unique borrow in the helper `f0`, with an unrelated value-scope `for`
+    // before the call.
+    let alias = "extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn f0(s: &mut [u32]) { let _ = G.push(1u32); s[0] = 2u32; }
+#[entry] fn main() {
+    var a = [1u32; 4];
+    for e in { &a } { output(e); }
+    f0(G.as_mut_slice());
+}
+";
+    assert!(known_hole(alias, &fault("stale read", 3)));
+    assert!(!known_hole(alias, &fault("alias of a unique borrow", 3)));
+    for c in [
+        "write through a shared view",
+        "use after free",
+        "load from uninitialized memory",
+        "out-of-bounds memory access",
+    ] {
+        assert!(!known_hole(alias, &fault(c, 3)), "{c}");
+    }
 }
 
 /// CI-sized smoke run: the 2000 programs of seeds `SMOKE..SMOKE + 2000`, split across threads
