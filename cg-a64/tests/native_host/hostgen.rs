@@ -116,6 +116,9 @@ const TSTART: u32 = 0x110;
 const TARG: u32 = 0x118;
 const TIDCOPY: u32 = 0x120;
 const SAVED_SP: u32 = 0x128;
+/// The background thread's SP at its start, and the registers it broke (`DONE` flags).
+const TSP: u32 = 0x130;
+const TFLAGS: u32 = 0x138;
 const DATA: u32 = 0x200;
 const STACK_TOP: u64 = 0x12000;
 const BSS: u64 = 0x12000;
@@ -549,7 +552,8 @@ fn engine(g: &mut G) -> Engine {
         g.ld(MemOp::Str64, x(10), x(9), OUT);
         g.ld(MemOp::Ldr64, x(0), x(9), TRES);
         g.ld(MemOp::Str64, x(0), x(9), OUT + 8);
-        g.ld(MemOp::Str64, Reg::ZR, x(9), OUT + 16);
+        g.ld(MemOp::Ldr64, x(0), x(9), TFLAGS);
+        g.ld(MemOp::Str64, x(0), x(9), OUT + 16);
         g.ld(MemOp::Ldr64, x(0), x(9), TIDCOPY);
         g.ld(MemOp::Str64, x(0), x(9), OUT + 24);
         g.bl(send);
@@ -561,10 +565,50 @@ fn engine(g: &mut G) -> Engine {
         g.bss(x(9));
         g.ld(MemOp::Ldr64, x(16), x(9), TSTART);
         g.ld(MemOp::Ldr64, x(0), x(9), TARG);
+        // The start routine is called like any C function: it must keep X18, X19–X28,
+        // D8–D15 and SP, checked as after a CALL.
+        g.add(x(10), Reg::SP, 0);
+        g.ld(MemOp::Str64, x(10), x(9), TSP);
         g.mov(x(18), X18);
+        for k in 8..=15u8 {
+            g.mov(x(10), jd(k as u64));
+            g.i(Inst::FmovToFp {
+                w: Width::X,
+                rd: d(k),
+                rn: x(10),
+            });
+        }
+        for k in 19..=28u8 {
+            g.mov(x(k), jx(k as u64));
+        }
         g.i(Inst::Blr { rn: x(16) });
+        g.mov_reg(x(13), x(0));
+        g.mov(x(12), 0);
+        for k in 19..=28u8 {
+            g.mov(x(10), jx(k as u64));
+            g.cmp(x(k), x(10));
+            g.flag(x(12), Cond::Ne, k - 19);
+        }
         g.bss(x(9));
-        g.ld(MemOp::Str64, x(0), x(9), TRES);
+        g.ld(MemOp::Ldr64, x(10), x(9), TSP);
+        g.add(x(14), Reg::SP, 0);
+        g.cmp(x(14), x(10));
+        g.flag(x(12), Cond::Ne, 19);
+        for k in 8..=15u8 {
+            g.i(Inst::FmovFromFp {
+                w: Width::X,
+                rd: x(10),
+                rn: d(k),
+            });
+            g.mov(x(14), jd(k as u64));
+            g.cmp(x(10), x(14));
+            g.flag(x(12), Cond::Ne, 10 + k - 8);
+        }
+        g.mov(x(10), X18);
+        g.cmp(x(18), x(10));
+        g.flag(x(12), Cond::Ne, 18);
+        g.ld(MemOp::Str64, x(13), x(9), TRES);
+        g.ld(MemOp::Str64, x(12), x(9), TFLAGS);
         g.mov(x(0), 0);
         g.svc(SYS_EXIT);
     }

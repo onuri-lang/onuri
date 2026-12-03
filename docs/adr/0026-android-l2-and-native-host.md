@@ -27,6 +27,8 @@ Three things had to be decided:
 - A result that arrives while the activity is paused, or while it has no window, is kept and drawn later.
 - `onDestroy` with a job in flight removes the looper registration, joins the thread, and then closes the read end. So the thread never writes into a closed pipe (on a device, SIGPIPE would kill the process), and nothing survives the activity (A4).
 
+L2 calls `ALooper_removeFd` only on the UI thread, which is the looper's own thread. Android's documentation warns that a callback may run one last time after `removeFd` when the removal is made from another thread while a dispatch is under way. That case cannot arise here, so L2 does not depend on it. A callback that did run late would find `BUSY` false or a different `RFD` and return 0.
+
 This is how native Android code posts to the UI thread without Java; `native_app_glue` uses the same pipe-and-looper pattern. The imports come from three NDK libraries. `pthread_create`, `pthread_join`, `pipe`, `read`, `write` and `close` come from bionic's `libc.so`, so the stub set is `libandroid.so`, `liblog.so` and `libc.so`. ADR-0010 names only the first two, because L1 imports only from those.
 
 `work` is passed to `pthread_create` as an RFC-0011 function pointer (`unsafe fn(u64) -> u64`), not with `export_addr`. So the address-taken function is an any-thread root of `check::threads`, and a `ui_thread` function cannot be passed (it does not convert to a plain pointer). What C reads back (the callback table, a window's pixels, the looper callbacks) stays on RFC-0014's interim form, as in L1.
@@ -59,13 +61,28 @@ The model's run-time rules are backstops behind the compile-time A7 rule:
 
 To revert: remove `Step::Work`, `Step::WorkUndelivered`, `Reply::Run`, `Ext::Call` and `Host::reentered`, and remove the libc and looper-fd functions from `SIGNATURES`.
 
-### 3. A7: a call of `ui_thread` code from code that is not `ui_thread` is a `capability` error
+### 3. A7: UI-only code is called only from code that runs on the UI thread
 
-`check` now enforces the rule that spec/ir-v0.md §5 already stated. A `call` of a `cap(ui_thread)` function, or a `call_extern` of a `cap(ui_thread)` extern, from a function without `ui_thread` is a `capability` error, with `cap` = `ui_thread` and a `via` key. `#[cap(ui_thread)] extern fn` declares a UI-thread-only C function. `#[entry]` may call UI code, because it is the main context and so the UI thread of a program that has one (RFC-0012 §4.7.3; RFC-0011 §4.8, the `native_app_glue` loop).
+`check` now enforces the rule that spec/ir-v0.md §5 already stated (it was marked "not enforced yet"). UI-only code is:
+- a `cap(ui_thread)` function;
+- a `cap(ui_thread)` extern (`#[cap(ui_thread)] extern fn` declares a UI-thread-only C function);
+- the `#[entry]` function, which is the main context and so the UI thread of a program that has one (RFC-0012 §4.7.3; RFC-0011 §4.8, the `native_app_glue` loop).
 
-The rule does not depend on the target. On Wasm every entry runs on the one thread, so `#[export] fn a() { u(); }` with a `ui_thread` `u` is safe there. It is now rejected anyway, and the fix is to mark `a` `#[cap(ui_thread)]`, which costs nothing on Wasm. A7 says UI-thread-only APIs are type-checked. A rule that held on some targets only would let a library that is correct on Wasm become a data race when built for Android. The adversarial case `att109_s10` changes verdict accordingly: before this change it was `thread_shared_global` on native targets only; now `check` rejects it on every target.
+Code that may run off the UI thread is every function reachable over call edges from a root that is not UI:
+- an `#[export]` without `#[cap(ui_thread)]`;
+- an address-taken function without it (a thread's start routine);
+- an interrupt handler;
+- a kernel.
 
-To revert: delete the direct-call loop at "A7 (domains/android/VALUES.md …)" in `interp/src/check.rs`, and restore "not enforced yet" in spec/ir-v0.md §5.
+A call from such code to UI-only code is a `capability` error (`cap` = `ui_thread`, with a `via` key).
+
+Every other function runs only on the UI thread and needs no mark. That includes a helper reached only from `ui_thread` code or the entry, and compiler-generated code: drop glue of a resource nested in a struct, an `Option` or a `Vec`; collection methods; `main.body` of a `Result` entry. So the checker is precise (ADR-0007 principle 3) and never asks the user to mark code they cannot name. An error inside generated code is reported at the user's own call or drop that reached it (review of #154, B1).
+
+The rule does not depend on the target. On Wasm every entry runs on the one thread, so `#[export] fn a() { u(); }` with a `ui_thread` `u` is safe there. It is now rejected anyway, and the fix is to mark `a` `#[cap(ui_thread)]`, which costs nothing on Wasm. A7 says UI-thread-only APIs are type-checked. A rule that held on some targets only would let a library that is correct on Wasm become a data race when built for Android. The adversarial case `att109_s10` changes verdict accordingly.
+
+The types close the pointer route: `work` is an `unsafe fn(u64) -> u64`, which no `ui_thread` function converts to. The interim `export_addr`, a `u64` handed to C inside `unsafe`, can still hide a `ui_thread` export. So the platform model refuses a `ui_thread` (or entry) function as a thread's start routine at run time (`check_start`), on all three hosts (review of #154, N1). The claim "A7 is a compile error" holds for code written with RFC-0011's function pointers; for the interim binding, the run-time backstop holds instead.
+
+To revert: delete the reachability block at "A7 (domains/android/VALUES.md …)" in `interp/src/check.rs` and the `ui_thread` test in `check_start`, and restore "not enforced yet" in spec/ir-v0.md §5.
 
 ### 4. The native host: an executable that `cg_a64` assembles, run by the system's dynamic loader, with stub libraries that answer through the model
 
@@ -83,7 +100,7 @@ The stubs do no platform work. Each one sends its arguments to the test process 
 - a check of SP's alignment at every stub entry, made before the stub touches the stack;
 - a check that every stub call comes from the right thread (`gettid`).
 
-A background thread is a real thread, made with `clone` (the flags `pthread_create` uses) and waited for with `CLONE_CHILD_CLEARTID` and a futex. A region the model frees is unmapped, so a late access is a real `SIGSEGV`.
+A background thread is a real thread, made with `clone` (the flags `pthread_create` uses) and waited for with `CLONE_CHILD_CLEARTID` and a futex. Its start routine is checked like a call: X18, X19–X28, D8–D15 and SP must survive it. The thread runs serialized with the UI thread: the UI thread waits while it runs, so its own id, its own stack and the cross-thread handoff are real, but no concurrent interleaving is exercised. The model's script chooses the order, and the order is the same on every host. Concurrency itself is covered by the type rules (decision 3, `thread_shared_global`), not by this host. A region the model frees is unmapped, so a late access is a real `SIGSEGV`.
 
 The host is built on any machine and runs on the arm64 runner. It also runs under `qemu-aarch64`, given an arm64 loader (`ONURI_A64_LOADER`, `ONURI_QEMU_LD_PREFIX`). The loader is used only as the platform's own interface (CONSTITUTION 2.1); it is never built into anything.
 

@@ -409,6 +409,12 @@ impl Native {
         check_start(&self.module, &name)?;
         self.io.get_mut().send(&[THREAD, start, arg])?;
         let d = self.serve()?;
+        if d.flags != 0 {
+            return Err(format!(
+                "AAPCS64 violation: {} changed across the thread start `{name}`",
+                hostgen::proto::flag_names(d.flags).join(", ")
+            ));
+        }
         if d.tid == self.ui_tid || d.tid == 0 {
             return Err(format!("the background thread ran on thread {}", d.tid));
         }

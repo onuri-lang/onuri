@@ -231,6 +231,15 @@ pub fn check_start(m: &Module, name: &str) -> Result<(), String> {
     let f = m
         .func(name)
         .ok_or_else(|| format!("the thread start `{name}` is not a function of the library"))?;
+    // A `ui_thread` function runs only on the UI thread; as a start routine it would run UI
+    // code on a background thread. The types forbid it through `unsafe fn` (no `ui_thread`
+    // function converts to a plain pointer); the interim `export_addr` (a `u64`, inside
+    // `unsafe`) can hide it, so the platform refuses it here (review of #154, N1).
+    if f.attrs.ui_thread || f.attrs.entry {
+        return Err(format!(
+            "the thread start `{name}` is `#[cap(ui_thread)]`: it would run UI code on a background thread (A7)"
+        ));
+    }
     let (ps, r) = START_SIG;
     let ok = f.params.len() == 1 && ps[0].admits(&f.params[0].1) && r.admits(&f.ret);
     if !ok {

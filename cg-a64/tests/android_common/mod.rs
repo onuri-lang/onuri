@@ -208,6 +208,23 @@ pub fn l2_run_time_attacks() -> Vec<(&'static str, String, Script, &'static str)
             "close of fd 40 while the UI looper still watches it",
         ),
         (
+            // N1 (review of #154): a `ui_thread` export handed to `pthread_create` as a `u64`
+            // through the interim `export_addr`, which the types cannot see: the platform
+            // refuses to start it.
+            "N1 ui_thread export as thread start",
+            variant(
+                &variant(
+                    &variant(L2, "start: unsafe fn(u64) -> u64", "start: u64"),
+                    "pthread_create(addr_of(t), 0u64, work, arg)",
+                    "pthread_create(addr_of(t), 0u64, export_addr(work_ui), arg)",
+                ),
+                "fn set_callback(",
+                "#[cap(ui_thread)] #[export(\"onuri_l2_work_ui\")]\npub fn work_ui(arg: u64) -> u64 { COLOR = 1u32; return unsafe { 0u64 }; }\n\nfn set_callback(",
+            ),
+            l2_script(),
+            "is `#[cap(ui_thread)]`: it would run UI code on a background thread (A7)",
+        ),
+        (
             // T14: `ssize_t` declared as `i32`.
             "T14 read declared i32",
             variant(

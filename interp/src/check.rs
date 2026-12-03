@@ -493,38 +493,106 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
     }
 
-    // A7 (domains/android/VALUES.md; spec/ir-v0.md section 5): a `ui_thread` function or extern
-    // may be called only from `ui_thread` code. Code that is not `ui_thread` may run on a
-    // background thread (a `pthread_create` start routine, an any-thread export), so a call
-    // from it to a UI-only API is a compile error, not a run-time hope (criterion 1b, L2).
-    // Through pointers, the same rule follows. The `#[entry]` function is the main context
-    // (RFC-0012 §4.7.3), which is the UI thread of a program that has one (RFC-0011 §4.8: the
-    // `native_app_glue` loop's thread), so it may call UI-only code.
-    for f in m.fns.iter().filter(|f| !f.attrs.ui_thread) {
-        let main = f.attrs.entry;
-        let ty = value_types(m, f);
-        for i in insts(f) {
-            let callee = match &i.op {
-                Op::Call(c, _) => m.func(c).filter(|g| g.attrs.ui_thread).map(|_| c),
-                Op::CallExtern(c, _) => m.ext(c).filter(|e| e.attrs.ui_thread).map(|_| c),
-                _ => None,
-            };
-            if let Some(c) = callee.filter(|_| !main) {
+    // A7 (domains/android/VALUES.md; spec/ir-v0.md section 5): a `ui_thread` function or extern,
+    // and the `#[entry]` function (the main thread's own code), may be called only from code
+    // that runs on the UI thread. Code that may run on another thread is every function
+    // reachable over call edges from a root that is not UI: an `#[export]` without
+    // `#[cap(ui_thread)]` (C or JNI may call it from any thread), an address-taken function
+    // without it (a `pthread_create` start routine), an interrupt handler or a kernel. A call
+    // from such code to UI-only code is a compile error, not a run-time hope (criterion 1b, L2;
+    // ADR-0026). Every other function runs only on the UI thread: a helper reached only from
+    // `ui_thread` code or the entry needs no mark (checker precision, ADR-0007 principle 3), and
+    // neither does compiler-generated code (drop glue, collection methods, `main.body`). An error
+    // inside generated code is reported at the user's call or drop that reached it.
+    {
+        let taken: HashSet<&str> = m.address_taken().iter().map(|g| g.name.as_str()).collect();
+        let generated = |n: &str| n.contains('.');
+        // The functions that may run off the UI thread, each with the user call site that
+        // brought it there: (user function, line); line 0 for a root itself.
+        let mut off: HashMap<&str, (&str, usize)> = HashMap::new();
+        let mut todo: Vec<&str> = Vec::new();
+        for f in &m.fns {
+            let root = !f.attrs.ui_thread
+                && !f.attrs.entry
+                && (f.attrs.export.is_some()
+                    || taken.contains(f.name.as_str())
+                    || f.attrs.interrupt.is_some()
+                    || f.attrs.kernel);
+            if root {
+                off.insert(f.name.as_str(), (f.name.as_str(), 0));
+                todo.push(f.name.as_str());
+            }
+        }
+        while let Some(g) = todo.pop() {
+            let Some(gf) = m.func(g) else { continue };
+            let from = off[g];
+            for i in insts(gf) {
+                if let Op::Call(c, _) = &i.op
+                    && let Some(h) = m.func(c)
+                    && !h.attrs.ui_thread
+                    && !h.attrs.entry
+                    && !off.contains_key(h.name.as_str())
+                {
+                    let site = if generated(g) { from } else { (g, i.line) };
+                    off.insert(h.name.as_str(), site);
+                    todo.push(h.name.as_str());
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for f in m.fns.iter().filter(|f| off.contains_key(f.name.as_str())) {
+            for i in insts(f) {
+                let callee = match &i.op {
+                    Op::Call(c, _) => m
+                        .func(c)
+                        .filter(|g| g.attrs.ui_thread || g.attrs.entry)
+                        .map(|_| c),
+                    Op::CallExtern(c, _) => m.ext(c).filter(|e| e.attrs.ui_thread).map(|_| c),
+                    _ => None,
+                };
+                let Some(c) = callee else { continue };
+                let cn = c.trim_start_matches('@');
+                let (user, line, through) = if generated(&f.name) {
+                    let (u, l) = off[f.name.as_str()];
+                    (
+                        u,
+                        l,
+                        format!(
+                            " through `{}` (compiler-generated)",
+                            f.name.trim_start_matches('@')
+                        ),
+                    )
+                } else {
+                    (f.name.as_str(), i.line, String::new())
+                };
+                if !seen.insert((user, line, c.as_str())) {
+                    continue;
+                }
+                let un = user.trim_start_matches('@');
+                let what = if m.func(c).is_some_and(|g| g.attrs.entry) {
+                    "the `#[entry]` function (the UI thread's own code)".to_string()
+                } else {
+                    "`#[cap(ui_thread)]` (UI thread only)".to_string()
+                };
+                let uf = m.func(user).unwrap_or(f);
                 errs.push(
                     cap_err(
                         "ui_thread",
-                        f,
-                        i.line,
+                        uf,
+                        line,
                         format!(
-                            "calls `{}`, which is `#[cap(ui_thread)]` (UI thread only), from `{}`, which is not; code that is not `ui_thread` may run on a background thread (A7). Mark `{}` `#[cap(ui_thread)]` if only the UI thread runs it, or post the work to the UI thread",
-                            c.trim_start_matches('@'),
-                            f.name.trim_start_matches('@'),
-                            f.name.trim_start_matches('@')
+                            "calls `{cn}`{through}, which is {what}, from `{un}`, which may run on a background thread (A7). Mark `{un}` `#[cap(ui_thread)]` if only the UI thread runs it, or post the work to the UI thread"
                         ),
                     )
                     .with("via", format!("{} -> {c}", f.name)),
                 );
             }
+        }
+    }
+    // Through pointers: only `ui_thread` code calls a `cap(ui_thread)` pointer.
+    for f in m.fns.iter().filter(|f| !f.attrs.ui_thread) {
+        let ty = value_types(m, f);
+        for i in insts(f) {
             if let Op::CallIndirect(p, _) = &i.op
                 && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
                 && s.ui_thread
