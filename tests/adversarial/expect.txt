@@ -2595,6 +2595,10 @@ reject type rule=move_while_borrowed line=9
 == loan_alias/p7_u4.onu
 reject type line=8 msg=a view field takes a borrow, like `&buf` or `&buf[a..b]`
 
+== loan_alias/p7_u5.onu
+accept
+[]: interp [5] ok | x64 same | a64 same | thumb same | wasm same
+
 == loan_alias/p7_v1.onu
 reject type line=11 msg=`z` is changed while `x` borrows it
 
@@ -2731,6 +2735,10 @@ reject type line=4 msg=a resource that holds a view cannot be returned in v0
 == loan_alias/p8b_t6.onu
 reject type line=3 msg=references are only parameter types in this version
 
+== loan_alias/p8b_t7.onu
+accept
+[]: interp [5] ok | x64 same | a64 same | thumb same | wasm same
+
 == loan_alias/p8b_t8.onu
 reject type line=3 msg=v0 builds an `Option`/`Result` holding a view only from a text literal or a text function (`text::from_utf8`, `s.get(a..b)`)
 
@@ -2746,6 +2754,9 @@ reject type line=5 msg=cannot assign over this &mut[]: its type owns a resource,
 == loan_alias/pass8_r1.onu
 accept
 []: interp [] ok (ret=5) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/reborrow_used_after_parent.onu
+reject type line=8 msg=`r` is used while `q` (a `&mut` borrow of it) is still in use
 
 == scope_drops/att122_c01.onu
 reject type rule=foreign_call_under_global_borrow line=8

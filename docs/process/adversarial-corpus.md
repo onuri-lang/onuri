@@ -6,7 +6,7 @@ global drops, scope-end drops, loan aliasing, IR text), together with the verdic
 each one today. It is a regression suite: any change in a verdict, a rule id, an output or
 in whether a backend agrees with the interpreter fails it.
 
-The first 1,237 programs come from the review passes of 2026-12-02/03, deduplicated, each
+The first 1,240 programs come from the review passes of 2026-12-02/03, deduplicated, each
 with a header naming the scratch folder it came from:
 
 | Topic | Attacks | From |
@@ -20,8 +20,9 @@ with a header naming the scratch folder it came from:
 | `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
 | `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |
 
-Programs that no longer parse on main (syntax the language does not have) and programs whose
-right verdict is unsettled were left out.
+Programs that no longer parse on main (syntax the language does not have) and one incomplete
+package were left out. `loan_alias/reborrow_used_after_parent.onu` is a control written for
+the implicit-reborrow rule (spec/syntax-v0.md section 5).
 
 ## For authors: run it before you open a PR
 
