@@ -109,7 +109,7 @@ To revert: none; known defects are tracked until fixed.
 ## Consequences
 
 - RFC-0013 status: Accepted, narrowed. Criterion 3c stays open until stage 4 (M2) and the adversarial reviews of RFC-0013 §11.9 pass.
-- Before stage 1 of RFC-0013 §12 starts, a fresh adversarial reviewer attacks the narrowed text: §7.3, §7.4 and the new §8.3.2 (pass 5). A blocking finding there starts a new fix-attempt count for the narrowed rules (ADR-0010 decision 6). This counts toward neither R3 nor criterion 3c, which need reviews of the implementation.
+- Before stage 1 of RFC-0013 §12 starts, a fresh adversarial reviewer attacks the narrowed text: §7.3, §7.4 and the new §8.3.2 (pass 5). A blocking finding there stops #94 again and the case goes to Lumina (ADR-0015 decision 3); it is not a new fix-attempt count. This counts toward neither R3 nor criterion 3c, which need reviews of the implementation.
 - Views into growable storage stay out of the benchmark tasks until 3c is met (ADR-0010 decision 5). Then they are allowed for local and parameter collections only.
 - The Thumb-2 encoder and the IR parser in Onuri (criterion 3b, stage-2 goal) can use views of `Vec<u8>` locals and `&Vec<u8>`/`&[u8]` parameters. A method that views a `Vec` field of `self` must take the slice from its caller, or move the field into a local, until a widening (RFC-0013 §14.2 item 8).
 - The stage-1 fixes of decision 9 do not wait for RFC-0013.
