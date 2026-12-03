@@ -442,7 +442,8 @@ fn thumb_sim_run(elf: &[u8]) -> Outcome {
         Stop::Breakpoint { imm: 0xAB, .. } if m.r[0] == 0x18 => match last {
             "ret" => End::Ok,
             "trap" => End::Trap(None),
-            "stack overflow" => End::StackOverflow,
+            // The guard can fire in the middle of an output line (`O stack overflow`).
+            l if l.ends_with("stack overflow") => End::StackOverflow,
             l => End::Crash(format!("ended with {l:?}")),
         },
         Stop::StepLimit => End::Timeout,
