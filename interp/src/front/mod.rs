@@ -1,6 +1,7 @@
 //! v0 frontend: temporary surface syntax → IR v0 (spec/syntax-v0.md).
 //! The ownership rules differ per RFC-0001 candidate (spec/syntax-v0.md section 6).
 
+pub mod borrowck;
 pub mod consts;
 pub mod lex;
 pub mod lower;

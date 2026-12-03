@@ -2270,6 +2270,12 @@ impl Fx<'_> {
             }
         }
         let rt = self.method_ty(recv, m).unwrap();
+        // Two-phase for a method that changes its receiver (`&mut self`), shared otherwise.
+        let recv_mk = if MUTATING.contains(&m) {
+            super::borrowck::Marker::TwoPhase
+        } else {
+            super::borrowck::Marker::Shared
+        };
         // Ring: lowered inline with atomics, so a handler and main code can share a `global var`.
         let (p, pm) = if c.kind == Kind::Ring {
             match &recv.kind {
@@ -2291,6 +2297,8 @@ impl Fx<'_> {
             {
                 return Err(super::storage_order(a.line, "method's arguments"));
             }
+            // RFC-0013 §4.3, O5: the receiver's autoref, before the arguments.
+            let p = self.bk_borrow(recv_mk, p, super::borrowck::Role::Receiver, recv);
             (p, m)
         };
         if c.kind == Kind::Ring {

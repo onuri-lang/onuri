@@ -1,0 +1,10 @@
+extern fn output(v: u32);
+resource struct H { a: &mut [u32], c: &mut [u32] }
+fn f(p: &mut H) -> u32 { p.a[0] = 5; return p.c[0]; }
+#[entry]
+fn main() {
+    var x = [1u32, 2, 3];
+    let r = &mut x;
+    var h = H { a: r, c: r };
+    output(f(&mut h));
+}

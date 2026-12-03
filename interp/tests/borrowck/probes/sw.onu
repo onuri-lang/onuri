@@ -1,0 +1,12 @@
+// Pass 7 and pass 8, M8-1: a callee that moves a holder's own shared views between its fields
+// is accepted (`a_stored_view_is_assigned_only_from_the_same_holder` on `main`), and runs.
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+#[entry]
+fn main() -> u32 {
+    let x = [1u32; 2];
+    let y = [5u32; 3];
+    var p = Pair { a: &x, b: &y };
+    sw(&mut p);
+    return p.a[0] + p.b[2];
+}

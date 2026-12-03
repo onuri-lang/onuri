@@ -1,0 +1,13 @@
+extern fn output(v: u32);
+resource struct P2 { m1: &mut [Vec<u32>], m2: &mut [Vec<u32>] }
+fn grow(x: &mut Vec<u32>) -> u32 { x.push(7); x.push(7); x.push(7); x.push(7); x.push(7); return 0; }
+fn dup(o: &mut P2) { o.m1 = o.m2; }
+fn c(o: &mut P2) -> u32 { dup(o); return o.m2[0][grow(&mut o.m1[0])]; }
+#[entry] fn main() -> u32 {
+  var a: [Vec<u32>; 1] = [Vec::new()];
+  var b: [Vec<u32>; 1] = [Vec::new()];
+  a[0].push(11);
+  b[0].push(22);
+  var p = P2 { m1: &mut a, m2: &mut b };
+  return c(&mut p);
+}

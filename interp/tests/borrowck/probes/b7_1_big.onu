@@ -1,0 +1,17 @@
+// Pass 7, B7-1 through `&mut big.p`: a holder inside another value. v0 stores no view holder in
+// another resource (a v0 type rule, RFC-0013 §8.3.2), so `main` rejects the type; the IR check
+// must reject the call shape by itself all the same.
+extern fn output(v: u32);
+resource struct Pair { a: &[u32], b: &[u32] }
+resource struct Big { p: Pair, n: u32 }
+fn sw(o: &mut Pair) { o.a = o.b; }
+#[entry]
+fn main() {
+    var x: Vec<u32> = Vec::new(); x.push(1);
+    var y: Vec<u32> = Vec::new(); y.push(5);
+    var big = Big { p: Pair { a: x.as_slice(), b: y.as_slice() }, n: 0 };
+    sw(&mut big.p);
+    let s = big.p.a;
+    for i in 0u32..64 { y.push(i); }
+    output(s[0]);
+}
