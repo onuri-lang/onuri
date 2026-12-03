@@ -1,0 +1,22 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// cases: 1 2 3 | 5 5 5 5 | 0 | 100 7 3 9 100 2 40 41 42
+// random: 10 200
+global var M: Map<u32, u32> = Map::new();
+global var K: Vec<u32> = Vec::new();
+fn step(x: u32) {
+    match M.get(&x) { Some(c) => { let _ = M.insert(x, c + 1); } None => { let _ = M.insert(x, 1); K.push(x); } }
+    if x % 7 == 3 { match M.remove(&(x / 2)) { Some(c) => { output(c + 1000); } None => {} } }
+    if x % 11 == 5 { let old = mem::take(&mut M); output(old.len()); }
+    if x % 13 == 6 { K = Vec::new(); }
+}
+#[entry] fn main() {
+    let n = input_len();
+    var i = 0u32;
+    while i < n { step(input(i)); step(input(i) *% 3 +% 1); i += 1; }
+    let m = M.len();
+    for j in 0..m { match M.entry_at(j) { Some(e) => { let _ = M.insert(e.key + 500, e.value); output(e.key); output(e.value); } None => {} } }
+    output(M.len()); output(K.len());
+    var h = 0u32; for j in 0..K.len() { h = h *% 31 +% K[j]; } output(h);
+}

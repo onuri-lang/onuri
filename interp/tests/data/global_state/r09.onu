@@ -1,0 +1,10 @@
+// reenter: @peek 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+#[cap(ui_thread)] #[export("peek")] pub fn peek() -> u32 { output(G.len() + 100); return G.len(); }
+fn look(v: &Vec<u32>) -> u32 { ext_call(); return v.len(); }
+#[entry] fn main() {
+    G.push(5);
+    output(look(&G));
+}

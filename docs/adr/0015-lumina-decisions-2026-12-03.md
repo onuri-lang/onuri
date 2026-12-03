@@ -24,6 +24,8 @@ The stop line on #109 is lifted for this one path:
 
 To revert: if #109 has not merged, nothing changes. If it has, revert its merge commit; the global `Vec`/`Map`, contexts, rule S and rule B leave `main`, and ADR-0012 step 2 is open again.
 
+Amended by ADR-0016 decision 3: the rebase base is fa0a81c (#121, #122); "no fourth fix attempt" and "new hole → Lumina" stand.
+
 ### 2. #87 RFC-0011: drop typed JNI member access, accept the rest
 
 - Typed JNI member access leaves stage 2: typed method and field ids (`MethodId<C, Sig>`, `StaticMethodId<C, Sig>`, `FieldId<C, T>`, `StaticFieldId<C, T>`) and "typed calls and fields on declared classes" in ADR-0011 decision 7. Member access goes through raw `unsafe` JNI until a later RFC adds it back with its own soundness review (RFC-0011 §10.5 option 2).
@@ -33,6 +35,8 @@ To revert: if #109 has not merged, nothing changes. If it has, revert its merge 
 
 To revert: as ADR-0011 decision 9 "To revert" says: a new RFC designs typed member access, meets every item of RFC-0011 §11, passes its own adversarial soundness review, and is decided by a new ADR. If #87 has not merged, reverting this decision puts #87 back at the stop line.
 
+Amended by ADR-0016 decision 1: after pass 6, RFC-0011 is accepted and soundness checking moves to the implementing PRs; "#87 merges only on a pass with no blocking finding" no longer applies.
+
 ### 3. #94 RFC-0013: views into local and parameter collections only
 
 - ADR-0013 decision 8 is settled with option (b). RFC-0007 §11 (no views into growable storage) is lifted only for `Vec`/`Map` that are locals or parameters (the admissible owners of RFC-0013 §7.3; collections reached through a reference, nested or boxed stay rejected). Views into global collections stay rejected, so the per-parameter records of the old RFC-0013 §8.3.2 are removed; stage-1 forms on globals are protected by the coarse rules G1–G3 (new §8.3.2), and G2 closes pass-4 finding 1. Pass-4 findings 2 (`&ps[0]`, §5.5) and 3 (a by-value collection parameter, §5.7) and precision findings 4–5 concern local and parameter collections and stay in scope.
@@ -41,6 +45,8 @@ To revert: as ADR-0011 decision 9 "To revert" says: a new RFC designs typed memb
 - ADR-0013's status changes to "Accepted" in #94, with decision 8 recording option (b), and RFC-0013 is narrowed to match. ADR-0013 decision 9 (the two stage-1 holes) is unaffected; they were fixed by #100.
 
 To revert: views into local and parameter collections are rejected again (ADR-0006 decision 3 in full), or a later RFC adds views into global collections with its own adversarial review. If #94 has not merged, reverting this decision puts #94 back at the stop line.
+
+Amended by ADR-0016 decision 2: `main`'s rules (#100, #121, #122) stay in place of G1–G3, and RFC-0013 adds V1–V4 on top.
 
 ### 4. The constitution reading for the JS shim
 

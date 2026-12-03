@@ -1,0 +1,11 @@
+// control: the destructor changes G itself (PR #100 drop rule)
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { G.clear(); }
+#[entry] fn main() {
+    let _ = G.push(5);
+    let s = G.as_slice();
+    { let t = Tok { id: 1 }; }
+    output(s[0]);
+}

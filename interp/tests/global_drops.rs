@@ -2,7 +2,8 @@
 //! `global var` holding the storage it is dropped from (`G[0].clear()` whose `close` runs
 //! `G.pop()`) dropped one element twice (`global_reentrant_drop`), and a whole global
 //! collection bound by value (`let w = G;`) left two owners of its resources or read
-//! uninitialized memory (`global_whole_value`). The `ok` programs must still run, each
+//! uninitialized memory (`global_whole_value` on main before #109; now B1's
+//! `move_out_of_global`). The `ok` programs must still run, each
 //! destructor once.
 
 use onuri_interp::front::{Candidate, compile_with};
@@ -21,7 +22,8 @@ fn dir() -> std::path::PathBuf {
 }
 
 const REENTRANT: &str = "global_reentrant_drop";
-const WHOLE: &str = "global_whole_value";
+/// B1 (RFC-0012 §4.7, #109): a whole global is never moved or copied out as a value.
+const WHOLE: &str = "move_out_of_global";
 
 #[test]
 fn global_drop_programs_are_rejected_or_run_safely() {
@@ -59,10 +61,10 @@ fn global_drop_programs_are_rejected_or_run_safely() {
             ),
         ),
         // A whole global collection as the value of a branch, block, `let _` or `unsafe` block.
-        ("p05", Run::Err(WHOLE, "`H` is a `global` collection")),
-        ("p06", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("p07", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("p08", Run::Err(WHOLE, "`G` is a `global` collection")),
+        ("p05", Run::Err(WHOLE, "cannot move `H` out of a global")),
+        ("p06", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("p07", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("p08", Run::Err(WHOLE, "cannot move `G` out of a global")),
         // The reviewer's programs: q5 returned 312 (three destructor calls for two `Conn`s) on
         // the interpreter and on x64 (q5o); z1–z10 bound `G` by `let`/`var`.
         (
@@ -73,16 +75,16 @@ fn global_drop_programs_are_rejected_or_run_safely() {
             "q5o",
             Run::Err(REENTRANT, "`clear` drops elements stored inside"),
         ),
-        ("z1", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("z10", Run::Err(WHOLE, "`H` is a `global` collection")),
-        ("z2", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("z3", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("z4", Run::Err(WHOLE, "`G` is a `global` collection")),
+        ("z1", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("z10", Run::Err(WHOLE, "cannot move `H` out of a global")),
+        ("z2", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("z3", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("z4", Run::Err(WHOLE, "cannot move `G` out of a global")),
         ("z5", Run::Err("", "cannot assign a resource to `w`")),
-        ("z6", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("z7", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("z8", Run::Err(WHOLE, "`G` is a `global` collection")),
-        ("z9", Run::Err(WHOLE, "`G` is a `global` collection")),
+        ("z6", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("z7", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("z8", Run::Err(WHOLE, "cannot move `G` out of a global")),
+        ("z9", Run::Err(WHOLE, "cannot move `G` out of a global")),
     ];
     let mut names: Vec<String> = std::fs::read_dir(dir())
         .unwrap()

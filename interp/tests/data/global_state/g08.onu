@@ -1,0 +1,19 @@
+// reenter: @main 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var S: FixedString<8> = FixedString::new();
+global var N: u32 = 0;
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { ext_call(); }
+#[entry] fn main() {
+    N = N + 1;
+    if N > 1 { S.clear(); let _ = S.push_str("é"); return; }
+    let _ = S.push_str("a");
+    let v = S.as_str();
+    loop {
+        let t = Tok { id: 1 };
+        break;
+    }
+    output(v.byte_len());
+    for c in v.chars() { output(c as u32); }
+}

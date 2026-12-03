@@ -1,0 +1,6 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var M: Map<u32, u32> = Map::new();
+fn grow() { var i = 0u32; while i < 100 { let _ = M.insert(i, i); i += 1; } }
+fn f(m: &mut Map<u32, u32>) -> u32 { grow(); let _ = m.insert(500, 1); return m.len(); }
+#[entry] fn main() { let _ = M.insert(1, 1); output(f(&mut M)); }

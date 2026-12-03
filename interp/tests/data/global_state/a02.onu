@@ -1,0 +1,5 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+fn grow() -> u32 { var i = 0u32; while i < 40 { G.push(i); i += 1; } return 9; }
+#[entry] fn main() { G.push(1); G[0] += grow(); output(G[0]); }

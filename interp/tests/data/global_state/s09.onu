@@ -1,0 +1,6 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+#[cap(ui_thread)] #[export("u")] pub fn u(x: u32) { G.push(x); }
+#[export("a")] pub fn a() -> u64 { return export_addr(u); }
+#[entry] fn main() { u(1); output(G.len()); }

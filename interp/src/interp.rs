@@ -43,6 +43,11 @@ pub enum Ext {
     Interrupts(Vec<u32>),
     /// End the simulation normally.
     Halt,
+    /// Call this function (IR name, no arguments) during the extern call, as foreign code
+    /// re-entering the program would (a symbol found with `dlsym`, which the compiler cannot
+    /// see), then return `unit` to the caller. Test hosts use it for the entry guard
+    /// (RFC-0012 §4.7.3).
+    Reenter(String),
 }
 
 /// The region of the interpreter's code addresses ([`code_addr`]). No memory object lives
@@ -301,6 +306,9 @@ pub struct Machine<'m, H: Host> {
     /// The value `@rand_seed` gives (the `Map` hash seed). Tests vary it to show that a
     /// program's output does not depend on it (domains/web/VALUES.md W7).
     pub map_seed: u64,
+    /// How many times `@rand_seed` was called: a `Map` reads its seed at its first index
+    /// allocation, never at `Map::new()` (RFC-0012 §4.7.1).
+    pub seed_reads: u64,
 }
 
 /// The most IR frames active at once when the run sets no `depth_limit` (spec/ir-v0.md
@@ -481,6 +489,7 @@ impl<'m, H: Host> Machine<'m, H> {
             step_limit: None,
             steps: 0,
             map_seed: MAP_SEED,
+            seed_reads: 0,
         };
         for g in module
             .globals
@@ -534,7 +543,13 @@ impl<'m, H: Host> Machine<'m, H> {
             for t in leaves {
                 // A `()` field (a unit payload in a task's state) holds nothing to initialize.
                 if *t == Ty::Unit {
-                    vals.push(Val::Unit);
+                    vals.push(Some(Val::Unit));
+                    continue;
+                }
+                // A pointer field starts unset (RFC-0012 §5): a `Vec` or `Map` global's buffer
+                // pointer is never read while its capacity is 0.
+                if matches!(t, Ty::Ptr { .. }) {
+                    vals.push(None);
                     continue;
                 }
                 let lit = match (t, g.init) {
@@ -542,7 +557,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     (_, l) => l,
                 };
                 vals.push(match lit_val(t, lit, 0) {
-                    Ok(v) => v,
+                    Ok(v) => Some(v),
                     Err(Fault::Err(d)) => return Err(d),
                     Err(Fault::Halt) => unreachable!(),
                 });
@@ -550,7 +565,7 @@ impl<'m, H: Host> Machine<'m, H> {
             let n = slots(&g.ty);
             let idx = m.mem.alloc(n, None);
             for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
-                *s = Some(vals[k % vals.len()].clone());
+                *s = vals[k % vals.len()].clone();
             }
             m.globals.insert(g.name.clone(), idx);
         }
@@ -650,6 +665,32 @@ impl<'m, H: Host> Machine<'m, H> {
     /// Heap slots allocated and not yet freed.
     pub fn heap_live_slots(&self) -> u64 {
         self.heap_live
+    }
+
+    /// `heap_held_by_globals` (RFC-0012 §4.7.1): the live heap slots a `global` still reaches,
+    /// through the buffers of the `Vec`s and `Map`s it holds (nested ones included). A global
+    /// is never dropped, so these are kept on purpose, not leaked: a leak check compares
+    /// `heap_live_slots() - heap_held_by_globals()` with zero (W6).
+    pub fn heap_held_by_globals(&self) -> u64 {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut work: Vec<usize> = self.globals.values().copied().collect();
+        let mut held = 0;
+        while let Some(o) = work.pop() {
+            for v in self.mem.objs[o].slots.iter().flatten() {
+                if let Val::Ptr {
+                    loc: Loc::Obj { obj, .. },
+                    ..
+                } = v
+                {
+                    let t = &self.mem.objs[*obj];
+                    if t.heap && !t.freed && seen.insert(*obj) {
+                        held += t.slots.len() as u64;
+                        work.push(*obj);
+                    }
+                }
+            }
+        }
+        held
     }
 
     // `call`, `exec`, `run_frame` and `call_inst` are on the host stack once per IR call:
@@ -1459,6 +1500,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');
                 if name == "rand_seed" {
+                    self.seed_reads += 1;
                     // RFC-0007: the `Map` hash seed. Every interpreter host gives the same fixed
                     // seed, so runs replay exactly; native hosted targets ask the OS.
                     return Ok(Val::Int {
@@ -1484,6 +1526,10 @@ impl<'m, H: Host> Machine<'m, H> {
                         for irq in irqs {
                             self.interrupt(irq, line)?;
                         }
+                        Val::Unit
+                    }
+                    Ext::Reenter(f) => {
+                        self.call(&f, Vec::new(), line)?;
                         Val::Unit
                     }
                 }

@@ -1,0 +1,6 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var VV: Vec<Vec<u32>> = Vec::new();
+fn grow() { VV.clear(); var i = 0u32; while i < 8 { var v: Vec<u32> = Vec::new(); v.push(50 + i); VV.push(v); i += 1; } }
+fn f(v: &mut Vec<u32>) { grow(); v.push(7); }
+#[entry] fn main() { var a: Vec<u32> = Vec::new(); a.push(1); VV.push(a); f(&mut VV[0]); output(VV[0].len()); }

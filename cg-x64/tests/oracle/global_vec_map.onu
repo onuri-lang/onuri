@@ -1,0 +1,67 @@
+// cases: 0 | 3 1 2 3 | 7 5 5 9 5 1 9 2 | 40
+// random: 12 300
+// RFC-0012 §4.7.1: state between calls in global `Vec` and `Map` values. They start as static
+// zero data (nothing runs before `entry`), grow across calls of the `#[export]`s (`ui_thread`:
+// main context, so a native target needs no `Atomic`), are emptied in place, taken with
+// `mem::take` and replaced with `mem::replace`, and are never dropped. The map's seed is read
+// at its first insert (fixed in the interpreter, `getrandom` natively); the output follows
+// insertion order, so it does not depend on the seed.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Seen { v: u32, at: u32 }
+
+global var LOG: Vec<Seen> = Vec::new();
+global var COUNT: Map<u32, u32> = Map::new();
+global var NAMES: Vec<Vec<u8>> = Vec::new();
+
+#[cap(ui_thread)] #[export("add")]
+pub fn add(v: u32) {
+    LOG.push(Seen { v: v, at: LOG.len() });
+    var n = 0u32;
+    match COUNT.get(&v) { Some(c) => { n = c; } None => { } }
+    let _ = COUNT.insert(v, n + 1);
+    if v % 4 == 1 {
+        var name: Vec<u8> = Vec::new();
+        var k = 0u32;
+        while k <= v % 7 { name.push(48u8 + (k as u8)); k += 1; }
+        NAMES.push(name);
+    }
+}
+
+#[cap(ui_thread)] #[export("report")]
+pub fn report() -> u32 {
+    var h = 0u32;
+    for i in 0..LOG.len() { h = h *% 31 +% LOG[i].v *% (LOG[i].at + 1); }
+    for i in 0..COUNT.len() {
+        match COUNT.entry_at(i) { Some(e) => { h = h *% 17 +% e.key *% e.value; } None => { } }
+    }
+    for i in 0..NAMES.len() { h = h +% NAMES[i].len(); }
+    return h;
+}
+
+#[entry]
+fn main() {
+    let n = input_len();
+    var i = 0u32;
+    while i < n { add(input(i)); i += 1; }
+    output(LOG.len());
+    output(COUNT.len());
+    output(NAMES.len());
+    output(report());
+    // Take the log out, leaving it empty; the taken value is a local, dropped at the end.
+    let old = mem::take(&mut LOG);
+    output(old.len());
+    output(LOG.len());
+    add(77);
+    // Replace the counts; the old map comes back.
+    var fresh: Map<u32, u32> = Map::new();
+    let _ = fresh.insert(1, 1);
+    let before = mem::replace(&mut COUNT, fresh);
+    output(before.len());
+    output(COUNT.len());
+    // Assigning a new value drops the old one in place.
+    NAMES = Vec::new();
+    output(report());
+}

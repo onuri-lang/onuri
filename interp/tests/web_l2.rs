@@ -50,8 +50,9 @@ impl<'m> Page<'m> {
     fn event(&mut self, node: i32, kind: u32) -> Vec<String> {
         let n = self.vm.host.trace.len();
         dispatch(&mut self.vm, node, kind).unwrap();
-        // W6: the blocks `Vec` of the event is freed before `on_event` returns.
-        assert_eq!(self.vm.heap_live_slots(), 0);
+        // W6: the blocks `Vec` of the event is freed before `on_event` returns; the only heap
+        // left is what the global `Vec`s hold on purpose (`heap_held_by_globals`).
+        assert_eq!(self.vm.heap_live_slots(), self.vm.heap_held_by_globals());
         self.vm.host.trace[n..].to_vec()
     }
 
@@ -317,17 +318,42 @@ fn too_long_input_keeps_the_preview() {
 }
 
 #[test]
-fn more_than_64_blocks_show_the_first_64() {
+fn more_than_64_blocks_all_show() {
+    // The blocks on screen live in a global `Vec` (RFC-0012 §4.7.1), so the 64-block limit
+    // of the fixed arrays is gone.
     let m = module(L2);
     let mut p = Page::open(&m);
     let text: String = (0..70).map(|i| format!("- {i}\n")).collect();
     p.type_str(&text);
-    assert_eq!(p.vm.host.find(tag::LI).len(), 64);
+    assert_eq!(p.vm.host.find(tag::LI).len(), 70);
     p.type_str("x");
     assert_eq!(p.vm.host.find(tag::LI).len(), 0);
     assert_eq!(p.vm.host.find(tag::P).len(), 1);
     // body, textarea, button, span, div and one paragraph: every removed node is gone.
     assert_eq!(p.vm.host.live_nodes(), 6);
+    p.vm.host.finish().unwrap();
+}
+
+#[test]
+fn global_heap_does_not_grow_across_identical_events() {
+    // W6 with state in globals (RFC-0012 §7): repeating the same events keeps the heap the
+    // globals hold the same size, and nothing else stays live.
+    let m = module(L2);
+    let mut p = Page::open(&m);
+    assert_eq!(
+        p.vm.heap_held_by_globals(),
+        0,
+        "the globals start as static data"
+    );
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        p.type_str("# a\nb\n- c");
+        p.type_str("# a\n- b");
+        held.push(p.vm.heap_held_by_globals());
+    }
+    assert!(held[0] > 0, "{held:?}");
+    assert!(held.windows(2).all(|w| w[0] == w[1]), "{held:?}");
+    assert_eq!(p.vm.heap_live_slots(), p.vm.heap_held_by_globals());
     p.vm.host.finish().unwrap();
 }
 
@@ -351,8 +377,8 @@ fn a_node_left_detached_is_caught() {
     // A program that creates a block but never attaches it leaves a node that only a garbage
     // collector could reclaim (W6).
     let leaky = L2.replace(
-        "            } else {\n                dom_append(PREVIEW, node);\n            }",
-        "            }",
+        "            } else {\n                dom_append(PREVIEW, node);\n                NODES.push(node);\n            }",
+        "            } else {\n                NODES.push(node);\n            }",
     );
     assert_ne!(leaky, L2);
     let m = module(&leaky);

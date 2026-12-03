@@ -14,7 +14,7 @@ use super::{
     Fx, R, ResInfo, builtin_enum_ty, check_member, class_of, drop_glue, err, holds_view, is_copy,
     payload_offset, ptr_to, resource, ty_name, u32t, variants_of, view_field,
 };
-use crate::front::parse::{Expr, ExprKind, TyExpr};
+use crate::front::parse::{Expr, ExprKind, Stmt, TyExpr};
 use crate::ir::{self, BinOp, CmpOp, Inst, Op, Overflow, Term, Ty};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,12 +76,18 @@ impl Coll {
 
 thread_local! {
     static COLLS: RefCell<BTreeMap<String, Coll>> = const { RefCell::new(BTreeMap::new()) };
-    // Some `Map::new()` asked for a seed (`@rand_seed`).
+    // Some seeded `Map` is built (`Map::new()`, a global `Map`): `rebuild` reads the seed at
+    // the first index allocation. A module whose maps are all unseeded imports no seed.
     static SEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn coll(name: &str) -> Option<Coll> {
     COLLS.with(|c| c.borrow().get(name).cloned())
+}
+
+/// A seeded `Map` exists in the module (see `SEEDED`).
+pub(super) fn mark_seeded() {
+    SEEDED.with(|s| s.set(true));
 }
 
 pub(super) fn coll_of(t: &Ty) -> Option<Coll> {
@@ -398,6 +404,9 @@ fn map_ty(k: &Ty, v: &Ty, n: Option<u64>, line: usize) -> R<Ty> {
                         signed: false,
                         bits: 64,
                     },
+                    // `unseeded`: 0 for `Map::new()`, whose seed is read when the index table
+                    // is first allocated (RFC-0012 §4.7.1), so an empty map is all zero.
+                    u32t(),
                 ],
             );
             let g = Some(format!("@drop.{name}"));
@@ -1347,6 +1356,18 @@ fn map_rebuild(c: &Coll) -> ir::Func {
             let t = b.load_f("%m", 1);
             b.void(Op::HeapFree(t));
         });
+        // The first table of a seeded map: read its seed now (RFC-0012 §4.7.1). The map has
+        // no entries yet, so no key was hashed with the old seed.
+        if SEEDED.with(|s| s.get()) {
+            let first = b.cmp(CmpOp::Eq, &old, &z);
+            let u = b.load_f("%m", 4);
+            let seeded = b.cmp(CmpOp::Eq, &u, &z);
+            let read = b.op(Op::Bin(BinOp::And, None, first, seeded));
+            b.if_(read, |b| {
+                let seed = b.op(Op::CallExtern("@rand_seed".into(), Vec::new()));
+                b.store_f("%m", 3, seed);
+            });
+        }
         b.store_f("%m", 1, t);
         b.store_f("%m", 2, "%nt".into());
     });
@@ -1779,7 +1800,7 @@ fn push_str(c: &Coll) -> ir::Func {
 }
 
 /// Add the generated functions that the module calls (transitively), and `@rand_seed` if a
-/// seeded `Map` is built.
+/// kept `Map` function reads a seed.
 pub(super) fn emit(m: &mut ir::Module) {
     let mut pool: BTreeMap<String, ir::Func> = BTreeMap::new();
     for f in generate() {
@@ -1807,7 +1828,13 @@ pub(super) fn emit(m: &mut ir::Module) {
             m.fns.push(f);
         }
     }
-    if SEEDED.with(|s| s.get()) && m.ext("@rand_seed").is_none() {
+    let seeded = m
+        .fns
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(&i.op, Op::CallExtern(c, _) if c == "@rand_seed"));
+    if seeded && m.ext("@rand_seed").is_none() {
         m.externs.push(ir::Extern {
             name: "@rand_seed".into(),
             params: Vec::new(),
@@ -2070,13 +2097,15 @@ impl Fx<'_> {
                 store(self, &s, 1, &z);
                 store(self, &s, 2, &z);
                 store(self, dst, 2, &z);
-                let seed = if seeded {
-                    SEEDED.with(|s| s.set(true));
-                    self.emit(Op::CallExtern("@rand_seed".into(), Vec::new()), line)
-                } else {
-                    self.konst(u64t(), 0, line)
-                };
+                // The seed is read at the first allocation of the index (`rebuild`), not here:
+                // `Map::new()` calls nothing (RFC-0012 §4.7.1).
+                let seed = self.konst(u64t(), 0, line);
                 store(self, dst, 3, &seed);
+                let flag = self.konst(u32t(), i128::from(!seeded), line);
+                store(self, dst, 4, &flag);
+                if seeded {
+                    mark_seeded();
+                }
             }
         }
         if let Some(n) = n {
@@ -2206,18 +2235,38 @@ impl Fx<'_> {
                 matches!(&recv.kind, ExprKind::Var(n) if n == r && self.lookup(n).is_none());
             let mut roots = vec![r.to_string()];
             roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
-            if !direct
-                && let Some(g) = roots
-                    .iter()
-                    .find(|g| self.mut_global(g) && self.drop_of_touches(&c.elem, g))
-            {
+            // Rule B (RFC-0012 §4.7.3): a destructor that may reach foreign code changes what
+            // foreign code re-entering the program may change, and is guarded when only an entry
+            // the compiler cannot see could.
+            let gs: Vec<String> = if direct {
+                Vec::new()
+            } else {
+                roots.into_iter().filter(|g| self.mut_global(g)).collect()
+            };
+            let part = [Stmt::Expr(recv.clone())];
+            for g in gs {
+                let Some(rule) = self.rule_b_as(
+                    &g,
+                    |fx| fx.drop_of_touches(&c.elem, &g),
+                    &part,
+                    "global_reentrant_drop",
+                ) else {
+                    continue;
+                };
+                let how = if rule == "global_reentrant_drop" {
+                    format!("may itself change `{g}`")
+                } else {
+                    format!(
+                        "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that changes `{g}`"
+                    )
+                };
                 return Err(err(
                     line,
                     format!(
-                        "`{m}` drops elements stored inside the `global var` `{g}`, and their destructor may itself change `{g}` (and so free or move the storage being dropped); take the elements out first (`pop` in a loop), or keep the destructor from changing `{g}`"
+                        "`{m}` drops elements stored inside the `global var` `{g}`, and their destructor {how} (and so free or move the storage being dropped); take the elements out first (`pop` in a loop), or keep the destructor from changing `{g}`"
                     ),
                 )
-                .with("rule", "global_reentrant_drop"));
+                .with("rule", rule));
             }
         }
         let rt = self.method_ty(recv, m).unwrap();

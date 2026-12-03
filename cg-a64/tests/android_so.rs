@@ -531,6 +531,26 @@ fn volatile_pointers_only_reach_volatile_access() {
 }
 
 #[test]
+fn native_activity_exports_are_ui_thread() {
+    // RFC-0012 §4.7.3 (B2): an export a C caller may call from any thread is any-thread, so
+    // the plain globals the L1 callbacks share would be a data race. NativeActivity calls them
+    // only on the UI thread, which `#[cap(ui_thread)]` states; without it the `.so` is refused.
+    let any = L1.replace("#[cap(ui_thread)] #[export(", "#[export(");
+    assert_ne!(any, L1);
+    let e = lower_so(
+        &module(&any),
+        &SoOptions {
+            soname: "libonuri_l1.so".into(),
+            needed: NEEDED.iter().map(|s| s.to_string()).collect(),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(e.contains("thread_shared_global"), "{e}");
+    build(L1);
+}
+
+#[test]
 fn no_entry_in_a_library() {
     let src = "#[entry]\nfn main() {}\n";
     let e = lower_so(
@@ -704,10 +724,11 @@ fn l1_touch_callback_runs_no_runtime_routine() {
 #[test]
 fn the_1e_walk_finds_a_runtime_routine() {
     // A touch path that allocates reaches `heap.alloc`, which the lowering
-    // inserts: the walk must report it.
+    // inserts: the walk must report it. (`ui_thread`: an any-thread export may
+    // not allocate at all, RFC-0012 §10.12.)
     let src = "\
 extern fn AInputQueue_getEvent(queue: u64, out: *u64) -> i32;
-#[export(\"onuri_l1_input\")]
+#[cap(ui_thread)] #[export(\"onuri_l1_input\")]
 pub fn on_input(fd: i32, events: i32, data: u64) -> i32 {
     var v: Vec<u32> = Vec::new();
     v.push(1);

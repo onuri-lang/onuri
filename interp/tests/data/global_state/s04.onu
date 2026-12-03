@@ -1,0 +1,6 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var A: Atomic<u32> = Atomic::new(0);
+global var G: Vec<u32> = Vec::new();
+#[export("f")] pub fn f(x: u32) -> u32 { return A.load() + x; }
+#[entry] fn main() { G.push(1); A.store(2); output(f(1)); }

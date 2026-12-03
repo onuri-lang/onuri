@@ -158,18 +158,18 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
     }
 
-    // Shared state between interrupt and main context (E8).
+    // Shared state between interrupt and main context (E8). Main context: `entry` and every
+    // export (an any-thread export also meets `threads`' stronger rule on native targets).
     let irq = reachable(m, m.fns.iter().filter(|f| f.attrs.interrupt.is_some()));
     if !irq.is_empty() {
-        let main = reachable(m, m.fns.iter().filter(|f| f.attrs.entry));
+        let main = reachable(
+            m,
+            m.fns
+                .iter()
+                .filter(|f| f.attrs.entry || f.attrs.export.is_some()),
+        );
         let mut touched: HashMap<&str, (bool, bool)> = HashMap::new();
         let mut plain: Vec<(&str, &Func, usize)> = Vec::new();
-        let rodata: HashSet<&str> = m
-            .globals
-            .iter()
-            .filter(|g| g.is_rodata())
-            .map(|g| g.name.as_str())
-            .collect();
         for f in &m.fns {
             let (in_irq, in_main) = (
                 irq.contains(f.name.as_str()),
@@ -178,96 +178,21 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
             if !in_irq && !in_main {
                 continue;
             }
-            let depth = match critical_depths(f) {
-                Ok(d) => d,
+            let uses = match global_uses(m, f) {
+                Ok(u) => u,
                 Err(d) => {
                     errs.push(d);
                     continue;
                 }
             };
-            for i in insts(f) {
-                let (Op::GlobalAddr(g), Some(p)) = (&i.op, &i.dest) else {
-                    continue;
-                };
-                // Read-only literal data (`rodata`) cannot be written, so sharing it is no race.
-                // The frontend dedups identical literals, so both contexts often name one `@str.N`.
-                if rodata.contains(g.as_str()) {
-                    continue;
-                }
+            for g in uses.touched {
                 let e = touched.entry(g).or_default();
                 e.0 |= in_irq;
                 e.1 |= in_main;
-                // Every value derived from the address (element and field addresses).
-                let mut derived: HashSet<&str> = HashSet::from([p.as_str()]);
-                loop {
-                    let n = derived.len();
-                    for j in insts(f) {
-                        if let (Op::ElemAddr(x, _) | Op::FieldAddr(x, _), Some(d)) =
-                            (&j.op, &j.dest)
-                            && derived.contains(x.as_str())
-                        {
-                            derived.insert(d);
-                        }
-                    }
-                    if derived.len() == n {
-                        break;
-                    }
-                }
-                // A use outside `critical` that is not an atomic access is a plain access.
-                for (b, k, j) in
-                    f.blocks.iter().enumerate().flat_map(|(b, bl)| {
-                        bl.insts.iter().enumerate().map(move |(k, j)| (b, k, j))
-                    })
-                {
-                    let atomic_ptr = match &j.op {
-                        Op::AtomicLoad(x)
-                        | Op::AtomicStore(x, _)
-                        | Op::AtomicAdd { ptr: x, .. } => Some(x.as_str()),
-                        _ => None,
-                    };
-                    let uses = operands(&j.op).into_iter().filter(|x| derived.contains(x));
-                    let non_atomic = uses
-                        .enumerate()
-                        .any(|(n, x)| n > 0 || Some(x) != atomic_ptr);
-                    // The address escapes (stored as a value or passed to a call): plain even
-                    // inside `critical`, since it may be used after the section ends.
-                    let escapes = match &j.op {
-                        Op::Store(_, v)
-                        | Op::AtomicStore(_, v)
-                        | Op::AtomicAdd { val: v, .. }
-                        | Op::VolatileStore(_, v) => derived.contains(v.as_str()),
-                        Op::Call(_, a) | Op::CallExtern(_, a) => {
-                            a.iter().any(|x| derived.contains(x.as_str()))
-                        }
-                        _ => false,
-                    };
-                    if escapes
-                        || (non_atomic
-                            && !matches!(j.op, Op::ElemAddr(..) | Op::FieldAddr(..))
-                            && depth[b][k] == 0)
-                    {
-                        plain.push((g, f, j.line));
-                    }
-                }
-                // Returning the address or passing it as a block argument loses track of it:
-                // count it as plain.
-                for bl in &f.blocks {
-                    if let Term::Ret(Some(v)) = &bl.term
-                        && derived.contains(v.as_str())
-                    {
-                        plain.push((g, f, bl.term_line));
-                    }
-                    let args: Vec<&String> = match &bl.term {
-                        Term::Br(_, a) => a.iter().collect(),
-                        Term::CondBr(_, (_, a), (_, b)) => a.iter().chain(b).collect(),
-                        Term::Switch(_, (_, a), cases) => {
-                            a.iter().chain(cases.iter().flat_map(|c| &c.1.1)).collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    if args.iter().any(|a| derived.contains(a.as_str())) {
-                        plain.push((g, f, bl.term_line));
-                    }
+            }
+            for (g, line, kind) in uses.plain {
+                if kind != Use::InCritical {
+                    plain.push((g, f, line));
                 }
             }
         }
@@ -281,12 +206,214 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
             }
         }
     }
-
     if errs.is_empty() {
         Ok(report)
     } else {
         Err(errs)
     }
+}
+
+/// How a function uses a global's address other than as the pointer of an `atomic.*` access.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Use {
+    /// A load, store or other plain use inside a critical section.
+    InCritical,
+    /// A plain use outside any critical section.
+    Outside,
+    /// The address escapes (stored as a value, passed to a call, returned, passed as a block
+    /// argument): plain even inside `critical`, since it may be used after the section ends.
+    Escapes,
+}
+
+/// The globals `f` touches (`global.addr`, `rodata` aside) and its non-atomic uses of them.
+struct Uses<'m> {
+    touched: Vec<&'m str>,
+    plain: Vec<(&'m str, usize, Use)>,
+}
+
+fn global_uses<'m>(m: &'m Module, f: &'m Func) -> Result<Uses<'m>, Diag> {
+    // Read-only literal data (`rodata`) cannot be written, so sharing it is no race. The
+    // frontend dedups identical literals, so contexts often name one `@str.N`.
+    let rodata: HashSet<&str> = m
+        .globals
+        .iter()
+        .filter(|g| g.is_rodata())
+        .map(|g| g.name.as_str())
+        .collect();
+    let depth = critical_depths(f)?;
+    let mut out = Uses {
+        touched: Vec::new(),
+        plain: Vec::new(),
+    };
+    for i in insts(f) {
+        let (Op::GlobalAddr(g), Some(p)) = (&i.op, &i.dest) else {
+            continue;
+        };
+        if rodata.contains(g.as_str()) {
+            continue;
+        }
+        out.touched.push(g);
+        // Every value derived from the address (element and field addresses).
+        let mut derived: HashSet<&str> = HashSet::from([p.as_str()]);
+        loop {
+            let n = derived.len();
+            for j in insts(f) {
+                if let (Op::ElemAddr(x, _) | Op::FieldAddr(x, _), Some(d)) = (&j.op, &j.dest)
+                    && derived.contains(x.as_str())
+                {
+                    derived.insert(d);
+                }
+            }
+            if derived.len() == n {
+                break;
+            }
+        }
+        // A use that is not an atomic access is a plain access.
+        for (b, k, j) in f
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, bl)| bl.insts.iter().enumerate().map(move |(k, j)| (b, k, j)))
+        {
+            let atomic_ptr = match &j.op {
+                Op::AtomicLoad(x) | Op::AtomicStore(x, _) | Op::AtomicAdd { ptr: x, .. } => {
+                    Some(x.as_str())
+                }
+                _ => None,
+            };
+            let uses = operands(&j.op).into_iter().filter(|x| derived.contains(x));
+            let non_atomic = uses
+                .enumerate()
+                .any(|(n, x)| n > 0 || Some(x) != atomic_ptr);
+            let escapes = match &j.op {
+                Op::Store(_, v)
+                | Op::AtomicStore(_, v)
+                | Op::AtomicAdd { val: v, .. }
+                | Op::VolatileStore(_, v) => derived.contains(v.as_str()),
+                Op::Call(_, a) | Op::CallExtern(_, a) => {
+                    a.iter().any(|x| derived.contains(x.as_str()))
+                }
+                _ => false,
+            };
+            if escapes {
+                out.plain.push((g, j.line, Use::Escapes));
+            } else if non_atomic && !matches!(j.op, Op::ElemAddr(..) | Op::FieldAddr(..)) {
+                let u = if depth[b][k] == 0 {
+                    Use::Outside
+                } else {
+                    Use::InCritical
+                };
+                out.plain.push((g, j.line, u));
+            }
+        }
+        // Returning the address or passing it as a block argument loses track of it.
+        for bl in &f.blocks {
+            if let Term::Ret(Some(v)) = &bl.term
+                && derived.contains(v.as_str())
+            {
+                out.plain.push((g, bl.term_line, Use::Escapes));
+            }
+            let args: Vec<&String> = match &bl.term {
+                Term::Br(_, a) => a.iter().collect(),
+                Term::CondBr(_, (_, a), (_, b)) => a.iter().chain(b).collect(),
+                Term::Switch(_, (_, a), cases) => {
+                    a.iter().chain(cases.iter().flat_map(|c| &c.1.1)).collect()
+                }
+                _ => Vec::new(),
+            };
+            if args.iter().any(|a| derived.contains(a.as_str())) {
+                out.plain.push((g, bl.term_line, Use::Escapes));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Rule S's thread rule (RFC-0012 §4.7.3, B2; RFC-0011 §4.8 "Concurrent entries"), which needs
+/// the target. On a target with more than one thread (`one_thread` false: every native
+/// target), an `#[export]` that is not `cap(ui_thread)` may be called from any thread, at once
+/// with other entries. Every global the any-thread context touches is shared with no lock, so
+/// every access to it, anywhere in the program, must be atomic: `critical` masks interrupts,
+/// it is not a lock between threads. A task pool (`@f.tasks`) is a global too (B5). The error
+/// is RFC-0011's `thread_shared_global` (RFC-0012's `global_thread_shared`). On a one-thread
+/// target (Wasm without threads, W10, and the interpreter) every export is main context.
+pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
+    if one_thread {
+        return Ok(());
+    }
+    let roots: Vec<&Func> = m
+        .fns
+        .iter()
+        .filter(|f| f.attrs.export.is_some() && !f.attrs.ui_thread)
+        .collect();
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let any = reachable(m, roots.iter().copied());
+    let mut errs = Vec::new();
+    // The native heap (a bump pointer and a free list) is a global without a lock: until a
+    // thread-safe allocator exists, any-thread code may not allocate or free (RFC-0012 §10.12).
+    for f in m.fns.iter().filter(|f| any.contains(f.name.as_str())) {
+        if let Some(i) = insts(f).find(|i| {
+            matches!(
+                i.op,
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_)
+            )
+        }) {
+            errs.push(
+                Diag::new(
+                    "capability",
+                    i.line,
+                    format!(
+                        "`{}` may allocate or free on the heap and is reached from an `#[export]` that any thread may call: the native heap is one global with no lock; make the export `#[cap(ui_thread)]`, or use Fixed collections there",
+                        f.name
+                    ),
+                )
+                .with("rule", "thread_shared_global")
+                .with("fn", f.name.clone())
+                .with("global", "heap"),
+            );
+            break;
+        }
+    }
+    let mut shared: HashMap<&str, &str> = HashMap::new();
+    let mut all = Vec::new();
+    for f in &m.fns {
+        let uses = global_uses(m, f).map_err(|d| vec![d])?;
+        if any.contains(f.name.as_str()) {
+            for g in &uses.touched {
+                shared.entry(g).or_insert(f.name.as_str());
+            }
+        }
+        all.push((f, uses));
+    }
+    let mut seen = HashSet::new();
+    for (f, uses) in &all {
+        for (g, line, _) in &uses.plain {
+            let Some(by) = shared.get(g) else { continue };
+            if !seen.insert(*g) {
+                continue;
+            }
+            let what = if g.ends_with(".tasks") {
+                "a task pool; make the task operations `#[cap(ui_thread)]`: the executor runs on the UI thread, and a background thread posts its result there"
+            } else {
+                "make the export `#[cap(ui_thread)]`, use `Atomic<T>`, or keep the state in task slots"
+            };
+            errs.push(
+                Diag::new(
+                    "capability",
+                    *line,
+                    format!(
+                        "`{g}` is touched from the any-thread context (`{by}`, reached from an `#[export]` that any thread may call) and accessed here without an atomic: {what}"
+                    ),
+                )
+                .with("rule", "thread_shared_global")
+                .with("fn", f.name.clone())
+                .with("global", *g),
+            );
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 /// Critical-section depth before each instruction, `[block][inst]`, along the control flow.

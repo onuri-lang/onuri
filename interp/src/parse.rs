@@ -488,6 +488,7 @@ fn attr(s: &str, attrs: &mut Attrs, line: usize) -> R<bool> {
         "cap(no_heap)" => attrs.no_heap = true,
         "cap(gpu)" => attrs.gpu = true,
         "cap(nonblocking)" => attrs.nonblocking = true,
+        "cap(ui_thread)" => attrs.ui_thread = true,
         "entry" => attrs.entry = true,
         "handler(kernel)" => attrs.kernel = true,
         _ => {

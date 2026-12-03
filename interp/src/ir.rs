@@ -84,6 +84,10 @@ pub struct Attrs {
     /// `export("sym")` (RFC-0008 9.1): a platform finds this function by the symbol `sym`,
     /// which is also its IR name (`@sym`); never mangled, unique in the program.
     pub export: Option<String>,
+    /// `cap(ui_thread)` (RFC-0011 §4.8, RFC-0012 §4.7.3): an export or callback that the
+    /// platform only ever calls on the UI thread, so it belongs to the main context instead of
+    /// the any-thread one.
+    pub ui_thread: bool,
 }
 
 impl Attrs {

@@ -1,0 +1,4 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[export("f")] pub fn f(x: u32) -> u32 { var s: FixedString<16> = FixedString::new(); let _ = s.push_str("héllo"); var n = 0u32; for c in s.as_str().chars() { n += 1; } return n + s.byte_len(); }
+#[entry] fn main() { output(f(1)); }

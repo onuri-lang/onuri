@@ -1,0 +1,53 @@
+// cases: 0 | 1
+// RFC-0012 10.8 and 10.12 (review of #109): a resource holding a view of a `global var` at
+// function-body level, in a function with a by-value parameter whose destructor changes that
+// global. No `critical`: rule S needs none for an unshared global. A function's end drops its
+// locals first, latest first, and its by-value parameters after them, so the holder's
+// destructor reads its view before the parameter's destructor clears the global: the view is
+// never stale. (A resource bound after the holder in the body would be dropped first:
+// `view_holder_drop`.)
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var G: FixedVec<u32, 8> = FixedVec::new();
+
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) {
+    output(100 + t.id);
+    G.clear();
+}
+
+#[drop(look)] resource struct Scan { data: &[u32], at: u32 }
+fn look(s: Scan) {
+    output(s.data.len());
+    output(s.data[s.data.len() - 1]);
+}
+
+fn fill() {
+    G.clear();
+    let _ = G.push(5);
+    let _ = G.push(6);
+    let _ = G.push(7);
+}
+
+fn run(t: Tok) {
+    let sc = Scan { data: G.as_slice(), at: 1 };
+    output(sc.data[sc.at]);
+}
+
+// Two by-value parameters: dropped after the locals, the later one first.
+fn run_two(a: Tok, b: Tok, k: u32) {
+    let sc = Scan { data: G.as_slice(), at: k };
+    output(sc.data[sc.at]);
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    fill();
+    run(Tok { id: 1 });
+    output(G.len());
+    fill();
+    run_two(Tok { id: 2 }, Tok { id: 3 }, k);
+    output(G.len());
+}

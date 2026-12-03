@@ -1,0 +1,5 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn rd(v: &FixedVec<u32, 4>) -> u32 { return v.len(); }
+#[handler(interrupt(1))] fn irq() { critical { G.clear(); } }
+#[entry] fn main() { output(rd(&G)); }

@@ -1,0 +1,49 @@
+// cases: 0 | 1 | 4 | 9
+// random: 3 20
+// RFC-0012 §4.7.2: a task holds a `Vec` and a `Map` across `await` in its slot; normal
+// completion drops them at scope end and `cancel` drops them in whatever state the task is.
+// The results go to a global `Vec`, which outlives the tasks.
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+global var tk: u32 = 0;
+global var OUT: Vec<u32> = Vec::new();
+
+fn tick(w: Waker) -> Option<u32> {
+    tk = tk + 1;
+    if tk % 3 == 0 { return None; }
+    return Some(tk);
+}
+
+#[tasks(2)] async fn t(k: u32) {
+    var v: Vec<u32> = Vec::new();
+    var m: Map<u32, u32> = Map::new();
+    var i = 0u32;
+    while i < k {
+        let x = await tick();
+        v.push(x);
+        let _ = m.insert(x % 5, i);
+        i += 1;
+    }
+    var s = 0u32;
+    for j in 0..v.len() { s = s *% 7 +% v[j]; }
+    OUT.push(s +% m.len());
+}
+
+#[entry]
+fn main() {
+    let n = input(0);
+    t::start(0, n);
+    t::start(1, n + 50);
+    var done0 = false;
+    var rounds = 0u32;
+    while !done0 && rounds < 1000 {
+        done0 = t::poll(0, Waker { slot: 0, gen: 1 });
+        let _ = t::poll(1, Waker { slot: 1, gen: 1 });
+        rounds += 1;
+    }
+    // Task 1 has many more steps: cancel it mid-way, dropping its `Vec` and `Map`.
+    t::cancel(1);
+    output(rounds);
+    for j in 0..OUT.len() { output(OUT[j]); }
+}

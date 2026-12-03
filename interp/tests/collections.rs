@@ -822,10 +822,11 @@ fn key_bound_and_other_rejections() {
         ));
         assert!(d.msg.contains(want), "{src}: {}", d.to_json());
     }
+    // RFC-0012 §4.7.1: a global `Vec` is static zero data; only `Vec::new()` initializes it.
     assert!(
-        err("global var v: Vec<u32> = Vec::new();\n#[entry] fn main() -> u32 { return 0; }")
+        err("global var v: Vec<u32> = Vec::with_capacity(2);\n#[entry] fn main() -> u32 { return 0; }")
             .msg
-            .contains("cannot be a `global`")
+            .contains("starts empty: `= Vec::new()`")
     );
     assert!(
         err("struct Vec { a: u32 }\n#[entry] fn main() -> u32 { return 0; }")

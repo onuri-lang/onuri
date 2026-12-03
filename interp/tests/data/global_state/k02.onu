@@ -1,0 +1,5 @@
+global var V: Vec<u32> = Vec::new();
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) { let x = await tick(); V.push(x); }
+#[handler(interrupt(1))] fn irq() { let _ = t::poll(0, Waker { slot: 0, gen: 1 }); }
+#[entry] fn main() { t::start(0, 1); }

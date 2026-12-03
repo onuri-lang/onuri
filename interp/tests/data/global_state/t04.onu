@@ -1,0 +1,7 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// &mut global lent into a task-start argument? (by-value moves only)
+global var G: Vec<u32> = Vec::new();
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(v: Vec<u32>) { let x = await tick(); output(v.len() + x); }
+#[entry] fn main() { G.push(3); t::start(0, G); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); }
