@@ -1821,6 +1821,17 @@ struct Fx<'a> {
     bk_want: Option<(borrowck::Marker, borrowck::Role, String)>,
     /// Slots made by `slot` (a binding's own storage, unlike a reference's referent).
     bk_slots: HashSet<String>,
+    /// Per scope (parallel to `scopes`): the root slots bound in it, in order, with the name
+    /// (shadowed bindings included); each gets `storage.dead` when the scope ends.
+    bk_scope_slots: Vec<Vec<(String, String)>>,
+    /// Slots made by the statements being lowered and bound to no name (temporaries: a byte
+    /// literal, a scrutinee, a `?` operand, an argument copy): each gets `storage.dead` when
+    /// its statement ends, or when its `let`'s scope ends (RFC-0012 §4.5 extension).
+    bk_temps: Vec<(String, String)>,
+    /// Per open loop (parallel to `loops`): `bk_temps.len()` at its start.
+    bk_loop_temps: Vec<usize>,
+    /// The line a scope ends on, for `storage.dead` at the end of a block.
+    bk_close_line: usize,
 }
 
 /// An `async fn` being lowered to a state machine. Every local lives in a field of the state
@@ -1900,6 +1911,7 @@ impl Fx<'_> {
     fn slot(&mut self, t: Ty, line: usize) -> String {
         let d = self.fresh("%s");
         self.bk_slots.insert(d.clone());
+        self.bk_temps.push((d.clone(), "a temporary".into()));
         if let Some(cx) = &mut self.task {
             cx.fields.push(t);
             let k = cx.fields.len() as u32;
@@ -1959,7 +1971,7 @@ impl Fx<'_> {
         role: borrowck::Role,
         e: &Expr,
     ) -> String {
-        let text = super::temps::describe(e);
+        let text = Self::bk_text(e);
         self.bk_mark(m, Some(p), role, text, e.line)
             .expect("a borrow marker has an operand")
     }
@@ -1987,7 +1999,7 @@ impl Fx<'_> {
             (
                 borrowck::Marker::Shared,
                 borrowck::Role::Temporary,
-                super::temps::describe(e),
+                Self::bk_text(e),
             )
         });
         self.bk_mark(m, Some(p), r, text, e.line)
@@ -2003,7 +2015,7 @@ impl Fx<'_> {
         role: borrowck::Role,
         src: &Expr,
     ) -> R<(String, Ty, String, bool, VKind)> {
-        self.bk_want = Some((m, role, super::temps::describe(src)));
+        self.bk_want = Some((m, role, Self::bk_text(src)));
         let r = self.view(e);
         self.bk_want = None;
         r
@@ -2015,29 +2027,20 @@ impl Fx<'_> {
         if !borrowck::emitting() || self.cand != Candidate::A {
             return;
         }
+        let line = if line == 0 { self.bk_close_line } else { line };
         let mut dead: Vec<(String, String)> = Vec::new();
-        for sc in self.scopes[from..].iter().rev() {
-            let mut here: Vec<(String, String)> = sc
-                .iter()
-                .filter_map(|(n, b)| match b {
-                    Binding::Slot(s, ..) if self.bk_slots.contains(s) => {
-                        Some((s.clone(), n.clone()))
-                    }
-                    Binding::Res {
-                        slot,
-                        owner: Some(_),
-                        ..
-                    } => Some((slot.clone(), n.clone())),
-                    _ => None,
-                })
-                .collect();
-            here.sort();
-            for d in here {
+        for sc in self.bk_scope_slots[from..].iter().rev() {
+            for d in sc.iter().rev() {
                 if !dead.iter().any(|(s, _)| *s == d.0) {
-                    dead.push(d);
+                    dead.push(d.clone());
                 }
             }
         }
+        self.bk_dead(dead, line);
+    }
+
+    /// `storage.dead` for each slot of `dead`.
+    fn bk_dead(&mut self, dead: Vec<(String, String)>, line: usize) {
         for (slot, name) in dead {
             self.bk_mark(
                 borrowck::Marker::StorageDead,
@@ -2047,6 +2050,62 @@ impl Fx<'_> {
                 line,
             );
         }
+    }
+
+    /// Whether `slot` is a root slot a binding owns: made by `slot`, or a by-value parameter.
+    fn bk_root(&self, slot: &str) -> bool {
+        self.bk_slots.contains(slot) || slot.starts_with("%arg.")
+    }
+
+    /// `name` is bound to root slot `slot` in the current scope: its scope ends it, not its
+    /// statement (RFC-0013 §4.3, `storage.dead`). Never a derived pointer.
+    fn bk_bound(&mut self, slot: &str, name: &str) {
+        if !self.bk_root(slot) {
+            return;
+        }
+        self.bk_temps.retain(|(s, _)| s != slot);
+        let sc = self.bk_scope_slots.last_mut().unwrap();
+        if !sc.iter().any(|(s, _)| s == slot) {
+            sc.push((slot.to_string(), name.to_string()));
+        }
+    }
+
+    /// A statement whose temporaries are `bk_temps[mark..]` ended: a `let`'s live to the end
+    /// of its scope (they may be borrowed by the binding), any other's end here.
+    fn bk_stmt_end(&mut self, mark: usize, is_let: bool, line: usize) {
+        if mark >= self.bk_temps.len() {
+            return;
+        }
+        let temps: Vec<(String, String)> = self.bk_temps.drain(mark..).collect();
+        if is_let {
+            let sc = self.bk_scope_slots.last_mut().unwrap();
+            for t in temps {
+                if !sc.iter().any(|(s, _)| *s == t.0) {
+                    sc.push(t);
+                }
+            }
+        } else if !self.diverged {
+            self.bk_dead(temps, line);
+        }
+    }
+
+    /// An exit edge (`return`, `?`, `break`, `continue`) also ends the temporaries of the
+    /// statements it leaves, `bk_temps[from..]`.
+    fn bk_exit(&mut self, from: usize, line: usize) {
+        let temps: Vec<(String, String)> = self.bk_temps[from.min(self.bk_temps.len())..]
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
+        self.bk_dead(temps, line);
+    }
+
+    /// The text of `e` for the side table: its source, or a rendering of a made expression.
+    fn bk_text(e: &Expr) -> String {
+        e.text
+            .get()
+            .map(str::to_string)
+            .unwrap_or_else(|| super::temps::describe(e))
     }
 
     /// Record the side-table entry of the call about to be emitted (§4.3).
@@ -2097,7 +2156,7 @@ impl Fx<'_> {
                         kinds.push(ArgKind::Copy);
                     } else {
                         if at < vals.len() {
-                            let text = super::temps::describe(a);
+                            let text = Self::bk_text(a);
                             self.bk_move(&vals[at].clone(), Role::MoveArgument, text, a.line);
                         }
                         kinds.push(ArgKind::Owned);
@@ -2119,9 +2178,23 @@ impl Fx<'_> {
         &mut self,
         first: &str,
         shift: usize,
-    ) -> (Vec<borrowck::Site>, Vec<borrowck::CallSite>) {
+    ) -> (Vec<borrowck::Site>, Vec<borrowck::CallSite>, Vec<String>) {
+        let mut locals: Vec<String> = self
+            .bk_scope_slots
+            .iter()
+            .flatten()
+            .map(|(s, _)| s.clone())
+            .chain(self.bk_slots.iter().cloned())
+            .collect();
+        let num = |s: &String| {
+            s.trim_start_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u64>()
+                .unwrap_or(0)
+        };
+        locals.sort_by(|a, b| (num(a), a).cmp(&(num(b), b)));
+        locals.dedup();
         if self.bk_calls.is_empty() {
-            return (std::mem::take(&mut self.bk_sites), Vec::new());
+            return (std::mem::take(&mut self.bk_sites), Vec::new(), locals);
         }
         let idx: HashMap<String, usize> = self
             .blocks
@@ -2141,7 +2214,7 @@ impl Fx<'_> {
                 })
             })
             .collect();
-        (std::mem::take(&mut self.bk_sites), calls)
+        (std::mem::take(&mut self.bk_sites), calls, locals)
     }
     fn finish(&mut self, term: Term, line: usize, next: String) {
         let insts = std::mem::take(&mut self.insts);
@@ -2171,6 +2244,13 @@ impl Fx<'_> {
                 .last_mut()
                 .unwrap()
                 .push(name.to_string());
+        }
+        match &b {
+            Binding::Slot(s, ..) | Binding::Res { slot: s, .. } => {
+                let s = s.clone();
+                self.bk_bound(&s, name);
+            }
+            _ => {}
         }
         match &b {
             Binding::Value(v, _) => {
@@ -2364,6 +2444,7 @@ impl Fx<'_> {
                 let lit = Expr {
                     kind: ExprKind::Float(-v, -vf, s.clone()),
                     line,
+                    text: Default::default(),
                 };
                 return self.expr(&lit, want);
             }
@@ -2375,6 +2456,7 @@ impl Fx<'_> {
                 let lit = Expr {
                     kind: ExprKind::Int(-v, s.clone()),
                     line,
+                    text: Default::default(),
                 };
                 return self.expr(&lit, want);
             }
@@ -3863,7 +3945,7 @@ impl Fx<'_> {
         if let ExprKind::Inout(x) = &e.kind {
             // `&v` / `&v[a..b]` as an operand (`&s[0..2] == "ab"`): a shared view.
             let (role, text) = want.map_or_else(
-                || (borrowck::Role::Temporary, super::temps::describe(e)),
+                || (borrowck::Role::Temporary, Self::bk_text(e)),
                 |w| (w.1, w.2),
             );
             self.bk_want = Some((borrowck::Marker::Shared, role, text));
@@ -6394,6 +6476,7 @@ impl Fx<'_> {
         self.shadowed_refs.push(Vec::new());
         self.scopes.push(HashMap::new());
         self.scope_res.push(Vec::new());
+        self.bk_scope_slots.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
@@ -6404,6 +6487,7 @@ impl Fx<'_> {
         self.ref_params.extend(restored);
         self.scopes.pop();
         self.scope_res.pop();
+        self.bk_scope_slots.pop();
     }
 
     /// Call the destructor of every live owned resource in scopes `from..`, innermost and latest
@@ -6549,6 +6633,7 @@ impl Fx<'_> {
             .unwrap()
             .push((owner.clone(), slot.to_string(), tyname.clone()));
         self.owner_names.insert(owner.clone(), name.to_string());
+        self.bk_bound(slot, name);
         Binding::Res {
             slot: slot.to_string(),
             ty: ty.clone(),
@@ -6597,6 +6682,13 @@ impl Fx<'_> {
                         "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
                     ));
                 }
+                // RFC-0013 §4.3: `match &x` / `if let … = &mut x` borrow `x` for the match.
+                let mk = if m {
+                    borrowck::Marker::Unique
+                } else {
+                    borrowck::Marker::Shared
+                };
+                let p = self.bk_borrow(mk, p, borrowck::Role::Temporary, scrut);
                 (p, t, Some(m), Some(scrut.clone()))
             }
             ExprKind::Var(n) if self.ref_params.contains(n) && res(self.lookup(n)).is_some() => {
@@ -6607,7 +6699,16 @@ impl Fx<'_> {
                 } else {
                     ExprKind::Inout(b)
                 };
-                (slot, ty, Some(m), Some(Expr { kind, line }))
+                (
+                    slot,
+                    ty,
+                    Some(m),
+                    Some(Expr {
+                        kind,
+                        line,
+                        text: Default::default(),
+                    }),
+                )
             }
             ExprKind::Var(n) if res(self.lookup(n)).is_some() => {
                 let (slot, ty, _, owner) = res(self.lookup(n)).unwrap();
@@ -6878,6 +6979,7 @@ impl Fx<'_> {
             let x = Expr {
                 kind: ExprKind::Str(t),
                 line: e.line,
+                text: Default::default(),
             };
             return self.view(&x);
         }
@@ -6886,6 +6988,7 @@ impl Fx<'_> {
             let (p, et, len, _, k) = self.view(&Expr {
                 kind: ExprKind::Str(String::new()),
                 line: e.line,
+                text: Default::default(),
             })?;
             return Ok((p, et, len, false, k));
         };
@@ -8096,6 +8199,7 @@ impl Fx<'_> {
         self.copy_val(&dst, &src, &e1, line);
         let (moved, used) = (self.moved.clone(), self.used.clone());
         self.emit_drops(0, line)?;
+        self.bk_exit(0, line);
         (self.moved, self.used) = (moved, used);
         self.finish(Term::Ret(None), line, okl);
         // Ok: the payload.
@@ -8380,7 +8484,11 @@ impl Fx<'_> {
         let r = match r {
             Ok(()) if !self.diverged => {
                 let depth = self.scope_res.len() - 1;
-                self.emit_drops(depth, 0)
+                // The drops keep line 0 (stage 1's IR); `storage.dead` names the block's end.
+                self.bk_close_line = stmts.last().map_or(0, s_line);
+                let r = self.emit_drops(depth, 0);
+                self.bk_close_line = 0;
+                r
             }
             r => r,
         };
@@ -8634,6 +8742,7 @@ impl Fx<'_> {
             let more = self.emit(Op::Cmp(CmpOp::Ne, iv.clone(), hi.clone()), line);
             self.emit_void(Op::Store(g.clone(), more), line);
         }
+        self.bk_loop_temps.push(self.bk_temps.len());
         self.loops.push((
             head.clone(),
             exit.clone(),
@@ -8673,6 +8782,7 @@ impl Fx<'_> {
         });
         self.pop_scope();
         self.loops.pop();
+        self.bk_loop_temps.pop();
         r?;
         self.finish(Term::Br(head, vec![]), line, exit);
         Ok(())
@@ -8708,6 +8818,7 @@ impl Fx<'_> {
         let bin = |a: Expr| Expr {
             kind: ExprKind::Bin(op, Box::new(a), Box::new(value.clone())),
             line,
+            text: Default::default(),
         };
         // Without an index, naming the place again has no effect: reuse plain assignment.
         if !has_index(target) {
@@ -8743,6 +8854,7 @@ impl Fx<'_> {
                 Some(Expr {
                     kind: ExprKind::Var("#rhs".into()),
                     line,
+                    text: Default::default(),
                 })
             }
             _ => {
@@ -8770,12 +8882,14 @@ impl Fx<'_> {
         let lhs = Expr {
             kind: ExprKind::Var("#cur".into()),
             line,
+            text: Default::default(),
         };
         let (v, _) = self.typed(
             &match rhs {
                 Some(r) => Expr {
                     kind: ExprKind::Bin(op, Box::new(lhs), Box::new(r)),
                     line,
+                    text: Default::default(),
                 },
                 None => bin(lhs),
             },
@@ -8945,6 +9059,21 @@ impl Fx<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
+        let mark = self.bk_temps.len();
+        let r = self.stmt_body(s);
+        if r.is_ok() {
+            let line = match s_line(s) {
+                0 => self.insts.last().map_or(0, |i| i.line),
+                l => l,
+            };
+            self.bk_stmt_end(mark, matches!(s, Stmt::Let { .. }), line);
+        } else {
+            self.bk_temps.truncate(mark);
+        }
+        r
+    }
+
+    fn stmt_body(&mut self, s: &Stmt) -> R<()> {
         // RFC-0005 S4: names this statement reads are used (nested blocks mark their own).
         match s {
             Stmt::Let { init: e, .. }
@@ -8978,6 +9107,7 @@ impl Fx<'_> {
                     self.mark_used(&Expr {
                         kind: ExprKind::Var(n),
                         line: target.line,
+                        text: Default::default(),
                     });
                 }
             }
@@ -9555,6 +9685,7 @@ impl Fx<'_> {
             Stmt::Expr(Expr {
                 kind: ExprKind::Await(call),
                 line,
+                ..
             }) => {
                 self.lower_await(call, *line)?;
             }
@@ -9651,6 +9782,7 @@ impl Fx<'_> {
                     cond.line,
                     bodyl,
                 );
+                self.bk_loop_temps.push(self.bk_temps.len());
                 self.loops.push((
                     head.clone(),
                     exit.clone(),
@@ -9660,12 +9792,14 @@ impl Fx<'_> {
                 ));
                 self.loop_body(body, cond.line)?;
                 self.loops.pop();
+                self.bk_loop_temps.pop();
                 self.finish(Term::Br(head, vec![]), cond.line, exit);
             }
             Stmt::Loop(body, line) => {
                 let label = self.pending_label.take();
                 let (head, exit) = (self.new_label(), self.new_label());
                 self.finish(Term::Br(head.clone(), vec![]), *line, head.clone());
+                self.bk_loop_temps.push(self.bk_temps.len());
                 self.loops.push((
                     head.clone(),
                     exit.clone(),
@@ -9675,6 +9809,7 @@ impl Fx<'_> {
                 ));
                 self.loop_body(body, *line)?;
                 self.loops.pop();
+                self.bk_loop_temps.pop();
                 self.finish(Term::Br(head, vec![]), *line, exit);
             }
             Stmt::For {
@@ -9745,6 +9880,8 @@ impl Fx<'_> {
                     head
                 };
                 self.emit_drops(scope_depth, *line)?;
+                let from = self.bk_loop_temps.get(k).copied().unwrap_or(0);
+                self.bk_exit(from, *line);
                 let dead = self.new_label();
                 self.finish(Term::Br(to, vec![]), *line, dead);
                 self.diverged = true;
@@ -9820,6 +9957,7 @@ impl Fx<'_> {
                     }
                 };
                 self.emit_drops(0, *line)?;
+                self.bk_exit(0, *line);
                 self.moved = moved_before;
                 let dead = self.new_label();
                 let term = self.ret_term(r, *line);
@@ -11501,6 +11639,10 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             bk_calls: Vec::new(),
             bk_want: None,
             bk_slots: HashSet::new(),
+            bk_scope_slots: vec![Vec::new()],
+            bk_temps: Vec::new(),
+            bk_loop_temps: Vec::new(),
+            bk_close_line: 0,
         };
         let mut params = Vec::new();
         if fx.task.is_some() {
@@ -11638,7 +11780,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             // on Onuri memory); the straight-through suspend edges stand for that rewrite
             // (§5.3, "The graph of a task"). Erase the markers before it.
             let first = fx.blocks[1].label.clone();
-            let (sites, calls) = fx.bk_take(&first, 0);
+            let (sites, calls, locals) = fx.bk_take(&first, 0);
             let mut poll = ir::Func {
                 name: format!("@{}.poll", f.name),
                 params: vec![
@@ -11650,7 +11792,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 blocks: std::mem::take(&mut fx.blocks),
                 line: f.line,
             };
-            let ren = borrowck::hand_over(&mut poll, sites, calls);
+            let ren = borrowck::hand_over(&mut poll, sites, calls, locals);
             fx.blocks = poll.blocks;
             if !ren.is_empty() {
                 let names: Vec<(String, String)> = fx
@@ -11730,7 +11872,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         let shift = allocs.len();
         fx.blocks[0].insts.splice(0..0, allocs);
         let first = fx.blocks[0].label.clone();
-        let (sites, calls) = fx.bk_take(&first, shift);
+        let (sites, calls, locals) = fx.bk_take(&first, shift);
         let mut func = ir::Func {
             name: format!("@{}", f.name),
             params,
@@ -11744,7 +11886,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         };
         // RFC-0013 §4.3: keep the marked IR for the check, and erase the markers before the
         // IR leaves the frontend.
-        borrowck::hand_over(&mut func, sites, calls);
+        borrowck::hand_over(&mut func, sites, calls, locals);
         if f.attrs.is_no_heap() {
             colls::check_r2(&func, &sig.ret)?;
         }

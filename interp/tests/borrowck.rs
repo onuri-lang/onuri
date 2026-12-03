@@ -105,7 +105,7 @@ fn main() {{
     assert_has(f, Shared, Role::Receiver, "v"); // v.len(): `&self`
     assert_has(f, TwoPhase, Role::Argument, "&mut v"); // O5 for a `&mut` argument
     assert_has(f, Shared, Role::Argument, "&v");
-    assert_has(f, Shared, Role::Let, "&a[…..…]"); // O3: at the base of `&a[0..2]`
+    assert_has(f, Shared, Role::Let, "&a[0..2]"); // O3: at the base of `&a[0..2]`
     assert_has(f, Shared, Role::Argument, "&b"); // a view formed for a slice parameter
     assert_has(f, Unique, Role::Let, "&mut a");
     assert_has(f, Unique, Role::Loop, "&mut b"); // O6: one loan for the whole loop
@@ -254,16 +254,44 @@ pub fn one(w: Waker) -> Option<u32> { return Some(1u32); }
 /// each slot with a `storage.dead`, no path from a use of the slot reaches a `ret` without
 /// passing a `storage.dead` of it (a `ret` after a `suspend` keeps the task's locals). A
 /// `break`, `continue`, `?` or `return` that skipped one leaves such a path.
-fn scope_errors(f: &Func) -> Vec<String> {
+fn scope_errors(f: &Func, locals: &[String]) -> Vec<String> {
     let dead_slot = |i: &Inst| match borrowck::marker(&i.op) {
         Some((Marker::StorageDead, _, Some(s))) => Some(s.to_string()),
         _ => None,
+    };
+    // The slots checked: every scoped local of the side table, every slot with a
+    // `storage.dead`, and every `stack.alloc` slot a `borrow.*` marker borrows from.
+    let defs: HashMap<&str, &Op> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i: &Inst| i.dest.as_deref().map(|d| (d, &i.op)))
+        .collect();
+    let root = |v: &str| -> Option<String> {
+        let mut v: String = v.to_string();
+        for _ in 0..64 {
+            match defs.get(v.as_str())? {
+                Op::StackAlloc(_) => return Some(v),
+                Op::FieldAddr(p, _) | Op::ElemAddr(p, _) => v = p.clone(),
+                op => match borrowck::marker(op) {
+                    Some((_, _, Some(p))) => v = p.to_string(),
+                    _ => return None,
+                },
+            }
+        }
+        None
     };
     let mut slots: Vec<String> = f
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .filter_map(dead_slot)
+        .filter_map(|i| {
+            dead_slot(i).or_else(|| match borrowck::marker(&i.op) {
+                Some((m, _, Some(p))) if m.is_borrow() => root(p),
+                _ => None,
+            })
+        })
+        .chain(locals.iter().cloned())
         .collect();
     slots.sort();
     slots.dedup();
@@ -370,7 +398,7 @@ fn f(x: u32) -> Result<u32, E> { var a = [x, 1u32]; var v: Vec<u32> = Vec::new()
                 .iter()
                 .filter(|(m, ..)| *m == Marker::StorageDead)
                 .count();
-            let errs = scope_errors(&f.func);
+            let errs = scope_errors(&f.func, &f.locals);
             assert!(errs.is_empty(), "{errs:#?}\n{}", borrowck::dump(f));
         }
         assert!(deads > 0, "no storage.dead in {src}");
@@ -383,12 +411,18 @@ fn f(x: u32) -> Result<u32, E> { var a = [x, 1u32]; var v: Vec<u32> = Vec::new()
         Some((Marker::StorageDead, _, Some(s))) => Some(s.to_string()),
         _ => None,
     };
+    let mf = func(&m, "@main");
     let first = f
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .find_map(slot)
-        .expect("a storage.dead");
+        .find_map(|i| match borrowck::marker(&i.op) {
+            Some((Marker::StorageDead, site, Some(p))) if mf.sites[site].text == "a" => {
+                Some(p.to_string())
+            }
+            _ => None,
+        })
+        .expect("a storage.dead of `a`");
     let b = f
         .blocks
         .iter()
@@ -402,7 +436,7 @@ fn f(x: u32) -> Result<u32, E> { var a = [x, 1u32]; var v: Vec<u32> = Vec::new()
         .insts
         .retain(|i| slot(i).as_deref() != Some(first.as_str()));
     assert!(
-        !scope_errors(&f).is_empty(),
+        !scope_errors(&f, &[]).is_empty(),
         "{}",
         onuri_interp::ir::print::func(&f)
     );
@@ -485,9 +519,10 @@ fn the_action_table_gives_section_5_4() {
             ArgKind::Copy,
             ArgKind::Value,
             ArgKind::Unique,
+            ArgKind::Out,
         ],
     };
-    let op = Op::Call(s("@f"), vec![s("%a"), s("%b"), s("%n"), s("%m")]);
+    let op = Op::Call(s("@f"), vec![s("%a"), s("%b"), s("%n"), s("%m"), s("%o")]);
     assert_eq!(
         borrowck::effects(&op, Some(&c)),
         vec![
@@ -495,6 +530,7 @@ fn the_action_table_gives_section_5_4() {
             DeepRead { arg: "%b" },
             Use { value: "%n" },
             DeepWrite { arg: "%m" },
+            OutSlot { dest: "%o" },
             Summary { callee: "@f" }
         ]
     );
@@ -516,7 +552,13 @@ fn the_action_table_gives_section_5_4() {
             base: "%s1"
         }
     );
-    assert!(borrowck::effects(&shared.op, None).is_empty());
+    assert_eq!(
+        borrowck::effects(&shared.op, None),
+        vec![Borrow {
+            kind: Marker::Shared,
+            ptr: "%s1"
+        }]
+    );
     let mv = borrowck::marker_inst(Marker::Move, 4, Some(s("%s1")), 1);
     assert_eq!(borrowck::effects(&mv.op, None), vec![Move { place: "%s1" }]);
     let dead = borrowck::marker_inst(Marker::StorageDead, 5, Some(s("%s1")), 1);
@@ -610,7 +652,7 @@ fn same(
         stats.calls += f.calls.len();
         if with.is_ok() {
             stats.scopes.extend(
-                scope_errors(&f.func)
+                scope_errors(&f.func, &f.locals)
                     .into_iter()
                     .map(|e| format!("{what}: {e}")),
             );
@@ -807,4 +849,144 @@ fn the_lexer_gives_columns() {
             (2, 15)
         ]
     );
+}
+
+/// Programs whose scopes end slots the first version of stage 1 missed: a shadowed binding,
+/// `let _ = …` of a resource, a binding in a loop body, a copied `match` payload, a byte
+/// literal, a by-value scrutinee and a `?` operand (review of #135, items 1-4).
+const SCOPE_PROGS: &[&str] = &[
+    "extern fn output(v: u32);
+#[entry] fn main() { var a = [1u32, 2]; output(a[0]); var a = [3u32, 4]; output(a[1]); var f: FixedVec<u32, 4> = FixedVec::new(); let _ = f.push(1); var i = 0u32; while i < 3 { var b = [i, i]; let _ = f.push(b[0]); i += 1; } output(f.len()); }",
+    "extern fn output(v: u32);
+struct P { x: u32, y: u32 }
+enum E { A(P), B }
+fn mk(k: u32) -> E { if k > 0 { return E::A(P { x: k, y: 1 }); } return E::B; }
+#[entry] fn main() { let e = mk(2); match e { E::A(p) => { output(p.x + p.y); } E::B => {} } match mk(3) { E::A(q) => { output(q.x); } E::B => {} } }",
+    "extern fn output(v: u32);
+fn n(s: &[u8]) -> u32 { return s.len(); }
+#[entry] fn main() { output(n(&b\"abc\")); let k = n(&b\"de\") + 1; output(k); }",
+    "enum Bad { No }
+fn half(x: u32) -> Result<u32, Bad> { if x % 2 == 1 { return Err(Bad::No); } return Ok(x / 2); }
+fn f(x: u32) -> Result<u32, Bad> { let h = half(x)?; let g = half(h)? + 1; return Ok(g); }
+#[entry] fn main() -> u32 { match f(8) { Ok(v) => { return v; } Err(_) => { return 0; } } }",
+];
+
+#[test]
+fn every_scoped_slot_ends_on_every_path() {
+    for src in SCOPE_PROGS {
+        let m = marked(src);
+        for f in &m.funcs {
+            let errs = scope_errors(&f.func, &f.locals);
+            assert!(errs.is_empty(), "{errs:#?}\n{}", borrowck::dump(f));
+            // Negative: drop every `storage.dead` of one local at a time, and the check reports
+            // that local (it is used, so some path reaches `ret` with it in scope).
+            for slot in &f.locals {
+                let mut g = f.func.clone();
+                let mut removed = false;
+                for b in &mut g.blocks {
+                    b.insts.retain(|i| {
+                        let hit = matches!(borrowck::marker(&i.op),
+                            Some((Marker::StorageDead, _, Some(p))) if p == slot);
+                        removed |= hit;
+                        !hit
+                    });
+                }
+                let used = f
+                    .func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| borrowck::marker(&i.op).is_none() && op_uses(&i.op, slot));
+                if !removed || !used {
+                    continue;
+                }
+                let errs = scope_errors(&g, &f.locals);
+                assert!(
+                    errs.iter().any(|e| e.contains(&format!("`{slot}`"))),
+                    "removing the storage.dead of {slot} went unnoticed in\n{}",
+                    borrowck::dump(f)
+                );
+            }
+        }
+    }
+    // Each kind is there: the shadowed `a`, the payload `p`, the byte literal, the scrutinee
+    // `mk(3)` and the `?` operand all have their slots ended.
+    let m = marked(SCOPE_PROGS[0]);
+    let deads: Vec<String> = markers(func(&m, "@main"))
+        .into_iter()
+        .filter(|(m, ..)| *m == Marker::StorageDead)
+        .map(|(_, _, t, _)| t)
+        .collect();
+    assert_eq!(deads.iter().filter(|t| *t == "a").count(), 2, "{deads:?}");
+    assert!(deads.iter().any(|t| t == "_"), "{deads:?}");
+    assert!(deads.iter().any(|t| t == "b"), "{deads:?}");
+    for (k, f) in [(1, "@main"), (2, "@main"), (3, "@f")] {
+        let m = marked(SCOPE_PROGS[k]);
+        let f = func(&m, f);
+        let n = markers(f)
+            .iter()
+            .filter(|(m, ..)| *m == Marker::StorageDead)
+            .count();
+        assert!(n >= 2, "{}", borrowck::dump(f));
+    }
+}
+
+#[test]
+fn generated_calls_carry_their_argument_kinds() {
+    let m = marked(
+        "#[entry] fn main() -> u32 { var v: Vec<u32> = Vec::new(); v.push(4); let a = v.get(0); var m: Map<u32, u32> = Map::new_unseeded(); let _ = m.insert(1, 2); let b = m.get(&1); match a { Some(x) => { return x; } None => { return 0; } } }",
+    );
+    let f = func(&m, "@main");
+    let kinds: HashMap<String, Vec<ArgKind>> = f
+        .calls
+        .iter()
+        .map(|c| (c.callee.clone(), c.args.clone()))
+        .collect();
+    use ArgKind::*;
+    assert_eq!(kinds["v.push"], vec![Unique, Owned]);
+    assert_eq!(kinds["v.get"], vec![Shared, Value, Out]);
+    assert_eq!(kinds["m.insert"], vec![Unique, Owned, Owned, Out]);
+    assert_eq!(kinds["m.get"], vec![Shared, Copy, Out]);
+    // A read-only call is no deep write of its receiver.
+    let c = f.calls.iter().find(|c| c.callee == "v.get").unwrap();
+    let i = &f.func.blocks[c.block].insts[c.inst];
+    assert!(
+        !borrowck::effects(&i.op, Some(c))
+            .iter()
+            .any(|e| matches!(e, Effect::DeepWrite { .. })),
+        "{i:?}"
+    );
+}
+
+#[test]
+fn match_on_a_reference_borrows_its_place() {
+    let m = marked(
+        "enum E { A(u32), B }
+#[entry] fn main() -> u32 { var e = E::A(3); match &e { E::A(x) => { return *x; } E::B => {} } if let E::A(y) = &mut e { *y = 4; } return 0; }",
+    );
+    let f = func(&m, "@main");
+    assert_has(f, Marker::Shared, Role::Temporary, "&e");
+    assert_has(f, Marker::Unique, Role::Temporary, "&mut e");
+}
+
+#[test]
+fn the_markers_check_runs_in_process() {
+    // Decision 3 of the #135 review: CI exercises the in-lowering check on a representative
+    // subset (the `interp/tests/data` corpora and the x86-64 oracle programs) without the
+    // environment variable.
+    let mut files = Vec::new();
+    onu_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data"),
+        &mut files,
+    );
+    onu_files(&repo().join("cg-x64/tests/oracle"), &mut files);
+    assert!(files.len() > 400, "{}", files.len());
+    borrowck::with_markers_check(|| {
+        for p in &files {
+            let src = std::fs::read_to_string(p).unwrap();
+            // Panics (with the first difference) if markers change anything.
+            let _ = compile_with(&src, Candidate::A);
+            let _ = compile_library(&src, Candidate::A);
+        }
+    });
 }

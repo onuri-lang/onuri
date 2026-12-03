@@ -216,6 +216,7 @@ fn unit(line: usize) -> Expr {
     Expr {
         kind: ExprKind::Unit,
         line,
+        text: Default::default(),
     }
 }
 
@@ -223,6 +224,7 @@ fn var(n: &str, line: usize) -> Expr {
     Expr {
         kind: ExprKind::Var(n.to_string()),
         line,
+        text: Default::default(),
     }
 }
 
@@ -235,6 +237,7 @@ fn wrap(lets: Vec<Stmt>, e: Expr) -> Expr {
     Expr {
         kind: ExprKind::Block(lets, Some(Box::new(e))),
         line,
+        text: Default::default(),
     }
 }
 

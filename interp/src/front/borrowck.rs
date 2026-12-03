@@ -216,6 +216,9 @@ pub struct MarkedFunc {
     /// Indexed by a marker's site number.
     pub sites: Vec<Site>,
     pub calls: Vec<CallSite>,
+    /// The root slots lowering gave a scope (bindings, temporaries, by-value parameters), in
+    /// the order made. Each one is ended by a `storage.dead` on every path out of its scope.
+    pub locals: Vec<String>,
 }
 
 impl MarkedFunc {
@@ -261,6 +264,8 @@ thread_local! {
     static EMIT: Cell<bool> = const { Cell::new(true) };
     /// Marked functions captured while a [`with_marked`] runs.
     static CAPTURE: RefCell<Option<Vec<MarkedFunc>>> = const { RefCell::new(None) };
+    /// The markers check is on for this thread ([`with_markers_check`]).
+    static CHECK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether lowering emits markers.
@@ -271,10 +276,44 @@ pub(crate) fn emitting() -> bool {
 /// Run `f` with marker emission off: lowering then produces exactly stage 1's IR. Test use only
 /// (the byte-identical test of RFC-0013 §11.5); the frontend's output is the same either way.
 pub fn without_markers<T>(f: impl FnOnce() -> T) -> T {
-    let old = EMIT.with(|e| e.replace(false));
-    let r = f();
-    EMIT.with(|e| e.set(old));
-    r
+    let _g = EmitGuard(EMIT.with(|e| e.replace(false)));
+    f()
+}
+
+/// Restores `EMIT` when dropped, also when the compile panics.
+struct EmitGuard(bool);
+
+impl Drop for EmitGuard {
+    fn drop(&mut self) {
+        EMIT.with(|e| e.set(self.0));
+    }
+}
+
+/// Restores `CAPTURE` when dropped, also when the compile panics.
+struct CaptureGuard(Option<Option<Vec<MarkedFunc>>>);
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        if let Some(old) = self.0.take() {
+            CAPTURE.with(|c| c.replace(old));
+        }
+    }
+}
+
+/// Restores `CHECK` when dropped.
+struct CheckGuard(bool);
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        CHECK.with(|c| c.set(self.0));
+    }
+}
+
+/// Run `f` with the markers check on, as `ONURI_MARKERS_CHECK=1` does for a whole process:
+/// every compile in it also lowers without markers and asserts the same output.
+pub fn with_markers_check<T>(f: impl FnOnce() -> T) -> T {
+    let _g = CheckGuard(CHECK.with(|c| c.replace(true)));
+    f()
 }
 
 /// Whether `ONURI_MARKERS_CHECK` asks every compile to check that markers change nothing
@@ -282,7 +321,8 @@ pub fn without_markers<T>(f: impl FnOnce() -> T) -> T {
 /// compile).
 pub(crate) fn self_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ONURI_MARKERS_CHECK").is_some_and(|v| v != "0"))
+    CHECK.with(Cell::get)
+        || *ON.get_or_init(|| std::env::var_os("ONURI_MARKERS_CHECK").is_some_and(|v| v != "0"))
 }
 
 /// Lower again with markers off and capture off (`again`), and panic if the result differs
@@ -294,9 +334,10 @@ pub(crate) fn assert_same(
     if !emitting() {
         return;
     }
-    let cap = CAPTURE.with(|c| c.replace(None));
-    let plain = without_markers(again);
-    CAPTURE.with(|c| c.replace(cap));
+    let plain = {
+        let _g = CaptureGuard(Some(CAPTURE.with(|c| c.replace(None))));
+        without_markers(again)
+    };
     if let Some(why) = difference(got, &plain) {
         panic!("RFC-0013 markers changed the frontend's output: {why}");
     }
@@ -336,8 +377,9 @@ pub fn difference(a: &Result<ir::Module, Diag>, b: &Result<ir::Module, Diag>) ->
 
 /// Run `f` (a compile) and collect the marked IR of every user function it lowers.
 pub fn with_marked<T>(f: impl FnOnce() -> T) -> (T, Vec<MarkedFunc>) {
-    let old = CAPTURE.with(|c| c.replace(Some(Vec::new())));
+    let mut g = CaptureGuard(Some(CAPTURE.with(|c| c.replace(Some(Vec::new())))));
     let r = f();
+    let old = g.0.take().unwrap();
     let got = CAPTURE.with(|c| c.replace(old)).unwrap_or_default();
     (r, got)
 }
@@ -355,6 +397,7 @@ pub(crate) fn hand_over(
     func: &mut Func,
     sites: Vec<Site>,
     calls: Vec<CallSite>,
+    locals: Vec<String>,
 ) -> HashMap<String, String> {
     CAPTURE.with(|c| {
         if let Some(v) = c.borrow_mut().as_mut() {
@@ -362,6 +405,7 @@ pub(crate) fn hand_over(
                 func: func.clone(),
                 sites,
                 calls,
+                locals,
             });
         }
     });
@@ -484,6 +528,13 @@ pub enum Effect<'a> {
     CopyOrigins { from: &'a str, into: &'a str },
     /// Write every path under `paths(ptr)` (`heap.free`, a destructor's argument).
     WriteAll { ptr: &'a str },
+    /// A `borrow.*` marker: a new loan of this kind on `paths(ptr)`. Not an access by itself;
+    /// it is where a conflict with the new loan is reported.
+    Borrow { kind: Marker, ptr: &'a str },
+    /// A call's result slot (`%ret.out`, a view's length slot): the callee writes the result
+    /// there. A strong update of the destination's origin with the result's tie origin when
+    /// it is one exact local path (§5.3, §5.6), and an out-slot store for §5.7 otherwise.
+    OutSlot { dest: &'a str },
     /// A call argument: a deep read of every path under its paths.
     DeepRead { arg: &'a str },
     /// A call argument: a deep write of every path under its paths (a unique parameter, a
@@ -560,8 +611,9 @@ pub fn effects<'a>(op: &'a Op, call: Option<&CallSite>) -> Vec<Effect<'a>> {
             (Marker::Move, Some(place)) => vec![Effect::Move { place }],
             (Marker::StorageDead, Some(slot)) => vec![Effect::StorageDead { slot }],
             (Marker::Suspend, _) => vec![Effect::Suspend],
-            // A borrow is not an access: it defines a loan (`def`). A malformed marker has
-            // no action, and `check::verify` rejects any marker left in the IR.
+            (m, Some(ptr)) if m.is_borrow() => vec![Effect::Borrow { kind: m, ptr }],
+            // A malformed marker has no action, and `check::verify` rejects any marker left
+            // in the IR.
             _ => vec![],
         };
     }
@@ -599,9 +651,8 @@ pub fn effects<'a>(op: &'a Op, call: Option<&CallSite>) -> Vec<Effect<'a>> {
                 .map(|(k, a)| match call.and_then(|c| c.args.get(k)) {
                     Some(ArgKind::Shared | ArgKind::Copy) => Effect::DeepRead { arg: a },
                     Some(ArgKind::Value) => Effect::Use { value: a },
-                    Some(ArgKind::Unique | ArgKind::Owned | ArgKind::Out) | None => {
-                        Effect::DeepWrite { arg: a }
-                    }
+                    Some(ArgKind::Out) => Effect::OutSlot { dest: a },
+                    Some(ArgKind::Unique | ArgKind::Owned) | None => Effect::DeepWrite { arg: a },
                 })
                 .collect();
             out.push(Effect::Summary { callee: f });

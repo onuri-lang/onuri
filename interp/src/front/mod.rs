@@ -44,7 +44,7 @@ pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
             });
     }
     let uses_text = uses_text(&toks, cand);
-    let mut items = parse::parse(toks)?;
+    let mut items = parse::parse_src(toks, Some(src))?;
     if uses_text {
         check_reserved(&items)?;
         items.extend(text_library());
