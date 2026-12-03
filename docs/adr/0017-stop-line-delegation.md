@@ -13,7 +13,7 @@
   - a stack-trace guard: a non-configurable accessor for `prepareStackTrace` on the intrinsic `%Error%` (found as `Object.getPrototypeOf(RangeError)`), which hands V8 stand-ins for `CallSite`s;
   - a lock: `WebAssembly.Instance.prototype.then` defined as `undefined`, non-writable and non-configurable, so a resolved promise never looks up `then` on an instance.
 
-  The guard is a fixed block of 1014 B in every shim. With it, the L1 shim is 4314 B, over W8's 4 KiB; without it, 3300 B. Recommendation: both are within the shim's allowed scope, and the guard is counted outside W8 under its own cap of 1 KiB.
+  The guard is a fixed block of 1014 B in every shim. With it, the L1 shim is 4314 B, over W8's 4 KiB; without it, 3300 B. Recommendation: both are within the shim's allowed scope, and the guard is counted outside W8 under its own cap, set in #120 (1 KiB in round 3, being re-sized after browser fixes).
 - **Escalations.** On 2026-12-03 every stop line went to Lumina before work continued (ADR-0015, ADR-0016, and the two items above), and each time she accepted the recommendation. CONSTITUTION 3.4 says: "When a stop line is crossed, work stops and the case goes to Lumina. Continuing past a stop line requires a new ADR that says why." Lumina asked why agents keep asking instead of deciding toward the ideal (ADR-0007 principle 1).
 
 ## Decision
@@ -29,7 +29,7 @@ To revert: remove the rule from RFC-0013 and reopen pass 6's finding B1; the sta
 
 **#120 the shim's stack-trace guard and `then` lock.**
 - The stack-trace guard (a non-configurable accessor on the intrinsic `%Error%.prepareStackTrace`, with `CallSite` stand-ins) and the `Instance.prototype.then` lock are within the shim's allowed scope. This extends ADR-0010 decision 10 and ADR-0011 decision 6: both are safety checks that keep the instance from page code, generated identically into every shim. They hold no program logic, registry, queue or handle table.
-- The guard is counted outside W8 (criterion 2e) under its own cap of 1 KiB; the rest of the shim stays within 4 KiB for L1. `inventory_and_size` checks both.
+- The guard is counted outside W8 (criterion 2e) under its own cap, set in #120; the rest of the shim stays within 4 KiB for L1. `inventory_and_size` checks both.
 
 To revert: remove the guard and the lock from the shim and from ADR-0010 decision 10's reading. The engine-level routes they close (RFC-0011 §4.6) are then open again, and W9's threat model needs a new RFC. Counting the guard inside W8 again needs the guard smaller or W8 changed by ADR.
 
@@ -40,7 +40,7 @@ This is Lumina's standing instruction for how the ADR that CONSTITUTION 3.4 requ
 When a stop line (ADR-0010 §6 or any later one) is crossed, or a reading of a rule needs confirmation:
 1. The coordinator writes a short ADR with **one** recommendation, decided under ADR-0007's principles, and a "To revert" note.
 2. An independent judge agent checks it: a fresh context, adversarial, told to refute the recommendation. It reads the ADR, the evidence it cites and the principles, not the coordinator's reasoning.
-3. If the judge does not refute it, the ADR is accepted and work continues on that recommendation. (agent) If the judge refutes it, work does not continue on it: the coordinator revises the ADR and a fresh judge checks it, or the case goes to Lumina.
+3. If the judge does not refute it, the ADR is accepted and work continues on that recommendation. (agent) If the judge refutes it, work does not continue on it: the coordinator revises the ADR once and a fresh judge checks it. A second refutation sends the case to Lumina.
 4. Lumina is told after the fact, in the status page and the daily note. She can revert any such ADR.
 
 Exceptions that still go to Lumina **before** acting:
