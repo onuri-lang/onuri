@@ -30,6 +30,8 @@ To revert: delete the instruction, the built-in and their tests. The L1 litmus t
 
 `front::compile_library` marks the IR `c_library`. In such a module, every extern call and every `Volatile` read and write must be inside `unsafe`. So must every pointer-sized result (64-bit integer or raw pointer) that an export returns to C (re-review of PR #104, experiment G, option (a)). `lower_so` requires the mark. The mark is not in the IR text format, so a parsed module fails closed. Because the host may call back into any export during an extern call, the global-loan rules (#100) treat an extern call in a C library as touching every global that any export or `export_addr` target touches. Other modules are unaffected: Web, embedded E7, server.
 
+**Amendment (2026-12-03, PR #109):** the sentence "Other modules are unaffected" no longer holds for re-entry: it is superseded by ADR-0012 B3 (RFC-0012 §4.7.3) as implemented in PR #109, where every export and `export_addr` target is an enterable root on every target and a borrow of a global across a foreign-reaching call is `foreign_call_under_global_borrow` in every module (a Web host can re-enter an export during an import, too); the C-library rule above is that one mechanism. The `unsafe` and `Volatile` rules still apply to C libraries only. To revert: restrict the enterable roots in `global_touches` to C libraries (`c_library()`), which reopens re-entry through Web and other hosts and needs its own ADR naming why that is sound.
+
 To revert: drop the mark and the two checks. This is not recommended while `lower_so` exists, because the security veto would reopen.
 
 ### 3. C memory in `lower_so` (RFC-0014 §3.2)

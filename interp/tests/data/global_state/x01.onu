@@ -1,0 +1,5 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+fn helper(x: u32) -> u32 { var v: Vec<u32> = Vec::new(); v.push(x); return v.len(); }
+#[export("f")] pub fn f(x: u32) -> u32 { return helper(x); }
+#[entry] fn main() { output(f(1)); }

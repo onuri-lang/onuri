@@ -4,7 +4,8 @@
 // C library (`front::compile_library`): the platform calls `ANativeActivity_onCreate`, which
 // fills the C callback table that `activity->callbacks` points at (A1), and then only calls
 // back (A3: no loop of ours on the UI thread). Touches arrive through a looper callback on
-// the input queue.
+// the input queue. Every export is `#[cap(ui_thread)]`: NativeActivity and looper callbacks
+// run only on the UI thread, so the globals they share need no `Atomic` (RFC-0012 §4.7.3).
 //
 // This is the interim C binding of RFC-0014 until RFC-0011 is decided. C memory (the
 // activity, the callback table, a window's pixels) is reached by address with `Volatile`, one
@@ -101,7 +102,7 @@ fn draw() {
     unsafe { ANativeWindow_unlockAndPost(s.window); }
 }
 
-#[export("ANativeActivity_onCreate")]
+#[cap(ui_thread)] #[export("ANativeActivity_onCreate")]
 pub fn on_create(activity: u64, saved_state: u64, saved_state_size: u64) {
     let table = unsafe { Volatile<u64>::at(activity).read() }; // activity->callbacks
     set_callback(table, ON_RESUME, export_addr(on_resume));
@@ -120,7 +121,7 @@ pub fn on_create(activity: u64, saved_state: u64, saved_state_size: u64) {
     unsafe { __android_log_write(LOG_INFO, addr_of(tag[0]), addr_of(msg[0])); }
 }
 
-#[export("onuri_l1_resume")]
+#[cap(ui_thread)] #[export("onuri_l1_resume")]
 pub fn on_resume(activity: u64) {
     RESUMED = true;
     draw();
@@ -128,51 +129,51 @@ pub fn on_resume(activity: u64) {
 
 // void* onSaveInstanceState(ANativeActivity*, size_t* outSize): no state to keep (the color
 // survives in the process); a null result with size 0.
-#[export("onuri_l1_save_instance_state")]
+#[cap(ui_thread)] #[export("onuri_l1_save_instance_state")]
 pub fn on_save_instance_state(activity: u64, out_size: u64) -> u64 {
     unsafe { Volatile<u64>::at(out_size).write(0u64); }
     return unsafe { 0u64 };
 }
 
-#[export("onuri_l1_pause")]
+#[cap(ui_thread)] #[export("onuri_l1_pause")]
 pub fn on_pause(activity: u64) {
     RESUMED = false;
 }
 
-#[export("onuri_l1_destroy")]
+#[cap(ui_thread)] #[export("onuri_l1_destroy")]
 pub fn on_destroy(activity: u64) {
     WINDOW = 0;
     QUEUE = 0;
 }
 
-#[export("onuri_l1_focus_changed")]
+#[cap(ui_thread)] #[export("onuri_l1_focus_changed")]
 pub fn on_focus_changed(activity: u64, has_focus: i32) {
     FOCUSED = has_focus != 0;
 }
 
-#[export("onuri_l1_window_created")]
+#[cap(ui_thread)] #[export("onuri_l1_window_created")]
 pub fn on_window_created(activity: u64, window: u64) {
     WINDOW = window;
     draw();
 }
 
-#[export("onuri_l1_window_resized")]
+#[cap(ui_thread)] #[export("onuri_l1_window_resized")]
 pub fn on_window_resized(activity: u64, window: u64) {
     draw();
 }
 
 // The platform waits for this callback: the frame must be drawn before it returns.
-#[export("onuri_l1_redraw_needed")]
+#[cap(ui_thread)] #[export("onuri_l1_redraw_needed")]
 pub fn on_redraw_needed(activity: u64, window: u64) {
     draw();
 }
 
-#[export("onuri_l1_window_destroyed")]
+#[cap(ui_thread)] #[export("onuri_l1_window_destroyed")]
 pub fn on_window_destroyed(activity: u64, window: u64) {
     WINDOW = 0;
 }
 
-#[export("onuri_l1_queue_created")]
+#[cap(ui_thread)] #[export("onuri_l1_queue_created")]
 pub fn on_queue_created(activity: u64, queue: u64) {
     QUEUE = queue;
     unsafe {
@@ -180,7 +181,7 @@ pub fn on_queue_created(activity: u64, queue: u64) {
     }
 }
 
-#[export("onuri_l1_queue_destroyed")]
+#[cap(ui_thread)] #[export("onuri_l1_queue_destroyed")]
 pub fn on_queue_destroyed(activity: u64, queue: u64) {
     unsafe { AInputQueue_detachLooper(queue); }
     QUEUE = 0;
@@ -189,7 +190,7 @@ pub fn on_queue_destroyed(activity: u64, queue: u64) {
 // The touch path (A2, criterion 1e): ALooper_callbackFunc, called on the UI thread when the
 // queue has events. Each DOWN cycles the color and draws one frame. An event the IME takes
 // at preDispatch is the IME's: it is neither read nor finished here.
-#[export("onuri_l1_input")]
+#[cap(ui_thread)] #[export("onuri_l1_input")]
 pub fn on_input(fd: i32, events: i32, data: u64) -> i32 {
     var e = 0u64;
     while unsafe { AInputQueue_getEvent(QUEUE, addr_of(e)) } >= 0 {

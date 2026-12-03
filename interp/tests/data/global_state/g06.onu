@@ -1,0 +1,20 @@
+// reenter: @main 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var N: u32 = 0;
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { ext_call(); }
+#[entry] fn main() {
+    N = N + 1;
+    if N > 1 { G.clear(); let _ = G.push(42); return; }
+    let _ = G.push(5);
+    let _ = G.push(6);
+    let s = G.as_slice();
+    var l: Vec<Tok> = Vec::new();
+    l.push(Tok { id: 1 });
+    let x = l.pop();
+    output(s[0]);
+    output(s.len());
+    output(G.len());
+}

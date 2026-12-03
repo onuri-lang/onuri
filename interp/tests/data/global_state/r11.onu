@@ -1,0 +1,16 @@
+// reenter: @grow
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { ext_call(); }
+#[cap(ui_thread)] #[export("grow")] pub fn grow() { G.clear(); let _ = G.push(42); }
+#[entry] fn main() {
+    let _ = G.push(5);
+    let _ = G.push(6);
+    let s = G.as_slice();
+    let k = match Some(Tok { id: 3 }) { Some(t) => 1u32, None => 0u32 };
+    output(s[0]);
+    output(s.len());
+    output(G.len());
+}

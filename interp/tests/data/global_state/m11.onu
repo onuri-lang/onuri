@@ -1,0 +1,4 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+#[entry] fn main() { G.push(1); let k = input(0); let x: Vec<u32> = match k { 0 => G, _ => Vec::new() }; output(x.len()); }

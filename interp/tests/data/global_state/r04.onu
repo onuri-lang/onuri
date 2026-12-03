@@ -1,0 +1,12 @@
+// reenter: @main 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+global var N: u32 = 0;
+fn work(v: &mut Vec<u32>) { v.push(1); ext_call(); v.push(2); }
+#[entry] fn main() {
+    N = N + 1;
+    if N > 1 { G.clear(); var i = 0u32; while i < 40 { G.push(i); i += 1; } return; }
+    work(&mut G);
+    output(G.len());
+}

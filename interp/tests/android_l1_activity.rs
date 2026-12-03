@@ -287,8 +287,10 @@ fn the_rules_are_scoped_to_c_libraries() {
 
 /// In a C library the host may call back into any export while an extern runs (framework
 /// and looper callbacks), so an extern call touches every global any export (or
-/// `export_addr` target) touches, transitively (RFC-0014 §4.3, with #100's global loans).
-/// A view of a global held across an extern call is rejected when some export clears it.
+/// `export_addr` target) touches, transitively (RFC-0014 §4.3). This is RFC-0012's B3 rule
+/// (`foreign_call_under_global_borrow`), which applies to every program: foreign code may
+/// re-enter through an export on every target. A view of a global held across an extern
+/// call is rejected when some export clears it.
 #[test]
 fn an_extern_call_may_reenter_exports_that_change_globals() {
     let lib = |clear: &str| {
@@ -313,13 +315,16 @@ pub fn on_read(a: u64) -> i32 {{
     };
     // `on_clear` (through `wipe`) clears `G` while `on_read` holds a view of it.
     let bad = lib("critical { G.clear(); }");
+    let rule = |e: &onuri_interp::Diag| {
+        e.extra
+            .iter()
+            .any(|(k, v)| *k == "rule" && v == "foreign_call_under_global_borrow")
+    };
     let e = compile_library(&bad, Candidate::A).unwrap_err();
-    assert!(
-        e.msg.contains("`G` is changed while `s` borrows it"),
-        "{e:?}"
-    );
-    // Outside a C library, an extern call runs no Onuri code: accepted.
-    compile_with(&bad, Candidate::A).unwrap();
+    assert!(rule(&e), "{e:?}");
+    // Outside a C library too (RFC-0012 §4.7.3 B3: exports are enterable roots).
+    let e = compile_with(&bad, Candidate::A).unwrap_err();
+    assert!(rule(&e), "{e:?}");
     // An export that only reads `G` does not change it: accepted.
     let ok = lib("critical { let _ = G.len(); }");
     compile_library(&ok, Candidate::A).unwrap();
@@ -331,8 +336,5 @@ pub fn on_read(a: u64) -> i32 {{
     );
     assert_ne!(own, ok);
     let e = compile_library(&own, Candidate::A).unwrap_err();
-    assert!(
-        e.msg.contains("`G` is changed while `s` borrows it"),
-        "{e:?}"
-    );
+    assert!(rule(&e), "{e:?}");
 }

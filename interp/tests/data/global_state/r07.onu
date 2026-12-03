@@ -1,0 +1,9 @@
+extern fn output(v: u32);
+global var M: Map<u32, Vec<u32>> = Map::new();
+#[entry] fn main() {
+    var a: Vec<u32> = Vec::new(); a.push(7);
+    let _ = M.insert(1, a);
+    var b: Vec<u32> = Vec::new(); b.push(8);
+    match M.insert(1, b) { Some(old) => { output(old[0]); } None => { output(0); } }
+    output(M.len());
+}

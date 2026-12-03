@@ -1,0 +1,5 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn clr(v: &mut FixedVec<u32, 4>) { v.clear(); }
+#[handler(interrupt(1))] fn irq() { clr(&mut G); }
+#[entry] fn main() { critical { let _ = G.push(1); } }

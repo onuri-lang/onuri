@@ -1075,6 +1075,10 @@ pub const SHARED_SKIP: &[(&str, &str)] = &[
     ("x64_float_f32.oir", NO_FPU),
     ("x64_float_f64.oir", NO_FPU),
     ("x64_float_newton.onu", NO_FPU),
+    (
+        "x64_global_vec_map.onu",
+        "needs the heap; this target has none",
+    ),
     ("x64_globals.oir", NO_FPU),
     ("x64_heap.oir", "no_heap"),
     ("x64_large_frame.oir", "does not fit the stack"),
@@ -1083,6 +1087,7 @@ pub const SHARED_SKIP: &[(&str, &str)] = &[
     ("x64_many_args_src.onu", NO_FPU),
     ("x64_list_floats.onu", NO_FPU),
     ("x64_match_elem.onu", "no_heap"),
+    ("x64_task_vec.onu", "needs the heap; this target has none"),
     ("x64_trap_fcvt.onu", NO_FPU),
 ];
 pub const NO_FPU: &str = "no FPU";

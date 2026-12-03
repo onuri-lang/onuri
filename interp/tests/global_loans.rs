@@ -3,6 +3,7 @@
 //! must do with each. A program the checker accepts must run without a stale read: it either
 //! finishes or traps on a bounds check against the current length.
 
+use onuri_interp::check::check;
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::TaskHost;
 use onuri_interp::interp::Machine;
@@ -30,14 +31,14 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("a05", Run::Err("`G` is changed while `h` borrows it")),
         ("a06", Run::Err("`G` is a `global var` lent to `f`, which")),
         ("a07", Run::Err("`G` is changed while `s` borrows it")),
-        ("a08", Run::Err("`G` is a `global`: v0 passes a global co")),
+        ("a08", Run::Err("`G` is a `global var` lent to `f`, which")),
         ("a09", Run::Ok),
         ("a10", Run::Err("expected a place (a name or `a[i]`)")),
         ("a11", Run::Err("a resource or class literal can only ini")),
         ("a12", Run::Err("`G` is changed while `r` borrows it")),
         ("a13", Run::Ok),
         ("a14", Run::Err("`G` is changed while `s` borrows it")),
-        ("a15", Run::Err("`G` is a `global`: v0 passes a global co")),
+        ("a15", Run::Err("`G` is a `global var` lent to `f`, which")),
         ("a16", Run::Err("`G` is a `global var` lent to `rec`, whi")),
         ("a17", Run::Err("`G` is changed while `s` borrows it")),
         ("b01", Run::Err("`G` is changed while `s` borrows it")),
@@ -54,11 +55,11 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("c01", Run::Err("`G` is changed while `s` borrows it")),
         ("d01", Run::Err("`G` is borrowed by one part of `h` and u")),
         ("d02", Run::Err("`G` is a `global var` viewed here, and a")),
-        ("d03", Run::Err("`G` is a `global`: v0 passes a global co")),
+        ("d03", Run::Err("`G` is lent to an earlier argument and c")),
         ("d04", Run::Err("`G` is lent to an earlier argument and c")),
         ("d05", Run::Err("`G` is a `global var` viewed here, and a")),
-        ("d06", Run::Trap),
-        ("d07", Run::Trap),
+        ("d06", Run::Err("`G` is borrowed for this whole access")),
+        ("d07", Run::Err("`G` is borrowed for this whole access")),
         ("d08", Run::Err("`G` is a `global var` viewed here, and a")),
         ("d09", Run::Err("`G` is a `global var` viewed here, and a")),
         ("d10", Run::Err("`G` is a `global var` viewed here, and a")),
@@ -100,9 +101,11 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("h04", Run::Err("`G` is changed while `s` borrows it")),
         ("h05", Run::Err("`G` is a `global var` lent to `g`, which")),
         // Second review round (i, r, s, w, y). Outside `critical` an interrupt handler may
-        // change a global at any time (E8); inside it, a view may cross a call.
-        ("i01", Run::Err("`G` is a `global var` that an interrupt ")),
-        ("i02", Run::Ok),
+        // change a global at any time (E8). Inside it, a view passed to a call is still an E8
+        // error of the IR checker: the shared global's address escapes into the call (the
+        // known false positive of spec/ir-v0.md section 6).
+        ("i01", Run::Err("is shared between interrupt and main code")),
+        ("i02", Run::Err("is shared between interrupt and main code")),
         // Principle 3: a callee that only reads `G`, or a destructor nothing here can run.
         ("o01", Run::Ok),
         ("o02", Run::Ok),
@@ -127,7 +130,7 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("s03", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s04", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s05", Run::Err("`G` is changed while `r` borrows it")),
-        ("s06", Run::Err("`G` is a `global`: v0 passes a global co")),
+        ("s06", Run::Err("`G` is a `global var` lent to `f`, which")),
         ("s07", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s08", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s09", Run::Err("`G` is a `global var` viewed here, and a")),
@@ -136,9 +139,9 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         // Parsed since list literals (RFC-0012 4.2). Since temporaries (4.5), `&[bumpr()]` is
         // made before `sw` is called, so the view `sel(&G)` is held across `bumpr`.
         ("s12", Run::Err("`G` is changed while `sel(…)` borrows it")),
-        ("s13", Run::Err("`G` is a `global`: v0 passes a global co")),
-        ("s14", Run::Err("`G` is a `global`: v0 passes a global co")),
-        ("s15", Run::Err("`G` is a `global`: v0 passes a global co")),
+        ("s13", Run::Trap),
+        ("s14", Run::Ok),
+        ("s15", Run::Err("`G` is borrowed by this `for` loop")),
         ("s16", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s20", Run::Err("`S` is a `global var` viewed here, and a")),
         ("s21", Run::Err("`G` is a `global var` viewed here, and a")),
@@ -165,7 +168,7 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("w03", Run::Ok),
         ("w04", Run::Err("cannot assign over this &mut[]: its type")),
         // Tasks: no borrow across `await`, no borrowed task state.
-        ("y01", Run::Err("`s` borrows `G` and is still in use afte")),
+        ("y01", Run::Err("`s` borrows the `global var` `G` and is")),
         ("y02", Run::Err("async fn `t`: parameter `s` must be a pl")),
         ("y03", Run::Err("async fn `t`: a pointer or a view would ")),
     ];
@@ -180,7 +183,13 @@ fn global_loan_programs_are_rejected_or_run_safely() {
     assert_eq!(names, listed, "every program has a verdict");
     for (name, want) in cases {
         let src = std::fs::read_to_string(dir().join(format!("{name}.onu"))).unwrap();
-        let m = match (compile_with(&src, Candidate::A), want) {
+        // RFC-0012 §4.7.3: whether a handler shares a global is decided on the whole program,
+        // so an E8 violation is the IR checker's error, not the frontend's.
+        let compiled = compile_with(&src, Candidate::A).and_then(|m| match check(&m) {
+            Err(e) if e[0].msg.contains("(E8)") => Err(e[0].clone()),
+            _ => Ok(m),
+        });
+        let m = match (compiled, want) {
             (Err(d), Run::Err(w)) => {
                 assert!(d.msg.contains(w), "{name}: {}", d.to_json());
                 continue;

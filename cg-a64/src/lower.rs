@@ -352,6 +352,8 @@ pub const IR_ROOTS: &[&str] = &[];
 /// `@clock_now_ms`).
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
+    onuri_interp::check::threads(m, false).map_err(|e| e[0].to_json())?;
     let declared = m;
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS).map_err(|d| d.to_json())?;
     onuri_interp::ir::prune::require(&pruned, "cg-a64", IR_ROOTS).map_err(|d| d.to_json())?;
@@ -456,6 +458,9 @@ pub fn lower_so(m: &Module, opts: &SoOptions) -> R<SoImage> {
         );
     }
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    // A C library on a native target: an export not `cap(ui_thread)` may be called from any
+    // thread (RFC-0012 §4.7.3, B2); NativeActivity callbacks are `ui_thread`.
+    onuri_interp::check::threads(m, false).map_err(|e| e[0].to_json())?;
     // Pruned like an executable (spec/ir-v0.md section 8.1): the roots are the exports, and
     // an extern no kept code calls is not imported.
     let declared = m;
@@ -1132,8 +1137,11 @@ impl<'m> Cg<'m> {
                 }
                 // `0` also makes a `bool` field of a struct false, as in the interpreter.
                 let zero_bool = *e == Ty::Bool && g.init == Lit::Int(0) && in_struct;
+                // A pointer field starts unset: zero bits (RFC-0012 §5; a global `Vec`/`Map`).
+                let unset_ptr = matches!(e, Ty::Ptr { .. }) && in_struct;
                 let v = lit_bits(e, g.init)
-                    .or(zero_bool.then_some(0))
+                    .filter(|_| !unset_ptr)
+                    .or((zero_bool || unset_ptr).then_some(0))
                     .filter(|_| scalar(e))
                     .ok_or_else(|| format!("global {}: bad initializer for {e:?}", g.name))?;
                 bytes.extend_from_slice(&v.to_le_bytes()[..size(e) as usize]);

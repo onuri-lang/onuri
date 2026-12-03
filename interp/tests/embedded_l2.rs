@@ -159,9 +159,10 @@ fn with_push(stmt: &str) -> String {
 
 #[test]
 fn mut_borrow_of_the_shared_global_is_rejected() {
-    // Under A: `&mut` of the handler-shared `global var` outside `critical` is an E8 compile
-    // error (ADR-0003 embedded condition). The frontend rejects every such borrow of a mutable,
-    // non-atomic global, shared or not, so this is conservative.
+    // Under A: `&mut` of the handler-shared `global var` outside `critical` is an E8 error
+    // (ADR-0003 embedded condition). Since RFC-0012 §4.7.3 the frontend no longer asks for
+    // `critical` around every borrow of every global: whether a handler shares it is decided on
+    // the whole program, and the IR checker keeps failing E8 for this shared one.
     for stmt in [
         "push(&mut buf, h % 8, b);",
         "push(&mut buf[0..8], h % 8, b);",
@@ -169,10 +170,13 @@ fn mut_borrow_of_the_shared_global_is_rejected() {
         "let r = &mut buf[h % 8]; *r = b;",
         "let r = &buf; let x = r[0];",
     ] {
-        let e = compile_with(&with_push(stmt), Candidate::A).unwrap_err();
+        let errs = e8_errors(&with_push(stmt));
         assert!(
-            e.msg.contains("(E8)") && e.msg.contains("`buf`"),
-            "{stmt}: {e:?}"
+            !errs.is_empty()
+                && errs
+                    .iter()
+                    .all(|e| e.contains("(E8)") && e.contains("\"global\": \"@buf\"")),
+            "{stmt}: {errs:?}"
         );
     }
 }

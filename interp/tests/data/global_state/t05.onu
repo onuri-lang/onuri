@@ -1,0 +1,7 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// task body pushes G while main holds a FixedVec view across t::poll
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) { let x = await tick(); G.clear(); }
+#[entry] fn main() { let _ = G.push(3); t::start(0, 1); let s = G.as_slice(); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); output(s[0]); }

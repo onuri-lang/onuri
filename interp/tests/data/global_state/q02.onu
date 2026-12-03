@@ -1,0 +1,3 @@
+extern fn output(v: u32);
+global var D: Vec<Map<u32, u32>> = Vec::new();
+#[entry] fn main() { output(D.len()); }

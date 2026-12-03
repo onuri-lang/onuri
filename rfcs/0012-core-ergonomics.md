@@ -604,6 +604,10 @@ Tests: interp/tests/temporaries.rs (§7 item 5, the #118 review repros, the 4.5 
 
 To revert: remove the `temps::rewrite` call in `lower_items` (interp/src/front/lower.rs) and restore the `&N` error in `consts.rs`; every other change is inert without hidden names except items 5 (glue) and 7, which only accept more and may stay.
 
+### 10.12 Implementation review of step 2 (PR #109, 2026-12-03)
+
+An adversarial review of the step-2 implementation found that the native heap (a bump pointer and a free list in the runtime) is itself a global without a lock. The coordinator decided, under ADR-0007 principle 6: until a thread-safe allocator exists, a function reachable from the any-thread context (an `#[export]` that is not `#[cap(ui_thread)]` on a target with threads) may not allocate or free; the error is `thread_shared_global` with the global named `heap`. Destructors that reach foreign code count as foreign-reaching for rule B and the entry guard; in a C library no import is exempt as a runtime import; a root the compiler proved only reads a global does not check the guard. The runtime-import exemption is a host contract: outside a C library, a host that implements a runtime import (`input`, `output`, `net_*`, `wfi`, …) must not re-enter the program from it; a host that must call back uses another import name or a C library, where no import is exempt. A second pass found drops emitted on `break`, `continue` and `return` lines unguarded and `Map` values that are plain-data collections wrongly rejected; both are fixed (fix attempt 2). A third pass found that a view formed as the value of a block, `if` or `match` was not checked against that scope's own end-of-scope drops; it now is, by name and for foreign re-entry, with the guard (fix attempt 3). A plain struct of plain data and plain-data collections is a valid global element (ADR-0007 principle 3). To revert the heap rule: ship a thread-safe allocator (or a per-thread heap) in every native runtime, then drop the rule in `check::threads`.
+
 ## 11. Implementation plan
 
 Each step is one PR with tests. Order follows value and dependency.
