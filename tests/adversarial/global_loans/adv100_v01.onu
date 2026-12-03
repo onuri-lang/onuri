@@ -1,0 +1,6 @@
+// Adversarial corpus (#100): reviewers' scratch adv100/v01.onu
+extern fn output(v: u32);
+fn smash() -> u32 { let z = [99u32; 8]; return z[1] + z[2]; }
+struct V { data: &[u32] }
+fn fill(o: &mut V) { let a = [7u32; 3]; *o = V { data: &a }; }
+#[entry] fn main() -> u32 { let b = [2u32; 2]; var keep = V { data: &b }; fill(&mut keep); let q = smash(); return keep.data[0] + q; }

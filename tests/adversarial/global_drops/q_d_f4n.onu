@@ -1,0 +1,17 @@
+// Adversarial corpus (#121): reviewers' scratch q/d/f4n.onu
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var NEXT: u32 = 1;
+global var MADE: u32 = 0;
+global var MX: u32 = 0;
+global var GONE: u32 = 0;
+global var GX: u32 = 0;
+global var BUDGET: u32 = 6;
+global var G: FixedVec<Conn, 4> = FixedVec::new();
+fn fill() { critical { var k = 0u32; while k < 3 { k = k + 1; } } let a = mk(); let b = mk(); let c = mk(); critical { let _ = G.push(a); let _ = G.push(b); let _ = G.push(c); } }
+fn act(id: u32) { if spend() { critical { G.truncate(1); } } }
+fn mk() -> Conn { var i = 0u32; critical { i = NEXT; NEXT = NEXT * 2; MADE = MADE + 1; MX = MX ^ i; } return Conn { id: i }; }
+fn spend() -> bool { var ok = false; critical { if BUDGET > 0 { BUDGET = BUDGET - 1; ok = true; } } return ok; }
+fn close(c: Conn) { critical { GONE = GONE + 1; GX = GX ^ c.id; } act(c.id); }
+fn report() -> u32 { var r = 0u32; critical { var e = 0u32; if MX == GX { e = 1; } r = e * 10000 + MADE * 100 + GONE; } return r; }
+#[entry] fn main() -> u32 { fill(); critical { G.clear(); } critical { G.clear(); } let r = report(); output(r); return r; }

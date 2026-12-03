@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p6/progs/o1.onu
+fn f(o: Option<&mut Vec<u32>>) -> u32 { match o { Some(x) => { x.push(1); return x.len(); } None => { return 0; } } }
+#[entry]
+fn main() -> u32 { var v: Vec<u32> = Vec::new(); return f(Some(&mut v)); }

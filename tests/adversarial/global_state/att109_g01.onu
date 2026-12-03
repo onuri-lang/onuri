@@ -1,0 +1,32 @@
+// Adversarial corpus (#109): reviewers' scratch att109/g01.onu
+// cases: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+global var M: Map<u32, u32> = Map::new();
+global var VV: Vec<Vec<u8>> = Vec::new();
+
+#[entry]
+fn main() {
+    let k = input(0);
+    output(G.len()); output(G.capacity()); output(M.len());
+    if k == 0 { match G.pop() { Some(x) => { output(x); } None => { output(99); } } }
+    if k == 1 { match G.get(0) { Some(x) => { output(x); } None => { output(98); } } }
+    if k == 2 { output(G[0]); }
+    if k == 3 { match M.get(&5) { Some(x) => { output(x); } None => { output(97); } } }
+    if k == 4 { if M.contains_key(&5) { output(1); } else { output(0); } }
+    if k == 5 { match M.remove(&5) { Some(x) => { output(x); } None => { output(96); } } }
+    if k == 6 { match M.entry_at(0) { Some(e) => { output(e.key); } None => { output(95); } } }
+    if k == 7 { G.clear(); G.truncate(0); output(G.len()); }
+    if k == 8 { G.swap(0, 0); output(G.len()); }
+    if k == 9 { let t = mem::take(&mut G); output(t.len()); }
+    if k == 10 { G = Vec::new(); M = Map::new(); VV = Vec::new(); output(G.len()); }
+    if k == 11 { output(G.capacity() + 1); }
+    if k == 12 { output(M.capacity()); }
+    if k == 13 { G.reserve(0); output(G.capacity()); G.push(4); output(G[0]); }
+    if k == 14 { let r = mem::replace(&mut M, Map::new()); output(r.len()); }
+    if k == 15 { output(G.remove(0)); }
+    if k == 16 { output(VV.len()); VV.push(Vec::new()); VV[0].push(3u8); output(VV[0][0] as u32); VV.clear(); output(VV.len()); }
+    if k == 17 { for i in 0..G.len() { output(i); } output(7); }
+    if k == 18 { G.insert(0, 8); output(G[0]); M.insert(3, 4); match M.remove(&3) { Some(x) => { output(x); } None => {} } output(M.len()); }
+}

@@ -38,6 +38,25 @@ fn stack_alloc_only_in_entry_block() {
     accepts(&main_fn("    %p = stack.alloc u32\n    br ^b\n^b:"));
 }
 
+/// The entry block runs once per call, so its `stack.alloc`s make one object each per call: no
+/// branch may go back to it (a loop through `^entry` would make a second object on the
+/// interpreter, and reuse the first in a backend's fixed frame).
+#[test]
+fn no_branch_to_the_entry_block() {
+    rejects(
+        &main_fn("    %p = stack.alloc u32\n    br ^b\n^b:\n    br ^entry\n^c:"),
+        "branches to the entry block",
+    );
+    rejects(
+        &main_fn("    %t = const bool true\n    cond_br %t, ^b, ^entry\n^b:"),
+        "branches to the entry block",
+    );
+    rejects(
+        &main_fn("    %k = const u32 1\n    switch %k, ^b, 1: ^entry\n^b:"),
+        "branches to the entry block",
+    );
+}
+
 #[test]
 fn conversions_must_change_width_the_right_way() {
     let lit = |t: &str| if t == "bool" { "true" } else { "1" };

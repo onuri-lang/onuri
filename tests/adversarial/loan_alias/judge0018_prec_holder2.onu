@@ -1,0 +1,11 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/prec_holder2.onu
+// Safe: p.b is never read after y changes; only p.a (a view of x) is.
+resource struct P { a: &[u32], b: &[u32] }
+#[entry]
+fn main() -> u32 {
+    var x = [1u32, 2];
+    var y = [5u32, 6, 7];
+    var p = P { a: &x, b: &y };
+    y[0] = 9;
+    return p.a[0];
+}

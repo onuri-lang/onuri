@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/g4.onu
+global var LOG: Vec<u32> = Vec::new();
+fn f() -> u32 { for i in 0u32..64 { LOG.push(5); } return 0; }
+#[entry] fn main() -> u32 { LOG.push(1); LOG[f()] = 9; return LOG[0]; }

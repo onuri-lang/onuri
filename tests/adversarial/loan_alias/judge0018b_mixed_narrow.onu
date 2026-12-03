@@ -1,0 +1,13 @@
+// Adversarial corpus (ADR-0018 judge run 2): reviewers' scratch judge0018b/run/mixed_narrow.onu
+extern fn output(v: u32);
+resource struct H { a: &mut [u32], b: &[u32] }
+fn sw(o: &mut H) { o.b = &o.a[0..1]; }
+#[entry]
+fn main() {
+    var x = [1u32, 2];
+    var y = [5u32, 6];
+    var h = H { a: &mut y[0..2], b: &x[0..2] };
+    sw(&mut h);
+    let s = h.b;
+    output(s[0]);
+}

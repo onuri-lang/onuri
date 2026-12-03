@@ -1,0 +1,29 @@
+// Adversarial corpus (#118): reviewers' scratch att118/f02.onu
+// cases: 0 | 1 | 2 | 3 | 4
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(1000 + t.id); }
+fn mko(k: u32) -> Option<Tok> { output(500 + k); if k == 0 { return None; } return Some(Tok { id: k }); }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn chk(k: u32) -> Result<u32, u32> { if k == 3 { return Err(33); } return Ok(k); }
+fn run(k: u32) -> Result<u32, u32> {
+    var i = 0u32;
+    var acc = 0u32;
+    while i < 4 {
+        i += 1;
+        match &mko(i) {
+            Some(t) => {
+                if k == 1 && i == 2 { break; }
+                if k == 2 && i == 1 { continue; }
+                if k == 4 && i == 2 { return Ok(444); }
+                let v = chk(peek(t) + k - 1)?;
+                acc += v;
+            }
+            None => {}
+        }
+        output(i);
+    }
+    return Ok(acc);
+}
+#[entry] fn main() { match run(input(0)) { Ok(v) => { output(v); } Err(e) => { output(e); } } }

@@ -1,0 +1,18 @@
+// Adversarial corpus (#121): reviewers' scratch q/d/ni3.onu
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var NEXT: u32 = 1;
+global var MADE: u32 = 0;
+global var MX: u32 = 0;
+global var GONE: u32 = 0;
+global var GX: u32 = 0;
+global var BUDGET: u32 = 5;
+global var G: FixedVec<FixedVec<Conn, 2>, 3> = FixedVec::new();
+fn act(id: u32) { if spend() { critical { if G.len() > 0 { let _ = G[0].pop(); } } } }
+fn mk() -> Conn { var i = 0u32; critical { i = NEXT; NEXT = NEXT * 2; MADE = MADE + 1; MX = MX ^ i; } return Conn { id: i }; }
+fn spend() -> bool { var ok = false; critical { if BUDGET > 0 { BUDGET = BUDGET - 1; ok = true; } } return ok; }
+fn close(c: Conn) { critical { GONE = GONE + 1; GX = GX ^ c.id; } act(c.id); }
+fn inner() -> FixedVec<Conn, 2> { var a: FixedVec<Conn, 2> = FixedVec::new(); let x = mk(); let y = mk(); critical { } let _ = a.push(x); let _ = a.push(y); return a; }
+fn fill() { let a = inner(); let b = inner(); critical { let _ = G.push(a); let _ = G.push(b); } }
+fn report() -> u32 { var r = 0u32; critical { var e = 0u32; if MX == GX { e = 1; } r = e * 10000 + MADE * 100 + GONE; } return r; }
+#[entry] fn main() -> u32 { fill(); critical { G.clear(); } critical { G.clear(); } let r = report(); return r; }

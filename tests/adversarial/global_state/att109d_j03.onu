@@ -1,0 +1,13 @@
+// Adversarial corpus (#109): reviewers' scratch att109d/j03.onu
+// FixedString range view: UTF-8 invariant
+extern fn output(v: u32);
+global var S: FixedString<8> = FixedString::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { S.clear(); let _ = S.push_str("é"); }
+resource struct Txt { s: &str }
+#[entry] fn main() {
+    let _ = S.push_str("a");
+    let h = { let t = Tok { id: 1 }; Txt { s: S.as_str() } };
+    output(h.s.byte_len());
+    for c in h.s.chars() { output(c as u32); }
+}

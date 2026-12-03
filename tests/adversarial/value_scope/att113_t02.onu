@@ -1,0 +1,15 @@
+// Adversarial corpus (#113): reviewers' scratch att113/t02.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { G.clear(); let _ = G.push(42); } }
+fn mk() -> Tok { return Tok { id: 1 }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn sel(s: &[u32], k: u32) -> &[u32] { return s; }
+#[entry] fn main() {
+    critical { let _ = G.push(5); let _ = G.push(6); }
+    critical {
+        let s = { sel(G.as_slice(), peek(&mk())) };
+        output(s[0]); output(s.len()); output(G.len());
+    }
+}

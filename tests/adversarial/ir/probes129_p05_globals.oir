@@ -1,0 +1,43 @@
+onuri.ir 0
+; Adversarial corpus (#129 Wasm subset probes): reviewers' scratch keep129/probes129/p05_globals.oir
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+global @a: f64 = -0.0
+global @b: f32 = 1.5
+global @c: bool = true
+global @d: [i16; 3] = -2
+global @e: u8 = 255
+entry
+fn @main() -> unit {
+^entry:
+    %pa = global.addr @a
+    %a = load %pa
+    %one = const f64 1.0
+    %q = fdiv %one, %a
+    %zz = const f64 0.0
+    %neg = lt %q, %zz
+    %n = zext.u32 %neg
+    call_extern @output(%n)
+    %pb = global.addr @b
+    %b = load %pb
+    %b2 = fadd %b, %b
+    %bi = fcvt.u32 %b2
+    call_extern @output(%bi)
+    %pc = global.addr @c
+    %c = load %pc
+    %ci = zext.u32 %c
+    call_extern @output(%ci)
+    %pd = global.addr @d
+    %two = const u32 2
+    %e2 = elem.addr %pd, %two
+    %d = load %e2
+    %di = sext.u32 %d
+    call_extern @output(%di)
+    %pe = global.addr @e
+    %e = load %pe
+    %ei = zext.u32 %e
+    call_extern @output(%ei)
+    ret
+}

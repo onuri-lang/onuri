@@ -1,0 +1,8 @@
+// Adversarial corpus (#109): reviewers' scratch att109/s02.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+fn h(x: u32) { G.push(x); }
+#[cap(ui_thread)] #[export("u")] pub fn u(x: u32) { h(x); }
+#[export("a")] pub fn a(x: u32) -> u32 { h(x); return 1; }
+#[entry] fn main() { u(1); output(G.len()); }

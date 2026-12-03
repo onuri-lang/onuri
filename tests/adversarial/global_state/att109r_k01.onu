@@ -1,0 +1,22 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/k01.onu
+// cases: 0 | 1 | 2 | 3 | 4 | 5
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+struct Q { n: u32, v: Vec<u32>, m: Map<u32, Vec<u32>> }
+global var VV: Vec<Vec<u32>> = Vec::new();
+global var M: Map<u32, Vec<u32>> = Map::new();
+global var GQ: Vec<Q> = Vec::new();
+fn tick(w: Waker) -> Option<u32> { return None; }
+#[tasks(2)] async fn t(k: u32) { var l: Vec<u32> = Vec::new(); l.push(k); VV.push(l); let x = await tick(); var z: Vec<u32> = Vec::new(); z.push(x); VV.push(z); }
+#[entry] fn main() {
+    let k = input(0);
+    var i = 0u32;
+    while i < 5 { var a: Vec<u32> = Vec::new(); a.push(i); a.push(i * 2); VV.push(a); var b: Vec<u32> = Vec::new(); b.push(i); let _ = M.insert(i, b); i += 1; }
+    if k == 0 { VV = Vec::new(); M = Map::new(); }
+    if k == 1 { let t = mem::take(&mut VV); output(t.len()); let r = mem::replace(&mut M, Map::new()); output(r.len()); }
+    if k == 2 { VV.truncate(1); match M.remove(&3) { Some(v) => { output(v.len()); } None => {} } }
+    if k == 3 { t::start(0, 7); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); t::cancel(0); output(VV.len()); }
+    if k == 4 { var q = Q { n: 1, v: Vec::new(), m: Map::new() }; var mv: Vec<u32> = Vec::new(); mv.push(4); let _ = q.m.insert(1, mv); GQ.push(q); GQ.push(Q { n: 2, v: Vec::new(), m: Map::new() }); let _ = GQ.pop(); output(GQ[0].n); GQ.clear(); }
+    if k == 5 { VV.swap(0, 4); output(VV[0][0]); let x = VV.remove(1); output(x[1]); VV.insert(0, x); output(VV.len()); }
+    output(VV.len()); output(M.len());
+}

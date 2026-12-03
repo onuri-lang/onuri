@@ -1,0 +1,10 @@
+// Adversarial corpus (#121): reviewers' scratch q/e6.onu
+#[drop(close)] resource struct Conn { id: u32 }
+global var CNT: u32 = 0;
+global var CALLS: u32 = 0;
+fn close(c: Conn) { critical { CNT = CNT + c.id; CALLS = CALLS + 1; let _ = G.pop(); } }
+fn res() -> u32 { var n = 0u32; critical { n = CALLS * 100 + CNT; } return n; }
+
+resource struct Hd { v: FixedVec<Conn, 2>, n: u32 }
+global var G: FixedVec<Hd, 2> = FixedVec::new();
+#[entry] fn main() -> u32 { critical { var a: FixedVec<Conn, 2> = FixedVec::new(); let _ = a.push(Conn { id: 1 }); let _ = a.push(Conn { id: 10 }); let h = Hd { v: a, n: 0 }; let _ = G.push(h); } critical { match G.pop() { Some(h) => { } None => { } } } return res(); }

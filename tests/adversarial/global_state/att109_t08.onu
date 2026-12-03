@@ -1,0 +1,7 @@
+// Adversarial corpus (#109): reviewers' scratch att109/t08.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// tasks(2): restart a slot without cancel: does start over a live slot leak or trap?
+fn tick(w: Waker) -> Option<u32> { return None; }
+#[tasks(1)] async fn t(k: u32) { var v: Vec<u32> = Vec::new(); v.push(k); let x = await tick(); output(v.len()); }
+#[entry] fn main() { t::start(0, 1); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); t::start(0, 2); output(7); }

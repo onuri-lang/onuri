@@ -1,0 +1,10 @@
+// Adversarial corpus (#100): reviewers' scratch adv3/t05.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bumpr() -> u32 { critical { G.clear(); let _ = G.push(9); } return 3; }
+fn rec(s: &[u32], n: u32) -> &[u32] { if n == 0 { return s; } return rec(s, n - 1); }
+fn lit(s: &[u32]) -> &str { return "abcd"; }
+#[entry] fn main() {
+    critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); }
+    critical { output(rec(G.as_slice(), 3)[bumpr()]); }
+}

@@ -419,6 +419,7 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
 /// Critical-section depth before each instruction, `[block][inst]`, along the control flow.
 /// Paths that join with different depths, and an exit without an enter, are errors.
 fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
+    let index = block_index(f);
     let mut at_entry: Vec<Option<u32>> = vec![None; f.blocks.len()];
     let mut out = vec![Vec::new(); f.blocks.len()];
     let mut work = vec![0];
@@ -455,7 +456,7 @@ fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
             _ => Vec::new(),
         };
         for l in targets {
-            let Some(t) = f.blocks.iter().position(|x| &x.label == l) else {
+            let Some(&t) = index.get(l.as_str()) else {
                 continue;
             };
             match at_entry[t] {
@@ -644,6 +645,7 @@ fn stack_bound<'a>(
 // stored and loaded back); the frontend never passes a literal's address on in a writable form
 // (v0 has no safe producer of `&mut str`), and the interpreter rejects such a store at run time.
 fn rodata_stores(m: &Module, f: &Func, errs: &mut Vec<Diag>) {
+    let index = block_index(f);
     let mut ro: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let insts = || f.blocks.iter().flat_map(|b| &b.insts);
     loop {
@@ -668,7 +670,7 @@ fn rodata_stores(m: &Module, f: &Func, errs: &mut Vec<Diag>) {
                 Term::Ret(_) | Term::Trap(_) => Vec::new(),
             };
             for (l, args) in edges {
-                let Some(t) = f.blocks.iter().find(|x| &x.label == l) else {
+                let Some(t) = index.get(l.as_str()).map(|&t| &f.blocks[t]) else {
                     continue;
                 };
                 for ((p, _), a) in t.params.iter().zip(args) {
@@ -1287,6 +1289,15 @@ fn successors(t: &Term) -> Vec<&str> {
     }
 }
 
+/// The index of each block by label (the first, for a duplicate label, as the interpreter jumps).
+fn block_index(f: &Func) -> HashMap<&str, usize> {
+    let mut m = HashMap::new();
+    for (b, bl) in f.blocks.iter().enumerate() {
+        m.entry(bl.label.as_str()).or_insert(b);
+    }
+    m
+}
+
 /// Immediate dominators over the control-flow graph (Cooper, Harvey and Kennedy, "A Simple,
 /// Fast Dominance Algorithm"). `None` for blocks unreachable from the entry block; the entry
 /// block is its own immediate dominator. Jumps to unknown labels are ignored here.
@@ -1407,6 +1418,29 @@ fn verify_ssa(f: &Func, errs: &mut Vec<Diag>) {
             entry.insts.first().map_or(entry.term_line, |i| i.line),
             "the entry block's parameters must be absent or exactly the function's parameters",
         ));
+    }
+    // No branch goes to the entry block: it runs once per call, so each `stack.alloc` (entry
+    // block only) makes exactly one object per call (section 4), and a backend may place each
+    // one at a fixed spot in the frame.
+    for bl in &f.blocks {
+        let targets: Vec<&str> = match &bl.term {
+            Term::Br(l, _) => vec![l],
+            Term::CondBr(_, (a, _), (b, _)) => vec![a, b],
+            Term::Switch(_, (d, _), cases) => std::iter::once(d.as_str())
+                .chain(cases.iter().map(|(_, (l, _))| l.as_str()))
+                .collect(),
+            Term::Ret(_) | Term::Trap(_) => vec![],
+        };
+        if targets.contains(&entry.label.as_str()) {
+            errs.push(verify_err(
+                f,
+                bl.term_line,
+                format!(
+                    "`^{}` branches to the entry block `^{}`, which runs once per call",
+                    bl.label, entry.label
+                ),
+            ));
+        }
     }
     // Where each value is defined: `None` for a function parameter, else the block and the
     // position in it (0 = block entry, k + 1 = after instruction k).

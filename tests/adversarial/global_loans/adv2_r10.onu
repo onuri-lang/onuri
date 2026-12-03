@@ -1,0 +1,11 @@
+// Adversarial corpus (#100): reviewers' scratch adv2/r10.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { critical { G.clear(); } }
+enum E { A(Conn), B }
+struct Box2 { e: u32 }
+global var HOLD: FixedVec<u32, 2> = FixedVec::new();
+fn mk() -> E { return E::A(Conn { id: 1 }); }
+fn ro(s: &[u32]) -> u32 { match mk() { E::A(c) => { return s[3] + c.id; } E::B => { return s[3]; } } }
+#[entry] fn main() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); output(ro(G.as_slice())); } }

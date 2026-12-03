@@ -1,0 +1,14 @@
+// Adversarial corpus (#100): reviewers' scratch adv2/s16.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var S: FixedString<8> = FixedString::new();
+resource struct Scan { data: &[u32], at: u32 }
+fn bump() { critical { G.clear(); let _ = G.push(9); } }
+fn bumpr() -> u32 { critical { G.clear(); let _ = G.push(9); } return 3; }
+fn id(x: u32) -> u32 { return x; }
+fn sel(v: &FixedVec<u32, 4>) -> &[u32] { return v.as_slice(); }
+fn sels(v: &[u32]) -> &[u32] { return v; }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); let _ = S.push_str("abcd"); } }
+
+#[entry] fn main() { fill(); critical { var t = 0u32; for i in 0..sel(&G)[bumpr()] { t = t + 1; } output(t); } }

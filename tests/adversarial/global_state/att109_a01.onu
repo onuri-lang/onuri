@@ -1,0 +1,6 @@
+// Adversarial corpus (#109): reviewers' scratch att109/a01.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var VV: Vec<Vec<u32>> = Vec::new();
+fn grow() -> u32 { VV.clear(); var i = 0u32; while i < 8 { var v: Vec<u32> = Vec::new(); v.push(50 + i); v.push(60 + i); VV.push(v); i += 1; } return 9; }
+#[entry] fn main() { var v: Vec<u32> = Vec::new(); v.push(1); v.push(2); VV.push(v); VV[0][1] = grow(); output(VV[0][1]); output(VV[0][0]); output(VV.len()); }

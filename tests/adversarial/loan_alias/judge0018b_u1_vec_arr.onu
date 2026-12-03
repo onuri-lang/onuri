@@ -1,0 +1,13 @@
+// Adversarial corpus (ADR-0018 judge run 2): reviewers' scratch judge0018b/run/u1_vec_arr.onu
+extern fn output(v: u32);
+resource struct H { a: &mut [Vec<u32>], c: &mut [Vec<u32>] }
+fn g(a: &mut [Vec<u32>]) -> u32 { for i in 0u32..64 { a[0].push(i); } return 0; }
+fn f(p: &mut H) -> u32 { return p.c[0][g(p.a)]; }
+#[entry]
+fn main() {
+    var vs: [Vec<u32>; 1] = [Vec::new()];
+    vs[0].push(5);
+    let r = &mut vs;
+    var h = H { a: r, c: r };
+    output(f(&mut h));
+}

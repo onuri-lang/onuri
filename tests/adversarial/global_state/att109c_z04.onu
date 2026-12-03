@@ -1,0 +1,11 @@
+// Adversarial corpus (#109): reviewers' scratch att109c/z04.onu
+// type: Map<u32, FixedVec<u32, 4>>
+extern fn output(v: u32);
+struct P { a: u32, b: u8 }
+struct Q { p: P, v: Vec<u32>, m: Map<u32, u32> }
+resource struct R { id: u32 }
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { }
+struct W { r: Option<R> }
+global var X: Map<u32, FixedVec<u32, 4>> = Map::new();
+#[entry] fn main() { output(X.len()); }

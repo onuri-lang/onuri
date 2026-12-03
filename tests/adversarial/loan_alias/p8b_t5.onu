@@ -1,0 +1,5 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/t5.onu
+extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+fn id(h: Scan) -> Scan { return h; }
+#[entry] fn main() { var v = [1u32; 4]; let s = id(Scan { data: &v[0..2], at: 0 }); output(s.data[0]); }

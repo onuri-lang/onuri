@@ -1,0 +1,6 @@
+// Adversarial corpus (#122): reviewers' scratch h12/c04.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { G.clear(); } }
+#[entry] fn main() { critical { let _ = G.push(5); let _ = G.push(6); for i in 0..G.len() { let t = Tok { id: i }; output(i); } let a = [1u32, 2, 3]; for x in &a { let t = Tok { id: x }; } } }

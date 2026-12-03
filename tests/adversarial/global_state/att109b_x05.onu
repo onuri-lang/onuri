@@ -1,0 +1,7 @@
+// Adversarial corpus (#109): reviewers' scratch att109b/x05.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { var v: Vec<u32> = Vec::new(); v.push(t.id); }
+#[export("f")] pub fn f(x: u32) -> u32 { let t = Tok { id: x }; return 1; }
+#[entry] fn main() { output(f(1)); }

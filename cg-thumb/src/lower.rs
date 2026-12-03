@@ -2440,11 +2440,38 @@ fn critical_depths(f: &Func) -> R<(Vec<Vec<u32>>, u32)> {
             }
         }
     }
-    // Unreachable blocks: depth 0.
+    // Unreachable blocks never run, but they are still lowered: each starts at the depth its
+    // own leading exits need (0 for a balanced section), so a `critical.exit` there always
+    // has a saved PRIMASK slot, and its enters count towards the slots the frame reserves.
     for (b, bl) in f.blocks.iter().enumerate() {
-        if at[b].is_none() {
-            out[b] = vec![0; bl.insts.len()];
+        if at[b].is_some() {
+            continue;
         }
+        let (mut d, mut start) = (0i64, 0i64);
+        for i in &bl.insts {
+            match i.op {
+                Op::CriticalEnter => d += 1,
+                Op::CriticalExit => {
+                    d -= 1;
+                    start = start.max(-d);
+                }
+                _ => {}
+            }
+        }
+        let mut d = start as u32;
+        out[b].clear();
+        for i in &bl.insts {
+            out[b].push(d);
+            match i.op {
+                Op::CriticalEnter => {
+                    d += 1;
+                    max = max.max(d);
+                }
+                Op::CriticalExit => d -= 1,
+                _ => {}
+            }
+        }
+        max = max.max(start as u32);
     }
     Ok((out, max))
 }
@@ -2556,16 +2583,22 @@ fn frame<'m>(m: &'m Module, f: &'m Func, a: &mut Asm) -> R<F<'m>> {
 
 /// Write the initial value of a global of type `t` (every scalar = `l`) at `buf[at..]`.
 fn fill(buf: &mut [u8], at: u32, t: &Ty, l: &Lit) -> Result<(), String> {
+    fill_in(buf, at, t, l, false)
+}
+
+/// [`fill`] of a value inside a struct when `in_struct`: there `0` also makes every `bool`
+/// leaf false, in nested structs and arrays too (the interpreter's and cg-x64's rule for a
+/// global whose element is a struct; spec/ir-v0.md section 2).
+fn fill_in(buf: &mut [u8], at: u32, t: &Ty, l: &Lit, in_struct: bool) -> Result<(), String> {
     match t {
-        Ty::Array(e, n) => (0..*n as u32).try_for_each(|k| fill(buf, at + k * size(e), e, l)),
-        // `0` also makes a `bool` field of a struct false, as in the interpreter and cg-x64.
-        Ty::Struct(_, fs) => fs.iter().zip(field_offsets(fs)).try_for_each(|(f, o)| {
-            let l = match (f, l) {
-                (Ty::Bool, Lit::Int(0)) => &Lit::Bool(false),
-                _ => l,
-            };
-            fill(buf, at + o, f, l)
-        }),
+        Ty::Array(e, n) => {
+            (0..*n as u32).try_for_each(|k| fill_in(buf, at + k * size(e), e, l, in_struct))
+        }
+        Ty::Struct(_, fs) => fs
+            .iter()
+            .zip(field_offsets(fs))
+            .try_for_each(|(f, o)| fill_in(buf, at + o, f, l, true)),
+        Ty::Bool if in_struct && *l == Lit::Int(0) => fill_in(buf, at, t, &Lit::Bool(false), false),
         // A `()` field (a unit payload in a task's state) is zero-sized: no bytes.
         Ty::Unit => Ok(()),
         t => {

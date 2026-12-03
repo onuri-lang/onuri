@@ -1,0 +1,12 @@
+// Adversarial corpus (#109): reviewers' scratch att109/r08.onu
+// reenter: @peek 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[cap(ui_thread)] #[export("peek")] pub fn peek() -> u32 { output(G.len() + 100); return G.len(); }
+#[entry] fn main() {
+    let _ = G.push(5);
+    let s = G.as_slice();
+    ext_call();
+    output(s[0]);
+}

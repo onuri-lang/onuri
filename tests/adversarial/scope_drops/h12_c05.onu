@@ -1,0 +1,5 @@
+// Adversarial corpus (#122): reviewers' scratch h12/c05.onu
+extern fn output(v: u32);
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { output(s.data[0]); }
+#[entry] fn main() { let a = [7u32, 8]; let sc = Scan { data: &a, at: 0 }; output(sc.at); }

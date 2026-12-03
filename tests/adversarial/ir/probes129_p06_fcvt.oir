@@ -1,0 +1,73 @@
+onuri.ir 0
+; Adversarial corpus (#129 Wasm subset probes): reviewers' scratch keep129/probes129/p06_fcvt.oir
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %s = call_extern @input(%z)
+    switch %s, ^d, 0: ^c0, 1: ^c1, 2: ^c2
+^c0:
+    %a = const f64 -0.99
+    %r = fcvt.u8 %a
+    %ri = zext.u32 %r
+    call_extern @output(%ri)
+    %b = const f64 255.99
+    %r2 = fcvt.u8 %b
+    %ri2 = zext.u32 %r2
+    call_extern @output(%ri2)
+    %c = const f64 -128.99
+    %r3 = fcvt.i8 %c
+    %ri3 = sext.u32 %r3
+    call_extern @output(%ri3)
+    ret
+^c1:
+    %f = const f32 18446742974197923840.0
+    %u = fcvt.u64 %f
+    %lo = trunc.u32 %u
+    %k = const u64 32
+    %h = shr %u, %k
+    %hi = trunc.u32 %h
+    call_extern @output(%hi)
+    call_extern @output(%lo)
+    %g = const f64 -9223372036854775808.0
+    %i = fcvt.i64 %g
+    %il = trunc.u32 %i
+    call_extern @output(%il)
+    %big = const u64 18446744073709551615
+    %bf = fcvt.f32 %big
+    %bu = fcvt.f64 %bf
+    %x = const f64 1.0
+    %y = fadd %bu, %x
+    %c2 = gt %y, %bu
+    %cc = zext.u32 %c2
+    call_extern @output(%cc)
+    %odd = const u64 9007199791611905
+    %of = fcvt.f32 %odd
+    %ob = fcvt.u64 %of
+    %ol = trunc.u32 %ob
+    %oh0 = shr %ob, %k
+    %oh = trunc.u32 %oh0
+    call_extern @output(%oh)
+    call_extern @output(%ol)
+    ret
+^c2:
+    %n = const f64 -2147483648.9
+    %ni = fcvt.i32 %n
+    %nu = zext.u32 %ni
+    call_extern @output(%nu)
+    %n2 = const f64 2147483648.0
+    %n2i = fcvt.i32 %n2
+    %n2u = zext.u32 %n2i
+    call_extern @output(%n2u)
+    ret
+^d:
+    %zero = const f64 0.0
+    %nan = fdiv %zero, %zero
+    %nn = fcvt.u32 %nan
+    call_extern @output(%nn)
+    ret
+}

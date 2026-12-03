@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/p4.onu
+resource struct Pair { a: &[u32], b: &[u32] }
+resource struct Outer { p: Pair, n: u32 }
+#[entry] fn main() -> u32 { var v = [1u32; 4]; let o = Outer { p: Pair { a: &v[0..2], b: &v[2..4] }, n: 1 }; return o.p.a[0]; }

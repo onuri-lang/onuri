@@ -1,0 +1,13 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/rfc52_consume.onu
+// RFC-0013 5.2 (pass 1 finding 12): `let d = sc.data; consume(sc); output(d[0]);` is accepted as in Rust.
+extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+fn consume(s: Scan) -> u32 { return s.at; }
+#[entry]
+fn main() -> u32 {
+    let b = [7u32, 8];
+    let sc = Scan { data: &b, at: 1 };
+    let d = sc.data;
+    let k = consume(sc);
+    return d[0] + k;
+}

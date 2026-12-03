@@ -1,0 +1,9 @@
+// Adversarial corpus (#100): reviewers' scratch adv3/u04.onu
+extern fn output(v: u32);
+global var B: FixedVec<u8, 8> = FixedVec::new();
+fn clr() -> u32 { critical { B.clear(); let _ = B.push(97u8); } return 3; }
+fn pick(t: &str) -> u32 { return t.byte_len(); }
+#[entry] fn main() {
+    critical { let _ = B.push(97u8); let _ = B.push(98u8); let _ = B.push(99u8); let _ = B.push(100u8); }
+    critical { let t = unsafe { text::from_utf8_unchecked(B.as_slice()) }; let k = clr(); output(pick(t) + k); }
+}

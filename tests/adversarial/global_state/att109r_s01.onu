@@ -1,0 +1,10 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/s01.onu
+// irq touches G via a destructor; main touches G without critical
+extern fn output(v: u32);
+extern fn timer_start(p: u32, irq: u32);
+extern fn wfi();
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { let _ = G.push(t.id); }
+#[handler(interrupt(3))] fn tick() { let t = Tok { id: 7 }; }
+#[entry] fn main() { timer_start(1, 3); var i = 0u32; while i < 50 { let _ = G.push(i); G.clear(); i += 1; } wfi(); output(G.len()); }

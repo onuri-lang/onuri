@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/t7.onu. Accepted: the
+// implicit reborrow of p7_u5 on a `&mut` slice view; `q` is dead before `r` is used again.
+extern fn output(v: u32);
+#[entry] fn main() { var v = [1u32; 4]; let r = &mut v[0..4]; let q = r; q[0] = 4; r[0] = 5; output(v[0]); }

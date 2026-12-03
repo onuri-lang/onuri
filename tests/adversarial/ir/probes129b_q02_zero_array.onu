@@ -1,0 +1,10 @@
+// Adversarial corpus (#129 Wasm subset probes): reviewers' scratch keep129/probes129b/q02_zero_array.onu
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+fn n(a: &[u32; 0]) -> u32 { return 3; }
+#[entry]
+fn main() {
+    let a = [0u32; 0];
+    output(n(&a));
+}

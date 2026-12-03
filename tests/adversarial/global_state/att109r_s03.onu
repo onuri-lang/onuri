@@ -1,0 +1,9 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/s03.onu
+// irq touches N via a function that main reaches only through an export
+extern fn output(v: u32);
+extern fn timer_start(p: u32, irq: u32);
+global var N: u32 = 0;
+fn bump() { N = N + 1; }
+#[handler(interrupt(3))] fn tick() { bump(); }
+#[export("ex")] pub fn ex() -> u32 { bump(); return N; }
+#[entry] fn main() { timer_start(1, 3); output(1); }

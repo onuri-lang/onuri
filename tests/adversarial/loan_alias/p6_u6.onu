@@ -1,0 +1,6 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p6/progs/u6.onu
+resource struct H { a: &mut [Vec<u32>], b: &[Vec<u32>] }
+fn g(x: &mut [Vec<u32>]) -> u32 { for i in 0u32..64 { x[0].push(i); } return 0; }
+fn f(q: &[Vec<u32>], p: &mut [Vec<u32>]) -> u32 { return q[0][g(p)]; }
+#[entry]
+fn main() -> u32 { return 0; }

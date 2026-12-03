@@ -1,0 +1,15 @@
+// Adversarial corpus (#109): reviewers' scratch attrb/h15ml.onu
+// reenter: @main 0
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { unsafe { ext_call(); } }
+#[drop(cnop)] resource struct Scan0 { data: &[u32], at: u32 }
+fn cnop(s: Scan0) { output(s.data.len()); }
+#[entry] fn main() {
+    let _ = G.push(5);
+    let sc = Scan0 { data: G.as_slice(), at: 0 };
+    let t = Tok { id: 1 };
+    output(sc.at);
+}

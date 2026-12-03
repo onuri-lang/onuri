@@ -1,0 +1,17 @@
+// Adversarial corpus (#109): reviewers' scratch attf/a10.onu
+// reenter: @ex
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn helper() { ext_call(); }
+fn close(t: Tok) { helper(); }
+#[drop(cnop)] resource struct Scan0 { data: &[u32], at: u32 }
+fn cnop(s: Scan0) { output(s.data.len()); output(G.len()); }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); }
+#[cap(ui_thread)] #[export("ex")] pub fn ex() { G.clear(); }
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn tk(k: u32) { let x = await tick(); ext_call(); }
+#[drop(ct)] resource struct TT { id: u32 }
+fn ct(t: TT) { tk::start(0, 1); let _ = tk::poll(0, Waker { slot: 0, gen: 1 }); }
+#[entry] fn main() { fill(); for x in G.as_slice() { let t = TT { id: x }; output(x); } }

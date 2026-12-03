@@ -1,0 +1,13 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/u02.onu
+extern fn output(v: u32);
+enum E { A(u64), B(Vec<u32>) }
+global var GE: Option<Vec<u32>> = None;
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { GE = None; }
+#[entry] fn main() {
+    var a: Vec<u32> = Vec::new(); a.push(11); a.push(12);
+    GE = Some(a);
+    match &GE { Some(v) => { let t = Tok { id: 1 }; } None => {} }
+    match &mut GE { Some(v) => { v.push(3); let t = Tok { id: 1 }; } None => {} }
+    output(9);
+}
