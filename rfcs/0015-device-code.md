@@ -36,7 +36,7 @@ Citations are at `540cc3c` (the `main` this RFC starts from) unless noted. "The 
 
 It keeps the run-time G3 check as a second line of defense.
 
-**Shift-left (section 13).** A threat model and 40 attack programs, each with an expected verdict. Each becomes a test when this RFC is implemented.
+**Shift-left (section 13).** A threat model and 56 attack programs, each with an expected verdict. Each becomes a test when this RFC is implemented.
 
 **Novelty budget: none.** Each rule has a precedent:
 - WGSL rejects a barrier outside uniform control flow by a static uniformity analysis (W3C WGSL, "Uniformity Analysis");
