@@ -1,5 +1,5 @@
 [workspace]
-members = ["interp", "fuzz-borrow", "cg-x64", "cg-thumb", "thumb-sim", "a64-sim", "cg-a64", "cg-wasm", "tests/adversarial", "irsmith"]
+members = ["interp", "fuzz-borrow", "cg-x64", "cg-thumb", "thumb-sim", "a64-sim", "cg-a64", "cg-wasm", "tests/adversarial", "irsmith", "cg-spirv"]
 resolver = "2"
 
 [profile.test]
