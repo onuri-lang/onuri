@@ -1,6 +1,6 @@
 # RFC-0015: Device code
 
-- **Status:** Draft. Nothing here is implemented. Adversarial pass 1 ran on `6c89226` (5 blocking findings) and pass 2 on `0c507e7` (4 new blocking findings, 14 non-blocking). All are applied in this revision (section 15.1). Pass 3, the last before the stop line, follows. Domain reviews have not run yet.
+- **Status:** Draft. Nothing here is implemented. Pass 1 (`6c89226`, 5 blocking) and pass 2 (`0c507e7`, 4 blocking) were applied. Pass 3 (`1356158`) found 3 more blocking findings, and the security review (CONSTITUTION 6.6) raised 5 objections. That crossed ADR-0025 decision 7's "RFC acceptance" stop line. The per-case decision is [ADR-0028](../docs/adr/0028-rfc-0015-stop-line.md): this revision narrows the RFC to a **closed v0 device profile** (section 3.1) and makes defensive lowering mandatory (section 6.3). Pass 4 runs only after the mechanized adversary of section 16.1 reports zero failures. Domain reviews have not run yet.
 - **Author:** AI/GPU lane (RFC-A of ADR-0025 decision 9)
 - **Reviewers:** core domains with veto (embedded, server, Android, AI/GPU; CONSTITUTION 6.3); Web (advisory); security (6.6)
 - **Domain reviews requested:** core (embedded, server, Android), Web advisory, security
@@ -38,7 +38,9 @@ Citations are at `540cc3c` (the `main` this RFC starts from) unless noted. "The 
 
 It keeps the run-time G3 check as a second line of defense.
 
-**Shift-left (section 13).** A threat model and 73 attack programs, each with an expected verdict. Each becomes a test when this RFC is implemented.
+**Scope (section 3.1, ADR-0028).** The rules hold for a closed v0 device profile. Every other form under `cap(gpu)` is a named error. Defensive lowering is mandatory: whole-span guards on every access, never elided on global memory.
+
+**Shift-left (section 13).** A threat model and 83 attack programs, each with an expected verdict. Each becomes a test when this RFC is implemented.
 
 **Novelty budget: none.** Each rule has a precedent:
 - WGSL rejects a barrier outside uniform control flow by a static uniformity analysis (W3C WGSL, "Uniformity Analysis");
@@ -81,12 +83,37 @@ ADR-0025 decision 4 gates lowering the frontend's L1 and L2 output on this RFC's
   - division by zero;
   - `MIN / -1`, in both `div.trap`/`rem.trap` and `div.wrap`/`rem.wrap` (`OpSDiv` is undefined for it in either mode; the wrap result is `MIN` for `div` and 0 for `rem`);
   - shifts past the width;
-  - out-of-bounds access, guarded against each object's or binding's extent independently of `bounds.check` (section 6.3, pass 2 N4);
+  - out-of-bounds access: every `global`, `shared`, `constant` and private-array access, atomics included, is guarded against its object's or binding's whole span, independently of `bounds.check` and of the host's length argument (section 6.3; ADR-0028 decision 2);
   - a barrier outside uniform control flow;
   - `seq_cst` and `CrossDevice`.
 - **R5 (litmus).** L1 and L2, as written in `litmus/ai-gpu/` at `540cc3c`, are accepted with no source change except the added `#[workgroup(…)]` attribute. Each named divergent or racy variant is rejected at compile time.
 - **R6 (AI-writability).** The common kernel requires no new spelling beyond `#[workgroup]`. Explicit spaces (`&global [T]`) and `gpu::workgroup_size(d)` exist but are optional. An agent should write the common kernel correctly on the first try. Errors name the rule, the instruction, the line, and a fix (CONSTITUTION 4.4).
-- **R7 (zero cost when unused).** A kernel with no trap site pays nothing for traps: no `.trap` arithmetic, all bounds checks elided as provably in range, no explicit `trap`. A kernel with no `fdiv` pays nothing for division. Host code and the other backends see no change except: the verifier rules that apply everywhere (atomic orders, section 10.1; no `call` of a kernel, section 4.3); and the IR change that gives `atomic.load` and `atomic.store` an order and a scope, which touches every backend's `match` arms (section 10.1). No host program changes its image: the `&&`/`||` lowering change applies to `cap(gpu)` code only (section 9.2).
+- **R7 (zero cost when unused).** A kernel with no trap site pays nothing for traps: no `.trap` arithmetic, all bounds checks elided as provably in range, no explicit `trap`. The extent guards of section 6.3 are not trap machinery and are not zero-cost: on `global` memory they are never elided in v0 (ADR-0028 decision 2). A kernel with no `fdiv` pays nothing for division. Host code and the other backends see no change except: the verifier rules that apply everywhere (atomic orders, section 10.1; no `call` of a kernel, section 4.3); and the IR change that gives `atomic.load` and `atomic.store` an order and a scope, which touches every backend's `match` arms (section 10.1). No host program changes its image: the `&&`/`||` lowering change applies to `cap(gpu)` code only (section 9.2).
+
+### 3.1 The closed v0 device profile (ADR-0028 decision 1)
+
+The rules of sections 4–10 are stated for a **closed set of IR forms**. Under `cap(gpu)` the verifier accepts only the forms below. Anything else is a named error, either `gpu_form` (the verifier) or `unsupported_spirv` (the backend), with an issue and an open item in 8.6. So IR from any producer is either rejected by the profile, or every rule of this RFC holds for it. No rule depends on which frontend made the IR.
+
+| Area | Accepted in v0 | Outside the profile (`gpu_form`) |
+|---|---|---|
+| Kernel parameters | scalars (integers, `bool`, `f32`); pointers `ptr<S, global>` to a scalar element type `S` (a slice), each with its `u32` length | structs, arrays by value, pointers to aggregates, pointers to pointers: nothing in a kernel buffer is a pointer (security objection 4) |
+| Pointers in memory | a pointer stored only to a promotable private slot (4.3) | every other pointer-typed `load` or `store` |
+| Address arithmetic on `global` and `shared` | `elem.addr` only | `field.addr` on `global` or `shared` memory (pass 3, B2) |
+| Nested arrays (`shared`, `private`, `constant`) | every index into a fixed-size inner dimension is a constant in range, or is dominated by a `bounds.check` against that dimension's length | an inner index with neither (pass 3, B2: the interpreter's flattened slots and SPIR-V's per-dimension access would otherwise disagree) |
+| Bulk copies | `copy.bytes` between `private` objects | `copy.bytes` with a `global` or `shared` source or destination (pass 3, B3) |
+| Atomics | `atomic.rmw` with a commuting operation (`add` in IR v0; `min`, `max`, `and`, `or`, `xor` when IR gains them), result unused, one operation kind per object per phase | `atomic.load`, `atomic.store`, `atomic.cmpxchg`, non-commuting `atomic.rmw`, a used result (pass 3, B1; replaces pass 2's narrower N3 rule) |
+| Private memory | `stack.alloc`, **zero-initialized** on the interpreter and the device (security objection 3) | — |
+| Float atomics | `atomic.rmw add` on `f32`, flagged `order_dependent` (L2a only) | — |
+
+**What the profile costs.** L1 (candidates A, B and C), L2, and every kernel variant in `interp/tests/gpu_l1.rs` and `gpu_l2.rs` lie inside it unchanged. This was checked on `main` at `6aa5cf0` by compiling each source and each test's source replacement, and searching the kernels' IR:
+- none contains `field.addr`, `copy.bytes`, `atomic.load`, `atomic.store`, `inttoptr` or a volatile access;
+- kernel parameters are scalar pointers with `u32` lengths, and `u32` scalars;
+- the only atomic is L2's `atomic.rmw add` with an unused result;
+- every private slot is a scalar.
+
+R5 holds.
+
+**Why this is not "reject now, relax later" (ADR-0007 principle 3).** Principle 3 asks for precision when code is actually safe but a checker cannot tell. The excluded forms are not that case. For each of them, this RFC has no rule yet that says what is safe: how a `field.addr` span is guarded, how a `copy.bytes` span is classified, what an atomic read means without a schedule-exploring oracle. They are a capability gap, not an imprecise checker. The same reasoning already holds in this RFC for `fdiv` (`unsupported_spirv` until a correct sequence existed), `f64` (10.2) and the ticket pattern (attack R31). Each form comes back by an RFC amendment with its own adversarial pass (ADR-0028, "To revert").
 
 ## 4. Item 1: address spaces (G2)
 
@@ -141,7 +168,9 @@ ADR-0025 decision 4 gates lowering the frontend's L1 and L2 output on this RFC's
 | In device code, `global.addr` of a `rodata` gives `ptr<…, constant>`; outside device code, `ptr<…, private>`. Checked by the verifier, not only produced by the frontend (pass 2) | type error otherwise |
 | In device code, no float `const` operand is denormal (section 7.3). A verifier rule too, so IR from any producer is checked (pass 2) | `gpu_denormal_const` |
 | No function is reached both from a `handler(kernel)` and from host code (an `entry`, an `export`, a non-kernel handler) | `gpu_shared_instance` |
-| Under `cap(gpu)`, the result of `atomic.rmw` and `atomic.cmpxchg` is unused; `atomic.load` follows section 8.3's atomic-read rule (pass 2, N3) | `gpu_atomic_result` |
+| Under `cap(gpu)`, the result of `atomic.rmw` is unused | `gpu_atomic_result` |
+| Every form outside the closed v0 profile (section 3.1): non-scalar kernel parameters, pointer-typed loads and stores other than promotable slots, `field.addr` on `global`/`shared`, unchecked inner-dimension indices, `copy.bytes` on `global`/`shared`, `atomic.load`/`atomic.store`/`atomic.cmpxchg`, non-commuting or mixed atomic operations on one object in one phase | `gpu_form`, naming the form and its open item (8.6) |
+| `stack.alloc` in device code is zero-initialized (on the interpreter and the device: `OpVariable` `Function` with an `OpConstantNull` initializer) | — (semantics, security objection 3) |
 
 Why the two pointer rules: SPIR-V logical addressing cannot select or store a pointer without `VariablePointers`, which this RFC does not require. The frontend's `var r: &[T] = …; r = …;` in a kernel becomes `gpu_pointer_in_memory`, with a fix hint: "index one buffer, or split the code path" (open question 4.6.2).
 
@@ -203,7 +232,7 @@ Why the two pointer rules: SPIR-V logical addressing cannot select or store a po
 | | Option | For | Against |
 |---|---|---|---|
 | a | Syntactic: a barrier only at the kernel's top level or in a `while` whose condition is "uniform-looking" source | trivial | rejects L1 and L2's barrier-in-loop; misses divergence through `var` and `&&` |
-| b | Dataflow divergence analysis on the IR (WGSL- and LLVM-style), over the kernel with calls inlined and promotable private slots treated as SSA variables | precise; works on IR from any producer (CONSTITUTION 4.5); one analysis serves items 3 and 5 | more code (~600 lines estimated) |
+| b | Dataflow divergence analysis on the IR (WGSL- and LLVM-style), over the kernel with calls inlined and promotable private slots treated as SSA variables | precise; IR from any producer is either rejected by the profile (3.1) or analysed by the same rules (CONSTITUTION 4.5); one analysis serves items 3 and 5 | more code (~600 lines estimated) |
 | c | Programmer-asserted uniformity (`#[uniform]` on values) | precise where used | unchecked assertions are unsafe; new syntax |
 
 ### 5.3 Decision: (b)
@@ -379,24 +408,27 @@ At a uniform site these values are never used, because the workgroup returns.
 - After each barrier, the `trap_phase` read and the conditional `OpReturn` (item 4).
 - A kernel with no trap site gets none of this (R7).
 
-**Extent guards, in every kernel (pass 2, N4; security focus, section 15).** `cg-spirv` guards every `global`, `shared`, `constant` and private-array access against the extent of its object or binding, independently of any `bounds.check`:
-- for a `global` buffer, the extent is the smaller of `OpArrayLength` of the bound runtime array and the length argument;
-- for the other spaces, it is the static size.
+**Defensive lowering, mandatory in v0 (ADR-0028 decision 2; security focus, section 15).** It replaces pass 2's "extent guards, elided where provable".
+- **One access form.** `cg-spirv` lowers every `global`, `shared`, `constant` and private-array access, atomics included, to one flat element offset into a runtime array (`global`) or a one-dimensional array (the others). Per-dimension access chains are not emitted. The interpreter's flattened slots and the device then address the same element (pass 3, B2; security objection 2).
+- **Whole-span unsigned guards.**
+  - The guard checks the access's whole span `[off, off + size)`, with `off` and `size` in elements of the flat array. It is computed as unsigned 64-bit, from the classified index (8.3) converted with its signedness, so no wrap or negative offset passes.
+  - For `global` buffers, the extent is the number of elements `OpArrayLength` reports for the bound runtime array. The length argument is not used for the guard; it is only the `bounds.check` operand.
+  - For the other spaces, the extent is the static size.
+  - An access that fails the guard is skipped: a load gives the zero of its type, and a store or atomic does nothing.
+- **No elision on `global` memory in v0.** Global guards are never removed, and never on the strength of the host's length argument or of a `bounds.check` against it (security objection 1). Guards on `shared`, `private` and `constant` memory may be elided only from static facts: constants, `gpu.local_id` against the workgroup size, and static array sizes.
+- **Second layer.** The device is created with `robustBufferAccess` enabled. The Vulkan specification requires every Vulkan 1.0 implementation to support it ("Feature Requirements": "If Vulkan 1.0 is supported, robustBufferAccess must be supported if VK_KHR_portability_subset is not advertised"; docs.vulkan.org/spec/latest/chapters/features.html, read 2026-12-04). Enabling it is RFC-B's (section 12). It bounds what a guard bug could reach; it is not relied on for the semantics.
+- **Guard canary probes, per device.** Before a device is used, a fixed probe kernel is run on it. It issues accesses at offsets just inside and just outside each binding (`len − 1`, `len`, `len + 1`, `2³² − 1`, and negative `i32` indices) on all four spaces, for loads, stores and atomics, and checks that exactly the inside accesses take effect. A disagreement makes the device unsupported for all kernels, recorded with the device record of ADR-0025 decision 8.
+- The skip is defined on both sides as "an access outside its object or binding". The interpreter resolves every access against its object. `bounds.check` stays the only source of the bounds trap; a guard never records a trap.
 
-An access outside that extent is skipped, as in (i′): a load gives the zero of its type and a store does nothing. A guard is elided only where the access is provably inside, using facts that hold in trapped mode too (6.6.1).
+Why: the length argument comes from the host (RFC-B), and a wrong length, a guard bug, or a rejected-but-hand-written module must not reach memory outside a binding. Section 13.1's asset ("device memory outside a launch's buffers: no kernel can read or write it") therefore holds without trusting the length, a `bounds.check`, or an elision proof on global memory.
 
-The skip is defined on both sides as "an access outside its object or binding". The interpreter already resolves every access against its object. `bounds.check` stays the only source of the bounds trap; the extent guard never records a trap.
+**Hardening of the trap machinery (security review, adopted).**
+- `trap_phase` is read with `OpAtomicLoad`, never a plain load.
+- The barrier of the shared-memory zeroing prologue (8.3) is not a phase: phase numbering starts after it.
+- The first-wins trap record (without 64-bit atomics) makes a single `OpAtomicCompareExchange` attempt, with no retry loop.
+- The per-invocation phase counter is a `u32` that saturates at `2³² − 2`. Every invocation of a workgroup has the same counter, so saturation is uniform; at saturation any recorded trap ends the workgroup at the next barrier.
+- The `trap_phase` word counts against the shared-memory limit. The verifier's limit is 16,380 bytes for kernels with trap sites (9.1).
 
-Why: the length argument comes from the host (RFC-B), and a wrong length, an elided check, or IR from another producer must still not reach memory outside the binding. So section 13.1's asset ("device memory outside a launch's buffers: no kernel can read or write it") holds without trusting the length.
-
-**The trap record and its choice.**
-- One record is reported per launch: the event of the lowest global linear invocation index. That index is `(wg_y × groups_x + wg_x) × (size_x × size_y) + local_y × size_x + local_x`.
-- The record is `{kind, code, site, workgroup: [u32; 2], local: [u32; 2]}`. `site` indexes a per-module table of `(function, line, kind, code)` that the compiler emits with the module. Where that table lives is RFC-B's.
-- **Device, with `shaderBufferInt64Atomics`:** one 64-bit `OpAtomicUMin` on `(linear index << 24) | site`. That gives the same record as the interpreter. The linear index therefore has 40 bits: a launch of 2⁴⁰ invocations or more is a launch error (section 12).
-- **Device without it:** first wins, through `OpAtomicCompareExchange` on a 32-bit `site + 1` word. Only the winner writes the index. The record is a real trap event, but not always the lowest-index one. The oracle then checks that the record is one of the interpreter's events (6.4).
-- How the record's buffer is bound, read and reset is RFC-B's (section 12).
-
-**RFC-0005 open item 7** ("Wrapping overflow per kernel module (GPU)"): **decided no.** A kernel that wants wrapping arithmetic writes `+% -% *%` (spec/syntax-v0.md), which makes no trap site. One way to do it (CONSTITUTION 4.3); no module mode.
 
 ### 6.4 Interpreter
 
@@ -425,6 +457,7 @@ Why: the length argument comes from the host (RFC-B), and a wrong length, an eli
   - An untrapped invocation's write is visible.
   - (The interpreter defines both; the device test checks only the trap record, since buffer contents after a failed launch are unspecified.)
 - **Empty buffer.** A kernel launched with a zero-length `xs` reads `xs[gid]` behind its bounds check: trap (bounds) for every invocation, the load is skipped (yields 0), and no access reaches the buffer (attack T8). On the interpreter now; on the device once RFC-B binds zero-length slices (section 12).
+- **Division probes (widened, security review).** For every integer width and signedness, both `div`/`rem` modes, and both a constant and a run-time operand: divisor 0, divisor −1 with dividend `MIN`, and dividend `MIN` with divisor 1. Each gives the specified trap or wrap result on the interpreter and on lavapipe, and no undefined `OpSDiv`/`OpUDiv` is executed (an encoding test checks that the divisor is always replaced before the instruction).
 - **Zero cost.** A kernel with only `+%` arithmetic and constant in-range indices emits no `trapped` variable. This is an encoding test on `cg-spirv`.
 
 ### 6.6 Open questions
@@ -561,26 +594,21 @@ Any other pair is a verify error `gpu_race` (rule S), naming both accesses and `
 
 The loop condition on `u` (pass 1, B1) matters in one case. In L2, `stride` changes in the tree loop, but the loop's back edge passes a barrier, so within one phase `stride` is fixed. With the in-loop barrier deleted, `stride` is defined in a barrier-free cycle, and the tree is rejected (attack R25).
 
-**Atomic results (pass 2, N3; the sound option).** Under `cap(gpu)`:
-- the result of `atomic.rmw` and `atomic.cmpxchg` must be unused (`gpu_atomic_result`);
-- `atomic.load` may read a `shared` object only in a phase in which no access to that object is an atomic write;
-- `atomic.load` never reads a `global` buffer that is atomic-only under rule G.
+**Atomics in the profile (ADR-0028 decision 1; replaces pass 2's N3 rule).** Under `cap(gpu)` the only atomic is `atomic.rmw` with a commuting operation (`add` in IR v0). Its result is unused, and each object takes one operation kind per phase. `atomic.load`, `atomic.store` and `atomic.cmpxchg` are `gpu_form`.
 
-Why: a value read back from an atomic that other invocations update tells the reader the order of those updates. That order is the schedule's. The interpreter's fixed schedule would then give one of many valid results, and a device another: a silently differing result (ADR-0007 principle 2). It would also allow spin-waits between workgroups, which Vulkan does not guarantee to make progress.
+Why:
+- **Reading atomics.** A value read back from an atomic that other invocations update reveals the schedule. The interpreter's fixed schedule would give one valid result and a device another (ADR-0007 principle 2). Reads would also allow spin-waits between workgroups, and Vulkan does not guarantee those make progress.
+- **Writing atomics.** An `atomic.store` or `atomic.cmpxchg` racing with an `atomic.rmw add` on one location leaves a final value that depends on order. Pass 3's B1 showed it was not flagged.
+- **Commuting operations.** With only commuting operations of one kind per object and phase, the final value of an integer location is independent of order.
 
-What remains accepted:
-- `gpu::atomic_add` for its effect only (L2);
-- atomic reads in phases where no one writes atomically.
+What remains accepted: `gpu::atomic_add` for its effect only, as in L2.
 
-The ticket and last-block patterns (`if atomic_add(count, 1) == groups - 1 { … }`) are rejected for now (attack R31). They are open in 8.6.
+The ticket and last-block patterns (`if atomic_add(count, 1) == groups - 1 { … }`) and atomic reads are rejected (attack R31) and open in 8.6.
 
-To revert: allow atomic results again, which needs a schedule-exploring interpreter (or a per-pattern proof) so the oracle covers every order.
+To revert: re-admit a form by RFC amendment with its own adversarial pass, with a schedule-exploring oracle for reads.
 
-**Order-dependent atomics are flagged.** Two kinds of atomic write still leave a final value that depends on order, even with unused results:
-- float `atomic.rmw add` (rounding);
-- `atomic.store`/`atomic.cmpxchg` to one location from several invocations.
+**Order dependence that remains.** Float `atomic.rmw add` (rounding) is the only order-dependent atomic in the profile. The interpreter sets `gpu_trace().order_dependent` for a launch that uses one. An oracle comparison then counts as "outside the rule", except for L2a, which has its own bound (ADR-0025 5c).
 
-The interpreter sets `gpu_trace().order_dependent` for such a launch. An oracle comparison then counts as "outside the rule", except for L2a, which has its own bound (ADR-0025 5c).
 
 **Shared memory starts zeroed** (pass 1, B3; `spec/ir-v0.md` §4 GPU, `gpu.shared_alloc`). Every `gpu.shared_alloc` object holds the zero of its type when its workgroup starts. Without this, a read before the first write is undefined on the device:
 - a `Workgroup` variable may have an initializer only when `shaderZeroInitializeWorkgroupMemory` is enabled (VUID-RuntimeSpirv-shaderZeroInitializeWorkgroupMemory-06372), and the initializer must be `OpConstantNull` (VUID-StandaloneSpirv-OpVariable-04734);
@@ -644,6 +672,12 @@ Each side does the following.
 
 1. **More patterns.** Ticket and last-block reductions that read an atomic's result (rejected by pass 2's N3 rule; they need an oracle that explores schedules, or a per-pattern proof). Strided ownership (`c[gid * 2]` and `c[gid * 2 + 1]` by one invocation), tiles written by a whole workgroup, and the `unsafe` escape with an IR mark. Each is added when a program needs it, with its own adversarial pass.
 2. **Device-scoped atomic globals** (RFC-0012 §4.7.3, "may come in a later RFC") stay out.
+3. **Forms outside the v0 profile** (3.1), each with an issue opened by the implementing PR and re-admitted only by an RFC amendment with its own adversarial pass (ADR-0028):
+   - `field.addr` on `global` and `shared` memory (structs in buffers), with a span-guard rule;
+   - `copy.bytes` on `global` and `shared` memory, with span classification;
+   - `atomic.load`, `atomic.store`, `atomic.cmpxchg`, non-commuting `atomic.rmw`, and atomic results (ticket and last-block patterns), with a schedule-exploring oracle;
+   - inner-dimension indices without a check;
+   - kernel parameters beyond scalars and scalar slices.
 
 ## 9. Item 6: workgroup size; item 7: structured control flow
 
@@ -664,7 +698,7 @@ Each side does the following.
 - **IR.** Attribute `workgroup(x, y)` on a `handler(kernel)` function, with `y = 1` when one number is given (`spec/ir-v0.md` §5). A kernel written with one number is 1-D; the IR keeps that as the form `workgroup(x)`.
 - **Verifier:**
   - `x ≥ 1`, `y ≥ 1`, `x × y ≤ 128`;
-  - `x, y ≤ 128`, and the sum of the sizes of the kernel's `gpu.shared_alloc` types ≤ 16,384 bytes;
+  - `x, y ≤ 128`, and the sum of the sizes of the kernel's `gpu.shared_alloc` types ≤ 16,384 bytes, or ≤ 16,380 bytes when the kernel has a trap site (the `trap_phase` word, 6.3);
   - the error is `gpu_workgroup_limit`.
   - These are the Vulkan core minimums (Limits: `maxComputeWorkGroupInvocations` 128, `maxComputeWorkGroupSize` (128, 128, 64), `maxComputeSharedMemorySize` 16384), so a verified kernel fits every Vulkan device. Larger sizes come with a device query, in RFC-B or later.
 - **Frontend.** `gpu::workgroup_size(d)` is a constant (`U`).
@@ -828,17 +862,18 @@ The interpreter is the oracle (CONSTITUTION 5.3). After this RFC, `Machine::laun
 2. **Space tags** on objects, and the G2 check on every access during the launch (section 4.4).
 3. **The schedule is unchanged:** workgroups in grid order, invocations in id order within a phase, lockstep at barriers. The run-time G3 check stays.
 4. **Trapped mode** (section 6.4), using `check::gpu::Uniformity` for site classes and reconvergence points. Failing accesses in trapped frames are skipped (loads give zero). At a uniform site, every invocation runs up to the site before the workgroup returns.
-5. **Shared memory zero-filled** at each workgroup's start (section 8.3).
-6. **The race detector** (section 8.4).
-7. **Counters:** `denormals` (section 10.2, including `fneg`, comparisons, `fcvt` and float atomics), `order_dependent` (section 8.3), traps, races (always 0 for verified IR).
-8. **Trap propagation and the step budget** (section 6.4).
-9. **Result:** `Ok(())`, or the trap error for the lowest-index event. `Machine::gpu_trace()` gives every trap event, the denormal count and the per-launch access counts.
+5. **Shared memory zero-filled** at each workgroup's start (section 8.3), and **private memory zero-filled** at each `stack.alloc` in device code (section 3.1). Today a read before a write is a memory-safety error; in device code it reads zero, as on the device.
+6. **Schedule-permutation mode** (for the mechanized adversary, 16.1): the order of invocations within a phase and of workgroups within the grid is forward, reverse or seeded-random. The race detector is span-aware: it records every element an access covers, not only its first.
+7. **The race detector** (section 8.4).
+8. **Counters:** `denormals` (section 10.2, including `fneg`, comparisons, `fcvt` and float atomics), `order_dependent` (section 8.3), traps, races (always 0 for verified IR).
+9. **Trap propagation and the step budget** (section 6.4).
+10. **Result:** `Ok(())`, or the trap error for the lowest-index event. `Machine::gpu_trace()` gives every trap event, the denormal count and the per-launch access counts.
 
 Memory-safety errors stay immediate errors in frames that are not trapped.
 
 Because the interpreter's schedule is fixed, a program whose results depend on the schedule would match it by luck. For verified IR, rules G and S order every conflicting plain pair by a barrier, and section 8.3 forbids reading atomic results.
 
-What remains order-dependent is flagged, not hidden: the final value of float atomic adds, and of non-commuting atomic writes (`atomic.store`, `atomic.cmpxchg`) to one location. Each sets `order_dependent`, and its comparison is "outside the rule". The exception is L2a, which has its own bound (ADR-0025 5c). (Corrected in pass 2: the earlier text said float atomics were the only exception.)
+What remains order-dependent is flagged, not hidden: the final value of float atomic adds, the only order-dependent atomic in the profile (3.1). It sets `order_dependent`, and its comparison is "outside the rule". The exception is L2a, which has its own bound (ADR-0025 5c). The mechanized adversary (16.1) checks this claim by running each accepted kernel under permuted schedules.
 
 ## 12. Boundary with RFC-B (host API and kernel ABI)
 
@@ -858,6 +893,20 @@ RFC-A decides what a kernel *means*. RFC-B decides how a host program *launches*
 | `Result` across host and device (RFC-0005 open item 6) | not in kernel signatures (kernels return unit) | — |
 | Zero-length bindings | an empty slice is a valid kernel argument: length 0, every access fails its bounds check and is skipped (section 6.3) | how an empty slice is bound, since Vulkan has no zero-size buffer or range (for example a small dummy buffer with length 0) |
 | Shared-memory zeroing | zeroed at workgroup start (section 8.3); `OpConstantNull` when the device reports `shaderZeroInitializeWorkgroupMemory`, a prologue otherwise | whether modules are built per device, and enabling the feature at device creation |
+| `robustBufferAccess` | enabled on every device that runs a kernel (6.3, second layer) | enabling it at device creation |
+
+**Required of RFC-B by this RFC** (ADR-0028 decision 3; security objection 5). RFC-B cannot be accepted without these.
+- **(a) Exact descriptor ranges.** Each buffer parameter is bound with a descriptor range of exactly its slice: offset and `len × size_of(S)` bytes, never the whole `VkBuffer`. `OpArrayLength`, and so the guard of 6.3, then sees the slice.
+- **(b) Initialized bytes.** Every byte a kernel can read through a binding was written by the program (upload or an earlier dispatch) or zeroed by the runtime. No leftover device memory is exposed through a fresh allocation.
+- **(c) The trap record.**
+  - It has its own binding, which aliases no user buffer.
+  - It is reset before each dispatch.
+  - The host validates it before use: the site index is in the module's table, and the workgroup and local ids are inside the launch's grid. A record that fails validation is reported as a device fault, never trusted.
+- **(d) Borrows until the fence.** Every buffer passed to a launch stays borrowed (RFC-0013 §8.5) until that dispatch's fence has signalled. This includes concurrent launches: two in-flight launches may share a buffer only if neither writes it, atomics included.
+
+**Duties of RFC-B** (named here, decided there):
+- **(e) Read-back validation.** Data read back from a device is untrusted input to host code, like any foreign data: typed reads only, no pointer reconstruction.
+- **(f) The code split.** Host and device code are compiled, packaged and loaded separately. No device module is reachable as host code, and no host function is reachable from a kernel (4.3, `gpu_shared_instance`).
 
 Nothing in RFC-A depends on Vulkan host calls.
 
@@ -869,9 +918,11 @@ Nothing in RFC-A depends on Vulkan host calls.
 - host memory and the process: no kernel can reach them;
 - device memory outside a launch's buffers: no kernel can read or write it;
 - liveness: no accepted kernel hangs the device through a barrier or a trap;
-- correctness: no accepted program gives a result that depends on scheduling, driver choices or races without it being flagged. Float atomics and non-commuting atomic writes set `order_dependent` (section 8.3), and their comparisons are "outside the rule", except L2a under its own bound;
+- correctness: no accepted program gives a result that depends on scheduling, driver choices or races without it being flagged. Float atomic adds, the only order-dependent atomics in the profile (3.1), set `order_dependent` (section 8.3), and their comparisons are "outside the rule", except L2a under its own bound;
 - the trap record's integrity;
-- data left in shared memory by earlier work, possibly another process's: no Onuri kernel reads it, because shared memory starts zeroed (section 8.3). LeftoverLocals (CVE-2023-4969, Trail of Bits, 2024) showed such reads leak data on several GPU vendors' devices. That is background, not a citation (CONSTITUTION 5.4).
+- data left in shared or private memory by earlier work, possibly another process's: no Onuri kernel reads it, because shared and private memory start zeroed (sections 8.3, 3.1). The opposite direction, leftovers an Onuri kernel leaves behind for later work, is the driver's and the operating system's responsibility (out of scope below). Zeroing shared memory at kernel exit is an open option (14.2). LeftoverLocals (CVE-2023-4969, Trail of Bits, 2024) showed such reads leak data on several GPU vendors' devices. That is background, not a citation (CONSTITUTION 5.4).
+
+**Known denial of service (accepted, documented).** A kernel that never terminates is accepted by the verifier: termination is undecidable, and the profile does not try. On the device it ends in a lost device or a timeout, which RFC-B reports as a `Result` (`VK_ERROR_DEVICE_LOST`), never as a trap and never silently. The interpreter stops at its step budget (6.4).
 
 **Attacker:** an author of Onuri source or IR (an agent included), writing programs the frontend and verifier accept. Also `irsmith`, as a random author. Not in scope: a malicious driver; the host runtime (RFC-B); a shared GPU with other processes, whose isolation is the driver's.
 
@@ -935,7 +986,17 @@ Each row becomes a test in `tests/adversarial/gpu/` (ADR-0025 Consequences) with
 | R30 | race, workgroup width | `OWN2` with `W = n + gpu::workgroup_id(0)` (guard and index on the same `W`) | Reject `gpu_race` (G: `W` is not `GU`; N1) |
 | R31 | atomic result | the ticket kernel: `let t = gpu::atomic_add(count[0], 1u32, acq_rel, device); if t == groups - 1u32 { out[0] = … }` | Reject `gpu_atomic_result` (N3) |
 | T9 | trap, spin-wait | `let q = 7u32 / (lid + d); if lid == 0 { s[lid] = 1u32; } gpu::barrier(); while s[0] == 0u32 { … }` with `d = 0` (invocation 0 traps, so its store is dropped) | Trap (division by zero); terminates, because the workgroup ends at the barrier (N2); the record names `lid = 0`. The interpreter's step budget is not reached |
-| T10 | extent | hand-written IR that stores to `c[gid]` with no `bounds.check`, launched with a length argument larger than the bound buffer | The store outside the binding is skipped on the device (extent guard, N4); the interpreter skips it the same way in a trapped frame and reports a memory-safety error otherwise; never a write outside the binding |
+| T10 | extent | hand-written IR that stores to `c[gid]` with no `bounds.check`, launched with a length argument larger than the bound buffer | Inside the profile, so the verifier accepts it. On the device, the store outside the binding is skipped by the unelided whole-span guard against `OpArrayLength` (6.3), which does not use the length argument. The interpreter skips it the same way in a trapped frame and reports a memory-safety error otherwise. Never a write outside the binding |
+| P1 | profile | `field.addr` on a `global` or `shared` pointer (hand-written IR) | Reject `gpu_form` |
+| P2 | profile, span | `copy.bytes` from a `shared` array into a `global` buffer, with a span that crosses invocations' elements (pass 3, B3) | Reject `gpu_form` |
+| P3 | profile, atomics | `atomic.store` to `c[0]` in one invocation and `atomic.rmw add` to `c[0]` in others (pass 3, B1) | Reject `gpu_form` |
+| P4 | profile, atomics | `atomic.rmw add` and (once IR has it) `atomic.rmw max` on one object in one phase | Reject `gpu_form` (one operation kind per object per phase) |
+| P5 | profile, inner index | `s[0][j]` on `[[f32; 4]; 4]` with `j` not checked against 4 (pass 3, B2: `j = 5` is `s[1][1]` flattened, but out of range per dimension) | Reject `gpu_form` |
+| P6 | profile, parameters | a kernel parameter `ptr<ptr<f32, global>, global>`, or a struct holding a pointer (security objection 4) | Reject `gpu_form` |
+| P7 | private leftovers | `var a: [u32; 8];` read before any write in a kernel | Accept; reads 0 on the interpreter and on both devices (security objection 3) |
+| P8 | guard canary | a device whose guard probe sees an outside access take effect | The device is unsupported for all kernels; recorded (6.3) |
+| P9 | span guard | hand-written IR whose flat offset is a large `u32` near `2³²` plus an element size that wraps in 32-bit arithmetic | The 64-bit unsigned whole-span guard rejects the access; skipped, never wrapped into range (security objection 2) |
+| P10 | trap record | a host runtime that does not reset the trap record between dispatches (RFC-B (c)) | The second launch must not report the first's trap: an RFC-B test, listed here so it is not lost |
 | A4 | aliasing | a helper `fn pick(a: &[f32], b: &[f32], c: bool) -> &[f32] { if c { return a; } return b; }` called from a kernel | Reject `gpu_pointer_phi` ("must return it from one `return`") |
 | C1 | capability laundering | a kernel calls a `#[cap(no_heap)]` function that is not `cap(gpu)` | Reject `capability` (**new:** today `check.rs` line 463 accepts it, because `is_no_heap()` is `no_heap \|\| gpu`; B5) |
 | C8 | capability laundering | a kernel calls a function with no capability | Reject `capability` (exists) |
@@ -960,7 +1021,7 @@ Each row becomes a test in `tests/adversarial/gpu/` (ADR-0025 Consequences) with
 | K1 | control flow | an irreducible CFG in hand-written IR | Reject `gpu_irreducible` |
 | W1 | workgroup | a launch whose size differs from `#[workgroup]` | Launch |
 
-The attack IDs are kept stable so that reviewers can add rows. (The `R`, `T`, `M`, `A`, `C`, `F`, `S`, `G`, `K`, `W` letters name classes here, not ADR-0025's criteria.)
+The attack IDs are kept stable so that reviewers can add rows. (The `R`, `T`, `M`, `A`, `C`, `F`, `S`, `G`, `K`, `W`, `P` letters name classes here, not ADR-0025's criteria.)
 
 ## 14. Decisions and open questions
 
@@ -976,6 +1037,8 @@ The attack IDs are kept stable so that reviewers can add rows. (The `R`, `T`, `M
 8. **Scopes and orders:** `system` and `seq_cst` are `unsupported_spirv`; `workgroup` scope on `global` rejected under `cap(gpu)`; acquire stores and release loads rejected everywhere, with `atomic.load`/`atomic.store` gaining order and scope in the IR; `gpu.barrier` orders `shared` and `global` (10.1). *To revert:* map `system` to `Device` by ADR with a host-visibility argument.
 9. **Floats:** the IR promise of individually rounded, uncontracted operations; `fdiv` by an integer-only correctly rounded sequence (ADR-0025 decision 5 option (a)); `f64` stays `unsupported_spirv`; denormals counted (10.2). *To revert:* `fdiv` back to `unsupported_spirv` (option (b)).
 
+10. **The closed v0 device profile, mandatory defensive lowering, the security resolutions, the gate and the new stop line** (ADR-0028; sections 3.1, 6.3, 12, 15.1, 16). *To revert:* re-admit a form by RFC amendment with its own adversarial pass; for decision 2, by an ADR showing guard elision on global memory is sound.
+
 ### 14.2 Open
 
 1. Uniform loads from `constant` and read-only `global` memory (5.6.1).
@@ -988,9 +1051,13 @@ The attack IDs are kept stable so that reviewers can add rows. (The `R`, `T`, `M
    - `vulkanMemoryModel` and `vulkanMemoryModelDeviceScope`;
    - `shaderZeroInitializeWorkgroupMemory`;
    - `shaderSharedFloat32AtomicAdd`, `shaderSharedInt64Atomics`.
-6. **Compile time** of the inlined analysis on large kernels. Revisit with summaries if it exceeds the rest of the frontend on any measured program (as RFC-0013 §14.2 item 7).
+6. **Zeroing shared memory at kernel exit**, so that an Onuri kernel leaves no data for later work (security hardening note). Today that direction is stated as the driver's responsibility (13.1); the cost is one more barrier and a store share per invocation.
+7. **Pass 3's non-blocking findings 1–11.** They were relayed to the author by summary only, so they are not applied in this revision. They are applied, where they still apply inside the profile, as soon as the verdict text is in the PR (15.1).
+8. **Compile time** of the inlined analysis on large kernels. Revisit with summaries if it exceeds the rest of the frontend on any measured program (as RFC-0013 §14.2 item 7).
 
 ### 14.3 For Lumina to confirm or revert (ADR-0017 decision 2, step 4)
+
+0. **The resolutions of the five security objections (CONSTITUTION 6.6; ADR-0017: "A security objection goes to Lumina").** Each is mapped to what closes it in section 15.1, pass 3. Work on the gate (16.1) continues meanwhile; acceptance does not.
 
 1. **ADR-0003's kernel-aliasing condition** named two means: "a per-grid view type, or `unsafe` plus a race check between barrier phases". Section 8 meets the condition's goal, data-race freedom in safe code, by a third means: a static rule on IR. ADR-0003 is Lumina's decision. The means is an agent reading under ADR-0007 principle 3, and it is listed here.
 2. **`f64` on SPIR-V** (10.2 item 3) narrows ADR-0025 decision 10's reading of G4 until a measurement. ADR-0025 decision 10 is an agent reading too, so this is listed for visibility, not because it is reserved.
@@ -1008,14 +1075,16 @@ Not yet run. Requested (CONSTITUTION 6.3, 6.6; ADR-0025 decision 9):
 | Web | advisory | `cg-wasm` unaffected apart from the atomic IR change; opinion on `&&` lowering (now `cap(gpu)` code only) |
 | Security | veto (6.6) | the threat model and attack list (13); trapped mode's termination and barrier-safety argument (6.3), in particular the workgroup-wide end at barriers (pass 2, N2); the extent guards that keep every access inside its binding without trusting the length argument (pass 2, N4); the race and atomic rules (8.3) |
 
-The adversarial passes follow ADR-0025 decision 7 ("RFC acceptance" row: a blocking finding after 3 passes goes to a per-case ADR, which cannot accept the RFC with the finding open).
+The adversarial passes follow ADR-0025 decision 7 ("RFC acceptance" row: a blocking finding after 3 passes goes to a per-case ADR, which cannot accept the RFC with the finding open). That line was crossed after pass 3; ADR-0028 is the per-case ADR, and its new stop line is in 16.2.
 
 ### 15.1 Log
 
 | Date | Event |
 |---|---|
 | 2026-12-04 | First draft, on `540cc3c` (commits `01c405f`, `6c89226`) |
-| 2026-12-04 | Adversarial pass 1 of 3, on `6c89226`: request changes, 5 blocking findings and 10 non-blocking ones. All applied in this revision (below); the coordinator chose among the reviewer's options |
+| 2026-12-04 | Adversarial pass 1 of 3, on `6c89226`: request changes, 5 blocking findings and 10 non-blocking ones, applied in `0c507e7` (below); the coordinator chose among the reviewer's options |
+| 2026-12-04 | Adversarial pass 2, on `0c507e7`: 4 blocking, 14 non-blocking; applied (below) |
+| 2026-12-04 | Pass 3 on `1356158` and the security review: the stop line is crossed; ADR-0028 narrows the RFC to the closed v0 profile (this revision) |
 
 **Pass 1, blocking findings.**
 
@@ -1049,7 +1118,7 @@ The adversarial passes follow ADR-0025 decision 7 ("RFC acceptance" row: a block
 | N1 | `u` and `W` only had to be `U`, which can depend on `gpu.workgroup_id`, so one workgroup's own indices could be shifted onto another's | A grid-uniform class `GU` (constants, kernel scalars and lengths, values from them only, never from `workgroup_id`). Rule G's `OWN1`/`OWN2` need `GU`; rule S keeps `U` (5.3, 8.3) | R29, R30 |
 | N2 | An untrapped invocation could wait forever after a barrier for a value the trapped invocation would have written; the termination claim was too strong | The workgroup ends at the first barrier after a trap, through a per-workgroup `trap_phase` word. The termination claim is reworded as conditional. The interpreter gets the same semantics and a step budget as a backstop (6.3, 6.4). Security focus | T9 |
 | N3 | Reading atomic results exposes the schedule, which the interpreter's fixed schedule cannot model, and allows spin-waits between workgroups | Under `cap(gpu)`: `atomic.rmw`/`atomic.cmpxchg` results unused; `atomic.load` only on shared objects in phases with no atomic write, never on atomic-only global buffers. Ticket and last-block patterns are open (8.6). Order-dependent atomics are flagged, and the §11 and §13.1 claims corrected (8.3, 11, 13.1) | R31 |
-| N4 | Memory safety rested on `bounds.check` and on the host's length argument | `cg-spirv` guards every global, shared, constant and private-array access against the object's or binding's extent (`OpArrayLength` combined with the length argument, or the static size), eliding only where provable. The skip is defined as "an access outside its object or binding" on both sides; `bounds.check` stays the trap source (6.3, 6.4, R4). Security focus | T10 |
+| N4 | Memory safety rested on `bounds.check` and on the host's length argument | `cg-spirv` guards every global, shared, constant and private-array access against the object's or binding's extent (`OpArrayLength` combined with the length argument, or the static size), eliding only where provable (superseded by ADR-0028 decision 2: no elision on global memory). The skip is defined as "an access outside its object or binding" on both sides; `bounds.check` stays the trap source (6.3, 6.4, R4). Security focus | T10 |
 
 **Pass 2, non-blocking findings.**
 
@@ -1070,7 +1139,53 @@ The adversarial passes follow ADR-0025 decision 7 ("RFC acceptance" row: a block
 | 13 | §11's launch checks are given in order, including the empty grid (11) |
 | 14 | C3 and C5 cite the existing `func.addr` ban (13.2) |
 
-## 16. Implementation plan (after acceptance)
+**Pass 3 (on `1356158`) and the security review: the stop line.** Pass 3 found 3 blocking findings and 11 non-blocking ones. The security review (CONSTITUTION 6.6) raised 5 objections and a list of hardening notes. A blocking finding after the third pass crosses ADR-0025 decision 7's "RFC acceptance" row.
+
+The coordinator consulted an advisor, who identified the pattern: the blockers recur because an open IR surface meets closed, pattern-based rules. The coordinator then decided the per-case ADR, [ADR-0028](../docs/adr/0028-rfc-0015-stop-line.md), which an ADR-0017 judge checks. Its security part goes to Lumina.
+
+| # | Finding | Closed by |
+|---|---|---|
+| B1 (pass 3) | An `atomic.store` racing with a commuting `atomic.rmw` on one location was not flagged `order_dependent` | The profile admits only commuting `atomic.rmw`, one kind per object per phase, results unused (3.1, 8.3); row P3 |
+| B2 (pass 3) | An `elem.addr` below a `field.addr`, or an inner index past its dimension: the interpreter's flattened slots and SPIR-V's per-dimension access disagree | No `field.addr` on `global`/`shared` in v0; every inner index constant in range or checked; one flat-offset access form in `cg-spirv` (3.1, 6.3); rows P1, P5 |
+| B3 (pass 3) | Index classification ignored `copy.bytes` spans | No `copy.bytes` on `global`/`shared` in v0 (3.1); row P2 |
+| S1 (security) | Global extent-guard elision trusted the length argument or a `bounds.check` | No elision on `global` memory; the guard uses `OpArrayLength`, never the length argument (6.3); rows T10, P8 |
+| S2 (security) | Guard granularity: the whole span `[off, off+n)`, `copy.bytes`, atomics, 64-bit and unsigned offsets, per-dimension access | Whole-span unsigned 64-bit guards on every access including atomics, one flat-offset form, `copy.bytes` outside the profile (6.3, 3.1); row P9 |
+| S3 (security) | Uninitialized private memory (the LeftoverLocals class) | `stack.alloc` zero-initialized on both sides (3.1, 4.3, 11); row P7 |
+| S4 (security) | Pointers loaded from global memory into kernels | Kernel parameters closed to scalars and scalar slices; no pointer-typed load or store except promotable private slots (3.1); row P6 |
+| S5 (security) | Missing RFC-B boundary rows | Required rows (a)–(d), duties (e)–(f) (12); row P10 |
+| Hardening (security) | Non-termination; `trap_phase` read; prologue barrier; CAS; counter wrap; `trap_phase` in the shared limit; outbound leftovers; guard canaries and `robustBufferAccess`; division probes | All adopted: 13.1 (DoS documented, device loss as `Result`), 6.3 (trap machinery hardening, canaries, second layer), 9.1 (16,380 bytes), 13.1 and 14.2 item 6 (outbound leftovers), 6.5 (division probes) |
+| Non-blocking 1–11 (pass 3) | Relayed to the author by summary only | Not applied in this revision; 14.2 item 7 |
+
+The ADR-0028 gate: the mechanized adversary (16.1) must report zero failures before pass 4. Pass 4 and a security re-review are then limited to the profile, under the new stop line (16.2).
+
+## 16. Gate before pass 4, the new stop line, and the implementation plan
+
+### 16.1 The mechanized adversary (ADR-0028 decision 5)
+
+Pass 4 does not run until this reports zero failures. It is built before acceptance, as test code:
+- **Generator.** `irsmith`'s `gpu` profile emits only IR inside the closed profile (3.1), in two modes:
+  - small-scope exhaustive: every kernel up to a fixed small size over the profile's forms;
+  - random.
+- **Shape.** 2 workgroups × 2–4 invocations, 1-D and 2-D.
+- **Interpreter.** It runs every kernel the verifier accepts in schedule-permutation mode, with forward, reverse and seeded-random orders (section 11, item 6). Outputs are compared across schedules. The span-aware exact race detector and the extent check are on.
+- **Device.** Hand-written profile IR, plus the generator's kernels that `cg-spirv` can lower, run on lavapipe and are compared with the interpreter.
+- **Property.** If the verifier accepts a kernel, then:
+  - it has no race and no out-of-bounds access;
+  - its result is the same under every schedule (float atomics flagged `order_dependent` are excluded);
+  - the interpreter equals lavapipe.
+
+  Zero failures are required. The campaign size and its seeds are recorded with the result.
+
+After it passes: one adversarial pass 4, and a security re-review limited to the profile.
+
+### 16.2 The new stop line (ADR-0028 decision 6)
+
+| Signal | Action |
+|---|---|
+| A blocking finding in pass 4, inside the profile | Narrow the profile again, removing the form the finding needs, by an amendment logged in 15.1 |
+| Narrowing would break L1/L2 (R5), or ADR-0003's kernel-aliasing condition | Lumina decides |
+
+### 16.3 Implementation plan (after acceptance)
 
 The gate is ADR-0025 decision 4: lowering the frontend's L1/L2 output waits for acceptance.
 1. **`check::gpu`:**
