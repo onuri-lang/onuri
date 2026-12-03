@@ -1,0 +1,11 @@
+// ir: accept — A3's safe twin (M8-1): `sw` moves the holder's own views; nothing changes after.
+extern fn output(v: u32);
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+#[entry] fn main() {
+    let x = [1u32; 2];
+    let y = [5u32; 3];
+    var p = Pair { a: &x, b: &y };
+    sw(&mut p);
+    output(p.a[0] + p.b[2]);
+}

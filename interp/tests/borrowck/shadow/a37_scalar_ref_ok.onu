@@ -1,0 +1,3 @@
+// ir: accept — as a34, but the reference is dead before the place changes.
+extern fn output(v: u32);
+#[entry] fn main() { var a = [1u32, 2]; let r = &a[0]; output(*r); a[0] = 7; output(a[0]); }

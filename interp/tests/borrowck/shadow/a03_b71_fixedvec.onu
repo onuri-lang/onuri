@@ -1,0 +1,15 @@
+// ir: reject — A3 (B7-1): a callee moves views between a holder's fields; the caller's stale record would miss the conflict.
+extern fn output(v: u32);
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+#[entry] fn main() {
+    var x: FixedVec<u32, 4> = FixedVec::new();
+    let _ = x.push(1u32);
+    var y: FixedVec<u32, 4> = FixedVec::new();
+    let _ = y.push(5u32);
+    var p = Pair { a: x.as_slice(), b: y.as_slice() };
+    sw(&mut p);
+    let s = p.a;
+    y.clear();
+    output(s[0]);
+}

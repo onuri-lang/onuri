@@ -2230,6 +2230,7 @@ impl Fx<'_> {
         // The receiver's address is computed before the arguments: an argument that changes
         // what the receiver lives in (`vv[0].push(g(&mut vv))`) would leave it dangling.
         if let Some(r) = self.arg_root(recv)
+            && !super::borrowck::old_checker_off()
             && let Some(a) = args.iter().find(|a| self.acc_expr(a, r) > 1)
         {
             return Err(err(

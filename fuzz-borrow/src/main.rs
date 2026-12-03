@@ -1,7 +1,8 @@
 //! `oir-fuzz-borrow`: the borrow-checker soundness fuzzer (the `onuri_fuzz_borrow` library).
 //!
 //!   oir-fuzz-borrow fuzz [--seed S] [--count N | --secs T] [--threads J] [--legacy]
-//!                        [--c-library] [--no-scope-views] [--out DIR]
+//!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow]
+//!   oir-fuzz-borrow shadow PATH... [--threads J]         RFC-0013 M1 comparison per file
 //!   oir-fuzz-borrow gen SEED [--legacy] [--c-library]   print one program
 //!   oir-fuzz-borrow run FILE...                          run programs with the debug checks
 //!   oir-fuzz-borrow min FILE                             minimize a failing program
@@ -11,6 +12,13 @@
 //! (default `fuzz-out`) as `<class>-<seed>.onu`, with the unminimized program next to it.
 //! It prints one JSON line of counts at the end. A failure class seen once is not minimized
 //! again (`--all` minimizes every one).
+//!
+//! With `--shadow` each program also goes through RFC-0013's IR borrow check (M1, shadow
+//! mode). A program the old checker rejects and the IR check accepts is run with the old
+//! checker's loan pass off: a fault there is an IR-check hole (`ir-hole-<class>-<seed>.onu`).
+//! A program the old checker accepts and the IR check rejects is an IR imprecision when it
+//! runs clean (the first few are kept as `ir-strict-<seed>.onu`), and a frontend hole when it
+//! faults (as without `--shadow`).
 
 use std::collections::HashSet;
 use std::process::ExitCode;
@@ -18,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use onuri_fuzz_borrow::{GenCfg, Verdict, generate, minimize, run_source, same_failure};
+use onuri_fuzz_borrow::{GenCfg, Shadow, Verdict, generate, minimize, run_source, same_failure};
 
 fn arg<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     args.iter()
@@ -127,6 +135,50 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("fuzz") => fuzz(&args),
+        Some("shadow") => {
+            // RFC-0013 M1: the frontend against the IR borrow check, per file, one line each.
+            let mut files = Vec::new();
+            for a in &args[2..] {
+                if !a.starts_with("--") {
+                    files.extend(onuri_fuzz_borrow::onu_files(std::path::Path::new(a)));
+                }
+            }
+            let threads: usize = arg(&args, "--threads").unwrap_or(1);
+            let next = AtomicU64::new(0);
+            let lines = Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn_scoped(s, || {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                                let Some(f) = files.get(i) else { break };
+                                let t = Instant::now();
+                                let sh = if f.is_dir() {
+                                    onuri_fuzz_borrow::shadow_dir(f)
+                                } else {
+                                    let src = std::fs::read_to_string(f).unwrap_or_default();
+                                    onuri_fuzz_borrow::shadow(&src)
+                                };
+                                let (c, d) = onuri_fuzz_borrow::shadow_line(&sh);
+                                lines.lock().unwrap().push(format!(
+                                    "{}\t{c}\t{:.2}s\t{d}",
+                                    f.display(),
+                                    t.elapsed().as_secs_f64()
+                                ));
+                            }
+                        })
+                        .unwrap();
+                }
+            });
+            let mut l = lines.into_inner().unwrap();
+            l.sort();
+            for x in l {
+                println!("{x}");
+            }
+            ExitCode::SUCCESS
+        }
         Some("reasons") => {
             // Why generated programs are rejected: the most common messages (generator tuning).
             let n: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(500);
@@ -189,11 +241,25 @@ fn fuzz(args: &[String]) -> ExitCode {
         AtomicU64::new(0),
     ]);
     let seen: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let shadow_mode = args.iter().any(|a| a == "--shadow");
+    // Shadow mode: old accepts and IR rejects; old rejects and IR accepts; of those, IR holes;
+    // both reject.
+    let sh_counts = Arc::new([
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ]);
     let start = Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
-            let (next, counts, seen, out) =
-                (next.clone(), counts.clone(), seen.clone(), out.clone());
+            let (next, counts, seen, out, sh_counts) = (
+                next.clone(),
+                counts.clone(),
+                seen.clone(),
+                out.clone(),
+                sh_counts.clone(),
+            );
             std::thread::Builder::new()
                 .stack_size(256 << 20)
                 .spawn_scoped(s, move || {
@@ -206,7 +272,64 @@ fn fuzz(args: &[String]) -> ExitCode {
                             break;
                         }
                         let src = generate(seed, c);
-                        let v = run_source(&src);
+                        let v = if shadow_mode {
+                            match onuri_fuzz_borrow::shadow(&src) {
+                                Shadow::BothAccept => run_source(&src),
+                                Shadow::OldAcceptsIrRejects { run, ir_msg, .. } => {
+                                    sh_counts[0].fetch_add(1, Ordering::Relaxed);
+                                    if matches!(run, Verdict::Clean)
+                                        && sh_counts[0].load(Ordering::Relaxed) <= 20
+                                    {
+                                        let _ = std::fs::write(
+                                            format!("{out}/ir-strict-{seed}.onu"),
+                                            format!("{src}// IR check: {ir_msg}\n"),
+                                        );
+                                    }
+                                    run
+                                }
+                                // An internal failure of a run with the old checker off
+                                // is reported like any other, not dropped.
+                                Shadow::OldRejectsIrAccepts {
+                                    run: run @ Verdict::Internal { .. },
+                                    ..
+                                } => {
+                                    sh_counts[1].fetch_add(1, Ordering::Relaxed);
+                                    run
+                                }
+                                Shadow::OldRejectsIrAccepts { run, .. } => {
+                                    sh_counts[1].fetch_add(1, Ordering::Relaxed);
+                                    if let Verdict::Hole { class, .. } = &run {
+                                        sh_counts[2].fetch_add(1, Ordering::Relaxed);
+                                        let class = class.replace(' ', "-");
+                                        let keep = |s: &str| {
+                                            matches!(onuri_fuzz_borrow::shadow(s),
+                                                Shadow::OldRejectsIrAccepts { run: Verdict::Hole { class: c, .. }, .. }
+                                                if c.replace(' ', "-") == class)
+                                        };
+                                        let m = minimize(&src, &keep);
+                                        let _ = std::fs::write(
+                                            format!("{out}/ir-hole-{class}-{seed}.orig.onu"),
+                                            &src,
+                                        );
+                                        let _ = std::fs::write(
+                                            format!("{out}/ir-hole-{class}-{seed}.onu"),
+                                            format!("{m}// {run:?}\n"),
+                                        );
+                                        println!(
+                                            "{{\"seed\": {seed}, \"class\": \"ir-hole-{class}\"}}"
+                                        );
+                                    }
+                                    Verdict::Rejected("old checker".into())
+                                }
+                                Shadow::BothReject { .. } => {
+                                    sh_counts[3].fetch_add(1, Ordering::Relaxed);
+                                    Verdict::Rejected("both".into())
+                                }
+                                Shadow::NotLowered { .. } => Verdict::Rejected("old checker".into()),
+                            }
+                        } else {
+                            run_source(&src)
+                        };
                         counts[0].fetch_add(1, Ordering::Relaxed);
                         match &v {
                             Verdict::Rejected(_) => continue,
@@ -248,6 +371,16 @@ fn fuzz(args: &[String]) -> ExitCode {
         }
     });
     let n: Vec<u64> = counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if shadow_mode {
+        let m: Vec<u64> = sh_counts
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        println!(
+            "{{\"shadow\": {{\"old_accepts_ir_rejects\": {}, \"old_rejects_ir_accepts\": {}, \"ir_holes\": {}, \"both_reject\": {}}}}}",
+            m[0], m[1], m[2], m[3]
+        );
+    }
     println!(
         "{{\"programs\": {}, \"accepted\": {}, \"holes\": {}, \"internal\": {}, \"classes\": {:?}, \"secs\": {:.1}}}",
         n[0],

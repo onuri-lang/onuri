@@ -662,3 +662,34 @@ fn smoke_2000_programs() {
         "only {accepted} of {programs} programs are accepted"
     );
 }
+
+/// RFC-0013 §10: every program that `interp/tests/borrowck/disagree.txt` lists as accepted by
+/// the IR check and rejected by the old checker runs clean under the debug checks with the old
+/// checker's loan pass off. A hole here is a hole of the IR check; an internal failure means
+/// the recorded reason is not shown by a run.
+#[test]
+fn every_recorded_ir_acceptance_runs_clean() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let text = std::fs::read_to_string(root.join("interp/tests/borrowck/disagree.txt")).unwrap();
+    let mut n = 0;
+    let mut bad = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.get(1) != Some(&"old-rejects-new-accepts") {
+            continue;
+        }
+        let src = std::fs::read_to_string(root.join(cols[0])).unwrap();
+        let v = fuzz::run_source_without_old_checker(&src);
+        if !matches!(v, Verdict::Clean) {
+            bad.push(format!("{}: {v:?}", cols[0]));
+        }
+        n += 1;
+    }
+    assert!(n >= 25, "{n} entries");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

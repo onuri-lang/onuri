@@ -1,0 +1,10 @@
+// ir: accept — §5.5 (ADR-0023 decision 3): shared reborrows of a unique view stored beside a live one move nothing.
+extern fn output(v: u32);
+resource struct H { s: &[u32], t: &[u32] }
+#[entry] fn main() {
+    var x = [1u32, 2, 3, 4];
+    let r = &mut x[0..4];
+    let d = &r[2..3];
+    let h = H { s: &r[0..1], t: &r[1..2] };
+    output(d[0] + h.s[0] + h.t[0]);
+}

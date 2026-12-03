@@ -910,6 +910,20 @@ fn runtime_import(name: &str, sig: &Sig) -> bool {
     if c_library() {
         return false;
     }
+    let params: Option<Vec<Ty>> = sig
+        .params
+        .iter()
+        .map(|p| match &p.pty {
+            PTy::Val(t) if p.mode == Mode::Let => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    params.is_some_and(|ps| runtime_import_types(name, &ps, &sig.ret))
+}
+
+/// [`runtime_import`] on an extern's IR types (the IR borrow check reads it from the module;
+/// the caller decides whether the program is a C library, where none is exempt).
+pub(crate) fn runtime_import_types(name: &str, params: &[Ty], ret: &Ty) -> bool {
     let i = Ty::Int {
         signed: true,
         bits: 32,
@@ -935,15 +949,7 @@ fn runtime_import(name: &str, sig: &Sig) -> bool {
         "timer_start" => (vec![u.clone(), u], Ty::Unit),
         _ => return false,
     };
-    let params: Option<Vec<Ty>> = sig
-        .params
-        .iter()
-        .map(|p| match &p.pty {
-            PTy::Val(t) if p.mode == Mode::Let => Some(t.clone()),
-            _ => None,
-        })
-        .collect();
-    params.as_ref() == Some(&want.0) && sig.ret == want.1
+    params == want.0.as_slice() && *ret == want.1
 }
 
 /// The entry guard word (RFC-0012 §4.7.3): nonzero while a foreign-reaching call runs under a
@@ -1510,6 +1516,49 @@ enum PTy {
     Res(Ty),
 }
 
+/// RFC-0013 §5.1: how each IR parameter of a lowered function is passed (the kinds of the
+/// call side table, seen from the callee), in IR parameter order, `%ret.out` and `%ret.len`
+/// included. The IR check reads it for parameter loans, ties and the escape rule.
+fn bk_param_kinds(fname: &str, sig: &Sig) -> Vec<borrowck::ArgKind> {
+    use borrowck::ArgKind;
+    let mut out = Vec::new();
+    for ps in &sig.params {
+        let inout = ps.mode == Mode::Inout;
+        let refk = if inout {
+            ArgKind::Unique
+        } else {
+            ArgKind::Shared
+        };
+        match &ps.pty {
+            PTy::Val(_) if !inout => out.push(ArgKind::Value),
+            PTy::Val(_) | PTy::Arr(_) => out.push(refk),
+            PTy::Slice(..) => out.extend([refk, ArgKind::Value]),
+            PTy::Res(t) => {
+                let own_dtor = matches!(t, Ty::Struct(n, _)
+                    if resource(n).and_then(|i| i.drop).as_deref() == Some(fname));
+                if ps.mode == Mode::Sink && !ps.by_ref && !own_dtor {
+                    out.push(if is_copy(t) {
+                        ArgKind::Copy
+                    } else {
+                        ArgKind::Owned
+                    });
+                } else if own_dtor {
+                    out.push(ArgKind::Unique);
+                } else {
+                    out.push(refk);
+                }
+            }
+        }
+    }
+    if matches!(sig.ret, Ty::Struct(..)) {
+        out.push(ArgKind::Out);
+    }
+    if sig.ret_view {
+        out.push(ArgKind::Out);
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct PSig {
     pty: PTy,
@@ -1887,6 +1936,9 @@ struct Fx<'a> {
     /// that stripped the `&`/`&mut` its kind comes from (`let s = &mut a[1..3];`).
     /// The text is the source of the whole marked expression.
     bk_want: Option<(borrowck::Marker, borrowck::Role, String)>,
+    /// RFC-0013: the value a shared scalar reference was read into at its binding, and the
+    /// pointer it borrows; each use of the binding marks that loan used again.
+    bk_keep: HashMap<String, String>,
     /// Slots made by `slot` (a binding's own storage, unlike a reference's referent).
     bk_slots: HashSet<String>,
     /// By-value resource parameters the function owns (`own` bound them, the caller moved
@@ -2463,7 +2515,19 @@ impl Fx<'_> {
             ExprKind::Var(n) => match self.lookup(n) {
                 // A `()` binding (a unit payload, `Err(x)` of `Result<(), ()>`) has no value.
                 Some(Binding::Value(_, Ty::Unit)) => (None, Ty::Unit),
-                Some(Binding::Value(v, t)) => (Some(v), t),
+                Some(Binding::Value(v, t)) => {
+                    // A use of a scalar `&` binding: a use of its loan (see `bind_ref_ptr`).
+                    if let Some(p) = self.bk_keep.get(&v).cloned() {
+                        self.bk_mark(
+                            borrowck::Marker::Shared,
+                            Some(p),
+                            borrowck::Role::Temporary,
+                            n.clone(),
+                            line,
+                        );
+                    }
+                    (Some(v), t)
+                }
                 Some(Binding::Slot(_, Ty::Array(..), _)) => {
                     return Err(err(line, format!("`{n}` is an array; use `{n}[i]`")));
                 }
@@ -3292,6 +3356,7 @@ impl Fx<'_> {
                 // Candidate B: an `inout` argument may not overlap any other argument.
                 for (k, (r, io)) in places.iter().enumerate() {
                     if *io
+                        && !borrowck::old_checker_off()
                         && places
                             .iter()
                             .enumerate()
@@ -3316,6 +3381,9 @@ impl Fx<'_> {
                 // the `&mut`, the move or the mutating method sits: the earlier pointer would
                 // dangle when the call runs.
                 for (k, (r, _)) in places.iter().enumerate() {
+                    if borrowck::old_checker_off() {
+                        continue;
+                    }
                     let ak = starts.iter().rposition(|&s| s <= k).unwrap_or(0);
                     if let Some(b) = args.iter().skip(ak + 1).find(|b| self.acc_expr(b, r) > 1) {
                         return Err(err(
@@ -4186,6 +4254,18 @@ impl Fx<'_> {
         if let ExprKind::Var(n) = &e.kind
             && let Some(Binding::Slice(p, t, len, m, k)) = self.lookup(n)
         {
+            // RFC-0013: a `&mut` view name copied into a holder field or a binding, or the
+            // base of a view formed from it there, is a reborrow (syntax-v0 §6, "Copying a
+            // `&mut` view name is a reborrow"; O3): a new loan derived from it, of the kind
+            // the holder field or the view asks for.
+            if m && let Some((mk, role @ (borrowck::Role::Holder | borrowck::Role::Let), text)) =
+                want
+            {
+                let p = self
+                    .bk_mark(mk, Some(p), role, text, line)
+                    .expect("a borrow marker has an operand");
+                return Ok((p, t, len, m, k));
+            }
             return Ok((p, t, len, m, k));
         }
         if let ExprKind::Field(..) = &e.kind
@@ -4532,9 +4612,30 @@ impl Fx<'_> {
         }
         let (x, m) = match &e.kind {
             ExprKind::Var(n) => {
-                return self
+                let b = self
                     .lookup(n)
-                    .ok_or_else(|| err(line, format!("`{n}` is not a reference")));
+                    .ok_or_else(|| err(line, format!("`{n}` is not a reference")))?;
+                // RFC-0013: `let q = r;` of a `&mut` reference or view name is a reborrow
+                // (syntax-v0 §6): `q` is a new unique loan derived from `r`.
+                let reborrow = |fx: &mut Self, p: String| {
+                    fx.bk_mark(
+                        borrowck::Marker::Unique,
+                        Some(p),
+                        borrowck::Role::Let,
+                        Self::bk_text(e),
+                        line,
+                    )
+                    .expect("a borrow marker has an operand")
+                };
+                return Ok(match b {
+                    Binding::Slice(p, et, len, true, k) => {
+                        Binding::Slice(reborrow(self, p), et, len, true, k)
+                    }
+                    Binding::Slot(p, t, true) if !matches!(t, Ty::Struct(..)) => {
+                        Binding::Slot(reborrow(self, p), t, true)
+                    }
+                    b => b,
+                });
             }
             ExprKind::Call(f, _) if self.sigs[f].ret_view => {
                 let m = self.sigs[f].ret_ref.unwrap();
@@ -4606,7 +4707,16 @@ impl Fx<'_> {
             },
             t @ Ty::Array(..) => Binding::Slot(p, t, m),
             t if m => Binding::Slot(p, t, true),
-            t => Binding::Value(self.emit(Op::Load(p), line), t),
+            t => {
+                let v = self.emit(Op::Load(p.clone()), line);
+                // RFC-0013: the value is read once here, but the reference is still a loan
+                // until its last use (syntax-v0 §6: the place is not changed while a `&` is
+                // live). Each use re-marks it (see `bk_keep`), so the IR check sees the loan.
+                if borrowck::emitting() && self.cand == Candidate::A {
+                    self.bk_keep.insert(v.clone(), p);
+                }
+                Binding::Value(v, t)
+            }
         }
     }
 
@@ -4658,7 +4768,8 @@ impl Fx<'_> {
             ) => p == param,
             Some(Binding::Class { .. }) | None => false,
         };
-        if root(x) != Some(src.as_str()) || !own {
+        // RFC-0013 test mode: the IR check's return rule (§5.7) decides.
+        if (root(x) != Some(src.as_str()) || !own) && !borrowck::old_checker_off() {
             return Err(err(
                 e.line,
                 format!("a returned reference must borrow from the parameter `{src}`"),
@@ -4721,6 +4832,11 @@ impl Fx<'_> {
     /// a type not known (`None`): the names a `match` pattern binds, whose initializer is the
     /// scrutinee.
     fn check_borrows_typed(&mut self, stmts: &[Stmt], pre: &[Option<Ty>]) -> R<()> {
+        // RFC-0013 §11.10 (B F12): the test mode with the syntactic loan pass off, so the IR
+        // check alone decides (never reachable from a build).
+        if borrowck::old_checker_off() {
+            return Ok(());
+        }
         // The names this block binds are not lowered yet: the check keeps its own scope, filled
         // statement by statement with the type each `let` gets (see `chk_binding`), so every type
         // question about them (`view_kind`, `field_type`, …) is answered as lowering will.
@@ -5797,6 +5913,10 @@ impl Fx<'_> {
             let mut roots = vec![r.to_string()];
             roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
             for g in &roots {
+                // RFC-0013 test mode: the IR check decides this loan of a local (§11.10).
+                if borrowck::old_checker_off() {
+                    continue;
+                }
                 if let Some(x) = parts.iter().find(|x| self.acc_expr(x, g) > 1) {
                     return Err(err(
                         x.line,
@@ -6596,6 +6716,7 @@ impl Fx<'_> {
                 if let Some(r) = self
                     .view_roots(base)
                     .into_iter()
+                    .filter(|_| !borrowck::old_checker_off())
                     .find(|r| self.acc_expr(idx, r) > 1)
                 {
                     return Err(err(
@@ -8036,8 +8157,9 @@ impl Fx<'_> {
             ExprKind::Inout(x) => (x.as_ref(), false),
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
             ExprKind::Var(n) if self.ref_params.contains(n) && self.is_slice(e) => {
+                // A `&mut` view name stored in a `&` field is a shared reborrow.
                 let m = matches!(self.lookup(n), Some(Binding::Slice(_, _, _, true, _)));
-                (e, m)
+                (e, m && fm)
             }
             ExprKind::Str(_) | ExprKind::ConstText(..) | ExprKind::Method(..)
                 if self.view_kind(e).is_some() =>
@@ -9043,6 +9165,10 @@ impl Fx<'_> {
                     roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
                     held.extend(roots.iter().filter(|r| self.mut_global(r)).cloned());
                     for r in &roots {
+                        // RFC-0013 test mode: the IR check decides this loan of a local.
+                        if borrowck::old_checker_off() {
+                            continue;
+                        }
                         let a = body.iter().map(|s| self.acc_stmt(s, r)).max().unwrap_or(0);
                         if (m && a > 0) || a > 1 {
                             return Err(err(
@@ -9929,7 +10055,10 @@ impl Fx<'_> {
                 // (a by-value or `&` parameter, a local, another holder) could outlive what it
                 // borrows, e.g. through a `&mut` parameter into the caller's frame (ADR-0007
                 // principle 2).
+                // RFC-0013 test mode: the IR check's escape rule (§5.7) decides; this rule
+                // stays in every shipping phase (§8.3.2).
                 if view_field(&t).is_some()
+                    && !borrowck::old_checker_off()
                     && !same_holder(place, value)
                     && !self.view_of_caller(place, value, &t)
                 {
@@ -12194,6 +12323,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             bk_sites: Vec::new(),
             bk_calls: Vec::new(),
             bk_want: None,
+            bk_keep: HashMap::new(),
             bk_slots: HashSet::new(),
             bk_owned_args: HashSet::new(),
             bk_scope_slots: vec![Vec::new()],
@@ -12281,6 +12411,11 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         if sig.ret_view {
             params.push(("%ret.len".to_string(), ptr_to(u32t())));
         }
+        let bk_params = if fx.task.is_some() {
+            Vec::new()
+        } else {
+            bk_param_kinds(&f.name, sig)
+        };
         // Reference parameters are recorded after binding (binding a name clears its ref-ness).
         for (p, ps) in f.params.iter().zip(&sig.params) {
             if ps.by_ref {
@@ -12342,6 +12477,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             // (§5.3, "The graph of a task"). Erase the markers before it.
             let first = fx.blocks[1].label.clone();
             let (sites, calls, locals) = fx.bk_take(&first, 0);
+            let poll_params = vec![borrowck::ArgKind::Value, borrowck::ArgKind::Shared];
             let mut poll = ir::Func {
                 name: format!("@{}.poll", f.name),
                 params: vec![
@@ -12353,7 +12489,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 blocks: std::mem::take(&mut fx.blocks),
                 line: f.line,
             };
-            let ren = borrowck::hand_over(&mut poll, sites, calls, locals);
+            let ren = borrowck::hand_over(&mut poll, sites, calls, locals, poll_params);
             fx.blocks = poll.blocks;
             if !ren.is_empty() {
                 let names: Vec<(String, String)> = fx
@@ -12447,7 +12583,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         };
         // RFC-0013 §4.3: keep the marked IR for the check, and erase the markers before the
         // IR leaves the frontend.
-        borrowck::hand_over(&mut func, sites, calls, locals);
+        borrowck::hand_over(&mut func, sites, calls, locals, bk_params);
         if f.attrs.is_no_heap() {
             colls::check_r2(&func, &sig.ret)?;
         }

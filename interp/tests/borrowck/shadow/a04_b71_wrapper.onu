@@ -1,0 +1,16 @@
+// ir: reject — A4: B7-1 through a forwarding wrapper (`stores_borrowed` is forwarded).
+extern fn output(v: u32);
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+fn w(o: &mut Pair) { sw(o); }
+#[entry] fn main() {
+    var x: FixedVec<u32, 4> = FixedVec::new();
+    let _ = x.push(1u32);
+    var y: FixedVec<u32, 4> = FixedVec::new();
+    let _ = y.push(5u32);
+    var p = Pair { a: x.as_slice(), b: y.as_slice() };
+    w(&mut p);
+    let s = p.a;
+    y.clear();
+    output(s[0]);
+}

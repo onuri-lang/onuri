@@ -1,0 +1,11 @@
+// ir: reject — A21: a view result tied to its argument keeps the argument borrowed.
+extern fn output(v: u32);
+fn sub(s: &[u32]) -> &[u32] { return &s[0..1]; }
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32);
+    let r = sub(a.as_slice());
+    a.clear();
+    let _ = a.push(9u32);
+    output(r[0]);
+}

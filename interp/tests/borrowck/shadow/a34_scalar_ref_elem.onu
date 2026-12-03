@@ -1,0 +1,3 @@
+// ir: reject — syntax-v0 §6: a place is not changed while a `&` of it is live (a scalar `&` is read once at its binding, but its loan lasts to its last use).
+extern fn output(v: u32);
+#[entry] fn main() { var a = [1u32, 2]; let r = &a[0]; a[0] = 7; output(*r); }

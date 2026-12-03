@@ -2233,7 +2233,7 @@ fn value_types<'a>(m: &Module, f: &'a Func) -> HashMap<&'a str, Ty> {
     }
 }
 
-fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
+pub(crate) fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
     let ptr = |t: &Ty, space| Ty::Ptr {
         volatile: false,
         pointee: Box::new(t.clone()),

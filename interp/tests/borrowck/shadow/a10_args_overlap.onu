@@ -1,0 +1,7 @@
+// ir: reject — A8: a unique argument overlaps a shared one of the same call.
+extern fn output(v: u32);
+fn g2(x: &mut [u32], y: &[u32]) -> u32 { x[0] = 5; return y[0]; }
+#[entry] fn main() {
+    var a = [1u32, 2, 3, 4];
+    output(g2(&mut a, &a));
+}

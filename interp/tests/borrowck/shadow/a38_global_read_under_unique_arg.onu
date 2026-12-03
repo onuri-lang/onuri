@@ -1,0 +1,5 @@
+// ir: reject — rule B on the IR: a callee reads the global by name while it holds a `&mut` of it (review of #150, B1).
+extern fn output(v: u32);
+global var G: [u32; 4] = [1u32; 4];
+fn rdg(p: &mut [u32]) -> u32 { return G[0] + p[1]; }
+#[entry] fn main() { let r = &mut G[0..4]; output(rdg(r)); }

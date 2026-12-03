@@ -1,0 +1,12 @@
+// ir: reject — A6 (E0505): a unique view moved into a holder while a loan derived from it is live.
+extern fn output(v: u32);
+resource struct M { m: &mut [u32] }
+fn f(h: &mut M) { h.m[0] = 9; }
+#[entry] fn main() {
+    var arr: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut arr[0..4];
+    let d = &r[0..1];
+    var h = M { m: &mut r[0..2] };
+    f(&mut h);
+    output(d[0]);
+}

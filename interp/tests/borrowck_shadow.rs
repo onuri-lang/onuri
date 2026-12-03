@@ -1,0 +1,299 @@
+//! RFC-0013 stage 2 (§12; migration step M1 of §10): the IR borrow check in shadow mode.
+//!
+//! The old checker still decides every program; the IR check runs beside it and these tests
+//! pin what it says:
+//! - the attack list written before the code (`tests/borrowck/shadow/`, one `// ir:` verdict
+//!   per file) gets its verdicts from the IR check alone, with the frontend's syntactic loan
+//!   pass off (§11.10, B F12);
+//! - the review probes of §11.10 get their recorded IR verdicts (`probes/expect.txt`);
+//! - on the corpora (`interp/tests/data`, the adversarial corpus, the borrow fuzzer's
+//!   reproducers, the probes and the attack list) every program on which the two checkers
+//!   disagree is listed in `tests/borrowck/disagree.txt` with its direction and reason, and
+//!   every listed program still disagrees (§10, "Disagreement is a test failure").
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use onuri_interp::Diag;
+use onuri_interp::front::Candidate;
+use onuri_interp::front::borrowck::{self, Shadow};
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// A corpus program is built as a C library when it says so (`// lib`, the fuzzer's
+/// `// c-library`).
+fn is_library(src: &str) -> bool {
+    src.starts_with("// c-library") || src.contains("// lib")
+}
+
+fn shadow(src: &str) -> Shadow {
+    borrowck::shadow(src, Candidate::A, is_library(src))
+}
+
+fn rule(d: &Diag) -> String {
+    d.extra
+        .iter()
+        .find(|(k, _)| *k == "rule")
+        .map_or_else(|| d.msg.clone(), |(_, v)| v.clone())
+}
+
+#[test]
+fn the_attack_list_gets_its_verdicts_from_the_ir_check_alone() {
+    let dir = repo().join("interp/tests/borrowck/shadow");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "onu"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 28, "{} attack programs", files.len());
+    let mut bad = Vec::new();
+    for f in &files {
+        let src = std::fs::read_to_string(f).unwrap();
+        let want = src
+            .lines()
+            .next()
+            .and_then(|l| l.split("ir: ").nth(1))
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap_or_else(|| panic!("{}: no `// ir:` verdict", f.display()));
+        let sh = shadow(&src);
+        let got = match &sh.ir {
+            None => format!(
+                "not lowered ({})",
+                sh.old_off
+                    .as_ref()
+                    .and_then(|r| r.as_ref().err())
+                    .map_or(String::new(), Diag::to_json)
+            ),
+            Some(e) if e.is_empty() => "accept".into(),
+            Some(_) => "reject".into(),
+        };
+        if got != want {
+            bad.push(format!(
+                "{}: want {want}, got {got} {:?}",
+                f.file_name().unwrap().to_string_lossy(),
+                sh.ir
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn the_review_probes_get_their_ir_verdicts() {
+    let dir = repo().join("interp/tests/borrowck/probes");
+    let manifest = std::fs::read_to_string(dir.join("expect.txt")).unwrap();
+    let mut checked = 0;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let [file, _main, ir, ..] = cols.as_slice() else {
+            panic!("bad line `{line}`");
+        };
+        let src = std::fs::read_to_string(dir.join(file)).unwrap();
+        let sh = shadow(&src);
+        match (&sh.ir, *ir) {
+            (Some(e), "accept") => assert!(e.is_empty(), "{file}: {e:?}"),
+            (Some(e), "reject") => assert!(!e.is_empty(), "{file}: the IR check accepts"),
+            // A v0 type rule or RFC-0007 §11 rejects it before there is IR to check, in every
+            // phase (§8.3.2): the probe stays rejected whatever the IR check would say.
+            (None, "reject") => {
+                let d = sh.old_off.unwrap().unwrap_err();
+                assert!(
+                    [
+                        "cannot assign over this &mut[]",
+                        "a resource that holds a view cannot be stored",
+                        "a view field takes a borrow",
+                        "has no `as_slice` in stage 1",
+                    ]
+                    .iter()
+                    .any(|m| d.msg.contains(m)),
+                    "{file}: not lowered with the loan pass off: {}",
+                    d.to_json()
+                );
+                continue;
+            }
+            (ir, want) => panic!("{file}: want {want}, IR check {ir:?}"),
+        }
+        checked += 1;
+    }
+    assert!(checked >= 6, "{checked} probes checked on IR");
+}
+
+/// Every program of the corpora the shadow comparison runs on, relative to the repository: the
+/// stage-1 corpus of §11.2 (the oracle programs, the litmus programs, the module packages, the
+/// pilot and benchmark attempts, every `.onu` file of the interpreter's tests) and the attack
+/// corpora (the adversarial corpus, the borrow fuzzer's reproducers, the §11.10 probes and the
+/// stage-2 attack list). A package directory (with a `main.onu`) is one program.
+fn corpus() -> Vec<String> {
+    let root = repo();
+    let mut out = Vec::new();
+    for top in [
+        "interp/tests",
+        "tests/adversarial",
+        "fuzz-borrow/tests/data",
+        "cg-x64/tests",
+        "litmus",
+        "pilot",
+        "bench/results",
+        "selfhost",
+    ] {
+        let mut stack = vec![root.join(top)];
+        while let Some(d) = stack.pop() {
+            if d.join("main.onu").is_file() {
+                out.push(d.strip_prefix(&root).unwrap().to_string_lossy().to_string());
+                continue;
+            }
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "onu") {
+                    out.push(p.strip_prefix(&root).unwrap().to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn shadow_of(rel: &str) -> Shadow {
+    let p = repo().join(rel);
+    if p.is_dir() {
+        borrowck::shadow_dir(&p, Candidate::A)
+    } else {
+        shadow(&std::fs::read_to_string(p).unwrap())
+    }
+}
+
+/// The disagreement file: program → (direction, reason).
+fn recorded() -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(repo().join("interp/tests/borrowck/disagree.txt")).unwrap();
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 3, "`{line}`");
+        assert!(
+            out.insert(cols[0].to_string(), cols[1].to_string())
+                .is_none(),
+            "`{}` is listed twice",
+            cols[0]
+        );
+    }
+    out
+}
+
+#[test]
+fn every_disagreement_on_the_corpora_is_recorded() {
+    let files = corpus();
+    assert!(files.len() > 2000, "{} corpus programs", files.len());
+    let next = AtomicUsize::new(0);
+    let found: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let counts: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(s, || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(f) = files.get(i) else { break };
+                        let sh = shadow_of(f);
+                        let class = match (&sh.old, &sh.ir) {
+                            (Ok(()), Some(e)) if e.is_empty() => "both accept",
+                            (Ok(()), Some(e)) => {
+                                found.lock().unwrap().insert(
+                                    f.clone(),
+                                    format!("old-accepts-new-rejects\t{}", rule(&e[0])),
+                                );
+                                "old accepts, new rejects"
+                            }
+                            (Err(_), None) => "not lowered with the loan pass off",
+                            (Err(d), Some(e)) if e.is_empty() => {
+                                found.lock().unwrap().insert(
+                                    f.clone(),
+                                    format!("old-rejects-new-accepts\t{}", rule(d)),
+                                );
+                                "old rejects, new accepts"
+                            }
+                            (Err(_), Some(_)) => "both reject",
+                            (Ok(()), None) => unreachable!(),
+                        };
+                        *counts.lock().unwrap().entry(class).or_default() += 1;
+                    }
+                })
+                .unwrap();
+        }
+    });
+    let found = found.into_inner().unwrap();
+    let counts = counts.into_inner().unwrap();
+    eprintln!(
+        "RFC-0013 M1 shadow comparison over {} programs: {counts:?}",
+        files.len()
+    );
+    let rec = recorded();
+    let mut bad = Vec::new();
+    for (f, what) in &found {
+        let dir = what.split('\t').next().unwrap();
+        match rec.get(f) {
+            Some(d) if d == dir => {}
+            Some(d) => bad.push(format!("{f}: recorded as {d}, now {what}")),
+            None => bad.push(format!("{f}: new disagreement, {what}")),
+        }
+    }
+    for (f, d) in &rec {
+        if f.starts_with("test:") {
+            continue;
+        }
+        if !found.contains_key(f) {
+            bad.push(format!("{f}: recorded as {d}, but the checkers now agree"));
+        }
+    }
+    // The IR check never rejects a program the old checker accepts on these corpora: each
+    // such difference must be fixed or shown unsafe by a run before it is recorded (§10).
+    assert!(
+        !found.values().any(|w| w.starts_with("old-accepts")) || bad.is_empty(),
+        "{}",
+        bad.join("\n")
+    );
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn summaries_read_what_a_callee_writes_through_its_parameters() {
+    // §5.6: drop glue frees through its parameter, so a call of it with no side-table entry
+    // stays a deep write; `peek` only reads, so a call of it with no entry is a deep read.
+    let src = "extern fn output(v: u32);
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(t.id); }
+fn peek(v: &Vec<u32>) -> u32 { return v.len(); }
+#[entry] fn main() { var v: Vec<u32> = Vec::new(); v.push(1); output(peek(&v)); let t = Tok { id: 1 }; }";
+    let mk = borrowck::compile_marked(src, Candidate::A).unwrap();
+    let sums: BTreeMap<String, onuri_interp::front::loans::Summary> =
+        onuri_interp::front::loans::summaries_of(&mk)
+            .into_iter()
+            .collect();
+    assert!(
+        sums["@drop.Vec<u32>"].writes_through.contains(&0),
+        "{sums:?}"
+    );
+    assert!(
+        sums["@Vec<u32>.push"].writes_through.contains(&0),
+        "{sums:?}"
+    );
+    assert!(sums["@peek"].writes_through.is_empty(), "{sums:?}");
+}

@@ -3,9 +3,12 @@
 //!   oir check <file.oir | file.onu | package-dir>
 //!   oir run <file.oir | file.onu | package-dir> [--ticks N]     (host.embedded)
 //!   oir dump <file.onu | package-dir> [--markers]
+//!   oir borrowck <file.onu | package-dir> [--lib] [--dump]
 //!
 //! `dump` prints the IR the frontend gives; with `--markers`, each function lowered from
 //! source is printed as the borrow check sees it, with RFC-0013's markers and side table.
+//! `borrowck` runs RFC-0013's IR borrow check in shadow mode (M1) beside the frontend's own
+//! verdict and prints both; it never changes what `check` or `run` accept.
 //!
 //! A `.onu` file or a package directory (RFC-0008: `main.onu` plus the module tree) goes
 //! through the v0 frontend under candidate A first.
@@ -34,6 +37,54 @@ fn main() -> ExitCode {
     let p = std::path::Path::new(path);
     if cmd == "dump" {
         return dump(p, args.iter().any(|a| a == "--markers"));
+    }
+    if cmd == "borrowck" {
+        let sh = if p.is_dir() {
+            borrowck::shadow_dir(p, Candidate::A)
+        } else {
+            let src = match std::fs::read_to_string(p) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            borrowck::shadow(&src, Candidate::A, args.iter().any(|a| a == "--lib"))
+        };
+        match &sh.old {
+            Ok(()) => println!("frontend: accept"),
+            Err(d) => println!("frontend: reject {}", d.to_json()),
+        }
+        if args.iter().any(|a| a == "--dump")
+            && let Some(mk) = &sh.marked
+        {
+            for f in &mk.funcs {
+                print!("{}", borrowck::dump(f));
+            }
+            for (f, s) in onuri_interp::front::loans::summaries_of(mk) {
+                println!(
+                    "summary {f}: reads {:?} writes {:?} stores_borrowed {:?} ties {:?}",
+                    s.reads, s.writes, s.stores_borrowed, s.ties
+                );
+            }
+        }
+        match &sh.ir {
+            None => println!(
+                "ir check: (not lowered with the loan pass off: {})",
+                sh.old_off
+                    .as_ref()
+                    .and_then(|r| r.as_ref().err())
+                    .map_or(String::new(), |d| d.to_json())
+            ),
+            Some(e) if e.is_empty() => println!("ir check: accept"),
+            Some(e) => {
+                println!("ir check: reject");
+                for d in e {
+                    println!("  {}", d.to_json());
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
     }
     // A package also names the file of each checker error.
     let (m, checked) = if p.is_dir() {

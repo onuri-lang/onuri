@@ -1,0 +1,10 @@
+// ir: reject — syntax-v0 §6: `let q = r;` is a reborrow; using `q` after `r` was used again overlaps two unique loans.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var x = [1u32, 2, 3];
+    let r = &mut x;
+    let q = r;
+    r[0] = 5;
+    q[0] = 4;
+    output(x[0]);
+}

@@ -1,0 +1,10 @@
+// ir: reject — A16: a view taken before a loop is used after the loop, while the loop changes its source.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32);
+    let s = a.as_slice();
+    var i = 0u32;
+    while i < 3 { a.clear(); let _ = a.push(i); i += 1; }
+    output(s[0]);
+}

@@ -1,0 +1,11 @@
+// ir: reject — A5 (p6_q_A5): a unique view and a shared view of it stored under one holder.
+extern fn output(v: u32);
+resource struct H { a: &mut [u32], b: &[u32] }
+fn f(h: &mut H) -> u32 { h.a[0] = 5; return h.b[0]; }
+fn id(x: &[u32]) -> &[u32] { return x; }
+#[entry] fn main() {
+    var arr: [u32; 4] = [1, 2, 3, 4];
+    let a = &mut arr[0..4];
+    var h = H { a: a, b: id(a) };
+    output(f(&mut h));
+}

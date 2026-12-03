@@ -4,6 +4,7 @@
 pub mod borrowck;
 pub mod consts;
 pub mod lex;
+pub mod loans;
 pub mod lower;
 pub mod modules;
 pub mod parse;

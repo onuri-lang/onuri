@@ -1,0 +1,8 @@
+// ir: accept — A20 (§6.4): the receiver is reserved while the argument reads it.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var v: FixedVec<u32, 8> = FixedVec::new();
+    let _ = v.push(1u32);
+    let _ = v.push(v.len());
+    output(v[1]);
+}

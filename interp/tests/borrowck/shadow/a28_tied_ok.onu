@@ -1,0 +1,11 @@
+// ir: accept — A21's twin: the tied view is dead before its source changes.
+extern fn output(v: u32);
+fn sub(s: &[u32]) -> &[u32] { return &s[0..1]; }
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32);
+    let r = sub(a.as_slice());
+    output(r[0]);
+    a.clear();
+    output(a.len());
+}

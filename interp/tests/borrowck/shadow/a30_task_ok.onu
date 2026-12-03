@@ -1,0 +1,12 @@
+// ir: accept — A14's twin: the view ends before `await`; the task's state survives it.
+extern fn output(v: u32);
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(k);
+    let s = a.as_slice();
+    output(s[0]);
+    let x = await tick();
+    output(a.len() + x);
+}
+#[entry] fn main() { t::start(0, 1); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); }

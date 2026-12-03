@@ -1,0 +1,7 @@
+// ir: reject — as a38, the read comes from an export the extern call re-enters (§8.3.3).
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[export("ex")] pub fn ex() { output(G.len()); }
+fn f(p: &mut FixedVec<u32, 4>) -> u32 { ext_call(); return p.len(); }
+#[entry] fn main() { let _ = G.push(1u32); let r = &mut G; output(f(r)); }
