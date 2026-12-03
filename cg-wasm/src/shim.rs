@@ -50,14 +50,20 @@
 //! **A limit in V8 that the shim only narrows.** V8's stack-trace API
 //! (`Error.prepareStackTrace`, `CallSite.prototype.getThis`) returns the
 //! `WebAssembly.Instance` for a Wasm frame. The shim makes
-//! `Error.prepareStackTrace` of its realm an accessor that hides Wasm
-//! frames' `this` and function ([`STACK`]), which closes that route for
-//! trap errors and for `Error.captureStackTrace` in code an import runs.
-//! It cannot close it for code holding another realm's `Error` (a
-//! same-origin iframe's, which formats stacks captured with it, Wasm frames
-//! included) nor, in Node.js, for code that replaces the global `Error`
-//! binding, whose `prepareStackTrace` Node.js consults. On such a page the
-//! instance is reachable by page code; the program still cannot run code.
+//! `Error.prepareStackTrace` of its realm's intrinsic `%Error%` an accessor
+//! that hides Wasm frames' `this` and function (`STACK`). That closes the
+//! route for trap errors and for `Error.captureStackTrace` in code an
+//! import runs. It keeps the save/restore and frame-cloning patterns of
+//! common libraries working.
+//!
+//! It cannot close the route in two cases:
+//! - code holding another realm's `Error` (a same-origin iframe's, which
+//!   formats stacks captured with it, Wasm frames included);
+//! - in Node.js, code that later replaces the global `Error` binding with
+//!   one that has its own `prepareStackTrace`.
+//!
+//! On such a page the instance is reachable by page code; the program
+//! still cannot run code.
 //! Event listeners
 //! come later as a listener resource (RFC-0011 §4.6), not as a generic
 //! `addEventListener` method.
@@ -295,7 +301,15 @@ pub struct Shim {
     pub js: String,
     /// Every function the shim defines, with its kind (W3).
     pub functions: Vec<(String, ShimKind)>,
+    /// Bytes of `js` that are the stack guard ([`STACK_GUARD_MAX`]): the
+    /// same block in every shim, counted apart from the W8 budget.
+    pub stack_guard: usize,
 }
+
+/// The cap on the stack guard, the one program-independent block of the
+/// shim. W8 (L1's shim at most 4 KiB) counts the rest. ADR-0010 amendment
+/// note of the review of #120 (security over size, ADR-0007 principle 2).
+pub const STACK_GUARD_MAX: usize = 1024;
 
 /// The JS operations a stage-2 program may reach (W9 as decided in the
 /// review of #98). This is an **allowlist**, not a denylist: a name list of
@@ -630,64 +644,102 @@ impl Gen {
 /// without looking anything up at call time. `$xg` is the `exports`
 /// getter of `WebAssembly.Instance.prototype`; it doubles as the brand check
 /// "is this an `Instance`".
-const CAPTURE: &str = "const $g=globalThis,$Er=Error,$TE=TypeError,$RE=RangeError,$P=Promise,\
+const CAPTURE: &str = "const $g=globalThis,$TE=TypeError,$RE=RangeError,$Er=Object.getPrototypeOf($RE),$P=Promise,\
 $isI=Number.isInteger,$aI=BigInt.asIntN,$aU=BigInt.asUintN,$W=WebAssembly,$U8=Uint8Array,\
 $ap=Reflect.apply,$dp=Object.defineProperty,$gd=Object.getOwnPropertyDescriptor,\
 $cl=Function.prototype.call,$Wc=$W.compile,$Wi=$W.instantiate,$WI=$W.Instance,\
-$Wm=$W.Module.exports,$xg=$gg($WI.prototype,\"exports\"),\
-$bd=$cl.bind($cl.bind),$S=Symbol.for(\"onuri.pst\");\n\
-let $I,$D=0,$L=1,$pu,$gt=$cs,$pk=[];\n";
+$Wm=$W.Module.exports,$xg=$gg($WI.prototype,\"exports\");\n\
+let $I,$D=0,$L=1;\n";
 
-/// **V8 stack traces** (RFC-0011 §4.6, B5-1, review of #120). With
+/// The state of the stack guard ([`STACK`]), emitted with it.
+const STACK_CAPTURE: &str = "let $B=$cl.bind($cl.bind),$S=Symbol.for(\"onuri.pst\"),\
+$R=new WeakMap,$Q=$cl.bind($R.get),$V=$cl.bind($R.set),$U,$G=$cs,$K=[];\n";
+
+/// **V8 stack traces** (RFC-0011 §4.6, B5-1, reviews of #120). With
 /// `Error.prepareStackTrace` set, V8 hands it `CallSite` objects, and
-/// `getThis()` of a Wasm frame is the `WebAssembly.Instance`, so any error
-/// whose stack is captured while Wasm is on the stack (a trap, a `js_*`
-/// error, `Error.captureStackTrace` in page code an import ran) would give
-/// out the memory and the raw exports. When the shim is evaluated it makes
-/// `Error.prepareStackTrace` a non-configurable accessor: the setter keeps
-/// the page's function, the getter returns `$ps`, which replaces every
-/// `CallSite` whose `getThis()` passes the `Instance` brand check with a
-/// null-prototype stand-in before calling the page's function. The
-/// stand-in's `getThis` and `getFunction` are `$cs`, which returns its
-/// second argument (`undefined` when called as a method without one); its
-/// other methods are the `CallSite.prototype` methods captured at load,
-/// bound to the real `CallSite`. `CallSite.prototype` is found once at load
-/// with `Error.captureStackTrace`. `load` refuses to run (`onuri: stack
-/// unguarded`) if the property is already non-configurable and is not this
-/// accessor (another shim's, recognised by `Symbol.for("onuri.pst")`), or
-/// if no `CallSite` could be captured (`Error.stackTraceLimit` was 0), since
-/// the leak would be open. Only `$ps` and the stand-ins are reachable from
-/// JS (the getter hands out `$ps`); both call only captured functions.
+/// `getThis()` of a Wasm frame is the `WebAssembly.Instance`. So any error
+/// whose stack is captured while Wasm is on the stack would give out the
+/// memory and the raw exports: a trap, a `js_*` error, or
+/// `Error.captureStackTrace` in page code an import ran.
 ///
-/// **What this does not close**, because the shim cannot: V8 formats a
-/// stack with the `Error` of the realm that captures it, so code with a
-/// same-origin iframe's `Error` (`frames[0].Error.captureStackTrace` during
-/// an import) still gets the instance; and Node.js reads
-/// `globalThis.Error.prepareStackTrace`, so code that replaces the global
-/// `Error` binding bypasses the lock in Node. Engines other than V8 have no
-/// `CallSite`; the accessor is inert there.
+/// The guard works on the intrinsic `%Error%`, found as the prototype of
+/// `RangeError`. V8 reads `prepareStackTrace` there, not from
+/// `globalThis.Error`, which page code may have replaced (zone.js does).
+/// When the shim is evaluated, the guard makes that property a
+/// non-configurable accessor:
+/// - The setter stores the page's function in `$U`. Setting one of the
+///   guard's own wrappers stores the function that wrapper stands for
+///   (`$R`, a `WeakMap`). So the save/restore pattern
+///   (`prev = Error.prepareStackTrace; …; Error.prepareStackTrace = prev`,
+///   used by depd and Express) restores the page's function and does not
+///   recurse.
+/// - The getter returns a wrapper, `$ps` bound to `$U`.
+/// - The wrapper replaces every `CallSite` whose `getThis()` passes the
+///   `Instance` brand check with a stand-in, then calls the page's function.
+///   The stand-in is `{__proto__: x}`, where `x` is a null-prototype object
+///   holding the methods. Code that copies the methods of the prototype of
+///   a frame (source-map-support's `cloneCallSite`) therefore finds them.
+///   Its `getThis` and `getFunction` are `$cs`, which returns its second
+///   argument (`undefined` when called as a method without one). Its other
+///   methods are the `CallSite.prototype` methods captured at load, bound
+///   to the real `CallSite`.
+///
+/// `CallSite.prototype` is found once at load with
+/// `Error.captureStackTrace`. Only the wrappers and the stand-ins are
+/// reachable from JS, and both call only captured functions.
+///
+/// **When the property was set up before the shim:**
+/// - Another shim's accessor, recognised by `Symbol.for("onuri.pst")`, is
+///   used as it is. Code that ran before the shim could forge that symbol;
+///   such code is trusted by the threat model.
+/// - A non-writable, non-configurable data property whose value is not a
+///   function is safe and is kept: V8 then formats strings only. This is a
+///   frozen `Error` (SES, `Object.freeze`).
+/// - In these cases `load` refuses to run (`onuri: stack unguarded`),
+///   since the leak would be open:
+///   - any other non-configurable property;
+///   - a captured stack that is not `CallSite`s. Examples are
+///     `Error.stackTraceLimit` at 0, or, in Node.js, a replaced global
+///     `Error` with its own `prepareStackTrace`.
+///
+/// Because the property is a non-configurable accessor, strict-mode
+/// `delete Error.prepareStackTrace` and `Object.defineProperty` on it
+/// throw a `TypeError`. Assigning to it works as before.
+///
+/// **What this does not close**, because the shim cannot:
+/// - V8 formats a stack with the `Error` of the realm that captures it. So
+///   code with a same-origin iframe's `Error`
+///   (`frames[0].Error.captureStackTrace` during an import) still gets the
+///   instance.
+/// - Node.js reads the global `Error`'s own `prepareStackTrace` first. So
+///   code that later replaces the global `Error` binding with one that has
+///   its own `prepareStackTrace` bypasses the guard in Node.js.
+///
+/// Engines other than V8 have no `CallSite`, and the accessor is inert
+/// there. The guard is a fixed block counted apart from W8
+/// ([`STACK_GUARD_MAX`]).
 const STACK: &[(&str, &str)] = &[
-    ("$gg", "function $gg(o,k){return $cl.bind($gd(o,k).get)}"),
     (
         "$ps",
-        "function $ps(e,s){let o=[];for(let i=0;i<s.length;i++){let c=s[i];try{$xg($gt(c));\
-c={__proto__:null};for(let j=0;j<$pk.length;j++)c[$pk[j][0]]=$bd($pk[j][1],s[i]);\
-c.getThis=c.getFunction=$cs}catch(x){}o[i]=c}return $ap($pu,this,[e,o])}",
+        "function $ps(u,e,s){let o=[];for(let i=0;i<s.length;i++){let c=s[i],x;try{$xg($G(c));\
+x={__proto__:null};for(let j=0;j<$K.length;j++)x[$K[j][0]]=$B($K[j][1],c);\
+x.getThis=x.getFunction=$cs;c={__proto__:x}}catch{}o[i]=c}return $ap(u,$Er,[e,o])}",
     ),
     (
         "$pg",
-        "function $pg(){return typeof $pu==\"function\"?$ps:$pu}",
+        "function $pg(){let u=$U,w=u;if(typeof u==\"function\")$V($R,w=$B($ps,0,u),u);return w}",
     ),
-    ("$pz", "function $pz(f){$pu=f}"),
+    ("$pz", "function $pz(f){$U=$Q($R,f)||f}"),
     ("$cs", "function $cs(e,s){return s}"),
     (
         "$pl",
-        "function $pl(){let n=\"prepareStackTrace\",d=$gd($Er,n),o={},u=$Er[n],p;\
-if(d&&!d.configurable)return $L=d.get&&d.get===$Er[$S]?1:0;\
+        "function $pl(){let n=\"prepareStackTrace\",d=$gd($Er,n),u=$Er[n],p;\
+if(d?!d.configurable:!Object.isExtensible($Er))\
+return $L=d?d.get?d.get===$Er[$S]:!d.writable&&typeof d.value!=\"function\":1;\
 $dp($Er,n,{get:$pg,set:$pz,configurable:!1});$dp($Er,$S,{value:$pg});\
-if($Er.captureStackTrace){$pu=$cs;$Er.captureStackTrace(o);p=o.stack[0];\
-if(!p)$L=0;else{$gt=$cl.bind((p=Object.getPrototypeOf(p)).getThis);\
-for(let k of Reflect.ownKeys(p))if(typeof p[k]==\"function\")$pk.push([k,p[k]])}}$pu=u}",
+if($Er.captureStackTrace){$U=$cs;$Er.captureStackTrace(p={});p=p.stack;\
+if(!p?.[0]?.getThis)$L=0;else{$G=$cl.bind((p=Object.getPrototypeOf(p[0])).getThis);\
+for(let k of Reflect.ownKeys(p))if(typeof p[k]==\"function\")$K.push([k,p[k]])}}$U=u}",
     ),
 ];
 
@@ -848,10 +900,19 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
     }
 
     g.out.push_str(CAPTURE);
+    // captures a getter as a function of its receiver
+    g.func(
+        "$gg",
+        ShimKind::Glue,
+        "function $gg(o,k){return $cl.bind($gd(o,k).get)}",
+    );
+    let guard_start = g.out.len();
+    g.out.push_str(STACK_CAPTURE);
     for (name, src) in STACK {
         g.func(name, ShimKind::Glue, src);
     }
     g.out.push_str("$pl();\n");
+    let stack_guard = g.out.len() - guard_start;
     let uses_bytes = spec
         .imports
         .iter()
@@ -1129,7 +1190,7 @@ let r=$ei($te,v,$mb(p,c));return r.read<v.length?$ln($en($te,v)):r.written}",
             "export default async function $load(s){{if($L-1)throw new $Er($L?\"onuri: load runs once\":\"onuri: stack unguarded\");$L=2;\
 let m=s,i,j={import_arg};try{{$Wm(s)}}catch(e){{m=await $Wc(s)}}\
 try{{i=new $WI(m,j)}}catch(e){{if(!(e instanceof $RE))throw e;\
-$dp($WI.prototype,\"then\",{{__proto__:null,value:void 0}});let p=$Wi(m,j);\
+$dp($WI.prototype,\"then\",{{__proto__:null,value:void 0,writable:!1,configurable:!1}});let p=$Wi(m,j);\
 $dp(p,\"constructor\",{{__proto__:null,value:$P}});i=await p}}\
 $I=$xg(i);{}}}",
             if uses_mem { "$M=$I.memory" } else { "" }
@@ -1172,5 +1233,6 @@ $I=$xg(i);{}}}",
     Ok(Shim {
         js: g.out,
         functions: g.functions,
+        stack_guard,
     })
 }

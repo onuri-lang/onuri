@@ -126,18 +126,25 @@ fn inventory_and_size() {
     let full = shim::generate(&full_spec()).unwrap();
     check_inventory(&full);
     println!(
-        "shim bytes: trivial (add) {}, L1-like {}, full test spec {}",
+        "shim bytes: trivial (add) {}, L1-like {}, full test spec {} \
+         (each including the stack guard of {})",
         t.js.len(),
         l1.js.len(),
-        full.js.len()
+        full.js.len(),
+        l1.stack_guard
     );
-    // W8 / criterion 2e: L1's shim is at most 4 KiB
+    // the stack guard is one fixed block with its own cap
+    assert_eq!(t.stack_guard, l1.stack_guard);
+    assert_eq!(t.stack_guard, full.stack_guard);
     assert!(
-        t.js.len() <= 4096 && l1.js.len() <= 4096,
-        "{} {}",
-        t.js.len(),
-        l1.js.len()
+        l1.stack_guard <= shim::STACK_GUARD_MAX,
+        "{}",
+        l1.stack_guard
     );
+    // W8 / criterion 2e: L1's shim is at most 4 KiB, not counting the stack
+    // guard (ADR-0010 amendment note, review of #120)
+    let w8 = |s: &shim::Shim| s.js.len() - s.stack_guard;
+    assert!(w8(&t) <= 4096 && w8(&l1) <= 4096, "{} {}", w8(&t), w8(&l1));
     // unused pieces are not emitted
     assert!(
         !t.js.contains("TextDecoder") && !t.js.contains("$M"),
@@ -1147,7 +1154,7 @@ let nth = 0;
 const fresh = () => import("./shim.mjs?" + ++nth);
 const isInst = t => t instanceof WebAssembly.Instance;
 "#;
-    let scripts: [(&str, String); 6] = [
+    let scripts: [(&str, String); 11] = [
         (
             "stack.mjs",
             r#"
@@ -1199,6 +1206,62 @@ assert.equal(Reflect.deleteProperty(Error, "prepareStackTrace"), false);
 // unset: the default string
 Error.prepareStackTrace = undefined;
 assert.equal(typeof new Error("x").stack, "string");
+// A: save/restore (depd, Express) does not recurse: the getter hands out
+// a wrapper of the page's function and the setter maps it back
+const U = function U(e, cs) { return "U:" + cs.length; };
+Error.prepareStackTrace = U;
+const prev = Error.prepareStackTrace;
+assert.notEqual(prev, U);
+Error.prepareStackTrace = (e, cs) => cs;
+{ const o = {}; Error.captureStackTrace(o); assert.ok(Array.isArray(o.stack)); }
+Error.prepareStackTrace = prev;
+assert.match(new Error("x").stack, /^U:\d+$/);
+Error.prepareStackTrace = Error.prepareStackTrace; // a wrapper of a wrapper is still U
+assert.match(new Error("x").stack, /^U:\d+$/);
+// B: source-map-support's install() and cloneCallSite, then depd's getStack
+// with save/restore, during an import and outside
+const clones = [];
+function CallSiteToString() { return this.getFileName() + ":" + this.getLineNumber(); }
+function cloneCallSite(frame) {
+  const object = {};
+  Object.getOwnPropertyNames(Object.getPrototypeOf(frame)).forEach(name => {
+    object[name] = /^(?:is|get)/.test(name) ? function () { return frame[name].call(frame); } : frame[name];
+  });
+  object.toString = CallSiteToString;
+  clones.push(object);
+  return object;
+}
+Error.prepareStackTrace = function prepareStackTrace(error, stack) {
+  return error + stack.map(f => "\n    at " + cloneCallSite(f)).join("");
+};
+function getStack() {
+  const limit = Error.stackTraceLimit, obj = {}, prep = Error.prepareStackTrace;
+  Error.prepareStackTrace = (o, st) => st;
+  Error.stackTraceLimit = Math.max(10, limit);
+  Error.captureStackTrace(obj, getStack);
+  const st = obj.stack.slice(1);
+  Error.prepareStackTrace = prep;
+  Error.stackTraceLimit = limit;
+  return st;
+}
+let depdStack;
+globalThis.document.createTextNode = () => { depdStack = getStack(); return {}; };
+const s3 = await fresh(); // the trap above stopped the first instance
+await s3.default(bytes);
+s3.say_at(0, 0);
+assert.ok(depdStack.some(c => String(c.getFileName()).startsWith("wasm://")));
+assert.ok(!depdStack.some(c => isInst(c.getThis())));
+getStack();
+let trap;
+try { s3.unit(40000); } catch (e) { trap = e.stack; }
+assert.match(trap, /^RuntimeError: .*\n {4}at /);
+assert.ok(trap.includes("wasm://"), trap);
+const wasmClones = clones.filter(c => String(c.getFileName()).startsWith("wasm://"));
+assert.ok(wasmClones.length >= 1);
+for (const c of clones) assert.ok(!isInst(c.getThis()));
+for (const c of wasmClones) assert.equal(c.getFunction(), undefined);
+assert.match(new Error("y").stack, /^Error: y\n {4}at /);
+Error.prepareStackTrace = undefined;
 // a second shim copy in the same realm recognises the accessor and loads
 const s2 = await fresh();
 await s2.default(bytes);
@@ -1208,11 +1271,96 @@ console.info("DONE");
             .to_string(),
         ),
         (
-            "locked.mjs",
+            "locked_fn.mjs",
             r#"
-Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
+// locked before the shim with a function: the leak would be open
+Object.defineProperty(Error, "prepareStackTrace", { value: (e, cs) => cs, writable: false, configurable: false });
 const s = await fresh();
 await assert.rejects(s.default(bytes), { message: "onuri: stack unguarded" });
+console.info("DONE");
+"#
+            .to_string(),
+        ),
+        (
+            "locked_safe.mjs",
+            r#"
+// E: locked before the shim with no function (SES-style): V8 formats
+// strings only, so the shim loads
+Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
+const s = await fresh();
+await s.default(bytes);
+let st;
+try { s.unit(40000); } catch (e) { st = e.stack; }
+assert.equal(typeof st, "string");
+console.info("DONE");
+"#
+            .to_string(),
+        ),
+        (
+            "frozen.mjs",
+            r#"
+// E: a frozen Error without the property (as in browsers; Node.js has a
+// default function there, which a freeze would lock in, so that is refused)
+// cannot get one: safe, loads
+delete Error.prepareStackTrace;
+Object.freeze(Error);
+const s = await fresh();
+await s.default(bytes);
+assert.equal(s.add(1, 2), 3);
+console.info("DONE");
+"#
+            .to_string(),
+        ),
+        (
+            "subclass.mjs",
+            r#"
+// C: the guard is on the intrinsic %Error%; page code that replaced the
+// global Error with a subclass before the shim (zone.js style) still sets
+// the guarded property through the inherited accessor
+const NativeError = Error;
+globalThis.Error = class AppError extends NativeError {};
+const s = await fresh();
+await s.default(bytes);
+assert.equal(Object.getOwnPropertyDescriptor(NativeError, "prepareStackTrace").configurable, false);
+Error.prepareStackTrace = (e, cs) => cs;
+assert.ok(!Object.hasOwn(Error, "prepareStackTrace"));
+let st;
+try { s.unit(40000); } catch (e) { st = e.stack; }
+assert.ok(Array.isArray(st) && st.length > 0);
+assert.ok(!st.some(c => isInst(c.getThis())));
+console.info("DONE");
+"#
+            .to_string(),
+        ),
+        (
+            "replaced.mjs",
+            r#"
+// C: Node.js formats with the global Error's own prepareStackTrace; one set
+// up before the shim that does not hand back CallSites leaves nothing to
+// guard, so the shim refuses
+globalThis.Error = function NotError() {};
+globalThis.Error.prepareStackTrace = (e, cs) => "formatted";
+const s = await fresh();
+await assert.rejects(s.default(bytes), { message: "onuri: stack unguarded" });
+console.info("DONE");
+"#
+            .to_string(),
+        ),
+        (
+            "fallback_accessor.mjs",
+            r#"
+// D: a configurable accessor `then` there before is replaced by a
+// non-writable, non-configurable `undefined`
+WebAssembly.Instance = new Proxy(WebAssembly.Instance, {
+  construct() { throw new RangeError("too large"); },
+});
+const proto = WebAssembly.Instance.prototype;
+Object.defineProperty(proto, "then", { configurable: true, get() { return undefined; } });
+const s = await fresh();
+await s.default(bytes);
+assert.deepEqual(Object.getOwnPropertyDescriptor(proto, "then"),
+  { value: undefined, writable: false, enumerable: false, configurable: false });
+assert.equal(s.add(2, 3), 5);
 console.info("DONE");
 "#
             .to_string(),
