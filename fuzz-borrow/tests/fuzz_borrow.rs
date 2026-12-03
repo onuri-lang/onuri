@@ -297,7 +297,7 @@ fn minimized_findings() {
         }
         n += 1;
     }
-    assert_eq!(n, 9);
+    assert_eq!(n, 10);
 }
 
 /// Open holes the fuzzer finds on `main` today (tracked; ADR-0007 principle 2), matched on a
@@ -309,7 +309,9 @@ fn minimized_findings() {
 /// - hole 2: #142, a value-scope view passed through a view-returning call is not lent to the
 ///   outer call;
 /// - hole 3: #143, a range bound or `get` argument that changes the base runs after the base
-///   is viewed.
+///   is viewed;
+/// - hole 4: #145, a re-slice of a value-scope view of a global may be lent to a callee that
+///   changes it (possibly fixed by #139 too; check there).
 fn known_hole(src: &str) -> bool {
     src.lines().any(|l| {
         let t = l.trim_start();
@@ -334,7 +336,11 @@ fn known_hole(src: &str) -> bool {
         // `&{ v.as_slice() }[0..pushr(&mut v)]`, `t.get(0..pushb(&mut b))`) runs after the
         // base's view and length were taken.
         let call_in_bound = bracket_args(t).iter().any(|a| has_call(a));
-        for_value_scope || call_of_value_scope || call_in_bound
+        // Hole 4: a re-slice of a block value (`&{ G.as_slice() }[0..3]`, `&mut { … }[…]`).
+        let reslice_value_scope = ["&{", "&mut {"]
+            .iter()
+            .any(|p| t.match_indices(p).any(|(i, _)| t[i..].contains("}[")));
+        for_value_scope || call_of_value_scope || call_in_bound || reslice_value_scope
     })
 }
 

@@ -471,7 +471,6 @@ impl<'r> Gen<'r> {
                     }
                 }
                 4 => {
-                    let Some(v) = self.of(K::Arr) else { continue };
                     if !self.cfg.legacy && self.r.pct(60) {
                         // Text `get(range)` whose bound changes the text's owner.
                         let Some(f) = self.of(K::Fs) else { continue };
@@ -481,11 +480,17 @@ impl<'r> Gen<'r> {
                             self.str_view()
                                 .unwrap_or_else(|| format!("{}.as_str()", f.name))
                         };
-                        let e = self.eff(Some(&f));
+                        // The owner is changed more often here: that is the point of the form.
+                        let e = if f.m && self.r.pct(30) {
+                            format!("pushb(&mut {})", f.name)
+                        } else {
+                            self.eff(Some(&f))
+                        };
                         format!(
                             "(match {base}.get(0u32..{e}) {{ Some(t) => if t.byte_len() > 1 {{ t.as_bytes()[1] as u32 }} else {{ 0u32 }}, None => 0u32 }})"
                         )
                     } else {
+                        let Some(v) = self.of(K::Arr) else { continue };
                         let e = self.eff(Some(&v));
                         format!("{}[{e}]", v.name)
                     }
