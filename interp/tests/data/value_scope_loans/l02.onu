@@ -1,0 +1,13 @@
+// library: a block value of a global through a view-returning call is lent to a callee that calls an extern; the host may re-enter an export that clears it.
+global var GF: FixedVec<u32, 4> = FixedVec::new();
+extern fn host_poll(t: u64) -> i32;
+fn idv(s: &[u32]) -> &[u32] { return s; }
+fn rd(s: &[u32]) -> u32 { unsafe { host_poll(1); } if s.len() > 0u32 { return s[0]; } return 0u32; }
+#[export("lib_clear")]
+pub fn on_clear(a: u64) { critical { GF.clear(); } }
+#[export("lib_read")]
+pub fn on_read(a: u64) -> u32 {
+    var r = 0u32;
+    critical { r = rd(idv(if a > 0u64 { GF.as_slice() } else { GF.as_slice() })); }
+    return r;
+}

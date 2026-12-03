@@ -1,0 +1,9 @@
+// `for` over a `match` value whose arms view different locals; the body changes the last arm's.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    var b: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32); let _ = b.push(2u32); let _ = b.push(3u32);
+    let o: Option<u32> = if a.len() > 5u32 { Some(1u32) } else { None };
+    for e in match o { Some(_) => a.as_slice(), None => b.as_slice() } { b.clear(); output(e); }
+}

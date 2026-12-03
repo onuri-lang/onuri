@@ -1,0 +1,9 @@
+// A block value holding a temporary (#118) beside a view argument of a local; the body clears the local.
+extern fn output(v: u32);
+fn mk() -> u32 { return 1u32; }
+fn rd(k: &u32) -> u32 { return *k; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32); let _ = v.push(2u32);
+    for e in { output(rd(&mk())); v.as_slice() } { v.clear(); output(e); }
+}
