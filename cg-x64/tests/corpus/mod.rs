@@ -227,6 +227,8 @@ pub fn trap_kind(msg: &str) -> &'static str {
         m if m.contains("out of bounds") => "bounds",
         m if m.contains("does not fit") => "fcvt",
         "stack overflow" => "stack overflow",
+        // RFC-0011 / ADR-0022: a `call_indirect` outside its type's class (cg-a64 only).
+        m if m.starts_with("fnptr_class") => "fnptr_class",
         m => panic!("unknown trap `{m}`"),
     }
 }

@@ -279,7 +279,7 @@ pub struct Machine<'m, H: Host> {
     /// runs the pruned module).
     kept: HashSet<&'m str>,
     /// The static type of each `call_indirect` (by instruction address), for the class
-    /// check (ADR-0021).
+    /// check (ADR-0022).
     indirect: HashMap<usize, crate::ir::FnSig>,
     /// The address-taken functions: the only targets a class check accepts.
     taken: HashSet<&'m str>,
@@ -1037,8 +1037,9 @@ impl<'m, H: Host> Machine<'m, H> {
     /// `call_indirect %p(args)` (RFC-0011 section 4.2): `%p` is a code address `func.addr`
     /// gave ([`code_addr`]). Through a type with `cap(no_heap)` or `cap(ui_thread)` the target
     /// must be an address-taken function whose type converts to it, or the call traps
-    /// `fnptr_class` (ADR-0021), as natively. Through a plain type any other value, null
-    /// included, reaches no function, which is a runtime error (natively a fault).
+    /// `fnptr_class` (ADR-0022), as natively. Through a plain type an address-taken target
+    /// must be of the type's class too; any other value, null included, is foreign: it reaches
+    /// no function here, which is a runtime error (natively a fault).
     fn call_indirect(
         &mut self,
         inst: &Inst,
@@ -1054,11 +1055,13 @@ impl<'m, H: Host> Machine<'m, H> {
                 .map(|k| &module.fns[k]),
             _ => None,
         };
+        // In the table: the target is an address-taken function. A capability type demands it;
+        // a plain type accepts an address outside the table (foreign code), but one inside it
+        // must be of the type's class too (ADR-0022), as natively.
+        let in_table = f.filter(|f| self.taken.contains(f.name.as_str()));
         if let Some(sig) = self.indirect.get(&(inst as *const Inst as usize))
-            && crate::check::checks_class(sig)
-            && !f.is_some_and(|f| {
-                self.taken.contains(f.name.as_str()) && crate::check::in_class(f, sig)
-            })
+            && (crate::check::checks_class(sig) || in_table.is_some())
+            && !in_table.is_some_and(|f| crate::check::in_class(f, sig))
         {
             return Err(Fault::Err(
                 Diag::new(

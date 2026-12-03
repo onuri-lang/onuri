@@ -1077,7 +1077,7 @@ fn @main() -> unit {{
 
 /// The `u64` escape of the round-3 review: a pointer stored to memory can be read back as an
 /// integer and handed to foreign code with no `fnptr` type in sight, so in an executable a
-/// function whose pointer type is stored to memory is an any-thread root (ADR-0021).
+/// function whose pointer type is stored to memory is an any-thread root (ADR-0022).
 #[test]
 fn a_pointer_stored_to_memory_makes_an_any_thread_root() {
     let src = "onuri.ir 0
@@ -1113,7 +1113,7 @@ fn @main() -> unit {
     );
 }
 
-/// The interpreter's class check (ADR-0021): a `no_heap`-typed call whose pointer holds
+/// The interpreter's class check (ADR-0022): a `no_heap`-typed call whose pointer holds
 /// null traps `fnptr_class`, as natively.
 #[test]
 fn a_null_class_checked_call_traps() {

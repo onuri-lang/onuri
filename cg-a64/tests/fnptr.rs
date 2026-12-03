@@ -394,7 +394,7 @@ fn @main() -> unit {
     assert_eq!(sim(&elf), (vec![42], End::Ok, None));
 }
 
-// ---------------------------------------------------------------- class checks (ADR-0021)
+// ---------------------------------------------------------------- class checks (ADR-0022)
 
 /// `[u8; 7]` in the text stands for the struct `fields` (IR text has no struct types).
 fn with_struct(src: &str, fields: Vec<Ty>) -> Module {
@@ -486,7 +486,7 @@ fn @exp() -> unit {
     ret
 }
 ; Not `no_heap` (no attribute), so outside the `no_heap` class; it uses no heap, since its
-; pointer is stored to memory and that makes it an any-thread root (ADR-0021).
+; pointer is stored to memory and that makes it an any-thread root (ADR-0022).
 fn @plain() -> unit {
 ^entry:
     ret
@@ -639,7 +639,7 @@ fn cross_class_calls_trap_and_same_class_calls_run() {
 
 /// A plain pointer type may hold a foreign function (an Android callback from C), which is in
 /// no table: its calls are not class-checked. A `cap(ui_thread)` type is: a foreign function
-/// behind one traps (a stated limit of ADR-0021).
+/// behind one traps (a stated limit of ADR-0022).
 #[test]
 fn plain_foreign_callbacks_run_and_capability_types_are_checked() {
     let (mut m, elf) = machine(1);
@@ -696,4 +696,58 @@ fn class_checks_cost_little_code() {
     .unwrap();
     eprintln!("L1 .so: {} bytes", so.file.len());
     assert!(so.file.len() <= 16 * 1024, "{} bytes", so.file.len());
+}
+
+/// The review of e7e94d4: a function's bits relabelled through memory into a **plain** pointer
+/// slot. (1) A `ui_thread` function reached from code that is not `ui_thread` (A7), (2) a
+/// function the `nonblocking` check never saw, (3) `(u32) -> u32` called as `() -> u32`, which
+/// printed a garbage value natively. The target lies in the class table, so it must be of the
+/// plain type's class: each traps `fnptr_class`, on the interpreter and natively.
+#[test]
+fn plain_slot_relabels_trap_fnptr_class() {
+    for (name, m) in fnptr_corpus::relabel_programs(false) {
+        let (i, n) = both(&m);
+        assert_eq!(i, Err("fnptr_class".into()), "{name} on the interpreter");
+        assert_eq!(n, Err("fnptr_class".into()), "{name} on a64-sim");
+    }
+    // The `nonblocking` program as the review wrote it (the target calls `@net_wait`): the
+    // checker accepts it, since the target's type is outside the static set, and the
+    // interpreter traps before the call.
+    let (_, m) = fnptr_corpus::relabel_programs(true)
+        .into_iter()
+        .find(|(n, _)| *n == "plain_relabel_nonblocking")
+        .unwrap();
+    onuri_interp::check::check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut vm =
+        onuri_interp::interp::Machine::new(&m, onuri_interp::host::TaskHost::new(vec![])).unwrap();
+    let e = vm.run_entry().unwrap_err();
+    assert!(
+        e.kind == "trap" && e.msg.starts_with("fnptr_class"),
+        "{}",
+        e.to_json()
+    );
+    // And in a C library (the review's A7 case), `lower_so` accepts it and emits the check.
+    let (_, mut m) = fnptr_corpus::relabel_programs(false).swap_remove(0);
+    m.c_library = true;
+    m.fns.retain(|f| !f.attrs.entry);
+    for f in &mut m.fns {
+        if f.name == "@run" {
+            f.attrs.export = Some("run".into());
+            f.name = "@run".into();
+        }
+    }
+    let so = cg_a64::lower::lower_so(
+        &m,
+        &cg_a64::lower::SoOptions {
+            soname: "libt.so".into(),
+            needed: vec![],
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let udf11 = so
+        .file
+        .chunks(4)
+        .filter(|w| w.len() == 4 && u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == 11)
+        .count();
+    assert!(udf11 > 0, "no fnptr_class stub in the .so");
 }

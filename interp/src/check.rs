@@ -61,7 +61,7 @@ fn callees<'a>(m: &'a Module, f: &'a Func) -> Vec<(&'a str, usize)> {
 }
 
 /// Whether a `call_indirect` through a pointer of type `sig` checks the class of its target
-/// at run time (ADR-0021): when the type carries `cap(no_heap)` or `cap(ui_thread)`. A plain
+/// at run time (ADR-0022): when the type carries `cap(no_heap)` or `cap(ui_thread)`. A plain
 /// pointer type may hold a foreign function (a C callback, an `Option<unsafe fn>` field), which
 /// is in no table; its calls are not checked, and the rules that read the target set already
 /// treat a call through it like a call of foreign code (RFC-0011 §10.7 I5).
@@ -80,7 +80,7 @@ pub fn in_class(g: &Func, sig: &FnSig) -> bool {
 }
 
 /// The static pointer type of every `call_indirect` in `m`, keyed by the instruction's
-/// address (`&Inst as *const _ as usize`), for the interpreter's class check (ADR-0021).
+/// address (`&Inst as *const _ as usize`), for the interpreter's class check (ADR-0022).
 pub fn call_indirect_types(m: &Module) -> HashMap<usize, FnSig> {
     let mut out = HashMap::new();
     for f in &m.fns {
@@ -918,7 +918,7 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
 /// through a value of a `fnptr` type that `g`'s own pointer type converts to, appearing at any
 /// depth in an extern's signature, an export's signature or the target of `inttoptr` (memory
 /// foreign code shares), or **stored to memory** (`store`, `copy.bytes`), where other code may
-/// read its bits as an integer and hand them on (ADR-0021).
+/// read its bits as an integer and hand them on (ADR-0022).
 fn foreign_route(m: &Module, g: &Func) -> Option<String> {
     if m.c_library {
         return Some("is in a C library, where foreign code may hold it".into());

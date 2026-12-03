@@ -293,3 +293,172 @@ fn @main() -> unit {{
         call_args.join(", ")
     )
 }
+
+/// The plain-slot relabel programs of the review of e7e94d4 (ADR-0022): a function's pointer
+/// bits are read out of one struct as a `u64` and written over a **plain** pointer field of
+/// another, then called. IR text has no struct types, so `[u8; 6]` (the source struct
+/// `{u64, src}`) and `[u8; 7]` (the destination `{u64, dst}`) are put in with the Rust API.
+/// Each must trap `fnptr_class`: the target is in the class table but outside the plain
+/// type's class. With `blocking`, the source function calls `@net_wait` (for the interpreter's
+/// `nonblocking` check; natively it calls `@output`).
+pub fn relabel_programs(blocking: bool) -> Vec<(&'static str, onuri_interp::ir::Module)> {
+    use onuri_interp::ir::{FnSig, Op, Ty};
+    let fp = |params: Vec<Ty>, ret: Ty, ui_thread: bool| {
+        Ty::FnPtr(Box::new(FnSig {
+            params,
+            ret,
+            no_heap: false,
+            ui_thread,
+        }))
+    };
+    let u32t = Ty::Int {
+        signed: false,
+        bits: 32,
+    };
+    let u64t = Ty::Int {
+        signed: false,
+        bits: 64,
+    };
+    let work = if blocking {
+        "extern fn @net_wait() -> unit\n"
+    } else {
+        ""
+    };
+    let body = if blocking {
+        "    call_extern @net_wait()"
+    } else {
+        "    %seven = const u32 7\n    call_extern @output(%seven)"
+    };
+    let common = |targets: &str, run_attr: &str, call: &str, src: &str| {
+        format!(
+            "onuri.ir 0
+extern fn @output(u32) -> unit
+{work}{targets}
+fn @poke(%p: ptr<u64, private>, %x: u64) -> unit {{
+^entry:
+    %one = const u32 1
+    %q = elem.addr %p, %one
+    store %q, %x
+    ret
+}}
+fn @peek(%p: ptr<u64, private>) -> u64 {{
+^entry:
+    %one = const u32 1
+    %q = elem.addr %p, %one
+    %x = load %q
+    ret %x
+}}
+{run_attr}fn @run(%s: ptr<[u8; 7], private>) -> unit {{
+^entry:
+    %f = field.addr %s, 1
+    %q = load %f
+{call}
+    ret
+}}
+entry
+fn @main() -> unit {{
+^entry:
+    %t = stack.alloc [u8; 6]
+    %tf = field.addr %t, 1
+    %g = func.addr @{src}
+    store %tf, %g
+    %t0 = field.addr %t, 0
+    %x = call @peek(%t0)
+    %s = stack.alloc [u8; 7]
+    %f0 = field.addr %s, 0
+    call @poke(%f0, %x)
+    call @run(%s)
+    ret
+}}
+"
+        )
+    };
+    let build = |src: String, from: Ty, to: Ty| {
+        let mut m =
+            onuri_interp::parse::parse(&src).unwrap_or_else(|d| panic!("{}\n{src}", d.to_json()));
+        let ph = |n| {
+            Ty::Array(
+                Box::new(Ty::Int {
+                    signed: false,
+                    bits: 8,
+                }),
+                n,
+            )
+        };
+        let t = Ty::Struct("T".into(), vec![u64t.clone(), from]);
+        let s = Ty::Struct("S".into(), vec![u64t.clone(), to]);
+        let fix = |ty: &mut Ty| {
+            let swap = |x: &mut Ty| {
+                if *x == ph(7) {
+                    *x = s.clone();
+                } else if *x == ph(6) {
+                    *x = t.clone();
+                }
+            };
+            swap(ty);
+            if let Ty::Ptr { pointee, .. } = ty {
+                swap(pointee);
+            }
+        };
+        for f in &mut m.fns {
+            for (_, ty) in &mut f.params {
+                fix(ty);
+            }
+            for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                if let Op::StackAlloc(ty) = &mut i.op {
+                    fix(ty);
+                }
+            }
+        }
+        m
+    };
+    let unit = || Ty::Unit;
+    vec![
+        // (1) A7: a `ui_thread` function called through a plain slot from code that is not
+        // `ui_thread`.
+        (
+            "plain_relabel_ui_thread",
+            build(
+                common(
+                    &format!("cap(ui_thread)\nfn @ui() -> unit {{\n^entry:\n{body}\n    ret\n}}"),
+                    "",
+                    "    call_indirect %q()",
+                    "ui",
+                ),
+                fp(vec![], unit(), true),
+                fp(vec![], unit(), false),
+            ),
+        ),
+        // (2) `nonblocking`: async code calls a plain slot holding a function the static target
+        // set does not contain (its type is `ui_thread`), which blocks.
+        (
+            "plain_relabel_nonblocking",
+            build(
+                common(
+                    &format!(
+                        "cap(ui_thread)\nfn @blocks() -> unit {{\n^entry:\n{body}\n    ret\n}}"
+                    ),
+                    "cap(nonblocking)\n",
+                    "    call_indirect %q()",
+                    "blocks",
+                ),
+                fp(vec![], unit(), true),
+                fp(vec![], unit(), false),
+            ),
+        ),
+        // (3) Silently wrong before the fix: `(u32) -> u32` called as `() -> u32`.
+        (
+            "plain_relabel_signature",
+            build(
+                common(
+                    "fn @g_n(%x: u32) -> u32 {\n^entry:\n    %y = add.wrap %x, %x\n    ret %y\n}",
+                    "",
+                    "    %r = call_indirect %q()\n    call_extern @output(%r)",
+                    "g_n",
+                ),
+                fp(vec![u32t.clone()], u32t.clone(), false),
+                fp(vec![], u32t, false),
+            ),
+        ),
+    ]
+}

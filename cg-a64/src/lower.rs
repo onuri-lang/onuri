@@ -72,7 +72,7 @@
 //!
 //! **Function pointers** (RFC-0011 section 4.2, Android step 1). Every
 //! address-taken function has an entry in a jump table at the end of
-//! `.text`, one `B fn` each, ordered by class (ADR-0021): by parameter and
+//! `.text`, one `B fn` each, ordered by class (ADR-0022): by parameter and
 //! result types, then `plain`, `no_heap`, `no_heap + ui_thread`,
 //! `ui_thread`, so the functions a pointer type accepts are one contiguous
 //! range. `func.addr` is a PC-relative `ADR` of the entry, and
@@ -81,7 +81,10 @@
 //! type with `cap(no_heap)` or `cap(ui_thread)` the call first checks that
 //! X16 lies in that type's range (`ADR`, `SUB`, `CMP`, `B.HS`), else it
 //! traps `fnptr_class` (`udf #11`); null and any forged address fail it. A
-//! plain pointer type may hold a C function, so it is called unchecked.
+//! plain pointer type may hold a C function, so an address outside the table
+//! is called unchecked (foreign code); an address inside the table must lie in
+//! the plain type's own range too, so a capability-typed function or one of
+//! another signature relabelled through memory into a plain slot traps.
 //! `fnptr.null` is 0 and `fnptr.is_null` compares with 0.
 //!
 //! **Boundary checks** (RFC-0011 sections 4.1, 4.11 N2b). Foreign code may
@@ -197,7 +200,7 @@ pub mod trap {
     /// `boundary_null`).
     pub const BOUNDARY_NULL: u16 = 10;
     /// A `call_indirect` through a `cap(no_heap)` or `cap(ui_thread)` type whose
-    /// target is not in that type's class table (ADR-0021).
+    /// target is not in that type's class table (ADR-0022).
     pub const FNPTR_CLASS: u16 = 11;
 }
 
@@ -583,11 +586,22 @@ enum Callee {
     /// An import's PLT stub (shared library).
     Import(usize),
     /// The function pointer in this value slot (SP offset): `call_indirect`, with the class
-    /// range it must lie in (first entry, length in bytes) when its type is checked.
-    Slot(i64, Option<(Label, i64)>),
+    /// check its type needs.
+    Slot(i64, Option<ClassCheck>),
 }
 
-/// The class table of the address-taken functions (ADR-0021): entries in table order, each
+/// What a `call_indirect` checks before `BLR` (ADR-0022).
+#[derive(Clone, Copy)]
+struct ClassCheck {
+    /// The class range the target must lie in: first entry, length in bytes.
+    first: Label,
+    len: i64,
+    /// A plain type: an address outside the whole table (first entry, length) is foreign and
+    /// passes; only an address inside it must lie in the class range.
+    plain: Option<(Label, i64)>,
+}
+
+/// The class table of the address-taken functions (ADR-0022): entries in table order, each
 /// with its function's name, signature and entry label.
 #[derive(Default)]
 struct Classes {
@@ -627,6 +641,12 @@ impl Classes {
             end: Some(a.label()),
             entries,
         }
+    }
+
+    /// The whole table: first entry and length in bytes, `None` when it is empty.
+    fn table(&self) -> Option<(Label, i64)> {
+        let first = self.entries.first()?;
+        Some((first.2, 4 * self.entries.len() as i64))
     }
 
     fn entry(&self, f: &str) -> Option<Label> {
@@ -818,7 +838,7 @@ struct Cg<'m> {
     /// Functions foreign code may enter: exports and address-taken functions, which check
     /// their arguments (RFC-0011 sections 4.1, 4.11).
     foreign: std::collections::HashSet<String>,
-    /// The jump table of the address-taken functions (ADR-0021).
+    /// The jump table of the address-taken functions (ADR-0022).
     classes: Classes,
 }
 
@@ -2213,7 +2233,19 @@ impl<'m> Cg<'m> {
                 };
                 let ret = s.ret.clone();
                 let class = if onuri_interp::check::checks_class(s) {
-                    Some(self.classes.range(s)?)
+                    let (first, len) = self.classes.range(s)?;
+                    Some(ClassCheck {
+                        first,
+                        len,
+                        plain: None,
+                    })
+                } else if let Some(table) = self.classes.table() {
+                    let (first, len) = self.classes.range(s)?;
+                    Some(ClassCheck {
+                        first,
+                        len,
+                        plain: Some(table),
+                    })
                 } else {
                     None
                 };
@@ -2325,7 +2357,7 @@ impl<'m> Cg<'m> {
             }
             Op::FuncAddr(f) => {
                 // PC-relative (+-1 MiB of code), so no relocation in a library. An
-                // address-taken function's address is its class-table entry (ADR-0021); an
+                // address-taken function's address is its class-table entry (ADR-0022); an
                 // export's interim `u64` (RFC-0014) is the function itself.
                 let l = self
                     .classes
@@ -2407,13 +2439,22 @@ impl<'m> Cg<'m> {
                 // After the arguments, so no argument register is overwritten; `ld` may use
                 // IP1 for a far slot, never IP0.
                 self.ld(IP0, SP, at)?;
-                if let Some((first, len)) = class {
-                    // ADR-0021: the target lies in its class's table range, or trap. T0..T6
-                    // are free here (the arguments are in place).
-                    self.a.branch(Inst::Adr { rd: T1, offset: 0 }, first)?;
+                if let Some(c) = class {
+                    // ADR-0022: the target lies in its class's table range, or trap. T0..T6
+                    // are free here (the arguments are in place). For a plain type, an
+                    // address outside the whole table is foreign code and skips the check.
+                    let call = self.a.label();
+                    if let Some((table, size)) = c.plain {
+                        self.a.branch(Inst::Adr { rd: T1, offset: 0 }, table)?;
+                        self.alu(AddSub::Sub, false, T0, IP0, T1)?;
+                        self.cmp_imm(T0, size)?;
+                        self.bc(Cond::Hs, call)?;
+                    }
+                    self.a.branch(Inst::Adr { rd: T1, offset: 0 }, c.first)?;
                     self.alu(AddSub::Sub, false, T0, IP0, T1)?;
-                    self.cmp_imm(T0, len)?;
+                    self.cmp_imm(T0, c.len)?;
                     self.trap_bc(Cond::Hs, trap::FNPTR_CLASS)?;
+                    self.bind(call)?;
                 }
                 self.e(Inst::Blr { rn: IP0 })?;
             }

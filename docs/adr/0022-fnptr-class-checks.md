@@ -1,4 +1,4 @@
-# ADR-0021: Function pointer calls are checked by capability class
+# ADR-0022: Function pointer calls are checked by capability class
 
 - **Status:** Accepted
 - **Date:** 2026-12-03
@@ -29,7 +29,11 @@ IR v0 allows memory punning: packed layout, `elem.addr` without bounds, and `cop
      - `func.addr` gives the entry's address.
      - A checked call costs four instructions before `BLR`: `ADR` of the range, `SUB`, `CMP`, and `B.HS` to `udf #11`. Null and every address outside the range fail the check.
    - **Interpreter:** it matches the address against the token of an address-taken function and applies the same conversion test. A failure is a `trap` with the message `fnptr_class`.
-2. **Plain pointer types are not checked.** A plain type, with neither capability bit, may hold a foreign function: a C callback, or an `Option<unsafe fn>` field (RFC-0011 C1, #131). Such a function is in no table. The rules that read the target set already treat a call through such a pointer like a call of foreign code (RFC-0011 §10.7 I5). A foreign function behind a `cap(ui_thread)` type traps `fnptr_class`; this is a stated limit.
+2. **Plain pointer types are checked only inside the table.** A plain type, with neither capability bit, may hold a foreign function: a C callback, or an `Option<unsafe fn>` field (RFC-0011 C1, #131). Such a function is in no table.
+   - An address outside the whole table is called unchecked. The rules that read the target set already treat such a call like a call of foreign code (RFC-0011 §10.7 I5).
+   - An address inside the table must lie in the plain type's own class range: same parameter and result types, plain or `no_heap`. Otherwise the call traps `fnptr_class`. So a capability-typed function, or one of another signature, relabelled through memory into a plain slot traps instead of running. This was the review of e7e94d4: an A7 bypass in a C library, a `nonblocking` bypass, and a `(u32) -> u32` called as `() -> u32` that printed a garbage value natively.
+   - `cg-a64` adds four instructions to such a call when the program has a table: `ADR`, `SUB`, `CMP`, `B.HS` over the whole table. The interpreter applies the same rule to tokens of address-taken functions.
+   - A foreign function behind a `cap(ui_thread)` type traps `fnptr_class`; this is a stated limit.
 3. **Thread roots through memory.** In an executable, an address-taken function that is not `ui_thread` is an any-thread root in either of two cases:
    - a `fnptr` type its pointer converts to appears in an extern or export signature or an `inttoptr` target;
    - such a type is stored to memory (`store`, `copy.bytes`). Memory is the only way a pointer's bits become an integer, because IR v0 has no `ptrtoint` and `bitcast` of a `fnptr` stays forbidden.
@@ -42,7 +46,9 @@ IR v0 allows memory punning: packed layout, `elem.addr` without bounds, and `cop
 
 ## Consequences
 
-- The target set of a capability-typed `call_indirect` is complete for every call made from IR, whatever memory holds. E3, `nonblocking` and A7 hold through pointers.
+- E3, `nonblocking` and A7 hold through pointers for every call through a capability type, and for every plain call whose target lies in the class table, whatever memory holds. A plain call to an address outside the table is foreign code, and these rules rely on RFC-0011 §10.7 I5 there.
+- **Limit:** `cg-a64` reaches the table and the function entries with a PC-relative `ADR` (±1 MiB), so a `.text` larger than 1 MiB that takes function addresses fails to build with an offset error. It never miscompiles. The follow-up is `ADRP` + `ADD` (issue #144).
+- **Conservative thread rule:** a callback table kept in local memory, such as a `stack.alloc` array of pointers that never leaves the program, makes its functions any-thread roots. Such a function that touches a plain global, or uses the heap, is then rejected even though no other thread can reach it. A sharper escape analysis can lift this later.
 - **Cost:** one 4-byte table entry per address-taken function and one extra branch per indirect call. Four instructions per checked call. The L1 `.so` takes no address and is unchanged (≤ 16 KiB).
 - `cg-x64`, `cg-thumb` and `cg-wasm` reject function pointers (`unsupported_target`, `unsupported_wasm`). When one implements them, it implements this check.
 
