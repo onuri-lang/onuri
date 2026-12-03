@@ -1,0 +1,542 @@
+//! RFC-0011 core steps 1–2 in the frontend: function pointer types and values (section 4.2),
+//! capabilities as part of the type, `unsafe fn` from foreign data, `#[layout(c)]` structs
+//! (section 4.1) and the boundary-type check of foreign signatures, with every must-reject
+//! program the RFC names for these steps (sections 4.10, 4.11, 10.6). The same programs run
+//! natively in `cg-a64/tests/fnptr_src.rs`.
+
+use onuri_interp::Diag;
+use onuri_interp::check::check;
+use onuri_interp::front::{Candidate, compile_with};
+use onuri_interp::host::EmbeddedHost;
+use onuri_interp::interp::{Machine, Outcome, Val};
+use onuri_interp::ir::{Op, Term, Ty};
+
+fn compile(src: &str) -> Result<onuri_interp::ir::Module, Diag> {
+    compile_with(src, Candidate::A)
+}
+
+fn run(src: &str) -> u64 {
+    let m = compile(src).unwrap_or_else(|d| panic!("{}\n{src}", d.to_json()));
+    check(&m).unwrap_or_else(|ds| panic!("{}", ds[0].to_json()));
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    match vm.run_entry().unwrap() {
+        Outcome::Returned(Val::Int { v, .. }) => v,
+        o => panic!("{o:?}"),
+    }
+}
+
+fn reject(src: &str) -> Diag {
+    match compile(src) {
+        Ok(_) => panic!("compiled, but must fail:\n{src}"),
+        Err(d) => d,
+    }
+}
+
+fn extra<'d>(d: &'d Diag, k: &str) -> Option<&'d str> {
+    d.extra
+        .iter()
+        .find(|(x, _)| *x == k)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Must fail with the `rule` (or, for `capability`, the kind and the capability).
+fn rejects(src: &str, want: &str) {
+    let d = reject(src);
+    let got = if d.kind == "capability" {
+        format!("capability {}", extra(&d, "cap").unwrap_or(""))
+    } else {
+        extra(&d, "rule").unwrap_or(&d.msg).to_string()
+    };
+    assert!(
+        got == want || (want == "mismatch" && d.msg.contains("expected")),
+        "want {want}, got {got}: {}\n{src}",
+        d.to_json()
+    );
+}
+
+const FNS: &str = "
+fn double(x: u32) -> u32 { return x * 2; }
+fn triple(x: u32) -> u32 { return x * 3; }
+#[cap(no_heap)] fn sq(x: u32) -> u32 { return x * x; }
+#[cap(ui_thread)] fn on_ui(x: u32) -> u32 { return x + 100; }
+fn apply(f: fn(u32) -> u32, x: u32) -> u32 { return f(x); }
+fn pick(b: bool) -> fn(u32) -> u32 { if b { return double; } return triple; }
+fn bump(c: &mut u32) { *c += 1; }
+struct P { x: u32, y: u32 }
+fn sum(p: &P) -> u32 { return p.x + p.y; }
+";
+
+#[test]
+fn pointers_from_named_functions_are_called_safely() {
+    let src = format!(
+        "{FNS}
+#[entry] fn main() -> u32 {{
+    let f: fn(u32) -> u32 = double;
+    var g = triple;
+    let a = f(21);
+    let b = g(2);
+    g = double;
+    let c = apply(g, 5) + apply(triple, 1);
+    let h = pick(false);
+    let n: fn(u32) -> u32 = sq;
+    let d = h(3) + n(4);
+    let k: fn(&mut u32) = bump;
+    var m = 7u32;
+    k(&mut m);
+    let s: fn(&P) -> u32 = sum;
+    let pt = P {{ x: 30, y: 12 }};
+    return a + b + c + d + m + s(&pt);
+}}"
+    );
+    assert_eq!(run(&src), 42 + 6 + 10 + 3 + 9 + 16 + 8 + 42);
+}
+
+#[test]
+fn no_heap_pointers_reach_no_heap_code() {
+    let src = format!(
+        "{FNS}
+#[cap(no_heap)] fn run_nh(f: #[cap(no_heap)] fn(u32) -> u32) -> u32 {{ return f(3); }}
+#[entry] fn main() -> u32 {{ let f: #[cap(no_heap)] fn(u32) -> u32 = sq; return run_nh(f) + run_nh(sq); }}"
+    );
+    assert_eq!(run(&src), 18);
+}
+
+#[test]
+fn ui_thread_pointers_are_called_from_ui_thread_code() {
+    let src = format!(
+        "{FNS}
+#[cap(ui_thread)] fn ui(f: #[cap(ui_thread)] fn(u32) -> u32) -> u32 {{ return f(1); }}
+#[cap(ui_thread)] fn go() -> u32 {{ let p: #[cap(ui_thread)] fn(u32) -> u32 = double; return ui(on_ui) + ui(p); }}
+#[entry] fn main() -> u32 {{ return 0; }}"
+    );
+    compile(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+/// Section 4.2: `fn` coerces to `unsafe fn` by value, never back; calling an `unsafe fn` needs
+/// `unsafe` (N2a).
+#[test]
+fn unsafe_fn_pointers() {
+    let ok = format!(
+        "{FNS}
+fn call(f: unsafe fn(u32) -> u32) -> u32 {{ return unsafe {{ f(4) }}; }}
+#[entry] fn main() -> u32 {{ let u: unsafe fn(u32) -> u32 = double; return call(u) + call(triple); }}"
+    );
+    assert_eq!(run(&ok), 20);
+    rejects(
+        &format!(
+            "{FNS} #[entry] fn main() -> u32 {{ let u: unsafe fn(u32) -> u32 = double; return u(1); }}"
+        ),
+        "unsafe_required",
+    );
+    rejects(
+        &format!(
+            "{FNS} #[entry] fn main() -> u32 {{ let u: unsafe fn(u32) -> u32 = double; let f: fn(u32) -> u32 = u; return 0; }}"
+        ),
+        "unsafe_fn",
+    );
+}
+
+/// Section 4.2: capabilities are part of the type, and the conversion is by value only.
+#[test]
+fn capabilities_through_pointer_types_are_checked() {
+    // `no_heap` is a promise: only a `no_heap` function converts to a `no_heap` type …
+    rejects(
+        &format!(
+            "{FNS} #[entry] fn main() -> u32 {{ let f: #[cap(no_heap)] fn(u32) -> u32 = double; return 0; }}"
+        ),
+        "capability no_heap",
+    );
+    // … and `no_heap` code calls only `no_heap` pointers (E1, E2).
+    rejects(
+        &format!(
+            "{FNS} #[cap(no_heap)] fn nh(f: fn(u32) -> u32) -> u32 {{ return f(1); }} #[entry] fn main() -> u32 {{ return 0; }}"
+        ),
+        "capability no_heap",
+    );
+    // `ui_thread` is a demand: a `ui_thread` function never reaches a plain type …
+    rejects(
+        &format!("{FNS} #[entry] fn main() -> u32 {{ let f: fn(u32) -> u32 = on_ui; return 0; }}"),
+        "capability ui_thread",
+    );
+    rejects(
+        &format!("{FNS} #[entry] fn main() -> u32 {{ return apply(on_ui, 1); }}"),
+        "capability ui_thread",
+    );
+    // … and only `ui_thread` code calls a `ui_thread` pointer (A7).
+    rejects(
+        &format!(
+            "{FNS} fn bg(f: #[cap(ui_thread)] fn(u32) -> u32) -> u32 {{ return f(1); }} #[entry] fn main() -> u32 {{ return 0; }}"
+        ),
+        "capability ui_thread",
+    );
+    // Not under `&mut` (pass 1, hole 6) …
+    rejects(
+        &format!(
+            "{FNS} fn put(s: &mut Option<fn(u32) -> u32>) {{ }}
+#[entry] fn main() -> u32 {{ var o: Option<#[cap(no_heap)] fn(u32) -> u32> = Some(sq); put(&mut o); return 0; }}"
+        ),
+        "mismatch",
+    );
+    // … and parameter types match exactly.
+    rejects(
+        &format!(
+            "{FNS} fn takes(g: fn(u32) -> u32) -> u32 {{ return 0; }}
+fn takes_nh(g: #[cap(no_heap)] fn(u32) -> u32) -> u32 {{ return 0; }}
+#[entry] fn main() -> u32 {{ let f: fn(fn(u32) -> u32) -> u32 = takes_nh; return 0; }}"
+        ),
+        "mismatch",
+    );
+}
+
+#[test]
+fn function_pointers_have_no_equality() {
+    let d = reject(&format!(
+        "{FNS} #[entry] fn main() -> u32 {{ let f: fn(u32) -> u32 = double; let g: fn(u32) -> u32 = triple; if f == g {{ return 1; }} return 0; }}"
+    ));
+    assert!(d.msg.contains("cannot be used on"), "{}", d.to_json());
+}
+
+/// G1: no function pointer under `cap(gpu)`.
+#[test]
+fn gpu_has_no_function_pointers() {
+    rejects(
+        &format!(
+            "{FNS} #[cap(gpu)] fn k(x: u32) -> u32 {{ let f: fn(u32) -> u32 = double; return x; }} #[entry] fn main() -> u32 {{ return 0; }}"
+        ),
+        "capability gpu",
+    );
+    let m = compile(&format!(
+        "{FNS} #[cap(gpu)] fn k(f: fn(u32) -> u32) -> u32 {{ return 0; }} #[entry] fn main() -> u32 {{ return 0; }}"
+    ))
+    .unwrap();
+    let ds = check(&m).unwrap_err();
+    assert!(
+        ds.iter()
+            .any(|d| d.kind == "capability" && extra(d, "cap") == Some("gpu")),
+        "{ds:?}"
+    );
+}
+
+/// N1, B6-2: the address of a C import is an `unsafe fn`, taken only inside `unsafe`.
+#[test]
+fn the_address_of_a_c_import_needs_unsafe() {
+    rejects(
+        "extern fn c_add(x: u32) -> u32;
+#[entry] fn main() -> u32 { let f: unsafe fn(u32) -> u32 = c_add; return 0; }",
+        "unsafe_required",
+    );
+    // Inside `unsafe` it needs import addresses in IR (core step 3).
+    rejects(
+        "extern fn c_add(x: u32) -> u32;
+#[entry] fn main() -> u32 { let f: unsafe fn(u32) -> u32 = unsafe { c_add }; return 0; }",
+        "not_in_v0",
+    );
+}
+
+/// Section 4.2, H7: taking the address of an export is an error.
+#[test]
+fn the_address_of_an_export_is_an_error() {
+    rejects(
+        "#[export(\"on_e\")] pub fn e(x: u32) -> u32 { return x; }
+#[entry] fn main() -> u32 { let f: fn(u32) -> u32 = e; return 0; }",
+        "export_address",
+    );
+    // And an entry, an `async fn` or a handler has no pointer either.
+    rejects(
+        "fn f() {} #[entry] fn main() -> u32 { let g: fn() -> u32 = main; return 0; }",
+        "fn_value",
+    );
+}
+
+/// A local that holds a pointer may not hide a function's name, and a call through a pointer
+/// may not borrow a `global var` (it may reach any address-taken function or foreign code).
+#[test]
+fn calls_through_pointers_stay_visible_to_the_global_rules() {
+    rejects(
+        &format!(
+            "{FNS} #[entry] fn main() -> u32 {{ let double: fn(u32) -> u32 = triple; return double(1); }}"
+        ),
+        "fn_name_shadowed",
+    );
+    rejects(
+        &format!(
+            "{FNS} global var G: u32 = 1;
+#[entry] fn main() -> u32 {{ let k: fn(&mut u32) = bump; k(&mut G); return G; }}"
+        ),
+        "global_borrow_call",
+    );
+}
+
+/// N2d: every function foreign code may enter checks each function-pointer parameter for
+/// null at entry; internal functions do not.
+#[test]
+fn foreign_entries_check_function_pointer_parameters() {
+    let m = compile(&format!(
+        "{FNS}
+#[export(\"run_cb\")] pub fn run_cb(f: unsafe fn(u32) -> u32) -> u32 {{ return unsafe {{ f(2) }}; }}
+fn internal(f: fn(u32) -> u32) -> u32 {{ return f(1); }}
+fn taken(f: fn(u32) -> u32) -> u32 {{ return f(1); }}
+#[entry] fn main() -> u32 {{ let t: fn(fn(u32) -> u32) -> u32 = taken; return internal(double) + t(double); }}"
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let traps = |name: &str| {
+        m.func(name)
+            .unwrap()
+            .blocks
+            .iter()
+            .any(|b| b.term == Term::Trap(Some(onuri_interp::front::lower::TRAP_BOUNDARY_NULL)))
+    };
+    assert!(traps("@run_cb"));
+    assert!(traps("@taken"));
+    assert!(!traps("@internal"));
+    // No source-only part of a pointer type reaches IR.
+    for f in &m.fns {
+        for (_, t) in &f.params {
+            if let Ty::FnPtr(s) = t {
+                assert_eq!(s.src, Default::default());
+            }
+        }
+    }
+}
+
+/// N2b: a function pointer that a foreign pointer returns is checked for null.
+#[test]
+fn foreign_function_pointer_results_are_checked() {
+    let m = compile(
+        "fn one() -> u32 { return 1; }
+fn give() -> unsafe fn() -> u32 { return one; }
+#[entry] fn main() -> u32 { let g: unsafe fn() -> unsafe fn() -> u32 = give; let h = unsafe { g() }; return unsafe { h() }; }",
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let main = m.func("@main").unwrap();
+    assert!(
+        main.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::FnPtrIsNull(_)))
+    );
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    assert!(matches!(
+        vm.run_entry().unwrap(),
+        Outcome::Returned(Val::Int { v: 1, .. })
+    ));
+}
+
+const TABLE: &str = "
+#[layout(c)] struct Inner { a: u8, b: u32 }
+#[layout(c)] struct Table {
+    tag: u8,
+    on_a: Option<unsafe fn(u32) -> u32>,
+    on_b: Option<unsafe fn(u32) -> u32>,
+    n: u16,
+    inner: Inner,
+    raw: *mut u8,
+    obj: Option<&Inner>,
+}
+fn inc(x: u32) -> u32 { return x + 1; }
+";
+
+/// Section 4.1: the one layout rule (each scalar aligned to its size, padded to the largest
+/// alignment, pointer-sized fields 8 bytes).
+#[test]
+fn layout_c_structs_have_the_c_layout() {
+    let m = compile(&format!(
+        "{TABLE} #[entry] fn main() -> u32 {{ var t = Table {{ tag: 1u8, on_a: Some(inc), on_b: None, n: 2u16, inner: Inner {{ a: 3u8, b: 4 }}, raw: 0, obj: None }}; return 0; }}"
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let t = m
+        .func("@main")
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|i| match &i.op {
+            Op::StackAlloc(t @ Ty::Struct(n, _)) if n == "Table" => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let Ty::Struct(_, fs) = &t else {
+        unreachable!()
+    };
+    // Offsets of the named fields: the C offsets on AAPCS64 and SysV.
+    let mut at = 0u64;
+    let mut offs = Vec::new();
+    for f in fs {
+        offs.push(at);
+        at += f.size().unwrap();
+    }
+    // tag 0, on_a 8, on_b 16, n 24, inner 28 (size 8, align 4), raw 40, obj 48; size 56.
+    assert_eq!(t.size(), Some(56));
+    let kinds: Vec<(u64, &Ty)> = offs.iter().copied().zip(fs).collect();
+    let at_of = |o: u64| {
+        kinds
+            .iter()
+            .find(|(x, f)| *x == o && !matches!(f, Ty::Int { bits: 8, .. }))
+            .map(|(_, f)| (*f).clone())
+    };
+    assert!(matches!(at_of(8), Some(Ty::FnPtr(_))));
+    assert!(matches!(at_of(16), Some(Ty::FnPtr(_))));
+    assert!(matches!(at_of(24), Some(Ty::Int { bits: 16, .. })));
+    assert!(matches!(at_of(28), Some(Ty::Struct(ref n, _)) if n == "Inner"));
+    assert!(matches!(at_of(40), Some(Ty::Int { bits: 64, .. })));
+    assert!(matches!(at_of(48), Some(Ty::Int { bits: 64, .. })));
+}
+
+/// `Option` fields are copied out and written whole, converting between the two layouts.
+#[test]
+fn option_function_fields_are_copied() {
+    let src = format!(
+        "{TABLE}
+#[entry] fn main() -> u32 {{
+    var t = Table {{ tag: 1u8, on_a: Some(inc), on_b: None, n: 2u16, inner: Inner {{ a: 3u8, b: 4 }}, raw: 0, obj: None }};
+    var r = 0u32;
+    let a = t.on_a;
+    match a {{ Some(f) => {{ r = unsafe {{ f(41) }}; }} None => {{ r = 1000; }} }}
+    let b = t.on_b;
+    if let Some(g) = b {{ r += 1000; }}
+    t.on_b = a;
+    let c: Option<unsafe fn(u32) -> u32> = t.on_b;
+    match c {{ Some(h) => {{ r += unsafe {{ h(0) }}; }} None => {{ }} }}
+    t.on_a = None;
+    let d = t.on_a;
+    if let Some(x) = d {{ r += 1000; }}
+    t.obj = None;
+    return r + (t.n as u32) + t.inner.b;
+}}"
+    );
+    assert_eq!(run(&src), 42 + 1 + 2 + 4);
+}
+
+/// Section 4.1, pass 1 hole 2 and the partial item of 4.11: an `Option` field of a
+/// `#[layout(c)]` struct is never borrowed, nor matched or called a method on in place.
+#[test]
+fn option_fields_are_never_borrowed() {
+    let pre = format!(
+        "{TABLE} fn peek(o: &Option<unsafe fn(u32) -> u32>) {{ }}
+#[entry] fn main() -> u32 {{ var t = Table {{ tag: 1u8, on_a: Some(inc), on_b: None, n: 2u16, inner: Inner {{ a: 3u8, b: 4 }}, raw: 0, obj: None }};"
+    );
+    for body in [
+        "peek(&t.on_a);",
+        "let r = &mut t.on_a;",
+        "let s = t.on_a.is_some();",
+        "match t.on_a { Some(f) => { } None => { } }",
+        "match &t.on_b { Some(f) => { } None => { } }",
+    ] {
+        rejects(
+            &format!("{pre} {body} return 0; }}"),
+            "boundary_option_borrow",
+        );
+    }
+    // An `Option<&T>` field is set only to `None` in v0, and not read yet.
+    rejects(
+        &format!("{pre} let i = Inner {{ a: 1u8, b: 2 }}; t.obj = Some(&i); return 0; }}"),
+        "not_in_v0",
+    );
+    rejects(&format!("{pre} let o = t.obj; return 0; }}"), "not_in_v0");
+    // A raw-pointer field is an address read and written inside `unsafe`.
+    rejects(
+        &format!("{pre} let p = t.raw; return 0; }}"),
+        "unsafe_required",
+    );
+    assert_eq!(
+        run(&format!(
+            "{TABLE} #[entry] fn main() -> u32 {{ var t = Table {{ tag: 1u8, on_a: None, on_b: None, n: 2u16, inner: Inner {{ a: 3u8, b: 4 }}, raw: 0, obj: None }}; unsafe {{ t.raw = 16u64; }} return unsafe {{ t.raw }} as u32; }}"
+        )),
+        16
+    );
+}
+
+/// Section 4.1 field rules: `bool`, references, `Option<&mut T>`, non-`Option` and safe
+/// function pointers, and non-boundary types are not `#[layout(c)]` fields (N2c, N5, M5-2).
+#[test]
+fn layout_c_field_rules() {
+    let field = |t: &str| {
+        format!("#[layout(c)] struct S {{ x: {t} }} #[entry] fn main() -> u32 {{ return 0; }}")
+    };
+    for t in [
+        "bool",
+        "[bool; 4]",
+        "*bool",
+        "*mut [bool; 2]",
+        "Option<&bool>",
+        "&u32",
+        "&mut u32",
+        "Option<&mut u32>",
+        "fn(u32) -> u32",
+        "unsafe fn(u32) -> u32",
+        "Option<fn(u32) -> u32>",
+        "Option<unsafe fn(&bool)>",
+        "Option<u32>",
+        "Plain",
+    ] {
+        let src = format!("struct Plain {{ a: u32 }} {}", field(t));
+        rejects(&src, "boundary_type");
+    }
+    rejects(
+        &field("Option<#[cap(no_heap)] unsafe fn(u32) -> u32>"),
+        "capability no_heap",
+    );
+    rejects(
+        &field("*#[cap(no_heap)] unsafe fn(u32)"),
+        "capability no_heap",
+    );
+}
+
+/// N5: a `#[layout(c)]` struct with an `Option<&T>` field has a lifetime.
+#[test]
+fn layout_c_structs_with_references_have_a_lifetime() {
+    rejects(
+        "#[layout(c)] struct R { p: Option<&u32> } global var G: R = 0; #[entry] fn main() -> u32 { return 0; }",
+        "boundary_handle_escapes",
+    );
+}
+
+/// Section 4.1: boundary signatures of exports and C functions, and of the function
+/// pointer types in them (M5-2, N2a, E3, struct by value).
+#[test]
+fn boundary_signatures() {
+    let ex = |sig: &str| {
+        format!(
+            "#[layout(c)] pub struct S {{ a: u32 }}
+#[export(\"e\")] pub fn e({sig}) {{ }}
+#[entry] fn main() -> u32 {{ return 0; }}"
+        )
+    };
+    for sig in [
+        "p: &[bool; 4]",
+        "p: *bool",
+        "f: fn(u32)",
+        "f: unsafe fn(*bool)",
+        "f: unsafe fn(fn())",
+        "p: &u32",
+    ] {
+        rejects(&ex(sig), "boundary_type");
+    }
+    rejects(&ex("s: S"), "boundary_struct_by_value");
+    rejects(
+        &ex("f: #[cap(no_heap)] unsafe fn(u32)"),
+        "capability no_heap",
+    );
+    rejects(
+        "extern fn c_take(p: *bool); #[entry] fn main() -> u32 { return 0; }",
+        "boundary_type",
+    );
+    rejects(
+        "extern fn c_cb(f: fn(u32)); #[entry] fn main() -> u32 { return 0; }",
+        "boundary_type",
+    );
+    // Accepted: scalars, `bool` by value, `&mut` scalars, `&S`, raw pointers, `unsafe fn`.
+    compile(&ex(
+        "a: u32, b: bool, c: &mut u32, s: &S, m: &mut S, p: *u8, f: unsafe fn(u32, bool) -> u32",
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+/// Function pointer types are candidate A only, and a type a pointer cannot hold is named.
+#[test]
+fn unsupported_pointer_types_are_named() {
+    let d = reject("fn f(s: &str) {} #[entry] fn main() -> u32 { let g: fn(&str) = f; return 0; }");
+    assert!(d.msg.contains("view"), "{}", d.to_json());
+    let d = reject("const F: fn() = f; fn f() {} #[entry] fn main() -> u32 { return 0; }");
+    assert!(d.msg.contains("function pointer"), "{}", d.to_json());
+}

@@ -1,0 +1,135 @@
+//! RFC-0011 core steps 1–2 from source on AArch64: programs that use function pointer types,
+//! `unsafe fn`, capabilities in the type and `#[layout(c)]` structs agree with the
+//! interpreter on `a64-sim` and give the expected output (`oracle.rs` runs them under
+//! `qemu-aarch64` and natively), and a foreign entry checks its function-pointer parameters
+//! for null (N2d) and a foreign pointer's function-pointer result (N2b).
+
+#[path = "../../cg-x64/tests/corpus/mod.rs"]
+mod corpus;
+mod fnptr_src_corpus;
+
+use a64_sim::mem::{PROT_EXEC, PROT_READ};
+use a64_sim::{Config, Machine, Signal, Stop};
+use cg_a64::lower::{lower, trap_kind};
+use corpus::{End, interp};
+use onuri_interp::front::{Candidate, compile_with};
+use onuri_interp::ir::Module;
+
+fn compile(src: &str) -> Module {
+    compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}\n{src}", d.to_json()))
+}
+
+fn trap_at(m: &Machine, pc: u64) -> &'static str {
+    let mut w = [0u8; 4];
+    m.mem.read(pc, &mut w, PROT_EXEC).unwrap();
+    trap_kind(u32::from_le_bytes(w)).unwrap_or_else(|| panic!("SIGILL at {pc:#x} is not a trap"))
+}
+
+fn sim(elf: &[u8]) -> (Vec<u32>, End) {
+    let mut m = Machine::spawn(Config::default(), elf, &[b"prog"], &[]).unwrap();
+    let end = match m.run(1_000_000_000) {
+        Stop::Exit(0) => End::Ok,
+        Stop::Signal {
+            sig: Signal::Ill,
+            pc,
+            ..
+        } => {
+            trap_at(&m, pc);
+            End::Trap
+        }
+        s => panic!("{s}"),
+    };
+    let out = String::from_utf8_lossy(&m.stdout)
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    (out, end)
+}
+
+#[test]
+fn source_programs_agree_with_the_interpreter() {
+    for (name, src, want, trap) in fnptr_src_corpus::programs() {
+        let m = compile(src);
+        let (out, end, _) = interp(&m, &[]);
+        let want_end = if trap { End::Trap } else { End::Ok };
+        assert_eq!(
+            (&out, &end),
+            (&want, &want_end),
+            "{name} on the interpreter"
+        );
+        let elf = lower(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(sim(&elf), (want, want_end), "{name} on a64-sim");
+    }
+}
+
+const RET_AT: u64 = 0x7000_0000;
+const STUB_AT: u64 = 0x7100_0000;
+
+/// `movz`/`movk` words that set X`rd` to `v`.
+fn mov64(rd: u32, v: u64) -> Vec<u32> {
+    (0..4)
+        .map(|hw| {
+            let imm = ((v >> (16 * hw)) & 0xFFFF) as u32;
+            let base = if hw == 0 { 0xD280_0000 } else { 0xF280_0000 };
+            base | (hw << 21) | (imm << 5) | rd
+        })
+        .collect()
+}
+
+const ENTRIES: &str = "
+fn seven() -> u32 { return 7; }
+#[export(\"run_cb\")] pub fn run_cb(f: unsafe fn(u32) -> u32) -> u32 { return unsafe { f(2) }; }
+#[export(\"run_get\")] pub fn run_get(g: unsafe fn() -> unsafe fn() -> u32) -> u32 {
+    let h = unsafe { g() };
+    return unsafe { h() };
+}
+#[entry] fn main() { }
+";
+
+/// Enters the export `sym` with `x0`, as C would, with a stub at `STUB_AT` that returns
+/// `stub_x0`: the value in X0, or the trap kind.
+fn enter(sym: &str, x0: u64, stub_x0: u64) -> Result<u64, &'static str> {
+    let elf = lower(&compile(ENTRIES)).unwrap();
+    let mut m = Machine::spawn(Config::default(), &elf, &[b"prog"], &[]).unwrap();
+    assert!(m.mem.map(RET_AT, 4096, PROT_READ | PROT_EXEC));
+    m.mem
+        .write(RET_AT, &0xD420_0EE0u32.to_le_bytes(), true) // BRK #0x77
+        .unwrap();
+    assert!(m.mem.map(STUB_AT, 4096, PROT_READ | PROT_EXEC));
+    let mut code = mov64(0, stub_x0);
+    code.push(0xD65F_03C0); // ret
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    m.mem.write(STUB_AT, &bytes, true).unwrap();
+    m.sp -= 64;
+    m.pc = cg_a64::elf::symbols(&elf)
+        .into_iter()
+        .find(|(n, _)| n == sym)
+        .unwrap()
+        .1;
+    m.x[30] = RET_AT;
+    m.x[0] = x0;
+    match m.run(1_000_000) {
+        Stop::Breakpoint { pc: RET_AT, .. } => Ok(m.x[0]),
+        Stop::Signal {
+            sig: Signal::Ill,
+            pc,
+            ..
+        } => Err(trap_at(&m, pc)),
+        s => panic!("{sym}: {s}"),
+    }
+}
+
+/// N2d: C passes NULL for an `unsafe fn` parameter: the entry traps before the call.
+#[test]
+fn null_function_pointer_argument_traps() {
+    assert_eq!(enter("run_cb", 0, 0), Err("trap"));
+    assert_eq!(enter("run_cb", STUB_AT, 99), Ok(99));
+}
+
+/// N2b: a foreign pointer returns NULL where its type is a non-`Option` `unsafe fn`.
+#[test]
+fn null_function_pointer_result_traps() {
+    assert_eq!(enter("run_get", STUB_AT, 0), Err("trap"));
+    // A stub that returns its own address: `h` is the stub, which returns STUB_AT again.
+    assert_eq!(enter("run_get", STUB_AT, STUB_AT), Ok(STUB_AT));
+}

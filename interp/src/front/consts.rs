@@ -465,6 +465,7 @@ impl<'a> Ev<'a> {
                 self.array_ty(et, n, line)?
             }
             TyExpr::Ptr(..) => return no("no raw pointer"),
+            TyExpr::Fn { .. } => return no("no function pointer"),
             TyExpr::Std(g, ..) | TyExpr::StdN(g, ..) => {
                 return no(&format!("no collection (`{g}`)"));
             }
@@ -1061,6 +1062,7 @@ fn type_decls(t: &CTy, out: &mut Vec<Item>, seen: &mut HashSet<String>) {
                     name: n.clone(),
                     fields: fs.iter().map(|(f, t)| (f.clone(), t.ty_expr())).collect(),
                     line: 0,
+                    layout_c: false,
                 });
             }
         }
@@ -1337,6 +1339,12 @@ impl Subst<'_, '_> {
                 for a in args {
                     self.ty(a, line)?;
                 }
+            }
+            TyExpr::Fn { params, ret, .. } => {
+                for a in params {
+                    self.ty(a, line)?;
+                }
+                self.ty(ret, line)?;
             }
             TyExpr::Named(_) | TyExpr::Unit => {}
         }
