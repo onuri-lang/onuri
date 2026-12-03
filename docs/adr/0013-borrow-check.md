@@ -65,7 +65,7 @@ To revert: none needed; these are notes.
 
 "Every use-after-free program found in PR #71's reviews is rejected" is read as: rejected if it is a use after free **under the evaluation order that stage 1 ships**. The four round-1 assignment programs (`v[0] = g(&mut v)` and its kin) were unsafe only under the order before 27524a7. Stage 1 accepts them and runs them safely, so they stay accepted. They are kept as run tests whose interpreter and native outputs must agree (RFC-0013 §11.1, §14.1 item 2).
 
-"Views into `Vec` and `Map` buffers compile again" is read as met by the narrowed scope of decision 8. A `Vec` or `Map` cannot itself be a `global` on `main` today (nothing allocates before `entry`, A6; `front/lower.rs`, `global_init`). If #109 adds global `Vec`/`Map` state, V1 rejects views into it like any other global collection. The views listed in the criterion compile for every `Vec` and `Map` that is a local, a temporary, a task local or a parameter, or a field of a local or of a by-value parameter. The #71 reproducers that use a global (`g1`) stay rejected.
+"Views into `Vec` and `Map` buffers compile again" is read as met by the narrowed scope of decision 8. Since #109, a `Vec` or `Map` can be a `global` on `main`. V1 rejects views into it, as into any global collection. If #109 adds global `Vec`/`Map` state, V1 rejects views into it like any other global collection. The views listed in the criterion compile for every `Vec` and `Map` that is a local, a temporary, a task local or a parameter, or a field of a local or of a by-value parameter. The #71 reproducers that use a global (`g1`) stay rejected.
 
 To revert: a later ADR reads the criterion literally. The four round-1 programs are then rejected, which conflicts with the criterion's no-new-rejection clause and needs that clause amended. For the second reading: criterion 3c then waits for a widening (RFC-0013 §14.2 item 8).
 
@@ -133,7 +133,7 @@ Pass 6 (on 66a613f) found one blocking hole (B1). RFC-0013 §5.1 argued that a c
 - **(b)** The loans stored under one value (a struct literal, or one call argument) must pass the argument-overlap test among themselves, and a store into a field is tested against the loans already stored under that value. So the `ext(p, π)` roots of the fields of one holder are disjoint by construction.
 
 §5.1's disjointness argument and §7.4's row 3 are updated to rest on (a) and (b). Pass 6's medium findings are applied in the text:
-- M1: a test for the stage-1 aliasing program `h1`, whose fix on `main` is a separate PR;
+- M1: a test for the stage-1 aliasing program `h1`, fixed on `main` by #125;
 - M2: M2's "decides alone" is per loan, not per program;
 - M3: O2 against `main`'s evaluation order, and stage 4 as the one allowed IR change in §11.5;
 - M4: §5.7 allows narrowing a stored view in place (`h.s = &h.s[1..]`) through the same `&mut`.
@@ -158,10 +158,20 @@ Pass 8 runs on the full rule set.
 
 To revert: as ADR-0018 says. Dropping the bit and the weak update reopens B7-1 for M3, and M3 then needs another IR fix with its own adversarial pass.
 
+### 13. RFC-0013 accepted after a clean pass 8 (coordinator, 2026-12-03)
+
+Adversarial pass 8 ran on `7703dce` with two independent reviewers. Reviewer A found 0 blocking and 5 medium. Reviewer B (Fable) found 0 blocking, 6 medium and 6 minor. It is the first pass with no blocking finding. All findings are applied as text fixes (RFC-0013 §17), and none changes a rule's substance. The one exception is B's F2, which drops the weak update's per-view-type restriction, a refinement that was not needed.
+
+Under ADR-0017 and ADR-0007 principle 6, the coordinator accepts RFC-0013 as the design: implementation may start with stage 1 of RFC-0013 §12. This decides only the design. M3 still requires R3, which needs two clean adversarial reviews of the implementation (RFC-0013 §11.9), and criterion 3c's other items stay. RFC-0013 §17 records a capture–recapture estimate: 5 to 15 non-blocking issues not yet found, and no estimate for blocking issues.
+
+Rule ids now follow `main` after #109, #121 and #125. #100's `global_loan_across_call` is now rule B, `global_borrow_call`. #121's `global_whole_value` is now `move_out_of_global`. #109 removed the rule that passed a global collection only as a view, and rule B covers `&G` and `&mut G`. Decision 10's list is read with these names.
+
+To revert: set RFC-0013 back to "Accepted, narrowed — pass 8 open" and stop implementation work before its first PR merges. No code depends on this decision yet. After a stage PR merges, reverting needs that PR reverted too.
+
 ## Consequences
 
 - RFC-0013 status: Accepted, narrowed. Criterion 3c stays open until stage 4 (M2) and the adversarial reviews of RFC-0013 §11.9 pass.
-- Pass 5 ran on 2bbd159 and stopped #94; decision 10 resolves it. Pass 6 ran on 66a613f; decision 11 resolves its blocking finding. Pass 7 ran on abe2f5d; decision 12 (ADR-0018) resolves it, and pass 8 runs next on the full IR rule set. Before stage 1 of RFC-0013 §12 starts, a fresh adversarial reviewer attacks this text (pass 6): V1–V4, §5.1's path sets, §5.7's self-reference rule and §7.4, together with `main`'s rules as §8.3.2 states them. A blocking finding there stops #94 again and the case goes to Lumina (ADR-0015 decision 3); it is not a new fix-attempt count. This counts toward neither R3 nor criterion 3c, which need reviews of the implementation.
+- Pass 5 ran on 2bbd159 and stopped #94; decision 10 resolves it. Pass 6 ran on 66a613f; decision 11 resolves its blocking finding. Pass 7 ran on abe2f5d; decision 12 (ADR-0018) resolves it. Pass 8 ran on 7703dce with two reviewers and no blocking finding; decision 13 accepts the design. Before stage 1 of RFC-0013 §12 starts, a fresh adversarial reviewer attacks this text (pass 6): V1–V4, §5.1's path sets, §5.7's self-reference rule and §7.4, together with `main`'s rules as §8.3.2 states them. A blocking finding there stops #94 again and the case goes to Lumina (ADR-0015 decision 3); it is not a new fix-attempt count. This counts toward neither R3 nor criterion 3c, which need reviews of the implementation.
 - `main`'s global rules (decision 10) are not deleted in M3. Work that touches `global_touches`, `acc_expr`/`acc_stmt` or the drop rules must keep them.
 - Views into growable storage stay out of the benchmark tasks until 3c is met (ADR-0010 decision 5). Then they are allowed for local and parameter collections only.
 - The Thumb-2 encoder and the IR parser in Onuri (criterion 3b, stage-2 goal) can use views of `Vec<u8>` locals and `&Vec<u8>`/`&[u8]` parameters. A method that views a `Vec` field of `self` must take the slice from its caller, or move the field into a local, until a widening (RFC-0013 §14.2 item 8).
