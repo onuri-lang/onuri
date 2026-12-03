@@ -773,3 +773,219 @@ struct H {{ f: fn(u32) -> u32 }}
     );
     assert_eq!(run(&ok), 15);
 }
+
+// ---------------------------------------------------------------------------
+// ADR-0024: `(*s.f).g`, a field of the `#[layout(c)]` struct that a raw-pointer field points
+// at, read inside `unsafe` in a C library (the `JNIEnv` function table of criterion 1c).
+
+const C_TABLE: &str = "
+#[layout(c)] pub struct Env { functions: *Table, data: *u32 }
+#[layout(c)] pub struct Table {
+    r0: [u64; 2],
+    get: Option<unsafe fn(&Env, u64) -> i32>,
+    n: u32,
+    ui: Option<#[cap(ui_thread)] unsafe fn(&Env) -> i32>,
+    other: Option<&Other>,
+    inner: Other,
+}
+#[layout(c)] pub struct Other { x: u32 }
+";
+
+fn lib(body: &str) -> Result<onuri_interp::ir::Module, Diag> {
+    onuri_interp::front::compile_library(&format!("{C_TABLE}{body}"), Candidate::A)
+}
+
+fn lib_rejects(body: &str, want: &str) {
+    let d = match lib(body) {
+        Ok(_) => panic!("compiled, but must fail:\n{body}"),
+        Err(d) => d,
+    };
+    let got = if d.kind == "capability" {
+        format!("capability {}", extra(&d, "cap").unwrap_or(""))
+    } else {
+        extra(&d, "rule").unwrap_or(&d.msg).to_string()
+    };
+    assert!(
+        got.contains(want),
+        "want {want}, got {got}: {}\n{body}",
+        d.to_json()
+    );
+}
+
+#[test]
+fn raw_pointer_fields_reach_a_c_table() {
+    // Two C structs that point at each other (JNIEnv and its table) are laid out; a
+    // function pointer read from the table is called inside `unsafe`.
+    let m = lib("
+#[export(\"get\")] pub fn get(e: &Env, s: u64) -> i32 {
+    unsafe {
+        let f = (*e.functions).get;
+        let n = (*e.functions).n;
+        match f { Some(g) => { return g(e, s) + n as i32; } None => { return -1; } }
+    }
+}")
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    check(&m).unwrap_or_else(|ds| panic!("{}", ds[0].to_json()));
+    // The table is reached by `inttoptr` of the address the field holds, as a private
+    // pointer to the struct (RFC-0011 section 7: a host address that foreign code gave).
+    let f = m.fns.iter().find(|f| f.name == "@get").unwrap();
+    assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(
+        &i.op,
+        Op::IntToPtr(_, Ty::Ptr { volatile: false, pointee, .. }) if matches!(pointee.as_ref(), Ty::Struct(n, _) if n == "Table")
+    )));
+}
+
+#[test]
+fn raw_pointer_reads_are_unsafe_and_only_in_a_c_library() {
+    let read =
+        "#[export(\"get\")] pub fn get(e: &Env) -> u32 { return unsafe { (*e.functions).n }; }";
+    // Outside `unsafe`: the address is whatever foreign code wrote.
+    lib_rejects(
+        "#[export(\"get\")] pub fn get(e: &Env) -> u32 { let t = unsafe { e.functions }; return (*e.functions).n; }",
+        "unsafe_required",
+    );
+    // An executable has no foreign C memory.
+    let d = compile(&format!(
+        "{C_TABLE}{read}\n#[entry] fn main() -> u32 {{ return 0; }}"
+    ))
+    .unwrap_err();
+    assert_eq!(extra(&d, "rule"), Some("not_in_v0"), "{}", d.to_json());
+    lib(read).unwrap();
+}
+
+#[test]
+fn raw_pointer_places_are_read_one_field_at_a_time() {
+    // Not written: foreign memory stays the host's.
+    lib_rejects(
+        "#[export(\"set\")] pub fn set(e: &Env) { unsafe { (*e.functions).n = 1; } }",
+        "cannot assign",
+    );
+    lib_rejects(
+        "#[export(\"set\")] pub fn set(e: &Env) { unsafe { (*e.functions).get = None; } }",
+        "assign",
+    );
+    // Not copied whole, not borrowed.
+    lib_rejects(
+        "#[export(\"get\")] pub fn get(e: &Env) -> u32 { unsafe { let t = *e.functions; } return 0; }",
+        "one field at a time",
+    );
+    lib_rejects(
+        "fn n(t: &Table) -> u32 { return t.n; }
+#[export(\"get\")] pub fn get(e: &Env) -> u32 { return unsafe { n(&*e.functions) }; }",
+        "one field at a time",
+    );
+    // Not borrowed through a field either (review of #151, F1), nor viewed.
+    for body in [
+        "fn rd(x: &u32) -> u32 { return *x; }
+#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { rd(&(*e.functions).n) }; }",
+        "fn rd(x: &Other) -> u32 { return x.x; }
+#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { rd(&(*e.functions).inner) }; }",
+        "fn rd(x: &[u64; 2]) -> u64 { return x[0]; }
+#[export(\"g\")] pub fn g(e: &Env) -> u64 { return unsafe { rd(&(*e.functions).r0) }; }",
+        "fn rd(x: &[u64]) -> u64 { return x[0]; }
+#[export(\"g\")] pub fn g(e: &Env) -> u64 { return unsafe { rd(&(*e.functions).r0[0..1]) }; }",
+        "fn rd(x: &u64) -> u64 { return *x; }
+#[export(\"g\")] pub fn g(e: &Env) -> u64 { return unsafe { rd(&(*e.functions).r0[1]) }; }",
+        "fn rd(x: &mut u32) { *x = 1; }
+#[export(\"g\")] pub fn g(e: &Env) { unsafe { rd(&mut (*e.functions).n); } }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u32 { unsafe { let r = &(*e.functions).n; return *r; } }",
+    ] {
+        lib_rejects(body, "never borrowed");
+    }
+    // An `Option` field is copied out, never borrowed (RFC-0011 4.1).
+    lib_rejects(
+        "#[export(\"get\")] pub fn get(e: &Env) -> bool { return unsafe { (*e.functions).get.is_some() }; }",
+        "boundary_option_borrow",
+    );
+    // `Option<&T>` fields stay unreadable in v0, through a raw pointer too.
+    lib_rejects(
+        "#[export(\"get\")] pub fn get(e: &Env) -> u32 { unsafe { let t = (*e.functions).other; } return 0; }",
+        "not_in_v0",
+    );
+    // Only a raw pointer to a `#[layout(c)]` struct is dereferenced.
+    lib_rejects(
+        "#[export(\"get\")] pub fn get(e: &Env) -> u32 { return unsafe { *e.data }; }",
+        "reference parameter",
+    );
+}
+
+#[test]
+fn foreign_ui_thread_pointers_keep_their_rules() {
+    // Read from foreign memory, a `ui_thread` pointer is still called only from `ui_thread`
+    // code (A7); a C function behind it traps `fnptr_class` natively (ADR-0022, C10).
+    lib_rejects(
+        "#[export(\"get\")] pub fn get(e: &Env) -> i32 {
+    unsafe { let f = (*e.functions).ui; match f { Some(g) => { return g(e); } None => { return 0; } } }
+}",
+        "capability ui_thread",
+    );
+    lib("#[cap(ui_thread)] #[export(\"get\")] pub fn get(e: &Env) -> i32 {
+    unsafe { let f = (*e.functions).ui; match f { Some(g) => { return g(e); } None => { return 0; } } }
+}")
+    .unwrap();
+}
+
+#[test]
+fn layout_c_cycles_need_a_raw_pointer() {
+    // By value, a struct still cannot hold itself.
+    let d = onuri_interp::front::compile_library(
+        "#[layout(c)] pub struct A { b: B }
+#[layout(c)] pub struct B { a: A }",
+        Candidate::A,
+    )
+    .unwrap_err();
+    assert!(d.msg.contains("contains itself"), "{}", d.to_json());
+    // Nor through a reference in a function pointer type, with no raw pointer between.
+    let d = onuri_interp::front::compile_library(
+        "#[layout(c)] pub struct A { f: Option<unsafe fn(&A) -> i32> }",
+        Candidate::A,
+    )
+    .unwrap_err();
+    assert!(d.msg.contains("contains itself"), "{}", d.to_json());
+    // Through a raw pointer it is laid out, as jni.h's JNIEnv and table are.
+    onuri_interp::front::compile_library(
+        "#[layout(c)] pub struct A { t: *T }
+#[layout(c)] pub struct T { f: Option<unsafe fn(&A) -> i32> }",
+        Candidate::A,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_jni_export_shares_no_plain_global() {
+    // Java may call a native on any thread at once (RFC-0011 4.8): a plain global reached
+    // from an export of a C library is `thread_shared_global`, by the frontend or the checker.
+    let ds: Vec<Diag> = match lib("global var LAST: i32 = 0;
+#[export(\"Java_dev_onuri_jni_Echo_len\")] pub fn len(e: &Env, cls: u64, s: u64) -> i32 {
+    var n = 0;
+    unsafe { let f = (*e.functions).get; match f { Some(g) => { n = g(e, s); } None => {} } }
+    LAST = n;
+    return n;
+}")
+    {
+        Ok(m) => onuri_interp::check::threads(&m, false).unwrap_err(),
+        Err(d) => vec![d],
+    };
+    let all: Vec<String> = ds.iter().map(|d| d.to_json()).collect();
+    assert!(
+        all.iter().any(|d| d.contains("thread_shared_global")),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn raw_pointer_places_lend_nothing_implicitly() {
+    // Methods and loops that would view the C memory in place (review of #151, F1).
+    for body in [
+        "#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { (*e.functions).r0.len() }; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u64 { var t = 0u64; unsafe { for x in (*e.functions).r0 { t += x; } } return t; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u64 { var t = 0u64; unsafe { for x in &(*e.functions).r0 { t += *x; } } return t; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u64 { var t = 0u64; unsafe { for x in &(*e.functions).r0[0..2] { t += *x; } } return t; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> bool { return unsafe { &(*e.functions).r0[0..1] == &(*e.functions).r0[1..2] }; }",
+    ] {
+        match lib(body) {
+            Err(_) => {}
+            Ok(m) => panic!("compiled, but must fail:\n{body}\n{m:?}"),
+        }
+    }
+}

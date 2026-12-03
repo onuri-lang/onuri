@@ -15,8 +15,9 @@ pub(super) enum CField {
     /// Scalars, nested `#[layout(c)]` structs and arrays of them: the same bytes both ways.
     Plain,
     /// `*T` / `*mut T`: an address that foreign code may make null, IR `u64` (RFC-0011
-    /// section 10.7, I3), read and written as a `u64` inside `unsafe`.
-    Raw,
+    /// section 10.7, I3), read and written as a `u64` inside `unsafe`. Holds the pointee's
+    /// name when it is a `#[layout(c)]` struct, whose fields `(*s.f).g` reads (ADR-0024).
+    Raw(Option<String>),
     /// `Option<&T>`: one pointer-sized word, 0 for `None` (IR `u64`).
     OptRef,
     /// `Option<unsafe fn(…)>`: a nullable code address (IR `fnptr`); Onuri's own `Option` of
@@ -112,7 +113,7 @@ fn c_host_pointer(t: &Ty, seen: &mut HashSet<String>) -> Option<String> {
             if layout_c(n).is_some_and(|l| {
                 l.fields
                     .iter()
-                    .any(|f| matches!(f, CField::Raw | CField::OptRef | CField::OptFn(_)))
+                    .any(|f| matches!(f, CField::Raw(_) | CField::OptRef | CField::OptFn(_)))
             }) {
                 return Some(n.clone());
             }
@@ -169,6 +170,15 @@ pub(super) fn boundary_type(line: usize, what: &str, fix: &str) -> Diag {
 }
 
 /// `unsafe_required`.
+/// A borrow (`&(*p).f`, a view of `(*p).a`) of foreign C memory reached through a raw pointer
+/// (ADR-0024 decision 1): such a place is read by copy only.
+pub(super) fn raw_borrow(line: usize) -> Diag {
+    err(
+        line,
+        "`*` of a raw pointer reads one field at a time in v0, `(*p).f`, and is never borrowed (ADR-0024)",
+    )
+}
+
 pub(super) fn unsafe_required(line: usize, msg: impl Into<String>) -> Diag {
     rule("type", "unsafe_required", line, msg)
 }
@@ -682,7 +692,11 @@ fn c_field_ty(t: &TyExpr, what: &str, line: usize) -> R<(Ty, CField, u64, u64)> 
         }
         TyExpr::Ptr(ir::Space::Private, e) => {
             check_raw_pointee(e, what, line)?;
-            Ok((word.0, CField::Raw, word.1, word.2))
+            let pointee = match &**e {
+                TyExpr::Named(n) if is_layout_c_item(n) => Some(n.clone()),
+                _ => None,
+            };
+            Ok((word.0, CField::Raw(pointee), word.1, word.2))
         }
         TyExpr::Ref(m, inner) => Err(boundary_type(
             line,
@@ -1115,6 +1129,51 @@ impl Fx<'_> {
         Some(l.fields[k].clone())
     }
 
+    /// The `#[layout(c)]` struct that `*x` reaches when `x` is a raw-pointer field (`s.f`)
+    /// declared `*S` with `S` a `#[layout(c)]` struct (ADR-0024).
+    pub(super) fn raw_deref_struct(&self, x: &Expr) -> Option<String> {
+        match self.c_field_of(x)? {
+            CField::Raw(Some(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The place `*x` of the raw-pointer field `x` whose pointee is the `#[layout(c)]` struct
+    /// `n` (ADR-0024): foreign C memory at the address the field holds, read field by field
+    /// (`(*env.functions).get_version`). Only in a C library, whose host owns that memory, and
+    /// only inside `unsafe`: the address is whatever foreign code wrote. The place is not
+    /// writable, and nothing borrows it (`&*x` stays `*` of a reference parameter only).
+    pub(super) fn raw_deref_place(
+        &mut self,
+        x: &Expr,
+        n: &str,
+        line: usize,
+    ) -> R<(String, Ty, bool)> {
+        if self.unsafe_depth == 0 {
+            return Err(unsafe_required(
+                line,
+                "`*` of a raw pointer reads foreign memory at an address foreign code wrote; write it inside `unsafe` (RFC-0011 4.1, ADR-0024)",
+            ));
+        }
+        if !c_library() || self.gpu {
+            return Err(err(
+                line,
+                "`*` of a raw pointer reaches foreign C memory, which only a C library has (`compile_library`, ADR-0024)",
+            )
+            .with("rule", "not_in_v0"));
+        }
+        let (fp, _, _) = self.place(x)?;
+        let addr = self.emit(Op::Load(fp), line);
+        let ty = resource(n).expect("a registered #[layout(c)] struct").ty;
+        let pt = Ty::Ptr {
+            volatile: false,
+            pointee: Box::new(ty.clone()),
+            space: ir::Space::Private,
+        };
+        self.raw_place = true;
+        Ok((self.emit(Op::IntToPtr(addr, pt), line), ty, false))
+    }
+
     /// `let x = s.f;` of an `Option` field of a `#[layout(c)]` struct: the copy that converts
     /// the C layout into Onuri's `Option` (RFC-0011 4.1).
     pub(super) fn c_option_read(&mut self, e: &Expr, want: Option<&Ty>) -> R<(String, Ty)> {
@@ -1257,7 +1316,9 @@ impl Fx<'_> {
             }
             match &l.fields[k] {
                 k @ (CField::OptFn(_) | CField::OptRef) => self.c_option_write(&p, k, e)?,
-                CField::Raw if self.unsafe_depth == 0 && !matches!(e.kind, ExprKind::Int(0, _)) => {
+                CField::Raw(_)
+                    if self.unsafe_depth == 0 && !matches!(e.kind, ExprKind::Int(0, _)) =>
+                {
                     return Err(unsafe_required(
                         e.line,
                         format!(

@@ -1842,6 +1842,9 @@ struct Fx<'a> {
     /// dropped while a pointer to it is held: a `Vec`/`Map` buffer, or the element of any
     /// collection whose elements are not plain data (RFC-0007 section 11, stage 1).
     in_storage: bool,
+    /// Set when a place goes through `(*s.f)`, foreign C memory that is read by copy only
+    /// and never borrowed (ADR-0024 decision 1).
+    raw_place: bool,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
     /// RFC-0005 S4: owner ids that must be used before they go out of scope -> (what, line).
@@ -2364,6 +2367,12 @@ impl Fx<'_> {
     fn deref_target<'e>(&self, x: &'e Expr, line: usize) -> R<&'e Expr> {
         if self.cand != Candidate::A {
             return Err(err(line, "candidate B has no references to dereference"));
+        }
+        if self.raw_deref_struct(x).is_some() {
+            return Err(err(
+                line,
+                "`*` of a raw pointer reads one field at a time in v0, `(*p).f`, and is never borrowed (ADR-0024)",
+            ));
         }
         if !self.is_ref(x) {
             return Err(err(line, "`*` needs a reference parameter"));
@@ -3056,6 +3065,7 @@ impl Fx<'_> {
                     bk_prev = Some((ai, vals.len()));
                     starts.push(places.len());
                     let inout = ps.mode == Mode::Inout;
+                    self.no_raw_borrow(a)?;
                     let inner = self.call_arg(a, ps)?;
                     match &ps.pty {
                         PTy::Res(t) => {
@@ -4557,6 +4567,7 @@ impl Fx<'_> {
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
             _ => unreachable!(),
         };
+        self.no_raw_borrow(e)?;
         let mk = if m {
             borrowck::Marker::Unique
         } else {
@@ -4620,6 +4631,7 @@ impl Fx<'_> {
                 "a function without reference parameters can only return text literals (`&'static str`)",
             ));
         }
+        self.no_raw_borrow(e)?;
         let (x, em) = match &e.kind {
             ExprKind::Inout(x) => (x.as_ref(), false),
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
@@ -6520,6 +6532,9 @@ impl Fx<'_> {
                 )),
             },
             ExprKind::Deref(x) => {
+                if let Some(n) = self.raw_deref_struct(x) {
+                    return self.raw_deref_place(x, &n, line);
+                }
                 let x = self.deref_target(x, line)?;
                 self.place(x)
             }
@@ -6559,7 +6574,7 @@ impl Fx<'_> {
                     .position(|x| x == f && !x.starts_with('.'))
                     .ok_or_else(|| err(line, format!("`{name}` has no field `{f}`")))?;
                 match boundary::c_field(name, k) {
-                    Some(boundary::CField::Raw) if self.unsafe_depth == 0 => {
+                    Some(boundary::CField::Raw(_)) if self.unsafe_depth == 0 => {
                         return Err(boundary::unsafe_required(
                             line,
                             format!(
@@ -6667,9 +6682,34 @@ impl Fx<'_> {
 
     /// `place` for a reference or view that outlives the expression step: never into collection
     /// storage that may be freed, moved or dropped (RFC-0007 section 11, stage 1).
+    /// `&x` / `&mut x` where `x` goes through `(*s.f)`: foreign C memory is read by copy only
+    /// (ADR-0024 decision 1), even where v0 passes a shared scalar reference by value.
+    fn no_raw_borrow(&self, e: &Expr) -> R<()> {
+        let mut x: &Expr = match &e.kind {
+            ExprKind::Inout(x) | ExprKind::MutBorrow(x) => x,
+            _ => return Ok(()),
+        };
+        loop {
+            match &x.kind {
+                ExprKind::Deref(b) if self.raw_deref_struct(b).is_some() => {
+                    return Err(boundary::raw_borrow(e.line));
+                }
+                ExprKind::Field(b, _)
+                | ExprKind::Index(b, _)
+                | ExprKind::Range(b, ..)
+                | ExprKind::Deref(b) => x = b,
+                _ => return Ok(()),
+            }
+        }
+    }
+
     fn ref_place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
         self.in_storage = false;
+        self.raw_place = false;
         let r = self.place(e)?;
+        if std::mem::take(&mut self.raw_place) {
+            return Err(boundary::raw_borrow(e.line));
+        }
         if std::mem::take(&mut self.in_storage) {
             return Err(storage_ref(e.line));
         }
@@ -8052,7 +8092,10 @@ impl Fx<'_> {
                 Binding::Res { ty, .. } | Binding::Slot(_, ty, _) => Some(ty),
                 _ => None,
             },
-            ExprKind::Deref(x) => self.field_type(x),
+            ExprKind::Deref(x) => match self.raw_deref_struct(x) {
+                Some(n) => resource(&n).map(|r| r.ty),
+                None => self.field_type(x),
+            },
             ExprKind::Field(b, f) => {
                 let Ty::Struct(name, fts) = self.field_type(b)? else {
                     return None;
@@ -8105,7 +8148,10 @@ impl Fx<'_> {
                     .filter(|g| !g.atomic)
                     .map(|g| g.ty.clone()),
             },
-            ExprKind::Deref(x) => self.place_ty(x),
+            ExprKind::Deref(x) => match self.raw_deref_struct(x) {
+                Some(n) => resource(&n).map(|r| r.ty),
+                None => self.place_ty(x),
+            },
             ExprKind::Field(b, f) if self.class_type_of(b).is_some() => {
                 let info = class(&self.class_type_of(b)?)?;
                 let k = info.fields.iter().position(|x| x == f)?;
@@ -11364,8 +11410,15 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             _ => unreachable!(),
         };
         let mut names = Vec::new();
+        // A raw-pointer field of a `#[layout(c)]` struct is an address (IR `u64`, RFC-0011
+        // section 10.7, C1), so its pointee need not be laid out first. That lets two C
+        // structs point at each other, as JNI's `JNIEnv` and its function table do.
+        let c = matches!(it, Item::Struct { layout_c: true, .. });
         for t in members {
-            ty_names(t, &mut names);
+            match t {
+                TyExpr::Ptr(Space::Private, _) if c => {}
+                t => ty_names(t, &mut names),
+            }
         }
         names
             .iter()
@@ -12118,6 +12171,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
             in_storage: false,
+            raw_place: false,
             entry_allocs: Vec::new(),
             must: HashMap::new(),
             used: HashSet::new(),

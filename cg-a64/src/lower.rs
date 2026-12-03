@@ -103,7 +103,10 @@
 //! the same lowering: position-independent data access, externs as imports
 //! through the PLT, exports in `.dynsym`, no `_start` and no startup work.
 //! Only there, `inttoptr` and `volatile.load`/`volatile.store` reach the
-//! host's C memory by address (one access of the integer's width), and
+//! host's C memory by address (one access of the integer's width), a
+//! plain `load` through an `inttoptr` to a struct reads a field of a
+//! `#[layout(c)]` struct that foreign code gave (a `JNIEnv`'s function
+//! table, ADR-0024), and
 //! `func.addr` of an export gives its address for a C callback table as a
 //! `u64` (the interim form of RFC-0014, until the frontend's function
 //! pointers replace `export_addr`).
@@ -675,6 +678,96 @@ impl Classes {
             return Err(format!("internal: the class of {sig:?} is not contiguous"));
         }
         Ok((self.entries[lo].2, 4 * at.len() as i64))
+    }
+}
+
+/// The pointers into foreign C memory that an `inttoptr` to a non-volatile struct pointer
+/// gives (a `#[layout(c)]` struct foreign code handed over, ADR-0024 decision 1), and every
+/// `field.addr`/`elem.addr` derived from one, are only stepped through and read: such a value
+/// may be the pointer of `field.addr`, `elem.addr` and `load`, and nothing else. No store,
+/// atomic, `copy.bytes`, `heap.free`, call argument, return or block argument takes one, so
+/// the IR-level relaxation is exactly the read the frontend's `(*s.f).g` makes
+/// (spec/ir-v0.md section 4).
+fn foreign_struct_ptrs(f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
+    let mut foreign: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // `field.addr` may come before the `inttoptr` it uses in block order: repeat to a fixpoint.
+    loop {
+        let before = foreign.len();
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            let Some(d) = i.dest.as_deref() else { continue };
+            let from = match &i.op {
+                Op::IntToPtr(..) => matches!(
+                    ty.get(d),
+                    Some(Ty::Ptr {
+                        volatile: false,
+                        ..
+                    })
+                ),
+                Op::FieldAddr(p, _) | Op::ElemAddr(p, _) => foreign.contains(p.as_str()),
+                _ => false,
+            };
+            if from {
+                foreign.insert(d);
+            }
+        }
+        if foreign.len() == before {
+            break;
+        }
+    }
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    let bad = |what: &str, v: &str, line: usize| {
+        Err(format!(
+            "line {line}: `{v}` points into foreign C memory (`inttoptr` to a struct, ADR-0024): it is only read through `field.addr`, `elem.addr` and `load`, not used by {what}"
+        ))
+    };
+    for b in &f.blocks {
+        for i in &b.insts {
+            let allowed: Option<&str> = match &i.op {
+                Op::FieldAddr(p, _) | Op::ElemAddr(p, _) | Op::Load(p) => Some(p.as_str()),
+                _ => None,
+            };
+            for v in onuri_interp::check::operands(&i.op) {
+                if foreign.contains(v) && allowed != Some(v) {
+                    return bad(op_name(&i.op), v, i.line);
+                }
+            }
+        }
+        let args: Vec<&str> = match &b.term {
+            Term::Br(_, a) => a.iter().map(String::as_str).collect(),
+            Term::CondBr(c, (_, a), (_, x)) => std::iter::once(c.as_str())
+                .chain(a.iter().map(String::as_str))
+                .chain(x.iter().map(String::as_str))
+                .collect(),
+            Term::Switch(c, (_, a), cs) => std::iter::once(c.as_str())
+                .chain(a.iter().map(String::as_str))
+                .chain(
+                    cs.iter()
+                        .flat_map(|(_, (_, x))| x.iter().map(String::as_str)),
+                )
+                .collect(),
+            Term::Ret(Some(v)) => vec![v.as_str()],
+            Term::Ret(None) | Term::Trap(_) => vec![],
+        };
+        if let Some(v) = args.into_iter().find(|v| foreign.contains(v)) {
+            return bad("a return or a block argument", v, b.term_line);
+        }
+    }
+    Ok(())
+}
+
+/// The IR mnemonic of `op`, for errors.
+fn op_name(op: &Op) -> &'static str {
+    match op {
+        Op::Store(..) => "store",
+        Op::AtomicLoad(_) => "atomic.load",
+        Op::AtomicStore(..) => "atomic.store",
+        Op::AtomicAdd { .. } => "atomic.rmw",
+        Op::CopyBytes(..) => "copy.bytes",
+        Op::HeapFree(_) => "heap.free",
+        Op::Call(..) | Op::CallExtern(..) | Op::CallIndirect(..) => "a call argument",
+        _ => "this instruction",
     }
 }
 
@@ -1786,12 +1879,25 @@ impl<'m> Cg<'m> {
             }
             Op::IntToPtr(a, t) => {
                 int(get(a)?)?;
-                // As in the interpreter: an integer address is device or host C memory,
-                // reached only by `volatile.*` of an integer (spec/ir-v0.md section 4).
-                if !matches!(t, Ty::Ptr { volatile: true, pointee, .. } if matches!(**pointee, Ty::Int { .. }))
-                {
+                // An integer address is host C memory: reached by `volatile.*` of an integer
+                // (`Volatile<T>::at`), or by plain loads of the fields of a `#[layout(c)]`
+                // struct that foreign code gave (`(*s.f).g`, RFC-0011 section 7, ADR-0024).
+                let ok = match t {
+                    Ty::Ptr {
+                        volatile: true,
+                        pointee,
+                        ..
+                    } => matches!(**pointee, Ty::Int { .. }),
+                    Ty::Ptr {
+                        volatile: false,
+                        pointee,
+                        space: Space::Private,
+                    } => matches!(**pointee, Ty::Struct(..)),
+                    _ => false,
+                };
+                if !ok {
                     return Err(format!(
-                        "inttoptr to {t:?}: only a volatile integer pointer (`Volatile<T>::at`) is supported"
+                        "inttoptr to {t:?}: only a volatile integer pointer (`Volatile<T>::at`) or a private pointer to a struct is supported"
                     ));
                 }
                 t.clone()
@@ -1845,6 +1951,7 @@ impl<'m> Cg<'m> {
 
     fn func(&mut self, f: &Func) -> R<()> {
         let ty = self.types(f)?;
+        foreign_struct_ptrs(f, &ty)?;
         // The outgoing stack-argument area: the most any call here needs.
         let mut out_slots = 0;
         let mut max_args = 0;
