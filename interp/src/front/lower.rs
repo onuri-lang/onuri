@@ -5060,64 +5060,6 @@ impl Fx<'_> {
         Ok(())
     }
 
-    /// A view or reference of a `global var` that an `if`/`match`/block value gives is built
-    /// before that scope ends, so it is live across the scope's own end-of-scope drops (its
-    /// bindings, the values its arms consume) and is then used by whatever takes the value.
-    /// Those drops may run destructors that change the global, by name or through foreign code
-    /// re-entering the program: rule B checks them like a call made while the view is live
-    /// (RFC-0012 §4.3, §4.7.3; review of #109, D-1), and the entry guard covers them.
-    fn scope_value_drops(&mut self, e: &Expr) -> R<()> {
-        // Only a scope that may drop something at its end: statements in a block, or arms.
-        fn drops(e: &Expr) -> bool {
-            match &e.kind {
-                ExprKind::Block(st, t) => !st.is_empty() || t.as_deref().is_some_and(drops),
-                ExprKind::If(_, t, els) => drops(t) || els.as_deref().is_some_and(drops),
-                ExprKind::Match(..) => true,
-                _ => false,
-            }
-        }
-        if !drops(e) {
-            return Ok(());
-        }
-        let mut vs = Vec::new();
-        branch_values(e, false, &mut vs);
-        let mut roots: Vec<String> = Vec::new();
-        let mut mut_view = false;
-        for (v, _) in vs {
-            let Some(t) = self.chk_ty(v) else { continue };
-            let view = view_field(&t);
-            if view.is_none() && !matches!(t, Ty::Ptr { .. }) {
-                continue;
-            }
-            mut_view |= view.is_some_and(|(m, ..)| m)
-                || matches!(&v.kind, ExprKind::MutBorrow(_))
-                || matches!(&v.kind, ExprKind::Method(_, k, _) if k == "as_mut_slice");
-            let mut rs = Vec::new();
-            self.loan_roots(v, &mut rs);
-            roots.extend(rs.into_iter().map(str::to_string));
-        }
-        roots.retain(|g| self.mut_global(g));
-        roots.sort();
-        roots.dedup();
-        let span = [Stmt::Expr(e.clone())];
-        for g in roots {
-            match self.rule_b(&g, |fx| fx.drop_level(&g) > u8::from(!mut_view), &span) {
-                Some("global_borrow_call") => {
-                    return Err(err(
-                        e.line,
-                        format!(
-                            "`{g}` is viewed by the value of this block, `if` or `match`, and a destructor that runs at the end of that same scope may change `{g}` while the view is in use; drop the value before forming the view (end its scope first), or copy what you need"
-                        ),
-                    )
-                    .with("rule", "global_borrow_call"));
-                }
-                Some(rule) => return Err(foreign_err(&g, e.line, rule)),
-                None => {}
-            }
-        }
-        Ok(())
-    }
-
     fn loan_held(&mut self, base: &Expr, later: &[&Expr]) -> R<()> {
         let mut roots = Vec::new();
         self.loan_roots(base, &mut roots);
@@ -5215,20 +5157,15 @@ impl Fx<'_> {
             // RFC-0012 4.3: the condition, the scrutinee and each branch's value; a branch's
             // statements are checked as a block of their own when the branch is lowered.
             ExprKind::If(c, t, els) => {
-                self.scope_value_drops(e)?;
                 self.expr_loans(c)?;
                 self.expr_loans(t)?;
                 els.as_deref().map_or(Ok(()), |x| self.expr_loans(x))
             }
             ExprKind::Match(x, arms) => {
-                self.scope_value_drops(e)?;
                 self.expr_loans(x)?;
                 arms.iter().try_for_each(|(_, b)| self.expr_loans(b))
             }
-            ExprKind::Block(_, tail) => {
-                self.scope_value_drops(e)?;
-                tail.as_deref().map_or(Ok(()), |t| self.expr_loans(t))
-            }
+            ExprKind::Block(_, tail) => tail.as_deref().map_or(Ok(()), |t| self.expr_loans(t)),
             ExprKind::Return(v) => v.as_deref().map_or(Ok(()), |v| self.expr_loans(v)),
             ExprKind::Break(_) | ExprKind::Continue(_) => Ok(()),
         }

@@ -949,20 +949,26 @@ fn adversarial_corpus_verdicts() {
         assert!(row(n).contains("\tok "), "{}", row(n));
     }
     // Third pass (fix attempt 3, D-1): a view a block/`if`/`match` value forms is live across
-    // that scope's own end-of-scope drops, by name or through foreign re-entry; with no export
-    // to blame, the drop is guarded and an unseen entry traps.
-    for n in ["d05", "d06", "d07", "d08", "d13"] {
+    // that scope's own end-of-scope drops. Since the rebase onto #113 one rule covers it, at
+    // lowering and by the value's type: a value scope whose value holds a view or reference may
+    // not drop a resource at its end (`value_scope_drop`, RFC-0012 10.8), whatever the
+    // destructor does. d05, d08 and d11 hold the view across a later statement as well, which
+    // the earlier loan rules reject first.
+    for n in ["d03", "d06", "d07", "d09", "d09c", "d09m", "d10", "d13"] {
+        assert!(row(n).contains("reject value_scope_drop"), "{}", row(n));
+    }
+    for n in ["d05", "d08"] {
         assert!(
             row(n).contains("reject foreign_call_under_global_borrow"),
             "{}",
             row(n)
         );
     }
-    for n in ["d09", "d09c", "d09m", "d10", "d11"] {
-        assert!(row(n).contains("reject global_borrow_call"), "{}", row(n));
-    }
-    // #113 rejects d03 first: its block value holds a view and drops `t` at its end.
-    assert!(row("d03").contains("reject value_scope_drop"), "{}", row("d03"));
+    assert!(
+        row("d11").contains("reject global_borrow_call"),
+        "{}",
+        row("d11")
+    );
     // A plain struct of plain data and plain-data collections is a valid global element; a
     // resource at any depth is not.
     for k in 1..=12 {

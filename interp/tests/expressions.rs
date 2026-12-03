@@ -17,9 +17,8 @@ fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
     let held = "is changed while";
     let same = "global var` viewed here";
     let drop = "is a resource dropped at the end of this";
-    // The review's by-name forms change `G` outside `critical`, which E8 already rejects; the
-    // `critical` variants (l03, l06, l08, l09) are the ones that ran with a stale view.
-    let e8 = "only inside `critical { }` (E8)";
+    // The review's by-name forms change `G` outside `critical`; since rule S (ADR-0012 step 2)
+    // a global no handler shares needs no `critical`, so they reach `value_scope_drop` too.
     let cases: &[(&str, Option<&str>)] = &[
         ("j01", Some(same)),
         ("j02", Some(same)),
@@ -51,13 +50,13 @@ fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
         ("k05", Some(held)),
         // A view formed as the value itself, then a drop at the value scope's end
         // (`value_scope_drop`, RFC-0012 10.8): blocks, `if` branches, `match`/`if let` arms.
-        ("l01", Some(e8)),
-        ("l02", Some(e8)),
+        ("l01", Some(drop)),
+        ("l02", Some(drop)),
         ("l03", Some(drop)),
-        ("l04", Some(e8)),
-        ("l05", Some(e8)),
+        ("l04", Some(drop)),
+        ("l05", Some(drop)),
         ("l06", Some(drop)),
-        ("l07", Some(e8)),
+        ("l07", Some(drop)),
         ("l08", Some(drop)),
         ("l09", Some(drop)),
         ("l10", Some(drop)),

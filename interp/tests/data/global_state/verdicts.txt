@@ -35,16 +35,16 @@ d02	reject bind references with `let`, not `var`
 d03	reject value_scope_drop
 d04	reject cannot assign a resource to `o`; bind a new name
 d05	reject foreign_call_under_global_borrow
-d06	reject foreign_call_under_global_borrow
-d07	reject foreign_call_under_global_borrow
+d06	reject value_scope_drop
+d07	reject value_scope_drop
 d08	reject foreign_call_under_global_borrow
-d09	reject global_borrow_call
-d09c	reject global_borrow_call
-d09m	reject global_borrow_call
-d10	reject global_borrow_call
+d09	reject value_scope_drop
+d09c	reject value_scope_drop
+d09m	reject value_scope_drop
+d10	reject value_scope_drop
 d11	reject global_borrow_call
 d12	reject `*` needs a reference parameter
-d13	reject foreign_call_under_global_borrow
+d13	reject value_scope_drop
 e01	reject a function returning a reference needs exactly o
 e02	reject async fn `t`: parameter `s` must be a plain valu
 e03	reject global_borrow_call
