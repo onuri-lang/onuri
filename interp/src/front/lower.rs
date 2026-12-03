@@ -5243,23 +5243,90 @@ impl Fx<'_> {
         }
     }
 
-    /// The places an argument lends: `arg_root`, or for a joined `if`/`match`/block every
-    /// variable any branch reaches into (`loan_roots`), so the argument checks see them all.
+    /// The places an argument lends: `view_roots`, and for a joined `if`/`match`/block also
+    /// every variable any branch reaches into (`loan_roots`), so the argument checks see them all.
     fn arg_roots(&self, e: &Expr) -> impl Iterator<Item = String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut rs = self.view_roots(e);
         if matches!(
             e.kind,
             ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
         ) {
-            let mut rs = Vec::new();
             self.loan_roots(e, &mut rs);
-            out.extend(rs.into_iter().map(str::to_string));
-            out.sort();
-            out.dedup();
-        } else {
-            out.extend(self.arg_root(e).map(str::to_string));
         }
+        let mut out: Vec<String> = rs.into_iter().map(str::to_string).collect();
+        out.sort();
+        out.dedup();
         out.into_iter()
+    }
+
+    /// The variables a view, reference or place expression lends: what `arg_root` gives, and
+    /// through a value scope (the value of a block, `if` or `match`, RFC-0012 4.3) the union
+    /// over its result-producing branches, wherever it sits among the forms `arg_root` looks
+    /// through (`idv({ v.as_slice() })`, `{ if c { a.as_slice() } else { b.as_slice() } }`).
+    /// A value scope with a branch that may name a binding of its own, and an `unsafe` block
+    /// with statements, lend every variable they mention (conservative, never permissive). The
+    /// fuzzer of PR #133 found `for` iterables and arguments of view-returning calls that went
+    /// through `arg_root` alone, so a value scope there lent nothing (ADR-0007 principle 2).
+    fn view_roots<'e>(&self, e: &'e Expr) -> Vec<&'e str> {
+        let mut out = Vec::new();
+        self.view_roots_into(e, &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn view_roots_into<'e>(&self, e: &'e Expr, out: &mut Vec<&'e str>) {
+        let mentioned = |out: &mut Vec<&'e str>| {
+            let mut ms = Vec::new();
+            self.mentioned(e, &mut ms);
+            out.extend(ms.into_iter().map(|(n, _)| n));
+        };
+        match &e.kind {
+            ExprKind::Var(n) => out.push(n),
+            ExprKind::Index(b, _)
+            | ExprKind::Range(b, ..)
+            | ExprKind::Inout(b)
+            | ExprKind::Field(b, _)
+            | ExprKind::Deref(b)
+            | ExprKind::MutBorrow(b)
+            | ExprKind::Try(b) => self.view_roots_into(b, out),
+            ExprKind::Method(r, m, _)
+                if matches!(
+                    m.as_str(),
+                    "as_slice" | "as_mut_slice" | "as_str" | "as_bytes" | "to_bytes" | "get"
+                ) =>
+            {
+                self.view_roots_into(r, out)
+            }
+            ExprKind::Call(f, args) => {
+                if let Some(a) = self
+                    .sigs
+                    .get(f)
+                    .filter(|s| s.ret_ref.is_some() || s.ret_holds)
+                    .and_then(|s| s.params.iter().position(|p| p.by_ref))
+                    .and_then(|k| args.get(k))
+                {
+                    self.view_roots_into(a, out);
+                }
+            }
+            ExprKind::UnsafeBlock(st, x) => {
+                if !st.is_empty() {
+                    mentioned(out);
+                }
+                self.view_roots_into(x, out);
+            }
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
+                let mut vs = Vec::new();
+                branch_values(e, false, &mut vs);
+                if vs.iter().any(|(_, local)| *local) {
+                    mentioned(out);
+                }
+                for (v, _) in vs {
+                    self.view_roots_into(v, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The variables a place, view or reference expression may reach into: like `arg_root`,
@@ -5285,9 +5352,16 @@ impl Fx<'_> {
             }
             ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.loan_roots(x, out),
             // RFC-0012 4.3: a joined view or reference reaches into whatever any branch does.
+            // A branch that may name a binding of its own reaches into anything the value
+            // scope mentions (as in `view_roots`).
             ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
                 let mut vs = Vec::new();
                 branch_values(e, false, &mut vs);
+                if vs.iter().any(|(_, local)| *local) {
+                    let mut ms = Vec::new();
+                    self.mentioned(e, &mut ms);
+                    out.extend(ms.into_iter().map(|(n, _)| n));
+                }
                 for (v, _) in vs {
                     self.loan_roots(v, out);
                 }
@@ -5921,8 +5995,10 @@ impl Fx<'_> {
             ExprKind::Index(base, idx) if self.coll_of_expr(base).is_some() => {
                 let c = self.coll_of_expr(base).unwrap();
                 // The base's address comes first: the index must not change what it lives in.
-                if let Some(r) = self.arg_root(base)
-                    && self.acc_expr(idx, r) > 1
+                if let Some(r) = self
+                    .view_roots(base)
+                    .into_iter()
+                    .find(|r| self.acc_expr(idx, r) > 1)
                 {
                     return Err(err(
                         idx.line,
@@ -5956,6 +6032,21 @@ impl Fx<'_> {
                 Ok((p, t, m))
             }
             ExprKind::Index(base, idx) if self.is_slice(base) => {
+                // The view (its pointer and length) is made before the index runs: the index
+                // must not change what it views (`v.as_slice()[pushr(&mut v)]`,
+                // `{ v.as_slice() }[…]`), or the bounds check would use the old length.
+                if let Some(r) = self
+                    .view_roots(base)
+                    .into_iter()
+                    .find(|r| self.acc_expr(idx, r) > 1)
+                {
+                    return Err(err(
+                        idx.line,
+                        format!(
+                            "the index changes `{r}`, which the view it indexes borrows; bind the index with `let` first"
+                        ),
+                    ));
+                }
                 let (sp, et, len, m, k) = self.view(base)?;
                 if k != VKind::Elems {
                     return Err(err(
@@ -7359,8 +7450,10 @@ impl Fx<'_> {
         loop {
             match &e.kind {
                 ExprKind::Index(b, _) if self.coll_of_expr(b).is_some() || self.is_slice(b) => {
-                    if let Some(r) = self.arg_root(b)
-                        && self.acc_expr(value, r) > 1
+                    if let Some(r) = self
+                        .view_roots(b)
+                        .into_iter()
+                        .find(|r| self.acc_expr(value, r) > 1)
                     {
                         return Err(err(
                             value.line,
@@ -8263,8 +8356,9 @@ impl Fx<'_> {
                         "`for` over a `&mut` view is not allowed in a kernel yet (kernel aliasing rule, RFC-0009 4.5)",
                     ));
                 }
-                // The loop holds its borrow for the whole loop (RFC-0009 4.3).
-                if let Some(r) = self.arg_root(inner) {
+                // The loop holds its borrow for the whole loop (RFC-0009 4.3), of every place
+                // its view may come from (a value scope's: each branch's, `view_roots`).
+                for r in self.view_roots(inner) {
                     let mut roots = vec![r.to_string()];
                     roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
                     held.extend(roots.iter().filter(|r| self.mut_global(r)).cloned());
