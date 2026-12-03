@@ -1,7 +1,7 @@
 //! `oir-fuzz-borrow`: the borrow-checker soundness fuzzer (the `onuri_fuzz_borrow` library).
 //!
 //!   oir-fuzz-borrow fuzz [--seed S] [--count N | --secs T] [--threads J] [--legacy]
-//!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow]
+//!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow [--reference]]
 //!   oir-fuzz-borrow shadow PATH... [--threads J]         RFC-0013 M1 comparison per file
 //!   oir-fuzz-borrow gen SEED [--legacy] [--c-library]   print one program
 //!   oir-fuzz-borrow run FILE...                          run programs with the debug checks
@@ -19,6 +19,10 @@
 //! A program the old checker accepts and the IR check rejects is an IR imprecision when it
 //! runs clean (the first few are kept as `ir-strict-<seed>.onu`), and a frontend hole when it
 //! faults (as without `--shadow`).
+//!
+//! With `--reference` as well, the IR check's errors on each program are compared with its
+//! first version's pipeline (RFC-0013 §14.4 item 13); a difference is written as
+//! `ir-reference-<seed>.onu` and counted.
 
 use std::collections::HashSet;
 use std::process::ExitCode;
@@ -242,9 +246,11 @@ fn fuzz(args: &[String]) -> ExitCode {
     ]);
     let seen: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let shadow_mode = args.iter().any(|a| a == "--shadow");
+    let reference = shadow_mode && args.iter().any(|a| a == "--reference");
     // Shadow mode: old accepts and IR rejects; old rejects and IR accepts; of those, IR holes;
     // both reject.
     let sh_counts = Arc::new([
+        AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -272,6 +278,16 @@ fn fuzz(args: &[String]) -> ExitCode {
                             break;
                         }
                         let src = generate(seed, c);
+                        if reference
+                            && let Some(why) = onuri_fuzz_borrow::reference_mismatch(&src)
+                        {
+                            sh_counts[4].fetch_add(1, Ordering::Relaxed);
+                            let _ = std::fs::write(
+                                format!("{out}/ir-reference-{seed}.onu"),
+                                format!("{src}/*\n{why}\n*/\n"),
+                            );
+                            println!("{{\"seed\": {seed}, \"class\": \"ir-reference\"}}");
+                        }
                         let v = if shadow_mode {
                             match onuri_fuzz_borrow::shadow(&src) {
                                 Shadow::BothAccept => run_source(&src),
@@ -377,8 +393,8 @@ fn fuzz(args: &[String]) -> ExitCode {
             .map(|c| c.load(Ordering::Relaxed))
             .collect();
         println!(
-            "{{\"shadow\": {{\"old_accepts_ir_rejects\": {}, \"old_rejects_ir_accepts\": {}, \"ir_holes\": {}, \"both_reject\": {}}}}}",
-            m[0], m[1], m[2], m[3]
+            "{{\"shadow\": {{\"old_accepts_ir_rejects\": {}, \"old_rejects_ir_accepts\": {}, \"ir_holes\": {}, \"both_reject\": {}, \"reference_mismatches\": {}}}}}",
+            m[0], m[1], m[2], m[3], m[4]
         );
     }
     println!(
