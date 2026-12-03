@@ -1,4 +1,4 @@
-//! Oracle test of the IR -> Wasm lowering (ADR-0018): every program of the
+//! Oracle test of the IR -> Wasm lowering (ADR-0019): every program of the
 //! shared oracle corpus (`cg-x64/tests/corpus`: the pilot reference
 //! programs and `cg-x64/tests/oracle/`) that falls inside the lowered
 //! subset runs as a Wasm module on Node.js, and its output and end (return,

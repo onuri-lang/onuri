@@ -1,6 +1,6 @@
 //! WebAssembly backend (RFC-0010 §3.4): the binary module writer, the JS
 //! shim generator and, since the Web gate of ADR-0010 decision 2 was met,
-//! the first step of the IR lowering (ADR-0018).
+//! the first step of the IR lowering (ADR-0019).
 //!
 //! - [`lower::lower`] lowers the IR subset of the Web L1 litmus (integer
 //!   and float arithmetic, locals, structured control flow, calls,

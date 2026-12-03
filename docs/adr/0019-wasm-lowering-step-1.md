@@ -1,4 +1,4 @@
-# ADR-0018: IR → Wasm lowering, step 1
+# ADR-0019: IR → Wasm lowering, step 1
 
 - **Status:** Accepted
 - **Date:** 2026-12-03

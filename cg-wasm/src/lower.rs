@@ -1,5 +1,5 @@
 //! IR v0 -> WebAssembly lowering, first step (RFC-0010 §3.4, after the Web
-//! gate of ADR-0010 decision 2; decisions in ADR-0018).
+//! gate of ADR-0010 decision 2; decisions in ADR-0019).
 //!
 //! [`lower`] turns an `onuri_interp::ir::Module` into a Wasm module for
 //! the subset the Web L1 litmus needs, and rejects everything else with a

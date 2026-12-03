@@ -1,5 +1,5 @@
 //! Web L1 (`litmus/web/l1-counter.onu`, domains/web/VALUES.md) lowered to
-//! Wasm (ADR-0018): its size against criterion 2e, and a run on Node.js
+//! Wasm (ADR-0019): its size against criterion 2e, and a run on Node.js
 //! whose DOM trace must equal the interpreter's on `host.web`.
 //!
 //! L1's imports are `host.web`'s DOM calls with `i32` handles. Binding them

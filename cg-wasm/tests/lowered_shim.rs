@@ -1,4 +1,4 @@
-//! A lowered module through the generated JS shim (ADR-0018): the imports
+//! A lowered module through the generated JS shim (ADR-0019): the imports
 //! the lowering emits are bound with `Lowered::shim_spec`, the shim is
 //! generated from that spec unchanged, and on Node.js the exports run
 //! through the glue (argument checks, `i64` as `BigInt`), an import reaches
