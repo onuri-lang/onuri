@@ -13,6 +13,13 @@
      - The security note asks for hardening of `cg-x64`'s dynamic form.
 
      This revision applies all six of the judge's changes: decision 5's exactness rule, `fdiv`, execution modes, `irsmith` profile, L2a bound and evidence records; decision 7's driver-disagreement, lane-progress and RFC rows; decision 4's hardening; the attribution, the ADR-0021 dependency and the design note. A re-check by a fresh judge follows.
+  2. **Refuted, ground 3, no ground 1, no security note.** Model `claude-fable-5-1`; judge prompt `onuri-lang/harness` `agents/judge/AGENT.md@1fdd88a`; on the revision at `4a7bad1`; a re-check of run 1. Verdict: `debates/stop-lines/0025/judge2.md`.
+     - Run 1's grounds are answered.
+     - The new ground: the revision required `DenormPreserve 32`, which neither device reports (measured through the loader). That made every float kernel unsupported on both devices, so 5b's float half, 5c and 5d could not be met.
+     - The run also found the rounding mode unfixed, since no `RoundingModeRTE` was required.
+- **Decided by Lumina after the second refutation** (2026-12-04, chat, in Korean: "판정 제안대로 수정하고", "revise as the judge proposed"; ADR-0017 decision 2, step 3).
+  - Decision 5's execution-mode bullet is replaced by run 2's proposed bullet, verbatim: require `SignedZeroInfNanPreserve 32` and `RoundingModeRTE 32`; declare `DenormPreserve 32` when a device reports it, but do not require it; record the three bits per device.
+  - Run 2's notes are taken too: partial sums are "deterministic", not "exact"; per-add rounding of `OpAtomicFAddEXT` is stated as a device assumption; 5b's oracle canonicalises NaN before comparison.
 - **Required by:** CONSTITUTION 3.1 (a third domain opens only after an open domain meets its criteria) and 3.3 (budget, criteria and stop lines by ADR before work starts); ADR-0010 Consequences ("A third domain may open once Android or Web meets its criteria (CONSTITUTION 3.1), by a new ADR")
 - **Amends:** ADR-0010 decision 1 (Web leaves the open domains), decision 4 (Web's agents move to AI/GPU) and decision 6 (the usage row); RFC-0010 §3.1 (domain table) and §3.2 (maintenance now covers Web)
 
@@ -156,7 +163,15 @@ AI/GPU graduates on these criteria (CONSTITUTION 3.1). Stage 2 still graduates o
 - **Execution modes.** Nothing else may change the result:
   - every float instruction carries the `NoContraction` decoration, so no driver fuses `a*b + c` into an FMA;
   - no fast-math mode is declared (G4);
-  - `cg-spirv` declares the execution modes `SignedZeroInfNanPreserve 32` and `DenormPreserve 32` (`SPV_KHR_float_controls`). It does so only when the device reports `shaderSignedZeroInfNanPreserveFloat32` and `shaderDenormPreserveFloat32`. On a device without them, every kernel that uses float instructions counts as unsupported on that device: neither passing nor failing, and recorded;
+  - `cg-spirv` declares `SignedZeroInfNanPreserve 32` and `RoundingModeRTE 32` (`SPV_KHR_float_controls`, core in SPIR-V 1.4 / Vulkan 1.2). A device that does not report `shaderSignedZeroInfNanPreserveFloat32` and `shaderRoundingModeRTEFloat32` is recorded as unsupported for float kernels. (Both lavapipe 25.1.5 and the GTX 1050 Ti with driver 580.178.04 report both.) `DenormPreserve 32` is declared when the device reports `shaderDenormPreserveFloat32` and is not required: neither device reports it, and the exactness rule holds without it because no input or intermediate value is denormal (the guard below). A kernel whose inputs or intermediates may be denormal is outside the rule until the `irsmith` float-profile ADR. The record of decision 8 lists the three bits per device.
+    - Measured on 2026-12-04 through the loader (judge run 2's probe), `f32` bits:
+
+      | Device | `shaderSignedZeroInfNanPreserveFloat32` | `shaderRoundingModeRTEFloat32` | `shaderDenormPreserveFloat32` |
+      |---|---|---|---|
+      | lavapipe (llvmpipe, Mesa 25.1.5) | 1 | 1 | 0 |
+      | GTX 1050 Ti, driver 580.178.04 | 1 | 1 | 0 |
+
+      Both devices also report `shaderBufferFloat32AtomicAdd = 1`.
   - inputs are chosen so that no intermediate value is denormal, as a second guard.
 - **Atomic float sums:** where the device chooses the order, the bound in 5c applies.
 - A difference outside these rules is a silently wrong result: it blocks merge (ADR-0007 principle 2).
@@ -169,7 +184,7 @@ AI/GPU graduates on these criteria (CONSTITUTION 3.1). Stage 2 still graduates o
 **5b. Valid SPIR-V and the GPU oracle.**
 - `cg-spirv` emits a SPIR-V compute module from Onuri IR, for every `handler(kernel)` function and the `cap(gpu)` functions it reaches, after `ir::prune`.
 - **Validation.** Every module emitted by any test passes `spirv-val --target-env vulkan1.2`. Required: 100%. `spirv-val` is an independent oracle (CONSTITUTION 2.5): it comes from the distribution's `spirv-tools` package and is never linked or shipped. The version is recorded with each run.
-- **Oracle corpus.** At least 100 kernel programs, covering every IR instruction that `cg-spirv` supports, give the same results on lavapipe as on the interpreter (100%). Each program writes its results to a buffer; the grids include 1×1 and multi-workgroup cases. Where they fit, the stage-1 and stage-2 oracle programs are reused (those with no heap, no recursion and no function pointers). A coverage test holds, as for the other backends (`oracle_covers_every_supported_instruction` in `cg-a64`).
+- **Oracle corpus.** At least 100 kernel programs, covering every IR instruction that `cg-spirv` supports, give the same results on lavapipe as on the interpreter (100%). Float results are compared bit for bit after NaN is canonicalised, because NaN bits are target behaviour (`spec/ir-v0.md` §4). Inputs that would produce NaN may also simply be avoided. Each program writes its results to a buffer; the grids include 1×1 and multi-workgroup cases. Where they fit, the stage-1 and stage-2 oracle programs are reused (those with no heap, no recursion and no function pointers). A coverage test holds, as for the other backends (`oracle_covers_every_supported_instruction` in `cg-a64`).
 - **Differential fuzzing.** `irsmith` gains a `gpu` profile: kernels of verifier-valid IR under `cap(gpu)`.
   - The first profile uses **integer types only**, compared exactly. Floats are excluded. They are added later by an ADR, with NaN results canonicalised before comparison (`spec/ir-v0.md` §4: NaN bits are not specified) and denormal operands excluded.
   - A campaign of at least 10,000 programs shows 0 mismatches on lavapipe and is recorded.
@@ -189,7 +204,8 @@ AI/GPU graduates on these criteria (CONSTITUTION 3.1). Stage 2 still graduates o
 
   Three variants:
   - **L2a, `f32` with an atomic add at `device` scope** (the VALUES L2 kernel as written):
-    - Each workgroup's tree has a fixed order, so its partial sum is exact. The order in which the device adds the P = 15,625 partials is not fixed.
+    - Each workgroup's tree has a fixed order, so its partial sum is deterministic: each step is correctly rounded in a fixed order, which is not the same as exact. The order in which the device adds the P = 15,625 partials is not fixed.
+    - Device assumption: each `OpAtomicFAddEXT` is a correctly rounded `f32` add. The appendix's precision table has no row for it, so the bound rests on this assumption about the device. A device that broke it would show up as an L2a bound failure, and the driver-disagreement row would apply.
     - Bound: |got − ref| ≤ 2γ·Σ|pᵢ|.
       - pᵢ are the interpreter's workgroup partials, and ref is the interpreter's grid-order sum.
       - γ = (P−1)·2⁻²⁴ / (1 − (P−1)·2⁻²⁴).
@@ -278,7 +294,7 @@ To revert: a new ADR with other thresholds.
 - **`spirv-val` locally.** It needs no root: `apt-get download spirv-tools`, then `dpkg -x` into a directory of its own. The run records the package version and its SHA-256. Tests find it through `ONURI_SPIRV_VAL`.
 - **Real-GPU evidence.** A criterion of 5c or 5d counts on the GTX 1050 Ti only with a local run at the commit that claims it. The run is recorded in `bench/results/<date>/gpu/` with:
   - the commit, the device name, the driver version and the Vulkan API version reported;
-  - the float-controls and atomic-float feature bits;
+  - the float-controls bits (`shaderSignedZeroInfNanPreserveFloat32`, `shaderRoundingModeRTEFloat32`, `shaderDenormPreserveFloat32`) and the atomic-float feature bit;
   - the exact command line and environment variables, and the raw output of the pass lines, unedited;
   - the figures of 5c.
 
