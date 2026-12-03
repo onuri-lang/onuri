@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-03 (proposed 2026-12-02)
-- **Decided by:** Lumina (2026-12-03), recommendation accepted. The recommendation was the one recorded at the stop line (RFC-0011 §10.5, option 2): drop typed JNI member access from the v0 surface and keep the rest (decision 9). The decisions below were prepared by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto (ADR-0010 criterion 3a); decision 7 was prepared by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; its confirmation together with ADR-0010 decision 10 is still asked of Lumina separately.
+- **Decided by:** Lumina (2026-12-03), recommendation accepted. The recommendation was the one recorded at the stop line (RFC-0011 §10.5, option 2): drop typed JNI member access from the v0 surface and keep the rest (decision 9). The decisions below were prepared by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto (ADR-0010 criterion 3a); decision 7 was prepared by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina confirmed it together with ADR-0010 decision 10 on 2026-12-03 (recorded in ADR-0015).
 - **Decides:** RFC-0011
 - **Required by:** RFC-0010 §3.5 item 1; ADR-0010 criterion 3a
 
@@ -68,7 +68,7 @@ The items in RFC-0011 §9 stay open, except item 12 (decision 6) and item 17 (de
 
 To revert: a later RFC decides the item.
 
-### 6. Reading of ADR-0010 decision 10 for the JS shim (to be confirmed by Lumina)
+### 6. Reading of ADR-0010 decision 10 for the JS shim (confirmed by Lumina, 2026-12-03)
 
 ADR-0010 decision 10 reads CONSTITUTION 2.4 ("a thin, compiler-generated JS shim for web DOM access") as allowing only imports and exports, the text conversion DOM calls need, and scheduling on the event loop. This ADR reads the following as part of that DOM-access glue, because each is a safety check on the same calls:
 - **argument checks** of each export (type and range of numbers, exact `BigInt`, strict `boolean`, `null` for a plain handle);
@@ -76,7 +76,7 @@ ADR-0010 decision 10 reads CONSTITUTION 2.4 ("a thin, compiler-generated JS shim
 - the **dead-instance flag**, set after a trap or an escaping exception, and checked after every import's JS call returns or throws (N6);
 - **`&[u8]` copies** into a new JS array for imports.
 
-The list is closed. Anything else in JS still crosses the "JS shim" stop line (ADR-0010 §6): a registry, a queue, a handle table, program logic or a library. Lumina is asked to confirm this together with decision 10. Work proceeds under it until she answers.
+The list is closed. Anything else in JS still crosses the "JS shim" stop line (ADR-0010 §6): a registry, a queue, a handle table, program logic or a library. Confirmed by Lumina 2026-12-03, together with ADR-0010 decision 10 (recorded in ADR-0015).
 
 To revert: if Lumina reads decision 10 more narrowly, remove these checks from the shim. The argument checks then move into Wasm entry code, the dead flag becomes a Wasm global, and the byte copies become a code-unit-style copy loop. The language does not change.
 
@@ -144,7 +144,7 @@ ADR-0010 criterion 3a needs three things. This ADR gives the first:
 - The Android lane builds on §4.6–4.8 (AAPCS64, ELF imports, JNI glue, NativeActivity table). The Web lane's pre-gate work builds on §4.6 (shim generator, two `externref` tables, the `funcref` table).
 - Soundness review ran four times (RFC-0011 §10.3, §10.5); the v0 surface after decision 9 should get one more independent soundness read before the first implementing PR merges. The implementing PRs' independent reviews check the rules again against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
 - Android code that needs a Java call (an IME or View call, for example) writes raw `unsafe` JNI or waits for a `std::android` wrapper (RFC-0011 §9 item 14) until typed member access is designed (RFC-0011 §11).
-- Still asked of Lumina, separately: confirm decision 6, together with ADR-0010 decision 10.
+- Decision 6 was confirmed by Lumina on 2026-12-03, together with ADR-0010 decision 10 (recorded in ADR-0015). Nothing in this ADR waits on Lumina.
 
 ## Dissent
 
