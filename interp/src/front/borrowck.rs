@@ -556,8 +556,14 @@ pub enum Effect<'a> {
     DeepWrite { arg: &'a str },
     /// The callee's summary: the globals it may read or write by name (§5.6).
     Summary { callee: &'a str },
-    /// `call_indirect`: the union of the summaries of every function whose address is taken
-    /// (§5.4).
+    /// `call_indirect` through `fnptr` (§5.4): the union of the summaries of every
+    /// address-taken function whose pointer type converts to `fnptr`'s type. Only a
+    /// `cap(no_heap)` or `cap(ui_thread)` fnptr type has a complete target set
+    /// (spec/ir-v0.md, `call_indirect`). A plain fnptr may hold a foreign address (an extern's
+    /// result or argument, memory C wrote, `inttoptr` in a C library), so for a plain fnptr
+    /// type the union also takes the summary of a foreign or unknown extern (§8.3.3: it may
+    /// re-enter every host-callable root). The effect carries the fnptr operand so that the
+    /// check reads its type.
     IndirectSummary { fnptr: &'a str },
     /// A use of a value (a branch argument, a condition, an operand that is not an access).
     Use { value: &'a str },
@@ -678,8 +684,9 @@ pub fn effects<'a>(op: &'a Op, call: Option<&CallSite>) -> Vec<Effect<'a>> {
                 })
                 .collect();
             if indirect {
-                // §5.4: as `call`, with the union of the summaries of every function whose
-                // address is taken.
+                // §5.4: as `call`, with the union of the summaries of the address-taken
+                // functions of the fnptr's type, plus a foreign call's for a plain fnptr type
+                // (see `Effect::IndirectSummary`).
                 out.push(Effect::Use { value: f });
                 out.push(Effect::IndirectSummary { fnptr: f });
             } else {
