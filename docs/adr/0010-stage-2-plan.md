@@ -5,7 +5,7 @@
 - **Decided by:**
   - Lumina (Claude Code session on 2026-12-02): the domains, the Web order, maintenance of embedded and server, the agents per lane, the money budget, and the three goals of the benchmark redesign.
   - Agents under ADR-0007 principle 6: the graduation criteria, the stop lines, the benchmark design, the CI needs, and the readings in decisions 8–10. Lumina accepted the first draft with "이대로 진행" ("proceed as is"). The coordinator's review of #86 changed it under the same principle.
-  - Decision 10 (JS shim) is a reading of the constitution. Lumina is asked to confirm it; work proceeds under it until then.
+  - Decision 10 (JS shim) is a reading of the constitution. Lumina confirmed it on 2026-12-03 (ADR-0015 decision 4).
 - **Required by:** CONSTITUTION 3.3 (budget, criteria and stop lines by ADR before a stage starts); ADR-0009 decision 3
 - **Scope:** RFC-0010
 
@@ -234,7 +234,7 @@ Those outside builds are references only (CONSTITUTION 2.5). They never enter th
 
 To revert: stop recording them; nothing depends on them.
 
-### 10. Reading of CONSTITUTION 2.4 for the JS shim (to be confirmed by Lumina)
+### 10. Reading of CONSTITUTION 2.4 for the JS shim (confirmed by Lumina, 2026-12-03)
 
 CONSTITUTION 2.4 accepts "a thin, compiler-generated JS shim for web DOM access". This ADR reads it as allowing only:
 - imports and exports between the module and JS;
@@ -257,7 +257,7 @@ Confirmed by Lumina on 2026-12-03, together with ADR-0011 decision 6 and the W9 
 - A third domain may open once Android or Web meets its criteria (CONSTITUTION 3.1), by a new ADR.
 - The README status line and its criteria table move to stage 2.
 - Known limitations carried from stage 1 are listed in RFC-0010 §3.7.
-- Waiting on Lumina: confirm the reading in decision 10.
+- The reading in decision 10 was confirmed by Lumina on 2026-12-03 (ADR-0015).
 
 Dissent: none recorded.
 
