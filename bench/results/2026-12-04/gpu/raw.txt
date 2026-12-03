@@ -1,0 +1,65 @@
+commit: f8d20f75b89313fdeb8a87df58ce47a454b748fd
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+spirv-val: SPIRV-Tools v2024.4 unknown hash, 2025-07-30T13:50:09+00:00
+
+$ ONURI_SPIRV_VAL=<scratch>/spirv-tools/root/usr/bin/spirv-val cargo test --release -j3 -p cg-spirv -- --nocapture --test-threads=1
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+cg-spirv spirv-val: 18 modules, 18 valid
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+cg-spirv vulkan oracle: skipped (ONURI_VULKAN and ONURI_VK_ICD not set)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ ONURI_SPIRV_VAL=<scratch>/spirv-tools/root/usr/bin/spirv-val ONURI_VK_ICD=/usr/share/vulkan/icd.d/lvp_icd.json cargo test --release -j3 -p cg-spirv --test vulkan -- --nocapture
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv device bits: shaderSignedZeroInfNanPreserveFloat32=1 shaderRoundingModeRTEFloat32=1 shaderDenormPreserveFloat32=0 shaderBufferFloat32AtomicAdd=1
+cg-spirv vulkan case add_guard: PASS (294 words)
+cg-spirv vulkan case int_ops_i32: PASS (965 words)
+cg-spirv vulkan case int_ops_u32: PASS (932 words)
+cg-spirv vulkan case branches: PASS (377 words)
+cg-spirv vulkan case loops: PASS (343 words)
+cg-spirv vulkan case nested_loops_return: PASS (430 words)
+cg-spirv vulkan case loop_exit_is_if_merge: PASS (327 words)
+cg-spirv vulkan case arms_meet_at_continue_and_break: PASS (392 words)
+cg-spirv vulkan case shared_reduce: PASS (401 words)
+cg-spirv vulkan case atomics: PASS (343 words)
+cg-spirv vulkan case float_ops: PASS (667 words)
+cg-spirv vulkan case stack_slots: PASS (399 words)
+cg-spirv vulkan case grid_2d: PASS (258 words)
+cg-spirv vulkan case bool_logic: PASS (490 words)
+cg-spirv vulkan case grid_1x1: PASS (146 words)
+cg-spirv vulkan case matmul_i32_33x17x9: PASS (796 words)
+cg-spirv vulkan case matmul_i32_64x64x64: PASS (796 words)
+cg-spirv vulkan case matmul_i32_257x129x65: PASS (796 words)
+cg-spirv vulkan case matmul_i32_1024x1024x1024: PASS (1.17 s including setup)
+cg-spirv probe OpSRem by constant -3: matches
+cg-spirv vulkan oracle (llvmpipe (LLVM 15.0.7, 256 bits)): 19 kernels PASS
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.37s
+
+$ ONURI_SPIRV_VAL=<scratch>/spirv-tools/root/usr/bin/spirv-val ONURI_VK_ICD=/usr/share/vulkan/icd.d/nvidia_icd.json cargo test --release -j3 -p cg-spirv --test vulkan -- --nocapture
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv device bits: shaderSignedZeroInfNanPreserveFloat32=1 shaderRoundingModeRTEFloat32=1 shaderDenormPreserveFloat32=0 shaderBufferFloat32AtomicAdd=1
+cg-spirv vulkan case add_guard: PASS (294 words)
+cg-spirv vulkan case int_ops_i32: PASS (965 words)
+cg-spirv vulkan case int_ops_u32: PASS (932 words)
+cg-spirv vulkan case branches: PASS (377 words)
+cg-spirv vulkan case loops: PASS (343 words)
+cg-spirv vulkan case nested_loops_return: PASS (430 words)
+cg-spirv vulkan case loop_exit_is_if_merge: PASS (327 words)
+cg-spirv vulkan case arms_meet_at_continue_and_break: PASS (392 words)
+cg-spirv vulkan case shared_reduce: PASS (401 words)
+cg-spirv vulkan case atomics: PASS (343 words)
+cg-spirv vulkan case float_ops: PASS (667 words)
+cg-spirv vulkan case stack_slots: PASS (399 words)
+cg-spirv vulkan case grid_2d: PASS (258 words)
+cg-spirv vulkan case bool_logic: PASS (490 words)
+cg-spirv vulkan case grid_1x1: PASS (146 words)
+cg-spirv vulkan case matmul_i32_33x17x9: PASS (796 words)
+cg-spirv vulkan case matmul_i32_64x64x64: PASS (796 words)
+cg-spirv vulkan case matmul_i32_257x129x65: PASS (796 words)
+cg-spirv vulkan case matmul_i32_1024x1024x1024: PASS (0.45 s including setup)
+cg-spirv probe OpSRem by constant -3: DIFFERS: inputs [46, -46, 7, -7, -2147483648, 2147483647, 0, 1], want [1, -1, 1, -1, -2, 1, 0, 1], got [46, -46, 7, -7, -2147483648, 2147483647, 0, 1]
+cg-spirv vulkan oracle (NVIDIA GeForce GTX 1050 Ti): 19 kernels PASS
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.78s
