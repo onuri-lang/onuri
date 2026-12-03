@@ -10,9 +10,20 @@
      - **3c.** Decision 6 row 1 had no number, and it removed the judged per-case ADR that ADR-0025 decision 7 requires, without amending it.
      - **Security note.** Row T10's out-of-binding access was skipped silently on the device, so the launch succeeded while the interpreter's run failed.
 
-     This revision answers all three and the security note (decisions 3, 5 and 6), uses "answered" for the objections, and gives decisions 1 and 3 real revert notes. The coordinator made each choice. A fresh judge re-checks.
+     The revision at `5c217bc` answers all three and the security note (decisions 3, 5 and 6), uses "answered" for the objections, and gives decisions 1 and 3 real revert notes. The coordinator made each choice.
+  2. **Not refuted (upheld), no ground, security: none new.** Model `claude-fable-5-1`; judge prompt `onuri-lang/harness` `agents/judge/AGENT.md@1fdd88a`; on the revision at `5c217bc`; a re-check of run 1. Verdict: `debates/stop-lines/0028/judge2.md`.
+     - Run 1's 3a–3c and its security note are answered. Run 1's T10 residue is answered on paper by the `extent` trap and stays routed to Lumina.
+     - Its defects D1–D7 are text gaps, all fixed in this revision:
+       - D1: where the `cg-spirv` half of the device leg lives;
+       - D2: one PR vs one PR per step;
+       - D3: a stale memory-safety sentence;
+       - D4: whether gate findings count for decision 6;
+       - D5: R7 and the zero-cost text vs the `extent` trap;
+       - D6: harness pins;
+       - D7: wording and the Amends list.
+- **Routing to Lumina (ADR-0017 decision 2, step 3).** Run 1's security line was not `none`, so the case went to Lumina "before work continues". Run 1's Routing paragraph split the case (ground 3 to revision, security to Lumina), and the coordinator followed it. The coordinator's reading, that gate work may proceed on the unmerged implementation PR meanwhile, is put to her explicitly; her answer is pending (decision 7 item 3).
 - **Required by:** ADR-0025 decision 7, "RFC acceptance" row ("RFC-A or RFC-B has a blocking finding after 3 adversarial passes → a per-case ADR under ADR-0017 decision 2, which decides scope or the next step. It cannot accept an RFC while a blocking finding is open (CONSTITUTION 6.2)"); CONSTITUTION 3.4
-- **Amends:** RFC-0015 (PR #157), at `1356158`: §3.1 (new), §5.2, §6.3, §8.3, §8.6, §11, §12, §13, §14, §15.1, §16
+- **Amends:** RFC-0015 (PR #157), at `1356158`: §3 (R2, R4, R7), §3.1 (new), §5.2, §6.3, §6.4, §6.5, §8.3, §8.6, §9.1, §11, §12, §13, §14, §15.1, §16
 - **Applies to:** PR #157
 
 ## Context
@@ -117,20 +128,23 @@ To revert: none needed; these are corrections inside the profile.
 - in `check::gpu`: the analysed form, uniformity, G3, the space rules, and the profile's whitelist;
 - rules G and S;
 - in the interpreter: the span-aware race detector, bindings, zero-fill of shared and private memory, and trapped mode (with the `extent` trap, propagation at barriers, and the step budget);
+- the `cg-spirv` parts the device leg needs: trapped-mode lowering, the unelided whole-span guards with the `extent` record, `trap_phase`, the zeroing prologue, and a test host that binds, resets and reads the trap record (ADR-0027 line 43 keeps traps outside `cg-spirv`'s merged subset until RFC-A decides them; ADR-0025 decision 4);
 - as test infrastructure on the same PR: `irsmith`'s `gpu` generator and the schedule-permutation mode.
+
+"One PR" may be a stack of PRs, one per step; every PR in the stack stays unmerged and lands with acceptance (judge run 2, D1, D2).
 
 RFC-0015 §16.1 and §16.3 now say the same: built before acceptance, merged after.
 
 **Numbers** (answers 3b; CONSTITUTION 3.3).
-- **Small-scope exhaustive:** every profile kernel of up to 6 IR instructions in the body, over the whitelist, on grids of 2 workgroups × {2, 4} invocations.
-- **Random:** at least 10,000 programs (as ADR-0025 5b).
+- **Small-scope exhaustive:** every profile kernel of up to 6 IR instructions in the body, over the whitelist, on grids of 2 workgroups × {2, 4} invocations. The literal alphabet and the signature set are pinned and recorded.
+- **Random:** at least 10,000 programs that the verifier *accepts* (as ADR-0025 5b), with the accepted count recorded.
 - **Schedules:** forward, reverse and 8 random seeds per program.
-- **Device leg on lavapipe:** every row P1–P9, T10, M1–M4 and T1–T6 of RFC-0015 §13.2, as hand-written profile IR.
+- **Device leg on lavapipe:** every row P1–P9, T10, M1–M4 and T1–T6 of RFC-0015 §13.2, as hand-written profile IR. P8 is exercised by a fault-injected probe result. T5 compares trap records only.
 - **Property violations: 0.**
 
-The property: if the verifier accepts a kernel, then it has no race and no unrecorded access outside a binding; its result is the same under every schedule (except launches flagged `order_dependent`); and the interpreter equals lavapipe.
+The property: if the verifier accepts a kernel, then it has no race and no unrecorded access outside an object or binding; its result is the same under every schedule (except launches flagged `order_dependent`); and the interpreter equals lavapipe.
 
-Then one adversarial pass 4, and a security re-review limited to the profile.
+Then one adversarial pass 4, and a security re-review on the RFC as narrowed.
 
 To revert: drop the gate by a new ADR.
 
@@ -143,7 +157,7 @@ This ADR adds a number for RFC-0015 only:
 
 | Signal | Action |
 |---|---|
-| The first blocking finding inside the profile after this revision (pass 4 or the security re-review) | A judged per-case ADR, which may narrow once more: at most **one** further narrowing for RFC-0015 |
+| The first blocking finding inside the profile after this revision: from pass 4, the security re-review, or a rule defect the gate finds (judge run 2, D4) | A judged per-case ADR, which may narrow once more: at most **one** further narrowing for RFC-0015 |
 | A second blocking finding inside the profile, or a narrowing that would break L1/L2 (RFC-0015 R5) or ADR-0003's kernel-aliasing condition | Lumina |
 
 To revert: a new ADR with another number.
@@ -154,13 +168,15 @@ To revert: a new ADR with another number.
 1. The answers to the five security objections and the `extent` trap that answers judge run 1's security line (decision 3; CONSTITUTION 6.6). Acceptance of RFC-0015 waits on her. The gate of decision 5 does not wait, because its implementation PR stays unmerged.
 2. The reading of ADR-0003's kernel-aliasing condition that RFC-0015 §14.3 already lists. It is not changed here, but decision 6 names it as a reason to escalate.
 
+3. The coordinator's reading of ADR-0017 decision 2 step 3: gate work may proceed on the unmerged implementation PR while the case is hers (judge run 2). Pending her answer.
+
 Nothing else here amends a decision of hers.
 
 ## Consequences
 
 - RFC-0015 is revised in PR #157, in the same commit as this ADR.
 - The implementing PRs open one issue per excluded form (RFC-0015 §8.6 item 3).
-- The implementation PR of decision 5 is built before pass 4 and stays unmerged until acceptance. `irsmith`'s generator and the interpreter's schedule-permutation mode are test infrastructure on it.
+- The implementation PR of decision 5 is built before pass 4 and stays unmerged until acceptance. It may be a stack of PRs, all unmerged. It includes the `cg-spirv` parts the device leg needs, which therefore do not merge before acceptance either (ADR-0027 line 43; ADR-0025 decision 4). `irsmith`'s generator and the interpreter's schedule-permutation mode are test infrastructure on it.
 - `cg-spirv` work before acceptance (ADR-0025 decision 4) already stays inside the profile.
 
 Dissent: none recorded.

@@ -88,7 +88,7 @@ ADR-0025 decision 4 gates lowering the frontend's L1 and L2 output on this RFC's
   - `seq_cst` and `CrossDevice`.
 - **R5 (litmus).** L1 and L2, as written in `litmus/ai-gpu/` at `540cc3c`, are accepted with no source change except the added `#[workgroup(…)]` attribute. Each named divergent or racy variant is rejected at compile time.
 - **R6 (AI-writability).** The common kernel requires no new spelling beyond `#[workgroup]`. Explicit spaces (`&global [T]`) and `gpu::workgroup_size(d)` exist but are optional. An agent should write the common kernel correctly on the first try. Errors name the rule, the instruction, the line, and a fix (CONSTITUTION 4.4).
-- **R7 (zero cost when unused).** A kernel with no trap site pays nothing for traps: no `.trap` arithmetic, all bounds checks elided as provably in range, no explicit `trap`. The extent guards of section 6.3 are not trap machinery and are not zero-cost: on `global` memory they are never elided in v0 (ADR-0028 decision 2). A kernel with no `fdiv` pays nothing for division. Host code and the other backends see no change except: the verifier rules that apply everywhere (atomic orders, section 10.1; no `call` of a kernel, section 4.3); and the IR change that gives `atomic.load` and `atomic.store` an order and a scope, which touches every backend's `match` arms (section 10.1). No host program changes its image: the `&&`/`||` lowering change applies to `cap(gpu)` code only (section 9.2).
+- **R7 (zero cost when unused).** A kernel with no trap site pays nothing for traps: no `.trap` arithmetic, all bounds checks elided as provably in range, no explicit `trap`. In v0, zero cost holds only for a kernel with no `global` access and no other trap site. Every `global` access carries an unelided whole-span guard (ADR-0028 decision 2), and that guard can record an `extent` trap (6.3). So a kernel that touches `global` memory has a trap site, with the `trapped` flag, the record and, with barriers, the `trap_phase` word (judge run 2, D5). A kernel with no `fdiv` pays nothing for division. Host code and the other backends see no change except: the verifier rules that apply everywhere (atomic orders, section 10.1; no `call` of a kernel, section 4.3); and the IR change that gives `atomic.load` and `atomic.store` an order and a scope, which touches every backend's `match` arms (section 10.1). No host program changes its image: the `&&`/`||` lowering change applies to `cap(gpu)` code only (section 9.2).
 
 ### 3.1 The closed v0 device profile (ADR-0028 decision 1)
 
@@ -391,7 +391,7 @@ ADR-0007 principle 3 asks to make a checker precise rather than reject safe code
 4. **The workgroup ends at the next barrier** (pass 2, N2). A trap in phase `k` (the count of barriers its invocation has passed) records `k` in a per-workgroup word `trap_phase`, keeping the minimum. After every barrier, each invocation reads `trap_phase`. If it is `≤` the number of the phase that barrier ended, the whole workgroup returns there, together.
    - All readers after one barrier see the same decision. Every trap in a phase `≤ k` was written before that barrier. A trap written meanwhile by a faster invocation is in phase `k + 1` or later, which does not meet the test.
    - Without this, an untrapped invocation could wait forever after a barrier for a value the trapped invocation would have written (attack T9).
-   - `cg-spirv`: `trap_phase` is one `Workgroup` word that `cg-spirv` adds; it is not a `gpu.shared_alloc`. It is zeroed by the same `OpConstantNull` initializer or zeroing prologue as shared memory (section 8.3), so a kernel with trap sites and barriers but no shared memory still gets the initializer or the prologue. `0` must mean "none": a trap stores `0xFFFF_FFFF − k` with `OpAtomicUMax`, and readers decode it. Since `k` saturates at `2³² − 2`, the stored value is never 0. Only kernels with trap sites get the word and the read after each barrier (R7).
+   - `cg-spirv`: `trap_phase` is one `Workgroup` word that `cg-spirv` adds; it is not a `gpu.shared_alloc`. It is zeroed by the same `OpConstantNull` initializer or zeroing prologue as shared memory (section 8.3), so a kernel with trap sites and barriers but no shared memory still gets the initializer or the prologue. `0` must mean "none": a trap stores `0xFFFF_FFFF − k` with `OpAtomicUMax`, and readers decode it. Since `k` saturates at `2³² − 2`, the stored value is never 0. Only kernels with trap sites get the word and the read after each barrier. In v0 that includes every kernel with a `global` access, because its guards can record `extent` (R7).
 5. **The launch fails.** If any invocation trapped, the launch returns a trap error (section 6.5). The contents of the launch's written buffers are unspecified but in bounds: every write that took effect passed its bounds check. The memory is not corrupted, and no read or write left the buffers.
 
 **Why this is barrier-safe.**
@@ -454,7 +454,7 @@ Why: the length argument comes from the host (RFC-B), and a wrong length, a guar
 - The barrier of the shared-memory zeroing prologue (8.3) is not a phase: phase numbering starts after it.
 - The first-wins trap record (without 64-bit atomics) makes a single `OpAtomicCompareExchange` attempt, with no retry loop.
 - The per-invocation phase counter is a `u32` that saturates at `2³² − 2`. Every invocation of a workgroup has the same counter, so saturation is uniform; at saturation any recorded trap ends the workgroup at the next barrier.
-- The `trap_phase` word's 4 bytes count against the 16,384-byte limit: the verifier's limit is 16,380 bytes for kernels with trap sites (9.1; pass 3, non-blocking 3).
+- The `trap_phase` word's 4 bytes count against the 16,384-byte limit: the verifier's limit is 16,380 bytes for kernels with trap sites, which in v0 includes every kernel with a `global` access (9.1; pass 3, non-blocking 3).
 
 
 ### 6.4 Interpreter
@@ -468,7 +468,7 @@ Why: the length argument comes from the host (RFC-B), and a wrong length, a guar
   - at a divergent `cond_br`/`switch` the frame jumps to the reconvergence block with zero block arguments.
 - After the grid, if any event exists, `launch` returns `Err(Diag { kind: "trap", code, .. })` for the lowest-index event, with fields `gpu_group`, `gpu_local`, `site`. `Machine::gpu_trace().traps` lists every event, in id order.
 - **Step budget.** A launch that runs more than a step budget (default 10⁹ IR instructions; tests lower it) stops with the run-time error `step budget exceeded`, not a trap. It is a backstop for non-termination, which the device reports as a lost device.
-- Memory-safety errors (an uninitialized read, a read outside an object) are not traps. They stay immediate run-time errors that end the launch, as today: they mean the IR producer is wrong, not the program.
+- Memory-safety errors that remain in device code are not traps, and they stay immediate run-time errors that end the launch: they mean the IR producer is wrong, not the program. Examples are an access through a pointer to a freed or non-existent object, and a type mismatch. In device code, a read outside an object or binding is an `extent` trap (above), and an uninitialized read cannot occur, because shared and private memory are zero-filled (judge run 2, D3).
 
 ### 6.5 Tests
 
@@ -485,7 +485,7 @@ Why: the length argument comes from the host (RFC-B), and a wrong length, a guar
   - (The interpreter defines both; the device test checks only the trap record, since buffer contents after a failed launch are unspecified.)
 - **Empty buffer.** A kernel launched with a zero-length `xs` reads `xs[gid]` behind its bounds check: trap (bounds) for every invocation, the load is skipped (yields 0), and no access reaches the buffer (attack T8). On the interpreter now; on the device once RFC-B binds zero-length slices (section 12).
 - **Division probes (widened, security review).** For every integer width and signedness, both `div`/`rem` modes, and both a constant and a run-time operand: divisor 0, divisor −1 with dividend `MIN`, and dividend `MIN` with divisor 1. Each gives the specified trap or wrap result on the interpreter and on lavapipe, and no undefined `OpSDiv`/`OpUDiv` is executed (an encoding test checks that the divisor is always replaced before the instruction).
-- **Zero cost.** A kernel with only `+%` arithmetic and constant in-range indices emits no `trapped` variable. This is an encoding test on `cg-spirv`.
+- **Zero cost.** A kernel with no `global` access, only `+%` arithmetic, and constant in-range indices into `shared` and `private` memory emits no `trapped` variable. This is an encoding test on `cg-spirv`. A kernel with any `global` access emits the `trapped` flag, because its guards can record `extent` (R7).
 
 ### 6.6 Open questions
 
@@ -728,7 +728,7 @@ Each side does the following.
 - **IR.** Attribute `workgroup(x, y)` on a `handler(kernel)` function, with `y = 1` when one number is given (`spec/ir-v0.md` §5). A kernel written with one number is 1-D; the IR keeps that as the form `workgroup(x)`.
 - **Verifier:**
   - `x ≥ 1`, `y ≥ 1`, `x × y ≤ 128`;
-  - `x, y ≤ 128`, and the sum of the sizes of the kernel's `gpu.shared_alloc` types ≤ 16,384 bytes, or ≤ 16,380 bytes when the kernel has a trap site (the `trap_phase` word, 6.3);
+  - `x, y ≤ 128`, and the sum of the sizes of the kernel's `gpu.shared_alloc` types ≤ 16,384 bytes, or ≤ 16,380 bytes when the kernel has a trap site, which in v0 includes every kernel with a `global` access (the `trap_phase` word, 6.3);
   - the error is `gpu_workgroup_limit`.
   - These are the Vulkan core minimums (Limits: `maxComputeWorkGroupInvocations` 128, `maxComputeWorkGroupSize` (128, 128, 64), `maxComputeSharedMemorySize` 16384), so a verified kernel fits every Vulkan device. Larger sizes come with a device query, in RFC-B or later.
 - **Frontend.** `gpu::workgroup_size(d)` is a constant (`U`).
@@ -1092,6 +1092,7 @@ The attack IDs are kept stable so that reviewers can add rows. (The `R`, `T`, `M
 
 1. **ADR-0003's kernel-aliasing condition** named two means: "a per-grid view type, or `unsafe` plus a race check between barrier phases". Section 8 meets the condition's goal, data-race freedom in safe code, by a third means: a static rule on IR. ADR-0003 is Lumina's decision. The means is an agent reading under ADR-0007 principle 3, and it is listed here.
 2. **`f64` on SPIR-V** (10.2 item 3) narrows ADR-0025 decision 10's reading of G4 until a measurement. ADR-0025 decision 10 is an agent reading too, so this is listed for visibility, not because it is reserved.
+3. **Gate work while the case is hers.** ADR-0017 decision 2 step 3: a judge's security concern sends the case to Lumina "before work continues". Judge run 1 reported one (T10). The coordinator reads step 3 as letting gate work (16.1) proceed on the unmerged implementation PR meanwhile, because nothing merges and nothing is accepted. That reading is put to her explicitly, pending her answer (ADR-0028, judge run 2).
 
 ## 15. Domain review and adversarial passes
 
@@ -1116,7 +1117,8 @@ The adversarial passes follow ADR-0025 decision 7 ("RFC acceptance" row: a block
 | 2026-12-04 | Adversarial pass 1 of 3, on `6c89226`: request changes, 5 blocking findings and 10 non-blocking ones, applied in `0c507e7` (below); the coordinator chose among the reviewer's options |
 | 2026-12-04 | Adversarial pass 2, on `0c507e7`: 4 blocking, 14 non-blocking; applied (below) |
 | 2026-12-04 | Pass 3 on `1356158` and the security review: the stop line is crossed; ADR-0028 narrows the RFC to the closed v0 profile (`8dea3fe`, `960aa46`) |
-| 2026-12-04 | ADR-0028 judge run 1 (on `960aa46`): refuted on ground 3 (3a where the gate's verifier lives, 3b numbers, 3c the stop line vs ADR-0025 decision 7), no ground 1, security line on T10. Verdict: `debates/stop-lines/0028/judge.md`. ADR-0028 and this RFC are revised once (this revision); a fresh judge re-checks |
+| 2026-12-04 | ADR-0028 judge run 1 (on `960aa46`): refuted on ground 3 (3a where the gate's verifier lives, 3b numbers, 3c the stop line vs ADR-0025 decision 7), no ground 1, security line on T10. Verdict: `debates/stop-lines/0028/judge.md`. ADR-0028 and this RFC are revised once (`5c217bc`); a fresh judge re-checks |
+| 2026-12-04 | ADR-0028 judge run 2 (on `5c217bc`): **not refuted** (upheld), no new security concern. Verdict: `debates/stop-lines/0028/judge2.md`. Its defects D1–D7 are fixed in the text (this revision). Per ADR-0017 decision 2 step 3, run 1's security line sent the case to Lumina. The coordinator's reading, that gate work may proceed on the unmerged PR meanwhile, is put to her explicitly (14.3) |
 
 **Pass 1, blocking findings.**
 
@@ -1212,25 +1214,28 @@ Pass 4 does not run until this gate reports zero property violations.
 - in `check::gpu`: the analysed form, uniformity, G3, the space rules, and the profile's whitelist (3.1);
 - rules G and S (8.3);
 - in the interpreter: the span-aware exact race detector, bindings, zero-filled shared and private memory, trapped mode with the `extent` trap, trap propagation at barriers, the step budget, and the schedule-permutation mode;
+- the `cg-spirv` parts the device leg needs: trapped-mode lowering, the unelided whole-span guards with the `extent` record, `trap_phase`, the zeroing prologue, and a test host that binds, resets and reads the trap record (ADR-0027 line 43 keeps traps outside `cg-spirv`'s merged subset until RFC-A decides them; ADR-0025 decision 4);
 - as test infrastructure on the same PR: `irsmith`'s `gpu` profile generator and the gate's harness.
+
+"One PR" may be a stack of PRs, one per step of 16.3. Every PR in the stack stays unmerged until acceptance, and the stack lands with it (judge run 2, D1, D2).
 
 **Numbers** (judge run 1, 3b; CONSTITUTION 3.3).
 
 | Leg | Size |
 |---|---|
-| Small-scope exhaustive | every profile kernel of up to 6 IR instructions in the body, over the whitelist (3.1), on grids of 2 workgroups × {2, 4} invocations, in 1-D and 2-D where the size allows |
-| Random | at least 10,000 programs (as ADR-0025 5b), same grid shapes |
+| Small-scope exhaustive | every profile kernel of up to 6 IR instructions in the body, over the whitelist (3.1), on grids of 2 workgroups × {2, 4} invocations, in 1-D and 2-D where the size allows. The harness pins and records the literal alphabet (the constants each operand may take) and the set of kernel signatures it enumerates (judge run 2, D6) |
+| Random | at least 10,000 programs that the verifier **accepts** (as ADR-0025 5b), same grid shapes. The accepted count and the generated count are both recorded |
 | Schedules | forward, reverse, and 8 seeded random orders per program; the seeds are recorded |
-| Device (lavapipe) | every row P1–P9, T10, M1–M4 and T1–T6 of section 13.2, written as profile IR by hand. For a row whose verdict is a rejection, the leg checks that no module is emitted. For the others, interpreter = lavapipe, trap records included |
+| Device (lavapipe) | every row P1–P9, T10, M1–M4 and T1–T6 of section 13.2, written as profile IR by hand. For a row whose verdict is a rejection, the leg checks that no module is emitted. For the others, interpreter = lavapipe, trap records included. P8 is exercised by a fault-injected probe result: the harness feeds the canary check a result that shows an outside access taking effect, and checks that the device is marked unsupported. For T5, only the trap records are compared, because buffer contents after a failed launch are unspecified |
 
 **Property.** If the verifier accepts a kernel, then:
-- it has no race and no access outside an object or binding that is not recorded as an `extent` trap;
+- it has no race, and no access outside an object or binding that is not recorded as an `extent` trap;
 - its result is the same under every schedule (launches flagged `order_dependent` are excluded);
 - the interpreter equals lavapipe on the device leg.
 
 The required number of violations is **0**.
 
-After it passes: one adversarial pass 4, and a security re-review limited to the profile.
+After it passes: one adversarial pass 4, and a security re-review on the RFC as narrowed. The 6.6 reviewer's remit is the reviewer's own (judge run 2, D7).
 
 ### 16.2 The stop line (ADR-0028 decision 6)
 
@@ -1238,13 +1243,15 @@ ADR-0028 does **not** amend ADR-0025 decision 7. Its "RFC acceptance" row govern
 
 | Signal | Action |
 |---|---|
-| The first blocking finding inside the profile after this revision (in pass 4 or the security re-review) | A judged per-case ADR. It may narrow the profile once more: at most **one** further narrowing for RFC-0015 |
+| The first blocking finding inside the profile after this revision (in pass 4, the security re-review, or a rule defect the gate finds: an accepted kernel that races, makes an unrecorded access outside an object or binding, depends on the schedule, or makes the interpreter disagree with lavapipe) | A judged per-case ADR. It may narrow the profile once more: at most **one** further narrowing for RFC-0015 |
 | A second blocking finding inside the profile, or a narrowing that would break L1/L2 (R5) or ADR-0003's kernel-aliasing condition | Lumina |
 
 
 ### 16.3 Implementation plan (built before acceptance, merged after)
 
-Steps 1–3 and the frontend parts of step 4 are built on the one implementation PR of 16.1 before acceptance, and the gate runs against them. That PR merges only together with RFC-0015's acceptance (CONSTITUTION 6.2). This is ADR-0025 decision 4's gate: lowering the frontend's L1/L2 output waits for acceptance, and `cg-spirv` before acceptance stays on hand-written IR inside the profile. Step 5's `cg-spirv` parts that need the frontend's output also come after acceptance.
+Steps 1–3, the frontend parts of step 4, and step 5's device-leg parts (trapped-mode lowering, guards with the `extent` record, `trap_phase`, the zeroing prologue, the trap-record test host) are built before acceptance on the implementation PR of 16.1, and the gate runs against them. The PR is a stack of PRs, one per step, and they all stay unmerged; they land only together with RFC-0015's acceptance (CONSTITUTION 6.2).
+
+This respects ADR-0025 decision 4's gate, which keeps lowering the frontend's L1/L2 output and device traps with RFC-A, and ADR-0027 line 43, which keeps traps out of `cg-spirv`'s merged subset until RFC-A decides them. Merged `cg-spirv` work before acceptance stays on hand-written, trap-free IR inside the profile (judge run 2, D1).
 1. **`check::gpu`:**
    - the analysed form (inlining, promotion);
    - uniformity;
@@ -1269,7 +1276,7 @@ Steps 1–3 and the frontend parts of step 4 are built on the one implementation
    - `gpu_denormal_const`.
 
    L1/L2 tests updated (`#[workgroup]`, compile-time G3/G7 expectations). Rows C6, F5.
-5. **`cg-spirv`,** in the lane's own PRs (a backend needs no RFC):
+5. **`cg-spirv`.** The device-leg parts are on the unmerged stack: trap lowering, guards with the `extent` record, `trap_phase`, the zeroing prologue, and the trap-record test host. The rest are in the lane's own PRs, merged under ADR-0027's subset (a backend needs no RFC):
    - trap lowering;
    - the `fdiv` sequence and its campaign;
    - merges;
@@ -1279,7 +1286,7 @@ Steps 1–3 and the frontend parts of step 4 are built on the one implementation
 
    Rows F1–F8, C7, and T1–T6 on lavapipe.
 
-Each step is its own PR, with an adversarial review of the code (ADR-0025 Consequences: "the reviewers of the lane add to it").
+Each step is its own PR in the unmerged stack, with an adversarial review of the code (ADR-0025 Consequences: "the reviewers of the lane add to it"). The stack lands with acceptance (judge run 2, D2).
 
 ## 17. References
 
