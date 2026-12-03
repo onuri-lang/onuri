@@ -34,9 +34,10 @@ fn insts(f: &Func) -> impl Iterator<Item = &Inst> {
 
 /// The functions `f` may call, with the line of each call: every `call` target, and for each
 /// `call_indirect` every function the pointer may hold (RFC-0011 section 4.2, E3): the
-/// address-taken functions with the pointer type's parameters and result, and only `no_heap`
-/// ones when the type is `cap(no_heap)`. Foreign data never has a `no_heap` pointer type (the
-/// boundary rule in `check`), so through such a type this set is complete.
+/// address-taken functions whose own pointer type [`coerces`] to the pointer's type. The
+/// verifier keeps a pointer's type on every flow ([`fnptr_flows`]), so the set is complete for
+/// pointers IR code makes; foreign data never has a `no_heap` pointer type (the boundary rule
+/// in `check`), so through such a type it is complete without exception.
 fn callees<'a>(m: &'a Module, f: &'a Func) -> Vec<(&'a str, usize)> {
     let mut out = Vec::new();
     let mut ty = None;
@@ -64,22 +65,106 @@ fn indirect_targets<'a>(m: &'a Module, sig: &FnSig) -> Vec<&'a Func> {
     m.address_taken()
         .into_iter()
         .filter(|g| {
-            let gs = g.sig();
-            gs.params == sig.params && gs.ret == sig.ret && (gs.no_heap || !sig.no_heap)
+            coerces(
+                &Ty::FnPtr(Box::new(g.sig())),
+                &Ty::FnPtr(Box::new(sig.clone())),
+            )
         })
         .collect()
 }
 
 /// Whether a value of type `from` may be passed where `to` is expected: equal up to pointer
-/// address spaces, and a `cap(no_heap)` function pointer may stand for one of the same
-/// signature without it (RFC-0011 section 4.2: a by-value coercion; the parameter and result
-/// types of the pointer types match exactly).
+/// address spaces, and a function pointer may change capabilities by value in one direction
+/// only (RFC-0011 section 4.2): it may drop `cap(no_heap)` (a promise) and gain
+/// `cap(ui_thread)` (a demand), never the reverse. The parameter and result types of the
+/// pointer types match exactly, and nothing converts behind a pointer or inside an aggregate.
 pub fn coerces(from: &Ty, to: &Ty) -> bool {
     match (from, to) {
         (Ty::FnPtr(a), Ty::FnPtr(b)) => {
-            a.params == b.params && a.ret == b.ret && (a.no_heap || !b.no_heap)
+            a.params == b.params
+                && a.ret == b.ret
+                && (a.no_heap || !b.no_heap)
+                && (!a.ui_thread || b.ui_thread)
         }
         _ => same_but_space(from, to),
+    }
+}
+
+/// Where a value of type `from` flows into a slot of type `to` (a `ret`, a block argument, a
+/// `store`, a `copy.bytes`) and either holds a function pointer, the types must agree by
+/// [`coerces`]: a function pointer never changes its signature on the way (RFC-0011 section
+/// 4.2), which keeps [`indirect_targets`] complete. Other types keep v0's lax rule (spec
+/// section 8: no full type checker yet).
+fn fnptr_flow(from: &Ty, to: &Ty) -> bool {
+    !(from.has_fnptr() || to.has_fnptr()) || coerces(from, to)
+}
+
+/// Every place a function pointer value flows, checked with [`fnptr_flow`].
+fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+    let mut bad = |line: usize, what: String, from: &Ty, to: &Ty| {
+        errs.push(verify_err(
+            f,
+            line,
+            format!(
+                "{what}: {} where {} is expected; a function pointer keeps its type (RFC-0011 4.2)",
+                fmt_ty(from),
+                fmt_ty(to)
+            ),
+        ))
+    };
+    let pointee = |p: &str| match ty.get(p) {
+        Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+        _ => None,
+    };
+    for i in insts(f) {
+        match &i.op {
+            Op::Store(p, v) | Op::AtomicStore(p, v) => {
+                if let (Some(to), Some(from)) = (pointee(p), ty.get(v.as_str()))
+                    && !fnptr_flow(from, &to)
+                {
+                    bad(i.line, format!("store to {p}"), from, &to);
+                }
+            }
+            Op::CopyBytes(d, s, _) => {
+                // Through memory: the element types are equal (no conversion behind a pointer).
+                if let (Some(to), Some(from)) = (pointee(d), pointee(s))
+                    && (to.has_fnptr() || from.has_fnptr())
+                    && !same_but_space(&from, &to)
+                {
+                    bad(i.line, format!("copy.bytes {s} to {d}"), &from, &to);
+                }
+            }
+            _ => {}
+        }
+    }
+    for b in &f.blocks {
+        let line = b.term_line;
+        if let Term::Ret(Some(v)) = &b.term
+            && let Some(from) = ty.get(v.as_str())
+            && !fnptr_flow(from, &f.ret)
+        {
+            bad(line, format!("ret {v}"), from, &f.ret);
+        }
+        let jumps: Vec<(&String, &Vec<String>)> = match &b.term {
+            Term::Br(l, a) => vec![(l, a)],
+            Term::CondBr(_, (l1, a1), (l2, a2)) => vec![(l1, a1), (l2, a2)],
+            Term::Switch(_, (d, da), cases) => std::iter::once((d, da))
+                .chain(cases.iter().map(|(_, (l, a))| (l, a)))
+                .collect(),
+            _ => vec![],
+        };
+        for (l, args) in jumps {
+            let Some(t) = f.blocks.iter().find(|x| &x.label == l) else {
+                continue;
+            };
+            for (a, (pn, pt)) in args.iter().zip(&t.params) {
+                if let Some(from) = ty.get(a.as_str())
+                    && !fnptr_flow(from, pt)
+                {
+                    bad(line, format!("block argument {a} to ^{l}({pn})"), from, pt);
+                }
+            }
+        }
     }
 }
 
@@ -208,9 +293,35 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
     }
 
+    // A7 through pointers (RFC-0011 section 4.2): only `ui_thread` code calls a `ui_thread`
+    // pointer, as only it may call a `ui_thread` function.
+    for f in m.fns.iter().filter(|f| !f.attrs.ui_thread) {
+        let ty = value_types(m, f);
+        for i in insts(f) {
+            if let Op::CallIndirect(p, _) = &i.op
+                && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
+                && s.ui_thread
+            {
+                errs.push(
+                    cap_err(
+                        "ui_thread",
+                        f,
+                        i.line,
+                        format!(
+                            "calls through `{p}`, a `cap(ui_thread)` pointer, from code that is not `cap(ui_thread)`; mark `{}` `#[cap(ui_thread)]` or call it on the UI thread",
+                            f.name.trim_start_matches('@')
+                        ),
+                    )
+                    .with("inst", "call_indirect"),
+                );
+            }
+        }
+    }
+
     // A pointer from foreign data never has a `no_heap` type (RFC-0011 section 4.2): no
-    // `cap(no_heap)` function pointer type in an extern's or export's signature, nor in the
-    // target of `inttoptr` (memory foreign code may have written), at any depth.
+    // `cap(no_heap)` function pointer type in the signature of an extern, an export or an
+    // address-taken function (foreign code may call the last two with any pointer), nor in
+    // the target of `inttoptr` (memory foreign code may have written), at any depth.
     for e in &m.externs {
         if e.params.iter().chain([&e.ret]).any(has_no_heap_fnptr) {
             errs.push(
@@ -227,8 +338,9 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
             );
         }
     }
+    let taken: HashSet<&str> = m.address_taken().iter().map(|f| f.name.as_str()).collect();
     for f in &m.fns {
-        if f.attrs.export.is_some()
+        if (f.attrs.export.is_some() || taken.contains(f.name.as_str()))
             && f.params
                 .iter()
                 .map(|(_, t)| t)
@@ -239,7 +351,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                 "no_heap",
                 f,
                 f.line,
-                "an export has a `cap(no_heap)` function pointer in its signature; a pointer from foreign code never has a `no_heap` type (RFC-0011 4.2)",
+                "an export or address-taken function has a `cap(no_heap)` function pointer in its signature; a pointer from foreign code never has a `no_heap` type (RFC-0011 4.2)",
             ));
         }
         for i in insts(f) {
@@ -499,10 +611,15 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
     if one_thread {
         return Ok(());
     }
+    // An address-taken function is a foreign entry too (RFC-0011 section 4.11): foreign code
+    // may call the pointer on any thread, unless its type is `cap(ui_thread)`.
+    let taken: HashSet<&str> = m.address_taken().iter().map(|f| f.name.as_str()).collect();
     let roots: Vec<&Func> = m
         .fns
         .iter()
-        .filter(|f| f.attrs.export.is_some() && !f.attrs.ui_thread)
+        .filter(|f| {
+            (f.attrs.export.is_some() || taken.contains(f.name.as_str())) && !f.attrs.ui_thread
+        })
         .collect();
     if roots.is_empty() {
         return Ok(());
@@ -1219,6 +1336,19 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                 format!("global {}: the type's size overflows 64 bits", g.name),
             ));
         }
+        // A global's initializer is a literal, which cannot name a function, and IR v0 has no
+        // null literal of a `fnptr` (`fnptr.null` is an instruction). RFC-0011 section 9 item
+        // 11 needs a relocation form first.
+        if g.ty.has_fnptr() {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!(
+                    "global {}: a global may not hold a function pointer in IR v0; its initializer cannot express one",
+                    g.name
+                ),
+            ));
+        }
     }
     for f in &m.fns {
         if let Some(sym) = &f.attrs.export {
@@ -1242,6 +1372,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         verify_ssa(f, &mut errs);
         let ty = value_types(m, f);
         call_types(m, f, &ty, &mut errs);
+        fnptr_flows(f, &ty, &mut errs);
         let mut names: Vec<&&str> = ty.keys().collect();
         names.sort();
         for v in names {
@@ -1753,10 +1884,11 @@ fn fmt_ty(t: &Ty) -> String {
             }
         ),
         Ty::FnPtr(s) => format!(
-            "fnptr<({}) -> {}{}>",
+            "fnptr<({}) -> {}{}{}>",
             s.params.iter().map(fmt_ty).collect::<Vec<_>>().join(", "),
             fmt_ty(&s.ret),
-            if s.no_heap { ", cap(no_heap)" } else { "" }
+            if s.no_heap { ", cap(no_heap)" } else { "" },
+            if s.ui_thread { ", cap(ui_thread)" } else { "" }
         ),
     }
 }

@@ -24,7 +24,7 @@ pub enum Ty {
         pointee: Box<Ty>,
         space: Space,
     },
-    /// `fnptr<(P, …) -> R>` or `fnptr<(P, …) -> R, cap(no_heap)>`: the code address of a
+    /// `fnptr<(P, …) -> R>`, optionally with `, cap(no_heap)` and `, cap(ui_thread)`: the code address of a
     /// function with this signature (RFC-0011 section 4.2, IR `func.addr`, `call_indirect`).
     /// It may be null only through `fnptr.null` (the `Option<fn>` layout at a boundary).
     FnPtr(Box<FnSig>),
@@ -39,6 +39,9 @@ pub struct FnSig {
     pub ret: Ty,
     /// `cap(no_heap)`: a promise of the callee, so `no_heap` code may call through it (E1, E2).
     pub no_heap: bool,
+    /// `cap(ui_thread)`: a demand of the callee (A7), so only `ui_thread` code may call
+    /// through it, and a `ui_thread` function's address has only this type.
+    pub ui_thread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -362,6 +365,7 @@ impl Func {
             params: self.params.iter().map(|(_, t)| t.clone()).collect(),
             ret: self.ret.clone(),
             no_heap: self.attrs.is_no_heap(),
+            ui_thread: self.attrs.ui_thread,
         }
     }
 }
