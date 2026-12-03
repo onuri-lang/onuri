@@ -8,6 +8,9 @@ use std::collections::{HashMap, HashSet};
 #[path = "colls.rs"]
 mod colls;
 
+/// Collection methods that change their receiver (for the temporaries pass, RFC-0012 4.5).
+pub(crate) const MUTATING_METHODS: &[&str] = colls::MUTATING;
+
 use super::Candidate;
 use super::parse::*;
 use crate::Diag;
@@ -776,6 +779,25 @@ fn global_touches(
         writes,
         drops,
     }
+}
+
+/// `&e` of a value that holds a view or reference (RFC-0012 4.5, pass 3 F2).
+fn temp_holds_view(name: &str, ty: Option<&Ty>, line: usize) -> Diag {
+    let src = super::temps::source_of(name).unwrap_or_default();
+    let what = match ty {
+        Some(t) => format!(
+            "`{src}` gives a `{}`, which holds a view or reference",
+            ty_name(t)
+        ),
+        None => format!("`{src}` gives a view or reference"),
+    };
+    err(
+        line,
+        format!(
+            "{what}: `&` of it would make a temporary that holds a borrow nothing names, which stage 2 does not allow (RFC-0012 4.5). Bind it: `let v = {src};`, then use `v` (or `&v`)"
+        ),
+    )
+    .with("rule", "temporary_holds_view")
 }
 
 /// Whether a resource type holds a view (directly).
@@ -2311,7 +2333,7 @@ impl Fx<'_> {
                                 continue;
                             }
                             let ExprKind::Var(n) = &inner.kind else {
-                                return Err(err(a.line, "pass a resource by its name or field"));
+                                return Err(self.not_borrowable(inner, a.line));
                             };
                             let Some(Binding::Res {
                                 slot,
@@ -3808,6 +3830,15 @@ impl Fx<'_> {
             }
         }
         for (i, s) in stmts.iter().enumerate() {
+            // RFC-0012 4.5 (pass 3, F2): no temporary holds a view or reference in stage 2.
+            if let Stmt::Let {
+                name, init, line, ..
+            } = s
+                && super::temps::is_temp(name)
+                && let Some(t) = self.chk_ty(init).filter(holds_ref)
+            {
+                return Err(temp_holds_view(name, Some(&t), *line));
+            }
             match s {
                 Stmt::Let { init: e, .. }
                 | Stmt::Expr(e)
@@ -4130,6 +4161,28 @@ impl Fx<'_> {
         let reference = matches!(e.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_))
             || self.joins_reference(e);
         if !reference && self.chk_ty(e).is_some_and(|t| !holds_ref(&t)) {
+            return Ok(Vec::new());
+        }
+        // A statement value with temporaries (RFC-0012 4.5): `{ let temp.1 = f(); g(&temp.1) }`
+        // whose tail cannot hold a borrow borrows nothing (the hidden names are its own).
+        if !reference
+            && let ExprKind::Block(st, Some(t)) = &e.kind
+            && st
+                .iter()
+                .all(|s| matches!(s, Stmt::Let { name, .. } if super::temps::is_hidden(name)))
+            && (self.chk_ty(t).is_some_and(|t| !holds_ref(&t))
+                // An operator, a cast or a literal gives a scalar, whatever its operands are.
+                || matches!(
+                    t.kind,
+                    ExprKind::Bin(..)
+                        | ExprKind::Not(_)
+                        | ExprKind::Neg(_)
+                        | ExprKind::Cast(..)
+                        | ExprKind::Int(..)
+                        | ExprKind::Float(..)
+                        | ExprKind::Bool(_)
+                ))
+        {
             return Ok(Vec::new());
         }
         if let Some(bs) = self.borrows_exact(e, holder, line)? {
@@ -4961,6 +5014,38 @@ impl Fx<'_> {
         }
     }
 
+    /// A by-reference argument that is neither a place nor a value `&` can borrow a temporary
+    /// of: say what the expression is, and how to bind it (RFC-0012 4.5).
+    fn not_borrowable(&self, e: &Expr, line: usize) -> Diag {
+        let src = super::temps::describe(e);
+        let what = match &e.kind {
+            ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Static(..) => "a call",
+            ExprKind::Index(..) => "an element",
+            ExprKind::Field(..) => "a field of a value",
+            ExprKind::Deref(..) => "a dereference",
+            ExprKind::UnsafeBlock(..) => "an `unsafe` block",
+            _ => "an expression",
+        };
+        let ty = match self.chk_ty(e) {
+            Some(t) if holds_ref(&t) => {
+                format!(" that gives `{}`, which holds a view", ty_name(&t))
+            }
+            Some(t) => format!(" that gives `{}`", ty_name(&t)),
+            None => String::new(),
+        };
+        let fix = if matches!(e.kind, ExprKind::Index(..) | ExprKind::Deref(..)) {
+            String::new()
+        } else {
+            format!("; or bind it first: `let v = {src};`, then pass `&v`")
+        };
+        err(
+            line,
+            format!(
+                "`{src}` is {what}{ty}: pass a resource by its name or field{fix} (RFC-0012 4.5)"
+            ),
+        )
+    }
+
     /// Address of a place (`name` bound to a slot, or `a[i]`): pointer, type, assignable.
     fn place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
         let line = e.line;
@@ -5293,12 +5378,23 @@ impl Fx<'_> {
         for (owner, _, tyname) in self.scope_res[from..].iter().flatten() {
             if self.moved.contains(owner)
                 || tyname.starts_with("class:")
-                || resource(tyname).is_none()
+                // A value whose drop runs nothing (plain data) cannot change what a view sees.
+                || resource(tyname).and_then(|i| i.glue).is_none()
                 || (self.must.contains_key(owner) && !self.used.contains(owner))
             {
                 continue;
             }
             let name = &self.owner_names[owner];
+            if super::temps::is_temp(name) {
+                let src = super::temps::source_of(name).unwrap_or_default();
+                return Err(err(
+                    line,
+                    format!(
+                        "the temporary `{src}` is a resource dropped at the end of its statement, after the statement's value is built, and that value holds a view or reference: its destructor could change what the value views (RFC-0012 4.5). Fix: bind it with `let` before the statement: `let t = {src};`, then borrow `t`"
+                    ),
+                )
+                .with("rule", "value_scope_drop"));
+            }
             let (what, fix) = if name == "_" && where_ == "block" {
                 (
                     "the value bound by `let _ =`".to_string(),
@@ -5829,6 +5925,9 @@ impl Fx<'_> {
                 r
             }
             ExprKind::If(..) | ExprKind::Match(..) => {
+                // A nested `if`/`match` value reads its condition or scrutinee here (S4: a
+                // `match &t { … }` that ends a block uses `t`, as at statement level).
+                self.mark_used(b);
                 let end = self.new_label();
                 let depth = *self.join_depth.last().expect("inside a join");
                 let ps = self.branches(b, sink, &end, depth)?;
@@ -6002,6 +6101,16 @@ impl Fx<'_> {
                 let inner = self.scopes[depth.min(self.scopes.len())..]
                     .iter()
                     .any(|s| s.contains_key(&r));
+                if inner && !self.ref_params.contains(&r) && super::temps::is_temp(&r) {
+                    let src = super::temps::source_of(&r).unwrap_or_default();
+                    return Err(err(
+                        e.line,
+                        format!(
+                            "this value borrows the temporary `{src}`, which is dropped at the end of its statement (RFC-0012 4.5; only `let r = &e;` keeps a temporary longer); bind it with `let` first: `let t = {src};`, then borrow `t`"
+                        ),
+                    )
+                    .with("rule", "temporary_escapes"));
+                }
                 if inner && !self.ref_params.contains(&r) {
                     return Err(err(
                         e.line,
@@ -7613,12 +7722,39 @@ impl Fx<'_> {
             }
         }
         let scalar = matches!(s, Stmt::Let { init, .. } if self.scalar_must_use(init));
+        // RFC-0012 4.5 (pass 3, F2): no temporary holds a view or reference in stage 2.
+        let temp = match s {
+            Stmt::Let {
+                name, init, line, ..
+            } if super::temps::is_temp(name) => {
+                if let Some(t) = self.chk_ty(init).filter(holds_ref) {
+                    return Err(temp_holds_view(name, Some(&t), *line));
+                }
+                Some((name, *line))
+            }
+            _ => None,
+        };
         let outer = std::mem::replace(&mut self.stmt_moved, self.moved.clone());
         let owned = std::mem::replace(&mut self.stmt_owned, false);
         let r = self.stmt_inner(s);
         self.stmt_moved = outer;
         self.stmt_owned = owned;
         r?;
+        if let Some((name, line)) = temp {
+            let ty = match self.lookup(name) {
+                Some(Binding::Slice(..)) => return Err(temp_holds_view(name, None, line)),
+                Some(
+                    Binding::Res { ty, .. }
+                    | Binding::Slot(_, ty, _)
+                    | Binding::Value(_, ty)
+                    | Binding::Class { ty, .. },
+                ) => Some(ty),
+                None => None,
+            };
+            if self.ref_params.contains(name) || ty.as_ref().is_some_and(holds_ref) {
+                return Err(temp_holds_view(name, ty.as_ref(), line));
+            }
+        }
         if let Stmt::Let { name, line, .. } = s {
             self.oblige(name, scalar, *line);
         }
@@ -9110,12 +9246,20 @@ fn flatten(
 }
 
 pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
+    lower_items(items_in, cand).map_err(super::temps::explain)
+}
+
+fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     let mut flat = Vec::new();
     let mut rc_fns = std::collections::HashSet::new();
     flatten(items_in, false, cand, &mut flat, &mut rc_fns)?;
     // RFC-0012 4.1: every const folded, const lengths and uses of consts replaced. This comes
     // before any lowering state is set: folding a const may lower and run a small program.
-    let (flat, tables) = super::consts::prepare(flat, &[])?;
+    let (mut flat, tables) = super::consts::prepare(flat, &[])?;
+    // RFC-0012 4.5: each borrowed temporary becomes a hidden binding in its scope.
+    if cand == Candidate::A {
+        super::temps::rewrite(&mut flat)?;
+    }
     let items = &flat[..];
     let mut m = ir::Module::default();
     let mut sigs = HashMap::new();

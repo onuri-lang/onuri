@@ -1,0 +1,40 @@
+// cases: 0 | 1 | 2 | 3
+// RFC-0012 4.5 (ADR-0012 step 6, review of #118): a temporary is made before the rest of its
+// statement, but a part written before it that reads a place the temporary changes (through
+// `&mut`, a `&mut` reference passed on) is read first, left to right as in Rust: a name, a
+// field of a local, a deref of a reference parameter, in a `let`, an assignment, an argument
+// and a condition.
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(1000 + t.id); }
+fn mkm(a: &mut u32) -> Tok { *a = *a + 10; output(600 + *a); return Tok { id: *a }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn two(x: u32, t: &Tok) -> u32 { return x * 100 + t.id; }
+struct P { a: u32, b: u32 }
+fn mkp(p: &mut P) -> Tok { p.a = p.a + 10; return Tok { id: p.a }; }
+fn viaref(r: &mut u32) -> u32 { return *r + peek(&mkm(r)); }
+
+#[entry]
+fn main() {
+    let k = input(0);
+    var a = k;
+    let r = a + peek(&mkm(&mut a));
+    output(r);
+    output(a);
+    output(a + peek(&mkm(&mut a)));
+    output(two(a, &mkm(&mut a)));
+    var p = P { a: k, b: 0 };
+    let s = p.a + peek(&mkp(&mut p));
+    output(s + p.b);
+    var arr = [1u32, 2u32, 3u32, 4u32];
+    let t = arr[k] + peek(&mkm(&mut a));
+    output(t);
+    var x = a;
+    x = x + peek(&mkm(&mut x));
+    output(x);
+    output(viaref(&mut a));
+    if a + peek(&mkm(&mut a)) > 75 { output(1); } else { output(0); }
+    output(a);
+}
