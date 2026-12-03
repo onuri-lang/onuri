@@ -26,7 +26,7 @@ an empty tmpfs; only these host paths are mounted:
 | `/work` | the attempt's `work/`: the task text, `solution/`, the `grade` request queue | writable |
 | `/home/agent` | a fresh tmpfs (`HOME`) | writable |
 | `/opt/claude/claude` | the Claude Code binary, in `agent` mode only | read-only |
-| `/opt/proxy/sock` | the egress proxy's Unix socket, in `agent` mode only | read-only mount |
+| `/opt/proxy/sock` | the egress proxy's Unix socket, from a private `mkdtemp` directory under `$XDG_RUNTIME_DIR` (or `/tmp`), in `agent` mode only | read-only mount |
 | `/opt/secret/token` | the run's token, from a pipe (`--ro-bind-data`), in `agent` mode only | read-only, 0400 |
 
 The user's home directory is not mounted, so `~/onuri`, `~/onuri-harness`, `~/.claude`
@@ -99,7 +99,11 @@ sub-agents, no slash commands).
   unattended agent the user's whole account; never run attempts that way.
 - **Network: an allowlisting egress proxy, not the host network.** The sandbox has its own
   network namespace. A small CONNECT proxy in `sandbox.py`, on the host, listens on a Unix
-  socket that is bind-mounted into the sandbox (`/opt/proxy/sock`). A launcher inside bridges
+  socket that is bind-mounted into the sandbox (`/opt/proxy/sock`). The socket lives in a short
+  private directory (mode 0700) outside the attempt, removed when the proxy stops: a Unix socket
+  path is limited to 108 bytes, and on 2026-12-03 an attempt under a long scratch directory
+  failed with "AF_UNIX path too long" (that run used a short symbolic link to the attempts
+  instead). A launcher inside bridges
   a loopback port to it and starts `claude` with `HTTPS_PROXY` pointing there. The proxy
   allows only `api.anthropic.com:443`, resolves the name on the host, refuses addresses that
   are not global, and logs every decision to `proxy.log`. Claude Code needs only that host with

@@ -66,7 +66,9 @@ Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script wri
   work/.grade/     requests of the `grade` client
   tools/           `grade` and public tools (read-only `/opt/bin`)
   replies/         replies to `grade` (read-only `/opt/replies`)
-  proxy/           the proxy socket (agent mode)
+  (proxy socket)   in a short private directory outside the attempt (agent mode), because a
+                   Unix socket path is limited to 108 bytes (sun_path) and attempt paths may
+                   be longer; see `Proxy`
   check.json       the isolation check
   rounds/<n>/      the snapshot graded in round n, with its stdout and stderr
   agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode
@@ -93,6 +95,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -157,8 +160,25 @@ def replies_dir(attempt):
     return os.path.join(attempt, "replies")
 
 
+# The proxy's socket directory per attempt, while its proxy runs (see `Proxy`).
+PROXY_DIRS = {}
+
+
 def proxy_dir(attempt):
-    return os.path.join(attempt, "proxy")
+    return PROXY_DIRS.get(os.path.abspath(attempt)) or os.path.join(attempt, "proxy")
+
+
+def short_tmp():
+    """A base directory short enough for a Unix socket path (108 bytes, sun_path): the user's
+    runtime directory if it exists and is private, else /tmp."""
+    d = os.environ.get("XDG_RUNTIME_DIR", "")
+    try:
+        st = os.stat(d) if d else None
+    except OSError:
+        st = None
+    if st and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077 and len(d) < 40:
+        return d
+    return "/tmp"
 
 
 def host_env():
@@ -223,7 +243,10 @@ def grading_view(grader, sub):
 
 
 class Proxy:
-    """A CONNECT proxy on a Unix socket in `proxy/`, for the agent view. It allows only the
+    """A CONNECT proxy on a Unix socket in a short private directory (`mkdtemp`, mode 0700,
+    under $XDG_RUNTIME_DIR or /tmp) that is bind-mounted as `/opt/proxy`, for the agent view. The
+    socket is not kept in the attempt: a Unix socket path is limited to 108 bytes, and an attempt
+    under a long directory failed to bind ("AF_UNIX path too long", 2026-12-03). It allows only the
     (host, port) pairs of `ALLOW` (and `ONURI_PROXY_ALLOW`), resolves on the host, refuses
     addresses that are not global, and logs every decision."""
 
@@ -233,10 +256,10 @@ class Proxy:
             host, _, port = item.strip().rpartition(":")
             if host and port.isdigit():
                 self.allow.add((host.lower(), int(port)))
-        os.makedirs(proxy_dir(attempt), exist_ok=True)
-        self.path = os.path.join(proxy_dir(attempt), "sock")
-        if os.path.lexists(self.path):
-            os.unlink(self.path)
+        self.attempt = os.path.abspath(attempt)
+        self.dir = tempfile.mkdtemp(prefix="onuri-px-", dir=short_tmp())
+        PROXY_DIRS[self.attempt] = self.dir
+        self.path = os.path.join(self.dir, "sock")
         self.log_path = os.path.join(attempt, "proxy.log")
         self.lock = threading.Lock()
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -312,6 +335,8 @@ class Proxy:
         self.srv.close()
         if os.path.lexists(self.path):
             os.unlink(self.path)
+        os.rmdir(self.dir)
+        PROXY_DIRS.pop(self.attempt, None)
 
 
 def pump_both(a, b):
@@ -579,7 +604,7 @@ def new(args):
         die(f"{grader} is not an executable grader")
     if args.lang not in EXT:
         die(f"language must be one of {', '.join(EXT)}")
-    for d in ("work/solution", "work/.grade", "tools", "replies", "proxy"):
+    for d in ("work/solution", "work/.grade", "tools", "replies"):
         os.makedirs(os.path.join(attempt, d))
     with open(os.path.join(tools_dir(attempt), "grade"), "w") as f:
         f.write(GRADE_CLIENT)
