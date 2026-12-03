@@ -49,6 +49,11 @@ pub(crate) fn is_temp(name: &str) -> bool {
     name.starts_with(TEMP)
 }
 
+/// Whether `name` is the hidden binding of a part evaluated before a temporary.
+pub(crate) fn is_early(name: &str) -> bool {
+    name.starts_with(EARLY)
+}
+
 /// Whether `name` is a hidden binding of this pass (a temporary or an early part).
 pub(crate) fn is_hidden(name: &str) -> bool {
     name.starts_with(TEMP) || name.starts_with(EARLY)
@@ -136,6 +141,14 @@ const SCALARS: &[&str] = &[
     "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool", "usize", "isize",
 ];
 
+/// The names a temporary made later in a statement changes: `def` for certain, `all` also
+/// through references, views and holders (#149).
+#[derive(Clone, Default)]
+struct Muts {
+    all: HashSet<String>,
+    def: HashSet<String>,
+}
+
 /// Methods whose result is a view of the receiver (it borrows the receiver's place).
 const VIEW_METHODS: &[&str] = &[
     "as_slice",
@@ -216,12 +229,13 @@ pub(crate) fn rewrite(items: &mut [Item]) -> R<()> {
                     .map(|p| p.name.clone())
                     .collect(),
                 // A reference or view parameter reaches only the caller's object.
-                refs: f
-                    .params
-                    .iter()
-                    .filter(|p| matches!(p.ty, TyExpr::Ref(..) | TyExpr::Slice(..)))
-                    .map(|p| (p.name.clone(), HashSet::new()))
-                    .collect(),
+                refs: vec![
+                    f.params
+                        .iter()
+                        .filter(|p| matches!(p.ty, TyExpr::Ref(..) | TyExpr::Slice(..)))
+                        .map(|p| (p.name.clone(), HashSet::new()))
+                        .collect(),
+                ],
                 n: &mut n,
             };
             let body = std::mem::take(&mut f.body);
@@ -237,11 +251,11 @@ struct Pass<'a> {
     locals: Vec<HashSet<String>>,
     /// Reference parameters (`&T`, `&mut T`): what they point to may be a global.
     ref_params: HashSet<String>,
-    /// The names a binding that may hold a reference or view may reach (#149): `let ra = &mut
-    /// a;` reaches `a`, `let s = l.as_mut_slice();` reaches `l`, a holder reaches what its
-    /// fields borrow, a reborrow what its source reaches. One map per function, only ever
-    /// grown, so a shadowing binding never hides what an earlier one reaches.
-    refs: HashMap<String, HashSet<String>>,
+    /// Per scope (beside `locals`), the names each binding that may hold a reference, view or
+    /// holder may reach (#149): `let ra = &mut a;` reaches `a`, `let s = l.as_mut_slice();`
+    /// reaches `l`, a holder what its fields borrow, a reborrow what its source reaches. A
+    /// binding with no entry reaches nothing; a name resolves to its innermost binding.
+    refs: Vec<HashMap<String, HashSet<String>>>,
     n: &'a mut usize,
 }
 
@@ -479,7 +493,7 @@ impl<'a> Pass<'a> {
     }
 
     /// The names the temporaries `e` makes in the current scope may change.
-    fn site_muts(&self, e: &Expr, ctx: Ctx, out: &mut HashSet<String>) {
+    fn site_muts(&self, e: &Expr, ctx: Ctx, out: &mut Muts) {
         if inner_scope(e) {
             return;
         }
@@ -492,23 +506,37 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// Every name `e` may change, at any depth: `&mut x…`, a name passed to a `&mut`
-    /// parameter (a `&mut` reference passed on), the receiver of a changing method, and the
-    /// target of an assignment in a block; for a reference, view or holder among them, also
-    /// every name it may reach (#149: `mkm(ra)` with `let ra = &mut a;` changes `a`).
-    fn changes(&self, e: &Expr, out: &mut HashSet<String>) {
-        let mut add = |n: Option<String>| {
+    /// Every name `e` may change, at any depth. Definitely (`def`): `&mut x…`, a name passed
+    /// to a `&mut` parameter (a `&mut` reference passed on), the receiver of a changing method,
+    /// and the target of an assignment in a block. Possibly (#149): every name such a name, or
+    /// a reference, view or holder passed to any call (a function pointer's `&mut` parameter,
+    /// a holder moved into a writer), may reach (`mkm(ra)` with `let ra = &mut a;` changes
+    /// `a`).
+    fn changes(&self, e: &Expr, out: &mut Muts) {
+        let def = |n: Option<String>, out: &mut Muts| {
             if let Some(n) = n {
-                self.reach_name(&n, out);
+                out.def.insert(n.clone());
+                self.reach_name(&n, &mut out.all);
             }
         };
+        let args: &[Expr] = match &e.kind {
+            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Method(_, _, xs) => xs,
+            _ => &[],
+        };
+        for x in args {
+            if let Some(n) = root_name(x)
+                && self.reach_of(&n).is_some()
+            {
+                self.reach_name(&n, &mut out.all);
+            }
+        }
         match &e.kind {
-            ExprKind::MutBorrow(p) => add(root_name(p)),
+            ExprKind::MutBorrow(p) => def(root_name(p), out),
             ExprKind::Call(f, xs) => {
                 if let Some(ps) = self.params.get(f) {
                     for (x, t) in xs.iter().zip(ps) {
                         if matches!(t, TyExpr::Ref(true, _)) {
-                            add(root_name(x));
+                            def(root_name(x), out);
                         }
                     }
                 }
@@ -516,7 +544,7 @@ impl<'a> Pass<'a> {
             ExprKind::Method(r, m, _)
                 if super::lower::MUTATING_METHODS.contains(&m.as_str()) || m == "as_mut_slice" =>
             {
-                add(root_name(r))
+                def(root_name(r), out)
             }
             _ => {}
         }
@@ -525,19 +553,35 @@ impl<'a> Pass<'a> {
             stmt_targets(b, &mut st);
         }
         for t in st {
-            add(root_name(t));
+            def(root_name(t), out);
         }
         for k in all_exprs(e) {
             self.changes(k, out);
         }
     }
 
+    /// What the innermost binding of `n` may reach, if it may hold a reference, view or holder.
+    fn reach_of(&self, n: &str) -> Option<&HashSet<String>> {
+        let i = self.locals.iter().rposition(|s| s.contains(n))?;
+        self.refs[i].get(n)
+    }
+
     /// `n` and every name it may reach as a reference, view or holder.
     fn reach_name(&self, n: &str, out: &mut HashSet<String>) {
         out.insert(n.to_string());
-        if let Some(r) = self.refs.get(n) {
+        if let Some(r) = self.reach_of(n) {
             out.extend(r.iter().cloned());
         }
+    }
+
+    fn push_scope(&mut self, names: HashSet<String>) {
+        self.locals.push(names);
+        self.refs.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.locals.pop();
+        self.refs.pop();
     }
 
     /// The names a value of `e` may reach through a reference or view it holds (#149): what
@@ -550,7 +594,7 @@ impl<'a> Pass<'a> {
                     self.reach_name(&n, out);
                 }
             }
-            ExprKind::Var(n) if self.refs.contains_key(n) => self.reach_name(n, out),
+            ExprKind::Var(n) if self.reach_of(n).is_some() => self.reach_name(n, out),
             ExprKind::Method(r, m, _) if VIEW_METHODS.contains(&m.as_str()) => {
                 if let Some(n) = root_name(r) {
                     self.reach_name(&n, out);
@@ -563,16 +607,38 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// `name` is bound to a value of `init`: it reaches what that value reaches.
+    /// `name` is bound in the current scope to a value of `init`: it reaches what that value
+    /// reaches, and nothing an earlier binding of the name reached.
     fn bind_refs(&mut self, name: &str, init: &Expr) {
         let mut r = HashSet::new();
         self.reached(init, &mut r);
-        self.bind_reach(name, r);
+        let top = self.refs.last_mut().unwrap();
+        if r.is_empty() {
+            top.remove(name);
+        } else {
+            top.insert(name.to_string(), r);
+        }
+    }
+
+    /// `target` (a binding or a place in one) is assigned a value of `value`: the binding may
+    /// also reach what that value reaches.
+    fn assign_refs(&mut self, target: &str, value: &Expr) {
+        let mut r = HashSet::new();
+        self.reached(value, &mut r);
+        if r.is_empty() {
+            return;
+        }
+        if let Some(i) = self.locals.iter().rposition(|s| s.contains(target)) {
+            self.refs[i]
+                .entry(target.to_string())
+                .or_default()
+                .extend(r);
+        }
     }
 
     fn bind_reach(&mut self, name: &str, r: HashSet<String>) {
         if !r.is_empty() {
-            self.refs.entry(name.to_string()).or_default().extend(r);
+            self.refs.last_mut().unwrap().insert(name.to_string(), r);
         }
     }
 
@@ -647,16 +713,16 @@ impl<'a> Pass<'a> {
     }
 
     fn block(&mut self, stmts: Vec<Stmt>) -> R<Vec<Stmt>> {
-        self.locals.push(HashSet::new());
+        self.push_scope(HashSet::new());
         let mut out = Vec::new();
         let r = stmts.into_iter().try_for_each(|s| self.stmt(s, &mut out));
-        self.locals.pop();
+        self.pop_scope();
         r.map(|_| out)
     }
 
     /// A block value: its statements, and its tail, whose temporaries end with the block.
     fn block_val(&mut self, stmts: &mut Vec<Stmt>, tail: Option<&mut Expr>) -> R<()> {
-        self.locals.push(HashSet::new());
+        self.push_scope(HashSet::new());
         let r = (|| {
             let mut out = Vec::new();
             for s in std::mem::take(stmts) {
@@ -670,7 +736,7 @@ impl<'a> Pass<'a> {
             *stmts = out;
             Ok(())
         })();
-        self.locals.pop();
+        self.pop_scope();
         r
     }
 
@@ -706,14 +772,14 @@ impl<'a> Pass<'a> {
         }
         let mut s = HashSet::new();
         names(p, &mut s);
-        self.locals.push(s);
+        self.push_scope(s);
     }
 
     /// Rewrite `e`, a part of the current temporary scope, pushing the hidden `let`s it needs
     /// onto `lets` in evaluation order. `later`: a temporary of this scope is made after `e`
     /// in source order, so whatever in `e` must run first is bound early.
     fn walk(&mut self, e: &mut Expr, ctx: Ctx, later: bool, lets: &mut Vec<Stmt>) -> R<()> {
-        self.walk_m(e, ctx, later, &HashSet::new(), lets)
+        self.walk_m(e, ctx, later, &Muts::default(), lets)
     }
 
     /// `walk` with `muts`: the names a temporary made later in this scope may change (it
@@ -725,7 +791,7 @@ impl<'a> Pass<'a> {
         e: &mut Expr,
         ctx: Ctx,
         later: bool,
-        muts: &HashSet<String>,
+        muts: &Muts,
         lets: &mut Vec<Stmt>,
     ) -> R<()> {
         if inner_scope(e) {
@@ -742,10 +808,10 @@ impl<'a> Pass<'a> {
                     let mut sl = Vec::new();
                     self.walk(s, Ctx::Own, false, &mut sl)?;
                     for (p, a) in arms.iter_mut() {
-                        self.bind_pat_refs(p, s);
                         self.pat_scope(p);
+                        self.bind_pat_refs(p, s);
                         let r = self.branch(a);
-                        self.locals.pop();
+                        self.pop_scope();
                         r?;
                     }
                     if !sl.is_empty() {
@@ -761,7 +827,7 @@ impl<'a> Pass<'a> {
                 }
                 _ => {}
             }
-            if later && (!self.pure(e) || mentions(e, muts)) {
+            if later && (!self.pure(e) || mentions(e, &muts.all)) {
                 self.hoist(e, lets);
             }
             return Ok(());
@@ -817,11 +883,11 @@ impl<'a> Pass<'a> {
         // part is bound early as a whole (after its own temporaries), so only its parts before
         // a temporary of its own need binding first.
         let base = later && agg;
-        let mut after_muts: Vec<HashSet<String>> = Vec::new();
+        let mut after_muts: Vec<Muts> = Vec::new();
         {
             let ks = kids(e);
             for i in 0..ks.len() {
-                let mut m = if base { muts.clone() } else { HashSet::new() };
+                let mut m = if base { muts.clone() } else { Muts::default() };
                 for (k, c) in ks[i + 1..].iter().zip(&ctxs[i + 1..]) {
                     self.site_muts(k, *c, &mut m);
                 }
@@ -834,12 +900,11 @@ impl<'a> Pass<'a> {
         }
         // A part that a later temporary may change stays in place only if it is a borrow,
         // which would overlap the temporary's `&mut`: an error, as in Rust (E0502).
-        let changed = later && mentions(e, muts);
-        if changed
-            && (matches!(ctx, Ctx::Place)
-                || matches!(e.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_)))
-        {
+        let changed = later && mentions(e, &muts.all);
+        let borrow = matches!(e.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_));
+        if later && mentions(e, &muts.def) && (matches!(ctx, Ctx::Place) || borrow) {
             let n = muts
+                .def
                 .iter()
                 .find(|n| mentions(e, &HashSet::from([(*n).clone()])))
                 .cloned()
@@ -856,9 +921,11 @@ impl<'a> Pass<'a> {
         }
         // A place (a receiver, a base) is not read here: the operation that uses it runs after
         // the statement's temporaries, as without them.
+        // A borrow of a place the temporary only may change (through a reference) stays where
+        // it is: it reads nothing, and the IR check sees whether the two overlap.
         if later
             && !agg
-            && (!self.pure(e) || changed)
+            && (!self.pure(e) || (changed && !borrow))
             && !(matches!(ctx, Ctx::Place) && place_path(e))
         {
             if matches!(ctx, Ctx::Place) && indexed_place(e) {
@@ -951,7 +1018,7 @@ impl<'a> Pass<'a> {
                 }
                 if let Some(n) = root_name(&target) {
                     // A reference stored into a binding or a holder's field.
-                    self.bind_refs(&n, &value);
+                    self.assign_refs(&n, &value);
                 }
                 out.push(wrap_stmt(
                     lets,
@@ -1055,10 +1122,10 @@ impl<'a> Pass<'a> {
                 self.walk(&mut scrut, Ctx::Own, false, &mut lets)?;
                 let mut out_arms = Vec::new();
                 for (p, body) in arms {
-                    self.bind_pat_refs(&p, &scrut);
                     self.pat_scope(&p);
+                    self.bind_pat_refs(&p, &scrut);
                     let b = self.block(body);
-                    self.locals.pop();
+                    self.pop_scope();
                     out_arms.push((p, b?));
                 }
                 out.push(wrap_stmt(
@@ -1098,7 +1165,7 @@ impl<'a> Pass<'a> {
             .is_some_and(|(e, _)| self.sites(e, Ctx::Value) > 0);
         // `start..end` runs left to right: a start that the end's temporary may change is read
         // first (review of #118: `for i in a..peek(&mkm(&mut a))`).
-        let mut muts = HashSet::new();
+        let mut muts = Muts::default();
         if let Some((e, _)) = &end {
             self.site_muts(e, Ctx::Value, &mut muts);
         }
@@ -1107,10 +1174,10 @@ impl<'a> Pass<'a> {
             self.walk(e, Ctx::Value, false, &mut lets)?;
         }
         // The variable of `for x in &mut v` (or over a view) reaches what the iterable does.
+        self.push_scope(HashSet::from([var.clone()]));
         self.bind_refs(&var, &iter);
-        self.locals.push(HashSet::from([var.clone()]));
         let body = self.block(body);
-        self.locals.pop();
+        self.pop_scope();
         Ok((
             lets,
             Stmt::For {

@@ -502,6 +502,81 @@ fn mkpa(x: &mut u32) -> Tok { *x = *x + 10; return Tok { id: *x }; }
     );
 }
 
+/// Review of #160 (B1, B2): a reference that reaches the place goes to the temporary through a
+/// function pointer's `&mut` parameter, or inside a holder moved by value into a writer. The
+/// place (a whole array in B2, bound early as a copy) is read first: 12 011 with the old
+/// checker off, 22 011 before. B3: a binding of a reused name reaches only what it borrows, not
+/// what an earlier (shadowed or out-of-scope) binding of the name did, so these keep `main`'s
+/// verdict and values.
+#[test]
+fn reach_through_fn_pointers_holders_and_reused_names() {
+    let pre = r#"extern fn output(v: u32);
+global var trace: u64 = 0;
+fn out(x: u32) { trace = trace * 1000 + (x as u64); }
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { }
+fn mkm(a: &mut u32) -> Tok { *a = *a + 10; return Tok { id: *a }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn rd(x: &u32, t: &Tok) -> u32 { return *x + t.id; }
+fn add2(x: [u32; 2], y: u32) -> u32 { return x[0] + y; }
+fn incr(x: &mut u32) -> u32 { *x = *x + 10; return *x; }
+fn bump(x: &mut u32) -> u32 { return *x; }
+resource struct H { a: &mut [u32], n: u32 }
+fn mkh2(g: &mut H) -> Tok { g.a[0] = g.a[0] + 10; return Tok { id: g.a[0] }; }
+fn mkh(h: H) -> Tok { var g = h; return mkh2(&mut g); }
+"#;
+    let src = |body: &str| format!("{pre}#[entry] fn main() -> u64 {{ {body} trace }}");
+    let run_off = |s: &str| -> u64 {
+        let sh = borrowck::shadow(s, Candidate::A, false);
+        let ir = sh
+            .ir
+            .unwrap_or_else(|| panic!("no IR with the old checker off:\n{s}"));
+        assert!(ir.is_empty(), "the IR check rejects: {ir:?}\n{s}");
+        let m = borrowck::test_only_without_old_checker(|| compile(s)).unwrap();
+        let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+        match vm.run_entry().unwrap() {
+            Outcome::Returned(Val::Int { v, .. }) => v,
+            o => panic!("{o:?}"),
+        }
+    };
+    for body in [
+        // B1: `fp(ra)` with `fp: fn(&mut u32) -> u32`.
+        "var a = 1u32; let fp: fn(&mut u32) -> u32 = incr; let ra = &mut a; let r = a + bump(&mut fp(ra)); out(r); out(a);",
+        // B2: the holder `h` (which reaches `arr`) moved into `mkh`, which writes through it.
+        "var arr = [1u32, 2u32]; let h = H { a: &mut arr, n: 0 }; let r = add2(arr, peek(&mkh(h))); out(r); out(arr[0]);",
+    ] {
+        let s = src(body);
+        let d = reject(&s);
+        assert!(d.msg.contains("is still in use"), "{body}: {}", d.to_json());
+        assert_eq!(run_off(&s), 12_011, "{body}");
+    }
+    // B3: an earlier `ra` in a block or a branch, and a `for` variable `x`, reached `a` and
+    // `arr`; the later `ra` and `x` reach only `b`. Accepted by both checkers, values as on
+    // `main`: 3 + 12, then 12; and 2 + 15, then 15.
+    for (body, want) in [
+        (
+            "var a = 1u32; var b = 2u32; { let ra = &mut a; *ra = 3; } let ra = &mut b; let r = rd(&a, &mkm(ra)); out(r); out(b);",
+            15_012,
+        ),
+        (
+            "var a = 1u32; var b = 2u32; if trace == 0 { let ra = &mut a; *ra = 3; } let ra = &mut b; let r = rd(&a, &mkm(ra)); out(r); out(b);",
+            15_012,
+        ),
+        (
+            "var arr = [1u32, 2u32]; var b = 5u32; for x in &mut arr { *x = *x + 1; } let x = &mut b; let r = add2(arr, peek(&mkm(x))); out(r); out(b);",
+            17_015,
+        ),
+        // A same-scope rebinding of the name forgets what the first binding reached.
+        (
+            "var a = 1u32; var b = 2u32; let ra = &mut a; *ra = 3; let ra = &mut b; let r = rd(&a, &mkm(ra)); out(r); out(b);",
+            15_012,
+        ),
+    ] {
+        assert_eq!(run(&src(body)), want, "{body}");
+        assert_eq!(run_off(&src(body)), want, "{body}");
+    }
+}
+
 /// #149: an earlier read of a place that a later temporary changes through a reference, a
 /// view, a reborrow or a holder is read first too (syntax-v0 §6, *Order*), exactly as when the
 /// temporary borrows the place `&mut` itself. The old checker rejects these reads (the place is
