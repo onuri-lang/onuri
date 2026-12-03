@@ -68,6 +68,40 @@ jobs:
           ONURI_JNI_JVM=1 cargo test -p cg-a64 --test jni_roundtrip -- --nocapture jvm_round_trip 2>&1 | tee jni.log
           grep -F 'cg-a64 jni round trip: PASS on a real JVM' jni.log
           grep -E 'onuri jni round trip: PASS [0-9]+ cases on aarch64' jni.log
+  stage2-heavy:
+    # ADR-0020: the large stage-2 benchmark cases (all languages) and the
+    # natural `a-map` references, kept out of the `test` job for time.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: rustup toolchain install stable --profile minimal
+      - run: |
+          set -o pipefail
+          STAGE2_HEAVY=1 cargo test --release -p onuri-interp --test stage2 -- --ignored heavy_cases 2>&1 | tee heavy.log
+          grep -E '^test result: ok\. [1-9][0-9]* passed' heavy.log
+  qemu-aarch64:
+    # Runs that need an AArch64 user-mode emulator on x86-64: the IR-Csmith
+    # cross-backend smoke with qemu-a64 enabled (#132) and the JNI static
+    # host (1c, #151). The arm64 runner covers the native runs.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - run: rustup toolchain install stable --profile minimal
+      - run: |
+          set -o pipefail
+          ONURI_QEMU_AARCH64=1 QEMU_STACK_SIZE=64M cargo test -p irsmith --test smoke -- --nocapture 2>&1 | tee irsmith.log
+          grep -E '^qemu-a64: ([0-9]+) programs, \1 agree' irsmith.log
+      - run: |
+          set -o pipefail
+          ONURI_QEMU_AARCH64=1 QEMU_STACK_SIZE=64M cargo test -p cg-a64 --test jni_roundtrip -- --nocapture static_host_on_qemu 2>&1 | tee jni.log
+          grep -F 'cg-a64 jni round trip: PASS on qemu-aarch64' jni.log
   wasm-node:
     # ADR-0010 decision 7 (2b-2d): the cg-wasm tests that run modules and the
     # generated JS shim on Node.js LTS. Each prints `cg-wasm node <name>: PASS`
