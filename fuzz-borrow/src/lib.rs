@@ -1371,6 +1371,8 @@ fn classify(d: &Diag) -> Option<String> {
 struct FuzzHost {
     input: Vec<u32>,
     reenter_at: Option<usize>,
+    /// The export foreign code re-enters: `@ex`, or a corpus program's `// reenter: @f`.
+    reenter: String,
     ext_calls: usize,
     outputs: usize,
 }
@@ -1394,7 +1396,7 @@ impl Host for FuzzHost {
                 let k = self.ext_calls;
                 self.ext_calls += 1;
                 Ok(match self.reenter_at {
-                    Some(a) if a == k || a == usize::MAX => Ext::Reenter("@ex".into()),
+                    Some(a) if a == k || a == usize::MAX => Ext::Reenter(self.reenter.clone()),
                     _ => Ext::Ret(Val::Unit),
                 })
             }
@@ -1441,6 +1443,12 @@ fn run_source_as(src: &str) -> Verdict {
         Err(d) => return Verdict::Rejected(format!("line {}: {}", d.line, d.msg)),
     };
     let reenters = src.contains("ext_call");
+    let reenter = src
+        .lines()
+        .find_map(|l| l.strip_prefix("// reenter: "))
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap_or("@ex")
+        .to_string();
     let mut runs: Vec<(Vec<u32>, Option<usize>)> =
         vec![(vec![0, 1, 2, 3], None), (vec![3, 0, 5, 1], None)];
     if reenters {
@@ -1455,6 +1463,7 @@ fn run_source_as(src: &str) -> Verdict {
         let host = FuzzHost {
             input,
             reenter_at,
+            reenter: reenter.clone(),
             ext_calls: 0,
             outputs: 0,
         };

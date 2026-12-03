@@ -1,0 +1,4 @@
+// ir: reject — as a34, through a struct field.
+extern fn output(v: u32);
+struct P { x: u32 }
+#[entry] fn main() { var a = P { x: 1 }; let r = &a.x; a.x = 2; output(*r); }

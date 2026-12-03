@@ -287,6 +287,15 @@ fn fuzz(args: &[String]) -> ExitCode {
                                     }
                                     run
                                 }
+                                // An internal failure of a run with the old checker off
+                                // is reported like any other, not dropped.
+                                Shadow::OldRejectsIrAccepts {
+                                    run: run @ Verdict::Internal { .. },
+                                    ..
+                                } => {
+                                    sh_counts[1].fetch_add(1, Ordering::Relaxed);
+                                    run
+                                }
                                 Shadow::OldRejectsIrAccepts { run, .. } => {
                                     sh_counts[1].fetch_add(1, Ordering::Relaxed);
                                     if let Verdict::Hole { class, .. } = &run {

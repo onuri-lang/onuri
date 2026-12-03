@@ -1873,6 +1873,9 @@ struct Fx<'a> {
     /// that stripped the `&`/`&mut` its kind comes from (`let s = &mut a[1..3];`).
     /// The text is the source of the whole marked expression.
     bk_want: Option<(borrowck::Marker, borrowck::Role, String)>,
+    /// RFC-0013: the value a shared scalar reference was read into at its binding, and the
+    /// pointer it borrows; each use of the binding marks that loan used again.
+    bk_keep: HashMap<String, String>,
     /// Slots made by `slot` (a binding's own storage, unlike a reference's referent).
     bk_slots: HashSet<String>,
     /// By-value resource parameters the function owns (`own` bound them, the caller moved
@@ -2436,7 +2439,19 @@ impl Fx<'_> {
             ExprKind::Var(n) => match self.lookup(n) {
                 // A `()` binding (a unit payload, `Err(x)` of `Result<(), ()>`) has no value.
                 Some(Binding::Value(_, Ty::Unit)) => (None, Ty::Unit),
-                Some(Binding::Value(v, t)) => (Some(v), t),
+                Some(Binding::Value(v, t)) => {
+                    // A use of a scalar `&` binding: a use of its loan (see `bind_ref_ptr`).
+                    if let Some(p) = self.bk_keep.get(&v).cloned() {
+                        self.bk_mark(
+                            borrowck::Marker::Shared,
+                            Some(p),
+                            borrowck::Role::Temporary,
+                            n.clone(),
+                            line,
+                        );
+                    }
+                    (Some(v), t)
+                }
                 Some(Binding::Slot(_, Ty::Array(..), _)) => {
                     return Err(err(line, format!("`{n}` is an array; use `{n}[i]`")));
                 }
@@ -4560,7 +4575,16 @@ impl Fx<'_> {
             },
             t @ Ty::Array(..) => Binding::Slot(p, t, m),
             t if m => Binding::Slot(p, t, true),
-            t => Binding::Value(self.emit(Op::Load(p), line), t),
+            t => {
+                let v = self.emit(Op::Load(p.clone()), line);
+                // RFC-0013: the value is read once here, but the reference is still a loan
+                // until its last use (syntax-v0 §6: the place is not changed while a `&` is
+                // live). Each use re-marks it (see `bk_keep`), so the IR check sees the loan.
+                if borrowck::emitting() && self.cand == Candidate::A {
+                    self.bk_keep.insert(v.clone(), p);
+                }
+                Binding::Value(v, t)
+            }
         }
     }
 
@@ -11972,6 +11996,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             bk_sites: Vec::new(),
             bk_calls: Vec::new(),
             bk_want: None,
+            bk_keep: HashMap::new(),
             bk_slots: HashSet::new(),
             bk_owned_args: HashSet::new(),
             bk_scope_slots: vec![Vec::new()],

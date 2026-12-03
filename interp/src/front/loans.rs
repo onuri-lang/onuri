@@ -1800,19 +1800,8 @@ impl<'a> Fa<'a> {
                             || c.starts_with("@FixedString<")
                             || c.starts_with("@Ring<"))
                 });
-                'lend: for (j, a) in av.iter().enumerate() {
+                'lend: for a in &av {
                     let Some(acc) = a.acc else { continue };
-                    // A unique argument the callee never writes through stays reserved
-                    // (ADR-0023 decision 5): a read of the global by name is no conflict.
-                    let acc = if acc == Acc::Write
-                        && !all
-                        && cname.is_some()
-                        && !sum.writes_through.contains(&j)
-                    {
-                        Acc::Read
-                    } else {
-                        acc
-                    };
                     for (n, (ps, ea)) in a.entries.iter().enumerate() {
                         if generated
                             && n == 0

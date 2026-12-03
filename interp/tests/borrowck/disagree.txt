@@ -24,20 +24,20 @@
 #               per-instruction liveness, §6.3 O4) or that lowering's own order makes safe;
 #   order       safe for the IR as lowered, but lowering's order differs from the source order
 #               syntax-v0 §6 states; an M3 blocker tracked as an issue (§11.6).
-# No `old-accepts-new-rejects` entry: the IR check accepts every program the old checker
-# accepts on these corpora.
+# Some `rule-B` and `precision` entries end with an internal error under the fuzz host rather
+# than a clean run when the program expects another host; see each reason.
+# One `old-accepts-new-rejects` entry (`strict`): a read that the old checker allows and
+# Rust's exclusivity, which §5.5 keeps, rejects. It runs clean.
 
 interp/tests/borrowck/shadow/a02_copy_out_then_consume.onu	old-rejects-new-accepts	precision: §5.2, a borrowed-field load gives the stored loan's paths (`let d = sc.data; consume(sc); d[0]`)
 interp/tests/borrowck/shadow/a11_args_disjoint_fields.onu	old-rejects-new-accepts	precision: §5.1, fields are distinguished (`f(&mut s.a, &s.b)`)
 interp/tests/borrowck/shadow/a20_lastuse.onu	old-rejects-new-accepts	precision: §5.3, per-instruction liveness (`a[1] = r[0] + 1` on the last use of `r`)
-interp/tests/data/global_loans/a12.onu	old-rejects-new-accepts	rule-B: `let r = &G[3]` of a scalar is read once at the binding (bind_ref_ptr), so no pointer into `G` is live across `bump()`
 interp/tests/data/global_loans/d06.onu	old-rejects-new-accepts	rule-B: O4 (§6.1, §6.3 row 1): `bumpr()` runs before the place `G[3]` is computed; rule B spans the whole statement
 interp/tests/data/global_loans/d07.onu	old-rejects-new-accepts	rule-B: O4 (§6.1, §6.3 row 1): `bumpr()` runs before the place `G[3]` is computed; rule B spans the whole statement
 interp/tests/data/global_state/a02.onu	old-rejects-new-accepts	rule-B: O4 (§6.1, §6.3 row 1): `grow()` runs before the place `G[0]` is computed; rule B spans the whole statement
 interp/tests/data/global_state/e06.onu	old-rejects-new-accepts	rule-B: `t::start` and `t::poll` do not name `G` (their summaries come from their IR); rule B counts a generated call as touching every global
 interp/tests/data/global_state/r02.onu	old-rejects-new-accepts	rule-B: the `Tok` whose destructor may re-enter is dropped at the scope end, after the view's last use (foreign_call_under_global_borrow stays, §8.3.2)
 interp/tests/data/value_scope_loans/a10.onu	old-rejects-new-accepts	precision: the loop's `&mut` view is never written through, so it is still reserved (shared) while the body reads `v.len()` (ADR-0023 decision 5)
-tests/adversarial/global_loans/adv100_a12.onu	old-rejects-new-accepts	rule-B: as interp/tests/data/global_loans/a12.onu
 tests/adversarial/global_loans/adv100_d06.onu	old-rejects-new-accepts	rule-B: as interp/tests/data/global_loans/d06.onu
 tests/adversarial/global_loans/adv100_d07.onu	old-rejects-new-accepts	rule-B: as interp/tests/data/global_loans/d07.onu
 tests/adversarial/global_loans/adv6_m08.onu	old-rejects-new-accepts	rule-B: the destructor that changes `G` runs at the end of `main`, after the view's last use (§5.3 liveness)
@@ -54,11 +54,10 @@ tests/adversarial/loan_alias/judge0018_prec_holder.onu	old-rejects-new-accepts	p
 tests/adversarial/loan_alias/judge0018_prec_holder2.onu	old-rejects-new-accepts	precision: §5.3, `p.b` is never used after `y` changes (ADR-0018 judge run 1)
 tests/adversarial/loan_alias/judge0018_prec_lastuse.onu	old-rejects-new-accepts	precision: §5.3, per-instruction liveness (syntax-v0 §6 note; ADR-0018 judge run 1)
 tests/adversarial/loan_alias/judge0018_rfc52_consume.onu	old-rejects-new-accepts	precision: §5.2's own example (ADR-0018 judge run 1)
-tests/adversarial/loan_alias/p6_q_C11.onu	old-rejects-new-accepts	precision: the loop element is copied into `x` before `f` runs and `return` leaves the loop, so no loan derived from `a` is live when `a` is reborrowed into `h`
 tests/adversarial/loan_alias/p8b_g1.onu	old-rejects-new-accepts	rule-B: `LOG[f()]`: the index runs before `LOG`'s buffer pointer is read (§6.1, O2 against main), so no pointer into `LOG` is live across `f`
 tests/adversarial/loan_alias/p8b_g4.onu	old-rejects-new-accepts	rule-B: `LOG[f()] = 9`: as p8b_g1, O4 and the index before the buffer read
 tests/adversarial/loan_alias/p8b_g5.onu	old-rejects-new-accepts	rule-B: as p8b_g1
-tests/adversarial/loan_alias/p8b_p8.onu	old-rejects-new-accepts	precision: `let r = f(&mut a)` of a scalar `&u32` is read once at the binding (bind_ref_ptr), so `r` holds no loan when `a.x` changes
 tests/adversarial/temporaries/att118b_n19.onu	old-rejects-new-accepts	order: #118 makes the temporary `&mkm(ra)` before the earlier read of `a` (it changes `a` through `ra`); safe as lowered, but against syntax-v0 §6 "Order" once the old checker is gone (#149, §11.6)
 tests/adversarial/temporaries/att118b_n20.onu	old-rejects-new-accepts	order: as att118b_n19.onu, through `rp`
 tests/adversarial/temporaries/att118b_n21.onu	old-rejects-new-accepts	order: as att118b_n19.onu, the temporary `&mkarr(s)` is made before the earlier read `l[0]` (#149)
+interp/tests/borrowck/shadow/a41_read_under_written_mut_view.onu	old-accepts-new-rejects	strict: the old checker lets `sel(&G)` read `G` while a written `&mut` view of `G` is still used (a change of `G` there it rejects); memory safe, runs clean; Rust and §5.5 reject it (a live, active unique loan conflicts with a read). Kept rejected by the IR check: before M3 either the old checker is shown laxer than the language rule or §5.5 is relaxed by an ADR (borrow fuzzer seed 9130325, review of #150)

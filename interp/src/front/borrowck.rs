@@ -281,12 +281,18 @@ pub(crate) fn old_checker_off() -> bool {
     OLD_OFF.with(Cell::get)
 }
 
-/// RFC-0013 §11.10 (pass 8, B F12): the test mode in which the old checker's syntactic loan
-/// pass (`check_borrows` and what it calls: `chk_let`, `borrows`, `acc_*`) does not run, so
-/// the IR check alone decides the loans it covers. Every other frontend rule still runs,
-/// including the rules of §8.3.2 that lowering applies at calls and stores and RFC-0007
-/// §11's errors. Test use only: no build, flag or environment variable reaches it, and the
-/// IR check's verdict is never acted on in M1 (§10).
+/// RFC-0013 §11.10 (pass 8, B F12): the test mode in which the old checker's loan checks do
+/// not run, so the IR check alone decides the loans they cover. Off: the whole syntactic loan
+/// pass (`check_borrows` and everything it reaches, including the rule-B,
+/// `global_borrow_escapes`, `a2_borrow_across_await`, `view_holder_drop` and
+/// `move_while_borrowed` checks it makes for `let`-bound views and holders), and lowering's
+/// argument-overlap, receiver, index/range-bound, `for`-body and returned-reference checks and
+/// `view_store_escape`. Still on: the v0 type rules, RFC-0007 §11's errors, rule B at call
+/// lowering, `value_scope_drop`, #118's temporary rules, `global_reentrant_drop`,
+/// `move_out_of_global`, `for_body_drop` and `keep_across_await`'s `a2` check (RFC-0013 §14.4
+/// item 2). Nothing that compiles or runs a program calls it; `oir borrowck` and
+/// `oir-fuzz-borrow shadow` call it only to print the IR check's verdict, and the IR check's
+/// verdict is never acted on in M1 (§10).
 #[doc(hidden)]
 pub fn test_only_without_old_checker<T>(f: impl FnOnce() -> T) -> T {
     struct G(bool);

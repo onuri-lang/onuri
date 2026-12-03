@@ -1,0 +1,5 @@
+// ir: reject — as a38, a `FixedVec` passed as `&mut`.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn rdg(p: &mut FixedVec<u32, 4>) -> u32 { return G.len() + p.len(); }
+#[entry] fn main() { let _ = G.push(1u32); let r = &mut G; output(rdg(r)); }
