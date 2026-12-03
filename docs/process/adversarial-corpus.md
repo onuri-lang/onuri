@@ -1,0 +1,99 @@
+# Adversarial corpus
+
+`tests/adversarial/` holds the attack programs reviewers wrote against the frontend's borrow,
+drop and context rules (global loans, global state and rule S/B, value scopes, temporaries,
+global drops, scope-end drops, loan aliasing, IR text), together with the verdict main gives
+each one today. It is a regression suite: any change in a verdict, a rule id, an output or
+in whether a backend agrees with the interpreter fails it.
+
+The first 1,237 programs come from the review passes of 2026-12-02/03, deduplicated, each
+with a header naming the scratch folder it came from:
+
+| Topic | Attacks | From |
+|---|---|---|
+| `global_loans` | views of globals across calls, block view escapes | #100 |
+| `global_state` | global `Vec`/`Map` state, contexts, rule S and rule B | #109 |
+| `value_scope` | value scopes that give a view and drop a resource | #113 |
+| `temporaries` | borrowed temporaries and their scopes | #118 |
+| `global_drops` | re-entrant drops inside a global, whole-global moves | #121 |
+| `scope_drops` | scope-end drops that change a global a live view borrows | #122 |
+| `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
+| `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |
+
+Programs that no longer parse on main (syntax the language does not have) and programs whose
+right verdict is unsettled were left out.
+
+## For authors: run it before you open a PR
+
+```sh
+cargo test -p onuri-adversarial
+```
+
+It runs the whole corpus (about 1,240 programs) in parallel on all cores, in seconds once
+built (about 20 s on a loaded 8-core machine); CI runs it as part of `cargo test`. A failure
+prints the program, what `expect.txt` says and what it does now. The x64 column is only
+compared on Linux x86-64 hosts and the wasm column only where Node.js is found; only a host
+with both may bless.
+
+- A change you meant (a program your PR now rejects, a clearer rule id, a backend that now
+  lowers it): regenerate with `ADV_BLESS=1 cargo test -p onuri-adversarial`, read the diff of
+  `tests/adversarial/expect.txt` line by line, and say in the PR why each change is right.
+- A change you did not mean: that is a regression. Fix the code, not the expectation.
+- Never bless a program that should be rejected into `accept`, or a backend into `DIFF`.
+
+## For reviewers: add your attack programs here
+
+Every program you write while reviewing goes in, whether it found a hole or not: the ones that
+are rejected keep the rule from being weakened later, the ones that run keep the backends
+honest.
+
+1. Put it in the topic directory it attacks (`tests/adversarial/<topic>/`), or start a new
+   topic. A `.onu` file is a source program, a `.oir` file IR text, a directory with a
+   `main.onu` a package.
+2. Start it with a header comment: where it came from (PR, review pass) and what it attacks
+   (`;` comments after the `onuri.ir 0` line in IR text).
+   Markers the runner reads:
+   - `// cases: 1 2 | 3` runs the program once per input group (`input(i)`).
+   - `// lib` compiles it in C-library mode (`compile_library`).
+   - `// reenter: @fn [k]`, `// export: sym`, `// host re-enters on `output``: the
+     interpreter host re-enters the program the way foreign code would (also used for any
+     program with an `ext_call` extern).
+3. See what main does with it:
+   `ADV_ONLY=$PWD/tests/adversarial/<topic>/x.onu cargo test -p onuri-adversarial -- --nocapture corpus`.
+4. `ADV_BLESS=1 cargo test -p onuri-adversarial` and commit the program with its
+   `expect.txt` entry.
+
+If main accepts a program that should be rejected, or a backend disagrees with the
+interpreter (`DIFF`), that is a live bug: add the program anyway, add a line
+`known-bug: <issue or PR, one-line description>` under its `== topic/file` header in
+`expect.txt`, and open an issue. The suite then fails when that behaviour changes, which is how
+the fix gets noticed (re-bless and remove the mark). Programs whose right verdict nobody can
+state yet do not go in.
+
+Programs that take long (more than a few seconds) get a `slow` line under their header: they
+run only in the ignored test, `cargo test -p onuri-adversarial -- --ignored`.
+
+## What an observation says
+
+```
+== scope_drops/att122_c01.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== global_state/att109_a01.onu
+accept
+[]: interp [9, 50, 8] ok live=56 held=56 | x64 same | a64 same | thumb n/a | wasm n/a
+```
+
+`reject` (frontend), `verify-reject` (IR verifier) and `check-reject` (IR checker) give the
+diagnostic kind, the rule id and the line; a diagnostic without a rule id gives its message
+instead. An accepted program has one line per input case: the interpreter's outputs and end
+(`ok`, `trap`, `error`; heap slots still live and held by globals when not zero), then each
+backend: `same` (same outputs and end as the interpreter), `n/a` (it does not lower this
+program, for example Thumb has no heap) or `DIFF` with what it did. The x86-64 column runs
+the executable natively and needs a Linux x86-64 host; AArch64 runs on `a64-sim`, Thumb-2 on
+`thumb-sim`, Wasm on Node.js (`$ONURI_NODE`, `node` on `PATH` or `~/.nvm`; without Node.js
+the column is not compared). An entry's return value, which the backends do not print, is
+shown on the interpreter as `(ret=N)`.
+
+Re-entrant and library programs have a single `host:` line instead: the interpreter run with
+the re-entering host and, for a library, whether `cg-a64` builds the shared object.

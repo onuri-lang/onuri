@@ -1,0 +1,15 @@
+// Adversarial corpus (#109): reviewers' scratch attf/a03.onu
+// reenter: @ex
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn helper() { ext_call(); }
+fn close(t: Tok) { helper(); }
+#[drop(cnop)] resource struct Scan0 { data: &[u32], at: u32 }
+fn cnop(s: Scan0) { output(s.data.len()); output(G.len()); }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); }
+#[cap(ui_thread)] #[export("ex")] pub fn ex() { G.clear(); }
+#[drop(cs)] resource struct Scan { data: &[u32] }
+fn cs(s: Scan) { helper(); output(s.data.len()); }
+#[entry] fn main() { fill(); let sc = Scan { data: G.as_slice() }; output(1); }

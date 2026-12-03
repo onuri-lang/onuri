@@ -1,0 +1,14 @@
+// Adversarial corpus (#100): reviewers' scratch adv3/t01.onu
+extern fn output(v: u32);
+global var B: FixedVec<u8, 8> = FixedVec::new();
+fn clr() -> u32 { critical { B.clear(); let _ = B.push(195u8); } return 1; }
+fn show(t: &str) { output(t.byte_len()); for c in t.chars() { output(c); } match text::from_utf8(t.as_bytes()) { Ok(_) => { output(1); } Err(_) => { output(0); } } }
+#[entry] fn main() {
+    critical { let _ = B.push(97u8); let _ = B.push(98u8); }
+    critical {
+        let r = text::from_utf8(B.as_slice());
+        let k = clr();
+        match r { Ok(t) => { show(t); } Err(_) => { output(99); } }
+        output(B.len() + k);
+    }
+}

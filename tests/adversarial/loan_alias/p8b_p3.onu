@@ -1,0 +1,3 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/p3.onu
+resource struct T { s: &str, n: u32 }
+#[entry] fn main() -> u32 { let t = T { s: "abc", n: 1 }; return t.s.byte_len(); }

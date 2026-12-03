@@ -1,0 +1,9 @@
+// Adversarial corpus (#122): reviewers' scratch att122/c04.onu
+// lib  re-entry target only via export_addr of a non-? export ; and nested: dtor calls helper that calls extern
+extern fn host_poke(x: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn helper(x: u32) { unsafe { host_poke(x); } }
+fn close(t: Tok) { helper(t.id); }
+#[export("onuri_clear")] pub fn clear() { critical { G.clear(); } }
+#[export("onuri_run")] pub fn run() { critical { let _ = G.push(1); for x in G.as_slice() { let t = Tok { id: x }; } } }

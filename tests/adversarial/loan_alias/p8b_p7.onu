@@ -1,0 +1,12 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/p7.onu
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+#[entry] fn main() -> u32 {
+  var x: FixedVec<u32, 8> = FixedVec::new(); let _ = x.push(1);
+  var y: FixedVec<u32, 8> = FixedVec::new(); let _ = y.push(2);
+  var p = Pair { a: x.as_slice(), b: y.as_slice() };
+  sw(&mut p);
+  let s = p.a;
+  let _ = y.push(3);
+  return s[0];
+}

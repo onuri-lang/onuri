@@ -1,0 +1,8 @@
+// Adversarial corpus (#109): reviewers' scratch att109/k05.onu
+global var A: Atomic<u32> = 0;
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { A.store(t.id); }
+fn helper() -> u32 { let t = Tok { id: 1 }; return 1; }
+#[cap(gpu)] #[handler(kernel)]
+fn k(out: &mut [u32]) { out[0] = helper(); }
+#[entry] fn main() { }

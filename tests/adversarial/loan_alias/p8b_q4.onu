@@ -1,0 +1,2 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/q4.onu
+#[entry] fn main() -> u32 { var av: [Vec<u32>; 2] = [Vec::new(), Vec::new()]; av[0].push(1); return av[0][0]; }

@@ -1,0 +1,19 @@
+// Adversarial corpus (#113): reviewers' scratch att113/j02.onu
+// reenter: @grow 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { ext_call(); } }
+resource struct Scan { data: &[u32], at: u32 }
+#[export("grow")] pub fn grow() { critical { G.clear(); let _ = G.push(42); } }
+#[entry] fn main() {
+    critical {
+    let _ = G.push(5);
+    let _ = G.push(6);
+    let sc = if G.len() > 0 { let t = Tok { id: 1 }; Scan { data: G.as_slice(), at: 0 } } else { Scan { data: G.as_slice(), at: 1 } };
+    output(sc.data[0]);
+    output(sc.data.len());
+    output(G.len());
+    }
+}

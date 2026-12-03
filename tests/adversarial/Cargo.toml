@@ -1,0 +1,29 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "Adversarial regression corpus: reviewers' attack programs run on every backend"
+name = "onuri-adversarial"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
+[[test]]
+name = "adversarial"
+path = "run.rs"
+
+[dependencies]
+onuri-interp = { path = "../../interp" }
+cg-x64 = { path = "../../cg-x64" }
+cg-a64 = { path = "../../cg-a64" }
+cg-thumb = { path = "../../cg-thumb" }
+a64-sim = { path = "../../a64-sim" }
+thumb-sim = { path = "../../thumb-sim" }
+cg-wasm = { path = "../../cg-wasm" }

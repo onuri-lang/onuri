@@ -1,0 +1,8 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/w05.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+fn fill() { let _ = G.push(5); let _ = G.push(6); }
+resource struct Scan { data: &[u32], at: u32 }
+#[drop(ci)] resource struct In { s: Scan }
+fn ci(i: In) { G.clear(); output(i.s.data[1]); }
+#[entry] fn main() { fill(); let x = In { s: Scan { data: G.as_slice(), at: 0 } }; output(1); }

@@ -1,0 +1,5 @@
+// Adversarial corpus (#109): reviewers' scratch att109/k07.onu
+global var G: u32 = 0;
+#[export("f")] pub fn f() -> u32 { return G; }
+#[handler(interrupt(1))] fn irq() { G = G + 1; }
+#[entry] fn main() { }

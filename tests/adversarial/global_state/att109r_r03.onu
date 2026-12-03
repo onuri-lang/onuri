@@ -1,0 +1,14 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/r03.onu
+// reenter: @ex
+// unseen re-entry (no export touches GF by name? ex is not exported => dlsym-like)
+extern fn output(v: u32);
+extern fn ext_call();
+global var GF: FixedVec<u32, 4> = FixedVec::new();
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { ext_call(); }
+fn ex() { GF.clear(); }
+#[entry] fn main() {
+    let _ = GF.push(1); let _ = GF.push(2); let _ = GF.push(3);
+    for x in GF.as_slice() { output(x); output(GF.len()); let c = Conn { id: 1 }; }
+    ex();
+}

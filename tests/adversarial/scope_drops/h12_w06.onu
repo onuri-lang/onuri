@@ -1,0 +1,13 @@
+// Adversarial corpus (#122): reviewers' scratch h12/w06.onu
+// reenter
+global var G: FixedVec<u32, 4> = FixedVec::new();
+extern fn host_poll(t: u64) -> i32;
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { unsafe { host_poll(1); } let _ = s.data[1]; }
+#[export("lib_clear")]
+pub fn on_clear(a: u64) { critical { G.clear(); } }
+#[export("lib_read")]
+pub fn on_read(a: u64) -> u32 {
+    critical { let sc = Scan { data: G.as_slice(), at: 0 }; }
+    return 0;
+}

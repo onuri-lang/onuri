@@ -1,0 +1,19 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier): reviewers' scratch adv/unreachdef_bad.oir
+extern fn @output(u32) -> unit
+fn @f(%p: u32) -> u32 {
+^entry:
+    br ^j
+^u:
+    %k = const u32 5
+    br ^j
+^j:
+    ret %k
+}
+entry
+fn @main() -> unit {
+^entry:
+    %x = const u32 1
+    %r = call @f(%x)
+    ret
+}

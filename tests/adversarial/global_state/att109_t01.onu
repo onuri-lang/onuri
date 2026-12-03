@@ -1,0 +1,23 @@
+// Adversarial corpus (#109): reviewers' scratch att109/t01.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// cases: 0 | 1 | 2 | 5
+global var tk: u32 = 0;
+fn tick(w: Waker) -> Option<u32> { tk = tk + 1; if tk % 2 == 0 { return None; } return Some(tk); }
+#[tasks(1)] async fn t(k: u32) {
+    var v: Vec<u32> = Vec::new(); var m: Map<u32, Vec<u32>> = Map::new();
+    var i = 0u32;
+    while i < k { let x = await tick(); v.push(x); var inner: Vec<u32> = Vec::new(); inner.push(x); let _ = m.insert(i, inner); i += 1; }
+    output(v.len() + m.len());
+}
+#[entry] fn main() {
+    let n = input(0);
+    t::start(0, 10);
+    var r = 0u32;
+    while r < n { let _ = t::poll(0, Waker { slot: 0, gen: 1 }); r += 1; }
+    t::cancel(0);
+    t::start(0, 1);
+    var d = false; var q = 0u32;
+    while !d && q < 10 { d = t::poll(0, Waker { slot: 0, gen: 1 }); q += 1; }
+    output(q);
+}

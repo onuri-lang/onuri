@@ -38,6 +38,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "onuri-adversarial"
+version = "0.1.0"
+dependencies = [
+ "a64-sim",
+ "cg-a64",
+ "cg-thumb",
+ "cg-wasm",
+ "cg-x64",
+ "onuri-interp",
+ "thumb-sim",
+]
+
+[[package]]
 name = "onuri-interp"
 version = "0.1.0"
 dependencies = [

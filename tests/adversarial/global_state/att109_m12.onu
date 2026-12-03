@@ -1,0 +1,7 @@
+// Adversarial corpus (#109): reviewers' scratch att109/m12.onu (same program: att109b/n_m12.onu)
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+global var VV: Vec<Vec<u32>> = Vec::new();
+fn eat(v: Vec<u32>) -> u32 { return v.len(); }
+#[entry] fn main() { G.push(1); { let x = unsafe { G }; } G.push(2); output(G[0]); }

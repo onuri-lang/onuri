@@ -1,0 +1,13 @@
+// Adversarial corpus (#109): reviewers' scratch attrb/param_after.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(100 + t.id); G.clear(); }
+#[drop(look)] resource struct Scan { data: &[u32], at: u32 }
+fn look(s: Scan) { output(s.data.len()); }
+fn run(t: Tok) {
+    let sc = Scan { data: G.as_slice(), at: 1 };
+    let u = Tok { id: 3 };
+    output(sc.at);
+}
+#[entry] fn main() { let _ = G.push(5); run(Tok { id: 1 }); }

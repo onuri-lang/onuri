@@ -1,0 +1,8 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/rfc63_index_call.onu
+// RFC-0013 6.3: `a[h(&mut a)]` on a local array is accepted; "Accepting it is ADR-0007 principle 3."
+fn h(a: &mut [u32; 3]) -> u32 { a[0] = 9; return 1; }
+#[entry]
+fn main() -> u32 {
+    var a: [u32; 3] = [1, 2, 3];
+    return a[h(&mut a)];
+}

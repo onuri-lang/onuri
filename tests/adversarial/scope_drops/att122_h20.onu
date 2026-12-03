@@ -1,0 +1,15 @@
+// Adversarial corpus (#122): reviewers' scratch att122/h20.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var GS: FixedString<16> = FixedString::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { G.clear(); let _ = G.push(42); GS.clear(); } }
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { critical { G.clear(); } output(s.data.len()); output(s.data[1]); }
+#[drop(cnop)] resource struct Scan0 { data: &[u32], at: u32 }
+fn cnop(s: Scan0) { output(s.data.len()); }
+fn fill() { critical { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); let _ = GS.push_str("abcdef"); } }
+resource struct ScanS { s: &str, at: u32 }
+#[drop(css)] resource struct HS { s: &str }
+fn css(h: HS) { critical { GS.clear(); } output(h.s.byte_len()); }
+#[entry] fn main() { fill(); critical { let h = HS { s: GS.as_str() }; output(1); } }

@@ -1,0 +1,12 @@
+// Adversarial corpus (ADR-0018 judge run 2): reviewers' scratch judge0018b/run/h1_identity.onu
+extern fn output(v: u32);
+resource struct H { a: &mut [u32], b: &[u32] }
+fn f(p: &mut H) -> u32 { p.a[0] = 5; return p.b[0]; }
+#[entry]
+fn main() {
+    var arr = [1u32, 2, 3, 4];
+    let a = &mut arr[0..4];
+    let b = &a[0..2];
+    var h = H { a: a, b: b };
+    output(f(&mut h));
+}

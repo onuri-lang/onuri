@@ -1,0 +1,5 @@
+// Adversarial corpus (#109/#121): reviewers' scratch attw/m26.onu
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+fn give() -> Vec<u32> { return G; }
+#[entry] fn main() { G.push(1); let w = give(); output(w.len()); }

@@ -1,0 +1,14 @@
+// Adversarial corpus (#118): reviewers' scratch att118/e10.onu
+// cases: 0 | 1 | 2 | 3
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var GV: u32 = 0;
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(1000 + t.id); GV = GV + 1; }
+fn mk(k: u32) -> Tok { output(500 + k); return Tok { id: k }; }
+fn mkm(a: &mut u32) -> Tok { *a = *a + 10; output(600 + *a); return Tok { id: *a }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn side(k: u32) -> u32 { output(700 + k); GV = GV + 100; return k; }
+fn chk(k: u32) -> Result<u32, u32> { if k == 2 { return Err(9); } return Ok(k); }
+fn f(r: &mut u32) -> u32 { return *r + peek(&mkm(r)); }
+#[entry] fn main() { var a = input(0); output(f(&mut a)); output(a); }

@@ -1,0 +1,8 @@
+// Adversarial corpus (#109): reviewers' scratch att109/t03.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// a borrow of a global across await
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) { let s = G.as_slice(); let x = await tick(); output(s[0] + x); }
+#[entry] fn main() { let _ = G.push(3); t::start(0, 1); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); }

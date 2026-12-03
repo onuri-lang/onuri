@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/q3.onu
+resource struct T { s: &str, b: &[u8] }
+fn conv(o: &mut T) { let old = mem::replace(&mut o.s, "qq"); o.s = old; }
+#[entry] fn main() -> u32 { var y: FixedVec<u8, 8> = FixedVec::new(); let _ = y.push(104u8); var p = T { s: "zz", b: y.as_slice() }; conv(&mut p); return p.s.byte_len(); }

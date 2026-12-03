@@ -1,0 +1,10 @@
+#[drop(close)] pub resource struct Conn { id: u32 }
+global var CNT: u32 = 0;
+global var CALLS: u32 = 0;
+global var G: FixedVec<FixedVec<Conn, 2>, 2> = FixedVec::new();
+fn close(c: Conn) { critical { CNT = CNT + c.id; CALLS = CALLS + 1; let _ = G.pop(); } }
+pub fn run() -> u32 {
+    critical { var a: FixedVec<Conn, 2> = FixedVec::new(); let _ = a.push(Conn { id: 1 }); let _ = a.push(Conn { id: 10 }); let _ = G.push(a); }
+    critical { G[0].clear(); }
+    var n = 0u32; critical { n = CALLS * 100 + CNT; } return n;
+}

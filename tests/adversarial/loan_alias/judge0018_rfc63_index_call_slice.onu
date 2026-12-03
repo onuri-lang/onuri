@@ -1,0 +1,7 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/rfc63_index_call_slice.onu
+fn h(a: &mut [u32]) -> u32 { a[0] = 9; return 1; }
+#[entry]
+fn main() -> u32 {
+    var a: [u32; 3] = [1, 2, 3];
+    return a[h(&mut a[0..3])];
+}

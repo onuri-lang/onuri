@@ -1,0 +1,24 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier): reviewers' scratch adv/irreducible_ok.oir
+extern fn @output(u32) -> unit
+fn @f(%p: u32) -> u32 {
+^entry:
+    %z = const u32 0
+    %c = eq %p, %z
+    cond_br %c, ^a, ^b
+^a:
+    %x = const u32 1
+    br ^b
+^b:
+    %y = const u32 2
+    cond_br %c, ^a, ^e
+^e:
+    ret %y
+}
+entry
+fn @main() -> unit {
+^entry:
+    %x = const u32 1
+    %r = call @f(%x)
+    ret
+}

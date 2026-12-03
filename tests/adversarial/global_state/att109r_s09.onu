@@ -1,0 +1,6 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/s09.onu
+// export (no entry) shares with irq
+extern fn timer_start(p: u32, irq: u32);
+global var N: u32 = 0;
+#[handler(interrupt(3))] fn tick() { N = N + 1; }
+#[cap(ui_thread)] #[export("ex")] pub fn ex() -> u32 { N = N + 1; return N; }

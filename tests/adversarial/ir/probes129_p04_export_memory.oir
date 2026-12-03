@@ -1,0 +1,21 @@
+onuri.ir 0
+; Adversarial corpus (#129 Wasm subset probes): reviewers' scratch keep129/probes129/p04_export_memory.oir
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+global @g: u32 = 3
+export("memory")
+fn @memory() -> u32 {
+^entry:
+    %p = global.addr @g
+    %v = load %p
+    ret %v
+}
+entry
+fn @main() -> unit {
+^entry:
+    %r = call @memory()
+    call_extern @output(%r)
+    ret
+}

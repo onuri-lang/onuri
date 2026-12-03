@@ -1,0 +1,12 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/holder_disjoint2.onu
+// Same holder; the caller reads through one field's view after the other field's referent changed.
+resource struct H { a: &[u32], b: &[u32] }
+#[entry]
+fn main() -> u32 {
+    var x: [u32; 2] = [1, 2];
+    var y: [u32; 2] = [3, 4];
+    var h = H { a: &x[0..2], b: &y[0..2] };
+    let s = h.a;
+    y[0] = 9;
+    return s[0];
+}

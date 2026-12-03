@@ -1,0 +1,12 @@
+// Adversarial corpus (#113): reviewers' scratch att113/q10.onu
+extern fn output(v: u32);
+global var S: FixedString<8> = FixedString::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { S.clear(); let _ = S.push_str("é"); } }
+#[entry] fn main() {
+    critical { let _ = S.push_str("ab"); }
+    critical {
+        let o = if S.byte_len() > 0 { let t = Tok { id: 1 }; text::from_utf8(S.as_str().as_bytes()) } else { text::from_utf8(S.as_str().as_bytes()) };
+        match o { Ok(w) => { output(w.byte_len()); for c in w.chars() { output(c as u32); } } Err(e) => { output(99); } }
+    }
+}

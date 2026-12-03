@@ -1,0 +1,10 @@
+// Adversarial corpus (#122): reviewers' scratch att122n/c06.onu
+// lib: holder with no-op-ish dtor reading view, another resource whose dtor calls extern dropped first (h15 pattern)
+extern fn host_poke(x: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { unsafe { host_poke(t.id); } }
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { let n = s.data.len(); }
+#[export("onuri_clear")] pub fn clear() {  G.clear();  }
+#[export("onuri_run")] pub fn run() {  let _ = G.push(1); let sc = Scan { data: G.as_slice(), at: 0 }; let t = Tok { id: 1 };  }

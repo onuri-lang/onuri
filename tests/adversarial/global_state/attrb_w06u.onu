@@ -1,0 +1,9 @@
+// Adversarial corpus (#109): reviewers' scratch attrb/w06u.onu
+// reenter: @main 0
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { unsafe { ext_call(); } output(s.data[1]); output(s.data.len()); output(G.len()); }
+fn ex() { G.clear(); }
+#[entry] fn main() { let _ = G.push(5); let _ = G.push(6); let sc = Scan { data: G.as_slice(), at: 0 }; output(sc.at); }

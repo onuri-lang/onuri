@@ -1,0 +1,9 @@
+// Adversarial corpus (#122): reviewers' scratch h12/o07.onu
+extern fn output(v: u32);
+global var GS: FixedString<16> = FixedString::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { GS.clear(); let _ = GS.push_str("\u{e9}\u{10FFFF}"); } }
+#[entry] fn main() {
+    critical { let _ = GS.push_str("abcdef"); }
+    critical { for c in GS.as_str().chars() { output(c as u32); let t = Tok { id: 1 }; } output(GS.byte_len()); }
+}

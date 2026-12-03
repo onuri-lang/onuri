@@ -1,0 +1,18 @@
+// Adversarial corpus (#109): reviewers' scratch att109d/f09.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var H: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { G.clear(); let _ = G.push(42); }
+resource struct Scan { data: &[u32], at: u32 }
+fn first(s: &[u32]) -> &[u32] { return s; }
+fn pick(v: &FixedVec<u32, 8>) -> &[u32] { return v.as_slice(); }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t = t + x; } return t; }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = H.push(7); }
+#[entry] fn main() {
+    fill();
+    let s = if G.len() > 0 { let t = Tok { id: 1 }; G.as_slice() } else { return; };
+    output(s[0]);
+    output(s.len());
+    output(G.len());
+}
