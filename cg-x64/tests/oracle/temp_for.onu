@@ -1,0 +1,37 @@
+// cases: 0 | 1 | 2 | 3
+// RFC-0012 4.5 (ADR-0012 step 6, second review of #118): a `for` range runs left to right.
+// When the end makes a temporary that changes the start's place, the start is read first, as
+// in Rust: a name (`a..`, `a..=`), a field of a local and a deref of a `&mut` parameter. The
+// iterable's temporary is dropped after the loop. A start after the change reads the new value.
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(1000 + t.id); }
+fn mkm(a: &mut u32) -> Tok { *a = *a + 10; output(600 + *a); return Tok { id: *a }; }
+fn mkpa(x: &mut u32) -> Tok { *x = *x + 3; return Tok { id: *x }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+struct P { a: u32 }
+
+fn viaref(r: &mut u32) {
+    for i in *r..peek(&mkm(r)) { if i > *r + 2 { break; } output(i); }
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    var a = k;
+    for i in a..peek(&mkm(&mut a)) { if i > k + 2 { break; } output(i); }
+    output(a);
+    for i in a..=peek(&mkm(&mut a)) { if i > k + 12 { break; } output(i); }
+    output(a);
+    var p = P { a: k };
+    for i in p.a..peek(&mkpa(&mut p.a)) { output(i); }
+    output(p.a);
+    viaref(&mut a);
+    output(a);
+    var n = 0u32;
+    for i in 0..peek(&mkm(&mut a)) + a { n += 1; }
+    output(n);
+    output(a);
+}

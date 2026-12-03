@@ -958,7 +958,12 @@ impl<'a> Pass<'a> {
                     },
                 ));
             }
-            s => out.push(s),
+            // No expression: nothing to rewrite. Every variant is named (no `_`), so a new
+            // statement form must be handled here before it compiles.
+            s @ (Stmt::Return(None, _)
+            | Stmt::Break(..)
+            | Stmt::Continue(..)
+            | Stmt::Shared { .. }) => out.push(s),
         }
         Ok(())
     }
@@ -979,7 +984,13 @@ impl<'a> Pass<'a> {
         let after = end
             .as_ref()
             .is_some_and(|(e, _)| self.sites(e, Ctx::Value) > 0);
-        self.walk(&mut iter, Ctx::Own, after, &mut lets)?;
+        // `start..end` runs left to right: a start that the end's temporary may change is read
+        // first (review of #118: `for i in a..peek(&mkm(&mut a))`).
+        let mut muts = HashSet::new();
+        if let Some((e, _)) = &end {
+            self.site_muts(e, Ctx::Value, &mut muts);
+        }
+        self.walk_m(&mut iter, Ctx::Own, after, &muts, &mut lets)?;
         if let Some((e, _)) = &mut end {
             self.walk(e, Ctx::Value, false, &mut lets)?;
         }
@@ -1175,6 +1186,154 @@ fn stmt_targets<'e>(st: &'e [Stmt], out: &mut Vec<&'e Expr>) {
             }
             Stmt::Labeled(_, s) => stmt_targets(std::slice::from_ref(&**s), out),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every statement form, named without a `_` arm: a new form fails to compile here until
+    /// it has a sample below (and `Pass::stmt`, which also names every form, handles it).
+    fn form(s: &Stmt) -> &'static str {
+        match s {
+            Stmt::Let { .. } => "let",
+            Stmt::Assign { .. } => "assign",
+            Stmt::Expr(_) => "expr",
+            Stmt::Tail(_) => "tail",
+            Stmt::If { .. } => "if",
+            Stmt::While { .. } => "while",
+            Stmt::Loop(..) => "loop",
+            Stmt::For { .. } => "for",
+            Stmt::Labeled(..) => "labeled",
+            Stmt::Break(..) => "break",
+            Stmt::Continue(..) => "continue",
+            Stmt::OpAssign { .. } => "op_assign",
+            Stmt::Return(..) => "return",
+            Stmt::Critical(..) => "critical",
+            Stmt::Block(_) => "block",
+            Stmt::Shared { .. } => "shared",
+            Stmt::Unsafe(_) => "unsafe",
+            Stmt::Match { .. } => "match",
+        }
+    }
+
+    const FORMS: &[&str] = &[
+        "let",
+        "assign",
+        "expr",
+        "tail",
+        "if",
+        "while",
+        "loop",
+        "for",
+        "labeled",
+        "break",
+        "continue",
+        "op_assign",
+        "return",
+        "critical",
+        "block",
+        "shared",
+        "unsafe",
+        "match",
+    ];
+
+    /// Forms that hold no expression, so no temporary (`shared var` is GPU-only).
+    const NO_EXPR: &[&str] = &["break", "continue", "shared"];
+
+    fn temps_in(st: &[Stmt]) -> usize {
+        let mut n = 0;
+        for s in st {
+            if matches!(s, Stmt::Let { name, .. } if is_temp(name)) {
+                n += 1;
+            }
+            match s {
+                Stmt::Block(b) | Stmt::Unsafe(b) | Stmt::Critical(b, _) | Stmt::Loop(b, _) => {
+                    n += temps_in(b)
+                }
+                Stmt::Labeled(_, s) => n += temps_in(std::slice::from_ref(&**s)),
+                Stmt::For { body, .. } | Stmt::While { body, .. } => n += temps_in(body),
+                _ => {}
+            }
+        }
+        fn in_expr(e: &Expr) -> usize {
+            let own = match &e.kind {
+                ExprKind::Block(st, _) | ExprKind::UnsafeBlock(st, _) => temps_in(st),
+                _ => 0,
+            };
+            own + all_exprs(e).into_iter().map(in_expr).sum::<usize>()
+        }
+        let mut es = Vec::new();
+        stmt_exprs(st, &mut es);
+        n + es.into_iter().map(in_expr).sum::<usize>()
+    }
+
+    fn forms(st: &[Stmt], v: &mut Vec<&'static str>) {
+        for s in st {
+            v.push(form(s));
+            match s {
+                Stmt::Loop(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) | Stmt::Critical(b, _) => {
+                    forms(b, v)
+                }
+                Stmt::While { body, .. } | Stmt::For { body, .. } => forms(body, v),
+                Stmt::Labeled(_, s) => forms(std::slice::from_ref(&**s), v),
+                _ => {}
+            }
+        }
+    }
+
+    /// Every statement form that holds an expression gives a temporary in it a hidden `let`
+    /// (review of #118: a form the pass skipped kept the old order, `for i in a..peek(…)`).
+    #[test]
+    fn every_statement_form_goes_through_the_pass() {
+        let samples: &[(&str, &str)] = &[
+            ("let", "let x = peek(&mk(a));"),
+            ("assign", "var y = 0u32; y = peek(&mk(a));"),
+            ("expr", "use_it(&mk(a));"),
+            ("tail", "use_it(&mk(a))"),
+            ("if", "if peek(&mk(a)) > 1 { }"),
+            ("while", "while peek(&mk(a)) > 9 { }"),
+            ("loop", "loop { use_it(&mk(a)); break; }"),
+            ("for", "for i in a..peek(&mk(a)) { }"),
+            ("labeled", "'l: for i in a..peek(&mk(a)) { break 'l; }"),
+            ("break", "loop { break; }"),
+            ("continue", "while false { continue; }"),
+            ("op_assign", "var z = 0u32; z += peek(&mk(a));"),
+            ("return", "return use_it(&mk(a));"),
+            ("critical", "critical { use_it(&mk(a)); }"),
+            ("block", "{ use_it(&mk(a)); }"),
+            ("unsafe", "unsafe { use_it(&mk(a)); }"),
+            ("match", "match peek(&mk(a)) { _ => { } }"),
+        ];
+        let pre = "struct T { id: u32 }\nfn mk(a: u32) -> T { return T { id: a }; }\nfn peek(t: &T) -> u32 { return t.id; }\nfn use_it(t: &T) { }\n";
+        let mut seen: HashSet<&str> = HashSet::from(["shared"]);
+        for (want, body) in samples {
+            let src = format!("{pre}fn f(a: u32) {{ {body} }}\n");
+            let toks = super::super::lex::lex(&src).unwrap();
+            let mut items = super::super::parse::parse(toks)
+                .unwrap_or_else(|d| panic!("{want}: {}", d.to_json()));
+            let Some(Item::Fn(f)) = items.last() else {
+                unreachable!()
+            };
+            let mut got = Vec::new();
+            forms(&f.body, &mut got);
+            assert!(got.contains(want), "{want}: parsed as {got:?}");
+            seen.insert(want);
+            rewrite(&mut items).unwrap_or_else(|d| panic!("{want}: {}", d.to_json()));
+            let Some(Item::Fn(f)) = items.last() else {
+                unreachable!()
+            };
+            let n = temps_in(&f.body);
+            if NO_EXPR.contains(want) {
+                assert_eq!(n, 0, "{want}");
+            } else {
+                assert!(n > 0, "{want}: no hidden temporary in {:?}", f.body);
+            }
+        }
+        for f in FORMS {
+            assert!(seen.contains(f), "no sample for `{f}`");
         }
     }
 }

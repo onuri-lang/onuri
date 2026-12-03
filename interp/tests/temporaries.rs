@@ -464,6 +464,41 @@ fn viaref(r: &mut u32) -> u32 { return *r + peek(&mkm(r)); }
     ));
     assert_eq!(rule(&d), Some("temporary_order"), "{}", d.to_json());
     assert!(d.msg.contains("`&b` borrows `b`"), "{}", d.msg);
+    // Second review of #118 (n05–n05f): a `for` range's start is read before the end's
+    // temporary changes it: `a..`, `a..=`, a field, a deref of a `&mut` parameter. Each loop
+    // counts its iterations (Rust: 10, 11, 10, 10).
+    let loops = "fn loopref(r: &mut u32) -> u32 { var n = 0u32; for i in *r..peek(&mkm(r)) { n += 1; } return n; }
+fn mkpa(x: &mut u32) -> Tok { *x = *x + 10; return Tok { id: *x }; }
+";
+    let at2 = |body: &str| {
+        run(&format!(
+            "{pre}{loops}#[entry] fn main() -> u64 {{ {body} trace }}"
+        ))
+    };
+    assert_eq!(
+        at2(
+            "var a = 3u32; var n = 0u32; for i in a..peek(&mkm(&mut a)) { n += 1; } out(n); out(a);"
+        ),
+        10_013
+    );
+    assert_eq!(
+        at2(
+            "var a = 3u32; var n = 0u32; for i in a..=peek(&mkm(&mut a)) { n += 1; } out(n); out(a);"
+        ),
+        11_013
+    );
+    assert_eq!(
+        at2(
+            "var p = P { a: 3, b: 0 }; var n = 0u32; for i in p.a..peek(&mkpa(&mut p.a)) { n += 1; } out(n); out(p.a);"
+        ),
+        10_013
+    );
+    assert_eq!(at2("var a = 3u32; out(loopref(&mut a)); out(a);"), 10_013);
+    // Control (n05g): a read after the change sees the new value.
+    assert_eq!(
+        at2("var a = 0u32; var n = 0u32; for i in 0..peek(&mkm(&mut a)) + a { n += 1; } out(n);"),
+        20
+    );
 }
 
 #[test]
