@@ -17,6 +17,7 @@ Review (RFC-0011 §10):
 - **Soundness pass 3.** A third fresh reviewer read the revised text (`2c567ce`) and found 7 holes, 6 blocking (RFC-0011 §10.5: JNI ids not class-typed, extern types without a binding, nullable JNI results typed `&T`, unsigned integers in JNI descriptors, two missing concurrent entries, an empty `Vm` cell). They were fixed in soundness fix attempt 3 of 3 (decision 7).
 - **Soundness pass 4.** A fourth fresh reviewer read the text after attempt 3 (`a883bcb`) and found 3 blocking holes, all in typed JNI member access: multi-descriptor `jni_class` names, unchecked export receiver classes, and ids that ignore access control and `final` (RFC-0011 §10.5). Not fixed by an agent: the stop line was reached, and the case went to Lumina (CONSTITUTION 3.4).
 - **Lumina's decision (2026-12-03).** Accept the recommendation: cut typed JNI member access from v0, keep the rest (decision 9). RFC-0011 §10.6 lists every hole of passes 1–4 with its status: each is closed by the cut or by a rule. No hole is open.
+- **Soundness pass 5.** A fifth fresh reviewer read the text after the cut (`067f911`) and found 3 blocking holes (JS reaching Wasm memory; natives left registered by a failed `JNI_OnLoad`; `throw_new` strings that are not Modified UTF-8), 4 medium and 9 minor items. Each is closed by a rule in decision 11; RFC-0011 §10.6 lists them.
 - **Decided on `main` meanwhile.** RFC-0012 (ADR-0012) refines RFC-0011's N9 for safe global borrows, and RFC-0014 (ADR-0014) is an interim C-callback binding that this ADR must replace (decision 10).
 - **No veto is open.** Web recorded no "cannot use this".
 
@@ -74,7 +75,8 @@ ADR-0010 decision 10 reads CONSTITUTION 2.4 ("a thin, compiler-generated JS shim
 - **argument checks** of each export (type and range of numbers, exact `BigInt`, strict `boolean`, `null` for a plain handle);
 - **result checks** of each import (exact integers in range, strict `boolean`, exact `BigInt`, non-`null` for a plain handle), and unsigned passing of `u32`/`u64` arguments to JS (RFC-0011 §4.11 N7);
 - the **dead-instance flag**, set after a trap or an escaping exception, and checked after every import's JS call returns or throws (N6);
-- **`&[u8]` copies** into a new JS array for imports.
+- **`&[u8]` copies** into a new JS array for imports;
+- **(agent, ADR-0007 principle 2; added after pass 5, m1)** the **argument checks of JS callback closures** (the same checks as export arguments) and the **dead-instance check** before a callback enters Wasm. They are the export checks applied to the one other way JS enters Wasm, so they add no new kind of JS. Lumina's confirmation covered the list before this addition; this item is reported to her with ADR-0015.
 
 The list is closed. Anything else in JS still crosses the "JS shim" stop line (ADR-0010 §6): a registry, a queue, a handle table, program logic or a library. Confirmed by Lumina 2026-12-03, together with ADR-0010 decision 10 (recorded in ADR-0015).
 
@@ -130,6 +132,20 @@ ADR-0014 decision 4 says that the ADR deciding RFC-0011 replaces RFC-0014. This 
 
 To revert: keep ADR-0014's interim binding beside RFC-0011's forms. That needs a new ADR, because RFC-0011's `export_address` rule and ADR-0014's `export_addr` contradict each other (RFC-0014 §5).
 
+### 11. Soundness rules of pass 5 (agent, ADR-0007 principle 2)
+
+The coordinator decided these rules after soundness pass 5, under ADR-0007 principle 2 (memory unsafety and silently wrong values block). None changes Lumina's cut (decision 9). Each is a must-reject or must-trap test (RFC-0011 §10.6):
+- **(agent, ADR-0007 principle 2) B5-1.** JS import paths and members come only from the W9 allowlist; `eval`, `Function`, `Reflect`, `Proxy`, `Object.defineProperty` and other code-running or built-in-changing names are never importable. The shim captures every intrinsic it uses at load, calls only captured copies, uses no species-sensitive methods and never exposes the memory, the instance, the tables or raw exports. JS that ran before the shim loads is trusted. #98's shim already has the allowlist and part of the capture; the Web lane finishes it (RFC-0011 §4.5, §4.6).
+- **(agent, ADR-0007 principle 2) B5-2.** The generated `JNI_OnLoad` checks everything, then registers, then runs `#[jni_on_load]`; after any failure past a registration it unregisters every class it registered before returning `JNI_ERR`. Tested on HotSpot and ART (RFC-0011 §4.5).
+- **(agent, ADR-0007 principle 2) B5-3.** `throw_new` checks both strings as strict Modified UTF-8 and the class as a JNI binary name before any JNI call, and traps `jni_bad_name` otherwise. This reopens and closes pass 3's H1 (RFC-0011 §4.12).
+- **(agent, ADR-0007 principle 2) M5-1.** No `jni =` target in a JDK or platform package; no duplicate targets; the target class's loader must be the library's (RFC-0011 §4.5).
+- **(agent, ADR-0007 principle 2) M5-2.** `bool` crosses a boundary only by value, never as a pointee or array element (RFC-0011 §4.1).
+- **(agent, ADR-0007 principle 2) M5-3.** A foreign `unsafe fn` needs `unsafe` in `std` too; a C import declared in `std` is private to its module or `unsafe` outside it; in `std`, names that reach `FindClass` or `Get…ID` are compile-time constants; `std` is only the toolchain's package (RFC-0011 §4.1, §4.12).
+- **(agent, ADR-0007 principle 2) U5-1.** JNI export glue checks each object parameter that is not `JObject` with `IsInstanceOf`; the HotSpot loader argument stays as a note (RFC-0011 §4.3, §4.5).
+- **(agent, ADR-0007 principle 2) m1–m9.** JS callback argument and dead checks (added to decision 6's list); a write-once UI thread id with `ui_thread_changed`; class-name syntax (with B5-3); a `pthread` key destructor that detaches at thread exit; foreign unwinding across Onuri frames is a trust-point violation; E3 re-entry counted for `throw_new`, `attach_current_thread` and raw JNI among `std::jni` calls; JNI names emitted in Modified UTF-8; `undefined` treated like `null`; JSPI and stack switching recorded as a constraint on the scoped table (RFC-0011 §4.2, §4.6–§4.8).
+
+To revert: each rule can be relaxed only by an RFC that shows the relaxed form sound and a new ADR (ADR-0007 principle 3). The m1 addition to decision 6's list is reverted by moving those checks into Wasm entry code, as decision 6's own revert note describes.
+
 ## Criterion 3a
 
 ADR-0010 criterion 3a needs three things. This ADR gives the first:
@@ -142,7 +158,7 @@ ADR-0010 criterion 3a needs three things. This ADR gives the first:
 - RFC-0011 moves to "Decided (ADR-0011)".
 - The core lane implements RFC-0011 §8. Each step is one PR with its conformance tests and an independent review. Every soundness hole of RFC-0011 §10.6 that has a test there becomes a test that must be rejected or must trap.
 - The Android lane builds on §4.6–4.8 (AAPCS64, ELF imports, JNI glue, NativeActivity table). The Web lane's pre-gate work builds on §4.6 (shim generator, two `externref` tables, the `funcref` table).
-- Soundness review ran four times (RFC-0011 §10.3, §10.5); the v0 surface after decision 9 should get one more independent soundness read before the first implementing PR merges. The implementing PRs' independent reviews check the rules again against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
+- Soundness review ran five times (RFC-0011 §10.3, §10.5); pass 5 read the v0 surface after decision 9, and its rules are decision 11. The implementing PRs' independent reviews check them against the text. The implementing PRs' independent reviews check the rules again against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
 - Android code that needs a Java call (an IME or View call, for example) writes raw `unsafe` JNI or waits for a `std::android` wrapper (RFC-0011 §9 item 14) until typed member access is designed (RFC-0011 §11).
 - Decision 6 was confirmed by Lumina on 2026-12-03, together with ADR-0010 decision 10 (recorded in ADR-0015). Nothing in this ADR waits on Lumina.
 
