@@ -3,14 +3,26 @@
 - **Status:** Accepted
 - **Date:** 2026-12-04
 - **Decided by:**
-  - Lumina, in chat on 2026-12-04: "오 열어보자" ("Oh, let's open it"), in reply to the coordinator's recommendation to open AI/GPU as the third domain now that Web has met its criteria. Opening a domain is hers (ADR-0017 decision 2, exclusions). Web's move to maintenance follows from her decision: CONSTITUTION 3.1 allows two open domains, and Android has not met its criteria, so Web is the domain that leaves (decision 1).
+  - Lumina, in chat on 2026-12-04: "오 열어보자" ("Oh, let's open it"). She was replying to the coordinator's recommendation of the same day, written in Korean. It recommended opening AI/GPU, the only core domain not yet opened, and moving Web to maintenance: "Web은 자문 도메인이라 유지보수로 돌려도 무리가 없음" ("Web is an advisory domain, so moving it to maintenance poses no problem"). Opening a domain is hers (ADR-0017 decision 2, exclusions).
+  - Web's move to maintenance was part of the recommendation she accepted, and CONSTITUTION 3.1 requires it: only two domains may be open, and Android has not met its criteria (decision 1). Her reply did not name Web separately, so the move is still listed for her to confirm or revert ("Waiting on Lumina").
   - (agent) Everything else, drafted by the coordinator under ADR-0007 principles 4 and 6, as ADR-0010 was: the terms of Web's maintenance, Web's backlog, SPIR-V first, the graduation criteria, the budget, the stop lines, the CI needs, the RFCs to write and the readings in decision 10. Lumina can revert any of them (ADR-0017 decision 2, step 4).
+- **Judge runs** (ADR-0017 decision 2):
+  1. **Refuted, ground 3 (primary) and ground 2, no ground 1, with a security note.** Model `claude-fable-5-1`; judge prompt `onuri-lang/harness` `agents/judge/AGENT.md@1fdd88a`; on the first version at `595d938`. Verdict: `debates/stop-lines/0025/judge.md`.
+     - Ground 3: the exactness rule claimed every float operation correctly rounded, but Vulkan's `OpFDiv` is not.
+     - Ground 2: the driver-disagreement row could let a possibly wrong result pass as a pinned driver defect.
+     - The security note asks for hardening of `cg-x64`'s dynamic form.
+
+     This revision applies all six of the judge's changes: decision 5's exactness rule, `fdiv`, execution modes, `irsmith` profile, L2a bound and evidence records; decision 7's driver-disagreement, lane-progress and RFC rows; decision 4's hardening; the attribution, the ADR-0021 dependency and the design note. A re-check by a fresh judge follows.
 - **Required by:** CONSTITUTION 3.1 (a third domain opens only after an open domain meets its criteria) and 3.3 (budget, criteria and stop lines by ADR before work starts); ADR-0010 Consequences ("A third domain may open once Android or Web meets its criteria (CONSTITUTION 3.1), by a new ADR")
 - **Amends:** ADR-0010 decision 1 (Web leaves the open domains), decision 4 (Web's agents move to AI/GPU) and decision 6 (the usage row); RFC-0010 §3.1 (domain table) and §3.2 (maintenance now covers Web)
 
 ## Context
 
-**Web met its criteria.** Criteria 2a–2e of ADR-0010 are all met (`docs/status/2026-12-03.md`, README criteria table at `ad10444`). 2d is met at the IR level: the frontend's typed handles are a core item (3a), not a Web criterion (ADR-0021 Consequences). Android has not met its criteria (status page: 1b partly met, 1c in progress; #151 landed the JNI round trip under ADR-0024 since). Core and benchmark are not met.
+**Web met its criteria.** Criteria 2a–2e of ADR-0010 are all met (`docs/status/2026-12-03.md`, README criteria table at `ad10444`). 2d is met at the IR level: the frontend's typed handles are a core item (3a), not a Web criterion (ADR-0021 Consequences).
+- **This rests on an agent reading.** "2d is met at the IR level" is ADR-0021's reading, made by agents and listed for Lumina to confirm or revert (status page 2026-12-03).
+- If she reverts it, Web has not met 2d, CONSTITUTION 3.1's precondition for a third domain fails, and this ADR's decision 1 must be reopened ("Waiting on Lumina").
+
+Android has not met its criteria (status page: 1b partly met, 1c in progress; #151 landed the JNI round trip under ADR-0024 since). Core and benchmark are not met.
 
 **What exists for AI/GPU today.** All of it runs on the reference interpreter only.
 - `domains/ai-gpu/VALUES.md`: hard constraints G1–G7, L1 (tiled matrix multiply) and L2 (two-level reduction of 1,000,000 `f32`). Its "1+" rows ask for SPIR-V and/or PTX on a real GPU, with GFLOPS and bandwidth against a CUDA baseline recorded.
@@ -35,7 +47,7 @@
   - **GPU host API:** RFC-0011 §9 item 3 (`size_t`), item 13 (GPU host APIs as a later `c` binding) and item 15 (a SPIR-V/PTX row in the layout test, "added when the GPU domain opens").
 - **No backend lowers `gpu.*`.** `cg-x64` rejects it (`cg-x64/src/lower.rs`). `cg-x64` writes static ELF files with no dynamic section (`cg-x64/src/lib.rs`), so it cannot call a shared library today. `cg-a64` writes `DT_NEEDED` imports for its `.so` form.
 
-**Lumina's design note** (outside the repository, CONSTITUTION 8.3) puts AI/GPU at "SPIR-V, PTX, AMD GPU machine code" and treats the driver as an OS interface. Its core litmus for the domain is "a GPU matrix-multiply kernel".
+**Background, not evidence.** Lumina's private design note (outside the repository, CONSTITUTION 8.3) puts AI/GPU at "SPIR-V, PTX, AMD GPU machine code". It treats the driver as an OS interface, and its core litmus for the domain is "a GPU matrix-multiply kernel". The note has no `document-id@commit`, so under CONSTITUTION 5.4 it is background only: no decision below rests on it.
 
 **Machines.**
 - **The agents' machine (x86-64)** has:
@@ -117,6 +129,11 @@ To revert: a new ADR adds PTX to group 5 (its own oracle and a local NVIDIA run)
 - The host program runs on x86-64 Linux. `cg-x64` therefore gains a **dynamic executable form**: `PT_INTERP` (the system dynamic linker), `DT_NEEDED`, `.dynsym` and GOT/PLT for `#[import(c = "…")]` functions, and SysV AMD64 calls. RFC-0011 §4.5 and §4.6 already decide these forms ("SysV AMD64 on `cg-x64` if needed"; "Imports are dynamic … never linked from an archive").
 - This is AI/GPU lane work in a shared backend, under the rule for core work that touches a maintained backend (decision 10).
 - A program with no import keeps today's static form, byte for byte. A test checks this on every `cg-x64` oracle and litmus image.
+- **Hardening of the dynamic form** (required; checked by `cg-x64`'s ELF validator in tests):
+  - full RELRO: `PT_GNU_RELRO` covers the GOT, and `DF_BIND_NOW` is set (`DT_FLAGS`), so every import binds at load and the GOT is read-only afterwards;
+  - no `DT_RPATH` and no `DT_RUNPATH`, so libraries are found only on the system's search path;
+  - the only `DT_NEEDED` entry is `libvulkan.so.1`. Any other entry fails the test;
+  - no text relocations, and a non-executable stack (`PT_GNU_STACK` R+W), as for `cg-a64`'s `.so` (1d).
 
 To revert: drop the gate (lower the frontend's output before RFC-A, with traps rejected), or build the host path in another form by a new ADR.
 
@@ -126,10 +143,21 @@ AI/GPU graduates on these criteria (CONSTITUTION 3.1). Stage 2 still graduates o
 
 **Exactness rule.** It applies to every comparison below.
 - **Integers:** exact.
-- **`f32`:** bit-exact, 0 ULP, wherever the kernel fixes the order of operations. Every float operation is correctly rounded, and nothing else may change the result:
+- **`f32`:** bit-exact, 0 ULP, wherever the kernel fixes the order of operations.
+- **Which operations it covers.** The rule rests on the Vulkan specification's appendix "Vulkan Environment for SPIR-V", section "Precision and Operation of SPIR-V Instructions". That section gives these instructions as correctly rounded or exact:
+  - `OpFAdd`, `OpFSub` and `OpFMul` (IR `fadd`, `fsub`, `fmul`): correctly rounded;
+  - `OpFNegate` (IR `fneg`) and the float comparisons: exact;
+  - conversions (IR `fcvt`): correctly rounded.
+
+  Only these float instructions may appear in a kernel under group 5.
+- **Division.** `OpFDiv` is not correctly rounded there (2.5 ULP), and `OpFRem` and `OpFMod` inherit their precision from division.
+  - So under `cap(gpu)`, IR `fdiv` and any float remainder are `unsupported_spirv` until RFC-A decides (option (b)).
+  - RFC-A's preferred direction, under ADR-0007 principle 1, is option (a): emit a correctly rounded division sequence, so that division keeps the bit-exact rule.
+- **Execution modes.** Nothing else may change the result:
   - every float instruction carries the `NoContraction` decoration, so no driver fuses `a*b + c` into an FMA;
   - no fast-math mode is declared (G4);
-  - inputs are chosen so that no intermediate value is denormal, so a device that flushes denormals gives the same bits.
+  - `cg-spirv` declares the execution modes `SignedZeroInfNanPreserve 32` and `DenormPreserve 32` (`SPV_KHR_float_controls`). It does so only when the device reports `shaderSignedZeroInfNanPreserveFloat32` and `shaderDenormPreserveFloat32`. On a device without them, every kernel that uses float instructions counts as unsupported on that device: neither passing nor failing, and recorded;
+  - inputs are chosen so that no intermediate value is denormal, as a second guard.
 - **Atomic float sums:** where the device chooses the order, the bound in 5c applies.
 - A difference outside these rules is a silently wrong result: it blocks merge (ADR-0007 principle 2).
 
@@ -142,7 +170,10 @@ AI/GPU graduates on these criteria (CONSTITUTION 3.1). Stage 2 still graduates o
 - `cg-spirv` emits a SPIR-V compute module from Onuri IR, for every `handler(kernel)` function and the `cap(gpu)` functions it reaches, after `ir::prune`.
 - **Validation.** Every module emitted by any test passes `spirv-val --target-env vulkan1.2`. Required: 100%. `spirv-val` is an independent oracle (CONSTITUTION 2.5): it comes from the distribution's `spirv-tools` package and is never linked or shipped. The version is recorded with each run.
 - **Oracle corpus.** At least 100 kernel programs, covering every IR instruction that `cg-spirv` supports, give the same results on lavapipe as on the interpreter (100%). Each program writes its results to a buffer; the grids include 1×1 and multi-workgroup cases. Where they fit, the stage-1 and stage-2 oracle programs are reused (those with no heap, no recursion and no function pointers). A coverage test holds, as for the other backends (`oracle_covers_every_supported_instruction` in `cg-a64`).
-- **Differential fuzzing.** `irsmith` gains a `gpu` profile (kernels of verifier-valid IR under `cap(gpu)`). A campaign of at least 10,000 programs shows 0 mismatches on lavapipe and is recorded. A fixed-seed smoke run of 200 programs runs in the CI job (decision 8).
+- **Differential fuzzing.** `irsmith` gains a `gpu` profile: kernels of verifier-valid IR under `cap(gpu)`.
+  - The first profile uses **integer types only**, compared exactly. Floats are excluded. They are added later by an ADR, with NaN results canonicalised before comparison (`spec/ir-v0.md` §4: NaN bits are not specified) and denormal operands excluded.
+  - A campaign of at least 10,000 programs shows 0 mismatches on lavapipe and is recorded.
+  - A fixed-seed smoke run of 200 programs runs in the CI job (decision 8).
 
 **5c. Litmus on two Vulkan implementations.** Each program runs on lavapipe (CI and local) and on the GTX 1050 Ti (local; decision 8), with results equal to the interpreter's under the exactness rule.
 - **L1, tiled matrix multiply** (`f32`, 4×4 tiles in shared memory, two barriers per tile step, the VALUES L1 kernel):
@@ -159,8 +190,12 @@ AI/GPU graduates on these criteria (CONSTITUTION 3.1). Stage 2 still graduates o
   Three variants:
   - **L2a, `f32` with an atomic add at `device` scope** (the VALUES L2 kernel as written):
     - Each workgroup's tree has a fixed order, so its partial sum is exact. The order in which the device adds the P = 15,625 partials is not fixed.
-    - Bound: |got − ref| ≤ γ·Σ|pᵢ|, where γ = (P−1)·2⁻²⁴ / (1 − (P−1)·2⁻²⁴), ref is the interpreter's grid-order sum and pᵢ are the partials. This is the standard bound for recursive summation in any order.
+    - Bound: |got − ref| ≤ 2γ·Σ|pᵢ|.
+      - pᵢ are the interpreter's workgroup partials, and ref is the interpreter's grid-order sum.
+      - γ = (P−1)·2⁻²⁴ / (1 − (P−1)·2⁻²⁴).
+      - Each of the two sums, the device's in its order and ref in grid order, lies within γ·Σ|pᵢ| of the exact sum of the pᵢ (the standard bound for recursive summation in any order). The factor 2 covers both.
     - The kernel needs `shaderBufferFloat32AtomicAdd` (`VK_EXT_shader_atomic_float`). A device without it gets a structured launch error, never a host fallback (VALUES red flag), and that device's L2a is recorded as unsupported.
+    - L2a must pass on at least one of the two devices; the record names which. The exact checks of L2 are L2b and L2c; L2a checks only the bound.
   - **L2b, `u32` with an atomic add at `device` scope.** Exact. Core SPIR-V, so every device runs it.
   - **L2c, `f32` as a two-kernel pipeline.** The first kernel writes each workgroup's partial to a buffer. The second reduces the partials with the same tree, after a dependency between the two dispatches. Bit-exact, with no extension.
 
@@ -221,10 +256,10 @@ To revert: a new ADR with other numbers; the harness follows it.
 | Signal | Threshold | Action |
 |---|---|---|
 | First valid module | 15 AI/GPU work sessions without one `cg-spirv` module that passes `spirv-val` and runs on lavapipe | Stop the lane; write a new ADR |
-| Lane progress | 40 AI/GPU work sessions with no item of 5b–5e met | Stop the lane; write a new ADR |
-| RFC acceptance | RFC-A or RFC-B has a blocking finding after 3 adversarial passes | A per-case ADR under ADR-0017 decision 2 |
+| Lane progress | 40 AI/GPU work sessions with no whole lettered criterion met: all of 5b, all of 5c, all of 5d or all of 5e. A part of one does not count | Stop the lane; write a new ADR |
+| RFC acceptance | RFC-A or RFC-B has a blocking finding after 3 adversarial passes | A per-case ADR under ADR-0017 decision 2, which decides scope or the next step. It cannot accept an RFC while a blocking finding is open (CONSTITUTION 6.2) |
 | Fix attempts | The same oracle mismatch, validation error or class of review finding is unresolved after 3 fix attempts | A per-case ADR under ADR-0017 decision 2 (a fourth attempt only through it) |
-| Driver disagreement | lavapipe and the NVIDIA driver give different results for one module, the interpreter agrees with one of them, and 3 fix attempts show the module is valid and correct | Record the case; a test pins it as a known driver defect. Reporting it upstream is an external action: Lumina (ADR-0017 exceptions) |
+| Driver disagreement | lavapipe and the NVIDIA driver give different results for one module, the interpreter agrees with one of them, and 3 fix attempts show the module is valid and correct | A per-case ADR under ADR-0017 decision 2. It cites the specification text the disagreeing driver breaks and carries a minimal reproducing module. Until that ADR is accepted, the program counts as unsupported on the disagreeing device, not as passing. Any upstream report is an external action, so it is Lumina's (ADR-0017 exceptions) |
 | Kernel size | A litmus `.spv` is over 8 KiB once the program is otherwise correct | A per-case ADR (scope or budget) |
 | CI time | The job of decision 8 takes more than 15 minutes on 2 `main` runs in a row | Shrink device-only sizes in CI (the VALUES sizes stay for local runs) by a per-case ADR |
 | Usage | Weekly limit reached before half the week, 2 weeks in a row | About 10 agents: Android 4, AI/GPU 3, core 2, measurement 1 (replaces ADR-0010's row) |
@@ -244,7 +279,10 @@ To revert: a new ADR with other thresholds.
 - **Real-GPU evidence.** A criterion of 5c or 5d counts on the GTX 1050 Ti only with a local run at the commit that claims it. The run is recorded in `bench/results/<date>/gpu/` with:
   - the commit, the device name, the driver version and the Vulkan API version reported;
   - the float-controls and atomic-float feature bits;
-  - the pass lines and the figures of 5c.
+  - the exact command line and environment variables, and the raw output of the pass lines, unedited;
+  - the figures of 5c.
+
+  With these, a second agent can rerun the same commit and command and compare.
 
 **CI.** CI configuration is owned by humans (CONSTITUTION 7.4). No agent edits `.github/`. A human needs to add:
 
@@ -301,7 +339,7 @@ To revert: none needed; this lists RFCs to write. Each RFC is decided by its own
   - S1–S8 keep their veto.
 - **Stage 2's graduation is unchanged.** ADR-0010: "Stage 2 as a whole graduates when all four groups are met." Group 5 is AI/GPU's own criteria (CONSTITUTION 3.1). If stage 2 graduates first, AI/GPU stays open into the next stage with group 5. The next stage's plan, which is Lumina's to open (ADR-0017), keeps or changes it.
 - **The host path and CONSTITUTION 2.1** ("only interfaces the operating system or platform provides").
-  - The coordinator reads three things as platform interfaces: the Vulkan loader (`libvulkan.so.1`), the installed Vulkan drivers (ICDs) and the system dynamic linker. The C library is loaded into the process as their dependency; the program imports nothing from it. Lumina's design note treats the driver as an OS interface.
+  - The coordinator reads three things as platform interfaces: the Vulkan loader (`libvulkan.so.1`), the installed Vulkan drivers (ICDs) and the system dynamic linker. The C library is loaded into the process as their dependency; the program imports nothing from it. (Lumina's private design note treats the driver as an OS interface. That is background, not a source, under CONSTITUTION 5.4.)
   - lavapipe and `spirv-val` are used only to test (2.5).
   - This is a reading of the constitution, so it is Lumina's (ADR-0017 exclusions). Work on 5b and 5c proceeds; 5d counts only after she confirms.
 
@@ -333,4 +371,9 @@ Only the items ADR-0017 reserves for her. Work does not wait on them, except whe
 3. **A self-hosted GPU runner, optional.** It would run the GTX 1050 Ti run in CI. The risk is a security setting: on a public repository, a self-hosted runner can run code from pull requests on her machine unless workflows from forks are restricted. Until she decides, real-GPU runs stay local and recorded.
 4. **Spending: nothing to decide now.** No cloud GPU and no paid runner is planned. Any such spending is hers (ADR-0007 principle 5, ADR-0017).
 
-For her to confirm or revert after the fact (ADR-0017 decision 2, step 4): every decision marked (agent) above.
+5. **ADR-0021's reading of 2d** (Context). This ADR depends on it. If she reverts it, Web has not met its criteria, the CONSTITUTION 3.1 precondition fails, and decision 1 is reopened.
+
+**For her to confirm or revert after the fact** (ADR-0017 decision 2, step 4):
+- Web's move to maintenance (decision 1). It was in the recommendation she accepted, but her reply did not name it.
+- The move of Web's agent seats to AI/GPU (decision 6). It amends ADR-0010 decision 4, whose agents per lane were hers.
+- Every other decision marked (agent) above.
