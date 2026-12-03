@@ -239,7 +239,7 @@ fn align(t: &Ty) -> u32 {
         Ty::Int { bits, .. } => *bits as u32 / 8,
         Ty::Float { bits } => *bits as u32 / 8,
         Ty::Bool | Ty::Unit => 1,
-        Ty::Ptr { .. } => 4,
+        Ty::Ptr { .. } | Ty::FnPtr(_) => 4,
         Ty::Array(e, _) => align(e),
         Ty::Struct(_, fs) => fs.iter().map(align).max().unwrap_or(1),
     }
@@ -260,6 +260,7 @@ fn checked_size(t: &Ty) -> Option<u32> {
             checked_size(pointee)?;
             4
         }
+        Ty::FnPtr(_) => 4,
         Ty::Array(e, n) => checked_size(e)?.checked_mul(u32::try_from(*n).ok()?)?,
         Ty::Struct(_, fs) => {
             let mut at = 0u32;
@@ -340,7 +341,7 @@ fn size(t: &Ty) -> u32 {
         Ty::Int { bits, .. } | Ty::Float { bits } => *bits as u32 / 8,
         Ty::Bool => 1,
         Ty::Unit => 0,
-        Ty::Ptr { .. } => 4,
+        Ty::Ptr { .. } | Ty::FnPtr(_) => 4,
         Ty::Array(e, n) => size(e) * *n as u32,
         Ty::Struct(_, fs) => {
             let end = field_offsets(fs).last().map_or(0, |&o| o) + fs.last().map_or(0, size);
@@ -1983,8 +1984,8 @@ impl<'m> E<'m> {
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 return Err(fx.err("GPU instructions have no meaning on Cortex-M"));
             }
-            Op::FuncAddr(_) => {
-                return Err(fx.err("func.addr is not supported by the Thumb backend"));
+            Op::FuncAddr(_) | Op::CallIndirect(..) | Op::FnPtrNull(_) | Op::FnPtrIsNull(_) => {
+                return Err(fx.err("function pointers are not supported by the Thumb backend"));
             }
         }
         Ok(())
@@ -2665,6 +2666,18 @@ fn heap_struct(t: &Ty) -> bool {
 
 fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace>)> {
     onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
+    // RFC-0011 section 4.2: embedded is in maintenance, so this backend has no function
+    // pointers in stage 2 and rejects them, never miscompiles them.
+    if let Some((item, line, inst)) = m.fnptr_use() {
+        return Err(onuri_interp::Diag::new(
+            "unsupported_target",
+            line,
+            format!("{inst} is not supported by the Thumb backend in stage 2 (RFC-0011 4.2)"),
+        )
+        .with("target", "thumbv7m")
+        .with("inst", inst)
+        .with("fn", item));
+    }
     // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
     onuri_interp::check::threads(m, false).map_err(|e| e[0].clone())?;
     // A global `Vec` or `Map` (RFC-0012 §4.7.1) is static data, but using it needs the heap.

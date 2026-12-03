@@ -586,3 +586,36 @@ fn package_matches_the_interpreter_natively() {
     }
     std::fs::remove_file(&path).unwrap();
 }
+
+/// RFC-0011's function-pointer IR, one use each (RFC-0011 section 8, core step 7).
+const FNPTR_USES: [(&str, &str); 5] = [
+    ("func.addr", "    %p = func.addr @g\n    ret"),
+    (
+        "call_indirect",
+        "    %s = stack.alloc fnptr<() -> unit>\n    %q = load %s\n    call_indirect %q()\n    ret",
+    ),
+    (
+        "fnptr.null",
+        "    %p = fnptr.null fnptr<() -> unit>\n    ret",
+    ),
+    ("fnptr", "    %p = stack.alloc fnptr<() -> unit>\n    ret"),
+    ("fnptr", "    ret"),
+];
+
+/// RFC-0011 section 4.2: server is in maintenance, so cg-x64 rejects every function pointer
+/// form with a structured `unsupported_target` error naming it, and never miscompiles one.
+#[test]
+fn function_pointers_are_unsupported_target() {
+    for (inst, body) in FNPTR_USES {
+        let g = if body == "    ret" {
+            "fn @g(%f: fnptr<() -> unit>) -> unit {\n^entry:\n    ret\n}\n"
+        } else {
+            "fn @g() -> unit {\n^entry:\n    ret\n}\n"
+        };
+        let src = format!("onuri.ir 0\n{g}entry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n");
+        let m = onuri_interp::parse::parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let e = lower(&m).expect_err(&src);
+        assert!(e.starts_with("{\"error\": \"unsupported_target\""), "{e}");
+        assert!(e.contains(&format!("\"inst\": \"{inst}\"")), "{inst}: {e}");
+    }
+}

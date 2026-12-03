@@ -70,12 +70,33 @@
 //! naturally aligned address (a misaligned one is SIGBUS), which the IR
 //! verifier guarantees (spec/ir-v0.md, alignment of atomics).
 //!
+//! **Function pointers** (RFC-0011 section 4.2, Android step 1). `func.addr`
+//! of a function is a PC-relative `ADR` of its first instruction, and
+//! `call_indirect` loads the pointer into X16 after the arguments are in
+//! place and calls it with `BLR`: the same AAPCS64 call as `call`, so a
+//! pointer from C and a pointer to an IR function are called alike.
+//! `fnptr.null` is 0 and `fnptr.is_null` compares with 0.
+//!
+//! **Boundary checks** (RFC-0011 sections 4.1, 4.11 N2b). Foreign code may
+//! enter an export or an address-taken function (`func.addr`) with any bits
+//! in its argument registers, and a C function or a foreign pointer may
+//! return any. Narrow integers are already re-extended at every entry and
+//! after every call (above). In addition, at the entry of such a function
+//! and after each `call_indirect` and `call_extern`, a `bool` above 1 traps
+//! `boundary_bool` (`udf #9`) and a `ptr` that is 0 traps `boundary_null`
+//! (`udf #10`): IR v0 has no null `ptr` and no `bool` but 0 and 1, so a
+//! foreign value that is neither never becomes an IR value. A nullable
+//! pointer crosses as `u64` or as a `fnptr` (`fnptr.null`). Calls between
+//! IR functions are checked by the verifier instead and pay nothing.
+//!
 //! **Shared libraries.** [`lower_so`] builds an `ET_DYN` for the NDK from
 //! the same lowering: position-independent data access, externs as imports
 //! through the PLT, exports in `.dynsym`, no `_start` and no startup work.
 //! Only there, `inttoptr` and `volatile.load`/`volatile.store` reach the
 //! host's C memory by address (one access of the integer's width), and
-//! `func.addr` gives an export's address for a C callback table.
+//! `func.addr` of an export gives its address for a C callback table as a
+//! `u64` (the interim form of RFC-0014, until the frontend's function
+//! pointers replace `export_addr`).
 //!
 //! **Not supported** (rejected with an error): `volatile.*` and `inttoptr`
 //! in an executable, `gpu.*`, `handler(...)` functions, host.net and any
@@ -162,6 +183,12 @@ pub mod trap {
     pub const HEAP_OOM: u16 = 7;
     /// `heap.free` of a pointer that is not live (after its message on stderr).
     pub const BAD_FREE: u16 = 8;
+    /// A `bool` from foreign code (an entry argument, a `call_indirect` or
+    /// `call_extern` result) that is not 0 or 1 (RFC-0011 `boundary_bool`).
+    pub const BOUNDARY_BOOL: u16 = 9;
+    /// A null `ptr` from foreign code at the same places (RFC-0011
+    /// `boundary_null`).
+    pub const BOUNDARY_NULL: u16 = 10;
 }
 
 /// The kind of trap a `udf` word stands for, in the oracle's words
@@ -180,6 +207,8 @@ pub fn trap_kind(word: u32) -> Option<&'static str> {
         trap::FCVT => "fcvt",
         trap::HEAP_OOM => "heap allocation failed",
         trap::BAD_FREE => "bad heap.free",
+        trap::BOUNDARY_BOOL => "boundary_bool",
+        trap::BOUNDARY_NULL => "boundary_null",
         _ => return None,
     })
 }
@@ -274,7 +303,7 @@ fn size(t: &Ty) -> u64 {
 fn scalar(t: &Ty) -> bool {
     matches!(
         t,
-        Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Ptr { .. }
+        Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Ptr { .. } | Ty::FnPtr(_)
     )
 }
 
@@ -542,6 +571,8 @@ enum Callee {
     Label(Label),
     /// An import's PLT stub (shared library).
     Import(usize),
+    /// The function pointer in this value slot (SP offset): `call_indirect`.
+    Slot(i64),
 }
 
 impl<'m> Cg<'m> {
@@ -559,6 +590,13 @@ impl<'m> Cg<'m> {
             rt: HashMap::new(),
             pic,
             code: Vec::new(),
+            foreign: m
+                .fns
+                .iter()
+                .filter(|f| f.attrs.export.is_some())
+                .chain(m.address_taken())
+                .map(|f| f.name.clone())
+                .collect(),
         };
         for f in &m.fns {
             if f.attrs.interrupt.is_some() || f.attrs.kernel {
@@ -673,6 +711,9 @@ struct Cg<'m> {
     pic: Option<Pic>,
     /// (name, kind, start, end) of each function and runtime routine in `.text`.
     code: Vec<(String, CodeKind, u64, u64)>,
+    /// Functions foreign code may enter: exports and address-taken functions, which check
+    /// their arguments (RFC-0011 sections 4.1, 4.11).
+    foreign: std::collections::HashSet<String>,
 }
 
 /// One function being lowered: value slots (SP offsets), types, constants.
@@ -1063,7 +1104,9 @@ impl<'m> Cg<'m> {
     /// `rt = [base]` for a scalar of type `t`, into canonical form.
     fn load_mem(&mut self, rt: Reg, base: Reg, t: &Ty) -> R<()> {
         let op = match t {
-            Ty::Int { bits: 64, .. } | Ty::Ptr { .. } | Ty::Float { bits: 64 } => MemOp::Ldr64,
+            Ty::Int { bits: 64, .. } | Ty::Ptr { .. } | Ty::FnPtr(_) | Ty::Float { bits: 64 } => {
+                MemOp::Ldr64
+            }
             Ty::Int {
                 signed: false,
                 bits: 32,
@@ -1640,9 +1683,23 @@ impl<'m> Cg<'m> {
                 if !self.fns.contains_key(f.as_str()) {
                     return Err(format!("func.addr of unknown function {f}"));
                 }
-                Ty::Int {
-                    signed: false,
-                    bits: 64,
+                self.m
+                    .func_addr_ty(f)
+                    .ok_or_else(|| format!("func.addr of unknown function {f}"))?
+            }
+            Op::FnPtrNull(t @ Ty::FnPtr(_)) => t.clone(),
+            Op::FnPtrNull(t) => return Err(format!("fnptr.null of {t:?}")),
+            Op::FnPtrIsNull(p) => match get(p)? {
+                Ty::FnPtr(_) => Ty::Bool,
+                t => return Err(format!("fnptr.is_null of {t:?}")),
+            },
+            Op::CallIndirect(p, args) => {
+                for a in args {
+                    get(a)?;
+                }
+                match get(p)? {
+                    Ty::FnPtr(s) if s.params.len() == args.len() => s.ret.clone(),
+                    t => return Err(format!("call_indirect through {t:?}")),
                 }
             }
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
@@ -1670,6 +1727,13 @@ impl<'m> Cg<'m> {
                 if let Op::Call(g, _) | Op::CallExtern(g, _) = &i.op {
                     let ps = self.sig(g).ok_or_else(|| format!("unknown function {g}"))?;
                     out_slots = out_slots.max(arg_locs(ps.iter()).1);
+                }
+                if let Op::CallIndirect(_, args) = &i.op {
+                    let ps = args
+                        .iter()
+                        .map(|a| ty.get(a).ok_or_else(|| format!("undefined value `{a}`")))
+                        .collect::<R<Vec<_>>>()?;
+                    out_slots = out_slots.max(arg_locs(ps.into_iter()).1);
                 }
             }
             let targets: Vec<&Vec<String>> = match &b.term {
@@ -1753,7 +1817,9 @@ impl<'m> Cg<'m> {
         })?;
         self.mov(FP, SP)?;
         self.sub_sp(frame)?;
-        // Parameters into their slots, canonical by type.
+        // Parameters into their slots, canonical by type; checked when foreign code may
+        // call this function.
+        let foreign = self.foreign.contains(&f.name);
         let (locs, _) = arg_locs(f.params.iter().map(|(_, t)| t));
         for ((p, t), loc) in f.params.iter().zip(locs) {
             match loc {
@@ -1766,6 +1832,9 @@ impl<'m> Cg<'m> {
                     self.ld(T0, FP, 16 + 8 * k as i64)?;
                     self.canon(T0, T0, t)?;
                 }
+            }
+            if foreign {
+                self.boundary(t)?;
             }
             self.put(&fr, T0, p)?;
         }
@@ -2030,6 +2099,23 @@ impl<'m> Cg<'m> {
                 }
                 let ret = e.ret.clone();
                 self.call_with(fr, args, l, &ret)?;
+                self.boundary(&ret)?;
+            }
+            Op::CallIndirect(p, args) => {
+                let Ty::FnPtr(s) = fr.ty(p)? else {
+                    return Err(format!("call_indirect through {p}, not a function pointer"));
+                };
+                let ret = s.ret.clone();
+                self.call_with(fr, args, Callee::Slot(fr.at(p)?), &ret)?;
+                // The pointer may come from foreign data: its result is checked like a C
+                // function's (RFC-0011 N2b).
+                self.boundary(&ret)?;
+            }
+            Op::FnPtrNull(_) => self.imm(T0, 0)?,
+            Op::FnPtrIsNull(p) => {
+                self.get(fr, T0, p)?;
+                self.cmp_imm(T0, 0)?;
+                self.e(alias::cset(X, T0, Cond::Eq).map_err(|e| e.to_string())?)?;
             }
             Op::CriticalEnter | Op::CriticalExit => {}
             Op::FBin(o, a, b) => {
@@ -2201,11 +2287,31 @@ impl<'m> Cg<'m> {
                 PicTarget::Import(k),
                 Inst::Bl { offset: 0 },
             )?,
+            Callee::Slot(at) => {
+                // After the arguments, so no argument register is overwritten; `ld` may use
+                // IP1 for a far slot, never IP0.
+                self.ld(IP0, SP, at)?;
+                self.e(Inst::Blr { rn: IP0 })?;
+            }
         }
         if is_float(ret) {
             self.fmov_from(fp_size(ret)?, T0, V0)
         } else {
             self.canon(T0, X0, ret)
+        }
+    }
+
+    /// The boundary check of a value of type `t` in T0 (canonical) that came from foreign
+    /// code: a `bool` above 1 traps `boundary_bool`, a null `ptr` traps `boundary_null`
+    /// (RFC-0011 sections 4.1, 4.11 N2b). Other types need nothing beyond `canon`.
+    fn boundary(&mut self, t: &Ty) -> R<()> {
+        match t {
+            Ty::Bool => {
+                self.cmp_imm(T0, 1)?;
+                self.trap_bc(Cond::Hi, trap::BOUNDARY_BOOL)
+            }
+            Ty::Ptr { .. } => self.trap_cbz(false, T0, trap::BOUNDARY_NULL),
+            _ => Ok(()),
         }
     }
 
