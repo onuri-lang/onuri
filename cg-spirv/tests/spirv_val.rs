@@ -19,7 +19,7 @@ fn every_corpus_module_passes_spirv_val() {
     for (name, words) in &mods {
         match spirv_val(name, words) {
             None => {
-                println!("cg-spirv spirv-val: skipped (ONURI_SPIRV_VAL not set)");
+                println!("\ncg-spirv spirv-val: skipped (ONURI_SPIRV_VAL not set)");
                 return;
             }
             Some(Ok(())) => valid += 1,
@@ -27,5 +27,8 @@ fn every_corpus_module_passes_spirv_val() {
         }
     }
     assert!(errs.is_empty(), "{}", errs.join("\n"));
-    println!("cg-spirv spirv-val: {} modules, {valid} valid", mods.len());
+    println!(
+        "\ncg-spirv spirv-val: {} modules, {valid} valid",
+        mods.len()
+    );
 }

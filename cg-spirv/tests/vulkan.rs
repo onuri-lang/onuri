@@ -19,7 +19,7 @@ fn vulkan_oracle() {
     let icd = std::env::var("ONURI_VK_ICD").ok().filter(|s| !s.is_empty());
     let on = std::env::var("ONURI_VULKAN").is_ok_and(|v| v == "1");
     if icd.is_none() && !on {
-        println!("cg-spirv vulkan oracle: skipped (ONURI_VULKAN and ONURI_VK_ICD not set)");
+        println!("\ncg-spirv vulkan oracle: skipped (ONURI_VULKAN and ONURI_VK_ICD not set)");
         return;
     }
     if let Some(icd) = &icd {
@@ -29,7 +29,7 @@ fn vulkan_oracle() {
     let dev = vk::Vk::new().unwrap_or_else(|e| panic!("Vulkan: {e}"));
     let i = &dev.info;
     println!(
-        "cg-spirv device: {} | driver {} ({}) raw {:#x} | Vulkan {}",
+        "\ncg-spirv device: {} | driver {} ({}) raw {:#x} | Vulkan {}",
         i.name, i.driver_name, i.driver_info, i.driver_version_raw, i.api_version
     );
     println!(
