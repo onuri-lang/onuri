@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p6/progs/o2.onu
+resource struct H { a: Option<&mut Vec<u32>>, b: &[u32] }
+#[entry]
+fn main() -> u32 { var v: Vec<u32> = Vec::new(); return 0; }

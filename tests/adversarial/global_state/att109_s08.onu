@@ -1,0 +1,6 @@
+// Adversarial corpus (#109): reviewers' scratch att109/s08.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[export("f")] pub fn f(x: u32) -> u32 { var v: Vec<u32> = Vec::new(); v.push(x); return v.len(); }
+#[export("g")] pub fn g(x: u32) -> u32 { var m: Map<u32, u32> = Map::new(); let _ = m.insert(x, x); return m.len(); }
+#[entry] fn main() { output(f(1)); output(g(1)); }

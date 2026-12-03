@@ -1,0 +1,6 @@
+// Adversarial corpus (#109): reviewers' scratch att109/b10.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var M: Map<u32, Vec<u32>> = Map::new();
+fn grow() { var i = 0u32; while i < 100 { let _ = M.insert(i, Vec::new()); i += 1; } }
+#[entry] fn main() { var v: Vec<u32> = Vec::new(); v.push(4); let _ = M.insert(1, v); match M.get(&1) { Some(x) => { output(x.len()); } None => {} } }

@@ -1,0 +1,8 @@
+// Adversarial corpus (#109): reviewers' scratch att109b/h02.onu
+// export: fill
+// reenter: @main 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[cap(ui_thread)] #[export("fill")] pub fn fill() { let _ = G.push(9); let s = G.as_mut_slice(); s[0] = 1; ext_call(); s[0] = 2; output(G[0]); }
+#[entry] fn main() { output(G[0] + 100); }

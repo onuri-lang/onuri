@@ -1,0 +1,7 @@
+// Adversarial corpus (#100): reviewers' scratch adv100/g02.onu
+extern fn output(v: u32);
+global var R: Ring<u32, 4> = Ring::new();
+fn rclr() -> u32 { critical { while R.len() > 0 { let _ = R.pop(); } let _ = R.push(9); } return 3; }
+fn fill() { critical { let _ = R.push(1); let _ = R.push(2); let _ = R.push(3); let _ = R.push(4); } }
+
+#[entry] fn main() { fill(); critical { output(R[3] + rclr()); } }

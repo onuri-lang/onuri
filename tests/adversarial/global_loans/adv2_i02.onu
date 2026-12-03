@@ -1,0 +1,10 @@
+// Adversarial corpus (#100): reviewers' scratch adv2/i02.onu
+#[cap(no_heap)] extern fn wfi();
+#[cap(no_heap)] extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[cap(no_heap)] #[handler(interrupt(2))]
+fn on_rx() { critical { G.clear(); } }
+#[cap(no_heap)] fn rd(s: &[u32]) -> u32 { return s[0]; }
+#[cap(no_heap)] fn spin() -> u32 { var i = 0u32; while i < 100 { i = i + 1; } return i; }
+#[cap(no_heap)] #[entry]
+fn main() { critical { let _ = G.push(1); output(rd(G.as_slice())); } }

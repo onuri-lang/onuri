@@ -1,0 +1,8 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p6/q/F2.onu
+resource struct H { a: &mut [u32], b: &[u32] }
+resource struct H1 { a: &mut [u32] }
+fn f(h: &mut H) -> u32 { h.a[0] = 5; return h.b[0]; }
+fn w(x: &mut [u32]) -> u32 { x[0] = 9; return 0; }
+fn id(x: &[u32]) -> &[u32] { return x; }
+
+#[entry] fn main() -> u32 { var arr: [u32; 4] = [1, 2, 3, 4]; var z: [u32; 2] = [0, 0]; let a = &mut arr[0..4]; let q = a; q[0] = 7; return arr[0]; }

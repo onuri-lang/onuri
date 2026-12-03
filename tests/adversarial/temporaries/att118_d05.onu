@@ -1,0 +1,6 @@
+// Adversarial corpus (#118): reviewers' scratch att118/d05.onu
+extern fn output(v: u32);
+const T: [u32; 3] = [1, 2, 3];
+fn bump(a: &mut [u32]) -> u32 { a[0] = 9; return a[0]; }
+fn rd(a: &[u32]) -> u32 { return a[0]; }
+#[entry] fn main() { output(bump(&mut T)); output(rd(&T)); output(T[0]); }

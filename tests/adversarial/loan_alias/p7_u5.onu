@@ -1,0 +1,13 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p7/u5.onu. Accepted: `let q = r` of a
+// `&mut` view is an implicit reborrow (like Rust's `&mut *r`), not a move, and `q` is dead before
+// `r` is used again (RFC-0013 M7-1). Control: reborrow_used_after_parent.onu.
+extern fn output(v: u32);
+#[entry]
+fn main() {
+    var x = [1u32, 2, 3];
+    let r = &mut x;
+    let q = r;
+    q[0] = 4;
+    r[0] = 5;
+    output(r[0]);
+}

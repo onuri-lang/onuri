@@ -1,0 +1,11 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/prec_liveness.onu
+// Safe: `s` is dead before the push (per-instruction liveness, RFC-0013 5.3; Rust NLL accepts).
+#[entry]
+fn main() -> u32 {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1);
+    let s = v.as_slice();
+    let x = s[0];
+    let _ = v.push(x);
+    return x + v.len();
+}

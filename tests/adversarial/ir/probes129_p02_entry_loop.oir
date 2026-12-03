@@ -1,0 +1,32 @@
+onuri.ir 0
+; Adversarial corpus (#129 Wasm subset probes): reviewers' scratch keep129/probes129/p02_entry_loop.oir
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @f(%p: ptr<u32, private>, %n: u32) -> u32 {
+^entry(%p: ptr<u32, private>, %n: u32):
+    %a = stack.alloc u32
+    store %a, %n
+    %z = const u32 0
+    %done = eq %n, %z
+    cond_br %done, ^out, ^again
+^again:
+    %one = const u32 1
+    %m = sub.wrap %n, %one
+    br ^entry(%a, %m)
+^out:
+    %v = load %p
+    ret %v
+}
+entry
+fn @main() -> unit {
+^entry:
+    %g = stack.alloc u32
+    %k = const u32 99
+    store %g, %k
+    %three = const u32 3
+    %r = call @f(%g, %three)
+    call_extern @output(%r)
+    ret
+}

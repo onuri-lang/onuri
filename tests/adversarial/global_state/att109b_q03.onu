@@ -1,0 +1,4 @@
+// Adversarial corpus (#109): reviewers' scratch att109b/q03.onu
+extern fn output(v: u32);
+global var D: Map<u32, Map<u32, u32>> = Map::new();
+#[entry] fn main() { output(D.len()); }

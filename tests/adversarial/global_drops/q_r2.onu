@@ -1,0 +1,15 @@
+// Adversarial corpus (#121): reviewers' scratch q/r2.onu
+global var CNT: u32 = 0;
+global var CALLS: u32 = 0;
+global var G: FixedVec<FixedVec<Conn, 2>, 2> = FixedVec::new();
+fn tick(id: u32) { critical { CNT = CNT + id; CALLS = CALLS + 1; } }
+fn res() -> u32 { var n = 0u32; critical { n = CALLS * 100 + CNT; } return n; }
+fn fillg() { critical { var a: FixedVec<Conn, 2> = FixedVec::new(); let _ = a.push(Conn { id: 1 }); let _ = a.push(Conn { id: 10 }); let _ = G.push(a); } }
+fn popg() { critical { let _ = G.pop(); } }
+
+#[drop(cs)] resource struct Sub { k: u32 }
+fn cs(s: Sub) { popg(); }
+fn mk() -> Sub { return Sub { k: 1 }; }
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { tick(c.id); let _ = mk(); }
+#[entry] fn main() -> u32 { fillg(); critical { G[0].clear(); } return res(); }

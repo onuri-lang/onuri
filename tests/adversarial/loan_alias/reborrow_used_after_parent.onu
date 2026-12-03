@@ -1,0 +1,12 @@
+// Adversarial corpus: must-reject control for p7_u5 and p8b_t7. `let q = r` reborrows the `&mut`
+// view `r`; here `q` is used again after `r` was used, so two unique loans of `x` overlap.
+extern fn output(v: u32);
+#[entry]
+fn main() {
+    var x = [1u32, 2, 3];
+    let r = &mut x;
+    let q = r;
+    r[0] = 5;
+    q[0] = 4;
+    output(x[0]);
+}

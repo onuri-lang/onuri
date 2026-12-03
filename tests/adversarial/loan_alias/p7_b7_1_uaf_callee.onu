@@ -1,0 +1,14 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p7/b7_1_uaf_callee.onu (same program: judge0018/run/b7_1_uaf_callee.onu)
+// Pass 7, B7-1 variant: the stale model defeats the argument-overlap test (5.5).
+extern fn output(v: u32);
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+fn g(w: &mut Vec<u32>, s: &[u32]) -> u32 { for i in 0u32..64 { w.push(i); } return s[0]; }
+#[entry]
+fn main() {
+    var x: Vec<u32> = Vec::new(); x.push(1);
+    var y: Vec<u32> = Vec::new(); y.push(5);
+    var p = Pair { a: x.as_slice(), b: y.as_slice() };
+    sw(&mut p);
+    output(g(&mut y, p.a));    // caller thinks p.a views x: args disjoint; in g, s views w's old buffer
+}

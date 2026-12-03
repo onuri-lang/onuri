@@ -1,0 +1,19 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier): reviewers' scratch adv/switchcasearg_bad.oir
+extern fn @output(u32) -> unit
+fn @f(%p: u32) -> u32 {
+^entry:
+    switch %p, ^d, 1: ^j(%k)
+^d:
+    %k = const u32 5
+    br ^j(%k)
+^j(%v: u32):
+    ret %v
+}
+entry
+fn @main() -> unit {
+^entry:
+    %x = const u32 1
+    %r = call @f(%x)
+    ret
+}

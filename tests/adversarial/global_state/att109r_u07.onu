@@ -1,0 +1,9 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/u07.onu
+extern fn output(v: u32);
+global var GM: FixedMap<u32, u32, 4> = FixedMap::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { GM.clear(); }
+#[entry] fn main() {
+    let _ = GM.insert(1, 10); let _ = GM.insert(2, 20);
+    for e in &GM { output(e.key); output(e.value); output(GM.len()); let t = Tok { id: 1 }; }
+}

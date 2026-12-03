@@ -1,0 +1,11 @@
+// Adversarial corpus (#129 Wasm subset probes): reviewers' scratch keep129/probes129b/q01_empty_struct.onu
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+struct E { }
+fn take(e: &E) -> u32 { return 5; }
+#[entry]
+fn main() {
+    let e = E { };
+    output(take(&e));
+}

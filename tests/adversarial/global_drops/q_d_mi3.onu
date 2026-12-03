@@ -1,0 +1,19 @@
+// Adversarial corpus (#121): reviewers' scratch q/d/mi3.onu
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var NEXT: u32 = 1;
+global var MADE: u32 = 0;
+global var MX: u32 = 0;
+global var GONE: u32 = 0;
+global var GX: u32 = 0;
+global var BUDGET: u32 = 5;
+global var M: FixedMap<u32, Conn, 4> = FixedMap::new();
+global var G: FixedVec<Conn, 4> = FixedVec::new();
+fn act(id: u32) { if spend() { ins(id % 5); ins(7); } }
+fn mk() -> Conn { var i = 0u32; critical { i = NEXT; NEXT = NEXT * 2; MADE = MADE + 1; MX = MX ^ i; } return Conn { id: i }; }
+fn spend() -> bool { var ok = false; critical { if BUDGET > 0 { BUDGET = BUDGET - 1; ok = true; } } return ok; }
+fn close(c: Conn) { critical { GONE = GONE + 1; GX = GX ^ c.id; } act(c.id); }
+fn ins(k: u32) { let c = mk(); critical { match M.insert(k, c) { Ok(o) => { let _ = o; } Err(e) => { let _ = e; } } } }
+fn drain() { var k = 0u32; while k < 8 { critical { let _ = M.remove(&k); } k = k + 1; } critical { G.clear(); } }
+fn report() -> u32 { var r = 0u32; critical { var e = 0u32; if MX == GX { e = 1; } r = e * 10000 + MADE * 100 + GONE; } return r; }
+#[entry] fn main() -> u32 { ins(1); ins(2); ins(3); ins(2); critical { let _ = M.remove(&3); } drain(); drain(); let r = report();  return r; }

@@ -1,0 +1,42 @@
+onuri.ir 0
+; Adversarial corpus (#129 Wasm subset probes): reviewers' scratch keep129/probes129/p07_misc.oir
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc u8
+    %v = const u8 250
+    store %a, %v
+    %d = const u8 10
+    %old = atomic.rmw add %a, %d, seq_cst, system
+    %new = load %a
+    %o1 = zext.u32 %old
+    %o2 = zext.u32 %new
+    call_extern @output(%o1)
+    call_extern @output(%o2)
+    %m = const i32 -2147483648
+    %n1 = const i32 -1
+    %r = rem.trap %m, %n1
+    %ru = zext.u32 %r
+    call_extern @output(%ru)
+    %t = const bool true
+    %s = sext.i32 %t
+    %su = zext.u32 %s
+    call_extern @output(%su)
+    %m16 = const i16 -32768
+    %n16 = const i16 -1
+    %q16 = div.wrap %m16, %n16
+    %q16u = sext.u32 %q16
+    call_extern @output(%q16u)
+    %sh = const i16 15
+    %x16 = shl %n16, %sh
+    %x16u = sext.u32 %x16
+    call_extern @output(%x16u)
+    %u8a = const u8 200
+    %u8b = const u8 100
+    %u8c = add.trap %u8a, %u8b
+    ret
+}

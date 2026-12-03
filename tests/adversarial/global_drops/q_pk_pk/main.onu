@@ -1,0 +1,3 @@
+// Adversarial corpus (#121): reviewers' scratch q/pk
+use pkg::store::run;
+#[entry] fn main() -> u32 { return run(); }

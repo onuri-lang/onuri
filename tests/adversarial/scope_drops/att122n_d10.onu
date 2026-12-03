@@ -1,0 +1,11 @@
+// Adversarial corpus (#122): reviewers' scratch att122n/d10.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+fn fill() {  let _ = G.push(5); let _ = G.push(6); let _ = G.push(7);  }
+#[drop(close)] resource struct Tok { id: u32 }
+fn tick(w: Waker) -> Option<u32> { return None; }
+#[drop(close3)] resource struct T3 { id: u32 }
+fn close3(t: T3) {  G.clear();  }
+#[tasks(1)] async fn tk(k: u32) { let u = T3 { id: 1 }; let x = await tick(); }
+fn close(t: Tok) { tk::cancel(0); }
+#[entry] fn main() { fill();  for x in G.as_slice() { let t = Tok { id: x }; output(x); output(G.len()); }  }

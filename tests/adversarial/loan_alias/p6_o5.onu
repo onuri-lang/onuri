@@ -1,0 +1,5 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p6/progs/o5.onu
+resource struct H { a: &mut [u32], b: &[u32] }
+fn f(o: Option<H>) -> u32 { return 0; }
+#[entry]
+fn main() -> u32 { return 0; }

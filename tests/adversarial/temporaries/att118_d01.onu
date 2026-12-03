@@ -1,0 +1,27 @@
+// Adversarial corpus (#118): reviewers' scratch att118/d01.onu
+// cases: 0 | 1 | 2
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var tk: u32 = 0;
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(1000 + t.id); }
+fn mk(k: u32) -> Tok { output(500 + k); return Tok { id: k }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn tick(w: Waker) -> Option<u32> { tk = tk + 1; if tk % 2 == 1 { return None; } return Some(tk); }
+#[tasks(1)] async fn t(k: u32) {
+    let x = peek(&mk(k)) + await tick();
+    output(x);
+    let r = &mk(k + 20);
+    let y = await tick();
+    output(peek(r) + y);
+    match &mk(k + 40) { q => { let z = await tick(); output(peek(q) + z); } }
+}
+#[entry] fn main() {
+    let n = input(0);
+    t::start(0, 1);
+    var i = 0u32;
+    var d = false;
+    while i < n * 2 + 1 && !d { d = t::poll(0, Waker { slot: 0, gen: 1 }); i += 1; }
+    t::cancel(0);
+    output(99);
+}

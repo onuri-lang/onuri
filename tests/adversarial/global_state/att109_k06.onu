@@ -1,0 +1,4 @@
+// Adversarial corpus (#109): reviewers' scratch att109/k06.onu
+global var V: Vec<u32> = Vec::new();
+#[handler(interrupt(1))] fn irq() { var l: Vec<u32> = Vec::new(); l.push(1); }
+#[entry] fn main() { }

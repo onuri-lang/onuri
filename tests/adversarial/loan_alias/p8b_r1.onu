@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/r1.onu
+resource struct Scan { data: &[u32], at: u32 }
+fn next(s: &mut Scan) -> u32 { if s.at >= s.data.len() { return 0; } let x = s.data[s.at]; s.at = s.at + 1; return x; }
+#[entry] fn main() -> u32 { var v: FixedVec<u32, 8> = FixedVec::new(); let _ = v.push(4); let _ = v.push(5); var s = Scan { data: v.as_slice(), at: 0 }; let a = next(&mut s); let b = next(&mut s); return a * 10 + b + s.at; }

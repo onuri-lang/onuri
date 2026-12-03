@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/g3.onu
+global var NAMES: Vec<Vec<u8>> = Vec::new();
+fn g() -> u8 { for i in 0u32..64 { NAMES.push(Vec::new()); } return 1u8; }
+#[entry] fn main() -> u32 { NAMES.push(Vec::new()); NAMES[0].push(g()); return NAMES[0].len(); }

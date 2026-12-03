@@ -1,0 +1,16 @@
+// Adversarial corpus (#109): reviewers' scratch att109/r01e.onu
+// reenter: @grow
+extern fn ext_call();
+extern fn output(v: u32);
+global var S: FixedString<8> = FixedString::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { ext_call(); }
+#[cap(ui_thread)] #[export("grow")] pub fn grow() { S.clear(); let _ = S.push_str("é"); }
+#[entry] fn main() {
+    let _ = S.push_str("a");
+    let v = S.as_str();
+    var i = 0u32;
+    while i < 1 { let t = Tok { id: i }; i += 1; }
+    output(v.byte_len());
+    for c in v.chars() { output(c as u32); }
+}

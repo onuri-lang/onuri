@@ -1,0 +1,6 @@
+// Adversarial corpus (#100): reviewers' scratch adv2/y03.onu
+extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+#[tasks(2)]
+async fn t(o: Scan) { output(o.data[0]); }
+#[entry] fn main() { }

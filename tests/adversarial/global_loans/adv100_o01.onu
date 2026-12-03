@@ -1,0 +1,6 @@
+// Adversarial corpus (#100): reviewers' scratch adv100/o01.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn fill() { critical { let _ = G.push(1); let _ = G.push(2); let _ = G.push(3); let _ = G.push(4); } }
+fn cnt() -> u32 { var n = 0u32; critical { n = G.len(); } return n; }
+#[entry] fn main() { fill(); critical { let s = G.as_slice(); let n = cnt(); output(s[0] + n); } }

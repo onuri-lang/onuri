@@ -1,0 +1,7 @@
+// Adversarial corpus (#109): reviewers' scratch att109/s03b.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) { let x = await tick(); }
+#[export("go")] pub fn go(k: u32) -> u32 { t::cancel(0); return 0; }
+#[entry] fn main() { t::start(0, 1); let _ = go(3); }

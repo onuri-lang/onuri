@@ -1,0 +1,4 @@
+// Adversarial corpus (#100): reviewers' scratch adv100/pk1
+use pkg::store::{G, bump, fill, f};
+extern fn output(v: u32);
+#[entry] fn main() { fill(); critical { let s = G.as_slice(); bump(); output(s[3]); } }

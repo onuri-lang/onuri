@@ -1,0 +1,14 @@
+// Adversarial corpus (ADR-0018 judge run 2): reviewers' scratch judge0018b/run/same_fixedvec_sw_only.onu
+extern fn output(v: u32);
+resource struct H { a: &mut [u32], b: &[u32] }
+fn sw(o: &mut H) { o.b = o.a; }
+#[entry]
+fn main() {
+    var y: FixedVec<u32, 8> = FixedVec::new();
+    var z: FixedVec<u32, 8> = FixedVec::new();
+    let _ = y.push(1); let _ = y.push(2); let _ = y.push(3);
+    let _ = z.push(10); let _ = z.push(20); let _ = z.push(30);
+    var h = H { a: z.as_mut_slice(), b: y.as_slice() };
+    sw(&mut h);
+    output(h.b[2]);
+}

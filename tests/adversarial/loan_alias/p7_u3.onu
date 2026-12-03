@@ -1,0 +1,12 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p7/u3.onu (same program: judge0018/run/u3.onu)
+extern fn output(v: u32);
+resource struct H { a: &mut [u32], s: &[u32] }
+fn f(p: &mut H) -> u32 { p.a[0] = 5; return p.s[0]; }
+#[entry]
+fn main() {
+    var x = [1u32, 2, 3];
+    let r = &mut x;
+    let s = &r[0..1];
+    var h = H { a: r, s: s };
+    output(f(&mut h));
+}

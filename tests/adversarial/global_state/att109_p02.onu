@@ -1,0 +1,16 @@
+// Adversarial corpus (#109): reviewers' scratch att109/p02.onu
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// cases: 0 | 1
+#[entry] fn main() {
+    var u: Map<u32, u32> = Map::new_unseeded();
+    let _ = u.insert(1, 2);
+    let t = mem::take(&mut u);
+    let _ = u.insert(3, 4);
+    output(u.len()); output(t.len());
+    var s: Map<u32, u32> = Map::new();
+    let t2 = mem::take(&mut s);
+    let _ = s.insert(1, 1);
+    output(s.len());
+}

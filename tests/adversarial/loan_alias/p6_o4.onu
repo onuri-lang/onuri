@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 / #125): reviewers' scratch p6/progs/o4.onu
+fn f(o: Result<&mut [u32], &[u32]>) -> u32 { return 0; }
+#[entry]
+fn main() -> u32 { return 0; }

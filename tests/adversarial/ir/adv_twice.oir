@@ -1,0 +1,15 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier): reviewers' scratch adv/twice.oir
+extern fn @output(u32) -> unit
+fn @f(%p: u32) -> u32 {
+^entry(%p: u32, %p: u32):
+    ret %p
+}
+entry
+fn @main() -> unit {
+^entry:
+    %x = const u32 1
+    %r = call @f(%x)
+    call_extern @output(%r)
+    ret
+}

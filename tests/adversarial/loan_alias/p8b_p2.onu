@@ -1,0 +1,5 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/p2.onu
+resource struct M { a: &mut [u32] }
+fn g(a: &mut [u32]) -> u32 { a[0] = 9; return 0; }
+fn f(p: &M) -> u32 { return g(p.a); }
+#[entry] fn main() -> u32 { var v = [1u32; 4]; var h = M { a: &mut v[0..4] }; let k = f(&h); return k + v[0]; }
