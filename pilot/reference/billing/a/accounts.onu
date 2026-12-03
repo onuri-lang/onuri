@@ -4,7 +4,7 @@ use pkg::errors;
 use pkg::usage;
 use pkg::usage::Usage;
 
-pub global ACCOUNT_COUNT: u32 = 8;
+pub const ACCOUNT_COUNT: u32 = 8;
 
 // Account a (1-8) lives in slot a.
 pub struct Accounts {

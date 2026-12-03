@@ -2,7 +2,7 @@
 // number (it cannot be opened again) and its invoices.
 use pkg::errors;
 
-pub global ACCOUNT_COUNT: u32 = 8;
+pub const ACCOUNT_COUNT: u32 = 8;
 
 // Account a (1-8) lives in slot a.
 pub struct Accounts {

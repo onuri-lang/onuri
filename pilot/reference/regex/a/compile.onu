@@ -11,19 +11,19 @@
 use pkg::tree;
 use pkg::tree::Tree;
 
-pub global OP_BYTES: u32 = 1;
-pub global OP_ASSERT: u32 = 2;
-pub global OP_BACKREF: u32 = 3;
-pub global OP_OPEN: u32 = 4;
-pub global OP_CLOSE: u32 = 5;
+pub const OP_BYTES: u32 = 1;
+pub const OP_ASSERT: u32 = 2;
+pub const OP_BACKREF: u32 = 3;
+pub const OP_OPEN: u32 = 4;
+pub const OP_CLOSE: u32 = 5;
 // Go to `a`; on failure come back and go to `b`.
-pub global OP_SPLIT: u32 = 6;
-pub global OP_JUMP: u32 = 7;
-pub global OP_REPINIT: u32 = 8;
-pub global OP_REPTEST: u32 = 9;
-pub global OP_REPBEGIN: u32 = 10;
-pub global OP_REPEND: u32 = 11;
-pub global OP_MATCH: u32 = 12;
+pub const OP_SPLIT: u32 = 6;
+pub const OP_JUMP: u32 = 7;
+pub const OP_REPINIT: u32 = 8;
+pub const OP_REPTEST: u32 = 9;
+pub const OP_REPBEGIN: u32 = 10;
+pub const OP_REPEND: u32 = 11;
+pub const OP_MATCH: u32 = 12;
 
 // Instruction `pc` is op[pc] with operands a[pc], b[pc], c[pc]. Loop `r` has min, max
 // (tree::NO_MAX: none), greedy (1 or 0) and the groups first .. end inside its body.

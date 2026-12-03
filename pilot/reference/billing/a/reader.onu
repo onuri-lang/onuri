@@ -5,19 +5,19 @@ extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 
 // Opcodes.
-pub global PLAN: u32 = 1;
-pub global OPEN: u32 = 2;
-pub global CLOSE: u32 = 3;
-pub global USE: u32 = 4;
-pub global QUOTE: u32 = 5;
-pub global BILL: u32 = 6;
-pub global REFUND: u32 = 7;
-pub global INVOICE: u32 = 8;
-pub global ACCOUNT: u32 = 9;
-pub global PRICE: u32 = 10;
-pub global STATEMENT: u32 = 11;
-pub global CHANGE: u32 = 12;
-pub global CREDIT: u32 = 13;
+pub const PLAN: u32 = 1;
+pub const OPEN: u32 = 2;
+pub const CLOSE: u32 = 3;
+pub const USE: u32 = 4;
+pub const QUOTE: u32 = 5;
+pub const BILL: u32 = 6;
+pub const REFUND: u32 = 7;
+pub const INVOICE: u32 = 8;
+pub const ACCOUNT: u32 = 9;
+pub const PRICE: u32 = 10;
+pub const STATEMENT: u32 = 11;
+pub const CHANGE: u32 = 12;
+pub const CREDIT: u32 = 13;
 
 // One command: its opcode and its operands (PLAN has the most, 7).
 pub struct Cmd {

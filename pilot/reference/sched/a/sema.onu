@@ -4,11 +4,11 @@ use pkg::state;
 use pkg::state::Sched;
 use pkg::mutex;
 
-global MAX_COUNT: u32 = 15;
+const MAX_COUNT: u32 = 15;
 
 // What DOWN does to the running task.
-pub global TOOK: u32 = 0;
-pub global WAITS: u32 = 1;
+pub const TOOK: u32 = 0;
+pub const WAITS: u32 = 1;
 
 // SEM: creates semaphore `x` with count `n` (both checked for range already).
 pub fn create(s: &mut Sched, x: u32, n: u32) -> Result<u32, u32> {

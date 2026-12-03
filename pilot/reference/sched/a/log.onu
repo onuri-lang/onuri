@@ -1,11 +1,11 @@
 // pkg::log: the log words of the task text, written into the current command's log.
 use pkg::state::Sched;
 
-global RUN: u32 = 100;
-global WAKE: u32 = 200;
-global WAIT: u32 = 300;
-global PRIORITY: u32 = 400;
-global IDLE: u32 = 500;
+const RUN: u32 = 100;
+const WAKE: u32 = 200;
+const WAIT: u32 = 300;
+const PRIORITY: u32 = 400;
+const IDLE: u32 = 500;
 
 // Task `t` starts running.
 pub fn started(s: &mut Sched, t: u32) {

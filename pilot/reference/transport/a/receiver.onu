@@ -9,7 +9,7 @@ use pkg::stats;
 extern fn conn_send(h: i32, v: u32);
 
 // Sequence numbers `rcv` to `rcv + 7` may be held; up to 8 before `rcv` are old duplicates.
-pub global WINDOW: u32 = 8;
+pub const WINDOW: u32 = 8;
 
 // `held[i]` is the byte for sequence number `rcv + i` when `has[i]`.
 pub struct Receiver {

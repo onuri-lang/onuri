@@ -8,12 +8,12 @@ use pkg::tree;
 use pkg::tree::Tree;
 use pkg::reader::Input;
 
-pub global MAX_GROUPS: u32 = 9;
+pub const MAX_GROUPS: u32 = 9;
 
 // `peek` at the end of the pattern.
-global EOF: u32 = 256;
+const EOF: u32 = 256;
 // What `class_item` gives for a class escape (its bytes went straight into the set).
-global ITEM_SET: u32 = 1000;
+const ITEM_SET: u32 = 1000;
 
 pub struct Parser {
     p: [u32; 40],

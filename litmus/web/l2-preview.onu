@@ -24,15 +24,15 @@ extern fn dom_get_value(node: i32, p: *u8, cap: u32) -> u32;
 extern fn dom_set_value(node: i32, p: *u8, n: u32);
 
 // Tag and event codes of host.web (interp/src/web.rs). A block's kind is its tag.
-global DIV: u32 = 1;
-global SPAN: u32 = 2;
-global BUTTON: u32 = 3;
-global H1: u32 = 4;
-global P: u32 = 5;
-global LI: u32 = 6;
-global TEXTAREA: u32 = 7;
-global CLICK: u32 = 1;
-global INPUT: u32 = 2;
+const DIV: u32 = 1;
+const SPAN: u32 = 2;
+const BUTTON: u32 = 3;
+const H1: u32 = 4;
+const P: u32 = 5;
+const LI: u32 = 6;
+const TEXTAREA: u32 = 7;
+const CLICK: u32 = 1;
+const INPUT: u32 = 2;
 
 global var EDITOR: i32 = 0;
 global var CLEAR: i32 = 0;

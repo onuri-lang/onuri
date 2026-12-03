@@ -10,12 +10,12 @@
 // The limits (fee, prices, units) keep every amount, also in milli-cents, below 2^32.
 use pkg::errors;
 
-pub global PLAN_COUNT: u32 = 4;
-pub global DAYS_PER_PERIOD: u32 = 30;
-pub global MAX_DAILY_FEE: u32 = 10000;     // cents
-pub global MAX_PRICE: u32 = 10000;         // milli-cents per unit
-pub global MAX_PRICED_UNITS: u32 = 12000;  // the most units PRICE accepts
-pub global TIERS: u32 = 3;
+pub const PLAN_COUNT: u32 = 4;
+pub const DAYS_PER_PERIOD: u32 = 30;
+pub const MAX_DAILY_FEE: u32 = 10000;     // cents
+pub const MAX_PRICE: u32 = 10000;         // milli-cents per unit
+pub const MAX_PRICED_UNITS: u32 = 12000;  // the most units PRICE accepts
+pub const TIERS: u32 = 3;
 
 // Plan p (1-4) lives in slot p; the price of its tier t (0-2) is rate[p * 3 + t].
 pub struct Plans {

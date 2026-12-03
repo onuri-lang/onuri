@@ -92,6 +92,13 @@ fn frames_past_2_31_bytes_are_rejected() {
         &main("    %a = stack.alloc [u8; 2147483647]"),
         "stack frame over",
     );
+    // Locals that fit but leave no room for the frame's own slots: the function is named once.
+    let m = onuri_interp::parse::parse(&main("    %a = stack.alloc [u8; 2147483624]")).unwrap();
+    let e = lower(&m).expect_err("a frame of 2^31 bytes");
+    assert!(
+        e.starts_with("@main: a stack frame of 2147483648 bytes is over"),
+        "{e}"
+    );
     // The same from source: three 1 GiB fixed strings in one function.
     let src = "#[entry] fn main() { var a: FixedString<0x40000000> = FixedString::new(); var b: FixedString<0x40000000> = FixedString::new(); var c: FixedString<0x40000000> = FixedString::new(); let _ = a.push_str(\"x\"); let _ = b.push_str(\"y\"); let _ = c.push_str(\"z\"); }";
     let m = compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));

@@ -617,6 +617,62 @@ impl P {
         }
     }
 
+    /// The error for `global NAME: T = e;` without `var` (RFC-0012 4.1): a `const` when `T`
+    /// can be one, else a `global var`. The fix is paste-ready only when the item's text can be
+    /// rebuilt exactly (no literal that rounds or overflows on the way back).
+    fn immutable_global(
+        &self,
+        name: &str,
+        el: &TyExpr,
+        ty: (usize, usize),
+        init: (usize, usize),
+        line: usize,
+    ) -> Diag {
+        let f32_el = matches!(el, TyExpr::Named(n) if n == "f32");
+        let text =
+            render(&self.toks[ty.0..ty.1], f32_el).zip(render(&self.toks[init.0..init.1], f32_el));
+        let as_const = match el {
+            TyExpr::Named(_) => true,
+            TyExpr::Ref(false, t) => **t == TyExpr::Named("str".into()),
+            _ => false,
+        };
+        let pubs = if self.last_pub { "pub " } else { "" };
+        let (msg, fix) = if as_const {
+            (
+                format!(
+                    "`global {name}` is neither `var` nor `Atomic`: a value that never changes is a `const` (RFC-0012 4.1)"
+                ),
+                text.map(|(t, i)| format!("write `{pubs}const {name}: {t} = {i};`")),
+            )
+        } else if matches!(el, TyExpr::Ref(..)) {
+            (
+                format!("`global {name}`: a reference cannot be stored in a global"),
+                None,
+            )
+        } else if self.last_pub {
+            (
+                format!(
+                    "`pub global {name}` is neither `var` nor `Atomic`, and its type cannot be a `const` (RFC-0012 4.1); a `pub global var` is not allowed either (RFC-0008 9.3)"
+                ),
+                Some(format!(
+                    "make it a private `global var {name}` and offer `pub fn` accessors"
+                )),
+            )
+        } else {
+            (
+                format!(
+                    "`global {name}` is neither `var` nor `Atomic`, and its type cannot be a `const` (RFC-0012 4.1): state is a `global var`"
+                ),
+                text.map(|(t, i)| format!("write `global var {name}: {t} = {i};`")),
+            )
+        };
+        let d = Diag::new("parse", line, msg).with("rule", "immutable_global");
+        match fix {
+            Some(f) => d.with("fix", f),
+            None => d,
+        }
+    }
+
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
         let (drop, must_use, tasks, tasks_n) = self.attrs(&mut attrs)?;
@@ -804,10 +860,29 @@ impl P {
             let mutable = self.eat_kw("var");
             let name = self.ident()?;
             self.expect(":")?;
+            let ty_at = self.pos;
             let ty = self.ty()?;
+            let ty_end = self.pos;
             self.expect("=")?;
+            let init_at = self.pos;
             let init = self.expr(0)?;
+            let init_end = self.pos;
             self.expect(";")?;
+            // RFC-0012 4.1 (ADR-0012 step 5): a constant is a `const`; a `global` is `var`
+            // state or an `Atomic` cell (an array of them included).
+            let mut el = &ty;
+            while let TyExpr::Array(e, _) | TyExpr::ArrayN(e, _) = el {
+                el = e;
+            }
+            if !mutable && !matches!(el, TyExpr::Generic(g, _) if g == "Atomic") {
+                return Err(self.immutable_global(
+                    &name,
+                    el,
+                    (ty_at, ty_end),
+                    (init_at, init_end),
+                    line,
+                ));
+            }
             return Ok(Item::Global {
                 name,
                 mutable,
@@ -1770,6 +1845,74 @@ pub fn parse_file(toks: Vec<Token>) -> R<File> {
         no_heap,
         panic,
     })
+}
+
+/// Source text for a run of tokens, for a fix that is pasted back: one space where the
+/// source had whitespace or a comment, literals in a form the lexer reads to the same value.
+/// An unsuffixed float is written at `f32` width when the item's scalar type is `f32`, so it
+/// is rounded once, as the original was. `None` when a literal has no such form (a float
+/// literal that overflows to infinity).
+fn render(toks: &[Token], f32_el: bool) -> Option<String> {
+    let mut s = String::new();
+    for (i, t) in toks.iter().enumerate() {
+        if i > 0 && toks[i - 1].end < t.start {
+            s.push(' ');
+        }
+        match &t.tok {
+            Tok::Ident(n) => s += n,
+            Tok::Int(v, suf) => s += &format!("{v}{}", suf.as_deref().unwrap_or("")),
+            Tok::Float(d, f, suf) => {
+                let narrow = match suf.as_deref() {
+                    Some("f32") => true,
+                    Some(_) => false,
+                    None => f32_el,
+                };
+                if (narrow && !f.is_finite()) || (!narrow && !d.is_finite()) {
+                    return None;
+                }
+                // The shortest text that reads back to the same value at that width.
+                let mut v = if narrow {
+                    format!("{f}")
+                } else {
+                    format!("{d}")
+                };
+                if !v.contains('.') {
+                    v += ".0";
+                }
+                s += &v;
+                s += suf.as_deref().unwrap_or("");
+            }
+            Tok::Str(x) => {
+                s.push('"');
+                for c in x.chars() {
+                    match c {
+                        '"' => s += "\\\"",
+                        '\\' => s += "\\\\",
+                        '\n' => s += "\\n",
+                        '\r' => s += "\\r",
+                        '\t' => s += "\\t",
+                        c => s.push(c),
+                    }
+                }
+                s.push('"');
+            }
+            Tok::Bytes(b) => {
+                s += "b\"";
+                for &c in b {
+                    if c.is_ascii_graphic() && c != b'"' && c != b'\\' || c == b' ' {
+                        s.push(c as char);
+                    } else {
+                        s += &format!("\\x{c:02x}");
+                    }
+                }
+                s.push('"');
+            }
+            Tok::Punct(p) => s += p,
+            Tok::Label(l) => s += &format!("'{l}"),
+            Tok::Eof => {}
+        }
+    }
+    Some(s)
 }
 
 /// `#![cap(no_heap)]`: every fn and extern declaration under it is `no_heap`. The programmer

@@ -13,7 +13,7 @@ use pkg::encode::{Enc, EncError, Inst};
 
 extern fn output(v: u32);
 
-global UNBOUND: u32 = 0xFFFFFFFF;
+const UNBOUND: u32 = 0xFFFFFFFF;
 
 // A branch or literal load: its encoding depends on where things land.
 enum Fixup {

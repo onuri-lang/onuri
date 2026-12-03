@@ -13,14 +13,14 @@
 // produce, and only these cases are checked: an unknown item kind, variant or flag, an
 // assembler stream whose items do not end at its last word, and ELF symbol names that run
 // past the end of the input. Words cut short inside a header or an item trap on the index.
-pub global BAD_REG: u32 = 1;
-pub global BAD_IMM: u32 = 2;
-pub global BAD_OFFSET: u32 = 3;
-pub global BAD_REG_LIST: u32 = 4;
-pub global UNBOUND_LABEL: u32 = 5;
-pub global LABEL_REBOUND: u32 = 6;
-pub global BAD_VECTOR: u32 = 7;
-pub global BAD_INPUT: u32 = 8;
+pub const BAD_REG: u32 = 1;
+pub const BAD_IMM: u32 = 2;
+pub const BAD_OFFSET: u32 = 3;
+pub const BAD_REG_LIST: u32 = 4;
+pub const UNBOUND_LABEL: u32 = 5;
+pub const LABEL_REBOUND: u32 = 6;
+pub const BAD_VECTOR: u32 = 7;
+pub const BAD_INPUT: u32 = 8;
 
 pub struct EncError { kind: u32, value: u32 }
 
@@ -28,31 +28,31 @@ pub struct EncError { kind: u32, value: u32 }
 pub struct Enc { n: u32, hw1: u32, hw2: u32 }
 
 // Register numbers.
-global SP: u32 = 13;
-global PC: u32 = 15;
+const SP: u32 = 13;
+const PC: u32 = 15;
 
 // `DpOp` (declaration order of `cg_thumb::DpOp`).
-global ADD: u32 = 0;
-global SUB: u32 = 1;
-global RSB: u32 = 2;
-global AND: u32 = 3;
-global ORR: u32 = 4;
-global EOR: u32 = 5;
-global ADC: u32 = 6;
-global SBC: u32 = 7;
+const ADD: u32 = 0;
+const SUB: u32 = 1;
+const RSB: u32 = 2;
+const AND: u32 = 3;
+const ORR: u32 = 4;
+const EOR: u32 = 5;
+const ADC: u32 = 6;
+const SBC: u32 = 7;
 
 // `MemOp`.
-global LDR: u32 = 0;
-global LDRB: u32 = 1;
-global LDRH: u32 = 2;
-global LDRSB: u32 = 3;
-global LDRSH: u32 = 4;
-global STR: u32 = 5;
-global STRB: u32 = 6;
-global STRH: u32 = 7;
+const LDR: u32 = 0;
+const LDRB: u32 = 1;
+const LDRH: u32 = 2;
+const LDRSB: u32 = 3;
+const LDRSH: u32 = 4;
+const STR: u32 = 5;
+const STRB: u32 = 6;
+const STRH: u32 = 7;
 
 // `Cond::Al`, the unconditional branch.
-pub global AL: u32 = 14;
+pub const AL: u32 = 14;
 
 pub enum Operand { Reg(u32), Imm(u32) }
 

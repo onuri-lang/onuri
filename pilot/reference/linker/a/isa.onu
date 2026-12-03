@@ -1,41 +1,41 @@
 // pkg::isa: the sections, the directive codes, the instruction words and the unresolved words
 // the first pass stores.
 
-pub global TEXT: u32 = 0;
-pub global DATA: u32 = 1;
-pub global BSS: u32 = 2;
+pub const TEXT: u32 = 0;
+pub const DATA: u32 = 1;
+pub const BSS: u32 = 2;
 
 // Directive codes.
-pub global D_OBJ: u32 = 1;
-pub global D_SECTION: u32 = 2;
-pub global D_ALIGN: u32 = 3;
-pub global D_LOCAL: u32 = 4;
-pub global D_GLOBAL: u32 = 5;
-pub global D_WORD: u32 = 6;
-pub global D_SPACE: u32 = 7;
-pub global D_ADDR: u32 = 8;
-pub global D_DIFF: u32 = 9;
-pub global D_NOP: u32 = 10;
-pub global D_BR: u32 = 11;
-pub global D_CALL: u32 = 12;
-pub global D_LDA: u32 = 13;
-pub global D_LEA: u32 = 14;
+pub const D_OBJ: u32 = 1;
+pub const D_SECTION: u32 = 2;
+pub const D_ALIGN: u32 = 3;
+pub const D_LOCAL: u32 = 4;
+pub const D_GLOBAL: u32 = 5;
+pub const D_WORD: u32 = 6;
+pub const D_SPACE: u32 = 7;
+pub const D_ADDR: u32 = 8;
+pub const D_DIFF: u32 = 9;
+pub const D_NOP: u32 = 10;
+pub const D_BR: u32 = 11;
+pub const D_CALL: u32 = 12;
+pub const D_LDA: u32 = 13;
+pub const D_LEA: u32 = 14;
 
 // Instruction words.
-pub global NOP: u32 = 0x70000000;
-pub global BR_OP: u32 = 0x10000000;
-pub global CALL_OP: u32 = 0x20000000;
-pub global LDA_OP: u32 = 0x30000000;
-pub global LEA_OP: u32 = 0x40000000;
-pub global LDA_MAX: u32 = 0xFFFF;
+pub const NOP: u32 = 0x70000000;
+pub const BR_OP: u32 = 0x10000000;
+pub const CALL_OP: u32 = 0x20000000;
+pub const LDA_OP: u32 = 0x30000000;
+pub const LEA_OP: u32 = 0x40000000;
+pub const LDA_MAX: u32 = 0xFFFF;
 
 // Kinds of stored words. A literal keeps its value in `k`.
-pub global LIT: u32 = 0;
-pub global ABS: u32 = 1;
-pub global DIFF: u32 = 2;
-pub global BR: u32 = 3;
-pub global LDA: u32 = 4;
-pub global PCEND: u32 = 5;
+pub const LIT: u32 = 0;
+pub const ABS: u32 = 1;
+pub const DIFF: u32 = 2;
+pub const BR: u32 = 3;
+pub const LDA: u32 = 4;
+pub const PCEND: u32 = 5;
 
 // One word of a text or data section before linking: what it is, its operands (register `r`,
 // symbols `s` and `t`, addend or value `k`), and where it is (object, section, offset).

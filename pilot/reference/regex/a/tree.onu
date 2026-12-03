@@ -10,21 +10,21 @@
 //   REPEAT   first: the body; x: min; y: max (NO_MAX: none); z: 1 greedy, 0 lazy;
 //            v .. w: the capture groups inside the body (v included, w excluded)
 
-pub global NONE: u32 = 4294967295;
-pub global NO_MAX: u32 = 4294967295;
+pub const NONE: u32 = 4294967295;
+pub const NO_MAX: u32 = 4294967295;
 
-pub global BYTES: u32 = 1;
-pub global ASSERT: u32 = 2;
-pub global BACKREF: u32 = 3;
-pub global GROUP: u32 = 4;
-pub global SEQ: u32 = 5;
-pub global ALT: u32 = 6;
-pub global REPEAT: u32 = 7;
+pub const BYTES: u32 = 1;
+pub const ASSERT: u32 = 2;
+pub const BACKREF: u32 = 3;
+pub const GROUP: u32 = 4;
+pub const SEQ: u32 = 5;
+pub const ALT: u32 = 6;
+pub const REPEAT: u32 = 7;
 
-pub global START: u32 = 0;
-pub global END: u32 = 1;
-pub global BOUNDARY: u32 = 2;
-pub global NOT_BOUNDARY: u32 = 3;
+pub const START: u32 = 0;
+pub const END: u32 = 1;
+pub const BOUNDARY: u32 = 2;
+pub const NOT_BOUNDARY: u32 = 3;
 
 pub struct Tree {
     kind: Vec<u32>,

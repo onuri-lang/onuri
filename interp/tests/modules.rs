@@ -233,7 +233,7 @@ fn pub_global_var_is_rejected() {
     ]);
     assert!(d.msg.contains("pub global var"), "{}", d.to_json());
     assert_eq!((field(&d, "file"), d.line), ("a.onu", 2));
-    // Immutable and atomic `pub global`s are fine.
+    // A `pub const` and an atomic `pub global` are fine.
     pkg(&[
         (
             "main.onu",
@@ -241,7 +241,7 @@ fn pub_global_var_is_rejected() {
         ),
         (
             "a.onu",
-            "pub global N: u32 = 5;\npub global HITS: Atomic<u32> = 0;",
+            "pub const N: u32 = 5;\npub global HITS: Atomic<u32> = 0;",
         ),
     ])
     .unwrap_or_else(|d| panic!("{}", d.to_json()));
@@ -971,7 +971,7 @@ fn pkg_is_reserved() {
     }
     let d = err(&[
         ("main.onu", "#[entry]\nfn main() {}"),
-        ("a.onu", "pub global pkg: u32 = 1;"),
+        ("a.onu", "pub const pkg: u32 = 1;"),
     ]);
     assert!(d.msg.contains("`pkg` cannot name"), "{}", d.to_json());
     assert_eq!(field(&d, "file"), "a.onu");

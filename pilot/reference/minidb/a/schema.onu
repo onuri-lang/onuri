@@ -1,9 +1,9 @@
 // pkg::schema: how the database is stored (fixed arrays), and the lookups every command uses.
 use pkg::errors;
 
-pub global TABLES: u32 = 4;
-pub global MAX_ROWS: u32 = 8;
-pub global MAX_TOTAL: u32 = 20;
+pub const TABLES: u32 = 4;
+pub const MAX_ROWS: u32 = 8;
+pub const MAX_TOTAL: u32 = 20;
 
 // Table t (1-4) lives in slot t. Row r of table t, column c: cells[cell(t, r, c)]; rows
 // 0 .. nrows[t] are in use, in no particular order.

@@ -649,8 +649,7 @@ impl<'m> Cg<'m> {
         data.extend_from_slice(PROTO);
         data.resize(data.len().div_ceil(8) * 8, 0);
         for g in &self.m.globals {
-            // The data segment is addressed with i32 displacements: check before laying it out
-            // (flattening a huge global would also take memory per element).
+            // The data segment is addressed with i32 displacements: check before laying it out.
             if (D_LEN as u64)
                 .checked_add(data.len() as u64)
                 .and_then(|a| a.checked_add(size(&g.ty)))
@@ -658,36 +657,53 @@ impl<'m> Cg<'m> {
             {
                 return Err(format!("globals too large (at `{}`)", g.name));
             }
-            let mut elems = Vec::new();
-            flat(&g.ty, &mut elems);
-            let mut el = &g.ty;
-            while let Ty::Array(e, _) = el {
-                el = e;
-            }
-            let in_struct = matches!(el, Ty::Struct(..));
-            let mut bytes = Vec::new();
-            // rodata sits in the writable data segment; the IR verifier rejects stores into it.
-            if let Some(bs) = g.rodata_le() {
-                elems.clear();
-                bytes = bs;
-            }
-            for e in elems {
-                // A `()` field (a unit payload in a task's state) is zero-sized: no bytes.
-                if *e == Ty::Unit {
-                    continue;
-                }
-                // `0` also makes a `bool` field of a struct false, as in the interpreter.
-                let zero_bool = *e == Ty::Bool && g.init == Lit::Int(0) && in_struct;
-                let v = lit_bits(e, g.init)
-                    .or(zero_bool.then_some(0))
-                    .filter(|_| scalar(e))
-                    .ok_or_else(|| format!("global {}: bad initializer for {e:?}", g.name))?;
-                bytes.extend_from_slice(&v.to_le_bytes()[..size(e) as usize]);
-            }
             let at = D_LEN as usize + data.len();
             let addr = i32::try_from(at).map_err(|_| "globals too large")?;
             self.globals.insert(g.name.clone(), (addr, g.ty.clone()));
-            data.extend_from_slice(&bytes);
+            // rodata sits in the writable data segment; the IR verifier rejects stores into it.
+            if let Some(bs) = g.rodata_le() {
+                data.extend_from_slice(&bs);
+            } else if size(&g.ty) > 0 {
+                // Every element of an array global starts from the one literal: lay out one
+                // innermost element and repeat it (zero-fill in bulk), so a big array takes
+                // no memory per element beyond its own bytes.
+                let mut count = 1usize;
+                let mut el = &g.ty;
+                while let Ty::Array(e, n) = el {
+                    count *= *n as usize;
+                    el = e;
+                }
+                let in_struct = matches!(el, Ty::Struct(..));
+                let mut elems = Vec::new();
+                flat(el, &mut elems);
+                let mut one = Vec::new();
+                for e in elems {
+                    // A `()` field (a unit payload in a task's state) is zero-sized: no bytes.
+                    if *e == Ty::Unit {
+                        continue;
+                    }
+                    // `0` also makes a `bool` field of a struct false, as in the interpreter.
+                    let zero_bool = *e == Ty::Bool && g.init == Lit::Int(0) && in_struct;
+                    let v = lit_bits(e, g.init)
+                        .or(zero_bool.then_some(0))
+                        .filter(|_| scalar(e))
+                        .ok_or_else(|| format!("global {}: bad initializer for {e:?}", g.name))?;
+                    one.extend_from_slice(&v.to_le_bytes()[..size(e) as usize]);
+                }
+                let total = one.len() * count;
+                if one.iter().all(|b| *b == 0) {
+                    data.resize(data.len() + total, 0);
+                } else if count > 0 {
+                    // Double the copied run until it covers the array.
+                    data.reserve(total);
+                    let start = data.len();
+                    data.extend_from_slice(&one);
+                    while data.len() - start < total {
+                        let have = data.len() - start;
+                        data.extend_from_within(start..start + have.min(total - have));
+                    }
+                }
+            }
             data.resize(data.len().div_ceil(8) * 8, 0);
         }
         Ok(data)
@@ -1990,9 +2006,9 @@ impl<'m> Cg<'m> {
         }
         let frame = (-(next - 16) + 15) / 16 * 16;
         if frame > MAX_FRAME {
+            // `lower` names the function.
             return Err(format!(
-                "{}: a stack frame of {frame} bytes is over {MAX_FRAME} bytes",
-                f.name
+                "a stack frame of {frame} bytes is over {MAX_FRAME} bytes"
             ));
         }
         // Every offset is now within -MAX_FRAME..0.

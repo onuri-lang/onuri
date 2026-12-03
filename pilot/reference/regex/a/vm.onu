@@ -10,19 +10,19 @@ use pkg::reader;
 use pkg::reader::Input;
 use pkg::tree;
 
-pub global UNSET: u32 = 4294967295;
+pub const UNSET: u32 = 4294967295;
 
 // The result of one subject, as its first output word.
-pub global NO_MATCH: u32 = 0;
-pub global MATCHED: u32 = 1;
-pub global OUT_OF_STEPS: u32 = 2;
+pub const NO_MATCH: u32 = 0;
+pub const MATCHED: u32 = 1;
+pub const OUT_OF_STEPS: u32 = 2;
 
 // Stack entries, 4 words each: the kind, then its values.
-global E_CHOICE: u32 = 0;
-global E_CAP: u32 = 1;
-global E_OPEN: u32 = 2;
-global E_COUNT: u32 = 3;
-global E_START: u32 = 4;
+const E_CHOICE: u32 = 0;
+const E_CAP: u32 = 1;
+const E_OPEN: u32 = 2;
+const E_COUNT: u32 = 3;
+const E_START: u32 = 4;
 
 pub struct Machine {
     s: [u32; 32],

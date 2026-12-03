@@ -7,7 +7,7 @@ use pkg::ready;
 use pkg::mutex;
 
 // Ticks a task runs before it lets a ready task of equal priority have the CPU.
-global SLICE: u32 = 4;
+const SLICE: u32 = 4;
 
 // Wakes task `t`: it goes to the back of the line.
 pub fn wake(s: &mut Sched, t: u32) {

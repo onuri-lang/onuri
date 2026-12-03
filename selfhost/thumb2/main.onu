@@ -30,8 +30,8 @@ extern fn input_len() -> u32;
 extern fn input(i: u32) -> u32;
 extern fn output(v: u32);
 
-global LIST_MODE: u32 = 0xFFFFFFFF;
-global IMAGE_MODE: u32 = 0xFFFFFFFE;
+const LIST_MODE: u32 = 0xFFFFFFFF;
+const IMAGE_MODE: u32 = 0xFFFFFFFE;
 
 fn encode_at(at: u32) -> Result<Enc, EncError> {
     let i = encode::decode(
