@@ -1,0 +1,6 @@
+// Adversarial corpus (#100): reviewers' scratch adv100/v02.onu
+extern fn output(v: u32);
+fn smash() -> u32 { let z = [99u32; 8]; return z[1] + z[2]; }
+resource struct S { opt: Option<&[u32]> }
+fn fill(o: &mut S) { let a = [7u32; 3]; o.opt = Some(&a); }
+#[entry] fn main() -> u32 { let b = [2u32; 2]; var keep = S { opt: None }; fill(&mut keep); let q = smash(); match keep.opt { Some(d) => { return d[0] + q; } None => { return 0; } } }

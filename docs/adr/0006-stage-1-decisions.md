@@ -1,6 +1,7 @@
 # ADR-0006: Stage 1 decisions (data types, embedded reading, open items)
 
 - **Status:** Accepted (decision 5 amended under ADR-0007, same day)
+- **Amended by:** ADR-0015 (decision 3) and ADR-0013 (decision 8): decision 3 ends for local and parameter collections when RFC-0013 stage 4 merges
 - **Date:** 2026-12-02
 - **Decided by:** Lumina
 - **Decides:** RFC-0004; how to read embedded criterion 1 (ADR-0004); the six items under "Waiting on Lumina" in `docs/status/2026-12-02.md@584ce93`; the open `#[entry]` item in RFC-0008 section 15 (#75)
@@ -40,13 +41,13 @@ With this reading, criterion 1 (Embedded) is **met**: 1a, 1b and 1c all pass (RE
 
 To revert: mark README rows 1 and 1a "Partly met" again and add the missing targets, full-trace comparison or timing check.
 
-### 3. #71 collections: no views into growable storage in stage 1
+### 3. #71 collections: no views into growable storage in stage 1 (amended)
 
 Stage 1 ships `Vec` and `Map` without views (borrows) into their growable storage. A borrow check over IR or typed HIR is a stage 2 item. #71 is reworked separately to match.
 
 To revert: add views into growable storage once a sound borrow check (IR or typed HIR) is merged.
 
-Amended by ADR-0015 decision 3 (2026-12-03): views come back for local and parameter collections once RFC-0013's check is in place; views into global collections stay rejected.
+Amended by ADR-0015 decision 3 (2026-12-03): views come back for local and parameter collections once RFC-0013's check is in place; views into global collections stay rejected. ADR-0013 decision 8 gives the exact scope (RFC-0013 §7.3).
 
 ### 4. #67 stack limit: no change
 

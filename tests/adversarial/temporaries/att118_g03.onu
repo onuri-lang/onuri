@@ -1,0 +1,23 @@
+// Adversarial corpus (#118): reviewers' scratch att118/g03.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(1000 + t.id); critical { G.clear(); let _ = G.push(42); } }
+fn mk(k: u32) -> Tok { return Tok { id: k }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn sel(s: &[u32], k: u32) -> &[u32] { return s; }
+fn sel2(k: u32, s: &[u32]) -> &[u32] { return s; }
+resource struct W { t: Tok }
+enum E { A(Tok), B }
+resource struct W3 { o: Option<Tok>, n: u32 }
+resource struct W4 { v: FixedVec<Tok, 2> }
+resource struct W5 { w: W }
+fn fill() { critical { G.clear(); let _ = G.push(5); let _ = G.push(6); } }
+#[entry] fn main() {
+    fill();
+    critical {
+        let s = { var v: FixedVec<Tok, 2> = FixedVec::new(); let _ = v.push(Tok { id: 1 }); let w = W4 { v: v }; G.as_slice() };
+        output(s[0]); output(s.len()); output(G.len());
+    }
+}

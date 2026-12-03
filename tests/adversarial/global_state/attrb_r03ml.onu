@@ -1,0 +1,15 @@
+// Adversarial corpus (#109): reviewers' scratch attrb/r03ml.onu
+// reenter: @main 0
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { unsafe { ext_call(); } }
+#[entry] fn main() {
+    let _ = G.push(5);
+    let _ = G.push(6);
+    for x in G.as_slice() {
+        output(x);
+        let t = Tok { id: x };
+    }
+}

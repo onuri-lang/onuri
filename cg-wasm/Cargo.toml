@@ -1,8 +1,9 @@
 [package]
 license = "MIT OR Apache-2.0"
-description = "Onuri WebAssembly backend, part 1: module writer and JS shim generator"
+description = "Onuri WebAssembly backend: module writer, JS shim generator and IR lowering"
 name = "cg-wasm"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+onuri-interp = { path = "../interp" }

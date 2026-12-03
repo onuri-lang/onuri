@@ -1,0 +1,11 @@
+// Adversarial corpus (ADR-0018 judge run 2): reviewers' scratch judge0018b/run/opt_field.onu
+extern fn output(v: u32);
+resource struct H { a: &[u32], o: Option<&[u32]> }
+fn sw(h: &mut H) { h.o = Some(h.a); }
+#[entry]
+fn main() {
+    var x = [1u32, 2];
+    var h = H { a: &x, o: None };
+    sw(&mut h);
+    output(h.a[0]);
+}

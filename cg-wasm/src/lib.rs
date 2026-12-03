@@ -1,7 +1,16 @@
-//! WebAssembly backend, part 1 (RFC-0010 §3.4, pre-gate work of ADR-0010
-//! decision 2): the binary module writer and the JS shim generator. There is
-//! no IR lowering in this crate yet; it starts after the Web gate.
+//! WebAssembly backend (RFC-0010 §3.4): the binary module writer, the JS
+//! shim generator and, since the Web gate of ADR-0010 decision 2 was met,
+//! the IR lowering (ADR-0019, ADR-0021).
 //!
+//! - [`lower::lower`] lowers the IR subset of the Web litmus programs and
+//!   the oracle corpus (integer and float arithmetic, locals, structured
+//!   control flow, calls, linear-memory stack frames, globals and
+//!   `rodata`, the heap, traps, imports and exports) and rejects the rest
+//!   with `unsupported_wasm`. A private `cfg` module has the control-flow
+//!   analysis it needs, and a private `rt` module the generated runtime
+//!   helpers (allocator, handle tables).
+//! - [`web`] binds the stage-0 `host.web` imports of the litmus programs to
+//!   the shim (ADR-0021 decision 3).
 //! - [`Module`] holds the index spaces (types, imports, functions, tables,
 //!   memory, globals, exports, start, element and data segments, names) and
 //!   writes the binary format of the core spec, chapter 5.
@@ -30,12 +39,16 @@
 //! The writer rejects a module past one with an error that names it, rather
 //! than producing a module Node.js would refuse to compile.
 
+pub(crate) mod cfg;
 pub mod func;
 pub mod instr;
 pub mod leb128;
+pub mod lower;
 pub mod module;
+mod rt;
 pub mod shim;
 pub mod types;
+pub mod web;
 
 pub use func::{Body, FuncBuilder, Label};
 pub use instr::{Instr, LoadOp, MemArg, NumOp, StoreOp};

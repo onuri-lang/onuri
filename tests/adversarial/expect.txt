@@ -1,0 +1,4313 @@
+# Expected observations of the adversarial corpus (tests/adversarial/run.rs).
+# Regenerate with ADV_BLESS=1 and review the diff: never bless away a regression.
+# `known-bug:` marks a live bug (the observation is today's wrong behaviour).
+
+== global_drops/q_d_f1.onu
+accept
+[]: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f1n.onu
+accept
+[]: interp [10303] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f2.onu
+accept
+[]: interp [] ok (ret=10909) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f2n.onu
+accept
+[]: interp [10909] ok (ret=10909) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f3.onu
+accept
+[]: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f3n.onu
+accept
+[]: interp [10303] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f4.onu
+accept
+[]: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f4n.onu
+accept
+[]: interp [10303] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f5.onu
+accept
+[]: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f5n.onu
+accept
+[]: interp [10303] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f6.onu
+accept
+[]: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f6n.onu
+accept
+[]: interp [10303] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f7.onu
+reject type line=12 msg=`n` is moved in only one branch; move it in both or in neither
+
+== global_drops/q_d_f7n.onu
+reject type line=12 msg=`n` is moved in only one branch; move it in both or in neither
+
+== global_drops/q_d_f8.onu
+accept
+[]: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_f8n.onu
+accept
+[]: interp [10303] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_m1.onu
+accept
+[]: interp [10505] ok (ret=10505) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_m2.onu
+accept
+[]: interp [11010] ok (ret=11010) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_m3.onu
+accept
+[]: interp [11414] ok (ret=11414) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_m4.onu
+accept
+[]: interp [10909] ok (ret=10909) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_m5.onu
+accept
+[]: interp [11010] ok (ret=11010) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_mi1.onu
+accept
+[]: interp [] ok (ret=10505) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_mi2.onu
+accept
+[]: interp [] ok (ret=11010) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_mi3.onu
+accept
+[]: interp [] ok (ret=11414) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_mi4.onu
+accept
+[]: interp [] ok (ret=10909) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_mi5.onu
+accept
+[]: interp [] ok (ret=11010) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n1.onu
+accept
+[]: interp [10404] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n2.onu
+accept
+[]: interp [10404] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n3.onu
+accept
+[]: interp [10404] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n4.onu
+accept
+[]: interp [10909] ok (ret=10909) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n5.onu
+accept
+[]: interp [11414] ok (ret=11414) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n6.onu
+accept
+[]: interp [10404] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n7.onu
+accept
+[]: interp [10404] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_n8.onu
+reject type rule=global_reentrant_drop line=11
+
+== global_drops/q_d_n9.onu
+accept
+[]: interp [10404] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni1.onu
+accept
+[]: interp [] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni2.onu
+accept
+[]: interp [] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni3.onu
+accept
+[]: interp [] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni4.onu
+accept
+[]: interp [] ok (ret=10909) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni5.onu
+accept
+[]: interp [] ok (ret=11414) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni6.onu
+accept
+[]: interp [] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni7.onu
+accept
+[]: interp [] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_d_ni9.onu
+accept
+[]: interp [] ok (ret=10404) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_e1.onu
+reject type rule=global_reentrant_drop line=10
+
+== global_drops/q_e2.onu
+reject type line=10 msg=cannot borrow into a `Vec` or `Map` buffer, or an element of a collection whose elements are not plain data: stage 1 has no views into growable storage (RFC-0007 section 11); copy the value out (`v[i]`, `v.get(i)`, `m.get(&k)`, `m.entry_at(i)`) or move it out (`remove`, `pop`, `swap_remove`)
+
+== global_drops/q_e3.onu
+reject type line=11 msg=`G[…]` is an element that gives `Hd`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_drops/q_e4.onu
+reject type rule=global_reentrant_drop line=9
+
+== global_drops/q_e5.onu
+accept
+[]: interp [] ok (ret=211) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_e6.onu
+accept
+[]: interp [] ok (ret=211) | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/q_pk_pk
+reject type rule=global_reentrant_drop line=8
+
+== global_drops/q_r1.onu
+reject type rule=global_reentrant_drop line=14
+
+== global_drops/q_r2.onu
+reject type rule=global_reentrant_drop line=15
+
+== global_drops/q_r3.onu
+reject type rule=global_reentrant_drop line=14
+
+== global_drops/q_r4.onu
+reject type rule=global_reentrant_drop line=16
+
+== global_drops/q_r5.onu
+reject type rule=foreign_call_under_global_borrow line=14
+
+== global_drops/q_r6.onu
+reject type rule=global_reentrant_drop line=14
+
+== global_drops/q_r7.onu
+reject type rule=global_reentrant_drop line=15
+
+== global_drops/q_v1.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v10.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v11.onu
+reject type rule=move_out_of_global line=10
+
+== global_drops/q_v12.onu
+reject type rule=move_out_of_global line=10
+
+== global_drops/q_v13.onu
+reject type line=9 msg=cannot assign a resource to `x`; bind a new name with `let`
+
+== global_drops/q_v14.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v2.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v3.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v4.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v5.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v6.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v7.onu
+reject type rule=move_out_of_global line=9
+
+== global_drops/q_v8.onu
+reject type rule=move_out_of_global line=10
+
+== global_drops/q_v9.onu
+reject type rule=move_out_of_global line=10
+
+== global_drops/q_w1.onu
+reject type line=15 msg=`G[…]` is an element that gives `FixedVec<Conn, 2>`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_drops/q_w10.onu
+reject type rule=move_out_of_global line=14
+
+== global_drops/q_w11.onu
+reject type rule=move_out_of_global line=15
+
+== global_drops/q_w12.onu
+reject type rule=move_out_of_global line=15
+
+== global_drops/q_w14.onu
+reject type rule=move_out_of_global line=15
+
+== global_drops/q_w2.onu
+reject type line=14 msg=write the type of `o`: `let o: Option<…> = Some…`
+
+== global_drops/q_w3.onu
+reject type rule=move_out_of_global line=14
+
+== global_drops/q_w4.onu
+reject type rule=move_out_of_global line=14
+
+== global_drops/q_w5.onu
+reject type rule=move_out_of_global line=14
+
+== global_drops/q_w6.onu
+reject type rule=move_out_of_global line=14
+
+== global_drops/q_w7.onu
+reject type line=14 msg=`match` takes an enum: a name, a field, an element `v[i]`, `&x`, `&mut x` or a call
+
+== global_drops/q_w8.onu
+reject type line=14 msg=cannot assign a resource to `x`; bind a new name with `let`
+
+== global_drops/q_w9.onu
+reject type rule=move_out_of_global line=14
+
+== global_loans/adv100_a01.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a02.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a03.onu
+reject type line=8 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_loans/adv100_a04.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a05.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a06.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv100_a07.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a08.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv100_a09.onu
+accept
+[]: interp [4, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_a10.onu
+reject type line=9 msg=expected a place (a name or `a[i]`)
+
+== global_loans/adv100_a11.onu
+reject type line=9 msg=a resource or class literal can only initialize a `let`/`var` binding
+
+== global_loans/adv100_a12.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a13.onu
+accept
+[]: interp [4] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_a14.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a15.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a16.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_a17.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b01.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b02.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b03.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b04.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b05.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b06.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b07.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b08.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b09.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b10.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_b11.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv100_c01.onu
+reject type rule=global_borrow_call line=7
+
+== global_loans/adv100_d01.onu
+reject type line=12 msg=`G` is borrowed by one part of `h` and used in a conflicting way by another
+
+== global_loans/adv100_d02.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d03.onu
+reject type line=12 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_loans/adv100_d04.onu
+reject type line=12 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_loans/adv100_d05.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d06.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d07.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d08.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d09.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d10.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d11.onu
+accept
+[]: interp [] trap | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_d12.onu
+accept
+[]: interp [7] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_d13.onu
+accept
+[]: interp [4, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_d14.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_d15.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_e01.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv100_e02.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv100_e03.onu
+reject type line=10 msg=a global needs a literal initializer of its type
+
+== global_loans/adv100_e04.onu
+reject type line=10 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_loans/adv100_e05.onu
+reject type rule=temporary_holds_view line=10
+
+== global_loans/adv100_e06.onu
+accept
+[]: interp [10] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_e07.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv100_e08.onu
+accept
+[]: interp [4, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_e09.onu
+accept
+[]: interp [7] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_e10.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv100_f01.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f02.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f03.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f04.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f05.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f06.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f07.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f08.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv100_f09.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv100_g01.onu
+reject type rule=global_borrow_call line=7
+
+== global_loans/adv100_g02.onu
+reject type line=7 msg=cannot index Ring<u32, 4>; use `get(&k)`
+
+== global_loans/adv100_g05.onu
+reject type line=6 msg=not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a fixed collection of plain data (`&v`, `&mut v`, `&m` for `FixedVec`, `FixedMap`; a `Vec` or `Map` by position: `for i in 0..v.len()`); use `while` for anything else
+
+== global_loans/adv100_g06.onu
+reject type line=6 msg=not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a fixed collection of plain data (`&v`, `&mut v`, `&m` for `FixedVec`, `FixedMap`; a `Vec` or `Map` by position: `for i in 0..v.len()`); use `while` for anything else
+
+== global_loans/adv100_g07.onu
+reject type line=7 msg=cannot index Ring<u32, 4>; use `get(&k)`
+
+== global_loans/adv100_h01.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv100_h02.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv100_h03.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv100_h04.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv100_h05.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv100_o01.onu
+accept
+[]: interp [5] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_o02.onu
+accept
+[]: interp [5] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_o03.onu
+accept
+[]: interp [1, 4] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_o04.onu
+accept
+[]: interp [1, 4] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_pk1_pk1
+reject module line=1 msg=`pub global var G`: mutable globals cannot be `pub` (RFC-0008 9.3, S1); keep it private and offer `pub fn` accessors, or use an `Atomic` `pub global`
+
+== global_loans/adv100_pk2_pk2
+reject module line=1 msg=`pub global var G`: mutable globals cannot be `pub` (RFC-0008 9.3, S1); keep it private and offer `pub fn` accessors, or use an `Atomic` `pub global`
+
+== global_loans/adv100_pk3_pk3
+reject module line=1 msg=`pub global var G`: mutable globals cannot be `pub` (RFC-0008 9.3, S1); keep it private and offer `pub fn` accessors, or use an `Atomic` `pub global`
+
+== global_loans/adv100_v01.onu
+reject type line=4 msg=references are only parameter types in this version
+
+== global_loans/adv100_v02.onu
+reject type line=4 msg=field `opt`: a resource that holds a view cannot be stored in another resource in v0
+
+== global_loans/adv100_v03.onu
+reject type rule=const_of_views line=4
+
+== global_loans/adv100_v04.onu
+reject type line=5 msg=field `s`: a resource that holds a view cannot be stored in another resource in v0
+
+== global_loans/adv100_v05.onu
+accept
+[]: interp [] ok (ret=2) | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_v07.onu
+accept
+[]: interp [] ok (ret=2) | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv100_v08.onu
+reject type line=4 msg=references are only parameter types in this version
+
+== global_loans/adv100_v09.onu
+reject type line=5 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== global_loans/adv100_v10.onu
+reject type line=5 msg=expected a resource of type Struct("&str", [Ptr { volatile: false, pointee: Int { signed: false, bits: 8 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== global_loans/adv2_i01.onu
+check-reject capability line=6 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_loans/adv2_i02.onu
+check-reject capability line=6 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_loans/adv2_r01.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv2_r02.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv2_r03.onu
+reject type rule=global_borrow_call line=12
+
+== global_loans/adv2_r04.onu
+reject type line=8 msg=this parameter is `&mut`, and this view is read-only (text never gives `&mut [u8]`, S7)
+
+== global_loans/adv2_r05.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv2_r06.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv2_r07.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv2_r08.onu
+accept
+[]: interp [4] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv2_r09.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv2_r10.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv2_s01.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s02.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s03.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s04.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s05.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s06.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s07.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s08.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s09.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s10.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s11.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s12.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s13.onu
+accept
+[]: interp [] trap | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv2_s14.onu
+accept
+[]: interp [7] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv2_s15.onu
+reject type line=14 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_loans/adv2_s16.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s20.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv2_s21.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv2_s22.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv2_w01.onu
+reject type rule=view_store_escape line=10
+
+== global_loans/adv2_w02.onu
+reject type rule=view_store_escape line=10
+
+== global_loans/adv2_w03.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv2_w04.onu
+reject type line=7 msg=cannot assign over this &mut[]: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_loans/adv2_y01.onu
+reject type rule=global_borrow_escapes line=7
+
+== global_loans/adv2_y02.onu
+reject type line=5 msg=async fn `t`: parameter `s` must be a plain value or an owned resource (a task outlives its caller, so it cannot hold a borrow)
+
+== global_loans/adv2_y03.onu
+reject type line=5 msg=async fn `t`: a pointer or a view would be part of the task's state; in this slice a task keeps only plain values and owned resources
+
+== global_loans/adv3_t01.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv3_t02.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv3_t03.onu
+reject type line=6 msg=a function returning a reference needs exactly one reference parameter in v0
+
+== global_loans/adv3_t04.onu
+reject type line=6 msg=return a borrow of `h`, like `&h[i]`
+
+== global_loans/adv3_t05.onu
+reject type line=5 msg=return a borrow of `s`, like `&s[i]`
+
+== global_loans/adv3_t06.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv3_u01.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv3_u02.onu
+reject type rule=global_borrow_call line=7
+
+== global_loans/adv3_u03.onu
+reject type rule=global_borrow_call line=7
+
+== global_loans/adv3_u04.onu
+reject type rule=global_borrow_call line=8
+
+== global_loans/adv3_x01.onu
+reject type line=9 msg=this parameter is a reference; pass `&x`
+
+== global_loans/adv3_x02.onu
+reject type line=9 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_loans/adv3_x03.onu
+reject type line=8 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_loans/adv4_l01.onu
+reject type rule=foreign_call_under_global_borrow line=7
+
+== global_loans/adv4_l02.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== global_loans/adv4_l03.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== global_loans/adv4_l04.onu
+reject type rule=foreign_call_under_global_borrow line=7
+
+== global_loans/adv4_l05.onu
+accept
+host: interp [] trap index 0 out of bounds 0 calls=["host_poll", "host_poll"] live=0 held=0 | a64-so n/a
+
+== global_loans/adv4_l06.onu
+reject type rule=foreign_call_under_global_borrow line=7
+
+== global_loans/adv4_l07.onu
+reject type rule=global_borrow_call line=6
+
+== global_loans/adv4_l08.onu
+reject type line=6 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_loans/adv4_l09.onu
+accept
+host: interp [] trap index 0 out of bounds 0 calls=["host_two"] live=0 held=0 | a64-so n/a
+
+== global_loans/adv5_j01.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j02.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j04.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j05.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j06.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j07.onu
+reject type line=13 msg=`match` takes an enum: a name, a field, an element `v[i]`, `&x`, `&mut x` or a call
+
+== global_loans/adv5_j08.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j09.onu
+reject type line=13 msg=expected a place (a name or `a[i]`)
+
+== global_loans/adv5_j10.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j11.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j12.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j14.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j15.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j16.onu
+reject type line=13 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_loans/adv5_j17.onu
+reject type line=13 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_loans/adv5_j18.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_j19.onu
+reject type rule=global_borrow_call line=13
+
+== global_loans/adv5_k01.onu
+reject type rule=global_borrow_call line=14
+
+== global_loans/adv5_k02.onu
+reject type rule=global_borrow_call line=9
+
+== global_loans/adv5_k03.onu
+accept
+[]: interp [4] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv5_k04.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv5_k05.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv6_m01.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv6_m02.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv6_m03.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv6_m04.onu
+reject type rule=global_borrow_call line=10
+
+== global_loans/adv6_m05.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv6_m06.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv6_m07.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv6_m08.onu
+reject type rule=global_borrow_call line=11
+
+== global_loans/adv6_m10.onu
+accept
+[]: interp [4, 4] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv6_m11.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv6_m12.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_loans/adv6_n01.onu
+reject type rule=foreign_call_under_global_borrow line=5
+
+== global_loans/adv6_n03.onu
+accept
+host: interp [] trap index 0 out of bounds 0 calls=["host_poll"] live=0 held=0 | a64-so n/a
+
+== global_loans/adv6_n04.onu
+reject type rule=foreign_call_under_global_borrow line=5
+
+== global_state/att109_a01.onu
+accept
+[]: interp [9, 50, 8] ok live=56 held=56 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_a01b.onu
+accept
+[]: interp [69, 50, 8] ok live=56 held=56 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_a01c.onu
+reject type rule=global_borrow_call line=6
+
+== global_state/att109_a01d.onu
+reject type rule=global_borrow_call line=6
+
+== global_state/att109_a02.onu
+reject type rule=global_borrow_call line=6
+
+== global_state/att109_a03.onu
+reject type rule=global_borrow_call line=5
+
+== global_state/att109_a04.onu
+reject type rule=global_borrow_call line=5
+
+== global_state/att109_a06.onu
+reject type rule=global_borrow_call line=6
+
+== global_state/att109_a07.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109_a08.onu
+reject type rule=global_borrow_call line=6
+
+== global_state/att109_a12.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109_b01.onu
+reject type line=7 msg=`VV[…]` is an element that gives `Vec<u32>`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_state/att109_b02.onu
+reject type line=7 msg=cannot borrow into a `Vec` or `Map` buffer, or an element of a collection whose elements are not plain data: stage 1 has no views into growable storage (RFC-0007 section 11); copy the value out (`v[i]`, `v.get(i)`, `m.get(&k)`, `m.entry_at(i)`) or move it out (`remove`, `pop`, `swap_remove`)
+
+== global_state/att109_b03.onu
+accept
+[]: interp [2, 1, 0] ok live=64 held=64 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_b04.onu
+reject type line=8 msg=`VV[…]` is an element that gives `Vec<u32>`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_state/att109_b05.onu
+reject type line=8 msg=`VV[…]` is an element that gives `Vec<u32>`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_state/att109_b06.onu
+reject type line=7 msg=`VV[…]` is an element that gives `Vec<u32>`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_state/att109_b07.onu
+reject type line=6 msg=`loc[…]` is an element that gives `Vec<u32>`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_state/att109_b08.onu
+reject type line=6 msg=`VV[…]` is an element that gives `Vec<u32>`: pass a resource by its name or field (RFC-0012 4.5)
+
+== global_state/att109_b09.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109_b10.onu
+reject type line=6 msg=`get` copies the value, and Vec<u32> is not plain data; move it out with `remove(&k)` (stage 1 has no references into collection storage, RFC-0007 section 11)
+
+== global_state/att109_b11.onu
+accept
+[]: interp [0] trap live=12 held=12 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_e01.onu
+reject type line=6 msg=a function returning a reference needs exactly one reference parameter in v0
+
+== global_state/att109_e02.onu
+reject type line=6 msg=async fn `t`: parameter `s` must be a plain value or an owned resource (a task outlives its caller, so it cannot hold a borrow)
+
+== global_state/att109_e03.onu
+reject type rule=global_borrow_call line=6
+
+== global_state/att109_e04.onu
+accept
+[]: interp [2] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109_e05.onu
+reject type rule=global_borrow_escapes line=7
+
+== global_state/att109_e06.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109_e07.onu
+reject type rule=global_borrow_escapes line=7
+
+== global_state/att109_e08.onu
+accept
+[]: interp [1, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109_g01.onu
+accept
+[0]: interp [0, 0, 0, 99] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [0, 0, 0, 98] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [0, 0, 0] trap | x64 same | a64 same | thumb n/a | wasm same
+[3]: interp [0, 0, 0, 97] ok | x64 same | a64 same | thumb n/a | wasm same
+[4]: interp [0, 0, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[5]: interp [0, 0, 0, 96] ok | x64 same | a64 same | thumb n/a | wasm same
+[6]: interp [0, 0, 0, 95] ok | x64 same | a64 same | thumb n/a | wasm same
+[7]: interp [0, 0, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[8]: interp [0, 0, 0] trap | x64 same | a64 same | thumb n/a | wasm same
+[9]: interp [0, 0, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[10]: interp [0, 0, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[11]: interp [0, 0, 0, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[12]: interp [0, 0, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[13]: interp [0, 0, 0, 0, 4] ok live=4 held=4 | x64 same | a64 same | thumb n/a | wasm same
+[14]: interp [0, 0, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[15]: interp [0, 0, 0] trap | x64 same | a64 same | thumb n/a | wasm same
+[16]: interp [0, 0, 0, 0, 3, 0] ok live=12 held=12 | x64 same | a64 same | thumb n/a | wasm same
+[17]: interp [0, 0, 0, 7] ok | x64 same | a64 same | thumb n/a | wasm same
+[18]: interp [0, 0, 0, 8, 4, 0] ok live=20 held=20 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_i01.onu
+check-reject capability line=4 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109_i02.onu
+check-reject capability line=5 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109_i03.onu
+check-reject capability line=5 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109_i04.onu
+check-reject capability line=5 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109_i05.onu
+check-reject capability line=4 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109_i06.onu
+check-reject capability line=4 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109_k01.onu
+reject capability rule=heap_global_in_interrupt line=5
+
+== global_state/att109_k02.onu
+reject capability rule=heap_global_in_interrupt line=5
+
+== global_state/att109_k03.onu
+reject capability rule=heap_global_in_interrupt line=4
+
+== global_state/att109_k04.onu
+reject capability rule=heap_global_in_interrupt line=4
+
+== global_state/att109_k05.onu
+reject capability rule=global_in_kernel line=7
+
+== global_state/att109_k06.onu
+accept
+[]: interp [] ok | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== global_state/att109_k07.onu
+check-reject capability line=3 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109_k08.onu
+reject capability line=4 msg=`g` is `no_heap` and names the global `V`, which holds the heap type `Vec<u32>` (RFC-0007 R2)
+
+== global_state/att109_l01.onu
+reject type line=7 msg=cannot assign over this Vec<u32>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_state/att109_l02.onu
+accept
+[]: interp [1] ok live=28 held=28 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_l03.onu
+accept
+[]: interp [1] ok live=16 held=16 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_l04.onu
+accept
+[]: interp [1] ok live=16 held=16 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_l05.onu
+accept
+[]: interp [1] ok live=16 held=16 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_l06.onu
+accept
+[]: interp [3] ok live=24 held=24 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_l07.onu
+accept
+[]: interp [1, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_m01.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m02.onu
+reject type rule=move_out_of_global line=6
+
+== global_state/att109_m03.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m04.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m05.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m06.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m07.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m08.onu
+reject type line=9 msg=an array element cannot own a resource in v0 (`Vec<u32>`): v0 stores no resource in an array
+
+== global_state/att109_m09.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m10.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109_m12.onu
+reject type rule=move_out_of_global line=7
+
+== global_state/att109_m12b.onu
+reject type line=7 msg=`…` is an `unsafe` block that gives `Vec<u32>`: pass a resource by its name or field; or bind it first: `let v = …;`, then pass `&v` (RFC-0012 4.5)
+
+== global_state/att109_m12c.onu
+reject type rule=move_out_of_global line=6
+
+== global_state/att109_m12d.onu
+reject type rule=move_out_of_global line=6
+
+== global_state/att109_m12e.onu
+reject type rule=move_out_of_global line=6
+
+== global_state/att109_m12f.onu
+reject type rule=move_out_of_global line=6
+
+== global_state/att109_m13.onu
+reject type line=9 msg=cannot assign a resource to `x`; bind a new name with `let`
+
+== global_state/att109_m14.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/att109_m15.onu
+reject type line=9 msg=cannot move a resource out of an index; use remove/pop/swap_remove (stage 1 has no references into collection storage, RFC-0007 section 11)
+
+== global_state/att109_m16.onu
+reject type rule=move_out_of_global line=11
+
+== global_state/att109_m17.onu
+reject type line=9 msg=cannot move a resource out of a field in v0; lend it with a `let`/`inout` parameter
+
+== global_state/att109_m18.onu
+accept
+[]: interp [1, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_m19.onu
+reject type line=9 msg=not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a fixed collection of plain data (`&v`, `&mut v`, `&m` for `FixedVec`, `FixedMap`; a `Vec` or `Map` by position: `for i in 0..v.len()`); use `while` for anything else
+
+== global_state/att109_m20.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/att109_p01.onu
+accept
+[1, 2, 3]: interp [1001, 3, 1, 4, 1, 2, 1, 7, 1, 10, 1, 10, 6, 32389647] ok live=72 held=72 | x64 same | a64 same | thumb n/a | wasm same
+[5, 5, 5, 5]: interp [1, 1, 1, 1, 1, 1, 1, 1, 0, 8, 1597360684] ok live=8 held=8 | x64 same | a64 same | thumb n/a | wasm same
+[0]: interp [0, 1, 1, 1, 4, 2, 1] ok live=20 held=20 | x64 same | a64 same | thumb n/a | wasm same
+[100, 7, 3, 9, 100, 2, 40, 41, 42]: interp [100, 2, 301, 2, 7, 2, 22, 1, 3, 1, 10, 1, 9, 1, 28, 1, 2, 1, 40, 1, 121, 1, 41, 1, 124, 1, 42, 1, 127, 1, 30, 15, 1807101321] ok live=144 held=144 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_p02.onu
+accept
+[0]: interp [1, 1, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [1, 1, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_p03.onu
+accept
+[0]: interp [2, 1, 2, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[3]: interp [2, 1, 2, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[9]: interp [2, 1, 2, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_r01.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== global_state/att109_r01b.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/att109_r01c.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== global_state/att109_r01d.onu
+reject type rule=global_borrow_call line=9
+
+== global_state/att109_r01e.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== global_state/att109_r02.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att109_r03.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att109_r04.onu
+accept
+host: interp [] trap trap live=4 held=4
+
+== global_state/att109_r05.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109_r06.onu
+accept
+host: interp [77, 1] ok live=0 held=0
+
+== global_state/att109_r07.onu
+accept
+[]: interp [7, 1] ok live=28 held=28 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_r08.onu
+accept
+host: interp [101, 5] ok live=0 held=0
+
+== global_state/att109_r09.onu
+accept
+host: interp [101, 1] ok live=4 held=4
+
+== global_state/att109_r10.onu
+reject type rule=foreign_call_under_global_borrow line=14
+
+== global_state/att109_r11.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att109_r12.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att109_s01.onu
+accept
+[]: interp [1] ok live=4 held=4 | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s02.onu
+accept
+[]: interp [1] ok live=4 held=4 | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s02b.onu
+accept
+[]: interp [1] ok live=4 held=4 | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s03.onu
+accept
+[]: interp [4] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s03b.onu
+accept
+[]: interp [] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s03c.onu
+accept
+[]: interp [12] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109_s04.onu
+reject type line=4 msg=a global needs a literal initializer of its type
+
+== global_state/att109_s05.onu
+accept
+[]: interp [1] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s06.onu
+accept
+[]: interp [1] ok live=4 held=4 | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s07.onu
+accept
+[]: interp [1] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s08.onu
+accept
+[]: interp [1, 1] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s09.onu
+accept
+[]: interp [1] ok live=4 held=4 | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== global_state/att109_s10.onu
+accept
+[]: interp [1] ok live=4 held=4 | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_s11.onu
+accept
+[]: interp [6] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109_t01.onu
+accept
+[0]: interp [2, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [2, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [2, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[5]: interp [2, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_t02.onu
+accept
+[0]: interp [1, 3, 2] ok live=4 held=4 | x64 same | a64 same | thumb n/a | wasm same
+[3]: interp [1, 3, 5, 7, 9, 5] ok live=8 held=8 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_t03.onu
+reject type rule=global_borrow_escapes line=7
+
+== global_state/att109_t04.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109_t05.onu
+reject type rule=global_borrow_call line=8
+
+== global_state/att109_t06.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109_t07.onu
+accept
+[]: interp [7] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_t08.onu
+accept
+[]: interp [] trap live=4 held=4 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109_v01.onu
+reject type rule=global_holds_resource line=4
+
+== global_state/att109_v02.onu
+reject type line=3 msg=references are only parameter types in this version
+
+== global_state/att109_v03.onu
+reject type rule=global_holds_resource line=5
+
+== global_state/att109_v04.onu
+reject type rule=global_holds_resource line=9
+
+== global_state/att109_v05.onu
+reject type rule=global_holds_resource line=5
+
+== global_state/att109b_g01.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109b_g02.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109b_g03.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109b_g04.onu
+accept
+host: interp [7] trap trap live=0 held=0
+
+== global_state/att109b_g05.onu
+reject type line=15 msg=`*` needs a reference parameter
+
+== global_state/att109b_g06.onu
+accept
+host: interp [5, 2, 2] ok live=0 held=0
+
+== global_state/att109b_g07.onu
+accept
+host: interp [3, 1] ok live=0 held=0
+
+== global_state/att109b_g08.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109b_g09.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109b_h01.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== global_state/att109b_h02.onu
+reject type rule=foreign_call_under_global_borrow line=7
+
+== global_state/att109b_n_l01.onu
+reject type line=6 msg=cannot assign over this Vec<u32>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_state/att109b_n_l03.onu
+accept
+[]: interp [1] ok live=16 held=16 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_n_l04.onu
+accept
+[]: interp [1] ok live=16 held=16 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_n_l06.onu
+accept
+[]: interp [3] ok live=24 held=24 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_n_m01.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109b_n_m03.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109b_n_m05.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109b_n_m06.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109b_n_m07.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109b_n_m08.onu
+reject type line=8 msg=an array element cannot own a resource in v0 (`Vec<u32>`): v0 stores no resource in an array
+
+== global_state/att109b_n_m09.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109b_n_m10.onu
+reject type rule=move_out_of_global line=8
+
+== global_state/att109b_n_m13.onu
+reject type line=8 msg=cannot assign a resource to `x`; bind a new name with `let`
+
+== global_state/att109b_n_m14.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109b_n_m15.onu
+reject type line=8 msg=cannot move a resource out of an index; use remove/pop/swap_remove (stage 1 has no references into collection storage, RFC-0007 section 11)
+
+== global_state/att109b_n_m16.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/att109b_n_m17.onu
+reject type line=8 msg=cannot move a resource out of a field in v0; lend it with a `let`/`inout` parameter
+
+== global_state/att109b_n_m18.onu
+accept
+[]: interp [1, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_n_m19.onu
+reject type line=8 msg=not_iterable: `for` iterates a range (`a..b`, `a..=b`), a view (`&arr`, `&mut arr`, `&arr[a..b]`, a `&[T]` name) or a fixed collection of plain data (`&v`, `&mut v`, `&m` for `FixedVec`, `FixedMap`; a `Vec` or `Map` by position: `for i in 0..v.len()`); use `while` for anything else
+
+== global_state/att109b_n_m20.onu
+reject type rule=move_out_of_global line=9
+
+== global_state/att109b_q00.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_q01.onu
+accept
+[]: interp [1] ok live=20 held=20 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_q02.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_q03.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_q04.onu
+reject type line=5 msg=map value: arrays (wrap the array in a struct) are not supported as elements in v0
+
+== global_state/att109b_q05.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_x01.onu
+accept
+[]: interp [1] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109b_x02.onu
+accept
+[]: interp [] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109b_x03.onu
+accept
+[]: interp [0] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109b_x04.onu
+accept
+[]: interp [11] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109b_x05.onu
+accept
+[]: interp [1] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109b_x06.onu
+accept
+[]: interp [2] ok live=4 held=4 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_x07.onu
+accept
+[]: interp [1] ok | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== global_state/att109b_x08.onu
+accept
+[]: interp [32] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109b_y01.onu
+accept
+host: interp [1, 42] ok live=0 held=0
+
+== global_state/att109c_c01.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_c02.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_c03.onu
+reject type line=19 msg=expected Int { signed: false, bits: 32 }, found Int { signed: true, bits: 32 }
+
+== global_state/att109c_c04.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_c05.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_c06.onu
+accept
+host: interp [9] trap trap live=0 held=0
+
+== global_state/att109c_c07.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_c08.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_c09.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_c10.onu
+accept
+host: interp [] trap trap live=0 held=0
+
+== global_state/att109c_d01.onu
+reject type line=19 msg=bind references with `let`, not `var`
+
+== global_state/att109c_d02.onu
+reject type line=19 msg=bind references with `let`, not `var`
+
+== global_state/att109c_d03.onu
+reject type rule=value_scope_drop line=20
+
+== global_state/att109c_d04.onu
+reject type line=21 msg=cannot assign a resource to `o`; bind a new name with `let`
+
+== global_state/att109c_d05.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/att109c_d06.onu
+reject type rule=value_scope_drop line=12
+
+== global_state/att109c_d07.onu
+reject type rule=value_scope_drop line=12
+
+== global_state/att109c_d08.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/att109c_d09.onu
+reject type rule=value_scope_drop line=10
+
+== global_state/att109c_d09c.onu
+reject type rule=value_scope_drop line=10
+
+== global_state/att109c_d09m.onu
+reject type rule=value_scope_drop line=8
+
+== global_state/att109c_d10.onu
+reject type rule=value_scope_drop line=10
+
+== global_state/att109c_d11.onu
+reject type rule=global_borrow_call line=8
+
+== global_state/att109c_d12.onu
+reject type line=6 msg=`*` needs a reference parameter
+
+== global_state/att109c_d13.onu
+reject type rule=value_scope_drop line=12
+
+== global_state/att109c_z01.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z02.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z03.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z04.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z05.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z06.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z07.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z08.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z09.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z10.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z11.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z12.onu
+accept
+[]: interp [0] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109c_z13.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109c_z14.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109c_z15.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109c_z16.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109c_z17.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109c_z18.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109c_z19.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109c_z20.onu
+reject type rule=global_holds_resource line=10
+
+== global_state/att109d_f01.onu
+reject type line=14 msg=resources cannot be declared inside an `unsafe { … }` value block
+
+== global_state/att109d_f02.onu
+reject type rule=global_borrow_call line=14
+
+== global_state/att109d_f03.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f04.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f05.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f06.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f06m.onu
+reject type rule=value_scope_drop line=9
+
+== global_state/att109d_f07.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f08.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f09.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f10.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f11.onu
+reject type line=14 msg=bind the view (`let s = v.as_slice();`), pass it, or iterate it
+
+== global_state/att109d_f12.onu
+reject type rule=global_borrow_call line=14
+
+== global_state/att109d_f14.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f17.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f18.onu
+reject type line=14 msg=use a stored view through its field: `r.f[i]`, `r.f.len()` or `&r.f[a..b]`
+
+== global_state/att109d_f19.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f20.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_f21.onu
+reject type line=14 msg=resources cannot be declared inside an `unsafe { … }` value block
+
+== global_state/att109d_f22.onu
+reject type rule=value_scope_drop line=14
+
+== global_state/att109d_j01.onu
+reject type rule=value_scope_drop line=12
+
+== global_state/att109d_j02.onu
+reject type rule=value_scope_drop line=13
+
+== global_state/att109d_j03.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_k01.onu
+accept
+[0]: interp [0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [5, 5, 0, 0] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [1, 1, 4] ok live=92 held=92 | x64 same | a64 same | thumb n/a | wasm same
+[3]: interp [6, 6, 5] ok live=116 held=116 | x64 same | a64 same | thumb n/a | wasm same
+[4]: interp [1, 5, 5] ok live=156 held=156 | x64 same | a64 same | thumb n/a | wasm same
+[5]: interp [4, 2, 5, 5, 5] ok live=112 held=112 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109r_m_u04.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_m_u06.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_m_w01.onu
+reject type rule=view_holder_drop line=7
+
+== global_state/att109r_n01.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_n02.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_n03.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_n04.onu
+reject type rule=for_body_drop line=11
+
+== global_state/att109r_n05.onu
+reject type line=11 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_state/att109r_n06.onu
+reject type line=11 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_state/att109r_n07.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_n08.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_n10.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_n11.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_n12.onu
+reject type rule=global_borrow_call line=12
+
+== global_state/att109r_o01.onu
+reject type rule=global_borrow_call line=8
+
+== global_state/att109r_o02.onu
+reject type rule=global_borrow_call line=8
+
+== global_state/att109r_o03.onu
+reject type rule=global_borrow_call line=8
+
+== global_state/att109r_o04.onu
+reject type rule=global_borrow_call line=8
+
+== global_state/att109r_o05.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_o06.onu
+reject type line=8 msg=a resource that holds a view cannot be returned in v0
+
+== global_state/att109r_o07.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_o08.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_r01.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== global_state/att109r_r02.onu
+reject type line=12 msg=`GF` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_state/att109r_r03.onu
+accept
+host: interp [1, 3, 2, 0, 3, 0] ok live=0 held=0
+
+== global_state/att109r_r04.onu
+check-reject capability line=8 msg=`@t.tasks` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109r_s01.onu
+check-reject capability line=8 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109r_s02.onu
+reject type line=7 msg=async fn `t`: a task returns nothing in this slice
+
+== global_state/att109r_s03.onu
+check-reject capability line=6 msg=`@N` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109r_s04.onu
+reject type line=7 msg=async fn `t`: a task returns nothing in this slice
+
+== global_state/att109r_s05.onu
+check-reject capability line=7 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109r_s06.onu
+check-reject capability line=7 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109r_s08.onu
+accept
+[]: interp [] error (runtime: the pilot host has no extern `timer_start` taking 2 argument(s)) | x64 n/a | a64 n/a | thumb ran [] ok | wasm n/a
+
+== global_state/att109r_s09.onu
+check-reject capability line=5 msg=`@N` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== global_state/att109r_t01.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_t02.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_t03.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_t04.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_t05.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_t06.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_t07.onu
+reject type rule=global_borrow_call line=10
+
+== global_state/att109r_t08.onu
+reject type line=10 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_state/att109r_t09.onu
+reject type line=10 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_state/att109r_t10.onu
+reject type rule=for_body_drop line=10
+
+== global_state/att109r_t11.onu
+reject type rule=for_body_drop line=10
+
+== global_state/att109r_u01.onu
+reject type line=3 msg=a `global` FixedVec<Vec<u32>, 4> needs integer elements in v0
+
+== global_state/att109r_u02.onu
+reject type line=4 msg=a global needs a literal initializer of its type
+
+== global_state/att109r_u03.onu
+accept
+[]: interp [0] ok live=12 held=12 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/att109r_u04.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_u05.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_u06.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_u07.onu
+reject type line=5 msg=no method `clear` on FixedMap<u32, u32, 4>; it has len, capacity, insert, get, entry_at, contains_key, remove
+
+== global_state/att109r_u08.onu
+reject type line=4 msg=a global needs a literal initializer of its type
+
+== global_state/att109r_u09.onu
+reject type rule=global_borrow_call line=8
+
+== global_state/att109r_u10.onu
+reject type rule=for_body_drop line=8
+
+== global_state/att109r_u11.onu
+reject type line=10 msg=`GF` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_state/att109r_v01.onu
+reject type rule=value_scope_drop line=11
+
+== global_state/att109r_v02.onu
+reject type rule=value_scope_drop line=11
+
+== global_state/att109r_v03.onu
+reject type rule=value_scope_drop line=11
+
+== global_state/att109r_v04.onu
+reject type line=11 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_state/att109r_v05.onu
+reject type line=11 msg=`V` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_state/att109r_v06.onu
+reject type rule=value_scope_drop line=11
+
+== global_state/att109r_v07.onu
+reject type rule=for_body_drop line=11
+
+== global_state/att109r_v08.onu
+reject type line=11 msg=Vec<u32> cannot be viewed (`&v`, `&v[a..b]`, `for x in &v`) in stage 1: views into growable storage wait for the stage 2 borrow check (RFC-0007 section 11); use `v[i]` or `v.get(i)` (copies), or `for i in 0..v.len()`; pass a copy in a `FixedVec` or an array to code that takes `&[T]`
+
+== global_state/att109r_v09.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_v10.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_v11.onu
+reject type line=11 msg=`match` takes an enum: a name, a field, an element `v[i]`, `&x`, `&mut x` or a call
+
+== global_state/att109r_v12.onu
+reject type rule=value_scope_drop line=11
+
+== global_state/att109r_v13.onu
+reject type rule=global_borrow_call line=12
+
+== global_state/att109r_v15.onu
+reject type rule=value_scope_drop line=12
+
+== global_state/att109r_v16.onu
+reject type rule=value_scope_drop line=11
+
+== global_state/att109r_v17.onu
+reject type line=11 msg=cannot assign a resource to `t`; bind a new name with `let`
+
+== global_state/att109r_v18.onu
+reject type line=11 msg=Vec<u32> has no `as_slice` in stage 1: views into growable storage wait for the stage 2 borrow check (RFC-0007 section 11); use `v[i]` or `v.get(i)` (copies), or `for i in 0..v.len()`; pass a copy in a `FixedVec` or an array to code that takes `&[T]`
+
+== global_state/att109r_v19.onu
+reject type rule=global_borrow_call line=11
+
+== global_state/att109r_w01.onu
+reject type rule=view_holder_drop line=7
+
+== global_state/att109r_w02.onu
+reject type rule=view_holder_drop line=8
+
+== global_state/att109r_w03.onu
+reject type rule=view_holder_drop line=7
+
+== global_state/att109r_w04.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109r_w05.onu
+reject type line=6 msg=field `s`: a resource that holds a view cannot be stored in another resource in v0
+
+== global_state/att109r_w06.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== global_state/att109r_x01.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109r_x02.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109r_x03.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109r_x04.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109r_x05.onu
+accept
+[]: interp [6, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109r_x06.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109r_x07.onu
+accept
+[]: interp [1, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109r_x08.onu
+accept
+[]: interp [0, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109r_x09.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/att109r_x10.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/att109r_x11.onu
+reject type rule=global_borrow_call line=7
+
+== global_state/attf_a01.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/attf_a02.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/attf_a03.onu
+reject type rule=foreign_call_under_global_borrow line=15
+
+== global_state/attf_a07.onu
+reject type rule=foreign_call_under_global_borrow line=14
+
+== global_state/attf_a08.onu
+reject type rule=global_borrow_call line=15
+
+== global_state/attf_a09.onu
+reject type rule=global_borrow_call line=15
+
+== global_state/attf_a10.onu
+reject type rule=for_body_drop line=17
+
+== global_state/attf_a11.onu
+reject type rule=foreign_call_under_global_borrow line=15
+
+== global_state/attf_b01.onu
+accept
+host: interp [5, 3] trap trap live=0 held=0
+
+== global_state/attf_b02.onu
+accept
+host: interp [0] trap trap live=0 held=0
+
+== global_state/attf_b03.onu
+accept
+host: interp [1] trap trap live=0 held=0
+
+== global_state/attf_b04.onu
+accept
+host: interp [5] trap trap live=0 held=0
+
+== global_state/attf_b05.onu
+accept
+host: interp [0] trap trap live=0 held=0
+
+== global_state/attf_b06.onu
+accept
+host: interp [0, 3, 3] ok live=0 held=0
+
+== global_state/attf_b07.onu
+accept
+host: interp [0] trap trap live=0 held=0
+
+== global_state/attrb_global_holder_param.onu
+accept
+[0]: interp [6, 3, 7, 101, 0, 5, 3, 7, 103, 102, 0] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [6, 3, 7, 101, 0, 6, 3, 7, 103, 102, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_state/attrb_h15ml.onu
+accept
+host: interp [0] trap trap live=0 held=0
+
+== global_state/attrb_param_after.onu
+reject type rule=view_holder_drop line=10
+
+== global_state/attrb_r03m.onu
+accept
+host: interp [1, 3] trap trap live=0 held=0
+
+== global_state/attrb_r03ml.onu
+accept
+host: interp [5] trap trap live=0 held=0
+
+== global_state/attrb_w06ml.onu
+accept
+host: interp [0] trap trap live=0 held=0
+
+== global_state/attrb_w06u.onu
+accept
+host: interp [0] trap trap live=0 held=0
+
+== global_state/attw_m01.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m02.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m03.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m04.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m05.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m06.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m07.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m08.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m12.onu
+reject type line=10 msg=cannot assign a resource to `w`; bind a new name with `let`
+
+== global_state/attw_m14.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m15.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m17.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m18.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m19.onu
+reject type line=10 msg=an array element cannot own a resource in v0 (`Vec<u32>`): v0 stores no resource in an array
+
+== global_state/attw_m21.onu
+accept
+[]: interp [2, 0] ok live=16 held=16 | x64 same | a64 same | thumb n/a | wasm same
+
+== global_state/attw_m23.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m25.onu
+reject type rule=move_out_of_global line=10
+
+== global_state/attw_m26.onu
+reject type rule=move_out_of_global line=4
+
+== global_state/attw_m27.onu
+reject type rule=move_out_of_global line=5
+
+== ir/adv_backedge_bad.oir
+verify-reject verify line=12 msg=`^d` branches to the entry block `^entry`, which runs once per call
+
+== ir/adv_backedge_to_entry.oir
+verify-reject verify line=12 msg=`^d` branches to the entry block `^entry`, which runs once per call
+
+== ir/adv_big.oir
+slow
+accept
+[]: interp [] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/adv_dup.oir
+verify-reject verify line=17 msg=block `^j` is defined more than once
+
+== ir/adv_entryty_bad.oir
+verify-reject verify line=6 msg=the entry block's parameters must be absent or exactly the function's parameters
+
+== ir/adv_irreducible_bad.oir
+verify-reject verify line=16 msg=`%x` is used in `^e`, which its definition in `^a` does not dominate
+
+== ir/adv_irreducible_ok.oir
+accept
+[]: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/adv_selfloop_bad.oir
+verify-reject verify line=9 msg=`%q` is used before its definition
+
+== ir/adv_selfloop_ok.oir
+accept
+[]: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/adv_shadow_bad.oir
+verify-reject verify line=8 msg=`%p` is defined more than once
+
+== ir/adv_switchcasearg_bad.oir
+verify-reject verify line=6 msg=`%k` is used in `^entry`, which its definition in `^d` does not dominate
+
+== ir/adv_switchmulti_bad.oir
+verify-reject verify line=11 msg=`%k` is used in `^j`, which its definition in `^a` does not dominate
+
+== ir/adv_switchmulti_ok.oir
+accept
+[]: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/adv_twice.oir
+verify-reject verify line=6 msg=the entry block's parameters must be absent or exactly the function's parameters
+
+== ir/adv_two.oir
+verify-reject verify line=6 msg=the entry block's parameters must be absent or exactly the function's parameters
+
+== ir/adv_unreachable_only.oir
+accept
+[]: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/adv_unreachdef_bad.oir
+verify-reject verify line=11 msg=`%k` is used in `^j`, which its definition in `^u` does not dominate
+
+== ir/adv_unreachpred_ok.oir
+accept
+[]: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/probes129_p01_zero_alloc.oir
+accept
+[]: interp [7] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/probes129_p02_entry_loop.oir
+verify-reject verify line=17 msg=`^again` branches to the entry block `^entry`, which runs once per call
+
+== ir/probes129_p03_ptr_import.oir
+accept
+[]: interp [] error (runtime: the pilot host has no extern `getp` taking 1 argument(s)) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== ir/probes129_p04_export_memory.oir
+accept
+[]: interp [3] ok | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== ir/probes129_p05_globals.oir
+accept
+[]: interp [1, 3, 1, 4294967294, 255] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/probes129_p06_fcvt.oir
+accept
+[]: interp [] error (runtime: input(0) is out of range (len 0)) | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/probes129_p07_misc.oir
+accept
+[]: interp [250, 4, 0, 1, 4294934528, 4294934528] trap | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/probes129b_q01_empty_struct.onu
+accept
+[]: interp [5] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/probes129b_q02_zero_array.onu
+accept
+[]: interp [3] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/judge0018_holder_disjoint.onu
+accept
+[]: interp [] ok (ret=3) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/judge0018_holder_disjoint2.onu
+reject type line=9 msg=`y` is changed while `s` borrows it
+
+== loan_alias/judge0018_prec_holder.onu
+reject type line=9 msg=`y` is changed while `s` borrows it
+
+== loan_alias/judge0018_prec_holder2.onu
+reject type line=8 msg=`y` is changed while `p` borrows it
+
+== loan_alias/judge0018_prec_lastuse.onu
+reject type line=6 msg=`a` is changed while `r` borrows it
+
+== loan_alias/judge0018_prec_liveness.onu
+accept
+[]: interp [] ok (ret=3) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/judge0018_rfc52_consume.onu
+reject type line=10 msg=`sc` is changed while `d` borrows it
+
+== loan_alias/judge0018_rfc63_index_call.onu
+accept
+[]: interp [] ok (ret=2) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/judge0018_rfc63_index_call_slice.onu
+accept
+[]: interp [] ok (ret=2) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/judge0018b_h1_identity.onu
+reject type rule=move_while_borrowed line=9
+
+== loan_alias/judge0018b_h1_pass6.onu
+reject type line=5 msg=the index changes `p`, which it indexes into; bind the index with `let` first
+
+== loan_alias/judge0018b_inner_ref.onu
+reject type line=4 msg=field `inner`: a resource field can hold a view `&[T]` in v0, not other references
+
+== loan_alias/judge0018b_mixed_arr.onu
+reject type line=4 msg=expected Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]), found Struct("&mut[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }])
+
+== loan_alias/judge0018b_mixed_fixedvec.onu
+reject type line=4 msg=expected Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]), found Struct("&mut[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }])
+
+== loan_alias/judge0018b_mixed_narrow.onu
+reject type line=4 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== loan_alias/judge0018b_mixed_slice.onu
+reject type line=4 msg=expected Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]), found Struct("&mut[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }])
+
+== loan_alias/judge0018b_mixed_vec.onu
+reject type line=4 msg=expected Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]), found Struct("&mut[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }])
+
+== loan_alias/judge0018b_mutsw.onu
+reject type line=4 msg=cannot assign over this &mut[]: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== loan_alias/judge0018b_mutsw_vec.onu
+reject type line=4 msg=cannot assign over this &mut[]: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== loan_alias/judge0018b_opt_field.onu
+reject type line=3 msg=field `o`: a resource that holds a view cannot be stored in another resource in v0
+
+== loan_alias/judge0018b_same_fixedvec_sw_only.onu
+reject type line=4 msg=expected Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]), found Struct("&mut[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }])
+
+== loan_alias/judge0018b_seqform.onu
+reject type line=8 msg=an array element cannot own a resource in v0 (`Vec<u32>`): v0 stores no resource in an array
+
+== loan_alias/judge0018b_u1_vec_arr.onu
+reject type line=5 msg=the index changes `p`, which it indexes into; bind the index with `let` first
+
+== loan_alias/judge0018b_u1_vec_arr_seq.onu
+reject type line=5 msg=this parameter is a reference; pass `&mut x`
+
+== loan_alias/p6_h1.onu
+reject type rule=move_while_borrowed line=8
+
+== loan_alias/p6_h2.onu
+reject type line=7 msg=`a` is borrowed by one part of `h` and used in a conflicting way by another
+
+== loan_alias/p6_h3.onu
+reject type line=7 msg=`arr` is used while `a` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_h4.onu
+reject type line=8 msg=`a` is borrowed by one part of `h` and used in a conflicting way by another
+
+== loan_alias/p6_o1.onu
+reject type line=2 msg=references are only parameter types in this version
+
+== loan_alias/p6_o2.onu
+reject type line=2 msg=references are only parameter types in this version
+
+== loan_alias/p6_o3.onu
+reject type line=2 msg=references are only parameter types in this version
+
+== loan_alias/p6_o4.onu
+reject type line=2 msg=`Result` can hold a shared view in v0, not a `&mut` one
+
+== loan_alias/p6_o5.onu
+reject type line=3 msg=`Option` payload: resources that hold a view are not supported here in v0
+
+== loan_alias/p6_q_A10.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A10b.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A11.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A12.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A16.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A17.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A18.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A19.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A2.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A20.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A21.onu
+reject type line=12 msg=`arr` is used while `a` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_A2b.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A3.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A4.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A5.onu
+reject type line=12 msg=`a` is borrowed by one part of `h` and used in a conflicting way by another
+
+== loan_alias/p6_q_A6.onu
+reject type rule=move_while_borrowed line=12
+
+== loan_alias/p6_q_A7.onu
+reject type line=12 msg=`a` is changed while `b` borrows it
+
+== loan_alias/p6_q_B1.onu
+reject type rule=move_while_borrowed line=9
+
+== loan_alias/p6_q_B10.onu
+reject type line=10 msg=`h1` is changed while `b` borrows it
+
+== loan_alias/p6_q_B2.onu
+reject type line=9 msg=a view field takes a borrow, like `&buf` or `&buf[a..b]`
+
+== loan_alias/p6_q_B3.onu
+reject type line=10 msg=a view field takes a borrow, like `&buf` or `&buf[a..b]`
+
+== loan_alias/p6_q_B4.onu
+reject type line=10 msg=`h1` is changed while `b` borrows it
+
+== loan_alias/p6_q_B5.onu
+reject type rule=move_while_borrowed line=10
+
+== loan_alias/p6_q_B6.onu
+reject type line=10 msg=`h1` is changed while `h2` borrows it
+
+== loan_alias/p6_q_B7.onu
+reject type line=10 msg=a view field takes a borrow, like `&buf` or `&buf[a..b]`
+
+== loan_alias/p6_q_B8.onu
+reject type rule=move_while_borrowed line=9
+
+== loan_alias/p6_q_B9.onu
+reject type line=9 msg=a view field takes a borrow, like `&buf` or `&buf[a..b]`
+
+== loan_alias/p6_q_C1.onu
+reject type rule=move_while_borrowed line=6
+
+== loan_alias/p6_q_C10.onu
+reject type rule=move_while_borrowed line=6
+
+== loan_alias/p6_q_C11.onu
+reject type line=8 msg=`a` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== loan_alias/p6_q_C12.onu
+reject type rule=move_while_borrowed line=8
+
+== loan_alias/p6_q_C1b.onu
+reject type line=6 msg=`arr` is used while `a` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_C2.onu
+reject type line=4 msg=a resource that holds a view cannot be returned in v0
+
+== loan_alias/p6_q_C3.onu
+reject type rule=move_while_borrowed line=6
+
+== loan_alias/p6_q_C4.onu
+reject type line=4 msg=a resource that holds a view cannot be returned in v0
+
+== loan_alias/p6_q_C5.onu
+reject type line=4 msg=a resource that holds a view cannot be returned in v0
+
+== loan_alias/p6_q_C6.onu
+reject type rule=move_while_borrowed line=6
+
+== loan_alias/p6_q_C7.onu
+reject type line=4 msg=a resource that holds a view cannot be returned in v0
+
+== loan_alias/p6_q_C8.onu
+reject type rule=move_while_borrowed line=6
+
+== loan_alias/p6_q_C9.onu
+reject type rule=move_while_borrowed line=6
+
+== loan_alias/p6_q_D1.onu
+reject type line=9 msg=`a` is used while `q` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_D2.onu
+reject type line=9 msg=`a` is used while `q` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_D3.onu
+reject type line=9 msg=`a` is used while `q` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_D4.onu
+reject type line=9 msg=`a` is used while `q` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_D5.onu
+reject type line=9 msg=`a` is used while `h1` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_D6.onu
+reject type line=9 msg=`a` is used while `h1` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_D7.onu
+reject type line=9 msg=`arr` is used while `a` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_D8.onu
+reject type line=9 msg=`a` is used while `h1` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_E1.onu
+reject type line=7 msg=`a` is used while `c` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_E2.onu
+reject type rule=move_while_borrowed line=7
+
+== loan_alias/p6_q_E3.onu
+reject type rule=move_while_borrowed line=7
+
+== loan_alias/p6_q_E4.onu
+reject type line=7 msg=`a` is used while `h` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p6_q_E5.onu
+reject type line=4 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== loan_alias/p6_q_E6.onu
+reject type line=4 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== loan_alias/p6_q_E7.onu
+reject type line=4 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== loan_alias/p6_q_E8.onu
+reject type line=4 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== loan_alias/p6_q_F1.onu
+accept
+[]: interp [] ok (ret=1) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_q_F2.onu
+accept
+[]: interp [] ok (ret=7) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_q_F3.onu
+accept
+[]: interp [] ok (ret=9) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_q_F4.onu
+accept
+[]: interp [] ok (ret=0) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_q_F5.onu
+accept
+[]: interp [] ok (ret=2) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_q_F7.onu
+accept
+[]: interp [] ok (ret=5) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_q_F8.onu
+accept
+[]: interp [] ok (ret=2) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_u1.onu
+reject type line=4 msg=the index changes `h`, which it indexes into; bind the index with `let` first
+
+== loan_alias/p6_u2.onu
+reject type line=4 msg=the index changes `h`, which it indexes into; bind the index with `let` first
+
+== loan_alias/p6_u3.onu
+reject type line=4 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/p6_u4.onu
+reject type line=4 msg=`h` is changed while `q` borrows it
+
+== loan_alias/p6_u5.onu
+reject type line=4 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/p6_u6.onu
+accept
+[]: interp [] ok (ret=0) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p6_u7.onu
+reject type line=4 msg=the index changes `h`, which it indexes into; bind the index with `let` first
+
+== loan_alias/p7_b7_1_main_fixedvec.onu
+reject type line=15 msg=`z` is changed while `x` borrows it
+
+== loan_alias/p7_b7_1_uaf_callee.onu
+reject type line=11 msg=`y` is changed while `p` borrows it
+
+== loan_alias/p7_b7_1_uaf_local.onu
+reject type line=14 msg=`y` is changed while `s` borrows it
+
+== loan_alias/p7_t1.onu
+reject type line=4 msg=cannot assign over this &mut[]: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== loan_alias/p7_t2.onu
+reject type line=4 msg=expected Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]), found Struct("&mut[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }])
+
+== loan_alias/p7_t3.onu
+reject type line=4 msg=expected Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]), found Struct("&mut[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }])
+
+== loan_alias/p7_t4.onu
+reject type line=4 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/p7_t5.onu
+reject type line=4 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/p7_t6.onu
+reject type line=4 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/p7_t7.onu
+reject type line=9 msg=`h` is changed while `s` borrows it
+
+== loan_alias/p7_t8.onu
+reject type line=5 msg=this parameter is a reference; pass `&mut x`
+
+== loan_alias/p7_t9.onu
+reject type line=5 msg=this parameter is a reference; pass `&mut x`
+
+== loan_alias/p7_tx.onu
+reject type line=5 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/p7_u1.onu
+reject type line=9 msg=`r` is borrowed by one part of `h` and used in a conflicting way by another
+
+== loan_alias/p7_u2.onu
+reject type line=9 msg=`r` is used while `h` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p7_u3.onu
+reject type rule=move_while_borrowed line=9
+
+== loan_alias/p7_u4.onu
+reject type line=8 msg=a view field takes a borrow, like `&buf` or `&buf[a..b]`
+
+== loan_alias/p7_u5.onu
+accept
+[]: interp [5] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p7_v1.onu
+reject type line=11 msg=`z` is changed while `x` borrows it
+
+== loan_alias/p7_v3.onu
+reject type line=9 msg=`z` is changed while `h` borrows it
+
+== loan_alias/p8b_g1.onu
+reject type line=4 msg=the index changes `LOG`, which it indexes into; bind the index with `let` first
+
+== loan_alias/p8b_g2.onu
+accept
+[]: interp [] ok (ret=1) live=4 held=4 | x64 same | a64 same | thumb n/a | wasm same
+
+== loan_alias/p8b_g3.onu
+reject type rule=global_borrow_call line=4
+
+== loan_alias/p8b_g4.onu
+reject type rule=global_borrow_call line=4
+
+== loan_alias/p8b_g5.onu
+reject type line=4 msg=the index changes `LOG`, which it indexes into; bind the index with `let` first
+
+== loan_alias/p8b_h1.onu
+reject type rule=global_borrow_call line=5
+
+== loan_alias/p8b_h2.onu
+accept
+[]: interp [] ok (ret=1) live=4 held=4 | x64 same | a64 same | thumb n/a | wasm same
+
+== loan_alias/p8b_h3.onu
+accept
+[]: interp [] ok (ret=1) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_h4.onu
+reject type rule=global_borrow_call line=5
+
+== loan_alias/p8b_h5.onu
+reject type rule=global_borrow_call line=6
+
+== loan_alias/p8b_p1.onu
+accept
+[]: interp [] ok (ret=14) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_p10.onu
+reject type line=2 msg=Vec<u32> has no `as_slice` in stage 1: views into growable storage wait for the stage 2 borrow check (RFC-0007 section 11); use `v[i]` or `v.get(i)` (copies), or `for i in 0..v.len()`; pass a copy in a `FixedVec` or an array to code that takes `&[T]`
+
+== loan_alias/p8b_p2.onu
+reject type line=4 msg=this parameter is a reference; pass `&mut x`
+
+== loan_alias/p8b_p3.onu
+accept
+[]: interp [] ok (ret=3) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_p4.onu
+reject type line=3 msg=field `p`: a resource that holds a view cannot be stored in another resource in v0
+
+== loan_alias/p8b_p5.onu
+reject type line=3 msg=`r` is used while `h` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p8b_p6.onu
+reject type line=2 msg=a global needs a literal initializer of its type
+
+== loan_alias/p8b_p7.onu
+reject type line=9 msg=`y` is changed while `s` borrows it
+
+== loan_alias/p8b_p8.onu
+reject type line=4 msg=`a` is changed while `r` borrows it
+
+== loan_alias/p8b_p9.onu
+reject type line=2 msg=no method `get_mut` on Vec<Vec<u32>>; it has len, capacity, push, try_push, pop, get, insert, remove, swap_remove, swap, truncate, clear, reserve, try_reserve
+
+== loan_alias/p8b_q1.onu
+reject type line=4 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/p8b_q2.onu
+reject type line=3 msg=`o` is changed while `s` borrows it
+
+== loan_alias/p8b_q3.onu
+reject type line=3 msg=`o` is used while `old` (a `&mut` borrow of it) is still in use
+
+== loan_alias/p8b_q4.onu
+reject type line=2 msg=an array element cannot own a resource in v0 (`Vec<u32>`): v0 stores no resource in an array
+
+== loan_alias/p8b_q5.onu
+reject type line=3 msg=`Option` payload: resources that hold a view are not supported here in v0
+
+== loan_alias/p8b_q6.onu
+accept
+[]: interp [] ok (ret=7) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_q7.onu
+reject type line=2 msg=return a borrow of `b`, like `&b[i]`
+
+== loan_alias/p8b_q8.onu
+reject type line=9 msg=`x` is changed while `s` borrows it
+
+== loan_alias/p8b_q9.onu
+accept
+[]: interp [] ok (ret=3) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_r1.onu
+accept
+[]: interp [] ok (ret=47) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_r2.onu
+accept
+[]: interp [] ok (ret=6) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_r3.onu
+accept
+[]: interp [] ok (ret=4) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_t1.onu
+reject type line=4 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/p8b_t10.onu
+reject type line=4 msg=a function returning a reference needs exactly one reference parameter in v0
+
+== loan_alias/p8b_t11.onu
+reject type line=4 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/p8b_t2.onu
+reject type line=4 msg=field `h`: a resource field can hold a view `&[T]` in v0, not other references
+
+== loan_alias/p8b_t3.onu
+reject type line=4 msg=`Vec` element: values that hold a view are not supported as elements in v0
+
+== loan_alias/p8b_t4.onu
+reject type line=3 msg=references are only parameter types in this version
+
+== loan_alias/p8b_t5.onu
+reject type line=4 msg=a resource that holds a view cannot be returned in v0
+
+== loan_alias/p8b_t6.onu
+reject type line=3 msg=references are only parameter types in this version
+
+== loan_alias/p8b_t7.onu
+accept
+[]: interp [5] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/p8b_t8.onu
+reject type line=3 msg=v0 builds an `Option`/`Result` holding a view only from a text literal or a text function (`text::from_utf8`, `s.get(a..b)`)
+
+== loan_alias/p8b_t9.onu
+reject type line=4 msg=`FixedVec` element: values that hold a view are not supported as elements in v0
+
+== loan_alias/pass8_d1.onu
+reject type line=4 msg=cannot assign over this &mut[]: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== loan_alias/pass8_d2.onu
+reject type line=5 msg=cannot assign over this &mut[]: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== loan_alias/pass8_r1.onu
+accept
+[]: interp [] ok (ret=5) | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/reborrow_used_after_parent.onu
+reject type line=8 msg=`r` is used while `q` (a `&mut` borrow of it) is still in use
+
+== scope_drops/att122_c01.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== scope_drops/att122_c02.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== scope_drops/att122_c03.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== scope_drops/att122_c04.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== scope_drops/att122_c05.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== scope_drops/att122_c06.onu
+reject type rule=foreign_call_under_global_borrow line=10
+
+== scope_drops/att122_d01.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_d03.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_d04.onu
+reject type rule=for_body_drop line=9
+
+== scope_drops/att122_d05.onu
+reject type rule=for_body_drop line=9
+
+== scope_drops/att122_d06.onu
+reject type line=6 msg=modules are part of candidate C in v0
+
+== scope_drops/att122_d08.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_d09.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_d10.onu
+reject type rule=for_body_drop line=11
+
+== scope_drops/att122_d11.onu
+reject type rule=global_borrow_call line=6
+
+== scope_drops/att122_d12.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_d13.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_d14.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_d15.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122_f01.onu
+reject type rule=for_body_drop line=12
+
+== scope_drops/att122_f02.onu
+reject type line=12 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/att122_f03.onu
+reject type rule=for_body_drop line=13
+
+== scope_drops/att122_f04.onu
+reject type rule=for_body_drop line=13
+
+== scope_drops/att122_f05.onu
+reject type rule=for_body_drop line=12
+
+== scope_drops/att122_f06.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122_f07.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122_f08.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_f09.onu
+reject type line=12 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/att122_f10.onu
+reject type rule=for_body_drop line=12
+
+== scope_drops/att122_f11.onu
+reject type line=12 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/att122_f12.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_f13.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_f14.onu
+reject type line=12 msg=`*` needs a reference parameter
+
+== scope_drops/att122_f15.onu
+accept
+[]: interp [1, 2, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_g01.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_g02.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122_g03.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_g04.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_h01.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122_h02.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122_h03.onu
+reject type rule=temporary_holds_view line=12
+
+== scope_drops/att122_h04.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_h05.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h06.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_h07.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h08.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h09.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h10.onu
+reject type line=12 msg=a resource or class literal can only initialize a `let`/`var` binding
+
+== scope_drops/att122_h11.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h12.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h13.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h14.onu
+reject type line=12 msg=a resource that holds a view cannot be returned in v0
+
+== scope_drops/att122_h15.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h16.onu
+reject type line=12 msg=field `a`: a resource that holds a view cannot be stored in another resource in v0
+
+== scope_drops/att122_h17.onu
+reject type line=12 msg=`match` takes an enum: a name, a field, an element `v[i]`, `&x`, `&mut x` or a call
+
+== scope_drops/att122_h18.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_h19.onu
+accept
+[]: interp [5, 3, 6, 3, 7, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_h20.onu
+reject type rule=view_holder_drop line=15
+
+== scope_drops/att122_j01.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_j02.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_j03.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_j04.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_j05.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_j06.onu
+accept
+[]: interp [0, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_j07.onu
+accept
+[]: interp [0, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_j08.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_j09.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_j10.onu
+reject type rule=view_holder_drop line=15
+
+== scope_drops/att122_j11.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_j12.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_j13.onu
+reject type rule=view_holder_drop line=14
+
+== scope_drops/att122_j14.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_j15.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_j16.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_j17.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_j18.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_j19.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122_j20.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_j21.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_j22.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122_j23.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122_j24.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_k01.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122_k02.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122_k03.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_k04.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_k05.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122_k06.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_k07.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_k08.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122_p01.onu
+accept
+[]: interp [5, 6, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_p02.onu
+accept
+[]: interp [0, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_p03.onu
+accept
+[]: interp [0, 2, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_p04.onu
+accept
+[]: interp [5, 6] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_p05.onu
+accept
+[]: interp [5, 6, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_p06.onu
+accept
+[]: interp [1, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122_p07.onu
+accept
+[]: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_c01.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== scope_drops/att122n_c02.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== scope_drops/att122n_c03.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== scope_drops/att122n_c04.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== scope_drops/att122n_c05.onu
+reject type rule=foreign_call_under_global_borrow line=8
+
+== scope_drops/att122n_c06.onu
+reject type rule=foreign_call_under_global_borrow line=10
+
+== scope_drops/att122n_d01.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_d03.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_d04.onu
+reject type rule=for_body_drop line=9
+
+== scope_drops/att122n_d05.onu
+reject type rule=for_body_drop line=9
+
+== scope_drops/att122n_d06.onu
+reject type line=6 msg=modules are part of candidate C in v0
+
+== scope_drops/att122n_d08.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_d09.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_d10.onu
+reject type rule=for_body_drop line=11
+
+== scope_drops/att122n_d11.onu
+reject type rule=global_borrow_call line=6
+
+== scope_drops/att122n_d12.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_d13.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_d14.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_d15.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/att122n_f01.onu
+reject type rule=for_body_drop line=12
+
+== scope_drops/att122n_f02.onu
+reject type line=12 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/att122n_f03.onu
+reject type rule=for_body_drop line=13
+
+== scope_drops/att122n_f04.onu
+reject type rule=for_body_drop line=13
+
+== scope_drops/att122n_f05.onu
+reject type rule=for_body_drop line=12
+
+== scope_drops/att122n_f06.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122n_f07.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122n_f08.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_f09.onu
+reject type line=12 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/att122n_f10.onu
+reject type rule=for_body_drop line=12
+
+== scope_drops/att122n_f11.onu
+reject type line=12 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/att122n_f12.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_f13.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_f14.onu
+reject type line=12 msg=`*` needs a reference parameter
+
+== scope_drops/att122n_f15.onu
+accept
+[]: interp [1, 2, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_g01.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_g02.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122n_g03.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_g04.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_h01.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122n_h02.onu
+reject type line=12 msg=expected a place (a name or `a[i]`)
+
+== scope_drops/att122n_h03.onu
+reject type rule=temporary_holds_view line=12
+
+== scope_drops/att122n_h04.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_h05.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h06.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_h07.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h08.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h09.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h10.onu
+reject type line=12 msg=a resource or class literal can only initialize a `let`/`var` binding
+
+== scope_drops/att122n_h11.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h12.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h13.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h14.onu
+reject type line=12 msg=a resource that holds a view cannot be returned in v0
+
+== scope_drops/att122n_h15.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h16.onu
+reject type line=12 msg=field `a`: a resource that holds a view cannot be stored in another resource in v0
+
+== scope_drops/att122n_h17.onu
+reject type line=12 msg=`match` takes an enum: a name, a field, an element `v[i]`, `&x`, `&mut x` or a call
+
+== scope_drops/att122n_h18.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_h19.onu
+accept
+[]: interp [5, 3, 6, 3, 7, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_h20.onu
+reject type rule=view_holder_drop line=15
+
+== scope_drops/att122n_j01.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_j02.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_j03.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_j04.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_j05.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_j06.onu
+accept
+[]: interp [0, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_j08.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_j09.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_j10.onu
+reject type rule=view_holder_drop line=15
+
+== scope_drops/att122n_j11.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_j12.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_j13.onu
+reject type rule=view_holder_drop line=14
+
+== scope_drops/att122n_j14.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_j15.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_j16.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_j17.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_j18.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_j19.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122n_j20.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_j21.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_j22.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122n_j23.onu
+reject type rule=global_borrow_call line=12
+
+== scope_drops/att122n_j24.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_k01.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122n_k02.onu
+reject type rule=global_borrow_call line=13
+
+== scope_drops/att122n_k03.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_k04.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_k05.onu
+reject type rule=view_holder_drop line=13
+
+== scope_drops/att122n_k06.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_k07.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_k08.onu
+reject type rule=view_holder_drop line=12
+
+== scope_drops/att122n_p01.onu
+accept
+[]: interp [5, 6, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_p02.onu
+accept
+[]: interp [0] trap | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_p03.onu
+accept
+[]: interp [0, 2, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_p04.onu
+accept
+[]: interp [5, 6] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_p05.onu
+accept
+[]: interp [5, 6, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_p06.onu
+accept
+[]: interp [1, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/att122n_p07.onu
+accept
+[]: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h12_c01.onu
+accept
+[]: interp [2, 5, 2, 6] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h12_c02.onu
+accept
+[]: interp [0, 6, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h12_c03.onu
+accept
+[]: interp [0, 6] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h12_c04.onu
+accept
+[]: interp [0, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h12_c05.onu
+accept
+[]: interp [0, 7] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h12_c06.onu
+accept
+host: interp [] ok ret=0 live=0 held=0 | a64-so n/a
+
+== scope_drops/h12_c07.onu
+accept
+host: interp [] trap index 1 out of bounds 0 calls=["host_poll"] live=0 held=0 | a64-so n/a
+
+== scope_drops/h12_n06.onu
+reject type line=7 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/h12_o05.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/h12_o07.onu
+reject type rule=for_body_drop line=8
+
+== scope_drops/h12_r01.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== scope_drops/h12_t10.onu
+reject type rule=for_body_drop line=7
+
+== scope_drops/h12_u10.onu
+reject type rule=for_body_drop line=8
+
+== scope_drops/h12_w02.onu
+reject type rule=view_holder_drop line=8
+
+== scope_drops/h12_w03.onu
+reject type rule=view_holder_drop line=7
+
+== scope_drops/h12_w06.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== scope_drops/h12_x01.onu
+reject type line=9 msg=cannot assign a resource to `o`; bind a new name with `let`
+
+== scope_drops/h12_x02.onu
+reject type line=9 msg=`Option` payload: resources that hold a view are not supported here in v0
+
+== scope_drops/h12_x04.onu
+reject type rule=for_body_drop line=9
+
+== scope_drops/h12_x05.onu
+reject type rule=global_borrow_call line=9
+
+== scope_drops/h12_x06.onu
+reject type rule=view_holder_drop line=9
+
+== scope_drops/h12_x07.onu
+reject type line=9 msg=cannot assign a resource to `o`; bind a new name with `let`
+
+== scope_drops/h12_x08.onu
+reject type line=9 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/h12_x09.onu
+reject type rule=for_body_drop line=9
+
+== scope_drops/h12_x10.onu
+reject type rule=for_body_drop line=9
+
+== scope_drops/h12_x11.onu
+reject type rule=view_holder_drop line=9
+
+== scope_drops/h12_x12.onu
+reject type line=10 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/h12_x13.onu
+reject type rule=temporary_holds_view line=10
+
+== scope_drops/h12_x14.onu
+reject type line=10 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== scope_drops/h13_y01.onu
+reject type rule=view_holder_drop line=10
+
+== scope_drops/h13_y02.onu
+reject type rule=view_holder_drop line=10
+
+== scope_drops/h13_y03.onu
+reject type rule=global_borrow_call line=10
+
+== scope_drops/h13_y04.onu
+reject type rule=global_borrow_call line=10
+
+== scope_drops/h13_y05.onu
+reject type rule=global_borrow_call line=10
+
+== scope_drops/h13_y06.onu
+reject type rule=view_holder_drop line=10
+
+== scope_drops/h13_y07.onu
+reject type rule=view_holder_drop line=11
+
+== scope_drops/h13_z01.onu
+accept
+[]: interp [0, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h13_z02.onu
+accept
+[]: interp [5, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h13_z03.onu
+accept
+[]: interp [0, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== scope_drops/h13_z04.onu
+accept
+[]: interp [0, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_a01.onu
+reject type line=17 msg=`match` needs an enum value, found Tok
+
+== temporaries/att118_a02.onu
+reject type rule=global_borrow_call line=17
+
+== temporaries/att118_a03.onu
+reject type rule=value_scope_drop line=17
+
+== temporaries/att118_a04.onu
+reject type rule=global_borrow_call line=17
+
+== temporaries/att118_a05.onu
+reject type rule=global_borrow_call line=17
+
+== temporaries/att118_a06.onu
+reject type rule=global_borrow_call line=17
+
+== temporaries/att118_a07.onu
+reject type rule=global_borrow_call line=17
+
+== temporaries/att118_a08.onu
+reject type rule=global_borrow_call line=17
+
+== temporaries/att118_a09.onu
+reject type rule=global_borrow_call line=17
+
+== temporaries/att118_a10.onu
+accept
+[]: interp [1001, 42, 1, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_a12.onu
+accept
+[]: interp [5, 1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_a13.onu
+accept
+[]: interp [5, 2, 2, 1, 1001] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_a14.onu
+accept
+[]: interp [1001, 42, 1, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_a15.onu
+reject type line=17 msg=`match` needs an enum value, found Tok
+
+== temporaries/att118_b01.onu
+reject type rule=value_scope_drop line=17
+
+== temporaries/att118_b02.onu
+reject type rule=value_scope_drop line=17
+
+== temporaries/att118_b03.onu
+reject type rule=value_scope_drop line=17
+
+== temporaries/att118_b04.onu
+reject type rule=value_scope_drop line=17
+
+== temporaries/att118_b05.onu
+reject type rule=value_scope_drop line=17
+
+== temporaries/att118_b06.onu
+reject type rule=value_scope_drop line=17
+
+== temporaries/att118_b07.onu
+reject type rule=global_borrow_call line=18
+
+== temporaries/att118_b08.onu
+reject type rule=global_borrow_call line=18
+
+== temporaries/att118_b09.onu
+reject type line=17 msg=`match` needs an enum value, found W
+
+== temporaries/att118_c01.onu
+accept
+[0]: interp [505, 0, 1, 2, 1005, 9, 1] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [505, 0, 1, 1005, 1, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [505, 0, 1, 2, 3, 4, 1005, 18, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [505, 0, 1, 2, 1005, 77, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c02.onu
+accept
+[0]: interp [501, 502, 1002, 1001, 3, 2] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 502, 1002, 1001, 4, 2] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [501, 1001, 9, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [501, 502, 1002, 1001, 6, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c03.onu
+reject type line=14 msg=`match` needs an enum value, found Tok
+
+== temporaries/att118_c04.onu
+accept
+[0]: interp [701, 502, 703, 6, 1002, 201, 500, 201, 1000, 202] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [701, 502, 703, 6, 1002, 201, 501, 202, 1001, 202] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [701, 502, 703, 6, 1002, 201, 502, 203, 1002, 202] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [701, 502, 703, 6, 1002, 201, 503, 204, 1003, 202] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c05.onu
+accept
+[0]: interp [610, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c06.onu
+accept
+[0]: interp [509, 1009, 1, 1] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1001, 509, 1009, 1, 2] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 1002, 1, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [503, 1003, 1, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c07.onu
+accept
+[0]: interp [502, 503, 1003, 1002, 5, 2] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1001, 1, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 503, 1003, 1002, 5, 2] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [502, 503, 1003, 1002, 5, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c08.onu
+accept
+[0]: interp [500, 0, 1000, 1] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1, 1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 2, 1002, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [503, 3, 1003, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c09.onu
+accept
+[0]: interp [500, 0, 1000, 1] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1, 1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 2, 1002, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [503, 3, 1003, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c10.onu
+accept
+[0]: interp [500, 0, 510, 10, 1010, 0, 1, 1000] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 0, 511, 11, 1011, 1, 1, 1001] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 0, 512, 12, 1012, 2, 1, 1002] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [503, 0, 513, 13, 1013, 3, 1, 1003] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c11.onu
+accept
+[0]: interp [] trap | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1001, 11, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 1002, 7, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [503, 1003, 6, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_c12.onu
+accept
+[0]: interp [500] trap | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 11, 1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 7, 1002, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [503, 6, 1003, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_d01.onu
+reject type rule=a2_borrow_across_await line=14
+
+== temporaries/att118_d02.onu
+reject type line=14 msg=`&mut` of `C`: a const is a value, not a place; it would change a copy (RFC-0012 4.1)
+
+== temporaries/att118_d03.onu
+accept
+[0]: interp [2, 3, 14] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [3, 3, 14] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_d04.onu
+reject type line=5 msg=`&mut` of `C`: a const is a value, not a place; it would change a copy (RFC-0012 4.1)
+
+== temporaries/att118_d05.onu
+reject type line=6 msg=`&mut` of `T`: a const is a value, not a place; it would change a copy (RFC-0012 4.1)
+
+== temporaries/att118_d06.onu
+accept
+[]: interp [54, 50, 5] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e01.onu
+accept
+[0]: interp [10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e02.onu
+accept
+[0]: interp [1010, 10, 11] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1011, 12, 12] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1012, 14, 13] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1013, 16, 14] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e03.onu
+accept
+[0]: interp [1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e04.onu
+accept
+[0]: interp [510, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [511, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [512, 1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [513, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e05.onu
+accept
+[0]: interp [610, 10, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 12, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 14, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 16, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e06.onu
+accept
+[0]: interp [610, 10, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 111, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 212, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 313, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e07.onu
+reject type rule=temporary_order line=14
+
+== temporaries/att118_e08.onu
+accept
+[0]: interp [610, 1010, 11, 620, 1020, 30] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12, 621, 1021, 32] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 13, 622, 1022, 34] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 14, 623, 1023, 36] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e09.onu
+accept
+[0]: interp [501, 610, 87, 1010, 1077, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 611, 88, 1011, 1077, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [501, 612, 89, 1012, 1077, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [501, 613, 90, 1013, 1077, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e10.onu
+accept
+[0]: interp [610, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e11.onu
+accept
+[0]: interp [10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_e12.onu
+accept
+[0]: interp [610, 1010, 0, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 0, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 0, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 1, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_f01.onu
+reject type rule=a2_borrow_across_await line=13
+
+== temporaries/att118_f02.onu
+accept
+[0]: interp [501, 1001, 1, 502, 1002, 2, 503, 1003, 3, 504, 1004, 33] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1001, 1, 502, 1002, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [501, 1001, 502, 1002, 33] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [501, 1001, 33] ok | x64 same | a64 same | thumb same | wasm same
+[4]: interp [501, 1001, 1, 502, 1002, 444] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_f03.onu
+reject type rule=value_scope_drop line=10
+
+== temporaries/att118_f04.onu
+reject type rule=global_borrow_call line=13
+
+== temporaries/att118_f05.onu
+reject type rule=global_borrow_call line=10
+
+== temporaries/att118_f06.onu
+reject type line=13 msg=`await` cannot be inside a `for` loop (use `while`) in this slice
+
+== temporaries/att118_f07.onu
+accept
+[0]: interp [501, 1, 1001, 99] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1, 2, 560, 1060, 4, 561, 1061, 1001, 99] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [501, 1, 2, 560, 1060, 4, 561, 1061, 6, 562, 1062, 581, 8, 7, 1081, 1001, 99] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [501, 1, 2, 560, 1060, 4, 561, 1061, 6, 562, 1062, 581, 8, 7, 1081, 1001, 99] ok | x64 same | a64 same | thumb same | wasm same
+[4]: interp [501, 1, 2, 560, 1060, 4, 561, 1061, 6, 562, 1062, 581, 8, 7, 1081, 1001, 99] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_g02.onu
+reject type rule=value_scope_drop line=20
+
+== temporaries/att118_g03.onu
+reject type rule=value_scope_drop line=20
+
+== temporaries/att118_g04.onu
+reject type rule=value_scope_drop line=20
+
+== temporaries/att118_g05.onu
+reject type rule=value_scope_drop line=20
+
+== temporaries/att118_g06.onu
+reject type rule=value_scope_drop line=20
+
+== temporaries/att118_h01.onu
+reject type rule=temporary_escapes line=13
+
+== temporaries/att118_h02.onu
+reject type rule=temporary_escapes line=13
+
+== temporaries/att118_h03.onu
+reject type line=14 msg=expected a place (a name or `a[i]`)
+
+== temporaries/att118_h04.onu
+accept
+[0]: interp [501, 1, 1001] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 1, 1001] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [501, 1, 1001] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [501, 1, 1001] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118_h05.onu
+reject type rule=temporary_escapes line=14
+
+== temporaries/att118_h06.onu
+reject type line=14 msg=this parameter is a reference; pass `&x`
+
+== temporaries/att118_h07.onu
+reject type line=13 msg=v0 cannot return a reference borrowed from a `&` scalar parameter
+
+== temporaries/att118_h08.onu
+reject type rule=temporary_escapes line=16
+
+== temporaries/att118_h09.onu
+accept
+[0]: interp [0, 0] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1, 0] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [9, 0] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [3, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n01.onu
+accept
+[0]: interp [610, 510, 1010, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 512, 1012, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 514, 1014, 1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 516, 1016, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n02.onu
+accept
+[0]: interp [610, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 11, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 12, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 13, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n03.onu
+accept
+[0]: interp [1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n04.onu
+accept
+[0]: interp [1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n05.onu
+accept
+[0]: interp [610, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n05b.onu
+accept
+[0]: interp [0, 1, 2, 3] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1, 2, 3, 4] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [2, 3, 4, 5] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [3, 4, 5, 6] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n05c.onu
+accept
+[0]: interp [610, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n05d.onu
+accept
+[0]: interp [610, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n05e.onu
+accept
+[0]: interp [0, 1, 2, 1003, 3] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1, 2, 3, 1004, 4] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [2, 3, 4, 1005, 5] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [3, 4, 5, 1006, 6] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n05f.onu
+accept
+[0]: interp [610, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n05g.onu
+accept
+[0]: interp [610, 1010, 20, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 22, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 24, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 26, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n06.onu
+accept
+[0]: interp [610, 1010, 10, 620, 1020, 20, 630, 1030, 2] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 11, 621, 1021, 21, 631, 1031, 2] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 12, 622, 1022, 22, 632, 1032, 2] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 13, 623, 1023, 23, 633, 1033, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n07.onu
+accept
+[0]: interp [610, 10, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 12, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 14, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 77, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n08.onu
+accept
+[0]: interp [510, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [511, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [512, 1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [513, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n09.onu
+accept
+[0]: interp [510, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [511, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [512, 1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [513, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n11.onu
+accept
+[0]: interp [500, 610, 10, 1010, 1000, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [501, 611, 111, 1011, 1001, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [502, 612, 212, 1012, 1002, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [503, 613, 313, 1013, 1003, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n12.onu
+accept
+[0]: interp [610, 510, 1010, 1010, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 511, 1111, 1011, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 512, 1212, 1012, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 513, 1313, 1013, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n13.onu
+accept
+[0]: interp [1010, 10, 1020, 21, 20] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1011, 12, 1021, 22, 21] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1012, 14, 1022, 23, 22] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1013, 16, 1023, 24, 23] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n14.onu
+accept
+[0]: interp [1010, 11, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1011, 13, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1012, 15, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1013, 17, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n15.onu
+accept
+[0]: interp [610, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 13, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 16, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 19, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n16.onu
+accept
+[0]: interp [610, 1010, 10, 620, 1020, 20] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1, 611, 1011, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [2, 612, 1012, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [3, 613, 1013, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n17.onu
+accept
+[0]: interp [610, 1010, 10, 620, 1020, 40] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12, 622, 1022, 44] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14, 624, 1024, 48] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16, 626, 1026, 52] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n18.onu
+accept
+[0]: interp [1005, 5, 5] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1007, 1007, 7] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1009, 2009, 9] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1011, 3011, 11] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n19.onu
+reject type line=13 msg=`a` is used while `ra` (a `&mut` borrow of it) is still in use
+
+== temporaries/att118b_n20.onu
+reject type line=15 msg=`p` is used while `rp` (a `&mut` borrow of it) is still in use
+
+== temporaries/att118b_n21.onu
+reject type line=13 msg=`l` is used while `s` (a `&mut` borrow of it) is still in use
+
+== temporaries/att118b_n22.onu
+accept
+[0]: interp [610, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 11, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 12, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 13, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118b_n23.onu
+reject type line=13 msg=`match` needs an enum value, found Tok
+
+== temporaries/att118c_w01.onu
+accept
+[0]: interp [610, 1010, 620, 1020, 630, 1030, 2, 30] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 621, 1021, 631, 1031, 2, 31] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 622, 1022, 632, 1032, 2, 32] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 623, 1023, 633, 1033, 2, 33] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w03.onu
+accept
+[0]: interp [610, 1010, 0, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 1, 11, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 2, 12, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 3, 13, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w03b.onu
+accept
+[0]: interp [610, 1010, 10, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 11, 11, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 12, 12, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 13, 13, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w04.onu
+reject type line=17 msg=an array literal can only initialize a `let`/`var` binding, a field or a `const`, or be passed to an array parameter
+
+== temporaries/att118c_w05.onu
+reject type rule=temporary_order line=18
+
+== temporaries/att118c_w05b.onu
+accept
+[0]: interp [102, 1002] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [102, 1002] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [102, 1002] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [102, 1002] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w06.onu
+accept
+[0]: interp [1010, 20] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1011, 22] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1012, 24] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1013, 26] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w06b.onu
+reject type rule=temporary_order line=17
+
+== temporaries/att118c_w07.onu
+accept
+[0]: interp [610, 1010, 1010] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 11111, 1011] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 21212, 1012] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 31313, 1013] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w08.onu
+accept
+[0]: interp [610, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w08b.onu
+accept
+[0]: interp [610, 1010, 10, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [9, 2] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w10.onu
+accept
+[0]: interp [610, 1010, 0, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 1, 11] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 2, 12] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 3, 13] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w11.onu
+reject type rule=temporary_order line=18
+
+== temporaries/att118c_w13.onu
+accept
+[0]: interp [610, 1010, 1, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [0, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [0, 2] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [0, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w14.onu
+accept
+[0]: interp [610, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w15.onu
+accept
+[0]: interp [610, 1010, 1] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 1] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 1] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w16.onu
+accept
+[0]: interp [610, 11000, 1010] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 21100, 1011] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 31200, 1012] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 41300, 1013] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w17.onu
+accept
+[0]: interp [610, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w17b.onu
+accept
+[0]: interp [610, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w19.onu
+accept
+[0]: interp [610, 1010, 0, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 0, 0] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 0, 0] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 0, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w21.onu
+accept
+[0]: interp [610, 10, 1010] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 111, 1011] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 212, 1012] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 313, 1013] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w22.onu
+accept
+[0]: interp [610, 1010, 3] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 3] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 3] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w23.onu
+accept
+[0]: interp [610, 1010, 10] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 10] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 10] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 10] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w24.onu
+accept
+[0]: interp [610, 1010, 620, 1020, 20, 20] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 621, 1021, 20, 21] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 622, 1022, 20, 22] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 623, 1023, 20, 23] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w25.onu
+accept
+[0]: interp [610, 1010, 10, 620, 1020, 30, 630, 1030, 50, 30] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 12, 621, 1021, 32, 631, 1031, 52, 31] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 14, 622, 1022, 34, 632, 1032, 54, 32] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 16, 623, 1023, 36, 633, 1033, 56, 33] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w26.onu
+accept
+[0]: interp [610, 1010, 2] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 1011, 3] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 1012, 3] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 1013, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w28.onu
+accept
+[0]: interp [1001, 1] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [1001, 0] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [1001, 4294967295] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [1001, 4294967294] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_w29.onu
+reject type line=17 msg=resources cannot be declared inside an `unsafe { … }` value block
+
+== temporaries/att118c_w30.onu
+accept
+[0]: interp [610, 620, 1020, 1010, 101020] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [611, 621, 1021, 1011, 111121] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [612, 622, 1022, 1012, 121222] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [613, 623, 1023, 1013, 131323] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att118c_x01.onu
+accept
+[]: interp [1003, 3, 7, 3, 303, 1003, 703, 1003] ok | x64 same | a64 same | thumb same | wasm same
+
+== value_scope/att113_d03.onu
+reject type line=16 msg=`return` cannot leave a `critical` block
+
+== value_scope/att113_d06.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_d07.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_d09.onu
+reject type rule=value_scope_drop line=11
+
+== value_scope/att113_d10.onu
+reject type rule=value_scope_drop line=11
+
+== value_scope/att113_d13.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_f05.onu
+reject type rule=value_scope_drop line=15
+
+== value_scope/att113_f05m.onu
+reject type rule=value_scope_drop line=9
+
+== value_scope/att113_f06.onu
+reject type rule=value_scope_drop line=15
+
+== value_scope/att113_f06m.onu
+reject type rule=value_scope_drop line=8
+
+== value_scope/att113_j01.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_j02.onu
+reject type rule=value_scope_drop line=14
+
+== value_scope/att113_o01.onu
+reject type rule=global_borrow_call line=13
+
+== value_scope/att113_o04.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o05.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o06.onu
+reject type rule=value_scope_drop line=14
+
+== value_scope/att113_o07.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o08.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o09.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o10.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o11.onu
+reject type line=13 msg=use a stored view through its field: `r.f[i]`, `r.f.len()` or `&r.f[a..b]`
+
+== value_scope/att113_o12.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o13.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o14.onu
+reject type rule=value_scope_drop line=13
+
+== value_scope/att113_o15.onu
+reject type line=13 msg=unknown resource type `Outer`
+
+== value_scope/att113_o16.onu
+reject type rule=value_scope_drop line=14
+
+== value_scope/att113_q01.onu
+reject type line=11 msg=v0 builds an `Option`/`Result` holding a view only from a text literal or a text function (`text::from_utf8`, `s.get(a..b)`)
+
+== value_scope/att113_q03.onu
+reject type line=11 msg=`Option` payload: resources that hold a view are not supported here in v0
+
+== value_scope/att113_q04.onu
+reject type rule=value_scope_drop line=11
+
+== value_scope/att113_q05.onu
+accept
+[]: interp [1, 3] ok | x64 same | a64 same | thumb same | wasm same
+
+== value_scope/att113_q06.onu
+reject type rule=value_scope_drop line=11
+
+== value_scope/att113_q07.onu
+reject type rule=value_scope_drop line=11
+
+== value_scope/att113_q08.onu
+reject type rule=global_borrow_call line=9
+
+== value_scope/att113_q09.onu
+reject type rule=global_borrow_call line=9
+
+== value_scope/att113_q10.onu
+reject type rule=global_borrow_call line=9
+
+== value_scope/att113_q11.onu
+reject type rule=value_scope_drop line=8
+
+== value_scope/att113_q12.onu
+reject type rule=value_scope_drop line=8
+
+== value_scope/att113_t01.onu
+reject type rule=global_borrow_call line=12
+
+== value_scope/att113_t02.onu
+reject type rule=global_borrow_call line=12
+
+== value_scope/att113_t03.onu
+reject type rule=global_borrow_call line=12

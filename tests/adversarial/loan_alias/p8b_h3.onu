@@ -1,0 +1,4 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/h3.onu
+global var G: FixedVec<u32, 8> = FixedVec::new();
+fn f(v: &FixedVec<u32, 8>) -> u32 { return v.len(); }
+#[entry] fn main() -> u32 { let _ = G.push(1); return f(&G); }

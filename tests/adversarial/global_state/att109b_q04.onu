@@ -1,0 +1,6 @@
+// Adversarial corpus (#109): reviewers' scratch att109b/q04.onu
+extern fn output(v: u32);
+struct P { a: u32, b: u32 }
+global var A: Map<u32, P> = Map::new();
+global var E: Map<u32, [u8; 4]> = Map::new();
+#[entry] fn main() { let _ = A.insert(1, P { a: 1, b: 2 }); output(A.len() + E.len()); }

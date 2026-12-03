@@ -1,0 +1,8 @@
+// Adversarial corpus (#122): reviewers' scratch att122/c02.onu
+// lib
+extern fn host_poke(x: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { unsafe { host_poke(s.at); } let n = s.data.len(); }
+#[export("onuri_clear")] pub fn clear() { critical { G.clear(); } }
+#[export("onuri_run")] pub fn run() { critical { let _ = G.push(1); let sc = Scan { data: G.as_slice(), at: 0 }; } }

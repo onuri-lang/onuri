@@ -1,0 +1,6 @@
+// Adversarial corpus (#109): reviewers' scratch att109/i03.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn rd(v: &FixedVec<u32, 4>) -> u32 { return v.len(); }
+#[handler(interrupt(1))] fn irq() { critical { G.clear(); } }
+#[entry] fn main() { var n = 0u32; critical { n = rd(&G); } output(n); }

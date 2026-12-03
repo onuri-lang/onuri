@@ -1,0 +1,5 @@
+// Adversarial corpus (#109/#121): reviewers' scratch attw/m27.onu
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+resource struct H { v: Vec<u32> }
+#[entry] fn main() { G.push(1); let h = H { v: G }; output(h.v.len()); }

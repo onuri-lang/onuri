@@ -1,0 +1,9 @@
+// Adversarial corpus (#121): reviewers' scratch q/v4.onu
+resource struct Conn { id: u32 }
+global var H: FixedVec<u32, 2> = FixedVec::new();
+global var S: FixedString<8> = FixedString::new();
+global var R: Ring<u32, 4> = Ring::new();
+global var M: FixedMap<u32, u32, 2> = FixedMap::new();
+fn k(x: FixedVec<u32, 2>) -> u32 { return x.len(); }
+
+#[entry] fn main() -> u32 { var n = 0u32; critical { let b = H == H; } return n; }

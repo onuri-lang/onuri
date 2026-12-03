@@ -1,0 +1,10 @@
+// Adversarial corpus (#109): reviewers' scratch att109/m20.onu
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+global var H: Vec<u32> = Vec::new();
+global var VV: Vec<Vec<u32>> = Vec::new();
+global var M: Map<u32, Vec<u32>> = Map::new();
+struct W { v: Vec<u32> }
+fn id(v: Vec<u32>) -> Vec<u32> { return v; }
+#[entry] fn main() { G.push(1); VV.push(id(G)); }

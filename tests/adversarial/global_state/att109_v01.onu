@@ -1,0 +1,6 @@
+// Adversarial corpus (#109): reviewers' scratch att109/v01.onu
+extern fn output(v: u32);
+resource struct R { id: u32 }
+global var G: Vec<R> = Vec::new();
+fn use_r(r: R) -> u32 { return r.id; }
+#[entry] fn main() { G.push(R { id: 4 }); let r = G.remove(0); output(use_r(r)); }

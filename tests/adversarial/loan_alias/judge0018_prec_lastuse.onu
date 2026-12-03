@@ -1,0 +1,9 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/prec_lastuse.onu
+// syntax-v0 6 note: x = *r + 1 on the last use of r (safe).
+#[entry]
+fn main() -> u32 {
+    var a: [u32; 2] = [1, 2];
+    let r = &a[0..1];
+    a[1] = r[0] + 1;
+    return a[1];
+}

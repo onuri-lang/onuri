@@ -1,0 +1,9 @@
+// Adversarial corpus (#109): reviewers' scratch att109r/o06.onu
+extern fn output(v: u32);
+global var GS: FixedString<16> = FixedString::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { GS.clear(); let _ = GS.push_str("zz"); }
+fn bump() { GS.clear(); }
+fn fill() { let _ = GS.push_str("abcdef"); }
+fn first(s: &str) -> Option<&str> { return s.get(0..2); }
+#[entry] fn main() { fill(); let o = first(GS.as_str()); bump(); match o { Some(s) => { output(s.byte_len()); } None => {} } }

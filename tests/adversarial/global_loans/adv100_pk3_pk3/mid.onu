@@ -1,0 +1,2 @@
+use pkg::store::G;
+pub fn bump() { critical { G.clear(); let _ = G.push(9); } }

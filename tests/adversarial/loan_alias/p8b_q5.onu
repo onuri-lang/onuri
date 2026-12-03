@@ -1,0 +1,3 @@
+// Adversarial corpus (RFC-0013 pass 8): reviewers' scratch p8b/probes/q5.onu
+resource struct Scan { data: &[u32], at: u32 }
+#[entry] fn main() -> u32 { var v = [1u32; 4]; let o: Option<Scan> = Some(Scan { data: &v[0..2], at: 0 }); match o { Some(s) => { return s.data[0]; } None => { return 0; } } }

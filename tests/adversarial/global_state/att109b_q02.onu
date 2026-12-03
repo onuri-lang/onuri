@@ -1,0 +1,4 @@
+// Adversarial corpus (#109): reviewers' scratch att109b/q02.onu
+extern fn output(v: u32);
+global var D: Vec<Map<u32, u32>> = Vec::new();
+#[entry] fn main() { output(D.len()); }

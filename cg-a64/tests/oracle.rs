@@ -315,6 +315,20 @@ fn process_oracle(qemu: bool, on: &str) {
             ));
         }
     }
+    // The plain-slot relabel programs (ADR-0022): built with the Rust API, each traps.
+    let relabel = fnptr_corpus::relabel_programs(false);
+    for (name, m) in &relabel {
+        let (out, end, kind) = interp(m, &[]);
+        let name = format!("fnptr-{name}");
+        let got = process(&name, &lower(m).unwrap(), &[], qemu);
+        let _ = std::fs::remove_file(exe_path(tag, &name));
+        if end != End::Trap || !agrees(&got, &out, &end, kind) {
+            failed.push(format!(
+                "{name}: got {got:?}, interpreter {:?}",
+                (out, end, kind)
+            ));
+        }
+    }
     // The same features from source (RFC-0011 core steps 1-2).
     for (name, src, _, _) in fnptr_src_corpus::programs() {
         let m = compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
@@ -336,8 +350,8 @@ fn process_oracle(qemu: bool, on: &str) {
     );
     eprintln!(
         "{}/{} function-pointer programs pass on {on}",
-        fn_progs.len(),
-        fn_progs.len()
+        fn_progs.len() + relabel.len(),
+        fn_progs.len() + relabel.len()
     );
 }
 

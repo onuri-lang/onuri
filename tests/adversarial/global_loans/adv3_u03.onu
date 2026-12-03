@@ -1,0 +1,8 @@
+// Adversarial corpus (#100): reviewers' scratch adv3/u03.onu
+extern fn output(v: u32);
+global var A: [FixedString<8>; 2] = [FixedString::new(); 2];
+fn clr() -> u32 { critical { A[0].clear(); let _ = A[0].push_str("a"); } return 3; }
+#[entry] fn main() {
+    critical { let _ = A[0].push_str("abcd"); }
+    critical { output(A[0].as_str().as_bytes()[clr()] as u32); }
+}

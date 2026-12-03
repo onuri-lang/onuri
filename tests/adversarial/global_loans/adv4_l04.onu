@@ -1,0 +1,7 @@
+// Adversarial corpus (#100): reviewers' scratch adv4/l04.onu
+global var G: FixedVec<u32, 4> = FixedVec::new();
+extern fn host_poll(t: u64) -> i32;
+extern fn host_idx() -> u32;
+fn rd(s: &[u32]) -> i32 { return unsafe { host_poll(0u64) } + s[0] as i32; }
+#[export("lib_clear")] pub fn on_clear(a: u64) { critical { G.clear(); } }
+#[export("lib_read")] pub fn on_read(a: u64) -> i32 { var r = 0i32; critical { r = rd(G.as_slice()); } return r; }

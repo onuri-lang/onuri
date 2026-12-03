@@ -1,0 +1,12 @@
+// Adversarial corpus (ADR-0018 judge run): reviewers' scratch judge0018/run/holder_disjoint.onu
+// Two view fields of one holder, into two different arrays; the callee writes through one and reads the other.
+// Rust accepts (disjoint fields); RFC-0013 5.1 "Fields are distinguished".
+resource struct H { a: &mut [u32], b: &[u32] }
+fn f(h: &mut H) -> u32 { h.a[0] = 5; return h.b[0]; }
+#[entry]
+fn main() -> u32 {
+    var x: [u32; 2] = [1, 2];
+    var y: [u32; 2] = [3, 4];
+    var h = H { a: &mut x[0..2], b: &y[0..2] };
+    return f(&mut h);
+}

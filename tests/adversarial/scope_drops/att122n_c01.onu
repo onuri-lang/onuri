@@ -1,0 +1,8 @@
+// Adversarial corpus (#122): reviewers' scratch att122n/c01.onu
+// lib
+extern fn host_poke(x: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { unsafe { host_poke(t.id); } }
+#[export("onuri_clear")] pub fn clear() {  G.clear();  }
+#[export("onuri_run")] pub fn run() {  let _ = G.push(1); let _ = G.push(2); for x in G.as_slice() { let t = Tok { id: x }; }  }

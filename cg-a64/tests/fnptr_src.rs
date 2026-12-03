@@ -133,3 +133,86 @@ fn null_function_pointer_result_traps() {
     // A stub that returns its own address: `h` is the stub, which returns STUB_AT again.
     assert_eq!(enter("run_get", STUB_AT, STUB_AT), Ok(STUB_AT));
 }
+
+// ---------------------------------------------------------------- with #128's class checks
+
+/// Runs `src` on the interpreter and on `a64-sim`: (output, end) on both, which must agree.
+fn both_src(src: &str) -> (Vec<u32>, End) {
+    let m = compile(src);
+    let (out, end, _) = interp(&m, &[]);
+    let elf = lower(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let (n_out, n_end) = sim(&elf);
+    assert!(
+        n_out == out && n_end == end,
+        "interpreter {out:?} vs a64-sim {n_out:?}\n{src}"
+    );
+    (out, end)
+}
+
+/// The frontend's coercions land inside the class each call checks (ADR-0022): a `no_heap`
+/// function behind a plain pointer, a plain function behind a `ui_thread` pointer, a `ui_thread`
+/// function behind its own type, and `fn` behind `unsafe fn` all run, on both.
+#[test]
+fn source_coercions_stay_inside_their_class() {
+    let src = "
+extern fn output(v: u32);
+#[cap(no_heap)] fn sq(x: u32) -> u32 { return x * x; }
+fn plain(x: u32) -> u32 { return x + 1; }
+#[cap(ui_thread)] fn ui(x: u32) -> u32 { return x + 100; }
+#[cap(ui_thread)] fn on_ui() {
+    let a: #[cap(ui_thread)] fn(u32) -> u32 = ui;
+    output(a(1));
+    let b: #[cap(ui_thread)] fn(u32) -> u32 = plain;
+    output(b(1));
+    let c: #[cap(ui_thread)] fn(u32) -> u32 = sq;
+    output(c(3));
+}
+#[export(\"start\")] #[cap(ui_thread)] pub fn start() { on_ui(); }
+#[entry] fn main() {
+    let p: fn(u32) -> u32 = sq;
+    output(p(4));
+    let u: unsafe fn(u32) -> u32 = plain;
+    output(unsafe { u(9) });
+}
+";
+    assert_eq!(both_src(src), (vec![16, 10], End::Ok));
+}
+
+/// The thread rule of ADR-0022 is conservative for source callback tables: a function stored
+/// in a `#[layout(c)]` table (memory) is an any-thread root on a native target, so one that
+/// touches a plain `global var` is rejected by `cg-a64` (`thread_shared_global`), while the
+/// one-thread interpreter runs it. A `#[cap(ui_thread)]` callback type keeps it on the UI
+/// thread and is accepted.
+#[test]
+fn stored_source_callbacks_are_any_thread_roots() {
+    let src = |cap: &str| {
+        format!(
+            "
+extern fn output(v: u32);
+global var COUNT: u32 = 0;
+#[layout(c)] struct Table {{ on_tick: Option<{cap}unsafe fn()> }}
+{cap}fn tick() {{ COUNT += 1; }}
+{cap}fn run() {{
+    var t = Table {{ on_tick: Some(tick) }};
+    let f = t.on_tick;
+    match f {{ Some(g) => {{ unsafe {{ g(); }} }} None => {{ }} }}
+    output(COUNT);
+}}
+{{entry}}
+"
+        )
+    };
+    // No export: only `main` runs, so the stored callback is the only route to another thread.
+    let m = compile(&src("").replace("{entry}", "#[entry] fn main() { run(); }"));
+    let e = lower(&m).expect_err("a stored callback touching a plain global");
+    assert!(
+        e.contains("thread_shared_global") && e.contains("is stored to memory"),
+        "{e}"
+    );
+    let ui = src("#[cap(ui_thread)] ").replace(
+        "{entry}",
+        "#[export(\"start\")] #[cap(ui_thread)] pub fn start() { run(); }\n#[entry] fn main() { }",
+    );
+    let m = compile(&ui);
+    lower(&m).unwrap_or_else(|e| panic!("{e}\n{ui}"));
+}

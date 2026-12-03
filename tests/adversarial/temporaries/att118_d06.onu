@@ -1,0 +1,6 @@
+// Adversarial corpus (#118): reviewers' scratch att118/d06.onu
+extern fn output(v: u32);
+struct P { a: u32, b: u32 }
+fn mkp(k: u32) -> P { return P { a: k, b: k + 1 }; }
+fn setp(p: &mut P) -> u32 { p.a = 50; return p.a + p.b; }
+#[entry] fn main() { let r = &mut mkp(3); r.a = 7; output(setp(r)); output(r.a); let q = &mkp(4); output(q.b); }

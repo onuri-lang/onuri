@@ -1,0 +1,6 @@
+// Adversarial corpus (#100): reviewers' scratch adv2/y02.onu
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[tasks(2)]
+async fn t(s: &[u32]) { output(s[0]); }
+#[entry] fn main() { }

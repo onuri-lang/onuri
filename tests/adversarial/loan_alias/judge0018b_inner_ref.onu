@@ -1,0 +1,14 @@
+// Adversarial corpus (ADR-0018 judge run 2): reviewers' scratch judge0018b/run/inner_ref.onu
+extern fn output(v: u32);
+resource struct Inner { c: &[u32] }
+resource struct Outer { a: &[u32], inner: &mut Inner }
+fn g(o: &Outer) { o.inner.c = o.a; }
+#[entry]
+fn main() {
+    var x = [1u32, 2];
+    var z = [7u32, 8];
+    var i = Inner { c: &z };
+    var o = Outer { a: &x, inner: &mut i };
+    g(&o);
+    output(i.c[0]);
+}
