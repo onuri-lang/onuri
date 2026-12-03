@@ -1,8 +1,8 @@
 # ADR-0011: Cross-target boundary types
 
-- **Status:** Proposed — blocked. Soundness pass 4 found 3 blocking holes after fix attempt 3 of 3 (RFC-0011 §10.5). The stop line is crossed (ADR-0010 §6, "Fix attempts"); the case is with Lumina (CONSTITUTION 3.4). This ADR must not be merged until a new decision.
-- **Date:** 2026-12-02
-- **Decided by:** agents under ADR-0007 principle 6, after core-domain review with no unresolved veto (ADR-0010 criterion 3a). Decision 7 (soundness pass 2) was decided by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina is asked to confirm it together with ADR-0010 decision 10.
+- **Status:** Accepted
+- **Date:** 2026-12-03 (proposed 2026-12-02)
+- **Decided by:** Lumina (2026-12-03), recommendation accepted. The recommendation was the one recorded at the stop line (RFC-0011 §10.5, option 2): drop typed JNI member access from the v0 surface and keep the rest (decision 9). The decisions below were prepared by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto (ADR-0010 criterion 3a); decision 7 was prepared by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; its confirmation together with ADR-0010 decision 10 is still asked of Lumina separately.
 - **Decides:** RFC-0011
 - **Required by:** RFC-0010 §3.5 item 1; ADR-0010 criterion 3a
 
@@ -15,10 +15,12 @@ Review (RFC-0011 §10):
 - **Round 2.** Five fresh domain reviewers checked the revised text against their round-1 conditions: all were met. They raised new blocking conditions; a sixth reviewer, for soundness, built counterexamples and found ten holes. Every condition and hole now has a rule in the RFC (§10.3).
 - **Soundness pass 2.** A second fresh soundness reviewer, on the text that first carried this ADR (`e8dc958`), found more holes (N1–N11 and partial items). This ADR was revised before merge; the fixes are RFC-0011 §4.11 (decision 7). It was soundness fix attempt 2 of 3: a third failure goes to Lumina (ADR-0010 stop line "Fix attempts").
 - **Soundness pass 3.** A third fresh reviewer read the revised text (`2c567ce`) and found 7 holes, 6 blocking (RFC-0011 §10.5: JNI ids not class-typed, extern types without a binding, nullable JNI results typed `&T`, unsigned integers in JNI descriptors, two missing concurrent entries, an empty `Vm` cell). They were fixed in soundness fix attempt 3 of 3 (decision 7).
-- **Soundness pass 4.** A fourth fresh reviewer read the text after attempt 3 (`a883bcb`) and found 3 blocking holes, all in typed JNI member access: multi-descriptor `jni_class` names, unchecked export receiver classes, and ids that ignore access control and `final` (RFC-0011 §10.5). Not fixed: the stop line was reached.
+- **Soundness pass 4.** A fourth fresh reviewer read the text after attempt 3 (`a883bcb`) and found 3 blocking holes, all in typed JNI member access: multi-descriptor `jni_class` names, unchecked export receiver classes, and ids that ignore access control and `final` (RFC-0011 §10.5). Not fixed by an agent: the stop line was reached, and the case went to Lumina (CONSTITUTION 3.4).
+- **Lumina's decision (2026-12-03).** Accept the recommendation: cut typed JNI member access from v0, keep the rest (decision 9). RFC-0011 §10.6 lists every hole of passes 1–4 with its status: each is closed by the cut or by a rule. No hole is open.
+- **Decided on `main` meanwhile.** RFC-0012 (ADR-0012) refines RFC-0011's N9 for safe global borrows, and RFC-0014 (ADR-0014) is an interim C-callback binding that this ADR must replace (decision 10).
 - **No veto is open.** Web recorded no "cannot use this".
 
-None of the decisions below is hard to reverse: no code depends on them yet. ADR-0007 principle 6 lets agents decide them.
+None of the decisions below is hard to reverse: no code depends on them yet, apart from ADR-0014's interim binding, which decision 10 replaces.
 
 ## Decision
 
@@ -28,7 +30,7 @@ RFC-0011 is accepted as written at the commit that carries this ADR:
 - the closed set of boundary types (§4.1), `#[layout(c)]` with one layout rule on every target, and trust at the declaration, where calling a non-`std` C import is `unsafe`;
 - function pointers as one type `fn(T) -> U` (candidate F1), narrowed by pass 2: a pointer from foreign data is an `unsafe fn`, called only inside `unsafe`; capabilities in the type, coercion by value only, no `no_heap` pointer type in foreign positions (§4.2);
 - `extern type` and three handle kinds: scoped (a borrow of the entry context), owned (a resource), raw (§4.3, §4.4); JNI locals through native-method returns and `with_local_frame` only; UI slots for lifecycle handles;
-- the import and export forms, with JNI natives registered by `RegisterNatives` from generated descriptors, typed method and field ids, and generated JS glue (§4.5, §4.6);
+- the import and export forms, with JNI natives registered by `RegisterNatives` from generated descriptors and generated JS glue (§4.5, §4.6); no typed method or field ids (decision 9);
 - the C, JNI and JS bindings, with the JS handle tables in Wasm (candidate H2) (§4.6);
 - errors as `Result` both ways, with Java exceptions kept pending, and no unwinding (§4.7);
 - the thread rules, including concurrent foreign entries under the shared-state check (§4.8);
@@ -62,7 +64,7 @@ To revert: when server or embedded reopens, its lane implements the instructions
 
 ### 5. Open items
 
-The items in RFC-0011 §9 stay open, except item 12 (decision 6). Where an implementing PR must choose before a later RFC decides, it takes the more conservative option and records the choice in the RFC, as ADR-0005 did. "More conservative" means the option that rejects more programs or traps, never one that accepts more. Examples: keep the `Global<T>` drop trap; leave out `Get…ArrayCritical`; leave out struct-by-value.
+The items in RFC-0011 §9 stay open, except item 12 (decision 6) and item 17 (decision 9: deferred to a later RFC, RFC-0011 §11). Where an implementing PR must choose before a later RFC decides, it takes the more conservative option and records the choice in the RFC, as ADR-0005 did. "More conservative" means the option that rejects more programs or traps, never one that accepts more. Examples: keep the `Global<T>` drop trap; leave out `Get…ArrayCritical`; leave out struct-by-value.
 
 To revert: a later RFC decides the item.
 
@@ -91,8 +93,8 @@ RFC-0011 §4.11 is part of the decision: N1–N11 and the partial items. Each is
 - the Web UI thread is defined, and listeners are resources.
 
 **Attempt 3 (after pass 3).** The coordinator decided, as the last fix attempt before the stop line, to apply every pass-3 fix and to shrink the stage-2 `std::jni` surface (RFC-0011 §4.3, §4.8, §4.12):
-- ids are typed by class, static-ness and signature (`MethodId<C, Sig>`, `StaticMethodId<C, Sig>`, `FieldId<C, T>`, `StaticFieldId<C, T>`); they hold a global reference to their class;
-- `throw_new` only for classes declared `throwable`, checked once at run time;
+- ids typed by class, static-ness and signature (`MethodId<C, Sig>` and the rest); **superseded by decision 9**: there are no ids in v0;
+- `throw_new` only for `Throwable` classes; **amended by decision 9**: the class is named by a `&CStr` and checked with `IsAssignableFrom` on every call, since user code declares no classes;
 - the generated `JNI_OnLoad` checks static-ness before `RegisterNatives`;
 - every `extern type` declares its binding (`#[c_type]`, `#[jni_class("…")]`, `#[js_type]`) and appears only in positions of that binding;
 - JNI object results are `Option<&T>`;
@@ -100,7 +102,7 @@ RFC-0011 §4.11 is part of the decision: N1–N11 and the partial items. Each is
 - an entry is concurrent with itself, and `#[jni_on_load]` is a concurrent entry;
 - the `onCreate` glue stores the VM when `JNI_OnLoad` did not run; `jni::vm()` traps `jni_no_vm` otherwise;
 - the E3 bound includes foreign re-entry, and taking an export's address is an error;
-- the stage-2 `std::jni` surface is only what criteria 1b and 1c need: strings both ways, primitive arrays, typed calls and fields on declared classes, exceptions, global references and local frames. Everything else is raw `unsafe` JNI until a later RFC.
+- the stage-2 `std::jni` surface is only what criteria 1b and 1c need; **narrowed further by decision 9** to strings both ways, primitive arrays, exceptions, global references, local frames, the VM and threads. Everything else is raw `unsafe` JNI until a later RFC.
 
 To revert: each rule can be relaxed only by an RFC that shows the relaxed form sound (ADR-0007 principle 3), and a new ADR. A later RFC widens the `std::jni` surface entry by entry, each with its own soundness review.
 
@@ -110,20 +112,39 @@ ADR-0010 criterion 1c says "an exported `Java_…` function". Under decision 7 (
 
 To revert: also export the `Java_…` symbol, generated from the same descriptor, if a test needs symbol lookup.
 
+### 9. Typed JNI member access is cut from v0 (Lumina, 2026-12-03)
+
+Every blocking hole of soundness pass 4, and the class-typing holes of pass 3, were in typed JNI member access: method and field ids, user-declared `jni_class` types and the export receivers that relied on them. That part is not needed by criteria 1b or 1c. So:
+- `std::jni` has no method or field ids. Calling a Java method or touching a Java field is raw JNI inside `unsafe { env.raw() }`. A `std` domain extension may wrap one specific Java call behind a safe function with its invariant stated and its own review, as `std` does for C imports (RFC-0011 §4.12).
+- Only `std::jni` declares `jni_class` types: `JObject`, `JClass`, `JString`, `JThrowable` and the seven primitive arrays, all bootstrap classes. A user `#[jni_class]` is `jni_class_outside_std` (RFC-0011 §4.3). This closes B1 and the class-identity finding.
+- A JNI export's receiver is exactly `this: &JObject` or `class: &JClass` (`jni_export_receiver`, RFC-0011 §4.5). This closes B2.
+- `env.throw_new(class: &CStr, msg: &CStr)` checks `IsAssignableFrom(cls, Throwable)` on every call and traps `jni_not_throwable` otherwise (RFC-0011 §4.12).
+- The remaining pass-4 findings are closed by rules: the `Vm` cell is stored by compare-and-swap with release/acquire ordering; `#[jni_on_load]` runs inside a local frame and is the third source of `&Env`; result lifetimes of `take_exception`, `new_str`, `new_local_ref` and `read_str` are stated; the wording findings are fixed (RFC-0011 §4.8, §4.9, §4.12).
+- What a sound typed member access needs is recorded in RFC-0011 §11. RFC-0011 §10.6 lists every hole of passes 1–4 with its status.
+
+To revert: a new RFC designs typed member access, meets every item of RFC-0011 §11, passes its own adversarial soundness review, and is decided by a new ADR. Until then, re-adding ids, user `jni_class` types or narrower receivers reopens B1–B3 and is not allowed under ADR-0007 principle 2.
+
+### 10. ADR-0014's interim binding is replaced
+
+ADR-0014 decision 4 says that the ADR deciding RFC-0011 replaces RFC-0014. This is that ADR. ADR-0014 decisions 1–3 (`export_addr`, `func.addr` of an export, the `c_library` mark's extern and `Volatile` rules, `inttoptr` in `lower_so`) stay in force until the implementing PRs land RFC-0011's function pointers and `#[layout(c)]` on `cg-a64` (RFC-0011 §8, core steps 1–2 and Android step 1). The PR that lands them removes `export_addr` and `func.addr`-of-an-export, changes the verifier rule to "must not be an export" (RFC-0011 §4.2, `export_address`) and migrates `litmus/android/l1-activity.onu` as RFC-0014 §5 describes, with the trace tests unchanged. Embedded (E3) and AI/GPU (G1) review `fnptr` in that PR, as ADR-0014 decision 4 asks.
+
+To revert: keep ADR-0014's interim binding beside RFC-0011's forms. That needs a new ADR, because RFC-0011's `export_address` rule and ADR-0014's `export_addr` contradict each other (RFC-0014 §5).
+
 ## Criterion 3a
 
 ADR-0010 criterion 3a needs three things. This ADR gives the first:
-- **The RFC decided by ADR with no unresolved veto, and Web's advisory opinion recorded:** met by this ADR. Web's opinion is in RFC-0011 §10.
+- **The RFC decided by ADR with no unresolved veto, and Web's advisory opinion recorded:** met by this ADR, accepted by Lumina on 2026-12-03. Web's opinion is in RFC-0011 §10.
 - **Implemented in the frontend and interpreter:** not yet. That is RFC-0011 §8, core steps 1–7.
 - **Used by 1c and 2d:** not yet. The Android and Web lanes do it.
 
 ## Consequences
 
 - RFC-0011 moves to "Decided (ADR-0011)".
-- The core lane implements RFC-0011 §8. Each step is one PR with its conformance tests and an independent review. Every soundness counterexample of RFC-0011 §10.3 becomes a test that must be rejected or must trap.
+- The core lane implements RFC-0011 §8. Each step is one PR with its conformance tests and an independent review. Every soundness hole of RFC-0011 §10.6 that has a test there becomes a test that must be rejected or must trap.
 - The Android lane builds on §4.6–4.8 (AAPCS64, ELF imports, JNI glue, NativeActivity table). The Web lane's pre-gate work builds on §4.6 (shim generator, two `externref` tables, the `funcref` table).
-- Soundness review ran three times (RFC-0011 §10.3, §10.5). The implementing PRs' independent reviews check the rules again against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
-- Waiting on Lumina: confirm decision 6, together with ADR-0010 decision 10.
+- Soundness review ran four times (RFC-0011 §10.3, §10.5); the v0 surface after decision 9 should get one more independent soundness read before the first implementing PR merges. The implementing PRs' independent reviews check the rules again against the text. A hole found there is fixed under ADR-0007 principle 2: blocked before merge if it is a memory-safety hole or gives a silently wrong value.
+- Android code that needs a Java call (an IME or View call, for example) writes raw `unsafe` JNI or waits for a `std::android` wrapper (RFC-0011 §9 item 14) until typed member access is designed (RFC-0011 §11).
+- Still asked of Lumina, separately: confirm decision 6, together with ADR-0010 decision 10.
 
 ## Dissent
 
