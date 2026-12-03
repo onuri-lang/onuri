@@ -726,3 +726,27 @@ fn renumbering_maps_handles_by_first_use() {
         .to_vec();
     assert_ne!(renumber(&a), renumber(&c));
 }
+
+/// Writes L2 with the `host.web` binding (as shipped) and its shim for
+/// `tests/browser/listen.html`, which runs it on a real DOM: listeners
+/// (scheduling) and `replaceWith`. Manual only, through
+/// `tests/browser/run.sh`.
+#[test]
+#[ignore = "writes a fixture of tests/browser/run.sh"]
+fn browser_fixture() {
+    let Some(out) = std::env::var_os("ONURI_BROWSER_OUT") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    let l = lower(
+        &module(L2),
+        &Options {
+            host_web: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let shim = generate(&l.shim_spec(&[]).unwrap()).unwrap();
+    std::fs::write(out.join("l2.wasm"), &l.wasm).unwrap();
+    std::fs::write(out.join("l2shim.mjs"), &shim.js).unwrap();
+}

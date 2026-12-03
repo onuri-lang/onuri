@@ -256,8 +256,8 @@ await stops("null_result", s => { const e = new El(1); e.hook = () => null; s.te
 await stops("undefined_result", s => { const e = new El(1); e.hook = () => undefined; s.text_of(e); });
 await ok("result_ok", s => s.text_of(new El(1)));
 // A8: one more owned handle than the table holds
-await stops("owned_full", s => { for (let i = 0; i < 4; i++) s.keep(new El(i)); });
-await ok("owned_fits", s => { for (let i = 0; i < 3; i++) s.keep(new El(i)); return "fits"; });
+await stops("owned_full", s => { for (let i = 0; i < 5; i++) s.keep(new El(i)); });
+await ok("owned_fits", s => { for (let i = 0; i < 4; i++) s.keep(new El(i)); return "fits"; });
 for (const r of results) console.log("R " + r);
 console.log("DONE");
 "#;

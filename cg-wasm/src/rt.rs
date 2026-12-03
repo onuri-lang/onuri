@@ -24,7 +24,11 @@
 //! the top, so a nested entry stays LIFO and nothing it held survives.
 //!
 //! **Owned table.** A handle is `(generation << 16) | slot`, with a slot in
-//! `1..cap` and a 15-bit generation that is odd while the slot is live.
+//! `1..=cap` and a 15-bit generation that is odd while the slot is live. A
+//! slot whose generation would wrap is retired instead of freed. Handles
+//! are checked, not secret: a program can guess the number of a live
+//! handle (unguessable handles come with the frontend's typed handles,
+//! where a handle is never an integer the program computes).
 //! Per slot, `meta` in linear memory holds the generation (`meta + 8 s`)
 //! and the next free slot (`meta + 8 s + 4`). `opush` takes a free slot (or
 //! the next unused one), bumps its generation and gives the handle;
@@ -145,7 +149,15 @@ pub(crate) fn alloc(f: &mut FuncBuilder<'_>, h: Heap) -> Result<(), Error> {
         Instr::Num(I64ExtendI32U),
         Instr::Num(I64Add),
         Instr::LocalTee(end),
+        // the new top must be a 32-bit address: a block ending at 4 GiB
+        // would wrap the top to 0 (review of #137, F1)
+        Instr::I64Const(0xffff_ffff),
+        Instr::Num(I64GtU),
     ])?;
+    f.if_(BlockType::Empty)?;
+    f.ops([Instr::I32Const(0), Instr::Return])?;
+    f.end()?;
+    f.op(Instr::LocalGet(end))?;
     f.ops(mem_bytes.clone())?;
     f.op(Instr::Num(I64GtU))?;
     f.if_(BlockType::Empty)?;
@@ -325,13 +337,19 @@ pub(crate) fn opush(f: &mut FuncBuilder<'_>, o: Owned, full: FuncIdx) -> Result<
         Instr::Num(I32Shl),
         Instr::Load(LoadOp::I32, m(o.meta + 4)),
         Instr::GlobalSet(o.free.0),
+        // the second word is the listener mark while live
+        Instr::LocalGet(s),
+        Instr::I32Const(3),
+        Instr::Num(I32Shl),
+        Instr::I32Const(0),
+        Instr::Store(StoreOp::I32, m(o.meta + 4)),
     ])?;
     f.else_()?;
     f.ops([
         Instr::GlobalGet(o.next.0),
         Instr::LocalTee(s),
         Instr::I32Const(o.cap as i32),
-        Instr::Num(I32GeU),
+        Instr::Num(I32GtU),
     ])?;
     trap_if(f, full)?;
     f.ops([
@@ -413,8 +431,17 @@ pub(crate) fn oget(f: &mut FuncBuilder<'_>, o: Owned, bad: FuncIdx) -> Result<()
     f.ops([Instr::LocalGet(s), Instr::TableGet(o.table.0)])
 }
 
-/// `ofree(h: i32)`: checks `h` with `oget`, then frees its slot.
-pub(crate) fn ofree(f: &mut FuncBuilder<'_>, o: Owned, oget: FuncIdx) -> Result<(), Error> {
+/// `ofree(h: i32)`: checks `h` with `oget`, then frees its slot. A slot
+/// with a listener mark traps `js_listening`: a listener keeps its node's
+/// handle until a `Listener` resource can remove it (review of #137, F3).
+/// A slot whose generation would wrap is retired, not freed, so no old
+/// handle can ever match it again (review of #137, F2).
+pub(crate) fn ofree(
+    f: &mut FuncBuilder<'_>,
+    o: Owned,
+    oget: FuncIdx,
+    listening: FuncIdx,
+) -> Result<(), Error> {
     use NumOp::*;
     let h = 0;
     let s = f.local(crate::ValType::I32).0;
@@ -426,6 +453,13 @@ pub(crate) fn ofree(f: &mut FuncBuilder<'_>, o: Owned, oget: FuncIdx) -> Result<
         Instr::I32Const(0xffff),
         Instr::Num(I32And),
         Instr::LocalTee(s),
+        Instr::I32Const(3),
+        Instr::Num(I32Shl),
+        Instr::Load(LoadOp::I32, m(o.meta + 4)),
+    ])?;
+    trap_if(f, listening)?;
+    f.ops([
+        Instr::LocalGet(s),
         Instr::RefNull(RefType::ExternRef),
         Instr::TableSet(o.table.0),
         // meta[s] = { gen + 1 (even: free), next free }
@@ -440,6 +474,17 @@ pub(crate) fn ofree(f: &mut FuncBuilder<'_>, o: Owned, oget: FuncIdx) -> Result<
         Instr::I32Const(0x7fff),
         Instr::Num(I32And),
         Instr::Store(StoreOp::I32, m(o.meta)),
+        // generation 0x7fff was the last odd one: retire the slot
+        Instr::LocalGet(h),
+        Instr::I32Const(16),
+        Instr::Num(I32ShrU),
+        Instr::I32Const(0x7fff),
+        Instr::Num(I32Eq),
+    ])?;
+    f.if_(BlockType::Empty)?;
+    f.op(Instr::Return)?;
+    f.end()?;
+    f.ops([
         Instr::LocalGet(s),
         Instr::I32Const(3),
         Instr::Num(I32Shl),

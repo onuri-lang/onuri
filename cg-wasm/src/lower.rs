@@ -126,7 +126,9 @@ pub const IR_ROOTS: &[&str] = &[];
 /// handle that is forged, released, stale or out of scope), `js_table_full`
 /// (a handle table that cannot grow), `js_bad_code` (a `host.web` tag or
 /// event code with no name) and `js_bad_value` (a JS value the binding
-/// cannot use: no `body`, a `value` that is not a string).
+/// cannot use: no `body`, a `value` that is not a string), and
+/// `js_listening` (`dom_release` of a node that still has a listener, which
+/// cannot be removed until a `Listener` resource exists; review of #137).
 pub const TRAP_KINDS: &[&str] = &[
     "trap",
     "overflow",
@@ -141,6 +143,7 @@ pub const TRAP_KINDS: &[&str] = &[
     "js_table_full",
     "js_bad_code",
     "js_bad_value",
+    "js_listening",
 ];
 
 const T_TRAP: usize = 0;
@@ -156,18 +159,20 @@ const T_HANDLE: usize = 9;
 const T_TABLE: usize = 10;
 const T_CODE: usize = 11;
 const T_VALUE: usize = 12;
+/// `dom_release` of a node that still has a listener (review of #137, F3).
+const T_LISTEN: usize = 13;
 /// Not traps: helpers placed only when used, like the stubs. The forward
 /// copy of `copy.bytes`, the allocator ([`crate::rt`]) and the handle
 /// tables.
-const H_COPY: usize = 13;
-const H_ALLOC: usize = 14;
-const H_FREE: usize = 15;
-const H_SPUSH: usize = 16;
-const H_SGET: usize = 17;
-const H_OPUSH: usize = 18;
-const H_OGET: usize = 19;
-const H_OFREE: usize = 20;
-const N_STUBS: usize = 21;
+const H_COPY: usize = 14;
+const H_ALLOC: usize = 15;
+const H_FREE: usize = 16;
+const H_SPUSH: usize = 17;
+const H_SGET: usize = 18;
+const H_OPUSH: usize = 19;
+const H_OGET: usize = 20;
+const H_OFREE: usize = 21;
+const N_STUBS: usize = 22;
 
 /// The stubs a helper calls (placed whenever the helper is).
 fn deps(k: usize) -> &'static [usize] {
@@ -175,7 +180,7 @@ fn deps(k: usize) -> &'static [usize] {
         H_FREE => &[T_FREE],
         H_SPUSH | H_OPUSH => &[T_TABLE],
         H_SGET | H_OGET => &[T_HANDLE],
-        H_OFREE => &[H_OGET, T_HANDLE],
+        H_OFREE => &[H_OGET, T_HANDLE, T_LISTEN],
         _ => &[],
     }
 }
@@ -230,9 +235,10 @@ pub struct Options {
     /// Bind the `host.web` imports (`dom_*`, [`crate::web`]) the litmus
     /// programs declare, with node handles in the owned table.
     pub host_web: bool,
-    /// Capacity of the owned table, 2 to 65536 (a handle's slot is 16
-    /// bits; slot 0 is never used). One more owned handle stops the
-    /// instance (`js_table_full`).
+    /// Capacity of the owned table: how many owned handles may be live at
+    /// once, 1 to 65535 (a handle's slot is 16 bits; slot 0 is never used).
+    /// One more stops the instance (`js_table_full`), and so does a slot
+    /// retired after 16383 reuses once no fresh slot is left.
     pub owned_slots: u32,
     /// For tests only: also export the handle tables (`$scoped`, `$owned`)
     /// and the heap top (`$heap_top`), so a test host can check what the
@@ -820,8 +826,8 @@ fn plan_externs(m: &IrModule, opts: &Options) -> R<Vec<Plan>> {
         };
         plans.push(plan);
     }
-    if !(2..=65536).contains(&opts.owned_slots) {
-        return Err(unsupported(0, "owned_slots must be 2 to 65536"));
+    if !(1..=65535).contains(&opts.owned_slots) {
+        return Err(unsupported(0, "owned_slots must be 1 to 65535"));
     }
     Ok(plans)
 }
@@ -1221,7 +1227,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
         None
     };
     let meta = if owned {
-        Some(place(&mut end, None, opts.owned_slots as u64 * 8)?)
+        Some(place(&mut end, None, (opts.owned_slots as u64 + 1) * 8)?)
     } else {
         None
     };
@@ -1357,7 +1363,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
                 used: &mut used,
             };
             let (imp, text) = glue_imports[k];
-            glue(&mut fb, &plans[k], imp, text, strs, &mut st)
+            glue(&mut fb, &plans[k], imp, text, strs, meta, &mut st)
                 .and_then(|_| fb.finish())
                 .map_err(|err| {
                     Diag::new("internal", 0, format!("cg-wasm: glue of {}: {err}", e.name))
@@ -1405,7 +1411,9 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
                 H_SGET => tr(T_HANDLE).and_then(|t| rt::sget(&mut fb, scoped_rt.unwrap(), t)),
                 H_OPUSH => tr(T_TABLE).and_then(|t| rt::opush(&mut fb, owned_rt.unwrap(), t)),
                 H_OGET => tr(T_HANDLE).and_then(|t| rt::oget(&mut fb, owned_rt.unwrap(), t)),
-                H_OFREE => tr(H_OGET).and_then(|t| rt::ofree(&mut fb, owned_rt.unwrap(), t)),
+                H_OFREE => tr(H_OGET).and_then(|g| {
+                    tr(T_LISTEN).and_then(|t| rt::ofree(&mut fb, owned_rt.unwrap(), g, t))
+                }),
                 _ => {
                     traps_out.push((idx.0, TRAP_KINDS[k]));
                     fb.op(Instr::Unreachable)
@@ -1547,6 +1555,7 @@ fn glue(
     imp: Option<FuncIdx>,
     text: Option<FuncIdx>,
     strs: Option<(u32, u32, u32)>,
+    meta: Option<u32>,
     st: &mut Stubs<'_>,
 ) -> Result<(), Error> {
     use NumOp::*;
@@ -1671,6 +1680,19 @@ fn glue(
                 web::Recipe::Listen => {
                     get(f, 0)?;
                     st.call(f, H_OGET)?;
+                    // mark the slot: dom_release of a node with a listener
+                    // traps (`js_listening`), since the listener cannot be
+                    // removed yet and would keep a stale handle
+                    let meta = meta.ok_or_else(|| Error::new("no owned table"))?;
+                    f.ops([
+                        Instr::LocalGet(0),
+                        Instr::I32Const(0xffff),
+                        Instr::Num(I32And),
+                        Instr::I32Const(3),
+                        Instr::Num(I32Shl),
+                        Instr::I32Const(1),
+                        Instr::Store(StoreOp::I32, MemArg::new(2, meta + 4)),
+                    ])?;
                     name(f, st, 1, events, web::EVENTS.len())?;
                     get(f, 0)?;
                     get(f, 1)?;
