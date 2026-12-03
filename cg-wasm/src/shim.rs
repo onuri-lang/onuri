@@ -34,7 +34,16 @@
 //! `Uint8Array`, …) before the shim module is evaluated, are outside the
 //! threat model: such code can already run anything. The shim captures the
 //! built-ins it uses when it is evaluated, so later replacements do not
-//! change its checks. Event listeners
+//! change its checks, and it never hands the `Memory`, the `Instance`, a
+//! table or a raw Wasm export to any object JS can reach (RFC-0011 §4.6,
+//! B5-1): every prototype method or accessor it needs (the `buffer` getter
+//! of `WebAssembly.Memory.prototype`, `TextDecoder.prototype.decode`,
+//! `TextEncoder.prototype.encodeInto`, `String.prototype.charCodeAt`,
+//! `%TypedArray%.prototype.set`, the `exports` getter of
+//! `WebAssembly.Instance.prototype`, …) is captured at load and called only
+//! through `Function.prototype.call` or `Reflect.apply` captured with it, no
+//! species-sensitive method (`slice`, `subarray`, `map`, `from`) is used,
+//! and no promise ever resolves to the instance. Event listeners
 //! come later as a listener resource (RFC-0011 §4.6), not as a generic
 //! `addEventListener` method.
 //!
@@ -53,8 +62,9 @@
 //!   Any exception that leaves Wasm marks the instance dead; later calls
 //!   throw `Error("onuri: instance stopped")`.
 //! - **Built-ins** the glue uses (`globalThis`, `Error`, `TypeError`,
-//!   `BigInt.asIntN`, `WebAssembly`, `Uint8Array`, …) are captured once at
-//!   load in `$`-prefixed constants; export names may not be JS globals.
+//!   `BigInt.asIntN`, `WebAssembly`, `Uint8Array`, `Reflect.apply`, and the
+//!   prototype methods and accessors above) are captured once at load in
+//!   `$`-prefixed constants; export names may not be JS globals.
 //! - **Text conversion**: Onuri to JS with
 //!   `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })` (W4: a leading
 //!   U+FEFF survives); JS to Onuri by copying UTF-16 code units into a
@@ -62,8 +72,9 @@
 //!   decodes and decides about lone surrogates), and, only for a program
 //!   that chose the lossy read in source, `TextEncoder.encodeInto`, which
 //!   replaces lone surrogates with U+FFFD.
-//! - **Loading**: the default export instantiates the module. It calls no
-//!   export (W2).
+//! - **Loading**: the default export compiles the module (or takes a
+//!   `WebAssembly.Module`) and instantiates it with the `Instance`
+//!   constructor. It calls no export (W2).
 //!
 //! Not yet: scheduling (listener closures that call an exported trampoline,
 //! RFC-0011 §4.6), `Result` through memory and `.code` on thrown errors.
@@ -88,9 +99,11 @@ pub enum JsType {
     F64,
     /// `bool`: a `boolean`; `i32` 0 or 1 in Wasm.
     Bool,
-    /// `&JsValue`: any JS value except `null`; `externref` in Wasm.
+    /// `&JsValue`: any JS value except `null` and `undefined`; `externref`
+    /// in Wasm.
     Handle,
-    /// `Option<&JsValue>`: any JS value, `null` is `None`.
+    /// `Option<&JsValue>`: any JS value; `null` and `undefined` are `None`
+    /// (an import result or export argument `undefined` becomes `null`).
     OptHandle,
 }
 
@@ -593,14 +606,36 @@ impl Gen {
 }
 
 /// Built-ins, captured once when the shim loads, so neither an export name
-/// nor later changes to these globals by page code change what the glue
-/// calls.
+/// nor later changes to these globals or to their prototypes by page code
+/// change what the glue calls (RFC-0011 §4.6, B5-1). `$ap` is
+/// `Reflect.apply`; `$cl` is `Function.prototype.call`, and `$cl.bind(f)`
+/// makes a function that calls `f` with its first argument as `this`
+/// without looking anything up at call time. The loader compiles
+/// asynchronously but instantiates with the `WebAssembly.Instance`
+/// constructor: a promise that resolves to the instance (or to
+/// `{module, instance}`) looks up `then` on it, which a getter on
+/// `Object.prototype` would see; a `Module` reveals nothing of an instance.
+/// `$xg` is the `exports` getter of `WebAssembly.Instance.prototype`.
 const CAPTURE: &str = "const $g=globalThis,$Er=Error,$TE=TypeError,$RE=RangeError,\
-$isI=Number.isInteger,$aI=BigInt.asIntN,$aU=BigInt.asUintN,$W=WebAssembly,$U8=Uint8Array;\n";
+$isI=Number.isInteger,$aI=BigInt.asIntN,$aU=BigInt.asUintN,$W=WebAssembly,$U8=Uint8Array,\
+$ap=Reflect.apply,$dp=Object.defineProperty,$gd=Object.getOwnPropertyDescriptor,\
+$cl=Function.prototype.call,$Wc=$W.compile,$WI=$W.Instance,$Wm=$W.Module.exports,\
+$xg=$cl.bind($gd($WI.prototype,\"exports\").get);\n";
+
+/// Captured when the shim reads or writes memory: the `buffer` getter of
+/// `WebAssembly.Memory.prototype`.
+const CAPTURE_MEM: &str = "const $bg=$cl.bind($gd($W.Memory.prototype,\"buffer\").get);\n";
+
+/// Captured for `&[u8]` copies: `%TypedArray%.prototype.set`. The copy is a
+/// `Uint8Array` made with the captured constructor and filled with `set`
+/// from a view, so no species lookup happens (`slice` would make its result
+/// through `constructor[Symbol.species]`).
+const CAPTURE_BYTES: &str = "const $st=$cl.bind(Object.getPrototypeOf($U8.prototype).set);\n";
 
 /// Stops the instance with a trap code (`js_result_range`, …).
-const TRAP: &str =
-    "function $tr(c,w){$D=1;let e=new $Er(\"onuri: \"+c+\" in \"+w);e.code=c;throw e}";
+/// `code` is defined, not assigned, so no setter on `Object.prototype` runs.
+const TRAP: &str = "function $tr(c,w){$D=1;let e=new $Er(\"onuri: \"+c+\" in \"+w);\
+$dp(e,\"code\",{__proto__:null,value:c,writable:true,enumerable:true,configurable:true});throw e}";
 
 /// The checker shared by export arguments and import results. `t` is a
 /// [`JsType::check_code`]; `w` names the export and parameter, or the
@@ -609,7 +644,7 @@ const TRAP: &str =
 const CHECK: &str = "function $c(v,t,w,r){let k=typeof v,o,g=1;\
 if(t<2){o=k==\"number\";g=$isI(v)&&(t?v>=0&&v<=4294967295:v>=-2147483648&&v<=2147483647)}\
 else if(t<4){o=k==\"bigint\";g=o&&(t>2?$aU(64,v):$aI(64,v))===v}\
-else if(t<5)o=k==\"number\";else if(t<6)o=k==\"boolean\";else o=v!==null;\
+else if(t<5)o=k==\"number\";else if(t<6)o=k==\"boolean\";else o=v!=null;\
 if(!o||!g){if(r)$tr(o?\"js_result_range\":\"js_result_type\",w);\
 throw new(o?$RE:$TE)(w+(o?\": out of range\":\": wrong type\"))}\
 return t==5?+v:v}";
@@ -622,7 +657,7 @@ if(a.length!==n)throw new $TE(w+\": expected \"+n+\" argument(s), got \"+a.lengt
 /// tag is allowlisted (or `body`): a `<script>` would run if its text
 /// changed while connected, a `<style>` takes CSS, SVG and MathML have
 /// their own scripts and links ([`allow::LOOKUP_EXTRA`]).
-const ELEMENT: &str = "function $el(r,w){if(r!==null&&!(typeof r==\"object\"&&\
+const ELEMENT: &str = "function $el(r,w){if(r==null)return null;if(!(typeof r==\"object\"&&\
 r.namespaceURI===\"http://www.w3.org/1999/xhtml\"&&$T[r.localName]===1))\
 $tr(\"js_denied_element\",w);return r}";
 
@@ -737,20 +772,39 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
     }
 
     g.out.push_str(CAPTURE);
+    let uses_bytes = spec
+        .imports
+        .iter()
+        .any(|i| i.params.contains(&ImportParam::Bytes));
     g.out.push_str(if uses_mem {
         "let $I,$M,$D=0;\n"
     } else {
         "let $I,$D=0;\n"
     });
+    if uses_mem {
+        g.out.push_str(CAPTURE_MEM);
+    }
+    if uses_bytes {
+        g.out.push_str(CAPTURE_BYTES);
+    }
     if uses_str {
-        g.out
-            .push_str("const $td=new TextDecoder(\"utf-8\",{fatal:true,ignoreBOM:true});\n");
+        g.out.push_str(
+            "const $td=new TextDecoder(\"utf-8\",{fatal:true,ignoreBOM:true}),\
+$dc=$cl.bind(TextDecoder.prototype.decode);\n",
+        );
     }
     if spec.text_in.contains(&TextIn::Utf8Lossy) {
-        g.out.push_str("const $te=new TextEncoder();\n");
+        // `encode` and the `length` getter only for the size of a string
+        // that does not fit
+        g.out.push_str(
+            "const $te=new TextEncoder(),$ei=$cl.bind(TextEncoder.prototype.encodeInto),\
+$en=$cl.bind(TextEncoder.prototype.encode),\
+$ln=$cl.bind($gd(Object.getPrototypeOf($U8.prototype),\"length\").get);\n",
+        );
     }
     if spec.text_in.contains(&TextIn::Units) {
-        g.out.push_str("const $U16=Uint16Array;\n");
+        g.out
+            .push_str("const $U16=Uint16Array,$cc=$cl.bind(String.prototype.charCodeAt);\n");
     }
     if creates {
         let tags: Vec<String> = allow::TAGS
@@ -770,7 +824,7 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
         g.func(
             "$x",
             ShimKind::Glue,
-            "function $x(f,a){if($D)throw $s();try{return f(...a)}catch(e){$D=1;throw e}}",
+            "function $x(f,a){if($D)throw $s();try{return $ap(f,void 0,a)}catch(e){$D=1;throw e}}",
         );
     }
     if checks || creates || sized {
@@ -782,6 +836,22 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
     if creates {
         g.func("$el", ShimKind::Glue, ELEMENT);
     }
+    if uses_mem {
+        // a fresh view of memory for each copy: `memory.grow` detaches old
+        // ones
+        g.func(
+            "$mb",
+            ShimKind::Glue,
+            "function $mb(p,n){return new $U8($bg($M),p>>>0,n>>>0)}",
+        );
+    }
+    if uses_bytes {
+        g.func(
+            "$cp",
+            ShimKind::Glue,
+            "function $cp(p,n){let v=$mb(p,n),d=new $U8(n>>>0);$st(d,v);return d}",
+        );
+    }
 
     // Text in.
     let mut import_obj: Vec<(String, String)> = Vec::new();
@@ -790,13 +860,12 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
             TextIn::Units => (
                 "$tu",
                 "function $tu(v,p,c){if(typeof v!=\"string\")return -1;let n=v.length;\
-if(n<=c>>>0){let a=new $U16($M.buffer,p>>>0,n);for(let i=0;i<n;i++)a[i]=v.charCodeAt(i)}return n}",
+if(n<=c>>>0){let a=new $U16($bg($M),p>>>0,n);for(let i=0;i<n;i++)a[i]=$cc(v,i)}return n}",
             ),
             TextIn::Utf8Lossy => (
                 "$t8",
                 "function $t8(v,p,c){if(typeof v!=\"string\")return -1;\
-let r=$te.encodeInto(v,new $U8($M.buffer,p>>>0,c>>>0));\
-return r.read<v.length?$te.encode(v).length:r.written}",
+let r=$ei($te,v,$mb(p,c));return r.read<v.length?$ln($en($te,v)):r.written}",
             ),
         };
         g.func(name, ShimKind::Text, src);
@@ -806,7 +875,7 @@ return r.read<v.length?$te.encode(v).length:r.written}",
         g.func(
             "$ts",
             ShimKind::Text,
-            "function $ts(p,n){return $td.decode(new $U8($M.buffer,p>>>0,n>>>0))}",
+            "function $ts(p,n){return $dc($td,$mb(p,n))}",
         );
     }
 
@@ -833,7 +902,7 @@ return r.read<v.length?$te.encode(v).length:r.written}",
                     if *p == ImportParam::Str {
                         format!("$ts({a},{b})")
                     } else {
-                        format!("new $U8($M.buffer,{a}>>>0,{b}>>>0).slice()")
+                        format!("$cp({a},{b})")
                     }
                 }
             };
@@ -885,6 +954,8 @@ return r.read<v.length?$te.encode(v).length:r.written}",
                     args.insert(0, "\"%s\"".into());
                 }
                 match path.strip_prefix("new ") {
+                    // the one constructor on the list, captured at load
+                    Some("Uint8Array") => format!("new $U8({})", args.join(",")),
                     Some(ctor) => format!("new $g.{ctor}({})", args.join(",")),
                     None => format!("$g.{path}({})", args.join(",")),
                 }
@@ -919,6 +990,7 @@ return r.read<v.length?$te.encode(v).length:r.written}",
             None => String::new(),
             Some(JsType::OptHandle) if element => format!("return $el(r,{w})"),
             Some(JsType::Handle) if element => format!("return $el($c(r,6,{w},1),{w})"),
+            Some(JsType::OptHandle) => "return r??null".into(),
             Some(t) => match t.check_code() {
                 Some(c) => format!("return $c(r,{c},{w},1)"),
                 None => "return r".into(),
@@ -942,16 +1014,24 @@ return r.read<v.length?$te.encode(v).length:r.written}",
         .iter()
         .map(|(k, v)| format!("{}:{v}", js_str(k)))
         .collect();
+    // null prototypes: the instance looks up exactly these names, and a
+    // missing one is a `LinkError`, never a getter on `Object.prototype`
     let import_arg = if imports.is_empty() {
-        "{}".to_string()
+        "{__proto__:null}".to_string()
     } else {
-        format!("{{js:{{{}}}}}", imports.join(","))
+        format!(
+            "{{__proto__:null,js:{{__proto__:null,{}}}}}",
+            imports.join(",")
+        )
     };
+    // A `Module` is used as it is (`$Wm` throws on anything else); bytes are
+    // compiled first. The exports object has a null prototype and is frozen.
     g.func(
         "$load",
         ShimKind::Glue,
         &format!(
-            "export default async function $load(s){{let r=await $W.instantiate(s,{import_arg});$I=(r.instance||r).exports;$D=0;{}}}",
+            "export default async function $load(s){{let m=s;try{{$Wm(s)}}catch(e){{m=await $Wc(s)}}\
+$I=$xg(new $WI(m,{import_arg}));$D=0;{}}}",
             if uses_mem { "$M=$I.memory" } else { "" }
         ),
     );
@@ -965,7 +1045,8 @@ return r.read<v.length?$te.encode(v).length:r.written}",
             .enumerate()
             .map(|(i, (pn, t))| match t.check_code() {
                 Some(c) => format!("$c(a[{i}],{c},{},0)", js_str(&format!("{}: {pn}", e.name))),
-                None => format!("a[{i}]"),
+                // `Option<&JsValue>`: `undefined` is `None`, like `null`
+                None => format!("a[{i}]??null"),
             })
             .collect();
         let call = format!("$x($I.{},[{}])", e.name, args.join(","));

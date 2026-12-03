@@ -620,7 +620,8 @@ assert.equal(s.half(3), 1.5);
 assert.throws(() => s.half("3"), TypeError);
 const o = {{}};
 assert.equal(s.same(o), o);
-assert.equal(s.same(undefined), undefined); // undefined is a value
+assert.throws(() => s.same(undefined), {{ name: "TypeError", message: "same: h: wrong type" }}); // undefined is not a handle
+assert.equal(s.is_none(undefined), true); // undefined is None, like null
 assert.throws(() => s.same(null), {{ name: "TypeError", message: "same: h: wrong type" }});
 assert.equal(s.is_none(null), true);
 assert.equal(s.is_none(0), false);
@@ -642,7 +643,7 @@ for (const str of [...corpus.map(c => c[2]), "\ud800", "a\udc00b", "􏿿"]) {{
   assert.deepEqual(readUnits(str), Array.from({{ length: str.length }}, (_, i) => str.charCodeAt(i)));
 }}
 assert.equal(s.units(5), -1); // not a string: never coerced
-assert.equal(s.units(undefined), -1);
+assert.throws(() => s.units(undefined), TypeError); // not a handle
 assert.equal(s.units("x".repeat(100)), 100); // too long: the length, nothing copied
 
 // text in, lossy (only when chosen in source): TextEncoder.encodeInto
@@ -854,6 +855,247 @@ console.log("DONE");
         Some(out) => {
             assert!(out.trim_end().ends_with("DONE"), "{out}");
             println!("cg-wasm node shim_names: PASS");
+        }
+    }
+}
+
+/// B5-1 (RFC-0011 §4.6): JS that patches built-ins after the shim has
+/// loaded never sees the memory, the instance or the raw exports, and does
+/// not change what the glue does. Every prototype method, accessor and
+/// global function the glue could have looked up at call time is replaced
+/// by a hook that records the call and throws; then the same run (loading
+/// from bytes and from a `Module`, text out and in both ways, `&[u8]`,
+/// `i64`/`u64`, DOM glue, a failing result check, a trap) is done once
+/// before and once while the hooks are in place, and the two must agree
+/// with no hook called.
+#[test]
+fn intrinsics_patched_after_load() {
+    let spec = full_spec();
+    let m = full_module(&spec);
+    let s = shim::generate(&spec).unwrap();
+    check_inventory(&s);
+    for bad in [
+        ".buffer",
+        ".slice(",
+        ".subarray(",
+        ".decode(",
+        ".encodeInto(",
+        ".charCodeAt(",
+        "instantiate",
+        ".instance",
+        ".exports",
+    ] {
+        let glue = s.js.split_once("function ").unwrap().1;
+        assert!(!glue.contains(bad), "call-time lookup {bad:?}:\n{}", s.js);
+    }
+    let dir = common::work_dir("shim_hostile");
+    std::fs::write(dir.join("m.wasm"), m.encode().unwrap()).unwrap();
+    std::fs::write(dir.join("shim.mjs"), &s.js).unwrap();
+    let mut corpus = String::from("[");
+    let mut at = CORPUS_AT;
+    for c in CORPUS {
+        corpus.push_str(&format!("[{at},{}],", c.len()));
+        at += c.len() as i32;
+    }
+    corpus.push(']');
+    let js = format!(
+        r#"import {{readFileSync}} from "node:fs";
+import assert from "node:assert/strict";
+import load, * as s from "./shim.mjs";
+const bytes = readFileSync(new URL("m.wasm", import.meta.url));
+const mod = new WebAssembly.Module(bytes);
+const XHTML = "http://www.w3.org/1999/xhtml";
+let said = [], logged = [];
+globalThis.document = {{
+  createTextNode(x) {{ said.push(x); return {{ text: x }}; }},
+  createElement(t) {{ return {{ localName: t, namespaceURI: XHTML }}; }},
+  getElementById() {{ return {{ localName: "span", namespaceURI: XHTML }}; }},
+  querySelector() {{ return undefined; }},
+  hasFocus() {{ return true; }},
+}};
+const info = console.info;
+console.log = function (...a) {{ logged.push(a); }};
+const corpus = {corpus};
+const strs = ["\ud800", "a\udc00b", "한글😀", "x".repeat(100)];
+const wide = "é".repeat(40);
+
+// Only plain syntax below (indexed loops, `push`, `try`): no method the
+// hooks replace.
+let out;
+async function run() {{
+  const r = [];
+  said = []; logged = [];
+  await load(bytes);
+  r.push(s.add(2, 3), s.addu(4294967295, 1));
+  try {{ s.add(1.5, 0); }} catch (e) {{ r.push(e.name, e.message); }}
+  try {{ s.add("1", 0); }} catch (e) {{ r.push(e.name, e.message); }}
+  r.push(s.big(2n ** 62n), s.big(2n ** 63n - 1n), s.bigu(2n ** 64n - 1n));
+  try {{ s.big(2n ** 63n); }} catch (e) {{ r.push(e.name); }}
+  r.push(s.big_back_of({{ value: -5n }}), s.invert(true), s.half(3));
+  r.push(s.is_none(undefined), s.is_none(null), s.is_none(0));
+  try {{ s.same(undefined); }} catch (e) {{ r.push(e.name, e.message); }}
+  s.ubig_neg1();
+  // text out
+  for (let i = 0; i < corpus.length; i++) s.say_at(corpus[i][0], corpus[i][1]);
+  const el = {{ textContent: "" }};
+  s.set_text_at(el, corpus[0][0], corpus[0][1]);
+  r.push(el.textContent);
+  s.fmt_at({TAGS_AT} + 13, 5);
+  // text in: code units and lossy UTF-8
+  for (let k = 0; k < strs.length; k++) {{
+    const n = s.units(strs[k]);
+    r.push(n);
+    for (let i = 0; i < n && i < {CAP}; i++) r.push(s.unit(i));
+  }}
+  r.push(s.units(5));
+  r.push(s.lossy("a\ud800"), s.byte(0), s.byte(1), s.byte(2), s.byte(3));
+  r.push(s.lossy(wide), s.lossy({{}}));
+  // &[u8]: a copy
+  s.bytes_at(corpus[1][0], 3);
+  // DOM glue
+  r.push(s.create_at({TAGS_AT}, 3).localName, s.find_at({TAGS_AT}, 3).localName);
+  r.push(s.lookup_at({TAGS_AT}, 3), s.flag_of(), s.count_of({{ selectionStart: 42 }}));
+  r.push(s.len_of({{ value: 7 }}));
+  const kids = [];
+  s.push7({{ appendChild(x) {{ kids.push(x); }} }});
+  r.push(kids[0]);
+  r.push(s.make(4));
+  // a failing result check stops the instance, with a code
+  try {{ s.count_of({{ selectionStart: 3.5 }}); }} catch (e) {{ r.push(e.code, e.message); }}
+  try {{ s.add(1, 2); }} catch (e) {{ r.push(e.message); }}
+  // a Module loads too; a trap and bad UTF-8 stop the instance
+  await load(mod);
+  r.push(s.add(40, 2));
+  try {{ s.unit(40000); }} catch (e) {{ r.push(e instanceof WebAssembly.RuntimeError); }}
+  await load(bytes);
+  try {{ s.say_at({BAD_UTF8_AT}, 3); }} catch (e) {{ r.push(e.name); }}
+  r.push(said, logged);
+  // not returned: resolving the promise with an object looks up `then`
+  out = r;
+}}
+
+await run();
+const want = out;
+
+// The hooks. They use only copies taken here.
+const hits = [];
+const HookError = Error, toStr = Object.prototype.toString, apply = Reflect.apply;
+const dp = Object.defineProperty, gd = Object.getOwnPropertyDescriptor, del = Reflect.deleteProperty;
+const WModule = WebAssembly.Module;
+const saved = [];
+function hook(name) {{
+  return function () {{ hits.push(name); throw new HookError("hook called: " + name); }};
+}}
+function patch(obj, key, name, desc) {{
+  saved.push([obj, key, gd(obj, key)]);
+  dp(obj, key, desc || {{ configurable: true, writable: true, value: hook(name) }});
+}}
+function getter(name) {{
+  return {{ configurable: true, get: hook(name), set: hook(name + " (set)") }};
+}}
+const TA = Object.getPrototypeOf(Uint8Array.prototype);
+const AIP = Object.getPrototypeOf([][Symbol.iterator]());
+function arm() {{
+  patch(WebAssembly.Memory.prototype, "buffer", "", getter("Memory.prototype.buffer"));
+  patch(WebAssembly.Memory.prototype, "grow", "Memory.prototype.grow");
+  patch(WebAssembly.Instance.prototype, "exports", "", getter("Instance.prototype.exports"));
+  patch(WebAssembly, "instantiate", "WebAssembly.instantiate");
+  patch(WebAssembly, "compile", "WebAssembly.compile");
+  patch(WebAssembly, "Instance", "WebAssembly.Instance");
+  patch(WebAssembly, "Memory", "WebAssembly.Memory");
+  patch(WebAssembly.Module, "exports", "WebAssembly.Module.exports");
+  patch(TextDecoder.prototype, "decode", "TextDecoder.prototype.decode");
+  patch(TextEncoder.prototype, "encodeInto", "TextEncoder.prototype.encodeInto");
+  patch(TextEncoder.prototype, "encode", "TextEncoder.prototype.encode");
+  patch(String.prototype, "charCodeAt", "String.prototype.charCodeAt");
+  patch(String.prototype, "codePointAt", "String.prototype.codePointAt");
+  patch(String, "fromCharCode", "String.fromCharCode");
+  const ks = ["set", "subarray", "slice", "map", "filter", "fill", "copyWithin"];
+  for (let i = 0; i < ks.length; i++) {{
+    patch(TA, ks[i], "%TypedArray%.prototype." + ks[i]);
+    patch(Uint8Array.prototype, ks[i], "Uint8Array.prototype." + ks[i]);
+  }}
+  patch(TA, "length", "", getter("%TypedArray%.prototype.length"));
+  patch(TA, "buffer", "", getter("%TypedArray%.prototype.buffer"));
+  patch(Uint8Array, "from", "Uint8Array.from");
+  patch(Uint8Array, Symbol.species, "", getter("Uint8Array[Symbol.species]"));
+  patch(Uint16Array, Symbol.species, "", getter("Uint16Array[Symbol.species]"));
+  patch(Uint8Array.prototype, "constructor", "", getter("Uint8Array.prototype.constructor"));
+  patch(Number, "isInteger", "Number.isInteger");
+  patch(BigInt, "asIntN", "BigInt.asIntN");
+  patch(BigInt, "asUintN", "BigInt.asUintN");
+  patch(Reflect, "apply", "Reflect.apply");
+  patch(Function.prototype, "call", "Function.prototype.call");
+  patch(Function.prototype, "apply", "Function.prototype.apply");
+  patch(Function.prototype, "bind", "Function.prototype.bind");
+  patch(Object, "defineProperty", "Object.defineProperty");
+  patch(Object, "getOwnPropertyDescriptor", "Object.getOwnPropertyDescriptor");
+  patch(Promise.prototype, "then", "Promise.prototype.then");
+  patch(AIP, "next", "%ArrayIteratorPrototype%.next");
+  patch(Array.prototype, Symbol.iterator, "Array.prototype[Symbol.iterator]");
+  patch(globalThis, "Uint8Array", "Uint8Array");
+  patch(globalThis, "Uint16Array", "Uint16Array");
+  patch(globalThis, "TextDecoder", "TextDecoder");
+  patch(globalThis, "TextEncoder", "TextEncoder");
+  // names looked up on ordinary objects: the import object, the result of
+  // `instantiate`, a thrown error's `code`
+  const os = ["instance", "exports", "memory", "js", "env"];
+  for (let i = 0; i < os.length; i++) {{
+    patch(Object.prototype, os[i], "", getter("Object.prototype." + os[i]));
+  }}
+  // the shim defines `code` on its errors; Node's own errors (the fatal
+  // decoder's) assign it, so only an assignment to an `onuri:` error is a hit
+  const startsWith = String.prototype.startsWith;
+  patch(Object.prototype, "code", "", {{
+    configurable: true,
+    get() {{ return undefined; }},
+    set(v) {{
+      if (typeof this.message == "string" && apply(startsWith, this.message, ["onuri:"])) hits.push("code (set)");
+      dp(this, "code", {{ value: v, writable: true, enumerable: true, configurable: true }});
+    }},
+  }});
+  // `then` is looked up on whatever a promise resolves to. Here that may be
+  // only the compiled `Module` (the promise of `compile`), which reveals no
+  // instance; an instance, a `{{module, instance}}` or anything else is a hit.
+  patch(Object.prototype, "then", "", {{
+    configurable: true,
+    get() {{
+      if (this instanceof WModule) return undefined;
+      hits.push("Object.prototype.then on " + apply(toStr, this, []));
+      throw new HookError("hook called: then");
+    }},
+  }});
+}}
+function disarm() {{
+  for (let i = saved.length - 1; i >= 0; i--) {{
+    const d = saved[i];
+    if (d[2]) dp(d[0], d[1], d[2]); else del(d[0], d[1]);
+  }}
+  saved.length = 0;
+}}
+let got, err;
+arm();
+try {{ await run(); got = out; }} catch (e) {{ err = e; }} finally {{ disarm(); }}
+assert.deepEqual(hits, []);
+assert.equal(err, undefined);
+assert.deepEqual(got, want);
+// the &[u8] copy owns its bytes
+const copy = got.at(-1).at(-1)[1];
+assert.ok(copy instanceof Uint8Array && copy.buffer.byteLength === 3);
+assert.deepEqual([...copy], [0xed, 0x9a, 0x9f]);
+// the run did what it says (the comparison above is not vacuous)
+assert.ok(want.includes("onuri: js_result_range in import count"));
+assert.equal(want.at(-2).length, {n_corpus});
+info("DONE");
+"#,
+        n_corpus = CORPUS.len()
+    );
+    std::fs::write(dir.join("t.mjs"), js).unwrap();
+    match common::run(&dir, "t.mjs") {
+        None => common::skip("cg-wasm node shim_hostile"),
+        Some(out) => {
+            assert!(out.trim_end().ends_with("DONE"), "{out}");
+            println!("cg-wasm node shim_hostile: PASS");
         }
     }
 }
