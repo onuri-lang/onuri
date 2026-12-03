@@ -1257,8 +1257,7 @@ accept
 []: interp [1] ok live=4 held=4 | x64 n/a | a64 same | thumb n/a | wasm n/a
 
 == global_state/att109_s10.onu
-accept
-[]: interp [1] ok live=4 held=4 | x64 n/a | a64 n/a | thumb n/a | wasm same
+check-reject capability line=6 msg=calls `u`, which is `#[cap(ui_thread)]` (UI thread only), from `a`, which may run on a background thread (A7). Mark `a` `#[cap(ui_thread)]` if only the UI thread runs it, or post the work to the UI thread
 
 == global_state/att109_s11.onu
 accept
