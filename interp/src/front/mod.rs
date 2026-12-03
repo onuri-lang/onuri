@@ -1,6 +1,7 @@
 //! v0 frontend: temporary surface syntax → IR v0 (spec/syntax-v0.md).
 //! The ownership rules differ per RFC-0001 candidate (spec/syntax-v0.md section 6).
 
+pub mod borrowck;
 pub mod consts;
 pub mod lex;
 pub mod lower;
@@ -43,7 +44,7 @@ pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
             });
     }
     let uses_text = uses_text(&toks, cand);
-    let mut items = parse::parse(toks)?;
+    let mut items = parse::parse_src(toks, Some(src))?;
     if uses_text {
         check_reserved(&items)?;
         items.extend(text_library());

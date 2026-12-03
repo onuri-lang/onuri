@@ -1,0 +1,12 @@
+// Pass 7: a callee with no `stores_borrowed` (it writes only a plain field) leaves the caller's
+// stored origins as they are; accepted and run.
+resource struct Scan { data: &[u32], at: u32 }
+fn adv(o: &mut Scan) { o.at = o.at + 1; }
+#[entry]
+fn main() -> u32 {
+    let b = [3u32, 4, 5];
+    var s = Scan { data: &b, at: 0 };
+    adv(&mut s);
+    adv(&mut s);
+    return s.data[s.at];
+}

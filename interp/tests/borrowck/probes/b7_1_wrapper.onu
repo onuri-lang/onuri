@@ -1,0 +1,16 @@
+// Pass 7, B7-1 through a forwarding wrapper: `w` gets `stores_borrowed(o)` from `sw`
+// (RFC-0013 §5.6), so the caller's weak update still runs.
+extern fn output(v: u32);
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+fn w(o: &mut Pair) { sw(o); }
+#[entry]
+fn main() {
+    var x: Vec<u32> = Vec::new(); x.push(1);
+    var y: Vec<u32> = Vec::new(); y.push(5); y.push(6); y.push(7);
+    var p = Pair { a: x.as_slice(), b: y.as_slice() };
+    w(&mut p);
+    let s = p.a;
+    for i in 0u32..64 { y.push(i); }
+    output(s[0]);
+}

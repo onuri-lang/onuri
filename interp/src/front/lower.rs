@@ -16,6 +16,7 @@ pub use boundary::TRAP_BOUNDARY_NULL;
 pub(crate) const MUTATING_METHODS: &[&str] = colls::MUTATING;
 
 use super::Candidate;
+use super::borrowck;
 use super::parse::*;
 use crate::Diag;
 use crate::ir::{self, BinOp, CmpOp, Inst, Op, Overflow, Space, Term, Ty};
@@ -1875,6 +1876,33 @@ struct Fx<'a> {
     /// An export of a C library whose C result is pointer-sized: C may use the result as a
     /// pointer or handle, so each `return` produces it inside `unsafe` (RFC-0014 §3.2).
     c_ptr_result: bool,
+    /// RFC-0013 §4.3: the side table of the markers emitted so far, indexed by site number.
+    bk_sites: Vec<borrowck::Site>,
+    /// RFC-0013 §4.3: each call's side-table entry, at (block label, index in that block).
+    bk_calls: Vec<(String, usize, String, Vec<borrowck::ArgKind>)>,
+    /// RFC-0013 §4.3: the marker and role the next view formed by `view` gets, set by a caller
+    /// that stripped the `&`/`&mut` its kind comes from (`let s = &mut a[1..3];`).
+    /// The text is the source of the whole marked expression.
+    bk_want: Option<(borrowck::Marker, borrowck::Role, String)>,
+    /// Slots made by `slot` (a binding's own storage, unlike a reference's referent).
+    bk_slots: HashSet<String>,
+    /// By-value resource parameters the function owns (`own` bound them, the caller moved
+    /// them): their slot is a root the function's scope ends. A reference parameter (`&T`,
+    /// `&mut T`) is the caller's object and never gets `storage.dead`; nor does a copyable
+    /// struct passed by value (lowering may pass the caller's slot), nor the destructor's own
+    /// parameter, which is the caller's slot being destroyed.
+    bk_owned_args: HashSet<String>,
+    /// Per scope (parallel to `scopes`): the root slots bound in it, in order, with the name
+    /// (shadowed bindings included); each gets `storage.dead` when the scope ends.
+    bk_scope_slots: Vec<Vec<(String, String)>>,
+    /// Slots made by the statements being lowered and bound to no name (temporaries: a byte
+    /// literal, a scrutinee, a `?` operand, an argument copy): each gets `storage.dead` when
+    /// its statement ends, or when its `let`'s scope ends (RFC-0012 §4.5 extension).
+    bk_temps: Vec<(String, String)>,
+    /// Per open loop (parallel to `loops`): `bk_temps.len()` at its start.
+    bk_loop_temps: Vec<usize>,
+    /// The line a scope ends on, for `storage.dead` at the end of a block.
+    bk_close_line: usize,
 }
 
 /// An `async fn` being lowered to a state machine. Every local lives in a field of the state
@@ -1953,6 +1981,8 @@ impl Fx<'_> {
     /// the task's state instead, so it survives suspension.
     fn slot(&mut self, t: Ty, line: usize) -> String {
         let d = self.fresh("%s");
+        self.bk_slots.insert(d.clone());
+        self.bk_temps.push((d.clone(), "a temporary".into()));
         if let Some(cx) = &mut self.task {
             cx.fields.push(t);
             let k = cx.fields.len() as u32;
@@ -1973,6 +2003,304 @@ impl Fx<'_> {
     }
     fn new_label(&mut self) -> String {
         self.fresh("b")
+    }
+
+    /// RFC-0013 §4.3: emit marker `m` on `operand` and record its side-table entry. A `borrow.*`
+    /// marker returns the new value that carries the loan; lowering uses it in place of
+    /// `operand`. With markers off (the byte-identical test) nothing is emitted and `operand`
+    /// comes back.
+    fn bk_mark(
+        &mut self,
+        m: borrowck::Marker,
+        operand: Option<String>,
+        role: borrowck::Role,
+        text: String,
+        line: usize,
+    ) -> Option<String> {
+        if !borrowck::emitting() || self.cand != Candidate::A {
+            return operand;
+        }
+        let site = self.bk_sites.len();
+        self.bk_sites.push(borrowck::Site {
+            marker: m,
+            role,
+            line,
+            text,
+            resume: None,
+        });
+        let i = borrowck::marker_inst(m, site, operand.clone(), line);
+        let d = i.dest.clone();
+        self.insts.push(i);
+        if m.is_borrow() { d } else { operand }
+    }
+
+    /// A `borrow.*` marker on `p` for the source expression `e`.
+    fn bk_borrow(
+        &mut self,
+        m: borrowck::Marker,
+        p: String,
+        role: borrowck::Role,
+        e: &Expr,
+    ) -> String {
+        let text = Self::bk_text(e);
+        self.bk_mark(m, Some(p), role, text, e.line)
+            .expect("a borrow marker has an operand")
+    }
+
+    /// A `move` marker: the resource at `p` is moved out.
+    fn bk_move(&mut self, p: &str, role: borrowck::Role, text: String, line: usize) {
+        self.bk_mark(
+            borrowck::Marker::Move,
+            Some(p.to_string()),
+            role,
+            text,
+            line,
+        );
+    }
+
+    /// The marker a view formed now gets: the one a caller asked for, else a shared loan used
+    /// as a temporary.
+    fn bk_form(
+        &mut self,
+        p: String,
+        want: Option<(borrowck::Marker, borrowck::Role, String)>,
+        e: &Expr,
+    ) -> String {
+        let (m, r, text) = want.unwrap_or_else(|| {
+            (
+                borrowck::Marker::Shared,
+                borrowck::Role::Temporary,
+                Self::bk_text(e),
+            )
+        });
+        self.bk_mark(m, Some(p), r, text, e.line)
+            .expect("a borrow marker has an operand")
+    }
+
+    /// `view(e)` with the marker the view gets if `e` forms one; `src` is the whole marked
+    /// expression (`&mut a[1..3]` where `e` is `a[1..3]`).
+    fn view_as(
+        &mut self,
+        e: &Expr,
+        m: borrowck::Marker,
+        role: borrowck::Role,
+        src: &Expr,
+    ) -> R<(String, Ty, String, bool, VKind)> {
+        self.bk_want = Some((m, role, Self::bk_text(src)));
+        let r = self.view(e);
+        self.bk_want = None;
+        r
+    }
+
+    /// `storage.dead` for every local slot bound in scopes `from..` (RFC-0013 §4.3): a
+    /// binding's own slot, or the slot of an owned resource (a by-value parameter included).
+    fn bk_scope_end(&mut self, from: usize, line: usize) {
+        if !borrowck::emitting() || self.cand != Candidate::A {
+            return;
+        }
+        let line = if self.bk_close_line != 0 {
+            self.bk_close_line
+        } else {
+            line
+        };
+        let mut dead: Vec<(String, String)> = Vec::new();
+        for sc in self.bk_scope_slots[from..].iter().rev() {
+            for d in sc.iter().rev() {
+                if !dead.iter().any(|(s, _)| *s == d.0) {
+                    dead.push(d.clone());
+                }
+            }
+        }
+        self.bk_dead(dead, line);
+    }
+
+    /// `storage.dead` for each slot of `dead`.
+    fn bk_dead(&mut self, dead: Vec<(String, String)>, line: usize) {
+        // An edge lowering made with no line of its own: the line of the code just before it.
+        let line = match line {
+            0 => self
+                .insts
+                .iter()
+                .rev()
+                .map(|i| i.line)
+                .find(|l| *l > 0)
+                .unwrap_or(self.end_line),
+            l => l,
+        };
+        for (slot, name) in dead {
+            self.bk_mark(
+                borrowck::Marker::StorageDead,
+                Some(slot),
+                borrowck::Role::ScopeEnd,
+                name,
+                line,
+            );
+        }
+    }
+
+    /// Whether `slot` is a root slot a binding owns: made by `slot`, or a by-value parameter.
+    fn bk_root(&self, slot: &str) -> bool {
+        self.bk_slots.contains(slot) || self.bk_owned_args.contains(slot)
+    }
+
+    /// `name` is bound to root slot `slot` in the current scope: its scope ends it, not its
+    /// statement (RFC-0013 §4.3, `storage.dead`). Never a derived pointer.
+    fn bk_bound(&mut self, slot: &str, name: &str) {
+        if !self.bk_root(slot) {
+            return;
+        }
+        self.bk_temps.retain(|(s, _)| s != slot);
+        let sc = self.bk_scope_slots.last_mut().unwrap();
+        if !sc.iter().any(|(s, _)| s == slot) {
+            sc.push((slot.to_string(), name.to_string()));
+        }
+    }
+
+    /// A statement whose temporaries are `bk_temps[mark..]` ended: a `let`'s live to the end
+    /// of its scope (they may be borrowed by the binding), any other's end here.
+    fn bk_stmt_end(&mut self, mark: usize, is_let: bool, line: usize) {
+        if mark >= self.bk_temps.len() {
+            return;
+        }
+        let temps: Vec<(String, String)> = self.bk_temps.drain(mark..).collect();
+        if is_let {
+            let sc = self.bk_scope_slots.last_mut().unwrap();
+            for t in temps {
+                if !sc.iter().any(|(s, _)| *s == t.0) {
+                    sc.push(t);
+                }
+            }
+        } else if !self.diverged {
+            self.bk_dead(temps, line);
+        }
+    }
+
+    /// An exit edge (`return`, `?`, `break`, `continue`) also ends the temporaries of the
+    /// statements it leaves, `bk_temps[from..]`.
+    fn bk_exit(&mut self, from: usize, line: usize) {
+        let temps: Vec<(String, String)> = self.bk_temps[from.min(self.bk_temps.len())..]
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
+        self.bk_dead(temps, line);
+    }
+
+    /// The text of `e` for the side table: its source, or a rendering of a made expression.
+    fn bk_text(e: &Expr) -> String {
+        e.text
+            .get()
+            .map(str::to_string)
+            .unwrap_or_else(|| super::temps::describe(e))
+    }
+
+    /// Record the side-table entry of the call about to be emitted (§4.3).
+    fn bk_call(&mut self, callee: String, args: Vec<borrowck::ArgKind>) {
+        if borrowck::emitting() && self.cand == Candidate::A {
+            let at = (self.label.clone(), self.insts.len());
+            self.bk_calls.push((at.0, at.1, callee, args));
+        }
+    }
+
+    /// RFC-0013 §4.3: the markers of call argument `a` (its values are `vals[at..]`), and its
+    /// kinds for the call's side-table entry. A place written `&p` or `&mut p` gets a
+    /// `borrow.shared` or `borrow.two_phase` marker (a view got its marker when `view` formed
+    /// it); a resource passed by value gets `move`.
+    fn bk_arg(
+        &mut self,
+        a: &Expr,
+        ps: &PSig,
+        vals: &mut [String],
+        at: usize,
+        kinds: &mut Vec<borrowck::ArgKind>,
+    ) {
+        use borrowck::{ArgKind, Marker, Role};
+        let inout = ps.mode == Mode::Inout;
+        let written = matches!(a.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_));
+        let refk = if inout {
+            ArgKind::Unique
+        } else {
+            ArgKind::Shared
+        };
+        let mk = if inout {
+            Marker::TwoPhase
+        } else {
+            Marker::Shared
+        };
+        match &ps.pty {
+            PTy::Slice(..) => kinds.extend([refk, ArgKind::Value]),
+            PTy::Val(_) if !inout => kinds.push(ArgKind::Value),
+            PTy::Val(_) | PTy::Arr(_) => {
+                if written && at < vals.len() {
+                    vals[at] = self.bk_borrow(mk, vals[at].clone(), Role::Argument, a);
+                }
+                kinds.push(refk);
+            }
+            PTy::Res(t) => {
+                if ps.mode == Mode::Sink && !ps.by_ref {
+                    if is_copy(t) {
+                        kinds.push(ArgKind::Copy);
+                    } else {
+                        if at < vals.len() {
+                            let text = Self::bk_text(a);
+                            self.bk_move(&vals[at].clone(), Role::MoveArgument, text, a.line);
+                        }
+                        kinds.push(ArgKind::Owned);
+                    }
+                } else {
+                    if written && at < vals.len() {
+                        vals[at] = self.bk_borrow(mk, vals[at].clone(), Role::Argument, a);
+                    }
+                    kinds.push(refk);
+                }
+            }
+        }
+    }
+
+    /// The side table of the function, with each call's (label, index) turned into block and
+    /// instruction indices of `self.blocks`. `shift` instructions were put before the first block's
+    /// own (the hoisted `stack.alloc`s).
+    fn bk_take(
+        &mut self,
+        first: &str,
+        shift: usize,
+    ) -> (Vec<borrowck::Site>, Vec<borrowck::CallSite>, Vec<String>) {
+        let mut locals: Vec<String> = self
+            .bk_scope_slots
+            .iter()
+            .flatten()
+            .map(|(s, _)| s.clone())
+            .chain(self.bk_slots.iter().cloned())
+            .collect();
+        let num = |s: &String| {
+            s.trim_start_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u64>()
+                .unwrap_or(0)
+        };
+        locals.sort_by(|a, b| (num(a), a).cmp(&(num(b), b)));
+        locals.dedup();
+        if self.bk_calls.is_empty() {
+            return (std::mem::take(&mut self.bk_sites), Vec::new(), locals);
+        }
+        let idx: HashMap<String, usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.label.clone(), i))
+            .collect();
+        let calls = std::mem::take(&mut self.bk_calls)
+            .into_iter()
+            .filter_map(|(l, k, callee, args)| {
+                let b = *idx.get(&l)?;
+                Some(borrowck::CallSite {
+                    block: b,
+                    inst: if l == first { k + shift } else { k },
+                    callee,
+                    args,
+                })
+            })
+            .collect();
+        (std::mem::take(&mut self.bk_sites), calls, locals)
     }
     fn finish(&mut self, term: Term, line: usize, next: String) {
         let insts = std::mem::take(&mut self.insts);
@@ -2002,6 +2330,13 @@ impl Fx<'_> {
                 .last_mut()
                 .unwrap()
                 .push(name.to_string());
+        }
+        match &b {
+            Binding::Slot(s, ..) | Binding::Res { slot: s, .. } => {
+                let s = s.clone();
+                self.bk_bound(&s, name);
+            }
+            _ => {}
         }
         match &b {
             Binding::Value(v, _) => {
@@ -2202,6 +2537,7 @@ impl Fx<'_> {
                 let lit = Expr {
                     kind: ExprKind::Float(-v, -vf, s.clone()),
                     line,
+                    text: Default::default(),
                 };
                 return self.expr(&lit, want);
             }
@@ -2213,6 +2549,7 @@ impl Fx<'_> {
                 let lit = Expr {
                     kind: ExprKind::Int(-v, s.clone()),
                     line,
+                    text: Default::default(),
                 };
                 return self.expr(&lit, want);
             }
@@ -2708,7 +3045,15 @@ impl Fx<'_> {
                 let mut places: Vec<(String, bool)> = Vec::new();
                 // Where each argument's entries in `places` start.
                 let mut starts: Vec<usize> = Vec::new();
-                for (a, ps) in args.iter().zip(&psigs) {
+                // RFC-0013 §4.3: each argument's markers go right after its evaluation (O1, O5),
+                // which is where the next argument starts; the call's side-table entry.
+                let mut bk_kinds: Vec<borrowck::ArgKind> = Vec::new();
+                let mut bk_prev: Option<(usize, usize)> = None;
+                for (ai, (a, ps)) in args.iter().zip(&psigs).enumerate() {
+                    if let Some((k, at)) = bk_prev.take() {
+                        self.bk_arg(&args[k], &psigs[k], &mut vals, at, &mut bk_kinds);
+                    }
+                    bk_prev = Some((ai, vals.len()));
                     starts.push(places.len());
                     let inout = ps.mode == Mode::Inout;
                     let inner = self.call_arg(a, ps)?;
@@ -2904,7 +3249,12 @@ impl Fx<'_> {
                             places.extend(self.arg_roots(inner).map(|r| (r, inout)));
                         }
                         PTy::Slice(et, k) => {
-                            let (p, t, len, m, vk) = self.view(inner)?;
+                            let mk = match (&a.kind, inout) {
+                                (ExprKind::MutBorrow(_), _) => borrowck::Marker::TwoPhase,
+                                _ => borrowck::Marker::Shared,
+                            };
+                            let (p, t, len, m, vk) =
+                                self.view_as(inner, mk, borrowck::Role::Argument, a)?;
                             if vk != *k {
                                 return Err(view_mismatch(a.line, et, *k, &t, vk));
                             }
@@ -2925,6 +3275,9 @@ impl Fx<'_> {
                             places.extend(self.arg_roots(inner).map(|r| (r, inout)));
                         }
                     }
+                }
+                if let Some((k, at)) = bk_prev.take() {
+                    self.bk_arg(&args[k], &psigs[k], &mut vals, at, &mut bk_kinds);
                 }
                 // Candidate B: an `inout` argument may not overlap any other argument.
                 for (k, (r, io)) in places.iter().enumerate() {
@@ -3031,6 +3384,7 @@ impl Fx<'_> {
                         ));
                     };
                     vals.push(d);
+                    bk_kinds.push(borrowck::ArgKind::Out);
                 } else if matches!(ret, Ty::Struct(..)) {
                     // The caller's memory receives the result (hidden last argument).
                     let Some(d) = dest else {
@@ -3040,7 +3394,9 @@ impl Fx<'_> {
                         ));
                     };
                     vals.push(d);
+                    bk_kinds.push(borrowck::ArgKind::Out);
                 }
+                self.bk_call(super::modules::src_names(name), bk_kinds);
                 let foreign = ext || indirect.is_some();
                 let op = if let Some(p) = indirect {
                     Op::CallIndirect(p, vals)
@@ -3171,6 +3527,10 @@ impl Fx<'_> {
                         line,
                         "resources cannot be declared inside an `unsafe { … }` value block",
                     ));
+                }
+                if r.is_ok() && !self.diverged {
+                    let depth = self.scopes.len() - 1;
+                    self.bk_scope_end(depth, line);
                 }
                 self.pop_scope();
                 self.unsafe_depth -= 1;
@@ -3722,6 +4082,8 @@ impl Fx<'_> {
     /// projection `a[lo..hi]` of either.
     fn view(&mut self, e: &Expr) -> R<(String, Ty, String, bool, VKind)> {
         let line = e.line;
+        // RFC-0013 §4.3: the marker of the view formed here (O3: at its base), if any.
+        let want = self.bk_want.take();
         if matches!(
             e.kind,
             ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
@@ -3730,16 +4092,23 @@ impl Fx<'_> {
         }
         if let ExprKind::Inout(x) = &e.kind {
             // `&v` / `&v[a..b]` as an operand (`&s[0..2] == "ab"`): a shared view.
+            let (role, text) = want.map_or_else(
+                || (borrowck::Role::Temporary, Self::bk_text(e)),
+                |w| (w.1, w.2),
+            );
+            self.bk_want = Some((borrowck::Marker::Shared, role, text));
             let (p, t, len, _, k) = self.view(x)?;
             return Ok((p, t, len, false, k));
         }
         if let ExprKind::Deref(x) = &e.kind {
             let x = self.deref_target(x, line)?;
+            self.bk_want = want;
             return self.view(x);
         }
         if let ExprKind::Bytes(bs) = &e.kind {
             // A read-only view of constant bytes.
             let (slot, _) = self.bytes_array(bs, line);
+            let slot = self.bk_form(slot, want, e);
             let zero = self.konst(u32t(), 0, line);
             let first = self.emit(Op::ElemAddr(slot, zero), line);
             let len = self.konst(u32t(), bs.len() as i128, line);
@@ -3755,6 +4124,7 @@ impl Fx<'_> {
             }
             let g = text_global(t.as_bytes());
             let p = self.emit(Op::GlobalAddr(g), line);
+            let p = self.bk_form(p, want, e);
             let zero = self.konst(u32t(), 0, line);
             let first = self.emit(Op::ElemAddr(p, zero), line);
             let len = self.konst(u32t(), t.len() as i128, line);
@@ -3764,6 +4134,7 @@ impl Fx<'_> {
             && st.is_empty()
         {
             self.unsafe_depth += 1;
+            self.bk_want = want;
             let r = self.view(x);
             self.unsafe_depth -= 1;
             return r;
@@ -3787,6 +4158,7 @@ impl Fx<'_> {
         if let ExprKind::Method(r, m, args) = &e.kind
             && self.coll_of_expr(r).is_none()
         {
+            self.bk_want = want;
             let (p, et, len, _, k) = self.view(r)?;
             return match (k, m.as_str(), args.as_slice()) {
                 // Text to bytes is free, and always read-only: safe code never gets `&mut [u8]`
@@ -3835,6 +4207,7 @@ impl Fx<'_> {
         }
         if let ExprKind::Range(base, lo, hi) = &e.kind {
             self.view_first(base, &[lo, hi], "range bound", "slices")?;
+            self.bk_want = want;
             let (p, t, len, m, k) = self.view(base)?;
             if k == VKind::CStr {
                 return Err(err(
@@ -3902,14 +4275,22 @@ impl Fx<'_> {
                 return Err(err(line, format!("{} has no `{mn}`", c.name)));
             }
             no_storage_view(&c, mn, line)?;
+            let role = want.map_or(borrowck::Role::Temporary, |w| w.1);
             if text {
                 // A shared, read-only view: safe code never gets `&mut str` bytes (S7).
                 let (p, _, _) = self.ref_place(r)?;
+                let p = self.bk_borrow(borrowck::Marker::Shared, p, role, e);
                 let (first, et, len) = self.coll_view(&p, &c, line);
                 return Ok((first, et, len, false, VKind::Str));
             }
             let (p, _, pm) = self.ref_place(r)?;
             let m = mn == "as_mut_slice";
+            let mk = if m {
+                borrowck::Marker::Unique
+            } else {
+                borrowck::Marker::Shared
+            };
+            let p = self.bk_borrow(mk, p, role, e);
             if m && !pm {
                 return Err(err(
                     line,
@@ -3920,6 +4301,7 @@ impl Fx<'_> {
             return Ok((first, et, len, m, VKind::Elems));
         }
         let (p, t, m) = self.ref_place(e)?;
+        let p = self.bk_form(p, want, e);
         if let Some(c) = colls::coll_of(&t) {
             no_storage_view(&c, "", line)?;
             if c.kind == colls::Kind::Ring {
@@ -4154,7 +4536,8 @@ impl Fx<'_> {
             | ExprKind::Method(..)
             | ExprKind::UnsafeBlock(..)
             | ExprKind::Try(..) => {
-                let (p, et, len, m, k) = self.view(e)?;
+                let (p, et, len, m, k) =
+                    self.view_as(e, borrowck::Marker::Shared, borrowck::Role::Let, e)?;
                 return Ok(Binding::Slice(p, et, len, m, k));
             }
             // A stored view copied out of its field (`let t = tok.text;`) is shared.
@@ -4174,8 +4557,13 @@ impl Fx<'_> {
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
             _ => unreachable!(),
         };
+        let mk = if m {
+            borrowck::Marker::Unique
+        } else {
+            borrowck::Marker::Shared
+        };
         if matches!(x.kind, ExprKind::Range(..)) || self.is_slice(x) {
-            let (p, et, len, vm, k) = self.view(x)?;
+            let (p, et, len, vm, k) = self.view_as(x, mk, borrowck::Role::Let, e)?;
             if m && !vm {
                 return Err(err(
                     line,
@@ -4191,6 +4579,7 @@ impl Fx<'_> {
                 "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
             ));
         }
+        let p = self.bk_borrow(mk, p, borrowck::Role::Let, e);
         Ok(self.bind_ref_ptr(p, t, m, line))
     }
 
@@ -6388,6 +6777,7 @@ impl Fx<'_> {
         self.shadowed_refs.push(Vec::new());
         self.scopes.push(HashMap::new());
         self.scope_res.push(Vec::new());
+        self.bk_scope_slots.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
@@ -6398,6 +6788,7 @@ impl Fx<'_> {
         self.ref_params.extend(restored);
         self.scopes.pop();
         self.scope_res.pop();
+        self.bk_scope_slots.pop();
     }
 
     /// Call the destructor of every live owned resource in scopes `from..`, innermost and latest
@@ -6424,6 +6815,7 @@ impl Fx<'_> {
                 self.emit_void(Op::Call(g, vec![slot]), line);
             }
         }
+        self.bk_scope_end(from, line);
         Ok(())
     }
 
@@ -6542,6 +6934,12 @@ impl Fx<'_> {
             .unwrap()
             .push((owner.clone(), slot.to_string(), tyname.clone()));
         self.owner_names.insert(owner.clone(), name.to_string());
+        // A copyable struct passed by value may be the caller's own slot (§5.4, B F11): only
+        // a moved resource is the callee's to end.
+        if slot.starts_with("%arg.") && !is_copy(ty) {
+            self.bk_owned_args.insert(slot.to_string());
+        }
+        self.bk_bound(slot, name);
         Binding::Res {
             slot: slot.to_string(),
             ty: ty.clone(),
@@ -6590,6 +6988,13 @@ impl Fx<'_> {
                         "cannot borrow this mutably; it is not declared with `var` (or `&mut`)",
                     ));
                 }
+                // RFC-0013 §4.3: `match &x` / `if let … = &mut x` borrow `x` for the match.
+                let mk = if m {
+                    borrowck::Marker::Unique
+                } else {
+                    borrowck::Marker::Shared
+                };
+                let p = self.bk_borrow(mk, p, borrowck::Role::Temporary, scrut);
                 (p, t, Some(m), Some(scrut.clone()))
             }
             ExprKind::Var(n) if self.ref_params.contains(n) && res(self.lookup(n)).is_some() => {
@@ -6600,7 +7005,16 @@ impl Fx<'_> {
                 } else {
                     ExprKind::Inout(b)
                 };
-                (slot, ty, Some(m), Some(Expr { kind, line }))
+                (
+                    slot,
+                    ty,
+                    Some(m),
+                    Some(Expr {
+                        kind,
+                        line,
+                        text: Default::default(),
+                    }),
+                )
             }
             ExprKind::Var(n) if res(self.lookup(n)).is_some() => {
                 let (slot, ty, _, owner) = res(self.lookup(n)).unwrap();
@@ -6615,6 +7029,7 @@ impl Fx<'_> {
                         ));
                     };
                     self.moved.insert(o);
+                    self.bk_move(&slot, borrowck::Role::MoveValue, n.clone(), line);
                 }
                 (slot, ty, None, None)
             }
@@ -6870,6 +7285,7 @@ impl Fx<'_> {
             let x = Expr {
                 kind: ExprKind::Str(t),
                 line: e.line,
+                text: Default::default(),
             };
             return self.view(&x);
         }
@@ -6878,6 +7294,7 @@ impl Fx<'_> {
             let (p, et, len, _, k) = self.view(&Expr {
                 kind: ExprKind::Str(String::new()),
                 line: e.line,
+                text: Default::default(),
             })?;
             return Ok((p, et, len, false, k));
         };
@@ -7103,8 +7520,7 @@ impl Fx<'_> {
                 self.no_escape(e)?;
                 let (p, et, len, vm, k) = match &e.kind {
                     ExprKind::MutBorrow(x) => {
-                        let (p, et, len, vm, k) = self.view(x)?;
-                        (p, et, len, vm, k)
+                        self.view_as(x, borrowck::Marker::Unique, borrowck::Role::Temporary, e)?
                     }
                     _ => self.view(e)?,
                 };
@@ -7601,7 +8017,12 @@ impl Fx<'_> {
                 ));
             }
         };
-        let (p, et, len, vm, k) = self.view(inner)?;
+        let mk = if m {
+            borrowck::Marker::Unique
+        } else {
+            borrowck::Marker::Shared
+        };
+        let (p, et, len, vm, k) = self.view_as(inner, mk, borrowck::Role::Holder, e)?;
         if k != fk {
             return Err(view_mismatch(line, &fet, fk, &et, k));
         }
@@ -7816,6 +8237,7 @@ impl Fx<'_> {
                     ));
                 };
                 self.moved.insert(o);
+                self.bk_move(&slot, borrowck::Role::MoveValue, n.clone(), line);
                 let k = self.konst(u32t(), crate::interp::slots(ty) as i128, line);
                 self.emit_void(Op::CopyBytes(dst.to_string(), slot, k), line);
                 Ok(())
@@ -8056,6 +8478,7 @@ impl Fx<'_> {
                         ));
                     };
                     self.moved.insert(o);
+                    self.bk_move(&slot, borrowck::Role::MoveValue, n.clone(), line);
                 }
                 slot
             }
@@ -8096,6 +8519,7 @@ impl Fx<'_> {
         self.copy_val(&dst, &src, &e1, line);
         let (moved, used) = (self.moved.clone(), self.used.clone());
         self.emit_drops(0, line)?;
+        self.bk_exit(0, line);
         (self.moved, self.used) = (moved, used);
         self.finish(Term::Ret(None), line, okl);
         // Ok: the payload.
@@ -8380,7 +8804,11 @@ impl Fx<'_> {
         let r = match r {
             Ok(()) if !self.diverged => {
                 let depth = self.scope_res.len() - 1;
-                self.emit_drops(depth, 0)
+                // The drops keep line 0 (stage 1's IR); `storage.dead` names the block's end.
+                self.bk_close_line = stmts.last().map_or(0, bk_stmt_line);
+                let r = self.emit_drops(depth, 0);
+                self.bk_close_line = 0;
+                r
             }
             r => r,
         };
@@ -8537,7 +8965,12 @@ impl Fx<'_> {
                         "`for` over a view needs candidate A (references); iterate `0..n` instead",
                     ));
                 }
-                let (p, et, len, vm, k) = self.view(inner)?;
+                let mk = if form == Some(true) {
+                    borrowck::Marker::Unique
+                } else {
+                    borrowck::Marker::Shared
+                };
+                let (p, et, len, vm, k) = self.view_as(inner, mk, borrowck::Role::Loop, iter)?;
                 if k != VKind::Elems && chars.is_none() {
                     return Err(err(
                         line,
@@ -8630,6 +9063,7 @@ impl Fx<'_> {
             let more = self.emit(Op::Cmp(CmpOp::Ne, iv.clone(), hi.clone()), line);
             self.emit_void(Op::Store(g.clone(), more), line);
         }
+        self.bk_loop_temps.push(self.bk_temps.len());
         self.loops.push((
             head.clone(),
             exit.clone(),
@@ -8669,6 +9103,7 @@ impl Fx<'_> {
         });
         self.pop_scope();
         self.loops.pop();
+        self.bk_loop_temps.pop();
         r?;
         self.finish(Term::Br(head, vec![]), line, exit);
         Ok(())
@@ -8704,6 +9139,7 @@ impl Fx<'_> {
         let bin = |a: Expr| Expr {
             kind: ExprKind::Bin(op, Box::new(a), Box::new(value.clone())),
             line,
+            text: Default::default(),
         };
         // Without an index, naming the place again has no effect: reuse plain assignment.
         if !has_index(target) {
@@ -8739,6 +9175,7 @@ impl Fx<'_> {
                 Some(Expr {
                     kind: ExprKind::Var("#rhs".into()),
                     line,
+                    text: Default::default(),
                 })
             }
             _ => {
@@ -8766,12 +9203,14 @@ impl Fx<'_> {
         let lhs = Expr {
             kind: ExprKind::Var("#cur".into()),
             line,
+            text: Default::default(),
         };
         let (v, _) = self.typed(
             &match rhs {
                 Some(r) => Expr {
                     kind: ExprKind::Bin(op, Box::new(lhs), Box::new(r)),
                     line,
+                    text: Default::default(),
                 },
                 None => bin(lhs),
             },
@@ -8910,6 +9349,24 @@ impl Fx<'_> {
         let k = self.konst(u32t(), tag, line);
         self.emit_void(Op::Store("%task.tag".into(), k), line);
         let no = self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(false)), line);
+        // RFC-0013 §4.3: the poll returns `Pending` here; the task resumes at `poll`.
+        let resume = self.task.as_ref().unwrap().states.last().unwrap().0.clone();
+        let text = format!("await {f}(…)");
+        if self
+            .bk_mark(
+                borrowck::Marker::Suspend,
+                None,
+                borrowck::Role::Await,
+                text,
+                line,
+            )
+            .is_none()
+            && let Some(site) = self.bk_sites.last_mut()
+            && site.marker == borrowck::Marker::Suspend
+            && site.resume.is_none()
+        {
+            site.resume = Some(resume);
+        }
         self.finish(Term::Ret(Some(no)), line, ready);
         let vp = self.emit(Op::FieldAddr(out, 1), line);
         Ok((self.emit(Op::Load(vp), line), payload))
@@ -8923,6 +9380,21 @@ impl Fx<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
+        let mark = self.bk_temps.len();
+        let r = self.stmt_body(s);
+        if r.is_ok() {
+            let line = match bk_stmt_line(s) {
+                0 => self.insts.last().map_or(0, |i| i.line),
+                l => l,
+            };
+            self.bk_stmt_end(mark, matches!(s, Stmt::Let { .. }), line);
+        } else {
+            self.bk_temps.truncate(mark);
+        }
+        r
+    }
+
+    fn stmt_body(&mut self, s: &Stmt) -> R<()> {
         // RFC-0005 S4: names this statement reads are used (nested blocks mark their own).
         match s {
             Stmt::Let { init: e, .. }
@@ -8956,6 +9428,7 @@ impl Fx<'_> {
                     self.mark_used(&Expr {
                         kind: ExprKind::Var(n),
                         line: target.line,
+                        text: Default::default(),
                     });
                 }
             }
@@ -9220,6 +9693,7 @@ impl Fx<'_> {
                         ));
                     };
                     self.moved.insert(o);
+                    self.bk_move(&slot, borrowck::Role::MoveValue, src.clone(), *line);
                     let b = self.own(name, &slot, &rt, *mutable);
                     self.bind(name, b);
                     return Ok(());
@@ -9559,6 +10033,7 @@ impl Fx<'_> {
             Stmt::Expr(Expr {
                 kind: ExprKind::Await(call),
                 line,
+                ..
             }) => {
                 self.lower_await(call, *line)?;
             }
@@ -9655,6 +10130,7 @@ impl Fx<'_> {
                     cond.line,
                     bodyl,
                 );
+                self.bk_loop_temps.push(self.bk_temps.len());
                 self.loops.push((
                     head.clone(),
                     exit.clone(),
@@ -9664,12 +10140,14 @@ impl Fx<'_> {
                 ));
                 self.loop_body(body, cond.line)?;
                 self.loops.pop();
+                self.bk_loop_temps.pop();
                 self.finish(Term::Br(head, vec![]), cond.line, exit);
             }
             Stmt::Loop(body, line) => {
                 let label = self.pending_label.take();
                 let (head, exit) = (self.new_label(), self.new_label());
                 self.finish(Term::Br(head.clone(), vec![]), *line, head.clone());
+                self.bk_loop_temps.push(self.bk_temps.len());
                 self.loops.push((
                     head.clone(),
                     exit.clone(),
@@ -9679,6 +10157,7 @@ impl Fx<'_> {
                 ));
                 self.loop_body(body, *line)?;
                 self.loops.pop();
+                self.bk_loop_temps.pop();
                 self.finish(Term::Br(head, vec![]), *line, exit);
             }
             Stmt::For {
@@ -9749,6 +10228,8 @@ impl Fx<'_> {
                     head
                 };
                 self.emit_drops(scope_depth, *line)?;
+                let from = self.bk_loop_temps.get(k).copied().unwrap_or(0);
+                self.bk_exit(from, *line);
                 let dead = self.new_label();
                 self.finish(Term::Br(to, vec![]), *line, dead);
                 self.diverged = true;
@@ -9824,6 +10305,7 @@ impl Fx<'_> {
                     }
                 };
                 self.emit_drops(0, *line)?;
+                self.bk_exit(0, *line);
                 self.moved = moved_before;
                 let dead = self.new_label();
                 let term = self.ret_term(r, *line);
@@ -10327,6 +10809,28 @@ fn has_index(e: &Expr) -> bool {
 }
 
 /// The line a loop statement starts on.
+/// The line of a statement, for the side table (RFC-0013 §4.3): every statement has one, a
+/// block its last statement's.
+fn bk_stmt_line(s: &Stmt) -> usize {
+    match s {
+        Stmt::Let { line, .. }
+        | Stmt::Assign { line, .. }
+        | Stmt::For { line, .. }
+        | Stmt::OpAssign { line, .. }
+        | Stmt::Shared { line, .. }
+        | Stmt::Match { line, .. }
+        | Stmt::Loop(_, line)
+        | Stmt::Break(_, line)
+        | Stmt::Continue(_, line)
+        | Stmt::Return(_, line)
+        | Stmt::Critical(_, line) => *line,
+        Stmt::Expr(e) | Stmt::Tail(e) => e.line,
+        Stmt::If { cond, .. } | Stmt::While { cond, .. } => cond.line,
+        Stmt::Labeled(_, s) => bk_stmt_line(s),
+        Stmt::Block(b) | Stmt::Unsafe(b) => b.last().map_or(0, bk_stmt_line),
+    }
+}
+
 fn s_line(s: &Stmt) -> usize {
     match s {
         Stmt::While { cond, .. } => cond.line,
@@ -10675,7 +11179,15 @@ fn flatten(
 }
 
 pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
-    lower_items(items_in, cand).map_err(super::temps::explain)
+    let r = lower_items(items_in, cand).map_err(super::temps::explain);
+    // RFC-0013 §12 stage 1: with `ONURI_MARKERS_CHECK` set, every compile also lowers without
+    // markers and asserts that the erased IR (or the error) is the same.
+    if borrowck::self_check() {
+        borrowck::assert_same(&r, || {
+            lower_items(items_in, cand).map_err(super::temps::explain)
+        });
+    }
+    r
 }
 
 fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
@@ -11625,6 +12137,15 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             val_names: HashMap::new(),
             view_lens: HashMap::new(),
             c_ptr_result: c_library() && f.attrs.export.is_some() && c_pointer_sized(&sig.ret),
+            bk_sites: Vec::new(),
+            bk_calls: Vec::new(),
+            bk_want: None,
+            bk_slots: HashSet::new(),
+            bk_owned_args: HashSet::new(),
+            bk_scope_slots: vec![Vec::new()],
+            bk_temps: Vec::new(),
+            bk_loop_temps: Vec::new(),
+            bk_close_line: 0,
         };
         let mut params = Vec::new();
         if fx.task.is_some() {
@@ -11726,7 +12247,11 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
         fx.stmts(&f.body)?;
         if !fx.diverged {
-            fx.emit_drops(0, f.line)?;
+            // `storage.dead` at the end of the body names its last statement's line.
+            fx.bk_close_line = f.body.last().map_or(f.line, bk_stmt_line);
+            let r = fx.emit_drops(0, f.line);
+            fx.bk_close_line = 0;
+            r?;
         }
         // Falling off the end: unit functions return; others trap (no return value on that path).
         let term = if fx.ret == Ty::Unit {
@@ -11757,6 +12282,41 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ));
             fx.blocks.insert(0, entry);
             fx.blocks.push(trap_block(f.line));
+            // RFC-0013: the check sees the state machine before `keep_across_await`, whose
+            // rewrite recomputes only addresses of `rodata` and reloads plain integers (no loan
+            // on Onuri memory); the straight-through suspend edges stand for that rewrite
+            // (§5.3, "The graph of a task"). Erase the markers before it.
+            let first = fx.blocks[1].label.clone();
+            let (sites, calls, locals) = fx.bk_take(&first, 0);
+            let mut poll = ir::Func {
+                name: format!("@{}.poll", f.name),
+                params: vec![
+                    ("%task.slot".into(), u32t()),
+                    ("%task.w".into(), ptr_to(waker_ty())),
+                ],
+                ret: Ty::Bool,
+                attrs: f.attrs.clone(),
+                blocks: std::mem::take(&mut fx.blocks),
+                line: f.line,
+            };
+            let ren = borrowck::hand_over(&mut poll, sites, calls, locals);
+            fx.blocks = poll.blocks;
+            if !ren.is_empty() {
+                let names: Vec<(String, String)> = fx
+                    .val_names
+                    .iter()
+                    .filter(|(k, _)| ren.contains_key(k.as_str()))
+                    .map(|(k, v)| (ren[k].clone(), v.clone()))
+                    .collect();
+                fx.val_names.extend(names);
+                for ps in fx.view_lens.values_mut() {
+                    for p in ps.iter_mut() {
+                        if let Some(r) = ren.get(p.as_str()) {
+                            p.clone_from(r);
+                        }
+                    }
+                }
+            }
             // May add plain fields to the state (the values it keeps for views of literals).
             keep_across_await(
                 &mut fx.blocks,
@@ -11816,7 +12376,10 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
         guarded.extend(std::mem::take(&mut fx.guarded));
         let guard_lines = std::mem::take(&mut fx.guard_lines);
+        let shift = allocs.len();
         fx.blocks[0].insts.splice(0..0, allocs);
+        let first = fx.blocks[0].label.clone();
+        let (sites, calls, locals) = fx.bk_take(&first, shift);
         let mut func = ir::Func {
             name: format!("@{}", f.name),
             params,
@@ -11828,11 +12391,16 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             blocks: fx.blocks,
             line: f.line,
         };
+        // RFC-0013 §4.3: keep the marked IR for the check, and erase the markers before the
+        // IR leaves the frontend.
+        borrowck::hand_over(&mut func, sites, calls, locals);
         if f.attrs.is_no_heap() {
             colls::check_r2(&func, &sig.ret)?;
         }
         if f.attrs.entry && is_result(&sig.ret) {
+            let before = func.name.clone();
             m.fns.push(entry_wrapper(&mut func, &sig.ret));
+            borrowck::renamed(&before, &func.name);
         }
         if !guard_lines.is_empty() {
             guard_sites.push((func.name.clone(), guard_lines));
@@ -12469,6 +13037,10 @@ fn literal_ptr(v: &str, d: &Defs) -> bool {
 /// gives the instruction that defines a value. A block parameter, a call result or a loaded
 /// pointer is not one, even if it points at a literal on every path.
 fn literal_addr<'o>(v: &str, op_of: &dyn Fn(&str) -> Option<&'o Op>) -> bool {
+    // A borrow marker (RFC-0013 §4.3) is an identity: look at what it borrows.
+    if let Some((_, _, Some(base))) = op_of(v).and_then(borrowck::marker) {
+        return literal_addr(base, op_of);
+    }
     match op_of(v) {
         Some(Op::GlobalAddr(g)) => is_text_rodata(g),
         Some(Op::ElemAddr(p, _) | Op::FieldAddr(p, _)) => literal_addr(p, op_of),

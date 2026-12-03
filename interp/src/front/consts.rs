@@ -601,7 +601,11 @@ impl<'a> Ev<'a> {
                 ));
             }
         };
-        Ok(Expr { kind, line })
+        Ok(Expr {
+            kind,
+            line,
+            text: Default::default(),
+        })
     }
 
     /// `e` is a path into a const's value (`C`, `C.f`, `C[i]`, `C.tbl[i][j]`): its type and
@@ -691,7 +695,11 @@ impl<'a> Ev<'a> {
         let mut bound = Vec::new();
         let x = self.pre(e, &mut bound)?;
         if let Some(v) = literal(&x, t) {
-            return Ok(Expr { kind: v, line });
+            return Ok(Expr {
+                kind: v,
+                line,
+                text: Default::default(),
+            });
         }
         if let ExprKind::Int(_, Some(s)) | ExprKind::Float(_, _, Some(s)) = &x.kind
             && *s != t.suffix()
@@ -720,12 +728,15 @@ impl<'a> Ev<'a> {
             tasks: None,
             tasks_n: None,
         }));
-        let m = super::lower::lower(&items, super::Candidate::A).map_err(|mut d| {
-            if d.line == 0 {
-                d.line = line;
-            }
-            d
-        })?;
+        // A side lowering to fold one const: not the program's marked IR (RFC-0013 §4.3).
+        let m =
+            super::borrowck::without_capture(|| super::lower::lower(&items, super::Candidate::A))
+                .map_err(|mut d| {
+                if d.line == 0 {
+                    d.line = line;
+                }
+                d
+            })?;
         let host = crate::host::EmbeddedHost::new(0);
         let mut vm = crate::interp::Machine::new(&m, host)?;
         let out = vm.run_entry();
@@ -762,7 +773,11 @@ impl<'a> Ev<'a> {
             }
             Err(d) => return Err(d),
         };
-        Ok(Expr { kind, line })
+        Ok(Expr {
+            kind,
+            line,
+            text: Default::default(),
+        })
     }
 
     /// `e` with every const in it replaced by its value; rejects forms a const may not use.
@@ -854,10 +869,12 @@ impl<'a> Ev<'a> {
                             Box::new(Expr {
                                 kind: ExprKind::Var(tmp),
                                 line,
+                                text: Default::default(),
                             }),
                             out,
                         ),
                         line,
+                        text: Default::default(),
                     };
                     ExprKind::Block(vec![bind], Some(Box::new(m)))
                 } else {
@@ -894,7 +911,11 @@ impl<'a> Ev<'a> {
             }
             _ => return Err(err(line, format!("const `{}`: not constant", self.current))),
         };
-        Ok(Expr { kind, line })
+        Ok(Expr {
+            kind,
+            line,
+            text: Default::default(),
+        })
     }
 
     /// Declarations of the enums (and the structs in their payloads) that `e` names, for the
@@ -986,6 +1007,7 @@ fn opaque(v: Expr) -> Expr {
     Expr {
         kind: ExprKind::Block(Vec::new(), Some(Box::new(v))),
         line,
+        text: Default::default(),
     }
 }
 
@@ -1222,6 +1244,7 @@ impl Subst<'_, '_> {
             Expr {
                 kind: ExprKind::Var(name.clone()),
                 line,
+                text: Default::default(),
             },
             Stmt::Let {
                 mutable: false,
@@ -1498,6 +1521,7 @@ impl Subst<'_, '_> {
                         Box::new(Expr {
                             kind: ExprKind::Unit,
                             line,
+                            text: Default::default(),
                         }),
                     );
                     e.kind = ExprKind::ConstText(n, i);
@@ -1587,6 +1611,7 @@ impl Subst<'_, '_> {
                     Box::new(Expr {
                         kind: ExprKind::Unit,
                         line,
+                        text: Default::default(),
                     }),
                 );
                 e.kind = ExprKind::ArrayRepeat(x, k);
@@ -1626,6 +1651,7 @@ impl Subst<'_, '_> {
                         Expr {
                             kind: ExprKind::Unit,
                             line,
+                            text: Default::default(),
                         },
                     );
                     **x = opaque(v);
@@ -1677,7 +1703,14 @@ impl Subst<'_, '_> {
                 if let Some((tmp, bind)) = self.bind_value(s, line) {
                     **s = tmp;
                     let m = std::mem::replace(&mut e.kind, ExprKind::Unit);
-                    e.kind = ExprKind::Block(vec![bind], Some(Box::new(Expr { kind: m, line })));
+                    e.kind = ExprKind::Block(
+                        vec![bind],
+                        Some(Box::new(Expr {
+                            kind: m,
+                            line,
+                            text: Default::default(),
+                        })),
+                    );
                     return self.expr(e);
                 }
                 for (p, x) in arms {

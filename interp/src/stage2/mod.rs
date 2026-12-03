@@ -1,7 +1,7 @@
 //! Stage-2 benchmark tasks (ADR-0010 decision 5; `bench/stage2/README.md`).
 //!
-//! Build tasks are packages of at least 4 files whose Onuri and Rust references are 600
-//! non-blank, non-comment lines or more; maintenance tasks give a working program and a change
+//! Build tasks are packages of at least 4 files (6 for the harder set of ADR-0020) whose Onuri
+//! and Rust references are 600 non-blank, non-comment lines or more; maintenance tasks give a working program and a change
 //! request. Attempts are agentic: they write files and run the grader on the visible cases
 //! (`pilot grade --visible-only`) for up to 5 fix rounds, inside the sandbox of
 //! `bench/stage2/sandbox.py`. Each task is a [`Task`], graded like every other benchmark task;
@@ -10,6 +10,7 @@
 use crate::bench::Task;
 
 pub mod billing;
+pub mod kvlog;
 pub mod linker;
 pub mod minidb;
 pub mod regex;
@@ -17,7 +18,7 @@ pub mod router;
 pub mod sched;
 pub mod transport;
 
-pub const NAMES: [&str; 7] = [
+pub const NAMES: [&str; 8] = [
     "minidb",
     "linker",
     "regex",
@@ -25,9 +26,27 @@ pub const NAMES: [&str; 7] = [
     "router",
     "transport",
     "sched",
+    "kvlog",
 ];
 
-pub static TASKS: [&Task; 7] = [
+/// Candidate tasks of the harder set (ADR-0020): registered, tested and gradable, but not part
+/// of a stage-2 run until the mini guard (ADR-0020 decision 4) settles the new shape. Future
+/// runs use [`active`]; a candidate becomes active when the guard accepts it and is removed
+/// when the guard rejects it.
+/// - `kvlog`: the first public candidate (2026-12-03).
+pub const CANDIDATES: [&str; 1] = ["kvlog"];
+
+/// Whether `name` is a candidate stage-2 task, not yet part of a run.
+pub fn is_candidate(name: &str) -> bool {
+    CANDIDATES.contains(&name)
+}
+
+/// The default set for stage-2 runs: [`NAMES`] without [`CANDIDATES`].
+pub fn active() -> impl Iterator<Item = &'static str> {
+    NAMES.into_iter().filter(|n| !is_candidate(n))
+}
+
+pub static TASKS: [&Task; 8] = [
     &minidb::TASK,
     &linker::TASK,
     &regex::TASK,
@@ -35,7 +54,21 @@ pub static TASKS: [&Task; 7] = [
     &router::TASK,
     &transport::TASK,
     &sched::TASK,
+    &kvlog::TASK,
 ];
+
+/// Tasks of the harder set (ADR-0020): their references have at least 6 files, not 4.
+pub const HARDER: [&str; 1] = ["kvlog"];
+
+/// Whether case `c` of task `name` is heavy (seconds per reference run in the interpreter):
+/// `interp/tests/stage2.rs` runs those only with `STAGE2_HEAVY=1` (the `stage2-heavy` job);
+/// grading always runs every case.
+pub fn heavy(name: &str, c: &[u32]) -> bool {
+    match name {
+        "kvlog" => kvlog::heavy(c),
+        _ => false,
+    }
+}
 
 /// The reference directory name of each language under `pilot/reference/<task>/`.
 pub const LANG_DIRS: [(&str, &str); 4] = [
@@ -55,6 +88,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "router" => router::within(c),
         "transport" => transport::within(c),
         "sched" => sched::within(c),
+        "kvlog" => kvlog::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -96,6 +130,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "router" => router::MUTATIONS,
         "transport" => transport::MUTATIONS,
         "sched" => sched::MUTATIONS,
+        "kvlog" => kvlog::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }

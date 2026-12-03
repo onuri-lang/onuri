@@ -1,0 +1,79 @@
+// pkg::gen: GEN runs `count` generated commands from an xorshift32 stream and hashes the words
+// each one outputs (FNV-1a style over 32-bit words).
+use pkg::errors;
+use pkg::ops;
+use pkg::store::Store;
+
+const FNV_START: u32 = 2166136261;
+const FNV_PRIME: u32 = 16777619;
+
+struct Rng {
+    x: u32,
+}
+
+fn draw(r: &mut Rng) -> u32 {
+    var x = r.x;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 17);
+    x = x ^ (x << 5);
+    r.x = x;
+    return x;
+}
+
+// Runs one generated command; its status.
+fn one(st: &mut Store, r: &mut Rng, keys: u32) -> u32 {
+    let op = draw(r) % 16;
+    let key = draw(r) % keys;
+    let res = if op <= 6 {
+        let a = draw(r);
+        let b = draw(r);
+        ops::put(st, key, a % 33, b)
+    } else if op <= 8 {
+        ops::del(st, key)
+    } else if op <= 14 {
+        ops::get(st, key)
+    } else {
+        let s = draw(r);
+        ops::scan(st, key, key + s % 256)
+    };
+    match res {
+        Ok(()) => {
+            return errors::OK;
+        }
+        Err(e) => {
+            return e;
+        }
+    }
+}
+
+pub fn run(st: &mut Store, seed: u32, count: u32, keys: u32) -> Result<(), u32> {
+    if count < 1 || count > 5000 || keys < 1 || keys > 65536 {
+        return Err(errors::BAD_ARG);
+    }
+    ops::need_up(st)?;
+    var r = Rng { x: seed };
+    if seed == 0 {
+        r.x = 1;
+    }
+    var h = FNV_START;
+    var ok = 0u32;
+    for _ in 0..count {
+        st.res.clear();
+        let status = one(st, &mut r, keys);
+        if status == errors::CRASHED {
+            st.res.clear();
+            return Err(errors::CRASHED);
+        }
+        if status == errors::OK {
+            ok += 1;
+        }
+        h = (h ^ status) *% FNV_PRIME;
+        for i in 0..st.res.len() {
+            h = (h ^ st.res[i]) *% FNV_PRIME;
+        }
+    }
+    st.res.clear();
+    st.res.push(ok);
+    st.res.push(h);
+    return Ok(());
+}

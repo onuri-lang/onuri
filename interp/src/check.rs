@@ -1728,6 +1728,13 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                             ),
                         )),
                     },
+                    // A borrow-check marker (RFC-0013 §4.3) lives only inside the frontend,
+                    // which erases it; one that got here fails closed.
+                    Op::Call(c, _) if c.starts_with("@#") => errs.push(verify_err(
+                        f,
+                        i.line,
+                        format!("`{c}` is a borrow-check marker, which the frontend erases"),
+                    )),
                     Op::CallExtern(c, _) if m.ext(c).is_none() => errs.push(verify_err(
                         f,
                         i.line,

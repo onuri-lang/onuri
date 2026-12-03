@@ -1,0 +1,11 @@
+// Pass 7, M7-1: copying a `&mut` view does not conflict with the view itself (the move rule
+// excludes `U`); accepted on `main`, and must stay accepted.
+#[entry]
+fn main() -> u32 {
+    var a = [1u32, 2, 3];
+    let r = &mut a[0..3];
+    let q = r;
+    q[0] = 4;
+    r[0] = 5;
+    return a[0];
+}

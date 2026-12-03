@@ -1,5 +1,6 @@
 //! IR v0 data structures (spec/ir-v0.md sections 2-5) and the `ir::prune` pass (section 8.1).
 
+pub mod print;
 pub mod prune;
 
 pub use prune::prune;
