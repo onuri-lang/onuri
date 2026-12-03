@@ -1,0 +1,26 @@
+// kvlog: a log-structured key-value store on a simulated flash device. Reads the commands,
+// runs them, and outputs each one's status and results.
+use pkg::reader;
+use pkg::store;
+use pkg::commands;
+
+extern fn output(v: u32);
+
+#[entry]
+fn main() {
+    var st = store::new_store();
+    var rd = reader::new_reader();
+    var cmd = reader::new_cmd();
+    while !reader::done(&rd) {
+        let stop = reader::next(&mut rd, &mut cmd);
+        if stop != 0 {
+            output(stop);
+            break;
+        }
+        let status = commands::run(&mut st, &cmd);
+        output(status);
+        for i in 0..st.res.len() {
+            output(st.res[i]);
+        }
+    }
+}

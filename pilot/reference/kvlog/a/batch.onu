@@ -1,0 +1,103 @@
+// pkg::batch: BATCH writes its PUT and DEL records and then a COMMIT, all in one segment and
+// all with the batch number. Its checks: 3 for the first faulty sub-operation (0 when `m` is out
+// of range); 4; 5; then each sub-operation as if it ran alone after the ones before it (6 for a
+// DEL of a key that is not live, 7 for a PUT over the capacity); then 8. A fault 3, 6 or 7 also
+// gives the number of the sub-operation.
+use pkg::errors;
+use pkg::record;
+use pkg::index;
+use pkg::store;
+use pkg::store::Store;
+use pkg::compact;
+use pkg::ops;
+use pkg::reader;
+use pkg::reader::Cmd;
+
+// What the earlier sub-operations did to liveness: the keys they touched, latest last.
+struct Sim {
+    n: u32,
+    key: [u32; 8],
+    live: [bool; 8],
+    nlive: u32,
+}
+
+fn live_now(sim: &Sim, st: &Store, key: u32) -> bool {
+    var i = sim.n;
+    while i > 0 {
+        i -= 1;
+        if sim.key[i] == key {
+            return sim.live[i];
+        }
+    }
+    return index::is_live(&st.x, key);
+}
+
+fn note(sim: &mut Sim, key: u32, live: bool) {
+    sim.key[sim.n] = key;
+    sim.live[sim.n] = live;
+    sim.n += 1;
+}
+
+// Fails with `code` for sub-operation `at`.
+fn fault(st: &mut Store, code: u32, at: u32) -> Result<(), u32> {
+    st.res.push(at);
+    return Err(code);
+}
+
+// Checks the sub-operations in order against the live keys and the capacity.
+fn simulate(st: &mut Store, c: &Cmd) -> Result<(), u32> {
+    var sim = Sim { n: 0, key: [0u32; 8], live: [false; 8], nlive: st.x.nlive };
+    for i in 0..c.m {
+        let key = c.skey[i];
+        let was = live_now(&sim, st, key);
+        if c.sop[i] == reader::DEL {
+            if !was {
+                return fault(st, errors::NOT_FOUND, i + 1);
+            }
+            sim.nlive -= 1;
+            note(&mut sim, key, false);
+        } else {
+            if !was {
+                if sim.nlive >= st.cap {
+                    return fault(st, errors::FULL, i + 1);
+                }
+                sim.nlive += 1;
+            }
+            note(&mut sim, key, true);
+        }
+    }
+    return Ok(());
+}
+
+pub fn run(st: &mut Store, c: &Cmd) -> Result<(), u32> {
+    if c.bad == reader::BAD_M {
+        return fault(st, errors::BAD_ARG, 0);
+    }
+    if c.bad != 0 {
+        return fault(st, errors::BAD_ARG, c.bad);
+    }
+    ops::need_up(st)?;
+    simulate(st, c)?;
+    compact::make_room(st)?;
+    var total = record::size_of(0);
+    for i in 0..c.m {
+        total += record::size_of(c.sl[i]);
+    }
+    if !store::fits(st, total) {
+        return Err(errors::NOSPACE);
+    }
+    if !store::fits_active(st, total) {
+        store::open_segment(st)?;
+    }
+    let b = st.next_batch;
+    st.next_batch = store::next_batch_after(b);
+    for i in 0..c.m {
+        if c.sop[i] == reader::DEL {
+            store::append_new(st, record::DEL, 0, b, c.skey[i], 0)?;
+        } else {
+            store::append_new(st, record::PUT, c.sl[i], b, c.skey[i], c.sw[i])?;
+        }
+    }
+    store::append_new(st, record::COMMIT, 0, b, c.m, 0)?;
+    return Ok(());
+}

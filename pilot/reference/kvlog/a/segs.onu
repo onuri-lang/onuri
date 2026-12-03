@@ -1,0 +1,167 @@
+// pkg::segs: what the store keeps about each log segment, so no operation rescans the device:
+// in use or free, its segment sequence, the active one and its write pointer, and the list of
+// records it holds (in order) with how many of them are live and their live bytes.
+//
+// A segment holds at most 31 records (500 bytes after the header, 16 bytes at least each), so
+// record `i` of segment `s` sits at `s * PER + i` of the record arrays.
+use pkg::record;
+
+pub const MAXSEG: u32 = 64;
+pub const PER: u32 = 32;
+pub const NONE: u32 = 0;
+pub const NO_SLOT: u32 = 0xFFFFFFFF;
+
+pub struct Segs {
+    // Segments of the device (segment 0 is the superblock).
+    n: u32,
+    used: [bool; 64],
+    seq: [u32; 64],
+    nrec: [u32; 64],
+    live_cnt: [u32; 64],
+    live_bytes: [u32; 64],
+    // The active segment (NONE: no segment is active) and its write pointer.
+    active: u32,
+    wp: u32,
+    nfree: u32,
+    // Records: offset in the segment, type, key, size, record sequence, batch number, counted.
+    r_off: [u32; 2048],
+    r_typ: [u32; 2048],
+    r_key: [u32; 2048],
+    r_size: [u32; 2048],
+    r_seq: [u32; 2048],
+    r_batch: [u32; 2048],
+    r_counted: [bool; 2048],
+    // The index slot of the record's key (NO_SLOT for a COMMIT or a record that is not counted).
+    r_slot: [u32; 2048],
+}
+
+pub fn new_segs() -> Segs {
+    return Segs {
+        n: 0,
+        used: [false; 64],
+        seq: [0u32; 64],
+        nrec: [0u32; 64],
+        live_cnt: [0u32; 64],
+        live_bytes: [0u32; 64],
+        active: NONE,
+        wp: 0,
+        nfree: 0,
+        r_off: [0u32; 2048],
+        r_typ: [0u32; 2048],
+        r_key: [0u32; 2048],
+        r_size: [0u32; 2048],
+        r_seq: [0u32; 2048],
+        r_batch: [0u32; 2048],
+        r_counted: [false; 2048],
+        r_slot: [0u32; 2048],
+    };
+}
+
+// Every log segment of an `n`-segment device free, none active.
+pub fn reset(g: &mut Segs, n: u32) {
+    g.n = n;
+    for s in 0..MAXSEG {
+        g.used[s] = false;
+        g.seq[s] = 0;
+        g.nrec[s] = 0;
+        g.live_cnt[s] = 0;
+        g.live_bytes[s] = 0;
+    }
+    g.active = NONE;
+    g.wp = 0;
+    g.nfree = n - 1;
+}
+
+pub fn at(s: u32, i: u32) -> u32 {
+    return s * PER + i;
+}
+
+// The free log segment with the lowest number, or NONE.
+pub fn lowest_free(g: &Segs) -> u32 {
+    for s in 1..g.n {
+        if !g.used[s] {
+            return s;
+        }
+    }
+    return NONE;
+}
+
+// Segment `s` comes into use with segment sequence `seq`, holding no records yet.
+pub fn take(g: &mut Segs, s: u32, seq: u32) {
+    g.used[s] = true;
+    g.seq[s] = seq;
+    g.nrec[s] = 0;
+    g.live_cnt[s] = 0;
+    g.live_bytes[s] = 0;
+    g.nfree -= 1;
+}
+
+// Segment `s` (erased) is free again.
+pub fn release(g: &mut Segs, s: u32) {
+    g.used[s] = false;
+    g.seq[s] = 0;
+    g.nrec[s] = 0;
+    g.live_cnt[s] = 0;
+    g.live_bytes[s] = 0;
+    g.nfree += 1;
+    if g.active == s {
+        g.active = NONE;
+        g.wp = 0;
+    }
+}
+
+// Adds a record at the end of segment `s`'s list; its index there.
+pub fn add(g: &mut Segs, s: u32, off: u32, typ: u32, key: u32, size: u32, seq: u32, batch: u32,
+           counted: bool) -> u32 {
+    let i = g.nrec[s];
+    let r = at(s, i);
+    g.r_off[r] = off;
+    g.r_typ[r] = typ;
+    g.r_key[r] = key;
+    g.r_size[r] = size;
+    g.r_seq[r] = seq;
+    g.r_batch[r] = batch;
+    g.r_counted[r] = counted;
+    g.r_slot[r] = NO_SLOT;
+    g.nrec[s] = i + 1;
+    return i;
+}
+
+// Whether record `r` (an index of the record arrays) is a counted PUT or DEL.
+pub fn counted_change(g: &Segs, r: u32) -> bool {
+    return g.r_counted[r] && (g.r_typ[r] == record::PUT || g.r_typ[r] == record::DEL);
+}
+
+// The number of counted PUT and DEL records of `key` in segment `s`.
+pub fn count_in(g: &Segs, s: u32, key: u32) -> u32 {
+    var c = 0u32;
+    for i in 0..g.nrec[s] {
+        let r = at(s, i);
+        if g.r_key[r] == key && counted_change(g, r) {
+            c += 1;
+        }
+    }
+    return c;
+}
+
+pub fn sealed(g: &Segs, s: u32) -> bool {
+    return g.used[s] && s != g.active;
+}
+
+// Records of segment `s` that are not live.
+pub fn dead(g: &Segs, s: u32) -> u32 {
+    return g.nrec[s] - g.live_cnt[s];
+}
+
+// Room in the active segment after the write pointer (0 if none is active).
+pub fn room(g: &Segs) -> u32 {
+    if g.active == NONE {
+        return 0;
+    }
+    return 512 - g.wp;
+}
+
+// The number of log segments in use.
+pub fn in_use(g: &Segs) -> u32 {
+    return g.n - 1 - g.nfree;
+}

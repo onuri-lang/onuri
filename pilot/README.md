@@ -130,9 +130,12 @@ evaluated on all 15 tasks together, and the public and hidden sets are also repo
 Stage 2 runs agentic attempts: programs of several files, written in a sandbox, with up to 5
 fix rounds graded on the visible cases only. The tasks are in `interp/src/stage2/` (the list is
 `bench::STAGE2`), their references are packages in `reference/<task>/{a,rust,python,ts}/`, and
-the sandbox, the guard and the task design are in `../bench/stage2/README.md`. So far one
-build task is authored, `minidb` (an in-memory database with indexes, joins and nested
-transactions; references: Onuri 744, Rust 610 code lines in 8–9 files).
+the sandbox, the guard and the task design are in `../bench/stage2/README.md`. `kvlog` is a
+candidate of the harder set that ADR-0020 proposes to replace the build tasks with after the
+ceiling guard: it is registered and gradable, but runs leave it out (`stage2::CANDIDATES`,
+`stage2::active()`) until the mini guard settles the proposal. So far one build task is
+authored, `minidb` (an in-memory database with indexes, joins and nested transactions;
+references: Onuri 744, Rust 610 code lines in 8–9 files).
 
 ## Protocol (per task, per candidate A, B, C, plus Rust as reference)
 
@@ -225,4 +228,11 @@ agent as is in a retry round, and on stderr the researchers' data (`passed`, `to
 
 Onuri cases run one per child process of `pilot`, with the same 30 s limit per case as the other
 languages: a program that never ends or overflows the stack fails that case, and after a timeout
-the remaining cases are not run (ADR-0008 decision 4).
+the remaining cases are not run (ADR-0008 decision 4). Every Onuri run, in a child process or
+in-process (library use, tests), also has a step budget: the one its task's text states, or
+2,000,000,000 steps. A spent budget is a timeout too. A step is one IR instruction of the
+program's own code; a call of a std collection function costs a fixed amount modelled on
+compiled code, and copies cost by size (`interp::std_call_cost`, ADR-0020 decision 6). A task
+text may state per-case limits
+(`**Time limit per case:** Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.`);
+the graders apply them (ADR-0020).

@@ -77,3 +77,7 @@ To revert: grade Onuri cases in-process again (drop the `isolate_onuri_runs` cal
 - If a hidden task turns out to be ambiguous during the run (two readings of the text, both reasonable), its results are reported but left out of criterion 4, and the task is fixed for the next run.
 
 To revert decisions 1–3: run criterion 4 on the 10 public stage-1 tasks only (ADR-0006 decision 7, "To revert"). Decision 4 has its own "To revert" line.
+
+**Extended by ADR-0020 (2026-12-03).** Two rules here now also have a stage-2 counterpart:
+- **Candidates**, the opposite of retiring (decision 2): a new stage-2 task can be registered as a candidate (`stage2::CANDIDATES` in this repository; `stage2::CANDIDATES` in the harness for hidden ones). Like a retired task it stays registered, tested and gradable, but a run leaves it out (`stage2::active()`) until its guard accepts it.
+- **Decision 4's follow-up is done:** every Onuri run, in-process too, has a deterministic step budget and a wall-clock deadline. A spent budget counts as a timeout, so the remaining cases are not run, as after a killed child process. What a step is: ADR-0020 decision 6.

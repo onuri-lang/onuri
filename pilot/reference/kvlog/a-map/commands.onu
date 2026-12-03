@@ -1,0 +1,190 @@
+// pkg::commands: runs one command. The key commands are in `ops`, BATCH in `batch`, GEN in
+// `gen`; the device and store commands are here. A command that crashes takes the store down.
+use pkg::errors;
+use pkg::device;
+use pkg::record;
+use pkg::segs;
+use pkg::store;
+use pkg::store::Store;
+use pkg::compact;
+use pkg::recover;
+use pkg::ops;
+use pkg::batch;
+use pkg::gen;
+use pkg::reader;
+use pkg::reader::Cmd;
+
+fn need_dev(st: &Store) -> Result<(), u32> {
+    if !st.has_dev {
+        return Err(errors::NO_DEVICE);
+    }
+    return Ok(());
+}
+
+fn cap_ok(cap: u32) -> bool {
+    return cap >= 1 && cap <= record::MAX_CAP;
+}
+
+// FORMAT n cap: a new device, counters afresh, the superblock of generation 1, segment 1 open.
+fn format(st: &mut Store, n: u32, cap: u32) -> Result<(), u32> {
+    if n < 4 || n > 64 || !cap_ok(cap) {
+        return Err(errors::BAD_ARG);
+    }
+    device::format(&mut st.dev, n);
+    st.has_dev = true;
+    st.up = false;
+    store::forget(st);
+    st.cap = cap;
+    st.gen = 1;
+    store::write_super(st, 1, cap)?;
+    store::open_segment(st)?;
+    st.up = true;
+    return Ok(());
+}
+
+// COMPACT: the victim (whatever the number of free segments), or 0.
+fn compact_cmd(st: &mut Store) -> Result<(), u32> {
+    ops::need_up(st)?;
+    let v = compact::victim(st);
+    if v != segs::NONE {
+        compact::compact(st, v)?;
+    }
+    st.res.push(v);
+    return Ok(());
+}
+
+// CONFIG cap: the superblock of the next generation with the new capacity.
+fn config(st: &mut Store, cap: u32) -> Result<(), u32> {
+    if !cap_ok(cap) {
+        return Err(errors::BAD_ARG);
+    }
+    ops::need_up(st)?;
+    if cap < st.x.nlive {
+        return Err(errors::FULL);
+    }
+    let gen = st.gen +% 1;
+    store::write_super(st, gen, cap)?;
+    st.gen = gen;
+    st.cap = cap;
+    return Ok(());
+}
+
+fn crash(st: &mut Store, b: u32) -> Result<(), u32> {
+    if b == 0 {
+        return Err(errors::BAD_ARG);
+    }
+    need_dev(st)?;
+    device::set_budget(&mut st.dev, b);
+    return Ok(());
+}
+
+fn recover_cmd(st: &mut Store) -> Result<(), u32> {
+    need_dev(st)?;
+    let rep = recover::recover(st)?;
+    st.res.push(rep.in_use);
+    st.res.push(rep.counted);
+    st.res.push(rep.dropped);
+    st.res.push(rep.erased);
+    return Ok(());
+}
+
+fn poke(st: &mut Store, a: u32, v: u32) -> Result<(), u32> {
+    need_dev(st)?;
+    if v > 255 || a >= st.dev.size {
+        return Err(errors::BAD_ARG);
+    }
+    if st.up {
+        return Err(errors::UP);
+    }
+    device::poke(&mut st.dev, a, v);
+    return Ok(());
+}
+
+fn dump(st: &mut Store, a: u32, k: u32) -> Result<(), u32> {
+    need_dev(st)?;
+    if a % 4 != 0 || k < 1 || k > 16 || a >= st.dev.size || st.dev.size - a < 4 * k {
+        return Err(errors::BAD_ARG);
+    }
+    for i in 0..k {
+        let w = device::word(&st.dev, a + 4 * i);
+        st.res.push(w);
+    }
+    return Ok(());
+}
+
+fn stat(st: &mut Store) -> Result<(), u32> {
+    ops::need_up(st)?;
+    st.res.push(st.x.nlive);
+    st.res.push(st.x.ntomb);
+    st.res.push(st.g.nfree);
+    st.res.push(st.g.active);
+    st.res.push(st.g.wp);
+    st.res.push(st.next_rec);
+    st.res.push(st.next_seg);
+    st.res.push(st.gen);
+    st.res.push(st.compactions);
+    let c = device::crc_all(&mut st.dev);
+    st.res.push(c);
+    return Ok(());
+}
+
+fn dispatch(st: &mut Store, c: &Cmd) -> Result<(), u32> {
+    let op = c.op;
+    if op == reader::FORMAT {
+        return format(st, c.a[0], c.a[1]);
+    }
+    if op == reader::PUT {
+        return ops::put(st, c.a[0], c.a[1], c.a[2]);
+    }
+    if op == reader::DEL {
+        return ops::del(st, c.a[0]);
+    }
+    if op == reader::GET {
+        return ops::get(st, c.a[0]);
+    }
+    if op == reader::BATCH {
+        return batch::run(st, c);
+    }
+    if op == reader::SCAN {
+        return ops::scan(st, c.a[0], c.a[1]);
+    }
+    if op == reader::COMPACT {
+        return compact_cmd(st);
+    }
+    if op == reader::CONFIG {
+        return config(st, c.a[0]);
+    }
+    if op == reader::CRASH {
+        return crash(st, c.a[0]);
+    }
+    if op == reader::RECOVER {
+        return recover_cmd(st);
+    }
+    if op == reader::POKE {
+        return poke(st, c.a[0], c.a[1]);
+    }
+    if op == reader::DUMP {
+        return dump(st, c.a[0], c.a[1]);
+    }
+    if op == reader::STAT {
+        return stat(st);
+    }
+    return gen::run(st, c.a[0], c.a[1], c.a[2]);
+}
+
+// Runs command `c`: its status; its results are in `st.res`.
+pub fn run(st: &mut Store, c: &Cmd) -> u32 {
+    st.res.clear();
+    match dispatch(st, c) {
+        Ok(()) => {
+            return errors::OK;
+        }
+        Err(e) => {
+            if e == errors::CRASHED || e == errors::CORRUPT {
+                st.up = false;
+                st.res.clear();
+            }
+            return e;
+        }
+    }
+}

@@ -1,0 +1,271 @@
+// pkg::store: the store as a whole (device, counters, segments, entries) and the steps every
+// writing command is made of: writing a superblock, opening a segment, appending a record and
+// keeping the entries and the live bookkeeping of the segments up to date.
+//
+// Every function that writes gives `Err(CRASHED)` when the budget runs out; the caller stops at
+// once and the command runner takes the store down.
+use pkg::device;
+use pkg::device::Dev;
+use pkg::record;
+use pkg::segs;
+use pkg::segs::Segs;
+use pkg::index;
+use pkg::index::Index;
+
+pub struct Store {
+    dev: Dev,
+    has_dev: bool,
+    up: bool,
+    cap: u32,
+    gen: u32,
+    next_rec: u32,
+    next_seg: u32,
+    next_batch: u32,
+    compactions: u32,
+    g: Segs,
+    x: Index,
+    // The results of the current command, after its status.
+    res: Vec<u32>,
+}
+
+pub fn new_store() -> Store {
+    return Store {
+        dev: device::new_dev(),
+        has_dev: false,
+        up: false,
+        cap: 0,
+        gen: 0,
+        next_rec: 1,
+        next_seg: 1,
+        next_batch: 1,
+        compactions: 0,
+        g: segs::new_segs(),
+        x: index::new_index(),
+        res: Vec::new(),
+    };
+}
+
+// Forgets everything held in memory about the log: counters start afresh.
+pub fn forget(st: &mut Store) {
+    segs::reset(&mut st.g, st.dev.nseg);
+    index::reset(&mut st.x);
+    st.next_rec = 1;
+    st.next_seg = 1;
+    st.next_batch = 1;
+    st.compactions = 0;
+}
+
+// The batch number after `b` (after 65535 comes 1).
+pub fn next_batch_after(b: u32) -> u32 {
+    if b >= 65535 {
+        return 1;
+    }
+    return b + 1;
+}
+
+// Writes the superblock of generation `gen` with capacity `cap` to slot (gen - 1) mod 2.
+pub fn write_super(st: &mut Store, gen: u32, cap: u32) -> Result<(), u32> {
+    var buf = [0u32; 4];
+    record::build_super(&mut buf, st.dev.nseg, cap, gen);
+    let a = ((gen -% 1) % 2) * 256;
+    device::write(&mut st.dev, a, &buf, record::SUPER)?;
+    return Ok(());
+}
+
+// Opens a segment: the free one with the lowest number gets a header with the next segment
+// sequence and becomes active at write pointer 12; the one that was active is sealed.
+pub fn open_segment(st: &mut Store) -> Result<(), u32> {
+    let s = segs::lowest_free(&st.g);
+    if s == segs::NONE {
+        // Every caller makes sure a segment is free; this is never reached.
+        return Err(9999);
+    }
+    var buf = [0u32; 3];
+    record::build_header(&mut buf, s, st.next_seg);
+    device::write(&mut st.dev, s * device::SEG, &buf, record::HEADER)?;
+    segs::take(&mut st.g, s, st.next_seg);
+    st.next_seg = st.next_seg +% 1;
+    st.g.active = s;
+    st.g.wp = record::HEADER;
+    return Ok(());
+}
+
+// Whether `total` bytes fit in the active segment after its write pointer.
+pub fn fits_active(st: &Store, total: u32) -> bool {
+    return total <= segs::room(&st.g);
+}
+
+// Whether records of `total` bytes may be written by a user command: they fit in the active
+// segment, or at least 2 log segments are free.
+pub fn fits(st: &Store, total: u32) -> bool {
+    return fits_active(st, total) || st.g.nfree >= 2;
+}
+
+// Before appending `size` bytes: opens a segment if there is no active one or they do not fit.
+// The device address to write them at.
+fn place(st: &mut Store, size: u32) -> Result<u32, u32> {
+    if !fits_active(st, size) {
+        open_segment(st)?;
+    }
+    return Ok(st.g.active * device::SEG + st.g.wp);
+}
+
+// The record just written at the write pointer joins the active segment's list (counted, as
+// everything written while the store is up) and becomes its key's entry.
+fn added(st: &mut Store, w0: u32, key: u32, seq: u32, size: u32) {
+    let s = st.g.active;
+    let off = st.g.wp;
+    st.g.wp = off + size;
+    let typ = record::typ_of(w0);
+    let i = segs::add(&mut st.g, s, off, typ, key, size, seq, record::batch_of(w0), true);
+    if typ == record::PUT || typ == record::DEL {
+        let slot = index::find_or_add(&mut st.x, key);
+        st.g.r_slot[segs::at(s, i)] = slot;
+        take_entry(st, slot, s, i);
+    }
+}
+
+// Builds a new record with the next record sequence and appends it.
+pub fn append_new(st: &mut Store, typ: u32, l: u32, batch: u32, key: u32, w: u32)
+    -> Result<(), u32> {
+    var buf = [0u32; 12];
+    let seq = st.next_rec;
+    let size = record::build(&mut buf, typ, l, batch, key, seq, w);
+    st.next_rec = seq +% 1;
+    let a = place(st, size)?;
+    device::write(&mut st.dev, a, &buf, size)?;
+    added(st, buf[0], key, seq, size);
+    return Ok(());
+}
+
+// Compaction: appends a copy of record `i` of segment `v`, the live entry of its key, keeping
+// its sequence, with batch number 0 and so a new CRC (the same bytes if its batch number was 0
+// already). The copy becomes the entry. This is the hot path of a busy store, so it is written
+// out flat: the victim's own bookkeeping is not updated (it is about to be erased), and a DEL
+// copy starts dead until `compact` recomputes it once the victim is gone.
+pub fn copy_live(st: &mut Store, v: u32, i: u32) -> Result<(), u32> {
+    let r = v * segs::PER + i;
+    let size = st.g.r_size[r];
+    if st.g.active == segs::NONE || st.g.wp + size > device::SEG {
+        open_segment(st)?;
+    }
+    let s = st.g.active;
+    let off = st.g.wp;
+    let from = v * device::SEG + st.g.r_off[r];
+    let a = s * device::SEG + off;
+    if st.g.r_batch[r] == 0 {
+        device::copy(&mut st.dev, from, a, size)?;
+    } else {
+        var buf = [0u32; 12];
+        device::read(&st.dev, from, &mut buf, size);
+        buf[0] = buf[0] & 0xFFFF;
+        record::seal(&mut buf, size);
+        device::write(&mut st.dev, a, &buf, size)?;
+    }
+    st.g.wp = off + size;
+    let j = st.g.nrec[s];
+    let q = s * segs::PER + j;
+    let typ = st.g.r_typ[r];
+    let slot = st.g.r_slot[r];
+    st.g.r_off[q] = off;
+    st.g.r_typ[q] = typ;
+    st.g.r_key[q] = st.g.r_key[r];
+    st.g.r_size[q] = size;
+    st.g.r_seq[q] = st.g.r_seq[r];
+    st.g.r_batch[q] = 0;
+    st.g.r_counted[q] = true;
+    st.g.r_slot[q] = slot;
+    st.g.nrec[s] = j + 1;
+    st.x.cnt[slot] += 1;
+    st.x.seg[slot] = s;
+    st.x.ri[slot] = j;
+    if typ == record::PUT {
+        st.x.live[slot] = true;
+        st.g.live_cnt[s] += 1;
+        st.g.live_bytes[s] += size;
+    } else {
+        st.x.live[slot] = false;
+    }
+    return Ok(());
+}
+
+// The counted record `i` of segment `s` (just written) becomes the entry of slot `slot`.
+fn take_entry(st: &mut Store, slot: u32, s: u32, i: u32) {
+    if st.x.kind[slot] != index::NO_ENTRY {
+        set_live(st, slot, false);
+    }
+    st.x.cnt[slot] += 1;
+    st.x.seg[slot] = s;
+    st.x.ri[slot] = i;
+    let typ = st.g.r_typ[segs::at(s, i)];
+    index::set_kind(&mut st.x, slot, typ);
+    refresh(st, slot);
+}
+
+// Whether slot `slot`'s entry record is live: a PUT, or a DEL while some other segment in use
+// holds a counted PUT or DEL record of the same key.
+pub fn entry_live(st: &Store, slot: u32) -> bool {
+    let kind = st.x.kind[slot];
+    if kind == record::PUT {
+        return true;
+    }
+    if kind == record::DEL {
+        let here = segs::count_in(&st.g, st.x.seg[slot], st.x.key[slot]);
+        return st.x.cnt[slot] > here;
+    }
+    return false;
+}
+
+// Marks the entry record of `slot` live or dead, moving its bytes in or out of its segment's
+// live bytes.
+pub fn set_live(st: &mut Store, slot: u32, live: bool) {
+    if st.x.live[slot] == live {
+        return;
+    }
+    let s = st.x.seg[slot];
+    let size = st.g.r_size[segs::at(s, st.x.ri[slot])];
+    if live {
+        st.g.live_cnt[s] += 1;
+        st.g.live_bytes[s] += size;
+    } else {
+        st.g.live_cnt[s] -= 1;
+        st.g.live_bytes[s] -= size;
+    }
+    st.x.live[slot] = live;
+}
+
+// Recomputes whether `slot`'s entry is live, after its records changed.
+pub fn refresh(st: &mut Store, slot: u32) {
+    let live = entry_live(st, slot);
+    set_live(st, slot, live);
+}
+
+// The entry of `key`: its slot, if the key has one.
+pub fn entry_of(st: &Store, key: u32) -> Option<u32> {
+    match index::find(&st.x, key) {
+        Some(s) => {
+            if st.x.kind[s] == index::NO_ENTRY {
+                return None;
+            }
+            return Some(s);
+        }
+        None => {
+            return None;
+        }
+    }
+}
+
+// Whether record `i` of segment `s` is its key's entry.
+pub fn is_entry(st: &Store, s: u32, i: u32) -> bool {
+    let slot = st.g.r_slot[segs::at(s, i)];
+    if slot == segs::NO_SLOT {
+        return false;
+    }
+    return st.x.kind[slot] != index::NO_ENTRY && st.x.seg[slot] == s && st.x.ri[slot] == i;
+}
+
+// The device address of `slot`'s entry record.
+pub fn entry_addr(st: &Store, slot: u32) -> u32 {
+    let s = st.x.seg[slot];
+    return s * device::SEG + st.g.r_off[segs::at(s, st.x.ri[slot])];
+}

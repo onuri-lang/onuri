@@ -1,0 +1,224 @@
+// pkg::index: the entries. A hash table from key to a slot of parallel arrays; a slot holds the
+// key's latest record (segment, index in that segment's list, kind), whether that record counts
+// as live in its segment's bookkeeping, and how many counted PUT and DEL records of the key the
+// segments in use hold. The live keys are also kept sorted, for SCAN.
+//
+// A key has a slot while it has a counted record on the device, so there are never more slots
+// than records in use: 63 log segments of at most 31 records, under SLOTS. A slot whose key has
+// lost its entry and every record goes back to a free list.
+//
+// The table is open addressing (Fibonacci hashing, linear probing, deletion by backward shift),
+// at most half full. Fixed arrays, not `Vec`s or `std` `Map`: in the interpreter an index into a
+// fixed array costs a fraction of a `Vec` index, and `Map`'s SipHash costs far more again.
+use pkg::record;
+
+pub const SLOTS: u32 = 2048;
+const TAB: u32 = 4096;
+const TAB_BITS: u32 = 12;
+const EMPTY: u32 = 0xFFFFFFFF;
+const HASH_MUL: u32 = 2654435761;
+
+// Kinds: no entry, or the type of the entry's record.
+pub const NO_ENTRY: u32 = 0;
+
+pub struct Index {
+    // Hash table: EMPTY or a slot.
+    tab: [u32; 4096],
+    key: [u32; 2048],
+    kind: [u32; 2048],
+    seg: [u32; 2048],
+    ri: [u32; 2048],
+    live: [bool; 2048],
+    cnt: [u32; 2048],
+    // Slots ever handed out since the last reset, and the free ones among them.
+    used: u32,
+    free: [u32; 2048],
+    nfree: u32,
+    sorted: Vec<u32>,
+    nlive: u32,
+    ntomb: u32,
+}
+
+pub fn new_index() -> Index {
+    return Index {
+        tab: [EMPTY; 4096],
+        key: [0u32; 2048],
+        kind: [0u32; 2048],
+        seg: [0u32; 2048],
+        ri: [0u32; 2048],
+        live: [false; 2048],
+        cnt: [0u32; 2048],
+        used: 0,
+        free: [0u32; 2048],
+        nfree: 0,
+        sorted: Vec::new(),
+        nlive: 0,
+        ntomb: 0,
+    };
+}
+
+pub fn reset(x: &mut Index) {
+    for i in 0..TAB {
+        x.tab[i] = EMPTY;
+    }
+    x.used = 0;
+    x.nfree = 0;
+    x.sorted.clear();
+    x.nlive = 0;
+    x.ntomb = 0;
+}
+
+// Slots ever handed out since the last reset (free ones included).
+pub fn slots(x: &Index) -> u32 {
+    return x.used;
+}
+
+fn home(key: u32) -> u32 {
+    return (key *% HASH_MUL) >> (32 - TAB_BITS);
+}
+
+// The table position of `key`, or EMPTY.
+fn position(x: &Index, key: u32) -> u32 {
+    var h = home(key);
+    loop {
+        let s = x.tab[h];
+        if s == EMPTY {
+            return EMPTY;
+        }
+        if x.key[s] == key {
+            return h;
+        }
+        h = (h + 1) & (TAB - 1);
+    }
+}
+
+// The slot of `key`, if the store knows it.
+pub fn find(x: &Index, key: u32) -> Option<u32> {
+    let h = position(x, key);
+    if h == EMPTY {
+        return None;
+    }
+    return Some(x.tab[h]);
+}
+
+// The slot of `key`, made (with no entry and no records) if there is none.
+pub fn find_or_add(x: &mut Index, key: u32) -> u32 {
+    var h = home(key);
+    loop {
+        let s = x.tab[h];
+        if s == EMPTY {
+            break;
+        }
+        if x.key[s] == key {
+            return s;
+        }
+        h = (h + 1) & (TAB - 1);
+    }
+    var s = x.used;
+    if x.nfree > 0 {
+        x.nfree -= 1;
+        s = x.free[x.nfree];
+    } else {
+        x.used += 1;
+    }
+    x.key[s] = key;
+    x.kind[s] = NO_ENTRY;
+    x.seg[s] = 0;
+    x.ri[s] = 0;
+    x.live[s] = false;
+    x.cnt[s] = 0;
+    x.tab[h] = s;
+    return s;
+}
+
+// Whether table position `home_pos` lies cyclically in `(gap, j]`.
+fn between(gap: u32, home_pos: u32, j: u32) -> bool {
+    if gap <= j {
+        return gap < home_pos && home_pos <= j;
+    }
+    return gap < home_pos || home_pos <= j;
+}
+
+// Gives slot `s` back once its key has no entry and no records: the key is no longer known.
+pub fn release(x: &mut Index, s: u32) {
+    var gap = position(x, x.key[s]);
+    x.tab[gap] = EMPTY;
+    var j = gap;
+    loop {
+        j = (j + 1) & (TAB - 1);
+        let t = x.tab[j];
+        if t == EMPTY {
+            break;
+        }
+        if !between(gap, home(x.key[t]), j) {
+            x.tab[gap] = t;
+            x.tab[j] = EMPTY;
+            gap = j;
+        }
+    }
+    x.free[x.nfree] = s;
+    x.nfree += 1;
+}
+
+pub fn is_live(x: &Index, key: u32) -> bool {
+    let h = position(x, key);
+    if h == EMPTY {
+        return false;
+    }
+    return x.kind[x.tab[h]] == record::PUT;
+}
+
+// The first position of `sorted` whose key is not below `key`.
+pub fn lower(x: &Index, key: u32) -> u32 {
+    var lo = 0u32;
+    var hi = x.sorted.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if x.sorted[mid] < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// The first position of `sorted` whose key is above `key`.
+pub fn upper(x: &Index, key: u32) -> u32 {
+    var lo = 0u32;
+    var hi = x.sorted.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if x.sorted[mid] <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Changes the kind of slot `s`'s entry, keeping the live and tombstone counts and the sorted
+// live keys.
+pub fn set_kind(x: &mut Index, s: u32, kind: u32) {
+    let old = x.kind[s];
+    if old == kind {
+        return;
+    }
+    let key = x.key[s];
+    if old == record::PUT {
+        x.nlive -= 1;
+        let p = lower(x, key);
+        let _ = x.sorted.remove(p);
+    } else if old == record::DEL {
+        x.ntomb -= 1;
+    }
+    if kind == record::PUT {
+        x.nlive += 1;
+        let p = lower(x, key);
+        x.sorted.insert(p, key);
+    } else if kind == record::DEL {
+        x.ntomb += 1;
+    }
+    x.kind[s] = kind;
+}

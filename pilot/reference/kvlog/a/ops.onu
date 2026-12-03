@@ -1,0 +1,111 @@
+// pkg::ops: the key commands PUT, DEL, GET and SCAN, which GEN also runs. Each one gives
+// `Ok(())` (status 0) with its results in `st.res`, or `Err(status)`, checking in the order of
+// its row of the command table.
+use pkg::errors;
+use pkg::device;
+use pkg::record;
+use pkg::index;
+use pkg::store;
+use pkg::store::Store;
+use pkg::compact;
+
+// The checks every command on the store shares: a device, and the store up.
+pub fn need_up(st: &Store) -> Result<(), u32> {
+    if !st.has_dev {
+        return Err(errors::NO_DEVICE);
+    }
+    if !st.up {
+        return Err(errors::DOWN);
+    }
+    return Ok(());
+}
+
+pub fn put(st: &mut Store, key: u32, l: u32, w: u32) -> Result<(), u32> {
+    if l > record::MAX_LEN {
+        return Err(errors::BAD_ARG);
+    }
+    need_up(st)?;
+    if !index::is_live(&st.x, key) && st.x.nlive >= st.cap {
+        return Err(errors::FULL);
+    }
+    compact::make_room(st)?;
+    if !store::fits(st, record::size_of(l)) {
+        return Err(errors::NOSPACE);
+    }
+    store::append_new(st, record::PUT, l, 0, key, w)?;
+    return Ok(());
+}
+
+pub fn del(st: &mut Store, key: u32) -> Result<(), u32> {
+    need_up(st)?;
+    if !index::is_live(&st.x, key) {
+        return Err(errors::NOT_FOUND);
+    }
+    compact::make_room(st)?;
+    if !store::fits(st, record::size_of(0)) {
+        return Err(errors::NOSPACE);
+    }
+    store::append_new(st, record::DEL, 0, 0, key, 0)?;
+    return Ok(());
+}
+
+// The value of the live key's entry: `L`, then the bytes four to a word, first byte lowest.
+pub fn get(st: &mut Store, key: u32) -> Result<(), u32> {
+    need_up(st)?;
+    if !index::is_live(&st.x, key) {
+        return Err(errors::NOT_FOUND);
+    }
+    var a = 0u32;
+    match store::entry_of(st, key) {
+        Some(slot) => {
+            a = store::entry_addr(st, slot);
+        }
+        None => {}
+    }
+    let l = record::len_of(device::word(&st.dev, a));
+    st.res.push(l);
+    let words = (l + 3) / 4;
+    for j in 0..words {
+        var v = device::word(&st.dev, a + 12 + 4 * j);
+        let have = l - 4 * j;
+        if have < 4 {
+            v = v & ((1u32 << (have * 8)) - 1);
+        }
+        st.res.push(v);
+    }
+    return Ok(());
+}
+
+// The value length of a live key.
+fn len_of(st: &Store, key: u32) -> u32 {
+    match store::entry_of(st, key) {
+        Some(slot) => {
+            return record::len_of(device::word(&st.dev, store::entry_addr(st, slot)));
+        }
+        None => {
+            return 0;
+        }
+    }
+}
+
+// How many live keys lie in `lo ..= hi`, then the smallest 8 of them with their value lengths.
+pub fn scan(st: &mut Store, lo: u32, hi: u32) -> Result<(), u32> {
+    if lo > hi {
+        return Err(errors::BAD_ARG);
+    }
+    need_up(st)?;
+    let a = index::lower(&st.x, lo);
+    let b = index::upper(&st.x, hi);
+    st.res.push(b - a);
+    var e = b;
+    if b - a > 8 {
+        e = a + 8;
+    }
+    for p in a..e {
+        let k = st.x.sorted[p];
+        let l = len_of(st, k);
+        st.res.push(k);
+        st.res.push(l);
+    }
+    return Ok(());
+}
