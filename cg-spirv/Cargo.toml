@@ -1,0 +1,9 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "Onuri SPIR-V backend: binary module writer and IR lowering for Vulkan compute kernels"
+name = "cg-spirv"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+onuri-interp = { path = "../interp" }
