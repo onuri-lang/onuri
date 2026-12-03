@@ -440,6 +440,52 @@ impl<'a> Pass<'a> {
             .sum()
     }
 
+    /// The names the temporaries `e` makes in the current scope may change.
+    fn site_muts(&self, e: &Expr, ctx: Ctx, out: &mut HashSet<String>) {
+        if inner_scope(e) {
+            return;
+        }
+        if self.site(e, ctx).is_some() {
+            self.changes(e, out);
+            return;
+        }
+        for (k, c) in kids(e).into_iter().zip(self.kid_ctxs(e)) {
+            self.site_muts(k, c, out);
+        }
+    }
+
+    /// Every name `e` may change, at any depth: `&mut x…`, a name passed to a `&mut`
+    /// parameter (a `&mut` reference passed on), the receiver of a changing method, and the
+    /// target of an assignment in a block.
+    fn changes(&self, e: &Expr, out: &mut HashSet<String>) {
+        match &e.kind {
+            ExprKind::MutBorrow(p) => out.extend(root_name(p)),
+            ExprKind::Call(f, xs) => {
+                if let Some(ps) = self.params.get(f) {
+                    for (x, t) in xs.iter().zip(ps) {
+                        if matches!(t, TyExpr::Ref(true, _)) {
+                            out.extend(root_name(x));
+                        }
+                    }
+                }
+            }
+            ExprKind::Method(r, m, _)
+                if super::lower::MUTATING_METHODS.contains(&m.as_str()) || m == "as_mut_slice" =>
+            {
+                out.extend(root_name(r))
+            }
+            _ => {}
+        }
+        let mut st = Vec::new();
+        if let ExprKind::Block(b, _) | ExprKind::UnsafeBlock(b, _) = &e.kind {
+            stmt_targets(b, &mut st);
+        }
+        out.extend(st.into_iter().filter_map(root_name));
+        for k in all_exprs(e) {
+            self.changes(k, out);
+        }
+    }
+
     fn is_local(&self, n: &str) -> bool {
         self.locals.iter().any(|s| s.contains(n))
     }
@@ -563,6 +609,21 @@ impl<'a> Pass<'a> {
     /// onto `lets` in evaluation order. `later`: a temporary of this scope is made after `e`
     /// in source order, so whatever in `e` must run first is bound early.
     fn walk(&mut self, e: &mut Expr, ctx: Ctx, later: bool, lets: &mut Vec<Stmt>) -> R<()> {
+        self.walk_m(e, ctx, later, &HashSet::new(), lets)
+    }
+
+    /// `walk` with `muts`: the names a temporary made later in this scope may change (it
+    /// borrows them `&mut`, passes a `&mut` reference of that name on, or calls a changing
+    /// method on them). A part before that temporary which reads one of them is bound first
+    /// (left to right, as Rust); one that borrows it in place is an error.
+    fn walk_m(
+        &mut self,
+        e: &mut Expr,
+        ctx: Ctx,
+        later: bool,
+        muts: &HashSet<String>,
+        lets: &mut Vec<Stmt>,
+    ) -> R<()> {
         if inner_scope(e) {
             match &mut e.kind {
                 ExprKind::If(c, t, f) => {
@@ -595,7 +656,7 @@ impl<'a> Pass<'a> {
                 }
                 _ => {}
             }
-            if later && !self.pure(e) {
+            if later && (!self.pure(e) || mentions(e, muts)) {
                 self.hoist(e, lets);
             }
             return Ok(());
@@ -651,13 +712,50 @@ impl<'a> Pass<'a> {
         // part is bound early as a whole (after its own temporaries), so only its parts before
         // a temporary of its own need binding first.
         let base = later && agg;
+        let mut after_muts: Vec<HashSet<String>> = Vec::new();
+        {
+            let ks = kids(e);
+            for i in 0..ks.len() {
+                let mut m = if base { muts.clone() } else { HashSet::new() };
+                for (k, c) in ks[i + 1..].iter().zip(&ctxs[i + 1..]) {
+                    self.site_muts(k, *c, &mut m);
+                }
+                after_muts.push(m);
+            }
+        }
         for (i, (k, c)) in kids_mut(e).into_iter().zip(ctxs).enumerate() {
             let after = counts[i + 1..].iter().sum::<usize>() > 0;
-            self.walk(k, c, base || after, lets)?;
+            self.walk_m(k, c, base || after, &after_muts[i], lets)?;
+        }
+        // A part that a later temporary may change stays in place only if it is a borrow,
+        // which would overlap the temporary's `&mut`: an error, as in Rust (E0502).
+        let changed = later && mentions(e, muts);
+        if changed
+            && (matches!(ctx, Ctx::Place)
+                || matches!(e.kind, ExprKind::Inout(_) | ExprKind::MutBorrow(_)))
+        {
+            let n = muts
+                .iter()
+                .find(|n| mentions(e, &HashSet::from([(*n).clone()])))
+                .cloned()
+                .unwrap_or_default();
+            return Err(Diag::new(
+                "type",
+                e.line,
+                format!(
+                    "`{}` borrows `{n}`, and a temporary made later in this statement changes `{n}` (it borrows it `&mut`): the two borrows overlap (RFC-0012 4.5). Bind the temporary with `let` before this statement, then borrow the name",
+                    describe(e)
+                ),
+            )
+            .with("rule", "temporary_order"));
         }
         // A place (a receiver, a base) is not read here: the operation that uses it runs after
         // the statement's temporaries, as without them.
-        if later && !agg && !self.pure(e) && !(matches!(ctx, Ctx::Place) && place_path(e)) {
+        if later
+            && !agg
+            && (!self.pure(e) || changed)
+            && !(matches!(ctx, Ctx::Place) && place_path(e))
+        {
             if matches!(ctx, Ctx::Place) && indexed_place(e) {
                 return Err(Diag::new(
                     "type",
@@ -958,5 +1056,125 @@ fn root_of(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::Field(b, _) | ExprKind::Index(b, _) | ExprKind::Deref(b) => root_of(b),
         _ => e,
+    }
+}
+
+/// The variable a place (or a name passed on) is rooted in.
+fn root_name(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Var(n) => Some(n.clone()),
+        ExprKind::Field(b, _)
+        | ExprKind::Index(b, _)
+        | ExprKind::Range(b, ..)
+        | ExprKind::Deref(b) => root_name(b),
+        _ => None,
+    }
+}
+
+/// Whether `e` names any of `names`, at any depth.
+fn mentions(e: &Expr, names: &HashSet<String>) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    if let ExprKind::Var(n) = &e.kind
+        && names.contains(n)
+    {
+        return true;
+    }
+    all_exprs(e).into_iter().any(|k| mentions(k, names))
+}
+
+/// Every expression directly inside `e`, inner scopes and their statements included.
+fn all_exprs(e: &Expr) -> Vec<&Expr> {
+    let mut out = kids(e);
+    match &e.kind {
+        ExprKind::If(c, t, f) => {
+            out.push(c);
+            out.push(t);
+            out.extend(f.as_deref());
+        }
+        ExprKind::Match(x, arms) => {
+            out.push(x);
+            out.extend(arms.iter().map(|(_, a)| a));
+        }
+        ExprKind::Block(st, t) => {
+            stmt_exprs(st, &mut out);
+            out.extend(t.as_deref());
+        }
+        ExprKind::UnsafeBlock(st, t) => {
+            stmt_exprs(st, &mut out);
+            out.push(t);
+        }
+        ExprKind::Await(x) => out.push(x),
+        // `&&`/`||` are inner scopes for `kids`, but their operands are still inside.
+        ExprKind::Bin(op, a, b) if *op == "&&" || *op == "||" => {
+            out.push(a);
+            out.push(b);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The expressions of statements, at any depth.
+fn stmt_exprs<'e>(st: &'e [Stmt], out: &mut Vec<&'e Expr>) {
+    for s in st {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Tail(e)
+            | Stmt::Return(Some(e), _) => out.push(e),
+            Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+                out.push(target);
+                out.push(value);
+            }
+            Stmt::If { cond, then, els } => {
+                out.push(cond);
+                stmt_exprs(then, out);
+                stmt_exprs(els, out);
+            }
+            Stmt::While { cond, body } => {
+                out.push(cond);
+                stmt_exprs(body, out);
+            }
+            Stmt::For {
+                iter, end, body, ..
+            } => {
+                out.push(iter);
+                if let Some((e, _)) = end {
+                    out.push(e);
+                }
+                stmt_exprs(body, out);
+            }
+            Stmt::Match { scrut, arms, .. } => {
+                out.push(scrut);
+                arms.iter().for_each(|(_, b)| stmt_exprs(b, out));
+            }
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => {
+                stmt_exprs(b, out)
+            }
+            Stmt::Labeled(_, s) => stmt_exprs(std::slice::from_ref(&**s), out),
+            _ => {}
+        }
+    }
+}
+
+/// The places statements assign, at any depth.
+fn stmt_targets<'e>(st: &'e [Stmt], out: &mut Vec<&'e Expr>) {
+    for s in st {
+        match s {
+            Stmt::Assign { target, .. } | Stmt::OpAssign { target, .. } => out.push(target),
+            Stmt::If { then, els, .. } => {
+                stmt_targets(then, out);
+                stmt_targets(els, out);
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } => stmt_targets(body, out),
+            Stmt::Match { arms, .. } => arms.iter().for_each(|(_, b)| stmt_targets(b, out)),
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => {
+                stmt_targets(b, out)
+            }
+            Stmt::Labeled(_, s) => stmt_targets(std::slice::from_ref(&**s), out),
+            _ => {}
+        }
     }
 }

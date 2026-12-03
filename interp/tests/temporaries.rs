@@ -404,6 +404,68 @@ fn pair(a: u32, b: u32) -> u32 {{ return a * 10 + b; }}
     );
 }
 
+/// Review of #118: a part before a temporary that reads a place the temporary changes is read
+/// first (Rust's left-to-right order); a borrow of it is an error (Rust's E0502).
+#[test]
+fn reads_before_a_temporary_that_changes_them_come_first() {
+    let pre = "global var trace: u64 = 0;
+fn out(x: u32) { trace = trace * 1000 + (x as u64); }
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { }
+fn mkm(a: &mut u32) -> Tok { *a = *a + 10; return Tok { id: *a }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn two(x: u32, t: &Tok) -> u32 { return x * 100 + t.id; }
+fn rd(r: &u32, t: &Tok) -> u32 { return *r * 100 + t.id; }
+struct P { a: u32, b: u32 }
+fn mkp(p: &mut P) -> Tok { p.a = p.a + 10; return Tok { id: p.a }; }
+fn viaref(r: &mut u32) -> u32 { return *r + peek(&mkm(r)); }
+";
+    let at = |body: &str| {
+        run(&format!(
+            "{pre}#[entry] fn main() -> u64 {{ {body} trace }}"
+        ))
+    };
+    // c05 / e05: `a + peek(&mkm(&mut a))` reads `a` (0) first: 10, then `a` is 10.
+    assert_eq!(
+        at("var a = 0u32; let r = a + peek(&mkm(&mut a)); out(r); out(a);"),
+        10_010
+    );
+    assert_eq!(
+        at("var a = 1u32; out(a + peek(&mkm(&mut a))); out(a);"),
+        12_011
+    );
+    // e06: an argument before the temporary.
+    assert_eq!(
+        at("var a = 0u32; out(two(a, &mkm(&mut a))); out(a);"),
+        10_010
+    );
+    assert_eq!(
+        at("var a = 1u32; out(two(a, &mkm(&mut a))); out(a);"),
+        111_011
+    );
+    // e03: a field of a local.
+    assert_eq!(
+        at("var p = P { a: 0, b: 0 }; let r = p.a + peek(&mkp(&mut p)); out(r); out(p.a);"),
+        10_010
+    );
+    // e08: an assignment whose value reads its own target.
+    assert_eq!(at("var x = 10u32; x = x + peek(&mkm(&mut x)); out(x);"), 30);
+    // e10: a deref of a `&mut` reference parameter passed on.
+    assert_eq!(at("var a = 0u32; out(viaref(&mut a)); out(a);"), 10_010);
+    // e12: a condition takes the branch Rust takes (0 + 10 is not over 15).
+    assert_eq!(
+        at("var a = 0u32; if a + peek(&mkm(&mut a)) > 15 { out(1); } else { out(2); } out(a);"),
+        2_010
+    );
+    // e07: `&b` and the temporary's `&mut b` in one call overlap (rejected like
+    // `rd(&b, inc(&mut b))` without a temporary).
+    let d = reject(&format!(
+        "{pre}#[entry] fn main() -> u64 {{ var b = 5u32; out(rd(&b, &mkm(&mut b))); trace }}"
+    ));
+    assert_eq!(rule(&d), Some("temporary_order"), "{}", d.to_json());
+    assert!(d.msg.contains("`&b` borrows `b`"), "{}", d.msg);
+}
+
 #[test]
 fn temporaries_in_an_async_fn() {
     // A temporary is a field of the task state; a borrow of an extended one across `await` is

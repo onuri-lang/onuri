@@ -8,6 +8,9 @@ use std::collections::{HashMap, HashSet};
 #[path = "colls.rs"]
 mod colls;
 
+/// Collection methods that change their receiver (for the temporaries pass, RFC-0012 4.5).
+pub(crate) const MUTATING_METHODS: &[&str] = colls::MUTATING;
+
 use super::Candidate;
 use super::parse::*;
 use crate::Diag;
@@ -4167,7 +4170,18 @@ impl Fx<'_> {
             && st
                 .iter()
                 .all(|s| matches!(s, Stmt::Let { name, .. } if super::temps::is_hidden(name)))
-            && self.chk_ty(t).is_some_and(|t| !holds_ref(&t))
+            && (self.chk_ty(t).is_some_and(|t| !holds_ref(&t))
+                // An operator, a cast or a literal gives a scalar, whatever its operands are.
+                || matches!(
+                    t.kind,
+                    ExprKind::Bin(..)
+                        | ExprKind::Not(_)
+                        | ExprKind::Neg(_)
+                        | ExprKind::Cast(..)
+                        | ExprKind::Int(..)
+                        | ExprKind::Float(..)
+                        | ExprKind::Bool(_)
+                ))
         {
             return Ok(Vec::new());
         }
