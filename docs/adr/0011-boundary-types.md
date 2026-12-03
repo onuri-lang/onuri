@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-03 (proposed 2026-12-02)
-- **Decided by:** Lumina (2026-12-03), recommendation accepted. The recommendation was the one recorded at the stop line (RFC-0011 §10.5, option 2): drop typed JNI member access from the v0 surface and keep the rest (decision 9). The decisions below were prepared by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto (ADR-0010 criterion 3a); decision 7 was prepared by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina confirmed it together with ADR-0010 decision 10 on 2026-12-03 (recorded in ADR-0015).
+- **Decided by:** Lumina (2026-12-03), recommendation accepted. The recommendation was the one recorded at the stop line (RFC-0011 §10.5, option 2): drop typed JNI member access from the v0 surface and keep the rest (decision 9). The rules in decision 9 that close the remaining holes were decided by the coordinator under ADR-0007 principle 2, and are marked there. The decisions below were prepared by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto (ADR-0010 criterion 3a); decision 7 was prepared by the coordinator under ADR-0007 principle 2. Decision 6 is a reading of the constitution; Lumina confirmed it together with ADR-0010 decision 10 on 2026-12-03 (recorded in ADR-0015).
 - **Decides:** RFC-0011
 - **Required by:** RFC-0010 §3.5 item 1; ADR-0010 criterion 3a
 
@@ -112,14 +112,14 @@ ADR-0010 criterion 1c says "an exported `Java_…` function". Under decision 7 (
 
 To revert: also export the `Java_…` symbol, generated from the same descriptor, if a test needs symbol lookup.
 
-### 9. Typed JNI member access is cut from v0 (Lumina, 2026-12-03)
+### 9. Typed JNI member access is cut from v0 (the cut: Lumina, 2026-12-03; its closure rules: agent, ADR-0007 principle 2)
 
 Every blocking hole of soundness pass 4, and the class-typing holes of pass 3, were in typed JNI member access: method and field ids, user-declared `jni_class` types and the export receivers that relied on them. That part is not needed by criteria 1b or 1c. So:
-- `std::jni` has no method or field ids. Calling a Java method or touching a Java field is raw JNI inside `unsafe { env.raw() }`. A `std` domain extension may wrap one specific Java call behind a safe function with its invariant stated and its own review, as `std` does for C imports (RFC-0011 §4.12).
-- Only `std::jni` declares `jni_class` types: `JObject`, `JClass`, `JString`, `JThrowable` and the seven primitive arrays, all bootstrap classes. A user `#[jni_class]` is `jni_class_outside_std` (RFC-0011 §4.3). This closes B1 and the class-identity finding.
-- A JNI export's receiver is exactly `this: &JObject` or `class: &JClass` (`jni_export_receiver`, RFC-0011 §4.5). This closes B2.
-- `env.throw_new(class: &CStr, msg: &CStr)` checks `IsAssignableFrom(cls, Throwable)` on every call and traps `jni_not_throwable` otherwise (RFC-0011 §4.12).
-- The remaining pass-4 findings are closed by rules: the `Vm` cell is stored by compare-and-swap with release/acquire ordering; `#[jni_on_load]` runs inside a local frame and is the third source of `&Env`; result lifetimes of `take_exception`, `new_str`, `new_local_ref` and `read_str` are stated; the wording findings are fixed (RFC-0011 §4.8, §4.9, §4.12).
+- **(Lumina, 2026-12-03)** `std::jni` has no method or field ids. Calling a Java method or touching a Java field is raw JNI inside `unsafe { env.raw() }`. A `std` domain extension may wrap one specific Java call behind a safe function with its invariant stated and its own review, as `std` does for C imports (RFC-0011 §4.12).
+- **(agent, ADR-0007 principle 2)** Only `std::jni` declares `jni_class` types: `JObject`, `JClass`, `JString`, `JThrowable` and the seven primitive arrays, all bootstrap classes. A user `#[jni_class]` is `jni_class_outside_std` (RFC-0011 §4.3). This closes B1 and the class-identity finding.
+- **(agent, ADR-0007 principle 2)** A JNI export's receiver is exactly `this: &JObject` or `class: &JClass` (`jni_export_receiver`, RFC-0011 §4.5). This closes B2.
+- **(agent, ADR-0007 principle 2)** `env.throw_new(class: &CStr, msg: &CStr)` checks `IsAssignableFrom(cls, Throwable)` on every call and traps `jni_not_throwable` otherwise (RFC-0011 §4.12).
+- **(agent, ADR-0007 principle 2)** The remaining pass-4 findings are closed by rules: the `Vm` cell is stored by compare-and-swap with release/acquire ordering; `#[jni_on_load]` runs inside a local frame and is the third source of `&Env`; result lifetimes of `take_exception`, `new_str`, `new_local_ref` and `read_str` are stated; the wording findings are fixed (RFC-0011 §4.8, §4.9, §4.12).
 - What a sound typed member access needs is recorded in RFC-0011 §11. RFC-0011 §10.6 lists every hole of passes 1–4 with its status.
 
 To revert: a new RFC designs typed member access, meets every item of RFC-0011 §11, passes its own adversarial soundness review, and is decided by a new ADR. Until then, re-adding ids, user `jni_class` types or narrower receivers reopens B1–B3 and is not allowed under ADR-0007 principle 2.
