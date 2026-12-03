@@ -540,3 +540,197 @@ fn unsupported_pointer_types_are_named() {
     let d = reject("const F: fn() = f; fn f() {} #[entry] fn main() -> u32 { return 0; }");
     assert!(d.msg.contains("function pointer"), "{}", d.to_json());
 }
+
+const NEST: &str = "
+#[layout(c)] struct In { a: u32 }
+#[layout(c)] struct T { o: Option<&In> }
+#[layout(c)] struct W { t: T }
+";
+
+/// N5 through nesting and collections (review of #131): a struct holding, at any depth, one
+/// with an `Option<&T>` field is not plain data, and no global, collection in a global or
+/// task parameter holds it.
+#[test]
+fn references_in_layout_c_structs_have_a_lifetime_at_any_depth() {
+    for decl in [
+        "global var G: Vec<W> = Vec::new();",
+        "global var G: Vec<T> = Vec::new();",
+        "global var G: Map<u32, T> = Map::new();",
+        "global var G: FixedVec<W, 4> = FixedVec::new();",
+    ] {
+        rejects(
+            &format!("{NEST} {decl} #[entry] fn main() -> u32 {{ return 0; }}"),
+            "boundary_handle_escapes",
+        );
+    }
+    rejects(
+        &format!(
+            "{NEST} #[tasks(2)] async fn w(t: Vec<T>) {{ }} #[entry] fn main() -> u32 {{ return 0; }}"
+        ),
+        "boundary_handle_escapes",
+    );
+    rejects(
+        &format!(
+            "{NEST} #[tasks(2)] async fn w(t: W) {{ }} #[entry] fn main() -> u32 {{ return 0; }}"
+        ),
+        "boundary_handle_escapes",
+    );
+    // A `W` is moved, not copied: it cannot be bound twice.
+    let d = reject(&format!(
+        "{NEST} #[entry] fn main() -> u32 {{ let w = W {{ t: T {{ o: None }} }}; let x = w; let y = w; return 0; }}"
+    ));
+    assert!(d.msg.contains("moved"), "{}", d.to_json());
+}
+
+/// RFC-0011 4.1: no `#[layout(c)]` struct with a pointer field under `cap(gpu)`, at any depth
+/// (its fields lower to `u64` and `fnptr`, which the IR checker cannot tell from data).
+#[test]
+fn gpu_code_has_no_layout_c_pointer_fields() {
+    let pre = "#[layout(c)] struct H { n: u32, p: *mut u8 }
+#[layout(c)] struct F { cb: Option<unsafe fn(u32)> }
+#[layout(c)] struct R { r: Option<&u32> }
+#[layout(c)] struct Outer { h: H }
+#[layout(c)] struct Plain { a: u32, b: f32 }";
+    for sig in ["h: &H", "f: &mut F", "r: &R", "o: &Outer", "hs: &[H]"] {
+        rejects(
+            &format!(
+                "{pre} #[cap(gpu)] fn k({sig}) -> u32 {{ return 0; }} #[entry] fn main() -> u32 {{ return 0; }}"
+            ),
+            "capability gpu",
+        );
+    }
+    rejects(
+        &format!(
+            "{pre} #[cap(gpu)] fn k() -> u32 {{ let f = F {{ cb: None }}; return 0; }} #[entry] fn main() -> u32 {{ return 0; }}"
+        ),
+        "capability gpu",
+    );
+    // Scalar-only `#[layout(c)]` structs stay legal in kernels.
+    compile(&format!(
+        "{pre} #[cap(gpu)] fn k(p: &Plain) -> u32 {{ return p.a; }} #[entry] fn main() -> u32 {{ return 0; }}"
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+/// "At any depth" behind raw pointers (review of #131): through named structs, enums,
+/// arrays and further pointers, never `bool`, a function pointer other than a
+/// `#[layout(c)]` `Option<unsafe fn>` field, a `no_heap` pointer type or Onuri's tagged
+/// `Option` of a reference or function pointer.
+#[test]
+fn raw_pointees_are_checked_at_any_depth() {
+    let pre = "pub struct B { x: u32, b: bool }
+pub struct NB { inner: B }
+pub struct Fs { f: fn(u32) }
+pub struct Us { f: unsafe fn(u32) }
+pub struct On { f: Option<unsafe fn(u32)> }
+pub enum E { A(bool), Z }
+#[layout(c)] pub struct Ok1 { cb: Option<unsafe fn(u32)>, n: u32 }
+#[layout(c)] pub struct Host { n: u32 }";
+    let pointees = [
+        "B",
+        "NB",
+        "Fs",
+        "Us",
+        "On",
+        "E",
+        "[NB; 2]",
+        "*B",
+        "Option<unsafe fn()>",
+    ];
+    for p in pointees {
+        rejects(
+            &format!(
+                "{pre} #[export(\"e\")] pub fn e(p: *{p}) {{ }} #[entry] fn main() -> u32 {{ return 0; }}"
+            ),
+            "boundary_type",
+        );
+        rejects(
+            &format!("{pre} extern fn c(p: *{p}); #[entry] fn main() -> u32 {{ return 0; }}"),
+            "boundary_type",
+        );
+        rejects(
+            &format!(
+                "{pre} #[layout(c)] struct L {{ raw: *mut {p} }} #[entry] fn main() -> u32 {{ return 0; }}"
+            ),
+            "boundary_type",
+        );
+        rejects(
+            &format!(
+                "{pre} #[layout(c)] struct L {{ cb: Option<unsafe fn(*{p})> }} #[entry] fn main() -> u32 {{ return 0; }}"
+            ),
+            "boundary_type",
+        );
+    }
+    rejects(
+        &format!(
+            "struct N {{ f: #[cap(no_heap)] fn(u32) }} {pre} extern fn c(p: *N); #[entry] fn main() -> u32 {{ return 0; }}"
+        ),
+        "capability no_heap",
+    );
+    // Accepted: plain data and `#[layout(c)]` structs behind raw pointers.
+    compile(&format!(
+        "{pre} struct Data {{ a: u32, h: Host }} extern fn c(a: *Ok1, b: *Data, d: *[u8; 4]); #[entry] fn main() -> u32 {{ return 0; }}"
+    ))
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+/// C1 (decision of the #131 review): a `*T` parameter or result of an export, a C function or
+/// a function pointer type is an address (IR `u64`): NULL is an ordinary value
+/// (`savedState`, `JNI_OnLoad`'s `reserved`, `getenv`), never a `boundary_null` trap.
+#[test]
+fn raw_pointer_parameters_and_results_are_addresses() {
+    let m = compile(
+        "#[export(\"take\")] pub fn take(state: *u8, size: u64) -> u32 { return 7; }
+extern fn getenv(name: *u8) -> *u8;
+fn cb(data: *mut u8) -> *u8 { return data; }
+#[entry] fn main() -> u32 { let f: unsafe fn(*mut u8) -> *u8 = cb; return 0; }",
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let u64t = Ty::Int {
+        signed: false,
+        bits: 64,
+    };
+    assert_eq!(m.func("@take").unwrap().params[0].1, u64t);
+    assert_eq!(m.func("@cb").unwrap().params[0].1, u64t);
+    assert_eq!(m.func("@cb").unwrap().ret, u64t);
+    let getenv = m.externs.iter().find(|e| e.name == "@getenv").unwrap();
+    assert_eq!(getenv.ret, u64t);
+    // An extern's `*T` parameter takes Onuri addresses (`addr_of`) and stays `ptr`.
+    assert!(matches!(getenv.params[0], Ty::Ptr { .. }));
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    let null = Val::Int {
+        v: 0,
+        signed: false,
+        bits: 64,
+    };
+    assert!(matches!(
+        vm.call_export("take", vec![null.clone(), null]).unwrap(),
+        Outcome::Returned(Val::Int { v: 7, .. })
+    ));
+}
+
+/// The by-value coercion applies to `if`/`match` branches too.
+#[test]
+fn branches_coerce_function_pointers() {
+    let src = format!(
+        "{FNS}
+#[entry] fn main() -> u32 {{
+    let c = true;
+    let f: fn(u32) -> u32 = if c {{ sq }} else {{ double }};
+    let g = if c {{ double }} else {{ sq }};
+    let u: unsafe fn(u32) -> u32 = match c {{ true => triple, false => sq }};
+    return f(3) + g(1) + unsafe {{ u(1) }};
+}}"
+    );
+    let src = src.replace(
+        "match c { true => triple, false => sq }",
+        "if c { triple } else { sq }",
+    );
+    assert_eq!(run(&src), 9 + 2 + 3);
+    rejects(
+        &format!(
+            "{FNS} #[entry] fn main() -> u32 {{ let c = true; let g = if c {{ sq }} else {{ double }}; return 0; }}"
+        ),
+        "capability no_heap",
+    );
+}

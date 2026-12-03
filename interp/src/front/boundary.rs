@@ -79,7 +79,11 @@ pub(super) fn c_field(name: &str, k: usize) -> Option<CField> {
 
 /// Whether `t` is or holds (at any depth, by value) a `#[layout(c)]` struct with an
 /// `Option<&T>` field: such a struct has a lifetime and is not plain data (N5).
+/// Collections, `Option`s, enums, structs and arrays count by what they hold.
 pub(super) fn holds_c_ref(t: &Ty) -> bool {
+    if let Some(c) = super::colls::coll_of(t) {
+        return holds_c_ref(&c.elem) || holds_c_ref(&c.key) || holds_c_ref(&c.val);
+    }
     match t {
         Ty::Struct(n, fs) => {
             layout_c(n).is_some_and(|l| l.fields.contains(&CField::OptRef))
@@ -88,6 +92,65 @@ pub(super) fn holds_c_ref(t: &Ty) -> bool {
         Ty::Array(e, _) => holds_c_ref(e),
         _ => false,
     }
+}
+
+/// The `#[layout(c)]` struct that `t` holds (by value, behind a pointer, in an array or a
+/// collection, at any depth) with a field foreign code can point anywhere with: a raw pointer,
+/// an `Option<&T>` or a function pointer. These lower to `u64` or `fnptr`, which the IR
+/// checker cannot tell from plain data, so `cap(gpu)` is checked here (RFC-0011 4.1, G2, G6).
+fn c_host_pointer(t: &Ty, seen: &mut HashSet<String>) -> Option<String> {
+    if let Some(c) = super::colls::coll_of(t) {
+        return [c.elem, c.key, c.val]
+            .iter()
+            .find_map(|t| c_host_pointer(t, seen));
+    }
+    match t {
+        Ty::Struct(n, fs) => {
+            if !seen.insert(n.clone()) {
+                return None;
+            }
+            if layout_c(n).is_some_and(|l| {
+                l.fields
+                    .iter()
+                    .any(|f| matches!(f, CField::Raw | CField::OptRef | CField::OptFn(_)))
+            }) {
+                return Some(n.clone());
+            }
+            fs.iter().find_map(|f| c_host_pointer(f, seen))
+        }
+        Ty::Array(e, _) | Ty::Ptr { pointee: e, .. } => c_host_pointer(e, seen),
+        _ => None,
+    }
+}
+
+/// RFC-0011 4.1: under `cap(gpu)` (a kernel, or `gpu` code) no `#[layout(c)]` struct with a
+/// pointer field appears, in a parameter, a result or a local, at any depth.
+pub(super) fn gpu_layout_check(m: &ir::Module) -> R<()> {
+    for f in m.fns.iter().filter(|f| f.attrs.gpu || f.attrs.kernel) {
+        let mut tys: Vec<&Ty> = f.params.iter().map(|(_, t)| t).chain([&f.ret]).collect();
+        for b in &f.blocks {
+            tys.extend(b.params.iter().map(|(_, t)| t));
+            for i in &b.insts {
+                if let Op::StackAlloc(t) | Op::GpuSharedAlloc(t) = &i.op {
+                    tys.push(t);
+                }
+            }
+        }
+        if let Some(s) = tys
+            .iter()
+            .find_map(|t| c_host_pointer(t, &mut HashSet::new()))
+        {
+            return Err(cap_err(
+                "gpu",
+                f.line,
+                format!(
+                    "`{}` is `cap(gpu)` code and uses the `#[layout(c)]` struct `{s}`, which has a raw-pointer, `Option<&T>` or function-pointer field: host pointers never reach a device (RFC-0011 4.1, G2, G6)",
+                    f.name.trim_start_matches('@')
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn rule(kind: &'static str, rule: &'static str, line: usize, msg: impl Into<String>) -> Diag {
@@ -167,7 +230,7 @@ pub(super) fn fn_ptr_ty(
                 "a function pointer type cannot return a reference in v0",
             ));
         }
-        t => ir_ty(t, line)?,
+        t => raw_word(t, line)?,
     };
     if matches!(rt, Ty::Struct(..) | Ty::Array(..)) {
         return Err(err(
@@ -198,6 +261,22 @@ pub(super) fn fn_ptr_ty(
         ui_thread,
         src: ir::SrcFn { unsafe_fn, sig },
     })))
+}
+
+/// The type of a parameter or result written `t`: a raw pointer `*T` there may be null
+/// (foreign code passes NULL as an ordinary value), and IR `ptr` never is, so it is an
+/// address, IR `u64` (RFC-0011 section 10.7, C1); anything else is its own type.
+pub(super) fn raw_word(t: &TyExpr, line: usize) -> R<Ty> {
+    let ty = ir_ty(t, line)?;
+    Ok(match (t, ty) {
+        (
+            TyExpr::Ptr(ir::Space::Private, _),
+            Ty::Ptr {
+                volatile: false, ..
+            },
+        ) => u64t(),
+        (_, ty) => ty,
+    })
 }
 
 /// How a call through a pointer of this type passes its arguments, and its result.
@@ -376,16 +455,101 @@ pub(super) fn check_boundary(t: &TyExpr, what: &str, top: bool, line: usize) -> 
 }
 
 /// The pointee of a raw pointer at a boundary: any type (a raw pointer is `unsafe` to use),
-/// but never `bool` (M5-2) and never a `no_heap` function pointer type, at any depth.
+/// but, at any depth (through struct fields, enum payloads, arrays and further pointers),
+/// never `bool` (M5-2), never a function pointer other than a `#[layout(c)]` struct's
+/// `Option<unsafe fn(…)>` field (foreign code may write null or anything there; N2a, N2c), never
+/// a `no_heap` pointer type (section 4.2), and never Onuri's own tagged `Option` of a reference
+/// or function pointer, whose layout foreign code does not know.
 fn check_raw_pointee(t: &TyExpr, what: &str, line: usize) -> R<()> {
+    raw_pointee(t, what, line, &mut HashSet::new())
+}
+
+fn raw_pointee(t: &TyExpr, what: &str, line: usize, seen: &mut HashSet<String>) -> R<()> {
     match t {
         TyExpr::Named(n) if n == "bool" => check_boundary(t, what, false, line),
         TyExpr::Fn { no_heap: true, .. } => check_pointee(t, what, line),
+        TyExpr::Fn { .. } => Err(boundary_type(
+            line,
+            &format!(
+                "{what}: a function pointer behind a raw pointer; foreign code may write null or anything there"
+            ),
+            "use a `#[layout(c)]` struct with an `Option<unsafe fn(…)>` field",
+        )),
+        TyExpr::Generic(g, inner)
+            if g == "Option" && matches!(**inner, TyExpr::Fn { .. } | TyExpr::Ref(..)) =>
+        {
+            Err(boundary_type(
+                line,
+                &format!(
+                    "{what}: Onuri's `{}` behind a raw pointer has a tag foreign code does not know",
+                    src(t)
+                ),
+                "use a `#[layout(c)]` struct with an `Option<&T>` or `Option<unsafe fn(…)>` field",
+            ))
+        }
+        // A `#[layout(c)]` struct's fields were checked when it was declared.
+        TyExpr::Named(n) if is_layout_c_item(n) => Ok(()),
+        TyExpr::Named(n) => {
+            if !seen.insert(n.clone()) {
+                return Ok(());
+            }
+            for m in item_members(n) {
+                raw_pointee(&m, what, line, seen)?;
+            }
+            Ok(())
+        }
         _ => t
             .parts()
             .into_iter()
-            .try_for_each(|p| check_raw_pointee(p, what, line)),
+            .try_for_each(|p| raw_pointee(p, what, line, seen)),
     }
+}
+
+thread_local! {
+    /// Each struct, resource and enum of the program: its member types as written, and
+    /// whether it is `#[layout(c)]` (for checks that look through named types).
+    static ITEMS: std::cell::RefCell<HashMap<String, (bool, Vec<TyExpr>)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Records the program's type declarations (before any is checked).
+pub(super) fn set_items(items: &[Item]) {
+    ITEMS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.clear();
+        for it in items {
+            let (name, c, ms): (&String, bool, Vec<TyExpr>) = match it {
+                Item::Struct {
+                    name,
+                    fields,
+                    layout_c,
+                    ..
+                } => (
+                    name,
+                    *layout_c,
+                    fields.iter().map(|(_, t)| t.clone()).collect(),
+                ),
+                Item::Resource { name, fields, .. } => {
+                    (name, false, fields.iter().map(|(_, t)| t.clone()).collect())
+                }
+                Item::Enum { name, variants, .. } => (
+                    name,
+                    false,
+                    variants.iter().flat_map(|(_, ts)| ts.clone()).collect(),
+                ),
+                _ => continue,
+            };
+            t.insert(name.clone(), (c, ms));
+        }
+    });
+}
+
+fn is_layout_c_item(n: &str) -> bool {
+    ITEMS.with(|t| t.borrow().get(n).is_some_and(|i| i.0))
+}
+
+fn item_members(n: &str) -> Vec<TyExpr> {
+    ITEMS.with(|t| t.borrow().get(n).map(|i| i.1.clone()).unwrap_or_default())
 }
 
 /// A pointee at a boundary: a scalar other than `bool`, a `#[layout(c)]` struct, an array of
@@ -429,7 +593,9 @@ pub(super) fn register_layout_c(name: &str, fields: &[(String, TyExpr)], line: u
     for (f, t) in fields {
         let what = format!("field `{f}` of the `#[layout(c)]` struct `{name}`");
         let (ty, kind, size, al) = c_field_ty(t, &what, line)?;
-        copy &= kind != CField::OptRef;
+        // N5 through nesting: a struct holding one with an `Option<&T>` field is not plain
+        // data either.
+        copy &= kind != CField::OptRef && is_copy(&ty);
         pad_to(
             at.next_multiple_of(al),
             &mut at,

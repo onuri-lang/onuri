@@ -931,12 +931,14 @@ fn h1_no_step_out_of_a_field() {
         ret: Ty::Unit,
         no_heap: false,
         ui_thread: false,
+        src: Default::default(),
     }));
     let nh = Ty::FnPtr(Box::new(FnSig {
         params: vec![],
         ret: Ty::Unit,
         no_heap: true,
         ui_thread: false,
+        src: Default::default(),
     }));
     let u64t = Ty::Int {
         signed: false,

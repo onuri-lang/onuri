@@ -1672,6 +1672,9 @@ fn param_sig(p: &Param, line: usize, cand: Candidate) -> R<PSig> {
             t => PTy::Slice(t, VKind::Elems),
         },
         t @ TyExpr::Array(..) => PTy::Arr(ir_ty(t, line)?),
+        // RFC-0011 section 10.7, C1: a raw pointer that a function receives may be null, and
+        // IR `ptr` never is, so it is an address (`u64`).
+        t @ TyExpr::Ptr(Space::Private, _) if !by_ref => PTy::Val(boundary::raw_word(t, line)?),
         t => match ir_ty(t, line)? {
             rt @ Ty::Struct(..) => PTy::Res(rt),
             t => PTy::Val(t),
@@ -6922,7 +6925,16 @@ impl Fx<'_> {
                         "this `if`/`match` gives a struct or enum: bind it with `let` and write its type (`let x: T = if …`), return it, or pass it by value",
                     ));
                 }
-                let (v, t) = self.expr(e, hint.as_ref())?;
+                let (mut v, mut t) = self.expr(e, hint.as_ref())?;
+                // A function pointer coerces by value in a branch too (RFC-0011 4.2): to the
+                // written type, else to the type of the first branch.
+                let to = want.as_ref().or(got.as_ref().map(|(g, _)| g)).cloned();
+                if let (Some(Ty::FnPtr(to)), Ty::FnPtr(from), Some(pv)) = (&to, &t, &v)
+                    && to != from
+                {
+                    v = Some(self.coerce_fn(pv.clone(), from, to, line)?);
+                    t = Ty::FnPtr(to.clone());
+                }
                 match (got.as_ref(), want.as_ref()) {
                     (Some((g, gl)), _) if *g != t => return Err(both(g, *gl, &t, line)),
                     (None, Some(w)) if *w != t => {
@@ -10536,6 +10548,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     CAND_A.with(|c| c.set(cand == Candidate::A));
     TEXTS.with(|t| t.borrow_mut().clear());
     boundary::reset();
+    boundary::set_items(items);
     // Classes and resources first, so every signature can name them.
     CLASSES.with(|c| c.borrow_mut().clear());
     for it in items {
@@ -10983,7 +10996,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 };
                 let (ret, ret_ref) = match &f.ret {
                     TyExpr::Ref(m, inner) => (ref_return(f, &params, *m, inner, cand)?, Some(*m)),
-                    t => (ir_ty(t, f.line)?, None),
+                    t => (boundary::raw_word(t, f.line)?, None),
                 };
                 if matches!(ret, Ty::Array(..)) {
                     return Err(err(f.line, "functions cannot return arrays in v0"));
@@ -11113,7 +11126,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                         "extern parameters are plain values or raw pointers",
                     ));
                 }
-                let ret = ir_ty(ret, *line)?;
+                let ret = boundary::raw_word(ret, *line)?;
                 m.externs.push(ir::Extern {
                     name: format!("@{name}"),
                     params: ps.clone(),
@@ -11706,6 +11719,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         guard_roots(&mut m, &checked);
     }
     m.c_library = c_library();
+    boundary::gpu_layout_check(&m)?;
     // N2d: foreign code may pass null for a function-pointer parameter.
     boundary::entry_null_checks(&mut m);
     m.erase_source_types();
