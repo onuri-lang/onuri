@@ -1,0 +1,51 @@
+<!doctype html><html><body><iframe id=f src="about:blank"></iframe><pre id=out>pending</pre>
+<!-- The stack guard and the loader in a page (RFC-0011 §4.6, B5-1). Run by run.sh. -->
+<script type=module>
+const R = []; const out = (...a) => R.push(a.join(' '));
+const isI = t => { try { return t instanceof WebAssembly.Instance; } catch { return false; } };
+const leaks = st => Array.isArray(st) ? (st.some(c => isI(c.getThis?.())) ? 'LEAK INSTANCE' : 'guarded') : 'stack is ' + typeof st;
+try {
+const bytes = new Uint8Array(await (await fetch('m.wasm')).arrayBuffer());
+let k = 0; const fresh = async () => { const m = await import('./shim.mjs?' + (k++)); await m.default(bytes); return m; };
+out('captureStackTrace:', typeof Error.captureStackTrace);
+let s;
+try { s = await fresh(); out('load: ok, add =', s.add(2, 3)); } catch (e) { out('load: REFUSED', e.message); throw 0; }
+// 0: a page formatter still runs after the shim loaded
+Error.prepareStackTrace = (e, cs) => 'handled:' + cs.length;
+out('0 page formatter runs:', String(new Error('x').stack).startsWith('handled:'));
+Error.prepareStackTrace = undefined;
+out('0 default stack is a string:', typeof new Error('x').stack);
+// 1: a trap error formatted after the fact
+let st; Error.prepareStackTrace = (e, cs) => cs;
+try { s.unit(40000); } catch (e) { st = e.stack; }
+Error.prepareStackTrace = undefined;
+out('1 trap error:', leaks(st));
+// 2: Error.captureStackTrace in page code an import runs
+const s2 = await fresh(); let st2;
+s2.count_of({ get selectionStart() { Error.prepareStackTrace = (e, cs) => cs; const o = {}; Error.captureStackTrace(o); st2 = o.stack; Error.prepareStackTrace = undefined; return 1; } });
+out('2 captureStackTrace during an import:', leaks(st2));
+// 3: a same-origin iframe's Error during an import (documented as open)
+const W = document.getElementById('f').contentWindow;
+const cap = W.eval("(function(){Error.prepareStackTrace=(e,cs)=>cs;const o={};Error.captureStackTrace&&Error.captureStackTrace(o);const r=o.stack;Error.prepareStackTrace=undefined;return r})");
+const s3 = await fresh(); let st3;
+s3.count_of({ get selectionStart() { st3 = cap(); return 1; } });
+out('3 iframe realm during an import (documented open):', leaks(st3));
+// 4: save/restore (depd, Express)
+Error.prepareStackTrace = function U(e, cs) { return 'U'; };
+const prev = Error.prepareStackTrace; Error.prepareStackTrace = (e, cs) => cs; const o4 = {}; Error.captureStackTrace?.(o4); o4.stack; Error.prepareStackTrace = prev;
+try { out('4 save/restore:', new Error('x').stack); } catch (e) { out('4 save/restore: THROWS', e.name, e.message); }
+Error.prepareStackTrace = undefined;
+// 5: source-map-support's cloneCallSite on the frames of a trap
+const clones = [];
+function cloneCallSite(frame) { const o = {}; Object.getOwnPropertyNames(Object.getPrototypeOf(frame)).forEach(n => { o[n] = /^(?:is|get)/.test(n) ? function () { return frame[n].call(frame); } : frame[n]; }); clones.push(o); return o; }
+Error.prepareStackTrace = (e, cs) => e + cs.map(f => '\n    at ' + cloneCallSite(f).getFileName()).join('');
+const s5 = await fresh(); let st5; try { s5.unit(40000); } catch (e) { st5 = e.stack; }
+Error.prepareStackTrace = undefined;
+out('5 cloneCallSite:', typeof st5 == 'string' && st5.includes('wasm') ? 'formats Wasm frames' : String(st5).slice(0, 60), '|', clones.some(c => isI(c.getThis?.())) ? 'LEAK INSTANCE' : 'guarded');
+// 6: several shims share the accessor
+const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(RangeError), 'prepareStackTrace');
+out('6 shims loaded:', k, '| accessor configurable:', d && d.configurable, '| shared:', !!d && d.get === Object.getPrototypeOf(RangeError)[Symbol.for('onuri.pst')]);
+} catch (e) { if (e !== 0) out('ERR', e, e && e.stack); }
+document.getElementById('out').textContent = R.join('\n');
+fetch('/log', { method: 'POST', body: 'guard: ' + R.join(' ;; ') });
+</script></body></html>

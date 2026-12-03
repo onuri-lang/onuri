@@ -263,14 +263,15 @@ To revert: mark this ADR and RFC-0010 superseded by a new stage 2 plan.
 
 ## Amendment notes
 
-### 2026-12-03: criterion 2e and the shim's stack guard (review of #120)
+### 2026-12-03: criterion 2e and the shim's stack guard (reviews of #120)
 
-- **Decided by:** agents (the coordinator of the review of #120), under ADR-0007 principle 4 (agents may update stage criteria) and principle 2 (a security hole is blocked before merge, so security comes before size).
-- **Change:** criterion 2e's "generated shim at most 4 KiB" no longer counts the shim's **stack guard**. That block is the same in every shim and does not depend on the program. It has its own cap of **1 KiB** (`cg_wasm::shim::STACK_GUARD_MAX`, checked by the `inventory_and_size` test). The rest of L1's shim still counts against 4 KiB.
+- **Decided by:** agents (the coordinator of the reviews of #120), under ADR-0007 principle 4 (agents may update stage criteria) and principle 2 (a security hole is blocked before merge, so security comes before size).
+- **Change:** criterion 2e's "generated shim at most 4 KiB" no longer counts the shim's **stack guard**. That block is the same in every shim and does not depend on the program. It has its own cap of **1.25 KiB** (1280 bytes, `cg_wasm::shim::STACK_GUARD_MAX`, checked by the `inventory_and_size` test). The rest of L1's shim still counts against 4 KiB.
 - **Why:**
   - In V8, `Error.prepareStackTrace` receives `CallSite` objects, and `getThis()` of a Wasm frame is the `WebAssembly.Instance`. That hands the memory and the raw exports to JS (RFC-0011 §4.6, B5-1).
   - The guard closes this route in the shim's realm. It makes `Error.prepareStackTrace` of the intrinsic `%Error%` an accessor that hides the `this` and the function of Wasm frames.
-  - Together with the rest of the hardening in #120, it no longer fits in 4 KiB for L1. With the guard, L1's shim is 4314 bytes: the guard is 1014 bytes and the rest is 3300.
+  - With the rest of the hardening in #120, it does not fit in 4 KiB for L1. With the guard, L1's shim is 4513 bytes: the guard is 1178 bytes and the rest is 3335.
+- **Scope of the shim.** The guard and the loader's fixed `WebAssembly.Instance.prototype.then` change intrinsics for the whole page. They go beyond the list in decision 10 and the closed list of ADR-0011 decision 6. Both are allowed in the shim's scope: confirmed by Lumina on 2026-12-03 (ADR-0017). They are a separate `ShimKind::Guard` in the shim's inventory (W3).
 - **To revert:**
   - Count the guard in the 4 KiB again (the `inventory_and_size` test) and compact the shim until L1 fits.
-  - Or drop the guard, which reopens the V8 route, and record that as a known defect under ADR-0007 principle 2.
+  - Dropping the guard instead would ship a known security hole, which ADR-0007 principle 2 forbids. That path goes to Lumina.

@@ -1,0 +1,1 @@
+<!doctype html><!-- The shim in a module worker. Run by run.sh. --><script>const w=new Worker('worker.js',{type:'module'});w.onmessage=e=>fetch('/log',{method:'POST',body:'worker '+e.data});w.onerror=e=>fetch('/log',{method:'POST',body:'worker error '+e.message});</script>

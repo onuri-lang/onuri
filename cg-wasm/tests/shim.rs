@@ -99,7 +99,10 @@ fn check_inventory(s: &shim::Shim) {
     assert_eq!(defined, listed, "functions in the JS vs. the inventory");
     for (n, k) in &s.functions {
         assert!(
-            matches!(k, ShimKind::Glue | ShimKind::Text | ShimKind::Scheduling),
+            matches!(
+                k,
+                ShimKind::Glue | ShimKind::Text | ShimKind::Scheduling | ShimKind::Guard
+            ),
             "{n}"
         );
     }
@@ -1154,7 +1157,7 @@ let nth = 0;
 const fresh = () => import("./shim.mjs?" + ++nth);
 const isInst = t => t instanceof WebAssembly.Instance;
 "#;
-    let scripts: [(&str, String); 11] = [
+    let scripts: [(&str, String); 12] = [
         (
             "stack.mjs",
             r#"
@@ -1299,14 +1302,31 @@ console.info("DONE");
         (
             "frozen.mjs",
             r#"
-// E: a frozen Error without the property (as in browsers; Node.js has a
-// default function there, which a freeze would lock in, so that is refused)
-// cannot get one: safe, loads
+// A frozen Error without the property is not enough: V8 looks the property
+// up through Function.prototype and Object.prototype, which page code could
+// still extend. The shim refuses.
 delete Error.prepareStackTrace;
 Object.freeze(Error);
 const s = await fresh();
+await assert.rejects(s.default(bytes), { message: "onuri: stack unguarded" });
+console.info("DONE");
+"#
+            .to_string(),
+        ),
+        (
+            "lockdown.mjs",
+            r#"
+// E: SES-style lockdown, the whole lookup chain frozen without the
+// property: nothing can install a formatter, the shim loads
+delete Error.prepareStackTrace;
+Object.freeze(Error);
+Object.freeze(Function.prototype);
+Object.freeze(Object.prototype);
+const s = await fresh();
 await s.default(bytes);
-assert.equal(s.add(1, 2), 3);
+let st;
+try { s.unit(40000); } catch (e) { st = e.stack; }
+assert.equal(typeof st, "string");
 console.info("DONE");
 "#
             .to_string(),
@@ -1335,11 +1355,13 @@ console.info("DONE");
         (
             "replaced.mjs",
             r#"
-// C: Node.js formats with the global Error's own prepareStackTrace; one set
-// up before the shim that does not hand back CallSites leaves nothing to
-// guard, so the shim refuses
+// C: Node.js formats with the global Error's own prepareStackTrace. One set
+// up before the shim that hands back something other than CallSites leaves
+// the shim nothing to capture, so it refuses. (One that returns a string
+// looks like an engine without the CallSite API, which needs no guard, and
+// is the documented Node.js limit.)
 globalThis.Error = function NotError() {};
-globalThis.Error.prepareStackTrace = (e, cs) => "formatted";
+globalThis.Error.prepareStackTrace = (e, cs) => [{}];
 const s = await fresh();
 await assert.rejects(s.default(bytes), { message: "onuri: stack unguarded" });
 console.info("DONE");
@@ -1504,4 +1526,39 @@ console.info("DONE");
         }
     }
     println!("cg-wasm node shim_guards: PASS");
+}
+
+/// Writes what `tests/browser/run.sh` serves: the shim and module of
+/// [`full_spec`] and a copy of the module over 8 MB (a custom section), so
+/// Chrome refuses to instantiate it synchronously on the main thread.
+/// Manual only: `ONURI_BROWSER_OUT=dir cargo test -p cg-wasm --test shim
+/// browser_fixture -- --ignored`.
+#[test]
+#[ignore = "writes the fixture of tests/browser/run.sh"]
+fn browser_fixture() {
+    let Some(out) = std::env::var_os("ONURI_BROWSER_OUT") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    let spec = full_spec();
+    let bytes = full_module(&spec).encode().unwrap();
+    std::fs::write(out.join("shim.mjs"), shim::generate(&spec).unwrap().js).unwrap();
+    std::fs::write(out.join("m.wasm"), &bytes).unwrap();
+    // a custom section "x" with 9 MiB of zeros
+    let payload = 9 << 20;
+    let mut big = bytes;
+    big.push(0);
+    let mut size = payload + 2;
+    loop {
+        let b = (size & 0x7f) as u8;
+        size >>= 7;
+        if size == 0 {
+            big.push(b);
+            break;
+        }
+        big.push(b | 0x80);
+    }
+    big.extend_from_slice(&[1, b'x']);
+    big.resize(big.len() + payload, 0);
+    std::fs::write(out.join("big.wasm"), big).unwrap();
 }
