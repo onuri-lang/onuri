@@ -170,6 +170,15 @@ pub(super) fn boundary_type(line: usize, what: &str, fix: &str) -> Diag {
 }
 
 /// `unsafe_required`.
+/// A borrow (`&(*p).f`, a view of `(*p).a`) of foreign C memory reached through a raw pointer
+/// (ADR-0024 decision 1): such a place is read by copy only.
+pub(super) fn raw_borrow(line: usize) -> Diag {
+    err(
+        line,
+        "`*` of a raw pointer reads one field at a time in v0, `(*p).f`, and is never borrowed (ADR-0024)",
+    )
+}
+
 pub(super) fn unsafe_required(line: usize, msg: impl Into<String>) -> Diag {
     rule("type", "unsafe_required", line, msg)
 }
@@ -1161,6 +1170,7 @@ impl Fx<'_> {
             pointee: Box::new(ty.clone()),
             space: ir::Space::Private,
         };
+        self.raw_place = true;
         Ok((self.emit(Op::IntToPtr(addr, pt), line), ty, false))
     }
 

@@ -834,3 +834,146 @@ fn jvm_round_trip() {
     assert!(!text.contains("WARNING in native method"), "{text}");
     println!("cg-a64 jni round trip: PASS on a real JVM");
 }
+
+// ---------------------------------------------------------------------------
+// ADR-0024 decision 1 at the IR level (review of #151, F2): a pointer from
+// `inttoptr` to a struct, and every `field.addr`/`elem.addr` from it, is
+// only stepped through and read. Hand-made IR that stores through it, hands
+// it on or frees it is refused by `lower_so`.
+
+#[test]
+fn lower_so_only_reads_foreign_structs() {
+    use onuri_interp::ir::{Block, Func, Inst, Lit, Op, Term, Ty};
+    let src = "
+#[layout(c)] pub struct Env { functions: *Table }
+#[layout(c)] pub struct Table { r0: [u64; 2], n: u32 }
+#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { (*e.functions).n }; }
+";
+    let m = onuri_interp::front::compile_library(src, onuri_interp::front::Candidate::A).unwrap();
+    let opts = cg_a64::lower::SoOptions {
+        soname: "libx.so".into(),
+        needed: vec![],
+    };
+    cg_a64::lower::lower_so(&m, &opts).unwrap();
+    let g = m.fns.iter().position(|f| f.name == "@g").unwrap();
+    let find = |want: fn(&Op) -> bool| -> String {
+        m.fns[g]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| want(&i.op))
+            .and_then(|i| i.dest.clone())
+            .unwrap()
+    };
+    let p = find(|o| matches!(o, Op::IntToPtr(..)));
+    let insts: Vec<&Inst> = m.fns[g].blocks.iter().flat_map(|b| &b.insts).collect();
+    let q = insts
+        .iter()
+        .find(|i| matches!(&i.op, Op::FieldAddr(b, _) if *b == p))
+        .and_then(|i| i.dest.clone())
+        .unwrap();
+    let v = insts
+        .iter()
+        .find(|i| matches!(&i.op, Op::Load(b) if *b == q))
+        .and_then(|i| i.dest.clone())
+        .unwrap();
+    let inst = |dest: Option<&str>, op: Op| Inst {
+        dest: dest.map(String::from),
+        op,
+        line: 99,
+    };
+    let four = inst(
+        Some("%k4"),
+        Op::Const(
+            Ty::Int {
+                signed: false,
+                bits: 32,
+            },
+            Lit::Int(4),
+        ),
+    );
+    // A function that takes the pointer, for the call case.
+    let ptr_ty = |m: &onuri_interp::ir::Module| -> Ty {
+        m.fns[g]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| match &i.op {
+                Op::IntToPtr(_, t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let cases: Vec<(&str, Vec<Inst>, Option<Term>)> = vec![
+        (
+            "store",
+            vec![inst(None, Op::Store(q.clone(), v.clone()))],
+            None,
+        ),
+        (
+            "atomic.load",
+            vec![inst(Some("%a"), Op::AtomicLoad(q.clone()))],
+            None,
+        ),
+        (
+            "copy.bytes",
+            vec![
+                four.clone(),
+                inst(None, Op::CopyBytes(q.clone(), q.clone(), "%k4".into())),
+            ],
+            None,
+        ),
+        ("heap.free", vec![inst(None, Op::HeapFree(p.clone()))], None),
+        (
+            "a call argument",
+            vec![inst(None, Op::Call("@sink".into(), vec![p.clone()]))],
+            None,
+        ),
+        (
+            "a return or a block argument",
+            vec![],
+            Some(Term::Ret(Some(q.clone()))),
+        ),
+    ];
+    for (what, extra, term) in cases {
+        let mut bad = m.clone();
+        let pt = ptr_ty(&bad);
+        bad.fns.push(Func {
+            name: "@sink".into(),
+            params: vec![("%x".into(), pt)],
+            ret: Ty::Unit,
+            attrs: Default::default(),
+            blocks: vec![Block {
+                label: "entry".into(),
+                params: vec![("%x".into(), ptr_ty(&m))],
+                insts: vec![],
+                term: Term::Ret(None),
+                term_line: 1,
+            }],
+            line: 1,
+        });
+        let f = &mut bad.fns[g];
+        // UI-thread only, so the thread rule (which refuses `heap.free` in any-thread
+        // code first) does not answer for this check.
+        f.attrs.ui_thread = true;
+        // At the end of the block that loads the field, where every value is defined.
+        let bi = f
+            .blocks
+            .iter()
+            .position(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| i.dest.as_deref() == Some(v.as_str()))
+            })
+            .unwrap();
+        f.blocks[bi].insts.extend(extra);
+        if let Some(t) = term {
+            f.blocks[bi].term = t;
+        }
+        let e = cg_a64::lower::lower_so(&bad, &opts).unwrap_err();
+        assert!(
+            e.contains("foreign C memory") && e.contains(what),
+            "{what}: {e}"
+        );
+    }
+}

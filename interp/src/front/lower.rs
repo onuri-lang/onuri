@@ -1842,6 +1842,9 @@ struct Fx<'a> {
     /// dropped while a pointer to it is held: a `Vec`/`Map` buffer, or the element of any
     /// collection whose elements are not plain data (RFC-0007 section 11, stage 1).
     in_storage: bool,
+    /// Set when a place goes through `(*s.f)`, foreign C memory that is read by copy only
+    /// and never borrowed (ADR-0024 decision 1).
+    raw_place: bool,
     /// `stack.alloc`s hoisted to the entry block, so a slot is allocated once per call (not per loop iteration).
     entry_allocs: Vec<Inst>,
     /// RFC-0005 S4: owner ids that must be used before they go out of scope -> (what, line).
@@ -3062,6 +3065,7 @@ impl Fx<'_> {
                     bk_prev = Some((ai, vals.len()));
                     starts.push(places.len());
                     let inout = ps.mode == Mode::Inout;
+                    self.no_raw_borrow(a)?;
                     let inner = self.call_arg(a, ps)?;
                     match &ps.pty {
                         PTy::Res(t) => {
@@ -4563,6 +4567,7 @@ impl Fx<'_> {
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
             _ => unreachable!(),
         };
+        self.no_raw_borrow(e)?;
         let mk = if m {
             borrowck::Marker::Unique
         } else {
@@ -4626,6 +4631,7 @@ impl Fx<'_> {
                 "a function without reference parameters can only return text literals (`&'static str`)",
             ));
         }
+        self.no_raw_borrow(e)?;
         let (x, em) = match &e.kind {
             ExprKind::Inout(x) => (x.as_ref(), false),
             ExprKind::MutBorrow(x) => (x.as_ref(), true),
@@ -6676,9 +6682,34 @@ impl Fx<'_> {
 
     /// `place` for a reference or view that outlives the expression step: never into collection
     /// storage that may be freed, moved or dropped (RFC-0007 section 11, stage 1).
+    /// `&x` / `&mut x` where `x` goes through `(*s.f)`: foreign C memory is read by copy only
+    /// (ADR-0024 decision 1), even where v0 passes a shared scalar reference by value.
+    fn no_raw_borrow(&self, e: &Expr) -> R<()> {
+        let mut x: &Expr = match &e.kind {
+            ExprKind::Inout(x) | ExprKind::MutBorrow(x) => x,
+            _ => return Ok(()),
+        };
+        loop {
+            match &x.kind {
+                ExprKind::Deref(b) if self.raw_deref_struct(b).is_some() => {
+                    return Err(boundary::raw_borrow(e.line));
+                }
+                ExprKind::Field(b, _)
+                | ExprKind::Index(b, _)
+                | ExprKind::Range(b, ..)
+                | ExprKind::Deref(b) => x = b,
+                _ => return Ok(()),
+            }
+        }
+    }
+
     fn ref_place(&mut self, e: &Expr) -> R<(String, Ty, bool)> {
         self.in_storage = false;
+        self.raw_place = false;
         let r = self.place(e)?;
+        if std::mem::take(&mut self.raw_place) {
+            return Err(boundary::raw_borrow(e.line));
+        }
         if std::mem::take(&mut self.in_storage) {
             return Err(storage_ref(e.line));
         }
@@ -12140,6 +12171,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
             in_storage: false,
+            raw_place: false,
             entry_allocs: Vec::new(),
             must: HashMap::new(),
             used: HashSet::new(),

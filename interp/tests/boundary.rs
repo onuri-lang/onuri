@@ -786,6 +786,7 @@ const C_TABLE: &str = "
     n: u32,
     ui: Option<#[cap(ui_thread)] unsafe fn(&Env) -> i32>,
     other: Option<&Other>,
+    inner: Other,
 }
 #[layout(c)] pub struct Other { x: u32 }
 ";
@@ -873,6 +874,24 @@ fn raw_pointer_places_are_read_one_field_at_a_time() {
 #[export(\"get\")] pub fn get(e: &Env) -> u32 { return unsafe { n(&*e.functions) }; }",
         "one field at a time",
     );
+    // Not borrowed through a field either (review of #151, F1), nor viewed.
+    for body in [
+        "fn rd(x: &u32) -> u32 { return *x; }
+#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { rd(&(*e.functions).n) }; }",
+        "fn rd(x: &Other) -> u32 { return x.x; }
+#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { rd(&(*e.functions).inner) }; }",
+        "fn rd(x: &[u64; 2]) -> u64 { return x[0]; }
+#[export(\"g\")] pub fn g(e: &Env) -> u64 { return unsafe { rd(&(*e.functions).r0) }; }",
+        "fn rd(x: &[u64]) -> u64 { return x[0]; }
+#[export(\"g\")] pub fn g(e: &Env) -> u64 { return unsafe { rd(&(*e.functions).r0[0..1]) }; }",
+        "fn rd(x: &u64) -> u64 { return *x; }
+#[export(\"g\")] pub fn g(e: &Env) -> u64 { return unsafe { rd(&(*e.functions).r0[1]) }; }",
+        "fn rd(x: &mut u32) { *x = 1; }
+#[export(\"g\")] pub fn g(e: &Env) { unsafe { rd(&mut (*e.functions).n); } }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u32 { unsafe { let r = &(*e.functions).n; return *r; } }",
+    ] {
+        lib_rejects(body, "never borrowed");
+    }
     // An `Option` field is copied out, never borrowed (RFC-0011 4.1).
     lib_rejects(
         "#[export(\"get\")] pub fn get(e: &Env) -> bool { return unsafe { (*e.functions).get.is_some() }; }",
@@ -952,4 +971,21 @@ fn a_jni_export_shares_no_plain_global() {
         all.iter().any(|d| d.contains("thread_shared_global")),
         "{all:?}"
     );
+}
+
+#[test]
+fn raw_pointer_places_lend_nothing_implicitly() {
+    // Methods and loops that would view the C memory in place (review of #151, F1).
+    for body in [
+        "#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { (*e.functions).r0.len() }; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u64 { var t = 0u64; unsafe { for x in (*e.functions).r0 { t += x; } } return t; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u64 { var t = 0u64; unsafe { for x in &(*e.functions).r0 { t += *x; } } return t; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> u64 { var t = 0u64; unsafe { for x in &(*e.functions).r0[0..2] { t += *x; } } return t; }",
+        "#[export(\"g\")] pub fn g(e: &Env) -> bool { return unsafe { &(*e.functions).r0[0..1] == &(*e.functions).r0[1..2] }; }",
+    ] {
+        match lib(body) {
+            Err(_) => {}
+            Ok(m) => panic!("compiled, but must fail:\n{body}\n{m:?}"),
+        }
+    }
 }
