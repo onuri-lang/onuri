@@ -125,10 +125,17 @@ sub-agents, no slash commands).
     full token and for every 24-byte piece of it finds nothing;
   - empty the local token file.
 
-  Revoke the token too if claude.ai settings lists it; otherwise ask Anthropic support.
+  Runs reuse one token: it cannot be revoked through any documented path, so minting a new one
+  per run only adds live credentials. A human pastes it into the token file when a run is
+  ready. Revoke it if claude.ai settings lists it; otherwise ask Anthropic support. Once a
+  revocation path is documented or confirmed, "revoke after each run, new token per run" comes
+  back (ADR-0016 decision 5).
 
-**Not yet run with a model.** On 2026-12-02 no agent ran with a valid token: that needs a
-`claude setup-token` token from a human. Everything else was run: both checks, `selftest`,
+**First run with a model (2026-12-03).** The ceiling and floor guard ran with a valid token:
+the smaller model solved all 8 build tasks (8/8), a **ceiling**, so the tasks are being
+redesigned to be harder and the guard runs again (ADR-0010 decision 5, ADR-0016 decision 4).
+The token stayed in the sandbox (`proxy.log`; token search) and the local file was emptied.
+Before that, on 2026-12-02, everything except a model run was run: both checks, `selftest`,
 toolchains inside (`python3` 3.10, `node` v24.11.1, `rustc` compiling and running), `grade`
 rounds, the round limit, the link refusals, `final`, and Claude Code inside the sandbox with an
 invalid token (above).
