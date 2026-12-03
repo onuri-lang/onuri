@@ -449,6 +449,17 @@ fn global_bytes(g: &Global) -> R<Option<Vec<u8>>> {
 /// RFC-0012 §4.9), as every backend does.
 pub fn lower(m: &IrModule, opts: &Options) -> R<Lowered> {
     onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
+    // RFC-0011 section 8, Web step 4: function pointers (a `funcref` table, `call_indirect`)
+    // come after the Web gate. Until then every function-pointer form, including a `fnptr`
+    // type only in a signature, is rejected as a whole, never lowered in part.
+    if let Some((item, line, inst)) = m.fnptr_use() {
+        return Err(unsupported(
+            line,
+            format!("{item}: {inst} (function pointers are Web step 4, RFC-0011 section 8)"),
+        )
+        .with("inst", inst)
+        .with("fn", item));
+    }
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;
     onuri_interp::ir::prune::require(&pruned, "cg-wasm", IR_ROOTS)?;
     // The first build offers every trap stub and records which ones the
@@ -1734,10 +1745,15 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                 self.line,
                 format!("{}: inttoptr", self.func.name),
             )),
-            Op::FuncAddr(_) => Err(unsupported(
-                self.line,
-                format!("{}: func.addr (C callback addresses)", self.func.name),
-            )),
+            Op::FuncAddr(_) | Op::CallIndirect(..) | Op::FnPtrNull(_) | Op::FnPtrIsNull(_) => {
+                Err(unsupported(
+                    self.line,
+                    format!(
+                        "{}: function pointers (RFC-0011 Web step 4)",
+                        self.func.name
+                    ),
+                ))
+            }
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 Err(unsupported(self.line, format!("{}: gpu.*", self.func.name)))
             }

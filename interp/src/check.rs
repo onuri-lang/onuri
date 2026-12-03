@@ -60,6 +60,42 @@ fn callees<'a>(m: &'a Module, f: &'a Func) -> Vec<(&'a str, usize)> {
     out
 }
 
+/// Whether a `call_indirect` through a pointer of type `sig` checks the class of its target
+/// at run time (ADR-0021): when the type carries `cap(no_heap)` or `cap(ui_thread)`. A plain
+/// pointer type may hold a foreign function (a C callback, an `Option<unsafe fn>` field), which
+/// is in no table; its calls are not checked, and the rules that read the target set already
+/// treat a call through it like a call of foreign code (RFC-0011 §10.7 I5).
+pub fn checks_class(sig: &FnSig) -> bool {
+    sig.no_heap || sig.ui_thread
+}
+
+/// Whether `g` may be the target of a class-checked `call_indirect` through `sig`: it is an
+/// address-taken function (not exported) whose own pointer type converts to `sig`.
+pub fn in_class(g: &Func, sig: &FnSig) -> bool {
+    g.attrs.export.is_none()
+        && coerces(
+            &Ty::FnPtr(Box::new(g.sig())),
+            &Ty::FnPtr(Box::new(sig.clone())),
+        )
+}
+
+/// The static pointer type of every `call_indirect` in `m`, keyed by the instruction's
+/// address (`&Inst as *const _ as usize`), for the interpreter's class check (ADR-0021).
+pub fn call_indirect_types(m: &Module) -> HashMap<usize, FnSig> {
+    let mut out = HashMap::new();
+    for f in &m.fns {
+        let ty = value_types(m, f);
+        for i in insts(f) {
+            if let Op::CallIndirect(p, _) = &i.op
+                && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
+            {
+                out.insert(i as *const Inst as usize, (**s).clone());
+            }
+        }
+    }
+    out
+}
+
 /// The address-taken functions a pointer of type `sig` may hold.
 fn indirect_targets<'a>(m: &'a Module, sig: &FnSig) -> Vec<&'a Func> {
     m.address_taken()
@@ -792,10 +828,7 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
     // `cap(ui_thread)` (review of #128, H2).
     for g in m.address_taken().into_iter().filter(|g| !g.attrs.ui_thread) {
         if let Some(route) = foreign_route(m, g) {
-            roots.push((
-                g,
-                format!("`{}`, whose address reaches foreign code {route}", g.name),
-            ));
+            roots.push((g, format!("`{}`, whose address {route}", g.name)));
         }
     }
     if roots.is_empty() {
@@ -880,13 +913,15 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
 /// How a pointer to the address-taken function `g` can reach foreign code, which may then call
 /// it on any thread (review of #128, H2), or `None`. In a C library (`Module::c_library`, the
 /// `.so` foreign code loads) every address-taken function counts. In an executable a pointer
-/// keeps its type on every flow (`fnptr_flows`), and no instruction turns it into an integer,
-/// so it reaches foreign code only through a value of a `fnptr` type that `g`'s own pointer
-/// type converts to, appearing at any depth in an extern's signature, an export's signature or
-/// the target of `inttoptr` (memory foreign code shares).
+/// keeps its type on every flow (`fnptr_flows`), and no instruction turns it into an integer
+/// (IR v0 has no `ptrtoint` and no `bitcast` of a `fnptr`), so it reaches foreign code only
+/// through a value of a `fnptr` type that `g`'s own pointer type converts to, appearing at any
+/// depth in an extern's signature, an export's signature or the target of `inttoptr` (memory
+/// foreign code shares), or **stored to memory** (`store`, `copy.bytes`), where other code may
+/// read its bits as an integer and hand them on (ADR-0021).
 fn foreign_route(m: &Module, g: &Func) -> Option<String> {
     if m.c_library {
-        return Some("as a C library: foreign code may hold it".into());
+        return Some("is in a C library, where foreign code may hold it".into());
     }
     let own = Ty::FnPtr(Box::new(g.sig()));
     let fits = |t: &Ty| {
@@ -897,18 +932,38 @@ fn foreign_route(m: &Module, g: &Func) -> Option<String> {
     };
     for e in &m.externs {
         if e.params.iter().chain([&e.ret]).any(fits) {
-            return Some(format!("through extern `{}`", e.name));
+            return Some(format!("reaches foreign code through extern `{}`", e.name));
         }
     }
     for f in &m.fns {
         if f.attrs.export.is_some() && f.params.iter().map(|p| &p.1).chain([&f.ret]).any(fits) {
-            return Some(format!("through export `{}`", f.name));
+            return Some(format!("reaches foreign code through export `{}`", f.name));
         }
+        let ty = value_types(m, f);
+        let pointee = |p: &str| match ty.get(p) {
+            Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+            _ => None,
+        };
         for i in insts(f) {
-            if let Op::IntToPtr(_, t) = &i.op
-                && fits(t)
-            {
-                return Some(format!("through `inttoptr` memory in `{}`", f.name));
+            match &i.op {
+                Op::IntToPtr(_, t) if fits(t) => {
+                    return Some(format!(
+                        "reaches foreign code through `inttoptr` memory in `{}`",
+                        f.name
+                    ));
+                }
+                Op::Store(_, v) | Op::AtomicStore(_, v) | Op::VolatileStore(_, v)
+                    if ty.get(v.as_str()).is_some_and(&fits) =>
+                {
+                    return Some(format!("is stored to memory in `{}`", f.name));
+                }
+                Op::CopyBytes(d, s, _)
+                    if pointee(d).is_some_and(|t| fits(&t))
+                        || pointee(s).is_some_and(|t| fits(&t)) =>
+                {
+                    return Some(format!("is copied in memory in `{}`", f.name));
+                }
+                _ => {}
             }
         }
     }

@@ -914,7 +914,10 @@ fn @main() -> unit {{
     let mut m = parse(&src(false, false)).unwrap();
     m.c_library = true;
     let e = onuri_interp::check::threads(&m, false).unwrap_err();
-    assert!(e.iter().any(|d| d.msg.contains("as a C library")), "{e:?}");
+    assert!(
+        e.iter().any(|d| d.msg.contains("is in a C library")),
+        "{e:?}"
+    );
 }
 
 /// H1 of the review of #128: a capability relabel through struct memory. `elem.addr` on a
@@ -1070,4 +1073,63 @@ fn @main() -> unit {{
         let s = src(ok).replace("^entry:\n", "^entry:\n    %n = const u64 4\n");
         assert_eq!(errors(&s), "", "{ok}");
     }
+}
+
+/// The `u64` escape of the round-3 review: a pointer stored to memory can be read back as an
+/// integer and handed to foreign code with no `fnptr` type in sight, so in an executable a
+/// function whose pointer type is stored to memory is an any-thread root (ADR-0021).
+#[test]
+fn a_pointer_stored_to_memory_makes_an_any_thread_root() {
+    let src = "onuri.ir 0
+global @counter: u32 = 0
+fn @cb() -> unit {
+^entry:
+    %g = global.addr @counter
+    %v = load %g
+    %one = const u32 1
+    %w = add.wrap %v, %one
+    store %g, %w
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc fnptr<() -> unit>
+    %p = func.addr @cb
+    store %s, %p
+    %g = global.addr @counter
+    %v = load %g
+    ret
+}
+";
+    let m = parse(src).unwrap();
+    check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    assert!(
+        e.iter().any(|d| d
+            .msg
+            .contains("whose address is stored to memory in `@main`")),
+        "{e:?}"
+    );
+}
+
+/// The interpreter's class check (ADR-0021): a `no_heap`-typed call whose pointer holds
+/// null traps `fnptr_class`, as natively.
+#[test]
+fn a_null_class_checked_call_traps() {
+    let src = "onuri.ir 0
+cap(no_heap)
+entry
+fn @main() -> unit {
+^entry:
+    %n = fnptr.null fnptr<() -> unit, cap(no_heap)>
+    call_indirect %n()
+    ret
+}
+";
+    let e = run(src).unwrap_err();
+    assert!(
+        e.contains("\"error\": \"trap\"") && e.contains("fnptr_class"),
+        "{e}"
+    );
 }

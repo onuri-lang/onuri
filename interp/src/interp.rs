@@ -278,6 +278,11 @@ pub struct Machine<'m, H: Host> {
     /// The functions `ir::prune` keeps: only these may run (RFC-0012 §4.9, the interpreter
     /// runs the pruned module).
     kept: HashSet<&'m str>,
+    /// The static type of each `call_indirect` (by instruction address), for the class
+    /// check (ADR-0021).
+    indirect: HashMap<usize, crate::ir::FnSig>,
+    /// The address-taken functions: the only targets a class check accepts.
+    taken: HashSet<&'m str>,
     pub host: H,
     pub stats: Stats,
     pub mem: Memory,
@@ -474,6 +479,12 @@ impl<'m, H: Host> Machine<'m, H> {
         let mut m = Machine {
             module,
             kept: kept.fns,
+            indirect: crate::check::call_indirect_types(module),
+            taken: module
+                .address_taken()
+                .into_iter()
+                .map(|f| f.name.as_str())
+                .collect(),
             host,
             stats: Stats::default(),
             mem: Memory::default(),
@@ -753,7 +764,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 // call would put one on the host stack (see `CALL_DEPTH_LIMIT`).
                 let v = match &inst.op {
                     Op::Call(g, a) => self.call_inst(g, a, &fr.env, inst.line)?,
-                    Op::CallIndirect(p, a) => self.call_indirect(p, a, &fr.env, inst.line)?,
+                    Op::CallIndirect(p, a) => self.call_indirect(inst, p, a, &fr.env)?,
                     _ => self.step(inst, &fr.env)?,
                 };
                 if let Some(d) = &inst.dest {
@@ -1024,15 +1035,18 @@ impl<'m, H: Host> Machine<'m, H> {
     }
 
     /// `call_indirect %p(args)` (RFC-0011 section 4.2): `%p` is a code address `func.addr`
-    /// gave ([`code_addr`]); any other value, null included, reaches no function, which is a
-    /// runtime error (natively a fault).
+    /// gave ([`code_addr`]). Through a type with `cap(no_heap)` or `cap(ui_thread)` the target
+    /// must be an address-taken function whose type converts to it, or the call traps
+    /// `fnptr_class` (ADR-0021), as natively. Through a plain type any other value, null
+    /// included, reaches no function, which is a runtime error (natively a fault).
     fn call_indirect(
         &mut self,
+        inst: &Inst,
         p: &str,
         a: &[String],
         env: &HashMap<&str, Val>,
-        line: usize,
     ) -> Result<Val, Fault> {
+        let line = inst.line;
         let module = self.module;
         let f = match env.get(p) {
             Some(Val::Int { v, .. }) => (0..module.fns.len())
@@ -1040,6 +1054,21 @@ impl<'m, H: Host> Machine<'m, H> {
                 .map(|k| &module.fns[k]),
             _ => None,
         };
+        if let Some(sig) = self.indirect.get(&(inst as *const Inst as usize))
+            && crate::check::checks_class(sig)
+            && !f.is_some_and(|f| {
+                self.taken.contains(f.name.as_str()) && crate::check::in_class(f, sig)
+            })
+        {
+            return Err(Fault::Err(
+                Diag::new(
+                    "trap",
+                    line,
+                    format!("fnptr_class: `{p}` does not point at a function of its type's class"),
+                )
+                .with("trap", "fnptr_class"),
+            ));
+        }
         let Some(f) = f else {
             return Err(rt(
                 line,
@@ -1525,7 +1554,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 Val::Unit
             }
             Op::Call(f, a) => self.call_inst(f, a, env, line)?,
-            Op::CallIndirect(p, a) => self.call_indirect(p, a, env, line)?,
+            Op::CallIndirect(p, a) => self.call_indirect(inst, p, a, env)?,
             // A null function pointer (the `Option<fn>` layout at a boundary) is address 0,
             // which no `code_addr` is.
             Op::FnPtrNull(_) => Val::Int {

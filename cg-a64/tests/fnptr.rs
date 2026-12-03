@@ -20,7 +20,7 @@ use a64_sim::{Config, Machine, Signal, Stop};
 use cg_a64::lower::{lower, trap_kind};
 use corpus::{End, interp};
 use fnptr_corpus::programs;
-use onuri_interp::ir::Module;
+use onuri_interp::ir::{FnSig, Module, Op, Ty};
 
 mod fnptr_corpus;
 
@@ -392,4 +392,308 @@ fn @main() -> unit {
     let m = parse(src);
     let elf = lower(&m).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(sim(&elf), (vec![42], End::Ok, None));
+}
+
+// ---------------------------------------------------------------- class checks (ADR-0021)
+
+/// `[u8; 7]` in the text stands for the struct `fields` (IR text has no struct types).
+fn with_struct(src: &str, fields: Vec<Ty>) -> Module {
+    let mut m = parse(src);
+    let st = Ty::Struct("S".into(), fields);
+    let placeholder = Ty::Array(
+        Box::new(Ty::Int {
+            signed: false,
+            bits: 8,
+        }),
+        7,
+    );
+    let fix = |t: &mut Ty| {
+        if *t == placeholder {
+            *t = st.clone();
+        }
+        if let Ty::Ptr { pointee, .. } = t
+            && **pointee == placeholder
+        {
+            **pointee = st.clone();
+        }
+    };
+    for f in &mut m.fns {
+        for (_, t) in &mut f.params {
+            fix(t);
+        }
+        for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            if let Op::StackAlloc(t) = &mut i.op {
+                fix(t);
+            }
+        }
+    }
+    m
+}
+
+fn fnptr(no_heap: bool, ui_thread: bool) -> Ty {
+    Ty::FnPtr(Box::new(FnSig {
+        params: vec![],
+        ret: Ty::Unit,
+        no_heap,
+        ui_thread,
+    }))
+}
+
+const U64: Ty = Ty::Int {
+    signed: false,
+    bits: 64,
+};
+
+/// How a run ends on the interpreter and on `a64-sim`: `Ok(output)` or the trap kind.
+fn both(m: &Module) -> (Result<Vec<u32>, String>, Result<Vec<u32>, String>) {
+    onuri_interp::check::check(m).unwrap_or_else(|e| panic!("{e:?}"));
+    let i = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(onuri_interp::interp::STACK_BYTES)
+            .spawn_scoped(s, || {
+                let mut vm = onuri_interp::interp::Machine::new(
+                    m,
+                    onuri_interp::host::TaskHost::new(vec![]),
+                )
+                .unwrap();
+                match vm.run_entry() {
+                    Ok(_) => Ok(vm.host.output.clone()),
+                    Err(d) if d.kind == "trap" => Err(d.msg.split(':').next().unwrap().to_string()),
+                    Err(d) => Err(format!("error: {}", d.to_json())),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    let elf = lower(m).unwrap_or_else(|e| panic!("{e}"));
+    let n = match sim(&elf) {
+        (out, End::Ok, _) => Ok(out),
+        (_, End::Trap, Some(k)) => Err(k.to_string()),
+        r => Err(format!("{r:?}")),
+    };
+    (i, n)
+}
+
+/// The struct-memory programs of the round-3 review: each writes integer bits over a
+/// `cap(no_heap)` field and `no_heap` code calls through it. `{VALUE}` is the `u64` written.
+const RELABEL: &str = "onuri.ir 0
+cap(no_heap)
+extern fn @output(u32) -> unit
+export(\"exp\")
+fn @exp() -> unit {
+^entry:
+    ret
+}
+; Not `no_heap` (no attribute), so outside the `no_heap` class; it uses no heap, since its
+; pointer is stored to memory and that makes it an any-thread root (ADR-0021).
+fn @plain() -> unit {
+^entry:
+    ret
+}
+cap(no_heap)
+fn @nh() -> unit {
+^entry:
+    %one = const u32 1
+    call_extern @output(%one)
+    ret
+}
+fn @poke(%p: ptr<u64, private>, %x: u64) -> unit {
+^entry:
+    %one = const u32 1
+    %q = elem.addr %p, %one
+    store %q, %x
+    ret
+}
+fn @peek(%p: ptr<u64, private>) -> u64 {
+^entry:
+    %one = const u32 1
+    %q = elem.addr %p, %one
+    %x = load %q
+    ret %x
+}
+cap(no_heap)
+fn @run(%s: ptr<[u8; 7], private>) -> unit {
+^entry:
+    %f = field.addr %s, 1
+    %q = load %f
+    call_indirect %q()
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc [u8; 7]
+{VALUE}
+{WRITE}
+    call @run(%s)
+    ret
+}
+";
+
+fn relabel(value: &str, write: &str, fields: Vec<Ty>) -> Module {
+    with_struct(
+        &RELABEL.replace("{VALUE}", value).replace("{WRITE}", write),
+        fields,
+    )
+}
+
+/// P2 (a constant index past a `[u64; 1]` field), P3 (a step inside a callee on a `ptr<u64>`
+/// parameter) and P4 (`copy.bytes` over a `u64` field) each put integer bits in a
+/// `cap(no_heap)` field: an export's address, null, a forged address. The class check traps
+/// every call, on the interpreter and natively.
+#[test]
+fn relabelled_memory_traps_fnptr_class() {
+    let nh = fnptr(true, false);
+    let arr = Ty::Array(Box::new(U64), 1);
+    let p2 = "    %f0 = field.addr %s, 0\n    %one = const u32 1\n    %e = elem.addr %f0, %one\n    store %e, %x";
+    let p3 = "    %f0 = field.addr %s, 0\n    call @poke(%f0, %x)";
+    let p4 = "    %f0 = field.addr %s, 0\n    %src = stack.alloc [u64; 2]\n    %z = const u32 1\n    %src1 = elem.addr %src, %z\n    store %src1, %x\n    %two = const u32 2\n    %i0 = const u32 0\n    %b = elem.addr %src, %i0\n    copy.bytes %f0, %b, %two";
+    let values = [
+        ("export address", "    %x = func.addr @exp"),
+        ("null", "    %x = const u64 0"),
+        ("forged", "    %x = const u64 4198400"),
+    ];
+    for (what, value) in values {
+        for (name, write, fields) in [
+            ("P2", p2, vec![arr.clone(), nh.clone()]),
+            ("P3", p3, vec![U64, nh.clone()]),
+            ("P4", p4, vec![U64, nh.clone()]),
+        ] {
+            let m = relabel(value, write, fields);
+            let (i, n) = both(&m);
+            assert_eq!(
+                i,
+                Err("fnptr_class".into()),
+                "{name} {what} on the interpreter"
+            );
+            assert_eq!(n, Err("fnptr_class".into()), "{name} {what} on a64-sim");
+        }
+    }
+}
+
+/// Cross-class: the real class-table address of a plain function, read out of
+/// memory as a `u64` and written over a `cap(no_heap)` field, traps; the address of a
+/// `no_heap` function, moved the same way, is in the class and runs.
+#[test]
+fn cross_class_calls_trap_and_same_class_calls_run() {
+    let plain = fnptr(false, false);
+    let nh = fnptr(true, false);
+    let src = |target: &str| {
+        RELABEL
+            .replace(
+                "{VALUE}",
+                &format!(
+                    "    %t = stack.alloc [u8; 7]\n    %tf = field.addr %t, 1\n    %g = func.addr @{target}\n    store %tf, %g\n    %t0 = field.addr %t, 0\n    %x = call @peek(%t0)"
+                ),
+            )
+            .replace("{WRITE}", "    %f0 = field.addr %s, 0\n    call @poke(%f0, %x)")
+    };
+    let two = |target: &str, src_field: Ty| {
+        let mut m = parse(&src(target).replace(
+            "    %t = stack.alloc [u8; 7]",
+            "    %t = stack.alloc [u8; 6]",
+        ));
+        let s = Ty::Struct("S".into(), vec![U64, nh.clone()]);
+        let t = Ty::Struct("T".into(), vec![U64, src_field]);
+        let ph = |n| {
+            Ty::Array(
+                Box::new(Ty::Int {
+                    signed: false,
+                    bits: 8,
+                }),
+                n,
+            )
+        };
+        for f in &mut m.fns {
+            for (_, ty) in &mut f.params {
+                if let Ty::Ptr { pointee, .. } = ty
+                    && **pointee == ph(7)
+                {
+                    **pointee = s.clone();
+                }
+            }
+            for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                if let Op::StackAlloc(ty) = &mut i.op {
+                    if *ty == ph(7) {
+                        *ty = s.clone();
+                    } else if *ty == ph(6) {
+                        *ty = t.clone();
+                    }
+                }
+            }
+        }
+        m
+    };
+    let (i, n) = both(&two("plain", plain));
+    assert_eq!(
+        i,
+        Err("fnptr_class".into()),
+        "plain into no_heap, interpreter"
+    );
+    assert_eq!(n, Err("fnptr_class".into()), "plain into no_heap, a64-sim");
+    let (i, n) = both(&two("nh", nh.clone()));
+    assert_eq!(i, Ok(vec![1]), "no_heap into no_heap, interpreter");
+    assert_eq!(n, Ok(vec![1]), "no_heap into no_heap, a64-sim");
+}
+
+/// A plain pointer type may hold a foreign function (an Android callback from C), which is in
+/// no table: its calls are not class-checked. A `cap(ui_thread)` type is: a foreign function
+/// behind one traps (a stated limit of ADR-0021).
+#[test]
+fn plain_foreign_callbacks_run_and_capability_types_are_checked() {
+    let (mut m, elf) = machine(1);
+    assert_eq!(enter(&mut m, &elf, None, "call_bool", &[STUB_AT]), Ok(1));
+    let src = "onuri.ir 0
+cap(ui_thread)
+export(\"call_ui\")
+fn @call_ui(%f: fnptr<() -> u32, cap(ui_thread)>) -> u32 {
+^entry:
+    %r = call_indirect %f()
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    ret
+}
+";
+    let elf = lower(&parse(src)).unwrap();
+    let mut m = Machine::spawn(Config::default(), &elf, &[b"prog"], &[]).unwrap();
+    assert!(m.mem.map(RET_AT, 4096, PROT_READ | PROT_EXEC));
+    m.mem
+        .write(RET_AT, &0xD420_0EE0u32.to_le_bytes(), true)
+        .unwrap();
+    assert!(m.mem.map(STUB_AT, 4096, PROT_READ | PROT_EXEC));
+    let code: Vec<u8> = stub(7).iter().flat_map(|w| w.to_le_bytes()).collect();
+    m.mem.write(STUB_AT, &code, true).unwrap();
+    for r in 19..=29 {
+        m.x[r] = 0x5EED_0000_0000_0000 | r as u64;
+    }
+    assert_eq!(
+        enter(&mut m, &elf, None, "call_ui", &[STUB_AT]),
+        Err("fnptr_class")
+    );
+}
+
+/// The code-size cost of the class table and checks on the L1 `.so` (ADR-0010 2e: 16 KiB).
+#[test]
+fn class_checks_cost_little_code() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../litmus/android/l1-activity.onu"
+    ))
+    .unwrap();
+    let m = onuri_interp::front::compile_library(&src, onuri_interp::front::Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let so = cg_a64::lower::lower_so(
+        &m,
+        &cg_a64::lower::SoOptions {
+            soname: "libonuri_l1.so".into(),
+            needed: vec!["libandroid.so".into(), "liblog.so".into()],
+        },
+    )
+    .unwrap();
+    eprintln!("L1 .so: {} bytes", so.file.len());
+    assert!(so.file.len() <= 16 * 1024, "{} bytes", so.file.len());
 }

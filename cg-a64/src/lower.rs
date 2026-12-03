@@ -70,11 +70,18 @@
 //! naturally aligned address (a misaligned one is SIGBUS), which the IR
 //! verifier guarantees (spec/ir-v0.md, alignment of atomics).
 //!
-//! **Function pointers** (RFC-0011 section 4.2, Android step 1). `func.addr`
-//! of a function is a PC-relative `ADR` of its first instruction, and
+//! **Function pointers** (RFC-0011 section 4.2, Android step 1). Every
+//! address-taken function has an entry in a jump table at the end of
+//! `.text`, one `B fn` each, ordered by class (ADR-0021): by parameter and
+//! result types, then `plain`, `no_heap`, `no_heap + ui_thread`,
+//! `ui_thread`, so the functions a pointer type accepts are one contiguous
+//! range. `func.addr` is a PC-relative `ADR` of the entry, and
 //! `call_indirect` loads the pointer into X16 after the arguments are in
-//! place and calls it with `BLR`: the same AAPCS64 call as `call`, so a
-//! pointer from C and a pointer to an IR function are called alike.
+//! place and calls it with `BLR`: the same AAPCS64 call as `call`. Through a
+//! type with `cap(no_heap)` or `cap(ui_thread)` the call first checks that
+//! X16 lies in that type's range (`ADR`, `SUB`, `CMP`, `B.HS`), else it
+//! traps `fnptr_class` (`udf #11`); null and any forged address fail it. A
+//! plain pointer type may hold a C function, so it is called unchecked.
 //! `fnptr.null` is 0 and `fnptr.is_null` compares with 0.
 //!
 //! **Boundary checks** (RFC-0011 sections 4.1, 4.11 N2b). Foreign code may
@@ -189,6 +196,9 @@ pub mod trap {
     /// A null `ptr` from foreign code at the same places (RFC-0011
     /// `boundary_null`).
     pub const BOUNDARY_NULL: u16 = 10;
+    /// A `call_indirect` through a `cap(no_heap)` or `cap(ui_thread)` type whose
+    /// target is not in that type's class table (ADR-0021).
+    pub const FNPTR_CLASS: u16 = 11;
 }
 
 /// The kind of trap a `udf` word stands for, in the oracle's words
@@ -209,6 +219,7 @@ pub fn trap_kind(word: u32) -> Option<&'static str> {
         trap::BAD_FREE => "bad heap.free",
         trap::BOUNDARY_BOOL => "boundary_bool",
         trap::BOUNDARY_NULL => "boundary_null",
+        trap::FNPTR_CLASS => "fnptr_class",
         _ => return None,
     })
 }
@@ -571,8 +582,80 @@ enum Callee {
     Label(Label),
     /// An import's PLT stub (shared library).
     Import(usize),
-    /// The function pointer in this value slot (SP offset): `call_indirect`.
-    Slot(i64),
+    /// The function pointer in this value slot (SP offset): `call_indirect`, with the class
+    /// range it must lie in (first entry, length in bytes) when its type is checked.
+    Slot(i64, Option<(Label, i64)>),
+}
+
+/// The class table of the address-taken functions (ADR-0021): entries in table order, each
+/// with its function's name, signature and entry label.
+#[derive(Default)]
+struct Classes {
+    entries: Vec<(String, onuri_interp::ir::FnSig, Label)>,
+    /// The label just past the last entry.
+    end: Option<Label>,
+}
+
+impl Classes {
+    fn new(m: &Module, a: &mut Asm) -> Self {
+        let rank = |s: &onuri_interp::ir::FnSig| match (s.no_heap, s.ui_thread) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3,
+        };
+        // Shapes (parameter and result types) in first-seen order, then the four groups.
+        let taken = m.address_taken();
+        let mut shapes: Vec<(Vec<Ty>, Ty)> = Vec::new();
+        for g in &taken {
+            let s = g.sig();
+            if !shapes.iter().any(|(p, r)| *p == s.params && *r == s.ret) {
+                shapes.push((s.params, s.ret));
+            }
+        }
+        let mut entries = Vec::new();
+        for (p, r) in &shapes {
+            let mut group: Vec<_> = taken
+                .iter()
+                .map(|g| (g.name.clone(), g.sig()))
+                .filter(|(_, s)| s.params == *p && s.ret == *r)
+                .collect();
+            group.sort_by_key(|(_, s)| rank(s));
+            entries.extend(group.into_iter().map(|(n, s)| (n, s, a.label())));
+        }
+        Classes {
+            end: Some(a.label()),
+            entries,
+        }
+    }
+
+    fn entry(&self, f: &str) -> Option<Label> {
+        self.entries.iter().find(|e| e.0 == f).map(|e| e.2)
+    }
+
+    /// The range a checked pointer of type `sig` must lie in: its first entry and its length in
+    /// bytes (0 when no function is in the class, so every call traps).
+    fn range(&self, sig: &onuri_interp::ir::FnSig) -> R<(Label, i64)> {
+        let at: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s, _))| {
+                onuri_interp::check::coerces(
+                    &Ty::FnPtr(Box::new(s.clone())),
+                    &Ty::FnPtr(Box::new(sig.clone())),
+                )
+            })
+            .map(|(k, _)| k)
+            .collect();
+        let Some(&lo) = at.first() else {
+            return Ok((self.end.expect("labels"), 0));
+        };
+        if at.iter().enumerate().any(|(k, &i)| i != lo + k) {
+            return Err(format!("internal: the class of {sig:?} is not contiguous"));
+        }
+        Ok((self.entries[lo].2, 4 * at.len() as i64))
+    }
 }
 
 impl<'m> Cg<'m> {
@@ -590,6 +673,7 @@ impl<'m> Cg<'m> {
             rt: HashMap::new(),
             pic,
             code: Vec::new(),
+            classes: Classes::default(),
             foreign: m
                 .fns
                 .iter()
@@ -670,6 +754,7 @@ impl<'m> Cg<'m> {
     /// Lowers every IR function, recording its range of `.text`.
     fn funcs(&mut self) -> R<()> {
         let m = self.m;
+        self.classes = Classes::new(m, &mut self.a);
         for f in &m.fns {
             let start = self.a.here() as u64;
             self.func(f).map_err(|e| format!("{}: {e}", f.name))?;
@@ -680,6 +765,25 @@ impl<'m> Cg<'m> {
                 CodeKind::Func
             };
             self.code.push((f.name.clone(), kind, start, end));
+        }
+        // The class table: one `B fn` per address-taken function, in class order.
+        let start = self.a.here() as u64;
+        let entries: Vec<(String, Label)> = self
+            .classes
+            .entries
+            .iter()
+            .map(|(n, _, l)| (n.clone(), *l))
+            .collect();
+        for (n, l) in entries {
+            self.bind(l)?;
+            let target = self.fns[n.as_str()];
+            self.b(target)?;
+        }
+        self.bind(self.classes.end.expect("labels"))?;
+        let end = self.a.here() as u64;
+        if end > start {
+            self.code
+                .push(("fnptr.table".into(), CodeKind::Runtime, start, end));
         }
         Ok(())
     }
@@ -714,6 +818,8 @@ struct Cg<'m> {
     /// Functions foreign code may enter: exports and address-taken functions, which check
     /// their arguments (RFC-0011 sections 4.1, 4.11).
     foreign: std::collections::HashSet<String>,
+    /// The jump table of the address-taken functions (ADR-0021).
+    classes: Classes,
 }
 
 /// One function being lowered: value slots (SP offsets), types, constants.
@@ -2106,7 +2212,12 @@ impl<'m> Cg<'m> {
                     return Err(format!("call_indirect through {p}, not a function pointer"));
                 };
                 let ret = s.ret.clone();
-                self.call_with(fr, args, Callee::Slot(fr.at(p)?), &ret)?;
+                let class = if onuri_interp::check::checks_class(s) {
+                    Some(self.classes.range(s)?)
+                } else {
+                    None
+                };
+                self.call_with(fr, args, Callee::Slot(fr.at(p)?, class), &ret)?;
                 // The pointer may come from foreign data: its result is checked like a C
                 // function's (RFC-0011 N2b).
                 self.boundary(&ret)?;
@@ -2213,8 +2324,13 @@ impl<'m> Cg<'m> {
                 self.store_mem(T0, T1, &t)?;
             }
             Op::FuncAddr(f) => {
-                // PC-relative (+-1 MiB of code), so no relocation in a library.
-                let l = self.fns[f.as_str()];
+                // PC-relative (+-1 MiB of code), so no relocation in a library. An
+                // address-taken function's address is its class-table entry (ADR-0021); an
+                // export's interim `u64` (RFC-0014) is the function itself.
+                let l = self
+                    .classes
+                    .entry(f)
+                    .unwrap_or_else(|| self.fns[f.as_str()]);
                 self.a.branch(Inst::Adr { rd: T0, offset: 0 }, l)?;
             }
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
@@ -2287,10 +2403,18 @@ impl<'m> Cg<'m> {
                 PicTarget::Import(k),
                 Inst::Bl { offset: 0 },
             )?,
-            Callee::Slot(at) => {
+            Callee::Slot(at, class) => {
                 // After the arguments, so no argument register is overwritten; `ld` may use
                 // IP1 for a far slot, never IP0.
                 self.ld(IP0, SP, at)?;
+                if let Some((first, len)) = class {
+                    // ADR-0021: the target lies in its class's table range, or trap. T0..T6
+                    // are free here (the arguments are in place).
+                    self.a.branch(Inst::Adr { rd: T1, offset: 0 }, first)?;
+                    self.alu(AddSub::Sub, false, T0, IP0, T1)?;
+                    self.cmp_imm(T0, len)?;
+                    self.trap_bc(Cond::Hs, trap::FNPTR_CLASS)?;
+                }
                 self.e(Inst::Blr { rn: IP0 })?;
             }
         }
