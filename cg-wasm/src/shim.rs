@@ -40,10 +40,25 @@
 //! of `WebAssembly.Memory.prototype`, `TextDecoder.prototype.decode`,
 //! `TextEncoder.prototype.encodeInto`, `String.prototype.charCodeAt`,
 //! `%TypedArray%.prototype.set`, the `exports` getter of
-//! `WebAssembly.Instance.prototype`, …) is captured at load and called only
-//! through `Function.prototype.call` or `Reflect.apply` captured with it, no
+//! `WebAssembly.Instance.prototype`, the `Element.prototype` getters `$el`
+//! reads, …) is captured at load and called only through
+//! `Function.prototype.call` or `Reflect.apply` captured with it, no
 //! species-sensitive method (`slice`, `subarray`, `map`, `from`) is used,
-//! and no promise ever resolves to the instance. Event listeners
+//! and no `then` or `constructor` lookup on a promise reaches a getter that
+//! could see the instance (see `$load`). `load` runs once per shim module.
+//!
+//! **A limit in V8 that the shim only narrows.** V8's stack-trace API
+//! (`Error.prepareStackTrace`, `CallSite.prototype.getThis`) returns the
+//! `WebAssembly.Instance` for a Wasm frame. The shim makes
+//! `Error.prepareStackTrace` of its realm an accessor that hides Wasm
+//! frames' `this` and function ([`STACK`]), which closes that route for
+//! trap errors and for `Error.captureStackTrace` in code an import runs.
+//! It cannot close it for code holding another realm's `Error` (a
+//! same-origin iframe's, which formats stacks captured with it, Wasm frames
+//! included) nor, in Node.js, for code that replaces the global `Error`
+//! binding, whose `prepareStackTrace` Node.js consults. On such a page the
+//! instance is reachable by page code; the program still cannot run code.
+//! Event listeners
 //! come later as a listener resource (RFC-0011 §4.6), not as a generic
 //! `addEventListener` method.
 //!
@@ -53,8 +68,8 @@
 //!   `&[u8]` copied), one allowlisted JS operation (call a path from
 //!   `globalThis`, call a method, get or set a property), the dead flag
 //!   checked after the call returns or throws, and the result checked
-//!   (exact integer in range, exact `BigInt`, strict `boolean`, non-`null`
-//!   handle, not a `<script>` element) or the instance stopped with a
+//!   (exact integer in range, exact `BigInt`, strict `boolean`, a handle
+//!   neither `null` nor `undefined`, an element of an allowlisted tag) or the instance stopped with a
 //!   `js_*` trap.
 //! - **Export glue** per export: the dead flag checked, then the argument
 //!   count and each argument (`TypeError` or `RangeError` naming the export
@@ -72,9 +87,11 @@
 //!   decodes and decides about lone surrogates), and, only for a program
 //!   that chose the lossy read in source, `TextEncoder.encodeInto`, which
 //!   replaces lone surrogates with U+FFFD.
-//! - **Loading**: the default export compiles the module (or takes a
-//!   `WebAssembly.Module`) and instantiates it with the `Instance`
-//!   constructor. It calls no export (W2).
+//! - **Loading**: the default export, once per shim module, compiles the
+//!   module (or takes a `WebAssembly.Module`) and instantiates it with the
+//!   `Instance` constructor, falling back to `instantiate` behind a fixed
+//!   `Instance.prototype.then` where that is refused. It calls no export
+//!   (W2).
 //!
 //! Not yet: scheduling (listener closures that call an exported trampoline,
 //! RFC-0011 §4.6), `Result` through memory and `.code` on thrown errors.
@@ -610,21 +627,73 @@ impl Gen {
 /// change what the glue calls (RFC-0011 §4.6, B5-1). `$ap` is
 /// `Reflect.apply`; `$cl` is `Function.prototype.call`, and `$cl.bind(f)`
 /// makes a function that calls `f` with its first argument as `this`
-/// without looking anything up at call time. The loader compiles
-/// asynchronously but instantiates with the `WebAssembly.Instance`
-/// constructor: a promise that resolves to the instance (or to
-/// `{module, instance}`) looks up `then` on it, which a getter on
-/// `Object.prototype` would see; a `Module` reveals nothing of an instance.
-/// `$xg` is the `exports` getter of `WebAssembly.Instance.prototype`.
-const CAPTURE: &str = "const $g=globalThis,$Er=Error,$TE=TypeError,$RE=RangeError,\
+/// without looking anything up at call time. `$xg` is the `exports`
+/// getter of `WebAssembly.Instance.prototype`; it doubles as the brand check
+/// "is this an `Instance`".
+const CAPTURE: &str = "const $g=globalThis,$Er=Error,$TE=TypeError,$RE=RangeError,$P=Promise,\
 $isI=Number.isInteger,$aI=BigInt.asIntN,$aU=BigInt.asUintN,$W=WebAssembly,$U8=Uint8Array,\
 $ap=Reflect.apply,$dp=Object.defineProperty,$gd=Object.getOwnPropertyDescriptor,\
-$cl=Function.prototype.call,$Wc=$W.compile,$WI=$W.Instance,$Wm=$W.Module.exports,\
-$xg=$cl.bind($gd($WI.prototype,\"exports\").get);\n";
+$cl=Function.prototype.call,$Wc=$W.compile,$Wi=$W.instantiate,$WI=$W.Instance,\
+$Wm=$W.Module.exports,$xg=$gg($WI.prototype,\"exports\"),\
+$bd=$cl.bind($cl.bind),$S=Symbol.for(\"onuri.pst\");\n\
+let $I,$D=0,$L=1,$pu,$gt=$cs,$pk=[];\n";
+
+/// **V8 stack traces** (RFC-0011 §4.6, B5-1, review of #120). With
+/// `Error.prepareStackTrace` set, V8 hands it `CallSite` objects, and
+/// `getThis()` of a Wasm frame is the `WebAssembly.Instance`, so any error
+/// whose stack is captured while Wasm is on the stack (a trap, a `js_*`
+/// error, `Error.captureStackTrace` in page code an import ran) would give
+/// out the memory and the raw exports. When the shim is evaluated it makes
+/// `Error.prepareStackTrace` a non-configurable accessor: the setter keeps
+/// the page's function, the getter returns `$ps`, which replaces every
+/// `CallSite` whose `getThis()` passes the `Instance` brand check with a
+/// null-prototype stand-in before calling the page's function. The
+/// stand-in's `getThis` and `getFunction` are `$cs`, which returns its
+/// second argument (`undefined` when called as a method without one); its
+/// other methods are the `CallSite.prototype` methods captured at load,
+/// bound to the real `CallSite`. `CallSite.prototype` is found once at load
+/// with `Error.captureStackTrace`. `load` refuses to run (`onuri: stack
+/// unguarded`) if the property is already non-configurable and is not this
+/// accessor (another shim's, recognised by `Symbol.for("onuri.pst")`), or
+/// if no `CallSite` could be captured (`Error.stackTraceLimit` was 0), since
+/// the leak would be open. Only `$ps` and the stand-ins are reachable from
+/// JS (the getter hands out `$ps`); both call only captured functions.
+///
+/// **What this does not close**, because the shim cannot: V8 formats a
+/// stack with the `Error` of the realm that captures it, so code with a
+/// same-origin iframe's `Error` (`frames[0].Error.captureStackTrace` during
+/// an import) still gets the instance; and Node.js reads
+/// `globalThis.Error.prepareStackTrace`, so code that replaces the global
+/// `Error` binding bypasses the lock in Node. Engines other than V8 have no
+/// `CallSite`; the accessor is inert there.
+const STACK: &[(&str, &str)] = &[
+    ("$gg", "function $gg(o,k){return $cl.bind($gd(o,k).get)}"),
+    (
+        "$ps",
+        "function $ps(e,s){let o=[];for(let i=0;i<s.length;i++){let c=s[i];try{$xg($gt(c));\
+c={__proto__:null};for(let j=0;j<$pk.length;j++)c[$pk[j][0]]=$bd($pk[j][1],s[i]);\
+c.getThis=c.getFunction=$cs}catch(x){}o[i]=c}return $ap($pu,this,[e,o])}",
+    ),
+    (
+        "$pg",
+        "function $pg(){return typeof $pu==\"function\"?$ps:$pu}",
+    ),
+    ("$pz", "function $pz(f){$pu=f}"),
+    ("$cs", "function $cs(e,s){return s}"),
+    (
+        "$pl",
+        "function $pl(){let n=\"prepareStackTrace\",d=$gd($Er,n),o={},u=$Er[n],p;\
+if(d&&!d.configurable)return $L=d.get&&d.get===$Er[$S]?1:0;\
+$dp($Er,n,{get:$pg,set:$pz,configurable:!1});$dp($Er,$S,{value:$pg});\
+if($Er.captureStackTrace){$pu=$cs;$Er.captureStackTrace(o);p=o.stack[0];\
+if(!p)$L=0;else{$gt=$cl.bind((p=Object.getPrototypeOf(p)).getThis);\
+for(let k of Reflect.ownKeys(p))if(typeof p[k]==\"function\")$pk.push([k,p[k]])}}$pu=u}",
+    ),
+];
 
 /// Captured when the shim reads or writes memory: the `buffer` getter of
 /// `WebAssembly.Memory.prototype`.
-const CAPTURE_MEM: &str = "const $bg=$cl.bind($gd($W.Memory.prototype,\"buffer\").get);\n";
+const CAPTURE_MEM: &str = "let $M;const $bg=$gg($W.Memory.prototype,\"buffer\");\n";
 
 /// Captured for `&[u8]` copies: `%TypedArray%.prototype.set`. The copy is a
 /// `Uint8Array` made with the captured constructor and filled with `set`
@@ -635,31 +704,38 @@ const CAPTURE_BYTES: &str = "const $st=$cl.bind(Object.getPrototypeOf($U8.protot
 /// Stops the instance with a trap code (`js_result_range`, …).
 /// `code` is defined, not assigned, so no setter on `Object.prototype` runs.
 const TRAP: &str = "function $tr(c,w){$D=1;let e=new $Er(\"onuri: \"+c+\" in \"+w);\
-$dp(e,\"code\",{__proto__:null,value:c,writable:true,enumerable:true,configurable:true});throw e}";
+$dp(e,\"code\",{__proto__:null,value:c,enumerable:1});throw e}";
 
 /// The checker shared by export arguments and import results. `t` is a
 /// [`JsType::check_code`]; `w` names the export and parameter, or the
 /// import; `r` is 1 for an import result (a failure stops the instance) and
 /// 0 for an export argument (a failure throws before Wasm runs).
-const CHECK: &str = "function $c(v,t,w,r){let k=typeof v,o,g=1;\
-if(t<2){o=k==\"number\";g=$isI(v)&&(t?v>=0&&v<=4294967295:v>=-2147483648&&v<=2147483647)}\
-else if(t<4){o=k==\"bigint\";g=o&&(t>2?$aU(64,v):$aI(64,v))===v}\
-else if(t<5)o=k==\"number\";else if(t<6)o=k==\"boolean\";else o=v!=null;\
+const CHECK: &str = "function $c(v,t,w,r){\
+let o=t>5?v!=null:typeof v==(t<2||t==4?\"number\":t<4?\"bigint\":\"boolean\"),\
+g=!o||t>3||(t<2?$isI(v)&&(t?v>=0&&v<2**32:v>=-(2**31)&&v<2**31):(t>2?$aU(64,v):$aI(64,v))===v);\
 if(!o||!g){if(r)$tr(o?\"js_result_range\":\"js_result_type\",w);\
 throw new(o?$RE:$TE)(w+(o?\": out of range\":\": wrong type\"))}\
 return t==5?+v:v}";
 
 /// Entry of every export: the dead flag first, then the argument count.
 const ENTRY: &str = "function $a(a,n,w){if($D)throw $s();\
-if(a.length!==n)throw new $TE(w+\": expected \"+n+\" argument(s), got \"+a.length)}";
+if(a.length!=n)throw new $TE(w+\": expected \"+n+\" argument(s), got \"+a.length)}";
 
 /// An element handle from a `document` call must be an XHTML element whose
 /// tag is allowlisted (or `body`): a `<script>` would run if its text
 /// changed while connected, a `<style>` takes CSS, SVG and MathML have
-/// their own scripts and links ([`allow::LOOKUP_EXTRA`]).
-const ELEMENT: &str = "function $el(r,w){if(r==null)return null;if(!(typeof r==\"object\"&&\
-r.namespaceURI===\"http://www.w3.org/1999/xhtml\"&&$T[r.localName]===1))\
-$tr(\"js_denied_element\",w);return r}";
+/// their own scripts and links ([`allow::LOOKUP_EXTRA`]). Where `Element`
+/// exists, its `namespaceURI` and `localName` getters are captured at load
+/// ([`ELEMENT_CAPTURE`]): they brand-check, so a proxy or a non-element is
+/// denied, and a getter patched later is not consulted. A host without
+/// `Element` (the Node.js test host) gets the properties read.
+const ELEMENT: &str = "function $el(r,w){if(r==null)return null;let n,l;\
+try{if($eN){n=$eN(r);l=$eL(r)}else{n=r.namespaceURI;l=r.localName}}catch(e){}\
+if(n!==\"http://www.w3.org/1999/xhtml\"||$T[l]!==1)$tr(\"js_denied_element\",w);return r}";
+
+/// The `Element.prototype` getters `$el` uses, captured at load.
+const ELEMENT_CAPTURE: &str = "let $E=$g.Element,$eN,$eL;\
+if($E){$E=$E.prototype;$eN=$gg($E,\"namespaceURI\");$eL=$gg($E,\"localName\")}\n";
 
 /// Names an export may not take because JS looks them up **by string** on
 /// an object: `then`/`catch`/`finally` (promise duck-typing; `then` would
@@ -772,15 +848,14 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
     }
 
     g.out.push_str(CAPTURE);
+    for (name, src) in STACK {
+        g.func(name, ShimKind::Glue, src);
+    }
+    g.out.push_str("$pl();\n");
     let uses_bytes = spec
         .imports
         .iter()
         .any(|i| i.params.contains(&ImportParam::Bytes));
-    g.out.push_str(if uses_mem {
-        "let $I,$M,$D=0;\n"
-    } else {
-        "let $I,$D=0;\n"
-    });
     if uses_mem {
         g.out.push_str(CAPTURE_MEM);
     }
@@ -789,30 +864,35 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
     }
     if uses_str {
         g.out.push_str(
-            "const $td=new TextDecoder(\"utf-8\",{fatal:true,ignoreBOM:true}),\
-$dc=$cl.bind(TextDecoder.prototype.decode);\n",
+            "const $td=new TextDecoder(\"utf-8\",{fatal:1,ignoreBOM:1}),\
+$dc=$cl.bind($td.decode);\n",
         );
     }
     if spec.text_in.contains(&TextIn::Utf8Lossy) {
         // `encode` and the `length` getter only for the size of a string
         // that does not fit
         g.out.push_str(
-            "const $te=new TextEncoder(),$ei=$cl.bind(TextEncoder.prototype.encodeInto),\
-$en=$cl.bind(TextEncoder.prototype.encode),\
-$ln=$cl.bind($gd(Object.getPrototypeOf($U8.prototype),\"length\").get);\n",
+            "const $te=new TextEncoder(),$ei=$cl.bind($te.encodeInto),\
+$en=$cl.bind($te.encode),\
+$ln=$gg(Object.getPrototypeOf($U8.prototype),\"length\");\n",
         );
     }
     if spec.text_in.contains(&TextIn::Units) {
         g.out
-            .push_str("const $U16=Uint16Array,$cc=$cl.bind(String.prototype.charCodeAt);\n");
+            .push_str("const $U16=Uint16Array,$cc=$cl.bind(\"\".charCodeAt);\n");
     }
     if creates {
-        let tags: Vec<String> = allow::TAGS
+        let tags: Vec<&str> = allow::TAGS
             .iter()
             .chain(allow::LOOKUP_EXTRA)
-            .map(|t| format!("{t}:1"))
+            .copied()
             .collect();
-        let _ = writeln!(g.out, "const $T={{__proto__:null,{}}};", tags.join(","));
+        let _ = writeln!(
+            g.out,
+            "const $T={{__proto__:null}};for(const t of \"{}\".split(\" \"))$T[t]=1;",
+            tags.join(" ")
+        );
+        g.out.push_str(ELEMENT_CAPTURE);
     }
     g.func(
         "$s",
@@ -824,7 +904,7 @@ $ln=$cl.bind($gd(Object.getPrototypeOf($U8.prototype),\"length\").get);\n",
         g.func(
             "$x",
             ShimKind::Glue,
-            "function $x(f,a){if($D)throw $s();try{return $ap(f,void 0,a)}catch(e){$D=1;throw e}}",
+            "function $x(f,a){if($D)throw $s();try{return $ap(f,$I,a)}catch(e){$D=1;throw e}}",
         );
     }
     if checks || creates || sized {
@@ -1012,26 +1092,46 @@ let r=$ei($te,v,$mb(p,c));return r.read<v.length?$ln($en($te,v)):r.written}",
     // Loader: instantiates, calls no export (W2).
     let imports: Vec<String> = import_obj
         .iter()
-        .map(|(k, v)| format!("{}:{v}", js_str(k)))
+        .map(|(k, v)| {
+            if is_ident(k) {
+                format!("{k}:{v}")
+            } else {
+                format!("{}:{v}", js_str(k))
+            }
+        })
         .collect();
-    // null prototypes: the instance looks up exactly these names, and a
-    // missing one is a `LinkError`, never a getter on `Object.prototype`
+    // The instance looks up the module `js` (an own property) and in it
+    // exactly these names; a null prototype makes a missing one a
+    // `LinkError`, never a getter on `Object.prototype`.
     let import_arg = if imports.is_empty() {
-        "{__proto__:null}".to_string()
+        "{}".to_string()
     } else {
-        format!(
-            "{{__proto__:null,js:{{__proto__:null,{}}}}}",
-            imports.join(",")
-        )
+        format!("{{js:{{__proto__:null,{}}}}}", imports.join(","))
     };
+    // Runs once: a second call (also one made during an import) throws, so
+    // `$I`, `$M` and the dead flag never change under a running instance.
     // A `Module` is used as it is (`$Wm` throws on anything else); bytes are
-    // compiled first. The exports object has a null prototype and is frozen.
+    // compiled first (that promise gives out only the `Module`: `await`
+    // reads its `constructor`, so a getter there sees it, and nothing more).
+    // The instance comes from the `Instance` constructor: a promise that
+    // resolves to an instance looks up `then` on it, which a getter on
+    // `Object.prototype` would see. Where the constructor refuses a large
+    // module on the main thread (Chrome: `RangeError`), the fallback is
+    // `instantiate` after `Instance.prototype.then` is fixed to `undefined`
+    // (non-writable, non-configurable), so the lookup stops there; the
+    // promise gets its own `constructor`, so `await` reads nothing
+    // inherited. If `then` cannot be fixed, `$dp` throws and the shim does
+    // not load. The exports object has a null prototype and is frozen.
     g.func(
         "$load",
         ShimKind::Glue,
         &format!(
-            "export default async function $load(s){{let m=s;try{{$Wm(s)}}catch(e){{m=await $Wc(s)}}\
-$I=$xg(new $WI(m,{import_arg}));$D=0;{}}}",
+            "export default async function $load(s){{if($L-1)throw new $Er($L?\"onuri: load runs once\":\"onuri: stack unguarded\");$L=2;\
+let m=s,i,j={import_arg};try{{$Wm(s)}}catch(e){{m=await $Wc(s)}}\
+try{{i=new $WI(m,j)}}catch(e){{if(!(e instanceof $RE))throw e;\
+$dp($WI.prototype,\"then\",{{__proto__:null,value:void 0}});let p=$Wi(m,j);\
+$dp(p,\"constructor\",{{__proto__:null,value:$P}});i=await p}}\
+$I=$xg(i);{}}}",
             if uses_mem { "$M=$I.memory" } else { "" }
         ),
     );
