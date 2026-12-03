@@ -42,7 +42,7 @@ fn vulkan_oracle() {
     let mut passed = 0;
     let mut unsupported = Vec::new();
     for c in corpus() {
-        let words = lower_case(&c);
+        let words = common::lower_with(&c, i.denorm_preserve_f32);
         let uses_float = common::buffer_types(&c)
             .iter()
             .any(|t| matches!(t, onuri_interp::ir::Ty::Float { .. }));
@@ -113,33 +113,84 @@ fn vulkan_oracle() {
     );
     passed += 1;
     // The driver defect that made cg-spirv lower a signed remainder without `OpSRem`
-    // (ADR-0027): a minimal module, reported, not gated.
-    let xs: Vec<i32> = vec![46, -46, 7, -7, i32::MIN, i32::MAX, 0, 1];
-    let want: Vec<u32> = xs.iter().map(|x| x.wrapping_rem(-3) as u32).collect();
-    let probe = srem_probe();
-    if let Some(r) = common::spirv_val("srem_probe", &probe) {
-        r.unwrap();
+    // (ADR-0027 decision 6): a minimal module, reported, not gated. The SPIR-V specification
+    // defines `OpSRem` as "the remainder whose sign matches the sign of Operand 1".
+    let pairs: [(i32, i32); 8] = [
+        (46, 3),
+        (-46, 3),
+        (46, -3),
+        (-46, -3),
+        (-7, 2),
+        (-1, 7),
+        (i32::MIN, 7),
+        (i32::MAX, -5),
+    ];
+    let a: Vec<u32> = pairs.iter().map(|p| p.0 as u32).collect();
+    let b: Vec<u32> = pairs.iter().map(|p| p.1 as u32).collect();
+    let mut all_ok = true;
+    for signed in [true, false] {
+        let probe = srem_probe(signed);
+        if let Some(r) = common::spirv_val("srem_probe", &probe) {
+            r.unwrap();
+        }
+        let got = dev
+            .run(
+                &probe,
+                "probe",
+                &[
+                    vk::Arg::Buf(a.clone()),
+                    vk::Arg::Buf(b.clone()),
+                    vk::Arg::Buf(vec![0; 8]),
+                    vk::Arg::Buf(vec![0; 8]),
+                    vk::Arg::Buf(vec![0; 8]),
+                ],
+                [1, 1],
+            )
+            .unwrap();
+        let ty = if signed {
+            "OpTypeInt 32 1"
+        } else {
+            "OpTypeInt 32 0"
+        };
+        for (k, (what, want)) in [
+            (
+                "dynamic divisor",
+                pairs
+                    .iter()
+                    .map(|&(x, y)| x.wrapping_rem(y))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "constant 3",
+                pairs.iter().map(|&(x, _)| x.wrapping_rem(3)).collect(),
+            ),
+            (
+                "constant -3",
+                pairs.iter().map(|&(x, _)| x.wrapping_rem(-3)).collect(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let g: Vec<i32> = got[2 + k].iter().map(|&w| w as i32).collect();
+            if g == want {
+                println!("cg-spirv probe OpSRem ({ty}, {what}): matches");
+            } else {
+                all_ok = false;
+                println!(
+                    "cg-spirv probe OpSRem ({ty}, {what}): DIFFERS: pairs {pairs:?}, want {want:?}, got {g:?}"
+                );
+            }
+        }
     }
-    let got = dev
-        .run(
-            &probe,
-            "probe",
-            &[
-                vk::Arg::Buf(xs.iter().map(|&x| x as u32).collect()),
-                vk::Arg::Buf(vec![0; 8]),
-            ],
-            [1, 1],
-        )
-        .unwrap();
-    if got[1] == want {
-        println!("cg-spirv probe OpSRem by constant -3: matches");
-    } else {
-        println!(
-            "cg-spirv probe OpSRem by constant -3: DIFFERS: inputs {xs:?}, want {:?}, got {:?}",
-            want.iter().map(|&w| w as i32).collect::<Vec<_>>(),
-            got[1].iter().map(|&w| w as i32).collect::<Vec<_>>()
-        );
-    }
+    println!(
+        "cg-spirv probe OpSRem: {}",
+        if all_ok {
+            "all cases correct"
+        } else {
+            "defect present"
+        }
+    );
     if !unsupported.is_empty() {
         println!(
             "cg-spirv vulkan unsupported (float controls): {}",
@@ -149,52 +200,65 @@ fn vulkan_oracle() {
     println!("cg-spirv vulkan oracle ({}): {passed} kernels PASS", i.name);
 }
 
-/// `out[i] = in[i] srem -3` for the 8 invocations of one workgroup, with `OpSRem` on
-/// `OpTypeInt 32 1`, written with cg-spirv's module writer.
-fn srem_probe() -> Vec<u32> {
+/// For the 8 invocations of one workgroup: `d[i] = a[i] OpSRem b[i]`, `c3[i] = a[i] OpSRem 3`,
+/// `cm3[i] = a[i] OpSRem -3`, on `OpTypeInt 32 1` (`signed`) or `OpTypeInt 32 0`, written
+/// with cg-spirv's module writer.
+fn srem_probe(signed: bool) -> Vec<u32> {
     use cg_spirv::spirv::{Module, en, inst, op};
     let mut m = Module::new();
     m.capability(en::CAP_SHADER);
-    let (i32t, u32t) = (m.ty_i32(), m.ty_u32());
-    let arr = m.ty_runtime_array(i32t);
+    let u32t = m.ty_u32();
+    let it = if signed { m.ty_i32() } else { u32t };
+    let arr = m.ty_runtime_array(it);
     m.decorate(arr, en::DEC_ARRAY_STRIDE, &[4]);
     let st = m.ty_struct(&[arr]);
     m.decorate(st, en::DEC_BLOCK, &[]);
     m.member_decorate(st, 0, en::DEC_OFFSET, &[0]);
     let pst = m.ty_ptr(en::SC_STORAGE_BUFFER, st);
-    let vin = m.global_var(pst, en::SC_STORAGE_BUFFER);
-    let vout = m.global_var(pst, en::SC_STORAGE_BUFFER);
-    for (v, b) in [(vin, 0), (vout, 1)] {
-        m.decorate(v, en::DEC_DESCRIPTOR_SET, &[0]);
-        m.decorate(v, en::DEC_BINDING, &[b]);
-    }
+    let bufs: Vec<u32> = (0..5)
+        .map(|b| {
+            let v = m.global_var(pst, en::SC_STORAGE_BUFFER);
+            m.decorate(v, en::DEC_DESCRIPTOR_SET, &[0]);
+            m.decorate(v, en::DEC_BINDING, &[b]);
+            v
+        })
+        .collect();
     let v3 = m.ty_vec(u32t, 3);
     let pin = m.ty_ptr(en::SC_INPUT, v3);
     let lid = m.global_var(pin, en::SC_INPUT);
     m.decorate(lid, en::DEC_BUILTIN, &[en::BUILTIN_LOCAL_INVOCATION_ID]);
     let void = m.ty_void();
     let fnty = m.ty_fn(void, &[]);
-    let pe = m.ty_ptr(en::SC_STORAGE_BUFFER, i32t);
+    let pe = m.ty_ptr(en::SC_STORAGE_BUFFER, it);
     let c0 = m.const_u32(u32t, 0);
-    let cm3 = m.const_u32(i32t, -3i32 as u32);
-    let ids: Vec<u32> = (0..9).map(|_| m.id()).collect();
-    let [f, l, v, x, pa, a, r, po, _] = ids[..] else {
-        unreachable!()
-    };
+    let c3 = m.const_u32(it, 3);
+    let cm3 = m.const_u32(it, -3i32 as u32);
+    let (f, l, v, x) = (m.id(), m.id(), m.id(), m.id());
     let mut c = Vec::new();
     inst(&mut c, op::FUNCTION, &[void, f, 0, fnty]);
     inst(&mut c, op::LABEL, &[l]);
     inst(&mut c, op::LOAD, &[v3, v, lid]);
     inst(&mut c, op::COMPOSITE_EXTRACT, &[u32t, x, v, 0]);
-    inst(&mut c, op::ACCESS_CHAIN, &[pe, pa, vin, c0, x]);
-    inst(&mut c, op::LOAD, &[i32t, a, pa]);
-    inst(&mut c, op::S_REM, &[i32t, r, a, cm3]);
-    inst(&mut c, op::ACCESS_CHAIN, &[pe, po, vout, c0, x]);
-    inst(&mut c, op::STORE, &[po, r]);
+    let load = |m: &mut Module, c: &mut Vec<u32>, buf: u32| {
+        let (p, r) = (m.id(), m.id());
+        inst(c, op::ACCESS_CHAIN, &[pe, p, buf, c0, x]);
+        inst(c, op::LOAD, &[it, r, p]);
+        r
+    };
+    let a = load(&mut m, &mut c, bufs[0]);
+    let b = load(&mut m, &mut c, bufs[1]);
+    for (k, y) in [b, c3, cm3].into_iter().enumerate() {
+        let (r, p) = (m.id(), m.id());
+        inst(&mut c, op::S_REM, &[it, r, a, y]);
+        inst(&mut c, op::ACCESS_CHAIN, &[pe, p, bufs[2 + k], c0, x]);
+        inst(&mut c, op::STORE, &[p, r]);
+    }
     inst(&mut c, op::RETURN, &[]);
     inst(&mut c, op::FUNCTION_END, &[]);
     m.functions.extend(c);
-    m.entry_point(f, "probe", &[vin, vout, lid]);
+    let mut iface = bufs.clone();
+    iface.push(lid);
+    m.entry_point(f, "probe", &iface);
     m.execution_mode(f, en::MODE_LOCAL_SIZE, &[8, 1, 1]);
     m.finish()
 }

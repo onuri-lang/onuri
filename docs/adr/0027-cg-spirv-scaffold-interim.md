@@ -16,7 +16,13 @@ ADR-0025 lets `cg-spirv` start before RFC-A on the IR subset that needs no core 
 
 The frontend's L1 kernel cannot be the first input. Its buffers are `ptr<f32, private>` (G2), and it uses `add.trap`, `mul.trap` and `bounds.check` (device traps, RFC-A item 3). The first oracle corpus is therefore hand-written IR.
 
-The first oracle run found a driver defect. The NVIDIA driver 580.178.04 on the GTX 1050 Ti returns the dividend unchanged for `OpSRem` by the constant −3, on either integer signedness. `spirv-val` accepts the module, and lavapipe computes it as the specification says. The record is `bench/results/2026-12-04/gpu/`; the minimal module is `srem_probe` in `cg-spirv/tests/vulkan.rs`.
+The first oracle run found a driver defect in the NVIDIA driver 580.178.04 on the GTX 1050 Ti. Its `OpSRem` returns the unsigned remainder (the result of `OpUMod`) whenever an operand is negative. This holds for positive and negative divisors, for constant and dynamic divisors, and for both integer signednesses. For example, −46 `OpSRem` 3 gives 0, −7 `OpSRem` 2 gives 1, and a dynamic −1 `OpSRem` 7 gives 3.
+
+- **The specification:** `OpSRem` is "the remainder whose sign matches the sign of Operand 1".
+- **The module is valid:** `spirv-val` accepts it, and lavapipe computes it as specified.
+- **The other opcodes:** `OpSDiv`, `OpUDiv` and `OpUMod` are correct on both devices.
+- **The record:** `bench/results/2026-12-04/gpu/`. The minimal module is `srem_probe` in `cg-spirv/tests/vulkan.rs`, in both integer signednesses, with a dynamic divisor and the constants 3 and −3.
+- **`OpSMod`:** the review of #158 also found that `OpSMod` disagreed with floored semantics on both drivers. `cg-spirv` never emits it.
 
 ## Decision
 
@@ -43,6 +49,8 @@ To revert: lift a row by lowering it, with a corpus program that covers it on bo
 - The `k`-th `ptr<T, global>` parameter is the storage buffer at descriptor set 0, binding `k`: a `Block` struct whose member 0 (`Offset 0`) is a runtime array of `T` with `ArrayStride 4`.
 - The scalar parameters, in order, are the 4-byte members of one push-constant `Block`, at offsets 0, 4, 8, ….
 - A kernel buffer must be `ptr<T, global>`. A `private` or `host` pointer parameter is `unsupported_spirv`, never reinterpreted (G2).
+- **At most 32 scalar parameters.** That is 128 bytes, Vulkan's guaranteed minimum `maxPushConstantsSize`. A kernel with more is `unsupported_spirv`.
+- **No overlap.** The host binds a distinct, non-overlapping buffer to each binding. The buffers carry no `Aliased` decoration, so the device may assume they do not alias. A host that bound one buffer range twice would break that assumption. The test host never does.
 
 Only the test host uses this ABI. No Onuri program depends on it yet.
 
@@ -77,18 +85,24 @@ Every other barrier is `unsupported_spirv`, citing G3. The rule is stricter than
 
 To revert: replace the analysis with RFC-A item 2's verifier rule once accepted. The rejection tests in `cg-spirv/tests/errors.rs` move to the verifier's tests.
 
-### 6. Signed remainder without `OpSRem`; signed types stay signed
+### 6. Signed remainder without `OpSRem` (a driver-disagreement record)
 
-The module is valid and lavapipe agrees with the interpreter, so this is the driver-disagreement case of ADR-0025 decision 7. The backend avoids the defect instead of declaring the NVIDIA device unsupported:
+This is the driver-disagreement case of ADR-0025 decision 7:
+- lavapipe and NVIDIA give different results for one module;
+- the interpreter agrees with lavapipe;
+- the module is valid, and its meaning is the specification's (`OpSRem`: "the remainder whose sign matches the sign of Operand 1");
+- the minimal reproducing module is `srem_probe`.
 
-- **Signed remainder:** a signed `rem` by a constant `y` (not 0 or −1) lowers as `x − (x / y) · y`, with `OpSDiv`. That equals the IR's truncating remainder for every `x`. `rem` by −1 is the constant 0, and `div.wrap` by −1 is `OpSNegate`.
-- **Signedness:** IR `i32` values use `OpTypeInt 32 1`, the form shader compilers emit, rather than one unsigned type for both. That alone did not fix the defect, but it keeps the module on the drivers' well-tested path.
+The backend avoids the defect instead of declaring the NVIDIA device unsupported:
 
-A corpus test (`int_ops_i32`) catches a regression on either device. The probe keeps reporting what the driver does.
+- **Signed remainder:** a signed `rem` by a constant `y` (not 0 or −1) lowers as `x − (x / y) · y`, with `OpSDiv`, `OpIMul` and `OpISub`. That equals the IR's truncating remainder for every `x`, including `i32::MIN`. The review of #158 checked every sign combination. `rem` by −1 is the constant 0, and `div.wrap` by −1 is `OpSNegate`.
+- **Signedness:** IR `i32` values use `OpTypeInt 32 1`, the form shader compilers emit. A signed type does not avoid the defect, which shows on both signednesses.
+
+The corpus programs `int_ops_i32` and `branches` catch a regression on either device. The probe keeps reporting what each driver does.
 
 **Not a per-case ADR of decision 7.** That row covers a program counted as unsupported on one device. Here every corpus program passes on both devices, so this ADR records the workaround in its place. Any upstream report to NVIDIA is an external action, so it is Lumina's (ADR-0017).
 
-To revert: lower signed `rem` to `OpSRem` once the record shows a driver that computes the probe correctly on every device the lane uses.
+To revert: lower signed `rem` to `OpSRem` once the probe prints "all cases correct" on every device the lane uses.
 
 ### 7. `spirv-val` and the Vulkan host as oracles
 
@@ -98,10 +112,20 @@ To revert: lower signed `rem` to `OpSRem` once the record shows a driver that co
 
 To revert: none needed; these are test oracles (CONSTITUTION 2.5).
 
+### 8. Uninitialised device memory is a known gap
+
+On the device, a load from shared memory (`gpu.shared_alloc`) or a stack slot (`stack.alloc`) before any store gives an undefined value. In the interpreter it is an error.
+
+No corpus program reads uninitialised memory, because the interpreter would reject it. But a lowered kernel that does so is not checked on the device.
+
+RFC-0015 (RFC-A, #157) proposes a zeroing prologue that closes the gap.
+
+To revert: none needed; RFC-A's rule replaces this note.
+
 ## Consequences
 
 - `cg-spirv` joins the workspace (ADR-0025 Consequences).
 - The first lane stop line is met at this commit: a `cg-spirv` module that passes `spirv-val` and runs on lavapipe, within 15 sessions (ADR-0025 decision 7). The record is in `bench/results/2026-12-04/gpu/`.
-- **Criterion 5b, partly.** Every module of the tests passes `spirv-val`. The corpus has 18 programs, not yet 100, and every one passes on lavapipe and on the GTX 1050 Ti. The coverage test holds. The `irsmith` `gpu` profile is not started.
+- **Criterion 5b, partly.** Every module of the tests passes `spirv-val`. The corpus has 19 programs, not yet 100, and every one passes on lavapipe and on the GTX 1050 Ti. The coverage test holds. The `irsmith` `gpu` profile is not started.
 - **Criterion 5c, partly.** L1's `i32` variant matches the interpreter exactly at (33, 17, 9), (64, 64, 64) and (257, 129, 65) on both devices. At 1024³ it matches a test-side reference that is checked against the interpreter. The `f32` L1 and L2 wait for RFC-A, because they use the frontend.
 - **Not started:** VALUES' stage-2 rows (5a), the GPU programs of `tests/adversarial`, and `cg-x64`'s dynamic form (5d).

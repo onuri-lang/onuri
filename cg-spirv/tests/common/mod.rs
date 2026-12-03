@@ -16,9 +16,15 @@ pub fn module(src: &str) -> Module {
 }
 
 pub fn lower_case(c: &Case) -> Vec<u32> {
+    lower_with(c, false)
+}
+
+/// Lowers the case, declaring `DenormPreserve 32` when the device reports it (ADR-0025
+/// decision 5).
+pub fn lower_with(c: &Case, denorm_preserve: bool) -> Vec<u32> {
     let opts = cg_spirv::Options {
         local_size: c.size,
-        ..Default::default()
+        denorm_preserve,
     };
     cg_spirv::lower(&module(&c.src), &opts)
         .unwrap_or_else(|e| panic!("{}: {}", c.name, e.to_json()))

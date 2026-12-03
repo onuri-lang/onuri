@@ -275,9 +275,9 @@ impl Module {
     pub fn ty_u32(&mut self) -> u32 {
         self.intern(op::TYPE_INT, vec![32, 0], None)
     }
-    /// `OpTypeInt 32 1`: IR `i32`. SPIR-V allows the signed opcodes on either signedness, but
-    /// the NVIDIA driver 580.178.04 computes `OpSRem` on `OpTypeInt 32 0` operands as an
-    /// unsigned remainder (found by the oracle corpus), so signed values keep a signed type.
+    /// `OpTypeInt 32 1`: IR `i32`, the form shader compilers emit. It does not avoid the
+    /// NVIDIA 580.178.04 `OpSRem` defect, which shows on either signedness (ADR-0027
+    /// decision 6).
     pub fn ty_i32(&mut self) -> u32 {
         self.intern(op::TYPE_INT, vec![32, 1], None)
     }

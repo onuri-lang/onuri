@@ -1001,6 +1001,61 @@ fn @grid2d(%out: ptr<u32, global>) -> unit {
         size: [1, 1],
     });
 
+    // Every literal form of each type (review of #158, B1): integer literals of `f32` round
+    // once to nearest-even, as in the interpreter; integer extremes; `bool`.
+    let flits = [
+        "3",
+        "16777217",
+        "-16777217",
+        "16777219",
+        "2147483647",
+        "-2147483648",
+        "4294967295",
+        "0",
+        "-0.0",
+        "0.5",
+        "0.1",
+        "-3.75",
+    ];
+    let ilits = ["-2147483648", "2147483647", "-1", "0", "7"];
+    let ulits = ["4294967295", "2147483648", "0", "1"];
+    let mut src = header(
+        "lits",
+        "%of: ptr<f32, global>, %oi: ptr<i32, global>, %ou: ptr<u32, global>",
+    );
+    src += "    %h = const f32 0.5\n";
+    for (k, l) in flits.iter().enumerate() {
+        src += &format!(
+            "    %f{k} = const f32 {l}\n    %g{k} = fadd %f{k}, %h\n    %x{k} = const u32 {k}\n    %pf{k} = elem.addr %of, %x{k}\n    store %pf{k}, %g{k}\n"
+        );
+    }
+    for (k, l) in ilits.iter().enumerate() {
+        src += &format!(
+            "    %i{k} = const i32 {l}\n    %y{k} = const u32 {k}\n    %pi{k} = elem.addr %oi, %y{k}\n    store %pi{k}, %i{k}\n"
+        );
+    }
+    for (k, l) in ulits.iter().enumerate() {
+        src += &format!(
+            "    %u{k} = const u32 {l}\n    %pu{k} = elem.addr %ou, %y{k}\n    store %pu{k}, %u{k}\n"
+        );
+    }
+    let nb = ulits.len();
+    src += &format!(
+        "    %bt = const bool true\n    %bf = const bool false\n    %bx = xor %bt, %bf\n    %bz = zext.u32 %bx\n    %yb = const u32 {nb}\n    %pb = elem.addr %ou, %yb\n    store %pb, %bz\n    ret\n}}\n"
+    );
+    cases.push(Case {
+        name: "literals".into(),
+        src,
+        kernel: "lits",
+        args: vec![
+            A::Buf(vec![SENTINEL; flits.len()]),
+            A::Buf(vec![SENTINEL; ilits.len()]),
+            A::Buf(vec![SENTINEL; ulits.len() + 1]),
+        ],
+        groups: [1, 1],
+        size: [1, 1],
+    });
+
     cases.push(matmul_case(33, 17, 9));
     cases.push(matmul_case(64, 64, 64));
     cases.push(matmul_case(257, 129, 65));

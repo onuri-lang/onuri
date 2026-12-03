@@ -357,6 +357,44 @@ fn oracle_covers_every_supported_instruction() {
         assert!(seen.contains(s), "no oracle program uses `{s}`");
     }
     assert_eq!(terms, HashSet::from(["br", "cond_br", "ret"]));
+    // Every literal form of each type (review of #158, B1).
+    use onuri_interp::ir::{Lit, Op, Ty};
+    let mut forms: HashSet<&str> = HashSet::new();
+    for c in corpus() {
+        for f in &module(&c.src).fns {
+            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                if let Op::Const(t, l) = &i.op {
+                    forms.insert(match (t, l) {
+                        (Ty::Float { .. }, Lit::Int(v)) if *v < 0 => "f32 negative integer",
+                        (Ty::Float { .. }, Lit::Int(v)) if *v > 1 << 24 => "f32 inexact integer",
+                        (Ty::Float { .. }, Lit::Int(_)) => "f32 integer",
+                        (Ty::Float { .. }, _) => "f32 float",
+                        (Ty::Int { signed: true, .. }, Lit::Int(v)) if *v < 0 => "i32 negative",
+                        (Ty::Int { signed: true, .. }, _) => "i32",
+                        (Ty::Int { signed: false, .. }, Lit::Int(v)) if *v > i32::MAX as i128 => {
+                            "u32 high"
+                        }
+                        (Ty::Int { signed: false, .. }, _) => "u32",
+                        (Ty::Bool, _) => "bool",
+                        _ => "other",
+                    });
+                }
+            }
+        }
+    }
+    for f in [
+        "f32 negative integer",
+        "f32 inexact integer",
+        "f32 integer",
+        "f32 float",
+        "i32 negative",
+        "i32",
+        "u32 high",
+        "u32",
+        "bool",
+    ] {
+        assert!(forms.contains(f), "no oracle program has a `{f}` literal");
+    }
 }
 
 /// The frontend's kernels (L1 and L2) are not lowerable before RFC-A (G2, traps), but their

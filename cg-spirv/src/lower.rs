@@ -191,6 +191,21 @@ fn scan(f: &Func) -> Result<HashMap<String, Ty>, Diag> {
         }
         ty.insert(p.clone(), t.clone());
     }
+    let scalars = f
+        .params
+        .iter()
+        .filter(|(_, t)| !matches!(t, Ty::Ptr { .. }))
+        .count();
+    if scalars > 32 {
+        return Err(unsupported(
+            f,
+            f.line,
+            "kernel parameter",
+            format!(
+                "{scalars} scalar parameters; the push-constant block holds 32 (128 bytes, Vulkan's guaranteed `maxPushConstantsSize`; ADR-0027 decision 2)"
+            ),
+        ));
+    }
     for b in f.blocks.iter().skip(1) {
         for (p, t) in &b.params {
             if !is_scalar(t) {
@@ -283,7 +298,28 @@ fn check_op(f: &Func, i: &ir::Inst) -> Result<(), Diag> {
     let name = mnemonic(&i.op);
     let no = |why: &str| Err(unsupported(f, i.line, &name, why));
     match &i.op {
-        Op::Const(t, _) if is_scalar(t) => Ok(()),
+        Op::Const(t, l) if is_scalar(t) => match (t, l) {
+            (Ty::Bool, Lit::Bool(_)) | (Ty::Float { .. }, Lit::Float(..) | Lit::Int(_)) => Ok(()),
+            (Ty::Int { signed, .. }, Lit::Int(v)) => {
+                let (lo, hi) = if *signed {
+                    (i32::MIN as i128, i32::MAX as i128)
+                } else {
+                    (0, u32::MAX as i128)
+                };
+                if (lo..=hi).contains(v) {
+                    Ok(())
+                } else {
+                    no(&format!(
+                        "the literal {v} does not fit `{}` (the interpreter refuses it too)",
+                        ir::print::ty(t)
+                    ))
+                }
+            }
+            _ => no(&format!(
+                "a literal that is not a `{}` (the interpreter refuses it too)",
+                ir::print::ty(t)
+            )),
+        },
         Op::Const(t, _) => no(&format!(
             "type `{}` (32-bit scalars only)",
             ir::print::ty(t)
@@ -902,7 +938,18 @@ impl<'o> Cx<'o> {
                         let ft = self.m.ty_f32();
                         self.m.const_u32(ft, x.to_bits())
                     }
-                    (_, Lit::Int(v)) => {
+                    // An integer literal of a float type: one rounding to nearest-even, as the
+                    // interpreter's `int_to_float` does (review of #158, B1).
+                    (Ty::Float { .. }, Lit::Int(v)) => {
+                        let x = if *v < 0 {
+                            *v as i64 as f32
+                        } else {
+                            *v as u64 as f32
+                        };
+                        let ft = self.m.ty_f32();
+                        self.m.const_u32(ft, x.to_bits())
+                    }
+                    (Ty::Int { .. }, Lit::Int(v)) => {
                         fc.consts.insert(i.dest.clone().expect("dest"), norm(*v, t));
                         let it = self.ty(t);
                         self.m.const_u32(it, *v as u32)
@@ -949,9 +996,9 @@ impl<'o> Cx<'o> {
                     BinOp::Div if s => op::S_DIV,
                     BinOp::Div => op::U_DIV,
                     // x - (x / y) * y rather than `OpSRem`: the NVIDIA driver 580.178.04
-                    // gives the dividend unchanged for `OpSRem` by a negative constant (the
-                    // oracle corpus, `int_ops_i32`; ADR-0027). Exact for every y but 0 and -1,
-                    // which are handled above.
+                    // returns the unsigned remainder for `OpSRem` whenever an operand is
+                    // negative (ADR-0027 decision 6). Exact for every y but 0 and -1, which
+                    // are handled above.
                     BinOp::Rem if s => {
                         let q = emit(self, fc, op::S_DIV, &[x, y]);
                         let qy = emit(self, fc, op::I_MUL, &[q, y]);

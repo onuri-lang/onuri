@@ -448,3 +448,34 @@ fn dynamic_out_of_bounds_is_an_interpreter_error() {
     };
     assert!(common::interp(&c).is_err());
 }
+
+#[test]
+fn literals_the_interpreter_refuses_are_refused() {
+    // Review of #158, B1: each of these is a run-time error in the interpreter.
+    for (decl, why) in [
+        ("const bool 1", "not a `bool`"),
+        ("const i32 3000000000", "does not fit `i32`"),
+        ("const i32 -2147483649", "does not fit `i32`"),
+        ("const u32 -1", "does not fit `u32`"),
+        ("const u32 4294967296", "does not fit `u32`"),
+        ("const i32 1.5", "not a `i32`"),
+    ] {
+        rejects(
+            &kernel(OUT, &format!("    %c = {decl}\n    ret\n")),
+            "const",
+            why,
+        );
+    }
+}
+
+#[test]
+fn more_than_32_scalar_parameters_are_refused() {
+    let params: Vec<String> = (0..33).map(|k| format!("%s{k}: u32")).collect();
+    rejects(
+        &kernel(&params.join(", "), "    ret\n"),
+        "kernel parameter",
+        "holds 32",
+    );
+    let params: Vec<String> = (0..32).map(|k| format!("%s{k}: u32")).collect();
+    lowers("push_32", &kernel(&params.join(", "), "    ret\n"));
+}
