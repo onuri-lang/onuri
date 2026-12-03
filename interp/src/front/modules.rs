@@ -988,7 +988,8 @@ impl Parsed {
             super::check_reserved(&m.f.items).map_err(|d| d.with("file", m.file.clone()))?;
             all.extend(super::text_library());
         }
-        lower::lower(&all, self.cand).map_err(|d| {
+        // A per-module check: only the package's own lowering below is the marked IR.
+        super::borrowck::without_capture(|| lower::lower(&all, self.cand)).map_err(|d| {
             let hint = hints
                 .iter()
                 .filter(|h| mentions(&d.msg, &h.name))

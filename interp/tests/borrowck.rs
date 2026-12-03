@@ -358,6 +358,197 @@ fn scope_errors(f: &Func, locals: &[String]) -> Vec<String> {
     errs
 }
 
+/// The side-table entries of the markers left in `f` (a marker lowering emitted on code it
+/// then discarded keeps its entry, unused).
+fn markers_sites(f: &MarkedFunc) -> impl Iterator<Item = &borrowck::Site> {
+    f.func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| borrowck::marker(&i.op).map(|(_, k, _)| &f.sites[k]))
+}
+
+/// [`scope_errors`] and [`dead_errors`] of a marked function.
+fn all_scope_errors(f: &MarkedFunc) -> Vec<String> {
+    let mut e = scope_errors(&f.func, &f.locals);
+    e.extend(dead_errors(f));
+    e
+}
+
+/// Every `storage.dead` names a root this function owns (a `stack.alloc` slot, a by-value
+/// parameter the side table lists as a local, or in a task's poll function a field of the
+/// task state), and nothing uses that slot, or a pointer derived from it, after the
+/// `storage.dead` on any path until the slot is written again (a store or copy into it, or a
+/// call that fills it as its result slot).
+fn dead_errors(f: &MarkedFunc) -> Vec<String> {
+    let func = &f.func;
+    let defs: HashMap<String, Op> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| i.dest.clone().map(|d| (d, i.op.clone())))
+        .collect();
+    let root_of = |v: &str| -> String {
+        let mut v = v.to_string();
+        for _ in 0..64 {
+            match defs.get(&v) {
+                Some(Op::FieldAddr(p, _) | Op::ElemAddr(p, _)) if p != "%task.st" => v = p.clone(),
+                Some(op) => match borrowck::marker(op) {
+                    Some((m, _, Some(p))) if m.is_borrow() => v = p.to_string(),
+                    _ => return v,
+                },
+                None => return v,
+            }
+        }
+        v
+    };
+    let mut errs = Vec::new();
+    let poll = func.name.ends_with(".poll");
+    for b in &func.blocks {
+        for i in &b.insts {
+            if let Some((Marker::StorageDead, _, Some(s))) = borrowck::marker(&i.op) {
+                let ok = match defs.get(s) {
+                    Some(Op::StackAlloc(_)) => true,
+                    Some(Op::FieldAddr(t, _)) => poll && t == "%task.st",
+                    _ => s.starts_with("%arg.") && f.locals.iter().any(|l| l == s),
+                };
+                if !ok {
+                    errs.push(format!(
+                        "{}: storage.dead of `{s}`, which is no root this function owns",
+                        func.name
+                    ));
+                }
+            }
+        }
+    }
+    let idx: HashMap<&str, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label.as_str(), i))
+        .collect();
+    let succ = |t: &Term| -> Vec<usize> {
+        let ls: Vec<&String> = match t {
+            Term::Br(l, _) => vec![l],
+            Term::CondBr(_, (a, _), (b, _)) => vec![a, b],
+            Term::Switch(_, (d, _), cs) => {
+                let mut v = vec![d];
+                v.extend(cs.iter().map(|(_, (l, _))| l));
+                v
+            }
+            Term::Ret(_) | Term::Trap(_) => vec![],
+        };
+        ls.into_iter()
+            .filter_map(|l| idx.get(l.as_str()).copied())
+            .collect()
+    };
+    // May-dead sets per block entry.
+    let mut at: Vec<Option<Vec<String>>> = vec![None; func.blocks.len()];
+    at[0] = Some(Vec::new());
+    let mut work = vec![0usize];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(bi) = work.pop() {
+        let mut dead = at[bi].clone().unwrap();
+        let blk = &func.blocks[bi];
+        for (k, i) in blk.insts.iter().enumerate() {
+            if let Some((m, _, p)) = borrowck::marker(&i.op) {
+                match (m, p) {
+                    (Marker::StorageDead, Some(s)) => {
+                        if !dead.iter().any(|d| d == s) {
+                            dead.push(s.to_string());
+                        }
+                    }
+                    (_, Some(p)) => {
+                        let r = root_of(p);
+                        if dead.contains(&r) && seen.insert((bi, k)) {
+                            errs.push(format!(
+                                "{}: `{}` on `{r}` after its storage.dead in ^{}",
+                                func.name,
+                                m.name(),
+                                blk.label
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let out = f.call(bi, k).map(|c| c.args.clone());
+            let ops: Vec<(String, bool)> = match &i.op {
+                // Computing an address uses nothing.
+                Op::FieldAddr(..) | Op::ElemAddr(..) => vec![],
+                Op::Store(p, v) | Op::VolatileStore(p, v) | Op::AtomicStore(p, v) => {
+                    vec![(p.clone(), true), (v.clone(), false)]
+                }
+                Op::CopyBytes(d, src, _) => vec![(d.clone(), true), (src.clone(), false)],
+                Op::HeapTryAllocN(_, _, d) => vec![(d.clone(), true)],
+                Op::Call(_, a) | Op::CallExtern(_, a) => a
+                    .iter()
+                    .enumerate()
+                    .map(|(j, x)| {
+                        let fills = out
+                            .as_ref()
+                            .is_some_and(|o| o.get(j) == Some(&ArgKind::Out));
+                        (x.clone(), fills)
+                    })
+                    .collect(),
+                Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) | Op::HeapFree(p) => {
+                    vec![(p.clone(), false)]
+                }
+                Op::AtomicAdd { ptr, .. } => vec![(ptr.clone(), false)],
+                _ => vec![],
+            };
+            for (o, writes) in ops {
+                let r = root_of(&o);
+                if let Some(pos) = dead.iter().position(|d| *d == r) {
+                    if writes {
+                        dead.remove(pos);
+                    } else if seen.insert((bi, k)) {
+                        errs.push(format!(
+                            "{}: `{r}` used after its storage.dead in ^{} ({:?})",
+                            func.name, blk.label, i.op
+                        ));
+                    }
+                }
+            }
+        }
+        let t = &blk.term;
+        let tu: Vec<&String> = match t {
+            Term::Br(_, a) => a.iter().collect(),
+            Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c).chain(a).chain(d).collect(),
+            Term::Switch(c, (_, a), cs) => std::iter::once(c)
+                .chain(a)
+                .chain(cs.iter().flat_map(|(_, (_, a))| a))
+                .collect(),
+            Term::Ret(r) => r.iter().collect(),
+            Term::Trap(_) => vec![],
+        };
+        for v in tu {
+            let r = root_of(v);
+            if dead.contains(&r) && seen.insert((bi, usize::MAX)) {
+                errs.push(format!(
+                    "{}: `{r}` used by the terminator of ^{} after its storage.dead",
+                    func.name, blk.label
+                ));
+            }
+        }
+        for n in succ(t) {
+            let mut next = at[n].clone().unwrap_or_default();
+            let before = at[n].clone();
+            for d in &dead {
+                if !next.contains(d) {
+                    next.push(d.clone());
+                }
+            }
+            if before.as_ref() != Some(&next) {
+                at[n] = Some(next);
+                work.push(n);
+            }
+        }
+    }
+    errs
+}
+
 fn op_uses(op: &Op, v: &str) -> bool {
     match op {
         Op::Call(_, a) | Op::CallExtern(_, a) => a.iter().any(|x| x == v),
@@ -398,7 +589,7 @@ fn f(x: u32) -> Result<u32, E> { var a = [x, 1u32]; var v: Vec<u32> = Vec::new()
                 .iter()
                 .filter(|(m, ..)| *m == Marker::StorageDead)
                 .count();
-            let errs = scope_errors(&f.func, &f.locals);
+            let errs = all_scope_errors(f);
             assert!(errs.is_empty(), "{errs:#?}\n{}", borrowck::dump(f));
         }
         assert!(deads > 0, "no storage.dead in {src}");
@@ -650,9 +841,17 @@ fn same(
             stats.markers[k] += n;
         }
         stats.calls += f.calls.len();
+        stats
+            .scopes
+            .extend(markers_sites(f).filter(|s| s.line == 0).map(|s| {
+                format!(
+                    "{what}: {}: a side-table entry with no line: {s:?}",
+                    f.func.name
+                )
+            }));
         if with.is_ok() {
             stats.scopes.extend(
-                scope_errors(&f.func, &f.locals)
+                all_scope_errors(f)
                     .into_iter()
                     .map(|e| format!("{what}: {e}")),
             );
@@ -876,7 +1075,7 @@ fn every_scoped_slot_ends_on_every_path() {
     for src in SCOPE_PROGS {
         let m = marked(src);
         for f in &m.funcs {
-            let errs = scope_errors(&f.func, &f.locals);
+            let errs = all_scope_errors(f);
             assert!(errs.is_empty(), "{errs:#?}\n{}", borrowck::dump(f));
             // Negative: drop every `storage.dead` of one local at a time, and the check reports
             // that local (it is used, so some path reaches `ret` with it in scope).
@@ -989,4 +1188,116 @@ fn the_markers_check_runs_in_process() {
             let _ = compile_library(&src, Candidate::A);
         }
     });
+}
+
+/// Review of #135 (B1): a reference parameter is the caller's object, so no `storage.dead`
+/// ever names it; only a moved resource parameter is the callee's to end.
+#[test]
+fn reference_parameters_are_never_ended() {
+    let src = "extern fn output(v: u32);
+struct P { x: u32, y: u32 }
+resource struct R { v: Vec<u32> }
+fn inc(x: &mut u32) { *x = *x + 1; }
+fn g(w: &mut Vec<u32>) -> u32 { w.push(3); return w.len(); }
+fn s(a: &[u32]) -> &[u32] { return a; }
+fn px(p: &P) -> &u32 { return &p.x; }
+fn pm(p: &mut P) -> &mut P { return p; }
+fn byv(p: P) -> u32 { return p.x; }
+fn rd(r: &R) -> u32 { return r.v.len(); }
+fn take(r: R) -> u32 { return r.v.len(); }
+#[entry] fn main() { var a = 1u32; inc(&mut a); var v: Vec<u32> = Vec::new(); output(g(&mut v)); let b = [1u32, 2]; output(s(&b)[0]); var p = P { x: 1, y: 2 }; let r = px(&p); output(*r); let q = pm(&mut p); q.y = 3; output(byv(p) + a); let w = R { v: Vec::new() }; output(rd(&w)); output(take(w)); }";
+    let m = marked(src);
+    for f in &m.funcs {
+        let errs = all_scope_errors(f);
+        assert!(errs.is_empty(), "{errs:#?}\n{}", borrowck::dump(f));
+        let ended: Vec<String> = markers(f)
+            .into_iter()
+            .filter(|(m, _, _, p)| {
+                *m == Marker::StorageDead && p.as_deref().is_some_and(|p| p.starts_with("%arg."))
+            })
+            .map(|(_, _, _, p)| p.unwrap())
+            .collect();
+        let want: &[&str] = if f.func.name == "@take" {
+            &["%arg.r"]
+        } else {
+            &[]
+        };
+        assert_eq!(ended, want, "{}", borrowck::dump(f));
+    }
+    // The corpus functions the review named.
+    for (path, name) in [
+        ("interp/tests/borrowck/probes/r1.onu", "@idh"),
+        ("interp/tests/borrowck/probes/r1.onu", "@sw"),
+    ] {
+        let m = marked(&std::fs::read_to_string(repo().join(path)).unwrap());
+        let f = func(&m, name);
+        assert!(
+            !markers(f)
+                .iter()
+                .any(|(m, _, _, p)| *m == Marker::StorageDead
+                    && p.as_deref().is_some_and(|p| p.starts_with("%arg."))),
+            "{}",
+            borrowck::dump(f)
+        );
+    }
+    // The check itself catches an end on a reference parameter and a use after an end.
+    let m = marked(src);
+    let mut f = func(&m, "@px").clone();
+    let b = &mut f.func.blocks[0];
+    let at = b.insts.len();
+    b.insts.insert(
+        at,
+        borrowck::marker_inst(Marker::StorageDead, 0, Some("%arg.p".into()), 1),
+    );
+    let errs = dead_errors(&f);
+    assert!(errs.iter().any(|e| e.contains("no root")), "{errs:#?}");
+    assert!(errs.iter().any(|e| e.contains("terminator")), "{errs:#?}");
+    let mut f = func(&m, "@main").clone();
+    let b = &mut f.func.blocks[0];
+    let slot = b
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::StackAlloc(_) => i.dest.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let k = b
+        .insts
+        .iter()
+        .position(|i| !matches!(i.op, Op::StackAlloc(_)))
+        .unwrap();
+    // Ended right after the allocations: its first use is then after its end (it is
+    // initialised by a store, so only a later read is flagged).
+    b.insts.insert(
+        k,
+        borrowck::marker_inst(Marker::StorageDead, 0, Some(slot.clone()), 1),
+    );
+    let first_store = b
+        .insts
+        .iter()
+        .position(|i| matches!(&i.op, Op::Store(p, _) if *p == slot));
+    if let Some(sk) = first_store {
+        b.insts.remove(sk);
+    }
+    assert!(
+        dead_errors(&f)
+            .iter()
+            .any(|e| e.contains("after its storage.dead")),
+        "{}",
+        borrowck::dump(&f)
+    );
+}
+
+/// Review of #135 (N1): every `storage.dead` names a line.
+#[test]
+fn every_scope_end_names_a_line() {
+    for src in SCOPE_PROGS {
+        let m = marked(src);
+        for f in &m.funcs {
+            for s in markers_sites(f) {
+                assert!(s.line > 0, "{s:?} in\n{}", borrowck::dump(f));
+            }
+        }
+    }
 }

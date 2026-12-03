@@ -375,6 +375,13 @@ pub fn difference(a: &Result<ir::Module, Diag>, b: &Result<ir::Module, Diag>) ->
     }
 }
 
+/// Run `f` (a lowering that is not the program's own, such as a package's per-module check)
+/// without collecting its marked IR.
+pub(crate) fn without_capture<T>(f: impl FnOnce() -> T) -> T {
+    let _g = CaptureGuard(Some(CAPTURE.with(|c| c.replace(None))));
+    f()
+}
+
 /// Run `f` (a compile) and collect the marked IR of every user function it lowers.
 pub fn with_marked<T>(f: impl FnOnce() -> T) -> (T, Vec<MarkedFunc>) {
     let mut g = CaptureGuard(Some(CAPTURE.with(|c| c.replace(Some(Vec::new())))));

@@ -1821,6 +1821,12 @@ struct Fx<'a> {
     bk_want: Option<(borrowck::Marker, borrowck::Role, String)>,
     /// Slots made by `slot` (a binding's own storage, unlike a reference's referent).
     bk_slots: HashSet<String>,
+    /// By-value resource parameters the function owns (`own` bound them, the caller moved
+    /// them): their slot is a root the function's scope ends. A reference parameter (`&T`,
+    /// `&mut T`) is the caller's object and never gets `storage.dead`; nor does a copyable
+    /// struct passed by value (lowering may pass the caller's slot), nor the destructor's own
+    /// parameter, which is the caller's slot being destroyed.
+    bk_owned_args: HashSet<String>,
     /// Per scope (parallel to `scopes`): the root slots bound in it, in order, with the name
     /// (shadowed bindings included); each gets `storage.dead` when the scope ends.
     bk_scope_slots: Vec<Vec<(String, String)>>,
@@ -2027,7 +2033,11 @@ impl Fx<'_> {
         if !borrowck::emitting() || self.cand != Candidate::A {
             return;
         }
-        let line = if line == 0 { self.bk_close_line } else { line };
+        let line = if self.bk_close_line != 0 {
+            self.bk_close_line
+        } else {
+            line
+        };
         let mut dead: Vec<(String, String)> = Vec::new();
         for sc in self.bk_scope_slots[from..].iter().rev() {
             for d in sc.iter().rev() {
@@ -2041,6 +2051,17 @@ impl Fx<'_> {
 
     /// `storage.dead` for each slot of `dead`.
     fn bk_dead(&mut self, dead: Vec<(String, String)>, line: usize) {
+        // An edge lowering made with no line of its own: the line of the code just before it.
+        let line = match line {
+            0 => self
+                .insts
+                .iter()
+                .rev()
+                .map(|i| i.line)
+                .find(|l| *l > 0)
+                .unwrap_or(self.end_line),
+            l => l,
+        };
         for (slot, name) in dead {
             self.bk_mark(
                 borrowck::Marker::StorageDead,
@@ -2054,7 +2075,7 @@ impl Fx<'_> {
 
     /// Whether `slot` is a root slot a binding owns: made by `slot`, or a by-value parameter.
     fn bk_root(&self, slot: &str) -> bool {
-        self.bk_slots.contains(slot) || slot.starts_with("%arg.")
+        self.bk_slots.contains(slot) || self.bk_owned_args.contains(slot)
     }
 
     /// `name` is bound to root slot `slot` in the current scope: its scope ends it, not its
@@ -6633,6 +6654,11 @@ impl Fx<'_> {
             .unwrap()
             .push((owner.clone(), slot.to_string(), tyname.clone()));
         self.owner_names.insert(owner.clone(), name.to_string());
+        // A copyable struct passed by value may be the caller's own slot (§5.4, B F11): only
+        // a moved resource is the callee's to end.
+        if slot.starts_with("%arg.") && !is_copy(ty) {
+            self.bk_owned_args.insert(slot.to_string());
+        }
         self.bk_bound(slot, name);
         Binding::Res {
             slot: slot.to_string(),
@@ -8485,7 +8511,7 @@ impl Fx<'_> {
             Ok(()) if !self.diverged => {
                 let depth = self.scope_res.len() - 1;
                 // The drops keep line 0 (stage 1's IR); `storage.dead` names the block's end.
-                self.bk_close_line = stmts.last().map_or(0, s_line);
+                self.bk_close_line = stmts.last().map_or(0, bk_stmt_line);
                 let r = self.emit_drops(depth, 0);
                 self.bk_close_line = 0;
                 r
@@ -9062,7 +9088,7 @@ impl Fx<'_> {
         let mark = self.bk_temps.len();
         let r = self.stmt_body(s);
         if r.is_ok() {
-            let line = match s_line(s) {
+            let line = match bk_stmt_line(s) {
                 0 => self.insts.last().map_or(0, |i| i.line),
                 l => l,
             };
@@ -10421,6 +10447,28 @@ fn has_index(e: &Expr) -> bool {
 }
 
 /// The line a loop statement starts on.
+/// The line of a statement, for the side table (RFC-0013 §4.3): every statement has one, a
+/// block its last statement's.
+fn bk_stmt_line(s: &Stmt) -> usize {
+    match s {
+        Stmt::Let { line, .. }
+        | Stmt::Assign { line, .. }
+        | Stmt::For { line, .. }
+        | Stmt::OpAssign { line, .. }
+        | Stmt::Shared { line, .. }
+        | Stmt::Match { line, .. }
+        | Stmt::Loop(_, line)
+        | Stmt::Break(_, line)
+        | Stmt::Continue(_, line)
+        | Stmt::Return(_, line)
+        | Stmt::Critical(_, line) => *line,
+        Stmt::Expr(e) | Stmt::Tail(e) => e.line,
+        Stmt::If { cond, .. } | Stmt::While { cond, .. } => cond.line,
+        Stmt::Labeled(_, s) => bk_stmt_line(s),
+        Stmt::Block(b) | Stmt::Unsafe(b) => b.last().map_or(0, bk_stmt_line),
+    }
+}
+
 fn s_line(s: &Stmt) -> usize {
     match s {
         Stmt::While { cond, .. } => cond.line,
@@ -11639,6 +11687,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             bk_calls: Vec::new(),
             bk_want: None,
             bk_slots: HashSet::new(),
+            bk_owned_args: HashSet::new(),
             bk_scope_slots: vec![Vec::new()],
             bk_temps: Vec::new(),
             bk_loop_temps: Vec::new(),
@@ -11744,7 +11793,11 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
         fx.stmts(&f.body)?;
         if !fx.diverged {
-            fx.emit_drops(0, f.line)?;
+            // `storage.dead` at the end of the body names its last statement's line.
+            fx.bk_close_line = f.body.last().map_or(f.line, bk_stmt_line);
+            let r = fx.emit_drops(0, f.line);
+            fx.bk_close_line = 0;
+            r?;
         }
         // Falling off the end: unit functions return; others trap (no return value on that path).
         let term = if fx.ret == Ty::Unit {
