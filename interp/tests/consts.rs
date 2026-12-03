@@ -919,3 +919,107 @@ fn an_immutable_global_is_an_error_whose_fix_compiles() {
     assert_eq!((extra(&d, "file"), d.line), (Some("cfg.onu"), 2));
     assert_eq!(extra(&d, "fix"), Some("write `pub const K: u32 = 5;`"));
 }
+
+/// Review of #117: a fix never changes a value. An `f32` item is rebuilt at `f32` width (one
+/// rounding, as written); a literal that overflows gives no paste-ready fix; a type that cannot
+/// be a `const` gets the `global var` fix; arrays of `Atomic` stay globals.
+#[test]
+fn an_immutable_global_fix_keeps_every_value() {
+    fn bits(src: &str) -> u32 {
+        match ret_val(src) {
+            Val::Float { v, .. } => (v as f32).to_bits(),
+            v => panic!("{v:?}"),
+        }
+    }
+    let main = "#[entry] fn main() -> f32 { return X; }";
+    for lit in [
+        "1.1262136101722717285156251",
+        "1.1262136101722717285156251f32",
+        "0.1",
+        "340282346638528859811704183484516925440.0",
+        "0.000000000000000000000000000000000000000000001",
+    ] {
+        let item = format!("global X: f32 = {lit};");
+        let d = reject(&format!("{item}\n{main}"));
+        let fix = extra(&d, "fix").unwrap_or_else(|| panic!("{}", d.to_json()));
+        let pasted = fix
+            .strip_prefix("write `")
+            .and_then(|f| f.strip_suffix('`'))
+            .unwrap();
+        let want = bits(&format!("global var X: f32 = {lit};\n{main}"));
+        assert_eq!(
+            bits(&format!("{pasted}\n{main}")),
+            want,
+            "{item} -> {pasted}"
+        );
+        assert_eq!(
+            bits(&format!("const X: f32 = {lit};\n{main}")),
+            want,
+            "{item}"
+        );
+    }
+    let want = bits(
+        "const X: f32 = 1.1262136101722717285156251;\n#[entry] fn main() -> f32 { return X; }",
+    );
+    assert_eq!(want, 0x3F90_27C5);
+    // An `f32` array, likewise.
+    let d = reject("global T: [f32; 2] = [1.1262136101722717285156251; 2];\n#[entry] fn main() {}");
+    assert_eq!(
+        extra(&d, "fix"),
+        Some("write `const T: [f32; 2] = [1.1262137; 2];`")
+    );
+    // A literal that overflows its width has no text that reads back to it: no fix.
+    for item in [
+        "global X: f32 = 1000000000000000000000000000000000000000.0;".to_string(),
+        format!("global X: f64 = 1{}.0;", "0".repeat(400)),
+    ] {
+        let d = reject(&format!("{item}\n#[entry] fn main() {{}}"));
+        assert_eq!(
+            extra(&d, "rule"),
+            Some("immutable_global"),
+            "{}",
+            d.to_json()
+        );
+        assert_eq!(extra(&d, "fix"), None, "{item}: {}", d.to_json());
+    }
+    // A fixed collection or another non-const type: the fix is `global var`, and it compiles.
+    for (item, fixed) in [
+        (
+            "global Q: FixedVec<u32, 4> = FixedVec::new();",
+            "global var Q: FixedVec<u32, 4> = FixedVec::new();",
+        ),
+        (
+            "global S: FixedString<8> = FixedString::new();",
+            "global var S: FixedString<8> = FixedString::new();",
+        ),
+    ] {
+        let main = "#[entry] fn main() {}";
+        let d = reject(&format!("{item}\n{main}"));
+        assert_eq!(
+            extra(&d, "rule"),
+            Some("immutable_global"),
+            "{}",
+            d.to_json()
+        );
+        assert!(d.msg.contains("global var"), "{}", d.to_json());
+        assert_eq!(extra(&d, "fix"), Some(format!("write `{fixed}`").as_str()));
+        compile(&format!("{fixed}\n{main}")).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    }
+    // `pub`: a `pub global var` is not allowed either, so the fix names accessors.
+    let d = reject("pub global Q: FixedVec<u32, 4> = FixedVec::new();\n#[entry] fn main() {}");
+    assert!(
+        extra(&d, "fix").is_some_and(|f| f.contains("pub fn")),
+        "{}",
+        d.to_json()
+    );
+    // An array of `Atomic` cells is an `Atomic` global: not this error.
+    let d = compile("global A: [Atomic<u32>; 2] = [0u32; 2];\n#[entry] fn main() {}");
+    if let Err(d) = d {
+        assert_ne!(
+            extra(&d, "rule"),
+            Some("immutable_global"),
+            "{}",
+            d.to_json()
+        );
+    }
+}
