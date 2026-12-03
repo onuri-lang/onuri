@@ -3263,6 +3263,7 @@ impl Fx<'_> {
                 let ExprKind::Span(lo, hi) = &range.kind else {
                     return Err(err(line, "`get` takes a byte range: `s.get(a..b)`"));
                 };
+                self.view_first(recv, &[lo, hi], "range of `get`", "slices")?;
                 let Some(dst) = self.res_dest.take() else {
                     return Err(text_unused(line, "`get`"));
                 };
@@ -3707,6 +3708,7 @@ impl Fx<'_> {
             return Ok((p, *pointee, len, m, k));
         }
         if let ExprKind::Range(base, lo, hi) = &e.kind {
+            self.view_first(base, &[lo, hi], "range bound", "slices")?;
             let (p, t, len, m, k) = self.view(base)?;
             if k == VKind::CStr {
                 return Err(err(
@@ -5259,6 +5261,28 @@ impl Fx<'_> {
         out.into_iter()
     }
 
+    /// A view (its pointer and length) is made before the `parts` that use it run (an index,
+    /// range bounds, the range of text `get`): none of them may change what the view borrows
+    /// (`v.as_slice()[pushr(&mut v)]`, `&v[0..pushr(&mut v)]`, `{ v.as_slice() }[…]`), or the
+    /// bounds would be checked against the old length (ADR-0007 principle 2).
+    fn view_first(&self, base: &Expr, parts: &[&Expr], what: &str, verb: &str) -> R<()> {
+        for r in self.view_roots(base) {
+            let mut roots = vec![r.to_string()];
+            roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
+            for g in &roots {
+                if let Some(x) = parts.iter().find(|x| self.acc_expr(x, g) > 1) {
+                    return Err(err(
+                        x.line,
+                        format!(
+                            "the {what} changes `{g}`, which the view it {verb} borrows; bind the {what} with `let` first"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The variables a view, reference or place expression lends: what `arg_root` gives, and
     /// through a value scope (the value of a block, `if` or `match`, RFC-0012 4.3) the union
     /// over its result-producing branches, wherever it sits among the forms `arg_root` looks
@@ -5317,16 +5341,43 @@ impl Fx<'_> {
             }
             ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
                 let mut vs = Vec::new();
-                branch_values(e, false, &mut vs);
-                if vs.iter().any(|(_, local)| *local) {
-                    mentioned(out);
-                }
-                for (v, _) in vs {
-                    self.view_roots_into(v, out);
+                branch_bindings(e, &Bound::default(), &mut vs);
+                for (v, bound) in vs {
+                    let mut rs = Vec::new();
+                    self.view_roots_into(v, &mut rs);
+                    if self.lends_own(v, &bound, &rs) {
+                        mentioned(out);
+                    }
+                    out.extend(rs);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Whether the value `v` of a value-scope branch may lend from a binding of its own branch
+    /// (`bound`), so that the branch is not understood exactly. Only a binding the value
+    /// mentions counts (`{ let n = w.len(); a.as_slice() }` lends `a` alone), and a pattern
+    /// binding the value only uses outside the place it views (a scalar range bound, `&a[0..k]`)
+    /// does not lend; a `let` binding the value mentions always counts (review of #139,
+    /// ADR-0007 principle 3).
+    fn lends_own(&self, v: &Expr, bound: &Bound, roots: &[&str]) -> bool {
+        // Every name the value mentions, scalars included (an own binding may shadow an outer
+        // scalar of the same name).
+        let mut own: Vec<String> = Vec::new();
+        let st = [Stmt::Expr(v.clone())];
+        each_expr(&st, &mut |x| {
+            if let ExprKind::Var(n) = &x.kind
+                && bound.lets.iter().chain(&bound.pats).any(|b| b == n)
+            {
+                own.push(n.clone());
+            }
+        });
+        if own.is_empty() {
+            return false;
+        }
+        let only_pats = own.iter().all(|n| !bound.lets.iter().any(|b| b == n));
+        !(only_pats && !roots.is_empty() && !roots.iter().any(|r| own.iter().any(|n| n == r)))
     }
 
     /// The variables a place, view or reference expression may reach into: like `arg_root`,
@@ -5352,18 +5403,20 @@ impl Fx<'_> {
             }
             ExprKind::UnsafeBlock(st, x) if st.is_empty() => self.loan_roots(x, out),
             // RFC-0012 4.3: a joined view or reference reaches into whatever any branch does.
-            // A branch that may name a binding of its own reaches into anything the value
-            // scope mentions (as in `view_roots`).
+            // A branch whose value may lend from a binding of its own reaches into anything
+            // the value scope mentions (as in `view_roots`).
             ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) => {
                 let mut vs = Vec::new();
-                branch_values(e, false, &mut vs);
-                if vs.iter().any(|(_, local)| *local) {
-                    let mut ms = Vec::new();
-                    self.mentioned(e, &mut ms);
-                    out.extend(ms.into_iter().map(|(n, _)| n));
-                }
-                for (v, _) in vs {
-                    self.loan_roots(v, out);
+                branch_bindings(e, &Bound::default(), &mut vs);
+                for (v, bound) in vs {
+                    let mut rs = Vec::new();
+                    self.loan_roots(v, &mut rs);
+                    if self.lends_own(v, &bound, &rs) {
+                        let mut ms = Vec::new();
+                        self.mentioned(e, &mut ms);
+                        out.extend(ms.into_iter().map(|(n, _)| n));
+                    }
+                    out.extend(rs);
                 }
             }
             ExprKind::Call(f, args) => {
@@ -6035,18 +6088,7 @@ impl Fx<'_> {
                 // The view (its pointer and length) is made before the index runs: the index
                 // must not change what it views (`v.as_slice()[pushr(&mut v)]`,
                 // `{ v.as_slice() }[…]`), or the bounds check would use the old length.
-                if let Some(r) = self
-                    .view_roots(base)
-                    .into_iter()
-                    .find(|r| self.acc_expr(idx, r) > 1)
-                {
-                    return Err(err(
-                        idx.line,
-                        format!(
-                            "the index changes `{r}`, which the view it indexes borrows; bind the index with `let` first"
-                        ),
-                    ));
-                }
+                self.view_first(base, &[idx], "index", "indexes")?;
                 let (sp, et, len, m, k) = self.view(base)?;
                 if k != VKind::Elems {
                     return Err(err(
@@ -9788,6 +9830,46 @@ fn branch_values<'e>(e: &'e Expr, local: bool, out: &mut Vec<(&'e Expr, bool)>) 
         }
         ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => {}
         _ => out.push((e, local)),
+    }
+}
+
+/// The bindings a value-scope branch makes for its value: the `let`s of the blocks around it
+/// and the names its `match` arm patterns bind.
+#[derive(Clone, Default)]
+struct Bound {
+    lets: Vec<String>,
+    pats: Vec<String>,
+}
+
+/// `branch_values`, with the bindings each branch's value may name.
+fn branch_bindings<'e>(e: &'e Expr, bound: &Bound, out: &mut Vec<(&'e Expr, Bound)>) {
+    match &e.kind {
+        ExprKind::Block(st, tail) => {
+            if let Some(t) = tail {
+                let mut b = bound.clone();
+                for s in st {
+                    if let Stmt::Let { name, .. } = s {
+                        b.lets.push(name.clone());
+                    }
+                }
+                branch_bindings(t, &b, out);
+            }
+        }
+        ExprKind::If(_, t, els) => {
+            branch_bindings(t, bound, out);
+            if let Some(x) = els {
+                branch_bindings(x, bound, out);
+            }
+        }
+        ExprKind::Match(_, arms) => {
+            for (p, x) in arms {
+                let mut b = bound.clone();
+                pat_names(p, &mut b.pats);
+                branch_bindings(x, &b, out);
+            }
+        }
+        ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => {}
+        _ => out.push((e, bound.clone())),
     }
 }
 
