@@ -1,0 +1,8 @@
+// export: fill
+// reenter: @main 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+fn work(v: &mut FixedVec<u32, 8>) { v.clear(); let _ = v.push(1); ext_call(); let _ = v.push(2); }
+#[cap(ui_thread)] #[export("fill")] pub fn fill() { let _ = G.push(9); work(&mut G); output(G.len()); }
+#[entry] fn main() { output(G.len() + 100); }

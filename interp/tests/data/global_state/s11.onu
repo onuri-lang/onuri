@@ -1,0 +1,5 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var K: u32 = 5;
+#[export("f")] pub fn f(x: u32) -> u32 { return K + x; }
+#[entry] fn main() { output(f(1)); }

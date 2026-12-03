@@ -7,10 +7,12 @@
 // a changed kind replaces the node, and blocks past the end are removed. A node that leaves the
 // screen has its handle released (RFC-0011 owned handles; see `Elem`).
 //
-// State between events lives in globals (the text last shown and, per block, its node, kind
-// and byte range). The blocks of one event are parsed into a `Vec`, which is freed before
-// `on_event` returns: nothing stays on the heap between events (W6). The UI strings are Korean
-// on purpose: they are test data for W4 (Hangul at the boundary).
+// State between events lives in global `Vec`s (RFC-0012 §4.7.1): the text last shown and, per
+// block on screen, its node, kind and byte range. They start empty as static data (nothing runs
+// before `init`), are never dropped, and are the only heap the program keeps between events:
+// the blocks of one event are parsed into a local `Vec`, freed before `on_event` returns (W6:
+// `heap_held_by_globals` is all that stays). The UI strings are Korean on purpose: they are
+// test data for W4 (Hangul at the boundary).
 
 extern fn dom_body() -> i32;
 extern fn dom_create(tag: u32) -> i32;
@@ -39,21 +41,18 @@ global var CLEAR: i32 = 0;
 global var STATUS: i32 = 0;
 global var PREVIEW: i32 = 0;
 
-// What the preview shows: `SHOWN` blocks (at most 64); block i is node `NODE[i]` of kind
-// `KIND[i]`, showing bytes `PREV[START[i]..END[i]]` of the text last rendered.
-global var SHOWN: u32 = 0;
-global var NODE: [i32; 64] = [0i32; 64];
-global var KIND: [u32; 64] = [0u32; 64];
-global var START: [u32; 64] = [0u32; 64];
-global var END: [u32; 64] = [0u32; 64];
-global var PREV: [u8; 2048] = [0u8; 2048];
-
 struct Block { kind: u32, start: u32, end: u32 }
 
+// What the preview shows: block i is node `NODES[i]`, showing block `SHOWN[i]` (its kind and
+// the bytes `PREV[start..end]` of the text last rendered).
+global var SHOWN: Vec<Block> = Vec::new();
+global var NODES: Vec<i32> = Vec::new();
+global var PREV: Vec<u8> = Vec::new();
+
 // An owned node handle (RFC-0011 section 4.4): dropping it releases the handle. The handles on
-// screen are kept as plain `i32`s in `NODE`, because v0 stores no resource in a global or an
-// array; a block that leaves the screen is taken back into an `Elem`, so its handle is released
-// when that value is dropped.
+// screen are kept as plain `i32`s in `NODES`, because a global holds no resource (RFC-0012
+// §4.7.1); a block that leaves the screen is taken back into an `Elem`, so its handle is
+// released when that value is dropped.
 #[drop(release_elem)] resource struct Elem { id: i32 }
 
 fn release_elem(e: Elem) { dom_release(e.id); }
@@ -154,10 +153,11 @@ fn status_text(s: &str) {
 
 // Whether block `i` on screen shows exactly bytes `buf[a..e]`.
 fn same_text(i: u32, buf: &[u8; 2048], a: u32, e: u32) -> bool {
-    if END[i] - START[i] != e - a { return false; }
+    let s = SHOWN[i];
+    if s.end - s.start != e - a { return false; }
     var k = 0u32;
     while k < e - a {
-        if PREV[START[i] + k] != buf[a + k] { return false; }
+        if PREV[s.start + k] != buf[a + k] { return false; }
         k += 1;
     }
     return true;
@@ -178,16 +178,18 @@ fn render() {
         status_text("잘못된 텍스트");
         return;
     }
+    let shown = SHOWN.len();
     var i = 0u32;
-    while i < blocks.len() && i < 64 {
+    while i < blocks.len() {
         let b = blocks[i];
         let len = b.end - b.start;
-        if i < SHOWN && KIND[i] == b.kind {
+        if i < shown && SHOWN[i].kind == b.kind {
             if !same_text(i, &buf, b.start, b.end) {
+                let node = NODES[i];
                 if len == 0 {
-                    unsafe { dom_set_text(NODE[i], addr_of(buf[0]), 0); }
+                    unsafe { dom_set_text(node, addr_of(buf[0]), 0); }
                 } else {
-                    unsafe { dom_set_text(NODE[i], addr_of(buf[b.start]), len); }
+                    unsafe { dom_set_text(node, addr_of(buf[b.start]), len); }
                 }
             }
         } else {
@@ -197,27 +199,32 @@ fn render() {
             } else {
                 unsafe { dom_set_text(node, addr_of(buf[b.start]), len); }
             }
-            if i < SHOWN {
-                replace_node(NODE[i], node);
+            if i < shown {
+                replace_node(NODES[i], node);
+                NODES[i] = node;
             } else {
                 dom_append(PREVIEW, node);
+                NODES.push(node);
             }
-            NODE[i] = node;
-            KIND[i] = b.kind;
         }
-        START[i] = b.start;
-        END[i] = b.end;
+        if i < shown {
+            SHOWN[i] = b;
+        } else {
+            SHOWN.push(b);
+        }
         i += 1;
     }
     var j = i;
-    while j < SHOWN {
-        remove_node(NODE[j]);
+    while j < shown {
+        remove_node(NODES[j]);
         j += 1;
     }
-    SHOWN = i;
+    SHOWN.truncate(i);
+    NODES.truncate(i);
+    PREV.clear();
     var k = 0u32;
     while k < n {
-        PREV[k] = buf[k];
+        PREV.push(buf[k]);
         k += 1;
     }
 }

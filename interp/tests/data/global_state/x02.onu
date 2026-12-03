@@ -1,0 +1,7 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+fn tick(w: Waker) -> Option<u32> { return None; }
+#[tasks(1)] async fn t(k: u32) { var v: Vec<u32> = Vec::new(); v.push(k); let x = await tick(); output(v.len()); }
+#[export("f")] pub fn f() { t::cancel(0); }
+#[cap(ui_thread)] #[export("s")] pub fn s() { t::start(0, 1); }
+#[entry] fn main() { s(); f(); }

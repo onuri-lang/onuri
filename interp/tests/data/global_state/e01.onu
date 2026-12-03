@@ -1,0 +1,6 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+fn bump() { G.clear(); let _ = G.push(9); }
+fn get() -> &[u32] { return G.as_slice(); }
+#[entry] fn main() { let _ = G.push(1); let s = get(); bump(); output(s[0]); }

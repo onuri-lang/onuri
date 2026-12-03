@@ -1,0 +1,13 @@
+// reenter: @main 0
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var N: u32 = 0;
+#[entry] fn main() {
+    N = N + 1;
+    if N > 1 { G.clear(); var i = 0u32; while i < 3 { let _ = G.push(i); i += 1; } return; }
+    let _ = G.push(1);
+    let s = G.as_slice();
+    ext_call();
+    output(s[0]);
+}

@@ -1,0 +1,6 @@
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+fn bump() { G.clear(); let _ = G.push(9); }
+#[tasks(1)] async fn t(s: &[u32]) { let x = await tick(); output(s[0] + x); }
+#[entry] fn main() { let _ = G.push(1); t::start(0, G.as_slice()); bump(); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); }

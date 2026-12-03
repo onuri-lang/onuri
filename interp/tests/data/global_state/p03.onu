@@ -1,0 +1,19 @@
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// cases: 0 | 3 | 9
+global var VV: Vec<Vec<u32>> = Vec::new();
+global var MM: Map<u32, Vec<u32>> = Map::new();
+#[entry] fn main() {
+    let n = input(0);
+    var i = 0u32;
+    while i < n + 3 { var v: Vec<u32> = Vec::new(); var j = 0u32; while j < i { v.push(j); j += 1; } VV.push(v); i += 1; }
+    VV.truncate(2); output(VV.len());
+    var w: Vec<u32> = Vec::new(); w.push(9); let _ = MM.insert(1, w);
+    var w2: Vec<u32> = Vec::new(); w2.push(8); w2.push(7);
+    match MM.insert(1, w2) { Some(old) => { output(old.len()); } None => { output(0); } }
+    match MM.remove(&1) { Some(v) => { output(v.len()); } None => {} }
+    let x = VV.remove(0); output(x.len());
+    VV = Vec::new(); MM = Map::new();
+    output(VV.len());
+}

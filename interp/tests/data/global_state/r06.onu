@@ -1,0 +1,13 @@
+// reenter: @hop 0
+extern fn ext_call();
+extern fn ext2();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var N: u32 = 0;
+#[export("hop")] pub fn hop() { output(77); }
+#[entry] fn main() {
+    let _ = G.push(1);
+    let s = G.as_slice();
+    ext_call();
+    output(s[0]);
+}

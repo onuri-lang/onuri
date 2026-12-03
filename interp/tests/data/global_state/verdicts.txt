@@ -1,0 +1,222 @@
+a01	ok [9, 50, 8]
+a01b	ok [69, 50, 8]
+a01c	reject global_borrow_call
+a01d	reject global_borrow_call
+a02	reject global_borrow_call
+a03	reject global_borrow_call
+a04	reject global_borrow_call
+a06	reject global_borrow_call
+a07	reject global_borrow_call
+a08	reject global_borrow_call
+a12	reject global_borrow_call
+b01	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b02	reject cannot borrow into a `Vec` or `Map` buffer, or a
+b03	ok [2, 1, 0]
+b04	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b05	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b06	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b07	reject `loc[…]` is an element that gives `Vec<u32>`: pa
+b08	reject `VV[…]` is an element that gives `Vec<u32>`: pas
+b09	reject global_borrow_call
+b10	reject `get` copies the value, and Vec<u32> is not plai
+b11	trap - [0]
+c01	trap 2 []
+c02	trap 2 []
+c03	reject expected Int { signed: false, bits: 32 }, found 
+c04	trap 2 []
+c05	trap 2 []
+c06	trap 2 [9]
+c07	trap 2 []
+c08	trap 2 []
+c09	trap 2 []
+c10	trap 2 []
+d01	reject bind references with `let`, not `var`
+d02	reject bind references with `let`, not `var`
+d03	reject value_scope_drop
+d04	reject cannot assign a resource to `o`; bind a new name
+d05	reject foreign_call_under_global_borrow
+d06	reject value_scope_drop
+d07	reject value_scope_drop
+d08	reject foreign_call_under_global_borrow
+d09	reject value_scope_drop
+d09c	reject value_scope_drop
+d09m	reject value_scope_drop
+d10	reject value_scope_drop
+d11	reject global_borrow_call
+d12	reject `*` needs a reference parameter
+d13	reject value_scope_drop
+e01	reject a function returning a reference needs exactly o
+e02	reject async fn `t`: parameter `s` must be a plain valu
+e03	reject global_borrow_call
+e04	ok [2]
+e05	reject global_borrow_escapes
+e06	reject global_borrow_call
+e07	reject global_borrow_escapes
+e08	ok [1, 1]
+g01	trap 2 []
+g02	trap 2 []
+g03	trap 2 []
+g04	trap 2 [7]
+g05	reject `*` needs a reference parameter
+g06	ok [5, 2, 2]
+g07	ok [3, 1]
+g08	trap 2 []
+g09	trap 2 []
+h01	reject foreign_call_under_global_borrow
+h02	reject foreign_call_under_global_borrow
+i01	check `@G` is shared between interrupt and main code; 
+i02	check `@G` is shared between interrupt and main code; 
+i03	check `@G` is shared between interrupt and main code; 
+i04	check `@G` is shared between interrupt and main code; 
+i05	check `@G` is shared between interrupt and main code; 
+i06	check `@G` is shared between interrupt and main code; 
+k01	reject heap_global_in_interrupt
+k02	reject heap_global_in_interrupt
+k03	reject heap_global_in_interrupt
+k04	reject heap_global_in_interrupt
+k05	reject global_in_kernel
+k06	ok []
+k07	check `@G` is shared between interrupt and main code; 
+k08	reject `g` is `no_heap` and names the global `V`, which
+l01	reject cannot assign over this Vec<u32>: its type owns 
+l02	ok [1]
+l03	ok [1]
+l04	ok [1]
+l05	ok [1]
+l06	ok [3]
+l07	ok [1, 0]
+m01	reject move_out_of_global
+m02	reject move_out_of_global
+m03	reject move_out_of_global
+m04	reject move_out_of_global
+m05	reject move_out_of_global
+m06	reject move_out_of_global
+m07	reject move_out_of_global
+m08	reject an array element cannot own a resource in v0 (`V
+m09	reject move_out_of_global
+m10	reject move_out_of_global
+m11	reject expected a name, found Int(0, None)
+m12	reject move_out_of_global
+m12b	reject `…` is an `unsafe` block that gives `Vec<u32>`: 
+m12c	reject move_out_of_global
+m12d	reject move_out_of_global
+m12e	reject move_out_of_global
+m12f	reject move_out_of_global
+m13	reject cannot assign a resource to `x`; bind a new name
+m14	reject move_out_of_global
+m15	reject cannot move a resource out of an index; use remo
+m16	reject move_out_of_global
+m17	reject cannot move a resource out of a field in v0; len
+m18	ok [1, 1]
+m19	reject not_iterable: `for` iterates a range (`a..b`, `a
+m20	reject move_out_of_global
+n_l01	reject cannot assign over this Vec<u32>: its type owns 
+n_l03	ok [1]
+n_l04	ok [1]
+n_l06	ok [3]
+n_m01	reject move_out_of_global
+n_m02	reject move_out_of_global
+n_m03	reject move_out_of_global
+n_m05	reject move_out_of_global
+n_m06	reject move_out_of_global
+n_m07	reject move_out_of_global
+n_m08	reject an array element cannot own a resource in v0 (`V
+n_m09	reject move_out_of_global
+n_m10	reject move_out_of_global
+n_m11	reject expected a name, found Int(0, None)
+n_m12	reject move_out_of_global
+n_m12b	reject `…` is an `unsafe` block that gives `Vec<u32>`: 
+n_m12c	reject move_out_of_global
+n_m12d	reject move_out_of_global
+n_m12e	reject move_out_of_global
+n_m12f	reject move_out_of_global
+n_m13	reject cannot assign a resource to `x`; bind a new name
+n_m14	reject move_out_of_global
+n_m15	reject cannot move a resource out of an index; use remo
+n_m16	reject move_out_of_global
+n_m17	reject cannot move a resource out of a field in v0; len
+n_m18	ok [1, 1]
+n_m19	reject not_iterable: `for` iterates a range (`a..b`, `a
+n_m20	reject move_out_of_global
+p01	ok [1001, 3, 1, 4, 2, 2, 1, 7, 1, 10, 1, 13, 1, 12, 7, 1004079070]
+p02	ok [1, 1, 1]
+p03	ok [2, 1, 2, 0, 0]
+q00	ok [0]
+q01	ok [1]
+q02	ok [0]
+q03	ok [0]
+q04	reject map value: arrays (wrap the array in a struct) a
+q05	ok [0]
+r01	reject foreign_call_under_global_borrow
+r01b	reject foreign_call_under_global_borrow
+r01c	reject foreign_call_under_global_borrow
+r01d	reject global_borrow_call
+r01e	reject foreign_call_under_global_borrow
+r02	reject foreign_call_under_global_borrow
+r03	reject foreign_call_under_global_borrow
+r04	trap 2 []
+r05	trap 2 []
+r06	ok [77, 1]
+r07	ok [7, 1]
+r08	ok [101, 5]
+r09	ok [101, 1]
+r10	reject foreign_call_under_global_borrow
+r11	reject foreign_call_under_global_borrow
+r12	reject foreign_call_under_global_borrow
+s01	ok [1] threads:thread_shared_global
+s02	ok [1] threads:thread_shared_global
+s02b	ok [1] threads:thread_shared_global
+s03	ok [4] threads:thread_shared_global
+s03b	ok [] threads:thread_shared_global
+s03c	ok [12]
+s04	reject a global needs a literal initializer of its type
+s05	ok [1] threads:thread_shared_global
+s06	ok [1] threads:thread_shared_global
+s07	ok [1] threads:thread_shared_global
+s08	ok [1, 1] threads:thread_shared_global
+s09	ok [1]
+s10	ok [1] threads:thread_shared_global
+s11	ok [6] threads:thread_shared_global
+t01	ok [2, 1]
+t02	ok [1, 3, 5, 3]
+t03	reject global_borrow_escapes
+t04	reject move_out_of_global
+t05	reject global_borrow_call
+t06	reject global_borrow_call
+t07	ok [7]
+t08	trap - []
+v01	reject global_holds_resource
+v02	reject references are only parameter types in this vers
+v03	reject global_holds_resource
+v04	reject global_holds_resource
+v05	reject global_holds_resource
+v06	reject expected `>`, found Ident("u32")
+x01	ok [1] threads:thread_shared_global
+x02	ok [] threads:thread_shared_global
+x03	ok [0] threads:thread_shared_global
+x04	ok [11]
+x05	ok [1] threads:thread_shared_global
+x06	ok [2]
+x07	ok [1] threads:thread_shared_global
+x08	ok [32]
+y01	ok [42]
+z01	ok [0]
+z02	ok [0]
+z03	ok [0]
+z04	ok [0]
+z05	ok [0]
+z06	ok [0]
+z07	ok [0]
+z08	ok [0]
+z09	ok [0]
+z10	ok [0]
+z11	ok [0]
+z12	ok [0]
+z13	reject global_holds_resource
+z14	reject global_holds_resource
+z15	reject global_holds_resource
+z16	reject global_holds_resource
+z17	reject global_holds_resource
+z18	reject global_holds_resource
+z19	reject global_holds_resource
+z20	reject global_holds_resource

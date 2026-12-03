@@ -1,0 +1,5 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var G: Vec<u32> = Vec::new();
+fn reset() { G = Vec::new(); }
+#[entry] fn main() { G.push(1); let s = G.as_slice(); reset(); output(s[0]); }

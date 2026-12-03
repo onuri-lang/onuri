@@ -1,0 +1,5 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var VV: Vec<Vec<u32>> = Vec::new();
+fn pushv() { var v: Vec<u32> = Vec::new(); v.push(3); VV.push(v); VV.push(Vec::new()); VV.push(Vec::new()); VV.push(Vec::new()); VV.push(Vec::new()); }
+#[entry] fn main() { var a: Vec<u32> = Vec::new(); a.push(11); VV.push(a); let s = VV[0].as_slice(); pushv(); output(s[0]); }

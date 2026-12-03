@@ -2652,8 +2652,32 @@ fn check_externs(m: &Module) -> R<()> {
     Ok(())
 }
 
+/// A type that holds a heap collection (the frontend's `Vec<…>` / `Map<…>` structs).
+fn heap_struct(t: &Ty) -> bool {
+    match t {
+        Ty::Struct(n, fs) => {
+            n.starts_with("Vec<") || n.starts_with("Map<") || fs.iter().any(heap_struct)
+        }
+        Ty::Array(e, _) => heap_struct(e),
+        _ => false,
+    }
+}
+
 fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace>)> {
     onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
+    // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
+    onuri_interp::check::threads(m, false).map_err(|e| e[0].clone())?;
+    // A global `Vec` or `Map` (RFC-0012 §4.7.1) is static data, but using it needs the heap.
+    if let Some(g) = m.globals.iter().find(|g| heap_struct(&g.ty)) {
+        return Err(Diag::new(
+            "lower",
+            0,
+            format!(
+                "global `{}` holds a `Vec` or `Map`, which needs the heap; this target has none (use `FixedVec` / `FixedMap`)",
+                g.name
+            ),
+        ));
+    }
     check_externs(m)?;
     // `ir::prune` (RFC-0012 §4.9): an item no root reaches is not in the image.
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;

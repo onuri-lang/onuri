@@ -1,0 +1,5 @@
+global var V: Vec<u32> = Vec::new();
+#[cap(no_heap)] fn h() -> u32 { return 0; }
+#[cap(no_heap)] fn g() -> u32 { return V.len(); }
+#[entry] fn main() { output(g()); }
+extern fn output(v: u32);

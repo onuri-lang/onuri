@@ -506,6 +506,7 @@ impl P {
                     match self.ident()?.as_str() {
                         "no_heap" => a.no_heap = true,
                         "gpu" => a.gpu = true,
+                        "ui_thread" => a.ui_thread = true,
                         c => return Err(self.err(format!("unknown capability `{c}`"))),
                     }
                     self.expect(")")?;
@@ -1570,7 +1571,9 @@ impl P {
                     _ => {}
                 }
                 // `gpu::f(…)`, and the task operations `serve::start(…)` of an `async fn`.
-                if (name == "gpu" || self.tasks.contains(&name)) && self.eat("::") {
+                // and `mem::take(…)` / `mem::replace(…)` (RFC-0012 §4.7.1, Rust's names).
+                if (name == "gpu" || name == "mem" || self.tasks.contains(&name)) && self.eat("::")
+                {
                     let f = self.ident()?;
                     let args = self.args()?;
                     return Ok(Expr {
@@ -1940,6 +1943,8 @@ fn mark_no_heap(items: &mut [Item]) -> R<()> {
                     no_heap_ty(t, *line)?;
                 }
             }
+            // RFC-0012 §4.7.1: nor declares a global holding one.
+            Item::Global { ty, line, .. } => no_heap_ty(ty, *line)?,
             _ => {}
         }
     }

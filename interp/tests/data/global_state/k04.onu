@@ -1,0 +1,4 @@
+global var V: Vec<u32> = Vec::new();
+fn h() -> u32 { let t = mem::take(&mut V); return t.len(); }
+#[handler(interrupt(1))] fn irq() { let _ = h(); }
+#[entry] fn main() { }

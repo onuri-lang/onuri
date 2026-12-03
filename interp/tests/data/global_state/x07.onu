@@ -1,0 +1,4 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[export("f")] pub fn f(x: u32) -> u32 { var v: Vec<u32> = Vec::with_capacity(0); return v.len() + x; }
+#[entry] fn main() { output(f(1)); }

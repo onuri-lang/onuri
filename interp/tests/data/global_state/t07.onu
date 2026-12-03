@@ -1,0 +1,7 @@
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+// task state across await holding a struct containing a Vec, cancelled
+struct B { v: Vec<u32>, n: u32 }
+fn tick(w: Waker) -> Option<u32> { return None; }
+#[tasks(1)] async fn t(k: u32) { var b = B { v: Vec::new(), n: k }; b.v.push(1); b.v.push(2); let x = await tick(); output(b.n); }
+#[entry] fn main() { t::start(0, 1); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); t::cancel(0); output(7); }
