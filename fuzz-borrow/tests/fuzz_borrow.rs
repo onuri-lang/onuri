@@ -277,7 +277,7 @@ fn the_minimizer_keeps_the_failure() {
 /// `data/fuzz_borrow/`: minimized findings. The `pre100_*` programs are holes PR #100 closed
 /// (the fuzzer rediscovers them on the frontend before it), so they are rejected now. The
 /// others are open holes on `main`: accepted, and they fault under the debug checks. When a
-/// fix makes one rejected, rename it and drop its shape from [`known_hole`].
+/// fix makes one rejected, rename it and drop its shape from [`known_hole`] (#139 will).
 #[test]
 fn minimized_findings() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fuzz_borrow");
@@ -291,7 +291,7 @@ fn minimized_findings() {
             assert!(matches!(v, Verdict::Rejected(_)), "{name}: {v:?}");
         } else {
             assert!(
-                matches!(v, Verdict::Hole { .. }) && known_hole(&src),
+                matches!(v, Verdict::Hole { .. }) && known_hole(&src, &v),
                 "{name} no longer faults (fixed?): {v:?}"
             );
         }
@@ -301,82 +301,209 @@ fn minimized_findings() {
 }
 
 /// Open holes the fuzzer finds on `main` today (tracked; ADR-0007 principle 2), matched on a
-/// *minimized* program. A finding of another shape fails the smoke test. #139 fixes all three:
-/// when it lands, remove these entries and the `data/fuzz_borrow` repros that are not
-/// `pre100_*` (or rename them `fixed_*` and require them to be rejected).
+/// *minimized* program and only on the statements that lead to the fault: the faulting line
+/// and the statements before it in its function, and, for a fault inside a function, the same
+/// for each call of that function (transitively). Attribute lines and comments are never
+/// matched. A finding of another shape fails the smoke test.
+///
+/// #139 fixes all of these; once it merges, a follow-up empties this list (the mechanism
+/// stays for future holes) and renames the open repros in `data/fuzz_borrow` to require
+/// rejection.
 ///
 /// - hole 1: #141, a `for` over a value-scope view holds no loan;
 /// - hole 2: #142, a value-scope view passed through a view-returning call is not lent to the
 ///   outer call;
-/// - hole 3: #143, a range bound or `get` argument that changes the base runs after the base
-///   is viewed;
+/// - hole 3: #143, a range bound, index or `get` argument that changes the base runs after the
+///   base is viewed;
 /// - hole 4: #145, a re-slice of a value-scope view of a global may be lent to a callee that
-///   changes it (possibly fixed by #139 too; check there).
-fn known_hole(src: &str) -> bool {
-    src.lines().any(|l| {
-        let t = l.trim_start();
-        // Hole 1: a `for` over a view made by a value scope (`for e in { G.as_slice() }
-        // { G.clear(); }`, also an `if` or `match` value, or one passed through a call such as
-        // `idv({ … })`) holds no loan of what the view borrows.
-        let for_value_scope = t.starts_with("for ") && t.matches('{').count() > 1;
-        // Hole 2: a value-scope view passed through a call that returns a view, with a later
-        // argument that changes the global (`rd(idv(if c { G.as_slice() } else { … }),
-        // bumpr())`), is not an overlapping access.
-        let call_of_value_scope = ["(if ", "(match ", "({"].iter().any(|p| {
-            t.match_indices(p).any(|(i, _)| {
-                t[..i]
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-        });
-        // Hole 3: an index, a range bound or
-        // a `get(range)` argument that calls a function which changes the base
-        // (`&v[0u32..pushr(&mut v)]`, `&v.as_slice()[0..pushr(&mut v)]`,
-        // `&{ v.as_slice() }[0..pushr(&mut v)]`, `t.get(0..pushb(&mut b))`) runs after the
-        // base's view and length were taken.
-        let call_in_bound = bracket_args(t).iter().any(|a| has_call(a));
-        // Hole 4: a re-slice of a block value (`&{ G.as_slice() }[0..3]`, `&mut { … }[…]`).
-        let reslice_value_scope = ["&{", "&mut {"]
-            .iter()
-            .any(|p| t.match_indices(p).any(|(i, _)| t[i..].contains("}[")));
-        for_value_scope || call_of_value_scope || call_in_bound || reslice_value_scope
-    })
+///   changes it.
+fn known_hole(src: &str, v: &Verdict) -> bool {
+    let Verdict::Hole { diag, .. } = v else {
+        return false;
+    };
+    let lines: Vec<&str> = src.lines().collect();
+    let Some(fault) = diag
+        .split("\"line\": ")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&l| l >= 1 && l <= lines.len())
+    else {
+        return false;
+    };
+    related_lines(&lines, fault - 1)
+        .into_iter()
+        .any(|i| hole_shape(lines[i]))
 }
 
-/// The text inside each `[…]` and `.get(…)` of a line.
-fn bracket_args(t: &str) -> Vec<&str> {
+/// Whether line `t` has the shape of a known hole.
+fn hole_shape(l: &str) -> bool {
+    let t = l.trim_start();
+    if t.starts_with("#[") || t.starts_with("//") {
+        return false;
+    }
+    let t = t.split("//").next().unwrap_or(t);
+    // Hole 1: a `for` over a view made by a value scope (`for e in { G.as_slice() } {`, an
+    // `if` or `match` value, or one passed through a call such as `idv({ … })`).
+    let for_value_scope = t.starts_with("for ") && t.matches('{').count() > 1;
+    // Hole 2: a value-scope view passed to a call (`idv(if c { G.as_slice() } else { … })`).
+    let call_of_value_scope = ["(if ", "(match ", "({"].iter().any(|p| {
+        t.match_indices(p)
+            .any(|(i, _)| t[..i].chars().last().is_some_and(is_ident))
+    });
+    // Hole 3: an index, range bound or `get` argument that calls something which may change
+    // the base (`&v[0u32..pushr(&mut v)]`, `t.get(0u32..pushb(&mut b))`, `G[bumpr()]`).
+    let changing_bound = index_args(t).iter().any(|a| changes(a));
+    // Hole 4: a re-slice of a block value (`&{ G.as_slice() }[0..3]`, `&mut { … }[…]`).
+    let reslice_value_scope = ["&{", "&mut {"]
+        .iter()
+        .any(|p| t.match_indices(p).any(|(i, _)| t[i..].contains("}[")));
+    for_value_scope || call_of_value_scope || changing_bound || reslice_value_scope
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The text of each index or slice bracket (`x[…]`, `…)[…]`, `…][…]`, `…}[…]`; not a type
+/// such as `&[u32]` or `[u32; 4]`, nor an attribute) and of each `.get(…)` argument.
+fn index_args(t: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    for (open, close, skip) in [('[', ']', 1), ('(', ')', 5)] {
-        for (i, _) in t.match_indices(if open == '[' { "[" } else { ".get(" }) {
-            let start = i + skip;
-            let mut depth = 1;
-            for (j, c) in t[start..].char_indices() {
-                if c == open {
-                    depth += 1;
-                } else if c == close {
-                    depth -= 1;
-                    if depth == 0 {
-                        out.push(&t[start..start + j]);
-                        break;
-                    }
+    let mut inside = |start: usize, open: char, close: char| {
+        let mut depth = 1;
+        for (j, c) in t[start..].char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&t[start..start + j]);
+                    return;
                 }
             }
         }
+    };
+    for (i, _) in t.match_indices('[') {
+        if t[..i]
+            .chars()
+            .last()
+            .is_some_and(|c| is_ident(c) || matches!(c, ']' | ')' | '}'))
+        {
+            inside(i + 1, '[', ']');
+        }
+    }
+    for (i, _) in t.match_indices(".get(") {
+        inside(i + 5, '(', ')');
     }
     out
 }
 
-/// Whether `s` calls a function (`name(`) other than `len()`/`byte_len()`.
-fn has_call(s: &str) -> bool {
-    s.match_indices('(').any(|(i, _)| {
-        let name: String = s[..i]
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        !name.is_empty() && name != "nel" && name != "nel_etyb"
-    })
+/// Whether an argument may change what it indexes: it lends something `&mut` or calls a
+/// function that changes globals (`bumpr()`, a generated helper `fK(…)`).
+fn changes(a: &str) -> bool {
+    a.contains("&mut ")
+        || a.contains("bumpr(")
+        || a.match_indices('f').any(|(i, _)| {
+            let digits: String = a[i + 1..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            !digits.is_empty()
+                && a[i + 1 + digits.len()..].starts_with('(')
+                && !a[..i].chars().last().is_some_and(is_ident)
+        })
+}
+
+/// The lines that lead to a fault at line `fault` (0-based): it and the lines before it in its
+/// function, and the same for every call of that function, transitively.
+fn related_lines(lines: &[&str], fault: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut work = vec![fault];
+    let mut seen_fns = std::collections::HashSet::new();
+    while let Some(at) = work.pop() {
+        let Some(start) = (0..=at).rev().find(|&i| fn_name(lines[i]).is_some()) else {
+            out.push(at);
+            continue;
+        };
+        out.extend(start..=at);
+        let name = fn_name(lines[start]).unwrap();
+        if !seen_fns.insert(name.to_string()) {
+            continue;
+        }
+        let call = format!("{name}(");
+        for (i, l) in lines.iter().enumerate() {
+            let calls = l.match_indices(&call).any(|(k, _)| {
+                !l[..k].chars().last().is_some_and(is_ident) && !l[..k].ends_with("fn ")
+            });
+            if calls {
+                work.push(i);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The name of the function a line defines (`fn f(`, `pub fn f(`, `#[…] fn f(`,
+/// `#[tasks(1)] async fn f(`).
+fn fn_name(l: &str) -> Option<&str> {
+    let t = l.trim_start();
+    let at = t.find("fn ")?;
+    let head = &t[..at];
+    if !(head.is_empty()
+        || head.ends_with("pub ")
+        || head.ends_with("async ")
+        || head.ends_with("] "))
+    {
+        return None;
+    }
+    let rest = &t[at + 3..];
+    let end = rest.find('(')?;
+    let name = rest[..end].trim();
+    (!name.is_empty() && name.chars().all(is_ident)).then_some(name)
+}
+
+/// The matcher looks at the statements that lead to the fault, never at attributes or at
+/// unrelated lines: a program whose only brackets are attributes, or whose fault comes from a
+/// different shape next to an unrelated `a[input(0u32)]`, is not a known hole.
+#[test]
+fn known_hole_needs_the_shape_on_the_faulting_path() {
+    let hole = |line: usize| Verdict::Hole {
+        class: "stale read".into(),
+        diag: format!("{{\"error\": \"runtime\", \"msg\": \"debug check\", \"line\": {line}}}"),
+        run: String::new(),
+    };
+    let attrs = "extern fn output(v: u32);
+#[drop(dd)] resource struct D { id: u32 }
+fn dd(d: D) { }
+#[export(\"ex\")] pub fn ex() { }
+#[tasks(1)] async fn task(x: u32) { }
+#[entry] fn main() {
+    var a = [1u32; 4];
+    output(a[0]);
+}
+";
+    assert!(!known_hole(attrs, &hole(8)));
+    let unrelated = "extern fn output(v: u32);
+extern fn input(i: u32) -> u32;
+fn rd(s: &[u32], i: u32) -> u32 { return s[i]; }
+#[entry] fn main() {
+    var a = [1u32; 4];
+    output(a[input(0u32)]);
+    let s = &a[0..2];
+    output(rd(s, 1));
+}
+";
+    assert!(!known_hole(unrelated, &hole(3)));
+    // The same fault through a bound that changes the base is hole 3, also when the fault is
+    // reported inside the callee.
+    let bound = unrelated.replace("let s = &a[0..2];", "let s = &a[0u32..pusha(&mut a)];");
+    assert!(known_hole(&bound, &hole(3)));
+    // A known shape elsewhere in the program, off the faulting path, does not count.
+    let off_path =
+        format!("{unrelated}fn other() {{ var b = [1u32; 4]; for e in {{ &b }} {{ }} }}\n");
+    assert!(!known_hole(&off_path, &hole(3)));
 }
 
 /// CI-sized smoke run: the 2000 programs of seeds `SMOKE..SMOKE + 2000`, split across threads
@@ -407,7 +534,8 @@ fn smoke_2000_programs() {
                                     }
                                     _ => f.src.clone(),
                                 };
-                                (f, min)
+                                let mv = fuzz::run_source(&min);
+                                (f, min, mv)
                             })
                             .collect();
                         (st, found)
@@ -421,10 +549,10 @@ fn smoke_2000_programs() {
     for (st, found) in results {
         programs += st.programs;
         accepted += st.accepted;
-        for (f, min) in found {
+        for (f, min, mv) in found {
             match &f.verdict {
-                Verdict::Hole { .. } if known_hole(&min) => {}
-                v => panic!("seed {}: {v:?}\nminimized:\n{min}", f.seed),
+                Verdict::Hole { .. } if known_hole(&min, &mv) => {}
+                v => panic!("seed {}: {v:?}\nminimized ({mv:?}):\n{min}", f.seed),
             }
         }
     }
