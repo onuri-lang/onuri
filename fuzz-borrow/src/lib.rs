@@ -7,10 +7,14 @@
 //! fields, resources whose destructors change globals, value scopes (block, `if` and `match`
 //! values), temporaries (`&f(x)`), `&mut` parameters and reborrows, early exits, a task with
 //! `await`, and re-entry through an `#[export]` from a foreign call (also as a C library).
+//! Indexes, range bounds and `get(range)` arguments are sometimes calls that change the base
+//! or a global (`&v[0u32..pushr(&mut v)]`), so the order of a view and a change inside one
+//! expression is exercised too.
 //!
 //! [`run_source`] compiles a program and, when the frontend and the IR checker accept it,
 //! runs it on the interpreter with the debug checks on (`Machine::enable_debug_checks`,
-//! `interp::dbg`) under several inputs and re-entry schedules. A run that ends in a debug
+//! `interp::dbg`; the reference parameters come from the parser, `front::ref_params`) under
+//! several inputs and re-entry schedules. A run that ends in a debug
 //! check, a `use after free`, a read of uninitialized memory or an access outside an object is
 //! a soundness finding ([`Verdict::Hole`]); [`minimize`] shrinks it while it keeps failing the
 //! same way.
@@ -18,11 +22,9 @@
 //! The generator only knows the syntax; it does not try to write programs the checker
 //! accepts. Most programs are rejected, and those are not looked at further.
 
-use std::collections::HashMap;
-
-use crate::Diag;
-use crate::front::{Candidate, compile_library, compile_with};
-use crate::interp::{DebugChecks, Ext, Host, Machine, Memory, Protect, Val};
+use onuri_interp::Diag;
+use onuri_interp::front::{Candidate, compile_library, compile_with, ref_params};
+use onuri_interp::interp::{Ext, Host, Machine, Memory, Val};
 
 /// A small deterministic PRNG (splitmix64): the crate has no dependencies (CONSTITUTION 2.1).
 pub struct Rng(u64);
@@ -222,6 +224,45 @@ impl<'r> Gen<'r> {
         format!("{}", self.r.below(4))
     }
 
+    /// A `u32` used as an index, a range bound or a method argument: a literal or `len()`
+    /// mostly, sometimes a call that changes `base` (`pushr(&mut v)`, `pushb(&mut f)`), a
+    /// global (`bumpr()`) or anything (a helper), so the base's view is formed before the
+    /// change and read after it.
+    fn eff(&mut self, base: Option<&Var>) -> String {
+        if !self.r.pct(35) {
+            return self.small();
+        }
+        let base_m = base.filter(|b| b.m).cloned();
+        let pick = self.r.below(6);
+        match (pick, base_m) {
+            (0 | 1, Some(b)) if b.k == K::Fv => format!("pushr(&mut {})", b.name),
+            (0 | 1, Some(b)) if b.k == K::Fs => format!("pushb(&mut {})", b.name),
+            (0 | 1, Some(b)) if b.k == K::Arr => format!("pusha(&mut {})", b.name),
+            (2, _) => "bumpr()".into(),
+            (3, _) => match self.of_m(K::Fv) {
+                Some(v) => format!("pushr(&mut {})", v.name),
+                None => "bumpr()".into(),
+            },
+            (4, _) => match self.of_m(K::Fs) {
+                Some(v) => format!("pushb(&mut {})", v.name),
+                None => "bumpr()".into(),
+            },
+            _ => {
+                let ss: Vec<Sig> = self
+                    .sigs
+                    .iter()
+                    .filter(|s| s.ret == Ret::U32)
+                    .cloned()
+                    .collect();
+                if ss.is_empty() {
+                    return "bumpr()".into();
+                }
+                let s = self.r.pick(&ss).clone();
+                self.call(&s, 2).unwrap_or_else(|| "bumpr()".into())
+            }
+        }
+    }
+
     /// An extern call, inside `unsafe` in a C library.
     fn ext(&self, call: &str, value: bool) -> String {
         if self.cfg.c_library {
@@ -250,9 +291,13 @@ impl<'r> Gen<'r> {
                         self.of(K::Arr)
                     }?;
                     let mu = if want_mut { "mut " } else { "" };
-                    match self.r.below(3) {
+                    match self.r.below(4) {
                         0 => format!("&{mu}{}", a.name),
                         1 => format!("&{mu}{}[0..{}]", a.name, 1 + self.r.below(4)),
+                        2 => {
+                            let e = self.eff(Some(&a));
+                            format!("&{mu}{}[0u32..{e}]", a.name)
+                        }
                         _ => format!("&{mu}{}[1..{}]", a.name, 1 + self.r.below(4)),
                     }
                 }
@@ -262,15 +307,27 @@ impl<'r> Gen<'r> {
                     } else {
                         self.of(K::Fv)
                     }?;
-                    format!(
-                        "{}.{}",
-                        v.name,
-                        if want_mut {
-                            "as_mut_slice()"
-                        } else {
-                            "as_slice()"
+                    let m = if want_mut {
+                        "as_mut_slice()"
+                    } else {
+                        "as_slice()"
+                    };
+                    let mu = if want_mut { "mut " } else { "" };
+                    match self.r.below(5) {
+                        0 => {
+                            let e = self.eff(Some(&v));
+                            format!("&{mu}{}[0u32..{e}]", v.name)
                         }
-                    )
+                        1 => {
+                            let e = self.eff(Some(&v));
+                            format!("&{mu}{}.{m}[0u32..{e}]", v.name)
+                        }
+                        2 if !self.cfg.legacy => {
+                            let e = self.eff(Some(&v));
+                            format!("&{mu}{{ {}.{m} }}[0u32..{e}]", v.name)
+                        }
+                        _ => format!("{}.{m}", v.name),
+                    }
                 }
                 2 => {
                     let vs: Vec<Var> = self
@@ -283,7 +340,15 @@ impl<'r> Gen<'r> {
                     }
                     let v = self.r.pick(&vs).clone();
                     match (self.r.below(3), want_mut) {
-                        (0, _) => v.name,
+                        (0, _) if self.r.pct(70) => v.name,
+                        (0, false) => {
+                            let e = self.eff(None);
+                            format!("&{}[0u32..{e}]", v.name)
+                        }
+                        (0, true) => {
+                            let e = self.eff(None);
+                            format!("&mut {}[0u32..{e}]", v.name)
+                        }
                         (1, false) => format!("&{}[0..{}.len()]", v.name, v.name),
                         (1, true) => format!("&mut {}[0..{}.len()]", v.name, v.name),
                         (_, false) => format!("&{}[1..{}.len()]", v.name, v.name),
@@ -393,19 +458,37 @@ impl<'r> Gen<'r> {
                 }
                 2 => {
                     let Some(v) = self.of(K::View) else { continue };
-                    format!("{}[{}]", v.name, self.small())
+                    let e = self.eff(None);
+                    format!("{}[{e}]", v.name)
                 }
                 3 => {
                     let Some(v) = self.of(K::Fv) else { continue };
                     if self.r.pct(50) {
                         format!("{}.len()", v.name)
                     } else {
-                        format!("{}[{}]", v.name, self.small())
+                        let e = self.eff(Some(&v));
+                        format!("{}[{e}]", v.name)
                     }
                 }
                 4 => {
                     let Some(v) = self.of(K::Arr) else { continue };
-                    format!("{}[{}]", v.name, self.small())
+                    if !self.cfg.legacy && self.r.pct(60) {
+                        // Text `get(range)` whose bound changes the text's owner.
+                        let Some(f) = self.of(K::Fs) else { continue };
+                        let base = if self.r.pct(70) {
+                            format!("{}.as_str()", f.name)
+                        } else {
+                            self.str_view()
+                                .unwrap_or_else(|| format!("{}.as_str()", f.name))
+                        };
+                        let e = self.eff(Some(&f));
+                        format!(
+                            "(match {base}.get(0u32..{e}) {{ Some(t) => if t.byte_len() > 1 {{ t.as_bytes()[1] as u32 }} else {{ 0u32 }}, None => 0u32 }})"
+                        )
+                    } else {
+                        let e = self.eff(Some(&v));
+                        format!("{}[{e}]", v.name)
+                    }
                 }
                 5 => {
                     let Some(v) = self.of(K::Holder).or_else(|| self.of(K::HolderMut)) else {
@@ -1165,6 +1248,9 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     };
     g.line(format!("fn fill() {{ {} }}", crit(&fill)));
     g.line("fn idv(s: &[u32]) -> &[u32] { return s; }");
+    g.line("fn pushr(v: &mut FixedVec<u32, 4>) -> u32 { v.clear(); let _ = v.push(7u32); return 2u32; }");
+    g.line("fn pushb(b: &mut FixedString<8>) -> u32 { b.clear(); let _ = b.push_str(\"z\"); return 2u32; }");
+    g.line("fn pusha(a: &mut [u32; 4]) -> u32 { a[1] = 5u32; return 2u32; }");
     g.line("fn rd(s: &[u32], i: u32) -> u32 { return s[i]; }");
     g.line("fn rd2v(s: &[u32], i: u32) -> u32 { if s.len() > i { return s[i]; } return 0u32; }");
     g.line("fn wr(s: &mut [u32]) { if s.len() > 0 { s[0] = 8u32; } }");
@@ -1232,85 +1318,6 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
         s.insert_str(0, "// c-library\n");
     }
     s
-}
-
-/// The reference parameters of each function of `src`, for the alias stamps: found by
-/// scanning the source text (`fn name(p: &T, q: &mut [T])`), so this needs no frontend API.
-pub fn protects(src: &str) -> DebugChecks {
-    let mut protect = HashMap::new();
-    let b = src.as_bytes();
-    let mut i = 0;
-    while let Some(k) = src[i..].find("fn ") {
-        let at = i + k;
-        i = at + 3;
-        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
-            continue;
-        }
-        let rest = &src[i..];
-        let Some(open) = rest.find('(') else { break };
-        let name = rest[..open].trim();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
-        // The parameter list up to the matching `)`.
-        let mut depth = 0;
-        let mut end = None;
-        for (j, c) in rest[open..].char_indices() {
-            match c {
-                '(' | '[' | '<' => depth += 1,
-                ')' | ']' | '>' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + j);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(end) = end else { break };
-        let mut ps = Vec::new();
-        let list = &rest[open + 1..end];
-        let mut depth = 0;
-        let mut start = 0;
-        let mut parts = Vec::new();
-        for (j, c) in list.char_indices() {
-            match c {
-                '(' | '[' | '<' => depth += 1,
-                ')' | ']' | '>' => depth -= 1,
-                ',' if depth == 0 => {
-                    parts.push(&list[start..j]);
-                    start = j + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(&list[start..]);
-        for p in parts {
-            let Some((n, t)) = p.split_once(':') else {
-                continue;
-            };
-            let (n, t) = (n.trim(), t.trim());
-            let Some(t) = t.strip_prefix('&') else {
-                continue;
-            };
-            let (unique, t) = match t.strip_prefix("mut ") {
-                Some(t) => (true, t.trim()),
-                None => (false, t.trim()),
-            };
-            let view = t.starts_with('[') || t == "str" || t == "CStr";
-            ps.push(Protect {
-                ptr: format!("%arg.{n}"),
-                len: view.then(|| format!("%arg.{n}.len")),
-                unique,
-            });
-        }
-        if !ps.is_empty() {
-            protect.insert(format!("@{name}"), ps);
-        }
-        i += end;
-    }
-    DebugChecks { protect }
 }
 
 /// What a run of one program shows.
@@ -1411,10 +1418,13 @@ pub fn run_source(src: &str) -> Verdict {
         Ok(m) => m,
         Err(d) => return Verdict::Rejected(format!("line {}: {}", d.line, d.msg)),
     };
-    if let Err(e) = crate::check::check(&m) {
+    if let Err(e) = onuri_interp::check::check(&m) {
         return Verdict::Rejected(format!("ir check: {}", e[0].msg));
     }
-    let checks = protects(src);
+    let checks = match ref_params(src) {
+        Ok(c) => c,
+        Err(d) => return Verdict::Rejected(format!("line {}: {}", d.line, d.msg)),
+    };
     let reenters = src.contains("ext_call");
     let mut runs: Vec<(Vec<u32>, Option<usize>)> =
         vec![(vec![0, 1, 2, 3], None), (vec![3, 0, 5, 1], None)];

@@ -1,5 +1,5 @@
 //! Debug-only run-time checks for the borrow-checker soundness fuzzer
-//! (`interp/src/bin/oir-fuzz-borrow.rs`). They are off unless a run calls
+//! (the `fuzz-borrow` crate, `oir-fuzz-borrow`). They are off unless a run calls
 //! [`Machine::enable_debug_checks`](super::Machine::enable_debug_checks); a normal run never
 //! creates this state, so its behaviour and speed do not change.
 //!
@@ -23,6 +23,11 @@
 //!   - a write through a `&` tag is a write through a shared view;
 //!   - while a call with a `&mut` parameter runs, an access to the memory that parameter
 //!     covers through a pointer not derived from it is an alias of a unique borrow.
+//!
+//!   The model assumes `&` gives no interior mutability: nothing may change memory a live `&`
+//!   view covers. That holds for the subset the fuzzer generates (no `Atomic` behind `&`, no
+//!   `Ring`, whose methods are atomic); a program that writes through `&Atomic<T>` would be a
+//!   false alarm here.
 
 use std::collections::{HashMap, HashSet};
 

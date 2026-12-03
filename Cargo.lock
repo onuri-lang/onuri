@@ -63,6 +63,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "onuri-fuzz-borrow"
+version = "0.1.0"
+dependencies = [
+ "onuri-interp",
+]
+
+[[package]]
 name = "onuri-interp"
 version = "0.1.0"
 dependencies = [

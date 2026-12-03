@@ -1,0 +1,13 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "Borrow-checker soundness fuzzer: random programs the frontend accepts, run with the interpreter's debug checks"
+name = "onuri-fuzz-borrow"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+onuri-interp = { path = "../interp" }
+
+[[bin]]
+name = "oir-fuzz-borrow"
+path = "src/main.rs"

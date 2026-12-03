@@ -1,4 +1,4 @@
-//! `oir-fuzz-borrow`: the borrow-checker soundness fuzzer (`onuri_interp::fuzz`).
+//! `oir-fuzz-borrow`: the borrow-checker soundness fuzzer (the `onuri_fuzz_borrow` library).
 //!
 //!   oir-fuzz-borrow fuzz [--seed S] [--count N | --secs T] [--threads J] [--legacy]
 //!                        [--c-library] [--no-scope-views] [--out DIR]
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use onuri_interp::fuzz::{GenCfg, Verdict, generate, minimize, run_source, same_failure};
+use onuri_fuzz_borrow::{GenCfg, Verdict, generate, minimize, run_source, same_failure};
 
 fn arg<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     args.iter()

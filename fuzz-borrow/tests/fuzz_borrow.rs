@@ -1,15 +1,15 @@
-//! The borrow-checker soundness fuzzer (`onuri_interp::fuzz`, `oir-fuzz-borrow`) and the
-//! interpreter's debug checks it relies on (`interp::dbg`).
+//! The borrow-checker soundness fuzzer (`onuri_fuzz_borrow`, `oir-fuzz-borrow`) and the
+//! interpreter's debug checks it relies on (`onuri_interp::interp::dbg`).
 //!
 //! The checks must fire on unsound programs and stay silent on sound ones. A program the
 //! checker accepts never faults them, so the unsound programs here are built from accepted
 //! ones by editing their IR: a call to a harmless function is redirected to one that changes
 //! the borrowed memory, which is exactly what the checker would have rejected in the source.
 
-use onuri_interp::front::{Candidate, compile_with};
-use onuri_interp::fuzz::{self, GenCfg, Verdict};
+use onuri_fuzz_borrow::{self as fuzz, GenCfg, Verdict};
+use onuri_interp::front::{Candidate, compile_with, ref_params};
 use onuri_interp::interp::{DebugChecks, Ext, Host, Machine, Memory, Val};
-use onuri_interp::ir::{Module, Op};
+use onuri_interp::ir::{Module, Op, Ty};
 use onuri_interp::parse::parse;
 
 struct Out(Vec<u64>);
@@ -74,11 +74,11 @@ fn fault(src: &str, in_fn: &str, from: &str, to: &str, want: &str, plain: &[u64]
     let (m, src) = edited(src, in_fn, from, to);
     // Without the checks nothing changes: the stale value is read silently.
     assert_eq!(run(&m, None).as_deref(), Ok(plain));
-    let e = run(&m, Some(fuzz::protects(&src))).unwrap_err();
+    let e = run(&m, Some(ref_params(&src).unwrap())).unwrap_err();
     assert!(e.contains(want), "want `{want}`, got `{e}`");
     // The unedited program is clean under the checks.
     let ok = compile_with(&src, Candidate::A).unwrap();
-    run(&ok, Some(fuzz::protects(&src))).unwrap();
+    run(&ok, Some(ref_params(&src).unwrap())).unwrap();
 }
 
 #[test]
@@ -169,11 +169,13 @@ fn @main() -> u32 {
 }
 
 #[test]
-fn reference_parameters_are_found_in_the_source() {
-    let c = fuzz::protects(
+fn reference_parameters_come_from_the_parser() {
+    let c = ref_params(
         "fn a(s: &[u32], n: u32, v: &mut FixedVec<u32, 4>) -> u32 { return 0u32; }\n\
-         fn b(t: &mut [u32]) { }\nfn c(x: u32) { }",
-    );
+         fn b(t: &mut [u32]) { }\nfn c(x: u32) { }\n\
+         // fn c(x: &mut [u32]) is not a signature\n",
+    )
+    .unwrap();
     let a = &c.protect["@a"];
     assert_eq!(a.len(), 2);
     assert_eq!(
@@ -186,6 +188,83 @@ fn reference_parameters_are_found_in_the_source() {
     );
     assert!(c.protect["@b"][0].unique);
     assert!(!c.protect.contains_key("@c"));
+}
+
+/// A signature in a comment is not one: with a text scanner, `rd`'s `s` would be taken for a
+/// `&mut` parameter, and reading `G` while `rd` runs would be a false alias.
+#[test]
+fn a_signature_in_a_comment_is_ignored() {
+    let src = "extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn peek() -> u32 { return G[0]; }
+fn rd(s: &[u32]) -> u32 { return s[0] + peek(); } // an older version was: fn rd(s: &mut [u32])
+#[entry] fn main() { let _ = G.push(1u32); output(rd(G.as_slice())); }
+";
+    assert_eq!(fuzz::run_source(src), Verdict::Clean);
+}
+
+/// `Memory::dbg_coll` reads the collections' IR layouts directly: the inline array and the
+/// length of a `FixedVec`/`FixedString`, the buffer, length and capacity of a `Vec`, and the
+/// entry store as a `Map`'s first field. A layout change must update it.
+#[test]
+fn collection_layouts_are_what_the_debug_checks_read() {
+    let m = compile_with(
+        "global var G: FixedVec<u32, 4> = FixedVec::new();
+global var GS: FixedString<8> = FixedString::new();
+global var GV: Vec<u32> = Vec::new();
+global var GM: Map<u32, u32> = Map::new();
+#[entry] fn main() { let _ = G.push(1u32); let _ = GS.push_str(\"a\"); GV.push(1u32); let _ = GM.insert(1u32, 2u32); }
+",
+        Candidate::A,
+    )
+    .unwrap();
+    let recv = |f: &str| -> Ty {
+        let f = m.func(f).unwrap_or_else(|| panic!("no {f}"));
+        match &f.params[0].1 {
+            Ty::Ptr { pointee, .. } => (**pointee).clone(),
+            t => panic!("{t:?}"),
+        }
+    };
+    let u32t = Ty::Int {
+        signed: false,
+        bits: 32,
+    };
+    let fixed = |n: &str, e: Ty, cap: u64| {
+        Ty::Struct(n.into(), vec![Ty::Array(Box::new(e), cap), u32t.clone()])
+    };
+    assert_eq!(
+        recv("@FixedVec<u32, 4>.push"),
+        fixed("FixedVec<u32, 4>", u32t.clone(), 4)
+    );
+    let u8t = Ty::Int {
+        signed: false,
+        bits: 8,
+    };
+    assert_eq!(
+        recv("@FixedString<8>.push_str"),
+        fixed("FixedString<8>", u8t, 8)
+    );
+    match recv("@Vec<u32>.push") {
+        Ty::Struct(n, fs) => {
+            assert_eq!(n, "Vec<u32>");
+            assert!(
+                matches!(&fs[0], Ty::Ptr { pointee, .. } if **pointee == u32t),
+                "{fs:?}"
+            );
+            assert_eq!(fs[1..3], [u32t.clone(), u32t.clone()]);
+        }
+        t => panic!("{t:?}"),
+    }
+    match recv("@Map<u32, u32>.insert") {
+        Ty::Struct(n, fs) => {
+            assert_eq!(n, "Map<u32, u32>");
+            assert!(
+                matches!(&fs[0], Ty::Struct(v, _) if v.starts_with("Vec<")),
+                "{fs:?}"
+            );
+        }
+        t => panic!("{t:?}"),
+    }
 }
 
 #[test]
@@ -218,11 +297,19 @@ fn minimized_findings() {
         }
         n += 1;
     }
-    assert_eq!(n, 5);
+    assert_eq!(n, 9);
 }
 
-/// Open holes the fuzzer finds on `main` today (tracked; ADR-0007 principle 2). A finding of
-/// another shape fails the smoke test. Remove an entry when its hole is fixed.
+/// Open holes the fuzzer finds on `main` today (tracked; ADR-0007 principle 2), matched on a
+/// *minimized* program. A finding of another shape fails the smoke test. #139 fixes all three:
+/// when it lands, remove these entries and the `data/fuzz_borrow` repros that are not
+/// `pre100_*` (or rename them `fixed_*` and require them to be rejected).
+///
+/// - hole 1: #141, a `for` over a value-scope view holds no loan;
+/// - hole 2: #142, a value-scope view passed through a view-returning call is not lent to the
+///   outer call;
+/// - hole 3: #143, a range bound or `get` argument that changes the base runs after the base
+///   is viewed.
 fn known_hole(src: &str) -> bool {
     src.lines().any(|l| {
         let t = l.trim_start();
@@ -241,26 +328,83 @@ fn known_hole(src: &str) -> bool {
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
             })
         });
-        for_value_scope || call_of_value_scope
+        // Hole 3: an index, a range bound or
+        // a `get(range)` argument that calls a function which changes the base
+        // (`&v[0u32..pushr(&mut v)]`, `&v.as_slice()[0..pushr(&mut v)]`,
+        // `&{ v.as_slice() }[0..pushr(&mut v)]`, `t.get(0..pushb(&mut b))`) runs after the
+        // base's view and length were taken.
+        let call_in_bound = bracket_args(t).iter().any(|a| has_call(a));
+        for_value_scope || call_of_value_scope || call_in_bound
     })
 }
 
-/// CI-sized smoke run: 2000 programs from a fixed seed. The generator must reach the checker
-/// (a fair share accepted), no accepted program may break the interpreter, and every
-/// soundness finding must be a known open hole.
+/// The text inside each `[…]` and `.get(…)` of a line.
+fn bracket_args(t: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (open, close, skip) in [('[', ']', 1), ('(', ')', 5)] {
+        for (i, _) in t.match_indices(if open == '[' { "[" } else { ".get(" }) {
+            let start = i + skip;
+            let mut depth = 1;
+            for (j, c) in t[start..].char_indices() {
+                if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push(&t[start..start + j]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `s` calls a function (`name(`) other than `len()`/`byte_len()`.
+fn has_call(s: &str) -> bool {
+    s.match_indices('(').any(|(i, _)| {
+        let name: String = s[..i]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        !name.is_empty() && name != "nel" && name != "nel_etyb"
+    })
+}
+
+/// CI-sized smoke run: the 2000 programs of seeds `SMOKE..SMOKE + 2000`, split across threads
+/// (the same programs on any machine). The generator must reach the checker (a fair share
+/// accepted), no accepted program may break the interpreter, and every soundness finding,
+/// minimized first, must be a known open hole.
 #[test]
 fn smoke_2000_programs() {
+    const SMOKE: u64 = 7_000_000;
+    const N: u64 = 2000;
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8)) as u64;
-    let per = 2000 / threads + 1;
     let results: Vec<_> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
+                let (lo, hi) = (SMOKE + N * t / threads, SMOKE + N * (t + 1) / threads);
                 std::thread::Builder::new()
                     .stack_size(256 << 20)
                     .spawn_scoped(s, move || {
                         let mut cfg = GenCfg::current();
                         cfg.c_library = true;
-                        fuzz::campaign(7_000_000 + t * per, per, cfg)
+                        let (st, found) = fuzz::campaign(lo, hi - lo, cfg);
+                        let found: Vec<_> = found
+                            .into_iter()
+                            .map(|f| {
+                                let min = match &f.verdict {
+                                    Verdict::Hole { .. } => {
+                                        fuzz::minimize(&f.src, &fuzz::same_failure(&f.verdict))
+                                    }
+                                    _ => f.src.clone(),
+                                };
+                                (f, min)
+                            })
+                            .collect();
+                        (st, found)
                     })
                     .unwrap()
             })
@@ -271,14 +415,14 @@ fn smoke_2000_programs() {
     for (st, found) in results {
         programs += st.programs;
         accepted += st.accepted;
-        for f in found {
+        for (f, min) in found {
             match &f.verdict {
-                Verdict::Hole { .. } if known_hole(&f.src) => {}
-                v => panic!("seed {}: {v:?}\n{}", f.seed, f.src),
+                Verdict::Hole { .. } if known_hole(&min) => {}
+                v => panic!("seed {}: {v:?}\nminimized:\n{min}", f.seed),
             }
         }
     }
-    assert!(programs >= 2000);
+    assert_eq!(programs, N);
     assert!(
         accepted * 100 >= programs * 15,
         "only {accepted} of {programs} programs are accepted"
