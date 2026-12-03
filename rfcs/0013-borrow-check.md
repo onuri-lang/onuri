@@ -796,7 +796,7 @@ Lumina's decision narrows the lift to admissible owners (7.3) and replaces the o
 | 4.5 returning a text literal | precision | fix applied | 5.7 (static data) |
 | 4.6 a shared view may see a callee's write through a global | note | **open as a backend restriction.** For admissible owners it cannot happen: no by-name write reaches them (7.4). For a whole-global `&T` argument, G2 still allows a by-name write to untracked state during the call | 8.5: backends derive no read-only or `noalias` facts from `&T` |
 
-**Not reviewed yet.** 7.3, 7.4 and the new 8.3.2 have not had an adversarial pass. Pass 5 runs on this text before stage 1 of section 12 starts (ADR-0013). A blocking finding there starts a new fix-attempt count for the narrowed rules (ADR-0010 decision 6).
+**Not reviewed yet.** 7.3, 7.4 and the new 8.3.2 have not had an adversarial pass. Pass 5 runs on this text before stage 1 of section 12 starts (ADR-0013). A blocking finding there stops #94 again and the case goes to Lumina (ADR-0015 decision 3); it is not a new fix-attempt count.
 
 ## 18. References
 
