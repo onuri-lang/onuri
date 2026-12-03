@@ -10,7 +10,7 @@
 - **Amends:**
   - ADR-0016 decision 2 (#94: one more pass, then Lumina), by the rule and stage-1 fix of decision 1;
   - ADR-0010 decision 10 and ADR-0011 decision 6 (the shim's allowed scope), and ADR-0010 criterion 2e (W8), by decision 1;
-  - read through this ADR: ADR-0007 Consequences' bullet "a crossed stop line still goes to Lumina (CONSTITUTION 3.4)", ADR-0010 §6 "Only Lumina can lift a crossed line", and "a blocking finding goes back to Lumina" in ADR-0015 and ADR-0016.
+  - read through this ADR: ADR-0007 Consequences' bullet "a crossed stop line still goes to Lumina (CONSTITUTION 3.4)", ADR-0010 §6 "Only Lumina can lift a crossed line", "a blocking finding goes back to Lumina" in ADR-0015 and ADR-0016, and "no fourth fix attempt" (ADR-0015 decision 1, ADR-0016 decision 3).
   - Unchanged: ADR-0007 Consequences' bullets "core changes still need an RFC (6.2)" and "domain and security vetoes still apply (6.3, 6.6)".
 - **Applies to:** PR #94 (RFC-0013), PR #120 (cg-wasm shim), the stop lines of ADR-0010 §6 and later ones, readings that need confirmation; the status page `docs/status/2026-12-02.md`; the judge prompt in `onuri-lang/harness`
 
@@ -31,7 +31,7 @@
 **#94 RFC-0013.**
 - RFC-0013 adds Rust's rule (compare rustc's E0505): storing or moving a value that carries a unique loan, while a loan derived from it is live, is a unique access; and loans stored under one value pass the overlap test among themselves.
 - `main`'s stage-1 holder aliasing (the plain-array analogue) is fixed in a separate PR, under ADR-0007 principle 2.
-- Then adversarial pass 7 runs on RFC-0013. A blocking finding there is handled under decision 2. Accepting RFC-0013 after a pass with no blocking finding is ordinary ADR-0007 autonomy: the coordinator decides it and reports it afterwards.
+- Then adversarial pass 7 runs on RFC-0013. A blocking finding there is handled under decision 2. (agent) Accepting RFC-0013 after a pass with no blocking finding is ordinary ADR-0007 autonomy: the coordinator decides it and reports it afterwards. (ADR-0016 had Lumina accept RFC-0011 herself; this is listed for her to confirm or revert.)
 
 To revert: remove the rule from RFC-0013 and reopen pass 6's finding B1; the stage-1 fix stays unless a run shows it rejects a safe program (ADR-0007 principle 3).
 
@@ -48,10 +48,10 @@ Lumina's instruction: when a stop line is crossed, or a reading needs confirmati
 **(agent) Procedure.**
 1. The coordinator writes a short ADR with **one** recommendation, decided under ADR-0007's principles, and a "To revert" note. This is the per-case ADR that CONSTITUTION 3.4 requires.
 2. An independent judge agent checks it: a fresh context, adversarial, told to refute the recommendation. It reads the ADR, the evidence it cites and the principles, not the coordinator's reasoning. For independence, the judge runs on a different model from the coordinator (Fable) when one is available within the Max plan; otherwise on the same model with a fresh context.
-3. If the judge does not refute it, the ADR is accepted and work continues on that recommendation. If the judge refutes it, work does not continue on it: the coordinator revises the ADR once and a fresh judge checks the revision. A second refutation sends the case to Lumina.
+3. If the judge does not refute it, the ADR is accepted and work continues on that recommendation. If the judge refutes it, work does not continue on it: the coordinator revises the ADR once and a fresh judge checks the revision. A second refutation sends the case to Lumina. If the judge finds the case out of scope for agents (an exception or exclusion below; ground 1 of the judge prompt), or reports a security concern, the case goes to Lumina before work continues; it is not revised and re-judged.
 4. Lumina is told after the fact, in the status page and the daily note. She can revert any such ADR.
 
-Each such ADR names its judge run: the model, the judge prompt's commit in `onuri-lang/harness`, and the verdict.
+Each such ADR names its judge run: the model, the judge prompt's commit in `onuri-lang/harness`, and the verdict. The judge writes its verdict to `debates/stop-lines/<adr-id>/judge.md`.
 
 **(agent) Fix attempts.** On the fix-attempts stop line, a fourth attempt is allowed only through a per-case ADR that a judge did not refute.
 
@@ -65,6 +65,7 @@ Each such ADR names its judge run: the model, the judge prompt's commit in `onur
 - Readings of `CONSTITUTION.md`, including widening the 2.4 shim exception beyond what she has confirmed (ADR-0015 decision 4 and decision 1 here).
 - The stop-line rows "Constitution", "Web promotion" and "Missing CI" (ADR-0010 §6).
 - The "Core hypothesis" row, and opening or closing a stage or a domain (CONSTITUTION 3.1).
+- The one exception is this ADR's own reading of CONSTITUTION 3.4 and 7.5, which rests on her instruction and is listed for her to confirm.
 
 **(agent) Vetoes and RFCs.**
 - Domain vetoes (CONSTITUTION 6.3, 6.4) and the security veto (6.6) are not lifted. A judge's non-refutation is not a security review. A security objection goes to Lumina.
