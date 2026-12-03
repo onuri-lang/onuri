@@ -427,3 +427,24 @@ fn no_kernel_and_empty_workgroup() {
     .unwrap_err();
     assert!(e.msg.contains("must not be empty"), "{}", e.to_json());
 }
+
+#[test]
+fn dynamic_out_of_bounds_is_an_interpreter_error() {
+    // A dynamic index past a buffer is undefined natively (spec section 4, `elem.addr`), as on
+    // every native backend; the interpreter reports it, so no oracle program can rely on it.
+    use common::corpus::{A, Case};
+    let src = kernel(
+        "%out: ptr<i32, global>, %n: u32",
+        "    %p = elem.addr %out, %n\n    %z = const i32 0\n    store %p, %z\n    ret\n",
+    );
+    lowers("dynamic_oob", &src);
+    let c = Case {
+        name: "dynamic_oob".into(),
+        src,
+        kernel: "k",
+        args: vec![A::Buf(vec![0; 4]), A::Scalar(4)],
+        groups: [1, 1],
+        size: [1, 1],
+    };
+    assert!(common::interp(&c).is_err());
+}

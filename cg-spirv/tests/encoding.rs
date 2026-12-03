@@ -391,3 +391,18 @@ fn frontend_kernels_structure_and_their_barriers_are_uniform() {
         assert!(kernels > 0);
     }
 }
+
+#[test]
+fn two_kernels_make_two_entry_points() {
+    let k = |n: &str| {
+        format!(
+            "cap(gpu)\nhandler(kernel)\nfn @{n}(%out: ptr<u32, global>, %v: u32) -> unit {{\n^entry:\n    %z = const u32 0\n    %p = elem.addr %out, %z\n    store %p, %v\n    ret\n}}\n"
+        )
+    };
+    let w = lower(&format!("onuri.ir 0\n{}{}", k("first"), k("second")));
+    let (_, insts) = decode(&w).unwrap();
+    assert_eq!(
+        insts.iter().filter(|i| i.opcode == op::ENTRY_POINT).count(),
+        2
+    );
+}
