@@ -1,0 +1,7 @@
+// for over the chars of a global FixedString; the body's resource rewrites it each iteration.
+extern fn output(v: u32);
+global var GS: FixedString<16> = FixedString::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { GS.clear(); let _ = GS.push_str("zz"); } }
+fn fill() { critical { let _ = GS.push_str("abcdef"); } }
+#[entry] fn main() { fill(); critical { for c in GS.as_str().chars() { output(c as u32); let t = Tok { id: 1 }; } output(GS.byte_len()); } }
