@@ -18,8 +18,10 @@
 //! later step), `volatile.*`, `inttoptr`, `func.addr`, `gpu.*`, `handler`
 //! functions, `f16`/`bf16`, 8- and 16-bit integers in an import or export
 //! signature (the shim has no range check for them yet), pointers in an
-//! export signature (JS never gets an Onuri address, RFC-0011 §4.5), and
-//! irreducible control flow.
+//! export signature or an import result (JS never gets or gives an Onuri
+//! address, RFC-0011 §4.5), and an import pointer parameter that does not
+//! start a (pointer, 32-bit length) pair, the Wasm form of `&str` and
+//! `&[u8]`.
 //!
 //! **Values.** Every SSA value with a non-`unit` type is a Wasm local.
 //! Integers up to 32 bits are `i32`, kept sign- or zero-extended from their
@@ -27,7 +29,9 @@
 //! comparisons and division need no fix-up; `i64`/`u64` are `i64`; `bool`
 //! is `i32` 0 or 1; pointers are `i32` addresses (wasm32); floats are
 //! `f32`/`f64`. Memory layout is the IR's packed layout (`Ty::size`), so a
-//! pointer in memory still takes 8 bytes (stored zero-extended).
+//! pointer in memory still takes 8 bytes (stored zero-extended). Address
+//! arithmetic is modulo 2^32; it differs from the IR's only for an access
+//! outside its object, which is already an error (spec/ir-v0.md §4).
 //!
 //! **Control flow.** Structured from the CFG by the dominator tree
 //! (Ramsey's "Beyond Relooper", ICFP 2022; see [`crate::cfg`]): a block
@@ -36,10 +40,15 @@
 //! predecessor is emitted inline at its branch. No block is duplicated and
 //! no label variable is needed, so code size stays linear. Block
 //! parameters are locals; a branch pushes every argument and then sets the
-//! parameters in reverse, which is a parallel copy.
+//! parameters in reverse, which is a parallel copy. A function whose graph
+//! is irreducible (the frontend's async `poll` state machines) is not
+//! rejected: its blocks are dispatched through one `loop` and a `br_table`
+//! on a label local. The emitter walks the tree with an explicit work
+//! stack, so a long function cannot overflow the compiler's stack.
 //!
-//! **Memory.** One linear memory, exported as `memory` (the generated shim
-//! reads text through it). Addresses `[0, 16)` are unused, the stack
+//! **Memory.** One linear memory, exported as `memory` only when an import
+//! takes a (pointer, length) pair (the generated shim reads text and bytes
+//! through it). Addresses `[0, 16)` are unused, the stack
 //! region follows (`Options::stack_size`, growing down), then the IR
 //! globals and `rodata`, each 8-aligned, initialized by active data
 //! segments (no start function, W2). The stack pointer is a mutable Wasm
@@ -51,9 +60,11 @@
 //! body is `unreachable` ([`TRAP_KINDS`], [`Lowered::traps`]); a trap
 //! calls it. Integer overflow in `.trap` mode, division by zero, `MIN / -1`,
 //! a shift not less than the width, a failed `bounds.check` and an
-//! out-of-range float -> int conversion are checked explicitly, so no Wasm
-//! instruction traps on its own except through a stub; the host tells the
-//! kind from the stub's function index in the trap's stack trace. Running
+//! out-of-range float -> int conversion are checked explicitly, so in a
+//! correct program no Wasm instruction traps on its own except through a
+//! stub (only an access outside every object, already an error, can hit
+//! the engine's own out-of-bounds trap); the host tells the kind from the
+//! stub's function index in the trap's stack trace. Running
 //! out of the engine's call stack is a `RangeError` in JS. Every trap
 //! leaves Wasm as an exception, which the shim's export glue turns into a
 //! stopped instance (the shim's trap path).
@@ -68,6 +79,7 @@
 //! of each import.
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use onuri_interp::Diag;
 use onuri_interp::ir::{
@@ -75,7 +87,7 @@ use onuri_interp::ir::{
 };
 
 use crate::cfg::Cfg;
-use crate::shim::{JsType, ShimExport, ShimImport, ShimSpec};
+use crate::shim::{ImportParam, JsType, ShimExport, ShimImport, ShimSpec};
 use crate::{
     BlockType, ConstExpr, DataMode, DataSegment, Error, ExportKind, FuncBuilder, FuncIdx, FuncType,
     GlobalIdx, GlobalType, Instr, Label, Limits, LoadOp, LocalIdx, MemArg, MemoryType, Module,
@@ -117,6 +129,9 @@ const H_COPY: usize = 7;
 /// The lowest stack address: `[0, 16)` stays unused.
 const STACK_LIMIT: u32 = 16;
 
+/// The name of the memory export, as the shim reads it (`$I.memory`).
+pub const MEMORY_EXPORT: &str = "memory";
+
 /// The Wasm export name of the `entry` function.
 pub const ENTRY_EXPORT: &str = "_start";
 
@@ -146,6 +161,11 @@ pub struct Lowered {
     pub wasm: Vec<u8>,
     /// Imports of module `js`, in index order: (name, Wasm type).
     pub imports: Vec<(String, FuncType)>,
+    /// The IR signature of each import, in the same order.
+    pub import_sigs: Vec<(Vec<Ty>, Ty)>,
+    /// Whether memory is exported (as [`MEMORY_EXPORT`]): only when an
+    /// import takes a (pointer, length) pair.
+    pub exports_memory: bool,
     /// Exported functions: (export name, IR parameter types, IR result).
     /// The `entry` function is listed as [`ENTRY_EXPORT`].
     pub exports: Vec<(String, Vec<Ty>, Ty)>,
@@ -172,6 +192,14 @@ impl Lowered {
                 return Err(Error::new(format!(
                     "import {name:?}: the binding's Wasm type {:?} is not the import's {ty:?}",
                     b.wasm_type()
+                )));
+            }
+            let (params, ret) = &self.import_sigs[imports.len()];
+            if !binding_matches(&b.params, b.result, params, ret) {
+                return Err(Error::new(format!(
+                    "import {name:?}: the binding {:?} -> {:?} does not match the IR signature \
+                     {params:?} -> {ret:?}",
+                    b.params, b.result
                 )));
             }
             imports.push(b.clone());
@@ -212,6 +240,39 @@ impl Lowered {
             text_in: vec![],
         })
     }
+}
+
+/// Whether a binding's parameters and result are the IR signature's, kind
+/// by kind: `Val(t)` for a scalar whose JS type is `t`, `Str` or `Bytes`
+/// for a (pointer, 32-bit length) pair.
+fn binding_matches(bp: &[ImportParam], br: Option<JsType>, params: &[Ty], ret: &Ty) -> bool {
+    let mut k = 0;
+    for b in bp {
+        match b {
+            ImportParam::Val(t) => {
+                if params.get(k).and_then(js_type) != Some(*t) {
+                    return false;
+                }
+                k += 1;
+            }
+            ImportParam::Str | ImportParam::Bytes => {
+                let pair = matches!(params.get(k), Some(Ty::Ptr { .. }))
+                    && matches!(params.get(k + 1), Some(Ty::Int { bits: 32, .. }));
+                if !pair {
+                    return false;
+                }
+                k += 2;
+            }
+        }
+    }
+    let r = match ret {
+        Ty::Unit => None,
+        t => match js_type(t) {
+            Some(j) => Some(j),
+            None => return false,
+        },
+    };
+    k == params.len() && r == br
 }
 
 /// The JS boundary type of an IR type (RFC-0011 §4.6), if it has one.
@@ -435,13 +496,56 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
             return Err(unsupported(f.line, format!("{}: cap(gpu)", f.name)));
         }
     }
+    let has_entry = m.fns.iter().any(|f| f.attrs.entry);
+    for f in &m.fns {
+        if let Some(sym) = &f.attrs.export {
+            if sym == MEMORY_EXPORT {
+                return Err(unsupported(
+                    f.line,
+                    format!("export(\"{sym}\"): the name of the module's memory export"),
+                ));
+            }
+            if sym == ENTRY_EXPORT && has_entry {
+                return Err(unsupported(
+                    f.line,
+                    format!("export(\"{sym}\"): the name the `entry` function is exported as"),
+                ));
+            }
+        }
+    }
     let mut w = Module::new();
     let mut funcs = HashMap::new();
     let mut imports = Vec::new();
+    let mut import_sigs = Vec::new();
 
     // Imports: the externs kept code calls.
+    let mut host_reads_memory = false;
     for e in &m.externs {
         let name = e.name.trim_start_matches('@');
+        if matches!(e.ret, Ty::Ptr { .. }) {
+            return Err(unsupported(
+                0,
+                format!(
+                    "import {name}: a pointer result (an address from the host could point \
+                     anywhere, read-only data included)"
+                ),
+            ));
+        }
+        for (k, t) in e.params.iter().enumerate() {
+            if matches!(t, Ty::Ptr { .. }) {
+                let len = e.params.get(k + 1);
+                if !matches!(len, Some(Ty::Int { bits: 32, .. })) {
+                    return Err(unsupported(
+                        0,
+                        format!(
+                            "import {name}: a pointer parameter must be the start of a \
+                             (pointer, 32-bit length) pair, which the shim reads as text or bytes"
+                        ),
+                    ));
+                }
+                host_reads_memory = true;
+            }
+        }
         let mut ps = Vec::new();
         for t in &e.params {
             if is_narrow(t) {
@@ -463,6 +567,7 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
         let idx = w.import_func("js", name, ty.clone()).map_err(internal)?;
         funcs.insert(e.name.as_str(), idx);
         imports.push((name.to_string(), ty));
+        import_sigs.push((e.params.clone(), e.ret.clone()));
     }
 
     // Functions.
@@ -555,14 +660,18 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
         .iter()
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i.op, Op::StackAlloc(_)));
+        .any(|i| matches!(&i.op, Op::StackAlloc(t) if t.size() != Some(0)));
     if uses_memory {
         let pages = end.div_ceil(65536).max(1) as u32;
         w.add_memory(MemoryType {
             limits: Limits::new(pages, None),
         })
         .map_err(internal)?;
-        w.export("memory", ExportKind::Memory).map_err(internal)?;
+        // The host reads text and bytes through it; nothing else needs it.
+        if host_reads_memory {
+            w.export(MEMORY_EXPORT, ExportKind::Memory)
+                .map_err(internal)?;
+        }
     }
     let sp = if uses_stack {
         Some(
@@ -670,6 +779,8 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
         lowered: Lowered {
             wasm,
             imports,
+            import_sigs,
+            exports_memory: host_reads_memory && uses_memory,
             exports,
             traps: traps_out,
             has_start: w.has_start(),
@@ -746,6 +857,23 @@ enum Nest {
     Follow(usize, Label),
     /// An `if` arm (not a branch target).
     If,
+}
+
+/// A step of the structured emission ([`Fx::run`]).
+enum Task<'a> {
+    /// Block `x` and the blocks it dominates.
+    Tree(usize),
+    /// Block `x` inside Wasm blocks for its merge children from index `i`.
+    Within(usize, Rc<[usize]>, usize),
+    /// The code of block `x` and its terminator.
+    Block(usize),
+    /// A branch from a block to a label, with arguments.
+    Branch(usize, &'a str, &'a [String]),
+    /// `if v == k` of a `switch` case.
+    Case(&'a str, i128),
+    Else,
+    /// Pops a nesting frame and ends its construct.
+    Close,
 }
 
 /// One function being lowered.
@@ -866,6 +994,18 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
         let frame = u32::try_from(frame)
             .map_err(|_| unsupported(func.line, "a stack frame past a 32-bit memory"))?;
         let fp = (frame > 0).then(|| f.local(ValType::I32));
+        // A few scratch locals may follow; V8 takes at most LOCALS.
+        if local.len() + 4 > crate::module::limits::LOCALS {
+            return Err(unsupported(
+                func.line,
+                format!(
+                    "{}: {} values need more Wasm locals than V8 allows ({})",
+                    func.name,
+                    local.len(),
+                    crate::module::limits::LOCALS
+                ),
+            ));
+        }
         Ok(Fx {
             cx,
             func,
@@ -1070,7 +1210,7 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
         if self.cfg.irreducible {
             self.dispatch_all()?;
         } else if !self.func.blocks.is_empty() {
-            self.tree(0)?;
+            self.run(Task::Tree(0))?;
         }
         // Every path ended in a branch, `return` or a trap.
         self.op(Instr::Unreachable)
@@ -1079,7 +1219,8 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
     /// An irreducible graph: `loop { block … block { br_table $label } B0 }
     /// B1 } … }`. Each reachable block follows the end of its own Wasm
     /// block, and a branch sets the label local and repeats the loop. The
-    /// entry block is index 0, the local's initial value.
+    /// entry block is index 0, the local's initial value (no branch goes
+    /// back to the entry block, spec/ir-v0.md §8).
     fn dispatch_all(&mut self) -> R<()> {
         let order = self.cfg.order.clone();
         let label = self.f.local(ValType::I32);
@@ -1102,49 +1243,128 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
         self.wrap(r)?;
         for &b in &order {
             self.op(Instr::End)?;
-            self.block(b)?;
+            self.run(Task::Block(b))?;
         }
         self.op(Instr::End)
     }
 
-    /// The code of block `x` and the blocks it dominates.
-    fn tree(&mut self, x: usize) -> R<()> {
-        let mut merges: Vec<usize> = self.cfg.children[x]
-            .iter()
-            .copied()
-            .filter(|&c| self.cfg.is_merge(c))
-            .collect();
-        // The latest merge block is the outermost Wasm block.
-        merges.sort_by_key(|&c| std::cmp::Reverse(self.cfg.rpo[c]));
-        if self.cfg.loop_header[x] {
-            let l = self.f.loop_(BlockType::Empty);
-            let l = self.wrap(l)?;
-            self.nest.push(Nest::Loop(x, l));
-            self.within(x, &merges)?;
-            self.nest.pop();
-            self.op(Instr::End)
-        } else {
-            self.within(x, &merges)
-        }
-    }
-
-    fn within(&mut self, x: usize, merges: &[usize]) -> R<()> {
-        match merges.split_first() {
-            None => self.block(x),
-            Some((&y, rest)) => {
-                let l = self.f.block(BlockType::Empty);
-                let l = self.wrap(l)?;
-                self.nest.push(Nest::Follow(y, l));
-                self.within(x, rest)?;
-                self.nest.pop();
-                self.op(Instr::End)?;
-                self.tree(y)
+    /// Emits `first` and everything it leads to with an explicit work
+    /// stack, not recursion: a chain of blocks each dominating the next is
+    /// as deep as the function is long, and must not overflow the
+    /// compiler's stack.
+    fn run(&mut self, first: Task<'a>) -> R<()> {
+        let mut work = vec![first];
+        while let Some(t) = work.pop() {
+            match t {
+                Task::Tree(x) => {
+                    let mut merges: Vec<usize> = self.cfg.children[x]
+                        .iter()
+                        .copied()
+                        .filter(|&c| self.cfg.is_merge(c))
+                        .collect();
+                    // The latest merge block is the outermost Wasm block.
+                    merges.sort_by_key(|&c| std::cmp::Reverse(self.cfg.rpo[c]));
+                    let merges: Rc<[usize]> = merges.into();
+                    if self.cfg.loop_header[x] {
+                        let l = self.f.loop_(BlockType::Empty);
+                        let l = self.wrap(l)?;
+                        self.nest.push(Nest::Loop(x, l));
+                        work.push(Task::Close);
+                    }
+                    work.push(Task::Within(x, merges, 0));
+                }
+                Task::Within(x, merges, i) => match merges.get(i) {
+                    None => work.push(Task::Block(x)),
+                    Some(&y) => {
+                        let l = self.f.block(BlockType::Empty);
+                        let l = self.wrap(l)?;
+                        self.nest.push(Nest::Follow(y, l));
+                        // block { x … } then y
+                        work.push(Task::Tree(y));
+                        work.push(Task::Close);
+                        work.push(Task::Within(x, merges, i + 1));
+                    }
+                },
+                Task::Close => {
+                    self.nest.pop();
+                    self.op(Instr::End)?;
+                }
+                Task::Else => self.op(Instr::Else)?,
+                Task::Branch(from, to, args) => {
+                    if let Some(t) = self.branch(from, to, args)? {
+                        work.push(Task::Tree(t));
+                    }
+                }
+                Task::Case(v, k) => {
+                    let t = self.ty(v)?;
+                    let eq = match val_type(&t, self.line)? {
+                        Some(ValType::I64) => NumOp::I64Eq,
+                        _ => NumOp::I32Eq,
+                    };
+                    self.get(v)?;
+                    self.iconst(&t, k)?;
+                    self.num(eq)?;
+                    let r = self.f.if_(BlockType::Empty);
+                    self.wrap(r)?;
+                    self.nest.push(Nest::If);
+                }
+                Task::Block(x) => {
+                    let func = self.func;
+                    let blk = &func.blocks[x];
+                    for i in &blk.insts {
+                        self.line = i.line;
+                        self.inst(&i.op, &i.dest)?;
+                    }
+                    self.line = blk.term_line;
+                    match &blk.term {
+                        Term::Br(t, args) => work.push(Task::Branch(x, t, args)),
+                        Term::CondBr(c, (t, ta), (e, ea)) => {
+                            self.get(c)?;
+                            let r = self.f.if_(BlockType::Empty);
+                            self.wrap(r)?;
+                            self.nest.push(Nest::If);
+                            work.push(Task::Close);
+                            work.push(Task::Branch(x, e, ea));
+                            work.push(Task::Else);
+                            work.push(Task::Branch(x, t, ta));
+                        }
+                        Term::Switch(v, (d, da), cases) => {
+                            // if v == k1 { … } if v == k2 { … } … default
+                            work.push(Task::Branch(x, d, da));
+                            for (k, (l, args)) in cases.iter().rev() {
+                                work.push(Task::Close);
+                                work.push(Task::Branch(x, l, args));
+                                work.push(Task::Case(v, *k));
+                            }
+                        }
+                        Term::Ret(v) => {
+                            if let (Some(fp), Some(sp)) = (self.fp, self.cx.sp) {
+                                self.ops([
+                                    Instr::LocalGet(fp.0),
+                                    Instr::I32Const(self.frame as i32),
+                                    Instr::Num(NumOp::I32Add),
+                                    Instr::GlobalSet(sp.0),
+                                ])?;
+                            }
+                            if let Some(v) = v
+                                && self.func.ret != Ty::Unit
+                            {
+                                self.get(v)?;
+                            }
+                            self.op(Instr::Return)?;
+                        }
+                        Term::Trap(_) => self.call_trap(T_TRAP)?,
+                    }
+                }
             }
         }
+        Ok(())
     }
 
-    /// Branches from `from` to `to` with `args`.
-    fn branch(&mut self, from: usize, to: &str, args: &[String]) -> R<()> {
+    /// Branches from `from` to `to` with `args`: sets the target's
+    /// parameters, then branches to a label, or gives the target to emit
+    /// inline (a block with one forward predecessor).
+    fn branch(&mut self, from: usize, to: &str, args: &[String]) -> R<Option<usize>> {
         let t = self.labels[to];
         let func = self.func;
         let params = &func.blocks[t].params;
@@ -1163,94 +1383,24 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
             let (label, top, k) = (*label, *top, index[&t]);
             self.ops([Instr::I32Const(k as i32), Instr::LocalSet(label.0)])?;
             let r = self.f.br(top);
-            return self.wrap(r);
+            return self.wrap(r).map(|_| None);
         }
-        if self.cfg.is_backward(from, t) {
+        let want = |n: &Nest| match n {
+            Nest::Loop(b, l) if *b == t && self.cfg.is_backward(from, t) => Some(*l),
+            Nest::Follow(b, l) if *b == t && !self.cfg.is_backward(from, t) => Some(*l),
+            _ => None,
+        };
+        if self.cfg.is_backward(from, t) || self.cfg.is_merge(t) {
             let l = self
                 .nest
                 .iter()
                 .rev()
-                .find_map(|n| match n {
-                    Nest::Loop(b, l) if *b == t => Some(*l),
-                    _ => None,
-                })
-                .ok_or_else(|| Diag::new("internal", self.line, "cg-wasm: no loop label"))?;
+                .find_map(want)
+                .ok_or_else(|| Diag::new("internal", self.line, "cg-wasm: no branch label"))?;
             let r = self.f.br(l);
-            self.wrap(r)
-        } else if self.cfg.is_merge(t) {
-            let l = self
-                .nest
-                .iter()
-                .rev()
-                .find_map(|n| match n {
-                    Nest::Follow(b, l) if *b == t => Some(*l),
-                    _ => None,
-                })
-                .ok_or_else(|| Diag::new("internal", self.line, "cg-wasm: no block label"))?;
-            let r = self.f.br(l);
-            self.wrap(r)
+            self.wrap(r).map(|_| None)
         } else {
-            self.tree(t)
-        }
-    }
-
-    fn block(&mut self, x: usize) -> R<()> {
-        let func = self.func;
-        let blk = &func.blocks[x];
-        for i in &blk.insts {
-            self.line = i.line;
-            self.inst(&i.op, &i.dest)?;
-        }
-        self.line = blk.term_line;
-        match &blk.term {
-            Term::Br(t, args) => self.branch(x, t, args),
-            Term::CondBr(c, (t, ta), (e, ea)) => {
-                self.get(c)?;
-                let r = self.f.if_(BlockType::Empty);
-                self.wrap(r)?;
-                self.nest.push(Nest::If);
-                self.branch(x, t, ta)?;
-                self.op(Instr::Else)?;
-                self.branch(x, e, ea)?;
-                self.nest.pop();
-                self.op(Instr::End)
-            }
-            Term::Switch(v, (d, da), cases) => {
-                let t = self.ty(v)?;
-                let eq = match val_type(&t, self.line)? {
-                    Some(ValType::I64) => NumOp::I64Eq,
-                    _ => NumOp::I32Eq,
-                };
-                for (k, (l, args)) in cases {
-                    self.get(v)?;
-                    self.iconst(&t, *k)?;
-                    self.num(eq)?;
-                    let r = self.f.if_(BlockType::Empty);
-                    self.wrap(r)?;
-                    self.nest.push(Nest::If);
-                    self.branch(x, l, args)?;
-                    self.nest.pop();
-                    self.op(Instr::End)?;
-                }
-                self.branch(x, d, da)
-            }
-            Term::Ret(v) => {
-                if let (Some(fp), Some(sp)) = (self.fp, self.cx.sp) {
-                    self.ops([
-                        Instr::LocalGet(fp.0),
-                        Instr::I32Const(self.frame as i32),
-                        Instr::Num(NumOp::I32Add),
-                        Instr::GlobalSet(sp.0),
-                    ])?;
-                }
-                if let Some(v) = v
-                    && self.func.ret != Ty::Unit
-                {
-                    self.get(v)?;
-                }
-                self.op(Instr::Return)
-            }
-            Term::Trap(_) => self.call_trap(T_TRAP),
+            Ok(Some(t))
         }
     }
 
@@ -1368,13 +1518,16 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                     .and_then(|d| self.slots.get(d))
                     .copied()
                     .unwrap_or(0);
-                if self.frame > 0 && off.checked_add(1).is_none_or(|e| e > self.frame) {
-                    return Err(unsupported(self.line, "a stack slot past the frame"));
-                }
-                let fp = self.fp.expect("frame pointer");
-                self.op(Instr::LocalGet(fp.0))?;
-                if off != 0 {
-                    self.ops([Instr::I32Const(off as i32), Instr::Num(I32Add)])?;
+                match self.fp {
+                    Some(fp) => {
+                        self.op(Instr::LocalGet(fp.0))?;
+                        if off != 0 {
+                            self.ops([Instr::I32Const(off as i32), Instr::Num(I32Add)])?;
+                        }
+                    }
+                    // Only zero-size slots: no byte is ever accessed through
+                    // the address, so any in-bounds one does.
+                    None => self.op(Instr::I32Const(self.cx.stack_top as i32))?,
                 }
                 self.set(d)
             }
