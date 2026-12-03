@@ -1,0 +1,8 @@
+// A block's own `let` of a view, passed through a view-returning call as the block's value; the body clears what it views.
+extern fn output(v: u32);
+fn idv(s: &[u32]) -> &[u32] { return s; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32); let _ = v.push(2u32);
+    for e in { let t = v.as_slice(); idv(t) } { v.clear(); output(e); }
+}

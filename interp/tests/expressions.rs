@@ -30,7 +30,9 @@ fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
         ("j06", Some(held)),
         ("j07", Some("`match` takes an enum")),
         ("j08", Some(same)),
-        ("j09", Some("expected a place")),
+        // Rejected for the view itself since its block value's own `let` lends what the block
+        // mentions (it was "expected a place" before).
+        ("j09", Some(same)),
         ("j10", Some(held)),
         ("j11", Some(same)),
         ("j12", Some(held)),

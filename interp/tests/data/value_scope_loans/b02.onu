@@ -1,0 +1,12 @@
+// A `match` value of views of two locals, through a call returning a view; a later argument clears the second local.
+extern fn output(v: u32);
+fn idv(s: &[u32]) -> &[u32] { return s; }
+fn pushr(v: &mut FixedVec<u32, 4>) -> u32 { v.clear(); return 3u32; }
+fn rd2v(s: &[u32], i: u32) -> u32 { if s.len() > i { return s[i]; } return 0u32; }
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    var b: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32); let _ = b.push(2u32); let _ = b.push(3u32); let _ = b.push(4u32); let _ = b.push(5u32);
+    let o: Option<u32> = if a.len() > 5u32 { Some(1u32) } else { None };
+    output(rd2v(idv(match o { Some(_) => a.as_slice(), None => b.as_slice() }), pushr(&mut b)));
+}

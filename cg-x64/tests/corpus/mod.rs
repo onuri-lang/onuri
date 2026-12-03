@@ -227,6 +227,8 @@ pub fn trap_kind(msg: &str) -> &'static str {
         m if m.contains("out of bounds") => "bounds",
         m if m.contains("does not fit") => "fcvt",
         "stack overflow" => "stack overflow",
+        // RFC-0011 / ADR-0022: a `call_indirect` outside its type's class (cg-a64 only).
+        m if m.starts_with("fnptr_class") => "fnptr_class",
         m => panic!("unknown trap `{m}`"),
     }
 }
@@ -293,6 +295,7 @@ pub fn ty_name(t: Option<&Ty>) -> String {
         Some(Ty::Float { bits }) => format!("f{bits}"),
         Some(Ty::Bool) => "bool".into(),
         Some(Ty::Ptr { .. }) => "ptr".into(),
+        Some(Ty::FnPtr(_)) => "fnptr".into(),
         Some(Ty::Struct(..)) => "struct".into(),
         Some(Ty::Array(..)) => "array".into(),
         Some(Ty::Unit) => "unit".into(),
@@ -339,13 +342,17 @@ pub fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         Op::HeapAllocN(..) => vec![name("HeapAllocN")],
         Op::HeapTryAllocN(..) => vec![name("HeapTryAllocN")],
         Op::HeapFree(..) => vec![name("HeapFree")],
-        // cg-x64 rejects these. cg-a64 lowers the first four only for the
-        // foreign C memory and callback tables of a shared library, which
-        // its `android_so` test covers, not this executable oracle.
+        // cg-x64 rejects these. cg-a64 lowers the first three only for the
+        // foreign C memory of a shared library, which its `android_so` test
+        // covers, and the function pointers in its `fnptr` test, not in this
+        // shared executable oracle (RFC-0011 section 4.2).
         Op::VolatileLoad(..)
         | Op::VolatileStore(..)
         | Op::IntToPtr(..)
         | Op::FuncAddr(..)
+        | Op::CallIndirect(..)
+        | Op::FnPtrNull(_)
+        | Op::FnPtrIsNull(_)
         | Op::GpuLocalId(..)
         | Op::GpuWorkgroupId(..)
         | Op::GpuBarrier

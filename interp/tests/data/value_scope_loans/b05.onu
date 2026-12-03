@@ -1,0 +1,11 @@
+// Inside an async fn: an `if` value of a global through a view-returning call; a later argument clears the global.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bumpr() -> u32 { G.clear(); let _ = G.push(9u32); return 3u32; }
+fn idv(s: &[u32]) -> &[u32] { return s; }
+fn rd2v(s: &[u32], i: u32) -> u32 { if s.len() > i { return s[i]; } return 0u32; }
+#[tasks(2)]
+async fn t(k: u32) {
+    critical { output(rd2v(idv(if k > 0u32 { G.as_slice() } else { G.as_slice() }), bumpr())); }
+}
+#[entry] fn main() { }

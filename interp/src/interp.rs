@@ -428,6 +428,11 @@ pub struct Machine<'m, H: Host> {
     /// The functions `ir::prune` keeps: only these may run (RFC-0012 §4.9, the interpreter
     /// runs the pruned module).
     kept: HashSet<&'m str>,
+    /// The static type of each `call_indirect` (by instruction address), for the class
+    /// check (ADR-0022).
+    indirect: HashMap<usize, crate::ir::FnSig>,
+    /// The address-taken functions: the only targets a class check accepts.
+    taken: HashSet<&'m str>,
     pub host: H,
     pub stats: Stats,
     pub mem: Memory,
@@ -624,6 +629,12 @@ impl<'m, H: Host> Machine<'m, H> {
         let mut m = Machine {
             module,
             kept: kept.fns,
+            indirect: crate::check::call_indirect_types(module),
+            taken: module
+                .address_taken()
+                .into_iter()
+                .map(|f| f.name.as_str())
+                .collect(),
             host,
             stats: Stats::default(),
             mem: Memory::default(),
@@ -942,6 +953,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 // call would put one on the host stack (see `CALL_DEPTH_LIMIT`).
                 let v = match &inst.op {
                     Op::Call(g, a) => self.call_inst(g, a, &fr.env, inst.line)?,
+                    Op::CallIndirect(p, a) => self.call_indirect(inst, p, a, &fr.env)?,
                     _ => self.step(inst, &fr.env)?,
                 };
                 if let Some(d) = &inst.dest {
@@ -1211,6 +1223,55 @@ impl<'m, H: Host> Machine<'m, H> {
     ) -> Result<Val, Fault> {
         let args = call_args(a, env, line)?;
         self.call(f, args, line).map_err(|e| at_call(e, f, line))
+    }
+
+    /// `call_indirect %p(args)` (RFC-0011 section 4.2): `%p` is a code address `func.addr`
+    /// gave ([`code_addr`]). Through a type with `cap(no_heap)` or `cap(ui_thread)` the target
+    /// must be an address-taken function whose type converts to it, or the call traps
+    /// `fnptr_class` (ADR-0022), as natively. Through a plain type an address-taken target
+    /// must be of the type's class too; any other value, null included, is foreign: it reaches
+    /// no function here, which is a runtime error (natively a fault).
+    fn call_indirect(
+        &mut self,
+        inst: &Inst,
+        p: &str,
+        a: &[String],
+        env: &HashMap<&str, Val>,
+    ) -> Result<Val, Fault> {
+        let line = inst.line;
+        let module = self.module;
+        let f = match env.get(p) {
+            Some(Val::Int { v, .. }) => (0..module.fns.len())
+                .find(|&k| code_addr(k) == *v)
+                .map(|k| &module.fns[k]),
+            _ => None,
+        };
+        // In the table: the target is an address-taken function. A capability type demands it;
+        // a plain type accepts an address outside the table (foreign code), but one inside it
+        // must be of the type's class too (ADR-0022), as natively.
+        let in_table = f.filter(|f| self.taken.contains(f.name.as_str()));
+        if let Some(sig) = self.indirect.get(&(inst as *const Inst as usize))
+            && (crate::check::checks_class(sig) || in_table.is_some())
+            && !in_table.is_some_and(|f| crate::check::in_class(f, sig))
+        {
+            return Err(Fault::Err(
+                Diag::new(
+                    "trap",
+                    line,
+                    format!("fnptr_class: `{p}` does not point at a function of its type's class"),
+                )
+                .with("trap", "fnptr_class"),
+            ));
+        }
+        let Some(f) = f else {
+            return Err(rt(
+                line,
+                format!("call_indirect through `{p}`, which points at no function"),
+            ));
+        };
+        let args = call_args(a, env, line)?;
+        self.call(&f.name, args, line)
+            .map_err(|e| at_call(e, &f.name, line))
     }
 
     fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
@@ -1708,6 +1769,23 @@ impl<'m, H: Host> Machine<'m, H> {
                 Val::Unit
             }
             Op::Call(f, a) => self.call_inst(f, a, env, line)?,
+            Op::CallIndirect(p, a) => self.call_indirect(inst, p, a, env)?,
+            // A null function pointer (the `Option<fn>` layout at a boundary) is address 0,
+            // which no `code_addr` is.
+            Op::FnPtrNull(_) => Val::Int {
+                v: 0,
+                signed: false,
+                bits: 64,
+            },
+            Op::FnPtrIsNull(p) => match get(p)? {
+                Val::Int { v, .. } => Val::Bool(v == 0),
+                other => {
+                    return Err(rt(
+                        line,
+                        format!("fnptr.is_null needs a function pointer, got {other:?}"),
+                    ));
+                }
+            },
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');

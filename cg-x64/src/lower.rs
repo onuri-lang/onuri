@@ -282,6 +282,19 @@ pub const IR_ROOTS: &[&str] = &[];
 /// clock) is read from the module as written, before pruning.
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    // RFC-0011 section 4.2: server is in maintenance, so this backend has no function
+    // pointers in stage 2 and rejects them, never miscompiles them.
+    if let Some((item, line, inst)) = m.fnptr_use() {
+        return Err(onuri_interp::Diag::new(
+            "unsupported_target",
+            line,
+            format!("{inst} is not supported by the x86-64 backend in stage 2 (RFC-0011 4.2)"),
+        )
+        .with("target", "x86-64")
+        .with("inst", inst)
+        .with("fn", item)
+        .to_json());
+    }
     // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
     onuri_interp::check::threads(m, false).map_err(|e| e[0].to_json())?;
     let declared = m;
@@ -1950,8 +1963,8 @@ impl<'m> Cg<'m> {
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 return Err("gpu.* instructions are not supported by the x86-64 backend".into());
             }
-            Op::FuncAddr(_) => {
-                return Err("func.addr is not supported by the x86-64 backend".into());
+            Op::FuncAddr(_) | Op::CallIndirect(..) | Op::FnPtrNull(_) | Op::FnPtrIsNull(_) => {
+                return Err("function pointers are not supported by the x86-64 backend".into());
             }
         })
     }
@@ -2409,7 +2422,10 @@ impl<'m> Cg<'m> {
             | Op::GpuWorkgroupId(_)
             | Op::GpuBarrier
             | Op::GpuSharedAlloc(_)
-            | Op::FuncAddr(_) => unreachable!("rejected by types()"),
+            | Op::FuncAddr(_)
+            | Op::CallIndirect(..)
+            | Op::FnPtrNull(_)
+            | Op::FnPtrIsNull(_) => unreachable!("rejected by types()"),
         }
         if let Some(d) = dest {
             self.st(fr.at(d)?, RAX)?;
