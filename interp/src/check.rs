@@ -32,11 +32,67 @@ fn insts(f: &Func) -> impl Iterator<Item = &Inst> {
     f.blocks.iter().flat_map(|b| b.insts.iter())
 }
 
-fn callees(f: &Func) -> impl Iterator<Item = (&str, usize)> {
-    insts(f).filter_map(|i| match &i.op {
-        Op::Call(c, _) => Some((c.as_str(), i.line)),
-        _ => None,
-    })
+/// The functions `f` may call, with the line of each call: every `call` target, and for each
+/// `call_indirect` every function the pointer may hold (RFC-0011 section 4.2, E3): the
+/// address-taken functions with the pointer type's parameters and result, and only `no_heap`
+/// ones when the type is `cap(no_heap)`. Foreign data never has a `no_heap` pointer type (the
+/// boundary rule in `check`), so through such a type this set is complete.
+fn callees<'a>(m: &'a Module, f: &'a Func) -> Vec<(&'a str, usize)> {
+    let mut out = Vec::new();
+    let mut ty = None;
+    for i in insts(f) {
+        match &i.op {
+            Op::Call(c, _) => out.push((c.as_str(), i.line)),
+            Op::CallIndirect(p, _) => {
+                let ty = ty.get_or_insert_with(|| value_types(m, f));
+                if let Some(Ty::FnPtr(sig)) = ty.get(p.as_str()) {
+                    out.extend(
+                        indirect_targets(m, sig)
+                            .into_iter()
+                            .map(|g| (g.name.as_str(), i.line)),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The address-taken functions a pointer of type `sig` may hold.
+fn indirect_targets<'a>(m: &'a Module, sig: &FnSig) -> Vec<&'a Func> {
+    m.address_taken()
+        .into_iter()
+        .filter(|g| {
+            let gs = g.sig();
+            gs.params == sig.params && gs.ret == sig.ret && (gs.no_heap || !sig.no_heap)
+        })
+        .collect()
+}
+
+/// Whether a value of type `from` may be passed where `to` is expected: equal up to pointer
+/// address spaces, and a `cap(no_heap)` function pointer may stand for one of the same
+/// signature without it (RFC-0011 section 4.2: a by-value coercion; the parameter and result
+/// types of the pointer types match exactly).
+pub fn coerces(from: &Ty, to: &Ty) -> bool {
+    match (from, to) {
+        (Ty::FnPtr(a), Ty::FnPtr(b)) => {
+            a.params == b.params && a.ret == b.ret && (a.no_heap || !b.no_heap)
+        }
+        _ => same_but_space(from, to),
+    }
+}
+
+/// Whether `t` holds a `cap(no_heap)` function pointer type at any depth.
+fn has_no_heap_fnptr(t: &Ty) -> bool {
+    match t {
+        Ty::FnPtr(s) => {
+            s.no_heap || s.params.iter().any(has_no_heap_fnptr) || has_no_heap_fnptr(&s.ret)
+        }
+        Ty::Ptr { pointee, .. } | Ty::Array(pointee, _) => has_no_heap_fnptr(pointee),
+        Ty::Struct(_, fs) => fs.iter().any(has_no_heap_fnptr),
+        _ => false,
+    }
 }
 
 fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSet<&'a str> {
@@ -44,7 +100,7 @@ fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSe
     let mut stack: Vec<&Func> = roots.collect();
     while let Some(f) = stack.pop() {
         if seen.insert(f.name.as_str()) {
-            stack.extend(callees(f).filter_map(|(c, _)| m.func(c)));
+            stack.extend(callees(m, f).into_iter().filter_map(|(c, _)| m.func(c)));
         }
     }
     seen
@@ -61,8 +117,53 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     // device constant data once a GPU backend exists.
     for f in m.fns.iter().filter(|f| f.attrs.is_no_heap()) {
         let cap = if f.attrs.gpu { "gpu" } else { "no_heap" };
+        let ty = value_types(m, f);
+        if f.attrs.gpu {
+            // G1: no function pointers under `gpu` (RFC-0011 section 4.2), as a value, a
+            // parameter or behind a pointer.
+            let mut vals: Vec<(&str, &Ty)> = ty.iter().map(|(v, t)| (*v, t)).collect();
+            vals.sort_by_key(|v| v.0);
+            if let Some((v, _)) = vals.into_iter().find(|(_, t)| t.has_fnptr()) {
+                errs.push(
+                    cap_err(
+                        "gpu",
+                        f,
+                        f.line,
+                        format!("`{v}` is a function pointer, which `cap(gpu)` forbids"),
+                    )
+                    .with("inst", "fnptr"),
+                );
+            }
+        }
         for i in insts(f) {
             match &i.op {
+                Op::FuncAddr(_) | Op::CallIndirect(..) | Op::FnPtrNull(_) if f.attrs.gpu => {
+                    let inst = match &i.op {
+                        Op::FuncAddr(_) => "func.addr",
+                        Op::CallIndirect(..) => "call_indirect",
+                        _ => "fnptr.null",
+                    };
+                    errs.push(
+                        cap_err("gpu", f, i.line, format!("{inst} under `cap(gpu)`"))
+                            .with("inst", inst),
+                    )
+                }
+                Op::CallIndirect(p, _) => match ty.get(p.as_str()) {
+                    Some(Ty::FnPtr(s)) if s.no_heap => {}
+                    Some(t) => errs.push(
+                        cap_err(
+                            cap,
+                            f,
+                            i.line,
+                            format!(
+                                "calls through `{p}` of type {}, which is not `cap(no_heap)`; give the pointer type `#[cap(no_heap)]` and point it only at `no_heap` functions",
+                                fmt_ty(t)
+                            ),
+                        )
+                        .with("inst", "call_indirect"),
+                    ),
+                    None => {}
+                },
                 Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) => {
                     errs.push(cap_err(cap, f, i.line, "heap allocation").with("inst", "heap.alloc"))
                 }
@@ -107,12 +208,69 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
     }
 
+    // A pointer from foreign data never has a `no_heap` type (RFC-0011 section 4.2): no
+    // `cap(no_heap)` function pointer type in an extern's or export's signature, nor in the
+    // target of `inttoptr` (memory foreign code may have written), at any depth.
+    for e in &m.externs {
+        if e.params.iter().chain([&e.ret]).any(has_no_heap_fnptr) {
+            errs.push(
+                Diag::new(
+                    "capability",
+                    0,
+                    format!(
+                        "extern `{}` has a `cap(no_heap)` function pointer in its signature; a pointer from foreign code never has a `no_heap` type (RFC-0011 4.2)",
+                        e.name
+                    ),
+                )
+                .with("cap", "no_heap")
+                .with("fn", e.name.clone()),
+            );
+        }
+    }
+    for f in &m.fns {
+        if f.attrs.export.is_some()
+            && f.params
+                .iter()
+                .map(|(_, t)| t)
+                .chain([&f.ret])
+                .any(has_no_heap_fnptr)
+        {
+            errs.push(cap_err(
+                "no_heap",
+                f,
+                f.line,
+                "an export has a `cap(no_heap)` function pointer in its signature; a pointer from foreign code never has a `no_heap` type (RFC-0011 4.2)",
+            ));
+        }
+        for i in insts(f) {
+            if let Op::IntToPtr(_, t) = &i.op
+                && has_no_heap_fnptr(t)
+            {
+                errs.push(cap_err(
+                    "no_heap",
+                    f,
+                    i.line,
+                    "inttoptr to memory that holds a `cap(no_heap)` function pointer; a pointer from foreign data never has a `no_heap` type (RFC-0011 4.2)",
+                ));
+            }
+        }
+    }
+
     // `nonblocking` (RFC-0003 decision 13): nothing reachable may call a blocking extern.
     for f in m.fns.iter().filter(|f| f.attrs.nonblocking) {
         let mut via: HashMap<&str, &str> = HashMap::new();
         let mut stack = vec![f];
         let mut seen = HashSet::from([f.name.as_str()]);
         while let Some(g) = stack.pop() {
+            // Through a pointer: every function it may hold (RFC-0011 section 4.2).
+            for (c, _) in callees(m, g) {
+                if let Some(h) = m.func(c)
+                    && seen.insert(h.name.as_str())
+                {
+                    via.insert(h.name.as_str(), g.name.as_str());
+                    stack.push(h);
+                }
+            }
             for i in insts(g) {
                 match &i.op {
                     Op::CallExtern(c, _) if BLOCKING.contains(&c.as_str()) => {
@@ -512,9 +670,14 @@ pub(crate) fn operands(op: &Op) -> Vec<&str> {
         | Op::FCvt(_, a) => vec![a],
         Op::CopyBytes(a, b, c) => vec![a, b, c],
         Op::Call(_, a) | Op::CallExtern(_, a) => a.iter().map(String::as_str).collect(),
+        Op::CallIndirect(p, a) => std::iter::once(p.as_str())
+            .chain(a.iter().map(String::as_str))
+            .collect(),
+        Op::FnPtrIsNull(a) => vec![a],
         Op::Const(..)
         | Op::GlobalAddr(_)
         | Op::FuncAddr(_)
+        | Op::FnPtrNull(_)
         | Op::StackAlloc(_)
         | Op::HeapAlloc(_)
         | Op::CriticalEnter
@@ -554,9 +717,12 @@ pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
         | Op::FCvt(_, a) => vec![a],
         Op::CopyBytes(a, b, c) => vec![a, b, c],
         Op::Call(_, a) | Op::CallExtern(_, a) => a.iter_mut().collect(),
+        Op::CallIndirect(p, a) => std::iter::once(p).chain(a.iter_mut()).collect(),
+        Op::FnPtrIsNull(a) => vec![a],
         Op::Const(..)
         | Op::GlobalAddr(_)
         | Op::FuncAddr(_)
+        | Op::FnPtrNull(_)
         | Op::StackAlloc(_)
         | Op::HeapAlloc(_)
         | Op::CriticalEnter
@@ -624,7 +790,7 @@ fn stack_bound<'a>(
     }
     path.push(&f.name);
     let mut deepest = 0;
-    for (c, _) in callees(f) {
+    for (c, _) in callees(m, f) {
         if let Some(g) = m.func(c) {
             deepest = deepest.max(stack_bound(m, g, path, memo)?);
         }
@@ -946,6 +1112,21 @@ fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>
                 Some(e) => (c, a, e.params.iter().collect()),
                 None => continue,
             },
+            Op::CallIndirect(p, a) => match ty.get(p.as_str()) {
+                Some(Ty::FnPtr(sig)) => (p, a, sig.params.iter().collect()),
+                Some(t) => {
+                    errs.push(verify_err(
+                        f,
+                        i.line,
+                        format!(
+                            "call_indirect {p}: needs a function pointer, got {}",
+                            fmt_ty(t)
+                        ),
+                    ));
+                    continue;
+                }
+                None => continue,
+            },
             _ => continue,
         };
         if args.len() != params.len() {
@@ -962,7 +1143,7 @@ fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>
         }
         for (k, (a, p)) in args.iter().zip(params).enumerate() {
             if let Some(t) = ty.get(a.as_str())
-                && !same_but_space(t, p)
+                && !coerces(t, p)
             {
                 errs.push(verify_err(
                     f,
@@ -1078,17 +1259,48 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                         i.line,
                         "stack.alloc must be in the entry block",
                     )),
-                    Op::FuncAddr(g)
-                        if !m.func(g).is_some_and(|g| g.attrs.export.is_some()) =>
-                    {
-                        errs.push(verify_err(
+                    Op::FuncAddr(g) => match m.func(g) {
+                        None => errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!("func.addr `{g}`: no such function"),
+                        )),
+                        // Foreign code enters an address-taken function with the C ABI
+                        // (RFC-0011 section 4.2): never the program's entry, a handler or a
+                        // kernel, and there is no `gpu` pointer type.
+                        Some(t)
+                            if t.attrs.export.is_none()
+                                && (t.attrs.entry
+                                    || t.attrs.interrupt.is_some()
+                                    || t.attrs.kernel
+                                    || t.attrs.gpu) =>
+                        {
+                            errs.push(verify_err(
+                                f,
+                                i.line,
+                                format!(
+                                    "func.addr `{g}`: an entry, handler, kernel or `gpu` function has no function pointer"
+                                ),
+                            ))
+                        }
+                        _ => {}
+                    },
+                    Op::FnPtrNull(t) if !matches!(t, Ty::FnPtr(_)) => errs.push(verify_err(
+                        f,
+                        i.line,
+                        format!("fnptr.null needs a function pointer type, got {}", fmt_ty(t)),
+                    )),
+                    Op::FnPtrIsNull(p) => match ty.get(p.as_str()) {
+                        Some(Ty::FnPtr(_)) | None => {}
+                        Some(t) => errs.push(verify_err(
                             f,
                             i.line,
                             format!(
-                                "func.addr `{g}`: only an exported function has a C address in IR v0"
+                                "fnptr.is_null needs a function pointer, got {}",
+                                fmt_ty(t)
                             ),
-                        ))
-                    }
+                        )),
+                    },
                     Op::CallExtern(c, _) if m.ext(c).is_none() => errs.push(verify_err(
                         f,
                         i.line,
@@ -1506,6 +1718,12 @@ fn fmt_ty(t: &Ty) -> String {
                 Space::Host => "host",
             }
         ),
+        Ty::FnPtr(s) => format!(
+            "fnptr<({}) -> {}{}>",
+            s.params.iter().map(fmt_ty).collect::<Vec<_>>().join(", "),
+            fmt_ty(&s.ret),
+            if s.no_heap { ", cap(no_heap)" } else { "" }
+        ),
     }
 }
 
@@ -1566,10 +1784,12 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
         Op::Bin(_, _, a, _) | Op::Not(a) | Op::FBin(_, a, _) | Op::FNeg(a) => {
             ty.get(a.as_str())?.clone()
         }
-        Op::Cmp(..) | Op::HeapTryAllocN(..) => Ty::Bool,
-        Op::FuncAddr(_) => Ty::Int {
-            signed: false,
-            bits: 64,
+        Op::Cmp(..) | Op::HeapTryAllocN(..) | Op::FnPtrIsNull(_) => Ty::Bool,
+        Op::FuncAddr(g) => m.func_addr_ty(g)?,
+        Op::FnPtrNull(t) => t.clone(),
+        Op::CallIndirect(p, _) => match ty.get(p.as_str())? {
+            Ty::FnPtr(s) => s.ret.clone(),
+            _ => return None,
         },
         Op::ElemAddr(p, _) => match pointee(p)? {
             (Ty::Array(e, _), s) => ptr(&e, s),

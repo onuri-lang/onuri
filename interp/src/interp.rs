@@ -753,6 +753,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 // call would put one on the host stack (see `CALL_DEPTH_LIMIT`).
                 let v = match &inst.op {
                     Op::Call(g, a) => self.call_inst(g, a, &fr.env, inst.line)?,
+                    Op::CallIndirect(p, a) => self.call_indirect(p, a, &fr.env, inst.line)?,
                     _ => self.step(inst, &fr.env)?,
                 };
                 if let Some(d) = &inst.dest {
@@ -1020,6 +1021,34 @@ impl<'m, H: Host> Machine<'m, H> {
     ) -> Result<Val, Fault> {
         let args = call_args(a, env, line)?;
         self.call(f, args, line).map_err(|e| at_call(e, f, line))
+    }
+
+    /// `call_indirect %p(args)` (RFC-0011 section 4.2): `%p` is a code address `func.addr`
+    /// gave ([`code_addr`]); any other value, null included, reaches no function, which is a
+    /// runtime error (natively a fault).
+    fn call_indirect(
+        &mut self,
+        p: &str,
+        a: &[String],
+        env: &HashMap<&str, Val>,
+        line: usize,
+    ) -> Result<Val, Fault> {
+        let module = self.module;
+        let f = match env.get(p) {
+            Some(Val::Int { v, .. }) => (0..module.fns.len())
+                .find(|&k| code_addr(k) == *v)
+                .map(|k| &module.fns[k]),
+            _ => None,
+        };
+        let Some(f) = f else {
+            return Err(rt(
+                line,
+                format!("call_indirect through `{p}`, which points at no function"),
+            ));
+        };
+        let args = call_args(a, env, line)?;
+        self.call(&f.name, args, line)
+            .map_err(|e| at_call(e, &f.name, line))
     }
 
     fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
@@ -1496,6 +1525,23 @@ impl<'m, H: Host> Machine<'m, H> {
                 Val::Unit
             }
             Op::Call(f, a) => self.call_inst(f, a, env, line)?,
+            Op::CallIndirect(p, a) => self.call_indirect(p, a, env, line)?,
+            // A null function pointer (the `Option<fn>` layout at a boundary) is address 0,
+            // which no `code_addr` is.
+            Op::FnPtrNull(_) => Val::Int {
+                v: 0,
+                signed: false,
+                bits: 64,
+            },
+            Op::FnPtrIsNull(p) => match get(p)? {
+                Val::Int { v, .. } => Val::Bool(v == 0),
+                other => {
+                    return Err(rt(
+                        line,
+                        format!("fnptr.is_null needs a function pointer, got {other:?}"),
+                    ));
+                }
+            },
             Op::CallExtern(f, a) => {
                 let args = a.iter().map(|n| get(n)).collect::<Result<Vec<_>, _>>()?;
                 let name = f.trim_start_matches('@');

@@ -661,3 +661,34 @@ fn call_checks_callee_saved_registers() {
         "{r:?}"
     );
 }
+
+/// RFC-0011 pass 6, B6-1: the dynamic section has `FLAGS_1` with `NODELETE`
+/// (and `NOW`), as `readelf -d` shows it, so `dlclose` never unmaps a library
+/// whose code C or a JVM thread may still run. The ELF reader checks every
+/// library this way (`so_check`); this asks the system's `readelf` too when
+/// it is installed.
+#[test]
+fn dynamic_section_has_nodelete() {
+    let f = write_so(&demo()).unwrap();
+    let p = check_so(&f, &EXPORTS, &NEEDED);
+    assert_eq!(p.dt(DT_FLAGS_1), Some(DF_1_NOW | DF_1_NODELETE));
+    let path = std::env::temp_dir().join(format!("cg-a64-nodelete-{}.so", std::process::id()));
+    std::fs::write(&path, &f).unwrap();
+    let out = std::process::Command::new("readelf")
+        .arg("-d")
+        .arg(&path)
+        .output();
+    let _ = std::fs::remove_file(&path);
+    match out {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let line = text
+                .lines()
+                .find(|l| l.contains("FLAGS_1"))
+                .unwrap_or_else(|| panic!("no FLAGS_1 in readelf -d:\n{text}"));
+            assert!(line.contains("NODELETE"), "{line}");
+            assert!(line.contains("NOW"), "{line}");
+        }
+        _ => eprintln!("skipped: readelf is not installed; the ELF reader checked FLAGS_1"),
+    }
+}

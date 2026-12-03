@@ -9,15 +9,19 @@ fn err(line: usize, msg: impl Into<String>) -> Diag {
     Diag::new("parse", line, msg)
 }
 
-/// Split on `sep` at nesting depth 0 of `<>` and `()`.
+/// Split on `sep` at nesting depth 0 of `<>`, `()` and `[]`. The `>` of an arrow `->` (in a
+/// `fnptr` type) is not a bracket.
 fn split_top(s: &str, sep: char) -> Vec<String> {
     let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0i32);
+    let mut prev = ' ';
     for c in s.chars() {
         match c {
             '<' | '(' | '[' => depth += 1,
+            '>' if prev == '-' => {}
             '>' | ')' | ']' => depth -= 1,
             _ => {}
         }
+        prev = c;
         if c == sep && depth == 0 {
             out.push(cur.trim().to_string());
             cur.clear();
@@ -31,6 +35,25 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
     out
 }
 
+/// Splits at the first `->` at nesting depth 0, so a `fnptr<(T) -> U>` parameter type does not
+/// end a signature early.
+fn split_arrow(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let b = s.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'-' if depth == 0 && b.get(i + 1) == Some(&b'>') => {
+                return Some((&s[..i], &s[i + 2..]));
+            }
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn ty(s: &str, line: usize) -> R<Ty> {
     let s = s.trim();
     if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
@@ -42,6 +65,35 @@ pub fn ty(s: &str, line: usize) -> R<Ty> {
             .parse::<u64>()
             .map_err(|_| err(line, format!("bad array length in {s}")))?;
         return Ok(Ty::Array(Box::new(ty(t, line)?), n));
+    }
+    if let Some(inner) = s.strip_prefix("fnptr<").and_then(|r| r.strip_suffix('>')) {
+        // `fnptr<(P, …) -> R>` or `fnptr<(P, …) -> R, cap(no_heap)>` (RFC-0011 section 7).
+        let parts = split_top(inner, ',');
+        let bad = || {
+            err(
+                line,
+                format!("function pointer type needs `fnptr<(T, …) -> R>`: {s}"),
+            )
+        };
+        let no_heap = match parts.get(1).map(String::as_str) {
+            None => false,
+            Some("cap(no_heap)") if parts.len() == 2 => true,
+            Some(_) => return Err(bad()),
+        };
+        let (ps, ret) = split_arrow(&parts[0]).ok_or_else(bad)?;
+        let ps = ps
+            .trim()
+            .strip_prefix('(')
+            .and_then(|p| p.strip_suffix(')'))
+            .ok_or_else(bad)?;
+        return Ok(Ty::FnPtr(Box::new(FnSig {
+            params: split_top(ps, ',')
+                .iter()
+                .map(|t| ty(t, line))
+                .collect::<R<_>>()?,
+            ret: ty(ret, line)?,
+            no_heap,
+        })));
     }
     if let Some(inner) = s.strip_prefix("ptr<").and_then(|r| r.strip_suffix('>')) {
         let parts = split_top(inner, ',');
@@ -413,6 +465,23 @@ fn op(name: &str, rest: &str, line: usize) -> R<Op> {
             let (f, a) = callee(rest, line)?;
             Op::CallExtern(f, a)
         }
+        ("call_indirect", None) => {
+            // `call_indirect %p(%a, %b)`
+            let r = rest.trim();
+            let open = r
+                .find('(')
+                .ok_or_else(|| err(line, "call_indirect needs `%p(args)`"))?;
+            let inner = r[open + 1..]
+                .strip_suffix(')')
+                .ok_or_else(|| err(line, "missing `)`"))?;
+            let a = split_top(inner, ',')
+                .iter()
+                .map(|a| value(a, line))
+                .collect::<R<_>>()?;
+            Op::CallIndirect(value(&r[..open], line)?, a)
+        }
+        ("fnptr", Some("null")) => Op::FnPtrNull(ty(rest, line)?),
+        ("fnptr", Some("is_null")) => Op::FnPtrIsNull(value(rest, line)?),
         ("gpu", Some("local_id" | "workgroup_id")) => {
             let d = rest
                 .trim()
@@ -609,9 +678,7 @@ pub fn parse(src: &str) -> R<Module> {
             continue;
         }
         if let Some(rest) = s.strip_prefix("extern fn ") {
-            let (sig, ret) = rest
-                .split_once("->")
-                .ok_or_else(|| err(line, "extern needs `-> T`"))?;
+            let (sig, ret) = split_arrow(rest).ok_or_else(|| err(line, "extern needs `-> T`"))?;
             let (name, ps) = callee_types(sig, line)?;
             m.externs.push(Extern {
                 name,
@@ -665,9 +732,7 @@ pub fn parse(src: &str) -> R<Module> {
             let rest = rest
                 .strip_suffix('{')
                 .ok_or_else(|| err(line, "function header must end with `{`"))?;
-            let (sig, ret) = rest
-                .split_once("->")
-                .ok_or_else(|| err(line, "function needs `-> T`"))?;
+            let (sig, ret) = split_arrow(rest).ok_or_else(|| err(line, "function needs `-> T`"))?;
             let open = sig
                 .find('(')
                 .ok_or_else(|| err(line, "function needs `(params)`"))?;

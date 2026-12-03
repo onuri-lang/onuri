@@ -425,10 +425,13 @@ fn atomics_need_aligned_addresses() {
 }
 
 #[test]
-fn func_addr_only_of_an_export() {
+fn func_addr_of_an_export_is_the_interim_address() {
+    // RFC-0011: any other function's address is a `fnptr` (interp/tests/fnptr.rs); the
+    // program's entry has none.
+    accepts(&main_fn("    %f = func.addr @g"));
     rejects(
-        &main_fn("    %f = func.addr @g"),
-        "only an exported function has a C address",
+        &main_fn("    %f = func.addr @main"),
+        "has no function pointer",
     );
     let src = main_fn("    %f = func.addr @cb").replace(
         "entry\n",
