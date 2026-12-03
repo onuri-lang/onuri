@@ -9,7 +9,7 @@
 //! rejected.
 //!
 //! The Node.js host gives the `TaskHost` imports (`input_len`, `input`,
-//! `output`); `input(i)` past the end throws a host error, which counts as
+//! `output`) and `rand_seed` (the interpreter's fixed `Map` seed); `input(i)` past the end throws a host error, which counts as
 //! the interpreter's runtime error. A trap is a `RuntimeError` whose stack
 //! trace starts in one of the module's trap stubs, which names its kind
 //! (`Lowered::traps`); running out of the engine's call stack is a
@@ -62,11 +62,7 @@ fn in_subset(m: &Module) -> bool {
         .all(|i| {
             !matches!(
                 i.op,
-                Op::HeapAlloc(_)
-                    | Op::HeapAllocN(..)
-                    | Op::HeapTryAllocN(..)
-                    | Op::HeapFree(_)
-                    | Op::VolatileLoad(_)
+                Op::VolatileLoad(_)
                     | Op::VolatileStore(..)
                     | Op::IntToPtr(..)
                     | Op::FuncAddr(_)
@@ -103,6 +99,9 @@ for (const p of man) {
       input_len: () => c.length,
       input: i => { i >>>= 0; if (i >= c.length) throw new HostError(`input(${i})`); return c[i]; },
       output: v => { if (out.length >= 1000000) throw new Error("output limit"); out.push(v >>> 0); },
+      // the interpreter's fixed `Map` hash seed (interp::MAP_SEED); W7: no
+      // output may depend on it
+      rand_seed: () => 0x0123456789abcdefn,
     };
     let end = "ok", kind = "";
     try {
@@ -201,7 +200,7 @@ fn oracle_on_node() {
     let all = programs();
     let opts = Options {
         stack_size: ORACLE_STACK,
-        names: false,
+        ..Options::default()
     };
     let mut lowered = Vec::new();
     let mut rejected = Vec::new();
@@ -307,7 +306,7 @@ fn oracle_on_node() {
 
 /// The programs inside the subset exercise every instruction and terminator
 /// the lowering supports, by operation, overflow mode and operand type (the
-/// keys of the shared corpus, without `heap.*`).
+/// keys of the shared corpus, `heap.*` included since ADR-0021).
 #[test]
 fn oracle_covers_the_subset() {
     let mut seen = std::collections::HashSet::new();
@@ -324,7 +323,7 @@ fn oracle_covers_the_subset() {
     }
     let missing: Vec<String> = corpus::supported_keys()
         .into_iter()
-        .filter(|k| !k.starts_with("Heap") && !seen.contains(k))
+        .filter(|k| !seen.contains(k))
         .collect();
     assert!(missing.is_empty(), "not covered: {missing:?}");
 }

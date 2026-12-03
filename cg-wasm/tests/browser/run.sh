@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Manual browser check of the generated JS shim (not run in CI).
 #
-# Generates the shim and the modules (`browser_fixture` in tests/shim.rs),
+# Generates the shim and the modules (`browser_fixture` in tests/shim.rs and
+# tests/litmus.rs),
 # serves them with the pages of this directory on 127.0.0.1, opens each
 # page in headless Chrome and Firefox (whichever are installed; override
 # with CHROME=... FIREFOX=...), and prints what each page reports to /log.
@@ -11,7 +12,8 @@
 # BROWSERS="chrome firefox" selects the browsers.
 #
 # usage: cg-wasm/tests/browser/run.sh [page ...]
-#   default pages: guard.html, setup.html?m=..., big.html?m=..., worker.html
+#   default pages: guard.html, setup.html?m=..., big.html?m=..., worker.html,
+#   listen.html
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -27,6 +29,8 @@ trap 'status=$?; cleanup; exit $status' EXIT
 
 ONURI_BROWSER_OUT="$work" cargo test -q --manifest-path "$root/Cargo.toml" \
   -p cg-wasm --test shim browser_fixture -- --ignored --exact >/dev/null
+ONURI_BROWSER_OUT="$work" cargo test -q --manifest-path "$root/Cargo.toml" \
+  -p cg-wasm --test litmus browser_fixture -- --ignored --exact >/dev/null
 cp "$here"/*.html "$here"/*.js "$work"/
 
 log="$work/log.txt"
@@ -57,7 +61,7 @@ pages=("$@")
 if [ ${#pages[@]} -eq 0 ]; then
   pages=(guard.html "setup.html?m=subclass" "setup.html?m=freeze" "setup.html?m=pe"
     "setup.html?m=lockdown" "setup.html?m=lockedfn" "big.html?m=hooks" "big.html?m=nc"
-    worker.html)
+    worker.html listen.html)
 fi
 
 CHROME=${CHROME:-$(command -v google-chrome || command -v chromium || true)}

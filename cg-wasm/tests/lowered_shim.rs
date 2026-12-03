@@ -126,8 +126,9 @@ fn rejected(src: &str) -> String {
 /// Outside the subset: rejected with `unsupported_wasm`, never lowered.
 #[test]
 fn outside_the_subset_is_rejected() {
-    let heap = "onuri.ir 0\nentry\nfn @main() -> unit {\n^entry:\n    %p = heap.alloc u64\n    heap.free %p\n    ret\n}\n";
-    assert!(rejected(heap).contains("heap"));
+    // heap.* is lowered since ADR-0021; func.addr is not
+    let addr = "onuri.ir 0\nexport(\"f\")\nfn @f() -> u64 {\n^entry:\n    %a = func.addr @f\n    ret %a\n}\n";
+    assert!(rejected(addr).contains("func.addr"));
     let narrow = "onuri.ir 0\nextern fn @f(u8) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %x = const u8 1\n    call_extern @f(%x)\n    ret\n}\n";
     assert!(rejected(narrow).contains("8- or 16-bit"));
     let ptr_export = "onuri.ir 0\nglobal @g: u32 = 0\nexport(\"f\")\nfn @f(%p: ptr<u32, private>) -> unit {\n^entry:\n    ret\n}\n";
@@ -171,7 +172,7 @@ fn @deep(%n: u32) -> u32 {
         &m,
         &Options {
             stack_size: 16 * 1024,
-            names: false,
+            ..Options::default()
         },
     )
     .unwrap();

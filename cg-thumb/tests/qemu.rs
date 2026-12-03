@@ -946,6 +946,80 @@ fn sim_machine(
     }
 }
 
+/// Two valid programs this backend used to reject (found by IR-Csmith, PR #132), lowered and
+/// run like the interpreter:
+/// - a struct global initialized with `0` whose `bool` leaves sit in an array field and in a
+///   nested struct: `0` makes every one of them false (spec/ir-v0.md section 2);
+/// - a balanced `critical.enter` / `critical.exit` in an unreachable block (it used to get
+///   depth 0 for every instruction, so the exit underflowed).
+#[test]
+fn bool_fields_from_zero_and_unreachable_critical_sections() {
+    let src = "onuri.ir 0\nextern fn @output(u32) -> unit\nglobal @g: [i8; 9999] = 0\nentry\nfn @main() -> unit {\n^entry:\n    %p = global.addr @g\n    %a = field.addr %p, 1\n    %i = const u32 1\n    %f = elem.addr %a, %i\n    %b = load %f\n    %w = zext.u32 %b\n    call_extern @output(%w)\n    %n = field.addr %p, 2\n    %nb = field.addr %n, 0\n    %c = load %nb\n    %x = zext.u32 %c\n    call_extern @output(%x)\n    %u = field.addr %p, 0\n    %v = load %u\n    call_extern @output(%v)\n    ret\n^dead:\n    critical.enter\n    %k = const u32 7\n    call_extern @output(%k)\n    critical.exit\n    ret\n}\n";
+    let mut m = parse(src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let inner = Ty::Struct(
+        "T".into(),
+        vec![
+            Ty::Bool,
+            Ty::Int {
+                signed: false,
+                bits: 8,
+            },
+        ],
+    );
+    m.globals[0].ty = Ty::Struct(
+        "S".into(),
+        vec![
+            Ty::Int {
+                signed: false,
+                bits: 32,
+            },
+            Ty::Array(Box::new(Ty::Bool), 2),
+            inner,
+        ],
+    );
+    let want = expected(&m, Some(&[]));
+    assert_eq!(
+        want,
+        ("O 00000000\nO 00000000\nO 00000000\nret\n".into(), 0)
+    );
+    let img = lower(&m, &opts_for(Some(&[]))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(sim(&img.elf, false), Ok(want));
+    // An unreachable block may also begin inside a section it never entered: it lowers.
+    let dead_exit = "onuri.ir 0\nentry\nfn @main() -> unit {\n^entry:\n    ret\n^dead:\n    critical.exit\n    critical.enter\n    critical.exit\n    ret\n}\n";
+    lower(&parse(dead_exit).unwrap(), &opts()).unwrap_or_else(|e| panic!("{}", e.msg));
+}
+
+/// Critical-section depths of unreachable blocks (review of #138): a dead block that enters
+/// a section and branches into a live loop, a dead self-loop that enters one, and a dead block
+/// that starts four exits deep. Each lowers, and the live code runs like the interpreter (the
+/// dead code's depths must not leak into the live blocks' saved-PRIMASK slots).
+#[test]
+fn critical_depths_of_unreachable_blocks() {
+    for (name, src, want) in [
+        (
+            "dead block into a live loop",
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %z = const u32 0\n    critical.enter\n    call_extern @output(%z)\n    critical.exit\n    br ^loop(%z)\n^loop(%i: u32):\n    %one = const u32 1\n    %j = add.wrap %i, %one\n    call_extern @output(%j)\n    %n = const u32 3\n    %c = lt %j, %n\n    cond_br %c, ^loop(%j), ^out\n^out:\n    ret\n^dead:\n    critical.enter\n    %k = const u32 9\n    br ^loop(%k)\n}\n",
+            "O 00000000\nO 00000001\nO 00000002\nO 00000003\nret\n",
+        ),
+        (
+            "dead self-loop",
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %z = const u32 5\n    critical.enter\n    call_extern @output(%z)\n    critical.exit\n    ret\n^dead:\n    critical.enter\n    br ^dead\n}\n",
+            "O 00000005\nret\n",
+        ),
+        (
+            "deep leading exits",
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %z = const u32 6\n    critical.enter\n    critical.enter\n    call_extern @output(%z)\n    critical.exit\n    critical.exit\n    ret\n^dead:\n    critical.exit\n    critical.exit\n    critical.exit\n    critical.exit\n    critical.enter\n    ret\n}\n",
+            "O 00000006\nret\n",
+        ),
+    ] {
+        let m = parse(src).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        let exp = expected(&m, Some(&[]));
+        assert_eq!(exp, (want.to_string(), 0), "{name}");
+        let img = lower(&m, &opts_for(Some(&[]))).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!(sim(&img.elf, false), Ok(exp), "{name}");
+    }
+}
+
 /// RFC-0008: a package of several modules (interp/tests/modules/calc, with a `no_heap`
 /// module) runs on the simulator like the interpreter, one image per input, and its
 /// exported function keeps its symbol in the ELF symbol table.
