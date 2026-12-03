@@ -1,0 +1,15 @@
+// Accepted: range bounds and a text `get` argument that change another collection.
+extern fn output(v: u32);
+fn pushr(v: &mut FixedVec<u32, 4>) -> u32 { v.clear(); return 3u32; }
+fn pushb(b: &mut FixedVec<u8, 8>) -> u32 { b.clear(); return 3u32; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    var w: FixedVec<u32, 4> = FixedVec::new();
+    var b: FixedVec<u8, 8> = FixedVec::new();
+    var d: FixedVec<u8, 8> = FixedVec::new();
+    let _ = v.push(1u32); let _ = v.push(2u32); let _ = v.push(3u32); let _ = v.push(4u32);
+    let _ = b.push(97u8); let _ = b.push(98u8); let _ = b.push(99u8); let _ = b.push(100u8);
+    for e in &v[0u32..pushr(&mut w)] { output(e); }
+    for e in &{ v.as_slice() }[0u32..pushr(&mut w)] { output(e); }
+    match unsafe { text::from_utf8_unchecked({ b.as_slice() }) }.get(0u32..pushb(&mut d)) { Some(s) => { for c in s.chars() { output(c); } } None => {} }
+}

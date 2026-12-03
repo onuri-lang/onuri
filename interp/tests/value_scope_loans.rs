@@ -9,8 +9,12 @@
 //! holder literals, references and returns (rejected before the fix too: regression guards),
 //! `d*` an index that changes what the view it indexes borrows (d02 has no value scope: the
 //! view `v.as_slice()` was made before the index cleared `v`, and its old length checked),
-//! `l*` C-library re-entry (first line `// library:`), all rejected; `k*` and `m*` (library)
-//! are accepted controls, and the `k*` ones run to the end.
+//! `e*` a range bound or the range of text `get` that changes what the sliced view borrows
+//! (with and without a value scope: e01-e05 and e10 have none; all accepted on main, the view's
+//! length was read before the bound ran), `l*` C-library re-entry (first line `// library:`), all rejected; `k*` and `m*` (library)
+//! are accepted controls, and the `k*` ones run to the end (k10, k11 and k13: a branch's
+//! own binding that its value does not lend from does not make the whole value scope lend;
+//! a13-a15 are the must-reject side of that rule).
 
 use onuri_interp::check::check;
 use onuri_interp::front::{Candidate, compile_library, compile_with};
@@ -24,6 +28,7 @@ fn dir() -> std::path::PathBuf {
 const FOR_CHANGE: &str =
     "is borrowed by this `for` loop for the whole loop, so the body may not change it";
 const INDEX: &str = "which the view it indexes borrows";
+const RANGE: &str = "which the view it slices borrows";
 const LENT: &str = "is lent to an earlier argument and changed by a later one";
 
 #[test]
@@ -41,6 +46,9 @@ fn value_scope_loans_are_tracked_like_plain_views() {
         ("a10", Some("is borrowed with `&mut` by this `for` loop")),
         ("a11", Some(FOR_CHANGE)),
         ("a12", Some(FOR_CHANGE)),
+        ("a13", Some("`G` is a `global var` viewed here")),
+        ("a14", Some(FOR_CHANGE)),
+        ("a15", Some(FOR_CHANGE)),
         ("b01", Some(LENT)),
         ("b02", Some(LENT)),
         ("b03", Some(LENT)),
@@ -57,6 +65,17 @@ fn value_scope_loans_are_tracked_like_plain_views() {
         ("d01", Some(INDEX)),
         ("d02", Some(INDEX)),
         ("d03", Some(INDEX)),
+        ("e01", Some(RANGE)),
+        ("e02", Some(RANGE)),
+        ("e03", Some(RANGE)),
+        ("e04", Some(RANGE)),
+        ("e05", Some(RANGE)),
+        ("e06", Some(RANGE)),
+        ("e07", Some(RANGE)),
+        ("e08", Some(RANGE)),
+        ("e09", Some(RANGE)),
+        ("e10", Some(RANGE)),
+        ("e11", Some(RANGE)),
         ("k01", None),
         ("k02", None),
         ("k03", None),
@@ -66,6 +85,10 @@ fn value_scope_loans_are_tracked_like_plain_views() {
         ("k07", None),
         ("k08", None),
         ("k09", None),
+        ("k10", None),
+        ("k11", None),
+        ("k12", None),
+        ("k13", None),
         ("l01", Some("`GF` is borrowed")),
         ("l02", Some("foreign_call_under_global_borrow")),
         ("m01", None),

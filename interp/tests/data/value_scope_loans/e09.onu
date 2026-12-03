@@ -1,0 +1,9 @@
+// As e08, through a text-returning call.
+extern fn output(v: u32);
+fn pushb(b: &mut FixedVec<u8, 8>) -> u32 { b.clear(); return 3u32; }
+fn idt(s: &str) -> &str { return s; }
+#[entry] fn main() {
+    var b: FixedVec<u8, 8> = FixedVec::new();
+    let _ = b.push(97u8); let _ = b.push(98u8); let _ = b.push(99u8); let _ = b.push(100u8);
+    match idt(unsafe { text::from_utf8_unchecked({ b.as_slice() }) }).get(0u32..pushb(&mut b)) { Some(s) => { for c in s.chars() { output(c); } } None => {} }
+}
