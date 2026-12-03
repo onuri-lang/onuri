@@ -1,0 +1,10 @@
+// The `&mut` form of f01 through a view-returning call; the callee grows the global (#145).
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn grow() { let _ = G.push(9u32); }
+fn selm(s: &mut [u32]) -> &mut [u32] { return s; }
+fn f0(s: &mut [u32]) -> u32 { grow(); s[0] = 5u32; return s[2]; }
+#[entry] fn main() {
+    let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32);
+    output(f0(selm(&mut { G.as_mut_slice() }[0u32..3])));
+}

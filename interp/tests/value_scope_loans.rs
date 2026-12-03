@@ -10,8 +10,10 @@
 //! `d*` an index that changes what the view it indexes borrows (d02 has no value scope: the
 //! view `v.as_slice()` was made before the index cleared `v`, and its old length checked),
 //! `e*` a range bound or the range of text `get` that changes what the sliced view borrows
-//! (with and without a value scope: e01-e05 and e10 have none; all accepted on main, the view's
-//! length was read before the bound ran), `l*` C-library re-entry (first line `// library:`), all rejected; `k*` and `m*` (library)
+//! (with and without a value scope: e01-e05, e10, e12 and e13 have none; all accepted on main,
+//! the view's length was read before the bound ran; #143), `f*` a re-slice of a block value
+//! viewing a global lent to a callee that changes the global (`&` and `&mut`; #145), `l*`
+//! C-library re-entry (first line `// library:`), all rejected; `k*` and `m*` (library)
 //! are accepted controls, and the `k*` ones run to the end (k10, k11 and k13: a branch's
 //! own binding that its value does not lend from does not make the whole value scope lend;
 //! a13-a15 are the must-reject side of that rule).
@@ -29,6 +31,7 @@ const FOR_CHANGE: &str =
     "is borrowed by this `for` loop for the whole loop, so the body may not change it";
 const INDEX: &str = "which the view it indexes borrows";
 const RANGE: &str = "which the view it slices borrows";
+const LENT_TO_F0: &str = "`G` is a `global var` lent to `f0`";
 const LENT: &str = "is lent to an earlier argument and changed by a later one";
 
 #[test]
@@ -76,6 +79,11 @@ fn value_scope_loans_are_tracked_like_plain_views() {
         ("e09", Some(RANGE)),
         ("e10", Some(RANGE)),
         ("e11", Some(RANGE)),
+        ("e12", Some(RANGE)),
+        ("e13", Some(RANGE)),
+        ("f01", Some(LENT_TO_F0)),
+        ("f02", Some(LENT_TO_F0)),
+        ("f03", Some(LENT_TO_F0)),
         ("k01", None),
         ("k02", None),
         ("k03", None),
