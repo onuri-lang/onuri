@@ -8,6 +8,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # tests/adversarial fails under CI when Node.js is missing (it compares
+      # the cg-wasm runs); do not rely on the runner image shipping one.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
