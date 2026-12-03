@@ -402,17 +402,9 @@ impl G {
         let mut fs = Vec::new();
         for _ in 0..n {
             let f = match self.r.below(10) {
-                // cg-thumb rejects a struct global whose bool field the `0` literal sets
-                // (spec/ir-v0.md allows it): no bools in structs of thumb programs.
-                0..=5 | 8 | 9 if self.small() && self.structs.is_empty() => self.int_ty(),
-                0..=5 if self.small() => self.int_ty(),
                 0..=5 => self.scalar_ty(),
                 6 | 7 => {
-                    let e = if self.small() {
-                        self.int_ty()
-                    } else {
-                        self.scalar_ty()
-                    };
+                    let e = self.scalar_ty();
                     Ty::Array(Box::new(e), self.r.range(1, 5))
                 }
                 _ => match self.structs.len() {
@@ -607,11 +599,6 @@ impl G {
         let mut fns = Vec::new();
         for k in (1..self.sigs.len()).chain([0]) {
             fns.push(self.function(k));
-        }
-        if self.small() {
-            // cg-thumb rejects a balanced critical section in an unreachable block (it gives
-            // unreachable code depth 0): thumb programs keep only reachable blocks.
-            fns.iter_mut().for_each(crate::reduce::drop_unreachable);
         }
         m.globals = std::mem::take(&mut self.globals);
         m.fns = fns;
