@@ -1,0 +1,11 @@
+// OPEN HOLE (found by oir-fuzz-borrow on main 8a71c13): the same for a `global var` and a
+// call that changes it.
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bump() { G.clear(); let _ = G.push(9u32); }
+fn fill() { G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); }
+#[entry] fn main() {
+    fill();
+    for e in { G.as_slice() } {
+        bump();
+    }
+}

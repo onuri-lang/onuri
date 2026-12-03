@@ -1,0 +1,12 @@
+// OPEN HOLE (found by oir-fuzz-borrow on main 8a71c13): an `if` value viewing `G`, passed
+// through `idv` (a call returning a view), is not counted as lent to `rd2v`, so the later
+// argument `bumpr()` may clear `G` (without `idv` the program is rejected).
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bumpr() -> u32 { G.clear(); let _ = G.push(9u32); return 3u32; }
+fn idv(s: &[u32]) -> &[u32] { return s; }
+fn rd2v(s: &[u32], i: u32) -> u32 { if s.len() > i { return s[i]; } return 0u32; }
+#[entry] fn main() {
+    let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32);
+    output(rd2v(idv(if G.len() > 9 { G.as_slice() } else { G.as_slice() }), bumpr()));
+}

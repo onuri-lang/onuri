@@ -4,6 +4,7 @@
 pub mod bench;
 pub mod check;
 pub mod front;
+pub mod fuzz;
 pub mod host;
 pub mod interp;
 pub mod ir;

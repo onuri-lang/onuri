@@ -1,0 +1,16 @@
+// The view_store_escape hole PR #100 closed: `o.d = t2.d` copies a view of the callee's local
+// `b1` into the caller's holder; reading `h.d[0]` after the call is a use after scope end.
+// Rejected since #100.
+extern fn output(v: u32);
+resource struct H { d: &[u32], at: u32 }
+fn f0(o: &mut H) {
+    var b1 = [7u32; 3];
+    let t2 = H { d: &b1, at: 0u32 };
+    o.d = t2.d;
+}
+#[entry] fn main() {
+    var a = [1u32; 4];
+    var h = H { d: &a, at: 0u32 };
+    f0(&mut h);
+    output(h.d[0]);
+}

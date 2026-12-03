@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 use crate::Diag;
 use crate::ir::*;
 
+mod dbg;
+pub use dbg::{DebugChecks, Protect};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
     Int {
@@ -23,6 +26,10 @@ pub enum Val {
         loc: Loc,
         volatile: bool,
         pointee: Ty,
+        /// The borrow tag of the debug checks ([`Machine::enable_debug_checks`]) this pointer
+        /// was derived from; 0 for none. Only the debug checks set it, so it is always 0 in a
+        /// normal run.
+        tag: u32,
     },
 }
 
@@ -162,6 +169,16 @@ struct Obj {
 pub struct Memory {
     // ponytail: objects are never reclaimed; fine for small stage-0 programs, add frame-scoped stacks when long-running loops allocate.
     objs: Vec<Obj>,
+    /// The fuzzer's debug checks ([`Machine::enable_debug_checks`]); `None` in a normal run.
+    dbg: Option<Box<dbg::Dbg>>,
+}
+
+/// The debug tag of a pointer value (0 for anything else).
+fn tag_of(p: &Val) -> u32 {
+    match p {
+        Val::Ptr { tag, .. } => *tag,
+        _ => 0,
+    }
 }
 
 /// Number of slots a value of this type occupies (arrays are flattened).
@@ -205,6 +222,16 @@ impl Memory {
                 }
                 let o = &self.objs[*obj];
                 if o.freed {
+                    if self
+                        .dbg
+                        .as_ref()
+                        .is_some_and(|d| d.scope_freed.contains(obj))
+                    {
+                        return Err(
+                            "debug check: use after scope end (a stack object of a call that returned)"
+                                .into(),
+                        );
+                    }
                     return Err("use after free".into());
                 }
                 let i = idx.wrapping_add(off);
@@ -236,6 +263,9 @@ impl Memory {
     /// Read the slot `off` places after `p`.
     pub fn read(&self, p: &Val, off: u64) -> Result<Val, String> {
         let (o, i) = self.resolve(p, off)?;
+        if let Some(d) = &self.dbg {
+            d.check(tag_of(p), o, i, dbg::Access::Read)?;
+        }
         self.objs[o].slots[i]
             .clone()
             .ok_or_else(|| "load from uninitialized memory".into())
@@ -253,6 +283,7 @@ impl Memory {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
             pointee: elem,
+            tag: 0,
         }
     }
 
@@ -261,13 +292,132 @@ impl Memory {
     fn copy_slot(&mut self, dst: &Val, src: &Val, off: u64) -> Result<(), String> {
         let (so, si) = self.resolve(src, off)?;
         let (d, di) = self.resolve_mut(dst, off)?;
+        if let Some(g) = &mut self.dbg {
+            g.check(tag_of(src), so, si, dbg::Access::Copy)?;
+            g.check(tag_of(dst), d, di, dbg::Access::Write)?;
+            g.copied((so, si), (d, di));
+        }
         self.objs[d].slots[di] = self.objs[so].slots[si].clone();
         Ok(())
+    }
+
+    /// Debug checks: tag the reference parameters of a call to `f` (their pointers in `args`)
+    /// and open the call's frame. Gives the `&mut` tags it made, which end when it returns.
+    fn dbg_enter(&mut self, f: &Func, args: &mut [Val]) -> Vec<u32> {
+        let Some(d) = self.dbg.as_mut() else {
+            return Vec::new();
+        };
+        d.frames.push(Vec::new());
+        let mut uniq = Vec::new();
+        for p in d.protects(&f.name).unwrap_or_default() {
+            let Some(k) = f.params.iter().position(|(n, _)| *n == p.ptr) else {
+                continue;
+            };
+            let n = match &p.len {
+                Some(l) => match f.params.iter().position(|(n, _)| n == l).map(|j| &args[j]) {
+                    Some(Val::Int { v, .. }) => *v,
+                    _ => continue,
+                },
+                None => 1,
+            };
+            if let Val::Ptr {
+                loc: Loc::Obj { obj, idx },
+                pointee,
+                tag,
+                ..
+            } = &mut args[k]
+            {
+                let hi = idx.saturating_add(n.saturating_mul(slots(pointee)));
+                if let Some(t) = d.new_tag(*tag, p.unique, *obj, *idx, hi, &f.name) {
+                    if p.unique {
+                        uniq.push(t);
+                    }
+                    *tag = t;
+                }
+            }
+        }
+        uniq
+    }
+
+    /// Debug checks: a call returned. Its `&mut` tags end and its stack objects are freed.
+    fn dbg_leave(&mut self, uniq: &[u32]) {
+        let Some(d) = self.dbg.as_mut() else { return };
+        d.end_unique(uniq);
+        for o in d.frames.pop().unwrap_or_default() {
+            self.objs[o].freed = true;
+            d.scope_freed.insert(o);
+        }
+    }
+
+    /// Debug checks: a std collection method ran on the collection at `p`. The element slots
+    /// past its length are dead until written again.
+    fn dbg_coll(&mut self, p: &Val) {
+        let Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            pointee: Ty::Struct(n, fs),
+            ..
+        } = p
+        else {
+            return;
+        };
+        let (obj, idx) = (*obj, *idx as usize);
+        let int = |m: &Memory, i: usize| match m.objs[obj].slots.get(i) {
+            Some(Some(Val::Int { v, .. })) => Some(*v as usize),
+            _ => None,
+        };
+        if n.starts_with("FixedVec<") || n.starts_with("FixedString<") {
+            let Some(Ty::Array(e, cap)) = fs.first() else {
+                return;
+            };
+            let (es, cap) = (slots(e) as usize, *cap as usize);
+            if let Some(len) = int(self, idx + es * cap)
+                && let Some(d) = self.dbg.as_mut()
+            {
+                d.kill(obj, idx + len * es, idx + cap * es);
+            }
+        } else if n.starts_with("Vec<") {
+            let Some(Ty::Ptr { pointee: e, .. }) = fs.first() else {
+                return;
+            };
+            let es = slots(e) as usize;
+            let (Some(len), Some(cap)) = (int(self, idx + 1), int(self, idx + 2)) else {
+                return;
+            };
+            if let Some(Some(Val::Ptr {
+                loc: Loc::Obj { obj: b, idx: bi },
+                ..
+            })) = self.objs[obj].slots.get(idx)
+            {
+                let (b, bi) = (*b, *bi as usize);
+                let end = (bi + cap * es).min(self.objs[b].slots.len());
+                if !self.objs[b].freed
+                    && let Some(d) = self.dbg.as_mut()
+                {
+                    d.kill(b, bi + len * es, end);
+                }
+            }
+        } else if (n.starts_with("Map<") || n.starts_with("FixedMap<"))
+            && let Some(st) = fs.first()
+        {
+            self.dbg_coll(&Val::Ptr {
+                loc: Loc::Obj {
+                    obj,
+                    idx: idx as u64,
+                },
+                volatile: false,
+                pointee: st.clone(),
+                tag: 0,
+            });
+        }
     }
 
     /// Write the slot `off` places after `p`.
     pub fn write(&mut self, p: &Val, off: u64, v: Val) -> Result<(), String> {
         let (o, i) = self.resolve_mut(p, off)?;
+        if let Some(d) = &mut self.dbg {
+            d.check(tag_of(p), o, i, dbg::Access::Write)?;
+            d.wrote(o, i);
+        }
         self.objs[o].slots[i] = Some(v);
         Ok(())
     }
@@ -731,11 +881,50 @@ impl<'m, H: Host> Machine<'m, H> {
     }
 
     fn exec(&mut self, f: &'m Func, args: Vec<Val>) -> Result<Val, Fault> {
+        if self.mem.dbg.is_some() {
+            return self.exec_dbg(f, args);
+        }
         let mut fr = Frame::new(f, args);
         match self.run_frame(f, &mut fr, false)? {
             Stop::Returned(v) => Ok(v),
             Stop::Barrier => unreachable!("barriers are rejected outside kernel frames"),
         }
+    }
+
+    /// [`exec`](Self::exec) with the debug checks on.
+    #[inline(never)]
+    fn exec_dbg(&mut self, f: &'m Func, mut args: Vec<Val>) -> Result<Val, Fault> {
+        const COLLS: [&str; 5] = [
+            "@Vec<",
+            "@FixedVec<",
+            "@FixedString<",
+            "@Map<",
+            "@FixedMap<",
+        ];
+        let recv = COLLS
+            .iter()
+            .any(|c| f.name.starts_with(c))
+            .then(|| args.first().cloned())
+            .flatten();
+        let uniq = self.mem.dbg_enter(f, &mut args);
+        let mut fr = Frame::new(f, args);
+        let r = self.run_frame(f, &mut fr, false);
+        self.mem.dbg_leave(&uniq);
+        if let (Ok(_), Some(p)) = (&r, &recv) {
+            self.mem.dbg_coll(p);
+        }
+        match r? {
+            Stop::Returned(v) => Ok(v),
+            Stop::Barrier => unreachable!("barriers are rejected outside kernel frames"),
+        }
+    }
+
+    /// Turn on the fuzzer's debug checks for the rest of this run (module docs of
+    /// `interp::dbg`): stale reads through views, uses after a call's scope ended, and alias
+    /// stamps on the reference parameters `cfg` names. They are off by default; a run that
+    /// never calls this behaves exactly as before.
+    pub fn enable_debug_checks(&mut self, cfg: DebugChecks) {
+        self.mem.dbg = Some(Box::new(dbg::Dbg::new(cfg)));
     }
 
     /// Run a frame until it returns, or (for a kernel frame) until it reaches `gpu.barrier`,
@@ -996,6 +1185,7 @@ impl<'m, H: Host> Machine<'m, H> {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
             pointee: t.clone(),
+            tag: 0,
         })
     }
 
@@ -1007,6 +1197,7 @@ impl<'m, H: Host> Machine<'m, H> {
             },
             volatile: false,
             pointee: t.clone(),
+            tag: 0,
         }
     }
 
@@ -1231,6 +1422,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     loc: Loc::Mmio(v),
                     volatile: *volatile,
                     pointee: (**pointee).clone(),
+                    tag: 0,
                 }
             }
             Op::GlobalAddr(g) => {
@@ -1250,6 +1442,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     loc: Loc::Obj { obj: idx, idx: 0 },
                     volatile: false,
                     pointee: ty,
+                    tag: 0,
                 }
             }
             Op::FuncAddr(g) => {
@@ -1265,7 +1458,21 @@ impl<'m, H: Host> Machine<'m, H> {
                     bits: 64,
                 }
             }
-            Op::StackAlloc(t) => self.new_obj(t),
+            Op::StackAlloc(t) => {
+                let v = self.new_obj(t);
+                if let (
+                    Some(d),
+                    Val::Ptr {
+                        loc: Loc::Obj { obj, .. },
+                        ..
+                    },
+                ) = (&mut self.mem.dbg, &v)
+                    && let Some(fr) = d.frames.last_mut()
+                {
+                    fr.push(*obj);
+                }
+                v
+            }
             Op::HeapAlloc(t) => {
                 self.stats.heap_ops += 1;
                 match self.heap_obj(t, 1) {
@@ -1378,6 +1585,7 @@ impl<'m, H: Host> Machine<'m, H> {
                         loc: Loc::Obj { obj, idx },
                         volatile,
                         pointee,
+                        tag,
                     },
                     Val::Int { v, signed, bits },
                 ) => {
@@ -1397,6 +1605,7 @@ impl<'m, H: Host> Machine<'m, H> {
                         },
                         volatile,
                         pointee: elem,
+                        tag,
                     }
                 }
                 (p, i) => {
@@ -1413,6 +1622,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     loc: Loc::Obj { obj, idx },
                     volatile,
                     pointee: Ty::Struct(_, fs),
+                    tag,
                 } if (*k as usize) < fs.len() => {
                     let off: u64 = fs[..*k as usize].iter().map(slots).sum();
                     Val::Ptr {
@@ -1422,6 +1632,7 @@ impl<'m, H: Host> Machine<'m, H> {
                         },
                         volatile,
                         pointee: fs[*k as usize].clone(),
+                        tag,
                     }
                 }
                 other => {
@@ -1449,6 +1660,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     loc: Loc::Mmio(addr),
                     volatile: true,
                     pointee: Ty::Int { signed, bits },
+                    ..
                 } => Val::Int {
                     v: mask(self.host.mmio_read(addr, bits), bits),
                     signed,

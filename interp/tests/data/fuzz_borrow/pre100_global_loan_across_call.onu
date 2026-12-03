@@ -1,0 +1,15 @@
+// Found by oir-fuzz-borrow on the frontend before PR #100 (seed 52, 0.1 s): the view `s9`
+// of `G` is lent to `rd2v` while a later argument, `bumpr()`, clears `G`. Rejected since #100.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var GS: FixedString<8> = FixedString::new();
+fn bumpr() -> u32 { critical { G.clear(); let _ = G.push(9u32); } return 3u32; }
+fn fill() { critical { G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32); GS.clear(); let _ = GS.push_str("abcd"); } }
+fn rd2v(s: &[u32], i: u32) -> u32 { if s.len() > i { return s[i]; } return 0u32; }
+#[entry] fn main() {
+    critical {
+        fill();
+        let s9 = G.as_mut_slice();
+        output(rd2v(s9, bumpr()));
+    }
+}
