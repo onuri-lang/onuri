@@ -29,13 +29,63 @@
 //! §8.3.1), V1–V4 (§7.3, stage 4), reporting errors inside generated functions (their
 //! summaries are used), and §9's full four-part diagnostics.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 use crate::Diag;
 use crate::check::{checks_class, coerces, result_ty};
 use crate::ir::{FnSig, Func, Module, Op, Term, Ty};
 
 use super::borrowck::{self as bc, ArgKind, CallSite, Def, Effect, Marked, MarkedFunc, Marker};
+
+// ---------------------------------------------------------------------------------------------
+// Fast hashing
+
+/// The Fx hash (as rustc uses): the per-function maps are keyed by small integers and value
+/// names, and nothing iterates them, so a fast hash changes no result.
+#[derive(Default, Clone, Copy)]
+struct Fx(u64);
+
+impl Hasher for Fx {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, r) = bytes.as_chunks::<8>();
+        for w in words {
+            self.add(u64::from_le_bytes(*w));
+        }
+        if !r.is_empty() {
+            let mut b = [0u8; 8];
+            b[..r.len()].copy_from_slice(r);
+            self.add(u64::from_le_bytes(b) ^ ((r.len() as u64) << 56));
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type FxSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
 
 // ---------------------------------------------------------------------------------------------
 // Bit sets
@@ -83,12 +133,38 @@ impl Bits {
     fn is_empty(&self) -> bool {
         self.0.iter().all(|w| *w == 0)
     }
+    /// `self ∪= o \ {skip}`, without building `o \ {skip}`.
+    fn union_except(&mut self, o: &Bits, skip: usize) -> bool {
+        if self.0.len() < o.0.len() {
+            self.0.resize(o.0.len(), 0);
+        }
+        let mut ch = false;
+        for (i, (a, b)) in self.0.iter_mut().zip(&o.0).enumerate() {
+            let b = if i == skip / 64 {
+                *b & !(1 << (skip % 64))
+            } else {
+                *b
+            };
+            let n = *a | b;
+            if n != *a {
+                *a = n;
+                ch = true;
+            }
+        }
+        ch
+    }
+    /// The members in ascending order.
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(i, w)| {
-            let w = *w;
-            (0..64)
-                .filter(move |b| (w >> b) & 1 == 1)
-                .map(move |b| i * 64 + b)
+            let mut w = *w;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let b = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(i * 64 + b)
+            })
         })
     }
 }
@@ -126,9 +202,11 @@ const MAXP: usize = 10;
 #[derive(Default)]
 struct Paths {
     roots: Vec<Root>,
-    rix: HashMap<Root, u32>,
+    rix: FxMap<Root, u32>,
     tab: Vec<(u32, Vec<Proj>)>,
-    ix: HashMap<(u32, Vec<Proj>), u32>,
+    ix: FxMap<(u32, Vec<Proj>), u32>,
+    /// `ext(p, [x])`, once computed.
+    ext1: FxMap<(u32, Proj), u32>,
 }
 
 impl Paths {
@@ -153,9 +231,18 @@ impl Paths {
         i
     }
     fn ext(&mut self, p: u32, add: &[Proj]) -> u32 {
+        if let [x] = add
+            && let Some(&q) = self.ext1.get(&(p, *x))
+        {
+            return q;
+        }
         let (r, mut proj) = self.tab[p as usize].clone();
         proj.extend_from_slice(add);
-        self.path(r, proj)
+        let q = self.path(r, proj);
+        if let [x] = add {
+            self.ext1.insert((p, *x), q);
+        }
+        q
     }
     fn root_of(&self, p: u32) -> &Root {
         &self.roots[self.tab[p as usize].0 as usize]
@@ -317,13 +404,13 @@ enum Src {
 }
 
 #[derive(Clone, Debug)]
-struct Loan {
+struct Loan<'a> {
     kind: Kind,
     src: Src,
     paths: BTreeSet<u32>,
     parents: Bits,
     line: usize,
-    value: String,
+    value: Cow<'a, str>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -440,6 +527,17 @@ enum Acc {
     Write,
 }
 
+/// An instruction's definition, as [`Fa::inst`] needs it on every visit.
+#[derive(Clone, Copy)]
+struct DInfo {
+    /// The result is a pointer.
+    ptr: bool,
+    /// A load of an owning pointer ([`Fa::owning_load`]).
+    owning: bool,
+    /// The loan the result is ([`Fa::own`]).
+    own: Option<usize>,
+}
+
 /// One error of the check, before it becomes a [`Diag`].
 struct Err {
     rule: &'static str,
@@ -452,35 +550,46 @@ struct Fa<'a> {
     f: &'a Func,
     mf: Option<&'a MarkedFunc>,
     sums: &'a Sums<'a>,
-    ty: HashMap<String, Ty>,
-    defs: HashMap<String, (usize, usize)>,
+    /// The type of each value (fixed after [`Fa::new`]; shared so a reader needs no clone).
+    ty: Rc<FxMap<&'a str, Ty>>,
+    defs: FxMap<&'a str, (usize, usize)>,
     pkind: Vec<ArgKind>,
     task_global: Option<String>,
     succ: Vec<Vec<usize>>,
+    /// The actions of each instruction, once computed ([`Fa::eff`]).
+    eff: Vec<Vec<Option<Rc<[Effect<'a>]>>>>,
+    /// Per instruction, what its definition is.
+    dinfo: Vec<Vec<DInfo>>,
+    /// Block index by label.
+    bix: FxMap<&'a str, usize>,
     paths: Paths,
-    loans: Vec<Loan>,
-    own: HashMap<String, usize>,
-    call_loan: HashMap<(usize, usize), usize>,
-    fb: HashMap<u32, usize>,
-    vid: HashMap<String, usize>,
-    vals: Vec<VInfo>,
+    loans: Vec<Loan<'a>>,
+    own: FxMap<&'a str, usize>,
+    call_loan: FxMap<(usize, usize), usize>,
+    fb: FxMap<u32, usize>,
+    vid: FxMap<&'a str, usize>,
+    /// What each value may point to and carry, shared so that reading it needs no copy.
+    vals: Vec<Rc<VInfo>>,
     changed: bool,
     /// After the dataflow: the transitive parents of each loan.
     anc: Vec<Bits>,
     sum: Summary,
     errs: Vec<Err>,
-    reported: HashSet<usize>,
+    reported: FxSet<usize>,
     checking: bool,
-    /// The instruction being checked, as IR text (for messages).
-    at: Option<String>,
+    /// The instruction being checked (block, index), printed as IR text in messages.
+    at: Option<(usize, usize)>,
     /// The loan the instruction being checked makes: it acts after the instruction's accesses.
     cur_def: Option<usize>,
     /// The mode of each borrowed location stored to (see [`Fa::loc_mode`]).
-    umode: HashMap<u32, bool>,
+    umode: FxMap<u32, bool>,
     /// The live loans that a live value may still write through (see [`Fa::live_loans`]).
     live_uniq: Bits,
     /// The forward dataflow reached its fixpoint.
     converged: bool,
+    /// [`Fa::inst`] lists every memory location a load reads (for liveness); only the pass
+    /// after the dataflow needs them.
+    want_reads: bool,
 }
 
 fn is_ptr(t: Option<&Ty>) -> bool {
@@ -576,44 +685,49 @@ impl<'a> Fa<'a> {
         sums: &'a Sums<'a>,
         checking: bool,
     ) -> Self {
-        let mut ty: HashMap<String, Ty> = HashMap::new();
+        let nv = f.params.len()
+            + f.blocks
+                .iter()
+                .map(|b| b.params.len() + b.insts.len())
+                .sum::<usize>();
+        let mut ty: FxMap<&'a str, Ty> = FxMap::with_capacity_and_hasher(nv, Default::default());
         for (n, t) in &f.params {
-            ty.insert(n.clone(), t.clone());
+            ty.insert(n.as_str(), t.clone());
         }
         for b in &f.blocks {
             for (n, t) in &b.params {
-                ty.insert(n.clone(), t.clone());
+                ty.insert(n.as_str(), t.clone());
             }
         }
-        let mut defs = HashMap::new();
+        let mut defs = FxMap::with_capacity_and_hasher(nv, Default::default());
         for (bi, b) in f.blocks.iter().enumerate() {
             for (k, i) in b.insts.iter().enumerate() {
                 if let Some(d) = &i.dest {
-                    defs.insert(d.clone(), (bi, k));
+                    defs.insert(d.as_str(), (bi, k));
                 }
             }
         }
         loop {
             let mut progress = false;
+            let mut untyped = 0;
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
                 let Some(d) = i.dest.as_deref().filter(|d| !ty.contains_key(*d)) else {
                     continue;
                 };
+                untyped += 1;
                 let t = match bc::def(&i.op) {
                     Def::Loan { base, .. } => ty.get(base).cloned(),
                     _ if bc::marker(&i.op).is_some() => None,
-                    _ => {
-                        let view: HashMap<&str, Ty> =
-                            ty.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-                        result_ty(m, &i.op, &view)
-                    }
+                    _ => result_ty(m, &i.op, &ty),
                 };
                 if let Some(t) = t {
-                    ty.insert(d.to_string(), t);
+                    ty.insert(d, t);
                     progress = true;
+                    untyped -= 1;
                 }
             }
-            if !progress {
+            // Another round types nothing new once every value has a type.
+            if !progress || untyped == 0 {
                 break;
             }
         }
@@ -635,7 +749,7 @@ impl<'a> Fa<'a> {
             .name
             .strip_suffix(".poll")
             .map(|base| format!("{base}.tasks"));
-        let bix: HashMap<&str, usize> = f
+        let bix: FxMap<&'a str, usize> = f
             .blocks
             .iter()
             .enumerate()
@@ -671,59 +785,80 @@ impl<'a> Fa<'a> {
             f,
             mf,
             sums,
-            ty,
+            ty: Rc::new(ty),
             defs,
             pkind,
             task_global,
             succ,
+            eff: f.blocks.iter().map(|b| vec![None; b.insts.len()]).collect(),
+            bix,
+            dinfo: Vec::new(),
             paths: Paths::default(),
             loans: Vec::new(),
-            own: HashMap::new(),
-            call_loan: HashMap::new(),
-            fb: HashMap::new(),
-            vid: HashMap::new(),
+            own: FxMap::default(),
+            call_loan: FxMap::default(),
+            fb: FxMap::default(),
+            vid: FxMap::default(),
             vals: Vec::new(),
             changed: false,
             anc: Vec::new(),
             sum: Summary::default(),
             errs: Vec::new(),
-            reported: HashSet::new(),
+            reported: FxSet::default(),
             checking,
             at: None,
             cur_def: None,
-            umode: HashMap::new(),
+            umode: FxMap::default(),
             live_uniq: Bits::default(),
             converged: false,
+            want_reads: false,
         };
         fa.init();
+        // What each instruction's definition is, looked up once.
+        let mut dinfo = Vec::with_capacity(f.blocks.len());
+        for b in &f.blocks {
+            let mut v = Vec::with_capacity(b.insts.len());
+            for i in &b.insts {
+                let dty = i.dest.as_deref().and_then(|d| fa.ty.get(d));
+                let ptr = is_ptr(dty);
+                let owning = match bc::def(&i.op) {
+                    Def::Loaded { ptr: p } if ptr => fa.owning_load(p, dty),
+                    _ => false,
+                };
+                let own = i.dest.as_deref().and_then(|d| fa.own.get(d)).copied();
+                v.push(DInfo { ptr, owning, own });
+            }
+            dinfo.push(v);
+        }
+        fa.dinfo = dinfo;
         fa
     }
 
-    fn val(&mut self, v: &str) -> usize {
+    fn val(&mut self, v: &'a str) -> usize {
         if let Some(i) = self.vid.get(v) {
             return *i;
         }
         let i = self.vals.len();
-        self.vid.insert(v.to_string(), i);
-        self.vals.push(VInfo::default());
+        self.vid.insert(v, i);
+        self.vals.push(Rc::default());
         i
     }
 
-    fn info(&self, v: &str) -> VInfo {
+    fn info(&self, v: &str) -> Rc<VInfo> {
         self.vid
             .get(v)
-            .map(|i| self.vals[*i].clone())
+            .map(|i| Rc::clone(&self.vals[*i]))
             .unwrap_or_default()
     }
 
-    fn new_loan(&mut self, kind: Kind, src: Src, line: usize, value: &str) -> usize {
+    fn new_loan(&mut self, kind: Kind, src: Src, line: usize, value: Cow<'a, str>) -> usize {
         self.loans.push(Loan {
             kind,
             src,
             paths: BTreeSet::new(),
             parents: Bits::default(),
             line,
-            value: value.to_string(),
+            value,
         });
         self.loans.len() - 1
     }
@@ -739,11 +874,12 @@ impl<'a> Fa<'a> {
                 Some(ArgKind::Shared) => Kind::Shared,
                 _ => Kind::Unique,
             };
-            let l = self.new_loan(kind, Src::Param(i), self.f.line, n);
+            let l = self.new_loan(kind, Src::Param(i), self.f.line, n.as_str().into());
             let p = self.paths.root(Root::Param(i));
             self.loans[l].paths.insert(p);
-            self.vals[v].paths.insert(p);
-            self.vals[v].origin.set(l);
+            let x = Rc::make_mut(&mut self.vals[v]);
+            x.paths.insert(p);
+            x.origin.set(l);
         }
         // Every pointer-typed value that is not a root is a loan.
         let f = self.f;
@@ -754,8 +890,9 @@ impl<'a> Fa<'a> {
                 // reference of its own: lowering marks no borrow there, and a pointer no marker
                 // explains is still a loan (§4.2, default deny).
                 if matches!(t, Ty::Ptr { .. }) {
-                    let l = self.new_loan(Kind::Infer, Src::Internal, b.term_line, n);
-                    self.own.insert(n.clone(), l);
+                    let l =
+                        self.new_loan(Kind::Infer, Src::Internal, b.term_line, n.as_str().into());
+                    self.own.insert(n.as_str(), l);
                 }
             }
             for i in &b.insts {
@@ -766,7 +903,7 @@ impl<'a> Fa<'a> {
                 if bi == 0 && self.task_global.is_some() {
                     continue;
                 }
-                let ptr = is_ptr(self.ty.get(d));
+                let ptr = is_ptr(self.ty.get(d.as_str()));
                 let (kind, src) = match bc::def(&i.op) {
                     Def::Loan { marker, .. } => {
                         let site = bc::marker(&i.op).map_or(0, |(_, s, _)| s);
@@ -782,8 +919,8 @@ impl<'a> Fa<'a> {
                     Def::Result { .. } if ptr => (Kind::Infer, Src::Result),
                     _ => continue,
                 };
-                let l = self.new_loan(kind, src, i.line, d);
-                self.own.insert(d.clone(), l);
+                let l = self.new_loan(kind, src, i.line, d.as_str().into());
+                self.own.insert(d.as_str(), l);
             }
         }
     }
@@ -853,7 +990,7 @@ impl<'a> Fa<'a> {
             }
             _ => (self.paths.ext(p, &[Proj::D]), None, Kind::Infer),
         };
-        let l = self.new_loan(kind, Src::Field, line, &self.paths.show(p));
+        let l = self.new_loan(kind, Src::Field, line, self.paths.show(p).into());
         self.loans[l].paths.insert(path);
         if let Some(pl) = parent {
             self.loans[l].parents.set(pl);
@@ -957,21 +1094,20 @@ impl<'a> Fa<'a> {
     // -----------------------------------------------------------------------------------------
     // Values
 
-    fn grow_val(&mut self, d: &str, paths: &BTreeSet<u32>, origin: &Bits) {
+    fn grow_val(&mut self, d: &'a str, paths: &BTreeSet<u32>, origin: &Bits) {
         let i = self.val(d);
         let mut ch = false;
+        let x = Rc::make_mut(&mut self.vals[i]);
         for p in paths {
-            ch |= self.vals[i].paths.insert(*p);
+            ch |= x.paths.insert(*p);
         }
-        ch |= self.vals[i].origin.union(origin);
+        ch |= x.origin.union(origin);
         if let Some(&l) = self.own.get(d) {
             for p in paths {
                 ch |= self.loans[l].paths.insert(*p);
             }
-            let mut par = origin.clone();
-            par.unset(l);
-            ch |= self.loans[l].parents.union(&par);
-            ch |= self.vals[i].origin.set(l);
+            ch |= self.loans[l].parents.union_except(origin, l);
+            ch |= Rc::make_mut(&mut self.vals[i]).origin.set(l);
         }
         self.changed |= ch;
     }
@@ -993,12 +1129,7 @@ impl<'a> Fa<'a> {
             Op::CallExtern(e, _) => {
                 // A runtime import calls no program code (RFC-0012 §4.7.3), outside a C
                 // library; any other extern may re-enter every host-callable root (§8.3.3).
-                let name = e.strip_prefix('@').unwrap_or(e);
-                let rt = !self.m.c_library
-                    && self.m.ext(e).is_some_and(|x| {
-                        super::lower::runtime_import_types(name, &x.params, &x.ret)
-                    });
-                if rt {
+                if runtime_import(self.m, e) {
                     (Summary::default(), false)
                 } else {
                     (self.sums.foreign.clone(), false)
@@ -1039,7 +1170,7 @@ impl<'a> Fa<'a> {
             None => match self.call_loan.get(&(bi, k)) {
                 Some(l) => *l,
                 None => {
-                    let l = self.new_loan(Kind::Infer, Src::Result, line, "a call's result");
+                    let l = self.new_loan(Kind::Infer, Src::Result, line, "a call's result".into());
                     self.call_loan.insert((bi, k), l);
                     l
                 }
@@ -1132,9 +1263,10 @@ impl<'a> Fa<'a> {
                 } else {
                     "reads"
                 },
-                self.at
-                    .as_deref()
-                    .map_or(String::new(), |a| format!(", at `{a}`"))
+                self.at.map_or(String::new(), |(b, k)| format!(
+                    ", at `{}`",
+                    crate::ir::print::inst(&self.f.blocks[b].insts[k])
+                ))
             );
             self.report(Some(l), rule, line, msg);
         }
@@ -1434,6 +1566,17 @@ impl<'a> Fa<'a> {
         }
     }
 
+    /// [`Fa::effects_at`], computed once per instruction: the summaries are fixed while one
+    /// function is analysed.
+    fn eff(&mut self, bi: usize, k: usize) -> Rc<[Effect<'a>]> {
+        if let Some(e) = &self.eff[bi][k] {
+            return Rc::clone(e);
+        }
+        let e: Rc<[Effect<'a>]> = self.effects_at(bi, k).into();
+        self.eff[bi][k] = Some(Rc::clone(&e));
+        e
+    }
+
     /// The actions of instruction `k` of block `bi` (§5.4). A call with no side-table entry
     /// (drop glue, the text library, generated code) passes each argument as a deep write by
     /// default (§4.2), unless the callee's summary shows it never writes through that parameter.
@@ -1541,9 +1684,10 @@ impl<'a> Fa<'a> {
         let i = &f.blocks[bi].insts[k];
         let line = i.line;
         if live.is_some() {
-            self.at = Some(crate::ir::print::inst(i));
+            self.at = Some((bi, k));
         }
-        self.cur_def = i.dest.as_deref().and_then(|d| self.own.get(d)).copied();
+        let di = self.dinfo[bi][k];
+        self.cur_def = di.own;
         let call: Option<&CallSite> = self.mf.and_then(|m| m.call(bi, k));
         let mut reads: Vec<u32> = Vec::new();
         let mut kills: Vec<u32> = Vec::new();
@@ -1553,7 +1697,6 @@ impl<'a> Fa<'a> {
         ) && bc::marker(&i.op).is_none();
         // ---- The definition.
         if let Some(d) = &i.dest {
-            let dty = self.ty.get(d.as_str()).cloned();
             match bc::def(&i.op) {
                 Def::Root => {
                     let r = match &i.op {
@@ -1587,14 +1730,16 @@ impl<'a> Fa<'a> {
                     let bi_ = self.info(base);
                     self.grow_val(d, &bi_.paths, &bi_.origin);
                 }
-                Def::Loaded { ptr } if is_ptr(dty.as_ref()) => {
+                Def::Loaded { ptr } if di.ptr => {
                     let pi = self.info(ptr);
-                    reads.extend(
-                        st.mem
-                            .keys()
-                            .filter(|k| pi.paths.iter().any(|p| self.paths.overlap(*p, **k))),
-                    );
-                    if self.owning_load(ptr, dty.as_ref()) {
+                    if self.want_reads {
+                        reads.extend(
+                            st.mem
+                                .keys()
+                                .filter(|k| pi.paths.iter().any(|p| self.paths.overlap(*p, **k))),
+                        );
+                    }
+                    if di.owning {
                         let ps: BTreeSet<u32> = pi
                             .paths
                             .iter()
@@ -1635,7 +1780,7 @@ impl<'a> Fa<'a> {
                 Op::CallIndirect(_, a) => (None, a.as_slice()),
                 _ => unreachable!(),
             };
-            let effects = self.effects_at(bi, k);
+            let effects = self.eff(bi, k);
             let (sum, all) = self.callee(&i.op);
             // Per argument: its access, its deep paths with the access through each stored
             // loan, and the loans the access uses (§5.3, "A deep access uses what is stored
@@ -1683,8 +1828,8 @@ impl<'a> Fa<'a> {
                     acc,
                     out,
                     owned,
-                    paths: ai.paths,
-                    origin: ai.origin,
+                    paths: ai.paths.clone(),
+                    origin: ai.origin.clone(),
                     stored,
                     entries,
                 });
@@ -1903,14 +2048,14 @@ impl<'a> Fa<'a> {
                 }
             }
             // The result and the result slots (§5.6).
-            let dest_ptr = i.dest.as_deref().is_some_and(|d| is_ptr(self.ty.get(d)));
+            let dest_ptr = di.ptr;
             let has_out = av.iter().any(|a| a.out);
             let no_table = call.is_none() && !matches!(i.op, Op::CallExtern(..));
             if dest_ptr || has_out || (no_table && !sum.ties.is_empty()) {
                 let (ps, o, _) = self.tie_origin(bi, k, args, &sum, all, st);
                 if dest_ptr {
-                    let d = i.dest.clone().unwrap();
-                    self.grow_val(&d, &ps, &o);
+                    let d = i.dest.as_deref().unwrap();
+                    self.grow_val(d, &ps, &o);
                 }
                 for (j, a) in av.iter().enumerate() {
                     let is_out = a.out;
@@ -1986,10 +2131,13 @@ impl<'a> Fa<'a> {
             return (reads, kills);
         }
         // ---- Every other instruction: its actions.
-        let effects = self.effects_at(bi, k);
-        let live_l = live.map(|(s, m)| self.live_loans_after(st, s, m, &effects));
+        let effects = self.eff(bi, k);
+        // Only an action is checked against the live loans.
+        let live_l = live
+            .filter(|_| !effects.is_empty())
+            .map(|(s, m)| self.live_loans(st, s, m));
         let mut writes_through = Bits::default();
-        for e in &effects {
+        for e in effects.iter() {
             match e {
                 Effect::Write { ptr } | Effect::WriteAll { ptr } => {
                     writes_through.union(&self.info(ptr).origin);
@@ -2009,7 +2157,7 @@ impl<'a> Fa<'a> {
                 _ => {}
             }
         }
-        for e in &effects {
+        for e in effects.iter() {
             match e {
                 Effect::Read { ptr } | Effect::Atomic { ptr } => {
                     let pi = self.info(ptr);
@@ -2029,7 +2177,8 @@ impl<'a> Fa<'a> {
                     if !self.checking {
                         self.summary_access(Acc::Read, &pi.paths);
                     }
-                    if matches!(e, Effect::Read { .. })
+                    if self.want_reads
+                        && matches!(e, Effect::Read { .. })
                         && !matches!(i.op, Op::Load(_) | Op::VolatileLoad(_))
                     {
                         reads.extend(
@@ -2062,8 +2211,12 @@ impl<'a> Fa<'a> {
                         let l = match self.call_loan.get(&key) {
                             Some(l) => *l,
                             None => {
-                                let l =
-                                    self.new_loan(Kind::Infer, Src::Alloc, line, "a heap buffer");
+                                let l = self.new_loan(
+                                    Kind::Infer,
+                                    Src::Alloc,
+                                    line,
+                                    "a heap buffer".into(),
+                                );
                                 let p = self.paths.root(Root::Heap(format!("alloc.{bi}.{k}")));
                                 self.loans[l].paths.insert(p);
                                 self.call_loan.insert(key, l);
@@ -2082,8 +2235,7 @@ impl<'a> Fa<'a> {
                         continue;
                     }
                     // Storing an owning pointer moves ownership; loads from it give `P^`.
-                    let vty = self.ty.get(*value).cloned();
-                    if self.owning_load(into, vty.as_ref()) {
+                    if self.owning_load(into, self.ty.get(*value)) {
                         continue;
                     }
                     let mode = self.loc_mode(into);
@@ -2183,7 +2335,7 @@ impl<'a> Fa<'a> {
                     let pi = self.info(ptr);
                     if let Some(ll) = &live_l {
                         let d = i.dest.clone().unwrap_or_default();
-                        let o = self.info(&d).origin;
+                        let o = self.info(&d).origin.clone();
                         let acc = if *kind == Marker::Unique {
                             Acc::Write
                         } else {
@@ -2267,10 +2419,6 @@ impl<'a> Fa<'a> {
         (reads, kills)
     }
 
-    fn live_loans_after(&mut self, st: &State, ssa: &Bits, mem: &Bits, _e: &[Effect]) -> Bits {
-        self.live_loans(st, ssa, mem)
-    }
-
     fn site_text(&self, bi: usize, k: usize) -> String {
         let i = &self.f.blocks[bi].insts[k];
         bc::marker(&i.op)
@@ -2283,13 +2431,12 @@ impl<'a> Fa<'a> {
         let b = &f.blocks[bi];
         // Block arguments flow into the target's parameters.
         for (l, args) in targets(&b.term) {
-            let Some(ti) = f.blocks.iter().position(|x| x.label == l) else {
+            let Some(&ti) = self.bix.get(l) else {
                 continue;
             };
             for ((pn, _), a) in f.blocks[ti].params.iter().zip(args) {
                 let ai = self.info(a);
-                let pn = pn.clone();
-                self.grow_val(&pn, &ai.paths, &ai.origin);
+                self.grow_val(pn, &ai.paths, &ai.origin);
             }
         }
         if let Term::Ret(Some(v)) = &b.term {
@@ -2383,8 +2530,8 @@ impl<'a> Fa<'a> {
         let mut uniq = Bits::default();
         for (bi, b) in f.blocks.iter().enumerate() {
             for k in 0..b.insts.len() {
-                for e in self.effects_at(bi, k) {
-                    let p = match e {
+                for e in self.eff(bi, k).iter() {
+                    let p = match *e {
                         Effect::Write { ptr } | Effect::WriteAll { ptr } => ptr,
                         Effect::CopyOrigins { into, .. } => into,
                         Effect::DeepWrite { arg } => arg,
@@ -2392,7 +2539,7 @@ impl<'a> Fa<'a> {
                         Effect::Move { place } => place,
                         _ => continue,
                     };
-                    let o = self.info(p).origin;
+                    let o = self.info(p).origin.clone();
                     let mut tp = Bits::default();
                     for l in o.iter() {
                         if self.loans[l].kind == Kind::TwoPhase {
@@ -2455,6 +2602,7 @@ impl<'a> Fa<'a> {
         // Per instruction: memory locations read and overwritten (for liveness).
         let mut rk: Vec<Vec<(Vec<u32>, Vec<u32>)>> = vec![Vec::new(); n];
         self.checking = false;
+        self.want_reads = true;
         for bi in 0..n {
             let Some(mut st) = inn[bi].clone() else {
                 continue;
@@ -2465,6 +2613,61 @@ impl<'a> Fa<'a> {
             }
         }
         self.checking = true;
+        self.want_reads = false;
+        self.check_rest(&inn, &rk)
+    }
+
+    /// The summary and, with `check`, the errors, from one forward dataflow (§14.4 item 13).
+    ///
+    /// The same as [`Fa::summarize`] followed by [`Fa::check`] on a fresh analysis with the
+    /// same summaries: summary mode and check mode differ only in what they write to
+    /// [`Fa::sum`] and in the checks, which need the live sets and so run only after the
+    /// dataflow; the pass that collects the summary is the pass that collects what each
+    /// instruction reads and overwrites.
+    fn run(mut self, check: bool) -> (Summary, Option<Vec<Err>>) {
+        self.checking = false;
+        let inn = self.forward();
+        self.ancestors();
+        self.infer_kinds();
+        self.sum = Summary::default();
+        let n = self.f.blocks.len();
+        let mut rk: Vec<Vec<(Vec<u32>, Vec<u32>)>> = vec![Vec::new(); n];
+        self.want_reads = true;
+        for (bi, st) in inn.iter().enumerate() {
+            let Some(mut st) = st.clone() else { continue };
+            for k in 0..self.f.blocks[bi].insts.len() {
+                let r = self.inst(bi, k, &mut st, None);
+                rk[bi].push(r);
+            }
+            self.term(bi, &st, None);
+        }
+        self.want_reads = false;
+        let np = self.f.params.len();
+        let mut sum = std::mem::take(&mut self.sum);
+        sum.ties.retain(|i| *i < np);
+        sum.stores_borrowed.retain(|i| *i < np);
+        if !check {
+            return (sum, None);
+        }
+        if !self.converged {
+            return (
+                sum,
+                Some(vec![Err {
+                    rule: "internal_no_fixpoint",
+                    line: self.f.line,
+                    msg: "the borrow check's dataflow did not reach its fixpoint".into(),
+                }]),
+            );
+        }
+        self.checking = true;
+        (sum, Some(self.check_rest(&inn, &rk)))
+    }
+
+    /// The checks of [`Fa::check`] after the dataflow: liveness, then every instruction with
+    /// the live values and locations after it.
+    fn check_rest(mut self, inn: &[Option<State>], rk: &[Vec<(Vec<u32>, Vec<u32>)>]) -> Vec<Err> {
+        let f = self.f;
+        let n = f.blocks.len();
         // Backward liveness of values and of memory locations.
         let mut use_v: Vec<Vec<Vec<usize>>> = Vec::with_capacity(n);
         for b in &f.blocks {
@@ -2489,12 +2692,17 @@ impl<'a> Fa<'a> {
             );
             use_v.push(per);
         }
-        let def_v = |fa: &Fa, bi: usize, k: usize| -> Option<usize> {
-            f.blocks[bi].insts[k]
-                .dest
-                .as_deref()
-                .and_then(|d| fa.vid.get(d).copied())
-        };
+        let dv: Vec<Vec<Option<usize>>> = f
+            .blocks
+            .iter()
+            .map(|b| {
+                b.insts
+                    .iter()
+                    .map(|i| i.dest.as_deref().and_then(|d| self.vid.get(d).copied()))
+                    .collect()
+            })
+            .collect();
+        let def_v = |_: &Fa, bi: usize, k: usize| -> Option<usize> { dv[bi][k] };
         let mut lin: Vec<(Bits, Bits)> = vec![(Bits::default(), Bits::default()); n];
         let mut lout: Vec<(Bits, Bits)> = vec![(Bits::default(), Bits::default()); n];
         loop {
@@ -2528,7 +2736,7 @@ impl<'a> Fa<'a> {
                     }
                 }
                 for (pn, _) in &f.blocks[bi].params {
-                    if let Some(x) = self.vid.get(pn) {
+                    if let Some(x) = self.vid.get(pn.as_str()) {
                         sv.unset(*x);
                     }
                 }
@@ -2541,20 +2749,40 @@ impl<'a> Fa<'a> {
                 break;
             }
         }
-        // The checks, with the live values and locations after each instruction.
+        // The checks, with the live values and locations after each instruction. The sets
+        // after each instruction of a block are kept in one buffer: (offset, value words,
+        // location words) per instruction.
+        let mut flat: Vec<u64> = Vec::new();
+        let mut at_k: Vec<(usize, usize, usize)> = Vec::new();
+        let keep = |flat: &mut Vec<u64>, sv: &Bits, sm: &Bits| {
+            let o = flat.len();
+            flat.extend_from_slice(&sv.0);
+            flat.extend_from_slice(&sm.0);
+            (o, sv.0.len(), sm.0.len())
+        };
+        let (mut a, mut b) = (Bits::default(), Bits::default());
+        let load =
+            |flat: &[u64], (o, lv, lm): (usize, usize, usize), a: &mut Bits, b: &mut Bits| {
+                a.0.clear();
+                a.0.extend_from_slice(&flat[o..o + lv]);
+                b.0.clear();
+                b.0.extend_from_slice(&flat[o + lv..o + lv + lm]);
+            };
         for bi in 0..n {
             let Some(mut st) = inn[bi].clone() else {
                 continue;
             };
             let ni = f.blocks[bi].insts.len();
-            let mut after: Vec<(Bits, Bits)> = vec![(Bits::default(), Bits::default()); ni + 1];
+            flat.clear();
+            at_k.clear();
+            at_k.resize(ni + 1, (0, 0, 0));
             let (mut sv, mut sm) = lout[bi].clone();
-            after[ni] = (sv.clone(), sm.clone());
+            at_k[ni] = keep(&mut flat, &sv, &sm);
             for x in &use_v[bi][ni] {
                 sv.set(*x);
             }
             for k in (0..ni).rev() {
-                after[k] = (sv.clone(), sm.clone());
+                at_k[k] = keep(&mut flat, &sv, &sm);
                 if let Some(d) = def_v(&self, bi, k) {
                     sv.unset(d);
                 }
@@ -2570,10 +2798,11 @@ impl<'a> Fa<'a> {
                     }
                 }
             }
-            for (k, (a, b)) in after.iter().take(ni).enumerate() {
-                self.inst(bi, k, &mut st, Some((a, b)));
+            for (k, at) in at_k.iter().take(ni).enumerate() {
+                load(&flat, *at, &mut a, &mut b);
+                self.inst(bi, k, &mut st, Some((&a, &b)));
             }
-            let (a, b) = after[ni].clone();
+            load(&flat, at_k[ni], &mut a, &mut b);
             self.term(bi, &st, Some((&a, &b)));
         }
         self.errs
@@ -2583,8 +2812,189 @@ impl<'a> Fa<'a> {
 // ---------------------------------------------------------------------------------------------
 // Whole program
 
+/// Whether a call of extern `e` calls no program code: a runtime import outside a C library
+/// (RFC-0012 §4.7.3). Any other extern may re-enter every host-callable root (§8.3.3).
+fn runtime_import(m: &Module, e: &str) -> bool {
+    let name = e.strip_prefix('@').unwrap_or(e);
+    !m.c_library
+        && m.ext(e)
+            .is_some_and(|x| super::lower::runtime_import_types(name, &x.params, &x.ret))
+}
+
+/// The functions whose summaries the analysis of each function of `m` may read (§5.6), by
+/// index into `m.fns`: its direct callees; every export for an extern that may re-enter one
+/// (the foreign summary, §8.3.3); the address-taken functions and every export for a
+/// `call_indirect` (`IndirectSummary`, §5.4). `body(i)` is the IR the analysis sees.
+fn summary_deps<'m>(m: &'m Module, body: impl Fn(usize) -> &'m Func) -> Vec<Vec<usize>> {
+    let idx: HashMap<&str, usize> = m
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let exports: Vec<usize> = (0..m.fns.len())
+        .filter(|i| m.fns[*i].attrs.export.is_some())
+        .collect();
+    let taken: Vec<usize> = m
+        .address_taken()
+        .iter()
+        .filter_map(|f| idx.get(f.name.as_str()).copied())
+        .collect();
+    (0..m.fns.len())
+        .map(|i| {
+            let mut d: BTreeSet<usize> = BTreeSet::new();
+            for ins in body(i).blocks.iter().flat_map(|b| &b.insts) {
+                match &ins.op {
+                    Op::Call(c, _) => d.extend(idx.get(c.as_str()).copied()),
+                    Op::CallExtern(e, _) if !runtime_import(m, e) => {
+                        d.extend(exports.iter().copied());
+                    }
+                    Op::CallIndirect(..) => {
+                        d.extend(taken.iter().copied());
+                        d.extend(exports.iter().copied());
+                    }
+                    _ => {}
+                }
+            }
+            d.into_iter().collect()
+        })
+        .collect()
+}
+
+/// The strongly connected components of `deps` (Tarjan), each one after every component it
+/// depends on: callees before callers.
+fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = deps.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut next = 0usize;
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        // (node, next edge to visit)
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on[root] = true;
+        while let Some(&mut (v, ref mut e)) = work.last_mut() {
+            if let Some(&w) = deps[v].get(*e) {
+                *e += 1;
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(u, _)) = work.last() {
+                low[u] = low[u].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut c = Vec::new();
+                loop {
+                    let w = stack.pop().expect("tarjan stack");
+                    on[w] = false;
+                    c.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                c.sort_unstable();
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 /// The summaries of every function of `mk`, to a fixpoint (§5.6).
-fn summaries<'m>(mk: &'m Marked) -> Sums<'m> {
+///
+/// Bottom-up over the call graph's strongly connected components (§14.4 item 13): a function
+/// outside a cycle is analysed once, after every function whose summary it reads, and the same
+/// dataflow gives its errors when `check` is set; the functions of a cycle are analysed again
+/// until none of their summaries grows (at most 256 rounds, then the check fails closed).
+///
+/// The first version ([`reference_summaries`]) analysed every function again each round and
+/// kept the union over rounds. That union can hold a stale read: in an early round a call of a
+/// callee whose `writes_through` is not known yet is a deep read, so the caller's summary reads
+/// the global it passes; once the callee's summary is known the call is a deep write and the
+/// summary writes that global too. Here the callee's summary is final first, so only the
+/// write is recorded. A write of a global conflicts wherever a read of it does (§5.5), so the
+/// verdicts and errors are the same; `borrowck_shadow.rs` checks both on the corpora.
+fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec<Err>>) {
+    let m = &mk.module;
+    let marked: HashMap<&str, &MarkedFunc> =
+        mk.funcs.iter().map(|f| (f.func.name.as_str(), f)).collect();
+    let mut sums = Sums {
+        m,
+        by_fn: m
+            .fns
+            .iter()
+            .map(|f| (f.name.clone(), Summary::default()))
+            .collect(),
+        foreign: Summary::default(),
+        complete: true,
+    };
+    let mut errs: HashMap<&'m str, Vec<Err>> = HashMap::new();
+    let mf_of = |i: usize| marked.get(m.fns[i].name.as_str()).copied();
+    let body = |i: usize| mf_of(i).map_or(&m.fns[i], |x| &x.func);
+    let deps = summary_deps(m, body);
+    for c in sccs(&deps) {
+        let cyclic = c.len() > 1 || deps[c[0]].contains(&c[0]);
+        let mut rounds = 0;
+        loop {
+            let mut grew = false;
+            for &i in &c {
+                // Outside a cycle every summary this analysis reads is final, so the same
+                // dataflow also gives the check's errors.
+                let ck = check && !cyclic && mf_of(i).is_some();
+                let (s, e) = Fa::new(m, body(i), mf_of(i), &sums, false).run(ck);
+                if let Some(e) = e {
+                    errs.insert(m.fns[i].name.as_str(), e);
+                }
+                let name = &m.fns[i].name;
+                let mut s2 = sums.by_fn[name].clone();
+                s2.absorb(&s);
+                s2.stores_borrowed.extend(s.stores_borrowed);
+                s2.ties.extend(s.ties);
+                s2.writes_through.extend(s.writes_through);
+                if s2 != sums.by_fn[name] {
+                    grew = true;
+                    sums.by_fn.insert(name.clone(), s2);
+                    if m.fns[i].attrs.export.is_some() {
+                        sums.foreign = Sums::foreign_of(m, &sums.by_fn);
+                    }
+                }
+            }
+            rounds += 1;
+            if !cyclic || !grew {
+                break;
+            }
+            if rounds >= 256 {
+                sums.complete = false;
+                break;
+            }
+        }
+    }
+    (sums, errs)
+}
+
+/// The summaries as the first version computed them: every function analysed again each round
+/// until no summary changes (at most 256 rounds). Kept as the reference for tests
+/// ([`reference_check`]); it costs rounds × the whole program.
+fn reference_summaries(mk: &Marked) -> Sums<'_> {
     let m = &mk.module;
     let marked: HashMap<&str, &MarkedFunc> =
         mk.funcs.iter().map(|f| (f.func.name.as_str(), f)).collect();
@@ -2623,10 +3033,7 @@ fn summaries<'m>(mk: &'m Marked) -> Sums<'m> {
     sums
 }
 
-/// The IR borrow check of RFC-0013 §5 on a compiled program's marked IR: every error, sorted
-/// by line. Each is a `Diag` of kind `borrow` with a `rule` (§9). Empty when it accepts.
-pub fn check(mk: &Marked) -> Vec<Diag> {
-    let sums = summaries(mk);
+fn diags(mk: &Marked, sums: &Sums, mut errs: HashMap<&str, Vec<Err>>) -> Vec<Diag> {
     let mut out: Vec<Diag> = Vec::new();
     if !sums.complete {
         out.push(
@@ -2639,7 +3046,9 @@ pub fn check(mk: &Marked) -> Vec<Diag> {
         );
     }
     for mf in &mk.funcs {
-        let errs = Fa::new(&mk.module, &mf.func, Some(mf), &sums, true).check();
+        let errs = errs
+            .remove(mf.func.name.as_str())
+            .unwrap_or_else(|| Fa::new(&mk.module, &mf.func, Some(mf), sums, true).check());
         for e in errs {
             out.push(
                 Diag::new("borrow", e.line, format!("{}: {}", mf.func.name, e.msg))
@@ -2651,9 +3060,32 @@ pub fn check(mk: &Marked) -> Vec<Diag> {
     out
 }
 
+/// [`check`] as the first version ran it: [`reference_summaries`], then a fresh analysis of each
+/// function for its errors. For tests: [`check`] must give the same diagnostics.
+#[doc(hidden)]
+pub fn reference_check(mk: &Marked) -> Vec<Diag> {
+    let sums = reference_summaries(mk);
+    diags(mk, &sums, HashMap::new())
+}
+
+/// The summaries of [`reference_check`] (for tests).
+#[doc(hidden)]
+pub fn reference_summaries_of(mk: &Marked) -> Vec<(String, Summary)> {
+    let mut v: Vec<(String, Summary)> = reference_summaries(mk).by_fn.into_iter().collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// The IR borrow check of RFC-0013 §5 on a compiled program's marked IR: every error, sorted
+/// by line. Each is a `Diag` of kind `borrow` with a `rule` (§9). Empty when it accepts.
+pub fn check(mk: &Marked) -> Vec<Diag> {
+    let (sums, errs) = summaries(mk, true);
+    diags(mk, &sums, errs)
+}
+
 /// The summary of each function (for tests and `oir dump --markers`).
 pub fn summaries_of(mk: &Marked) -> Vec<(String, Summary)> {
-    let s = summaries(mk);
+    let (s, _) = summaries(mk, false);
     let mut v: Vec<(String, Summary)> = s.by_fn.into_iter().collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
     v
@@ -2748,5 +3180,30 @@ fn @main() -> u32 {{
             e.iter().any(|d| d.msg.contains("@G")),
             "expected the foreign summary through a plain fnptr: {e:?}"
         );
+    }
+
+    #[test]
+    fn components_come_callees_first() {
+        // 0 → 1 → 2 → 1 (a cycle of 1 and 2), 3 → 3 (recursion), 4 alone.
+        let deps = vec![vec![1], vec![2], vec![1], vec![3], vec![]];
+        let c = sccs(&deps);
+        assert_eq!(c.len(), 4, "{c:?}");
+        let at = |x: usize| c.iter().position(|k| k.contains(&x)).unwrap();
+        assert_eq!(c[at(1)], vec![1, 2]);
+        assert!(at(1) < at(0), "{c:?}");
+        assert_eq!(c[at(3)], vec![3]);
+        assert_eq!(c[at(4)], vec![4]);
+    }
+
+    #[test]
+    fn the_check_equals_the_reference_through_call_indirect() {
+        // The extern and indirect dependencies (§5.4, §8.3.3) put `@w` before `@main`.
+        for taken in ["@w", "@r"] {
+            let mk = program(taken);
+            let f: Vec<String> = check(&mk).iter().map(Diag::to_json).collect();
+            let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+            assert_eq!(f, r);
+            assert_eq!(summaries_of(&mk), reference_summaries_of(&mk));
+        }
     }
 }
