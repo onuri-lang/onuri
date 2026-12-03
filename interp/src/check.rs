@@ -118,7 +118,7 @@ fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     };
     for i in insts(f) {
         match &i.op {
-            Op::Store(p, v) | Op::AtomicStore(p, v) => {
+            Op::Store(p, v) | Op::AtomicStore(p, v) | Op::VolatileStore(p, v) => {
                 if let (Some(to), Some(from)) = (pointee(p), ty.get(v.as_str()))
                     && !fnptr_flow(from, &to)
                 {
@@ -163,6 +163,170 @@ fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
                 {
                     bad(line, format!("block argument {a} to ^{l}({pn})"), from, pt);
                 }
+            }
+        }
+    }
+}
+
+/// Where a pointer value points, as far as one function can tell (for [`pointer_steps`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Prov {
+    /// A whole object: `stack.alloc`, `heap.alloc`, `global.addr`, `gpu.shared_alloc`
+    /// (`interior` false), or one field of an object, `field.addr` (`interior` true).
+    One { interior: bool },
+    /// An element of an array: from `elem.addr`, or `heap.alloc_n`'s run of elements.
+    /// `interior` when the array may lie inside a struct, next to fields of other types.
+    Elem { interior: bool },
+    /// A parameter, a block parameter, a load, a call result or `inttoptr`: anything.
+    Unknown,
+}
+
+impl Prov {
+    fn interior(self) -> bool {
+        match self {
+            Prov::One { interior } | Prov::Elem { interior } => interior,
+            Prov::Unknown => true,
+        }
+    }
+}
+
+/// The number of scalar slots of `t` (what `copy.bytes` counts).
+fn slots(t: &Ty) -> u64 {
+    match t {
+        Ty::Array(e, n) => slots(e).saturating_mul(*n),
+        Ty::Struct(_, fs) => fs.iter().map(slots).fold(0, u64::saturating_add),
+        Ty::Unit => 0,
+        _ => 1,
+    }
+}
+
+/// Address arithmetic stays inside what a pointer points at (review of #128, H1). Without
+/// this, `elem.addr` on a field pointer, or an index past an array that is a struct field,
+/// reaches the next field, and memory of one type is used as another: a plain function
+/// pointer stored there is loaded as `cap(no_heap)`, which no flow rule can see.
+///
+/// - **Every type:** `elem.addr` with an index that is not the constant 0 steps only from a
+///   pointer to an array element (`elem.addr`, `heap.alloc_n`, or anything this function
+///   cannot see, such as a slice parameter); never from a pointer to one object or one field
+///   (`stack.alloc`, `heap.alloc`, `global.addr`, `field.addr` of a type that is not an array).
+/// - **Types that hold a function pointer,** where the memory may lie inside a struct (from
+///   `field.addr`, or a pointer this function cannot trace): `elem.addr` into an array takes a
+///   constant index below its length or an index checked by a dominating `bounds.check`
+///   against a constant no larger than the length; stepping from an element pointer is not
+///   allowed; `copy.bytes` copies a constant count of at most the pointee's slots. Past the
+///   end of a whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already
+///   an error in the interpreter and undefined natively (section 4, `elem.addr`).
+fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+    let konst: HashMap<&str, i128> = insts(f)
+        .filter_map(|i| match (&i.dest, &i.op) {
+            (Some(d), Op::Const(_, Lit::Int(v))) => Some((d.as_str(), *v)),
+            _ => None,
+        })
+        .collect();
+    let pointee = |p: &str| match ty.get(p) {
+        Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+        _ => None,
+    };
+    let mut prov: HashMap<&str, Prov> = HashMap::new();
+    // Uses may come before definitions in block order: repeat until nothing changes.
+    loop {
+        let mut changed = false;
+        for i in insts(f) {
+            let Some(d) = i.dest.as_deref() else { continue };
+            let p = match &i.op {
+                Op::StackAlloc(_)
+                | Op::HeapAlloc(_)
+                | Op::GlobalAddr(_)
+                | Op::GpuSharedAlloc(_) => Prov::One { interior: false },
+                Op::HeapAllocN(..) => Prov::Elem { interior: false },
+                Op::FieldAddr(..) => Prov::One { interior: true },
+                Op::ElemAddr(b, _) => Prov::Elem {
+                    interior: prov
+                        .get(b.as_str())
+                        .copied()
+                        .unwrap_or(Prov::Unknown)
+                        .interior(),
+                },
+                _ => continue,
+            };
+            if prov.insert(d, p) != Some(p) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let of = |v: &str| prov.get(v).copied().unwrap_or(Prov::Unknown);
+    // `bounds.check %i, %n` with a constant `%n`, by position, for the dominance test.
+    let idom = idoms(f);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        match idom[b] {
+            Some(p) if p != b => b = p,
+            _ => return false,
+        }
+    };
+    let checked = |at_b: usize, at_k: usize, idx: &str, len: u64| {
+        f.blocks.iter().enumerate().any(|(b, bl)| {
+            bl.insts.iter().enumerate().any(|(k, i)| {
+                matches!(&i.op, Op::BoundsCheck(x, n)
+                    if x == idx && konst.get(n.as_str()).is_some_and(|n| *n >= 0 && (*n as u64) <= len))
+                    && ((b == at_b && k < at_k) || (b != at_b && dominates(b, at_b)))
+            })
+        })
+    };
+    for (b, bl) in f.blocks.iter().enumerate() {
+        for (k, i) in bl.insts.iter().enumerate() {
+            let mut bad = |msg: String| errs.push(verify_err(f, i.line, msg));
+            match &i.op {
+                Op::ElemAddr(p, x) => {
+                    let Some(pt) = pointee(p) else { continue };
+                    let zero = konst.get(x.as_str()) == Some(&0);
+                    match &pt {
+                        Ty::Array(e, n) => {
+                            if e.has_fnptr() && of(p).interior() {
+                                let in_bounds = konst
+                                    .get(x.as_str())
+                                    .is_some_and(|c| *c >= 0 && (*c as u64) < *n);
+                                if !in_bounds && !checked(b, k, x, *n) {
+                                    bad(format!(
+                                        "elem.addr {p}, {x}: an array of function pointers that may lie inside a struct needs a constant index below {n} or a dominating bounds.check, so no index reaches the next field (RFC-0011 4.2)"
+                                    ));
+                                }
+                            }
+                        }
+                        _ if zero => {}
+                        _ => match of(p) {
+                            Prov::One { .. } => bad(format!(
+                                "elem.addr {p}, {x}: `{p}` points at one object or field, not at an array element; only an element pointer may step (spec section 4, elem.addr)"
+                            )),
+                            prov if pt.has_fnptr() && prov.interior() => bad(format!(
+                                "elem.addr {p}, {x}: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field (RFC-0011 4.2)"
+                            )),
+                            _ => {}
+                        },
+                    }
+                }
+                Op::CopyBytes(d, s, n) => {
+                    for p in [d, s] {
+                        let Some(pt) = pointee(p) else { continue };
+                        if pt.has_fnptr() && of(p) != (Prov::Elem { interior: false }) {
+                            let fits = konst
+                                .get(n.as_str())
+                                .is_some_and(|c| *c >= 0 && (*c as u64) <= slots(&pt));
+                            if !fits {
+                                bad(format!(
+                                    "copy.bytes {d}, {s}, {n}: memory that holds a function pointer is copied by a constant count of at most its {} slot(s), so the copy stays inside it (RFC-0011 4.2)",
+                                    slots(&pt)
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -611,20 +775,40 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
     if one_thread {
         return Ok(());
     }
-    // An address-taken function is a foreign entry too (RFC-0011 section 4.11): foreign code
-    // may call the pointer on any thread, unless its type is `cap(ui_thread)`.
-    let taken: HashSet<&str> = m.address_taken().iter().map(|f| f.name.as_str()).collect();
-    let roots: Vec<&Func> = m
+    // The roots of the any-thread context, each with how a foreign thread gets there.
+    let mut roots: Vec<(&Func, String)> = m
         .fns
         .iter()
-        .filter(|f| {
-            (f.attrs.export.is_some() || taken.contains(f.name.as_str())) && !f.attrs.ui_thread
+        .filter(|f| f.attrs.export.is_some() && !f.attrs.ui_thread)
+        .map(|f| {
+            (
+                f,
+                format!("`{}`, an `#[export]` that any thread may call", f.name),
+            )
         })
         .collect();
+    // An address-taken function is a foreign entry too (RFC-0011 section 4.11) when foreign
+    // code can get its pointer: then it may call it on any thread, unless the pointer type is
+    // `cap(ui_thread)` (review of #128, H2).
+    for g in m.address_taken().into_iter().filter(|g| !g.attrs.ui_thread) {
+        if let Some(route) = foreign_route(m, g) {
+            roots.push((
+                g,
+                format!("`{}`, whose address reaches foreign code {route}", g.name),
+            ));
+        }
+    }
     if roots.is_empty() {
         return Ok(());
     }
-    let any = reachable(m, roots.iter().copied());
+    // The first root that reaches each function, to name it in the error.
+    let mut by: HashMap<&str, &str> = HashMap::new();
+    for (r, why) in &roots {
+        for f in reachable(m, std::iter::once(*r)) {
+            by.entry(f).or_insert(why.as_str());
+        }
+    }
+    let any: HashSet<&str> = by.keys().copied().collect();
     let mut errs = Vec::new();
     // The native heap (a bump pointer and a free list) is a global without a lock: until a
     // thread-safe allocator exists, any-thread code may not allocate or free (RFC-0012 §10.12).
@@ -640,8 +824,8 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
                     "capability",
                     i.line,
                     format!(
-                        "`{}` may allocate or free on the heap and is reached from an `#[export]` that any thread may call: the native heap is one global with no lock; make the export `#[cap(ui_thread)]`, or use Fixed collections there",
-                        f.name
+                        "`{}` may allocate or free on the heap and is reached from {}: the native heap is one global with no lock; make that entry `#[cap(ui_thread)]`, or use Fixed collections there",
+                        f.name, by[f.name.as_str()]
                     ),
                 )
                 .with("rule", "thread_shared_global")
@@ -651,13 +835,13 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
             break;
         }
     }
-    let mut shared: HashMap<&str, &str> = HashMap::new();
+    let mut shared: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut all = Vec::new();
     for f in &m.fns {
         let uses = global_uses(m, f).map_err(|d| vec![d])?;
-        if any.contains(f.name.as_str()) {
+        if let Some(why) = by.get(f.name.as_str()) {
             for g in &uses.touched {
-                shared.entry(g).or_insert(f.name.as_str());
+                shared.entry(g).or_insert((f.name.as_str(), why));
             }
         }
         all.push((f, uses));
@@ -665,21 +849,23 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
     let mut seen = HashSet::new();
     for (f, uses) in &all {
         for (g, line, _) in &uses.plain {
-            let Some(by) = shared.get(g) else { continue };
+            let Some((by, why)) = shared.get(g) else {
+                continue;
+            };
             if !seen.insert(*g) {
                 continue;
             }
             let what = if g.ends_with(".tasks") {
                 "a task pool; make the task operations `#[cap(ui_thread)]`: the executor runs on the UI thread, and a background thread posts its result there"
             } else {
-                "make the export `#[cap(ui_thread)]`, use `Atomic<T>`, or keep the state in task slots"
+                "make that entry `#[cap(ui_thread)]`, use `Atomic<T>`, or keep the state in task slots"
             };
             errs.push(
                 Diag::new(
                     "capability",
                     *line,
                     format!(
-                        "`{g}` is touched from the any-thread context (`{by}`, reached from an `#[export]` that any thread may call) and accessed here without an atomic: {what}"
+                        "`{g}` is touched from the any-thread context (`{by}`, reached from {why}) and accessed here without an atomic: {what}"
                     ),
                 )
                 .with("rule", "thread_shared_global")
@@ -689,6 +875,58 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// How a pointer to the address-taken function `g` can reach foreign code, which may then call
+/// it on any thread (review of #128, H2), or `None`. In a C library (`Module::c_library`, the
+/// `.so` foreign code loads) every address-taken function counts. In an executable a pointer
+/// keeps its type on every flow (`fnptr_flows`), and no instruction turns it into an integer,
+/// so it reaches foreign code only through a value of a `fnptr` type that `g`'s own pointer
+/// type converts to, appearing at any depth in an extern's signature, an export's signature or
+/// the target of `inttoptr` (memory foreign code shares).
+fn foreign_route(m: &Module, g: &Func) -> Option<String> {
+    if m.c_library {
+        return Some("as a C library: foreign code may hold it".into());
+    }
+    let own = Ty::FnPtr(Box::new(g.sig()));
+    let fits = |t: &Ty| {
+        let mut sigs = Vec::new();
+        fnptr_sigs(t, &mut sigs);
+        sigs.into_iter()
+            .any(|s| coerces(&own, &Ty::FnPtr(Box::new(s.clone()))))
+    };
+    for e in &m.externs {
+        if e.params.iter().chain([&e.ret]).any(fits) {
+            return Some(format!("through extern `{}`", e.name));
+        }
+    }
+    for f in &m.fns {
+        if f.attrs.export.is_some() && f.params.iter().map(|p| &p.1).chain([&f.ret]).any(fits) {
+            return Some(format!("through export `{}`", f.name));
+        }
+        for i in insts(f) {
+            if let Op::IntToPtr(_, t) = &i.op
+                && fits(t)
+            {
+                return Some(format!("through `inttoptr` memory in `{}`", f.name));
+            }
+        }
+    }
+    None
+}
+
+/// Every function pointer signature in `t`, at any depth.
+fn fnptr_sigs<'t>(t: &'t Ty, out: &mut Vec<&'t FnSig>) {
+    match t {
+        Ty::FnPtr(s) => {
+            out.push(s);
+            s.params.iter().for_each(|p| fnptr_sigs(p, out));
+            fnptr_sigs(&s.ret, out);
+        }
+        Ty::Ptr { pointee, .. } | Ty::Array(pointee, _) => fnptr_sigs(pointee, out),
+        Ty::Struct(_, fs) => fs.iter().for_each(|f| fnptr_sigs(f, out)),
+        _ => {}
+    }
 }
 
 /// Critical-section depth before each instruction, `[block][inst]`, along the control flow.
@@ -1373,6 +1611,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         let ty = value_types(m, f);
         call_types(m, f, &ty, &mut errs);
         fnptr_flows(f, &ty, &mut errs);
+        pointer_steps(f, &ty, &mut errs);
         let mut names: Vec<&&str> = ty.keys().collect();
         names.sort();
         for v in names {

@@ -847,15 +847,18 @@ fn @main_ui() -> unit {
     );
 }
 
-/// An address-taken function that is not `ui_thread` may run on any thread (foreign code
-/// calls the pointer), so it is a root of the thread rule; a `ui_thread` one is not.
+/// An address-taken function that is not `ui_thread` may run on any thread when foreign code
+/// can get its pointer (here through an extern's parameter), so it is a root of the thread
+/// rule; a `ui_thread` one is not, and neither is one whose pointer never leaves the program
+/// (review of #128, H2).
 #[test]
 fn address_taken_functions_are_any_thread_roots() {
-    let src = |ui: bool| {
+    let src = |ui: bool, route: bool| {
+        let cap = if ui { ", cap(ui_thread)" } else { "" };
         format!(
             "onuri.ir 0
 global @counter: u32 = 0
-{}fn @cb() -> unit {{
+{}{}fn @cb() -> unit {{
 ^entry:
     %g = global.addr @counter
     %v = load %g
@@ -868,25 +871,203 @@ entry
 fn @main() -> unit {{
 ^entry:
     %p = func.addr @cb
-    %g = global.addr @counter
+{}    %g = global.addr @counter
     %v = load %g
     ret
 }}
 ",
+            if route {
+                format!("extern fn @register(fnptr<() -> unit{cap}>) -> unit\n")
+            } else {
+                String::new()
+            },
             if ui { "cap(ui_thread)\n" } else { "" },
+            if route {
+                "    call_extern @register(%p)\n"
+            } else {
+                ""
+            },
         )
     };
-    let m = parse(&src(false)).unwrap();
+    let m = parse(&src(false, true)).unwrap();
     check(&m).unwrap_or_else(|e| panic!("{e:?}"));
     let e = onuri_interp::check::threads(&m, false).unwrap_err();
     assert!(
-        e.iter()
-            .any(|d| d.extra.contains(&("rule", "thread_shared_global".into()))),
+        e.iter().any(|d| d
+            .extra
+            .contains(&("rule", "thread_shared_global".into()))
+            && d.msg
+                .contains("reached from `@cb`, whose address reaches foreign code through extern `@register`")),
         "{e:?}"
     );
     // One thread (Wasm, the interpreter): no rule.
     assert!(onuri_interp::check::threads(&m, true).is_ok());
-    let m = parse(&src(true)).unwrap();
+    // A pointer that never leaves the program: the callback runs on the caller's thread.
+    let m = parse(&src(false, false)).unwrap();
     check(&m).unwrap_or_else(|e| panic!("{e:?}"));
     onuri_interp::check::threads(&m, false).unwrap_or_else(|e| panic!("{e:?}"));
+    // A ui_thread callback is main context even when C holds it.
+    let m = parse(&src(true, true)).unwrap();
+    check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    onuri_interp::check::threads(&m, false).unwrap_or_else(|e| panic!("{e:?}"));
+    // In a C library every address-taken function counts.
+    let mut m = parse(&src(false, false)).unwrap();
+    m.c_library = true;
+    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    assert!(e.iter().any(|d| d.msg.contains("as a C library")), "{e:?}");
+}
+
+/// H1 of the review of #128: a capability relabel through struct memory. `elem.addr` on a
+/// pointer to one field steps into the next field, so a plain function pointer stored there
+/// is loaded as `cap(no_heap)` and called from `no_heap` code. IR text has no struct types, so
+/// the struct is put in with the Rust API.
+#[test]
+fn h1_no_step_out_of_a_field() {
+    let plain = Ty::FnPtr(Box::new(FnSig {
+        params: vec![],
+        ret: Ty::Unit,
+        no_heap: false,
+        ui_thread: false,
+    }));
+    let nh = Ty::FnPtr(Box::new(FnSig {
+        params: vec![],
+        ret: Ty::Unit,
+        no_heap: true,
+        ui_thread: false,
+    }));
+    let u64t = Ty::Int {
+        signed: false,
+        bits: 64,
+    };
+    // `[u8; 7]` stands for the struct in the text; `@run` is the reviewer's program.
+    let run = "onuri.ir 0
+fn @allocs() -> unit {
+^entry:
+    %p = heap.alloc u32
+    heap.free %p
+    ret
+}
+cap(no_heap)
+fn @run(%s: ptr<[u8; 7], private>) -> unit {
+^entry:
+    %f = field.addr %s, 1
+    %q = load %f
+    call_indirect %q()
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %s = stack.alloc [u8; 7]
+    %f0 = field.addr %s, 0
+    %one = const u32 1
+    %next = elem.addr %f0, %one
+    %p = func.addr @allocs
+    store %next, %p
+    call @run(%s)
+    ret
+}
+";
+    let with_struct = |src: &str, fields: Vec<Ty>| {
+        let mut m = parse(src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let st = Ty::Struct("Cb".into(), fields);
+        let placeholder = Ty::Array(
+            Box::new(Ty::Int {
+                signed: false,
+                bits: 8,
+            }),
+            7,
+        );
+        let fix = |t: &mut Ty| {
+            if *t == placeholder {
+                *t = st.clone();
+            }
+            if let Ty::Ptr { pointee, .. } = t
+                && **pointee == placeholder
+            {
+                **pointee = st.clone();
+            }
+        };
+        for f in &mut m.fns {
+            for (_, t) in &mut f.params {
+                fix(t);
+            }
+            for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                if let onuri_interp::ir::Op::StackAlloc(t) = &mut i.op {
+                    fix(t);
+                }
+            }
+        }
+        m
+    };
+    let errs = |m: &onuri_interp::ir::Module| match check(m) {
+        Ok(_) => String::new(),
+        Err(e) => e.iter().map(|d| d.to_json()).collect::<Vec<_>>().join("\n"),
+    };
+    // { plain fn, no_heap fn }: the plain pointer is stored one element past field 0.
+    let m = with_struct(run, vec![plain.clone(), nh.clone()]);
+    let e = errs(&m);
+    assert!(
+        e.contains("elem.addr %f0, %one: `%f0` points at one object or field"),
+        "{e}"
+    );
+    // { u64, no_heap fn }: an integer written over the pointer the same way.
+    let int_src = run.replace("    %p = func.addr @allocs\n", "    %p = const u64 4096\n");
+    let m = with_struct(&int_src, vec![u64t.clone(), nh.clone()]);
+    let e = errs(&m);
+    assert!(
+        e.contains("elem.addr %f0, %one: `%f0` points at one object or field"),
+        "{e}"
+    );
+    // { [plain fn; 1], no_heap fn }: an index past the array field reaches the next field.
+    let arr = Ty::Array(Box::new(plain.clone()), 1);
+    let m = with_struct(run, vec![arr.clone(), nh.clone()]);
+    let e = errs(&m);
+    assert!(
+        e.contains("needs a constant index below 1 or a dominating bounds.check"),
+        "{e}"
+    );
+    // The same index after a bounds.check against the length: accepted (it traps at run time).
+    let checked = run.replace(
+        "    %next = elem.addr %f0, %one\n",
+        "    %len = const u32 1\n    bounds.check %one, %len\n    %next = elem.addr %f0, %one\n",
+    );
+    let m = with_struct(&checked, vec![arr, nh.clone()]);
+    let e = errs(&m);
+    assert!(!e.contains("elem.addr"), "{e}");
+    // copy.bytes past a field.
+    let copy = run.replace(
+        "    %next = elem.addr %f0, %one\n    %p = func.addr @allocs\n    store %next, %p\n",
+        "    %t = stack.alloc [u8; 7]\n    %t0 = field.addr %t, 0\n    %two = const u32 2\n    copy.bytes %f0, %t0, %two\n",
+    );
+    let m = with_struct(&copy, vec![plain, nh]);
+    let e = errs(&m);
+    assert!(e.contains("copy.bytes %f0, %t0, %two"), "{e}");
+}
+
+/// The general rule: only a pointer to an array element steps.
+#[test]
+fn only_element_pointers_step() {
+    let src = |alloc: &str| {
+        format!(
+            "onuri.ir 0
+entry
+fn @main() -> unit {{
+^entry:
+    %s = {alloc}
+    %one = const u32 1
+    %q = elem.addr %s, %one
+    ret
+}}
+"
+        )
+    };
+    for bad in ["stack.alloc u64", "heap.alloc u32"] {
+        let e = errors(&src(bad));
+        assert!(e.contains("points at one object or field"), "{bad}: {e}");
+    }
+    for ok in ["stack.alloc [u64; 4]", "heap.alloc_n u64, %n"] {
+        let s = src(ok).replace("^entry:\n", "^entry:\n    %n = const u64 4\n");
+        assert_eq!(errors(&s), "", "{ok}");
+    }
 }
