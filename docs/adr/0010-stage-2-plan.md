@@ -245,6 +245,8 @@ Anything beyond that, such as program logic, a runtime, or a library in JS, cros
 
 To revert: if Lumina reads 2.4 more narrowly or more widely, update this decision and RFC-0010 §3.4; the shim generator follows.
 
+Confirmed by Lumina on 2026-12-03, together with ADR-0011 decision 6 and the W9 checks of #98 (ADR-0015 decision 4).
+
 ## Consequences
 
 - RFC-0010 is decided.

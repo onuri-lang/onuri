@@ -46,6 +46,8 @@ Stage 1 ships `Vec` and `Map` without views (borrows) into their growable storag
 
 To revert: add views into growable storage once a sound borrow check (IR or typed HIR) is merged.
 
+Amended by ADR-0015 decision 3 (2026-12-03): views come back for local and parameter collections once RFC-0013's check is in place; views into global collections stay rejected.
+
 ### 4. #67 stack limit: no change
 
 Native programs keep raising their own soft stack limit (RLIMIT_STACK) to the hard limit at startup, as `_start` does now (spec/ir-v0.md).
