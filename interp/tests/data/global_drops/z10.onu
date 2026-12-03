@@ -1,0 +1,10 @@
+#[drop(close)] resource struct Conn { id: u32 }
+global var CNT: u32 = 0;
+fn close(c: Conn) { critical { CNT = CNT + c.id; } }
+global var G: FixedVec<Conn, 2> = FixedVec::new();
+fn c2(g: FixedVec<Conn, 2>) -> u32 { return g.len(); }
+fn fill() { critical { let _ = G.push(Conn { id: 7 }); } }
+fn cnt() -> u32 { var n = 0u32; critical { n = CNT; } return n; }
+
+global var H: FixedVec<u32, 2> = FixedVec::new();
+#[entry] fn main() -> u32 { var n = 0u32; critical { let _ = H.push(4); var w: FixedVec<u32, 2> = H; n = w.len(); } return n; }

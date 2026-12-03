@@ -2193,6 +2193,33 @@ impl Fx<'_> {
                 ),
             ));
         }
+        // `clear`/`truncate` run the elements' destructors while the receiver is in use. When the
+        // receiver lies inside a `global var` (`G[0].clear()`, through a reference into it) and a
+        // destructor may change that global, it may drop or replace the very storage being
+        // truncated (`G.pop()` drops `G[0]` and its elements a second time). `G.clear()` itself is
+        // fine: `truncate` moves each element out before its destructor runs (ADR-0007
+        // principle 2).
+        if matches!(m, "clear" | "truncate")
+            && let Some(r) = self.arg_root(recv)
+        {
+            let direct =
+                matches!(&recv.kind, ExprKind::Var(n) if n == r && self.lookup(n).is_none());
+            let mut roots = vec![r.to_string()];
+            roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
+            if !direct
+                && let Some(g) = roots
+                    .iter()
+                    .find(|g| self.mut_global(g) && self.drop_of_touches(&c.elem, g))
+            {
+                return Err(err(
+                    line,
+                    format!(
+                        "`{m}` drops elements stored inside the `global var` `{g}`, and their destructor may itself change `{g}` (and so free or move the storage being dropped); take the elements out first (`pop` in a loop), or keep the destructor from changing `{g}`"
+                    ),
+                )
+                .with("rule", "global_reentrant_drop"));
+            }
+        }
         let rt = self.method_ty(recv, m).unwrap();
         // Ring: lowered inline with atomics, so a handler and main code can share a `global var`.
         let (p, pm) = if c.kind == Kind::Ring {

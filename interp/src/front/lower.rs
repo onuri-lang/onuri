@@ -572,6 +572,8 @@ struct Touches {
     reads: HashMap<String, HashSet<String>>,
     writes: HashMap<String, HashSet<String>>,
     drops: HashMap<String, HashSet<String>>,
+    /// Each resource type with a destructor (`#[drop(f)]`) and that destructor's name.
+    dtors: Vec<(String, String)>,
 }
 
 fn global_touches(
@@ -774,10 +776,22 @@ fn global_touches(
         let all: HashSet<String> = reentry.iter().flat_map(|f| map[f].clone()).collect();
         map.insert(REENTRY.to_string(), all);
     }
+    let dtors = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Resource {
+                name,
+                drop: Some(d),
+                ..
+            } => Some((name.clone(), d.clone())),
+            _ => None,
+        })
+        .collect();
     Touches {
         reads,
         writes,
         drops,
+        dtors,
     }
 }
 
@@ -1747,6 +1761,20 @@ impl Fx<'_> {
                             line,
                             "cannot use a whole array as a value; index it further",
                         ));
+                    }
+                    // A whole global collection is never moved or copied out (`let w = G;`,
+                    // `return G;`, `S { f: G }`): the global would keep its elements too, so a
+                    // resource would have two owners and the copy would alias its storage. It is
+                    // used in place, as a view, or element by element, as when it is passed to a
+                    // function (ADR-0007 principle 2).
+                    if matches!(g.ty, Ty::Struct(..)) {
+                        return Err(err(
+                            line,
+                            format!(
+                                "`{n}` is a `global` collection: v0 does not move or copy a whole one out (`let w = {n};`, `return {n};`); use it in place (`{n}.len()`, `{n}[i]`), as a view (`{n}.as_slice()`) or element by element"
+                            ),
+                        )
+                        .with("rule", "global_whole_value"));
                     }
                     let ty = g.ty.clone();
                     let p = self.emit(Op::GlobalAddr(format!("@{n}")), line);
@@ -4708,6 +4736,21 @@ impl Fx<'_> {
         } else {
             u8::from(has(&self.touches.reads))
         }
+    }
+
+    /// Dropping a value of type `t` may run a destructor that changes the `global var` `g`:
+    /// `t` holds (anywhere inside it) a resource whose `#[drop(f)]` changes `g`, itself or
+    /// through what it calls (a body not known here may change anything).
+    fn drop_of_touches(&self, t: &Ty, g: &str) -> bool {
+        let d = format!("{t:?}");
+        self.touches.dtors.iter().any(|(ty, f)| {
+            d.contains(&format!("\"{ty}\""))
+                && self
+                    .touches
+                    .writes
+                    .get(f)
+                    .is_none_or(|w| w.contains(g) || w.contains("*"))
+        })
     }
 
     /// A drop in this function may run a destructor that changes the `global var` `g`.
