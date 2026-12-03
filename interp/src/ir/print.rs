@@ -23,6 +23,18 @@ pub fn ty(t: &Ty) -> String {
         Ty::Unit => "unit".into(),
         Ty::Array(e, n) => format!("[{}; {n}]", ty(e)),
         Ty::Struct(n, _) => format!("{{{n}}}"),
+        Ty::FnPtr(sig) => {
+            let ps: Vec<String> = sig.params.iter().map(ty).collect();
+            let mut s = format!("fnptr<({}) -> {}", ps.join(", "), ty(&sig.ret));
+            if sig.no_heap {
+                s.push_str(", cap(no_heap)");
+            }
+            if sig.ui_thread {
+                s.push_str(", cap(ui_thread)");
+            }
+            s.push('>');
+            s
+        }
         Ty::Ptr {
             volatile,
             pointee,
@@ -113,6 +125,9 @@ pub fn op(o: &Op) -> String {
         Op::CriticalExit => "critical.exit".into(),
         Op::Call(f, a) => format!("call {f}({})", a.join(", ")),
         Op::CallExtern(f, a) => format!("call_extern {f}({})", a.join(", ")),
+        Op::CallIndirect(p, a) => format!("call_indirect {p}({})", a.join(", ")),
+        Op::FnPtrNull(t) => format!("fnptr.null {}", ty(t)),
+        Op::FnPtrIsNull(p) => format!("fnptr.is_null {p}"),
         Op::BoundsCheck(i, n) => format!("bounds.check {i}, {n}"),
         Op::GpuLocalId(d) => format!("gpu.local_id {d}"),
         Op::GpuWorkgroupId(d) => format!("gpu.workgroup_id {d}"),

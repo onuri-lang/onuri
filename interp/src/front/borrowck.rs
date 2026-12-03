@@ -377,7 +377,7 @@ pub fn difference(a: &Result<ir::Module, Diag>, b: &Result<ir::Module, Diag>) ->
 
 /// Run `f` (a lowering that is not the program's own, such as a package's per-module check)
 /// without collecting its marked IR.
-pub(crate) fn without_capture<T>(f: impl FnOnce() -> T) -> T {
+pub fn without_capture<T>(f: impl FnOnce() -> T) -> T {
     let _g = CaptureGuard(Some(CAPTURE.with(|c| c.replace(None))));
     f()
 }
@@ -408,6 +408,13 @@ pub(crate) fn hand_over(
 ) -> HashMap<String, String> {
     CAPTURE.with(|c| {
         if let Some(v) = c.borrow_mut().as_mut() {
+            // One program has one function of each name: a second capture means a side
+            // lowering (a const fold, a module check) ran without `without_capture`.
+            assert!(
+                !v.iter().any(|g| g.func.name == func.name),
+                "RFC-0013: `{}` was captured twice; wrap the side lowering in `without_capture`",
+                func.name
+            );
             v.push(MarkedFunc {
                 func: func.clone(),
                 sites,
@@ -549,6 +556,9 @@ pub enum Effect<'a> {
     DeepWrite { arg: &'a str },
     /// The callee's summary: the globals it may read or write by name (§5.6).
     Summary { callee: &'a str },
+    /// `call_indirect`: the union of the summaries of every function whose address is taken
+    /// (§5.4).
+    IndirectSummary { fnptr: &'a str },
     /// A use of a value (a branch argument, a condition, an operand that is not an access).
     Use { value: &'a str },
     /// `ret v`: a use of `v`, whose origin must satisfy §5.7.
@@ -583,6 +593,10 @@ pub fn def(op: &Op) -> Def<'_> {
         Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) => Def::Loaded { ptr: p },
         Op::IntToPtr(..) => Def::Raw,
         Op::Call(f, _) | Op::CallExtern(f, _) => Def::Result { callee: f },
+        // Through a function pointer: the callee is any function whose address is taken.
+        Op::CallIndirect(p, _) => Def::Result { callee: p },
+        // A function pointer is a code address, not Onuri memory: no loan.
+        Op::FnPtrNull(_) | Op::FnPtrIsNull(_) => Def::Plain,
         Op::Const(..)
         | Op::Bin(..)
         | Op::Not(_)
@@ -651,7 +665,8 @@ pub fn effects<'a>(op: &'a Op, call: Option<&CallSite>) -> Vec<Effect<'a>> {
         // It stores the new pointer, an owning root with an empty origin: a write.
         Op::HeapTryAllocN(_, n, dst) => vec![Effect::Write { ptr: dst }, Effect::Use { value: n }],
         Op::HeapFree(p) => vec![Effect::WriteAll { ptr: p }],
-        Op::Call(f, args) | Op::CallExtern(f, args) => {
+        Op::Call(f, args) | Op::CallExtern(f, args) | Op::CallIndirect(f, args) => {
+            let indirect = matches!(op, Op::CallIndirect(..));
             let mut out: Vec<Effect> = args
                 .iter()
                 .enumerate()
@@ -662,9 +677,18 @@ pub fn effects<'a>(op: &'a Op, call: Option<&CallSite>) -> Vec<Effect<'a>> {
                     Some(ArgKind::Unique | ArgKind::Owned) | None => Effect::DeepWrite { arg: a },
                 })
                 .collect();
-            out.push(Effect::Summary { callee: f });
+            if indirect {
+                // §5.4: as `call`, with the union of the summaries of every function whose
+                // address is taken.
+                out.push(Effect::Use { value: f });
+                out.push(Effect::IndirectSummary { fnptr: f });
+            } else {
+                out.push(Effect::Summary { callee: f });
+            }
             out
         }
+        Op::FnPtrIsNull(p) => vec![Effect::Use { value: p }],
+        Op::FnPtrNull(_) => vec![],
         Op::CriticalExit => vec![Effect::CriticalExit],
         Op::ElemAddr(_, i) | Op::HeapAllocN(_, i) => vec![Effect::Use { value: i }],
         Op::BoundsCheck(i, n) => vec![Effect::Use { value: i }, Effect::Use { value: n }],

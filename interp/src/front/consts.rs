@@ -727,12 +727,15 @@ impl<'a> Ev<'a> {
             tasks: None,
             tasks_n: None,
         }));
-        let m = super::lower::lower(&items, super::Candidate::A).map_err(|mut d| {
-            if d.line == 0 {
-                d.line = line;
-            }
-            d
-        })?;
+        // A side lowering to fold one const: not the program's marked IR (RFC-0013 §4.3).
+        let m =
+            super::borrowck::without_capture(|| super::lower::lower(&items, super::Candidate::A))
+                .map_err(|mut d| {
+                if d.line == 0 {
+                    d.line = line;
+                }
+                d
+            })?;
         let host = crate::host::EmbeddedHost::new(0);
         let mut vm = crate::interp::Machine::new(&m, host)?;
         let out = vm.run_entry();

@@ -1301,3 +1301,38 @@ fn every_scope_end_names_a_line() {
         }
     }
 }
+
+/// Round 3 of the #135 review: folding a const lowers a synthetic `@main` on the side. It must
+/// not be captured as the program's marked IR (a second capture of a name panics).
+#[test]
+fn a_const_fold_is_not_the_marked_program() {
+    let m = marked(
+        "extern fn output(v: u32);
+const CAP: u32 = 8;
+const HALF: u32 = CAP / 2;
+#[entry] fn main() { let a = [1u32, 2]; output(a[0] + HALF); }",
+    );
+    let names: Vec<&str> = m.funcs.iter().map(|f| f.func.name.as_str()).collect();
+    assert_eq!(
+        names.iter().filter(|n| **n == "@main").count(),
+        1,
+        "{names:?}"
+    );
+    let main = func(&m, "@main");
+    assert_eq!(main.func.ret, Ty::Unit, "{}", borrowck::dump(main));
+    assert!(
+        main.calls.iter().any(|c| c.callee == "output"),
+        "{}",
+        borrowck::dump(main)
+    );
+    // The same with the program in a package.
+    let files = [(
+        "main.onu".to_string(),
+        "extern fn output(v: u32);\nconst CAP: u32 = 8;\nconst HALF: u32 = CAP / 2;\n#[entry] fn main() { output(HALF); }".to_string(),
+    )];
+    let (r, funcs) = borrowck::with_marked(|| {
+        onuri_interp::front::modules::compile_package(&files, Candidate::A)
+    });
+    r.unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(funcs.iter().filter(|f| f.func.name == "@main").count(), 1);
+}
