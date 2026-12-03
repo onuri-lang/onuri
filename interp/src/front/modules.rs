@@ -2172,6 +2172,18 @@ impl Rw<'_> {
 
     /// The IR name of the const that a length names (`[u8; N]`, `#[tasks(N)]`).
     fn value_name(&self, n: &str, line: usize) -> R<String> {
+        // A local of that name would make the length mean something else than the code around
+        // it reads (`consts` reports the same for one file).
+        if self.is_local(n) {
+            return Err(self
+                .err(
+                    line,
+                    format!(
+                        "`{n}` here names the const `{n}`, and a local `{n}` is in scope; rename one (a length is always a const)"
+                    ),
+                )
+                .with("rule", "length_shadowed"));
+        }
         let segs: Vec<String> = n.split("::").map(str::to_string).collect();
         Ok(match self.resolve(&segs, line)? {
             Some(Found::Item {

@@ -245,7 +245,96 @@ fn align(t: &Ty) -> u32 {
     }
 }
 
-/// Size in target memory (natural alignment, pointers are 4 bytes).
+/// The largest object (and type) cg-thumb lays out: every offset and size inside one then fits
+/// `u32` arithmetic. [`check_sizes`] rejects any larger type before lowering.
+const MAX_OBJECT: u32 = 1 << 31;
+
+/// [`size`] with checked arithmetic: `None` when the type takes more than [`MAX_OBJECT`] bytes,
+/// or any type it contains or points to does.
+fn checked_size(t: &Ty) -> Option<u32> {
+    let s = match t {
+        Ty::Int { bits, .. } | Ty::Float { bits } => *bits as u32 / 8,
+        Ty::Bool => 1,
+        Ty::Unit => 0,
+        Ty::Ptr { pointee, .. } => {
+            checked_size(pointee)?;
+            4
+        }
+        Ty::Array(e, n) => checked_size(e)?.checked_mul(u32::try_from(*n).ok()?)?,
+        Ty::Struct(_, fs) => {
+            let mut at = 0u32;
+            for f in fs {
+                at = at
+                    .checked_next_multiple_of(align(f))?
+                    .checked_add(checked_size(f)?)?;
+            }
+            at.checked_next_multiple_of(align(t))?
+        }
+    };
+    (s <= MAX_OBJECT).then_some(s)
+}
+
+/// Every type the module names fits [`MAX_OBJECT`]: globals, parameters, results, block
+/// parameters and the types instructions carry. Past that, `size` and the frame and image
+/// arithmetic would wrap (a frame of 0 bytes for a huge local: silent memory corruption).
+fn check_sizes(m: &Module) -> R<()> {
+    let bad = |t: &Ty, line: usize, f: &str| {
+        Err(cg(
+            line,
+            f,
+            format!("{t:?} takes more than 2^31 bytes; a 32-bit target cannot hold it"),
+        ))
+    };
+    for g in &m.globals {
+        if checked_size(&g.ty).is_none() {
+            return bad(&g.ty, 0, &g.name);
+        }
+    }
+    for e in &m.externs {
+        for t in e.params.iter().chain([&e.ret]) {
+            if checked_size(t).is_none() {
+                return bad(t, 0, &e.name);
+            }
+        }
+    }
+    for f in &m.fns {
+        for t in f.params.iter().map(|p| &p.1).chain([&f.ret]) {
+            if checked_size(t).is_none() {
+                return bad(t, f.line, &f.name);
+            }
+        }
+        for b in &f.blocks {
+            for (_, t) in &b.params {
+                if checked_size(t).is_none() {
+                    return bad(t, b.term_line, &f.name);
+                }
+            }
+            for i in &b.insts {
+                let t = match &i.op {
+                    Op::Const(t, _)
+                    | Op::Zext(t, _)
+                    | Op::Sext(t, _)
+                    | Op::Trunc(t, _)
+                    | Op::FCvt(t, _)
+                    | Op::IntToPtr(_, t)
+                    | Op::StackAlloc(t)
+                    | Op::HeapAlloc(t)
+                    | Op::HeapAllocN(t, _)
+                    | Op::HeapTryAllocN(t, _, _)
+                    | Op::GpuSharedAlloc(t) => t,
+                    _ => continue,
+                };
+                if checked_size(t).is_none() {
+                    return bad(t, i.line, &f.name);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Size in target memory (natural alignment, pointers are 4 bytes). Only for types that
+/// [`check_sizes`] accepted: within [`MAX_OBJECT`], so no step overflows.
 fn size(t: &Ty) -> u32 {
     match t {
         Ty::Int { bits, .. } | Ty::Float { bits } => *bits as u32 / 8,
@@ -2570,13 +2659,27 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;
     onuri_interp::ir::prune::require(&pruned, "cg-thumb", IR_ROOTS)?;
     let m = &pruned;
+    check_sizes(m)?;
     // RAM image: runtime state, then globals.
     let mut init = vec![0u8; STATE_SIZE as usize];
     let mut globals = HashMap::new();
     for g in m.globals.iter().filter(|g| !g.is_rodata()) {
         no_float(&g.ty).map_err(|e| cg(0, "", format!("global `{}`: {e}", g.name)))?;
         let at = (init.len() as u32).next_multiple_of(align(&g.ty).max(4));
-        init.resize((at + size(&g.ty)) as usize, 0);
+        let end = at
+            .checked_add(size(&g.ty))
+            .filter(|e| *e <= MAX_GLOBALS)
+            .ok_or_else(|| {
+                cg(
+                    0,
+                    "",
+                    format!(
+                        "globals take more than {MAX_GLOBALS} bytes (at `{}`); at most {MAX_GLOBALS} fit",
+                        g.name
+                    ),
+                )
+            })?;
+        init.resize(end as usize, 0);
         fill(&mut init, at, &g.ty, &g.init)
             .map_err(|e| cg(0, "", format!("global `{}`: {e}", g.name)))?;
         globals.insert(g.name.as_str(), DATA_BASE + at);
@@ -2636,7 +2739,12 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
             // (E10: an unaligned word load faults on Cortex-M0+). Text literals are bytes.
             no_float(&g.ty).map_err(|e| cg(0, "", format!("rodata `{}`: {e}", g.name)))?;
             let base = code_at + init.len() as u32;
-            let at = (base + rodata.len() as u32).next_multiple_of(g.rodata_align() as u32);
+            let at = u32::try_from(rodata.len())
+                .ok()
+                .and_then(|n| base.checked_add(n))
+                .and_then(|a| a.checked_next_multiple_of(g.rodata_align() as u32))
+                .filter(|a| u64::from(*a) + bs.len() as u64 <= u64::from(u32::MAX))
+                .ok_or_else(|| cg(0, "", "read-only data does not fit the flash"))?;
             rodata.resize((at - base) as usize, 0);
             e.globals.insert(g.name.as_str(), at);
             rodata_at.push((g.name.clone(), at));

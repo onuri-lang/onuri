@@ -55,6 +55,10 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     let mut errs = Vec::new();
 
     // Rules for `no_heap` / `gpu` functions (E1, E2, G1).
+    // Open (issue #115): a `gpu` function or kernel may still read `rodata` (const tables, text
+    // literals) through `global.addr`, a host address on a real device (RFC-0012 4.1, G2). The
+    // check goes here: reject `global.addr` of a rodata object under `gpu`, or lower it to
+    // device constant data once a GPU backend exists.
     for f in m.fns.iter().filter(|f| f.attrs.is_no_heap()) {
         let cap = if f.attrs.gpu { "gpu" } else { "no_heap" };
         for i in insts(f) {

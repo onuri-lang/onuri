@@ -810,22 +810,9 @@ impl<'a> Ev<'a> {
             ),
             ExprKind::Not(a) => ExprKind::Not(Box::new(self.pre(a, bound)?)),
             ExprKind::Neg(a) => {
+                let from_const = const_root(a).is_some_and(|n| !bound.iter().any(|b| b == n));
                 let a = self.pre(a, bound)?;
-                match &a.kind {
-                    // `-C` of a const at or below zero is the run-time `0 - C` (`-MIN`
-                    // overflows), not a literal written with a minus sign.
-                    ExprKind::Int(v, Some(sfx)) if *v <= 0 && sfx.starts_with('i') => {
-                        ExprKind::Bin(
-                            "-",
-                            Box::new(Expr {
-                                kind: ExprKind::Int(0, Some(sfx.clone())),
-                                line,
-                            }),
-                            Box::new(a),
-                        )
-                    }
-                    _ => ExprKind::Neg(Box::new(a)),
-                }
+                ExprKind::Neg(Box::new(if from_const { opaque(a) } else { a }))
             }
             ExprKind::Cast(a, t) => ExprKind::Cast(Box::new(self.pre(a, bound)?), t.clone()),
             ExprKind::If(c, a, b) => ExprKind::If(
@@ -841,21 +828,6 @@ impl<'a> Ev<'a> {
             }
             ExprKind::Match(s, arms) => {
                 let s = Box::new(self.pre(s, bound)?);
-                // A constant scrutinee: the first arm that matches, its bindings replaced by
-                // the payloads (the run-time rule: arms are tried in order).
-                if folded(&s) {
-                    for (pat, x) in arms {
-                        let mut binds = Vec::new();
-                        if pat_match(pat, &s, &mut binds) {
-                            let x = replace_binds(x, &binds);
-                            return self.pre(&x, bound);
-                        }
-                    }
-                    return Err(err(
-                        line,
-                        format!("const `{}`: no arm of this `match` matches", self.current),
-                    ));
-                }
                 let mut out = Vec::new();
                 for (pat, x) in arms {
                     let mark = bound.len();
@@ -864,7 +836,32 @@ impl<'a> Ev<'a> {
                     bound.truncate(mark);
                     out.push((pat.clone(), r?));
                 }
-                ExprKind::Match(s, out)
+                // `match` takes a place: a constant scrutinee is bound first, and the program
+                // that evaluates the const checks the whole `match` (enum names, patterns,
+                // exhaustiveness, every arm's type) exactly as at run time before running it.
+                if folded(&s) {
+                    let tmp = "const.scrutinee".to_string();
+                    let bind = Stmt::Let {
+                        mutable: false,
+                        name: tmp.clone(),
+                        ty: None,
+                        init: *s,
+                        line,
+                    };
+                    let m = Expr {
+                        kind: ExprKind::Match(
+                            Box::new(Expr {
+                                kind: ExprKind::Var(tmp),
+                                line,
+                            }),
+                            out,
+                        ),
+                        line,
+                    };
+                    ExprKind::Block(vec![bind], Some(Box::new(m)))
+                } else {
+                    ExprKind::Match(s, out)
+                }
             }
             ExprKind::Variant(q, v, args) => {
                 let mut out = Vec::new();
@@ -925,63 +922,70 @@ fn folded(e: &Expr) -> bool {
     }
 }
 
-/// Whether the folded value `v` matches `p`; the values its names bind.
-fn pat_match(p: &Pat, v: &Expr, binds: &mut Vec<(String, Expr)>) -> bool {
-    match p {
-        Pat::Wild | Pat::Unit => true,
-        Pat::Bind(n) => {
-            binds.push((n.clone(), v.clone()));
-            true
-        }
-        Pat::Variant(_, name, ps) => match &v.kind {
-            ExprKind::Variant(_, w, xs) if w == name && xs.len() == ps.len() => {
-                ps.iter().zip(xs).all(|(p, x)| pat_match(p, x, binds))
-            }
-            _ => false,
-        },
+/// Source that copies the const `src` of type `t` into a `var x` that can change.
+fn copy_fix(src: &str, t: &CTy) -> String {
+    let mut dims = Vec::new();
+    let mut et = t;
+    while let CTy::Array(e, n) = et {
+        dims.push(*n);
+        et = e;
+    }
+    if dims.is_empty() {
+        return format!("copy it into a `var` first: `var x = {src};`");
+    }
+    if *et == CTy::Str {
+        return format!(
+            "a table of text never changes; copy the entry you need: `let s = {src}[i];`"
+        );
+    }
+    let ty = t.name();
+    if let [n] = dims[..]
+        && n <= 4
+    {
+        let es: Vec<String> = (0..n).map(|k| format!("{src}[{k}]")).collect();
+        return format!(
+            "copy it into a `var` first: `var x: {ty} = [{}];`",
+            es.join(", ")
+        );
+    }
+    let zero = match et {
+        CTy::Bool => "false".to_string(),
+        CTy::Float(_) => format!("0.0{}", et.suffix()),
+        _ => format!("0{}", et.suffix()),
+    };
+    let init = dims
+        .iter()
+        .rev()
+        .fold(zero, |inner, n| format!("[{inner}; {n}]"));
+    let vars = ["i", "j", "k", "l", "m", "n"];
+    let idx: String = vars[..dims.len()]
+        .iter()
+        .map(|v| format!("[{v}]"))
+        .collect();
+    let mut body = format!("x{idx} = {src}{idx};");
+    for (d, n) in dims.iter().enumerate().rev() {
+        body = format!("for {} in 0..{n}u32 {{ {body} }}", vars[d]);
+    }
+    format!("copy it into a `var` first: `var x: {ty} = {init}; {body}`")
+}
+
+/// The const a path (`C`, `C.f`, `C[i]`) starts from, by its name.
+fn const_root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Var(n) => Some(n),
+        ExprKind::Field(b, _) | ExprKind::Index(b, _) => const_root(b),
+        _ => None,
     }
 }
 
-/// `e` with the names in `binds` replaced by their values (an inner `match` arm that binds the
-/// name again hides it).
-fn replace_binds(e: &Expr, binds: &[(String, Expr)]) -> Expr {
-    let r = |x: &Expr| Box::new(replace_binds(x, binds));
-    let kind = match &e.kind {
-        ExprKind::Var(n) => match binds.iter().rev().find(|(b, _)| b == n) {
-            Some((_, v)) => return at(v, e.line),
-            None => e.kind.clone(),
-        },
-        ExprKind::Bin(op, a, b) => ExprKind::Bin(op, r(a), r(b)),
-        ExprKind::Not(a) => ExprKind::Not(r(a)),
-        ExprKind::Neg(a) => ExprKind::Neg(r(a)),
-        ExprKind::Cast(a, t) => ExprKind::Cast(r(a), t.clone()),
-        ExprKind::Field(a, f) => ExprKind::Field(r(a), f.clone()),
-        ExprKind::Index(a, i) => ExprKind::Index(r(a), r(i)),
-        ExprKind::If(c, a, b) => ExprKind::If(r(c), r(a), b.as_ref().map(|b| r(b))),
-        ExprKind::Block(st, Some(t)) if st.is_empty() => ExprKind::Block(Vec::new(), Some(r(t))),
-        ExprKind::Variant(q, v, xs) => ExprKind::Variant(
-            q.clone(),
-            v.clone(),
-            xs.iter().map(|x| replace_binds(x, binds)).collect(),
-        ),
-        ExprKind::Match(sc, arms) => ExprKind::Match(
-            r(sc),
-            arms.iter()
-                .map(|(p, x)| {
-                    let mut hidden = Vec::new();
-                    pat_names(p, &mut hidden);
-                    let inner: Vec<(String, Expr)> = binds
-                        .iter()
-                        .filter(|(b, _)| !hidden.contains(b))
-                        .cloned()
-                        .collect();
-                    (p.clone(), replace_binds(x, &inner))
-                })
-                .collect(),
-        ),
-        k => k.clone(),
-    };
-    Expr { kind, line: e.line }
+/// A folded value that lowering treats as a computed value, not as a literal (`{ v }`): a
+/// negation of it is the run-time negation.
+fn opaque(v: Expr) -> Expr {
+    let line = v.line;
+    Expr {
+        kind: ExprKind::Block(Vec::new(), Some(Box::new(v))),
+        line,
+    }
 }
 
 fn pat_names(p: &Pat, out: &mut Vec<String>) {
@@ -1021,7 +1025,16 @@ fn enum_names(e: &Expr, out: &mut Vec<String>) {
                 enum_names(b, out);
             }
         }
-        ExprKind::Block(_, Some(t)) => enum_names(t, out),
+        ExprKind::Block(st, t) => {
+            for x in st {
+                if let Stmt::Let { init, .. } = x {
+                    enum_names(init, out);
+                }
+            }
+            if let Some(t) = t {
+                enum_names(t, out);
+            }
+        }
         ExprKind::Match(s, arms) => {
             enum_names(s, out);
             for (p, x) in arms {
@@ -1218,6 +1231,21 @@ impl Subst<'_, '_> {
         ))
     }
 
+    /// The value of the length `n`. A local of that name in scope would make the length mean
+    /// something other than what the code around it reads: an error, never a silent choice.
+    fn len(&mut self, n: &str, line: usize) -> R<u64> {
+        if self.local(n) {
+            return Err(err(
+                line,
+                format!(
+                    "`{n}` here names the const `{n}`, and a local `{n}` is in scope; rename one (a length is always a const)"
+                ),
+            )
+            .with("rule", "length_shadowed"));
+        }
+        self.ev.len(n, line)
+    }
+
     fn items(&mut self, items: &mut [Item]) -> R<()> {
         for it in items {
             self.item(it)?;
@@ -1228,15 +1256,18 @@ impl Subst<'_, '_> {
     fn item(&mut self, it: &mut Item) -> R<()> {
         match it {
             Item::Fn(f) => {
-                for p in &mut f.params {
-                    self.ty(&mut p.ty, f.line)?;
-                }
-                self.ty(&mut f.ret, f.line)?;
-                if let Some(n) = f.tasks_n.take() {
-                    f.tasks = Some(self.ev.len(&n, f.line)?);
-                }
+                // A parameter is a local of the whole function, its signature included.
                 self.scopes = vec![f.params.iter().map(|p| p.name.clone()).collect()];
-                let r = self.block(&mut f.body);
+                let r = (|| {
+                    for p in &mut f.params {
+                        self.ty(&mut p.ty, f.line)?;
+                    }
+                    self.ty(&mut f.ret, f.line)?;
+                    if let Some(n) = f.tasks_n.take() {
+                        f.tasks = Some(self.len(&n, f.line)?);
+                    }
+                    self.block(&mut f.body)
+                })();
                 self.scopes.clear();
                 r?;
             }
@@ -1283,26 +1314,14 @@ impl Subst<'_, '_> {
         match t {
             TyExpr::ArrayN(e, n) => {
                 self.ty(e, line)?;
-                let k = self.ev.len(n, line)?;
-                // RFC-0012 4.1: an object sized by a const fits the targets' 32-bit sizes.
-                if let Some(sz) = self.size(e)
-                    && sz.saturating_mul(k) > 1 << 31
-                {
-                    return Err(err(
-                        line,
-                        format!(
-                            "`[…; {n}]` with `{n}` = {k} takes {} bytes, more than a 32-bit target allows (2^31)",
-                            sz.saturating_mul(k)
-                        ),
-                    ));
-                }
+                let k = self.len(n, line)?;
                 *t = TyExpr::Array(e.clone(), k);
             }
             TyExpr::StdN(g, args, n) => {
                 for a in args.iter_mut() {
                     self.ty(a, line)?;
                 }
-                let k = self.ev.len(n, line)?;
+                let k = self.len(n, line)?;
                 *t = TyExpr::Std(g.clone(), args.clone(), Some(k));
             }
             TyExpr::Generic(_, e)
@@ -1324,38 +1343,6 @@ impl Subst<'_, '_> {
         Ok(())
     }
 
-    /// The size in bytes of a type, when it is plain data the const pass can see.
-    fn size(&mut self, t: &TyExpr) -> Option<u64> {
-        Some(match t {
-            TyExpr::Named(n) => match n.as_str() {
-                "bool" | "i8" | "u8" => 1,
-                "i16" | "u16" => 2,
-                "i32" | "u32" | "f32" => 4,
-                "i64" | "u64" | "f64" => 8,
-                _ => {
-                    let fs: Vec<TyExpr> = self
-                        .ev
-                        .structs
-                        .get(n.as_str())?
-                        .iter()
-                        .map(|f| f.1.clone())
-                        .collect();
-                    let mut s = 0u64;
-                    for f in &fs {
-                        s = s.saturating_add(self.size(f)?);
-                    }
-                    s
-                }
-            },
-            TyExpr::Array(e, n) => self.size(e)?.saturating_mul(*n),
-            TyExpr::ArrayN(e, n) => {
-                let k = self.ev.len(n, 0).ok()?;
-                self.size(e)?.saturating_mul(k)
-            }
-            _ => return None,
-        })
-    }
-
     fn block(&mut self, stmts: &mut [Stmt]) -> R<()> {
         self.scopes.push(Vec::new());
         let r = stmts.iter_mut().try_for_each(|s| self.stmt(s));
@@ -1374,13 +1361,15 @@ impl Subst<'_, '_> {
         if let ExprKind::Var(n) = &root.kind
             && self.konst(n, place.line)?.is_some()
         {
+            let (t, _) = self.ev.get(n, place.line)?;
+            let src = super::modules::src_names(n);
             return Err(err(
                 place.line,
                 format!(
-                    "{what} `{n}`: a const is a value, not a place; it would change a copy (RFC-0012 4.1)"
+                    "{what} `{src}`: a const is a value, not a place; it would change a copy (RFC-0012 4.1)"
                 ),
             )
-            .with("fix", format!("copy it into a `var` first: `var x = {n};`")));
+            .with("fix", copy_fix(&src, &t)));
         }
         Ok(())
     }
@@ -1593,7 +1582,7 @@ impl Subst<'_, '_> {
             }
             ExprKind::ArrayRepeatN(x, n) => {
                 self.expr(x)?;
-                let k = self.ev.len(n, line)?;
+                let k = self.len(n, line)?;
                 let x = std::mem::replace(
                     x,
                     Box::new(Expr {
@@ -1624,8 +1613,26 @@ impl Subst<'_, '_> {
                 self.expr(a)?;
                 self.expr(b)?;
             }
+            // `-C`: the run-time negation of the value, not a literal written with a minus
+            // sign (`-C` of an unsigned const is an error, `-MIN` traps), as for a variable.
+            ExprKind::Neg(x) => {
+                let from_const = match const_root(x) {
+                    Some(n) => self.konst(n, line)?.is_some(),
+                    None => false,
+                };
+                self.expr(x)?;
+                if from_const {
+                    let v = std::mem::replace(
+                        &mut **x,
+                        Expr {
+                            kind: ExprKind::Unit,
+                            line,
+                        },
+                    );
+                    **x = opaque(v);
+                }
+            }
             ExprKind::Not(x)
-            | ExprKind::Neg(x)
             | ExprKind::ArrayRepeat(x, _)
             | ExprKind::Deref(x)
             | ExprKind::Try(x)

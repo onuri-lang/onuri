@@ -637,6 +637,27 @@ fn text_literals_stay_in_flash() {
 }
 
 #[test]
+fn types_past_2_31_bytes_are_rejected_not_wrapped() {
+    // Review of #114: `size` arithmetic in u32 used to wrap, so a huge local got a frame of
+    // 0 bytes. Every type the module names must fit in 2^31 bytes, or lowering fails.
+    for (decl, body) in [
+        ("", "  %a = stack.alloc [u64; 1073741824]\n  ret"),
+        ("", "  %a = stack.alloc [[u8; 65536]; 65537]\n  ret"),
+        (
+            "global @g: [u32; 1073741824] = 0\n",
+            "  %p = global.addr @g\n  ret",
+        ),
+    ] {
+        let src = format!("onuri.ir 0\n{decl}entry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n");
+        let m = parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let Err(e) = lower(&m, &opts()) else {
+            panic!("lowered, but must fail:\n{src}");
+        };
+        assert!(e.msg.contains("2^31"), "{src}: {}", e.to_json());
+    }
+}
+
+#[test]
 fn const_tables_are_naturally_aligned_in_flash() {
     // RFC-0012 section 5 (E10): a `const` table is typed rodata with its element type's natural
     // alignment, also right after an odd-length text literal, and stays in flash.

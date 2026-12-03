@@ -679,3 +679,157 @@ fn indexing_a_const_table_reads_rodata() {
     );
     assert!(!ops.iter().any(|o| matches!(o, Op::StackAlloc(_))));
 }
+
+// ---- review of #114 ----
+
+#[test]
+fn every_object_fits_32_bit_sizes_in_full() {
+    // Nested arrays, struct sums, fixed collections' inline storage and task pools are counted
+    // in full after const lengths are replaced (RFC-0012 4.1).
+    for src in [
+        "const H: u32 = 0x10000000;\n#[entry] fn main() { var a: [[u64; H]; 4] = [[0u64; H]; 4]; }",
+        "const H: u32 = 0x10000000;\nstruct S { a: [u64; H], b: [u64; H] }\n#[entry] fn main() { }",
+        "#[entry] fn main() { var v: FixedVec<u64, 0x40000000> = FixedVec::new(); }",
+        "const N: u32 = 0x40000000;\n#[entry] fn main() { var v: FixedVec<u64, N> = FixedVec::new(); }",
+        "#[entry] fn main() { var s: FixedString<0x80000000> = FixedString::new(); }",
+        "fn f(s: &[FixedString<0x40000000>; 2]) { }\n#[entry] fn main() { }",
+        "struct S { v: FixedVec<u32, 0x1000000> }\nfn f(s: &[S; 64]) { }\n#[entry] fn main() { }",
+        "#[entry] fn main() { var a = [0u64; 0x40000000]; }",
+        "fn w(x: Waker) -> Option<u32> { return None; }\n#[tasks(0x10000000)] async fn t(k: u64) { let x = await w(); }\n#[entry] fn main() { }",
+    ] {
+        let d = reject(src);
+        assert_eq!(
+            extra(&d, "rule"),
+            Some("object_too_large"),
+            "{src}: {}",
+            d.to_json()
+        );
+        assert!(d.msg.contains("2^31"), "{}", d.to_json());
+    }
+    // A single FixedString<2^30> (2^30 + 4 bytes) is within the limit: compiled, not run.
+    compile("#[entry] fn main() { var s: FixedString<0x40000000> = FixedString::new(); }")
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+}
+
+#[test]
+fn a_const_match_is_checked_like_a_run_time_match() {
+    let pre = "enum E { A, B(u32) }\nenum F { X }\nconst C: E = E::B(3);\n";
+    for (k, why) in [
+        ("match C { E::B(v) => v }", "non-exhaustive"),
+        ("match C { F::X => 1, _ => 2 }", "expected E"),
+        (
+            "match C { E::A => 1, E::B(v) => v == 3 }",
+            "different types",
+        ),
+        (
+            "match C { E::A => 1, E::B(v) => v, E::Z => 0 }",
+            "no variant",
+        ),
+    ] {
+        let d = reject(&format!(
+            "{pre}const K: u32 = {k};\n#[entry] fn main() {{ }}"
+        ));
+        assert!(d.msg.contains(why), "{k}: {}", d.to_json());
+    }
+    assert_eq!(
+        run(&format!(
+            "{pre}const K: u32 = match C {{ E::A => 1, E::B(v) => v * 10 }};\n#[entry] fn main() -> u32 {{ return K; }}"
+        )),
+        30
+    );
+}
+
+#[test]
+fn negating_a_const_is_the_run_time_negation() {
+    for src in [
+        "const A: u32 = 0;\nconst X: u32 = -A;\n#[entry] fn main() { }",
+        "const A: u32 = 0;\n#[entry] fn main() -> u32 { return -A; }",
+        "const A: u8 = 3;\n#[entry] fn main() -> u8 { let x = -A; return x; }",
+    ] {
+        let d = reject(src);
+        assert!(d.msg.contains("signed"), "{src}: {}", d.to_json());
+    }
+    let d =
+        reject("const A: i64 = -9223372036854775808;\nconst X: i64 = -A;\n#[entry] fn main() { }");
+    assert_eq!(extra(&d, "operation"), Some("`-`"), "{}", d.to_json());
+    assert_eq!(
+        run("const A: i32 = -5;\nconst B: i32 = -A;\n#[entry] fn main() -> i32 { return -A + B; }"),
+        10
+    );
+}
+
+#[test]
+fn the_fix_for_writing_a_const_compiles() {
+    for (decl, write) in [
+        ("const T: [u32; 2] = [1, 2];", "T[1] = 5;"),
+        ("const T: [u16; 6] = [1, 2, 3, 4, 5, 6];", "T[0] = 9;"),
+        (
+            "const T: [[i8; 2]; 3] = [[1, 2], [3, 4], [5, 6]];",
+            "T[1][0] = 9;",
+        ),
+        ("const T: [bool; 5] = [true; 5];", "T[4] = false;"),
+        ("const T: u32 = 3;", "T += 1;"),
+    ] {
+        let d = reject(&format!("{decl}\n#[entry] fn main() {{ {write} }}"));
+        let fix = extra(&d, "fix").unwrap();
+        let code = fix.split('`').nth(3).unwrap_or_else(|| panic!("{fix}"));
+        let src = format!("{decl}\n#[entry] fn main() {{ {code} }}");
+        compile(&src).unwrap_or_else(|e| panic!("{fix}\n{src}\n{}", e.to_json()));
+    }
+    // Across modules the fix names the const by its source path.
+    let files: Vec<(String, String)> = [
+        (
+            "main.onu",
+            "use pkg::cfg;\n#[entry] fn main() { cfg::T[0] = 1; }\n",
+        ),
+        ("cfg.onu", "pub const T: [u32; 2] = [1, 2];\n"),
+    ]
+    .iter()
+    .map(|(f, s)| (f.to_string(), s.to_string()))
+    .collect();
+    let d = compile_package(&files, Candidate::A).unwrap_err();
+    let fix = extra(&d, "fix").unwrap_or_else(|| panic!("{}", d.to_json()));
+    assert!(
+        fix.contains("pkg::cfg::T[0]") && !fix.contains("pkg.cfg"),
+        "{fix}"
+    );
+    let code = fix.split('`').nth(3).unwrap();
+    let mut ok = files.clone();
+    ok[0].1 = format!("use pkg::cfg;\n#[entry] fn main() {{ {code} }}\n");
+    compile_package(&ok, Candidate::A).unwrap_or_else(|e| panic!("{code}: {}", e.to_json()));
+}
+
+#[test]
+fn a_length_never_silently_uses_a_const_a_local_hides() {
+    for src in [
+        "const N: u32 = 4;\n#[entry] fn main() { let N = 2u32; var a: [u8; N] = [0u8; 4]; }",
+        "const N: u32 = 4;\n#[entry] fn main() { let N = 2u32; var a = [0u8; N]; }",
+        "const N: u32 = 4;\nfn f(N: u32, a: &[u8; N]) { }\n#[entry] fn main() { }",
+        "const N: u32 = 4;\n#[entry] fn main() { for N in 0..2u32 { var v: FixedVec<u8, N> = FixedVec::new(); } }",
+    ] {
+        let d = reject(src);
+        assert_eq!(
+            extra(&d, "rule"),
+            Some("length_shadowed"),
+            "{src}: {}",
+            d.to_json()
+        );
+    }
+    let files: Vec<(String, String)> = [
+        (
+            "main.onu",
+            "use pkg::cfg::N;\n#[entry] fn main() { let N = 1u32; var a = [0u8; N]; }\n",
+        ),
+        ("cfg.onu", "pub const N: u32 = 4;\n"),
+    ]
+    .iter()
+    .map(|(f, s)| (f.to_string(), s.to_string()))
+    .collect();
+    let d = compile_package(&files, Candidate::A).unwrap_err();
+    assert_eq!(
+        extra(&d, "rule"),
+        Some("length_shadowed"),
+        "{}",
+        d.to_json()
+    );
+}

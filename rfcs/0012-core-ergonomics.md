@@ -563,6 +563,15 @@ Questions the implementation of §4.1 and the array part of §4.2 raised, decide
 7. **Movable elements.** v0 stores no resource in an array (spec/syntax-v0.md §3, no array drop glue), so an element that owns a resource is an error, and the M1 test "an array literal of resources" (§7, pass 2) waits for array drops. Copyable structs, enums and nested arrays are elements.
 8. **Immutable `global`** is unchanged here; step 5 makes it an error with the `const` fix and converts every source.
 
+Review of #114 (decided by the coordinator under ADR-0007 principle 2: a silently wrong result blocks the merge):
+
+9. **Object size in full.** The 2^31-byte limit of §4.1 applies to every object after const lengths are replaced, whatever sized it, at its full size: nested arrays, struct fields with padding, the inline storage of `FixedVec`/`FixedMap`/`Ring`/`FixedString` (so `FixedString<2^31>`, whose length word makes it 2^31 + 4 bytes, is rejected), arrays of structs that hold one, repeat literals and the pool of `#[tasks(N)]` (`"rule": "object_too_large"`). cg-thumb checks every type it lays out against 2^31 bytes before lowering, so its 32-bit size arithmetic cannot wrap (a wrapped frame of 0 bytes for a huge local was silent memory corruption).
+10. **A const `match` is checked as at run time.** Its scrutinee is bound and the whole `match` (enum names, patterns, exhaustiveness, every arm's type) goes through the same lowering as run-time code before it is evaluated; no arm is picked by the const pass itself.
+11. **`-C` is the run-time negation.** A negated const is not a literal written with a minus sign: `-C` of an unsigned const is "negation needs a signed integer", and `-MIN` is an overflow, in a const and in code alike. No other folded operator accepts what run-time code rejects: every other operator is evaluated by lowered code.
+12. **The fix for writing a const compiles.** Assigning to a const or `&mut` of one gives a fix that copies it into a `var` in a form the v0 frontend accepts (a list literal for up to four elements, else a repeat literal and nested `for` loops), naming the const by its source path (`pkg::cfg::T`).
+13. **A length never silently means a const a local hides.** Where a length names a const and a local (a parameter included) of that name is in scope, it is an error (`"rule": "length_shadowed"`), in one file and across modules.
+14. **Const tables in GPU code** (issue #115): a kernel or `cap(gpu)` function can still read `rodata`, a host address on a real device. No behavior change yet; the `cap(gpu)` rules in `check` name the issue.
+
 ## 11. Implementation plan
 
 Each step is one PR with tests. Order follows value and dependency.

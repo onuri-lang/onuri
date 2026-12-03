@@ -962,6 +962,56 @@ fn resource(name: &str) -> Option<ResInfo> {
 }
 
 pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
+    let ty = ir_ty_of(t, line)?;
+    fits_target(&ty, line)?;
+    Ok(ty)
+}
+
+/// The largest object the targets hold: their sizes are 32-bit (RFC-0012 4.1).
+const OBJECT_LIMIT: u64 = 1 << 31;
+
+/// Size and alignment in bytes with natural alignment, pointers 8 bytes (the widest target),
+/// as checked arithmetic: `None` past `u64`.
+fn obj_size(t: &Ty) -> Option<(u64, u64)> {
+    Some(match t {
+        Ty::Int { bits, .. } | Ty::Float { bits } => ((*bits as u64) / 8, (*bits as u64) / 8),
+        Ty::Bool => (1, 1),
+        Ty::Unit => (0, 1),
+        Ty::Ptr { .. } => (8, 8),
+        Ty::Array(e, n) => {
+            let (s, a) = obj_size(e)?;
+            (s.checked_mul(*n)?, a)
+        }
+        Ty::Struct(_, fs) => {
+            let (mut at, mut al) = (0u64, 1u64);
+            for f in fs {
+                let (s, a) = obj_size(f)?;
+                at = at.checked_next_multiple_of(a)?.checked_add(s)?;
+                al = al.max(a);
+            }
+            (at.checked_next_multiple_of(al)?, al)
+        }
+    })
+}
+
+/// An object of type `t` fits the targets' 32-bit sizes: at most 2^31 bytes, nested arrays,
+/// struct fields (with padding) and fixed collections' inline storage counted in full.
+fn fits_target(t: &Ty, line: usize) -> R<()> {
+    match obj_size(t) {
+        Some((s, _)) if s <= OBJECT_LIMIT => Ok(()),
+        s => Err(err(
+            line,
+            format!(
+                "`{}` takes {} bytes, more than a 32-bit target holds in one object (2^31 bytes; RFC-0012 4.1)",
+                ty_name(t),
+                s.map_or("more than 2^64".to_string(), |(s, _)| s.to_string())
+            ),
+        )
+        .with("rule", "object_too_large")),
+    }
+}
+
+fn ir_ty_of(t: &TyExpr, line: usize) -> R<Ty> {
     Ok(match t {
         TyExpr::Unit => Ty::Unit,
         TyExpr::Named(n) if n == "str" || n == "CStr" => {
@@ -7770,6 +7820,7 @@ impl Fx<'_> {
                             format!("expected {}, found an array literal", ty_name(&at)),
                         ));
                     };
+                    fits_target(&at, *line)?;
                     let slot = self.slot(at.clone(), *line);
                     self.fill_list(&slot, es, et, *n, *line)?;
                     self.bind(name, Binding::Slot(slot, at, *mutable));
@@ -7800,6 +7851,7 @@ impl Fx<'_> {
                         .iter()
                         .rev()
                         .fold(et, |t, n| Ty::Array(Box::new(t), *n));
+                    fits_target(&at, *line)?;
                     if let Some(w) = &want
                         && *w != at
                     {
@@ -9248,6 +9300,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 variants: None,
                 from: Vec::new(),
             };
+            fits_target(&info.ty, *line)?;
             RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
             continue;
         }
@@ -9380,6 +9433,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             variants: None,
             from: Vec::new(),
         };
+        fits_target(&info.ty, *line)?;
         RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
     }
     if let Some(
@@ -10037,9 +10091,12 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 .push(task_cancel(&f.name, n, &cx.states, attrs.clone(), f.line));
             m.fns
                 .push(task_start(&f.name, n, &sig.params, attrs, f.line));
+            // `#[tasks(N)]`: the pool of N task states is one object (RFC-0012 4.1).
+            let pool = Ty::Array(Box::new(state), n);
+            fits_target(&pool, f.line)?;
             m.globals.push(ir::Global {
                 name: format!("@{}.tasks", f.name),
-                ty: Ty::Array(Box::new(state), n),
+                ty: pool,
                 init: ir::Lit::Int(0),
                 bytes: None,
                 elems: None,
