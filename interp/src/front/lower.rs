@@ -3831,6 +3831,8 @@ impl Fx<'_> {
     }
 
     fn check_borrows_in(&mut self, stmts: &[Stmt], pre: &[Option<Ty>]) -> R<()> {
+        // Holders with a destructor bound so far in this block, and the globals they view.
+        let mut holders: Vec<(String, Vec<String>)> = Vec::new();
         // Resource bindings of this block are not lowered yet: find them from their initializers.
         for s in stmts {
             if let Stmt::Let { name, init, .. } = s {
@@ -3898,6 +3900,37 @@ impl Fx<'_> {
                 continue;
             };
             let bases = self.borrows(init, name, *line)?;
+            // RFC-0012 10.8: a holder bound earlier in this block is dropped after this binding
+            // (latest first), and its destructor reads its views then. This binding's drop may
+            // not change a `global var` they view (with a type not known, any destructor this
+            // function may run counts). A reference owns nothing.
+            if name != "_" && !holders.is_empty() {
+                let owned = match pre.get(i) {
+                    Some(t) => t.clone(),
+                    None => match (ty.as_ref(), &init.kind) {
+                        (Some(t), _) => ir_ty(t, *line).ok(),
+                        (None, ExprKind::Inout(_) | ExprKind::MutBorrow(_)) => Some(Ty::Unit),
+                        (None, _) => self.chk_ty(init),
+                    },
+                };
+                let changes = |g: &str| match &owned {
+                    Some(Ty::Struct(n, _)) => self.drop_changes(n, g),
+                    Some(_) => false,
+                    None => self.drops_touch(g),
+                };
+                if let Some((h, g)) = holders
+                    .iter()
+                    .find_map(|(h, gs)| gs.iter().find(|g| changes(g)).map(|g| (h, g)))
+                {
+                    return Err(err(
+                        *line,
+                        format!(
+                            "`{g}` is changed while `{h}` borrows it: `{name}` is bound after `{h}`, which holds a view of `{g}`, so it is dropped first at the end of their scope, and its destructor may change `{g}` before `{h}`'s destructor runs with that view. Fix: bind `{name}` before `{h}`"
+                        ),
+                    )
+                    .with("rule", "view_holder_drop"));
+                }
+            }
             // Only now is the name bound: its initializer still sees an earlier binding of it.
             let b = match pre.get(i) {
                 Some(t) => t.clone().map(|t| chk_binding(t, false)),
@@ -3963,6 +3996,16 @@ impl Fx<'_> {
                 .with("rule", "view_holder_drop"));
             }
             let dtor = holder.is_some();
+            if dtor {
+                let gs: Vec<String> = roots
+                    .iter()
+                    .filter(|r| *r != name && self.mut_global(r))
+                    .cloned()
+                    .collect();
+                if !gs.is_empty() {
+                    holders.push((name.clone(), gs));
+                }
+            }
             let last = if dtor {
                 Some(stmts.len() - 1)
             } else {
@@ -4741,7 +4784,7 @@ impl Fx<'_> {
             return 0;
         }
         // An extern touches only what the exports it may call back into touch: nothing
-        // outside a C library (RFC-0014 §4.3).
+        // outside a C library (RFC-0014 §4 item 3).
         let f = if self.sigs.get(f).is_some_and(|s| s.ext) {
             REENTRY
         } else {
@@ -5506,9 +5549,11 @@ impl Fx<'_> {
     }
 
     /// Dropping a value of the resource type `tyname` may change the `global var` `g`: its
-    /// destructor (or, through a host callback in a C library, an export it re-enters) changes
-    /// it. A type whose drop glue runs more than one destructor (resource fields, an enum
-    /// payload) counts every destructor this function may run (`drops_touch`).
+    /// destructor (or, through a host callback in a C library, an export it re-enters: RFC-0014
+    /// §4 item 3) changes it. A type whose drop glue runs more than one destructor (resource
+    /// fields, an enum payload) counts every destructor this function may run (`drops_touch`).
+    /// Outside a C library an extern call runs no Onuri code: main's interim host contract,
+    /// until RFC-0012 §4.7's foreign-reaching call rules (rule B) replace it.
     fn drop_changes(&self, tyname: &str, g: &str) -> bool {
         let Some(i) = resource(tyname) else {
             return false;

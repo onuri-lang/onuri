@@ -1,0 +1,11 @@
+// as b06, the later resource inside an enum payload.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { G.clear(); let _ = G.push(42); } }
+#[drop(cnop)] resource struct Scan0 { data: &[u32], at: u32 }
+fn cnop(s: Scan0) { output(s.data.len()); }
+fn idof(t: &Tok) -> u32 { return t.id; }
+fn fill() { critical { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); } }
+enum E { A(Tok), B }
+#[entry] fn main() { fill(); critical { let sc = Scan0 { data: G.as_slice(), at: 0 }; let e: E = E::A(Tok { id: 1 }); output(sc.at); } }

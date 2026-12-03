@@ -88,7 +88,8 @@ fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
 /// `global var` while a view of it is live. `a*`: a resource the body of a `for` over a view of
 /// the global owns is dropped at the end of each iteration (`for_body_drop`). `b*`: a resource
 /// that holds a view of the global is dropped, lending the view to its destructor
-/// (`view_holder_drop`). A program whose first line starts `// library:` is compiled as a C
+/// (`view_holder_drop`), or a resource bound after such a holder in the same scope, so dropped
+/// before it, changes the global first (b06-b13, review of #122). A program whose first line starts `// library:` is compiled as a C
 /// library, where an extern call may re-enter an export that changes the global. `c*` are
 /// accepted forms. Each must-reject program ran with a stale view on main, inside `critical`.
 #[test]
@@ -100,7 +101,7 @@ fn a_scope_end_drop_counts_as_a_change_to_the_global_a_view_borrows() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 22, "{names:?}");
+    assert_eq!(names.len(), 34, "{names:?}");
     for f in &names {
         let src = std::fs::read_to_string(dir.join(f)).unwrap();
         let lib = src.starts_with("// library:");
