@@ -1,0 +1,10 @@
+// for over &mut of a global var; the body's resource is dropped each iteration and its destructor clears and refills the global.
+extern fn output(v: u32);
+global var GF: FixedVec<u32, 4> = FixedVec::new();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { critical { output(GF[0]); GF.clear(); let _ = GF.push(100); } }
+#[entry] fn main() {
+    critical { let _ = GF.push(1); let _ = GF.push(2); let _ = GF.push(3); }
+    critical { for x in &mut GF { *x = *x + 10; let t = Tok { id: 1 }; } }
+    critical { output(GF.len()); output(GF[0]); }
+}

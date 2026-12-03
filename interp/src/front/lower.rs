@@ -3831,6 +3831,8 @@ impl Fx<'_> {
     }
 
     fn check_borrows_in(&mut self, stmts: &[Stmt], pre: &[Option<Ty>]) -> R<()> {
+        // Holders with a destructor bound so far in this block, and the globals they view.
+        let mut holders: Vec<(String, Vec<String>)> = Vec::new();
         // Resource bindings of this block are not lowered yet: find them from their initializers.
         for s in stmts {
             if let Stmt::Let { name, init, .. } = s {
@@ -3898,6 +3900,37 @@ impl Fx<'_> {
                 continue;
             };
             let bases = self.borrows(init, name, *line)?;
+            // RFC-0012 10.8: a holder bound earlier in this block is dropped after this binding
+            // (latest first), and its destructor reads its views then. This binding's drop may
+            // not change a `global var` they view (with a type not known, any destructor this
+            // function may run counts). A reference owns nothing.
+            if name != "_" && !holders.is_empty() {
+                let owned = match pre.get(i) {
+                    Some(t) => t.clone(),
+                    None => match (ty.as_ref(), &init.kind) {
+                        (Some(t), _) => ir_ty(t, *line).ok(),
+                        (None, ExprKind::Inout(_) | ExprKind::MutBorrow(_)) => Some(Ty::Unit),
+                        (None, _) => self.chk_ty(init),
+                    },
+                };
+                let changes = |g: &str| match &owned {
+                    Some(Ty::Struct(n, _)) => self.drop_changes(n, g),
+                    Some(_) => false,
+                    None => self.drops_touch(g),
+                };
+                if let Some((h, g)) = holders
+                    .iter()
+                    .find_map(|(h, gs)| gs.iter().find(|g| changes(g)).map(|g| (h, g)))
+                {
+                    return Err(err(
+                        *line,
+                        format!(
+                            "`{g}` is changed while `{h}` borrows it: `{name}` is bound after `{h}`, which holds a view of `{g}`, so it is dropped first at the end of their scope, and its destructor may change `{g}` before `{h}`'s destructor runs with that view. Fix: bind `{name}` before `{h}`"
+                        ),
+                    )
+                    .with("rule", "view_holder_drop"));
+                }
+            }
             // Only now is the name bound: its initializer still sees an earlier binding of it.
             let b = match pre.get(i) {
                 Some(t) => t.clone().map(|t| chk_binding(t, false)),
@@ -3939,11 +3972,40 @@ impl Fx<'_> {
                 .find(|&j| matches!(&stmts[j], Stmt::Let { name: n, .. } if n == name))
                 .unwrap_or(stmts.len() - 1);
             // A holder with a destructor uses its views again when it is dropped (end of block).
-            let dtor = matches!(&init.kind, ExprKind::StructLit(n, _) if resource(n).is_some_and(|r| r.glue.is_some()))
-                || (matches!(
-                    init.kind,
-                    ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
-                ) && matches!(self.chk_ty(init), Some(Ty::Struct(n, _)) if resource(&n).is_some_and(|r| r.glue.is_some())));
+            let holder = match &init.kind {
+                ExprKind::StructLit(n, _) => Some(n.clone()),
+                _ => match self.chk_ty(init) {
+                    Some(Ty::Struct(n, _)) => Some(n),
+                    _ => None,
+                },
+            }
+            .filter(|n| resource(n).is_some_and(|r| r.glue.is_some()));
+            // RFC-0012 10.8: the drop lends the views to the destructor, as a move into a call
+            // would. One that changes a `global var` they view would read it stale.
+            if let Some(t) = &holder
+                && let Some(g) = roots
+                    .iter()
+                    .find(|r| *r != name && self.mut_global(r) && self.drop_changes(t, r))
+            {
+                return Err(err(
+                    *line,
+                    format!(
+                        "`{g}` is changed while `{name}` borrows it: `{name}` holds a view of `{g}`, and its destructor, which runs with that view when `{name}` is dropped, may change `{g}`. Fix: change `{g}` outside the destructor, or keep an index into `{g}` in `{name}` instead of a view"
+                    ),
+                )
+                .with("rule", "view_holder_drop"));
+            }
+            let dtor = holder.is_some();
+            if dtor {
+                let gs: Vec<String> = roots
+                    .iter()
+                    .filter(|r| *r != name && self.mut_global(r))
+                    .cloned()
+                    .collect();
+                if !gs.is_empty() {
+                    holders.push((name.clone(), gs));
+                }
+            }
             let last = if dtor {
                 Some(stmts.len() - 1)
             } else {
@@ -4722,7 +4784,7 @@ impl Fx<'_> {
             return 0;
         }
         // An extern touches only what the exports it may call back into touch: nothing
-        // outside a C library (RFC-0014 §4.3).
+        // outside a C library (RFC-0014 §4 item 3).
         let f = if self.sigs.get(f).is_some_and(|s| s.ext) {
             REENTRY
         } else {
@@ -5418,15 +5480,7 @@ impl Fx<'_> {
     /// class releases (which run no user code) are not affected; a must-use value dropped
     /// unused is left to `emit_drops`, which reports it.
     fn value_scope_end(&self, from: usize, where_: &str, line: usize) -> R<()> {
-        for (owner, _, tyname) in self.scope_res[from..].iter().flatten() {
-            if self.moved.contains(owner)
-                || tyname.starts_with("class:")
-                // A value whose drop runs nothing (plain data) cannot change what a view sees.
-                || resource(tyname).and_then(|i| i.glue).is_none()
-                || (self.must.contains_key(owner) && !self.used.contains(owner))
-            {
-                continue;
-            }
+        if let Some((owner, _)) = self.scope_drops(from).next() {
             let name = &self.owner_names[owner];
             if super::temps::is_temp(name) {
                 let src = super::temps::source_of(name).unwrap_or_default();
@@ -5473,6 +5527,44 @@ impl Fx<'_> {
             .with("rule", "value_scope_drop"));
         }
         Ok(())
+    }
+
+    /// The resources the scopes `from..` still own, as (owner id, type name): what their end
+    /// drops by running user code (a destructor). Moved values, plain data and class releases
+    /// (which run no user code) are left out, and so is a must-use value dropped unused, which
+    /// `emit_drops` reports. Shared by the scope-end rules of RFC-0012 10.8: `value_scope_drop`
+    /// (a value scope's end) and `for_body_drop` (a `for` body's end, each iteration).
+    fn scope_drops(&self, from: usize) -> impl Iterator<Item = (&String, &String)> {
+        self.scope_res[from..]
+            .iter()
+            .flatten()
+            .filter(|(owner, _, tyname)| {
+                !(self.moved.contains(owner)
+                    || tyname.starts_with("class:")
+                    // A value whose drop runs nothing (plain data) cannot change what a view sees.
+                    || resource(tyname).and_then(|i| i.glue).is_none()
+                    || (self.must.contains_key(owner) && !self.used.contains(owner)))
+            })
+            .map(|(owner, _, tyname)| (owner, tyname))
+    }
+
+    /// Dropping a value of the resource type `tyname` may change the `global var` `g`: its
+    /// destructor (or, through a host callback in a C library, an export it re-enters: RFC-0014
+    /// §4 item 3) changes it. A type whose drop glue runs more than one destructor (resource
+    /// fields, an enum payload) counts every destructor this function may run (`drops_touch`).
+    /// Outside a C library an extern call runs no Onuri code: main's interim host contract,
+    /// until RFC-0012 §4.7's foreign-reaching call rules (rule B) replace it.
+    fn drop_changes(&self, tyname: &str, g: &str) -> bool {
+        let Some(i) = resource(tyname) else {
+            return false;
+        };
+        let Some(glue) = &i.glue else {
+            return false;
+        };
+        match &i.drop {
+            Some(d) if *glue == format!("@{d}") => self.call_touches(d, g) == 2,
+            _ => self.drops_touch(g),
+        }
     }
 
     /// Owner ids of resources declared in the scopes that are open right now.
@@ -7175,11 +7267,20 @@ impl Fx<'_> {
     }
 
     fn block(&mut self, stmts: &[Stmt]) -> R<()> {
+        self.block_then(stmts, |_, _| Ok(()))
+    }
+
+    /// `block`, with `end` called on the block's own scope (its depth in `scope_res`) once its
+    /// statements are lowered, before its end-of-scope drops: also when it ends diverged, as
+    /// the drops of a `continue` are those of its end.
+    fn block_then(&mut self, stmts: &[Stmt], end: impl FnOnce(&Self, usize) -> R<()>) -> R<()> {
         if self.cand == Candidate::A {
             self.check_borrows(stmts)?;
         }
         self.push_scope();
-        let r = self.stmts(stmts);
+        let r = self
+            .stmts(stmts)
+            .and_then(|_| end(self, self.scope_res.len() - 1));
         let r = match r {
             Ok(()) if !self.diverged => {
                 let depth = self.scope_res.len() - 1;
@@ -7194,10 +7295,20 @@ impl Fx<'_> {
     /// Lower a loop body. Resources declared outside the loop may not be moved inside it
     /// (the next iteration would use them again).
     fn loop_body(&mut self, body: &[Stmt], line: usize) -> R<()> {
+        self.loop_body_then(body, line, |_, _| Ok(()))
+    }
+
+    /// `loop_body`, with `end` run on the body's scope as `block_then` does.
+    fn loop_body_then(
+        &mut self,
+        body: &[Stmt],
+        line: usize,
+        end: impl FnOnce(&Self, usize) -> R<()>,
+    ) -> R<()> {
         let (outer, before) = (self.open_owners(), self.moved.clone());
         let used_before = self.used.clone();
         self.loop_moves.push((outer.clone(), before.clone()));
-        let r = self.block(body);
+        let r = self.block_then(body, end);
         self.loop_moves.pop();
         r?;
         // A body that ends diverged leaves only through `break`/`continue`/`return`, and each
@@ -7220,6 +7331,32 @@ impl Fx<'_> {
         Ok(())
     }
 
+    /// RFC-0012 10.8 (`for` bodies): the body is a scope, so what it owns at its end is dropped
+    /// at the end of every iteration (and at each `continue`), while the loop still holds its
+    /// view of the `global var`s in `held`. A destructor that changes one of them would leave the
+    /// view stale for the next iteration (ADR-0007 principle 2), as a nested block's drops would
+    /// (`acc_stmt`); the borrow check before lowering cannot see the body's own bindings.
+    fn for_body_end(&self, depth: usize, held: &[String], line: usize) -> R<()> {
+        for (owner, tyname) in self.scope_drops(depth) {
+            if let Some(g) = held.iter().find(|g| self.drop_changes(tyname, g)) {
+                let name = &self.owner_names[owner];
+                let what = if name == "_" {
+                    "the value bound by `let _ =`".to_string()
+                } else {
+                    format!("`{name}`")
+                };
+                return Err(err(
+                    line,
+                    format!(
+                        "`{g}` is borrowed by this `for` loop for the whole loop, and {what} is a resource dropped at the end of each iteration whose destructor may change `{g}` (the loop would go on with a stale view). Fix: iterate `0..n` by index instead, or keep the resource outside the loop"
+                    ),
+                )
+                .with("rule", "for_body_drop"));
+            }
+        }
+        Ok(())
+    }
+
     /// RFC-0009 `for`: a counted loop over an integer range or a view, evaluated once. View
     /// elements are read without `bounds.check` (the counter stays below the length), and so is
     /// `xs[i]` in `for i in a..xs.len()`. `a..=b` tests for the last value before it increments,
@@ -7234,6 +7371,8 @@ impl Fx<'_> {
     ) -> R<()> {
         let label = self.pending_label.take();
         let force = FORCE_BOUNDS_CHECKS.with(|f| f.get());
+        // The `global var`s the loop's view borrows for the whole loop.
+        let mut held: Vec<String> = Vec::new();
         // (counter type, start, end, inclusive, the view (first element, element type, mutable))
         let (t, lo, hi, incl, view, elide) = match end {
             Some((e, incl)) => {
@@ -7313,6 +7452,7 @@ impl Fx<'_> {
                 if let Some(r) = self.arg_root(inner) {
                     let mut roots = vec![r.to_string()];
                     roots.extend(self.ref_roots.get(r).cloned().unwrap_or_default());
+                    held.extend(roots.iter().filter(|r| self.mut_global(r)).cloned());
                     for r in &roots {
                         let a = body.iter().map(|s| self.acc_stmt(s, r)).max().unwrap_or(0);
                         if (m && a > 0) || a > 1 {
@@ -7414,7 +7554,9 @@ impl Fx<'_> {
                 self.scoped_refs.last_mut().unwrap().push(var.to_string());
             }
         }
-        let r = self.loop_body(body, line);
+        let r = self.loop_body_then(body, line, |fx: &Self, depth| {
+            fx.for_body_end(depth, &held, line)
+        });
         self.pop_scope();
         self.loops.pop();
         r?;

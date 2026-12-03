@@ -1,0 +1,7 @@
+// a resource holding a view of a global var is dropped at the end of its scope; its destructor clears the global and reads the view.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+fn fill() { critical { let _ = G.push(5); let _ = G.push(6); } }
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { critical { G.clear(); output(s.data[1]); output(s.data.len()); output(G.len()); } }
+#[entry] fn main() { fill(); critical { let sc = Scan { data: G.as_slice(), at: 0 }; output(sc.at); } }

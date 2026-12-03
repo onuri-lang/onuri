@@ -84,6 +84,55 @@ fn a_value_scope_that_drops_counts_as_a_change_to_the_global() {
     );
 }
 
+/// The programs of `data/scope_drops/` (RFC-0012 10.8, scope ends): a destructor that changes a
+/// `global var` while a view of it is live. `a*`: a resource the body of a `for` over a view of
+/// the global owns is dropped at the end of each iteration (`for_body_drop`). `b*`: a resource
+/// that holds a view of the global is dropped, lending the view to its destructor
+/// (`view_holder_drop`), or a resource bound after such a holder in the same scope, so dropped
+/// before it, changes the global first (b06-b13, review of #122). A program whose first line starts `// library:` is compiled as a C
+/// library, where an extern call may re-enter an export that changes the global. `c*` are
+/// accepted forms. Each must-reject program ran with a stale view on main, inside `critical`.
+#[test]
+fn a_scope_end_drop_counts_as_a_change_to_the_global_a_view_borrows() {
+    use onuri_interp::front::compile_library;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/scope_drops");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 34, "{names:?}");
+    for f in &names {
+        let src = std::fs::read_to_string(dir.join(f)).unwrap();
+        let lib = src.starts_with("// library:");
+        let r = if lib {
+            compile_library(&src, Candidate::A)
+        } else {
+            compile(&src)
+        };
+        let want = match f.as_bytes()[0] {
+            b'a' => Some("for_body_drop"),
+            b'b' => Some("view_holder_drop"),
+            _ => None,
+        };
+        match (r, want) {
+            (Err(d), Some(w)) => {
+                assert!(d.to_json().contains(w), "{f}: {}", d.to_json());
+                assert!(d.msg.contains("may change `G"), "{f}: {}", d.msg);
+            }
+            (Ok(_), Some(_)) => panic!("{f}: compiled, but must fail"),
+            (Err(d), None) => panic!("{f}: {}", d.to_json()),
+            (Ok(m), None) => {
+                check(&m).unwrap_or_else(|ds| panic!("{f}: {}", ds[0].to_json()));
+            }
+        }
+        // Outside a C library an extern call runs no Onuri code: the library programs compile.
+        if lib {
+            compile(&src).unwrap_or_else(|d| panic!("{f}: {}", d.to_json()));
+        }
+    }
+}
+
 fn compile(src: &str) -> Result<onuri_interp::ir::Module, onuri_interp::Diag> {
     compile_with(src, Candidate::A)
 }
