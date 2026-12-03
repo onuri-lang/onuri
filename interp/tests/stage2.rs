@@ -494,3 +494,101 @@ fn print_visible_examples() {
         }
     }
 }
+
+#[test]
+fn kvlog_cases_reach_every_status_and_fit_the_output() {
+    let t = find("kvlog").unwrap();
+    let mut all = Vec::new();
+    for (k, c) in cases("kvlog", true).iter().enumerate() {
+        let out = (t.expected)(c);
+        assert!(
+            out.len() <= 250,
+            "kvlog case {k}: {} output words",
+            out.len()
+        );
+        all.extend(stage2::kvlog::statuses(c));
+    }
+    for code in 0..=11 {
+        assert!(all.contains(&code), "no kvlog command has status {code}");
+    }
+}
+
+fn probe_cases(_hidden: bool) -> Vec<Vec<u32>> {
+    vec![vec![1], vec![2], vec![3]]
+}
+
+fn probe_expected(c: &[u32]) -> Vec<u32> {
+    c.to_vec()
+}
+
+/// A task whose text states a tiny step budget, to show that it is applied in-process.
+static PROBE: onuri_interp::bench::Task = onuri_interp::bench::Task {
+    name: "limits-probe",
+    text: "# Task: limits-probe\n\n**Time limit per case:** Onuri 20,000 interpreter steps; Rust 0.5 s;\nPython 2 s; TypeScript 3 s. More text.\n\n| 1 | 1 |\n| 2 | 2 |\n| 3 | 3 |\n",
+    cases: probe_cases,
+    expected: probe_expected,
+    trace: None,
+    no_heap: false,
+};
+
+#[test]
+fn time_limits_come_from_the_text_and_apply_in_process() {
+    use onuri_interp::bench::{Limits, limits, register};
+    use onuri_interp::pilot::{DEFAULT_ONURI_STEPS, onuri_steps, run_timeout};
+    use std::time::Duration;
+    // Every stage-2 text that states limits states them well.
+    for task in STAGE2 {
+        limits(find(task).unwrap()).unwrap();
+    }
+    register(&PROBE);
+    let l = limits(&PROBE).unwrap().unwrap();
+    assert_eq!(
+        l,
+        Limits {
+            onuri_steps: 20000,
+            rust: Duration::from_millis(500),
+            python: Duration::from_secs(2),
+            ts: Duration::from_secs(3),
+        }
+    );
+    assert_eq!(onuri_steps("limits-probe"), 20000);
+    assert_eq!(
+        run_timeout("limits-probe", Lang::Ts),
+        Duration::from_secs(3)
+    );
+    // A task that states none: the default budget, and the 30 s of every language.
+    assert_eq!(onuri_steps("minidb"), DEFAULT_ONURI_STEPS);
+    assert_eq!(run_timeout("minidb", Lang::Rust), Duration::from_secs(30));
+    // In-process grading (no child process) stops a program at the budget: a short echo
+    // passes, the same echo after a long loop fails every case on the step budget.
+    let echo = "extern fn input_len() -> u32;\nextern fn input(i: u32) -> u32;\nextern fn output(v: u32);\n\n#[entry]\nfn main() {\n    var s = 0u32;\n    for i in 0u32..LOOP {\n        s = s +% i;\n    }\n    if s == 1 {\n        output(s);\n    }\n    for i in 0..input_len() {\n        output(input(i));\n    }\n}\n";
+    let lang = Lang::Onuri(Candidate::A);
+    let short = echo.replace("LOOP", "10u32");
+    let g = grade_files("limits-probe", lang, &[("main.onu".into(), short)], true);
+    assert!(g.ok(), "{g:?}");
+    let long = echo.replace("LOOP", "1000000u32");
+    let g = grade_files("limits-probe", lang, &[("main.onu".into(), long)], true);
+    assert_eq!(g.passed, 0, "{g:?}");
+    assert!(
+        g.detail.unwrap_or_default().contains("step budget"),
+        "the budget, not a wrong output, fails it"
+    );
+}
+
+#[test]
+#[ignore = "prints the interpreter steps of each Onuri reference per case, to calibrate step limits"]
+fn print_onuri_reference_steps() {
+    for task in STAGE2 {
+        let steps = onuri_interp::pilot::onuri_steps_per_case(task, &reference(task, "A"));
+        let ok: Vec<u64> = steps
+            .iter()
+            .filter_map(|s| s.as_ref().ok().copied())
+            .collect();
+        let max = ok.iter().max().copied().unwrap_or(0);
+        println!(
+            "{task}: max {max} steps over {} cases ({} failed to run)",
+            ok.len(),
+            steps.len() - ok.len()
+        );
+    }
+}

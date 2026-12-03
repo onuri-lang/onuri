@@ -10,6 +10,7 @@
 use crate::bench::Task;
 
 pub mod billing;
+pub mod kvlog;
 pub mod linker;
 pub mod minidb;
 pub mod regex;
@@ -17,7 +18,7 @@ pub mod router;
 pub mod sched;
 pub mod transport;
 
-pub const NAMES: [&str; 7] = [
+pub const NAMES: [&str; 8] = [
     "minidb",
     "linker",
     "regex",
@@ -25,9 +26,10 @@ pub const NAMES: [&str; 7] = [
     "router",
     "transport",
     "sched",
+    "kvlog",
 ];
 
-pub static TASKS: [&Task; 7] = [
+pub static TASKS: [&Task; 8] = [
     &minidb::TASK,
     &linker::TASK,
     &regex::TASK,
@@ -35,6 +37,7 @@ pub static TASKS: [&Task; 7] = [
     &router::TASK,
     &transport::TASK,
     &sched::TASK,
+    &kvlog::TASK,
 ];
 
 /// The reference directory name of each language under `pilot/reference/<task>/`.
@@ -55,6 +58,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "router" => router::within(c),
         "transport" => transport::within(c),
         "sched" => sched::within(c),
+        "kvlog" => kvlog::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -96,6 +100,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "router" => router::MUTATIONS,
         "transport" => transport::MUTATIONS,
         "sched" => sched::MUTATIONS,
+        "kvlog" => kvlog::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }

@@ -130,7 +130,8 @@ evaluated on all 15 tasks together, and the public and hidden sets are also repo
 Stage 2 runs agentic attempts: programs of several files, written in a sandbox, with up to 5
 fix rounds graded on the visible cases only. The tasks are in `interp/src/stage2/` (the list is
 `bench::STAGE2`), their references are packages in `reference/<task>/{a,rust,python,ts}/`, and
-the sandbox, the guard and the task design are in `../bench/stage2/README.md`. So far one
+the sandbox, the guard and the task design are in `../bench/stage2/README.md`. `kvlog` (ADR-0020) is the first task of the harder set
+that replaces the build tasks after the ceiling guard. So far one
 build task is authored, `minidb` (an in-memory database with indexes, joins and nested
 transactions; references: Onuri 744, Rust 610 code lines in 8–9 files).
 
@@ -225,4 +226,8 @@ agent as is in a retry round, and on stderr the researchers' data (`passed`, `to
 
 Onuri cases run one per child process of `pilot`, with the same 30 s limit per case as the other
 languages: a program that never ends or overflows the stack fails that case, and after a timeout
-the remaining cases are not run (ADR-0008 decision 4).
+the remaining cases are not run (ADR-0008 decision 4). Every Onuri run, in a child process or
+in-process (library use, tests), also has a step budget: the one its task's text states, or
+2,000,000,000 interpreter steps. A task text may state per-case limits
+(`**Time limit per case:** Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.`);
+the graders apply them (ADR-0020).

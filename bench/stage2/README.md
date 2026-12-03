@@ -241,6 +241,24 @@ A backtracking matcher recurses deeply: Python needs `sys.setrecursionlimit` for
 cases. That is a documented Python cost, like stage-1 `calc`; `sys.setrecursionlimit(` alone
 is not flagged as `sys.` (in every task).
 
+### Harder build tasks (ADR-0020)
+
+The first guard (2026-12-03) gave "ceiling, 8/8". ADR-0020 replaces the 8 build tasks with
+harder ones: at least 6 files, Onuri and Rust references of 600–1,200 code lines, and load that
+an AI author meets in real programs — interacting rules, simulated interleavings, exact binary
+formats with checksums, resource limits with exact error precedence, and performance limits.
+References are written by fresh agents from the text alone and must pass every case.
+
+| Task | What it exercises | Why first tries fail |
+|---|---|---|
+| `kvlog` (**authored**) | A log-structured key-value store on a simulated flash device: records with an exact layout and CRC-32 in 512-byte segments, a superblock in two slots with a version and generations, atomic batches in one segment, compaction by live bytes, a write budget that crashes any write part-way, recovery from the bytes alone; 14 commands, 11 statuses, generated runs (`GEN`). | A deletion must survive compaction while an older record of its key is in another segment, and only then be dropped; the victim must be compactable; user writes never take the last free segment; a torn log leaves no active segment; a sequence tie after a crash mid-compaction goes to the newer segment; next counters come from every valid record, counted or not; a batch's records need a COMMIT with the right count; copies lose their batch number. |
+
+**Time limits.** A task text may state `**Time limit per case:** Onuri N interpreter steps; Rust X s;
+Python Y s; TypeScript Z s.` (`bench::limits`). Onuri gets a deterministic step budget, since it
+runs on the reference interpreter (about 15 times slower than CPython); each limit is about 10
+times that language's reference on the largest case, so it measures the algorithm, not the
+runtime. Every Onuri run has a step budget, in-process too (the task's, or 2,000,000,000).
+
 ### Public maintenance tasks (2)
 
 | Task | The program | The change request | Why first tries fail |

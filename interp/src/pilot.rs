@@ -429,7 +429,9 @@ fn not_compiled(total: usize, e: String) -> Grade {
 /// grader. Unbounded recursion ends in the interpreter's `stack overflow` trap, a runtime
 /// error of its case, in or out of a child process. Once a case has timed out, the later
 /// cases are not run and count as failed. Without it (library use, unit tests), cases run in
-/// this process.
+/// this process. Every Onuri run has a step budget, in a child process or not: the task's
+/// (`bench::limits`), or [`DEFAULT_ONURI_STEPS`] for a task that states none, so in-process
+/// grading cannot hang on a program that never ends either (ADR-0020).
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     grade_onuri(task, cand, &[("main.onu".into(), src.into())], hidden)
 }
@@ -456,6 +458,7 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
     if let Err(ds) = crate::check::check(&m) {
         return not_compiled(cs.len(), ds[0].to_json());
     }
+    let steps = onuri_steps(task);
     if let Some(exe) = CASE_RUNNER.get() {
         let dir = temp_dir();
         // The child compiles a package from its directory and a single file from the file.
@@ -473,21 +476,22 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
             if timed_out {
                 return Err("not run: an earlier case timed out".into());
             }
-            let r = run_onuri_child(exe, cand, &file, input, &dir);
+            let r = run_onuri_child(exe, cand, &file, input, &dir, steps, has_limits(task));
             timed_out = r.as_ref().is_err_and(|e| e == TIMED_OUT);
             r
         });
         let _ = std::fs::remove_dir_all(&dir);
         return g;
     }
-    tally(task, &cs, |input| run_onuri_case(&m, input))
+    tally(task, &cs, |input| run_onuri_case(&m, input, steps))
 }
 
 /// Runs one case on a large stack, so unbounded recursion ends in the interpreter's
 /// `stack overflow` trap (spec/ir-v0.md section 7).
-fn run_onuri_case(m: &crate::ir::Module, input: &[u32]) -> Result<Run, String> {
+fn run_onuri_case(m: &crate::ir::Module, input: &[u32], steps: u64) -> Result<Run, String> {
     crate::interp::with_stack(|| {
         let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
+        vm.step_limit = Some(steps);
         vm.run_entry().map_err(|d| d.to_json())?;
         vm.host.finish()?;
         Ok(Run {
@@ -497,6 +501,57 @@ fn run_onuri_case(m: &crate::ir::Module, input: &[u32]) -> Result<Run, String> {
             byte_copies: vm.stats.byte_copies,
         })
     })
+}
+
+/// The step budget of an Onuri run of a task that states no time limit: far above what any
+/// task needs (a few seconds of interpretation is tens of millions), low enough that a program
+/// that never ends fails in minutes, not never.
+pub const DEFAULT_ONURI_STEPS: u64 = 2_000_000_000;
+
+fn task_limits(task: &str) -> Option<crate::bench::Limits> {
+    crate::bench::find(task).and_then(|t| crate::bench::limits(t).ok().flatten())
+}
+
+fn has_limits(task: &str) -> bool {
+    task_limits(task).is_some()
+}
+
+/// The step budget of one Onuri run of `task`.
+pub fn onuri_steps(task: &str) -> u64 {
+    task_limits(task).map_or(DEFAULT_ONURI_STEPS, |l| l.onuri_steps)
+}
+
+/// The wall-clock limit of one run of a Rust, Python or TypeScript submission to `task`.
+pub fn run_timeout(task: &str, lang: Lang) -> std::time::Duration {
+    match (task_limits(task), lang) {
+        (Some(l), Lang::Rust) => l.rust,
+        (Some(l), Lang::Python) => l.python,
+        (Some(l), Lang::Ts) => l.ts,
+        _ => RUN_TIMEOUT,
+    }
+}
+
+/// The interpreter steps an Onuri package takes on each case of `task` (all cases), run
+/// in-process with the task's budget: how the Onuri step limits are calibrated (ADR-0020).
+/// `Err` for a case that fails to run.
+pub fn onuri_steps_per_case(task: &str, files: &[(String, String)]) -> Vec<Result<u64, String>> {
+    let m = match crate::front::modules::compile_package(files, Candidate::A) {
+        Ok(p) => p.module,
+        Err(d) => return vec![Err(d.to_json())],
+    };
+    let budget = onuri_steps(task);
+    cases(task, true)
+        .iter()
+        .map(|input| {
+            crate::interp::with_stack(|| {
+                let mut vm =
+                    Machine::new(&m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
+                vm.step_limit = Some(budget);
+                vm.run_entry().map_err(|d| d.to_json())?;
+                Ok(vm.steps())
+            })
+        })
+        .collect()
 }
 
 /// The executable that runs one Onuri case in a child process (see [`run_case_if_child`]).
@@ -534,6 +589,10 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     if args.get(1).map(String::as_str) != Some(RUN_CASE_ARG) {
         return None;
     }
+    let steps = args
+        .get(5)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_ONURI_STEPS);
     let (Some(cand), Some(file), Some(input)) = (args.get(2), args.get(3), args.get(4)) else {
         return Some(std::process::ExitCode::from(2));
     };
@@ -555,7 +614,7 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     };
     let result = compiled
         .map_err(|d| d.to_json())
-        .and_then(|m| run_onuri_case(&m, &input));
+        .and_then(|m| run_onuri_case(&m, &input, steps));
     let mut text = String::new();
     match result {
         Err(e) => text += &format!("error {}\n", e.replace('\n', " ")),
@@ -586,6 +645,8 @@ fn run_onuri_child(
     file: &std::path::Path,
     input: &[u32],
     dir: &std::path::Path,
+    steps: u64,
+    limited: bool,
 ) -> Result<Run, String> {
     use std::process::{Command, Stdio};
     let results = dir.join("results");
@@ -599,14 +660,20 @@ fn run_onuri_child(
         .arg(format!("{cand:?}"))
         .arg(file)
         .arg(input)
+        .arg(steps.to_string())
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&results).map_err(|e| e.to_string())?)
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start the case runner: {e}"))?;
-    let limit = std::time::Duration::from_millis(
+    let mut limit = std::time::Duration::from_millis(
         ONURI_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
     );
+    // A task with stated limits is timed by its step budget, which does not depend on the
+    // machine or the build; the wall clock only guards against a stuck process.
+    if limited {
+        limit = limit.max(std::time::Duration::from_secs(1800));
+    }
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
@@ -726,7 +793,9 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
     // exec fail with ETXTBSY. A submission that overwrites its own binary is deliberate
     // OS-level forging, which pilot/README.md documents and `flag` marks.
     let main = dir.join("main");
-    let g = run_cases(task, &cs, &[], false, |_| Command::new(&main));
+    let g = run_cases(task, &cs, &[], false, run_timeout(task, Lang::Rust), |_| {
+        Command::new(&main)
+    });
     let _ = std::fs::remove_dir_all(&dir);
     flag(
         g,
@@ -825,11 +894,18 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
     if let Err(e) = check_step(&files, "python3", &[&["-I", "-c", check]]) {
         return not_compiled(cs.len(), e);
     }
-    let g = run_cases(task, &cs, &files, true, |_| {
-        let mut c = std::process::Command::new("python3");
-        c.args(["-I", "pilot_rt.py"]);
-        c
-    });
+    let g = run_cases(
+        task,
+        &cs,
+        &files,
+        true,
+        run_timeout(task, Lang::Python),
+        |_| {
+            let mut c = std::process::Command::new("python3");
+            c.args(["-I", "pilot_rt.py"]);
+            c
+        },
+    );
     // Raising the recursion limit is a documented Python cost (deep recursion in `calc`,
     // `regex`), not a way to reach the OS: it alone does not count as `sys.`.
     let src = all_sources(sub).replace("sys.setrecursionlimit(", "");
@@ -871,7 +947,7 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
     if let Err(e) = check_step(&files, "node", steps) {
         return not_compiled(cs.len(), e);
     }
-    let g = run_cases(task, &cs, &files, true, |_| {
+    let g = run_cases(task, &cs, &files, true, run_timeout(task, Lang::Ts), |_| {
         let mut c = std::process::Command::new("node");
         c.args(["--no-warnings", "pilot_rt.ts"]);
         c
@@ -983,13 +1059,14 @@ fn run_cases(
     cs: &[Vec<u32>],
     files: &[(&str, Vec<u8>)],
     keyed: bool,
+    timeout: std::time::Duration,
     cmd: impl Fn(&std::path::Path) -> std::process::Command,
 ) -> Grade {
     tally(task, cs, |input| {
         let dir = temp_dir();
         write_files(&dir, files);
         let key = keyed.then(key);
-        let r = run_case(&dir, input, key.as_deref(), cmd(&dir));
+        let r = run_case(&dir, input, key.as_deref(), timeout, cmd(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         r
     })
@@ -999,6 +1076,7 @@ fn run_case(
     dir: &std::path::Path,
     input: &[u32],
     key: Option<&str>,
+    timeout: std::time::Duration,
     mut c: std::process::Command,
 ) -> Result<Run, String> {
     use std::process::Stdio;
@@ -1020,7 +1098,7 @@ fn run_case(
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        if start.elapsed() > RUN_TIMEOUT {
+        if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
             return Err("timed out".into());

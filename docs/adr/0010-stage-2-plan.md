@@ -120,6 +120,8 @@ To revert: a new ADR with other numbers; the harness follows it.
 - Hidden tasks live only in `onuri-lang/harness`, and public records give per-language totals for them (ADR-0008 decision 2, as amended below).
 - Tasks may use collections. Views into growable collections are allowed only after 3c.
 
+**Amended by ADR-0020 (2026-12-03).** The first guard gave "ceiling, 8/8". ADR-0020 sets a harder task shape (at least 6 files; interacting rules, interleavings, binary formats, resource limits, size, performance), time limits stated in the texts (a step budget for Onuri, wall clocks scaled per language), and a mini guard on two candidates before the 8 build tasks are replaced.
+
 **Ceiling and floor guard.** This runs first, before the pilot. The smaller model writes Python for all 8 build tasks, once each, with fix rounds.
 - **Ceiling:** 8/8 final success: the tasks are made harder, and the guard runs again.
 - **Floor:** 0/8 final success: the tasks are made easier, and the guard runs again.

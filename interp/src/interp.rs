@@ -649,6 +649,12 @@ impl<'m, H: Host> Machine<'m, H> {
         }
     }
 
+    /// Instructions run so far, counted while a `step_limit` is set (the benchmark's time
+    /// limits are calibrated with it, ADR-0020).
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
     /// The module being run.
     pub fn module(&self) -> &'m Module {
         self.module
