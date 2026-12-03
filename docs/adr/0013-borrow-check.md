@@ -92,7 +92,7 @@ Lumina accepted the recommendation (option (b) of the blocked draft) on 2026-12-
 **ADR-0006 decision 3 is amended by this decision.** "No views into growable storage in stage 1" stays in force for every owner that RFC-0013 §7.3 does not admit. For local and parameter collections it ends when RFC-0013 stage 4 (M2) merges. ADR-0006 carries a note saying so. RFC-0007 §11 is amended the same way, from stage 4.
 
 To revert:
-- **Back to (a) or (c).** A new ADR reopens the blocked choice. Under (a), the old §8.3.2 records come back from this PR's history (commit `23d4ee4`, the blocked text, with the pass-4 proposals in its §17), and adversarial passes 5 and 6 run on them. Under (c), borrowing a `global var` across a call that may touch it becomes `unsafe`.
+- **Back to (a) or (c).** A new ADR reopens the blocked choice. Under (a), the old §8.3.2 records come back from this PR's history (commit `18c5102`, the blocked text after the rebase onto `fa0a81c`, with the pass-4 proposals in its §17), and adversarial passes 5 and 6 run on them. Under (c), borrowing a `global var` across a call that may touch it becomes `unsafe`.
 - **Undo the lift.** Before stage 4 merges, revert the RFC text; nothing else changes. After it merges, switch the §11 errors back on for every owner in the frontend (one condition in M2's gate). V1 then rejects every view loan. The programs that use views are listed by the stage-4 corpus and need the stage-1 forms again (RFC-0007 §11 table).
 - **Widen the lift** (nested collections, collection fields of reference parameters, globals): an RFC amendment with its own adversarial passes and an ADR (RFC-0013 §14.2 item 8).
 
@@ -123,7 +123,7 @@ Pass 5 (on 2bbd159) found blocking holes in G1–G3, the coarse global rules tha
 
 To revert:
 - **Back to an IR rule for globals.** A later RFC amendment replaces some of `main`'s rules with IR rules (G1–G3 as in 2bbd159, or finer). It needs its own adversarial passes, and an ADR that names each rule it removes from the "What stays in M3" list.
-- **Back to the narrowed draft.** Restore §8.3.2 from 2bbd159. Pass 5's findings are then open again, so this is not allowed without the step above.
+- **Back to the narrowed draft.** Restore §8.3.2 from 2bbd159 (`c649792` after the rebase onto `fa0a81c`). Pass 5's findings are then open again, so this is not allowed without the step above.
 - If #94 has not merged, reverting this decision puts #94 back at pass 5's stop.
 
 ## Consequences
