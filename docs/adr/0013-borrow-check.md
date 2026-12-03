@@ -1,8 +1,8 @@
 # ADR-0013: Borrow check over the lowered IR
 
 - **Status:** Accepted
-- **Date:** 2026-12-03 (proposed 2026-12-02, blocked at the ADR-0010 stop line after adversarial pass 4; amended the evening of 2026-12-03 after pass 5)
-- **Decided by:** Lumina (2026-12-03), recommendation accepted. Lumina chose option (b) of the blocked draft: narrow the scope (decision 8, ADR-0015 decision 3). On the evening of 2026-12-03, after pass 5, Lumina decided that `main`'s global rules stay and that RFC-0013 adds only V1–V4 (decision 10, ADR-0016). Decisions 1–7 were proposed by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto. Decisions 4 and 5 were decided by the coordinator in review. Decision 6 is an interpretation of criterion 3c under ADR-0007 principle 4.
+- **Date:** 2026-12-03 (proposed 2026-12-02, blocked at the ADR-0010 stop line after adversarial pass 4; amended the evening of 2026-12-03 after passes 5 and 6)
+- **Decided by:** Lumina (2026-12-03), recommendation accepted. Lumina chose option (b) of the blocked draft: narrow the scope (decision 8, ADR-0015 decision 3). On the evening of 2026-12-03, after pass 5, Lumina decided that `main`'s global rules stay and that RFC-0013 adds only V1–V4 (decision 10, ADR-0016, #123). After pass 6, Lumina decided to add Rust's rule for moving a unique loan and the overlap test among loans stored under one value (decision 11, ADR-0017 pending). Decisions 1–7 were proposed by agents under ADR-0007 principle 6 after core-domain review with no unresolved veto. Decisions 4 and 5 were decided by the coordinator in review. Decision 6 is an interpretation of criterion 3c under ADR-0007 principle 4.
 - **Decides:** RFC-0013
 - **Amends:** ADR-0006 decision 3 (by reference, decision 8 below); RFC-0007 §11 (from RFC-0013 stage 4)
 - **Required by:** ADR-0010 criterion 3c
@@ -126,10 +126,28 @@ To revert:
 - **Back to the narrowed draft.** Restore §8.3.2 from 2bbd159 (`c649792` after the rebase onto `fa0a81c`). Pass 5's findings are then open again, so this is not allowed without the step above.
 - If #94 has not merged, reverting this decision puts #94 back at pass 5's stop.
 
+### 11. Rust's rule for moving a unique loan; loans stored under one value (Lumina, 2026-12-03; ADR-0017 pending)
+
+Pass 6 (on 66a613f) found one blocking hole (B1). RFC-0013 §5.1 argued that a callee's opaque roots `ext(p, π)` are disjoint. The argument covered other arguments and the holder's own root, but not two fields of one holder. It also did not cover a unique loan moved into a holder while a loan derived from it stayed live in the caller. Lumina decided to add Rust's rule (RFC-0013 §5.5):
+- **(a)** Storing or moving a value that carries a unique loan `U`, while a loan derived from `U` (or overlapping `U`'s paths) is live, is a unique access to `U`'s paths (Rust's E0505).
+- **(b)** The loans stored under one value (a struct literal, or one call argument) must pass the argument-overlap test among themselves, and a store into a field is tested against the loans already stored under that value. So the `ext(p, π)` roots of the fields of one holder are disjoint by construction.
+
+§5.1's disjointness argument and §7.4's row 3 are updated to rest on (a) and (b). Pass 6's medium findings are applied in the text:
+- M1: a test for the stage-1 aliasing program `h1`, whose fix on `main` is a separate PR;
+- M2: M2's "decides alone" is per loan, not per program;
+- M3: O2 against `main`'s evaluation order, and stage 4 as the one allowed IR change in §11.5;
+- M4: §5.7 allows narrowing a stored view in place (`h.s = &h.s[1..]`) through the same `&mut`.
+
+Pass 7 runs on this text. A blocking finding there stops #94 again and goes to Lumina (ADR-0015 decision 3).
+
+To revert:
+- Drop (a) and (b) from §5.5. B1 is then open again, so this needs another way to make the `ext(p, π)` roots of one holder disjoint, for example one opaque root per holder parameter instead of one per field path. That gives up precision and needs its own adversarial pass.
+- Both rules only reject more. Programs they reject that stage 1 accepts are listed in M1's disagreement file (§10), and each is shown unsafe or treated as a precision bug before M3.
+
 ## Consequences
 
 - RFC-0013 status: Accepted, narrowed. Criterion 3c stays open until stage 4 (M2) and the adversarial reviews of RFC-0013 §11.9 pass.
-- Pass 5 ran on 2bbd159 and stopped #94; decision 10 resolves it. Before stage 1 of RFC-0013 §12 starts, a fresh adversarial reviewer attacks this text (pass 6): V1–V4, §5.1's path sets, §5.7's self-reference rule and §7.4, together with `main`'s rules as §8.3.2 states them. A blocking finding there stops #94 again and the case goes to Lumina (ADR-0015 decision 3); it is not a new fix-attempt count. This counts toward neither R3 nor criterion 3c, which need reviews of the implementation.
+- Pass 5 ran on 2bbd159 and stopped #94; decision 10 resolves it. Pass 6 ran on 66a613f; decision 11 resolves its blocking finding, and pass 7 runs next. Before stage 1 of RFC-0013 §12 starts, a fresh adversarial reviewer attacks this text (pass 6): V1–V4, §5.1's path sets, §5.7's self-reference rule and §7.4, together with `main`'s rules as §8.3.2 states them. A blocking finding there stops #94 again and the case goes to Lumina (ADR-0015 decision 3); it is not a new fix-attempt count. This counts toward neither R3 nor criterion 3c, which need reviews of the implementation.
 - `main`'s global rules (decision 10) are not deleted in M3. Work that touches `global_touches`, `acc_expr`/`acc_stmt` or the drop rules must keep them.
 - Views into growable storage stay out of the benchmark tasks until 3c is met (ADR-0010 decision 5). Then they are allowed for local and parameter collections only.
 - The Thumb-2 encoder and the IR parser in Onuri (criterion 3b, stage-2 goal) can use views of `Vec<u8>` locals and `&Vec<u8>`/`&[u8]` parameters. A method that views a `Vec` field of `self` must take the slice from its caller, or move the field into a local, until a widening (RFC-0013 §14.2 item 8).
