@@ -1,0 +1,12 @@
+// Found by oir-fuzz-borrow on main before #139 (#143): the `get` bound `pushb(&mut b)` ran after `b.as_str()` was viewed.
+// Accepted and faulting then; must be rejected now.
+extern fn output(v: u32);
+fn pushb(b: &mut FixedString<8>) -> u32 { b.clear(); let _ = b.push_str("z"); return 2u32; }
+#[entry] fn main() {
+    var b: FixedString<8> = FixedString::new();
+    let _ = b.push_str("ab");
+    match b.as_str().get(0u32..pushb(&mut b)) {
+        Some(t) => { output(t.byte_len()); for c in t.as_bytes() { output(c as u32); } }
+        None => { }
+    }
+}

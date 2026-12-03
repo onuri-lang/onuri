@@ -1,0 +1,12 @@
+// Found by oir-fuzz-borrow on main before #139 (#141): a `for` over a block-value view of `G` held no loan; the body
+// changed `G`.
+// Accepted and faulting then; must be rejected now.
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn bump() { G.clear(); let _ = G.push(9u32); }
+fn fill() { G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); }
+#[entry] fn main() {
+    fill();
+    for e in { G.as_slice() } {
+        bump();
+    }
+}

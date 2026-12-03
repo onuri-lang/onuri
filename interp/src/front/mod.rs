@@ -51,6 +51,38 @@ pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
     lower::lower(&items, cand)
 }
 
+/// The reference parameters of each function of a single-file candidate-A program, read by
+/// the parser, for the interpreter's debug checks (`Machine::enable_debug_checks`): `&T` and
+/// `&mut T` parameters, with the length parameter of a view (`&[T]`, `&str`, `&CStr`). The
+/// IR names follow the lowering: `@f`, `%arg.s` and `%arg.s.len`.
+pub fn ref_params(src: &str) -> Result<crate::interp::DebugChecks, Diag> {
+    use parse::{Item, TyExpr};
+    let mut protect = std::collections::HashMap::new();
+    for it in parse::parse(lex::lex(src)?)? {
+        let Item::Fn(f) = it else { continue };
+        let ps: Vec<crate::interp::Protect> = f
+            .params
+            .iter()
+            .filter_map(|p| match &p.ty {
+                TyExpr::Ref(m, t) => {
+                    let view = matches!(&**t, TyExpr::Slice(_))
+                        || matches!(&**t, TyExpr::Named(n) if n == "str" || n == "CStr");
+                    Some(crate::interp::Protect {
+                        ptr: format!("%arg.{}", p.name),
+                        len: view.then(|| format!("%arg.{}.len", p.name)),
+                        unique: *m,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        if !ps.is_empty() {
+            protect.insert(format!("@{}", f.name), ps);
+        }
+    }
+    Ok(crate::interp::DebugChecks { protect })
+}
+
 /// [`compile_with`] for a C library (RFC-0014 §3.2): a program a C host enters through its
 /// exports (`cg_a64::lower::lower_so`). Every extern call and every `Volatile` access must be
 /// inside `unsafe`, because the host owns the handles and the C memory and may free them. The
