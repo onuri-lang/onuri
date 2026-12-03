@@ -29,7 +29,7 @@ count (for example "proceed, 5/8").
 it copies DIR/<task>/ into the attempt's `solution/` and runs `grade` once inside the sandbox.
 
 Agent mode needs a `claude setup-token` token, in CLAUDE_CODE_OAUTH_TOKEN or --token-file
-(see sandbox.py and README.md, "The token"); revoke it after the guard.
+(see sandbox.py and README.md, "The token"); emptied after; revoke if claude.ai lists it.
 """
 
 import argparse
