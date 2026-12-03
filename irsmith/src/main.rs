@@ -5,7 +5,8 @@
 //!             [--out DIR] [--reduce N] [--budget N]
 //!     Generates programs S..S+N, runs each on the interpreter and the backends, and reports
 //!     mismatches. Each mismatch is written to DIR as `<backend>-<seed>.orig.oir`; the first N
-//!     of each backend and class are also minimized to `<backend>-<seed>.oir` (N = 3).
+//!     of each backend and class are also minimized to `<backend>-<seed>.oir` (N = 3). Exits
+//!     1 on any mismatch, rejection, timeout or unusable program.
 //! irsmith show SEED             Prints the program of SEED.
 //! irsmith check FILE.oir        Runs a repro (its `; cases:` line) everywhere and prints the ends.
 //! irsmith reduce FILE.oir --backend B --case "1 2" [--budget N]
@@ -184,7 +185,13 @@ fn cmd_run(a: &mut Args) {
     });
     eprintln!("{:.0} s", start.elapsed().as_secs_f64());
     print!("{}", t.summary());
-    if !t.mismatches.is_empty() || !t.bad_programs.is_empty() {
+    // A rejection is a finding too: a generated program is valid IR inside what each backend
+    // is meant to lower. So is a timeout (a hang, or a host too loaded for the limit).
+    if !t.mismatches.is_empty()
+        || !t.bad_programs.is_empty()
+        || !t.rejected.is_empty()
+        || !t.timeouts.is_empty()
+    {
         std::process::exit(1);
     }
 }

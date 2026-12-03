@@ -54,6 +54,9 @@ pub enum Verdict {
     Rejected(String),
     /// The backend ran out of stack where the interpreter did not (an allowed divergence).
     StackDiverges,
+    /// A run of the backend passed the process time limit where the interpreter finished:
+    /// a hang or a loaded host, reported apart from mismatches.
+    Timeout { case: usize },
     /// Not meant for this backend (its profile).
     NotRun,
 }
@@ -136,6 +139,10 @@ pub fn check(p: Program, backends: &[Box<dyn Backend>]) -> Report {
                         v = Verdict::StackDiverges;
                         break;
                     }
+                    if g.end == End::Timeout && w.end != End::Timeout {
+                        v = Verdict::Timeout { case: k };
+                        break;
+                    }
                     if !agrees(w, &g) {
                         v = Verdict::Mismatch {
                             case: k,
@@ -171,6 +178,8 @@ pub struct Totals {
     pub agree: BTreeMap<&'static str, u64>,
     pub rejected: BTreeMap<(&'static str, String), u64>,
     pub stack_diverges: BTreeMap<&'static str, u64>,
+    /// (backend, seed, case) of every run past the time limit.
+    pub timeouts: Vec<(&'static str, u64, usize)>,
     /// (backend, seed, case, class)
     pub mismatches: Vec<(&'static str, u64, usize, String)>,
 }
@@ -208,6 +217,7 @@ impl Totals {
                     *self.rejected.entry((b, key)).or_default() += 1;
                 }
                 Verdict::StackDiverges => *self.stack_diverges.entry(b).or_default() += 1,
+                Verdict::Timeout { case } => self.timeouts.push((b, r.program.seed, *case)),
                 Verdict::Mismatch { case, want, got } => {
                     self.mismatches
                         .push((b, r.program.seed, *case, class(want, got)));
@@ -237,7 +247,7 @@ impl Totals {
         for (b, n) in &self.runs {
             let _ = writeln!(
                 s,
-                "{b}: {n} programs, {} agree, {} mismatch, {} rejected, {} stack divergences",
+                "{b}: {n} programs, {} agree, {} mismatch, {} rejected, {} stack divergences, {} timeouts",
                 self.agree.get(b).unwrap_or(&0),
                 self.mismatches.iter().filter(|m| m.0 == *b).count(),
                 self.rejected
@@ -246,6 +256,7 @@ impl Totals {
                     .map(|(_, n)| n)
                     .sum::<u64>(),
                 self.stack_diverges.get(b).unwrap_or(&0),
+                self.timeouts.iter().filter(|t| t.0 == *b).count(),
             );
         }
         for ((b, e), n) in &self.rejected {
@@ -253,6 +264,9 @@ impl Totals {
         }
         for (seed, e) in self.bad_programs.iter().take(10) {
             let _ = writeln!(s, "  not usable: seed {seed}: {e}");
+        }
+        for (b, seed, case) in &self.timeouts {
+            let _ = writeln!(s, "  TIMEOUT {b} seed {seed} case {case}");
         }
         for (b, seed, case, class) in &self.mismatches {
             let _ = writeln!(s, "  MISMATCH {b} seed {seed} case {case}: {class}");
@@ -293,6 +307,7 @@ pub fn campaign(
     });
     let mut t = totals.into_inner().unwrap();
     t.mismatches.sort();
+    t.timeouts.sort();
     t.bad_programs.sort();
     t
 }

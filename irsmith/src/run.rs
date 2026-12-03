@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use onuri_interp::host::TaskHost;
 use onuri_interp::interp::Machine;
@@ -160,8 +160,16 @@ pub fn backends_named(list: &str) -> Result<Vec<Box<dyn Backend>>, String> {
 static EXEC_LOCK: Mutex<()> = Mutex::new(());
 static EXE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-/// Wall-clock limit of one native run.
+/// Default wall-clock limit of one native or qemu run; `IRSMITH_TIMEOUT_S` overrides it.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The wall-clock limit of one process run.
+pub fn process_timeout() -> Duration {
+    std::env::var("IRSMITH_TIMEOUT_S")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(PROCESS_TIMEOUT, Duration::from_secs)
+}
 
 fn scratch() -> PathBuf {
     let d = std::env::var_os("IRSMITH_TMP")
@@ -208,7 +216,7 @@ fn processes(elf: &[u8], cases: &[Vec<u32>], wrapper: Option<&str>) -> Vec<Outco
             let _g = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             cmd.spawn()
         };
-        let mut child = match child {
+        let child = match child {
             Ok(ch) => ch,
             Err(e) => {
                 res.push(Outcome {
@@ -218,23 +226,7 @@ fn processes(elf: &[u8], cases: &[Vec<u32>], wrapper: Option<&str>) -> Vec<Outco
                 continue;
             }
         };
-        let start = Instant::now();
-        let mut nap = Duration::from_micros(50);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break Some(s),
-                Ok(None) if start.elapsed() > PROCESS_TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                Ok(None) => {
-                    std::thread::sleep(nap);
-                    nap = (nap * 2).min(Duration::from_millis(5));
-                }
-                Err(e) => panic!("wait: {e}"),
-            }
-        };
+        let status = wait_with_watchdog(child, process_timeout());
         let text = std::fs::read(&outp).unwrap_or_default();
         let (out, bad) = parse_lines(&text);
         let end = match status {
@@ -255,6 +247,32 @@ fn processes(elf: &[u8], cases: &[Vec<u32>], wrapper: Option<&str>) -> Vec<Outco
     let _ = std::fs::remove_file(&exe);
     let _ = std::fs::remove_file(&outp);
     res
+}
+
+/// Waits for `child` (blocking, no polling); a watchdog kills it once `limit` passes, and
+/// then the run is `None` (a timeout).
+#[cfg(unix)]
+fn wait_with_watchdog(
+    mut child: std::process::Child,
+    limit: Duration,
+) -> Option<std::process::ExitStatus> {
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let s = child.wait();
+        let _ = tx.send(());
+        s
+    });
+    let timed_out = rx.recv_timeout(limit).is_err();
+    if timed_out {
+        // The waiter still owns the child (and has not reaped it, so the pid is still ours).
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let s = waiter.join().expect("waiter thread").expect("wait");
+    (!timed_out).then_some(s)
 }
 
 /// Decimal output lines; the first bad line, if any.
