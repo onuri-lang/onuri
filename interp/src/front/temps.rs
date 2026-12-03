@@ -119,6 +119,8 @@ pub(crate) fn describe(e: &Expr) -> String {
         ExprKind::Neg(x) => format!("-{}", describe(x)),
         ExprKind::Cast(x, _) => format!("{} as …", describe(x)),
         ExprKind::Try(x) => format!("{}?", describe(x)),
+        ExprKind::Range(b, ..) => format!("{}[…..…]", describe(b)),
+        ExprKind::Deref(x) => format!("*{}", describe(x)),
         ExprKind::Inout(x) => format!("&{}", describe(x)),
         ExprKind::MutBorrow(x) => format!("&mut {}", describe(x)),
         ExprKind::If(..) => "if …".into(),
@@ -214,6 +216,7 @@ fn unit(line: usize) -> Expr {
     Expr {
         kind: ExprKind::Unit,
         line,
+        text: Default::default(),
     }
 }
 
@@ -221,6 +224,7 @@ fn var(n: &str, line: usize) -> Expr {
     Expr {
         kind: ExprKind::Var(n.to_string()),
         line,
+        text: Default::default(),
     }
 }
 
@@ -233,6 +237,7 @@ fn wrap(lets: Vec<Stmt>, e: Expr) -> Expr {
     Expr {
         kind: ExprKind::Block(lets, Some(Box::new(e))),
         line,
+        text: Default::default(),
     }
 }
 

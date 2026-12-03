@@ -1,0 +1,14 @@
+# RFC-0013 §10, "Disagreement is a test failure": programs on which the old checker and the IR
+# borrow check disagree, each with its reason.
+#
+# One entry per line, tab-separated:
+#   program    a corpus path relative to the repository root, or `test:<name>` for a source
+#              string a Rust test compiles
+#   direction  `old-accepts-new-rejects` (a precision bug to fix before M3, or a stage-1 hole
+#              shown unsafe by a run, recorded in an ADR with its reproducer) or
+#              `old-rejects-new-accepts` (outside RFC-0007 §11; stays rejected until M3)
+#   reason     why the difference is expected
+#
+# Stage 1 of §12 (markers and the action table) runs no check, so it produces no verdict and
+# this file has no entries. From stage 2 (M1, shadow) the CI test that lists the differences on
+# the corpora fails on any difference not recorded here.

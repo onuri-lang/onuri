@@ -27,6 +27,9 @@ pub struct Token {
     /// Byte offsets of the token in the source, `start..end` (`Eof`: the source length).
     pub start: usize,
     pub end: usize,
+    /// The 1-based byte column of `start` in its line (RFC-0013 §9: diagnostics name a column
+    /// as well as a line).
+    pub col: usize,
 }
 
 // Longest first, so `+%` wins over `+` and `+%=` over `+%`.
@@ -181,6 +184,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     tok: Tok::Bytes(bytes),
                     line,
                     start: t0,
+                    col: t0 - base + 1,
                     end: base + p,
                 });
             } else if c == '\'' {
@@ -196,6 +200,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     tok: Tok::Label(text[start..p].to_string()),
                     line,
                     start: t0,
+                    col: t0 - base + 1,
                     end: base + p,
                 });
             } else if c == '"' {
@@ -205,6 +210,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     tok: Tok::Str(t),
                     line,
                     start: t0,
+                    col: t0 - base + 1,
                     end: base + p,
                 });
             } else if c.is_ascii_alphabetic() || c == '_' {
@@ -216,6 +222,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     tok: Tok::Ident(text[start..p].to_string()),
                     line,
                     start: t0,
+                    col: t0 - base + 1,
                     end: base + p,
                 });
             } else if c.is_ascii_digit() {
@@ -253,6 +260,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                         tok: Tok::Float(v, vf, suffix),
                         line,
                         start: t0,
+                        col: t0 - base + 1,
                         end: base + p,
                     });
                     continue;
@@ -273,6 +281,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     tok: Tok::Int(v, suffix),
                     line,
                     start: t0,
+                    col: t0 - base + 1,
                     end: base + p,
                 });
             } else {
@@ -292,17 +301,23 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diag> {
                     tok: Tok::Punct(pu),
                     line,
                     start: t0,
+                    col: t0 - base + 1,
                     end: base + p,
                 });
             }
         }
     }
     let line = src.lines().count().max(1);
+    let last = src
+        .lines()
+        .last()
+        .map_or(0, |l| l.as_ptr() as usize - src.as_ptr() as usize);
     out.push(Token {
         tok: Tok::Eof,
         line,
         start: src.len(),
         end: src.len(),
+        col: src.len().saturating_sub(last) + 1,
     });
     Ok(out)
 }

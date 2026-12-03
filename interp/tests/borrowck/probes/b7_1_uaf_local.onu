@@ -1,0 +1,16 @@
+// Pass 7, B7-1 (M3: IR check + main's 8.3.2 rules). Callee permutes shared view fields of a
+// `&mut` holder (allowed by view_store_escape; main's own test `sw` relies on it, R4).
+// The caller's field-sensitive stored origins are not updated by the call (5.3, 5.6, 5.7).
+extern fn output(v: u32);
+resource struct Pair { a: &[u32], b: &[u32] }
+fn sw(o: &mut Pair) { o.a = o.b; }
+#[entry]
+fn main() {
+    var x: Vec<u32> = Vec::new(); x.push(1);
+    var y: Vec<u32> = Vec::new(); y.push(5); y.push(6); y.push(7);
+    var p = Pair { a: x.as_slice(), b: y.as_slice() };   // V1: owners x, y are form L
+    sw(&mut p);                // IR check: p.a still holds the loan on x.buf^
+    let s = p.a;               // 5.2: paths {x.buf^[*]}; p (and y's loan in p.b) dead after this
+    for i in 0u32..64 { y.push(i); }   // no live loan on y: accepted; y's buffer reallocated, old one freed
+    output(s[0]);              // reads y's freed buffer
+}

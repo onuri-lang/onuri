@@ -334,7 +334,8 @@ impl Parsed {
             let toks = lex::lex(src).map_err(|d| d.with("file", file.clone()))?;
             let uses_text = super::uses_text(&toks, cand);
             let written = paths(&toks);
-            let f = parse::parse_file(toks).map_err(|d| d.with("file", file.clone()))?;
+            let f =
+                parse::parse_file_src(toks, Some(src)).map_err(|d| d.with("file", file.clone()))?;
             // What the module names: every `use` path (groups expanded), then `pkg::…` paths in
             // code and paths through an imported name (`use pkg::a; … a::b::f()`).
             let mut deps: Vec<(Vec<String>, usize)> =
@@ -987,7 +988,8 @@ impl Parsed {
             super::check_reserved(&m.f.items).map_err(|d| d.with("file", m.file.clone()))?;
             all.extend(super::text_library());
         }
-        lower::lower(&all, self.cand).map_err(|d| {
+        // A per-module check: only the package's own lowering below is the marked IR.
+        super::borrowck::without_capture(|| lower::lower(&all, self.cand)).map_err(|d| {
             let hint = hints
                 .iter()
                 .filter(|h| mentions(&d.msg, &h.name))
@@ -2498,6 +2500,7 @@ impl Rw<'_> {
                     vec![Expr {
                         kind: ExprKind::Var(ir),
                         line: args[0].line,
+                        text: Default::default(),
                     }],
                 )
             }
@@ -2662,6 +2665,10 @@ impl Rw<'_> {
             ExprKind::Return(v) => ExprKind::Return(v.as_ref().map(|v| b(self, v)).transpose()?),
             ExprKind::Break(_) | ExprKind::Continue(_) => e.kind.clone(),
         };
-        Ok(Expr { kind, line })
+        Ok(Expr {
+            kind,
+            line,
+            text: Default::default(),
+        })
     }
 }

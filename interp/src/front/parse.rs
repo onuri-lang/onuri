@@ -273,10 +273,38 @@ pub enum ExprKind {
     Continue(Option<String>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub line: usize,
+    /// The expression's source text, sliced from the source by its tokens' byte offsets
+    /// (RFC-0013 §4.3 side table); empty for an expression the frontend made.
+    pub text: SrcText,
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Expr")
+            .field("kind", &self.kind)
+            .field("line", &self.line)
+            .finish()
+    }
+}
+
+/// Source text of an expression. It never takes part in comparing expressions.
+#[derive(Clone, Default)]
+pub struct SrcText(pub Option<std::rc::Rc<str>>);
+
+impl PartialEq for SrcText {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl SrcText {
+    pub fn get(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
 }
 
 /// Reserved words (spec/syntax-v0.md section 2). `mut` is contextual: only special after `&`.
@@ -306,6 +334,8 @@ pub const STD_TYPES: &[&str] = &["Vec", "Map", "FixedVec", "FixedMap", "Ring", "
 struct P {
     toks: Vec<Token>,
     pos: usize,
+    /// The source the tokens come from, when known: expressions keep their text.
+    src: Option<std::rc::Rc<str>>,
     /// Names declared with `async fn` anywhere in the file: `name::op(…)` is a task operation.
     tasks: std::collections::HashSet<String>,
     /// Whether the item just parsed was written `pub`.
@@ -965,6 +995,7 @@ impl P {
         Ok(Expr {
             kind: ExprKind::Block(stmts, tail.map(Box::new)),
             line,
+            text: Default::default(),
         })
     }
 
@@ -1186,12 +1217,17 @@ impl P {
                 let els = els.unwrap_or(Expr {
                     kind: ExprKind::Block(Vec::new(), None),
                     line,
+                    text: Default::default(),
                 });
                 ExprKind::Match(Box::new(cond), vec![(p, then), (Pat::Wild, els)])
             }
             None => ExprKind::If(Box::new(cond), Box::new(then), els.map(Box::new)),
         };
-        Ok(Expr { kind, line })
+        Ok(Expr {
+            kind,
+            line,
+            text: Default::default(),
+        })
     }
 
     /// After `match`: the scrutinee and the arms `P => e,` (a block arm needs no comma).
@@ -1215,6 +1251,7 @@ impl P {
         Ok(Expr {
             kind: ExprKind::Match(Box::new(scrut), arms),
             line,
+            text: Default::default(),
         })
     }
 
@@ -1261,6 +1298,20 @@ impl P {
     }
 
     fn expr(&mut self, min: u8) -> R<Expr> {
+        let first = self.pos;
+        let mut e = self.expr_inner(min)?;
+        if let Some(src) = &self.src
+            && self.pos > first
+        {
+            let (a, b) = (self.toks[first].start, self.toks[self.pos - 1].end);
+            if let Some(t) = src.get(a..b) {
+                e.text = SrcText(Some(t.into()));
+            }
+        }
+        Ok(e)
+    }
+
+    fn expr_inner(&mut self, min: u8) -> R<Expr> {
         let mut lhs = self.unary()?;
         loop {
             let line = self.line();
@@ -1270,6 +1321,7 @@ impl P {
                 lhs = Expr {
                     kind: ExprKind::Cast(Box::new(lhs), t),
                     line,
+                    text: Default::default(),
                 };
                 continue;
             }
@@ -1294,6 +1346,7 @@ impl P {
             lhs = Expr {
                 kind: ExprKind::Bin(op, Box::new(lhs), Box::new(rhs)),
                 line,
+                text: Default::default(),
             };
         }
         Ok(lhs)
@@ -1306,35 +1359,41 @@ impl P {
                 return Ok(Expr {
                     kind: ExprKind::MutBorrow(Box::new(self.unary()?)),
                     line,
+                    text: Default::default(),
                 });
             }
             return Ok(Expr {
                 kind: ExprKind::Inout(Box::new(self.unary()?)),
                 line,
+                text: Default::default(),
             });
         }
         if self.eat("*") {
             return Ok(Expr {
                 kind: ExprKind::Deref(Box::new(self.unary()?)),
                 line,
+                text: Default::default(),
             });
         }
         if self.eat("!") {
             return Ok(Expr {
                 kind: ExprKind::Not(Box::new(self.unary()?)),
                 line,
+                text: Default::default(),
             });
         }
         if self.eat("-") {
             return Ok(Expr {
                 kind: ExprKind::Neg(Box::new(self.unary()?)),
                 line,
+                text: Default::default(),
             });
         }
         if self.eat_kw("await") {
             return Ok(Expr {
                 kind: ExprKind::Await(Box::new(self.unary()?)),
                 line,
+                text: Default::default(),
             });
         }
         let mut e = self.primary()?;
@@ -1345,6 +1404,7 @@ impl P {
                     e = Expr {
                         kind: ExprKind::Field(Box::new(e), name),
                         line,
+                        text: Default::default(),
                     };
                     continue;
                 }
@@ -1352,11 +1412,13 @@ impl P {
                 e = Expr {
                     kind: ExprKind::Method(Box::new(e), name, args),
                     line,
+                    text: Default::default(),
                 };
             } else if self.eat("?") {
                 e = Expr {
                     kind: ExprKind::Try(Box::new(e)),
                     line,
+                    text: Default::default(),
                 };
             } else if self.eat("[") {
                 let i = self.expr(0)?;
@@ -1366,6 +1428,7 @@ impl P {
                     e = Expr {
                         kind: ExprKind::Range(Box::new(e), Box::new(i), Box::new(hi)),
                         line,
+                        text: Default::default(),
                     };
                     continue;
                 }
@@ -1373,6 +1436,7 @@ impl P {
                 e = Expr {
                     kind: ExprKind::Index(Box::new(e), Box::new(i)),
                     line,
+                    text: Default::default(),
                 };
             } else {
                 break;
@@ -1391,6 +1455,7 @@ impl P {
                 Expr {
                     kind: ExprKind::Span(Box::new(e), Box::new(self.expr(0)?)),
                     line,
+                    text: Default::default(),
                 }
             } else {
                 e
@@ -1410,6 +1475,7 @@ impl P {
                 Ok(Expr {
                     kind: ExprKind::Float(v, vf, s),
                     line,
+                    text: Default::default(),
                 })
             }
             Tok::Bytes(bs) => {
@@ -1417,6 +1483,7 @@ impl P {
                 Ok(Expr {
                     kind: ExprKind::Bytes(bs),
                     line,
+                    text: Default::default(),
                 })
             }
             Tok::Str(t) => {
@@ -1424,6 +1491,7 @@ impl P {
                 Ok(Expr {
                     kind: ExprKind::Str(t),
                     line,
+                    text: Default::default(),
                 })
             }
             Tok::Int(v, s) => {
@@ -1431,6 +1499,7 @@ impl P {
                 Ok(Expr {
                     kind: ExprKind::Int(v, s),
                     line,
+                    text: Default::default(),
                 })
             }
             Tok::Punct("[") => {
@@ -1449,7 +1518,7 @@ impl P {
                         ExprKind::ArrayRepeat(Box::new(v), self.int()? as u64)
                     };
                     self.expect("]")?;
-                    return Ok(Expr { kind, line });
+                    return Ok(Expr { kind, line, text: Default::default() });
                 }
                 // `[a, b, c]` (RFC-0012 4.2); a trailing comma is allowed, as in Rust.
                 let mut es = vec![v];
@@ -1463,6 +1532,7 @@ impl P {
                 Ok(Expr {
                     kind: ExprKind::ArrayList(es),
                     line,
+                    text: Default::default(),
                 })
             }
             Tok::Punct("(") => {
@@ -1472,6 +1542,7 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::Unit,
                         line,
+                        text: Default::default(),
                     });
                 }
                 let e = self.expr(0)?;
@@ -1497,6 +1568,7 @@ impl P {
                 Ok(Expr {
                     kind: ExprKind::Return(v),
                     line,
+                    text: Default::default(),
                 })
             }
             Tok::Ident(k) if k == "break" || k == "continue" => {
@@ -1507,7 +1579,7 @@ impl P {
                 } else {
                     ExprKind::Continue(l)
                 };
-                Ok(Expr { kind, line })
+                Ok(Expr { kind, line, text: Default::default() })
             }
             Tok::Ident(k) if matches!(k.as_str(), "loop" | "while" | "for") => Err(self.err(format!(
                 "`{k}` is a statement, not an expression, in v0 (RFC-0012 4.3 makes only `if` and `match` expressions); bind the value with `var` in the loop and read it after"
@@ -1531,6 +1603,7 @@ impl P {
                             return Ok(Expr {
                                 kind: ExprKind::UnsafeBlock(stmts, Box::new(e)),
                                 line,
+                                text: Default::default(),
                             });
                         }
                         // Backtrack fully: `expect` may have split `>>`/`>=` in place.
@@ -1549,6 +1622,7 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::Variant(None, name, args),
                         line,
+                        text: Default::default(),
                     });
                 }
                 if KEYWORDS.contains(&name.as_str()) {
@@ -1560,12 +1634,14 @@ impl P {
                         return Ok(Expr {
                             kind: ExprKind::Bool(true),
                             line,
+                            text: Default::default(),
                         });
                     }
                     "false" => {
                         return Ok(Expr {
                             kind: ExprKind::Bool(false),
                             line,
+                            text: Default::default(),
                         });
                     }
                     _ => {}
@@ -1579,6 +1655,7 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::Call(format!("{name}::{f}"), args),
                         line,
+                        text: Default::default(),
                     });
                 }
                 // RFC-0006 library functions: `text::from_utf8(b)` calls `text.from_utf8`.
@@ -1588,6 +1665,7 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::Call(format!("{name}.{f}"), args),
                         line,
+                        text: Default::default(),
                     });
                 }
                 if self.eat("::") {
@@ -1607,6 +1685,7 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::Variant(Some(name), v, args),
                         line,
+                        text: Default::default(),
                     });
                 }
                 if GENERIC_TYPES.contains(&name.as_str()) && self.is("<") {
@@ -1619,6 +1698,7 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::Static(TyExpr::Generic(name, Box::new(inner)), f, args),
                         line,
+                        text: Default::default(),
                     });
                 }
                 if self.is("(") {
@@ -1626,6 +1706,7 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::Call(name, args),
                         line,
+                        text: Default::default(),
                     });
                 }
                 // `Name { field: e, … }`: only when `{` is followed by `field:` or `}` right away,
@@ -1649,11 +1730,13 @@ impl P {
                     return Ok(Expr {
                         kind: ExprKind::StructLit(name, fields),
                         line,
+                        text: Default::default(),
                     });
                 }
                 Ok(Expr {
                     kind: ExprKind::Var(name),
                     line,
+                    text: Default::default(),
                 })
             }
             t => Err(self.err(format!("expected an expression, found {t:?}"))),
@@ -1680,7 +1763,11 @@ pub fn to_stmt(e: Expr) -> Stmt {
         ExprKind::Return(v) => Stmt::Return(v.map(|b| *b), line),
         ExprKind::Break(l) => Stmt::Break(l, line),
         ExprKind::Continue(l) => Stmt::Continue(l, line),
-        kind => Stmt::Tail(Expr { kind, line }),
+        kind => Stmt::Tail(Expr {
+            kind,
+            line,
+            text: Default::default(),
+        }),
     }
 }
 
@@ -1729,7 +1816,12 @@ pub struct File {
 
 /// Parses a single-file program: `pub` is accepted and changes nothing; `use` needs a package.
 pub fn parse(toks: Vec<Token>) -> R<Vec<Item>> {
-    let f = parse_file(toks)?;
+    parse_src(toks, None)
+}
+
+/// [`parse`], with the source the tokens were lexed from: expressions keep their text.
+pub fn parse_src(toks: Vec<Token>, src: Option<&str>) -> R<Vec<Item>> {
+    let f = parse_file_src(toks, src)?;
     if let Some(u) = f.uses.first() {
         return Err(Diag::new(
             "parse",
@@ -1742,6 +1834,11 @@ pub fn parse(toks: Vec<Token>) -> R<Vec<Item>> {
 
 /// Parses one file of a package (RFC-0008): file attributes, `use` lines, then items.
 pub fn parse_file(toks: Vec<Token>) -> R<File> {
+    parse_file_src(toks, None)
+}
+
+/// [`parse_file`], with the source the tokens were lexed from.
+pub fn parse_file_src(toks: Vec<Token>, src: Option<&str>) -> R<File> {
     let tasks = toks
         .windows(3)
         .filter_map(|w| match (&w[0].tok, &w[1].tok, &w[2].tok) {
@@ -1754,6 +1851,7 @@ pub fn parse_file(toks: Vec<Token>) -> R<File> {
     let mut p = P {
         toks,
         pos: 0,
+        src: src.map(std::rc::Rc::from),
         tasks,
         last_pub: false,
     };

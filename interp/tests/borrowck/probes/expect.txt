@@ -1,0 +1,24 @@
+# RFC-0013 §11.10 probes from the design reviews (passes 6-8 and the ADR-0018 judge runs).
+#
+# Columns: file, verdict on `main` (the old checker and the v0 type rules; M1 decides by it),
+# verdict of the IR check alone (its test mode, from stage 2 of §12), the result of an accepted
+# program run on the interpreter (`-` when rejected), and where the program comes from.
+# Stage 1 (markers and table) checks the first and third columns; the second is the
+# expectation the stage-2 check must meet.
+#
+# file                    main    ir      run   source
+d1.onu                    reject  reject  -     pass 8 probe: `o.m1 = o.m2` on `&mut [u32]` fields (not_assignable)
+d2.onu                    reject  reject  -     pass 8 M8-2: `dup` inside an intermediate frame; main's `&mut` view-field rule, every phase
+r1.onu                    accept  accept  5     pass 8 F4: `let r = idh(&mut p); sw(r);`
+r1_grow.onu               reject  reject  -     pass 8 M8-5: r1 extended to grow `y` after reading `p.a`
+b7_1_uaf_local.onu        reject  reject  -     pass 7 B7-1, first form: `sw(&mut p); let s = p.a;` then grow `y`
+b7_1_uaf_callee.onu       reject  reject  -     pass 7 B7-1, second form: `&mut y` beside `p.a` after `sw`
+b7_1_wrapper.onu          reject  reject  -     pass 7 B7-1 through a forwarding wrapper `w(o) { sw(o); }`
+b7_1_big.onu              reject  reject  -     pass 7 B7-1 through `&mut big.p` (a v0 type rule rejects the holder field first)
+b7_1_main_fixedvec.onu    reject  reject  -     pass 7 B7-1 on a plain-data FixedVec
+h_ar_cr.onu               reject  reject  -     pass 7 / ADR-0018: `H { a: r, c: r }` with a unique `r`
+mutsw.onu                 reject  reject  -     ADR-0018 judge run 2: `o.a = o.c` on `&mut [u32]` fields
+p6_h1.onu                 reject  reject  -     pass 6 M1 `h1`: a `&mut` loan moved while a loan derived from it is live (move_while_borrowed)
+sw.onu                    accept  accept  10    pass 7 / M8-1: `sw` moves a holder's own shared views between its fields
+adv.onu                   accept  accept  5     pass 7: a callee with no `stores_borrowed`
+copy_mut_view.onu         accept  accept  5     pass 7 M7-1: `let q = r; q[0] = 4; r[0] = 5;`

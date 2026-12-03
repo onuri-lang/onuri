@@ -2270,6 +2270,12 @@ impl Fx<'_> {
             }
         }
         let rt = self.method_ty(recv, m).unwrap();
+        // Two-phase for a method that changes its receiver (`&mut self`), shared otherwise.
+        let recv_mk = if MUTATING.contains(&m) {
+            super::borrowck::Marker::TwoPhase
+        } else {
+            super::borrowck::Marker::Shared
+        };
         // Ring: lowered inline with atomics, so a handler and main code can share a `global var`.
         let (p, pm) = if c.kind == Kind::Ring {
             match &recv.kind {
@@ -2291,6 +2297,8 @@ impl Fx<'_> {
             {
                 return Err(super::storage_order(a.line, "method's arguments"));
             }
+            // RFC-0013 §4.3, O5: the receiver's autoref, before the arguments.
+            let p = self.bk_borrow(recv_mk, p, super::borrowck::Role::Receiver, recv);
             (p, m)
         };
         if c.kind == Kind::Ring {
@@ -2318,7 +2326,24 @@ impl Fx<'_> {
             }
         };
         let u = |fx: &mut Self, e: &Expr| fx.typed(e, &u32t()).map(|r| r.0);
-        let call = |fx: &mut Self, f: &str, a: Vec<String>| fx.emit_void(Op::Call(c.f(f), a), line);
+        // RFC-0013 §4.3: each generated call's side-table entry (the receiver's kind as its
+        // marker gives it, `out` for result slots, `owned` for an element moved in).
+        let recv_kind = if recv_mk == super::borrowck::Marker::Shared {
+            super::borrowck::ArgKind::Shared
+        } else {
+            super::borrowck::ArgKind::Unique
+        };
+        let callee = format!("{}.{m}", Self::bk_text(recv));
+        let map = c.is_map();
+        let note = |fx: &mut Self, f: &str, n: usize| {
+            if let Some(k) = gen_arg_kinds(f, n, recv_kind, map) {
+                fx.bk_call(callee.clone(), k);
+            }
+        };
+        let call = |fx: &mut Self, f: &str, a: Vec<String>| {
+            note(fx, f, a.len());
+            fx.emit_void(Op::Call(c.f(f), a), line)
+        };
         let arity = |k: usize| -> R<()> {
             if args.len() != k {
                 return Err(err(
@@ -2363,6 +2388,7 @@ impl Fx<'_> {
                         "`push_str` takes text (`&str`); bytes become text through `text::from_utf8`",
                     ));
                 }
+                note(self, "push_str", 3);
                 let ok = self.emit(Op::Call(c.f("push_str"), vec![p, sp2, n]), line);
                 let o = out(self);
                 self.alloc_result(&o, ok, line);
@@ -2392,6 +2418,7 @@ impl Fx<'_> {
                 } else if m == "push" {
                     call(self, "push", vec![p, x]);
                 } else {
+                    note(self, "try_push", 2);
                     let ok = self.emit(Op::Call(c.f("try_push"), vec![p, x]), line);
                     let o = out(self);
                     self.alloc_result(&o, ok, line);
@@ -2438,6 +2465,7 @@ impl Fx<'_> {
                 let i = u(self, &args[0])?;
                 let o = out(self);
                 let sc = c.store();
+                note(self, "entry_at", 3);
                 self.emit_void(Op::Call(sc.f("get"), vec![sp.clone(), i, o]), line);
             }
             (Kind::Vec | Kind::FixedVec, "insert") => {
@@ -2476,6 +2504,7 @@ impl Fx<'_> {
                 arity(1)?;
                 let n = u(self, &args[0])?;
                 let try_ = self.emit(Op::Const(Ty::Bool, ir::Lit::Bool(m == "try_reserve")), line);
+                note(self, "reserve", 3);
                 let ok = self.emit(Op::Call(c.f("reserve"), vec![p, n, try_]), line);
                 if m == "try_reserve" {
                     let o = out(self);
@@ -2504,6 +2533,7 @@ impl Fx<'_> {
                 }
                 let k = self.key_arg(&args[0], &c.key, m)?;
                 if m == "contains_key" {
+                    note(self, "find", 2);
                     let e = self.emit(Op::Call(c.f("find"), vec![p, k]), line);
                     let z = self.konst(u32t(), 0, line);
                     val = Some(self.emit(Op::Cmp(CmpOp::Ne, e, z), line));
@@ -2651,4 +2681,34 @@ impl Fx<'_> {
         self.finish(Term::Br(join.clone(), vec![]), line, join);
         Ok((None, res_t))
     }
+}
+
+/// RFC-0013 §4.3: the argument kinds of a call to the generated method `f` of a collection
+/// (`n` arguments, the receiver first): `None` for a method this table does not know, whose
+/// arguments then count as deep writes (§4.2).
+fn gen_arg_kinds(
+    f: &str,
+    n: usize,
+    recv: super::borrowck::ArgKind,
+    map: bool,
+) -> Option<Vec<super::borrowck::ArgKind>> {
+    use super::borrowck::ArgKind::{Copy, Out, Owned, Shared, Value};
+    let rest: &[super::borrowck::ArgKind] = match (f, map) {
+        ("push", _) => &[Owned, Out],
+        ("try_push", _) => &[Owned],
+        ("pop", _) => &[Out],
+        ("get" | "remove", true) => &[Copy, Out],
+        ("get" | "remove" | "swap_remove" | "entry_at", _) => &[Value, Out],
+        ("swap", _) => &[Value, Value],
+        ("insert" | "try_insert", true) => &[Owned, Owned, Out],
+        ("insert", false) => &[Value, Owned, Out],
+        ("truncate", _) => &[Value],
+        ("reserve", _) => &[Value, Value],
+        ("find", _) => &[Copy],
+        ("push_str", _) => &[Shared, Value],
+        _ => return None,
+    };
+    let mut k = vec![recv];
+    k.extend(rest.iter().copied().take(n.saturating_sub(1)));
+    (k.len() == n).then_some(k)
 }
