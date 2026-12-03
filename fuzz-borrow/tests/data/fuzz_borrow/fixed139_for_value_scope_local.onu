@@ -1,6 +1,6 @@
-// OPEN HOLE (found by oir-fuzz-borrow on main 8a71c13): a `for` over a view made by a
-// block value holds no loan of `v`, so the body may clear it; the next iteration reads a slot
-// past the new length.
+// Found by oir-fuzz-borrow on main before #139 (#141): a `for` over a block-value view of `v` held no loan; the body
+// cleared `v`.
+// Accepted and faulting then; must be rejected now.
 extern fn output(v: u32);
 #[entry] fn main() {
     var v: FixedVec<u32, 4> = FixedVec::new();

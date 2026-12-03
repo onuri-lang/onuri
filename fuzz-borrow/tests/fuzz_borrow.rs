@@ -274,10 +274,11 @@ fn the_minimizer_keeps_the_failure() {
     assert_eq!(m, "    y\n");
 }
 
-/// `data/fuzz_borrow/`: minimized findings. The `pre100_*` programs are holes PR #100 closed
-/// (the fuzzer rediscovers them on the frontend before it), so they are rejected now. The
-/// others are open holes on `main`: accepted, and they fault under the debug checks. When a
-/// fix makes one rejected, rename it and drop its shape from [`known_hole`] (#139 will).
+/// `data/fuzz_borrow/`: minimized findings, all rejected now. The `pre100_*` programs are
+/// holes PR #100 closed (the fuzzer rediscovers them on the frontend before it); the
+/// `fixed139_*` programs are the holes it found on main, closed by #139 (#141, #142, #143,
+/// #145). An open hole's repro would be named otherwise, fault under the debug checks and be
+/// covered by an entry of [`KNOWN_HOLES`].
 #[test]
 fn minimized_findings() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fuzz_borrow");
@@ -287,7 +288,7 @@ fn minimized_findings() {
         let name = p.file_name().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(&p).unwrap();
         let v = fuzz::run_source(&src);
-        if name.starts_with("pre100_") {
+        if name.starts_with("pre100_") || name.starts_with("fixed139_") {
             assert!(matches!(v, Verdict::Rejected(_)), "{name}: {v:?}");
         } else {
             assert!(
@@ -300,36 +301,61 @@ fn minimized_findings() {
     assert_eq!(n, 10);
 }
 
-/// Open holes the fuzzer finds on `main` today (tracked; ADR-0007 principle 2), matched on a
-/// *minimized* program and only on the statements that lead to the fault: the faulting line
-/// and the statements before it in its function, and, for a fault inside a function, the same
-/// for each call of that function (transitively). Attribute lines and comments are never
-/// matched. A finding of another shape fails the smoke test.
-///
-/// #139 fixes all of these; once it merges, a follow-up empties this list (the mechanism
-/// stays for future holes) and renames the open repros in `data/fuzz_borrow` to require
-/// rejection.
-///
-/// - hole 1: #141, a `for` over a value-scope view holds no loan;
-/// - hole 2: #142, a value-scope view passed through a view-returning call is not lent to the
-///   outer call;
-/// - hole 3: #143, a range bound, index or `get` argument that changes the base runs after the
-///   base is viewed;
-/// - hole 4: #145, a re-slice of a value-scope view of a global may be lent to a callee that
-///   changes it.
+/// An open hole the smoke test tolerates until it is fixed: its tracking issue, the fault
+/// classes it shows, and its shape on one line of a minimized program.
+struct KnownHole {
+    #[allow(dead_code)]
+    issue: &'static str,
+    classes: &'static [&'static str],
+    shape: fn(&str) -> bool,
+}
+
+/// Open holes the fuzzer finds on `main` today (tracked; ADR-0007 principle 2). None: #139
+/// closed the four it found (#141, #142, #143, #145). When the fuzzer finds a hole that is
+/// tracked but not fixed yet, add an entry with its issue, its classes and its shape (see
+/// [`EXAMPLE_HOLES`]), and its minimized repro to `data/fuzz_borrow`; remove both with the fix.
+const KNOWN_HOLES: &[KnownHole] = &[];
+
+const STALE: &[&str] = &["stale read", "stale read through a shared view"];
+
+/// The four holes #139 closed, kept as entries the matcher's own tests use.
+const EXAMPLE_HOLES: &[KnownHole] = &[
+    KnownHole {
+        issue: "#141",
+        classes: STALE,
+        shape: for_value_scope,
+    },
+    KnownHole {
+        issue: "#142",
+        classes: STALE,
+        shape: call_of_value_scope,
+    },
+    KnownHole {
+        issue: "#143",
+        classes: STALE,
+        shape: changing_bound,
+    },
+    KnownHole {
+        issue: "#145",
+        classes: STALE,
+        shape: reslice_value_scope,
+    },
+];
+
+/// Whether a failure is a known open hole ([`KNOWN_HOLES`]).
 fn known_hole(src: &str, v: &Verdict) -> bool {
+    known_hole_in(src, v, KNOWN_HOLES)
+}
+
+/// Whether a failure is one of `holes`: its class is one of the hole's, and the hole's shape is
+/// on a statement that leads to the fault. Matched on a *minimized* program and only on the
+/// faulting line and the statements before it in its function and, for a fault inside a
+/// function, the same for each call of that function (transitively). Attribute lines and
+/// comments are never matched.
+fn known_hole_in(src: &str, v: &Verdict, holes: &[KnownHole]) -> bool {
     let Verdict::Hole { class, diag, .. } = v else {
         return false;
     };
-    // Every known hole is a read past a collection's current length or of memory changed under
-    // a shared view; any other class (alias of a unique borrow, write through a shared view,
-    // use after scope end or free, uninitialized load, out-of-bounds) is new, whatever its shape.
-    if !matches!(
-        class.as_str(),
-        "stale read" | "stale read through a shared view"
-    ) {
-        return false;
-    }
     let lines: Vec<&str> = src.lines().collect();
     let Some(fault) = diag
         .split("\"line\": ")
@@ -340,34 +366,42 @@ fn known_hole(src: &str, v: &Verdict) -> bool {
     else {
         return false;
     };
-    related_lines(&lines, fault - 1)
+    let path: Vec<&str> = related_lines(&lines, fault - 1)
         .into_iter()
-        .any(|i| hole_shape(lines[i]))
+        .map(|i| lines[i].trim_start())
+        .filter(|t| !t.starts_with("#[") && !t.starts_with("//"))
+        .map(|t| t.split("//").next().unwrap_or(t))
+        .collect();
+    holes
+        .iter()
+        .any(|h| h.classes.contains(&class.as_str()) && path.iter().any(|t| (h.shape)(t)))
 }
 
-/// Whether line `t` has the shape of a known hole.
-fn hole_shape(l: &str) -> bool {
-    let t = l.trim_start();
-    if t.starts_with("#[") || t.starts_with("//") {
-        return false;
-    }
-    let t = t.split("//").next().unwrap_or(t);
-    // Hole 1: a `for` over a view made by a value scope (`for e in { G.as_slice() } {`, an
-    // `if` or `match` value, or one passed through a call such as `idv({ … })`).
-    let for_value_scope = t.starts_with("for ") && t.matches('{').count() > 1;
-    // Hole 2: a value-scope view passed to a call (`idv(if c { G.as_slice() } else { … })`).
-    let call_of_value_scope = ["(if ", "(match ", "({"].iter().any(|p| {
+/// #141: a `for` over a view made by a value scope (`for e in { G.as_slice() } {`, an `if` or
+/// `match` value, or one passed through a call such as `idv({ … })`).
+fn for_value_scope(t: &str) -> bool {
+    t.starts_with("for ") && t.matches('{').count() > 1
+}
+
+/// #142: a value-scope view passed to a call (`idv(if c { G.as_slice() } else { … })`).
+fn call_of_value_scope(t: &str) -> bool {
+    ["(if ", "(match ", "({"].iter().any(|p| {
         t.match_indices(p)
             .any(|(i, _)| t[..i].chars().last().is_some_and(is_ident))
-    });
-    // Hole 3: an index, range bound or `get` argument that calls something which may change
-    // the base (`&v[0u32..pushr(&mut v)]`, `t.get(0u32..pushb(&mut b))`, `G[bumpr()]`).
-    let changing_bound = index_args(t).iter().any(|a| changes(a));
-    // Hole 4: a re-slice of a block value (`&{ G.as_slice() }[0..3]`, `&mut { … }[…]`).
-    let reslice_value_scope = ["&{", "&mut {"]
+    })
+}
+
+/// #143: an index, range bound or `get` argument that calls something which may change the
+/// base (`&v[0u32..pushr(&mut v)]`, `t.get(0u32..pushb(&mut b))`, `G[bumpr()]`).
+fn changing_bound(t: &str) -> bool {
+    index_args(t).iter().any(|a| changes(a))
+}
+
+/// #145: a re-slice of a block value (`&{ G.as_slice() }[0..3]`, `&mut { … }[…]`).
+fn reslice_value_scope(t: &str) -> bool {
+    ["&{", "&mut {"]
         .iter()
-        .any(|p| t.match_indices(p).any(|(i, _)| t[i..].contains("}[")));
-    for_value_scope || call_of_value_scope || changing_bound || reslice_value_scope
+        .any(|p| t.match_indices(p).any(|(i, _)| t[i..].contains("}[")))
 }
 
 fn is_ident(c: char) -> bool {
@@ -493,7 +527,7 @@ fn dd(d: D) { }
     output(a[0]);
 }
 ";
-    assert!(!known_hole(attrs, &hole(8)));
+    assert!(!known_hole_in(attrs, &hole(8), EXAMPLE_HOLES));
     let unrelated = "extern fn output(v: u32);
 extern fn input(i: u32) -> u32;
 fn rd(s: &[u32], i: u32) -> u32 { return s[i]; }
@@ -504,15 +538,15 @@ fn rd(s: &[u32], i: u32) -> u32 { return s[i]; }
     output(rd(s, 1));
 }
 ";
-    assert!(!known_hole(unrelated, &hole(3)));
+    assert!(!known_hole_in(unrelated, &hole(3), EXAMPLE_HOLES));
     // The same fault through a bound that changes the base is hole 3, also when the fault is
     // reported inside the callee.
     let bound = unrelated.replace("let s = &a[0..2];", "let s = &a[0u32..pusha(&mut a)];");
-    assert!(known_hole(&bound, &hole(3)));
+    assert!(known_hole_in(&bound, &hole(3), EXAMPLE_HOLES));
     // A known shape elsewhere in the program, off the faulting path, does not count.
     let off_path =
         format!("{unrelated}fn other() {{ var b = [1u32; 4]; for e in {{ &b }} {{ }} }}\n");
-    assert!(!known_hole(&off_path, &hole(3)));
+    assert!(!known_hole_in(&off_path, &hole(3), EXAMPLE_HOLES));
 }
 
 /// A known shape on the faulting path does not cover a fault of another class.
@@ -533,8 +567,18 @@ fn rd2v(s: &[u32], i: u32) -> u32 { if s.len() > i { return s[i]; } return 0u32;
     output(rd2v(G.as_slice(), 1u32));
 }
 ";
-    assert!(known_hole(scope_end, &fault("stale read", 7)));
-    assert!(!known_hole(scope_end, &fault("use after scope end", 7)));
+    assert!(known_hole_in(
+        scope_end,
+        &fault("stale read", 7),
+        EXAMPLE_HOLES
+    ));
+    // No hole is open on main today.
+    assert!(!known_hole(scope_end, &fault("stale read", 7)));
+    assert!(!known_hole_in(
+        scope_end,
+        &fault("use after scope end", 7),
+        EXAMPLE_HOLES
+    ));
     // An alias of a unique borrow in the helper `f0`, with an unrelated value-scope `for`
     // before the call.
     let alias = "extern fn output(v: u32);
@@ -546,15 +590,19 @@ fn f0(s: &mut [u32]) { let _ = G.push(1u32); s[0] = 2u32; }
     f0(G.as_mut_slice());
 }
 ";
-    assert!(known_hole(alias, &fault("stale read", 3)));
-    assert!(!known_hole(alias, &fault("alias of a unique borrow", 3)));
+    assert!(known_hole_in(alias, &fault("stale read", 3), EXAMPLE_HOLES));
+    assert!(!known_hole_in(
+        alias,
+        &fault("alias of a unique borrow", 3),
+        EXAMPLE_HOLES
+    ));
     for c in [
         "write through a shared view",
         "use after free",
         "load from uninitialized memory",
         "out-of-bounds memory access",
     ] {
-        assert!(!known_hole(alias, &fault(c, 3)), "{c}");
+        assert!(!known_hole_in(alias, &fault(c, 3), EXAMPLE_HOLES), "{c}");
     }
 }
 

@@ -1,6 +1,6 @@
-// OPEN HOLE (found by oir-fuzz-borrow on main 8a71c13): an `if` value viewing `G`, passed
-// through `idv` (a call returning a view), is not counted as lent to `rd2v`, so the later
-// argument `bumpr()` may clear `G` (without `idv` the program is rejected).
+// Found by oir-fuzz-borrow on main before #139 (#142): an `if` value viewing `G`, passed through `idv`, was not lent to `rd2v`,
+// so the later argument `bumpr()` could clear `G`.
+// Accepted and faulting then; must be rejected now.
 extern fn output(v: u32);
 global var G: FixedVec<u32, 4> = FixedVec::new();
 fn bumpr() -> u32 { G.clear(); let _ = G.push(9u32); return 3u32; }

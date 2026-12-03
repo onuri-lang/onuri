@@ -1,5 +1,6 @@
-// OPEN HOLE #145 (found by oir-fuzz-borrow on main beb3597): a re-slice of a block value
-// viewing `G` is lent to `f0`, which changes `G`; without the re-slice it is rejected.
+// Found by oir-fuzz-borrow on main before #139 (#145): a re-slice of a block value viewing `G` was lent to `f0`, which
+// changes `G`.
+// Accepted and faulting then; must be rejected now.
 extern fn output(v: u32);
 global var G: FixedVec<u32, 4> = FixedVec::new();
 fn shrink() { G.clear(); let _ = G.push(9u32); }
