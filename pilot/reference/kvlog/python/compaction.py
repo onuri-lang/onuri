@@ -39,7 +39,8 @@ def victim(store):
         if not seg.in_use or seg is active:
             continue
         live_bytes, has_dead = stats(store, seg)
-        if not has_dead or not (live_bytes <= room or any_free):
+        # A candidate with no live bytes copies nothing: it can always be compacted.
+        if not has_dead or not (live_bytes == 0 or live_bytes <= room or any_free):
             continue
         k = (live_bytes, seg.seq)
         if best is None or k < best_key:

@@ -298,11 +298,24 @@ pub struct Machine<'m, H: Host> {
     /// The most IR frames active at once; a call past it traps with `stack overflow`.
     /// `None`: `CALL_DEPTH_LIMIT`. Tests lower it to reach the trap on a small host stack.
     pub depth_limit: Option<u64>,
-    /// The most instructions one `call_export` may run; past it the call fails with
+    /// The most steps one `call_export` (or `run_entry`) may take; past it the call fails with
     /// `step budget`. `None`: no budget. The Web tests set it so that an export that spins
-    /// (W1) fails instead of hanging.
+    /// (W1) fails instead of hanging; the benchmark's Onuri time limits are step budgets
+    /// (ADR-0020). What a step is: see [`std_call_cost`].
     pub step_limit: Option<u64>,
     steps: u64,
+    /// Words moved by copies and not yet charged (one step per [`WORDS_PER_STEP`]).
+    moved: u64,
+    /// Instructions run in every frame while metering, to check `deadline` every
+    /// [`DEADLINE_EVERY`] of them.
+    raw: u64,
+    /// A wall-clock deadline for the run, checked every [`DEADLINE_EVERY`] instructions: past
+    /// it the run fails with `deadline`. Std frames are charged a fixed cost, not their
+    /// instructions, so the step budget alone does not bound their time; this does.
+    pub deadline: Option<std::time::Instant>,
+    /// The per-call step cost of each std collection function of the module, by IR name
+    /// ([`std_call_cost`]).
+    std_costs: HashMap<&'m str, u64>,
     /// The value `@rand_seed` gives (the `Map` hash seed). Tests vary it to show that a
     /// program's output does not depend on it (domains/web/VALUES.md W7).
     pub map_seed: u64,
@@ -318,6 +331,87 @@ pub struct Machine<'m, H: Host> {
 /// unoptimized), so a run that can reach the limit needs [`STACK_BYTES`] of host stack: see
 /// [`with_stack`].
 pub const CALL_DEPTH_LIMIT: u64 = 1 << 16;
+
+/// Copies cost one step per this many words (slots) moved, in user and std frames alike
+/// (ADR-0020): a compiled `memcpy` moves about a cache line per cycle-sized step.
+pub const WORDS_PER_STEP: u64 = 8;
+
+/// A metered run checks its `deadline` every this many instructions (in every frame).
+pub const DEADLINE_EVERY: u64 = 1 << 20;
+
+/// An allocation or a free inside a std function: about what a compiled allocator call costs.
+pub const STD_HEAP_OP_COST: u64 = 20;
+
+/// The step cost of one call of a std collection function (ADR-0020), or `None` if `name` is
+/// not one: `@Vec<T>.m`, `@FixedVec<T, N>.m`, `@FixedString<N>.m`, `@Map<K, V>.m`, and the drop
+/// glue `@drop.Vec<T>` / `@drop.Map<K, V>` (and the fixed ones).
+///
+/// How a metered run counts steps:
+/// - In the program's own functions (and in every function that is not one of these: the text
+///   library `@text.*`, `FixedMap`, `Ring`, `Option`/`Result` helpers), **each IR instruction is
+///   one step**. Copies (`copy.bytes`, how a struct is moved) cost one more step per
+///   [`WORDS_PER_STEP`] words.
+/// - A std collection function's own instructions are **not** counted. Each call of it, from
+///   anywhere (a std function calling another pays for that one too), costs the fixed amount
+///   below; inside it, every stored word costs 1/[`WORDS_PER_STEP`] of a step (so the element
+///   shift of `insert`/`remove` and the copy of a growing buffer cost by size), and every
+///   allocation or free [`STD_HEAP_OP_COST`].
+///
+/// The costs model what compiled code does in each call, in simple operations (an add, a
+/// compare, a load, a store), not what the interpreter does: the interpreter runs these
+/// functions' IR instruction by instruction (e.g. about 300 instructions for a `Map::get` of a
+/// `u32` key, 7.5 per element shifted by `Vec::insert`), which an optimizing backend folds into
+/// a few machine operations. Derivation, per function (nested std calls are charged on their
+/// own):
+///
+/// | Function | Steps | What compiled code does |
+/// |---|---|---|
+/// | `len`, `capacity`, `is_empty`, `byte_len`, `as_slice`, `as_mut_slice`, `as_str` | 1 | a field load |
+/// | `get`, `set`, `get_mut` | 2 | a bounds check and a load or store |
+/// | `new` | 2 | three field stores |
+/// | `push`, `try_push`, `pop` | 3 | a capacity check, a store, the length update |
+/// | `insert`, `remove`, `swap`, `swap_remove` | 4 | bounds, the move of the element (the shift is charged by size) |
+/// | `truncate`, `clear` | 2 | the length update (destructors are calls of their own) |
+/// | `grow`, `reserve`, `try_reserve`, `reserve_total`, `with_capacity`, `try_with_capacity` | 4 | a capacity check (the allocation and the copy are charged apart) |
+/// | `push_str` | 4 | a capacity check (the bytes are charged by size) |
+/// | drop glue | 4 | the loop set-up (the free and the elements' destructors are charged apart) |
+/// | `Map` `hash` | 90 | SipHash-1-3 of one 64-bit word: 1 compression and 3 finalization rounds of 14 ALU operations, plus set-up and the final XORs |
+/// | `Map` `find` | 8 | the mask, one probe: load the slot, compare, load the entry's key, compare |
+/// | `Map` `place`, `get`, `contains_key`, `insert`, `try_insert`, `remove`, `rebuild` | 6 | the result's tag and moves (the hash, the probe and the rebuild of the index are calls of their own, charged per entry) |
+/// | any other method | 4 | |
+///
+/// So `Map::get` of a `u32` key costs 6 + 8 + 90 = 104 steps (the interpreter: about 300
+/// instructions), and inserting into a `Vec<u32>` of `n` elements 4 + n/8.
+pub fn std_call_cost(name: &str) -> Option<u64> {
+    let (ty, m) = match name.strip_prefix("@drop.") {
+        Some(t) => (t, "drop"),
+        None => {
+            let r = name.strip_prefix('@')?;
+            let gt = r.rfind('>')?;
+            (&r[..=gt], r[gt + 1..].strip_prefix('.')?)
+        }
+    };
+    let map = match ty.split('<').next()? {
+        "Vec" | "FixedVec" | "FixedString" => false,
+        "Map" => true,
+        _ => return None,
+    };
+    Some(match (map, m) {
+        (true, "hash") => 90,
+        (true, "find") => 8,
+        (
+            true,
+            "place" | "get" | "contains_key" | "insert" | "try_insert" | "remove" | "rebuild",
+        ) => 6,
+        (
+            _,
+            "len" | "capacity" | "is_empty" | "byte_len" | "as_slice" | "as_mut_slice" | "as_str",
+        ) => 1,
+        (false, "get" | "set" | "get_mut") | (_, "new" | "truncate" | "clear") => 2,
+        (false, "push" | "try_push" | "pop") => 3,
+        _ => 4,
+    })
+}
 
 /// Host stack, in bytes, that holds [`CALL_DEPTH_LIMIT`] interpreter frames with room to spare.
 /// It is address space the thread's pages fill only as the stack grows, as long as the host
@@ -488,6 +582,14 @@ impl<'m, H: Host> Machine<'m, H> {
             depth_limit: None,
             step_limit: None,
             steps: 0,
+            moved: 0,
+            raw: 0,
+            deadline: None,
+            std_costs: module
+                .fns
+                .iter()
+                .filter_map(|f| std_call_cost(&f.name).map(|c| (f.name.as_str(), c)))
+                .collect(),
             map_seed: MAP_SEED,
             seed_reads: 0,
         };
@@ -636,7 +738,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 ));
             }
         }
-        self.steps = 0;
+        (self.steps, self.moved, self.raw) = (0, 0, 0);
         match self.call(&f.name, args, f.line) {
             Ok(v) => Ok(Outcome::Returned(v)),
             Err(Fault::Halt) => Ok(Outcome::Halted),
@@ -649,8 +751,8 @@ impl<'m, H: Host> Machine<'m, H> {
         }
     }
 
-    /// Instructions run so far, counted while a `step_limit` is set (the benchmark's time
-    /// limits are calibrated with it, ADR-0020).
+    /// Steps taken so far, counted while a `step_limit` or a `deadline` is set (the
+    /// benchmark's time limits are calibrated with it, ADR-0020; see [`std_call_cost`]).
     pub fn steps(&self) -> u64 {
         self.steps
     }
@@ -747,18 +849,30 @@ impl<'m, H: Host> Machine<'m, H> {
     /// Run a frame until it returns, or (for a kernel frame) until it reaches `gpu.barrier`,
     /// leaving the frame positioned just after the barrier so it can be resumed.
     fn run_frame(&mut self, f: &'m Func, fr: &mut Frame<'m>, kernel: bool) -> Result<Stop, Fault> {
+        let metered = self.step_limit.is_some() || self.deadline.is_some();
+        // A std collection function's own instructions are not counted: every call of it pays
+        // its fixed cost (`std_call_cost`), and copies inside it are charged by size.
+        let std = metered && self.std_costs.contains_key(f.name.as_str());
         loop {
             let b = &f.blocks[fr.block];
             while fr.inst < b.insts.len() {
                 let inst = &b.insts[fr.inst];
                 fr.inst += 1;
+                if metered {
+                    self.meter(inst, std)?;
+                }
                 if self.before(inst, kernel)? {
                     return Ok(Stop::Barrier);
                 }
                 // A call skips `step`: unoptimized, its frame is tens of KiB, and every IR
                 // call would put one on the host stack (see `CALL_DEPTH_LIMIT`).
                 let v = match &inst.op {
-                    Op::Call(g, a) => self.call_inst(g, a, &fr.env, inst.line)?,
+                    Op::Call(g, a) => {
+                        if metered {
+                            self.steps += self.std_costs.get(g.as_str()).copied().unwrap_or(0);
+                        }
+                        self.call_inst(g, a, &fr.env, inst.line)?
+                    }
                     _ => self.step(inst, &fr.env)?,
                 };
                 if let Some(d) = &inst.dest {
@@ -773,16 +887,46 @@ impl<'m, H: Host> Machine<'m, H> {
 
     /// Checks before `inst` runs, and a pending interrupt taken first. `true`: `inst` is a
     /// barrier of a kernel frame, which stops here.
-    fn before(&mut self, inst: &Inst, kernel: bool) -> Result<bool, Fault> {
-        if let Some(limit) = self.step_limit {
+    /// Charge `inst` (ADR-0020): one step in a user frame; in a std frame nothing, except a
+    /// store, which moves a word. Then the budget, and every [`DEADLINE_EVERY`] instructions
+    /// the deadline.
+    fn meter(&mut self, inst: &Inst, std: bool) -> Result<(), Fault> {
+        self.raw += 1;
+        if !std {
             self.steps += 1;
-            if self.steps > limit {
-                return Err(rt(
-                    inst.line,
-                    format!("step budget of {limit} instructions exceeded"),
-                ));
+        } else {
+            match inst.op {
+                Op::Store(..) => self.charge_moved(1),
+                Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_) => {
+                    self.steps += STD_HEAP_OP_COST
+                }
+                _ => {}
             }
         }
+        if self.raw.is_multiple_of(DEADLINE_EVERY)
+            && self.deadline.is_some_and(|d| std::time::Instant::now() > d)
+        {
+            return Err(rt(inst.line, "timed out: wall-clock deadline exceeded"));
+        }
+        if let Some(limit) = self.step_limit
+            && self.steps > limit
+        {
+            return Err(rt(
+                inst.line,
+                format!("timed out: step budget of {limit} steps exceeded"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `words` words moved: one step per [`WORDS_PER_STEP`], the remainder carried.
+    fn charge_moved(&mut self, words: u64) {
+        self.moved += words;
+        self.steps += self.moved / WORDS_PER_STEP;
+        self.moved %= WORDS_PER_STEP;
+    }
+
+    fn before(&mut self, inst: &Inst, kernel: bool) -> Result<bool, Fault> {
         if matches!(inst.op, Op::GpuSharedAlloc(_)) && !kernel {
             // Shared objects are keyed by result name, which is unique only within the kernel.
             return Err(rt(
@@ -1448,6 +1592,9 @@ impl<'m, H: Host> Machine<'m, H> {
                     self.mem.copy_slot(&d, &s, k).map_err(|m| rt(line, m))?;
                 }
                 self.stats.byte_copies += n;
+                if self.step_limit.is_some() || self.deadline.is_some() {
+                    self.charge_moved(n);
+                }
                 Val::Unit
             }
             Op::VolatileLoad(p) => match get(p)? {

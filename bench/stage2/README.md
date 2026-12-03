@@ -243,21 +243,29 @@ is not flagged as `sys.` (in every task).
 
 ### Harder build tasks (ADR-0020)
 
-The first guard (2026-12-03) gave "ceiling, 8/8". ADR-0020 replaces the 8 build tasks with
-harder ones: at least 6 files, Onuri and Rust references of 600–1,200 code lines, and load that
+The first guard (2026-12-03) gave "ceiling, 8/8". ADR-0020 proposes to replace the 8 build
+tasks with harder ones: at least 6 files, Onuri and Rust references of at least 600 code lines
+(no upper bound), and load that
 an AI author meets in real programs — interacting rules, simulated interleavings, exact binary
 formats with checksums, resource limits with exact error precedence, and performance limits.
-References are written by fresh agents from the text alone and must pass every case.
+References are written by fresh agents from the text alone and must pass every case. New
+tasks are **candidates** first (`stage2::CANDIDATES`): registered and gradable, but left out of
+runs (`stage2::active()`) until the mini guard (ADR-0020 decision 4) settles the proposal.
 
 | Task | What it exercises | Why first tries fail |
 |---|---|---|
-| `kvlog` (**authored**) | A log-structured key-value store on a simulated flash device: records with an exact layout and CRC-32 in 512-byte segments, a superblock in two slots with a version and generations, atomic batches in one segment, compaction by live bytes, a write budget that crashes any write part-way, recovery from the bytes alone; 14 commands, 11 statuses, generated runs (`GEN`). | A deletion must survive compaction while an older record of its key is in another segment, and only then be dropped; the victim must be compactable; user writes never take the last free segment; a torn log leaves no active segment; a sequence tie after a crash mid-compaction goes to the newer segment; next counters come from every valid record, counted or not; a batch's records need a COMMIT with the right count; copies lose their batch number. |
+| `kvlog` (**candidate**) | A log-structured key-value store on a simulated flash device: records with an exact layout and CRC-32 in 512-byte segments, a superblock in two slots with a version and generations, atomic batches in one segment, compaction by live bytes, a write budget that crashes any write part-way, recovery from the bytes alone; 14 commands, 11 statuses, generated runs (`GEN`). | A deletion must survive compaction while an older record of its key is in another segment, and only then be dropped; the victim must be compactable; user writes never take the last free segment; a torn log leaves no active segment; a sequence tie after a crash mid-compaction goes to the newer segment; next counters come from every valid record, counted or not; a batch's records need a COMMIT with the right count; copies lose their batch number. |
 
 **Time limits.** A task text may state `**Time limit per case:** Onuri N interpreter steps; Rust X s;
 Python Y s; TypeScript Z s.` (`bench::limits`). Onuri gets a deterministic step budget, since it
 runs on the reference interpreter (about 15 times slower than CPython); each limit is about 10
 times that language's reference on the largest case, so it measures the algorithm, not the
-runtime. Every Onuri run has a step budget, in-process too (the task's, or 2,000,000,000).
+runtime. For Onuri that reference is a natural one that uses the std `Map` and `Vec` (for
+`kvlog`, `pilot/reference/kvlog/a-map/`), and a step counts what compiled code would do: one
+per IR instruction of the program's own code, a fixed cost per std collection call, copies by
+size (`interp::std_call_cost`, ADR-0020 decision 6). Every Onuri run has a step budget,
+in-process too (the task's, or 2,000,000,000), and a spent budget is a timeout: the remaining
+cases are not run.
 
 ### Public maintenance tasks (2)
 
@@ -271,7 +279,8 @@ their names and content are only in the harness.
 
 ### Authoring a task (from the `minidb` template)
 
-1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files), states every
+1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
+   harder set, `stage2::HARDER`, which the test checks), states every
    limit, lists every error code and the order of checks per command, and has at least 3
    examples as `| input | output |` rows.
 2. The grader's model: `interp/src/stage2/<task>.rs`, a `bench::Task` with `cases` (the
@@ -288,5 +297,15 @@ their names and content are only in the harness.
    "Why first tries fail"). When a mutation still passes, the cases miss a rule: add an edge
    case (for `minidb` this found three gaps: a key change on an indexed table, JOIN over rows
    inserted out of key order, ROLLBACK of an in-place SET).
-5. `cargo test -p onuri-interp --test stage2` checks all of it. Hidden tasks do the same in the
+5. **Differential fuzzing (required, ADR-0020).** Before the task is proposed, run all four
+   references against the grader's model on random cases from a generator written for the
+   task (at least 10,000 cases; reach every command, every status and the task's hard paths:
+   crashes, recovery, damaged bytes, generated runs), and fix every divergence in the text,
+   the model or the reference until there are none. Record the generator, the case count and
+   "0 divergences" in the PR. The fixed cases cannot cover every interaction; this is where
+   model bugs (a `==` that should be `>=`) and open readings of the text show up.
+6. `cargo test -p onuri-interp --test stage2` checks all of it (one test per task, add the
+   task to `per_task!`). Mark heavy cases in `stage2::heavy`: the default run leaves them out,
+   and `STAGE2_HEAVY=1 cargo test --release -p onuri-interp --test stage2 -- --ignored
+   heavy_cases` runs them (the `stage2-heavy` CI job). Hidden tasks do the same in the
    harness (`bench-hidden/tests/stage2.rs`).

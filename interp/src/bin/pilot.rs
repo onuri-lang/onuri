@@ -63,6 +63,12 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    // On stderr only: prompts may be captured with `2>&1`.
+    if cmd == "grade" && onuri_interp::stage2::is_candidate(task) {
+        eprintln!(
+            "note: `{task}` is a candidate (ADR-0020), not part of a stage-2 run until the mini guard settles"
+        );
+    }
     let rest: Vec<&str> = args[4..].iter().map(String::as_str).collect();
     match (cmd.as_str(), rest.as_slice()) {
         ("prompt", [] | ["--agentic"]) => {

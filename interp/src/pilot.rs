@@ -346,7 +346,34 @@ struct Run {
 fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run, String>) -> Grade {
     let visible = visible_count(task);
     let (mut passed, mut error, mut detail) = (0, None, None);
-    for (k, input) in cs.iter().enumerate() {
+    let subset = SUBSET.with(|s| s.borrow().clone());
+    let order: Vec<usize> = match &subset {
+        None => (0..cs.len()).collect(),
+        Some(s) => {
+            let mut keep: Vec<(std::time::Duration, usize)> = (0..cs.len())
+                .filter(|&k| !(s.skip)(&cs[k]))
+                .map(|k| {
+                    let t = std::time::Instant::now();
+                    expected(task, &cs[k]);
+                    (t.elapsed(), k)
+                })
+                .collect();
+            // Cheap first: by the time the grader's model takes on the case.
+            keep.sort();
+            keep.into_iter().map(|(_, k)| k).collect()
+        }
+    };
+    let (mut ran, mut failed) = (0, 0);
+    for k in order {
+        if subset
+            .as_ref()
+            .and_then(|s| s.stop_after)
+            .is_some_and(|n| failed >= n)
+        {
+            break;
+        }
+        ran += 1;
+        let input = &cs[k];
         let result = run(input);
         let want = expected(task, input);
         let want_trace = want_trace(task, input, &want);
@@ -383,6 +410,7 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
             }
             Ok(_) => None,
         };
+        failed += problem.is_some() as usize;
         match problem {
             None => passed += 1,
             Some(p) if error.is_none() => {
@@ -407,8 +435,39 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         error,
         detail,
         passed,
-        total: cs.len(),
+        total: ran,
     }
+}
+
+/// A test on a case's input.
+pub type CaseFilter = std::rc::Rc<dyn Fn(&[u32]) -> bool>;
+
+/// Which cases [`grade_files_subset`] runs, in what order, and when it stops.
+#[derive(Clone)]
+pub struct Subset {
+    /// Cases left out (not run, not counted).
+    pub skip: CaseFilter,
+    /// Stop once this many cases failed (the grade's `total` is then the cases run).
+    pub stop_after: Option<usize>,
+}
+
+thread_local! {
+    static SUBSET: std::cell::RefCell<Option<Subset>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`grade_files`] on the hidden cases that `subset` keeps, cheapest first (by the grader's
+/// model time), stopping after `subset.stop_after` failures. For tests: a mutation needs to fail
+/// only 2 cases, and heavy cases can be left to a separate run.
+pub fn grade_files_subset(
+    task: &str,
+    lang: Lang,
+    files: &[(String, String)],
+    subset: Subset,
+) -> Grade {
+    SUBSET.with(|s| *s.borrow_mut() = Some(subset));
+    let g = grade_files(task, lang, files, true);
+    SUBSET.with(|s| *s.borrow_mut() = None);
+    g
 }
 
 fn not_compiled(total: usize, e: String) -> Grade {
@@ -430,8 +489,10 @@ fn not_compiled(total: usize, e: String) -> Grade {
 /// error of its case, in or out of a child process. Once a case has timed out, the later
 /// cases are not run and count as failed. Without it (library use, unit tests), cases run in
 /// this process. Every Onuri run has a step budget, in a child process or not: the task's
-/// (`bench::limits`), or [`DEFAULT_ONURI_STEPS`] for a task that states none, so in-process
-/// grading cannot hang on a program that never ends either (ADR-0020).
+/// (`bench::limits`), or [`DEFAULT_ONURI_STEPS`] for a task that states none, and a wall-clock
+/// deadline, so in-process grading cannot hang on a program that never ends either. A run that
+/// spends its budget or passes its deadline timed out, as a child process that is killed does:
+/// the later cases are not run (ADR-0020).
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     grade_onuri(task, cand, &[("main.onu".into(), src.into())], hidden)
 }
@@ -477,22 +538,60 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
                 return Err("not run: an earlier case timed out".into());
             }
             let r = run_onuri_child(exe, cand, &file, input, &dir, steps, has_limits(task));
-            timed_out = r.as_ref().is_err_and(|e| e == TIMED_OUT);
+            timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
             r
         });
         let _ = std::fs::remove_dir_all(&dir);
         return g;
     }
-    tally(task, &cs, |input| run_onuri_case(&m, input, steps))
+    // In-process, the clock only guards against a stuck run: the step budget is the limit, and
+    // a slow build (tests at opt-level 1) must not fail a case that a release grader passes.
+    let wall = onuri_wall_limit(true);
+    let mut timed_out = false;
+    tally(task, &cs, |input| {
+        if timed_out {
+            return Err("not run: an earlier case timed out".into());
+        }
+        let r = run_onuri_case(&m, input, steps, wall);
+        timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
+        r
+    })
+}
+
+/// The wall-clock limit of one Onuri case: 30 s (tests may lower it), or for a task with
+/// stated limits at least 1,800 s, since its step budget is the real limit and the clock only
+/// guards against a stuck run (std calls cost fixed steps, not their time).
+fn onuri_wall_limit(limited: bool) -> std::time::Duration {
+    let limit = std::time::Duration::from_millis(
+        ONURI_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    if limited {
+        limit.max(std::time::Duration::from_secs(1800))
+    } else {
+        limit
+    }
 }
 
 /// Runs one case on a large stack, so unbounded recursion ends in the interpreter's
 /// `stack overflow` trap (spec/ir-v0.md section 7).
-fn run_onuri_case(m: &crate::ir::Module, input: &[u32], steps: u64) -> Result<Run, String> {
+fn run_onuri_case(
+    m: &crate::ir::Module,
+    input: &[u32],
+    steps: u64,
+    wall: std::time::Duration,
+) -> Result<Run, String> {
     crate::interp::with_stack(|| {
         let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
         vm.step_limit = Some(steps);
-        vm.run_entry().map_err(|d| d.to_json())?;
+        vm.deadline = Some(std::time::Instant::now() + wall);
+        vm.run_entry().map_err(|d| {
+            // The budget or the deadline: a timeout (`TIMED_OUT ...`), not a runtime error.
+            if d.msg.starts_with(TIMED_OUT) {
+                d.msg.clone()
+            } else {
+                d.to_json()
+            }
+        })?;
         vm.host.finish()?;
         Ok(Run {
             output: vm.host.output.clone(),
@@ -531,15 +630,17 @@ pub fn run_timeout(task: &str, lang: Lang) -> std::time::Duration {
     }
 }
 
-/// The interpreter steps an Onuri package takes on each case of `task` (all cases), run
-/// in-process with the task's budget: how the Onuri step limits are calibrated (ADR-0020).
-/// `Err` for a case that fails to run.
+/// The steps an Onuri package takes on each case of `task` (all cases), run in-process and
+/// counted as a step budget counts them (`interp::std_call_cost`), but with no budget: how the
+/// Onuri step limits are calibrated (ADR-0020). `Err` for a case that fails to run.
 pub fn onuri_steps_per_case(task: &str, files: &[(String, String)]) -> Vec<Result<u64, String>> {
     let m = match crate::front::modules::compile_package(files, Candidate::A) {
         Ok(p) => p.module,
         Err(d) => return vec![Err(d.to_json())],
     };
-    let budget = onuri_steps(task);
+    // Measured without a budget (every step is still counted), so a slow variant shows how far
+    // over the budget it is.
+    let budget = u64::MAX;
     cases(task, true)
         .iter()
         .map(|input| {
@@ -614,7 +715,7 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     };
     let result = compiled
         .map_err(|d| d.to_json())
-        .and_then(|m| run_onuri_case(&m, &input, steps));
+        .and_then(|m| run_onuri_case(&m, &input, steps, onuri_wall_limit(true)));
     let mut text = String::new();
     match result {
         Err(e) => text += &format!("error {}\n", e.replace('\n', " ")),
@@ -666,14 +767,9 @@ fn run_onuri_child(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start the case runner: {e}"))?;
-    let mut limit = std::time::Duration::from_millis(
-        ONURI_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
-    );
     // A task with stated limits is timed by its step budget, which does not depend on the
     // machine or the build; the wall clock only guards against a stuck process.
-    if limited {
-        limit = limit.max(std::time::Duration::from_secs(1800));
-    }
+    let limit = onuri_wall_limit(limited);
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {

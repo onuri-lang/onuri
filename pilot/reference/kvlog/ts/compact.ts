@@ -34,7 +34,8 @@ export function findVictim(st: Store): number {
   cands.sort((a, b) => a.liveBytes - b.liveBytes || a.seq - b.seq);
   const free = st.freeCount();
   for (const c of cands) {
-    if (st.fitsActive(c.liveBytes) || free > 0) return c.num;
+    // A candidate with no live bytes copies nothing: it can always be compacted.
+    if (c.liveBytes === 0 || st.fitsActive(c.liveBytes) || free > 0) return c.num;
   }
   return 0;
 }

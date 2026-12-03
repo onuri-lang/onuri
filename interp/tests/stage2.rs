@@ -1,16 +1,22 @@
 //! Stage-2 benchmark tasks (ADR-0010 decision 5): every reference is a package that passes every
 //! case in every language, the texts match the graders, the cases stay within the texts' limits, at
 //! least 3 plausible mistakes fail in each reference (each on at least 2 cases), the Onuri and Rust
-//! references are at least 600 lines long and every reference has at least 4 files. Also the
-//! grader's visible-only mode, used in fix rounds.
+//! references are at least 600 lines long and every reference has at least 4 files (6 for the
+//! harder set of ADR-0020). Also the grader's visible-only mode, used in fix rounds.
+//!
+//! CI cost (ADR-0020): the references and mutations of each task are one test (`per_task!`), so
+//! tasks run in parallel; a mutation stops after its 2nd failing case, cheap cases first; heavy
+//! cases (`stage2::heavy`) run only in the ignored `heavy_cases` tests with `STAGE2_HEAVY=1`
+//! (`cargo test --release -p onuri-interp --test stage2 -- --ignored heavy_cases`), which the
+//! `stage2-heavy` CI job is meant to run.
 
 use std::path::{Path, PathBuf};
 
 use onuri_interp::bench::{STAGE2, check_text, find};
 use onuri_interp::front::Candidate;
 use onuri_interp::pilot::{
-    Lang, cases, grade_files, grade_report, is_task, load_submission, prompt, prompt_agentic,
-    visible_count,
+    Lang, Subset, cases, grade_files, grade_files_subset, grade_report, is_task, load_submission,
+    prompt, prompt_agentic, visible_count,
 };
 use onuri_interp::stage2;
 
@@ -44,6 +50,8 @@ fn code_lines(files: &[(String, String)], comment: &str) -> usize {
 /// The size rule of ADR-0010 decision 5, for the Onuri and Rust references of build tasks.
 const MIN_LINES: usize = 600;
 const MIN_FILES: usize = 4;
+/// ADR-0020: the harder set (`stage2::HARDER`) needs at least 6 files.
+const MIN_FILES_HARDER: usize = 6;
 
 /// Whether `cmd` can be run; prints a note when the tests that need it are skipped.
 fn have(cmd: &str) -> bool {
@@ -68,17 +76,87 @@ fn langs() -> Vec<&'static str> {
     v
 }
 
-#[test]
-fn references_pass_every_case() {
-    for task in STAGE2 {
-        assert!(is_task(task), "{task}");
-        for key in langs() {
-            let g = grade_files(task, lang_of(key), &reference(task, key), true);
-            assert!(g.ok(), "{task} {key}: {g:?}");
-            assert!(g.total >= 20, "{task}: {} cases", g.total);
-        }
+/// Whether the heavy cases run (`STAGE2_HEAVY=1`, the `stage2-heavy` CI job).
+fn heavy_on() -> bool {
+    std::env::var("STAGE2_HEAVY").is_ok_and(|v| v == "1")
+}
+
+/// Every hidden case but the heavy ones, and stop after `stop_after` failures.
+fn light(task: &'static str, stop_after: Option<usize>) -> Subset {
+    Subset {
+        skip: std::rc::Rc::new(move |c| stage2::heavy(task, c)),
+        stop_after,
     }
 }
+
+/// Every reference passes every case that is not heavy.
+fn check_references(task: &'static str) {
+    assert!(is_task(task), "{task}");
+    assert!(cases(task, true).len() >= 20, "{task}: too few cases");
+    for key in langs() {
+        let g = grade_files_subset(task, lang_of(key), &reference(task, key), light(task, None));
+        assert!(g.ok(), "{task} {key}: {g:?}");
+    }
+}
+
+/// Every reference passes the heavy cases.
+fn check_heavy(task: &'static str) {
+    if !heavy_on() {
+        eprintln!("note: set STAGE2_HEAVY=1 to run the heavy cases of {task}");
+        return;
+    }
+    for key in langs() {
+        let only_heavy = Subset {
+            skip: std::rc::Rc::new(move |c| !stage2::heavy(task, c)),
+            stop_after: None,
+        };
+        let g = grade_files_subset(task, lang_of(key), &reference(task, key), only_heavy);
+        assert!(g.ok(), "{task} {key} (heavy cases): {g:?}");
+    }
+    // The natural Onuri reference that sets the step budget (ADR-0020 decision 6) passes every
+    // case within it.
+    let natural = reference_dir(task, "a-map");
+    if natural.is_dir() {
+        let files = load_submission(&natural, lang_of("A")).unwrap();
+        let g = grade_files(task, lang_of("A"), &files, true);
+        assert!(g.ok(), "{task} a-map: {g:?}");
+    }
+}
+
+/// One test per task for the costly checks (its references and its mutations), so that tasks
+/// run in parallel; an ignored one per task for its heavy cases.
+macro_rules! per_task {
+    ($($t:ident),* $(,)?) => {
+        $(
+            mod $t {
+                #[test]
+                fn references_and_mutations() {
+                    super::check_references(stringify!($t));
+                    super::check_mutations(stringify!($t));
+                }
+
+                #[test]
+                #[ignore = "heavy cases: run with STAGE2_HEAVY=1 (the stage-2-heavy CI job)"]
+                fn heavy_cases() {
+                    super::check_heavy(stringify!($t));
+                }
+            }
+        )*
+
+        #[test]
+        fn every_task_has_its_tests() {
+            let mut listed = vec![$(stringify!($t)),*];
+            let mut all = STAGE2.to_vec();
+            listed.sort();
+            all.sort();
+            assert_eq!(listed, all, "add new stage-2 tasks to `per_task!`");
+        }
+    };
+}
+
+per_task!(
+    minidb, linker, regex, billing, router, transport, sched, kvlog
+);
 
 fn is_maintenance(task: &str) -> bool {
     onuri_interp::bench::is_maintenance(find(task).unwrap())
@@ -89,11 +167,12 @@ fn references_are_packages_and_long_enough() {
     for task in STAGE2 {
         for (key, _) in stage2::LANG_DIRS {
             let files = reference(task, key);
-            assert!(
-                files.len() >= MIN_FILES,
-                "{task} {key}: {} files",
-                files.len()
-            );
+            let min = if stage2::HARDER.contains(&task) {
+                MIN_FILES_HARDER
+            } else {
+                MIN_FILES
+            };
+            assert!(files.len() >= min, "{task} {key}: {} files", files.len());
             let comment = if key == "python" { "#" } else { "//" };
             let n = code_lines(&files, comment);
             // Build tasks only: a maintenance task's size rule is on its starting program.
@@ -369,10 +448,11 @@ fn transport_cases_reach_every_status_and_fit_the_trace() {
     }
 }
 
-#[test]
-fn wrong_solutions_fail() {
+/// At least 3 mutations per reference, each failing at least 2 cases (graded cheap cases first,
+/// stopping at the 2nd failure; heavy cases left out).
+fn check_mutations(task: &'static str) {
     let langs = langs();
-    for task in STAGE2 {
+    {
         let muts = stage2::mutations(task);
         for (key, _) in stage2::LANG_DIRS {
             let n = muts.iter().filter(|m| m.lang == key).count();
@@ -392,7 +472,7 @@ fn wrong_solutions_fail() {
                 m.from
             );
             f.1 = f.1.replacen(m.from, m.to, 1);
-            let g = grade_files(task, lang_of(m.lang), &files, true);
+            let g = grade_files_subset(task, lang_of(m.lang), &files, light(task, Some(2)));
             // At least two cases catch every mutation, so none rests on a single case.
             let failed = g.total - g.passed;
             assert!(
@@ -573,12 +653,61 @@ fn time_limits_come_from_the_text_and_apply_in_process() {
         g.detail.unwrap_or_default().contains("step budget"),
         "the budget, not a wrong output, fails it"
     );
+    // A budget of 0 steps is malformed.
+    static ZERO: onuri_interp::bench::Task = onuri_interp::bench::Task {
+        name: "limits-zero",
+        text: "# Task: limits-zero\n\n**Time limit per case:** Onuri 0 interpreter steps; Rust 1 s; Python 1 s;\nTypeScript 1 s.\n",
+        cases: probe_cases,
+        expected: probe_expected,
+        trace: None,
+        no_heap: false,
+    };
+    assert!(limits(&ZERO).is_err());
+}
+
+#[test]
+fn a_spent_budget_is_a_timeout_and_later_cases_are_not_run() {
+    use onuri_interp::bench::register;
+    register(&PROBE);
+    // Only the first case (input `1`) loops past the budget; the other two would pass, but
+    // after a timeout they are not run, as after a killed child process.
+    let src = "extern fn input_len() -> u32;\nextern fn input(i: u32) -> u32;\nextern fn output(v: u32);\n\n#[entry]\nfn main() {\n    var s = 0u32;\n    if input(0) == 1u32 {\n        for i in 0u32..1000000u32 {\n            s = s +% i;\n        }\n    }\n    if s == 1u32 {\n        output(s);\n    }\n    for i in 0..input_len() {\n        output(input(i));\n    }\n}\n";
+    let lang = Lang::Onuri(Candidate::A);
+    let g = grade_files(
+        "limits-probe",
+        lang,
+        &[("main.onu".into(), src.into())],
+        true,
+    );
+    assert_eq!(g.passed, 0, "{g:?}");
+    let d = g.detail.unwrap_or_default();
+    assert!(d.starts_with("timed out: step budget"), "{d}");
+}
+
+#[test]
+fn candidates_are_registered_but_not_active() {
+    for c in stage2::CANDIDATES {
+        assert!(STAGE2.contains(&c), "{c}");
+        assert!(stage2::active().all(|t| t != c), "{c}");
+    }
+    assert_eq!(
+        stage2::active().count() + stage2::CANDIDATES.len(),
+        STAGE2.len()
+    );
 }
 
 #[test]
 #[ignore = "prints the interpreter steps of each Onuri reference per case, to calibrate step limits"]
 fn print_onuri_reference_steps() {
     for task in STAGE2 {
+        // The natural reference that sets the budget (ADR-0020 decision 6), where there is one.
+        let natural = reference_dir(task, "a-map");
+        if natural.is_dir() {
+            let files = load_submission(&natural, lang_of("A")).unwrap();
+            let steps = onuri_interp::pilot::onuri_steps_per_case(task, &files);
+            let max = steps.iter().filter_map(|s| s.as_ref().ok()).max();
+            println!("{task} (a-map): max {max:?} steps");
+        }
         let steps = onuri_interp::pilot::onuri_steps_per_case(task, &reference(task, "A"));
         let ok: Vec<u64> = steps
             .iter()

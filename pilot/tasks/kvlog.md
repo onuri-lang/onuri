@@ -11,7 +11,7 @@ package; in other languages, a main file and modules it imports). Split it as yo
 one possible split is: reading commands, CRC-32 and byte encoding, the device (bytes, write
 budget), segments and records, the index, compaction, recovery, the commands.
 
-**Time limit per case:** Onuri 1,000,000,000 interpreter steps; Rust 1 s; Python 4 s;
+**Time limit per case:** Onuri 600,000,000 interpreter steps; Rust 1 s; Python 4 s;
 TypeScript 3 s. The largest cases run 10,000 generated commands (`GEN`).
 
 ## Input and output
@@ -110,7 +110,9 @@ keep their sequence.
 
 The store keeps, for every key it knows, an **entry**: the key's latest record (where it is
 and its sequence). A key whose entry is a PUT is **live**; a key whose entry is a DEL has a
-**tombstone**. The number of live keys may not exceed the **capacity** (in the superblock).
+**tombstone**. A write may not make the live keys more than the **capacity** (in the
+superblock). They can already be more after a `RECOVER` that read an older superblock (the
+newer slot damaged); then no new key can be added until they are fewer than the capacity.
 
 The store is **up** after a `FORMAT` or `RECOVER` that succeeded, and **down** after a
 command that crashed and after a `RECOVER` that failed. Its counters: the next record
@@ -144,8 +146,9 @@ did not count) is dead.
 A **candidate** is a sealed segment with at least one dead record. Candidates are ordered by
 their **live bytes** (the sizes of their live records added up), fewest first, then by
 segment sequence, lowest first. The **victim** is the first candidate that the store can
-compact: its live bytes fit in the active segment after the write pointer, or a log segment is
-free.
+compact: it has no live bytes (so nothing to copy: it can always be compacted, even with no
+active segment and no free one), its live bytes fit in the active segment after the write
+pointer, or a log segment is free.
 
 To compact a victim, the store appends a copy of each of its live records, in their order in
 the victim: the same bytes, but with the batch number set to 0 and so a new CRC. The key's
@@ -206,7 +209,7 @@ the number of dropped records, and the number of segments erased in step 2.
 | 4 | NO_DEVICE | no `FORMAT` has run yet |
 | 5 | DOWN | the store is down |
 | 6 | NOT_FOUND | the key is not live |
-| 7 | FULL | the capacity would be exceeded |
+| 7 | FULL | a new live key while the live keys are the capacity or more |
 | 8 | NOSPACE | the records do not fit (see "Writing") |
 | 9 | CRASHED | the write budget ran out during this command |
 | 10 | CORRUPT | `RECOVER` found no valid superblock |
@@ -222,7 +225,7 @@ it** and reports the first one that applies; a command that fails a check change
 | Opcode | Command | Operands | Checks, in order | Results |
 |---|---|---|---|---|
 | 1 | FORMAT | `n cap` | 3 if `n` is not 4–64 or `cap` not 1–4096 | — |
-| 2 | PUT | `key L w` | 3 if `L` > 32; 4; 5; 7 if `key` is not live and the live keys are `cap`; 8 | — |
+| 2 | PUT | `key L w` | 3 if `L` > 32; 4; 5; 7 if `key` is not live and the live keys are `cap` or more; 8 | — |
 | 3 | DEL | `key` | 4; 5; 6; 8 | — |
 | 4 | GET | `key` | 4; 5; 6 | `L`, then the value in `ceil(L/4)` words |
 | 5 | BATCH | `m`, then `m` sub-operations | see below | — |
@@ -249,11 +252,12 @@ Details:
 - **BATCH** reads `m`. If `m` is not 1–8, the command ends there with status 3. Otherwise it
   reads `m` sub-operations, one at a time: `2 key L w` (a PUT) or `3 key` (a DEL); a
   sub-operation whose first word is neither ends the command at that word. Its checks: 3 for
-  the first sub-operation that is not 2 or 3 or has `L` > 32; 4; 5; then the sub-operations
-  in order, as if each ran alone after the ones before it: 6 for a DEL of a key that is not
-  live, 7 for a PUT that would exceed the capacity; then 8. A BATCH that fails with 3, 6 or 7
-  outputs the status and then the number (from 1) of the sub-operation at fault, `0` when `m`
-  is out of range. A BATCH that fails otherwise outputs only its status.
+  the first sub-operation that is not 2 or 3 or has `L` > 32; 4; 5; then the sub-operations in
+  order, as if each ran alone after the ones before it: 6 for a DEL of a key that is not live,
+  7 for a PUT of a key that is not live while the live keys are `cap` or more; then 8. A BATCH
+  that fails with 3, 6 or 7 outputs the status and then the number (from 1) of the
+  sub-operation at fault, `0` when `m` is out of range. A BATCH that fails otherwise outputs
+  only its status.
 - **SCAN** outputs how many live keys `k` have `lo ≤ k ≤ hi`, then, for the smallest 8 of
   them (all of them if fewer), in increasing order, `k` and its value length `L`.
 - **COMPACT** compacts the victim, if there is one (whatever the number of free segments), and

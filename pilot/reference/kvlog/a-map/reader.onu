@@ -1,0 +1,156 @@
+// pkg::reader: splits the input words into commands. A command is read whole before it is
+// checked: an unknown opcode stops the program with BAD_OPCODE, a command that runs past the
+// input with TRUNCATED.
+use pkg::errors;
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+pub const FORMAT: u32 = 1;
+pub const PUT: u32 = 2;
+pub const DEL: u32 = 3;
+pub const GET: u32 = 4;
+pub const BATCH: u32 = 5;
+pub const SCAN: u32 = 6;
+pub const COMPACT: u32 = 7;
+pub const CONFIG: u32 = 8;
+pub const CRASH: u32 = 9;
+pub const RECOVER: u32 = 10;
+pub const POKE: u32 = 11;
+pub const DUMP: u32 = 12;
+pub const STAT: u32 = 13;
+pub const GEN: u32 = 14;
+
+// A BATCH whose `m` is out of range (its fault number is 0).
+pub const BAD_M: u32 = 100;
+
+// One command: the opcode and its operands. For BATCH: `m`, the sub-operations read (opcode 2 or
+// 3, key, L, w) and `bad`, the number (from 1) of the first faulty one (0: none; BAD_M).
+pub struct Sub {
+    op: u32,
+    key: u32,
+    l: u32,
+    w: u32,
+}
+
+pub struct Cmd {
+    op: u32,
+    a: [u32; 3],
+    m: u32,
+    bad: u32,
+    subs: Vec<Sub>,
+}
+
+pub struct Reader {
+    pos: u32,
+    len: u32,
+}
+
+pub fn new_reader() -> Reader {
+    return Reader { pos: 0, len: input_len() };
+}
+
+pub fn new_cmd() -> Cmd {
+    return Cmd {
+        op: 0,
+        a: [0u32; 3],
+        m: 0,
+        bad: 0,
+        subs: Vec::new(),
+    };
+}
+
+pub fn done(r: &Reader) -> bool {
+    return r.pos >= r.len;
+}
+
+fn left(r: &Reader) -> u32 {
+    return r.len - r.pos;
+}
+
+fn take(r: &mut Reader) -> u32 {
+    let v = input(r.pos);
+    r.pos += 1;
+    return v;
+}
+
+// Operand words after the opcode (BATCH reads its own).
+fn arity(op: u32) -> u32 {
+    if op == COMPACT || op == RECOVER || op == STAT {
+        return 0;
+    }
+    if op == DEL || op == GET || op == CONFIG || op == CRASH {
+        return 1;
+    }
+    if op == FORMAT || op == SCAN || op == POKE || op == DUMP {
+        return 2;
+    }
+    return 3;
+}
+
+// Reads the next command into `c`: 0, or the status that stops the program.
+pub fn next(r: &mut Reader, c: &mut Cmd) -> u32 {
+    let op = take(r);
+    if op < FORMAT || op > GEN {
+        return errors::BAD_OPCODE;
+    }
+    c.op = op;
+    if op == BATCH {
+        return read_batch(r, c);
+    }
+    let n = arity(op);
+    if left(r) < n {
+        return errors::TRUNCATED;
+    }
+    for i in 0..n {
+        c.a[i] = take(r);
+    }
+    return 0;
+}
+
+// BATCH: `m`, then `m` sub-operations `2 key L w` or `3 key`. An `m` out of range ends the
+// command after it; a sub-operation whose first word is neither ends it at that word.
+fn read_batch(r: &mut Reader, c: &mut Cmd) -> u32 {
+    c.subs.clear();
+    if left(r) < 1 {
+        return errors::TRUNCATED;
+    }
+    let m = take(r);
+    c.m = m;
+    c.bad = 0;
+    if m < 1 || m > 8 {
+        c.bad = BAD_M;
+        return 0;
+    }
+    for i in 0..m {
+        if left(r) < 1 {
+            return errors::TRUNCATED;
+        }
+        let t = take(r);
+        if t == 2 {
+            if left(r) < 3 {
+                return errors::TRUNCATED;
+            }
+            let key = take(r);
+            let l = take(r);
+            let w = take(r);
+            if l > 32 && c.bad == 0 {
+                c.bad = i + 1;
+            }
+            c.subs.push(Sub { op: t, key: key, l: l, w: w });
+        } else if t == 3 {
+            if left(r) < 1 {
+                return errors::TRUNCATED;
+            }
+            let key = take(r);
+            c.subs.push(Sub { op: t, key: key, l: 0, w: 0 });
+        } else {
+            if c.bad == 0 {
+                c.bad = i + 1;
+            }
+            c.m = i + 1;
+            return 0;
+        }
+    }
+    return 0;
+}

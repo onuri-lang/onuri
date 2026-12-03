@@ -51,7 +51,9 @@ pub fn limits(t: &Task) -> Result<Option<Limits>, String> {
             .and_then(|x| x.replace(',', "").parse().ok())
             .ok_or_else(bad)?;
         match (w.first().copied(), w.get(2).copied()) {
-            (Some("Onuri"), Some("interpreter")) if n.fract() == 0.0 => steps = Some(n as u64),
+            (Some("Onuri"), Some("interpreter")) if n.fract() == 0.0 && n >= 1.0 => {
+                steps = Some(n as u64)
+            }
             (Some(l), Some("s")) if n > 0.0 => {
                 let d = Some(Duration::from_secs_f64(n));
                 match l {
@@ -108,7 +110,8 @@ pub const BENCH: [&str; 10] = [
 pub const STAGE1: [&str; 10] = crate::stage1::NAMES;
 
 /// Stage-2 benchmark tasks (ADR-0010 decision 5): packages of several files, graded with fix
-/// rounds on the visible cases. Defined in `crate::stage2`.
+/// rounds on the visible cases. Defined in `crate::stage2`. Candidates of the harder set
+/// (`stage2::CANDIDATES`, ADR-0020) are included; a run uses `stage2::active()`.
 pub const STAGE2: [&str; crate::stage2::NAMES.len()] = crate::stage2::NAMES;
 
 static REGISTERED: Mutex<Vec<&'static Task>> = Mutex::new(Vec::new());

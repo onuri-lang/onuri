@@ -332,7 +332,8 @@ fn live(h: &BTreeMap<u32, Vec<usize>>, m: &Mem, s: usize, r: &Rec) -> bool {
     }
 }
 
-/// The segment compaction would take, if any.
+/// The segment compaction would take, if any. A candidate with no live bytes copies nothing,
+/// so it can always be compacted, even with no active segment and no free one.
 fn victim(dev: &Dev, m: &Mem) -> Option<usize> {
     let free = dev.free().len();
     let h = holders(dev);
@@ -354,7 +355,9 @@ fn victim(dev: &Dev, m: &Mem) -> Option<usize> {
     cands.sort();
     cands
         .into_iter()
-        .find(|&(bytes, _, _)| (m.active.is_some() && bytes <= SEG - m.wp) || free >= 1)
+        .find(|&(bytes, _, _)| {
+            bytes == 0 || (m.active.is_some() && bytes <= SEG - m.wp) || free >= 1
+        })
         .map(|(_, _, s)| s)
 }
 
@@ -617,7 +620,9 @@ impl Kv {
         }
         self.up()?;
         let m = self.mem.as_ref().unwrap();
-        if !m.is_live(key) && m.live_keys() == m.cap {
+        // `>=`, not `==`: after recovery reads an older superblock (a newer slot damaged), the
+        // capacity can be below the live keys.
+        if !m.is_live(key) && m.live_keys() >= m.cap {
             return Err(FULL);
         }
         self.write(vec![(PUT, key, len, w)], false)
@@ -689,7 +694,7 @@ impl Kv {
                 }
                 live.retain(|&k| k != key);
             } else if !has {
-                if live.len() as u32 == m.cap {
+                if live.len() as u32 >= m.cap {
                     return Err((FULL, Some(i as u32 + 1)));
                 }
                 live.push(key);
@@ -967,6 +972,20 @@ pub fn statuses(input: &[u32]) -> Vec<u32> {
     play(input).1
 }
 
+/// Whether a case runs more than 2,000 generated commands in all (the large runs of `scale`):
+/// the tests leave these to the heavy run (`STAGE2_HEAVY=1`); grading always runs them.
+pub fn heavy(input: &[u32]) -> bool {
+    let (mut pos, mut generated) = (0, 0u64);
+    while pos < input.len() {
+        match read(input, &mut pos) {
+            Cmd::Stop(_) => break,
+            Cmd::Op(14, a) => generated += a[1] as u64,
+            Cmd::Op(..) => {}
+        }
+    }
+    generated > 2000
+}
+
 /// Whether a case is within the text's limits.
 pub fn within(c: &[u32]) -> bool {
     c.len() <= MAX_INPUT
@@ -1216,7 +1235,55 @@ fn more_edges() -> Vec<Vec<u32>> {
             1, 4, 8, 2, 1, 0, 0, 2, 2, 0, 0, 8, 2, 8, 1, 9, 1, 2, 3, 0, 0, 2, 1, 33, 0, 3, 9, 10,
             2, 1, 33, 0, 8, 2, 13,
         ],
+        lost_config(),
+        zero_live_victim(false),
+        zero_live_victim(true),
     ]
+}
+
+/// A victim with no live bytes while no segment is active and none is free: it can always be
+/// compacted. Segment 1 holds 10 overwrites of key 1 (all dead), segment 2 its live copy; a
+/// crash in CONFIG brings the store down, POKEs forge a valid header (sequence 9) on segment 3
+/// and a bad record after it. Recovery: 3 segments in use, the newest (3) ends torn, so none is
+/// active. Then a PUT compacts segment 1 (nothing to copy) and is NOSPACE with 1 segment free;
+/// or COMPACT outputs 1.
+fn zero_live_victim(compact_cmd: bool) -> Vec<u32> {
+    let mut v = vec![1, 4, 8];
+    for i in 0..11 {
+        v.extend([2, 1, 32, i]);
+    }
+    v.extend([9, 1, 8, 8]);
+    let mut h = vec![0x53, 0x47, 3, 0, 9, 0, 0, 0];
+    let c = crc32(&h);
+    h.extend(c.to_le_bytes());
+    for (i, b) in h.iter().enumerate() {
+        v.extend([11, 1536 + i as u32, *b as u32]);
+    }
+    v.extend([11, 1548, 0, 10, 13]);
+    if compact_cmd {
+        v.extend([7, 13, 7, 2, 3, 4, 7, 13]);
+    } else {
+        v.extend([2, 2, 4, 7, 13, 4, 1]);
+    }
+    v
+}
+
+/// A lost CONFIG: capacity 2, CONFIG 4 (generation 2, slot 1), 4 live keys; then slot 1 is
+/// damaged while the store is down, and recovery reads generation 1: capacity 2 below 4 live
+/// keys. PUT of a live key works; a new key is FULL (the live keys are the capacity or more),
+/// also in a BATCH, also after a DEL in the same batch; CONFIG below the live keys is FULL. Two
+/// DELs later a new key fits again, and a third is FULL at exactly the capacity.
+fn lost_config() -> Vec<u32> {
+    let mut v = vec![1, 4, 2, 8, 4];
+    for k in 1..=4 {
+        v.extend([2, k, 0, 0]);
+    }
+    v.extend([9, 1, 2, 9, 0, 0, 11, 256, 0, 10, 13, 2, 1, 4, 7, 2, 5, 0, 0]);
+    v.extend([5, 1, 2, 6, 0, 0, 5, 2, 3, 1, 2, 7, 0, 0, 8, 3]);
+    v.extend([
+        3, 1, 3, 2, 3, 3, 2, 5, 0, 0, 2, 6, 0, 0, 8, 4, 2, 6, 0, 0, 13,
+    ]);
+    v
 }
 
 /// A random command stream, mostly commands that succeed, whose outputs fit.
