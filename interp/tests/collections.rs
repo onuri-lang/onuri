@@ -1395,8 +1395,20 @@ fn ch() { critical { let c = G.pop(); match c { Some(x) => {} None => {} } } }
     for (name, src, want) in cases {
         let d = err(&src);
         assert_eq!(d.kind, "type", "{name}: {}", d.to_json());
+        // An index or a range bound that changes what the view it indexes or slices borrows
+        // (`v.as_slice()[h(&mut v)]`, `&v[0..h(&mut v) + 1]`) is rejected for that before the
+        // stage 1 rule sees the view: the same shapes over a `FixedVec` were accepted and read
+        // stale slots (value-scope loan fix).
+        let index = name.starts_with('h')
+            && (d
+                .msg
+                .contains("changes `v`, which the view it indexes borrows")
+                || d.msg
+                    .contains("changes `v`, which the view it slices borrows")
+                || d.msg
+                    .contains("changes `b`, which the view it slices borrows"));
         assert!(
-            want.split('|').any(|w| d.msg.contains(w)),
+            index || want.split('|').any(|w| d.msg.contains(w)),
             "{name}: {}",
             d.to_json()
         );

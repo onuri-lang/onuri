@@ -1,0 +1,8 @@
+// The range of `get` on a `FixedString`'s text clears the string (#143).
+extern fn output(v: u32);
+fn pushb(b: &mut FixedString<8>) -> u32 { b.clear(); return 3u32; }
+#[entry] fn main() {
+    var b: FixedString<8> = FixedString::new();
+    let _ = b.push_str("abcd");
+    match b.as_str().get(0u32..pushb(&mut b)) { Some(s) => { for c in s.chars() { output(c); } } None => {} }
+}
