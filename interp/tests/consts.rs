@@ -695,6 +695,8 @@ fn every_object_fits_32_bit_sizes_in_full() {
         "fn f(s: &[FixedString<0x40000000>; 2]) { }\n#[entry] fn main() { }",
         "struct S { v: FixedVec<u32, 0x1000000> }\nfn f(s: &[S; 64]) { }\n#[entry] fn main() { }",
         "#[entry] fn main() { var a = [0u64; 0x40000000]; }",
+        "const H: u32 = 0x10000000;\nenum E { A([u64; H]), B }\n#[entry] fn main() { let e = E::B; let f = e; }",
+        "enum E { A([u64; 0x10000000]), B }\n#[entry] fn main() { }",
         "fn w(x: Waker) -> Option<u32> { return None; }\n#[tasks(0x10000000)] async fn t(k: u64) { let x = await w(); }\n#[entry] fn main() { }",
     ] {
         let d = reject(src);

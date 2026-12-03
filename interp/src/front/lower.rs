@@ -9352,7 +9352,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     ));
                 }
             }
-            register_enum(name, vs, from.clone());
+            let ty = register_enum(name, vs, from.clone());
+            // Checked at the declaration like a struct: a binding without a written type
+            // (`let e = E::B;`) names no type for `ir_ty` to check.
+            fits_target(&ty, *line)?;
             continue;
         }
         let Item::Resource {
