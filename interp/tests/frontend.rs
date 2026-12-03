@@ -1390,10 +1390,15 @@ fn spec_long_forms_compile_and_listed_gaps_are_rejected() {
     // spec/syntax-v0.md section 5, "Not in the v0 frontend": the long forms work...
     let ok = "extern fn output(v: u32);\nglobal var n: u32 = 8;\n#[entry] fn main() {\n    var a: [u32; 4] = [0u32; 4];\n    var i = 0u32;\n    while i < 4 { a[i] = i; i = i + 1; }\n    output(a[3] + n);\n}";
     assert!(compile(ok).is_ok(), "{:?}", compile(ok).err());
-    // ...and the listed short forms are rejected, not silently accepted.
-    for bad in [
+    // `const` items and array list literals are in (RFC-0012 4.1, 4.2; ADR-0012 step 4).
+    for now_ok in [
         "const N: u32 = 8;\n#[entry] fn main() { }",
         "#[entry] fn main() { let a = [1u32, 2, 3]; }",
+    ] {
+        assert!(compile(now_ok).is_ok(), "{:?}", compile(now_ok).err());
+    }
+    // ...and the listed short forms are rejected, not silently accepted.
+    for bad in [
         "fn f() -> (u32, u32) { return (1, 2); }\n#[entry] fn main() { }",
         "struct P { x: u32 }\n#[entry] fn main() { }",
         "fn f() -> Option<u32> { return None; }\n#[entry] fn main() { }",

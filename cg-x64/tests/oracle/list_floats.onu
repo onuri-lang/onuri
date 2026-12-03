@@ -1,0 +1,39 @@
+// cases: 0 | 1 | 2 | 3
+// Float `const` tables and folded float consts (RFC-0012 4.1: folded by the run-time rules of
+// the type's width), and float list literals (4.2). A folded `0.1 + 0.2` must equal the same
+// sum computed at run time, bit for bit.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+const TENTH: f32 = 0.1;
+const SUM32: f32 = 0.1 + 0.2;
+const SUM64: f64 = 0.1 + 0.2;
+const THIRD: f64 = 1.0 / 3.0;
+const SCALE: [f32; 4] = [0.5, 1.5, -2.25, 1000000.0];
+const WIDE: [f64; 3] = [0.1, -0.0, 12345.678];
+const ROUND: i32 = (SUM64 * 1000000.0) as i32;
+
+#[entry]
+fn main() {
+    let i = input(0);
+    let a = TENTH;
+    let b = 0.2f32;
+    if a + b == SUM32 {
+        output(1);
+    }
+    let c = 0.1;
+    if c + 0.2 == SUM64 {
+        output(2);
+    }
+    if THIRD * 3.0 == 1.0 {
+        output(3);
+    }
+    output(ROUND as u32);
+    output((SCALE[i] * 4.0 + 16.0) as u32);
+    output((WIDE[i % 3] * 10.0 + 100.0) as u32);
+    let local: [f32; 3] = [a, b, SCALE[i]];
+    let wide = [THIRD, c, 2.5];
+    output((local[0] * 100.0 + local[2] * 8.0 + 20.0) as u32);
+    output((wide[0] * 300.0 + wide[2]) as u32);
+}

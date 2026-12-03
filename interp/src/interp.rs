@@ -501,6 +501,26 @@ impl<'m, H: Host> Machine<'m, H> {
                 m.globals.insert(g.name.clone(), idx);
                 continue;
             }
+            if let Some(es) = &g.elems {
+                // A typed `rodata` array (RFC-0012 `const` tables): one slot per scalar leaf.
+                let t = g.leaf_ty();
+                let mut vals = Vec::new();
+                for l in es {
+                    vals.push(match lit_val(t, *l, 0) {
+                        Ok(v) => v,
+                        Err(Fault::Err(d)) => return Err(d),
+                        Err(Fault::Halt) => unreachable!(),
+                    });
+                }
+                let idx = m.mem.alloc(vals.len() as u64, None);
+                let o = &mut m.mem.objs[idx];
+                for (slot, v) in o.slots.iter_mut().zip(vals) {
+                    *slot = Some(v);
+                }
+                o.readonly = true;
+                m.globals.insert(g.name.clone(), idx);
+                continue;
+            }
             // An array global starts with every element set to the literal.
             let mut elem = &g.ty;
             while let Ty::Array(e, _) = elem {

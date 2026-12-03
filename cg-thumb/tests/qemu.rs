@@ -636,6 +636,52 @@ fn text_literals_stay_in_flash() {
     assert_eq!(sim(&big.elf, false).unwrap(), expected(&m, None));
 }
 
+#[test]
+fn types_past_2_31_bytes_are_rejected_not_wrapped() {
+    // Review of #114: `size` arithmetic in u32 used to wrap, so a huge local got a frame of
+    // 0 bytes. Every type the module names must fit in 2^31 bytes, or lowering fails.
+    for (decl, body) in [
+        ("", "  %a = stack.alloc [u64; 1073741824]\n  ret"),
+        ("", "  %a = stack.alloc [[u8; 65536]; 65537]\n  ret"),
+        (
+            "global @g: [u32; 1073741824] = 0\n",
+            "  %p = global.addr @g\n  ret",
+        ),
+    ] {
+        let src = format!("onuri.ir 0\n{decl}entry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n");
+        let m = parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let Err(e) = lower(&m, &opts()) else {
+            panic!("lowered, but must fail:\n{src}");
+        };
+        assert!(e.msg.contains("2^31"), "{src}: {}", e.to_json());
+    }
+}
+
+#[test]
+fn const_tables_are_naturally_aligned_in_flash() {
+    // RFC-0012 section 5 (E10): a `const` table is typed rodata with its element type's natural
+    // alignment, also right after an odd-length text literal, and stays in flash.
+    let src = r#"const W: [u32; 2] = [0x11223344, 7];
+const D: [u64; 2] = [0x0102030405060708, 9];
+const H: [u16; 3] = [1, 2, 3];
+fn n(s: &str) -> u32 { return s.byte_len(); }
+#[entry] fn main() -> u32 { let i = 1u32; return n("odd") + W[i] + D[i] as u32 + H[i] as u32 + W[0] + (D[0] >> 32) as u32; }"#;
+    let m = module_of(src);
+    let img = lower(&m, &opts()).unwrap();
+    assert!(img.symbol("@str.0").is_some());
+    for (g, align) in [("@W", 4), ("@D", 8), ("@H", 2)] {
+        let at = img
+            .symbol(g)
+            .unwrap_or_else(|| panic!("{g} is in the image"));
+        assert_eq!(at % align, 0, "{g} at {at:#x} is not {align}-aligned");
+        assert!(
+            at < cg_thumb::lower::RAM_BASE,
+            "{g} at {at:#x} is not in flash"
+        );
+    }
+    assert_eq!(sim(&img.elf, false).unwrap(), expected(&m, None));
+}
+
 fn module_of(src: &str) -> Module {
     compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()))
 }

@@ -109,6 +109,54 @@ pub struct Global {
     /// `rodata @g: [u8; N] = b"…"`: read-only static bytes (RFC-0006 text literals). When set,
     /// `ty` is `[u8; N]` with `N` = the byte count, `init` is unused and stores are errors.
     pub bytes: Option<Vec<u8>>,
+    /// `rodata @g: [T; N] = [lit, …]`: a typed read-only array (RFC-0012 section 5, `const`
+    /// arrays). `T` is a scalar or an array of scalars; the literals are its scalar leaves in
+    /// order. When set, `init` is unused and stores are errors, as for `bytes`.
+    pub elems: Option<Vec<Lit>>,
+}
+
+impl Global {
+    /// Read-only data: a byte string or a typed array (`rodata`).
+    pub fn is_rodata(&self) -> bool {
+        self.bytes.is_some() || self.elems.is_some()
+    }
+
+    /// The scalar type of the leaves of a typed `rodata` array (or `u8` for bytes).
+    pub fn leaf_ty(&self) -> &Ty {
+        let mut t = &self.ty;
+        while let Ty::Array(e, _) = t {
+            t = e;
+        }
+        t
+    }
+
+    /// The bytes of a `rodata` object in little-endian order (every target so far): the byte
+    /// string itself, or each leaf at its type's size. `None` for a writable global.
+    pub fn rodata_le(&self) -> Option<Vec<u8>> {
+        if let Some(bs) = &self.bytes {
+            return Some(bs.clone());
+        }
+        let t = self.leaf_ty();
+        let n = t.size()? as usize;
+        let mut out = Vec::new();
+        for l in self.elems.as_ref()? {
+            let bits: u64 = match (t, l) {
+                (Ty::Float { bits: 32 }, Lit::Float(_, f)) => f.to_bits() as u64,
+                (Ty::Float { .. }, Lit::Float(d, _)) => d.to_bits(),
+                (_, Lit::Int(v)) => *v as u64,
+                (_, Lit::Bool(b)) => *b as u64,
+                (_, Lit::Float(..)) => return None,
+            };
+            out.extend_from_slice(&bits.to_le_bytes()[..n]);
+        }
+        Some(out)
+    }
+
+    /// The alignment of a `rodata` object: its element type's natural alignment (the same as a
+    /// `global` of that type; RFC-0012 section 5, E10). A backend never places it lower.
+    pub fn rodata_align(&self) -> u64 {
+        self.leaf_ty().size().unwrap_or(1).max(1)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

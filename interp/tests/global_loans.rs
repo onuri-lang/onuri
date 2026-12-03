@@ -132,7 +132,8 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("s09", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s10", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s11", Run::Err("`G` is a `global var` viewed here, and a")),
-        ("s12", Run::Err("expected `;`, found Punct(\"]\")")),
+        // Parsed since list literals (RFC-0012 4.2); `sel(&G)` is rejected first.
+        ("s12", Run::Err("`G` is a `global`: v0 passes a global")),
         ("s13", Run::Err("`G` is a `global`: v0 passes a global co")),
         ("s14", Run::Err("`G` is a `global`: v0 passes a global co")),
         ("s15", Run::Err("`G` is a `global`: v0 passes a global co")),
@@ -142,7 +143,8 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("s22", Run::Err("`S` is a `global var` viewed here, and a")),
         ("v01", Run::Err("references are only parameter types in t")),
         ("v02", Run::Err("field `opt`: a resource that holds a vie")),
-        ("v03", Run::Err("expected `;`, found Punct(\",\")")),
+        // Parsed since list literals (RFC-0012 4.2): an array of views is `const_of_views`.
+        ("v03", Run::Err("an array of references (`[&str; N]`) is")),
         ("v04", Run::Err("field `s`: a resource that holds a view ")),
         ("v05", Run::Ok),
         ("v06", Run::Err("`inout` is a reserved keyword")),

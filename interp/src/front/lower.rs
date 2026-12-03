@@ -19,6 +19,14 @@ fn err(line: usize, msg: impl Into<String>) -> Diag {
     Diag::new("type", line, msg)
 }
 
+/// `"rule": "const_of_views"` (RFC-0012 4.1, B4): a table of references is stored as offsets, so
+/// no view of the table itself, and no whole use of it, may exist.
+pub(crate) fn const_of_views(line: usize, what: &str) -> Diag {
+    Diag::new("type", line, format!("{what} (RFC-0012 4.1)"))
+        .with("rule", "const_of_views")
+        .with("fix", "index it: `for i in 0..N { let s = NAMES[i]; … }`")
+}
+
 /// A `resource struct`: its IR type, field names and destructor.
 #[derive(Clone)]
 struct ResInfo {
@@ -401,6 +409,8 @@ fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
             | ExprKind::Neg(x)
             | ExprKind::Cast(x, _)
             | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x)
             | ExprKind::Inout(x)
             | ExprKind::MutBorrow(x)
             | ExprKind::Deref(x)
@@ -416,9 +426,10 @@ fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
                 ex(b, f);
                 ex(c, f);
             }
-            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
-                xs.iter().for_each(|x| ex(x, f))
-            }
+            ExprKind::Call(_, xs)
+            | ExprKind::ArrayList(xs)
+            | ExprKind::Static(_, _, xs)
+            | ExprKind::Variant(_, _, xs) => xs.iter().for_each(|x| ex(x, f)),
             ExprKind::Method(r, _, xs) => {
                 ex(r, f);
                 xs.iter().for_each(|x| ex(x, f));
@@ -838,6 +849,9 @@ fn pat_tys(p: &Pat, ty: &Ty, out: &mut Vec<Option<Ty>>) {
 thread_local! {
     // Distinct text literals of the module being lowered, in order: `@str.N` (RFC-0006).
     static TEXTS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The consts lowered to read-only data (RFC-0012 4.1), by name: `None` for an array of
+    /// scalars, `Some(n)` for a table of `n` texts.
+    static CONST_TABLES: std::cell::RefCell<HashMap<String, Option<u64>>> = std::cell::RefCell::new(HashMap::new());
 }
 
 /// The read-only global holding text literal `bs`; identical literals share one.
@@ -861,6 +875,16 @@ fn text_name(k: usize) -> String {
 /// are registered (it is emitted with `bytes: Some(…)`).
 fn is_text_rodata(g: &str) -> bool {
     TEXTS.with(|t| (0..t.borrow().len()).any(|k| text_name(k) == g))
+        || g.strip_prefix('@').is_some_and(|n| {
+            let n = n.strip_suffix(".text").unwrap_or(n);
+            is_const_table(n)
+        })
+}
+
+/// `n` names a const stored as read-only data (RFC-0012 4.1): an array of scalars or a table
+/// of text. Like a text literal, it is static and never changes.
+fn is_const_table(n: &str) -> bool {
+    CONST_TABLES.with(|c| c.borrow().contains_key(n))
 }
 
 /// "expected `&str`, found `&[u8]`" with the conversion that S7 allows.
@@ -938,6 +962,56 @@ fn resource(name: &str) -> Option<ResInfo> {
 }
 
 pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
+    let ty = ir_ty_of(t, line)?;
+    fits_target(&ty, line)?;
+    Ok(ty)
+}
+
+/// The largest object the targets hold: their sizes are 32-bit (RFC-0012 4.1).
+const OBJECT_LIMIT: u64 = 1 << 31;
+
+/// Size and alignment in bytes with natural alignment, pointers 8 bytes (the widest target),
+/// as checked arithmetic: `None` past `u64`.
+fn obj_size(t: &Ty) -> Option<(u64, u64)> {
+    Some(match t {
+        Ty::Int { bits, .. } | Ty::Float { bits } => ((*bits as u64) / 8, (*bits as u64) / 8),
+        Ty::Bool => (1, 1),
+        Ty::Unit => (0, 1),
+        Ty::Ptr { .. } => (8, 8),
+        Ty::Array(e, n) => {
+            let (s, a) = obj_size(e)?;
+            (s.checked_mul(*n)?, a)
+        }
+        Ty::Struct(_, fs) => {
+            let (mut at, mut al) = (0u64, 1u64);
+            for f in fs {
+                let (s, a) = obj_size(f)?;
+                at = at.checked_next_multiple_of(a)?.checked_add(s)?;
+                al = al.max(a);
+            }
+            (at.checked_next_multiple_of(al)?, al)
+        }
+    })
+}
+
+/// An object of type `t` fits the targets' 32-bit sizes: at most 2^31 bytes, nested arrays,
+/// struct fields (with padding) and fixed collections' inline storage counted in full.
+fn fits_target(t: &Ty, line: usize) -> R<()> {
+    match obj_size(t) {
+        Some((s, _)) if s <= OBJECT_LIMIT => Ok(()),
+        s => Err(err(
+            line,
+            format!(
+                "`{}` takes {} bytes, more than a 32-bit target holds in one object (2^31 bytes; RFC-0012 4.1)",
+                ty_name(t),
+                s.map_or("more than 2^64".to_string(), |(s, _)| s.to_string())
+            ),
+        )
+        .with("rule", "object_too_large")),
+    }
+}
+
+fn ir_ty_of(t: &TyExpr, line: usize) -> R<Ty> {
     Ok(match t {
         TyExpr::Unit => Ty::Unit,
         TyExpr::Named(n) if n == "str" || n == "CStr" => {
@@ -969,6 +1043,19 @@ pub fn ir_ty(t: &TyExpr, line: usize) -> R<Ty> {
                 }
             },
         },
+        // RFC-0012 4.1 (B4): `[&str; N]` is only the type of a `const`, read by index.
+        TyExpr::Array(e, _) if matches!(**e, TyExpr::Ref(..)) => {
+            return Err(const_of_views(
+                line,
+                "an array of references (`[&str; N]`) is only the type of a `const`, read by index",
+            ));
+        }
+        TyExpr::ArrayN(_, n) | TyExpr::StdN(_, _, n) => {
+            return Err(err(
+                line,
+                format!("`{n}` is not a `const`: a length is a number or a `u32` const"),
+            ));
+        }
         TyExpr::Array(e, n) => {
             let et = ir_ty(e, line)?;
             if class_of(&et).is_some() {
@@ -2002,7 +2089,7 @@ impl Fx<'_> {
             ExprKind::Str(_) if self.cand != Candidate::A => {
                 return Err(err(line, "text (RFC-0006) is candidate A only in v0"));
             }
-            ExprKind::Str(_) => {
+            ExprKind::Str(_) | ExprKind::ConstText(..) => {
                 return Err(err(
                     line,
                     "a text literal is a `&str` view: bind it with `let`, pass it, compare it or store it in a `&str` field",
@@ -2017,10 +2104,10 @@ impl Fx<'_> {
             ExprKind::Call(name, args) if TEXT_BUILTINS.contains(&name.as_str()) => {
                 self.text_builtin(name, args, line)?
             }
-            ExprKind::ArrayRepeat(..) => {
+            ExprKind::ArrayRepeat(..) | ExprKind::ArrayList(_) | ExprKind::ArrayRepeatN(..) => {
                 return Err(err(
                     line,
-                    "an array literal can only initialize a `let`/`var` binding",
+                    "an array literal can only initialize a `let`/`var` binding, a field or a `const`, or be passed to an array parameter",
                 ));
             }
             ExprKind::Await(_) => {
@@ -2281,6 +2368,19 @@ impl Fx<'_> {
                             if ps.by_ref {
                                 places.extend(self.arg_roots(inner).map(|r| (r, false)));
                             }
+                        }
+                        // An array literal passed to an array parameter (RFC-0012 4.2): a new
+                        // stack array that the callee reads.
+                        PTy::Arr(t)
+                            if !inout
+                                && matches!(
+                                    inner.kind,
+                                    ExprKind::ArrayList(_) | ExprKind::ArrayRepeat(..)
+                                ) =>
+                        {
+                            let tmp = self.slot(t.clone(), a.line);
+                            self.init_field(&tmp, inner, t)?;
+                            vals.push(tmp);
                         }
                         PTy::Val(t) | PTy::Arr(t) => {
                             let (p, pt, m) = self.ref_place(inner)?;
@@ -2917,6 +3017,31 @@ impl Fx<'_> {
         Ok(())
     }
 
+    /// Fill the array of `n` elements of type `et` at `p` from the list literal `es` (RFC-0012
+    /// 4.2), left to right. Elements are plain data: no reference or view (B4), and no
+    /// resource (v0 stores no resource in an array).
+    fn fill_list(&mut self, p: &str, es: &[Expr], et: &Ty, n: u64, line: usize) -> R<()> {
+        if es.len() as u64 != n {
+            return Err(err(
+                line,
+                format!("expected an array of {n} elements, found {}", es.len()),
+            ));
+        }
+        list_elem(et, line)?;
+        for (k, x) in es.iter().enumerate() {
+            if matches!(x.kind, ExprKind::Str(_)) {
+                return Err(const_of_views(
+                    x.line,
+                    "an array element may not be a reference or view: `[\"a\", \"b\"]` is only a `const` initializer",
+                ));
+            }
+            let i = self.konst(u32t(), k as i128, line);
+            let q = self.emit(Op::ElemAddr(p.to_string(), i), line);
+            self.init_field(&q, x, et)?;
+        }
+        Ok(())
+    }
+
     /// Store `v` into all `n` elements of the array at `arr` (a counted loop).
     fn fill(&mut self, arr: &str, v: &str, n: u64, line: usize) {
         let u32t = Ty::Int {
@@ -2961,6 +3086,7 @@ impl Fx<'_> {
             ExprKind::Call(f, _) => self.sigs.get(f).is_some_and(|s| s.ret_view),
             ExprKind::Field(..) => self.field_type(e).is_some_and(|t| view_field(&t).is_some()),
             ExprKind::Str(_)
+            | ExprKind::ConstText(..)
             | ExprKind::Method(..)
             | ExprKind::UnsafeBlock(..)
             | ExprKind::Try(..) => self.view_kind(e).is_some(),
@@ -2980,7 +3106,7 @@ impl Fx<'_> {
                         .or_else(|| Some(view_field(&self.chk_ty(v)?)?.2))
                 })
             }
-            ExprKind::Str(_) => Some(VKind::Str),
+            ExprKind::Str(_) | ExprKind::ConstText(..) => Some(VKind::Str),
             ExprKind::Var(n) => match self.lookup(n)? {
                 Binding::Slice(.., k) => Some(k),
                 _ => None,
@@ -3013,6 +3139,34 @@ impl Fx<'_> {
         }
     }
 
+    /// `NAMES[i]` of a const table of text (RFC-0012 4.1): bounds-check `i`, then read its
+    /// offset and length from `@NAMES` (a `[u32; 2N]`) and view the bytes in `@NAMES.text`.
+    fn const_text(
+        &mut self,
+        n: &str,
+        i: &Expr,
+        line: usize,
+    ) -> R<(String, Ty, String, bool, VKind)> {
+        let count = CONST_TABLES
+            .with(|c| c.borrow().get(n).copied().flatten())
+            .ok_or_else(|| err(line, format!("`{n}` is not a const table of text")))?;
+        let (iv, _) = self.typed(i, &u32t())?;
+        let len = self.konst(u32t(), count as i128, line);
+        self.emit_void(Op::BoundsCheck(iv.clone(), len), line);
+        let tbl = self.emit(Op::GlobalAddr(format!("@{n}")), line);
+        let two = self.konst(u32t(), 2, line);
+        let k = self.emit(Op::Bin(BinOp::Mul, Some(Overflow::Wrap), iv, two), line);
+        let po = self.emit(Op::ElemAddr(tbl.clone(), k.clone()), line);
+        let off = self.emit(Op::Load(po), line);
+        let one = self.konst(u32t(), 1, line);
+        let k1 = self.emit(Op::Bin(BinOp::Add, Some(Overflow::Wrap), k, one), line);
+        let pl = self.emit(Op::ElemAddr(tbl, k1), line);
+        let n_bytes = self.emit(Op::Load(pl), line);
+        let blob = self.emit(Op::GlobalAddr(format!("@{n}.text")), line);
+        let first = self.emit(Op::ElemAddr(blob, off), line);
+        Ok((first, u8t(), n_bytes, false, VKind::Str))
+    }
+
     /// A view of consecutive elements: element pointer, element type, length, assignable, kind.
     /// Accepts an array place, a view (parameter, binding, field, call result, text literal), or a
     /// projection `a[lo..hi]` of either.
@@ -3040,6 +3194,9 @@ impl Fx<'_> {
             let first = self.emit(Op::ElemAddr(slot, zero), line);
             let len = self.konst(u32t(), bs.len() as i128, line);
             return Ok((first, u8t(), len, false, VKind::Elems));
+        }
+        if let ExprKind::ConstText(n, i) = &e.kind {
+            return self.const_text(n, i, line);
         }
         if let ExprKind::Str(t) = &e.kind {
             // A text literal: static read-only bytes, one copy per distinct literal.
@@ -3395,6 +3552,7 @@ impl Fx<'_> {
             }
             ExprKind::Inout(_) | ExprKind::MutBorrow(_) => true,
             ExprKind::Str(_)
+            | ExprKind::ConstText(..)
             | ExprKind::Method(..)
             | ExprKind::UnsafeBlock(..)
             | ExprKind::Try(..)
@@ -3441,6 +3599,7 @@ impl Fx<'_> {
                 return Ok(Binding::Slice(p, et, len, m, k));
             }
             ExprKind::Str(_)
+            | ExprKind::ConstText(..)
             | ExprKind::Method(..)
             | ExprKind::UnsafeBlock(..)
             | ExprKind::Try(..) => {
@@ -3503,7 +3662,7 @@ impl Fx<'_> {
     /// Candidate A: lower `return &…` in a function that returns a reference.
     fn return_ref(&mut self, e: &Expr) -> R<String> {
         let (m, src) = self.ret_ref.clone().unwrap();
-        if let ExprKind::Str(_) = &e.kind
+        if let ExprKind::Str(_) | ExprKind::ConstText(..) = &e.kind
             && self.ret_view
             && !m
         {
@@ -3858,9 +4017,15 @@ impl Fx<'_> {
                 }
             }
             ExprKind::Cast(_, t) => ir_ty(t, e.line).ok(),
-            ExprKind::Str(_) => view(false, u8t(), VKind::Str),
+            ExprKind::Str(_) | ExprKind::ConstText(..) => view(false, u8t(), VKind::Str),
             ExprKind::Bytes(bs) => Some(Ty::Array(Box::new(u8t()), bs.len() as u64)),
             ExprKind::ArrayRepeat(x, n) => Some(Ty::Array(Box::new(self.chk_ty(x)?), *n)),
+            // The first element whose type is written gives the element type (RFC-0012 4.2).
+            ExprKind::ArrayList(xs) => {
+                let first = xs.iter().find(|x| !untyped(x)).unwrap_or(&xs[0]);
+                Some(Ty::Array(Box::new(self.chk_ty(first)?), xs.len() as u64))
+            }
+            ExprKind::ArrayRepeatN(..) => None,
             ExprKind::Var(n) => self.name_ty(n),
             ExprKind::Call(f, _) if f == BUILTIN_FNS[1] => Some(u64t()),
             ExprKind::Call(f, _) => {
@@ -4005,7 +4170,8 @@ impl Fx<'_> {
     ) -> R<Option<Vec<(&'e str, bool)>>> {
         let shared = |bs: Vec<(&'e str, bool)>| bs.into_iter().map(|(r, _)| (r, false)).collect();
         Ok(match &e.kind {
-            ExprKind::Str(_) => Some(Vec::new()),
+            // Text literals and the text of a const table are static: they borrow nothing.
+            ExprKind::Str(_) | ExprKind::ConstText(..) => Some(Vec::new()),
             ExprKind::Inout(x) => self.arg_root(x).map(|r| vec![(r, false)]),
             ExprKind::MutBorrow(x) => self.arg_root(x).map(|r| vec![(r, true)]),
             ExprKind::Call(f, args)
@@ -4146,11 +4312,14 @@ impl Fx<'_> {
             | ExprKind::Deref(x)
             | ExprKind::Field(x, _)
             | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x)
             | ExprKind::Try(x)
             | ExprKind::Await(x) => sub(x, out),
-            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
-                xs.iter().for_each(|x| sub(x, out))
-            }
+            ExprKind::Call(_, xs)
+            | ExprKind::ArrayList(xs)
+            | ExprKind::Static(_, _, xs)
+            | ExprKind::Variant(_, _, xs) => xs.iter().for_each(|x| sub(x, out)),
             ExprKind::StructLit(_, fs) => fs.iter().for_each(|(_, x)| sub(x, out)),
             ExprKind::UnsafeBlock(st, x) => {
                 // The value may come from a `let` of the block: everything its statements mention.
@@ -4334,6 +4503,8 @@ impl Fx<'_> {
             | ExprKind::Neg(x)
             | ExprKind::Cast(x, _)
             | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x)
             | ExprKind::Inout(x)
             | ExprKind::MutBorrow(x)
             | ExprKind::Deref(x)
@@ -4344,9 +4515,10 @@ impl Fx<'_> {
                 self.expr_loans(a)?;
                 self.expr_loans(b)
             }
-            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
-                xs.iter().try_for_each(|x| self.expr_loans(x))
-            }
+            ExprKind::Call(_, xs)
+            | ExprKind::ArrayList(xs)
+            | ExprKind::Static(_, _, xs)
+            | ExprKind::Variant(_, _, xs) => xs.iter().try_for_each(|x| self.expr_loans(x)),
             ExprKind::StructLit(_, fs) => fs.iter().try_for_each(|(_, x)| self.expr_loans(x)),
             // Its statements are checked as a block of their own.
             ExprKind::UnsafeBlock(_, x) => self.expr_loans(x),
@@ -4578,7 +4750,16 @@ impl Fx<'_> {
             | ExprKind::Not(x)
             | ExprKind::Neg(x)
             | ExprKind::Cast(x, _) => sub(x),
-            ExprKind::Field(x, _) | ExprKind::ArrayRepeat(x, _) => sub(x),
+            ExprKind::Field(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x) => sub(x),
+            // Elements are moved in (RFC-0012 4.2).
+            ExprKind::ArrayList(xs) => xs
+                .iter()
+                .map(|x| self.acc_moved(x, name))
+                .max()
+                .unwrap_or(0),
             ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => sub(a).max(sub(b)),
             ExprKind::Range(a, b, c) => sub(a).max(sub(b)).max(sub(c)),
             // RFC-0007 rule A: a method that changes a collection writes it.
@@ -4637,7 +4818,7 @@ impl Fx<'_> {
         });
         if let Some((j, init)) = earlier {
             return match &init.kind {
-                ExprKind::Str(_) => true,
+                ExprKind::Str(_) | ExprKind::ConstText(..) => true,
                 ExprKind::Var(n) => self.literal_view(stmts, j, n),
                 ExprKind::Inout(_) | ExprKind::UnsafeBlock(..) => self
                     .arg_root(init)
@@ -4650,6 +4831,8 @@ impl Fx<'_> {
         }
         match self.lookup(r) {
             Some(Binding::Slice(p, ..)) => self.literal_value(&p),
+            // A const array is static read-only data, like a literal (RFC-0012 4.1).
+            None => is_const_table(r),
             _ => false,
         }
     }
@@ -4727,6 +4910,7 @@ impl Fx<'_> {
                 // A text literal, `s.as_bytes()` or `c.to_bytes()` is already a shared view (RFC-0006).
                 (
                     ExprKind::Str(_)
+                    | ExprKind::ConstText(..)
                     | ExprKind::Method(..)
                     | ExprKind::UnsafeBlock(..)
                     | ExprKind::If(..)
@@ -4978,6 +5162,8 @@ impl Fx<'_> {
                 }
             }
             ExprKind::Variant(_, _, args) => args.iter().all(|x| self.pure(x)),
+            ExprKind::ArrayList(xs) => xs.iter().all(|x| self.pure(x)),
+            ExprKind::ConstText(_, i) => self.pure(i),
             ExprKind::Int(..)
             | ExprKind::Float(..)
             | ExprKind::Bool(_)
@@ -6066,6 +6252,11 @@ impl Fx<'_> {
             (_, t) if view_field(t).is_some() => self.store_view(p, e, t),
             (_, t @ Ty::Struct(..)) => self.move_into(p, e, t),
             (ExprKind::ArrayRepeat(..), t) => self.fill_array_lit(p, e, t),
+            (ExprKind::ArrayList(es), Ty::Array(et, n)) => self.fill_list(p, es, et, *n, e.line),
+            (ExprKind::ArrayList(_), t) => Err(err(
+                e.line,
+                format!("expected {}, found an array literal", ty_name(t)),
+            )),
             (_, t) => {
                 let (v, _) = self.typed(e, t)?;
                 self.emit_void(Op::Store(p.to_string(), v), e.line);
@@ -6117,7 +6308,9 @@ impl Fx<'_> {
                 }
                 _ => {}
             }
-            if view_field(t).is_some() && !matches!(a.kind, ExprKind::Str(_)) {
+            if view_field(t).is_some()
+                && !matches!(a.kind, ExprKind::Str(_) | ExprKind::ConstText(..))
+            {
                 // ponytail: only static literals, so no borrow needs tracking; allow `Some(&x[..])`
                 // when the borrow checker follows views stored in enum literals.
                 return Err(err(
@@ -6178,7 +6371,11 @@ impl Fx<'_> {
                 let m = matches!(self.lookup(n), Some(Binding::Slice(_, _, _, true, _)));
                 (e, m)
             }
-            ExprKind::Str(_) | ExprKind::Method(..) if self.view_kind(e).is_some() => (e, false),
+            ExprKind::Str(_) | ExprKind::ConstText(..) | ExprKind::Method(..)
+                if self.view_kind(e).is_some() =>
+            {
+                (e, false)
+            }
             ExprKind::Call(f, _) if self.sigs.get(f).is_some_and(|s| s.ret_view) => {
                 (e, self.sigs[f].ret_ref == Some(true))
             }
@@ -6736,6 +6933,8 @@ impl Fx<'_> {
             | ExprKind::Cast(x, _)
             | ExprKind::Deref(x)
             | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x)
             | ExprKind::Try(x)
             | ExprKind::Await(x)
             | ExprKind::UnsafeBlock(_, x) => self.use_names(x, out),
@@ -6743,9 +6942,10 @@ impl Fx<'_> {
                 self.use_names(r, out);
                 xs.iter().for_each(|x| self.use_names(x, out));
             }
-            ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
-                xs.iter().for_each(|x| self.use_names(x, out))
-            }
+            ExprKind::Call(_, xs)
+            | ExprKind::ArrayList(xs)
+            | ExprKind::Static(_, _, xs)
+            | ExprKind::Variant(_, _, xs) => xs.iter().for_each(|x| self.use_names(x, out)),
             ExprKind::StructLit(_, fs) => fs.iter().for_each(|(_, x)| self.use_names(x, out)),
             // Branch values are used where their branch is lowered (S4: on that path only).
             ExprKind::If(c, ..) => self.use_names(c, out),
@@ -7577,6 +7777,55 @@ impl Fx<'_> {
                     self.bind(name, Binding::Slot(slot, at, *mutable));
                     return Ok(());
                 }
+                if let ExprKind::ArrayList(es) = &init.kind {
+                    // RFC-0012 4.2: the written type, else the first element whose type is
+                    // known (an untyped literal defaults as in `let`).
+                    let at = match &want {
+                        Some(w) => w.clone(),
+                        None => {
+                            let first = es.iter().find(|x| !untyped(x)).unwrap_or(&es[0]);
+                            let et = match &first.kind {
+                                // All untyped: the default of a literal, as for `let`.
+                                _ if untyped(first) => {
+                                    if has_float(first) {
+                                        Ty::Float { bits: 64 }
+                                    } else {
+                                        Ty::Int {
+                                            signed: true,
+                                            bits: 32,
+                                        }
+                                    }
+                                }
+                                ExprKind::Float(_, _, Some(sfx)) => crate::parse::ty(sfx, *line)
+                                    .map_err(|_| err(*line, format!("bad suffix `{sfx}`")))?,
+                                _ => self.chk_ty(first).ok_or_else(|| {
+                                    err(
+                                        *line,
+                                        format!("write the type of `{name}`: `let {name}: [T; N] = [...]`"),
+                                    )
+                                })?,
+                            };
+                            if matches!(first.kind, ExprKind::Str(_)) || view_field(&et).is_some() {
+                                return Err(const_of_views(
+                                    *line,
+                                    "an array element may not be a reference or view: `[\"a\", \"b\"]` is only a `const` initializer",
+                                ));
+                            }
+                            Ty::Array(Box::new(et), es.len() as u64)
+                        }
+                    };
+                    let Ty::Array(et, n) = &at else {
+                        return Err(err(
+                            *line,
+                            format!("expected {}, found an array literal", ty_name(&at)),
+                        ));
+                    };
+                    fits_target(&at, *line)?;
+                    let slot = self.slot(at.clone(), *line);
+                    self.fill_list(&slot, es, et, *n, *line)?;
+                    self.bind(name, Binding::Slot(slot, at, *mutable));
+                    return Ok(());
+                }
                 if let ExprKind::ArrayRepeat(..) = &init.kind {
                     // Peel nested `[[e; M]; N]` down to the scalar `e` and its dimensions.
                     let (mut scalar, mut dims) = (init, Vec::new());
@@ -7602,6 +7851,7 @@ impl Fx<'_> {
                         .iter()
                         .rev()
                         .fold(et, |t, n| Ty::Array(Box::new(t), *n));
+                    fits_target(&at, *line)?;
                     if let Some(w) = &want
                         && *w != at
                     {
@@ -8473,15 +8723,18 @@ fn expr_kids<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
         | ExprKind::Neg(x)
         | ExprKind::Cast(x, _)
         | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatN(x, _)
+        | ExprKind::ConstText(_, x)
         | ExprKind::Inout(x)
         | ExprKind::MutBorrow(x)
         | ExprKind::Deref(x)
         | ExprKind::Field(x, _)
         | ExprKind::Try(x)
         | ExprKind::Await(x) => out.push(x),
-        ExprKind::Call(_, xs) | ExprKind::Static(_, _, xs) | ExprKind::Variant(_, _, xs) => {
-            out.extend(xs)
-        }
+        ExprKind::Call(_, xs)
+        | ExprKind::ArrayList(xs)
+        | ExprKind::Static(_, _, xs)
+        | ExprKind::Variant(_, _, xs) => out.extend(xs),
         ExprKind::Method(r, _, xs) => {
             out.push(r);
             out.extend(xs);
@@ -8572,6 +8825,16 @@ fn s_line(s: &Stmt) -> usize {
 }
 
 /// A literal expression with no type of its own (`1`, `-1`, `(1 + 2)`).
+/// An untyped literal expression with a fraction somewhere (its default type is `f64`).
+fn has_float(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Float(..) => true,
+        ExprKind::Neg(a) | ExprKind::Not(a) => has_float(a),
+        ExprKind::Bin(_, a, b) => has_float(a) || has_float(b),
+        _ => false,
+    }
+}
+
 fn untyped(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_, None) | ExprKind::Float(_, _, None) => true,
@@ -8650,6 +8913,30 @@ fn storage_order(line: usize, what: &str) -> Diag {
 }
 
 /// A global's initializer: a literal, or for an array `[lit; N]` (nested for more dimensions).
+/// The element type of an array list literal is plain data (RFC-0012 4.2): not a reference or
+/// view (B4), not a class object, not a resource (v0 stores no resource in an array).
+fn list_elem(et: &Ty, line: usize) -> R<()> {
+    if view_field(et).is_some() || holds_ref(et) || matches!(et, Ty::Ptr { .. }) {
+        return Err(const_of_views(
+            line,
+            "an array element may not be a reference or view (B4)",
+        ));
+    }
+    if class_of(et).is_some() {
+        return Err(err(line, "arrays of class objects are not supported in v0"));
+    }
+    if !is_copy(et) {
+        return Err(err(
+            line,
+            format!(
+                "an array element cannot own a resource in v0 (`{}`): v0 stores no resource in an array",
+                ty_name(et)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn global_init(e: &Expr, t: &Ty) -> R<ir::Lit> {
     if let Some(c) = colls::coll_of(t) {
         // RFC-0007 4.5: a fixed collection starts empty at compile time (all slots zero).
@@ -8680,6 +8967,13 @@ fn global_init(e: &Expr, t: &Ty) -> R<ir::Lit> {
     }
     match (t, &e.kind) {
         (Ty::Array(et, n), ExprKind::ArrayRepeat(x, k)) if k == n => global_init(x, et),
+        // IR v0 starts a `global` from one literal (spec/ir-v0.md section 2); a table that
+        // never changes is a `const` (RFC-0012 4.1).
+        (Ty::Array(..), ExprKind::ArrayList(_)) => Err(err(
+            e.line,
+            "a `global` starts with every element equal to one literal (`[x; N]`); a table of different values that never changes is a `const`: `const T: [u8; 3] = [1, 2, 3];`",
+        )
+        .with("fix", "write `const NAME: [T; N] = [...];`")),
         (Ty::Array(..), _) => Err(err(
             e.line,
             format!("an array global needs a `[literal; N]` initializer of type {t:?}"),
@@ -8819,6 +9113,9 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
     let mut flat = Vec::new();
     let mut rc_fns = std::collections::HashSet::new();
     flatten(items_in, false, cand, &mut flat, &mut rc_fns)?;
+    // RFC-0012 4.1: every const folded, const lengths and uses of consts replaced. This comes
+    // before any lowering state is set: folding a const may lower and run a small program.
+    let (flat, tables) = super::consts::prepare(flat, &[])?;
     let items = &flat[..];
     let mut m = ir::Module::default();
     let mut sigs = HashMap::new();
@@ -8832,7 +9129,8 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             | Item::Resource { name, line, .. }
             | Item::Struct { name, line, .. }
             | Item::Enum { name, line, .. }
-            | Item::Class { name, line, .. } => (name, *line),
+            | Item::Class { name, line, .. }
+            | Item::Const { name, line, .. } => (name, *line),
             Item::Mod { .. } => unreachable!("flattened"),
         };
         if !seen.insert(name.clone()) {
@@ -9002,6 +9300,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 variants: None,
                 from: Vec::new(),
             };
+            fits_target(&info.ty, *line)?;
             RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
             continue;
         }
@@ -9053,7 +9352,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     ));
                 }
             }
-            register_enum(name, vs, from.clone());
+            let ty = register_enum(name, vs, from.clone());
+            // Checked at the declaration like a struct: a binding without a written type
+            // (`let e = E::B;`) names no type for `ir_ty` to check.
+            fits_target(&ty, *line)?;
             continue;
         }
         let Item::Resource {
@@ -9134,6 +9436,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             variants: None,
             from: Vec::new(),
         };
+        fits_target(&info.ty, *line)?;
         RESOURCES.with(|r| r.borrow_mut().insert(name.clone(), info));
     }
     if let Some(
@@ -9185,10 +9488,12 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ));
         }
         match it {
+            // A const lowers to its value at each use, or to read-only data (below).
             Item::Resource { .. }
             | Item::Class { .. }
             | Item::Struct { .. }
-            | Item::Enum { .. } => {}
+            | Item::Enum { .. }
+            | Item::Const { .. } => {}
             Item::Mod { .. } => unreachable!("flattened"),
             Item::Fn(f) => {
                 IN_RC.with(|c| c.set(rc_fns.contains(&f.name)));
@@ -9390,6 +9695,7 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     ty: inner.clone(),
                     init: lit,
                     bytes: None,
+                    elems: None,
                 });
                 globals.insert(
                     name.clone(),
@@ -9403,6 +9709,68 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         }
     }
     IN_RC.with(|c| c.set(false));
+    // RFC-0012 4.1 and section 5: an array const is one typed, naturally aligned `rodata`
+    // object, read like an immutable global array; a table of text is one byte blob plus a
+    // table of offsets and lengths (no load-time relocation, A6).
+    CONST_TABLES.with(|c| c.borrow_mut().clear());
+    // Emitted after the text literals (below).
+    let mut const_data = Vec::new();
+    for t in tables {
+        match t {
+            super::consts::Table::Scalars { name, ty, elems } => {
+                const_data.push(ir::Global {
+                    name: format!("@{name}"),
+                    ty: ty.clone(),
+                    init: ir::Lit::Int(0),
+                    bytes: None,
+                    elems: Some(elems),
+                });
+                globals.insert(
+                    name.clone(),
+                    GlobalInfo {
+                        atomic: false,
+                        mutable: false,
+                        ty,
+                    },
+                );
+                CONST_TABLES.with(|c| c.borrow_mut().insert(name, None));
+            }
+            super::consts::Table::Texts { name, texts } => {
+                let (mut blob, mut offs) = (Vec::new(), Vec::new());
+                for t in &texts {
+                    offs.push(ir::Lit::Int(blob.len() as i128));
+                    offs.push(ir::Lit::Int(t.len() as i128));
+                    blob.extend_from_slice(t.as_bytes());
+                }
+                let tty = Ty::Array(Box::new(u32t()), offs.len() as u64);
+                const_data.push(ir::Global {
+                    name: format!("@{name}"),
+                    ty: tty.clone(),
+                    init: ir::Lit::Int(0),
+                    bytes: None,
+                    elems: Some(offs),
+                });
+                // Known to the lowering (an offset read from it can be kept across `await`);
+                // the const pass lets no source name it except as `NAMES[i]`.
+                globals.insert(
+                    name.clone(),
+                    GlobalInfo {
+                        atomic: false,
+                        mutable: false,
+                        ty: tty,
+                    },
+                );
+                const_data.push(ir::Global {
+                    name: format!("@{name}.text"),
+                    ty: Ty::Array(Box::new(u8t()), blob.len() as u64),
+                    init: ir::Lit::Int(0),
+                    bytes: Some(blob),
+                    elems: None,
+                });
+                CONST_TABLES.with(|c| c.borrow_mut().insert(name, Some(texts.len() as u64)));
+            }
+        }
+    }
     if resource("Utf8Error").is_some() {
         // RFC-0006 built-ins (the text library is linked): each takes `&[u8]` and gives a view of
         // it, so for the borrow checker they return a reference borrowed from that parameter.
@@ -9726,11 +10094,15 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 .push(task_cancel(&f.name, n, &cx.states, attrs.clone(), f.line));
             m.fns
                 .push(task_start(&f.name, n, &sig.params, attrs, f.line));
+            // `#[tasks(N)]`: the pool of N task states is one object (RFC-0012 4.1).
+            let pool = Ty::Array(Box::new(state), n);
+            fits_target(&pool, f.line)?;
             m.globals.push(ir::Global {
                 name: format!("@{}.tasks", f.name),
-                ty: Ty::Array(Box::new(state), n),
+                ty: pool,
                 init: ir::Lit::Int(0),
                 bytes: None,
+                elems: None,
             });
             continue;
         }
@@ -9786,8 +10158,12 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ty: Ty::Array(Box::new(u8t()), bs.len() as u64),
             init: ir::Lit::Int(0),
             bytes: Some(bs),
+            elems: None,
         });
     }
+    // Const tables (RFC-0012 4.1): typed rodata, after the text literals, so a backend aligns
+    // each one after bytes of any length.
+    m.globals.extend(const_data);
     colls::emit(&mut m);
     m.c_library = c_library();
     // `export_addr(f)`: only an export has a C address (IR `func.addr`).
@@ -10513,6 +10889,7 @@ fn ty_names<'a>(t: &'a TyExpr, out: &mut Vec<&'a String>) {
         TyExpr::Named(n) => out.push(n),
         TyExpr::Generic(_, i)
         | TyExpr::Array(i, _)
+        | TyExpr::ArrayN(i, _)
         | TyExpr::Slice(i)
         | TyExpr::Ref(_, i)
         | TyExpr::Ptr(_, i) => ty_names(i, out),
@@ -10520,7 +10897,9 @@ fn ty_names<'a>(t: &'a TyExpr, out: &mut Vec<&'a String>) {
             ty_names(a, out);
             ty_names(b, out);
         }
-        TyExpr::Std(_, args, _) => args.iter().for_each(|a| ty_names(a, out)),
+        TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => {
+            args.iter().for_each(|a| ty_names(a, out))
+        }
         TyExpr::Unit => {}
     }
 }

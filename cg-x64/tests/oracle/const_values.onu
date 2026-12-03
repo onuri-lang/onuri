@@ -1,0 +1,86 @@
+// cases: 0 | 1 | 5 | 9 | 200
+// random: 6 300
+// `const` values and lengths (RFC-0012 4.1): scalar, struct and enum consts fold into each use;
+// a `u32` const is a length (`[u8; N]`, `[x; N]`) and a capacity (`FixedVec<T, N>`,
+// `FixedString<N>`); consts computed from other consts with operators, casts, `if` and `match`.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+struct Limits { lo: u32, hi: u32, step: u8 }
+enum Mode { Off, Fixed(u32), Range(u16, u16) }
+
+const CAP: u32 = 8;
+const HALF: u32 = CAP / 2;
+const MASK: u32 = (1 << HALF) - 1;
+const SHIFTED: u64 = (MASK as u64) << 40 | 0xFF;
+const NEG: i16 = -(HALF as i16) * 1000;
+const BIG: bool = CAP > HALF && !(MASK == 0);
+const PICK: u32 = if BIG { 0xAB } else { 0xCD };
+const LIMITS: Limits = Limits { lo: HALF, hi: CAP * 10, step: 3 };
+const MODE: Mode = Mode::Range(2, 7);
+const WIDTH: u32 = match MODE {
+    Mode::Off => 0,
+    Mode::Fixed(w) => w,
+    Mode::Range(a, b) => (b - a) as u32,
+};
+const HELLO: &str = "hello, const";
+
+fn clamp(v: u32, l: Limits) -> u32 {
+    if v < l.lo {
+        return l.lo;
+    }
+    if v > l.hi {
+        return l.hi;
+    }
+    return v;
+}
+
+fn width(m: Mode) -> u32 {
+    match m {
+        Mode::Off => { return 0; }
+        Mode::Fixed(w) => { return w; }
+        Mode::Range(a, b) => { return b as u32 - a as u32; }
+    }
+}
+
+#[entry]
+fn main() {
+    let x = input(0);
+    var buf: [u8; CAP] = [0u8; CAP];
+    var i = 0u32;
+    while i < CAP {
+        buf[i] = (x +% i) as u8;
+        i = i + 1;
+    }
+    var q: FixedVec<u32, HALF> = FixedVec::new();
+    var k = 0u32;
+    while k < x % 7 {
+        match q.push(k) {
+            Ok(()) => {}
+            Err(_) => { output(9999); }
+        }
+        k = k + 1;
+    }
+    var name: FixedString<CAP> = FixedString::new();
+    match name.push_str("abc") {
+        Ok(()) => { output(name.byte_len()); }
+        Err(()) => {}
+    }
+    output(buf[CAP - 1] as u32);
+    output(q.len());
+    output(MASK);
+    output((SHIFTED >> 32) as u32);
+    output(NEG as i32 as u32);
+    output(PICK);
+    output(clamp(x, LIMITS));
+    output(LIMITS.hi + LIMITS.step as u32);
+    output(WIDTH);
+    output(width(MODE));
+    let m = MODE;
+    output(width(m));
+    output(HELLO.byte_len());
+    if x & MASK == HALF {
+        output(77);
+    }
+}

@@ -409,7 +409,9 @@ impl Parsed {
                 let (name, line, kind) = match it {
                     Item::Fn(f) => (&f.name, f.line, Kind::Fn),
                     Item::Extern { name, line, .. } => (name, *line, Kind::Extern),
-                    Item::Global { name, line, .. } => (name, *line, Kind::Global),
+                    Item::Global { name, line, .. } | Item::Const { name, line, .. } => {
+                        (name, *line, Kind::Global)
+                    }
                     Item::Resource { name, line, .. }
                     | Item::Class { name, line, .. }
                     | Item::Struct { name, line, .. }
@@ -662,7 +664,21 @@ impl Parsed {
     /// The module's items with every name resolved and renamed to its IR name, using only the
     /// interfaces of the modules it imports.
     pub fn resolve(&self, name: &str, ifaces: &BTreeMap<String, Interface>) -> R<Vec<Item>> {
-        self.rewrite(name, ifaces).map(|r| r.0)
+        let items = self.rewrite(name, ifaces)?.0;
+        // RFC-0012 4.1: fold the module's consts, with the folded consts (and types) of the
+        // modules it imports, so its interface holds values and every length is a number.
+        let context: Vec<Item> = ifaces
+            .values()
+            .flat_map(|i| {
+                i.items
+                    .values()
+                    .map(|x| x.decl.clone())
+                    .chain(i.support.clone())
+            })
+            .collect();
+        super::consts::prepare(items, &context)
+            .map(|r| r.0)
+            .map_err(|d| source_diag(d).with("file", self.modules[name].file.clone()))
     }
 
     /// [`Parsed::resolve`], plus the hints for names not in scope and the IR names of the
@@ -811,7 +827,7 @@ impl Parsed {
                         ),
                     ));
                 }
-                Item::Global { ty, .. } => {
+                Item::Global { ty, .. } | Item::Const { ty, .. } => {
                     ty_names(ty, &mut tys);
                     zero_lines(it)
                 }
@@ -1060,6 +1076,9 @@ impl Parsed {
                 if let Item::Global { name, line, .. } = it {
                     symbols.insert(name.clone(), (m, *line, "global"));
                 }
+                if let Item::Const { name, line, .. } = it {
+                    symbols.insert(name.clone(), (m, *line, "const"));
+                }
                 if let Item::Extern { name: e, line, .. } = it {
                     match externs.get(e) {
                         Some((prev, pm)) => match extern_mismatch(prev, pm, it, m) {
@@ -1286,6 +1305,7 @@ fn ty_src(t: &TyExpr) -> String {
         TyExpr::Named(n) => src_names(n),
         TyExpr::Generic(g, t) => format!("{g}<{}>", ty_src(t)),
         TyExpr::Array(t, n) => format!("[{}; {n}]", ty_src(t)),
+        TyExpr::ArrayN(t, n) => format!("[{}; {}]", ty_src(t), src_names(n)),
         TyExpr::Slice(t) => format!("[{}]", ty_src(t)),
         TyExpr::Ref(m, t) => format!("&{}{}", if *m { "mut " } else { "" }, ty_src(t)),
         TyExpr::Ptr(s, t) => {
@@ -1303,6 +1323,11 @@ fn ty_src(t: &TyExpr) -> String {
             if let Some(n) = n {
                 parts.push(n.to_string());
             }
+            format!("{g}<{}>", parts.join(", "))
+        }
+        TyExpr::StdN(g, args, n) => {
+            let mut parts: Vec<String> = args.iter().map(ty_src).collect();
+            parts.push(src_names(n));
             format!("{g}<{}>", parts.join(", "))
         }
         TyExpr::Unit => "()".to_string(),
@@ -1377,6 +1402,7 @@ fn item_name(it: &Item) -> Option<&str> {
         Item::Fn(f) => Some(&f.name),
         Item::Extern { name, .. }
         | Item::Global { name, .. }
+        | Item::Const { name, .. }
         | Item::Resource { name, .. }
         | Item::Class { name, .. }
         | Item::Struct { name, .. }
@@ -1449,6 +1475,7 @@ fn stub(f: &FnDecl) -> FnDecl {
         body: vec![Stmt::Loop(Vec::new(), 0)],
         line: 0,
         tasks: None,
+        tasks_n: None,
     }
 }
 
@@ -1460,6 +1487,7 @@ fn zero_lines(it: &Item) -> Item {
         }
         Item::Extern { line, .. }
         | Item::Global { line, .. }
+        | Item::Const { line, .. }
         | Item::Resource { line, .. }
         | Item::Class { line, .. }
         | Item::Struct { line, .. }
@@ -1468,6 +1496,10 @@ fn zero_lines(it: &Item) -> Item {
     }
     if let Item::Global { init, .. } = &mut it {
         init.line = 0;
+    }
+    // A const's initializer is its folded value (`consts::prepare` ran on the module).
+    if let Item::Const { init, .. } = &mut it {
+        super::consts::zero_lines(init);
     }
     it
 }
@@ -1484,6 +1516,7 @@ fn rename_item(it: &mut Item, map: &BTreeMap<String, String>) {
             }
             TyExpr::Generic(_, t)
             | TyExpr::Array(t, _)
+            | TyExpr::ArrayN(t, _)
             | TyExpr::Slice(t)
             | TyExpr::Ref(_, t)
             | TyExpr::Ptr(_, t) => ty(t, map),
@@ -1491,7 +1524,9 @@ fn rename_item(it: &mut Item, map: &BTreeMap<String, String>) {
                 ty(a, map);
                 ty(b, map);
             }
-            TyExpr::Std(_, args, _) => args.iter_mut().for_each(|a| ty(a, map)),
+            TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => {
+                args.iter_mut().for_each(|a| ty(a, map))
+            }
             TyExpr::Unit => {}
         }
     }
@@ -1514,6 +1549,29 @@ fn rename_item(it: &mut Item, map: &BTreeMap<String, String>) {
             ty(ret, map);
         }
         Item::Global { ty: t, .. } => ty(t, map),
+        Item::Const { ty: t, init, .. } => {
+            ty(t, map);
+            // The struct and enum names in a folded value.
+            fn val(e: &mut Expr, map: &BTreeMap<String, String>) {
+                match &mut e.kind {
+                    ExprKind::StructLit(n, fs) => {
+                        if let Some(r) = map.get(n.as_str()) {
+                            *n = r.clone();
+                        }
+                        fs.iter_mut().for_each(|(_, x)| val(x, map));
+                    }
+                    ExprKind::Variant(Some(n), _, xs) => {
+                        if let Some(r) = map.get(n.as_str()) {
+                            *n = r.clone();
+                        }
+                        xs.iter_mut().for_each(|x| val(x, map));
+                    }
+                    ExprKind::ArrayList(xs) => xs.iter_mut().for_each(|x| val(x, map)),
+                    _ => {}
+                }
+            }
+            val(init, map);
+        }
         Item::Resource {
             name: n,
             fields,
@@ -1554,6 +1612,7 @@ fn ty_names(t: &TyExpr, out: &mut Vec<String>) {
         TyExpr::Named(n) => out.push(n.clone()),
         TyExpr::Generic(_, t)
         | TyExpr::Array(t, _)
+        | TyExpr::ArrayN(t, _)
         | TyExpr::Slice(t)
         | TyExpr::Ref(_, t)
         | TyExpr::Ptr(_, t) => ty_names(t, out),
@@ -1561,7 +1620,9 @@ fn ty_names(t: &TyExpr, out: &mut Vec<String>) {
             ty_names(a, out);
             ty_names(b, out);
         }
-        TyExpr::Std(_, args, _) => args.iter().for_each(|a| ty_names(a, out)),
+        TyExpr::Std(_, args, _) | TyExpr::StdN(_, args, _) => {
+            args.iter().for_each(|a| ty_names(a, out))
+        }
         TyExpr::Unit => {}
     }
 }
@@ -1943,6 +2004,9 @@ impl Rw<'_> {
                     p.ty = self.ty(&p.ty, f.line)?;
                 }
                 g.ret = self.ty(&f.ret, f.line)?;
+                if let Some(n) = &f.tasks_n {
+                    g.tasks_n = Some(self.value_name(n, f.line)?);
+                }
                 g.body = self.block(&f.body)?;
                 self.locals.clear();
                 Item::Fn(g)
@@ -1978,7 +2042,18 @@ impl Rw<'_> {
                 name: ir_of(name),
                 mutable: *mutable,
                 ty: self.ty(ty, *line)?,
-                init: init.clone(),
+                init: self.expr(init)?,
+                line: *line,
+            },
+            Item::Const {
+                name,
+                ty,
+                init,
+                line,
+            } => Item::Const {
+                name: ir_of(name),
+                ty: self.ty(ty, *line)?,
+                init: self.expr(init)?,
                 line: *line,
             },
             Item::Resource {
@@ -2072,6 +2147,14 @@ impl Rw<'_> {
                 TyExpr::Generic(g.clone(), Box::new(self.ty(inner, line)?))
             }
             TyExpr::Array(e, n) => TyExpr::Array(Box::new(self.ty(e, line)?), *n),
+            TyExpr::ArrayN(e, n) => {
+                TyExpr::ArrayN(Box::new(self.ty(e, line)?), self.value_name(n, line)?)
+            }
+            TyExpr::StdN(g, args, n) => TyExpr::StdN(
+                g.clone(),
+                args.iter().map(|a| self.ty(a, line)).collect::<R<_>>()?,
+                self.value_name(n, line)?,
+            ),
             TyExpr::Slice(e) => TyExpr::Slice(Box::new(self.ty(e, line)?)),
             TyExpr::Ref(m, e) => TyExpr::Ref(*m, Box::new(self.ty(e, line)?)),
             TyExpr::Ptr(s, e) => TyExpr::Ptr(*s, Box::new(self.ty(e, line)?)),
@@ -2084,6 +2167,34 @@ impl Rw<'_> {
                 *n,
             ),
             TyExpr::Unit => TyExpr::Unit,
+        })
+    }
+
+    /// The IR name of the const that a length names (`[u8; N]`, `#[tasks(N)]`).
+    fn value_name(&self, n: &str, line: usize) -> R<String> {
+        // A local of that name would make the length mean something else than the code around
+        // it reads (`consts` reports the same for one file).
+        if self.is_local(n) {
+            return Err(self
+                .err(
+                    line,
+                    format!(
+                        "`{n}` here names the const `{n}`, and a local `{n}` is in scope; rename one (a length is always a const)"
+                    ),
+                )
+                .with("rule", "length_shadowed"));
+        }
+        let segs: Vec<String> = n.split("::").map(str::to_string).collect();
+        Ok(match self.resolve(&segs, line)? {
+            Some(Found::Item {
+                kind: Kind::Global,
+                ir,
+                ..
+            }) => ir,
+            _ => {
+                self.not_imported(n, Kind::Global, line)?;
+                n.to_string()
+            }
         })
     }
 
@@ -2444,6 +2555,11 @@ impl Rw<'_> {
             ExprKind::Index(a, i) => ExprKind::Index(b(self, a)?, b(self, i)?),
             ExprKind::Span(a, c) => ExprKind::Span(b(self, a)?, b(self, c)?),
             ExprKind::ArrayRepeat(a, n) => ExprKind::ArrayRepeat(b(self, a)?, *n),
+            ExprKind::ArrayRepeatN(a, n) => {
+                ExprKind::ArrayRepeatN(b(self, a)?, self.value_name(n, line)?)
+            }
+            ExprKind::ArrayList(xs) => ExprKind::ArrayList(self.exprs(xs)?),
+            ExprKind::ConstText(n, i) => ExprKind::ConstText(n.clone(), b(self, i)?),
             ExprKind::Range(a, lo, hi) => ExprKind::Range(b(self, a)?, b(self, lo)?, b(self, hi)?),
             ExprKind::Inout(a) => ExprKind::Inout(b(self, a)?),
             ExprKind::MutBorrow(a) => ExprKind::MutBorrow(b(self, a)?),
