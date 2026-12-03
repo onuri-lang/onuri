@@ -8,10 +8,10 @@
 //! **Roots.** The `entry` function; every `handler(..)` function (`interrupt(n)`, `kernel`);
 //! every `export("sym")` function; and every IR symbol a consumer names besides these (its
 //! runtime, its vector table, the generated shim), which the consumer passes as `runtime`.
-//! `func.addr` (RFC-0014) names only exported functions, which are roots already, and it is
-//! also an edge. When RFC-0011 lets any function's address be taken, an address-taken function
-//! becomes a root; so does a panic hook when one exists (see [`refs`], whose match has no
-//! wildcard, so a new instruction cannot be added without deciding its edges).
+//! An address-taken function (RFC-0012 §4.9 root 4) is kept through the `func.addr` edge:
+//! every function whose address kept code takes is kept, and `call_indirect` reaches no other
+//! (RFC-0011 section 4.2). A panic hook becomes a root when one exists (see [`refs`], whose
+//! match has no wildcard, so a new instruction cannot be added without deciding its edges).
 //!
 //! **Edges.** From a kept function: `call` targets, `call_extern` targets, `func.addr`
 //! targets and `global.addr` targets (globals and `rodata`). Destructors and the generated functions of a std
@@ -54,6 +54,9 @@ pub fn refs(op: &Op) -> Option<Ref<'_>> {
         // The address of an export (RFC-0014): the function is already a root, but the edge
         // keeps the graph closed under every reference.
         Op::FuncAddr(f) => Some(Ref::Fn(f)),
+        // `call_indirect` reaches only functions whose `func.addr` some kept code takes, so the
+        // `func.addr` edge above keeps every function it can call (RFC-0011 section 4.2).
+        Op::CallIndirect(..) | Op::FnPtrNull(_) | Op::FnPtrIsNull(_) => None,
         // No other instruction names a module item. Listed one by one on purpose: an
         // instruction added to `Op` must be placed here (RFC-0012 §4.9 hard failure).
         Op::Const(..)

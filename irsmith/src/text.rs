@@ -56,6 +56,17 @@ impl Printer {
                 let v = if *volatile { "volatile " } else { "" };
                 format!("ptr<{v}{}, {sp}>", self.ty(pointee))
             }
+            // `fnptr<(T, …) -> R[, cap(no_heap)][, cap(ui_thread)]>` (RFC-0011 section 7).
+            Ty::FnPtr(s) => {
+                let ps: Vec<String> = s.params.iter().map(|p| self.ty(p)).collect();
+                format!(
+                    "fnptr<({}) -> {}{}{}>",
+                    ps.join(", "),
+                    self.ty(&s.ret),
+                    if s.no_heap { ", cap(no_heap)" } else { "" },
+                    if s.ui_thread { ", cap(ui_thread)" } else { "" }
+                )
+            }
         }
     }
 }
@@ -191,6 +202,9 @@ impl Printer {
             Op::CriticalExit => "critical.exit".into(),
             Op::Call(f, a) => format!("call {f}({})", args(a)),
             Op::CallExtern(f, a) => format!("call_extern {f}({})", args(a)),
+            Op::CallIndirect(p, a) => format!("call_indirect {p}({})", args(a)),
+            Op::FnPtrNull(t) => format!("fnptr.null {}", self.ty(t)),
+            Op::FnPtrIsNull(p) => format!("fnptr.is_null {p}"),
             Op::BoundsCheck(i, n) => format!("bounds.check {i}, {n}"),
             Op::GpuLocalId(d) => format!("gpu.local_id {d}"),
             Op::GpuWorkgroupId(d) => format!("gpu.workgroup_id {d}"),

@@ -194,6 +194,11 @@ fn ty_name(t: &Ty) -> String {
         Ty::Array(e, n) => format!("[{}; {n}]", ty_name(e)),
         Ty::Struct(n, _) => n.clone(),
         Ty::Ptr { pointee, .. } => format!("*{}", ty_name(pointee)),
+        Ty::FnPtr(s) => format!(
+            "fn({}) -> {}",
+            s.params.iter().map(ty_name).collect::<Vec<_>>().join(", "),
+            ty_name(&s.ret)
+        ),
     }
 }
 
@@ -1319,7 +1324,7 @@ fn obj_size(t: &Ty) -> Option<(u64, u64)> {
         Ty::Int { bits, .. } | Ty::Float { bits } => ((*bits as u64) / 8, (*bits as u64) / 8),
         Ty::Bool => (1, 1),
         Ty::Unit => (0, 1),
-        Ty::Ptr { .. } => (8, 8),
+        Ty::Ptr { .. } | Ty::FnPtr(_) => (8, 8),
         Ty::Array(e, n) => {
             let (s, a) = obj_size(e)?;
             (s.checked_mul(*n)?, a)

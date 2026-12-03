@@ -218,3 +218,40 @@ fn long_dominator_chains() {
     assert_eq!(outs, [vec![1], vec![2]]);
     println!("cg-wasm node long_chains: PASS");
 }
+
+/// RFC-0011 section 8, Web step 4 comes after the Web gate: until then every function-pointer
+/// form is `unsupported_wasm`, naming it, including a `fnptr` type only in a signature.
+#[test]
+fn function_pointers_are_unsupported_wasm() {
+    let cases = [
+        ("func.addr", "    %p = func.addr @g\n    ret"),
+        (
+            "call_indirect",
+            "    %s = stack.alloc fnptr<() -> unit>\n    %q = load %s\n    call_indirect %q()\n    ret",
+        ),
+        (
+            "fnptr.null",
+            "    %p = fnptr.null fnptr<() -> unit>\n    ret",
+        ),
+        ("fnptr", "    %p = stack.alloc fnptr<() -> unit>\n    ret"),
+        ("fnptr", "    ret"),
+    ];
+    for (inst, body) in cases {
+        let g = if body == "    ret" {
+            "fn @g(%f: fnptr<() -> unit>) -> unit {\n^entry:\n    ret\n}\n"
+        } else {
+            "fn @g() -> unit {\n^entry:\n    ret\n}\n"
+        };
+        let src = format!("onuri.ir 0\n{g}entry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n");
+        let m = ir(&src);
+        let Err(d) = lower(&m, &Options::default()) else {
+            panic!("lowered, but must fail:\n{src}");
+        };
+        assert_eq!(d.kind, UNSUPPORTED, "{}", d.to_json());
+        assert!(
+            d.extra.contains(&("inst", inst.to_string())),
+            "{inst}: {}",
+            d.to_json()
+        );
+    }
+}

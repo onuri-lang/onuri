@@ -326,6 +326,12 @@ pub fn check_so(f: &[u8], exports: &[&str], needed: &[&str]) -> Parsed {
     }
     assert_eq!(p.dt(DT_FLAGS).unwrap_or(0) & 0x4, 0, "DF_TEXTREL");
     assert_ne!(p.dt(DT_FLAGS).unwrap() & DF_BIND_NOW, 0);
+    // RFC-0011 B6-1: `dlclose` never unmaps a library whose code C may still call.
+    assert_ne!(
+        p.dt(DT_FLAGS_1).unwrap() & DF_1_NODELETE,
+        0,
+        "DF_1_NODELETE"
+    );
     assert_eq!(p.dt(DT_SYMENT), Some(24));
     if p.dt(DT_RELA).is_some() {
         assert_eq!(p.dt(DT_RELAENT), Some(24));
