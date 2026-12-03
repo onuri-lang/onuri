@@ -1436,6 +1436,9 @@ struct Fx<'a> {
     /// Candidate A: names bound in the block being borrow-checked whose type cannot be told
     /// before lowering (see `check_borrows_typed`).
     chk_unknown: HashSet<String>,
+    /// `acc_moved` does not count a moved `&mut` reference name as a unique access (set only to
+    /// tell such a move from a change in a diagnostic).
+    no_ref_moves: std::cell::Cell<bool>,
     /// Per scope: reference parameter names shadowed in it (restored when it closes).
     shadowed_refs: Vec<Vec<String>>,
     /// Per scope: reference names bound with `let` in it (no longer references when it closes).
@@ -4051,6 +4054,22 @@ impl Fx<'_> {
                         ));
                     }
                     if !mutable && a > 1 {
+                        // A move of a `&mut` loan this one derives from (Rust's E0505).
+                        let moved = self.mut_ref_name(r) && {
+                            self.no_ref_moves.set(true);
+                            let plain = self.acc_stmt(s2, r);
+                            self.no_ref_moves.set(false);
+                            plain < 2
+                        };
+                        if moved {
+                            return Err(err(
+                                *line,
+                                format!(
+                                    "`{r}` is moved while `{name}` borrows from it: `{r}` is a `&mut` loan, and moving it (into a holder, another binding or a value) is a unique access, so the new owner and `{name}` would alias with one of them writable. End the use of `{name}` before the move, or borrow `{name}` from the new owner"
+                                ),
+                            )
+                            .with("rule", "move_while_borrowed"));
+                        }
                         return Err(err(
                             *line,
                             format!("`{r}` is changed while `{name}` borrows it"),
@@ -4496,6 +4515,9 @@ impl Fx<'_> {
 
     /// What the parts of one literal borrow. Each part is evaluated while the borrows of the
     /// others are being stored, so they may not overlap (the rule for the arguments of a call).
+    /// A part that stores a loan held by an earlier `let` (`H { a: a, b: b }` after
+    /// `let b = &a[0..2];`) uses what that loan borrows: shared for a `&` loan, unique for a
+    /// `&mut` one.
     fn borrows_together<'e>(
         &self,
         parts: &[&'e Expr],
@@ -4503,11 +4525,26 @@ impl Fx<'_> {
         line: usize,
     ) -> R<Vec<(&'e str, bool)>> {
         let mut out = Vec::new();
-        for (i, x) in parts.iter().enumerate() {
-            let bs = self.borrows(x, holder, line)?;
-            for &(r, m) in &bs {
+        let stored: Vec<Vec<(&'e str, bool)>> = parts
+            .iter()
+            .map(|y| self.borrows(y, holder, line))
+            .collect::<R<_>>()?;
+        for (i, bs) in stored.iter().enumerate() {
+            for &(r, m) in bs {
                 for (j, y) in parts.iter().enumerate() {
-                    let a = self.acc_moved(y, r);
+                    let held = stored[j]
+                        .iter()
+                        .filter(|(n, _)| {
+                            *n != r
+                                && self
+                                    .ref_roots
+                                    .get(*n)
+                                    .is_some_and(|rs| rs.iter().any(|x| x == r))
+                        })
+                        .map(|&(_, m2)| 1 + u8::from(m2))
+                        .max()
+                        .unwrap_or(0);
+                    let a = self.acc_moved(y, r).max(held);
                     if j != i && ((m && a > 0) || (!m && a > 1)) {
                         return Err(err(
                             line,
@@ -4557,7 +4594,7 @@ impl Fx<'_> {
                 } else {
                     self.acc_expr(target, name)
                 };
-                t.max(self.acc_expr(value, name))
+                t.max(self.acc_moved(value, name))
             }
             Stmt::Expr(e) | Stmt::Tail(e) => self.acc_expr(e, name),
             Stmt::If { cond, then, els } => {
@@ -4826,12 +4863,28 @@ impl Fx<'_> {
             || matches!(self.lookup(n), Some(Binding::Res { ty, .. }) if !is_copy(&ty))
     }
 
-    /// Like `acc_expr` for an expression in a place that moves a bare resource name.
+    /// Like `acc_expr` for an expression in a place that moves a bare resource name or a bare
+    /// `&mut` reference name. Moving a `&mut` loan (into a holder, another binding, a branch
+    /// value, ...) is a unique access to what it borrows, like Rust's E0505: a loan derived
+    /// from it (`let b = &a[0..2];`) may not be live across the move, or the new owner and `b`
+    /// would alias with one of them writable.
     fn acc_moved(&self, e: &Expr, name: &str) -> u8 {
         match &e.kind {
-            ExprKind::Var(n) if n == name && self.is_res_name(n) => 2,
+            ExprKind::Var(n)
+                if n == name
+                    && (self.is_res_name(n)
+                        || (self.mut_ref_name(n) && !self.no_ref_moves.get())) =>
+            {
+                2
+            }
             _ => self.acc_expr(e, name),
         }
+    }
+
+    /// `n` is a reference name (a `let`-bound reference or a reference parameter) whose loan is
+    /// `&mut`.
+    fn mut_ref_name(&self, n: &str) -> bool {
+        self.ref_roots.contains_key(n) && self.ref_mut.get(n).copied().unwrap_or(false)
     }
 
     fn acc_expr(&self, e: &Expr, name: &str) -> u8 {
@@ -10224,6 +10277,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             ref_roots: HashMap::new(),
             ref_mut: HashMap::new(),
             chk_unknown: HashSet::new(),
+            no_ref_moves: std::cell::Cell::new(false),
             shadowed_refs: vec![Vec::new()],
             scoped_refs: vec![Vec::new()],
             critical_depth: 0,
