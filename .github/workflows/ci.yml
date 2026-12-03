@@ -45,27 +45,29 @@ jobs:
           grep -E '^[0-9]+/[0-9]+ programs pass on QEMU$' qemu.log
           grep -E '^L2 passes on QEMU \(10000 bytes; overflow run: 8 echoed, 12 dropped\)' qemu.log
   a64-native:
-    # ADR-0010 decision 7 (1a and the Web gate): the cg-a64 oracle as real
-    # AArch64 Linux processes, here under qemu-aarch64 user mode (the
-    # decision-7 fallback; the test calls `qemu-aarch64` from PATH). The
-    # same corpus runs on a64-sim in the `test` job.
-    runs-on: ubuntu-latest
+    # ADR-0010 decision 7 (1a, 1b, 1c and the Web gate): the cg-a64 oracle as
+    # real AArch64 Linux processes on a GitHub-hosted arm64 runner, and the
+    # JNI round trip (1c) on a real arm64 JVM. The same corpus runs on
+    # a64-sim in the `test` job.
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openjdk-17-jdk-headless
       - run: rustup toolchain install stable --profile minimal
-      # The generated `_start` raises its soft RLIMIT_STACK to the hard limit
-      # (spec/ir-v0.md); qemu-user sizes the guest stack once, at load, and
-      # does not follow that. QEMU_STACK_SIZE gives the guest the room the
-      # raised limit gives natively (large_frame.oir case 7 needs > 8 MiB).
       # Fail if the oracle was skipped instead of run, if any program is in
       # SKIP, or if fewer than 30 passing programs make calls (Web gate).
       - run: |
           set -o pipefail
-          ONURI_QEMU_AARCH64=1 QEMU_STACK_SIZE=64M cargo test -p cg-a64 --test oracle qemu_oracle -- --nocapture 2>&1 | tee a64.log
-          grep -E '^([0-9]+)/\1 programs pass on qemu-aarch64$' a64.log
-          grep -E '^0 programs skipped on qemu-aarch64$' a64.log
-          grep -E '^([3-9][0-9]|[1-9][0-9]{2,}) passing programs make calls on qemu-aarch64$' a64.log
+          cargo test -p cg-a64 --test oracle native_oracle -- --nocapture 2>&1 | tee a64.log
+          grep -E '^([0-9]+)/\1 programs pass on native arm64$' a64.log
+          grep -E '^0 programs skipped on native arm64$' a64.log
+          grep -E '^([3-9][0-9]|[1-9][0-9]{2,}) passing programs make calls on native arm64$' a64.log
+      # 1c: System.loadLibrary of the Onuri .so on a real JVM (-Xcheck:jni).
+      - run: |
+          set -o pipefail
+          ONURI_JNI_JVM=1 cargo test -p cg-a64 --test jni_roundtrip -- --nocapture jvm_round_trip 2>&1 | tee jni.log
+          grep -F 'cg-a64 jni round trip: PASS on a real JVM' jni.log
+          grep -E 'onuri jni round trip: PASS [0-9]+ cases on aarch64' jni.log
   wasm-node:
     # ADR-0010 decision 7 (2b-2d): the cg-wasm tests that run modules and the
     # generated JS shim on Node.js LTS. Each prints `cg-wasm node <name>: PASS`
