@@ -44,9 +44,10 @@ fn trivial() -> ShimSpec {
     }
 }
 
-/// L1's boundary as RFC-0011 would declare it, minus the listener
-/// (scheduling is not generated yet): create and find elements, append,
-/// set text; `init`, `on_event` and the `i64` `clicks`.
+/// L1's boundary as RFC-0011 would declare it: create and find elements,
+/// append, set text, a listener that calls `on_event`; `init`, `on_event`
+/// and the `i64` `clicks`. (The `host.web` binding of the real L1 is
+/// measured in `tests/litmus.rs`.)
 fn l1_like() -> ShimSpec {
     ShimSpec {
         imports: vec![
@@ -72,6 +73,12 @@ fn l1_like() -> ShimSpec {
                 "set_text",
                 JsOp::Set("textContent".into()),
                 &[Val(Handle), Str],
+                None,
+            ),
+            import(
+                "listen",
+                JsOp::Listen("on_event".into()),
+                &[Val(Handle), Str, Val(I32), Val(U32)],
                 None,
             ),
         ],
@@ -171,6 +178,36 @@ fn inventory_and_size() {
 
 /// W9 as an allowlist: every route to code or markup that the review of #98
 /// named is rejected when the shim is generated.
+/// A listener must take (target, type, args…), return nothing, and pass
+/// exactly the parameters of an export that returns nothing; its closure
+/// is a named function in the inventory, and its event type is checked at
+/// run time against `allow::EVENTS`.
+#[test]
+fn listeners_are_checked_at_generation() {
+    let base = l1_like();
+    assert!(shim::generate(&base).is_ok());
+    let with = |params: &[ImportParam], export: &str| {
+        let mut s = l1_like();
+        s.imports[4] = import("listen", JsOp::Listen(export.into()), params, None);
+        shim::generate(&s)
+    };
+    // no such export; an export with other parameters; one that returns
+    assert!(with(&[Val(Handle), Str, Val(I32), Val(U32)], "nope").is_err());
+    assert!(with(&[Val(Handle), Str, Val(I32)], "on_event").is_err());
+    assert!(with(&[Val(Handle), Str], "clicks").is_err());
+    // no receiver handle; no type string
+    assert!(with(&[Val(I32), Str, Val(I32), Val(U32)], "on_event").is_err());
+    assert!(with(&[Val(Handle), Val(I32), Val(U32)], "on_event").is_err());
+    let s = shim::generate(&base).unwrap();
+    assert!(s.js.contains("const $ev={__proto__:null,click:1,input:1};"));
+    assert!(s.js.contains("js_denied_event"));
+    assert!(
+        s.functions
+            .iter()
+            .any(|(n, k)| n.starts_with("$l") && *k == ShimKind::Scheduling)
+    );
+}
+
 #[test]
 fn routes_to_code_are_rejected_at_generation() {
     let blocked = [

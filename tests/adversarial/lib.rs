@@ -446,6 +446,9 @@ for (const c of cases) {
     input_len: () => c.length,
     input: i => { i >>>= 0; if (i >= c.length) throw new HostError(`input(${i})`); return c[i]; },
     output: v => { out.push(v >>> 0); },
+    // the interpreter's fixed `Map` hash seed (interp::MAP_SEED), as in
+    // cg-wasm/tests/oracle.rs
+    rand_seed: () => 0x0123456789abcdefn,
   };
   const js = new Proxy(known, { get: (t, k) => t[k] ?? (() => { throw new HostError(String(k)); }) });
   let end = "ok";
@@ -469,7 +472,7 @@ fn run_wasm(m: &Module, cases: &[Vec<u32>]) -> Wasm {
     static N: AtomicUsize = AtomicUsize::new(0);
     let opts = cg_wasm::lower::Options {
         stack_size: 32 << 20,
-        names: false,
+        ..cg_wasm::lower::Options::default()
     };
     let Ok(l) = cg_wasm::lower::lower(m, &opts) else {
         return Wasm::Unsupported;

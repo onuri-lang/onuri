@@ -67,7 +67,7 @@ The parts the shim may hold:
 
 (agent) The limits that stay:
 - Anything else in JS crosses the "JS shim" stop line (ADR-0010 §6): a registry, a queue, a handle table (handles stay in a Wasm `externref` table, RFC-0011 H2), program logic, a runtime, a polyfill, a library, or a shim written by hand for one program.
-- The W9 allowlist is extended only by an RFC (W9).
+- The W9 allowlist is extended only by an RFC (W9). *Note:* RFC-0011 §4.6, as amended by ADR-0021, adds `replaceWith` and the listener event types (`allow::EVENTS`).
 - The shim stays within criterion 2e (L1's shim at most 4 KiB) and W3 (a shim-generator test finds every emitted function in one of the `ShimKind`s: glue, including the checks of items 2–3; text conversion; scheduling).
 
 To revert: if Lumina reads 2.4 more narrowly, the checks of item 2 move into Wasm as ADR-0011 decision 6 "To revert" says (argument checks into Wasm entry code, the dead flag into a Wasm global, byte copies into a copy loop). The tag and size checks of item 3 move into Wasm too. The element check needs JS reads; if those are out as well, W9 needs a new RFC, and the Web lane is at the "JS shim" stop line until then. If she reads it more widely, this decision and ADR-0010 decision 10 are updated together.
