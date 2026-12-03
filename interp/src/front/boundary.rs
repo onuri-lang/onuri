@@ -16,7 +16,7 @@ pub(super) enum CField {
     Plain,
     /// `*T` / `*mut T`: an address that foreign code may make null, IR `u64` (RFC-0011
     /// section 10.7, I3), read and written as a `u64` inside `unsafe`. Holds the pointee's
-    /// name when it is a `#[layout(c)]` struct, whose fields `(*s.f).g` reads (ADR-0023).
+    /// name when it is a `#[layout(c)]` struct, whose fields `(*s.f).g` reads (ADR-0024).
     Raw(Option<String>),
     /// `Option<&T>`: one pointer-sized word, 0 for `None` (IR `u64`).
     OptRef,
@@ -1121,7 +1121,7 @@ impl Fx<'_> {
     }
 
     /// The `#[layout(c)]` struct that `*x` reaches when `x` is a raw-pointer field (`s.f`)
-    /// declared `*S` with `S` a `#[layout(c)]` struct (ADR-0023).
+    /// declared `*S` with `S` a `#[layout(c)]` struct (ADR-0024).
     pub(super) fn raw_deref_struct(&self, x: &Expr) -> Option<String> {
         match self.c_field_of(x)? {
             CField::Raw(Some(n)) => Some(n),
@@ -1130,7 +1130,7 @@ impl Fx<'_> {
     }
 
     /// The place `*x` of the raw-pointer field `x` whose pointee is the `#[layout(c)]` struct
-    /// `n` (ADR-0023): foreign C memory at the address the field holds, read field by field
+    /// `n` (ADR-0024): foreign C memory at the address the field holds, read field by field
     /// (`(*env.functions).get_version`). Only in a C library, whose host owns that memory, and
     /// only inside `unsafe`: the address is whatever foreign code wrote. The place is not
     /// writable, and nothing borrows it (`&*x` stays `*` of a reference parameter only).
@@ -1143,13 +1143,13 @@ impl Fx<'_> {
         if self.unsafe_depth == 0 {
             return Err(unsafe_required(
                 line,
-                "`*` of a raw pointer reads foreign memory at an address foreign code wrote; write it inside `unsafe` (RFC-0011 4.1, ADR-0023)",
+                "`*` of a raw pointer reads foreign memory at an address foreign code wrote; write it inside `unsafe` (RFC-0011 4.1, ADR-0024)",
             ));
         }
         if !c_library() || self.gpu {
             return Err(err(
                 line,
-                "`*` of a raw pointer reaches foreign C memory, which only a C library has (`compile_library`, ADR-0023)",
+                "`*` of a raw pointer reaches foreign C memory, which only a C library has (`compile_library`, ADR-0024)",
             )
             .with("rule", "not_in_v0"));
         }

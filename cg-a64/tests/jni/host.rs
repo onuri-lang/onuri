@@ -1,4 +1,4 @@
-//! A static AArch64 test host for the JNI library (criterion 1c, ADR-0023),
+//! A static AArch64 test host for the JNI library (criterion 1c, ADR-0024),
 //! assembled here with `cg_a64::asm`, so it runs where no arm64 toolchain or
 //! JDK is installed: on a64-sim and under `qemu-aarch64`.
 //!

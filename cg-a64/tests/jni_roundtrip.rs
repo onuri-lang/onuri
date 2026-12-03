@@ -1,5 +1,5 @@
 //! Criterion 1c (ADR-0010), the JNI round trip, in the layers that run
-//! without an arm64 machine (ADR-0023):
+//! without an arm64 machine (ADR-0024):
 //!
 //! - **a64-sim against a mock JVM.** `tests/jni/echo.onu`, lowered by
 //!   `lower_so`, is loaded by a64-sim's dynamic loader and called through

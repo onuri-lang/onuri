@@ -106,7 +106,7 @@
 //! host's C memory by address (one access of the integer's width), a
 //! plain `load` through an `inttoptr` to a struct reads a field of a
 //! `#[layout(c)]` struct that foreign code gave (a `JNIEnv`'s function
-//! table, ADR-0023), and
+//! table, ADR-0024), and
 //! `func.addr` of an export gives its address for a C callback table as a
 //! `u64` (the interim form of RFC-0014, until the frontend's function
 //! pointers replace `export_addr`).
@@ -1791,7 +1791,7 @@ impl<'m> Cg<'m> {
                 int(get(a)?)?;
                 // An integer address is host C memory: reached by `volatile.*` of an integer
                 // (`Volatile<T>::at`), or by plain loads of the fields of a `#[layout(c)]`
-                // struct that foreign code gave (`(*s.f).g`, RFC-0011 section 7, ADR-0023).
+                // struct that foreign code gave (`(*s.f).g`, RFC-0011 section 7, ADR-0024).
                 let ok = match t {
                     Ty::Ptr {
                         volatile: true,

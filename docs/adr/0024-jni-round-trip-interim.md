@@ -1,4 +1,4 @@
-# ADR-0023: The JNI round trip before `std::jni` (criterion 1c, interim)
+# ADR-0024: The JNI round trip before `std::jni` (criterion 1c, interim)
 
 - **Status:** Accepted
 - **Date:** 2026-12-03

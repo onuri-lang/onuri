@@ -9,7 +9,7 @@
 // reaches Onuri. A lone surrogate is not text (S7): the call throws
 // `IllegalArgumentException` and returns null. So is a string longer than the buffer.
 //
-// This is the interim form of ADR-0023 until RFC-0011's `std::jni` and `#[export(jni = …)]`
+// This is the interim form of ADR-0024 until RFC-0011's `std::jni` and `#[export(jni = …)]`
 // exist (core steps 3 and 5, Android step 3): the JNI names are written by hand, a Java object
 // is a raw `u64` handle (as `ANativeWindow*` is in the L1 litmus), and the function table is
 // a `#[layout(c)]` struct read through the raw pointer in `JNIEnv` with `(*env.functions).f`,

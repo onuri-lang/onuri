@@ -775,7 +775,7 @@ struct H {{ f: fn(u32) -> u32 }}
 }
 
 // ---------------------------------------------------------------------------
-// ADR-0023: `(*s.f).g`, a field of the `#[layout(c)]` struct that a raw-pointer field points
+// ADR-0024: `(*s.f).g`, a field of the `#[layout(c)]` struct that a raw-pointer field points
 // at, read inside `unsafe` in a C library (the `JNIEnv` function table of criterion 1c).
 
 const C_TABLE: &str = "

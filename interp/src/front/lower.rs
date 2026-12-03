@@ -2368,7 +2368,7 @@ impl Fx<'_> {
         if self.raw_deref_struct(x).is_some() {
             return Err(err(
                 line,
-                "`*` of a raw pointer reads one field at a time in v0, `(*p).f`, and is never borrowed (ADR-0023)",
+                "`*` of a raw pointer reads one field at a time in v0, `(*p).f`, and is never borrowed (ADR-0024)",
             ));
         }
         if !self.is_ref(x) {
