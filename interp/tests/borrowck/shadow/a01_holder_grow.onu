@@ -1,0 +1,11 @@
+// ir: reject — A1: a holder's stored view is live while its source is changed through `&mut`.
+extern fn output(v: u32);
+resource struct H { s: &[u32] }
+fn bump(a: &mut FixedVec<u32, 4>) { a.clear(); let _ = a.push(7); }
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32);
+    var h = H { s: a.as_slice() };
+    bump(&mut a);
+    output(h.s[0]);
+}

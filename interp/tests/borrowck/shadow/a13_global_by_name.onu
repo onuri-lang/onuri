@@ -1,0 +1,13 @@
+// ir: reject — A10 (#71 g1): a view of a global is live across a call that changes it by name.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn ch() { critical { G.clear(); let _ = G.push(9); } }
+#[entry] fn main() {
+    critical {
+        let _ = G.push(1u32);
+        let _ = G.push(2u32);
+        let s = G.as_slice();
+        ch();
+        output(s[1]);
+    }
+}

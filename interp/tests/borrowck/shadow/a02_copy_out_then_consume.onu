@@ -1,0 +1,11 @@
+// ir: accept — A2 (§5.2): a view copied out of a holder outlives the holder's move.
+extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+fn consume(s: Scan) -> u32 { return s.at; }
+#[entry] fn main() {
+    let b = [7u32, 8];
+    let sc = Scan { data: &b, at: 1 };
+    let d = sc.data;
+    let k = consume(sc);
+    output(d[0] + k);
+}

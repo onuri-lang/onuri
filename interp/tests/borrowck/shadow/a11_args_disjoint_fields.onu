@@ -1,0 +1,9 @@
+// ir: accept — A8's twin (§5.1): disjoint fields of one struct as `&mut` and `&` arguments.
+extern fn output(v: u32);
+struct S { a: u32, b: u32 }
+fn f(x: &mut u32, y: &u32) { *x = *y + 1; }
+#[entry] fn main() {
+    var s = S { a: 1, b: 2 };
+    f(&mut s.a, &s.b);
+    output(s.a);
+}

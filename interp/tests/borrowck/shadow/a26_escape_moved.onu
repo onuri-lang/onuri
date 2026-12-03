@@ -1,0 +1,6 @@
+// ir: reject — A18 (#100 put_mv): the same through a local the by-value holder was moved into.
+resource struct Scan { data: &[u32], at: u32 }
+fn smash() -> u32 { let z = [99u32; 8]; return z[1] + z[2]; }
+fn put2(o: &mut Scan, s: Scan) { let t = s; o.data = t.data; }
+fn fill(o: &mut Scan) { let a = [7u32; 3]; put2(o, Scan { data: &a, at: 0 }); }
+#[entry] fn main() -> u32 { let b = [2u32; 2]; var keep = Scan { data: &b, at: 0 }; fill(&mut keep); let q = smash(); return keep.data[0] + q; }

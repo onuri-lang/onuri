@@ -1,0 +1,9 @@
+// ir: reject — A9: a holder argument's stored view overlaps a `&mut` argument of the same call.
+extern fn output(v: u32);
+resource struct H { s: &[u32] }
+fn f(x: &mut [u32], h: &H) -> u32 { x[0] = 9; return h.s[0]; }
+#[entry] fn main() {
+    var a = [1u32, 2, 3];
+    let h = H { s: &a };
+    output(f(&mut a, &h));
+}

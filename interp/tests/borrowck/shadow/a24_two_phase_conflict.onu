@@ -1,0 +1,8 @@
+// ir: reject — A20: a unique access to the receiver during its reservation.
+extern fn output(v: u32);
+fn g(w: &mut FixedVec<u32, 8>) -> u32 { w.clear(); return 3; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 8> = FixedVec::new();
+    let _ = v.push(g(&mut v));
+    output(v.len());
+}

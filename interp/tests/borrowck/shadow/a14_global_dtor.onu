@@ -1,0 +1,9 @@
+// ir: reject — A11: a holder of a global's view is dropped by a destructor that clears the global.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[drop(cs)] resource struct Scan { data: &[u32], at: u32 }
+fn cs(s: Scan) { critical { G.clear(); output(s.data[1]); } }
+#[entry] fn main() {
+    critical { let _ = G.push(5); let _ = G.push(6); }
+    critical { let sc = Scan { data: G.as_slice(), at: 0 }; output(sc.at); }
+}

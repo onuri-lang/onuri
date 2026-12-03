@@ -23,7 +23,7 @@
 //! accepts. Most programs are rejected, and those are not looked at further.
 
 use onuri_interp::Diag;
-use onuri_interp::front::{Candidate, compile_library, compile_with, ref_params};
+use onuri_interp::front::{Candidate, borrowck, compile_library, compile_with, ref_params};
 use onuri_interp::interp::{Ext, Host, Machine, Memory, Val};
 
 /// A small deterministic PRNG (splitmix64): the crate has no dependencies (CONSTITUTION 2.1).
@@ -1413,7 +1413,17 @@ const STEPS: u64 = 200_000;
 /// Compile `src` and, if it is accepted, run it with the debug checks under each input and
 /// re-entry schedule. The first hole or internal failure is the verdict.
 pub fn run_source(src: &str) -> Verdict {
-    let lib = src.starts_with("// c-library");
+    run_source_as(src)
+}
+
+/// [`run_source`] with the frontend's syntactic loan pass off (RFC-0013 §11.10, B F12), so a
+/// program only the IR borrow check accepts can be run for its ground truth. Test use only.
+pub fn run_source_without_old_checker(src: &str) -> Verdict {
+    borrowck::test_only_without_old_checker(|| run_source_as(src))
+}
+
+fn run_source_as(src: &str) -> Verdict {
+    let lib = is_library(src);
     let m = if lib {
         compile_library(src, Candidate::A)
     } else {
@@ -1627,5 +1637,164 @@ pub fn same_failure(v: &Verdict) -> impl Fn(&str) -> bool + use<> {
         (Verdict::Hole { class, .. }, Some(w)) => class == *w,
         (Verdict::Internal { .. }, None) => true,
         _ => false,
+    }
+}
+
+/// Whether a corpus or generated program is built as a C library: the fuzzer's first-line
+/// mark, or the adversarial corpus's `// lib`.
+pub fn is_library(src: &str) -> bool {
+    src.starts_with("// c-library") || src.contains("// lib")
+}
+
+/// How RFC-0013's IR borrow check (shadow mode, M1) compares with the frontend on one
+/// program, with the run that decides whether a difference is a hole (§10).
+#[derive(Debug, Clone)]
+pub enum Shadow {
+    /// Both accept.
+    BothAccept,
+    /// Both reject (the IR check on the IR lowered with the loan pass off).
+    BothReject { old_rule: String, ir_rule: String },
+    /// The frontend rejects, and it still rejects with its loan pass off (another rule, a type
+    /// error): there is no IR to check.
+    NotLowered { old_rule: String, off_rule: String },
+    /// The frontend accepts and the IR check rejects; `run` is the program's run with the
+    /// debug checks (a hole there is a frontend hole; a clean run an IR imprecision).
+    OldAcceptsIrRejects {
+        ir_rule: String,
+        ir_msg: String,
+        run: Verdict,
+    },
+    /// The frontend rejects and the IR check accepts; `run` is the run with the loan pass off
+    /// (a hole there is an IR-check hole).
+    OldRejectsIrAccepts { old_rule: String, run: Verdict },
+}
+
+/// The rule id of a frontend or IR-check diagnostic, else its kind and first words.
+pub fn rule_of(d: &Diag) -> String {
+    d.extra
+        .iter()
+        .find(|(k, _)| *k == "rule")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| {
+            let w: Vec<&str> = d.msg.split_whitespace().take(6).collect();
+            format!("{}: {}", d.kind, w.join(" "))
+        })
+}
+
+/// Compare the frontend and the IR check on `src`, and run the differences.
+pub fn shadow(src: &str) -> Shadow {
+    compare(src, borrowck::shadow(src, Candidate::A, is_library(src)))
+}
+
+/// [`shadow`] for a package directory; differences are not run (the fuzz host runs one file).
+pub fn shadow_dir(root: &std::path::Path) -> Shadow {
+    compare("", borrowck::shadow_dir(root, Candidate::A))
+}
+
+fn compare(src: &str, sh: borrowck::Shadow) -> Shadow {
+    let run = |f: fn(&str) -> Verdict| {
+        if src.is_empty() {
+            Verdict::Rejected("a package is not run".into())
+        } else {
+            f(src)
+        }
+    };
+    let ir = sh.ir.as_ref();
+    match (&sh.old, ir) {
+        (Ok(()), Some(e)) if e.is_empty() => Shadow::BothAccept,
+        (Ok(()), Some(e)) => Shadow::OldAcceptsIrRejects {
+            ir_rule: rule_of(&e[0]),
+            ir_msg: e[0].msg.clone(),
+            run: run(run_source),
+        },
+        (Ok(()), None) => unreachable!("an accepted program is lowered"),
+        (Err(d), None) => Shadow::NotLowered {
+            old_rule: rule_of(d),
+            off_rule: sh
+                .old_off
+                .as_ref()
+                .and_then(|r| r.as_ref().err())
+                .map_or(String::new(), rule_of),
+        },
+        (Err(d), Some(e)) if e.is_empty() => Shadow::OldRejectsIrAccepts {
+            old_rule: rule_of(d),
+            run: run(run_source_without_old_checker),
+        },
+        (Err(d), Some(e)) => Shadow::BothReject {
+            old_rule: rule_of(d),
+            ir_rule: rule_of(&e[0]),
+        },
+    }
+}
+
+/// Every `.onu` file under `root` (recursively), sorted; package directories (with a
+/// `main.onu`) and IR files are left out: the IR check needs one source file's marked IR.
+pub fn onu_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if d.is_file() {
+            out.push(d);
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        if d.join("main.onu").is_file() {
+            out.push(d);
+            continue;
+        }
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "onu") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// One line of the shadow report: the class, the rules and the run.
+pub fn shadow_line(s: &Shadow) -> (String, String) {
+    let short = |v: &Verdict| match v {
+        Verdict::Rejected(m) => format!("rejected({})", m.chars().take(60).collect::<String>()),
+        Verdict::Clean => "clean".into(),
+        Verdict::Hole { class, .. } => format!("HOLE({class})"),
+        Verdict::Internal { diag, .. } => {
+            format!("internal({})", diag.chars().take(60).collect::<String>())
+        }
+    };
+    match s {
+        Shadow::BothAccept => ("both-accept".into(), String::new()),
+        Shadow::BothReject { old_rule, ir_rule } => {
+            ("both-reject".into(), format!("{old_rule} | {ir_rule}"))
+        }
+        Shadow::NotLowered { old_rule, off_rule } => (
+            "not-lowered".into(),
+            if old_rule == off_rule {
+                old_rule.clone()
+            } else {
+                format!("{old_rule} | off: {off_rule}")
+            },
+        ),
+        Shadow::OldAcceptsIrRejects {
+            ir_rule,
+            ir_msg,
+            run,
+        } => (
+            "old-accepts-new-rejects".into(),
+            format!(
+                "{ir_rule} | {} | {}",
+                short(run),
+                ir_msg.chars().take(200).collect::<String>()
+            ),
+        ),
+        Shadow::OldRejectsIrAccepts { old_rule, run } => (
+            "old-rejects-new-accepts".into(),
+            format!("{old_rule} | {}", short(run)),
+        ),
     }
 }

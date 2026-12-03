@@ -3,8 +3,10 @@
 //! Lowering emits six marker instructions (RFC-0013 §4.3) into each user function's IR, with a
 //! side-table entry per marker and per call. The frontend captures the marked function, then
 //! erases the markers ([`erase`]) before the IR leaves it, so `check::verify`, the interpreter
-//! and every backend see IR v0 unchanged. Stage 1 runs no check: [`effects`] and [`def`] are the
-//! closed action table (§5.4) that the dataflow of stage 2 builds on.
+//! and every backend see IR v0 unchanged. [`effects`] and [`def`] are the closed action table
+//! (§5.4) that the dataflow of stage 2 ([`super::loans`]) builds on. Stage 2 runs that check in
+//! shadow mode (M1, §10): [`shadow`] compiles a program with both checkers, and the old checker
+//! alone decides.
 //!
 //! **Standalone use.** [`compile_marked`] (and [`with_marked`] for packages and C libraries)
 //! gives the final module together with each user function's marked IR and side table, and
@@ -219,6 +221,10 @@ pub struct MarkedFunc {
     /// The root slots lowering gave a scope (bindings, temporaries, by-value parameters), in
     /// the order made. Each one is ended by a `storage.dead` on every path out of its scope.
     pub locals: Vec<String>,
+    /// How each IR parameter is passed, in IR order (`%ret.out` and `%ret.len` as `Out`): the
+    /// call side table's kinds seen from the callee (§5.1 parameter loans, §5.6 ties, §5.7).
+    /// Empty when lowering does not know (a task's poll function has its own two).
+    pub params: Vec<ArgKind>,
 }
 
 impl MarkedFunc {
@@ -266,6 +272,31 @@ thread_local! {
     static CAPTURE: RefCell<Option<Vec<MarkedFunc>>> = const { RefCell::new(None) };
     /// The markers check is on for this thread ([`with_markers_check`]).
     static CHECK: Cell<bool> = const { Cell::new(false) };
+    /// The syntactic loan pass is off ([`test_only_without_old_checker`]).
+    static OLD_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the syntactic loan pass (`check_borrows`) is switched off on this thread.
+pub(crate) fn old_checker_off() -> bool {
+    OLD_OFF.with(Cell::get)
+}
+
+/// RFC-0013 §11.10 (pass 8, B F12): the test mode in which the old checker's syntactic loan
+/// pass (`check_borrows` and what it calls: `chk_let`, `borrows`, `acc_*`) does not run, so
+/// the IR check alone decides the loans it covers. Every other frontend rule still runs,
+/// including the rules of §8.3.2 that lowering applies at calls and stores and RFC-0007
+/// §11's errors. Test use only: no build, flag or environment variable reaches it, and the
+/// IR check's verdict is never acted on in M1 (§10).
+#[doc(hidden)]
+pub fn test_only_without_old_checker<T>(f: impl FnOnce() -> T) -> T {
+    struct G(bool);
+    impl Drop for G {
+        fn drop(&mut self) {
+            OLD_OFF.with(|c| c.set(self.0));
+        }
+    }
+    let _g = G(OLD_OFF.with(|c| c.replace(true)));
+    f()
 }
 
 /// Whether lowering emits markers.
@@ -405,6 +436,7 @@ pub(crate) fn hand_over(
     sites: Vec<Site>,
     calls: Vec<CallSite>,
     locals: Vec<String>,
+    params: Vec<ArgKind>,
 ) -> HashMap<String, String> {
     CAPTURE.with(|c| {
         if let Some(v) = c.borrow_mut().as_mut() {
@@ -420,6 +452,7 @@ pub(crate) fn hand_over(
                 sites,
                 calls,
                 locals,
+                params,
             });
         }
     });
@@ -809,4 +842,83 @@ pub fn dump(f: &MarkedFunc) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shadow mode (RFC-0013 stage 2, migration step M1 of §10)
+
+/// The IR borrow check of RFC-0013 §5 on a program's marked IR ([`super::loans::check`]).
+pub fn check(m: &Marked) -> Vec<Diag> {
+    super::loans::check(m)
+}
+
+/// Both checkers on one program (§10, M1). The old checker decides; the IR check's verdict is
+/// only compared with it.
+#[derive(Debug, Clone)]
+pub struct Shadow {
+    /// The frontend's verdict, with every rule on (what M1 ships).
+    pub old: Result<(), Diag>,
+    /// The frontend's verdict with its syntactic loan pass off (§11.10, B F12): `None` when the
+    /// old checker accepts (then it is the same program).
+    pub old_off: Option<Result<(), Diag>>,
+    /// The IR check's errors on the marked IR, from the compile that got that far (with the
+    /// loan pass on when it accepts, off otherwise); `None` when neither compile lowered.
+    pub ir: Option<Vec<Diag>>,
+    /// The marked IR the IR check ran on.
+    pub marked: Option<Marked>,
+}
+
+impl Shadow {
+    /// The IR check accepts.
+    pub fn ir_accepts(&self) -> Option<bool> {
+        self.ir.as_ref().map(Vec::is_empty)
+    }
+}
+
+/// Compile `src` (as a program, or as a C library with `lib`) with both checkers (§10, M1).
+pub fn shadow(src: &str, cand: Candidate, lib: bool) -> Shadow {
+    shadow_with(|| {
+        if lib {
+            super::compile_library(src, cand)
+        } else {
+            super::compile_with(src, cand)
+        }
+    })
+}
+
+/// [`shadow`] for a package directory (RFC-0008: `main.onu` and its module tree).
+pub fn shadow_dir(root: &std::path::Path, cand: Candidate) -> Shadow {
+    shadow_with(|| super::modules::compile_dir(root, cand).map(|p| p.module))
+}
+
+fn shadow_with(build: impl Fn() -> Result<ir::Module, Diag>) -> Shadow {
+    let compile = |_: ()| {
+        let (m, funcs) = with_marked(&build);
+        m.map(|module| Marked { module, funcs })
+    };
+    match compile(()) {
+        Ok(mk) => Shadow {
+            old: Ok(()),
+            old_off: None,
+            ir: Some(check(&mk)),
+            marked: Some(mk),
+        },
+        Err(d) => {
+            let off = test_only_without_old_checker(|| compile(()));
+            match off {
+                Ok(mk) => Shadow {
+                    old: Err(d),
+                    old_off: Some(Ok(())),
+                    ir: Some(check(&mk)),
+                    marked: Some(mk),
+                },
+                Err(d2) => Shadow {
+                    old: Err(d),
+                    old_off: Some(Err(d2)),
+                    ir: None,
+                    marked: None,
+                },
+            }
+        }
+    }
 }

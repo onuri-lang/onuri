@@ -1,0 +1,10 @@
+// ir: accept — A7 (M7-1): a copy of a `&mut` view is the same loan.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var x = [1u32, 2, 3];
+    let r = &mut x;
+    let q = r;
+    q[0] = 4;
+    r[0] = 5;
+    output(x[0]);
+}

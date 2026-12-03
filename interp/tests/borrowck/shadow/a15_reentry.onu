@@ -1,0 +1,11 @@
+// ir: reject — A12 (§8.3.3): a view of a global is live across an extern that may re-enter an export which changes it.
+extern fn ext_call();
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[export("grow")] pub fn grow() { G.clear(); let _ = G.push(42); }
+#[entry] fn main() {
+    let _ = G.push(5);
+    let s = G.as_slice();
+    ext_call();
+    output(s[0]);
+}

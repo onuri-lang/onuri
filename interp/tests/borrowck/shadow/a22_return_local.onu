@@ -1,0 +1,4 @@
+// ir: reject — A18: returning a view of a local, not of the reference parameter.
+extern fn output(v: u32);
+fn mk(p: &[u32]) -> &[u32] { let x = [3u32, 4]; return &x; }
+#[entry] fn main() { let y = [1u32]; let s = mk(&y); output(s[0]); }
