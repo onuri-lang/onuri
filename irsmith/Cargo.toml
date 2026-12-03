@@ -1,0 +1,14 @@
+[package]
+license = "MIT OR Apache-2.0"
+description = "IR-Csmith: random verifier-valid IR v0 programs, run on the interpreter and every backend and compared"
+name = "irsmith"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+onuri-interp = { path = "../interp" }
+cg-x64 = { path = "../cg-x64" }
+cg-a64 = { path = "../cg-a64" }
+cg-thumb = { path = "../cg-thumb" }
+a64-sim = { path = "../a64-sim" }
+thumb-sim = { path = "../thumb-sim" }
