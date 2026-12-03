@@ -362,3 +362,34 @@ fn @main() -> unit {
     );
     assert!(udf(&exported, BOUNDARY_BOOL) > 0 && udf(&exported, BOUNDARY_NULL) > 0);
 }
+
+/// H2 of the review of #128: in an executable, a callback whose pointer never reaches foreign
+/// code runs on the caller's thread, so it may use the heap; the thread rule does not count it
+/// as an any-thread entry.
+#[test]
+fn a_heap_using_callback_in_an_executable_compiles_and_runs() {
+    let src = "onuri.ir 0
+extern fn @output(u32) -> unit
+fn @cb(%x: u32) -> u32 {
+^entry:
+    %p = heap.alloc u32
+    store %p, %x
+    %y = load %p
+    heap.free %p
+    %r = add.trap %y, %y
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %f = func.addr @cb
+    %x = const u32 21
+    %r = call_indirect %f(%x)
+    call_extern @output(%r)
+    ret
+}
+";
+    let m = parse(src);
+    let elf = lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(sim(&elf), (vec![42], End::Ok, None));
+}
