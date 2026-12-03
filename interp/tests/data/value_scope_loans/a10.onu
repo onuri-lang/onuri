@@ -1,0 +1,7 @@
+// A `&mut` view made by a block value, iterated; the body reads the viewed local.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32); let _ = v.push(2u32);
+    for e in { v.as_mut_slice() } { output(v.len()); }
+}

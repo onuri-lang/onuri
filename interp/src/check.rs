@@ -32,11 +32,352 @@ fn insts(f: &Func) -> impl Iterator<Item = &Inst> {
     f.blocks.iter().flat_map(|b| b.insts.iter())
 }
 
-fn callees(f: &Func) -> impl Iterator<Item = (&str, usize)> {
-    insts(f).filter_map(|i| match &i.op {
-        Op::Call(c, _) => Some((c.as_str(), i.line)),
+/// The functions `f` may call, with the line of each call: every `call` target, and for each
+/// `call_indirect` every function the pointer may hold (RFC-0011 section 4.2, E3): the
+/// address-taken functions whose own pointer type [`coerces`] to the pointer's type. The
+/// verifier keeps a pointer's type on every flow ([`fnptr_flows`]), so the set is complete for
+/// pointers IR code makes; foreign data never has a `no_heap` pointer type (the boundary rule
+/// in `check`), so through such a type it is complete without exception.
+fn callees<'a>(m: &'a Module, f: &'a Func) -> Vec<(&'a str, usize)> {
+    let mut out = Vec::new();
+    let mut ty = None;
+    for i in insts(f) {
+        match &i.op {
+            Op::Call(c, _) => out.push((c.as_str(), i.line)),
+            Op::CallIndirect(p, _) => {
+                let ty = ty.get_or_insert_with(|| value_types(m, f));
+                if let Some(Ty::FnPtr(sig)) = ty.get(p.as_str()) {
+                    out.extend(
+                        indirect_targets(m, sig)
+                            .into_iter()
+                            .map(|g| (g.name.as_str(), i.line)),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether a `call_indirect` through a pointer of type `sig` checks the class of its target
+/// at run time (ADR-0022): when the type carries `cap(no_heap)` or `cap(ui_thread)`. A plain
+/// pointer type may hold a foreign function (a C callback, an `Option<unsafe fn>` field), which
+/// is in no table; its calls are not checked, and the rules that read the target set already
+/// treat a call through it like a call of foreign code (RFC-0011 §10.7 I5).
+pub fn checks_class(sig: &FnSig) -> bool {
+    sig.no_heap || sig.ui_thread
+}
+
+/// Whether `g` may be the target of a class-checked `call_indirect` through `sig`: it is an
+/// address-taken function (not exported) whose own pointer type converts to `sig`.
+pub fn in_class(g: &Func, sig: &FnSig) -> bool {
+    g.attrs.export.is_none()
+        && coerces(
+            &Ty::FnPtr(Box::new(g.sig())),
+            &Ty::FnPtr(Box::new(sig.clone())),
+        )
+}
+
+/// The static pointer type of every `call_indirect` in `m`, keyed by the instruction's
+/// address (`&Inst as *const _ as usize`), for the interpreter's class check (ADR-0022).
+pub fn call_indirect_types(m: &Module) -> HashMap<usize, FnSig> {
+    let mut out = HashMap::new();
+    for f in &m.fns {
+        let ty = value_types(m, f);
+        for i in insts(f) {
+            if let Op::CallIndirect(p, _) = &i.op
+                && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
+            {
+                out.insert(i as *const Inst as usize, (**s).clone());
+            }
+        }
+    }
+    out
+}
+
+/// The address-taken functions a pointer of type `sig` may hold.
+fn indirect_targets<'a>(m: &'a Module, sig: &FnSig) -> Vec<&'a Func> {
+    m.address_taken()
+        .into_iter()
+        .filter(|g| {
+            coerces(
+                &Ty::FnPtr(Box::new(g.sig())),
+                &Ty::FnPtr(Box::new(sig.clone())),
+            )
+        })
+        .collect()
+}
+
+/// Whether a value of type `from` may be passed where `to` is expected: equal up to pointer
+/// address spaces, and a function pointer may change capabilities by value in one direction
+/// only (RFC-0011 section 4.2): it may drop `cap(no_heap)` (a promise) and gain
+/// `cap(ui_thread)` (a demand), never the reverse. The parameter and result types of the
+/// pointer types match exactly, and nothing converts behind a pointer or inside an aggregate.
+pub fn coerces(from: &Ty, to: &Ty) -> bool {
+    match (from, to) {
+        (Ty::FnPtr(a), Ty::FnPtr(b)) => {
+            a.params == b.params
+                && a.ret == b.ret
+                && (a.no_heap || !b.no_heap)
+                && (!a.ui_thread || b.ui_thread)
+        }
+        _ => same_but_space(from, to),
+    }
+}
+
+/// Where a value of type `from` flows into a slot of type `to` (a `ret`, a block argument, a
+/// `store`, a `copy.bytes`) and either holds a function pointer, the types must agree by
+/// [`coerces`]: a function pointer never changes its signature on the way (RFC-0011 section
+/// 4.2), which keeps [`indirect_targets`] complete. Other types keep v0's lax rule (spec
+/// section 8: no full type checker yet).
+fn fnptr_flow(from: &Ty, to: &Ty) -> bool {
+    !(from.has_fnptr() || to.has_fnptr()) || coerces(from, to)
+}
+
+/// Every place a function pointer value flows, checked with [`fnptr_flow`].
+fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+    let mut bad = |line: usize, what: String, from: &Ty, to: &Ty| {
+        errs.push(verify_err(
+            f,
+            line,
+            format!(
+                "{what}: {} where {} is expected; a function pointer keeps its type (RFC-0011 4.2)",
+                fmt_ty(from),
+                fmt_ty(to)
+            ),
+        ))
+    };
+    let pointee = |p: &str| match ty.get(p) {
+        Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
         _ => None,
-    })
+    };
+    for i in insts(f) {
+        match &i.op {
+            Op::Store(p, v) | Op::AtomicStore(p, v) | Op::VolatileStore(p, v) => {
+                if let (Some(to), Some(from)) = (pointee(p), ty.get(v.as_str()))
+                    && !fnptr_flow(from, &to)
+                {
+                    bad(i.line, format!("store to {p}"), from, &to);
+                }
+            }
+            Op::CopyBytes(d, s, _) => {
+                // Through memory: the element types are equal (no conversion behind a pointer).
+                if let (Some(to), Some(from)) = (pointee(d), pointee(s))
+                    && (to.has_fnptr() || from.has_fnptr())
+                    && !same_but_space(&from, &to)
+                {
+                    bad(i.line, format!("copy.bytes {s} to {d}"), &from, &to);
+                }
+            }
+            _ => {}
+        }
+    }
+    for b in &f.blocks {
+        let line = b.term_line;
+        if let Term::Ret(Some(v)) = &b.term
+            && let Some(from) = ty.get(v.as_str())
+            && !fnptr_flow(from, &f.ret)
+        {
+            bad(line, format!("ret {v}"), from, &f.ret);
+        }
+        let jumps: Vec<(&String, &Vec<String>)> = match &b.term {
+            Term::Br(l, a) => vec![(l, a)],
+            Term::CondBr(_, (l1, a1), (l2, a2)) => vec![(l1, a1), (l2, a2)],
+            Term::Switch(_, (d, da), cases) => std::iter::once((d, da))
+                .chain(cases.iter().map(|(_, (l, a))| (l, a)))
+                .collect(),
+            _ => vec![],
+        };
+        for (l, args) in jumps {
+            let Some(t) = f.blocks.iter().find(|x| &x.label == l) else {
+                continue;
+            };
+            for (a, (pn, pt)) in args.iter().zip(&t.params) {
+                if let Some(from) = ty.get(a.as_str())
+                    && !fnptr_flow(from, pt)
+                {
+                    bad(line, format!("block argument {a} to ^{l}({pn})"), from, pt);
+                }
+            }
+        }
+    }
+}
+
+/// Where a pointer value points, as far as one function can tell (for [`pointer_steps`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Prov {
+    /// A whole object: `stack.alloc`, `heap.alloc`, `global.addr`, `gpu.shared_alloc`
+    /// (`interior` false), or one field of an object, `field.addr` (`interior` true).
+    One { interior: bool },
+    /// An element of an array: from `elem.addr`, or `heap.alloc_n`'s run of elements.
+    /// `interior` when the array may lie inside a struct, next to fields of other types.
+    Elem { interior: bool },
+    /// A parameter, a block parameter, a load, a call result or `inttoptr`: anything.
+    Unknown,
+}
+
+impl Prov {
+    fn interior(self) -> bool {
+        match self {
+            Prov::One { interior } | Prov::Elem { interior } => interior,
+            Prov::Unknown => true,
+        }
+    }
+}
+
+/// The number of scalar slots of `t` (what `copy.bytes` counts).
+fn slots(t: &Ty) -> u64 {
+    match t {
+        Ty::Array(e, n) => slots(e).saturating_mul(*n),
+        Ty::Struct(_, fs) => fs.iter().map(slots).fold(0, u64::saturating_add),
+        Ty::Unit => 0,
+        _ => 1,
+    }
+}
+
+/// Address arithmetic stays inside what a pointer points at (review of #128, H1). Without
+/// this, `elem.addr` on a field pointer, or an index past an array that is a struct field,
+/// reaches the next field, and memory of one type is used as another: a plain function
+/// pointer stored there is loaded as `cap(no_heap)`, which no flow rule can see.
+///
+/// - **Every type:** `elem.addr` with an index that is not the constant 0 steps only from a
+///   pointer to an array element (`elem.addr`, `heap.alloc_n`, or anything this function
+///   cannot see, such as a slice parameter); never from a pointer to one object or one field
+///   (`stack.alloc`, `heap.alloc`, `global.addr`, `field.addr` of a type that is not an array).
+/// - **Types that hold a function pointer,** where the memory may lie inside a struct (from
+///   `field.addr`, or a pointer this function cannot trace): `elem.addr` into an array takes a
+///   constant index below its length or an index checked by a dominating `bounds.check`
+///   against a constant no larger than the length; stepping from an element pointer is not
+///   allowed; `copy.bytes` copies a constant count of at most the pointee's slots. Past the
+///   end of a whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already
+///   an error in the interpreter and undefined natively (section 4, `elem.addr`).
+fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+    let konst: HashMap<&str, i128> = insts(f)
+        .filter_map(|i| match (&i.dest, &i.op) {
+            (Some(d), Op::Const(_, Lit::Int(v))) => Some((d.as_str(), *v)),
+            _ => None,
+        })
+        .collect();
+    let pointee = |p: &str| match ty.get(p) {
+        Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+        _ => None,
+    };
+    let mut prov: HashMap<&str, Prov> = HashMap::new();
+    // Uses may come before definitions in block order: repeat until nothing changes.
+    loop {
+        let mut changed = false;
+        for i in insts(f) {
+            let Some(d) = i.dest.as_deref() else { continue };
+            let p = match &i.op {
+                Op::StackAlloc(_)
+                | Op::HeapAlloc(_)
+                | Op::GlobalAddr(_)
+                | Op::GpuSharedAlloc(_) => Prov::One { interior: false },
+                Op::HeapAllocN(..) => Prov::Elem { interior: false },
+                Op::FieldAddr(..) => Prov::One { interior: true },
+                Op::ElemAddr(b, _) => Prov::Elem {
+                    interior: prov
+                        .get(b.as_str())
+                        .copied()
+                        .unwrap_or(Prov::Unknown)
+                        .interior(),
+                },
+                _ => continue,
+            };
+            if prov.insert(d, p) != Some(p) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let of = |v: &str| prov.get(v).copied().unwrap_or(Prov::Unknown);
+    // `bounds.check %i, %n` with a constant `%n`, by position, for the dominance test.
+    let idom = idoms(f);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        match idom[b] {
+            Some(p) if p != b => b = p,
+            _ => return false,
+        }
+    };
+    let checked = |at_b: usize, at_k: usize, idx: &str, len: u64| {
+        f.blocks.iter().enumerate().any(|(b, bl)| {
+            bl.insts.iter().enumerate().any(|(k, i)| {
+                matches!(&i.op, Op::BoundsCheck(x, n)
+                    if x == idx && konst.get(n.as_str()).is_some_and(|n| *n >= 0 && (*n as u64) <= len))
+                    && ((b == at_b && k < at_k) || (b != at_b && dominates(b, at_b)))
+            })
+        })
+    };
+    for (b, bl) in f.blocks.iter().enumerate() {
+        for (k, i) in bl.insts.iter().enumerate() {
+            let mut bad = |msg: String| errs.push(verify_err(f, i.line, msg));
+            match &i.op {
+                Op::ElemAddr(p, x) => {
+                    let Some(pt) = pointee(p) else { continue };
+                    let zero = konst.get(x.as_str()) == Some(&0);
+                    match &pt {
+                        Ty::Array(e, n) => {
+                            if e.has_fnptr() && of(p).interior() {
+                                let in_bounds = konst
+                                    .get(x.as_str())
+                                    .is_some_and(|c| *c >= 0 && (*c as u64) < *n);
+                                if !in_bounds && !checked(b, k, x, *n) {
+                                    bad(format!(
+                                        "elem.addr {p}, {x}: an array of function pointers that may lie inside a struct needs a constant index below {n} or a dominating bounds.check, so no index reaches the next field (RFC-0011 4.2)"
+                                    ));
+                                }
+                            }
+                        }
+                        _ if zero => {}
+                        _ => match of(p) {
+                            Prov::One { .. } => bad(format!(
+                                "elem.addr {p}, {x}: `{p}` points at one object or field, not at an array element; only an element pointer may step (spec section 4, elem.addr)"
+                            )),
+                            prov if pt.has_fnptr() && prov.interior() => bad(format!(
+                                "elem.addr {p}, {x}: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field (RFC-0011 4.2)"
+                            )),
+                            _ => {}
+                        },
+                    }
+                }
+                Op::CopyBytes(d, s, n) => {
+                    for p in [d, s] {
+                        let Some(pt) = pointee(p) else { continue };
+                        if pt.has_fnptr() && of(p) != (Prov::Elem { interior: false }) {
+                            let fits = konst
+                                .get(n.as_str())
+                                .is_some_and(|c| *c >= 0 && (*c as u64) <= slots(&pt));
+                            if !fits {
+                                bad(format!(
+                                    "copy.bytes {d}, {s}, {n}: memory that holds a function pointer is copied by a constant count of at most its {} slot(s), so the copy stays inside it (RFC-0011 4.2)",
+                                    slots(&pt)
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether `t` holds a `cap(no_heap)` function pointer type at any depth.
+fn has_no_heap_fnptr(t: &Ty) -> bool {
+    match t {
+        Ty::FnPtr(s) => {
+            s.no_heap || s.params.iter().any(has_no_heap_fnptr) || has_no_heap_fnptr(&s.ret)
+        }
+        Ty::Ptr { pointee, .. } | Ty::Array(pointee, _) => has_no_heap_fnptr(pointee),
+        Ty::Struct(_, fs) => fs.iter().any(has_no_heap_fnptr),
+        _ => false,
+    }
 }
 
 fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSet<&'a str> {
@@ -44,7 +385,7 @@ fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSe
     let mut stack: Vec<&Func> = roots.collect();
     while let Some(f) = stack.pop() {
         if seen.insert(f.name.as_str()) {
-            stack.extend(callees(f).filter_map(|(c, _)| m.func(c)));
+            stack.extend(callees(m, f).into_iter().filter_map(|(c, _)| m.func(c)));
         }
     }
     seen
@@ -61,8 +402,53 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     // device constant data once a GPU backend exists.
     for f in m.fns.iter().filter(|f| f.attrs.is_no_heap()) {
         let cap = if f.attrs.gpu { "gpu" } else { "no_heap" };
+        let ty = value_types(m, f);
+        if f.attrs.gpu {
+            // G1: no function pointers under `gpu` (RFC-0011 section 4.2), as a value, a
+            // parameter or behind a pointer.
+            let mut vals: Vec<(&str, &Ty)> = ty.iter().map(|(v, t)| (*v, t)).collect();
+            vals.sort_by_key(|v| v.0);
+            if let Some((v, _)) = vals.into_iter().find(|(_, t)| t.has_fnptr()) {
+                errs.push(
+                    cap_err(
+                        "gpu",
+                        f,
+                        f.line,
+                        format!("`{v}` is a function pointer, which `cap(gpu)` forbids"),
+                    )
+                    .with("inst", "fnptr"),
+                );
+            }
+        }
         for i in insts(f) {
             match &i.op {
+                Op::FuncAddr(_) | Op::CallIndirect(..) | Op::FnPtrNull(_) if f.attrs.gpu => {
+                    let inst = match &i.op {
+                        Op::FuncAddr(_) => "func.addr",
+                        Op::CallIndirect(..) => "call_indirect",
+                        _ => "fnptr.null",
+                    };
+                    errs.push(
+                        cap_err("gpu", f, i.line, format!("{inst} under `cap(gpu)`"))
+                            .with("inst", inst),
+                    )
+                }
+                Op::CallIndirect(p, _) => match ty.get(p.as_str()) {
+                    Some(Ty::FnPtr(s)) if s.no_heap => {}
+                    Some(t) => errs.push(
+                        cap_err(
+                            cap,
+                            f,
+                            i.line,
+                            format!(
+                                "calls through `{p}` of type {}, which is not `cap(no_heap)`; give the pointer type `#[cap(no_heap)]` and point it only at `no_heap` functions",
+                                fmt_ty(t)
+                            ),
+                        )
+                        .with("inst", "call_indirect"),
+                    ),
+                    None => {}
+                },
                 Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) => {
                     errs.push(cap_err(cap, f, i.line, "heap allocation").with("inst", "heap.alloc"))
                 }
@@ -107,12 +493,96 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
     }
 
+    // A7 through pointers (RFC-0011 section 4.2): only `ui_thread` code calls a `ui_thread`
+    // pointer, as only it may call a `ui_thread` function.
+    for f in m.fns.iter().filter(|f| !f.attrs.ui_thread) {
+        let ty = value_types(m, f);
+        for i in insts(f) {
+            if let Op::CallIndirect(p, _) = &i.op
+                && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
+                && s.ui_thread
+            {
+                errs.push(
+                    cap_err(
+                        "ui_thread",
+                        f,
+                        i.line,
+                        format!(
+                            "calls through `{p}`, a `cap(ui_thread)` pointer, from code that is not `cap(ui_thread)`; mark `{}` `#[cap(ui_thread)]` or call it on the UI thread",
+                            f.name.trim_start_matches('@')
+                        ),
+                    )
+                    .with("inst", "call_indirect"),
+                );
+            }
+        }
+    }
+
+    // A pointer from foreign data never has a `no_heap` type (RFC-0011 section 4.2): no
+    // `cap(no_heap)` function pointer type in the signature of an extern, an export or an
+    // address-taken function (foreign code may call the last two with any pointer), nor in
+    // the target of `inttoptr` (memory foreign code may have written), at any depth.
+    for e in &m.externs {
+        if e.params.iter().chain([&e.ret]).any(has_no_heap_fnptr) {
+            errs.push(
+                Diag::new(
+                    "capability",
+                    0,
+                    format!(
+                        "extern `{}` has a `cap(no_heap)` function pointer in its signature; a pointer from foreign code never has a `no_heap` type (RFC-0011 4.2)",
+                        e.name
+                    ),
+                )
+                .with("cap", "no_heap")
+                .with("fn", e.name.clone()),
+            );
+        }
+    }
+    let taken: HashSet<&str> = m.address_taken().iter().map(|f| f.name.as_str()).collect();
+    for f in &m.fns {
+        if (f.attrs.export.is_some() || taken.contains(f.name.as_str()))
+            && f.params
+                .iter()
+                .map(|(_, t)| t)
+                .chain([&f.ret])
+                .any(has_no_heap_fnptr)
+        {
+            errs.push(cap_err(
+                "no_heap",
+                f,
+                f.line,
+                "an export or address-taken function has a `cap(no_heap)` function pointer in its signature; a pointer from foreign code never has a `no_heap` type (RFC-0011 4.2)",
+            ));
+        }
+        for i in insts(f) {
+            if let Op::IntToPtr(_, t) = &i.op
+                && has_no_heap_fnptr(t)
+            {
+                errs.push(cap_err(
+                    "no_heap",
+                    f,
+                    i.line,
+                    "inttoptr to memory that holds a `cap(no_heap)` function pointer; a pointer from foreign data never has a `no_heap` type (RFC-0011 4.2)",
+                ));
+            }
+        }
+    }
+
     // `nonblocking` (RFC-0003 decision 13): nothing reachable may call a blocking extern.
     for f in m.fns.iter().filter(|f| f.attrs.nonblocking) {
         let mut via: HashMap<&str, &str> = HashMap::new();
         let mut stack = vec![f];
         let mut seen = HashSet::from([f.name.as_str()]);
         while let Some(g) = stack.pop() {
+            // Through a pointer: every function it may hold (RFC-0011 section 4.2).
+            for (c, _) in callees(m, g) {
+                if let Some(h) = m.func(c)
+                    && seen.insert(h.name.as_str())
+                {
+                    via.insert(h.name.as_str(), g.name.as_str());
+                    stack.push(h);
+                }
+            }
             for i in insts(g) {
                 match &i.op {
                     Op::CallExtern(c, _) if BLOCKING.contains(&c.as_str()) => {
@@ -341,15 +811,37 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
     if one_thread {
         return Ok(());
     }
-    let roots: Vec<&Func> = m
+    // The roots of the any-thread context, each with how a foreign thread gets there.
+    let mut roots: Vec<(&Func, String)> = m
         .fns
         .iter()
         .filter(|f| f.attrs.export.is_some() && !f.attrs.ui_thread)
+        .map(|f| {
+            (
+                f,
+                format!("`{}`, an `#[export]` that any thread may call", f.name),
+            )
+        })
         .collect();
+    // An address-taken function is a foreign entry too (RFC-0011 section 4.11) when foreign
+    // code can get its pointer: then it may call it on any thread, unless the pointer type is
+    // `cap(ui_thread)` (review of #128, H2).
+    for g in m.address_taken().into_iter().filter(|g| !g.attrs.ui_thread) {
+        if let Some(route) = foreign_route(m, g) {
+            roots.push((g, format!("`{}`, whose address {route}", g.name)));
+        }
+    }
     if roots.is_empty() {
         return Ok(());
     }
-    let any = reachable(m, roots.iter().copied());
+    // The first root that reaches each function, to name it in the error.
+    let mut by: HashMap<&str, &str> = HashMap::new();
+    for (r, why) in &roots {
+        for f in reachable(m, std::iter::once(*r)) {
+            by.entry(f).or_insert(why.as_str());
+        }
+    }
+    let any: HashSet<&str> = by.keys().copied().collect();
     let mut errs = Vec::new();
     // The native heap (a bump pointer and a free list) is a global without a lock: until a
     // thread-safe allocator exists, any-thread code may not allocate or free (RFC-0012 §10.12).
@@ -365,8 +857,8 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
                     "capability",
                     i.line,
                     format!(
-                        "`{}` may allocate or free on the heap and is reached from an `#[export]` that any thread may call: the native heap is one global with no lock; make the export `#[cap(ui_thread)]`, or use Fixed collections there",
-                        f.name
+                        "`{}` may allocate or free on the heap and is reached from {}: the native heap is one global with no lock; make that entry `#[cap(ui_thread)]`, or use Fixed collections there",
+                        f.name, by[f.name.as_str()]
                     ),
                 )
                 .with("rule", "thread_shared_global")
@@ -376,13 +868,13 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
             break;
         }
     }
-    let mut shared: HashMap<&str, &str> = HashMap::new();
+    let mut shared: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut all = Vec::new();
     for f in &m.fns {
         let uses = global_uses(m, f).map_err(|d| vec![d])?;
-        if any.contains(f.name.as_str()) {
+        if let Some(why) = by.get(f.name.as_str()) {
             for g in &uses.touched {
-                shared.entry(g).or_insert(f.name.as_str());
+                shared.entry(g).or_insert((f.name.as_str(), why));
             }
         }
         all.push((f, uses));
@@ -390,21 +882,23 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
     let mut seen = HashSet::new();
     for (f, uses) in &all {
         for (g, line, _) in &uses.plain {
-            let Some(by) = shared.get(g) else { continue };
+            let Some((by, why)) = shared.get(g) else {
+                continue;
+            };
             if !seen.insert(*g) {
                 continue;
             }
             let what = if g.ends_with(".tasks") {
                 "a task pool; make the task operations `#[cap(ui_thread)]`: the executor runs on the UI thread, and a background thread posts its result there"
             } else {
-                "make the export `#[cap(ui_thread)]`, use `Atomic<T>`, or keep the state in task slots"
+                "make that entry `#[cap(ui_thread)]`, use `Atomic<T>`, or keep the state in task slots"
             };
             errs.push(
                 Diag::new(
                     "capability",
                     *line,
                     format!(
-                        "`{g}` is touched from the any-thread context (`{by}`, reached from an `#[export]` that any thread may call) and accessed here without an atomic: {what}"
+                        "`{g}` is touched from the any-thread context (`{by}`, reached from {why}) and accessed here without an atomic: {what}"
                     ),
                 )
                 .with("rule", "thread_shared_global")
@@ -414,6 +908,80 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// How a pointer to the address-taken function `g` can reach foreign code, which may then call
+/// it on any thread (review of #128, H2), or `None`. In a C library (`Module::c_library`, the
+/// `.so` foreign code loads) every address-taken function counts. In an executable a pointer
+/// keeps its type on every flow (`fnptr_flows`), and no instruction turns it into an integer
+/// (IR v0 has no `ptrtoint` and no `bitcast` of a `fnptr`), so it reaches foreign code only
+/// through a value of a `fnptr` type that `g`'s own pointer type converts to, appearing at any
+/// depth in an extern's signature, an export's signature or the target of `inttoptr` (memory
+/// foreign code shares), or **stored to memory** (`store`, `copy.bytes`), where other code may
+/// read its bits as an integer and hand them on (ADR-0022).
+fn foreign_route(m: &Module, g: &Func) -> Option<String> {
+    if m.c_library {
+        return Some("is in a C library, where foreign code may hold it".into());
+    }
+    let own = Ty::FnPtr(Box::new(g.sig()));
+    let fits = |t: &Ty| {
+        let mut sigs = Vec::new();
+        fnptr_sigs(t, &mut sigs);
+        sigs.into_iter()
+            .any(|s| coerces(&own, &Ty::FnPtr(Box::new(s.clone()))))
+    };
+    for e in &m.externs {
+        if e.params.iter().chain([&e.ret]).any(fits) {
+            return Some(format!("reaches foreign code through extern `{}`", e.name));
+        }
+    }
+    for f in &m.fns {
+        if f.attrs.export.is_some() && f.params.iter().map(|p| &p.1).chain([&f.ret]).any(fits) {
+            return Some(format!("reaches foreign code through export `{}`", f.name));
+        }
+        let ty = value_types(m, f);
+        let pointee = |p: &str| match ty.get(p) {
+            Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+            _ => None,
+        };
+        for i in insts(f) {
+            match &i.op {
+                Op::IntToPtr(_, t) if fits(t) => {
+                    return Some(format!(
+                        "reaches foreign code through `inttoptr` memory in `{}`",
+                        f.name
+                    ));
+                }
+                Op::Store(_, v) | Op::AtomicStore(_, v) | Op::VolatileStore(_, v)
+                    if ty.get(v.as_str()).is_some_and(&fits) =>
+                {
+                    return Some(format!("is stored to memory in `{}`", f.name));
+                }
+                Op::CopyBytes(d, s, _)
+                    if pointee(d).is_some_and(|t| fits(&t))
+                        || pointee(s).is_some_and(|t| fits(&t)) =>
+                {
+                    return Some(format!("is copied in memory in `{}`", f.name));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Every function pointer signature in `t`, at any depth.
+fn fnptr_sigs<'t>(t: &'t Ty, out: &mut Vec<&'t FnSig>) {
+    match t {
+        Ty::FnPtr(s) => {
+            out.push(s);
+            s.params.iter().for_each(|p| fnptr_sigs(p, out));
+            fnptr_sigs(&s.ret, out);
+        }
+        Ty::Ptr { pointee, .. } | Ty::Array(pointee, _) => fnptr_sigs(pointee, out),
+        Ty::Struct(_, fs) => fs.iter().for_each(|f| fnptr_sigs(f, out)),
+        _ => {}
+    }
 }
 
 /// Critical-section depth before each instruction, `[block][inst]`, along the control flow.
@@ -513,9 +1081,14 @@ pub(crate) fn operands(op: &Op) -> Vec<&str> {
         | Op::FCvt(_, a) => vec![a],
         Op::CopyBytes(a, b, c) => vec![a, b, c],
         Op::Call(_, a) | Op::CallExtern(_, a) => a.iter().map(String::as_str).collect(),
+        Op::CallIndirect(p, a) => std::iter::once(p.as_str())
+            .chain(a.iter().map(String::as_str))
+            .collect(),
+        Op::FnPtrIsNull(a) => vec![a],
         Op::Const(..)
         | Op::GlobalAddr(_)
         | Op::FuncAddr(_)
+        | Op::FnPtrNull(_)
         | Op::StackAlloc(_)
         | Op::HeapAlloc(_)
         | Op::CriticalEnter
@@ -555,9 +1128,12 @@ pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
         | Op::FCvt(_, a) => vec![a],
         Op::CopyBytes(a, b, c) => vec![a, b, c],
         Op::Call(_, a) | Op::CallExtern(_, a) => a.iter_mut().collect(),
+        Op::CallIndirect(p, a) => std::iter::once(p).chain(a.iter_mut()).collect(),
+        Op::FnPtrIsNull(a) => vec![a],
         Op::Const(..)
         | Op::GlobalAddr(_)
         | Op::FuncAddr(_)
+        | Op::FnPtrNull(_)
         | Op::StackAlloc(_)
         | Op::HeapAlloc(_)
         | Op::CriticalEnter
@@ -625,7 +1201,7 @@ fn stack_bound<'a>(
     }
     path.push(&f.name);
     let mut deepest = 0;
-    for (c, _) in callees(f) {
+    for (c, _) in callees(m, f) {
         if let Some(g) = m.func(c) {
             deepest = deepest.max(stack_bound(m, g, path, memo)?);
         }
@@ -948,6 +1524,21 @@ fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>
                 Some(e) => (c, a, e.params.iter().collect()),
                 None => continue,
             },
+            Op::CallIndirect(p, a) => match ty.get(p.as_str()) {
+                Some(Ty::FnPtr(sig)) => (p, a, sig.params.iter().collect()),
+                Some(t) => {
+                    errs.push(verify_err(
+                        f,
+                        i.line,
+                        format!(
+                            "call_indirect {p}: needs a function pointer, got {}",
+                            fmt_ty(t)
+                        ),
+                    ));
+                    continue;
+                }
+                None => continue,
+            },
             _ => continue,
         };
         if args.len() != params.len() {
@@ -964,7 +1555,7 @@ fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>
         }
         for (k, (a, p)) in args.iter().zip(params).enumerate() {
             if let Some(t) = ty.get(a.as_str())
-                && !same_but_space(t, p)
+                && !coerces(t, p)
             {
                 errs.push(verify_err(
                     f,
@@ -1038,6 +1629,19 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                 format!("global {}: the type's size overflows 64 bits", g.name),
             ));
         }
+        // A global's initializer is a literal, which cannot name a function, and IR v0 has no
+        // null literal of a `fnptr` (`fnptr.null` is an instruction). RFC-0011 section 9 item
+        // 11 needs a relocation form first.
+        if g.ty.has_fnptr() {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!(
+                    "global {}: a global may not hold a function pointer in IR v0; its initializer cannot express one",
+                    g.name
+                ),
+            ));
+        }
     }
     for f in &m.fns {
         if let Some(sym) = &f.attrs.export {
@@ -1061,6 +1665,8 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         verify_ssa(f, &mut errs);
         let ty = value_types(m, f);
         call_types(m, f, &ty, &mut errs);
+        fnptr_flows(f, &ty, &mut errs);
+        pointer_steps(f, &ty, &mut errs);
         let mut names: Vec<&&str> = ty.keys().collect();
         names.sort();
         for v in names {
@@ -1080,17 +1686,48 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                         i.line,
                         "stack.alloc must be in the entry block",
                     )),
-                    Op::FuncAddr(g)
-                        if !m.func(g).is_some_and(|g| g.attrs.export.is_some()) =>
-                    {
-                        errs.push(verify_err(
+                    Op::FuncAddr(g) => match m.func(g) {
+                        None => errs.push(verify_err(
+                            f,
+                            i.line,
+                            format!("func.addr `{g}`: no such function"),
+                        )),
+                        // Foreign code enters an address-taken function with the C ABI
+                        // (RFC-0011 section 4.2): never the program's entry, a handler or a
+                        // kernel, and there is no `gpu` pointer type.
+                        Some(t)
+                            if t.attrs.export.is_none()
+                                && (t.attrs.entry
+                                    || t.attrs.interrupt.is_some()
+                                    || t.attrs.kernel
+                                    || t.attrs.gpu) =>
+                        {
+                            errs.push(verify_err(
+                                f,
+                                i.line,
+                                format!(
+                                    "func.addr `{g}`: an entry, handler, kernel or `gpu` function has no function pointer"
+                                ),
+                            ))
+                        }
+                        _ => {}
+                    },
+                    Op::FnPtrNull(t) if !matches!(t, Ty::FnPtr(_)) => errs.push(verify_err(
+                        f,
+                        i.line,
+                        format!("fnptr.null needs a function pointer type, got {}", fmt_ty(t)),
+                    )),
+                    Op::FnPtrIsNull(p) => match ty.get(p.as_str()) {
+                        Some(Ty::FnPtr(_)) | None => {}
+                        Some(t) => errs.push(verify_err(
                             f,
                             i.line,
                             format!(
-                                "func.addr `{g}`: only an exported function has a C address in IR v0"
+                                "fnptr.is_null needs a function pointer, got {}",
+                                fmt_ty(t)
                             ),
-                        ))
-                    }
+                        )),
+                    },
                     // A borrow-check marker (RFC-0013 §4.3) lives only inside the frontend,
                     // which erases it; one that got here fails closed.
                     Op::Call(c, _) if c.starts_with("@#") => errs.push(verify_err(
@@ -1547,6 +2184,13 @@ fn fmt_ty(t: &Ty) -> String {
                 Space::Host => "host",
             }
         ),
+        Ty::FnPtr(s) => format!(
+            "fnptr<({}) -> {}{}{}>",
+            s.params.iter().map(fmt_ty).collect::<Vec<_>>().join(", "),
+            fmt_ty(&s.ret),
+            if s.no_heap { ", cap(no_heap)" } else { "" },
+            if s.ui_thread { ", cap(ui_thread)" } else { "" }
+        ),
     }
 }
 
@@ -1607,10 +2251,12 @@ fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
         Op::Bin(_, _, a, _) | Op::Not(a) | Op::FBin(_, a, _) | Op::FNeg(a) => {
             ty.get(a.as_str())?.clone()
         }
-        Op::Cmp(..) | Op::HeapTryAllocN(..) => Ty::Bool,
-        Op::FuncAddr(_) => Ty::Int {
-            signed: false,
-            bits: 64,
+        Op::Cmp(..) | Op::HeapTryAllocN(..) | Op::FnPtrIsNull(_) => Ty::Bool,
+        Op::FuncAddr(g) => m.func_addr_ty(g)?,
+        Op::FnPtrNull(t) => t.clone(),
+        Op::CallIndirect(p, _) => match ty.get(p.as_str())? {
+            Ty::FnPtr(s) => s.ret.clone(),
+            _ => return None,
         },
         Op::ElemAddr(p, _) => match pointee(p)? {
             (Ty::Array(e, _), s) => ptr(&e, s),

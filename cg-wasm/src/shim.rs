@@ -64,9 +64,8 @@
 //!
 //! On such a page the instance is reachable by page code; the program
 //! still cannot run code.
-//! Event listeners
-//! come later as a listener resource (RFC-0011 §4.6), not as a generic
-//! `addEventListener` method.
+//! Event listeners are a scheduling import ([`JsOp::Listen`]), not a
+//! generic `addEventListener` method.
 //!
 //! What it emits:
 //! - **Import glue** per import: arguments converted (`u32` through `>>> 0`,
@@ -99,9 +98,15 @@
 //!   `Instance.prototype.then` where that is refused. It calls no export
 //!   (W2).
 //!
-//! Not yet: scheduling (listener closures that call an exported trampoline,
-//! RFC-0011 §4.6), `Result` through memory and `.code` on thrown errors.
-//! Each comes with the lowering that needs it.
+//! - **Scheduling**: a listener import ([`JsOp::Listen`]) makes a closure
+//!   that calls one export through its glue (`$x`: dead flag first) with
+//!   arguments the program fixed when it listened, and adds it to the
+//!   target with `addEventListener`; the event type is checked against
+//!   [`allow::EVENTS`] at run time. The shim keeps no registry.
+//!
+//! Not yet: removing a listener (the `Listener` resource of RFC-0011 §4.6
+//! comes with the typed handles of the frontend), `Result` through memory
+//! and `.code` on thrown errors. Each comes with the lowering that needs it.
 
 use crate::Error;
 use crate::types::{FuncType, ValType};
@@ -180,6 +185,13 @@ pub enum JsOp {
     /// `js_set = "textContent"`: write the second argument to a property of
     /// the first.
     Set(String),
+    /// A listener (scheduling, RFC-0011 §4.6): the parameters are the target
+    /// handle, the event type (`&str`, checked at run time against
+    /// [`allow::EVENTS`]) and the arguments the listener passes to the named
+    /// export. The shim makes a closure that calls that export's glue (dead
+    /// flag and argument checks first) with those arguments and adds it with
+    /// `addEventListener`. The event object never reaches the program.
+    Listen(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,7 +301,8 @@ pub enum ShimKind {
     Glue,
     /// Text conversion.
     Text,
-    /// Scheduling on the event loop (none yet).
+    /// Scheduling on the event loop: listener closures that call an export
+    /// ([`JsOp::Listen`]).
     Scheduling,
     /// Guards of the instance against the page's JS (RFC-0011 §4.6, B5-1)
     /// that go beyond the glue: the V8 stack-trace guard, which redefines
@@ -393,11 +406,16 @@ pub mod allow {
         "replaceChild",
         "insertBefore",
         "remove",
+        "replaceWith",
         "focus",
         "blur",
         "classList.add",
         "classList.remove",
     ];
+    /// Event types a listener ([`super::JsOp::Listen`]) may take, checked at
+    /// run time (the type is program text). The listener is a closure the
+    /// shim makes; it calls an export, never program text.
+    pub const EVENTS: &[&str] = &["click", "input"];
     /// `js_get = "…"`.
     pub const GETS: &[&str] = &[
         "textContent",
@@ -893,6 +911,7 @@ pub fn generate(spec: &ShimSpec) -> Result<Shim, Error> {
         .imports
         .iter()
         .any(|i| i.op == JsOp::Call("new Uint8Array".into()));
+    let listens = spec.imports.iter().any(|i| matches!(i.op, JsOp::Listen(_)));
 
     // Names: internal ones start with `$`, which export names may not have.
     let mut seen = Vec::new();
@@ -991,6 +1010,10 @@ $ln=$gg(Object.getPrototypeOf($U8.prototype),\"length\");\n",
         );
         g.out.push_str(ELEMENT_CAPTURE);
     }
+    if listens {
+        let evs: Vec<String> = allow::EVENTS.iter().map(|e| format!("{e}:1")).collect();
+        let _ = writeln!(g.out, "const $ev={{__proto__:null,{}}};", evs.join(","));
+    }
     g.func(
         "$s",
         ShimKind::Glue,
@@ -1004,7 +1027,7 @@ $ln=$gg(Object.getPrototypeOf($U8.prototype),\"length\");\n",
             "function $x(f,a){if($D)throw $s();try{return $ap(f,$I,a)}catch(e){$D=1;throw e}}",
         );
     }
-    if checks || creates || sized {
+    if checks || creates || sized || listens {
         g.func("$tr", ShimKind::Glue, TRAP);
     }
     if checks {
@@ -1161,6 +1184,45 @@ let r=$ei($te,v,$mb(p,c));return r.read<v.length?$ln($en($te,v)):r.written}",
                 }
                 format!("{}.{p}={}", needs_recv("js_set")?, args[1])
             }
+            JsOp::Listen(export) => {
+                let rest: Vec<JsType> = imp
+                    .params
+                    .iter()
+                    .skip(2)
+                    .filter_map(|p| match p {
+                        ImportParam::Val(t) => Some(*t),
+                        _ => None,
+                    })
+                    .collect();
+                let shape = imp.params.len() >= 2
+                    && imp.params[1] == ImportParam::Str
+                    && rest.len() + 2 == imp.params.len()
+                    && imp.result.is_none();
+                let target = spec.exports.iter().find(|e| e.name == *export);
+                let fits = target.is_some_and(|e| {
+                    e.result.is_none() && e.params.iter().map(|(_, t)| *t).eq(rest.iter().copied())
+                });
+                if !shape || !fits {
+                    return Err(Error::new(format!(
+                        "import {:?}: a listener takes (target, type: &str, args…), returns \
+                         nothing, and its args are the parameters of export {export:?}, which \
+                         returns nothing",
+                        imp.wasm_name
+                    )));
+                }
+                pre = format!(
+                    "let y={};if($ev[y]!==1)$tr(\"js_denied_event\",{w});",
+                    args[1]
+                );
+                // the closure: named, so the inventory lists it (W3); it
+                // ignores `this` and the event
+                g.functions.push((format!("$l{k}"), ShimKind::Scheduling));
+                format!(
+                    "{}.addEventListener(y,function $l{k}(){{$x($I.{export},[{}])}})",
+                    needs_recv("a listener")?,
+                    args[2..].join(",")
+                )
+            }
         };
         let element = matches!(&imp.op, JsOp::Call(p) if ELEMENT_CALLS.contains(&p.as_str()));
         let ret = match imp.result {
@@ -1175,9 +1237,14 @@ let r=$ei($te,v,$mb(p,c));return r.read<v.length?$ln($en($te,v)):r.written}",
         };
         let assign = if imp.result.is_some() { "r=" } else { "" };
         let decl = if imp.result.is_some() { "let r;" } else { "" };
+        let kind = if matches!(imp.op, JsOp::Listen(_)) {
+            ShimKind::Scheduling
+        } else {
+            ShimKind::Glue
+        };
         g.func(
             &fname,
-            ShimKind::Glue,
+            kind,
             &format!(
                 "function {fname}({}){{{decl}try{{{pre}{assign}{call}}}catch(e){{$D=1;throw e}}if($D)throw $s();{ret}}}",
                 params.join(",")

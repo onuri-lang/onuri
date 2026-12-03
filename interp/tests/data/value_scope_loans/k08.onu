@@ -1,0 +1,10 @@
+// Accepted: a `match` value through a view-returning call, iterated; the body changes a local no arm views.
+extern fn output(v: u32);
+fn idv(s: &[u32]) -> &[u32] { return s; }
+#[entry] fn main() {
+    var a: FixedVec<u32, 4> = FixedVec::new();
+    var b: FixedVec<u32, 4> = FixedVec::new();
+    let _ = a.push(1u32); let _ = a.push(2u32); let _ = b.push(3u32);
+    let o: Option<u32> = if a.len() > 5u32 { Some(1u32) } else { None };
+    for e in idv(match o { Some(x) => a.as_slice(), None => a.as_slice() }) { b.clear(); output(e); }
+}

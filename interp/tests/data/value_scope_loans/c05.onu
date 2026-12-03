@@ -1,0 +1,10 @@
+// A holder literal: one part stores a block value viewing a local, a later part clears it.
+extern fn output(v: u32);
+resource struct H { d: &[u32], at: u32 }
+fn pushr(v: &mut FixedVec<u32, 4>) -> u32 { v.clear(); return 0u32; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32); let _ = v.push(2u32);
+    let h = H { d: { v.as_slice() }, at: pushr(&mut v) };
+    output(h.d[1]);
+}

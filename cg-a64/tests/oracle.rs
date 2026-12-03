@@ -24,6 +24,7 @@
 
 #[path = "../../cg-x64/tests/corpus/mod.rs"]
 mod corpus;
+mod fnptr_corpus;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -297,6 +298,42 @@ fn process_oracle(qemu: bool, on: &str) {
     for p in programs() {
         let _ = std::fs::remove_file(exe_path(tag, &p.name));
     }
+    // The function-pointer programs (RFC-0011 Android step 1), which only cg-a64 lowers.
+    let fn_progs = fnptr_corpus::programs();
+    let mut failed = Vec::new();
+    for (name, src) in &fn_progs {
+        let m = compile_src(src);
+        let (out, end, kind) = interp(&m, &[]);
+        let name = format!("fnptr-{name}");
+        let got = process(&name, &lower(&m).unwrap(), &[], qemu);
+        let _ = std::fs::remove_file(exe_path(tag, &name));
+        if !agrees(&got, &out, &end, kind) {
+            failed.push(format!(
+                "{name}: got {got:?}, interpreter {:?}",
+                (out, end, kind)
+            ));
+        }
+    }
+    // The plain-slot relabel programs (ADR-0022): built with the Rust API, each traps.
+    let relabel = fnptr_corpus::relabel_programs(false);
+    for (name, m) in &relabel {
+        let (out, end, kind) = interp(m, &[]);
+        let name = format!("fnptr-{name}");
+        let got = process(&name, &lower(m).unwrap(), &[], qemu);
+        let _ = std::fs::remove_file(exe_path(tag, &name));
+        if end != End::Trap || !agrees(&got, &out, &end, kind) {
+            failed.push(format!(
+                "{name}: got {got:?}, interpreter {:?}",
+                (out, end, kind)
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "on {on}:\n{}", failed.join("\n"));
+    eprintln!(
+        "{}/{} function-pointer programs pass on {on}",
+        fn_progs.len() + relabel.len(),
+        fn_progs.len() + relabel.len()
+    );
 }
 
 /// The oracle on the arm64 CI runner (ADR-0010 decision 7).

@@ -1,10 +1,11 @@
-//! IR v0 -> WebAssembly lowering, first step (RFC-0010 §3.4, after the Web
-//! gate of ADR-0010 decision 2; decisions in ADR-0019).
+//! IR v0 -> WebAssembly lowering (RFC-0010 §3.4, after the Web gate of
+//! ADR-0010 decision 2; decisions in ADR-0019 and ADR-0021).
 //!
 //! [`lower`] turns an `onuri_interp::ir::Module` into a Wasm module for
-//! the subset the Web L1 litmus needs, and rejects everything else with a
-//! diagnostic of kind `unsupported_wasm`, never with a module that might
-//! compute something else.
+//! the subset the Web litmus programs and the shared oracle corpus need,
+//! and rejects everything else with a diagnostic of kind
+//! `unsupported_wasm`, never with a module that might compute something
+//! else.
 //!
 //! **Subset.** Integer arithmetic of every width in both overflow modes,
 //! bitwise operations, shifts, comparisons, conversions, `f32`/`f64`
@@ -14,8 +15,9 @@
 //! `call`, `call_extern`, `br`, `cond_br`, `switch`, `ret`, `trap`, the
 //! single-threaded forms of `atomic.load`/`atomic.store`/`atomic.rmw add`
 //! and the no-op `critical.enter`/`critical.exit` (a Wasm instance has one
-//! thread and no interrupts, W10). Rejected: `heap.*` (the allocator is a
-//! later step), `volatile.*`, `inttoptr`, `func.addr`, `gpu.*`, `handler`
+//! thread and no interrupts, W10), and `heap.*` through a generated
+//! allocator ([`crate::rt`], ADR-0021 decision 1). Rejected: `volatile.*`,
+//! `inttoptr`, `func.addr`, `gpu.*`, `handler`
 //! functions, `f16`/`bf16`, 8- and 16-bit integers in an import or export
 //! signature (the shim has no range check for them yet), pointers in an
 //! export signature or an import result (JS never gets or gives an Onuri
@@ -77,6 +79,16 @@
 //! exported as `_start` (it is not a start function). [`Lowered::shim_spec`]
 //! builds the shim description from the lowered module and the JS binding
 //! of each import.
+//!
+//! **JS bindings and handles** (ADR-0021). An extern bound in
+//! [`Options::bindings`], or a `host.web` import under
+//! [`Options::host_web`] ([`crate::web`]), is not imported as it is: the
+//! lowering generates a glue function with the extern's IR type that calls
+//! the JS import of its binding (an allowlisted shim operation) and moves
+//! handles between `externref` and the module's two handle tables of
+//! RFC-0011 §4.6 ([`crate::rt`]). With a scoped table, every export is
+//! entered through a wrapper that opens and closes its scope. The tables,
+//! the allocator and every helper are placed only when used (W8).
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -87,11 +99,13 @@ use onuri_interp::ir::{
 };
 
 use crate::cfg::Cfg;
-use crate::shim::{ImportParam, JsType, ShimExport, ShimImport, ShimSpec};
+use crate::rt;
+use crate::shim::{ImportParam, JsType, ShimExport, ShimImport, ShimSpec, TextIn};
+use crate::web;
 use crate::{
     BlockType, ConstExpr, DataMode, DataSegment, Error, ExportKind, FuncBuilder, FuncIdx, FuncType,
     GlobalIdx, GlobalType, Instr, Label, Limits, LoadOp, LocalIdx, MemArg, MemoryType, Module,
-    NumOp, StoreOp, ValType,
+    NumOp, RefType, StoreOp, TableType, ValType,
 };
 
 type R<T> = Result<T, Diag>;
@@ -105,6 +119,16 @@ pub const IR_ROOTS: &[&str] = &[];
 
 /// The trap kinds, named as the oracle names them (the interpreter's trap
 /// messages), in the order their stubs are placed.
+///
+/// The kinds after `stack overflow` come with ADR-0021: `out of memory` (a
+/// `heap.alloc*` that memory cannot hold), `heap.free` (a free of a pointer
+/// that is not a live block), and the JS boundary's own: `js_bad_handle` (a
+/// handle that is forged, released, stale or out of scope), `js_table_full`
+/// (a handle table that cannot grow), `js_bad_code` (a `host.web` tag or
+/// event code with no name) and `js_bad_value` (a JS value the binding
+/// cannot use: no `body`, a `value` that is not a string), and
+/// `js_listening` (`dom_release` of a node that still has a listener, which
+/// cannot be removed until a `Listener` resource exists; review of #137).
 pub const TRAP_KINDS: &[&str] = &[
     "trap",
     "overflow",
@@ -113,6 +137,13 @@ pub const TRAP_KINDS: &[&str] = &[
     "bounds",
     "fcvt",
     "stack overflow",
+    "out of memory",
+    "heap.free",
+    "js_bad_handle",
+    "js_table_full",
+    "js_bad_code",
+    "js_bad_value",
+    "js_listening",
 ];
 
 const T_TRAP: usize = 0;
@@ -122,9 +153,59 @@ const T_SHIFT: usize = 3;
 const T_BOUNDS: usize = 4;
 const T_FCVT: usize = 5;
 const T_STACK: usize = 6;
-/// Not a trap: the forward copy helper of `copy.bytes`, placed only when
-/// used, like the stubs.
-const H_COPY: usize = 7;
+const T_OOM: usize = 7;
+const T_FREE: usize = 8;
+const T_HANDLE: usize = 9;
+const T_TABLE: usize = 10;
+const T_CODE: usize = 11;
+const T_VALUE: usize = 12;
+/// `dom_release` of a node that still has a listener (review of #137, F3).
+const T_LISTEN: usize = 13;
+/// Not traps: helpers placed only when used, like the stubs. The forward
+/// copy of `copy.bytes`, the allocator ([`crate::rt`]) and the handle
+/// tables.
+const H_COPY: usize = 14;
+const H_ALLOC: usize = 15;
+const H_FREE: usize = 16;
+const H_SPUSH: usize = 17;
+const H_SGET: usize = 18;
+const H_OPUSH: usize = 19;
+const H_OGET: usize = 20;
+const H_OFREE: usize = 21;
+const N_STUBS: usize = 22;
+
+/// The stubs a helper calls (placed whenever the helper is).
+fn deps(k: usize) -> &'static [usize] {
+    match k {
+        H_FREE => &[T_FREE],
+        H_SPUSH | H_OPUSH => &[T_TABLE],
+        H_SGET | H_OGET => &[T_HANDLE],
+        H_OFREE => &[H_OGET, T_HANDLE, T_LISTEN],
+        _ => &[],
+    }
+}
+
+/// The Wasm type of stub or helper `k`.
+fn stub_type(k: usize) -> FuncType {
+    const X: ValType = ValType::EXTERNREF;
+    const I32: ValType = ValType::I32;
+    match k {
+        H_COPY => FuncType::new(&[I32; 3], &[]),
+        H_ALLOC => FuncType::new(&[I32], &[I32]),
+        H_FREE | H_OFREE => FuncType::new(&[I32], &[]),
+        H_SPUSH | H_OPUSH => FuncType::new(&[X], &[I32]),
+        H_SGET => FuncType::new(&[I32, I32], &[X]),
+        H_OGET => FuncType::new(&[I32], &[X]),
+        _ => FuncType::new(&[], &[]),
+    }
+}
+
+/// The largest block `heap.alloc*` asks for: a count past it fails like an
+/// allocator out of memory (RFC-0007 F3).
+const HEAP_MAX: u64 = 0x7fff_fff0;
+
+/// Default owned-table capacity ([`Options::owned_slots`]).
+pub const OWNED_SLOTS: u32 = 8192;
 
 /// The lowest stack address: `[0, 16)` stays unused.
 const STACK_LIMIT: u32 = 16;
@@ -141,17 +222,83 @@ pub struct Options {
     pub stack_size: u32,
     /// Emit a name section (IR function names, `trap.<kind>` stubs).
     pub names: bool,
+    /// JS bindings of externs, by name (RFC-0011 §4.5, §4.6; ADR-0021
+    /// decision 4). An extern with a binding is lowered with generated glue:
+    /// a handle parameter or result is a slot of the **scoped** table in IR
+    /// (an `i32` or `u32`), an `externref` at the JS import. An extern
+    /// without one is a plain import, bound later through
+    /// [`Lowered::shim_spec`] (ADR-0019 decision 6).
+    pub bindings: Vec<Binding>,
+    /// JS types of exports the IR types do not determine (a handle is an
+    /// `i32` or `u32` in IR): matched by name. Others are derived.
+    pub exports: Vec<ShimExport>,
+    /// Bind the `host.web` imports (`dom_*`, [`crate::web`]) the litmus
+    /// programs declare, with node handles in the owned table.
+    pub host_web: bool,
+    /// Capacity of the owned table: how many owned handles may be live at
+    /// once, 1 to 65535 (a handle's slot is 16 bits; slot 0 is never used).
+    /// One more stops the instance (`js_table_full`), and so does a slot
+    /// retired after 16383 reuses once no fresh slot is left.
+    pub owned_slots: u32,
+    /// For tests only: also export the handle tables (`$scoped`, `$owned`)
+    /// and the heap top (`$heap_top`), so a test host can check what the
+    /// module holds (W6). The shim never wraps or exposes them.
+    pub test_exports: bool,
 }
 
 impl Default for Options {
-    /// A 64 KiB stack (one page, as `wasm-ld` gives by default) and no
-    /// name section.
+    /// A 64 KiB stack (one page, as `wasm-ld` gives by default), no name
+    /// section, no bindings, [`OWNED_SLOTS`] owned slots.
     fn default() -> Options {
         Options {
             stack_size: 64 * 1024,
             names: false,
+            bindings: Vec::new(),
+            exports: Vec::new(),
+            host_web: false,
+            owned_slots: OWNED_SLOTS,
+            test_exports: false,
         }
     }
+}
+
+/// How an extern reaches JS ([`Options::bindings`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// The extern named `wasm_name` is this JS import. `Handle` and
+    /// `OptHandle` parameters and results are scoped slots in IR.
+    Js(ShimImport),
+    /// The extern `name` is a text-in helper of RFC-0011 §4.9: IR
+    /// `(handle: i32, ptr, cap: u32) -> i32`.
+    TextIn { name: String, kind: TextIn },
+    /// `js.keep(v)`: IR `(scoped: i32) -> i32`, a new owned handle for the
+    /// value in a scoped slot. No JS call.
+    Keep(String),
+    /// `r.get(js)`: IR `(owned: i32) -> i32`, a scoped slot holding the
+    /// owned handle's value. No JS call.
+    Get(String),
+    /// `JsRef`'s destructor: IR `(owned: i32)`, frees the owned slot. No JS
+    /// call.
+    Release(String),
+}
+
+impl Binding {
+    fn name(&self) -> &str {
+        match self {
+            Binding::Js(s) => &s.wasm_name,
+            Binding::TextIn { name, .. }
+            | Binding::Keep(name)
+            | Binding::Get(name)
+            | Binding::Release(name) => name,
+        }
+    }
+}
+
+/// What a Wasm import is bound to when the lowering bound it itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Js(ShimImport),
+    Text(TextIn),
 }
 
 /// A lowered module.
@@ -173,6 +320,11 @@ pub struct Lowered {
     pub traps: Vec<(u32, &'static str)>,
     /// Whether the module has a start function (never: W2).
     pub has_start: bool,
+    /// Per import (same order as `imports`): its JS binding when the
+    /// lowering made it (bindings, `host.web`), `None` for a plain import.
+    pub bound: Vec<Option<Bound>>,
+    /// The JS types of exports given in [`Options::exports`].
+    pub export_types: Vec<ShimExport>,
 }
 
 impl Lowered {
@@ -183,7 +335,19 @@ impl Lowered {
     /// type, and an export whose IR types have no JS boundary type.
     pub fn shim_spec(&self, bindings: &[ShimImport]) -> Result<ShimSpec, Error> {
         let mut imports = Vec::new();
-        for (name, ty) in &self.imports {
+        let mut text_in = Vec::new();
+        for (k, (name, ty)) in self.imports.iter().enumerate() {
+            match &self.bound[k] {
+                Some(Bound::Js(b)) => {
+                    imports.push(b.clone());
+                    continue;
+                }
+                Some(Bound::Text(t)) => {
+                    text_in.push(*t);
+                    continue;
+                }
+                None => {}
+            }
             let b = bindings
                 .iter()
                 .find(|b| &b.wasm_name == name)
@@ -194,7 +358,7 @@ impl Lowered {
                     b.wasm_type()
                 )));
             }
-            let (params, ret) = &self.import_sigs[imports.len()];
+            let (params, ret) = &self.import_sigs[k];
             if !binding_matches(&b.params, b.result, params, ret) {
                 return Err(Error::new(format!(
                     "import {name:?}: the binding {:?} -> {:?} does not match the IR signature \
@@ -204,10 +368,13 @@ impl Lowered {
             }
             imports.push(b.clone());
         }
-        if let Some(b) = bindings
-            .iter()
-            .find(|b| !self.imports.iter().any(|(n, _)| *n == b.wasm_name))
-        {
+        if let Some(b) = bindings.iter().find(|b| {
+            !self
+                .imports
+                .iter()
+                .zip(&self.bound)
+                .any(|((n, _), bd)| *n == b.wasm_name && bd.is_none())
+        }) {
             return Err(Error::new(format!(
                 "binding {:?} names no import of the module",
                 b.wasm_name
@@ -215,6 +382,10 @@ impl Lowered {
         }
         let mut exports = Vec::new();
         for (name, params, ret) in &self.exports {
+            if let Some(e) = self.export_types.iter().find(|e| e.name == *name) {
+                exports.push(e.clone());
+                continue;
+            }
             let mut ps = Vec::new();
             for (i, p) in params.iter().enumerate() {
                 let t = js_type(p).ok_or_else(|| {
@@ -237,9 +408,56 @@ impl Lowered {
         Ok(ShimSpec {
             imports,
             exports,
-            text_in: vec![],
+            text_in,
         })
     }
+}
+
+/// Whether `t` is the IR form of a handle (a slot or an owned handle): a
+/// 32-bit integer.
+fn is_handle_ir(t: &Ty) -> bool {
+    matches!(t, Ty::Int { bits: 32, .. })
+}
+
+fn is_handle(t: JsType) -> bool {
+    matches!(t, JsType::Handle | JsType::OptHandle)
+}
+
+/// Whether a JS binding with handles matches the IR signature: as
+/// [`binding_matches`], but a handle is a 32-bit integer in IR.
+fn binding_matches_ir(b: &ShimImport, params: &[Ty], ret: &Ty) -> bool {
+    let mut k = 0;
+    for p in &b.params {
+        match p {
+            ImportParam::Val(t) if is_handle(*t) => {
+                if !params.get(k).is_some_and(is_handle_ir) {
+                    return false;
+                }
+                k += 1;
+            }
+            ImportParam::Val(t) => {
+                if params.get(k).and_then(js_type) != Some(*t) {
+                    return false;
+                }
+                k += 1;
+            }
+            ImportParam::Str | ImportParam::Bytes => {
+                let pair = matches!(params.get(k), Some(Ty::Ptr { .. }))
+                    && matches!(params.get(k + 1), Some(Ty::Int { bits: 32, .. }));
+                if !pair {
+                    return false;
+                }
+                k += 2;
+            }
+        }
+    }
+    let r = match (ret, b.result) {
+        (Ty::Unit, None) => true,
+        (t, Some(j)) if is_handle(j) => is_handle_ir(t),
+        (t, Some(j)) => js_type(t) == Some(j),
+        _ => false,
+    };
+    k == params.len() && r
 }
 
 /// Whether a binding's parameters and result are the IR signature's, kind
@@ -449,23 +667,194 @@ fn global_bytes(g: &Global) -> R<Option<Vec<u8>>> {
 /// RFC-0012 §4.9), as every backend does.
 pub fn lower(m: &IrModule, opts: &Options) -> R<Lowered> {
     onuri_interp::check::verify(m).map_err(|e| e[0].clone())?;
+    // RFC-0011 section 8, Web step 4: function pointers (a `funcref` table, `call_indirect`)
+    // come after the Web gate. Until then every function-pointer form, including a `fnptr`
+    // type only in a signature, is rejected as a whole, never lowered in part.
+    if let Some((item, line, inst)) = m.fnptr_use() {
+        return Err(unsupported(
+            line,
+            format!("{item}: {inst} (function pointers are Web step 4, RFC-0011 section 8)"),
+        )
+        .with("inst", inst)
+        .with("fn", item));
+    }
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;
     onuri_interp::ir::prune::require(&pruned, "cg-wasm", IR_ROOTS)?;
     // The first build offers every trap stub and records which ones the
     // code calls; the second places only those, so no unused stub ships
     // (W8). Both builds emit the same code otherwise.
-    let copies = pruned
-        .fns
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .any(|i| matches!(i.op, Op::CopyBytes(..)));
-    let all: Vec<usize> = (0..=H_COPY).filter(|&k| k != H_COPY || copies).collect();
-    let first = build(&pruned, opts, &all)?;
-    let used: Vec<usize> = all.into_iter().filter(|k| first.used.contains(k)).collect();
-    let out = build(&pruned, opts, &used)?;
-    debug_assert_eq!(out.used.iter().copied().collect::<Vec<_>>(), used);
+    let insts = || {
+        pruned
+            .fns
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+    };
+    let copies = insts().any(|i| matches!(i.op, Op::CopyBytes(..)));
+    let heap = insts().any(|i| is_heap(&i.op));
+    let plans = plan_externs(&pruned, opts)?;
+    let (scoped, owned) = tables_needed(&plans, opts);
+    let mut all: Vec<usize> = (0..H_COPY).collect();
+    if copies {
+        all.push(H_COPY);
+    }
+    if heap {
+        all.extend([H_ALLOC, H_FREE]);
+    }
+    if scoped {
+        all.extend([H_SPUSH, H_SGET]);
+    }
+    if owned {
+        all.extend([H_OPUSH, H_OGET, H_OFREE]);
+    }
+    let first = build(&pruned, opts, &plans, &all)?;
+    let mut used = first.used.clone();
+    loop {
+        let more: Vec<usize> = used
+            .iter()
+            .flat_map(|&k| deps(k))
+            .copied()
+            .filter(|k| !used.contains(k))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        used.extend(more);
+    }
+    let used: Vec<usize> = all.into_iter().filter(|k| used.contains(k)).collect();
+    let out = build(&pruned, opts, &plans, &used)?;
+    debug_assert!(out.used.iter().all(|k| used.contains(k)));
     Ok(out.lowered)
+}
+
+fn is_heap(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_)
+    )
+}
+
+/// How one extern is lowered.
+#[derive(Clone, Debug)]
+enum Plan {
+    /// A plain import with the IR signature's Wasm type.
+    Raw,
+    /// A JS import with the IR signature's Wasm type (no handles).
+    Direct(ShimImport),
+    /// A `host.web` import: glue over the owned table.
+    Host(&'static web::HostFn),
+    /// A JS import with handles: glue over the scoped table.
+    Js(ShimImport),
+    Text(TextIn),
+    Keep,
+    Get,
+    Release,
+}
+
+fn sig_err(name: &str, what: &str) -> Diag {
+    unsupported(
+        0,
+        format!("import {name}: its signature does not fit its binding ({what})"),
+    )
+}
+
+/// The plan of every extern (in `m.externs` order), checked against its
+/// IR signature.
+fn plan_externs(m: &IrModule, opts: &Options) -> R<Vec<Plan>> {
+    let mut plans = Vec::new();
+    let int32 = |t: &Ty| is_handle_ir(t);
+    for e in &m.externs {
+        let name = e.name.trim_start_matches('@');
+        let (ps, r) = (&e.params, &e.ret);
+        let plan = match opts.bindings.iter().find(|b| b.name() == name) {
+            Some(Binding::Js(b)) => {
+                let handles = b
+                    .params
+                    .iter()
+                    .any(|p| matches!(p, ImportParam::Val(t) if is_handle(*t)))
+                    || b.result.is_some_and(is_handle);
+                if handles {
+                    if !binding_matches_ir(b, ps, r) {
+                        return Err(sig_err(name, "a handle is a 32-bit integer in IR"));
+                    }
+                    Plan::Js(b.clone())
+                } else {
+                    if !binding_matches(&b.params, b.result, ps, r) {
+                        return Err(sig_err(name, "kind by kind"));
+                    }
+                    Plan::Direct(b.clone())
+                }
+            }
+            Some(Binding::TextIn { kind, .. }) => {
+                let ok = ps.len() == 3
+                    && int32(&ps[0])
+                    && matches!(ps[1], Ty::Ptr { .. })
+                    && matches!(ps[2], Ty::Int { bits: 32, .. })
+                    && matches!(
+                        r,
+                        Ty::Int {
+                            signed: true,
+                            bits: 32
+                        }
+                    );
+                if !ok {
+                    return Err(sig_err(name, "(handle, ptr, u32) -> i32"));
+                }
+                Plan::Text(*kind)
+            }
+            Some(b @ (Binding::Keep(_) | Binding::Get(_))) => {
+                if !(ps.len() == 1 && int32(&ps[0]) && int32(r)) {
+                    return Err(sig_err(name, "(handle) -> handle"));
+                }
+                if matches!(b, Binding::Keep(_)) {
+                    Plan::Keep
+                } else {
+                    Plan::Get
+                }
+            }
+            Some(Binding::Release(_)) => {
+                if !(ps.len() == 1 && int32(&ps[0]) && *r == Ty::Unit) {
+                    return Err(sig_err(name, "(handle)"));
+                }
+                Plan::Release
+            }
+            None if opts.host_web => {
+                let h = web::find(name).ok_or_else(|| {
+                    unsupported(
+                        0,
+                        format!("import {name}: not a host.web import and has no JS binding"),
+                    )
+                })?;
+                let fits = ps.len() == h.params.len()
+                    && h.params.iter().zip(ps).all(|(p, t)| p.matches(t))
+                    && h.ret.matches(r);
+                if !fits {
+                    return Err(sig_err(name, "the host.web signature, interp/src/web.rs"));
+                }
+                Plan::Host(h)
+            }
+            None => Plan::Raw,
+        };
+        plans.push(plan);
+    }
+    if !(1..=65535).contains(&opts.owned_slots) {
+        return Err(unsupported(0, "owned_slots must be 1 to 65535"));
+    }
+    Ok(plans)
+}
+
+/// Whether the module needs the scoped table and the owned table.
+fn tables_needed(plans: &[Plan], opts: &Options) -> (bool, bool) {
+    let scoped = plans
+        .iter()
+        .any(|p| matches!(p, Plan::Js(_) | Plan::Text(_) | Plan::Keep | Plan::Get))
+        || opts.exports.iter().any(|e| {
+            e.params.iter().any(|(_, t)| is_handle(*t)) || e.result.is_some_and(is_handle)
+        });
+    let owned = plans
+        .iter()
+        .any(|p| matches!(p, Plan::Host(_) | Plan::Keep | Plan::Get | Plan::Release));
+    (scoped, owned)
 }
 
 struct Built {
@@ -480,11 +869,31 @@ struct Ctx<'a> {
     globals: HashMap<&'a str, u32>,
     sp: Option<GlobalIdx>,
     stack_top: u32,
-    /// Stub function of each offered trap kind.
+    /// Stub function of each offered trap kind and helper.
     traps: Vec<Option<FuncIdx>>,
 }
 
-fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
+/// Calls stubs and helpers from generated glue, recording which are used.
+struct Stubs<'a> {
+    idx: &'a [Option<FuncIdx>],
+    used: &'a mut BTreeSet<usize>,
+}
+
+impl Stubs<'_> {
+    fn call(&mut self, f: &mut FuncBuilder<'_>, k: usize) -> Result<(), Error> {
+        let i = self.idx[k].ok_or_else(|| Error::new(format!("stub {k} not placed")))?;
+        self.used.insert(k);
+        f.op(Instr::Call(i.0))
+    }
+
+    fn trap_if(&mut self, f: &mut FuncBuilder<'_>, k: usize) -> Result<(), Error> {
+        f.if_(BlockType::Empty)?;
+        self.call(f, k)?;
+        f.end()
+    }
+}
+
+fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Built> {
     for f in &m.fns {
         if f.attrs.interrupt.is_some() || f.attrs.kernel {
             return Err(unsupported(
@@ -511,63 +920,128 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
                     format!("export(\"{sym}\"): the name the `entry` function is exported as"),
                 ));
             }
-        }
-    }
-    let mut w = Module::new();
-    let mut funcs = HashMap::new();
-    let mut imports = Vec::new();
-    let mut import_sigs = Vec::new();
-
-    // Imports: the externs kept code calls.
-    let mut host_reads_memory = false;
-    for e in &m.externs {
-        let name = e.name.trim_start_matches('@');
-        if matches!(e.ret, Ty::Ptr { .. }) {
-            return Err(unsupported(
-                0,
-                format!(
-                    "import {name}: a pointer result (an address from the host could point \
-                     anywhere, read-only data included)"
-                ),
-            ));
-        }
-        for (k, t) in e.params.iter().enumerate() {
-            if matches!(t, Ty::Ptr { .. }) {
-                let len = e.params.get(k + 1);
-                if !matches!(len, Some(Ty::Int { bits: 32, .. })) {
-                    return Err(unsupported(
-                        0,
-                        format!(
-                            "import {name}: a pointer parameter must be the start of a \
-                             (pointer, 32-bit length) pair, which the shim reads as text or bytes"
-                        ),
-                    ));
-                }
-                host_reads_memory = true;
-            }
-        }
-        let mut ps = Vec::new();
-        for t in &e.params {
-            if is_narrow(t) {
+            if sym.starts_with('$') {
                 return Err(unsupported(
-                    0,
-                    format!("import {name}: an 8- or 16-bit integer at the JS boundary"),
+                    f.line,
+                    format!("export(\"{sym}\"): names starting with `$` are the lowering's"),
                 ));
             }
-            ps.extend(val_type(t, 0)?);
         }
-        if is_narrow(&e.ret) {
-            return Err(unsupported(
-                0,
-                format!("import {name}: an 8- or 16-bit integer at the JS boundary"),
-            ));
+    }
+    let (scoped, owned) = tables_needed(plans, opts);
+    let mut w = Module::new();
+    let mut funcs = HashMap::new();
+    let mut imports: Vec<(String, FuncType)> = Vec::new();
+    let mut import_sigs = Vec::new();
+    let mut bound: Vec<Option<Bound>> = Vec::new();
+    // Wasm import index by name (glue may share one).
+    let mut by_name: HashMap<String, FuncIdx> = HashMap::new();
+    let mut add_import = |w: &mut Module,
+                          name: &str,
+                          ty: FuncType,
+                          sig: (Vec<Ty>, Ty),
+                          b: Option<Bound>|
+     -> R<FuncIdx> {
+        if let Some(&i) = by_name.get(name) {
+            let k = imports.iter().position(|(n, _)| n == name).unwrap();
+            if bound[k] != b || imports[k].1 != ty {
+                return Err(unsupported(
+                    0,
+                    format!("import {name}: two different imports of that name"),
+                ));
+            }
+            return Ok(i);
         }
-        let rs: Vec<ValType> = val_type(&e.ret, 0)?.into_iter().collect();
-        let ty = FuncType::new(&ps, &rs);
         let idx = w.import_func("js", name, ty.clone()).map_err(internal)?;
-        funcs.insert(e.name.as_str(), idx);
+        by_name.insert(name.to_string(), idx);
         imports.push((name.to_string(), ty));
-        import_sigs.push((e.params.clone(), e.ret.clone()));
+        import_sigs.push(sig);
+        bound.push(b);
+        Ok(idx)
+    };
+
+    // Imports: the externs kept code calls, then what their glue calls.
+    let mut host_reads_memory = false;
+    // Per extern: the Wasm imports its glue calls (first: the JS import,
+    // second: a text-in helper).
+    let mut glue_imports: Vec<(Option<FuncIdx>, Option<FuncIdx>)> = Vec::new();
+    for (e, plan) in m.externs.iter().zip(plans) {
+        let name = e.name.trim_start_matches('@');
+        let sig = (e.params.clone(), e.ret.clone());
+        let reads = |si: &ShimImport| {
+            si.params
+                .iter()
+                .any(|p| matches!(p, ImportParam::Str | ImportParam::Bytes))
+        };
+        let gi = match plan {
+            Plan::Raw => {
+                let ty = raw_import_type(e, name, &mut host_reads_memory)?;
+                let idx = add_import(&mut w, name, ty, sig, None)?;
+                funcs.insert(e.name.as_str(), idx);
+                (None, None)
+            }
+            Plan::Direct(si) => {
+                host_reads_memory |= reads(si);
+                let idx = add_import(
+                    &mut w,
+                    name,
+                    si.wasm_type(),
+                    sig,
+                    Some(Bound::Js(si.clone())),
+                )?;
+                funcs.insert(e.name.as_str(), idx);
+                (None, None)
+            }
+            Plan::Js(si) => {
+                host_reads_memory |= reads(si);
+                let idx = add_import(
+                    &mut w,
+                    name,
+                    si.wasm_type(),
+                    sig,
+                    Some(Bound::Js(si.clone())),
+                )?;
+                (Some(idx), None)
+            }
+            Plan::Text(t) => {
+                host_reads_memory = true;
+                let idx = add_import(
+                    &mut w,
+                    t.wasm_name(),
+                    t.wasm_type(),
+                    (vec![], Ty::Unit),
+                    Some(Bound::Text(*t)),
+                )?;
+                (None, Some(idx))
+            }
+            Plan::Host(h) => {
+                let (si, text) = web::imports(h);
+                let a = match si {
+                    Some(si) => {
+                        host_reads_memory |= reads(&si);
+                        let ty = si.wasm_type();
+                        Some(add_import(&mut w, name, ty, sig, Some(Bound::Js(si)))?)
+                    }
+                    None => None,
+                };
+                let b = match text {
+                    Some(t) => {
+                        host_reads_memory = true;
+                        Some(add_import(
+                            &mut w,
+                            t.wasm_name(),
+                            t.wasm_type(),
+                            (vec![], Ty::Unit),
+                            Some(Bound::Text(t)),
+                        )?)
+                    }
+                    None => None,
+                };
+                (a, b)
+            }
+            Plan::Keep | Plan::Get | Plan::Release => (None, None),
+        };
+        glue_imports.push(gi);
     }
 
     // Functions.
@@ -604,17 +1078,128 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
         funcs.insert(f.name.as_str(), idx);
         fn_types.push(ty);
     }
-    let mut traps = vec![None; H_COPY + 1];
+    // Glue functions: one per extern bound with glue, with the IR type.
+    let mut glue_fns = Vec::new();
+    for (e, plan) in m.externs.iter().zip(plans) {
+        if matches!(plan, Plan::Raw | Plan::Direct(_)) {
+            glue_fns.push(None);
+            continue;
+        }
+        let mut ps = Vec::new();
+        for t in &e.params {
+            ps.extend(val_type(t, 0)?);
+        }
+        let rs: Vec<ValType> = val_type(&e.ret, 0)?.into_iter().collect();
+        let idx = w.declare_func(FuncType::new(&ps, &rs)).map_err(internal)?;
+        funcs.insert(e.name.as_str(), idx);
+        glue_fns.push(Some(idx));
+    }
+    // Export types: overrides checked against the IR, the rest derived.
+    let mut export_types = Vec::new();
+    for x in &opts.exports {
+        let f = m
+            .fns
+            .iter()
+            .find(|f| f.attrs.export.as_deref() == Some(x.name.as_str()))
+            .ok_or_else(|| {
+                unsupported(0, format!("export types for {:?}: no such export", x.name))
+            })?;
+        let fits = x.params.len() == f.params.len()
+            && x.params.iter().zip(&f.params).all(|((_, j), (_, t))| {
+                if is_handle(*j) {
+                    is_handle_ir(t)
+                } else {
+                    js_type(t) == Some(*j)
+                }
+            })
+            && match (x.result, &f.ret) {
+                (None, Ty::Unit) => true,
+                (Some(j), t) if is_handle(j) => is_handle_ir(t),
+                (Some(j), t) => js_type(t) == Some(j),
+                _ => false,
+            };
+        if !fits {
+            return Err(unsupported(
+                f.line,
+                format!(
+                    "export {:?}: its JS types do not fit the IR signature",
+                    x.name
+                ),
+            ));
+        }
+        export_types.push(x.clone());
+    }
+    // Export wrappers: with a scoped table every entry saves and resets its
+    // scope (RFC-0011 §4.6).
+    let mut wrappers: Vec<(usize, FuncIdx, Vec<JsType>, Option<JsType>)> = Vec::new();
+    if scoped {
+        for (k, f) in m.fns.iter().enumerate() {
+            if !(f.attrs.export.is_some() || f.attrs.entry) {
+                continue;
+            }
+            let given = f
+                .attrs
+                .export
+                .as_ref()
+                .and_then(|n| export_types.iter().find(|x| x.name == *n));
+            let (ps, r): (Vec<JsType>, Option<JsType>) = match given {
+                Some(x) => (x.params.iter().map(|(_, t)| *t).collect(), x.result),
+                None => {
+                    let mut ps = Vec::new();
+                    for (_, t) in &f.params {
+                        ps.push(js_type(t).ok_or_else(|| {
+                            unsupported(f.line, format!("{}: a parameter with no JS type", f.name))
+                        })?);
+                    }
+                    let r = match &f.ret {
+                        Ty::Unit => None,
+                        t => Some(js_type(t).ok_or_else(|| {
+                            unsupported(f.line, format!("{}: a result with no JS type", f.name))
+                        })?),
+                    };
+                    (ps, r)
+                }
+            };
+            let wt = ShimExport {
+                name: String::new(),
+                params: ps.iter().map(|t| (String::new(), *t)).collect(),
+                result: r,
+            }
+            .wasm_type();
+            let idx = w.declare_func(wt).map_err(internal)?;
+            wrappers.push((k, idx, ps, r));
+        }
+    }
+    let mut traps = vec![None; N_STUBS];
     for &k in kinds {
-        let ty = if k == H_COPY {
-            FuncType::new(&[ValType::I32; 3], &[])
-        } else {
-            FuncType::new(&[], &[])
-        };
-        traps[k] = Some(w.declare_func(ty).map_err(internal)?);
+        traps[k] = Some(w.declare_func(stub_type(k)).map_err(internal)?);
     }
 
-    // Memory layout: unused [0, 16), the stack, then globals and rodata.
+    // Tables (RFC-0011 §4.6): slot 0 of each is `ref.null` forever.
+    let ext_table = || TableType {
+        elem: RefType::ExternRef,
+        limits: Limits::new(16, None),
+    };
+    let i32_global = |w: &mut Module, v: i32| {
+        w.add_global(
+            GlobalType {
+                val: ValType::I32,
+                mutable: true,
+            },
+            ConstExpr::I32(v),
+        )
+        .map_err(internal)
+    };
+    let scoped_rt = if scoped {
+        let table = w.add_table(ext_table()).map_err(internal)?;
+        let top = i32_global(&mut w, 1)?;
+        Some(rt::Scoped { table, top })
+    } else {
+        None
+    };
+
+    // Memory layout: unused [0, 16), the stack, then globals and rodata,
+    // the `host.web` strings, the owned table's slot data, the heap.
     let stack_size = opts.stack_size.div_ceil(16) * 16;
     let stack_top = STACK_LIMIT
         .checked_add(stack_size)
@@ -622,23 +1207,53 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
     let mut image: Vec<u8> = Vec::new();
     let mut globals = HashMap::new();
     let mut end = stack_top as u64;
-    for g in &m.globals {
-        end = end.div_ceil(8) * 8;
-        globals.insert(g.name.as_str(), end as u32);
-        let size = g.ty.size().unwrap_or(u64::MAX);
-        if let Some(bytes) = global_bytes(g)? {
-            let at = (end - stack_top as u64) as usize;
-            if image.len() < at + bytes.len() {
-                image.resize(at + bytes.len(), 0);
+    let mut place = |end: &mut u64, bytes: Option<&[u8]>, size: u64| -> R<u32> {
+        *end = end.div_ceil(8) * 8;
+        let at = *end;
+        if let Some(bytes) = bytes {
+            let off = (at - stack_top as u64) as usize;
+            if image.len() < off + bytes.len() {
+                image.resize(off + bytes.len(), 0);
             }
-            image[at..at + bytes.len()].copy_from_slice(&bytes);
+            image[off..off + bytes.len()].copy_from_slice(bytes);
         }
-        end = end.saturating_add(size);
-        if end > u32::MAX as u64 {
+        *end = end.saturating_add(size);
+        if *end > u32::MAX as u64 {
             return Err(unsupported(0, "globals past a 32-bit memory"));
         }
+        Ok(at as u32)
+    };
+    for g in &m.globals {
+        let size = g.ty.size().unwrap_or(u64::MAX);
+        let bytes = global_bytes(g)?;
+        let at = place(&mut end, bytes.as_deref(), size)?;
+        globals.insert(g.name.as_str(), at);
     }
+    let host = plans.iter().any(|p| matches!(p, Plan::Host(_)));
+    let strs = if host {
+        let (bytes, tags, events) = web::strings();
+        let at = place(&mut end, Some(&bytes), bytes.len() as u64)?;
+        Some((at, at + tags, at + events))
+    } else {
+        None
+    };
+    let meta = if owned {
+        Some(place(&mut end, None, (opts.owned_slots as u64 + 1) * 8)?)
+    } else {
+        None
+    };
+    let heap_ops = m
+        .fns
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| is_heap(&i.op));
+    let heap_base = (end.div_ceil(16) * 16) as u32;
     let uses_memory = !m.globals.is_empty()
+        || host
+        || owned
+        || heap_ops
+        || host_reads_memory
         || m.fns
             .iter()
             .flat_map(|f| &f.blocks)
@@ -662,7 +1277,7 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
         .flat_map(|b| &b.insts)
         .any(|i| matches!(&i.op, Op::StackAlloc(t) if t.size() != Some(0)));
     if uses_memory {
-        let pages = end.div_ceil(65536).max(1) as u32;
+        let pages = (heap_base as u64).div_ceil(65536).max(1) as u32;
         w.add_memory(MemoryType {
             limits: Limits::new(pages, None),
         })
@@ -674,16 +1289,33 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
         }
     }
     let sp = if uses_stack {
-        Some(
-            w.add_global(
-                GlobalType {
-                    val: ValType::I32,
-                    mutable: true,
-                },
-                ConstExpr::I32(stack_top as i32),
-            )
-            .map_err(internal)?,
-        )
+        Some(i32_global(&mut w, stack_top as i32)?)
+    } else {
+        None
+    };
+    let owned_rt = match meta {
+        Some(meta) => {
+            let table = w.add_table(ext_table()).map_err(internal)?;
+            let free = i32_global(&mut w, 0)?;
+            let next = i32_global(&mut w, 1)?;
+            Some(rt::Owned {
+                table,
+                free,
+                next,
+                meta,
+                cap: opts.owned_slots,
+            })
+        }
+        None => None,
+    };
+    let heap_rt = if heap_ops {
+        let top = i32_global(&mut w, heap_base as i32)?;
+        let free = i32_global(&mut w, 0)?;
+        Some(rt::Heap {
+            top,
+            free,
+            base: heap_base,
+        })
     } else {
         None
     };
@@ -726,22 +1358,79 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
         let body = {
             let fb = w.func(idx).map_err(internal)?;
             let mut fx = Fx::new(&cx, f, fb, &mut used)?;
+            fx.heap = heap_rt.is_some();
             fx.body()?;
             fx.f.finish().map_err(|e| at(f, e))?
+        };
+        w.set_body(body).map_err(internal)?;
+    }
+    // Glue of bound externs.
+    for (k, e) in m.externs.iter().enumerate() {
+        let Some(idx) = glue_fns[k] else { continue };
+        let body = {
+            let mut fb = w.func(idx).map_err(internal)?;
+            let mut st = Stubs {
+                idx: &cx.traps,
+                used: &mut used,
+            };
+            let (imp, text) = glue_imports[k];
+            glue(&mut fb, &plans[k], imp, text, strs, meta, &mut st)
+                .and_then(|_| fb.finish())
+                .map_err(|err| {
+                    Diag::new("internal", 0, format!("cg-wasm: glue of {}: {err}", e.name))
+                })?
+        };
+        w.set_body(body).map_err(internal)?;
+    }
+    // Export wrappers.
+    for (k, idx, ps, r) in &wrappers {
+        let f = &m.fns[*k];
+        let inner = cx.funcs[f.name.as_str()];
+        let body = {
+            let mut fb = w.func(*idx).map_err(internal)?;
+            let mut st = Stubs {
+                idx: &cx.traps,
+                used: &mut used,
+            };
+            let s = scoped_rt.expect("a scoped table with wrappers");
+            wrapper(
+                &mut fb,
+                s,
+                inner,
+                ps,
+                *r,
+                &val_type(&f.ret, f.line)?,
+                &mut st,
+            )
+            .and_then(|_| fb.finish())
+            .map_err(|err| at(f, err))?
         };
         w.set_body(body).map_err(internal)?;
     }
     let mut traps_out = Vec::new();
     for &k in kinds {
         let idx = cx.traps[k].unwrap();
+        let tr =
+            |j: usize| cx.traps[j].ok_or_else(|| Error::new(format!("helper {k} needs stub {j}")));
         let body = {
             let mut fb = w.func(idx).map_err(internal)?;
-            if k == H_COPY {
-                copy_helper(&mut fb).map_err(internal)?;
-            } else {
-                fb.op(Instr::Unreachable).map_err(internal)?;
-                traps_out.push((idx.0, TRAP_KINDS[k]));
-            }
+            let r = match k {
+                H_COPY => copy_helper(&mut fb),
+                H_ALLOC => rt::alloc(&mut fb, heap_rt.unwrap()),
+                H_FREE => tr(T_FREE).and_then(|t| rt::free(&mut fb, heap_rt.unwrap(), t)),
+                H_SPUSH => tr(T_TABLE).and_then(|t| rt::spush(&mut fb, scoped_rt.unwrap(), t)),
+                H_SGET => tr(T_HANDLE).and_then(|t| rt::sget(&mut fb, scoped_rt.unwrap(), t)),
+                H_OPUSH => tr(T_TABLE).and_then(|t| rt::opush(&mut fb, owned_rt.unwrap(), t)),
+                H_OGET => tr(T_HANDLE).and_then(|t| rt::oget(&mut fb, owned_rt.unwrap(), t)),
+                H_OFREE => tr(H_OGET).and_then(|g| {
+                    tr(T_LISTEN).and_then(|t| rt::ofree(&mut fb, owned_rt.unwrap(), g, t))
+                }),
+                _ => {
+                    traps_out.push((idx.0, TRAP_KINDS[k]));
+                    fb.op(Instr::Unreachable)
+                }
+            };
+            r.map_err(internal)?;
             fb.finish().map_err(internal)?
         };
         w.set_body(body).map_err(internal)?;
@@ -749,8 +1438,11 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
 
     // Exports.
     let mut exports = Vec::new();
-    for f in &m.fns {
-        let idx = cx.funcs[f.name.as_str()];
+    for (k, f) in m.fns.iter().enumerate() {
+        let idx = wrappers
+            .iter()
+            .find(|x| x.0 == k)
+            .map_or(cx.funcs[f.name.as_str()], |x| x.1);
         let params: Vec<Ty> = f.params.iter().map(|(_, t)| t.clone()).collect();
         if f.attrs.entry {
             w.export(ENTRY_EXPORT, ExportKind::Func(idx))
@@ -762,13 +1454,39 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
             exports.push((sym.clone(), params, f.ret.clone()));
         }
     }
+    if opts.test_exports {
+        if let Some(s) = scoped_rt {
+            w.export("$scoped", ExportKind::Table(s.table))
+                .map_err(internal)?;
+        }
+        if let Some(o) = owned_rt {
+            w.export("$owned", ExportKind::Table(o.table))
+                .map_err(internal)?;
+        }
+        if let Some(h) = heap_rt {
+            w.export("$heap_top", ExportKind::Global(h.top))
+                .map_err(internal)?;
+        }
+    }
     if opts.names {
         for f in &m.fns {
             w.name_func(cx.funcs[f.name.as_str()], f.name.trim_start_matches('@'));
         }
+        for (e, g) in m.externs.iter().zip(&glue_fns) {
+            if let Some(g) = g {
+                w.name_func(*g, &format!("glue.{}", e.name.trim_start_matches('@')));
+            }
+        }
         for &k in kinds {
             let name = match k {
                 H_COPY => "copy.bytes".to_string(),
+                H_ALLOC => "heap.alloc".to_string(),
+                H_FREE => "heap.free".to_string(),
+                H_SPUSH => "scoped.push".to_string(),
+                H_SGET => "scoped.get".to_string(),
+                H_OPUSH => "owned.push".to_string(),
+                H_OGET => "owned.get".to_string(),
+                H_OFREE => "owned.free".to_string(),
                 k => format!("trap.{}", TRAP_KINDS[k]),
             };
             w.name_func(cx.traps[k].unwrap(), &name);
@@ -784,9 +1502,276 @@ fn build(m: &IrModule, opts: &Options, kinds: &[usize]) -> R<Built> {
             exports,
             traps: traps_out,
             has_start: w.has_start(),
+            bound,
+            export_types,
         },
         used,
     })
+}
+
+/// The Wasm type of a plain import, with the checks of ADR-0019 decision 1.
+fn raw_import_type(
+    e: &onuri_interp::ir::Extern,
+    name: &str,
+    host_reads_memory: &mut bool,
+) -> R<FuncType> {
+    if matches!(e.ret, Ty::Ptr { .. }) {
+        return Err(unsupported(
+            0,
+            format!(
+                "import {name}: a pointer result (an address from the host could point \
+                 anywhere, read-only data included)"
+            ),
+        ));
+    }
+    for (k, t) in e.params.iter().enumerate() {
+        if matches!(t, Ty::Ptr { .. }) {
+            let len = e.params.get(k + 1);
+            if !matches!(len, Some(Ty::Int { bits: 32, .. })) {
+                return Err(unsupported(
+                    0,
+                    format!(
+                        "import {name}: a pointer parameter must be the start of a \
+                         (pointer, 32-bit length) pair, which the shim reads as text or bytes"
+                    ),
+                ));
+            }
+            *host_reads_memory = true;
+        }
+    }
+    let mut ps = Vec::new();
+    for t in &e.params {
+        if is_narrow(t) {
+            return Err(unsupported(
+                0,
+                format!("import {name}: an 8- or 16-bit integer at the JS boundary"),
+            ));
+        }
+        ps.extend(val_type(t, 0)?);
+    }
+    if is_narrow(&e.ret) {
+        return Err(unsupported(
+            0,
+            format!("import {name}: an 8- or 16-bit integer at the JS boundary"),
+        ));
+    }
+    let rs: Vec<ValType> = val_type(&e.ret, 0)?.into_iter().collect();
+    Ok(FuncType::new(&ps, &rs))
+}
+
+/// The glue of a bound extern: its parameters are the IR signature's.
+fn glue(
+    f: &mut FuncBuilder<'_>,
+    plan: &Plan,
+    imp: Option<FuncIdx>,
+    text: Option<FuncIdx>,
+    strs: Option<(u32, u32, u32)>,
+    meta: Option<u32>,
+    st: &mut Stubs<'_>,
+) -> Result<(), Error> {
+    use NumOp::*;
+    let need = |x: Option<FuncIdx>| x.ok_or_else(|| Error::new("glue without its import"));
+    let get = |f: &mut FuncBuilder<'_>, k: u32| f.op(Instr::LocalGet(k));
+    match plan {
+        Plan::Raw | Plan::Direct(_) => Ok(()),
+        Plan::Js(si) => {
+            let mut k = 0;
+            for p in &si.params {
+                match p {
+                    ImportParam::Val(t) if is_handle(*t) => {
+                        get(f, k)?;
+                        f.op(Instr::I32Const((*t == JsType::OptHandle) as i32))?;
+                        st.call(f, H_SGET)?;
+                        k += 1;
+                    }
+                    ImportParam::Val(_) => {
+                        get(f, k)?;
+                        k += 1;
+                    }
+                    ImportParam::Str | ImportParam::Bytes => {
+                        get(f, k)?;
+                        get(f, k + 1)?;
+                        k += 2;
+                    }
+                }
+            }
+            f.op(Instr::Call(need(imp)?.0))?;
+            if si.result.is_some_and(is_handle) {
+                st.call(f, H_SPUSH)?;
+            }
+            Ok(())
+        }
+        Plan::Text(_) => {
+            get(f, 0)?;
+            f.op(Instr::I32Const(0))?;
+            st.call(f, H_SGET)?;
+            get(f, 1)?;
+            get(f, 2)?;
+            f.op(Instr::Call(need(text)?.0))
+        }
+        Plan::Keep => {
+            get(f, 0)?;
+            f.op(Instr::I32Const(0))?;
+            st.call(f, H_SGET)?;
+            st.call(f, H_OPUSH)
+        }
+        Plan::Get => {
+            get(f, 0)?;
+            st.call(f, H_OGET)?;
+            st.call(f, H_SPUSH)
+        }
+        Plan::Release => {
+            get(f, 0)?;
+            st.call(f, H_OFREE)
+        }
+        Plan::Host(h) => {
+            let (base, tags, events) = strs.ok_or_else(|| Error::new("no host.web strings"))?;
+            // (ptr, len) of entry `code` of a (offset, length) table at
+            // `tbl`; traps `js_bad_code` for a code outside 1..=n.
+            let name = |f: &mut FuncBuilder<'_>,
+                        st: &mut Stubs<'_>,
+                        code: u32,
+                        tbl: u32,
+                        n: usize|
+             -> Result<(), Error> {
+                f.ops([
+                    Instr::LocalGet(code),
+                    Instr::I32Const(1),
+                    Instr::Num(I32Sub),
+                    Instr::I32Const(n as i32),
+                    Instr::Num(I32GeU),
+                ])?;
+                st.trap_if(f, T_CODE)?;
+                f.ops([
+                    Instr::I32Const(base as i32),
+                    Instr::LocalGet(code),
+                    Instr::I32Const(1),
+                    Instr::Num(I32Shl),
+                    Instr::Load(LoadOp::I32_8U, MemArg::new(0, tbl - 2)),
+                    Instr::Num(I32Add),
+                    Instr::LocalGet(code),
+                    Instr::I32Const(1),
+                    Instr::Num(I32Shl),
+                    Instr::Load(LoadOp::I32_8U, MemArg::new(0, tbl - 1)),
+                ])
+            };
+            match h.recipe {
+                web::Recipe::Body => {
+                    let v = f.local(ValType::EXTERNREF).0;
+                    f.ops([
+                        Instr::I32Const(base as i32),
+                        Instr::I32Const(4),
+                        Instr::Call(need(imp)?.0),
+                        Instr::LocalTee(v),
+                        Instr::RefIsNull,
+                    ])?;
+                    st.trap_if(f, T_VALUE)?;
+                    get(f, v)?;
+                    st.call(f, H_OPUSH)
+                }
+                web::Recipe::Create => {
+                    name(f, st, 0, tags, web::TAGS.len())?;
+                    f.op(Instr::Call(need(imp)?.0))?;
+                    st.call(f, H_OPUSH)
+                }
+                web::Recipe::Method(_) => {
+                    for k in 0..h.params.len() as u32 {
+                        get(f, k)?;
+                        st.call(f, H_OGET)?;
+                    }
+                    f.op(Instr::Call(need(imp)?.0))
+                }
+                web::Recipe::SetText(_) => {
+                    get(f, 0)?;
+                    st.call(f, H_OGET)?;
+                    get(f, 1)?;
+                    get(f, 2)?;
+                    f.op(Instr::Call(need(imp)?.0))
+                }
+                web::Recipe::Listen => {
+                    get(f, 0)?;
+                    st.call(f, H_OGET)?;
+                    // mark the slot: dom_release of a node with a listener
+                    // traps (`js_listening`), since the listener cannot be
+                    // removed yet and would keep a stale handle
+                    let meta = meta.ok_or_else(|| Error::new("no owned table"))?;
+                    f.ops([
+                        Instr::LocalGet(0),
+                        Instr::I32Const(0xffff),
+                        Instr::Num(I32And),
+                        Instr::I32Const(3),
+                        Instr::Num(I32Shl),
+                        Instr::I32Const(1),
+                        Instr::Store(StoreOp::I32, MemArg::new(2, meta + 4)),
+                    ])?;
+                    name(f, st, 1, events, web::EVENTS.len())?;
+                    get(f, 0)?;
+                    get(f, 1)?;
+                    f.op(Instr::Call(need(imp)?.0))
+                }
+                web::Recipe::GetValue => {
+                    let r = f.local(ValType::I32).0;
+                    get(f, 0)?;
+                    st.call(f, H_OGET)?;
+                    f.op(Instr::Call(need(imp)?.0))?;
+                    get(f, 1)?;
+                    get(f, 2)?;
+                    f.ops([
+                        Instr::Call(need(text)?.0),
+                        Instr::LocalTee(r),
+                        Instr::I32Const(-1),
+                        Instr::Num(I32Eq),
+                    ])?;
+                    st.trap_if(f, T_VALUE)?;
+                    get(f, r)
+                }
+                web::Recipe::Release => {
+                    get(f, 0)?;
+                    st.call(f, H_OFREE)
+                }
+            }
+        }
+    }
+}
+
+/// An export wrapper (RFC-0011 §4.6): saves the scoped top, puts handle
+/// arguments in scoped slots, calls the function, takes a handle result out
+/// of its slot, then nulls the entry's slots and resets the top.
+fn wrapper(
+    f: &mut FuncBuilder<'_>,
+    s: rt::Scoped,
+    inner: FuncIdx,
+    ps: &[JsType],
+    r: Option<JsType>,
+    ir_ret: &Option<ValType>,
+    st: &mut Stubs<'_>,
+) -> Result<(), Error> {
+    let mark = f.local(ValType::I32).0;
+    f.ops([Instr::GlobalGet(s.top.0), Instr::LocalSet(mark)])?;
+    for (k, t) in ps.iter().enumerate() {
+        f.op(Instr::LocalGet(k as u32))?;
+        if is_handle(*t) {
+            st.call(f, H_SPUSH)?;
+        }
+    }
+    f.op(Instr::Call(inner.0))?;
+    let out = match (r, ir_ret) {
+        (Some(j), _) if is_handle(j) => {
+            f.op(Instr::I32Const((j == JsType::OptHandle) as i32))?;
+            st.call(f, H_SGET)?;
+            Some(f.local(ValType::EXTERNREF).0)
+        }
+        (_, Some(v)) => Some(f.local(*v).0),
+        (_, None) => None,
+    };
+    if let Some(o) = out {
+        f.op(Instr::LocalSet(o))?;
+    }
+    rt::scope_exit(f, s, mark)?;
+    if let Some(o) = out {
+        f.op(Instr::LocalGet(o))?;
+    }
+    Ok(())
 }
 
 /// `copy(dst, src, n)`: copies `n` bytes going forward, element by element
@@ -892,6 +1877,9 @@ struct Fx<'a, 'm, 'u> {
     fp: Option<LocalIdx>,
     scratch64: Option<LocalIdx>,
     scratch_f64: Option<LocalIdx>,
+    scratch32: Option<LocalIdx>,
+    /// Whether the allocator is placed (`heap.*`).
+    heap: bool,
     nest: Vec<Nest>,
     /// For an irreducible graph: the label local, the dispatch loop and
     /// each block's index in it.
@@ -978,6 +1966,8 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                         pointee(ty.get(p.as_str())).cloned().unwrap_or(Ty::Unit)
                     }
                     Op::AtomicAdd { val, .. } => ty.get(val.as_str()).cloned().unwrap_or(Ty::Unit),
+                    Op::HeapAlloc(t) | Op::HeapAllocN(t, _) => ptr_to(t.clone()),
+                    Op::HeapTryAllocN(..) => Ty::Bool,
                     Op::Call(g, _) => cx.m.func(g).map_or(Ty::Unit, |g| g.ret.clone()),
                     Op::CallExtern(g, _) => cx.m.ext(g).map_or(Ty::Unit, |g| g.ret.clone()),
                     _ => Ty::Unit,
@@ -1020,6 +2010,8 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
             fp,
             scratch64: None,
             scratch_f64: None,
+            scratch32: None,
+            heap: false,
             nest: Vec::new(),
             dispatch: None,
             used,
@@ -1089,6 +2081,12 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
         *self
             .scratch64
             .get_or_insert_with(|| self.f.local(ValType::I64))
+    }
+
+    fn scratch32(&mut self) -> LocalIdx {
+        *self
+            .scratch32
+            .get_or_insert_with(|| self.f.local(ValType::I32))
     }
 
     fn scratch_f64(&mut self) -> LocalIdx {
@@ -1714,14 +2712,65 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                 self.num(if bits == 64 { I64GeU } else { I32GeU })?;
                 self.trap_if(T_BOUNDS)
             }
-            Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_) => {
-                Err(unsupported(
+            Op::HeapAlloc(_) | Op::HeapAllocN(..) | Op::HeapTryAllocN(..) | Op::HeapFree(_)
+                if !self.heap =>
+            {
+                Err(Diag::new(
+                    "internal",
                     self.line,
-                    format!(
-                        "{}: heap.* (no allocator in the Wasm lowering yet)",
-                        self.func.name
-                    ),
+                    "cg-wasm: no allocator placed",
                 ))
+            }
+            Op::HeapAlloc(t) => {
+                // max(8, size) rounded up to 8 (RFC-0007 F3: too big fails)
+                let size = t.size().unwrap_or(u64::MAX);
+                if size > HEAP_MAX {
+                    self.call_trap(T_OOM)?;
+                    self.op(Instr::I32Const(0))?;
+                    return self.set(d);
+                }
+                let bytes = size.max(8).div_ceil(8) * 8;
+                self.op(Instr::I32Const(bytes as i32))?;
+                self.call_helper(H_ALLOC)?;
+                let l = self.scratch32();
+                self.ops([Instr::LocalTee(l.0), Instr::Num(I32Eqz)])?;
+                self.trap_if(T_OOM)?;
+                self.op(Instr::LocalGet(l.0))?;
+                self.set(d)
+            }
+            Op::HeapAllocN(t, n) => {
+                let done = self.alloc_n(t, n, None)?;
+                debug_assert!(done.is_none());
+                let l = self.scratch32();
+                self.ops([Instr::LocalTee(l.0), Instr::Num(I32Eqz)])?;
+                self.trap_if(T_OOM)?;
+                self.op(Instr::LocalGet(l.0))?;
+                self.set(d)
+            }
+            Op::HeapTryAllocN(t, n, dst) => {
+                // res = false; block { too big: br; p = alloc; p == 0: br;
+                // *dst = p; res = true }
+                let res = match self.dest(d) {
+                    Some(l) => l,
+                    None => self.scratch32(),
+                };
+                self.ops([Instr::I32Const(0), Instr::LocalSet(res.0)])?;
+                let blk = self.f.block(BlockType::Empty);
+                let blk = self.wrap(blk)?;
+                self.alloc_n(t, n, Some(blk))?;
+                let l = self.scratch32();
+                self.ops([Instr::LocalTee(l.0), Instr::Num(I32Eqz)])?;
+                let r = self.f.br_if(blk);
+                self.wrap(r)?;
+                self.get(dst)?;
+                self.op(Instr::LocalGet(l.0))?;
+                self.store(&ptr_to(t.clone()))?;
+                self.ops([Instr::I32Const(1), Instr::LocalSet(res.0), Instr::End])?;
+                Ok(())
+            }
+            Op::HeapFree(p) => {
+                self.get(p)?;
+                self.call_helper(H_FREE)
             }
             Op::VolatileLoad(_) | Op::VolatileStore(..) => Err(unsupported(
                 self.line,
@@ -1734,14 +2783,71 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                 self.line,
                 format!("{}: inttoptr", self.func.name),
             )),
-            Op::FuncAddr(_) => Err(unsupported(
-                self.line,
-                format!("{}: func.addr (C callback addresses)", self.func.name),
-            )),
+            Op::FuncAddr(_) | Op::CallIndirect(..) | Op::FnPtrNull(_) | Op::FnPtrIsNull(_) => {
+                Err(unsupported(
+                    self.line,
+                    format!(
+                        "{}: function pointers (RFC-0011 Web step 4)",
+                        self.func.name
+                    ),
+                ))
+            }
             Op::GpuLocalId(_) | Op::GpuWorkgroupId(_) | Op::GpuBarrier | Op::GpuSharedAlloc(_) => {
                 Err(unsupported(self.line, format!("{}: gpu.*", self.func.name)))
             }
         }
+    }
+
+    /// Pushes the block size of `heap.alloc_n t, %n` and calls the
+    /// allocator, leaving its result (0: no memory). A count whose size
+    /// passes [`HEAP_MAX`] traps `out of memory`, or with `fail` branches
+    /// there (`heap.try_alloc_n`) before anything is allocated.
+    fn alloc_n(&mut self, t: &Ty, n: &str, fail: Option<Label>) -> R<Option<()>> {
+        use NumOp::*;
+        let size = t.size().unwrap_or(u64::MAX);
+        if size == 0 {
+            self.op(Instr::I32Const(8))?;
+            return self.call_helper(H_ALLOC).map(|_| None);
+        }
+        let nt = self.ty(n)?;
+        let (_, bits) = self.int_of(&nt)?;
+        // the count, unsigned, against HEAP_MAX / size
+        self.get(n)?;
+        if bits <= 32 {
+            self.num(I64ExtendI32U)?;
+        }
+        self.ops([
+            Instr::I64Const((HEAP_MAX / size) as i64),
+            Instr::Num(I64GtU),
+        ])?;
+        match fail {
+            Some(l) => {
+                let r = self.f.br_if(l);
+                self.wrap(r)?;
+            }
+            None => self.trap_if(T_OOM)?,
+        }
+        // n * size (now at most HEAP_MAX), rounded up to 8, at least 8
+        self.get(n)?;
+        if bits == 64 {
+            self.num(I32WrapI64)?;
+        }
+        let l = self.scratch32();
+        self.ops([
+            Instr::I32Const(size as i32),
+            Instr::Num(I32Mul),
+            Instr::I32Const(7),
+            Instr::Num(I32Add),
+            Instr::I32Const(-8),
+            Instr::Num(I32And),
+            Instr::LocalTee(l.0),
+            Instr::I32Const(8),
+            Instr::LocalGet(l.0),
+            Instr::I32Const(8),
+            Instr::Num(I32GtU),
+            Instr::Select(None),
+        ])?;
+        self.call_helper(H_ALLOC).map(|_| None)
     }
 
     fn load(&mut self, t: &Ty) -> R<()> {

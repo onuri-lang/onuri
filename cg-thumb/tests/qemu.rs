@@ -198,6 +198,7 @@ fn ty_name(t: Option<&Ty>) -> String {
         Some(Ty::Float { bits }) => format!("f{bits}"),
         Some(Ty::Bool) => "bool".into(),
         Some(Ty::Ptr { .. }) => "ptr".into(),
+        Some(Ty::FnPtr(_)) => "fnptr".into(),
         Some(Ty::Struct(..)) => "struct".into(),
         Some(Ty::Array(..)) => "array".into(),
         Some(Ty::Unit) => "unit".into(),
@@ -276,7 +277,10 @@ fn op_keys(op: &Op, ty: &HashMap<String, Ty>) -> Option<Vec<String>> {
         | Op::GpuWorkgroupId(..)
         | Op::GpuBarrier
         | Op::GpuSharedAlloc(..)
-        | Op::FuncAddr(..) => return None,
+        | Op::FuncAddr(..)
+        | Op::CallIndirect(..)
+        | Op::FnPtrNull(_)
+        | Op::FnPtrIsNull(_) => return None,
     })
 }
 
@@ -636,6 +640,46 @@ fn text_literals_stay_in_flash() {
     assert_eq!(sim(&big.elf, false).unwrap(), expected(&m, None));
 }
 
+/// RFC-0011's function-pointer IR, one use each (RFC-0011 section 8, core step 7).
+const FNPTR_USES: [(&str, &str); 5] = [
+    ("func.addr", "    %p = func.addr @g\n    ret"),
+    (
+        "call_indirect",
+        "    %s = stack.alloc fnptr<() -> unit>\n    %q = load %s\n    call_indirect %q()\n    ret",
+    ),
+    (
+        "fnptr.null",
+        "    %p = fnptr.null fnptr<() -> unit>\n    ret",
+    ),
+    ("fnptr", "    %p = stack.alloc fnptr<() -> unit>\n    ret"),
+    ("fnptr", "    ret"),
+];
+
+/// RFC-0011 section 4.2: embedded is in maintenance, so cg-thumb rejects every function
+/// pointer form with a structured `unsupported_target` error naming it, and never
+/// miscompiles one. The last case has a `fnptr` only in a signature.
+#[test]
+fn function_pointers_are_unsupported_target() {
+    for (inst, body) in FNPTR_USES {
+        let g = if body == "    ret" {
+            "fn @g(%f: fnptr<() -> unit>) -> unit {\n^entry:\n    ret\n}\n"
+        } else {
+            "fn @g() -> unit {\n^entry:\n    ret\n}\n"
+        };
+        let src = format!("onuri.ir 0\n{g}entry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n");
+        let m = parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let Err(e) = lower(&m, &opts()) else {
+            panic!("lowered, but must fail:\n{src}");
+        };
+        assert_eq!(e.kind, "unsupported_target", "{}", e.to_json());
+        assert!(
+            e.extra.contains(&("inst", inst.to_string())),
+            "{inst}: {}",
+            e.to_json()
+        );
+    }
+}
+
 #[test]
 fn types_past_2_31_bytes_are_rejected_not_wrapped() {
     // Review of #114: `size` arithmetic in u32 used to wrap, so a huge local got a frame of
@@ -943,6 +987,37 @@ fn bool_fields_from_zero_and_unreachable_critical_sections() {
     // An unreachable block may also begin inside a section it never entered: it lowers.
     let dead_exit = "onuri.ir 0\nentry\nfn @main() -> unit {\n^entry:\n    ret\n^dead:\n    critical.exit\n    critical.enter\n    critical.exit\n    ret\n}\n";
     lower(&parse(dead_exit).unwrap(), &opts()).unwrap_or_else(|e| panic!("{}", e.msg));
+}
+
+/// Critical-section depths of unreachable blocks (review of #138): a dead block that enters
+/// a section and branches into a live loop, a dead self-loop that enters one, and a dead block
+/// that starts four exits deep. Each lowers, and the live code runs like the interpreter (the
+/// dead code's depths must not leak into the live blocks' saved-PRIMASK slots).
+#[test]
+fn critical_depths_of_unreachable_blocks() {
+    for (name, src, want) in [
+        (
+            "dead block into a live loop",
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %z = const u32 0\n    critical.enter\n    call_extern @output(%z)\n    critical.exit\n    br ^loop(%z)\n^loop(%i: u32):\n    %one = const u32 1\n    %j = add.wrap %i, %one\n    call_extern @output(%j)\n    %n = const u32 3\n    %c = lt %j, %n\n    cond_br %c, ^loop(%j), ^out\n^out:\n    ret\n^dead:\n    critical.enter\n    %k = const u32 9\n    br ^loop(%k)\n}\n",
+            "O 00000000\nO 00000001\nO 00000002\nO 00000003\nret\n",
+        ),
+        (
+            "dead self-loop",
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %z = const u32 5\n    critical.enter\n    call_extern @output(%z)\n    critical.exit\n    ret\n^dead:\n    critical.enter\n    br ^dead\n}\n",
+            "O 00000005\nret\n",
+        ),
+        (
+            "deep leading exits",
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %z = const u32 6\n    critical.enter\n    critical.enter\n    call_extern @output(%z)\n    critical.exit\n    critical.exit\n    ret\n^dead:\n    critical.exit\n    critical.exit\n    critical.exit\n    critical.exit\n    critical.enter\n    ret\n}\n",
+            "O 00000006\nret\n",
+        ),
+    ] {
+        let m = parse(src).unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        let exp = expected(&m, Some(&[]));
+        assert_eq!(exp, (want.to_string(), 0), "{name}");
+        let img = lower(&m, &opts_for(Some(&[]))).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!(sim(&img.elf, false), Ok(exp), "{name}");
+    }
 }
 
 /// RFC-0008: a package of several modules (interp/tests/modules/calc, with a `no_heap`

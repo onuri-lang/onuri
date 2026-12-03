@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8"><!-- Web L2 through the generated shim on a real DOM: listeners (scheduling) and replaceWith. Run by run.sh (fixture: browser_fixture in tests/litmus.rs). --><body><script type="module">
+const log = s => fetch('/log', {method: 'POST', body: 'listen ' + s});
+const steps = [];
+try {
+  const shim = await import('./l2shim.mjs');
+  await shim.default(await (await fetch('l2.wasm')).arrayBuffer());
+  shim.init();
+  const ed = document.querySelector('textarea');
+  const shown = () => {
+    const d = document.body.lastElementChild;
+    return [...d.children].map(c => c.localName + ':' + c.textContent).join('|');
+  };
+  const type = s => { ed.value = s; ed.dispatchEvent(new Event('input')); steps.push(shown()); };
+  type('# 제목\n안녕\n- 하나');
+  const p = document.body.lastElementChild.children[1];
+  type('# 제목\n- 안녕\n- 하나');            // kind change: replaceWith
+  const replaced = !p.isConnected && document.body.lastElementChild.children[1].localName === 'li';
+  type('\u{FEFF}😀 A\uD800B');                // lossy read: U+FFFD
+  [...document.querySelectorAll('button')].find(b => b.textContent === '지우기').click();
+  steps.push(shown() + '/' + JSON.stringify(ed.value));
+  const want = ['h1:제목|p:안녕|li:하나', 'h1:제목|li:안녕|li:하나', 'p:\u{FEFF}😀 A\uFFFDB', '/""'];
+  const ok = JSON.stringify(steps) === JSON.stringify(want) && replaced;
+  log((ok ? 'PASS' : 'FAIL') + ' replaced=' + replaced + ' ' + JSON.stringify(steps));
+} catch (e) {
+  log('error ' + e + ' ' + JSON.stringify(steps));
+}
+</script>
