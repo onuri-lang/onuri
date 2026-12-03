@@ -1,0 +1,29 @@
+<!doctype html>
+<!-- The loader with a module over 8 MB (Chrome refuses a synchronous Instance; the shim falls back to instantiate behind a fixed Instance.prototype.then), with hooks installed after the shim is evaluated. ?m=hooks (configurable accessor then) or nc (non-configurable then: the shim must refuse). Run by run.sh. --><pre id=out>pending</pre><script type=module>
+const R=[];const out=(...a)=>R.push(a.join(' '));
+const isI=t=>{try{return t instanceof WebAssembly.Instance}catch{return false}};
+const hits=[];const tag=(w,t)=>{hits.push(w+(isI(t)?' ON INSTANCE':''))};
+try{
+const bytes=new Uint8Array(await (await fetch('big.wasm')).arrayBuffer());
+out('size',bytes.length);
+const mode=new URLSearchParams(location.search).get('m')||'hooks';
+const {default:load,...s}=await import('./shim.mjs?'+mode);
+// hooks installed after the shim is evaluated
+const realThen=Promise.prototype.then;
+let leaked=null;
+Object.defineProperty(Object.prototype,'then',{configurable:true,get(){tag('Object.prototype.then',this);if(isI(this))leaked=this;return undefined}});
+Object.defineProperty(Promise.prototype,'constructor',{configurable:true,get(){tag('Promise.prototype.constructor',this);return Object}});
+Promise.prototype.then=function(f,r){tag('Promise.prototype.then',this);return Reflect.apply(realThen,this,[v=>{tag('then-cb value',v);if(isI(v))leaked=v;return f&&f(v)},r])};
+Object.defineProperty(RangeError,Symbol.hasInstance,{configurable:true,value(v){tag('RangeError[@@hasInstance] '+(v&&v.message||'').slice(0,40),v);return Function.prototype[Symbol.hasInstance].call(this,v)}});
+if(mode==='nc') Object.defineProperty(WebAssembly.Instance.prototype,'then',{configurable:false,get(){tag('Instance.prototype.then',this);if(isI(this))leaked=this}});
+else Object.defineProperty(WebAssembly.Instance.prototype,'then',{configurable:true,get(){tag('Instance.prototype.then',this);if(isI(this))leaked=this}});
+let res;
+try{ await load(bytes); res='loaded, add='+s.add(2,3); }catch(e){ res='load failed: '+e.name+': '+e.message }
+delete Object.prototype.then; delete Promise.prototype.constructor; Object.defineProperty(Promise.prototype,'constructor',{value:Promise,writable:true,configurable:true}); Promise.prototype.then=realThen;
+out('mode',mode,'|',res);
+out('Instance.prototype.then now:', JSON.stringify(Object.getOwnPropertyDescriptor(WebAssembly.Instance.prototype,'then')));
+out('hits:', [...new Set(hits)].join(' ; '));
+out('LEAKED INSTANCE:', !!leaked);
+}catch(e){out('ERR',e,e.stack)}
+document.getElementById('out').textContent=R.join('\n');fetch('/log',{method:'POST',body:'big '+R.join(' ;; ')});
+</script>
