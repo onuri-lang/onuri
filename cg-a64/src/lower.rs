@@ -103,7 +103,10 @@
 //! the same lowering: position-independent data access, externs as imports
 //! through the PLT, exports in `.dynsym`, no `_start` and no startup work.
 //! Only there, `inttoptr` and `volatile.load`/`volatile.store` reach the
-//! host's C memory by address (one access of the integer's width), and
+//! host's C memory by address (one access of the integer's width), a
+//! plain `load` through an `inttoptr` to a struct reads a field of a
+//! `#[layout(c)]` struct that foreign code gave (a `JNIEnv`'s function
+//! table, ADR-0023), and
 //! `func.addr` of an export gives its address for a C callback table as a
 //! `u64` (the interim form of RFC-0014, until the frontend's function
 //! pointers replace `export_addr`).
@@ -1786,12 +1789,25 @@ impl<'m> Cg<'m> {
             }
             Op::IntToPtr(a, t) => {
                 int(get(a)?)?;
-                // As in the interpreter: an integer address is device or host C memory,
-                // reached only by `volatile.*` of an integer (spec/ir-v0.md section 4).
-                if !matches!(t, Ty::Ptr { volatile: true, pointee, .. } if matches!(**pointee, Ty::Int { .. }))
-                {
+                // An integer address is host C memory: reached by `volatile.*` of an integer
+                // (`Volatile<T>::at`), or by plain loads of the fields of a `#[layout(c)]`
+                // struct that foreign code gave (`(*s.f).g`, RFC-0011 section 7, ADR-0023).
+                let ok = match t {
+                    Ty::Ptr {
+                        volatile: true,
+                        pointee,
+                        ..
+                    } => matches!(**pointee, Ty::Int { .. }),
+                    Ty::Ptr {
+                        volatile: false,
+                        pointee,
+                        space: Space::Private,
+                    } => matches!(**pointee, Ty::Struct(..)),
+                    _ => false,
+                };
+                if !ok {
                     return Err(format!(
-                        "inttoptr to {t:?}: only a volatile integer pointer (`Volatile<T>::at`) is supported"
+                        "inttoptr to {t:?}: only a volatile integer pointer (`Volatile<T>::at`) or a private pointer to a struct is supported"
                     ));
                 }
                 t.clone()

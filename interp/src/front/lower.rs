@@ -2365,6 +2365,12 @@ impl Fx<'_> {
         if self.cand != Candidate::A {
             return Err(err(line, "candidate B has no references to dereference"));
         }
+        if self.raw_deref_struct(x).is_some() {
+            return Err(err(
+                line,
+                "`*` of a raw pointer reads one field at a time in v0, `(*p).f`, and is never borrowed (ADR-0023)",
+            ));
+        }
         if !self.is_ref(x) {
             return Err(err(line, "`*` needs a reference parameter"));
         }
@@ -6520,6 +6526,9 @@ impl Fx<'_> {
                 )),
             },
             ExprKind::Deref(x) => {
+                if let Some(n) = self.raw_deref_struct(x) {
+                    return self.raw_deref_place(x, &n, line);
+                }
                 let x = self.deref_target(x, line)?;
                 self.place(x)
             }
@@ -6559,7 +6568,7 @@ impl Fx<'_> {
                     .position(|x| x == f && !x.starts_with('.'))
                     .ok_or_else(|| err(line, format!("`{name}` has no field `{f}`")))?;
                 match boundary::c_field(name, k) {
-                    Some(boundary::CField::Raw) if self.unsafe_depth == 0 => {
+                    Some(boundary::CField::Raw(_)) if self.unsafe_depth == 0 => {
                         return Err(boundary::unsafe_required(
                             line,
                             format!(
@@ -8052,7 +8061,10 @@ impl Fx<'_> {
                 Binding::Res { ty, .. } | Binding::Slot(_, ty, _) => Some(ty),
                 _ => None,
             },
-            ExprKind::Deref(x) => self.field_type(x),
+            ExprKind::Deref(x) => match self.raw_deref_struct(x) {
+                Some(n) => resource(&n).map(|r| r.ty),
+                None => self.field_type(x),
+            },
             ExprKind::Field(b, f) => {
                 let Ty::Struct(name, fts) = self.field_type(b)? else {
                     return None;
@@ -8105,7 +8117,10 @@ impl Fx<'_> {
                     .filter(|g| !g.atomic)
                     .map(|g| g.ty.clone()),
             },
-            ExprKind::Deref(x) => self.place_ty(x),
+            ExprKind::Deref(x) => match self.raw_deref_struct(x) {
+                Some(n) => resource(&n).map(|r| r.ty),
+                None => self.place_ty(x),
+            },
             ExprKind::Field(b, f) if self.class_type_of(b).is_some() => {
                 let info = class(&self.class_type_of(b)?)?;
                 let k = info.fields.iter().position(|x| x == f)?;
@@ -11364,8 +11379,15 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             _ => unreachable!(),
         };
         let mut names = Vec::new();
+        // A raw-pointer field of a `#[layout(c)]` struct is an address (IR `u64`, RFC-0011
+        // section 10.7, C1), so its pointee need not be laid out first. That lets two C
+        // structs point at each other, as JNI's `JNIEnv` and its function table do.
+        let c = matches!(it, Item::Struct { layout_c: true, .. });
         for t in members {
-            ty_names(t, &mut names);
+            match t {
+                TyExpr::Ptr(Space::Private, _) if c => {}
+                t => ty_names(t, &mut names),
+            }
         }
         names
             .iter()
