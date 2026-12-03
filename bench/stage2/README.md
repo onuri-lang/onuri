@@ -117,11 +117,25 @@ sub-agents, no slash commands).
   `agent.json` is written with the token replaced by `<token>` wherever it appears.
   **The agent can still read its own token** (the file, or its process's environment): the
   isolation keeps it from sending it anywhere but the API, but a run's token must be treated as
-  exposed to the model. **Revoke it after each run** (claude.ai settings) and make a new one for
-  the next.
+  exposed to the model. The official Claude Code documentation gives no way to revoke a
+  `setup-token` token, so revoking it is not a control this design relies on (ADR-0016). After
+  each run, instead:
+  - keep the evidence that the token stayed in the sandbox: `proxy.log` shows only
+    `api.anthropic.com`, and a search over the run's scratch and results directories for the
+    full token and for every 24-byte piece of it finds nothing;
+  - empty the local token file.
 
-**Not yet run with a model.** On 2026-12-02 no agent ran with a valid token: that needs a
-`claude setup-token` token from a human. Everything else was run: both checks, `selftest`,
+  Runs reuse one token: it cannot be revoked through any documented path, so minting a new one
+  per run only adds live credentials. A human pastes it into the token file when a run is
+  ready. Revoke it if claude.ai settings lists it; otherwise ask Anthropic support. Once a
+  revocation path is documented or confirmed, "revoke after each run, new token per run" comes
+  back (ADR-0016 decision 5).
+
+**First run with a model (2026-12-03).** The ceiling and floor guard ran with a valid token:
+the smaller model solved all 8 build tasks (8/8), a **ceiling**, so the tasks are being
+redesigned to be harder and the guard runs again (ADR-0010 decision 5, ADR-0016 decision 4).
+The token stayed in the sandbox (`proxy.log`; token search) and the local file was emptied.
+Before that, on 2026-12-02, everything except a model run was run: both checks, `selftest`,
 toolchains inside (`python3` 3.10, `node` v24.11.1, `rustc` compiling and running), `grade`
 rounds, the round limit, the link refusals, `final`, and Claude Code inside the sandbox with an
 invalid token (above).
@@ -139,7 +153,7 @@ cp target/release/{pilot,oir} RUN/bin/            # frozen graders and tools for
 target/release/pilot prompt minidb python --agentic > RUN/minidb.python.md
 bench/stage2/sandbox.py new RUN/minidb.python.1 --task minidb --lang python \
     --grader RUN/bin/pilot --prompt RUN/minidb.python.md [--tool RUN/bin/oir] [--files START]
-bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku --token-file RUN/token   # 0600, revoke after
+bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku --token-file RUN/token   # 0600, emptied after
 bench/stage2/sandbox.py final RUN/minidb.python.1
 ```
 

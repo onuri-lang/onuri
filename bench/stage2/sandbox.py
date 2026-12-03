@@ -79,8 +79,8 @@ Environment:
   ONURI_PROTECT extra protected paths, `:`-separated (defaults below are always protected)
   ONURI_PROXY_ALLOW  extra `host:port` pairs the proxy allows, `,`-separated
   CLAUDE_CODE_OAUTH_TOKEN  for `agent` mode (or `--token-file`): a token made for the run
-                with `claude setup-token`, revoked after it. The user's login in ~/.claude is
-                never read or mounted.
+                with `claude setup-token`; emptied after; revoke if claude.ai lists it. The user's
+                login in ~/.claude is never read or mounted.
 """
 
 import argparse
