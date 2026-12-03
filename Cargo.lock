@@ -26,6 +26,9 @@ dependencies = [
 [[package]]
 name = "cg-wasm"
 version = "0.1.0"
+dependencies = [
+ "onuri-interp",
+]
 
 [[package]]
 name = "cg-x64"
