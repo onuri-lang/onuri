@@ -230,6 +230,10 @@ fn scalar(t: &Ty) -> bool {
     )
 }
 
+/// The largest stack frame: it must fit the i32 displacement of `sub rsp` and of every slot
+/// access, a multiple of 16 below 2^31. A larger frame is a compile error, never a wrap.
+const MAX_FRAME: i64 = (1 << 31) - 16;
+
 /// The scalars of `t` in memory order (what the interpreter calls slots).
 fn flat<'t>(t: &'t Ty, out: &mut Vec<&'t Ty>) {
     match t {
@@ -645,6 +649,15 @@ impl<'m> Cg<'m> {
         data.extend_from_slice(PROTO);
         data.resize(data.len().div_ceil(8) * 8, 0);
         for g in &self.m.globals {
+            // The data segment is addressed with i32 displacements: check before laying it out
+            // (flattening a huge global would also take memory per element).
+            if (D_LEN as u64)
+                .checked_add(data.len() as u64)
+                .and_then(|a| a.checked_add(size(&g.ty)))
+                .is_none_or(|end| end > i32::MAX as u64)
+            {
+                return Err(format!("globals too large (at `{}`)", g.name));
+            }
             let mut elems = Vec::new();
             flat(&g.ty, &mut elems);
             let mut el = &g.ty;
@@ -1933,37 +1946,71 @@ impl<'m> Cg<'m> {
         for (i, (p, _)) in f.params.iter().enumerate() {
             slot.insert(p.clone(), 16 + 8 * i as i32);
         }
-        let mut next = 0i32;
-        let mut alloc = |slot: &mut HashMap<String, i32>, n: &str| {
+        // Frame offsets below RBP, in i64 so that no step wraps; the whole frame must fit the
+        // i32 displacement of `sub rsp` and of every slot access.
+        let mut next = 0i64;
+        let mut alloc = |slot: &mut HashMap<String, i64>, n: &str| {
             slot.entry(n.to_string()).or_insert_with(|| {
                 next -= 8;
                 next
             });
         };
+        let mut wide: HashMap<String, i64> = HashMap::new();
         for b in &f.blocks {
             for (p, _) in &b.params {
-                alloc(&mut slot, p);
+                alloc(&mut wide, p);
             }
             for i in &b.insts {
                 if let Some(d) = &i.dest {
-                    alloc(&mut slot, d);
+                    alloc(&mut wide, d);
                 }
             }
         }
-        let mut regions = HashMap::new();
+        let mut regions_wide = HashMap::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             for (ii, i) in b.insts.iter().enumerate() {
                 if let Op::StackAlloc(t) = &i.op {
-                    let size = i32::try_from(size(t).div_ceil(8) * 8)
-                        .map_err(|_| "stack.alloc too large")?;
+                    let size = size(t)
+                        .checked_next_multiple_of(8)
+                        .and_then(|s| i64::try_from(s).ok())
+                        .filter(|s| *s <= MAX_FRAME)
+                        .ok_or_else(|| {
+                            format!(
+                                "line {}: a stack frame over {MAX_FRAME} bytes (stack.alloc of {} bytes)",
+                                i.line,
+                                size(t)
+                            )
+                        })?;
                     next -= size;
-                    regions.insert((bi, ii), next);
+                    if -next > MAX_FRAME {
+                        return Err(format!(
+                            "line {}: a stack frame over {MAX_FRAME} bytes: its locals take {} bytes",
+                            i.line, -next
+                        ));
+                    }
+                    regions_wide.insert((bi, ii), next);
                 }
             }
         }
-        let s1 = next - 8;
-        let s2 = next - 16;
-        let size = (-s2 + 15) / 16 * 16;
+        let frame = (-(next - 16) + 15) / 16 * 16;
+        if frame > MAX_FRAME {
+            return Err(format!(
+                "{}: a stack frame of {frame} bytes is over {MAX_FRAME} bytes",
+                f.name
+            ));
+        }
+        // Every offset is now within -MAX_FRAME..0.
+        let narrow = |v: i64| i32::try_from(v).expect("checked against MAX_FRAME");
+        for (k, v) in wide {
+            slot.insert(k, narrow(v));
+        }
+        let regions: HashMap<(usize, usize), i32> = regions_wide
+            .into_iter()
+            .map(|(k, v)| (k, narrow(v)))
+            .collect();
+        let s1 = narrow(next - 8);
+        let s2 = narrow(next - 16);
+        let size = narrow(frame);
         let konst = f
             .blocks
             .iter()
@@ -2153,7 +2200,15 @@ impl<'m> Cg<'m> {
                 };
                 let off: u64 = fs[..*k as usize].iter().map(size).sum();
                 self.ld(RAX, fr.at(p)?)?;
-                self.alu_imm(AluOp::Add, RAX, off as i32)?;
+                // An offset past i32 (a field of a huge heap object) is added from a register.
+                match i32::try_from(off) {
+                    Ok(o) => self.alu_imm(AluOp::Add, RAX, o)?,
+                    Err(_) => {
+                        let o = i64::try_from(off).map_err(|_| "field offset too large")?;
+                        self.imm(RCX, o)?;
+                        self.alu(AluOp::Add, RAX, RCX)?;
+                    }
+                }
             }
             Op::GlobalAddr(g) => {
                 let addr = self.globals[g].0;

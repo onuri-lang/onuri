@@ -75,6 +75,60 @@ fn rejects(src: &str, what: &str) {
     assert!(e.contains(what), "`{e}` does not mention `{what}`");
 }
 
+/// Frames whose locals total 2^31 bytes or more are a compile error: the frame layout used to
+/// wrap its i32 offsets (a panic in debug builds, a silently wrong frame in release builds).
+#[test]
+fn frames_past_2_31_bytes_are_rejected() {
+    let main = |body: &str| {
+        format!("onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}\n")
+    };
+    let three = "    %a = stack.alloc [u8; 1073741824]\n    %b = stack.alloc [u8; 1073741824]\n    %c = stack.alloc [u8; 1073741824]";
+    rejects(&main(three), "stack frame over");
+    rejects(
+        &main("    %a = stack.alloc [u64; 1073741824]"),
+        "stack frame over",
+    );
+    rejects(
+        &main("    %a = stack.alloc [u8; 2147483647]"),
+        "stack frame over",
+    );
+    // The same from source: three 1 GiB fixed strings in one function.
+    let src = "#[entry] fn main() { var a: FixedString<0x40000000> = FixedString::new(); var b: FixedString<0x40000000> = FixedString::new(); var c: FixedString<0x40000000> = FixedString::new(); let _ = a.push_str(\"x\"); let _ = b.push_str(\"y\"); let _ = c.push_str(\"z\"); }";
+    let m = compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let e = lower(&m).expect_err("three 1 GiB locals");
+    assert!(e.contains("stack frame over"), "{e}");
+    // Two 1 GiB locals (just under the limit) still lower.
+    let two = "    %a = stack.alloc [u8; 1073741824]\n    %b = stack.alloc [u8; 1073741000]";
+    let m = onuri_interp::parse::parse(&main(two)).unwrap();
+    lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    // A global past the i32-addressed data segment is rejected before it is laid out.
+    rejects(
+        "onuri.ir 0\nglobal @g: [u64; 1073741824] = 0\nentry\nfn @main() -> unit {\n^entry:\n    %p = global.addr @g\n    ret\n}\n",
+        "globals too large",
+    );
+}
+
+/// A field past 2^31 bytes into a (heap) struct is reached with a 64-bit offset, not a wrapped
+/// i32 displacement.
+#[test]
+fn field_offsets_past_i32_lower() {
+    use onuri_interp::ir::Ty;
+    let mut m = onuri_interp::parse::parse(
+        "onuri.ir 0\nentry\nfn @main() -> unit {\n^entry:\n    %p = heap.alloc u32\n    %f = field.addr %p, 1\n    ret\n}\n",
+    )
+    .unwrap();
+    let u = |bits| Ty::Int {
+        signed: false,
+        bits,
+    };
+    let big = Ty::Struct(
+        "Big".into(),
+        vec![Ty::Array(Box::new(u(8)), 3 << 30), u(32)],
+    );
+    m.fns[0].blocks[0].insts[0].op = Op::HeapAlloc(big);
+    lower(&m).unwrap_or_else(|e| panic!("{e}"));
+}
+
 #[test]
 fn rejects_unsupported_programs() {
     let wrap = |body: &str| {
