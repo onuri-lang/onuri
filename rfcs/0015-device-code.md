@@ -77,7 +77,7 @@ ADR-0025 decision 4 gates lowering the frontend's L1 and L2 output on this RFC's
 ## 3. Requirements
 
 - **R1 (G1–G7).** Every rule is checked at compile time where the domain's hard constraint asks for it: G2, and G3 ("rejected or flagged"). Run-time checks in the interpreter are a second line of defense, never the only one.
-- **R2 (oracle).** For every program that this RFC accepts and whose oracle comparison the ADR-0025 exactness rule covers, the interpreter and a correct `cg-spirv` give the same observable results, bit for bit, traps included (CONSTITUTION 5.3).
+- **R2 (oracle).** For every program that this RFC accepts and whose oracle comparison the ADR-0025 exactness rule covers, the interpreter and a correct `cg-spirv` give the same observable results, bit for bit, traps included (CONSTITUTION 5.3). Runs where the interpreter reports a memory-safety error are excluded: that error means the IR producer is wrong, and the device skips the access instead (attack T10 differs by design; pass 3, non-blocking 4).
 - **R3 (no silent fallback).** Every construct `cg-spirv` cannot lower is a compile error naming the instruction and the function (`unsupported_spirv`, ADR-0025 5e). No host fallback (VALUES red flag).
 - **R4 (no undefined behaviour reaches the device).** Every SPIR-V instruction whose behaviour the spec leaves undefined or poison for some inputs is guarded, or is unreachable by construction:
   - division by zero;
@@ -100,9 +100,9 @@ The rules of sections 4–10 are stated for a **closed set of IR forms**. Under 
 | Pointers in memory | a pointer stored only to a promotable private slot (4.3) | every other pointer-typed `load` or `store` |
 | Address arithmetic on `global` and `shared` | `elem.addr` only | `field.addr` on `global` or `shared` memory (pass 3, B2) |
 | Nested arrays (`shared`, `private`, `constant`) | every index into a fixed-size inner dimension is a constant in range, or is dominated by a `bounds.check` against that dimension's length | an inner index with neither (pass 3, B2: the interpreter's flattened slots and SPIR-V's per-dimension access would otherwise disagree) |
-| Bulk copies | `copy.bytes` between `private` objects | `copy.bytes` with a `global` or `shared` source or destination (pass 3, B3) |
+| Bulk copies | `copy.bytes` between `private` objects (if `cg-spirv` lowers it to `OpCopyMemory`, the instruction needs no `NonPrivatePointer`, which applies only to `Workgroup` and `StorageBuffer` memory; pass 3, non-blocking 8) | `copy.bytes` with a `global` or `shared` source or destination (pass 3, B3) |
 | Atomics | `atomic.rmw` with a commuting operation (`add` in IR v0; `min`, `max`, `and`, `or`, `xor` when IR gains them), result unused, one operation kind per object per phase | `atomic.load`, `atomic.store`, `atomic.cmpxchg`, non-commuting `atomic.rmw`, a used result (pass 3, B1; replaces pass 2's narrower N3 rule) |
-| Private memory | `stack.alloc`, **zero-initialized** on the interpreter and the device (security objection 3) | — |
+| Private memory | `stack.alloc`, **zero-initialized** on the interpreter and the device (security objection 3). This also defines the load of a slot that a trapped frame never stored, because both of the stores were in arms of a skipped divergent branch: it reads 0 (pass 3, non-blocking 6) | — |
 | Float atomics | `atomic.rmw add` on `f32`, flagged `order_dependent` (L2a only) | — |
 
 **What the profile costs.** L1 (candidates A, B and C), L2, and every kernel variant in `interp/tests/gpu_l1.rs` and `gpu_l2.rs` lie inside it unchanged. This was checked on `main` at `6aa5cf0` by compiling each source and each test's source replacement, and searching the kernels' IR:
@@ -143,7 +143,7 @@ R5 holds.
 - **`const` arrays and text literals** reached from `cap(gpu)` code give `ptr<T, constant>` (section 7).
 - **Monomorphization.** A `cap(gpu)` helper whose reference parameters receive pointers of different spaces at different call sites is emitted once per combination, as `@f.g`, `@f.s`, `@f.p` or `@f.c` per parameter, in parameter order (`@dot.gs`).
   - A combination nobody calls is not emitted (`ir::prune`).
-  - A helper with no reference parameter is emitted once.
+  - A helper with no reference parameter is emitted once for device callers. Host callers still get their own `@f.h` instance (below). No instance is shared between host and device code (`gpu_shared_instance`; pass 3, non-blocking 9).
 - **Explicit spelling.** `&global [T]`, `&shared [T]`, `&private [T]` and `&constant [T]` are allowed in `cap(gpu)` signatures. The spelling is temporary (CONSTITUTION 4.1). A parameter with an explicit space is not monomorphized: a call that passes another space is `gpu_space_mismatch`.
 - **Host code calling a `cap(gpu)` helper.** Code outside `cap(gpu)` keeps the flat model: every pointer it passes is `private`. The helper gets a separate *host instance* `@f.h`, distinct from the device instance `@f.p…` that a kernel would get for private arguments. Device code is a `handler(kernel)` and the functions it reaches; a host instance is never device code. In a host instance, `rodata` stays `private`, and neither the `constant` space nor `gpu_denormal_const` (section 7) applies, so host backends see no new space. The frontend always emits `@f.h` for host callers, even when its body would equal a device instance, and the verifier checks that no function is reached both from a kernel and from host code (`gpu_shared_instance`, pass 2).
 
@@ -351,7 +351,7 @@ ADR-0007 principle 3 asks to make a checker precise rather than reject safe code
 ### 6.3 Decision: (c)
 
 **Classification.** Each trap site is classified by section 5's analysis:
-- **Uniform site.** The trap's condition depends only on `U` values (for a terminator, the branch that reaches it is `U`), and the site is under uniform control. Every invocation of the workgroup reaches the same dynamic instance and computes the same condition, so either all trap there or none does.
+- **Uniform site.** The trap's condition depends only on `U` values (for a terminator, the branch that reaches it is `U`), and the site is under uniform control. A `trap` block reached by several edges is classified per arriving edge: it is a uniform site when entered through a `U` edge under uniform control, and a divergent site otherwise (pass 3, non-blocking 5). Every invocation of the workgroup reaches the same dynamic instance and computes the same condition, so either all trap there or none does.
 - **Divergent site.** Every other site.
 
 **Semantics** (normative, `spec/ir-v0.md` §4 "GPU", new paragraph "Traps in a kernel launch").
@@ -369,7 +369,7 @@ ADR-0007 principle 3 asks to make a checker precise rather than reject safe code
 4. **The workgroup ends at the next barrier** (pass 2, N2). A trap in phase `k` (the count of barriers its invocation has passed) records `k` in a per-workgroup word `trap_phase`, keeping the minimum. After every barrier, each invocation reads `trap_phase`. If it is `≤` the number of the phase that barrier ended, the whole workgroup returns there, together.
    - All readers after one barrier see the same decision. Every trap in a phase `≤ k` was written before that barrier. A trap written meanwhile by a faster invocation is in phase `k + 1` or later, which does not meet the test.
    - Without this, an untrapped invocation could wait forever after a barrier for a value the trapped invocation would have written (attack T9).
-   - `cg-spirv`: `trap_phase` is one `Workgroup` word. It is zero-initialized like all shared memory (section 8.3), so `0` must mean "none": a trap stores `0xFFFF_FFFF − k` with `OpAtomicUMax`, and readers decode it. Only kernels with trap sites get the word and the read after each barrier (R7).
+   - `cg-spirv`: `trap_phase` is one `Workgroup` word that `cg-spirv` adds; it is not a `gpu.shared_alloc`. It is zeroed by the same `OpConstantNull` initializer or zeroing prologue as shared memory (section 8.3), so a kernel with trap sites and barriers but no shared memory still gets the initializer or the prologue. `0` must mean "none": a trap stores `0xFFFF_FFFF − k` with `OpAtomicUMax`, and readers decode it. Since `k` saturates at `2³² − 2`, the stored value is never 0. Only kernels with trap sites get the word and the read after each barrier (R7).
 5. **The launch fails.** If any invocation trapped, the launch returns a trap error (section 6.5). The contents of the launch's written buffers are unspecified but in bounds: every write that took effect passed its bounds check. The memory is not corrupted, and no read or write left the buffers.
 
 **Why this is barrier-safe.**
@@ -396,7 +396,7 @@ At a uniform site these values are never used, because the workgroup returns.
 
 **`cg-spirv` lowering (informative; the equivalence with the semantics is a test, 6.6).**
 - **State.** A `Function`-class `bool` `trapped`, initially false.
-- **Uniform site:** the guarded condition branches to a block that writes the record (below) and executes `OpReturn`.
+- **Uniform site:** the guarded condition branches to a block that writes the record (below) and executes `OpReturn`. The record write is under `!trapped`. An invocation already trapped at an earlier divergent site returns with the workgroup but records nothing new. Otherwise it could report the uniform site as its own event through the 64-bit `UMin`, an event the interpreter never recorded (pass 3, non-blocking 1).
 - **Divergent site:** write the record, set `trapped`, then continue.
   - Every instruction with undefined behaviour is given a defined result (above) without executing the undefined case:
     - an access whose bounds check failed sits in a selection construct and is not executed; a load's result is the zero constant (`OpPhi` at the merge);
@@ -415,7 +415,7 @@ At a uniform site these values are never used, because the workgroup returns.
   - For `global` buffers, the extent is the number of elements `OpArrayLength` reports for the bound runtime array. The length argument is not used for the guard; it is only the `bounds.check` operand.
   - For the other spaces, the extent is the static size.
   - An access that fails the guard is skipped: a load gives the zero of its type, and a store or atomic does nothing.
-- **No elision on `global` memory in v0.** Global guards are never removed, and never on the strength of the host's length argument or of a `bounds.check` against it (security objection 1). Guards on `shared`, `private` and `constant` memory may be elided only from static facts: constants, `gpu.local_id` against the workgroup size, and static array sizes.
+- **No elision on `global` memory in v0** (this also answers pass 3, non-blocking 7). Global guards are never removed, and never on the strength of the host's length argument or of a `bounds.check` against it (security objection 1). Guards on `shared`, `private` and `constant` memory may be elided only from static facts: constants, `gpu.local_id` against the workgroup size, and static array sizes.
 - **Second layer.** The device is created with `robustBufferAccess` enabled. The Vulkan specification requires every Vulkan 1.0 implementation to support it ("Feature Requirements": "If Vulkan 1.0 is supported, robustBufferAccess must be supported if VK_KHR_portability_subset is not advertised"; docs.vulkan.org/spec/latest/chapters/features.html, read 2026-12-04). Enabling it is RFC-B's (section 12). It bounds what a guard bug could reach; it is not relied on for the semantics.
 - **Guard canary probes, per device.** Before a device is used, a fixed probe kernel is run on it. It issues accesses at offsets just inside and just outside each binding (`len − 1`, `len`, `len + 1`, `2³² − 1`, and negative `i32` indices) on all four spaces, for loads, stores and atomics, and checks that exactly the inside accesses take effect. A disagreement makes the device unsupported for all kernels, recorded with the device record of ADR-0025 decision 8.
 - The skip is defined on both sides as "an access outside its object or binding". The interpreter resolves every access against its object. `bounds.check` stays the only source of the bounds trap; a guard never records a trap.
@@ -423,11 +423,11 @@ At a uniform site these values are never used, because the workgroup returns.
 Why: the length argument comes from the host (RFC-B), and a wrong length, a guard bug, or a rejected-but-hand-written module must not reach memory outside a binding. Section 13.1's asset ("device memory outside a launch's buffers: no kernel can read or write it") therefore holds without trusting the length, a `bounds.check`, or an elision proof on global memory.
 
 **Hardening of the trap machinery (security review, adopted).**
-- `trap_phase` is read with `OpAtomicLoad`, never a plain load.
+- `trap_phase` is read with `OpAtomicLoad` (scope `Workgroup`, relaxed), never a plain load. A plain load would race with the `UMax` of invocations already in phase `k + 1` (pass 3, non-blocking 2).
 - The barrier of the shared-memory zeroing prologue (8.3) is not a phase: phase numbering starts after it.
 - The first-wins trap record (without 64-bit atomics) makes a single `OpAtomicCompareExchange` attempt, with no retry loop.
 - The per-invocation phase counter is a `u32` that saturates at `2³² − 2`. Every invocation of a workgroup has the same counter, so saturation is uniform; at saturation any recorded trap ends the workgroup at the next barrier.
-- The `trap_phase` word counts against the shared-memory limit. The verifier's limit is 16,380 bytes for kernels with trap sites (9.1).
+- The `trap_phase` word's 4 bytes count against the 16,384-byte limit: the verifier's limit is 16,380 bytes for kernels with trap sites (9.1; pass 3, non-blocking 3).
 
 
 ### 6.4 Interpreter
@@ -541,6 +541,9 @@ The rule is checked by `check::gpu` on the analysed form of section 5.3 (inlined
 
 **The classified index.** For each access, follow its pointer back to the buffer's base, through every `elem.addr` and `field.addr`, across inlined calls and subslices. The base is a kernel `global` parameter or a `gpu.shared_alloc` result.
 - The *classified index* is the total offset along that whole chain, counted in elements of the innermost non-array type, with nested arrays flattened row-major. It is the sum of every `elem.addr` index times its stride.
+- **Element ranges (pass 3, non-blocking 10).** If the flattened offset does not match a form, the check tries the offset of an outer prefix of the chain instead. Take a prefix `E` whose remaining inner indices are each a constant in range or checked (as the profile requires). The access then covers the element range `[E × k, E × k + k)`, where `k` is the inner size, and `E` is matched against the forms. Distinct `E` give disjoint ranges.
+  - So `s[lid] = [a, b]` on `[[u32; 2]; 64]` (flattened offsets `lid × 2` and `lid × 2 + 1`) is classified as element `lid` of width 2, and is accepted.
+  - A tile `s[ty][tx]` still matches on the flattened offset `ty × 4 + tx`.
   - `s[ty][tx]` of `[[f32; 4]; 4]` gives `ty × 4 + tx`.
   - `put(&mut c[gid..gid + 2])` whose body writes `x[0]` and `x[1]` gives `gid + 0` and `gid + 1`.
 - A `field.addr` inside one element does not change it: one invocation owns the whole element. An `elem.addr` applied after a `field.addr` indexes an array inside that element's field and stays inside the element, so it does not change it either.
@@ -618,7 +621,7 @@ Each side does the following.
 - **Interpreter:** it zero-fills each shared object at workgroup start. Today the object is uninitialized, and a read before a write is a memory-safety error.
 - **`cg-spirv`, when the module is built for a device that reports `shaderZeroInitializeWorkgroupMemory`:** an `OpConstantNull` initializer on every `Workgroup` variable.
 - **`cg-spirv`, otherwise:** a zeroing prologue at the kernel entry. Each invocation zeroes a strided share of every shared object, and then one barrier follows. That barrier is at the entry, so it is under uniform control.
-  - Cost: one barrier and ⌈bytes / (4 × invocations)⌉ stores per invocation, only in kernels with shared memory.
+  - Cost: one barrier, and per invocation ⌈elements / invocations⌉ stores of each shared object's element type. Sub-word types (`u8`, `u16`) are stored per element, because zeroing them as 32-bit words would need `WorkgroupMemoryExplicitLayout` (pass 3, non-blocking 11). The prologue is emitted for every kernel that has shared memory or the `trap_phase` word (6.3).
   - A module built without knowing the device uses the prologue, which is valid everywhere. Whether modules are built per device is RFC-B's.
 - Rule S needs nothing new: the zeroing comes before every access of the first phase.
 
@@ -858,7 +861,8 @@ The interpreter is the oracle (CONSTITUTION 5.3). After this RFC, `Machine::laun
    - for a 1-D kernel, `groups[1] == 1`;
    - argument types;
    - the total invocation count is below 2⁴⁰ (the trap record's index, 6.3);
-   - **overlap:** two pointer arguments into one object whose index ranges intersect, where the kernel writes through at least one (from the IR, section 8.3), is an error.
+   - **bindings (pass 3, non-blocking 4):** each buffer argument defines a *binding* `[ptr, ptr + len)` from its pointer and its length argument. An access through it outside that range is "outside its binding" even when it is inside the underlying object, as on the device for a subslice. It is skipped in a trapped frame and is a memory-safety error otherwise (6.4);
+   - **overlap:** two arguments whose bindings intersect, where the kernel writes through at least one (atomics count, section 8.3), is an error. The check compares bindings, not whole objects' index ranges.
 2. **Space tags** on objects, and the G2 check on every access during the launch (section 4.4).
 3. **The schedule is unchanged:** workgroups in grid order, invocations in id order within a phase, lockstep at barriers. The run-time G3 check stays.
 4. **Trapped mode** (section 6.4), using `check::gpu::Uniformity` for site classes and reconvergence points. Failing accesses in trapped frames are skipped (loads give zero). At a uniform site, every invocation runs up to the site before the workgroup returns.
@@ -1052,7 +1056,7 @@ The attack IDs are kept stable so that reviewers can add rows. (The `R`, `T`, `M
    - `shaderZeroInitializeWorkgroupMemory`;
    - `shaderSharedFloat32AtomicAdd`, `shaderSharedInt64Atomics`.
 6. **Zeroing shared memory at kernel exit**, so that an Onuri kernel leaves no data for later work (security hardening note). Today that direction is stated as the driver's responsibility (13.1); the cost is one more barrier and a store share per invocation.
-7. **Pass 3's non-blocking findings 1–11.** They were relayed to the author by summary only, so they are not applied in this revision. They are applied, where they still apply inside the profile, as soon as the verdict text is in the PR (15.1).
+7. *(Closed.)* Pass 3's non-blocking findings 1–11 are applied (15.1).
 8. **Compile time** of the inlined analysis on large kernels. Revisit with summaries if it exceeds the rest of the frontend on any measured program (as RFC-0013 §14.2 item 7).
 
 ### 14.3 For Lumina to confirm or revert (ADR-0017 decision 2, step 4)
@@ -1154,7 +1158,17 @@ The coordinator consulted an advisor, who identified the pattern: the blockers r
 | S4 (security) | Pointers loaded from global memory into kernels | Kernel parameters closed to scalars and scalar slices; no pointer-typed load or store except promotable private slots (3.1); row P6 |
 | S5 (security) | Missing RFC-B boundary rows | Required rows (a)–(d), duties (e)–(f) (12); row P10 |
 | Hardening (security) | Non-termination; `trap_phase` read; prologue barrier; CAS; counter wrap; `trap_phase` in the shared limit; outbound leftovers; guard canaries and `robustBufferAccess`; division probes | All adopted: 13.1 (DoS documented, device loss as `Result`), 6.3 (trap machinery hardening, canaries, second layer), 9.1 (16,380 bytes), 13.1 and 14.2 item 6 (outbound leftovers), 6.5 (division probes) |
-| Non-blocking 1–11 (pass 3) | Relayed to the author by summary only | Not applied in this revision; 14.2 item 7 |
+| Non-blocking 1 (pass 3) | A uniform-site record written by an already-trapped invocation could report an event the interpreter never recorded | The uniform-site record write is under `!trapped` (6.3) |
+| Non-blocking 2 (pass 3) | `trap_phase` read as a plain load; the stored value could reach 0 | `OpAtomicLoad`, `Workgroup` scope, relaxed; `k` saturates so `0xFFFFFFFF − k ≠ 0` (6.3) |
+| Non-blocking 3 (pass 3) | `trap_phase` is not a `gpu.shared_alloc`, so its zeroing and its 4 bytes were unstated | It is zeroed by the same initializer or prologue, also in kernels without shared memory; its 4 bytes count against 16,384 (6.3, 8.3) |
+| Non-blocking 4 (pass 3) | The interpreter had no notion of a binding; R2 did not exclude runs with memory-safety errors | Bindings `[ptr, ptr + len)` per launch argument, used for accesses and for the overlap check (11); R2 excludes runs with interpreter memory-safety errors (3) |
+| Non-blocking 5 (pass 3) | A trap block with a `U` and a `D` predecessor edge had no class | Classified by the arriving edge (6.3) |
+| Non-blocking 6 (pass 3) | A trapped frame could read an uninitialized private slot | Zero-initialized private memory defines it as 0 (3.1) |
+| Non-blocking 7 (pass 3) | Global guard elision must not use the length argument or a `bounds.check` | Confirmed and stronger: global guards are never elided in v0 (6.3) |
+| Non-blocking 8 (pass 3) | `NonPrivatePointer` on `OpCopyMemory` | `copy.bytes` on `global`/`shared` is outside the profile; noted for `private` (3.1) |
+| Non-blocking 9 (pass 3) | "Emitted once" contradicted "always `@f.h`" | Reworded: once for device callers, `@f.h` for host callers (4.3) |
+| Non-blocking 10 (pass 3) | `s[lid] = [a, b]` was rejected as `lid × 2` | Element ranges: an outer prefix with checked inner indices is classified as one element of width `k` (8.3) |
+| Non-blocking 11 (pass 3) | The prologue cost assumed word stores | Restated per element; sub-word types per element, without `WorkgroupMemoryExplicitLayout` (8.3) |
 
 The ADR-0028 gate: the mechanized adversary (16.1) must report zero failures before pass 4. Pass 4 and a security re-review are then limited to the profile, under the new stop line (16.2).
 

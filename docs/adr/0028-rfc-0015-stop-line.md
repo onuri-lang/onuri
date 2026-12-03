@@ -98,7 +98,9 @@ To revert: by Lumina, who decides the security part.
 
 ### 4. Pass 3's non-blocking findings
 
-They are applied where they still apply inside the profile. The author received them by summary only, so this revision of RFC-0015 records them as open (§14.2 item 7) until the verdict text is in the PR.
+All 11 are applied inside the profile (RFC-0015 §15.1). Item 7 (global guard elision) is answered by decision 2, which removes the elision. Item 8 (`NonPrivatePointer` on `OpCopyMemory`) only applies to `private` memory, because decision 1 excludes `copy.bytes` on `global` and `shared` memory.
+
+To revert: none needed; these are corrections inside the profile.
 
 ### 5. A gate before pass 4: a mechanized adversary
 
