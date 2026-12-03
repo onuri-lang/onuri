@@ -399,11 +399,13 @@ fn a_const_is_a_value_not_a_place() {
             d.to_json()
         );
     }
-    // `&N` of a scalar const would borrow a temporary (RFC-0012 4.5, a later step).
-    let d = reject(&format!(
-        "{pre}fn get(x: &u32) -> u32 {{ return *x; }}\n#[entry] fn main() {{ let _ = get(&N); }}"
-    ));
-    assert!(d.msg.contains("temporary"), "{}", d.to_json());
+    // `&N` of a scalar or struct const borrows a temporary copy (RFC-0012 4.5, step 6).
+    assert_eq!(
+        run(&format!(
+            "{pre}fn get(x: &u32) -> u32 {{ return *x; }}\nfn gx(p: &P) -> u32 {{ return p.x; }}\n#[entry] fn main() -> u32 {{ let r = &N; let s = &O; return get(&N) * 100 + *r * 10 + gx(&O) + s.x; }}"
+        )),
+        332
+    );
     // A local of the const's name hides it, as any local hides an item.
     assert_eq!(
         run(

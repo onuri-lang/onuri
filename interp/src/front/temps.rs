@@ -1,0 +1,962 @@
+//! Borrowing a temporary: `&f(x)`, `&C`, `&mut e` (RFC-0012 4.5, ADR-0012 step 6).
+//!
+//! The pass runs on the AST after the const pass (candidate A only). It gives every temporary a
+//! hidden `let` binding in the scope Rust's rules give the temporary, so the lowering drops it,
+//! the borrow check tracks its loans and the value-scope rule (RFC-0012 10.8) sees it, exactly
+//! as for a named binding:
+//!
+//! - a statement's temporaries live to the end of the statement: `g(&f());` becomes
+//!   `{ let t = f(); g(&t); }`, and `let x = g(&f());` becomes `let x = { let t = f(); g(&t) };`
+//!   (a value scope, so a temporary with a destructor is never dropped after a view the value
+//!   holds was formed: `value_scope_drop`);
+//! - `let r = &e;` extends the temporary to `r`'s scope: `let t = e; let r = &t;`;
+//! - a condition (`if`, `while`), each operand of `&&`/`||`, a branch or arm value and a block
+//!   tail are scopes of their own (Rust's temporary scopes), so a temporary made in a part that
+//!   may not run is dropped only on the path that made it, and no drop flag is needed;
+//! - a scrutinee's temporaries live to the end of the whole `match` (and a `for` iterable's to
+//!   the end of the loop).
+//!
+//! A temporary is made before the rest of its statement. To keep the evaluation order, every
+//! part of the statement that runs before the temporary in source order and could observe or be
+//! observed by it (a call, a read of a `global var`, an operation that may trap) is bound first
+//! by another hidden `let`, in order.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use super::parse::{Expr, ExprKind, Item, Pat, Stmt, TyExpr};
+use crate::Diag;
+
+type R<T> = Result<T, Diag>;
+
+/// Prefix of the hidden binding of a temporary (`.` never appears in a source name).
+pub(crate) const TEMP: &str = "temp.";
+/// Prefix of the hidden binding of a part of a statement evaluated before a temporary.
+const EARLY: &str = "early.";
+
+thread_local! {
+    /// Hidden name → the source form it stands for, for messages.
+    static NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// The source form a hidden binding stands for (`open(…)`), if `name` is one.
+pub(crate) fn source_of(name: &str) -> Option<String> {
+    NAMES.with(|n| n.borrow().get(name).cloned())
+}
+
+/// Whether `name` is the hidden binding of a temporary.
+pub(crate) fn is_temp(name: &str) -> bool {
+    name.starts_with(TEMP)
+}
+
+/// Whether `name` is a hidden binding of this pass (a temporary or an early part).
+pub(crate) fn is_hidden(name: &str) -> bool {
+    name.starts_with(TEMP) || name.starts_with(EARLY)
+}
+
+/// A message that names a hidden binding names the source form instead.
+pub(crate) fn explain(mut d: Diag) -> Diag {
+    let hidden = |s: &str| s.contains(TEMP) || s.contains(EARLY);
+    if !hidden(&d.msg) && !d.extra.iter().any(|(_, v)| hidden(v)) {
+        return d;
+    }
+    let mut names: Vec<(String, String)> = NAMES.with(|n| {
+        n.borrow()
+            .iter()
+            .map(|(a, b)| (a.clone(), b.clone()))
+            .collect()
+    });
+    // Longest first, so that `temp.1` is never replaced inside `temp.12`.
+    names.sort_by_key(|(h, _)| std::cmp::Reverse(h.len()));
+    let fix = |s: &str| {
+        let mut s = s.to_string();
+        for (h, src) in &names {
+            let what = if is_temp(h) {
+                format!("the temporary `{src}`")
+            } else {
+                format!("`{src}`")
+            };
+            s = s.replace(&format!("`{h}`"), &what).replace(h, &what);
+        }
+        s
+    };
+    d.msg = fix(&d.msg);
+    for (_, v) in &mut d.extra {
+        *v = fix(v);
+    }
+    d
+}
+
+/// A short source form of `e` for messages (`open(…)`, `Point { … }`, `7u32`).
+pub(crate) fn describe(e: &Expr) -> String {
+    let args = |a: &[Expr]| if a.is_empty() { "" } else { "…" };
+    match &e.kind {
+        ExprKind::Call(n, a) => format!("{}({})", super::modules::src_names(n), args(a)),
+        ExprKind::Method(r, m, a) => format!("{}.{m}({})", describe(r), args(a)),
+        ExprKind::Static(_, m, a) => format!("…::{m}({})", args(a)),
+        ExprKind::StructLit(n, _) => format!("{} {{ … }}", super::modules::src_names(n)),
+        ExprKind::Variant(q, v, a) => {
+            let q = q
+                .as_ref()
+                .map(|q| format!("{}::", super::modules::src_names(q)));
+            let a = if a.is_empty() {
+                String::new()
+            } else {
+                "(…)".into()
+            };
+            format!("{}{v}{a}", q.unwrap_or_default())
+        }
+        ExprKind::Int(v, s) => format!("{v}{}", s.as_deref().unwrap_or("")),
+        ExprKind::Float(v, _, s) => format!("{v}{}", s.as_deref().unwrap_or("")),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Var(n) => super::modules::src_names(n),
+        ExprKind::Field(b, f) => format!("{}.{f}", describe(b)),
+        ExprKind::Index(b, _) => format!("{}[…]", describe(b)),
+        ExprKind::ArrayList(_) => "[…]".into(),
+        ExprKind::ArrayRepeat(_, n) => format!("[…; {n}]"),
+        ExprKind::Bin(op, l, r) => format!("{} {op} {}", describe(l), describe(r)),
+        ExprKind::Not(x) => format!("!{}", describe(x)),
+        ExprKind::Neg(x) => format!("-{}", describe(x)),
+        ExprKind::Cast(x, _) => format!("{} as …", describe(x)),
+        ExprKind::Try(x) => format!("{}?", describe(x)),
+        ExprKind::Inout(x) => format!("&{}", describe(x)),
+        ExprKind::MutBorrow(x) => format!("&mut {}", describe(x)),
+        ExprKind::If(..) => "if …".into(),
+        ExprKind::Match(..) => "match …".into(),
+        ExprKind::Block(..) => "{ … }".into(),
+        _ => "…".into(),
+    }
+}
+
+/// Integer type names: a `&T` parameter of one of these already takes `&e` of any value (it
+/// is passed by value), so no temporary is made for it.
+const SCALARS: &[&str] = &[
+    "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool", "usize", "isize",
+];
+
+/// Binary operators that never trap.
+const NONTRAP: &[&str] = &[
+    "==", "!=", "<", ">", "<=", ">=", "&", "|", "^", "+%", "-%", "*%",
+];
+
+/// Where an expression stands, which decides whether `&e` there makes a temporary.
+#[derive(Clone, Copy)]
+enum Ctx<'a> {
+    /// No temporary (the existing rules apply).
+    Value,
+    /// A call argument for a parameter of this type.
+    Arg(&'a TyExpr),
+    /// The initializer of `let r` (written type, if any): the temporary is extended.
+    Let(Option<&'a TyExpr>),
+    /// A `match` scrutinee, a `for` iterable, a branch or arm value, a block tail.
+    Own,
+    /// A place: a method receiver, the base of a field, index or range, the operand of a
+    /// borrow that is not a temporary.
+    Place,
+}
+
+/// Rewrite every function body of a candidate A program.
+pub(crate) fn rewrite(items: &mut [Item]) -> R<()> {
+    NAMES.with(|n| n.borrow_mut().clear());
+    let mut params: HashMap<String, Vec<TyExpr>> = HashMap::new();
+    let mut globals = HashSet::new();
+    for it in items.iter() {
+        match it {
+            Item::Fn(f) => {
+                params.insert(
+                    f.name.clone(),
+                    f.params.iter().map(|p| p.ty.clone()).collect(),
+                );
+            }
+            Item::Extern {
+                name, params: ps, ..
+            } => {
+                params.insert(name.clone(), ps.iter().map(|p| p.ty.clone()).collect());
+            }
+            Item::Global { name, .. } => {
+                globals.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    for it in items.iter_mut() {
+        if let Item::Fn(f) = it {
+            let mut p = Pass {
+                params: &params,
+                globals: &globals,
+                locals: vec![f.params.iter().map(|p| p.name.clone()).collect()],
+                ref_params: f
+                    .params
+                    .iter()
+                    .filter(|p| matches!(p.ty, TyExpr::Ref(..)))
+                    .map(|p| p.name.clone())
+                    .collect(),
+                n: &mut n,
+            };
+            let body = std::mem::take(&mut f.body);
+            f.body = p.block(body)?;
+        }
+    }
+    Ok(())
+}
+
+struct Pass<'a> {
+    params: &'a HashMap<String, Vec<TyExpr>>,
+    globals: &'a HashSet<String>,
+    locals: Vec<HashSet<String>>,
+    /// Reference parameters (`&T`, `&mut T`): what they point to may be a global.
+    ref_params: HashSet<String>,
+    n: &'a mut usize,
+}
+
+fn unit(line: usize) -> Expr {
+    Expr {
+        kind: ExprKind::Unit,
+        line,
+    }
+}
+
+fn var(n: &str, line: usize) -> Expr {
+    Expr {
+        kind: ExprKind::Var(n.to_string()),
+        line,
+    }
+}
+
+/// `lets` then `e`, as a block value (or `e` when there is nothing to bind).
+fn wrap(lets: Vec<Stmt>, e: Expr) -> Expr {
+    if lets.is_empty() {
+        return e;
+    }
+    let line = e.line;
+    Expr {
+        kind: ExprKind::Block(lets, Some(Box::new(e))),
+        line,
+    }
+}
+
+fn wrap_stmt(mut lets: Vec<Stmt>, s: Stmt) -> Stmt {
+    if lets.is_empty() {
+        return s;
+    }
+    lets.push(s);
+    Stmt::Block(lets)
+}
+
+/// A value form: `&e` of one borrows a temporary (RFC-0012 4.5). Places (names, fields,
+/// elements, ranges, derefs), text literals and views keep their own meaning.
+fn value_form(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Bin(..)
+            | ExprKind::Not(_)
+            | ExprKind::Neg(_)
+            | ExprKind::Call(..)
+            | ExprKind::Method(..)
+            | ExprKind::Static(..)
+            | ExprKind::Cast(..)
+            | ExprKind::StructLit(..)
+            | ExprKind::Variant(..)
+            | ExprKind::Try(_)
+            | ExprKind::ArrayRepeat(..)
+            | ExprKind::ArrayList(_)
+            | ExprKind::If(..)
+            | ExprKind::Match(..)
+            | ExprKind::Block(..)
+    )
+}
+
+/// Parts with no effect of their own whose subexpressions run in order (nothing to bind early
+/// for the part itself).
+fn aggregate(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::StructLit(..)
+        | ExprKind::Variant(..)
+        | ExprKind::ArrayList(_)
+        | ExprKind::ArrayRepeat(..)
+        | ExprKind::Not(_) => true,
+        ExprKind::Bin(op, ..) => NONTRAP.contains(op),
+        _ => false,
+    }
+}
+
+/// A place path that forms no index (so it cannot trap): `x`, `x.f.g`, `*r`.
+fn place_path(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field(b, _) => place_path(b),
+        ExprKind::Deref(b) => matches!(b.kind, ExprKind::Var(_)),
+        _ => false,
+    }
+}
+
+/// A place that is not a plain path (indexed or a range): it cannot be moved earlier.
+fn indexed_place(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index(..) | ExprKind::Range(..) => true,
+        ExprKind::Field(b, _) | ExprKind::Deref(b) => indexed_place(b),
+        _ => false,
+    }
+}
+
+/// The subexpressions of `e` in evaluation order (inner scopes excluded: `if`, `match`,
+/// blocks, `&&`/`||` and `await` are handled by the caller).
+fn kids_mut(e: &mut Expr) -> Vec<&mut Expr> {
+    match &mut e.kind {
+        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) | ExprKind::Span(a, b) => vec![a, b],
+        ExprKind::Range(a, b, c) => vec![a, b, c],
+        ExprKind::Not(x)
+        | ExprKind::Neg(x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::Try(x)
+        | ExprKind::Field(x, _)
+        | ExprKind::Deref(x)
+        | ExprKind::Inout(x)
+        | ExprKind::MutBorrow(x)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatN(x, _)
+        | ExprKind::ConstText(_, x) => vec![x],
+        ExprKind::Return(Some(x)) => vec![x],
+        ExprKind::Method(r, _, xs) => std::iter::once(&mut **r).chain(xs.iter_mut()).collect(),
+        ExprKind::Call(_, xs)
+        | ExprKind::Static(_, _, xs)
+        | ExprKind::ArrayList(xs)
+        | ExprKind::Variant(_, _, xs) => xs.iter_mut().collect(),
+        ExprKind::StructLit(_, fs) => fs.iter_mut().map(|(_, x)| x).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn kids(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) | ExprKind::Span(a, b) => vec![a, b],
+        ExprKind::Range(a, b, c) => vec![a, b, c],
+        ExprKind::Not(x)
+        | ExprKind::Neg(x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::Try(x)
+        | ExprKind::Field(x, _)
+        | ExprKind::Deref(x)
+        | ExprKind::Inout(x)
+        | ExprKind::MutBorrow(x)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatN(x, _)
+        | ExprKind::ConstText(_, x) => vec![x],
+        ExprKind::Return(Some(x)) => vec![x],
+        ExprKind::Method(r, _, xs) => std::iter::once(&**r).chain(xs.iter()).collect(),
+        ExprKind::Call(_, xs)
+        | ExprKind::Static(_, _, xs)
+        | ExprKind::ArrayList(xs)
+        | ExprKind::Variant(_, _, xs) => xs.iter().collect(),
+        ExprKind::StructLit(_, fs) => fs.iter().map(|(_, x)| x).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// An inner scope: its temporaries are its own, and to its statement it is one opaque part.
+fn inner_scope(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::If(..)
+        | ExprKind::Match(..)
+        | ExprKind::Block(..)
+        | ExprKind::UnsafeBlock(..)
+        | ExprKind::Await(_) => true,
+        ExprKind::Bin(op, ..) => *op == "&&" || *op == "||",
+        _ => false,
+    }
+}
+
+impl<'a> Pass<'a> {
+    /// The contexts of `e`'s subexpressions, in the order of `kids`.
+    fn kid_ctxs(&self, e: &Expr) -> Vec<Ctx<'a>> {
+        let params: &'a HashMap<String, Vec<TyExpr>> = self.params;
+        match &e.kind {
+            ExprKind::Call(f, xs) => (0..xs.len())
+                .map(|i| match params.get(f).and_then(|ps| ps.get(i)) {
+                    Some(t) => Ctx::Arg(t),
+                    None => Ctx::Value,
+                })
+                .collect(),
+            ExprKind::Method(_, _, xs) => std::iter::once(Ctx::Place)
+                .chain(xs.iter().map(|_| Ctx::Value))
+                .collect(),
+            ExprKind::Field(..)
+            | ExprKind::Deref(_)
+            | ExprKind::Inout(_)
+            | ExprKind::MutBorrow(_) => {
+                vec![Ctx::Place]
+            }
+            ExprKind::Index(..) => vec![Ctx::Place, Ctx::Value],
+            ExprKind::Range(..) => vec![Ctx::Place, Ctx::Value, Ctx::Value],
+            _ => kids(e).iter().map(|_| Ctx::Value).collect(),
+        }
+    }
+
+    /// `Some(mutable)` when `e` is `&v` or `&mut v` that borrows a temporary here.
+    fn site(&self, e: &Expr, ctx: Ctx) -> Option<bool> {
+        let (m, v) = match &e.kind {
+            ExprKind::Inout(v) => (false, v),
+            ExprKind::MutBorrow(v) => (true, v),
+            _ => return None,
+        };
+        if !value_form(v) {
+            return None;
+        }
+        match ctx {
+            Ctx::Let(_) | Ctx::Own => Some(m),
+            Ctx::Arg(TyExpr::Ref(pm, inner)) if *pm == m => match &**inner {
+                TyExpr::Named(n) if n == "str" || n == "CStr" => None,
+                // `&e` to a `&u32` parameter already passes the value (no address is taken).
+                TyExpr::Named(n) if !m && SCALARS.contains(&n.as_str()) => None,
+                TyExpr::Slice(_) => {
+                    matches!(v.kind, ExprKind::ArrayList(_) | ExprKind::ArrayRepeat(..))
+                        .then_some(m)
+                }
+                _ => Some(m),
+            },
+            _ => None,
+        }
+    }
+
+    /// The number of temporaries `e` makes in the current scope.
+    fn sites(&self, e: &Expr, ctx: Ctx) -> usize {
+        if inner_scope(e) {
+            return 0;
+        }
+        if self.site(e, ctx).is_some() {
+            let (ExprKind::Inout(v) | ExprKind::MutBorrow(v)) = &e.kind else {
+                unreachable!()
+            };
+            return 1 + self.sites(v, Ctx::Value);
+        }
+        kids(e)
+            .into_iter()
+            .zip(self.kid_ctxs(e))
+            .map(|(k, c)| self.sites(k, c))
+            .sum()
+    }
+
+    fn is_local(&self, n: &str) -> bool {
+        self.locals.iter().any(|s| s.contains(n))
+    }
+
+    fn local(&mut self, n: &str) {
+        self.locals.last_mut().unwrap().insert(n.to_string());
+    }
+
+    /// Whether `e` may stay where it is when a temporary made later in the statement is
+    /// evaluated before it: it runs no code, reads no `global var` and cannot trap.
+    fn pure(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::Bytes(_) => true,
+            ExprKind::Var(n) => self.is_local(n) || !self.globals.contains(n),
+            ExprKind::Field(b, _) => place_path(b) && self.pure(root_of(b)),
+            ExprKind::Deref(b) => matches!(b.kind, ExprKind::Var(_)) && self.pure(b),
+            // Taking an address runs nothing (a global's address does not change).
+            ExprKind::Inout(p) | ExprKind::MutBorrow(p) => place_path(p),
+            ExprKind::Static(_, m, xs) => m == "new" && xs.is_empty(),
+            _ if aggregate(e) => kids(e).into_iter().all(|k| self.pure(k)),
+            _ => false,
+        }
+    }
+
+    fn name(&mut self, prefix: &str, e: &Expr) -> String {
+        *self.n += 1;
+        let n = format!("{prefix}{}", self.n);
+        NAMES.with(|m| m.borrow_mut().insert(n.clone(), describe(e)));
+        n
+    }
+
+    /// Bind `e` early: `let early.N = e;`, and `e` becomes the name. `&v` of a value that is
+    /// no temporary (it goes to a `&u32`-style parameter, which takes the value) binds `v`.
+    fn hoist(&mut self, e: &mut Expr, lets: &mut Vec<Stmt>) {
+        if let ExprKind::Inout(v) = &mut e.kind
+            && value_form(v)
+        {
+            return self.hoist(v, lets);
+        }
+        let line = e.line;
+        let name = self.name(EARLY, e);
+        let init = std::mem::replace(e, var(&name, line));
+        lets.push(Stmt::Let {
+            mutable: false,
+            name,
+            ty: None,
+            init,
+            line,
+        });
+    }
+
+    fn block(&mut self, stmts: Vec<Stmt>) -> R<Vec<Stmt>> {
+        self.locals.push(HashSet::new());
+        let mut out = Vec::new();
+        let r = stmts.into_iter().try_for_each(|s| self.stmt(s, &mut out));
+        self.locals.pop();
+        r.map(|_| out)
+    }
+
+    /// A block value: its statements, and its tail, whose temporaries end with the block.
+    fn block_val(&mut self, stmts: &mut Vec<Stmt>, tail: Option<&mut Expr>) -> R<()> {
+        self.locals.push(HashSet::new());
+        let r = (|| {
+            let mut out = Vec::new();
+            for s in std::mem::take(stmts) {
+                self.stmt(s, &mut out)?;
+            }
+            if let Some(t) = tail {
+                let mut lets = Vec::new();
+                self.walk(t, Ctx::Own, false, &mut lets)?;
+                out.extend(lets);
+            }
+            *stmts = out;
+            Ok(())
+        })();
+        self.locals.pop();
+        r
+    }
+
+    /// An expression that is a temporary scope of its own (a condition, an operand of
+    /// `&&`/`||`): its temporaries end with it.
+    fn scoped(&mut self, e: &mut Expr, ctx: Ctx) -> R<()> {
+        let mut lets = Vec::new();
+        self.walk(e, ctx, false, &mut lets)?;
+        if !lets.is_empty() {
+            let x = std::mem::replace(e, unit(e.line));
+            *e = wrap(lets, x);
+        }
+        Ok(())
+    }
+
+    /// A branch or arm value.
+    fn branch(&mut self, e: &mut Expr) -> R<()> {
+        match &mut e.kind {
+            ExprKind::Block(st, tail) => self.block_val(st, tail.as_deref_mut()),
+            _ => self.scoped(e, Ctx::Own),
+        }
+    }
+
+    fn pat_scope(&mut self, p: &Pat) {
+        fn names(p: &Pat, out: &mut HashSet<String>) {
+            match p {
+                Pat::Bind(n) => {
+                    out.insert(n.clone());
+                }
+                Pat::Variant(_, _, ps) => ps.iter().for_each(|p| names(p, out)),
+                Pat::Wild | Pat::Unit => {}
+            }
+        }
+        let mut s = HashSet::new();
+        names(p, &mut s);
+        self.locals.push(s);
+    }
+
+    /// Rewrite `e`, a part of the current temporary scope, pushing the hidden `let`s it needs
+    /// onto `lets` in evaluation order. `later`: a temporary of this scope is made after `e`
+    /// in source order, so whatever in `e` must run first is bound early.
+    fn walk(&mut self, e: &mut Expr, ctx: Ctx, later: bool, lets: &mut Vec<Stmt>) -> R<()> {
+        if inner_scope(e) {
+            match &mut e.kind {
+                ExprKind::If(c, t, f) => {
+                    self.scoped(c, Ctx::Value)?;
+                    self.branch(t)?;
+                    if let Some(f) = f {
+                        self.branch(f)?;
+                    }
+                }
+                ExprKind::Match(s, arms) => {
+                    // The scrutinee's temporaries live to the end of the whole `match`.
+                    let mut sl = Vec::new();
+                    self.walk(s, Ctx::Own, false, &mut sl)?;
+                    for (p, a) in arms.iter_mut() {
+                        self.pat_scope(p);
+                        let r = self.branch(a);
+                        self.locals.pop();
+                        r?;
+                    }
+                    if !sl.is_empty() {
+                        let m = std::mem::replace(e, unit(e.line));
+                        *e = wrap(sl, m);
+                    }
+                }
+                ExprKind::Block(st, tail) => self.block_val(st, tail.as_deref_mut())?,
+                ExprKind::UnsafeBlock(st, tail) => self.block_val(st, Some(tail))?,
+                ExprKind::Bin(_, l, r) => {
+                    self.scoped(l, Ctx::Value)?;
+                    self.scoped(r, Ctx::Value)?;
+                }
+                _ => {}
+            }
+            if later && !self.pure(e) {
+                self.hoist(e, lets);
+            }
+            return Ok(());
+        }
+        if let Some(m) = self.site(e, ctx) {
+            let line = e.line;
+            let (ExprKind::Inout(v) | ExprKind::MutBorrow(v)) = &mut e.kind else {
+                unreachable!()
+            };
+            let mut v = std::mem::replace(&mut **v, unit(line));
+            self.walk(&mut v, Ctx::Value, false, lets)?;
+            let name = self.name(TEMP, &v);
+            let ty = match ctx {
+                Ctx::Arg(TyExpr::Ref(_, t)) | Ctx::Let(Some(TyExpr::Ref(_, t))) => {
+                    match (&**t, &v.kind) {
+                        (TyExpr::Slice(el), ExprKind::ArrayList(xs)) => {
+                            Some(TyExpr::Array(el.clone(), xs.len() as u64))
+                        }
+                        (TyExpr::Slice(el), ExprKind::ArrayRepeat(_, n)) => {
+                            Some(TyExpr::Array(el.clone(), *n))
+                        }
+                        (TyExpr::Slice(_), _) => None,
+                        (t, _) => Some(t.clone()),
+                    }
+                }
+                _ => None,
+            };
+            // A `var`, so that a scalar temporary is a place in memory like any borrowed local
+            // (nothing can name it to assign it).
+            lets.push(Stmt::Let {
+                mutable: true,
+                name: name.clone(),
+                ty,
+                init: v,
+                line,
+            });
+            let x = Box::new(var(&name, line));
+            e.kind = if m {
+                ExprKind::MutBorrow(x)
+            } else {
+                ExprKind::Inout(x)
+            };
+            return Ok(());
+        }
+        let ctxs = self.kid_ctxs(e);
+        let counts: Vec<usize> = kids(e)
+            .into_iter()
+            .zip(&ctxs)
+            .map(|(k, c)| self.sites(k, *c))
+            .collect();
+        let agg = aggregate(e);
+        // An aggregate is never bound early itself: each of its parts is, in order. Any other
+        // part is bound early as a whole (after its own temporaries), so only its parts before
+        // a temporary of its own need binding first.
+        let base = later && agg;
+        for (i, (k, c)) in kids_mut(e).into_iter().zip(ctxs).enumerate() {
+            let after = counts[i + 1..].iter().sum::<usize>() > 0;
+            self.walk(k, c, base || after, lets)?;
+        }
+        // A place (a receiver, a base) is not read here: the operation that uses it runs after
+        // the statement's temporaries, as without them.
+        if later && !agg && !self.pure(e) && !(matches!(ctx, Ctx::Place) && place_path(e)) {
+            if matches!(ctx, Ctx::Place) && indexed_place(e) {
+                return Err(Diag::new(
+                    "type",
+                    e.line,
+                    format!(
+                        "`{}` is a place formed before a temporary that this statement borrows, and a temporary is made first: the bounds check would move after it (RFC-0012 4.5). Bind the temporary with `let` before this statement, then borrow the name",
+                        describe(e)
+                    ),
+                )
+                .with("rule", "temporary_order"));
+            }
+            self.hoist(e, lets);
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: Stmt, out: &mut Vec<Stmt>) -> R<()> {
+        match s {
+            Stmt::Let {
+                mutable: false,
+                name,
+                ty,
+                init,
+                line,
+            } if self.site(&init, Ctx::Let(ty.as_ref())).is_some() => {
+                // `let r = &e;`: the temporary lives as long as `r` (Rust's extension).
+                let mut lets = Vec::new();
+                let mut init = init;
+                self.walk(&mut init, Ctx::Let(ty.as_ref()), false, &mut lets)?;
+                // `lets` ends with the temporary's own `let`; the parts before it are its
+                // value's temporaries, which end with that `let` statement.
+                let Some(Stmt::Let {
+                    mutable: _,
+                    name: t,
+                    ty: tt,
+                    init: v,
+                    line: tl,
+                }) = lets.pop()
+                else {
+                    unreachable!()
+                };
+                out.push(Stmt::Let {
+                    mutable: true,
+                    name: t.clone(),
+                    ty: tt,
+                    init: wrap(lets, v),
+                    line: tl,
+                });
+                self.local(&t);
+                out.push(Stmt::Let {
+                    mutable: false,
+                    name: name.clone(),
+                    ty,
+                    init,
+                    line,
+                });
+                self.local(&name);
+            }
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                mut init,
+                line,
+            } => {
+                let mut lets = Vec::new();
+                self.walk(&mut init, Ctx::Value, false, &mut lets)?;
+                out.push(Stmt::Let {
+                    mutable,
+                    name: name.clone(),
+                    ty,
+                    init: wrap(lets, init),
+                    line,
+                });
+                self.local(&name);
+            }
+            Stmt::Assign {
+                target,
+                mut value,
+                line,
+            } => {
+                let mut lets = Vec::new();
+                self.walk(&mut value, Ctx::Value, false, &mut lets)?;
+                if !lets.is_empty() {
+                    self.target_after(&target, false)?;
+                }
+                out.push(wrap_stmt(
+                    lets,
+                    Stmt::Assign {
+                        target,
+                        value,
+                        line,
+                    },
+                ));
+            }
+            Stmt::OpAssign {
+                op,
+                target,
+                mut value,
+                line,
+            } => {
+                let mut lets = Vec::new();
+                self.walk(&mut value, Ctx::Value, false, &mut lets)?;
+                if !lets.is_empty() {
+                    self.target_after(&target, true)?;
+                }
+                out.push(wrap_stmt(
+                    lets,
+                    Stmt::OpAssign {
+                        op,
+                        target,
+                        value,
+                        line,
+                    },
+                ));
+            }
+            Stmt::Expr(mut e) => {
+                let mut lets = Vec::new();
+                self.walk(&mut e, Ctx::Value, false, &mut lets)?;
+                out.push(wrap_stmt(lets, Stmt::Expr(e)));
+            }
+            Stmt::Tail(mut e) => {
+                let mut lets = Vec::new();
+                self.walk(&mut e, Ctx::Value, false, &mut lets)?;
+                out.push(wrap_stmt(lets, Stmt::Tail(e)));
+            }
+            Stmt::Return(Some(mut e), line) => {
+                let mut lets = Vec::new();
+                self.walk(&mut e, Ctx::Value, false, &mut lets)?;
+                out.push(Stmt::Return(Some(wrap(lets, e)), line));
+            }
+            Stmt::If {
+                mut cond,
+                then,
+                els,
+            } => {
+                self.scoped(&mut cond, Ctx::Value)?;
+                let then = self.block(then)?;
+                let els = self.block(els)?;
+                out.push(Stmt::If { cond, then, els });
+            }
+            Stmt::While { mut cond, body } => {
+                self.scoped(&mut cond, Ctx::Value)?;
+                let body = self.block(body)?;
+                out.push(Stmt::While { cond, body });
+            }
+            Stmt::Loop(b, l) => {
+                let b = self.block(b)?;
+                out.push(Stmt::Loop(b, l));
+            }
+            f @ Stmt::For { .. } => {
+                let (lets, f) = self.for_stmt(f)?;
+                out.push(wrap_stmt(lets, f));
+            }
+            Stmt::Labeled(l, inner) => {
+                // The label stays on the loop; a `for` iterable's temporaries go before it.
+                let (lets, s) = match *inner {
+                    f @ Stmt::For { .. } => self.for_stmt(f)?,
+                    s => {
+                        let mut v = Vec::new();
+                        self.stmt(s, &mut v)?;
+                        (Vec::new(), v.pop().unwrap())
+                    }
+                };
+                out.push(wrap_stmt(lets, Stmt::Labeled(l, Box::new(s))));
+            }
+            Stmt::Critical(b, l) => {
+                let b = self.block(b)?;
+                out.push(Stmt::Critical(b, l));
+            }
+            Stmt::Block(b) => {
+                let b = self.block(b)?;
+                out.push(Stmt::Block(b));
+            }
+            Stmt::Unsafe(b) => {
+                let b = self.block(b)?;
+                out.push(Stmt::Unsafe(b));
+            }
+            Stmt::Match {
+                mut scrut,
+                arms,
+                line,
+            } => {
+                // The scrutinee's temporaries live to the end of the whole `match`.
+                let mut lets = Vec::new();
+                self.walk(&mut scrut, Ctx::Own, false, &mut lets)?;
+                let mut out_arms = Vec::new();
+                for (p, body) in arms {
+                    self.pat_scope(&p);
+                    let b = self.block(body);
+                    self.locals.pop();
+                    out_arms.push((p, b?));
+                }
+                out.push(wrap_stmt(
+                    lets,
+                    Stmt::Match {
+                        scrut,
+                        arms: out_arms,
+                        line,
+                    },
+                ));
+            }
+            s => out.push(s),
+        }
+        Ok(())
+    }
+
+    /// `for`: the iterable's temporaries live to the end of the loop.
+    fn for_stmt(&mut self, s: Stmt) -> R<(Vec<Stmt>, Stmt)> {
+        let Stmt::For {
+            var,
+            mut iter,
+            mut end,
+            body,
+            line,
+        } = s
+        else {
+            unreachable!()
+        };
+        let mut lets = Vec::new();
+        let after = end
+            .as_ref()
+            .is_some_and(|(e, _)| self.sites(e, Ctx::Value) > 0);
+        self.walk(&mut iter, Ctx::Own, after, &mut lets)?;
+        if let Some((e, _)) = &mut end {
+            self.walk(e, Ctx::Value, false, &mut lets)?;
+        }
+        self.locals.push(HashSet::from([var.clone()]));
+        let body = self.block(body);
+        self.locals.pop();
+        Ok((
+            lets,
+            Stmt::For {
+                var,
+                iter,
+                end,
+                body: body?,
+                line,
+            },
+        ))
+    }
+
+    /// The place an assignment writes is formed after its value, as without temporaries; it
+    /// may not run code, and an `op=` (which reads it first) may only be a local path.
+    fn target_after(&self, target: &Expr, reads: bool) -> R<()> {
+        let mut bad = false;
+        let mut check = |x: &Expr| {
+            fn walk(x: &Expr, f: &mut dyn FnMut(&Expr)) {
+                f(x);
+                for k in kids(x) {
+                    walk(k, f);
+                }
+            }
+            walk(x, &mut |y| {
+                bad |= matches!(
+                    y.kind,
+                    ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Try(_)
+                ) || inner_scope(y);
+            });
+        };
+        check(target);
+        // `p op= v` reads `p` (and checks its index) before `v` is evaluated.
+        let through_ref = |e: &Expr| {
+            fn deref(e: &Expr) -> bool {
+                match &e.kind {
+                    ExprKind::Deref(_) => true,
+                    ExprKind::Field(b, _) | ExprKind::Index(b, _) => deref(b),
+                    _ => false,
+                }
+            }
+            deref(e) || matches!(&root_of(e).kind, ExprKind::Var(n) if self.ref_params.contains(n))
+        };
+        if reads && (indexed_place(target) || through_ref(target) || !self.pure(root_of(target))) {
+            bad = true;
+        }
+        if bad {
+            return Err(Diag::new(
+                "type",
+                target.line,
+                format!(
+                    "`{}` is written by a statement that borrows a temporary, and a temporary is made before the rest of the statement (RFC-0012 4.5): its place {} Bind the temporary with `let` before this statement, then borrow the name",
+                    describe(target),
+                    if reads {
+                        "is read after the temporary is made instead of before."
+                    } else {
+                        "would run code after the temporary is made."
+                    }
+                ),
+            )
+            .with("rule", "temporary_order"));
+        }
+        Ok(())
+    }
+}
+
+/// The name a place path starts from.
+fn root_of(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Field(b, _) | ExprKind::Index(b, _) | ExprKind::Deref(b) => root_of(b),
+        _ => e,
+    }
+}

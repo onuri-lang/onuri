@@ -71,7 +71,8 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("e02", Run::Err("`G` is a `global var` lent to `f`, which")),
         ("e03", Run::Err("a global needs a literal initializer of ")),
         ("e04", Run::Err("`G` is lent to an earlier argument and c")),
-        ("e05", Run::Err("pass a resource by its name or field")),
+        // A view-holding temporary (RFC-0012 4.5, pass 3 F2).
+        ("e05", Run::Err("which holds a view or reference: `&` of")),
         ("e06", Run::Ok),
         ("e07", Run::Err("`G` is a `global var` lent to `f`, which")),
         ("e08", Run::Ok),
@@ -132,8 +133,9 @@ fn global_loan_programs_are_rejected_or_run_safely() {
         ("s09", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s10", Run::Err("`G` is a `global var` viewed here, and a")),
         ("s11", Run::Err("`G` is a `global var` viewed here, and a")),
-        // Parsed since list literals (RFC-0012 4.2); `sel(&G)` is rejected first.
-        ("s12", Run::Err("`G` is a `global`: v0 passes a global")),
+        // Parsed since list literals (RFC-0012 4.2). Since temporaries (4.5), `&[bumpr()]` is
+        // made before `sw` is called, so the view `sel(&G)` is held across `bumpr`.
+        ("s12", Run::Err("`G` is changed while `sel(…)` borrows it")),
         ("s13", Run::Err("`G` is a `global`: v0 passes a global co")),
         ("s14", Run::Err("`G` is a `global`: v0 passes a global co")),
         ("s15", Run::Err("`G` is a `global`: v0 passes a global co")),

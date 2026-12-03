@@ -6,6 +6,7 @@ pub mod lex;
 pub mod lower;
 pub mod modules;
 pub mod parse;
+pub(crate) mod temps;
 
 use crate::{Diag, ir::Module};
 

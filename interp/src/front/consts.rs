@@ -1530,27 +1530,18 @@ impl Subst<'_, '_> {
                 while let ExprKind::Range(b, _, _) | ExprKind::Index(b, _) = &root.kind {
                     root = b;
                 }
-                if let ExprKind::Var(n) = &root.kind {
-                    match self.konst(n, line)? {
-                        Some((Use::Texts, _)) => {
-                            return Err(const_of_views(
-                                line,
-                                &format!(
-                                    "`&{n}…` would be a view of a table stored as offsets: a const of text is read only by index (`{n}[i]`)"
-                                ),
-                            ));
-                        }
-                        Some((Use::Value, _)) if matches!(x.kind, ExprKind::Var(_)) => {
-                            return Err(err(
-                                line,
-                                format!(
-                                    "`&{n}` borrows a temporary copy of a const, which the v0 frontend does not do yet (RFC-0012 4.5); bind it first: `let x = {n};`"
-                                ),
-                            ));
-                        }
-                        _ => {}
-                    }
+                if let ExprKind::Var(n) = &root.kind
+                    && let Some((Use::Texts, _)) = self.konst(n, line)?
+                {
+                    return Err(const_of_views(
+                        line,
+                        &format!(
+                            "`&{n}…` would be a view of a table stored as offsets: a const of text is read only by index (`{n}[i]`)"
+                        ),
+                    ));
                 }
+                // `&N` of a scalar, struct or enum const borrows a temporary copy of its value
+                // (RFC-0012 4.5): the use is replaced by the value here.
                 self.expr(x)?;
             }
             ExprKind::Range(b, lo, hi) => {

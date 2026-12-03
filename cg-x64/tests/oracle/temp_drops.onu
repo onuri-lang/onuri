@@ -1,0 +1,91 @@
+// cases: 0 | 1 | 2 | 3 | 4 | 7
+// RFC-0012 4.5 (ADR-0012 step 6): borrowed temporaries and their drop order. A temporary
+// made in a statement is dropped at the end of that statement, latest first; `let r = &e;`
+// keeps it to the end of `r`'s block; a condition's temporary is dropped before the branch
+// or loop body runs; a temporary on the right of `&&`/`||` is made and dropped only when that
+// side runs; a scrutinee's temporary lives through the arms. `&C` of a scalar or struct const
+// borrows a copy. Parts of a statement that run before a temporary keep their order. Every
+// constructor and destructor writes the trace.
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(1000 + c.id); }
+fn open(i: u32) -> Conn { output(i); return Conn { id: i }; }
+fn peek(c: &Conn) -> u32 { return c.id; }
+fn bump(c: &mut Conn) -> u32 { c.id += 100; return c.id; }
+fn wrap(c: &Conn) -> Conn { return open(c.id + 1); }
+
+struct P { x: u32, y: u32 }
+fn mkp(a: u32) -> P { output(a); return P { x: a, y: a + 1 }; }
+fn px(p: &P) -> u32 { return p.x * 10 + p.y; }
+fn rd(x: &u32) -> u32 { return *x; }
+fn inc(x: &mut u32) -> u32 { *x += 1; return *x; }
+fn sum(s: &[u32]) -> u32 { var t = 0u32; for x in s { t += x; } return t; }
+fn pair(a: u32, b: u32) -> u32 { return a * 1000 + b; }
+
+enum E { A(u32), B }
+fn mke(i: u32) -> E { if i % 2 == 0 { return E::B; } return E::A(i); }
+fn tag(c: &Conn) -> E { return mke(c.id); }
+
+const C: u32 = 7;
+const CP: P = P { x: 4, y: 5 };
+global var N: u32 = 1;
+fn setn(c: &Conn) -> u32 { N = N + c.id; return c.id; }
+
+fn statements(k: u32) {
+    // open 1, open 2, output 3, close 2, close 1
+    output(peek(&open(1)) + peek(&open(2)));
+    output(px(&mkp(k)));
+    output(rd(&C) + px(&CP));
+    output(inc(&mut 4u32));
+    output(bump(&mut open(5)));
+    output(sum(&[1u32, 2, k]) + sum(&[k; 3]));
+    for x in &[3u32, k] { output(x); }
+    let n = peek(&open(6)) + 1;
+    output(n);
+    // A temporary whose value borrows another: the outer one is dropped first.
+    output(peek(&wrap(&open(8))));
+    // `N` is read before the temporary is made, as written.
+    output(pair(N, setn(&open(9))));
+    output(N);
+}
+
+fn extended(k: u32) {
+    let r = &open(20);
+    let s = &mkp(k);
+    let t = &C;
+    let m = &mut open(21);
+    output(bump(m));
+    output(peek(r) + s.x + *t);
+    {
+        let q = &open(22);
+        output(peek(q));
+    }
+    output(99);
+}
+
+fn conditions(k: u32) {
+    if peek(&open(30)) == 30 + k { output(1); } else { output(2); }
+    var i = 0u32;
+    while peek(&open(40 + i)) < 42 { output(i); i += 1; }
+    let a = k > 2;
+    if a && peek(&open(50)) == 50 { output(3); }
+    if a || peek(&open(51)) == 51 { output(4); }
+    let v = if k == 1 { peek(&open(52)) } else { 0 };
+    output(v);
+    match &mke(k) { E::A(x) => { output(*x); } E::B => { output(5); } }
+    // The scrutinee's temporary is dropped after the arm runs.
+    match tag(&open(60 + k)) { E::A(x) => { output(x); } E::B => { output(6); } }
+    let w = match tag(&open(70 + k)) { E::A(x) => x, E::B => 7 };
+    output(w);
+}
+
+#[entry]
+fn main() {
+    let k = input(0);
+    statements(k);
+    extended(k);
+    conditions(k);
+    output(12345);
+}
