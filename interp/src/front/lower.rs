@@ -9911,6 +9911,17 @@ impl Fx<'_> {
                     self.bind(name, b);
                     return Ok(());
                 }
+                // A whole array read before a temporary that may change it (#149): the part is
+                // bound early as a copy, as a by-value array argument would copy it there.
+                if super::temps::is_early(name)
+                    && let ExprKind::Var(src) = &init.kind
+                    && let Some(Binding::Slot(from, at @ Ty::Array(..), _)) = self.lookup(src)
+                {
+                    let slot = self.slot(at.clone(), *line);
+                    self.copy_val(&slot, &from, &at, *line);
+                    self.bind(name, Binding::Slot(slot, at, false));
+                    return Ok(());
+                }
                 if let ExprKind::Bytes(bs) = &init.kind {
                     let (slot, at) = self.bytes_array(bs, *line);
                     if want.as_ref().is_some_and(|w| *w != at) {
