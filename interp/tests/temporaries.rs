@@ -6,6 +6,7 @@
 
 use onuri_interp::Diag;
 use onuri_interp::check::check;
+use onuri_interp::front::borrowck;
 use onuri_interp::front::modules::compile_package;
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::EmbeddedHost;
@@ -498,6 +499,99 @@ fn mkpa(x: &mut u32) -> Tok { *x = *x + 10; return Tok { id: *x }; }
     assert_eq!(
         at2("var a = 0u32; var n = 0u32; for i in 0..peek(&mkm(&mut a)) + a { n += 1; } out(n);"),
         20
+    );
+}
+
+/// #149: an earlier read of a place that a later temporary changes through a reference, a
+/// view, a reborrow or a holder is read first too (syntax-v0 §6, *Order*), exactly as when the
+/// temporary borrows the place `&mut` itself. The old checker rejects these reads (the place is
+/// used while the reference is still to be used, Rust's E0503). The IR check, which decides
+/// alone from M3, accepts a read under a unique loan nothing has written through yet (ADR-0023
+/// decision 5), so with the old checker off they must run with §6's values; lowering first made
+/// the temporary before the read (`(a + 10) + (a + 10)`). Once a write went through the
+/// reference, the read conflicts and the IR check rejects it.
+#[test]
+fn reads_through_a_reference_before_a_temporary_come_first() {
+    let pre = "global var trace: u64 = 0;
+fn out(x: u32) { trace = trace * 1000 + (x as u64); }
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { }
+fn mkm(a: &mut u32) -> Tok { *a = *a + 10; return Tok { id: *a }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+struct P { a: u32 }
+fn mkp(p: &mut P) -> Tok { p.a = p.a + 10; return Tok { id: p.a }; }
+fn mkarr(v: &mut [u32]) -> Tok { v[0] = v[0] + 10; return Tok { id: v[0] }; }
+fn deref_then(r: &mut u32) -> u32 { return *r + peek(&mkm(r)); }
+";
+    let src = |body: &str| format!("{pre}#[entry] fn main() -> u64 {{ {body} trace }}");
+    // The old checker off: the IR check's verdict, then the run.
+    let run_off = |s: &str| -> u64 {
+        let sh = borrowck::shadow(s, Candidate::A, false);
+        let ir = sh
+            .ir
+            .unwrap_or_else(|| panic!("no IR with the old checker off:\n{s}"));
+        assert!(ir.is_empty(), "the IR check rejects: {ir:?}\n{s}");
+        let m = borrowck::test_only_without_old_checker(|| compile(s)).unwrap();
+        let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+        match vm.run_entry().unwrap() {
+            Outcome::Returned(Val::Int { v, .. }) => v,
+            o => panic!("{o:?}"),
+        }
+    };
+    // att118b_n19 (through `ra`), n20 (a field, through `rp`), n21 (an element, through a
+    // view), a reborrow of a reference parameter, a joined reference, a nested block: `a` (1)
+    // is read before `mkm` makes it 11, so 1 + 11 = 12, then 11. Lowered the old way: 22 (n21's
+    // index, which may trap, was already read first).
+    for body in [
+        "var a = 1u32; let ra = &mut a; let r = a + peek(&mkm(ra)); out(r); out(a);",
+        "var p = P { a: 1 }; let rp = &mut p; let r = p.a + peek(&mkp(rp)); out(r); out(p.a);",
+        "var l: FixedVec<u32, 4> = FixedVec::new(); let _ = l.push(1); let s = l.as_mut_slice(); let r = l[0] + peek(&mkarr(s)); out(r); out(l[0]);",
+        "var a = 1u32; out(reborrowed(&mut a)); out(a);",
+        // A reference joined from two branches, and a statement in a nested block.
+        "var a = 1u32; var b = 2u32; let ra = if trace == 0 { &mut a } else { &mut b }; let r = a + peek(&mkm(ra)); out(r); out(a);",
+        "var a = 1u32; let ra = &mut a; if trace == 0 { out(a + peek(&mkm(ra))); } out(a);",
+    ] {
+        let s = src(body).replace(
+            "#[entry]",
+            "fn reborrowed(r: &mut u32) -> u32 { let q = r; return *r + peek(&mkm(q)); }\n#[entry]",
+        );
+        let d = reject(&s);
+        assert!(d.msg.contains("is still in use"), "{body}: {}", d.to_json());
+        assert_eq!(run_off(&s), 12_011, "{body}");
+    }
+    // A write through the reference, or a reborrow of it (a unique use of `ra`), before the
+    // read: the read of `a` now conflicts with `ra`, and the IR check alone rejects it (lowered
+    // the old way, it accepted both and printed 30 and 22).
+    for body in [
+        "var a = 1u32; let ra = &mut a; *ra = 5; let r = a + peek(&mkm(ra)); out(r);",
+        "var a = 1u32; let ra = &mut a; let rb = ra; out(a + peek(&mkm(rb))); out(a);",
+    ] {
+        let s = src(body);
+        reject(&s);
+        let ir = borrowck::shadow(&s, Candidate::A, false).ir.unwrap();
+        assert!(
+            ir.iter().any(|d| d.msg.contains("still in use")),
+            "{body}: the IR check accepts: {ir:?}"
+        );
+    }
+    // Both checkers accept, with Rust's values: a read through the reference itself (`*r`,
+    // before the temporary), a place the reference does not reach, and a read after the
+    // reference's last use.
+    assert_eq!(
+        run(&src("var a = 1u32; out(deref_then(&mut a)); out(a);")),
+        12_011
+    );
+    assert_eq!(
+        run(&src(
+            "var a = 1u32; var b = 5u32; let ra = &mut a; let r = b + peek(&mkm(ra)); out(r); out(a);"
+        )),
+        16_011
+    );
+    assert_eq!(
+        run(&src(
+            "var a = 1u32; let ra = &mut a; let t = peek(&mkm(ra)); out(a + t);"
+        )),
+        22
     );
 }
 

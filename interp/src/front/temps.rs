@@ -136,6 +136,27 @@ const SCALARS: &[&str] = &[
     "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool", "usize", "isize",
 ];
 
+/// Methods whose result is a view of the receiver (it borrows the receiver's place).
+const VIEW_METHODS: &[&str] = &[
+    "as_slice",
+    "as_mut_slice",
+    "as_str",
+    "as_bytes",
+    "to_bytes",
+    "get",
+    "get_ref",
+    "get_mut",
+];
+
+/// The names a pattern binds.
+fn pat_names(p: &Pat, out: &mut Vec<String>) {
+    match p {
+        Pat::Bind(n) => out.push(n.clone()),
+        Pat::Variant(_, _, ps) => ps.iter().for_each(|p| pat_names(p, out)),
+        Pat::Wild | Pat::Unit => {}
+    }
+}
+
 /// Binary operators that never trap.
 const NONTRAP: &[&str] = &[
     "==", "!=", "<", ">", "<=", ">=", "&", "|", "^", "+%", "-%", "*%",
@@ -194,6 +215,13 @@ pub(crate) fn rewrite(items: &mut [Item]) -> R<()> {
                     .filter(|p| matches!(p.ty, TyExpr::Ref(..)))
                     .map(|p| p.name.clone())
                     .collect(),
+                // A reference or view parameter reaches only the caller's object.
+                refs: f
+                    .params
+                    .iter()
+                    .filter(|p| matches!(p.ty, TyExpr::Ref(..) | TyExpr::Slice(..)))
+                    .map(|p| (p.name.clone(), HashSet::new()))
+                    .collect(),
                 n: &mut n,
             };
             let body = std::mem::take(&mut f.body);
@@ -209,6 +237,11 @@ struct Pass<'a> {
     locals: Vec<HashSet<String>>,
     /// Reference parameters (`&T`, `&mut T`): what they point to may be a global.
     ref_params: HashSet<String>,
+    /// The names a binding that may hold a reference or view may reach (#149): `let ra = &mut
+    /// a;` reaches `a`, `let s = l.as_mut_slice();` reaches `l`, a holder reaches what its
+    /// fields borrow, a reborrow what its source reaches. One map per function, only ever
+    /// grown, so a shadowing binding never hides what an earlier one reaches.
+    refs: HashMap<String, HashSet<String>>,
     n: &'a mut usize,
 }
 
@@ -461,15 +494,21 @@ impl<'a> Pass<'a> {
 
     /// Every name `e` may change, at any depth: `&mut x…`, a name passed to a `&mut`
     /// parameter (a `&mut` reference passed on), the receiver of a changing method, and the
-    /// target of an assignment in a block.
+    /// target of an assignment in a block; for a reference, view or holder among them, also
+    /// every name it may reach (#149: `mkm(ra)` with `let ra = &mut a;` changes `a`).
     fn changes(&self, e: &Expr, out: &mut HashSet<String>) {
+        let mut add = |n: Option<String>| {
+            if let Some(n) = n {
+                self.reach_name(&n, out);
+            }
+        };
         match &e.kind {
-            ExprKind::MutBorrow(p) => out.extend(root_name(p)),
+            ExprKind::MutBorrow(p) => add(root_name(p)),
             ExprKind::Call(f, xs) => {
                 if let Some(ps) = self.params.get(f) {
                     for (x, t) in xs.iter().zip(ps) {
                         if matches!(t, TyExpr::Ref(true, _)) {
-                            out.extend(root_name(x));
+                            add(root_name(x));
                         }
                     }
                 }
@@ -477,7 +516,7 @@ impl<'a> Pass<'a> {
             ExprKind::Method(r, m, _)
                 if super::lower::MUTATING_METHODS.contains(&m.as_str()) || m == "as_mut_slice" =>
             {
-                out.extend(root_name(r))
+                add(root_name(r))
             }
             _ => {}
         }
@@ -485,9 +524,69 @@ impl<'a> Pass<'a> {
         if let ExprKind::Block(b, _) | ExprKind::UnsafeBlock(b, _) = &e.kind {
             stmt_targets(b, &mut st);
         }
-        out.extend(st.into_iter().filter_map(root_name));
+        for t in st {
+            add(root_name(t));
+        }
         for k in all_exprs(e) {
             self.changes(k, out);
+        }
+    }
+
+    /// `n` and every name it may reach as a reference, view or holder.
+    fn reach_name(&self, n: &str, out: &mut HashSet<String>) {
+        out.insert(n.to_string());
+        if let Some(r) = self.refs.get(n) {
+            out.extend(r.iter().cloned());
+        }
+    }
+
+    /// The names a value of `e` may reach through a reference or view it holds (#149): what
+    /// it borrows (`&x…`, `&mut x…`, a view of a receiver), and what every reference, view or
+    /// holder it names reaches, at any depth (a call's result may be tied to any argument).
+    fn reached(&self, e: &Expr, out: &mut HashSet<String>) {
+        match &e.kind {
+            ExprKind::Inout(p) | ExprKind::MutBorrow(p) => {
+                if let Some(n) = root_name(p) {
+                    self.reach_name(&n, out);
+                }
+            }
+            ExprKind::Var(n) if self.refs.contains_key(n) => self.reach_name(n, out),
+            ExprKind::Method(r, m, _) if VIEW_METHODS.contains(&m.as_str()) => {
+                if let Some(n) = root_name(r) {
+                    self.reach_name(&n, out);
+                }
+            }
+            _ => {}
+        }
+        for k in all_exprs(e) {
+            self.reached(k, out);
+        }
+    }
+
+    /// `name` is bound to a value of `init`: it reaches what that value reaches.
+    fn bind_refs(&mut self, name: &str, init: &Expr) {
+        let mut r = HashSet::new();
+        self.reached(init, &mut r);
+        self.bind_reach(name, r);
+    }
+
+    fn bind_reach(&mut self, name: &str, r: HashSet<String>) {
+        if !r.is_empty() {
+            self.refs.entry(name.to_string()).or_default().extend(r);
+        }
+    }
+
+    /// Every name a pattern binds reaches what its scrutinee reaches.
+    fn bind_pat_refs(&mut self, p: &Pat, scrut: &Expr) {
+        let mut r = HashSet::new();
+        self.reached(scrut, &mut r);
+        if r.is_empty() {
+            return;
+        }
+        let mut names = Vec::new();
+        pat_names(p, &mut names);
+        for n in names {
+            self.bind_reach(&n, r.clone());
         }
     }
 
@@ -643,6 +742,7 @@ impl<'a> Pass<'a> {
                     let mut sl = Vec::new();
                     self.walk(s, Ctx::Own, false, &mut sl)?;
                     for (p, a) in arms.iter_mut() {
+                        self.bind_pat_refs(p, s);
                         self.pat_scope(p);
                         let r = self.branch(a);
                         self.locals.pop();
@@ -810,6 +910,7 @@ impl<'a> Pass<'a> {
                     line: tl,
                 });
                 self.local(&t);
+                self.bind_refs(&name, &init);
                 out.push(Stmt::Let {
                     mutable: false,
                     name: name.clone(),
@@ -828,6 +929,7 @@ impl<'a> Pass<'a> {
             } => {
                 let mut lets = Vec::new();
                 self.walk(&mut init, Ctx::Value, false, &mut lets)?;
+                self.bind_refs(&name, &init);
                 out.push(Stmt::Let {
                     mutable,
                     name: name.clone(),
@@ -846,6 +948,10 @@ impl<'a> Pass<'a> {
                 self.walk(&mut value, Ctx::Value, false, &mut lets)?;
                 if !lets.is_empty() {
                     self.target_after(&target, false)?;
+                }
+                if let Some(n) = root_name(&target) {
+                    // A reference stored into a binding or a holder's field.
+                    self.bind_refs(&n, &value);
                 }
                 out.push(wrap_stmt(
                     lets,
@@ -949,6 +1055,7 @@ impl<'a> Pass<'a> {
                 self.walk(&mut scrut, Ctx::Own, false, &mut lets)?;
                 let mut out_arms = Vec::new();
                 for (p, body) in arms {
+                    self.bind_pat_refs(&p, &scrut);
                     self.pat_scope(&p);
                     let b = self.block(body);
                     self.locals.pop();
@@ -999,6 +1106,8 @@ impl<'a> Pass<'a> {
         if let Some((e, _)) = &mut end {
             self.walk(e, Ctx::Value, false, &mut lets)?;
         }
+        // The variable of `for x in &mut v` (or over a view) reaches what the iterable does.
+        self.bind_refs(&var, &iter);
         self.locals.push(HashSet::from([var.clone()]));
         let body = self.block(body);
         self.locals.pop();
