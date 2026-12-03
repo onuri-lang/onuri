@@ -117,8 +117,15 @@ sub-agents, no slash commands).
   `agent.json` is written with the token replaced by `<token>` wherever it appears.
   **The agent can still read its own token** (the file, or its process's environment): the
   isolation keeps it from sending it anywhere but the API, but a run's token must be treated as
-  exposed to the model. **Revoke it after each run** (claude.ai settings) and make a new one for
-  the next.
+  exposed to the model. The official Claude Code documentation gives no way to revoke a
+  `setup-token` token, so revoking it is not a control this design relies on (ADR-0016). After
+  each run, instead:
+  - keep the evidence that the token stayed in the sandbox: `proxy.log` shows only
+    `api.anthropic.com`, and a search over the run's scratch and results directories for the
+    full token and for every 24-byte piece of it finds nothing;
+  - empty the local token file.
+
+  Revoke the token too if claude.ai settings lists it; otherwise ask Anthropic support.
 
 **Not yet run with a model.** On 2026-12-02 no agent ran with a valid token: that needs a
 `claude setup-token` token from a human. Everything else was run: both checks, `selftest`,
@@ -139,7 +146,7 @@ cp target/release/{pilot,oir} RUN/bin/            # frozen graders and tools for
 target/release/pilot prompt minidb python --agentic > RUN/minidb.python.md
 bench/stage2/sandbox.py new RUN/minidb.python.1 --task minidb --lang python \
     --grader RUN/bin/pilot --prompt RUN/minidb.python.md [--tool RUN/bin/oir] [--files START]
-bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku --token-file RUN/token   # 0600, revoke after
+bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku --token-file RUN/token   # 0600, emptied after
 bench/stage2/sandbox.py final RUN/minidb.python.1
 ```
 
