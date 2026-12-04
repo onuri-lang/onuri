@@ -919,6 +919,10 @@ fn global_touches(
     }
 }
 
+/// The imports the compiler adds to a module by itself, which no source item but the extern may
+/// name (#168): `@rand_seed`, read by a seeded `Map`'s generated functions.
+pub(crate) const GENERATED_IMPORTS: &[&str] = &["rand_seed"];
+
 /// Whether an `extern fn` is one of the imports that Onuri's own runtimes define (the native runtimes of cg-x64, cg-a64 and
 /// cg-thumb, and the interpreter's hosts for them): they call no program code, so they never
 /// re-enter it and are not foreign-reaching (RFC-0012 §4.7.3, "runtime imports that cannot
@@ -11436,6 +11440,19 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             || matches!(name.as_str(), "AllocError" | "Entry" | "Heap")
         {
             return Err(err(line, format!("`{name}` is a std name (RFC-0007)")));
+        }
+        // An import the compiler adds itself (the `Map` seed) shares its IR name with any item
+        // of that name. The IR allows a function and an extern of one name and the backends keep
+        // them apart, but a reader of the IR, a symbol table or a profile could not; only the
+        // extern itself may take the name (#168, ADR-0030 amendment 2).
+        if GENERATED_IMPORTS.contains(&name.as_str()) && !matches!(it, Item::Extern { .. }) {
+            return Err(err(
+                line,
+                format!(
+                    "`{name}` is the runtime's `Map` seed import (`@{name}`): only `extern fn {name}() -> u64;` may take the name"
+                ),
+            )
+            .with("rule", "runtime_import_name"));
         }
         if cand != Candidate::A && matches!(it, Item::Struct { .. } | Item::Enum { .. }) {
             return Err(err(

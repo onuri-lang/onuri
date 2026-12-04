@@ -1192,14 +1192,57 @@ fn write_only_pages_are_readable() {
 
 #[test]
 fn unsupported_syscall_keeps_the_monitor() {
-    // ldxr; svc (openat: unsupported, stops); the host skips it; stxr succeeds.
+    // ldxr; svc (clone: unsupported, stops); the host skips it; stxr succeeds.
     let a = DATA + 0x800;
     let mut m = machine(&[ldxr(3, 2, 1), SVC0, stxr(3, 3, 2, 1)]);
     m.x[1] = a;
-    m.x[8] = 56;
-    assert!(matches!(m.run(10), Stop::Syscall { nr: 56, .. }));
+    m.x[8] = 220;
+    assert!(matches!(m.run(10), Stop::Syscall { nr: 220, .. }));
     assert_eq!(m.pc, CODE + 4);
     m.pc += 4;
     assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
     assert_eq!(m.x[3], 0, "store-exclusive succeeded");
+}
+
+/// `openat` of `/dev/urandom` (read-only) gives a descriptor from 3 whose reads come from the
+/// `getrandom` generator; any other path is `ENOENT`, a write mode `EACCES`, and a closed
+/// descriptor `EBADF`. `getrandom_errno` and `urandom` model their absence (#168).
+#[test]
+fn openat_dev_urandom() {
+    let a = DATA + 0x800;
+    // One syscall with x0, x1 = `a` (x0 = `a`, x1 = 8 for getrandom), x2; gives x0 after it.
+    let sys = |m: &mut a64_sim::Machine, nr: u64, x0: u64, x2: u64| {
+        m.pc = CODE;
+        let x1 = if nr == 278 { 8 } else { a };
+        (m.x[0], m.x[1], m.x[2], m.x[8]) = (x0, x1, x2, nr);
+        assert!(matches!(m.run(10), Stop::Breakpoint { .. }));
+        m.x[0]
+    };
+    let at = (-100i64) as u64;
+    let with_path = |path: &[u8]| {
+        let mut m = machine(&[SVC0]);
+        m.mem.write(a, path, false).unwrap();
+        m
+    };
+    let mut m = with_path(b"/dev/urandom\0");
+    assert_eq!(sys(&mut m, 56, at, 0o2000000), 3);
+    assert_eq!(m.urandom_fds, [3]);
+    assert_eq!(sys(&mut m, 63, 3, 8), 8);
+    let mut got = [0u8; 8];
+    m.mem.read(a, &mut got, a64_sim::mem::PROT_READ).unwrap();
+    assert_ne!(&got, b"/dev/ura");
+    assert_eq!(sys(&mut m, 57, 3, 0), 0);
+    assert!(m.urandom_fds.is_empty());
+    assert_eq!(sys(&mut m, 57, 3, 0), 9u64.wrapping_neg());
+    assert_eq!(sys(&mut m, 63, 3, 8), 9u64.wrapping_neg());
+    let enoent = 2u64.wrapping_neg();
+    let mut m = with_path(b"/dev/random\0");
+    assert_eq!(sys(&mut m, 56, at, 0), enoent);
+    let mut m = with_path(b"/dev/urandom\0");
+    assert_eq!(sys(&mut m, 56, at, 2), 13u64.wrapping_neg());
+    m.cfg.urandom = false;
+    assert_eq!(sys(&mut m, 56, at, 0), enoent);
+    assert_eq!(sys(&mut m, 278, a, 0), 8);
+    m.cfg.getrandom_errno = 38;
+    assert_eq!(sys(&mut m, 278, a, 0), 38u64.wrapping_neg());
 }

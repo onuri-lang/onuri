@@ -865,7 +865,11 @@ struct Built {
 /// The module-level facts every function body needs.
 struct Ctx<'a> {
     m: &'a IrModule,
+    /// Wasm index of each IR function.
     funcs: HashMap<&'a str, FuncIdx>,
+    /// Wasm index of each extern (its import or its glue): a separate table, since a function
+    /// and an extern may share a name (#168).
+    externs: HashMap<&'a str, FuncIdx>,
     globals: HashMap<&'a str, u32>,
     sp: Option<GlobalIdx>,
     stack_top: u32,
@@ -931,6 +935,8 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
     let (scoped, owned) = tables_needed(plans, opts);
     let mut w = Module::new();
     let mut funcs = HashMap::new();
+    // Externs apart from functions: a function and an extern may share a name (#168).
+    let mut externs = HashMap::new();
     let mut imports: Vec<(String, FuncType)> = Vec::new();
     let mut import_sigs = Vec::new();
     let mut bound: Vec<Option<Bound>> = Vec::new();
@@ -977,7 +983,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
             Plan::Raw => {
                 let ty = raw_import_type(e, name, &mut host_reads_memory)?;
                 let idx = add_import(&mut w, name, ty, sig, None)?;
-                funcs.insert(e.name.as_str(), idx);
+                externs.insert(e.name.as_str(), idx);
                 (None, None)
             }
             Plan::Direct(si) => {
@@ -989,7 +995,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
                     sig,
                     Some(Bound::Js(si.clone())),
                 )?;
-                funcs.insert(e.name.as_str(), idx);
+                externs.insert(e.name.as_str(), idx);
                 (None, None)
             }
             Plan::Js(si) => {
@@ -1091,7 +1097,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
         }
         let rs: Vec<ValType> = val_type(&e.ret, 0)?.into_iter().collect();
         let idx = w.declare_func(FuncType::new(&ps, &rs)).map_err(internal)?;
-        funcs.insert(e.name.as_str(), idx);
+        externs.insert(e.name.as_str(), idx);
         glue_fns.push(Some(idx));
     }
     // Export types: overrides checked against the IR, the rest derived.
@@ -1347,6 +1353,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
     let cx = Ctx {
         m,
         funcs,
+        externs,
         globals,
         sp,
         stack_top,
@@ -2688,7 +2695,7 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                 Ok(())
             }
             Op::CallExtern(g, args) => {
-                let idx = self.cx.funcs[g.as_str()];
+                let idx = self.cx.externs[g.as_str()];
                 for a in args {
                     self.get(a)?;
                 }
