@@ -1,0 +1,4 @@
+// ir: reject — review of #164, B1: `popp(&q)` pops `q` atomically through a shared parameter while the written `&mut q` is used later; a callee's atomic access through a parameter is an atomic access at the call, not a read (ADR-0029)
+extern fn output(v: u32);
+fn popp(q: &Ring<u32, 4>) -> u32 { match q.pop() { Some(x) => { return x; } None => { return 0; } } }
+#[entry] fn main() { var q: Ring<u32, 4> = Ring::new(); let r = &mut q; let _ = r.push(1u32); let a = popp(&q); let _ = r.push(3u32); output(a); }
