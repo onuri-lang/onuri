@@ -236,6 +236,7 @@ pub(crate) fn rewrite(items: &mut [Item]) -> R<()> {
                         .map(|p| (p.name.clone(), HashSet::new()))
                         .collect(),
                 ],
+                exact: vec![HashMap::new()],
                 n: &mut n,
             };
             let body = std::mem::take(&mut f.body);
@@ -256,6 +257,10 @@ struct Pass<'a> {
     /// reaches `l`, a holder what its fields borrow, a reborrow what its source reaches. A
     /// binding with no entry reaches nothing; a name resolves to its innermost binding.
     refs: Vec<HashMap<String, HashSet<String>>>,
+    /// Per scope, the bindings that are exactly `&mut x…` of a place rooted in a binding `x`
+    /// that is no reference itself: a change through one is a change of `x` for certain, as
+    /// `&mut x…` written in the temporary would be (Rust's E0502 for an earlier borrow).
+    exact: Vec<HashMap<String, String>>,
     n: &'a mut usize,
 }
 
@@ -515,6 +520,9 @@ impl<'a> Pass<'a> {
     fn changes(&self, e: &Expr, out: &mut Muts) {
         let def = |n: Option<String>, out: &mut Muts| {
             if let Some(n) = n {
+                if let Some(x) = self.exact_of(&n) {
+                    out.def.insert(x.clone());
+                }
                 out.def.insert(n.clone());
                 self.reach_name(&n, &mut out.all);
             }
@@ -566,6 +574,12 @@ impl<'a> Pass<'a> {
         self.refs[i].get(n)
     }
 
+    /// The place the innermost binding of `n` is exactly `&mut` of, if it is.
+    fn exact_of(&self, n: &str) -> Option<&String> {
+        let i = self.locals.iter().rposition(|s| s.contains(n))?;
+        self.exact[i].get(n)
+    }
+
     /// `n` and every name it may reach as a reference, view or holder.
     fn reach_name(&self, n: &str, out: &mut HashSet<String>) {
         out.insert(n.to_string());
@@ -577,11 +591,13 @@ impl<'a> Pass<'a> {
     fn push_scope(&mut self, names: HashSet<String>) {
         self.locals.push(names);
         self.refs.push(HashMap::new());
+        self.exact.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.locals.pop();
         self.refs.pop();
+        self.exact.pop();
     }
 
     /// The names a value of `e` may reach through a reference or view it holds (#149): what
@@ -612,6 +628,15 @@ impl<'a> Pass<'a> {
     fn bind_refs(&mut self, name: &str, init: &Expr) {
         let mut r = HashSet::new();
         self.reached(init, &mut r);
+        let exact = match &init.kind {
+            ExprKind::MutBorrow(p) => root_name(p).filter(|x| r.len() == 1 && r.contains(x)),
+            _ => None,
+        };
+        let ex = self.exact.last_mut().unwrap();
+        match exact {
+            Some(x) => ex.insert(name.to_string(), x),
+            None => ex.remove(name),
+        };
         let top = self.refs.last_mut().unwrap();
         if r.is_empty() {
             top.remove(name);
@@ -629,6 +654,7 @@ impl<'a> Pass<'a> {
             return;
         }
         if let Some(i) = self.locals.iter().rposition(|s| s.contains(target)) {
+            self.exact[i].remove(target);
             self.refs[i]
                 .entry(target.to_string())
                 .or_default()

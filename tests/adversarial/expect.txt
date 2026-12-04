@@ -1993,8 +1993,7 @@ accept
 host: interp [1] ok calls=["host_register"] live=0 held=0
 
 == global_state/att161_internal.onu
-accept
-host: interp [1] ok live=0 held=0
+reject type rule=foreign_call_under_global_borrow line=14
 
 == global_state/att161_lib.onu
 reject type rule=foreign_call_under_global_borrow line=11
@@ -2014,6 +2013,25 @@ reject type rule=foreign_call_under_global_borrow line=13
 
 == global_state/att161_wrapper.onu
 reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/att162r_k1.onu
+reject type rule=foreign_call_under_global_borrow line=16
+
+== global_state/att162r_k2.onu
+reject type rule=foreign_call_under_global_borrow line=16
+
+== global_state/att162r_k3.onu
+reject type rule=foreign_call_under_global_borrow line=17
+
+== global_state/att162r_k4.onu
+accept
+host: interp [5, 1] ok calls=["host_give"] live=0 held=0
+
+== global_state/att162r_k5.onu
+reject type rule=foreign_call_under_global_borrow line=14
+
+== global_state/att162r_k6.onu
+reject type rule=foreign_call_under_global_borrow line=16
 
 == global_state/attf_a01.onu
 reject type rule=foreign_call_under_global_borrow line=13

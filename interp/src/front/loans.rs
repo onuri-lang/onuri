@@ -2831,13 +2831,18 @@ fn runtime_import(m: &Module, e: &str) -> bool {
 /// memory, or any of them in a C library). A callback registered with foreign code is entered
 /// like an export (#161).
 fn foreign_entries(m: &Module) -> Vec<usize> {
-    let taken: HashSet<String> = m.address_taken().iter().map(|f| f.name.clone()).collect();
+    let routed = crate::check::foreign_routed(m);
+    // The one-pass version must agree with `foreign_route` function by function.
+    debug_assert_eq!(
+        routed,
+        m.address_taken()
+            .iter()
+            .filter(|g| crate::check::foreign_route(m, g).is_some())
+            .map(|g| g.name.clone())
+            .collect::<HashSet<String>>()
+    );
     (0..m.fns.len())
-        .filter(|&i| {
-            let f = &m.fns[i];
-            f.attrs.export.is_some()
-                || (taken.contains(&f.name) && crate::check::foreign_route(m, f).is_some())
-        })
+        .filter(|&i| m.fns[i].attrs.export.is_some() || routed.contains(&m.fns[i].name))
         .collect()
 }
 

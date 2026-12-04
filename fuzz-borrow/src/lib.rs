@@ -1439,6 +1439,9 @@ impl Host for FuzzHost {
                     _ => Ext::Ret(Val::Unit),
                 })
             }
+            // A table of callbacks handed to C (review of #162): kept by foreign code, nothing
+            // to do here.
+            ("give", [_]) => Ok(Ext::Ret(Val::Unit)),
             ("register", [Val::Int { v, .. }]) => {
                 self.registered = Some(*v);
                 Ok(Ext::Ret(Val::Unit))

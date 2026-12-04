@@ -1,0 +1,19 @@
+// Adversarial corpus: review of #162, a callback reaches foreign code by a route the frontend cannot follow by name
+// reenter: @quiet
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+extern fn host_give(t: *Tab);
+#[entry] fn main() {
+    let _ = G.push(1);
+    let f: unsafe fn() = quiet;
+    var t = Tab { on: None, n: 0 };
+    t.on = Some(f);
+    unsafe { host_give(addr_of(t)); }
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+}

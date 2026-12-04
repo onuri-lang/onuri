@@ -123,14 +123,158 @@ fn callbacks_that_cannot_reenter_with_the_view_stay_accepted() {
                 "    unsafe { register(cb); }\n    let x = G[0];\n    unsafe { ext_call(); }\n    output(x);",
             ),
         ),
-        // A function pointer used only inside the program: nothing hands it to foreign code.
-        (
-            "internal pointer",
-            program("", &format!("    let f: fn() = cb;\n    f();\n{HELD}")),
-        ),
     ] {
         let sh = borrowck::shadow(&src, Candidate::A, false);
         assert!(sh.old.is_ok(), "{what}: {}", sh.old.unwrap_err().to_json());
         assert_eq!(sh.ir_accepts(), Some(true), "{what}: {:?}", sh.ir);
     }
+}
+
+/// Review of #162: routes the frontend cannot follow by name (a local, a call result, an array
+/// element, a field set through a `&mut` parameter, a raw pointer to a table handed to C). The
+/// frontend counts every function used as a value as an entry; the IR check follows
+/// `foreign_route`. `k4` hands over `quiet`, which does not touch `G`: accepted.
+#[test]
+fn every_route_to_foreign_code_counts() {
+    let k1 = r#"// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+extern fn give(t: *Tab);
+#[entry] fn main() {
+    let _ = G.push(1);
+    let f: unsafe fn() = cb;
+    var t = Tab { on: None, n: 0 };
+    t.on = Some(f);
+    unsafe { give(addr_of(t)); }
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+}
+"#;
+    let k2 = r#"// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+extern fn give(t: *Tab);
+fn pick() -> unsafe fn() { return cb; }
+#[entry] fn main() {
+    let _ = G.push(1);
+    var t = Tab { on: None, n: 0 };
+    t.on = Some(pick());
+    unsafe { give(addr_of(t)); }
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+}
+"#;
+    let k3 = r#"// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+extern fn give(t: *Tab);
+#[entry] fn main() {
+    let _ = G.push(1);
+    var fs: [unsafe fn(); 1] = [quiet];
+    fs[0] = cb;
+    var t = Tab { on: None, n: 0 };
+    t.on = Some(fs[0]);
+    unsafe { give(addr_of(t)); }
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+}
+"#;
+    let k4 = r#"// reenter: @quiet
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+extern fn give(t: *Tab);
+#[entry] fn main() {
+    let _ = G.push(1);
+    let f: unsafe fn() = quiet;
+    var t = Tab { on: None, n: 0 };
+    t.on = Some(f);
+    unsafe { give(addr_of(t)); }
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+}
+"#;
+    let k5 = r#"// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+extern fn give(t: *Tab);
+#[entry] fn main() {
+    let _ = G.push(1);
+    let f: unsafe fn() = cb;
+    unsafe { var t = Tab { on: Some(f), n: 0 }; give(addr_of(t)); }
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+}
+"#;
+    let k6 = r#"// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+extern fn give(t: *Tab);
+fn hand(t: &mut Tab, f: unsafe fn()) { t.on = Some(f); }
+#[entry] fn main() {
+    let _ = G.push(1);
+    var t = Tab { on: None, n: 0 };
+    hand(&mut t, cb);
+    unsafe { give(addr_of(t)); }
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+}
+"#;
+    for (what, src) in [("k1", k1), ("k2", k2), ("k3", k3), ("k5", k5), ("k6", k6)] {
+        let sh = borrowck::shadow(src, Candidate::A, false);
+        let old = sh.old.as_ref().expect_err(what);
+        assert_eq!(
+            rule(old),
+            "foreign_call_under_global_borrow",
+            "{what}: {}",
+            old.to_json()
+        );
+        let ir = sh.ir.as_ref().unwrap();
+        assert!(
+            ir.iter().any(|d| rule(d) == "reentry_conflict"),
+            "{what}: {ir:?}"
+        );
+    }
+    let sh = borrowck::shadow(k4, Candidate::A, false);
+    assert!(sh.old.is_ok(), "k4: {:?}", sh.old);
+    assert_eq!(sh.ir_accepts(), Some(true), "k4: {:?}", sh.ir);
+    // A function pointer used only inside the program: the frontend cannot tell, so it counts
+    // `cb` as an entry and rejects; the IR check sees no route to foreign code and accepts
+    // (recorded in `disagree.txt` as `att161_internal`).
+    let internal = program("", &format!("    let f: fn() = cb;\n    f();\n{HELD}"));
+    let sh = borrowck::shadow(&internal, Candidate::A, false);
+    assert_eq!(
+        rule(sh.old.as_ref().unwrap_err()),
+        "foreign_call_under_global_borrow"
+    );
+    assert_eq!(sh.ir_accepts(), Some(true), "{:?}", sh.ir);
 }

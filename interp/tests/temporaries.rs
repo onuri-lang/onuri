@@ -550,6 +550,17 @@ fn mkh(h: H) -> Tok { var g = h; return mkh2(&mut g); }
         assert!(d.msg.contains("is still in use"), "{body}: {}", d.to_json());
         assert_eq!(run_off(&s), 12_011, "{body}");
     }
+    // Review of #160: a binding that is exactly `&mut a` changes `a` for certain, so an
+    // earlier borrow of `a` overlaps it, as `&mut a` written in the temporary would (Rust's
+    // E0502): `temporary_order`. A reference that only may reach `a` leaves the borrow to the
+    // borrow check (B3 below).
+    for body in [
+        "var a = 1u32; let ra = &mut a; let r = rd(&a, &mkm(ra)); out(r);",
+        "var p = [1u32, 2u32]; let rp = &mut p[0]; let r = rd(&p[1], &mkm(rp)); out(r);",
+    ] {
+        let d = reject(&src(body));
+        assert_eq!(rule(&d), Some("temporary_order"), "{body}: {}", d.to_json());
+    }
     // B3: an earlier `ra` in a block or a branch, and a `for` variable `x`, reached `a` and
     // `arr`; the later `ra` and `x` reach only `b`. Accepted by both checkers, values as on
     // `main`: 3 + 12, then 12; and 2 + 15, then 15.

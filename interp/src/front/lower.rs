@@ -760,22 +760,11 @@ fn global_touches(
     // and looper callbacks), and into every function whose C address it was given
     // (`export_addr`). A foreign-reaching call counts as what these may do (`entered_*`).
     let mut reentry: HashSet<String> = HashSet::new();
-    // #161 (ADR-0022's routes, as the frontend can see them): a function pointer may reach
-    // foreign code in a C library, when an extern's or an export's signature has a function
-    // pointer type at any depth, or when it is stored into a value (a struct, enum or array,
-    // whose memory may be handed on). Then every function used as a value is an enterable
-    // root; otherwise only the ones stored into a value are.
-    let has_fn = |t: &TyExpr| format!("{t:?}").contains("Fn {");
-    let fnptr_escapes = c_library()
-        || items.iter().any(|it| match it {
-            Item::Extern { params, ret, .. } => params.iter().any(|p| has_fn(&p.ty)) || has_fn(ret),
-            Item::Fn(f) => {
-                f.attrs.export.is_some()
-                    && (f.params.iter().any(|p| has_fn(&p.ty)) || has_fn(&f.ret))
-            }
-            _ => false,
-        });
-    let mut stored_fns: HashSet<String> = HashSet::new();
+    // #161: a function used as a value (its address flows anywhere but a direct call) may
+    // reach foreign code by routes the frontend cannot follow (a local, a call result, an
+    // array element, a struct field, a raw pointer to it), so it is an enterable root: foreign
+    // code may call it during an extern call, like an export. Rule B applies only at calls
+    // that may reach foreign code, so a program without them is not affected.
     {
         for f in fns {
             if f.attrs.export.is_some() {
@@ -794,34 +783,14 @@ fn global_touches(
                 {
                     reentry.insert(t.clone());
                 }
-                // #161: a function used as a value (a function pointer) that may reach foreign
-                // code may be called by it during an extern call, like an export.
                 if let ExprKind::Var(t) = &e.kind
                     && known.contains_key(t.as_str())
-                    && fnptr_escapes
                 {
                     reentry.insert(t.clone());
-                }
-                if !fnptr_escapes {
-                    let stored = match &e.kind {
-                        ExprKind::StructLit(_, fs) => fs.iter().map(|(_, x)| x).collect(),
-                        ExprKind::ArrayList(xs) | ExprKind::Variant(_, _, xs) => {
-                            xs.iter().collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    for x in stored {
-                        if let ExprKind::Var(t) = &x.kind
-                            && known.contains_key(t.as_str())
-                        {
-                            stored_fns.insert(t.clone());
-                        }
-                    }
                 }
             });
         }
     }
-    reentry.extend(stored_fns);
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut writes: HashMap<String, HashSet<String>> = HashMap::new();
     let mut any: HashMap<String, HashSet<String>> = HashMap::new();
