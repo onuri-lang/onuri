@@ -2055,10 +2055,7 @@ impl<'a> Fa<'a> {
                 for (j, a) in av.iter().enumerate() {
                     if let Some(acc) = a.acc {
                         for (ps, ea) in &a.entries {
-                            self.summary_access(
-                                if acc == Acc::Read { Acc::Read } else { *ea },
-                                ps,
-                            );
+                            self.summary_access(if acc == Acc::Read { Acc::Read } else { *ea }, ps);
                         }
                     }
                     if a.acc == Some(Acc::Write)
