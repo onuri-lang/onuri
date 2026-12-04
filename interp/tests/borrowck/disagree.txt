@@ -26,8 +26,8 @@
 #               syntax-v0 §6 states; an M3 blocker tracked as an issue (§11.6).
 # Some `rule-B` and `precision` entries end with an internal error under the fuzz host rather
 # than a clean run when the program expects another host; see each reason.
-# One `old-accepts-new-rejects` entry (`strict`): a read that the old checker allows and
-# Rust's exclusivity, which §5.5 keeps, rejects. It runs clean.
+# A read under a live `&mut` loan never conflicts in the IR check (ADR-0029); the old checker
+# keeps syntax-v0 §6's exclusivity, so such reads are `precision` entries.
 
 interp/tests/borrowck/shadow/a02_copy_out_then_consume.onu	old-rejects-new-accepts	precision: §5.2, a borrowed-field load gives the stored loan's paths (`let d = sc.data; consume(sc); d[0]`)
 interp/tests/borrowck/shadow/a11_args_disjoint_fields.onu	old-rejects-new-accepts	precision: §5.1, fields are distinguished (`f(&mut s.a, &s.b)`)
@@ -60,9 +60,11 @@ tests/adversarial/loan_alias/p8b_g5.onu	old-rejects-new-accepts	rule-B: as p8b_g
 tests/adversarial/temporaries/att118b_n19.onu	old-rejects-new-accepts	order: since #149 lowering reads `a` before the temporary `&mkm(ra)` that changes it through `ra` (syntax-v0 §6 "Order"); the old checker rejects the read while `ra` is still to be used, the IR check accepts it under `ra`'s unique loan, which nothing has written through yet (ADR-0023 decision 5), and the run gives §6's value (tests/temporaries.rs)
 tests/adversarial/temporaries/att118b_n20.onu	old-rejects-new-accepts	order: as att118b_n19.onu, `p.a` through `rp`
 tests/adversarial/temporaries/att118b_n21.onu	old-rejects-new-accepts	order: the earlier read `l[0]` is an index, which may trap, so #118 already reads it before the temporary `&mkarr(s)`; the old checker rejects it while the view `s` is still to be used, the IR check accepts it under `s`'s unique loan, which nothing has written through yet (ADR-0023 decision 5)
-interp/tests/borrowck/shadow/a41_read_under_written_mut_view.onu	old-accepts-new-rejects	strict: the old checker lets `sel(&G)` read `G` while a written `&mut` view of `G` is still used (a change of `G` there it rejects); memory safe, runs clean; Rust and §5.5 reject it (a live, active unique loan conflicts with a read). Kept rejected by the IR check: before M3 either the old checker is shown laxer than the language rule or §5.5 is relaxed by an ADR (borrow fuzzer seed 9130325, review of #150)
 tests/adversarial/temporaries/att160r_b1.onu	old-rejects-new-accepts	order: as att118b_n19.onu, through a function pointer `fp(ra)` (review of #160, B1)
 tests/adversarial/temporaries/att160r_b2.onu	old-rejects-new-accepts	order: as att118b_n19.onu, the whole array `arr` (bound early as a copy) through the holder `h` moved into a writer (review of #160, B2)
 tests/adversarial/global_state/att161_internal.onu	old-rejects-new-accepts	rule-B: `cb` is used as a value only inside the program; the frontend cannot follow where a function pointer goes, so every function used as a value is an enterable root (#161, review of #162), while the IR check finds no route to foreign code (`check::foreign_route`)
 tests/adversarial/temporaries/att162r_shadow_inner.onu	old-rejects-new-accepts	precision: the old checker tracks loans by name, so the inner `a` (a new binding) looks borrowed by `ra`; Rust and the IR check accept (review of #162)
 tests/adversarial/temporaries/att162r_shadow_same.onu	old-rejects-new-accepts	precision: as att162r_shadow_inner.onu, `a` bound again in the same scope
+interp/tests/borrowck/shadow/a42_read_under_written_view_ok.onu	old-rejects-new-accepts	precision: ADR-0029, a read of `G` under a written `&mut` view of it keeps no loan live across the view's next write
+interp/tests/borrowck/shadow/a49_local_read_under_written_view_ok.onu	old-rejects-new-accepts	precision: ADR-0029, as a42 on a local array
+interp/tests/borrowck/shadow/a52_len_read_under_unique_then_truncate.onu	old-rejects-new-accepts	precision: ADR-0029, `G.len()` read under `&mut G` is a number; the later index is checked against the current length

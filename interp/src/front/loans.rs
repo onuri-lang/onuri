@@ -524,6 +524,8 @@ impl State {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Acc {
     Read,
+    /// An atomic access: it may write, so it conflicts with an active unique loan (§8.3.4).
+    Atomic,
     Write,
 }
 
@@ -1236,7 +1238,11 @@ impl<'a> Fa<'a> {
         what: &str,
         rule: &'static str,
     ) {
-        if !self.checking || at.is_empty() {
+        // A read by another pointer never conflicts (§5.5, ADR-0029): it sees the current
+        // memory, and a pointer it keeps is itself a loan, which a later write through a
+        // unique loan conflicts with while it is live. Only a write, a free or a move (and an
+        // atomic access, which may write) can invalidate what a live loan points to.
+        if !self.checking || at.is_empty() || acc == Acc::Read {
             return;
         }
         for l in live.iter() {
@@ -1244,7 +1250,7 @@ impl<'a> Fa<'a> {
                 continue;
             }
             let k = self.kind_at(l, st);
-            if acc == Acc::Read && (k != Kind::Unique || !self.live_uniq.has(l)) {
+            if acc == Acc::Atomic && (k != Kind::Unique || !self.live_uniq.has(l)) {
                 continue;
             }
             if !self.paths.any_overlap(&self.loans[l].paths, at) {
@@ -1261,7 +1267,7 @@ impl<'a> Fa<'a> {
                 if acc == Acc::Write {
                     "may change or free"
                 } else {
-                    "reads"
+                    "atomically accesses"
                 },
                 self.at.map_or(String::new(), |(b, k)| format!(
                     ", at `{}`",
@@ -1553,7 +1559,7 @@ impl<'a> Fa<'a> {
                 Root::Global(g) => {
                     let g = g.clone();
                     match acc {
-                        Acc::Read => self.sum.reads.insert(g),
+                        Acc::Read | Acc::Atomic => self.sum.reads.insert(g),
                         Acc::Write => self.sum.writes.insert(g),
                     };
                 }
@@ -2162,9 +2168,13 @@ impl<'a> Fa<'a> {
                 Effect::Read { ptr } | Effect::Atomic { ptr } => {
                     let pi = self.info(ptr);
                     if let Some(ll) = &live_l {
-                        let w = format!("the read of line {line}");
+                        let (acc, w) = if matches!(e, Effect::Atomic { .. }) {
+                            (Acc::Atomic, format!("the atomic access of line {line}"))
+                        } else {
+                            (Acc::Read, format!("the read of line {line}"))
+                        };
                         self.conflict(
-                            Acc::Read,
+                            acc,
                             &pi.paths,
                             &pi.origin,
                             ll,
