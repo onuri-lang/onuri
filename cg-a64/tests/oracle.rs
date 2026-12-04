@@ -633,3 +633,103 @@ fn misaligned_atomics_are_rejected() {
     let e = lower(&m).unwrap_err();
     assert!(e.contains("not provably 8-byte aligned"), "{e}");
 }
+
+/// #168: a function and an extern of the same name (a source `fn rand_seed` next to the `Map`
+/// seed import). `call_extern` takes the extern's type (`u64`, stored to a `u64` slot) and `call`
+/// the function's (`u32`); the backend used to type both from the function.
+const SAME_NAME: &str = "onuri.ir 0
+extern fn @output(u32) -> unit
+extern fn @rand_seed() -> u64
+fn @rand_seed(%x: u32) -> u32 {
+^entry:
+    %one = const u32 1
+    %r = add.wrap %x, %one
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = stack.alloc u64
+    %q = stack.alloc u32
+    %s = call_extern @rand_seed()
+    store %p, %s
+    %t = load %p
+    %d = sub.wrap %t, %s
+    %d32 = trunc.u32 %d
+    call_extern @output(%d32)
+    %six = const u32 6
+    %l = call @rand_seed(%six)
+    store %q, %l
+    %v = load %q
+    call_extern @output(%v)
+    ret
+}
+";
+
+#[test]
+fn a_function_and_an_extern_may_share_a_name() {
+    let elf = lower(&compile_src(SAME_NAME)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(sim(&elf, &[]), Ok((vec![0, 7], End::Ok, None)));
+    #[cfg(unix)]
+    if flag("ONURI_QEMU_AARCH64") {
+        let r = process("same-name", &elf, &[], true);
+        let _ = std::fs::remove_file(exe_path("qemu", "same-name"));
+        assert_eq!(r, Ok((vec![0, 7], End::Ok, None)));
+    }
+}
+
+/// Prints the `Map` seed (`@rand_seed`) as two words, low first.
+const SEED: &str = "onuri.ir 0
+extern fn @output(u32) -> unit
+extern fn @rand_seed() -> u64
+entry
+fn @main() -> unit {
+^entry:
+    %s = call_extern @rand_seed()
+    %lo = trunc.u32 %s
+    %k = const u64 32
+    %h = shr %s, %k
+    %hi = trunc.u32 %h
+    call_extern @output(%lo)
+    call_extern @output(%hi)
+    ret
+}
+";
+
+/// #168: when `getrandom` fails (a kernel older than Linux 3.17, as on some devices of Android
+/// API levels 21 to 25, `ENOSYS`; or a filter's errno), the seed routine reads 8 bytes of
+/// `/dev/urandom` instead and closes it. The simulator answers both from one generator, so the
+/// seed is the same either way. With neither, the seed stays 0 (fixed, not unsafe).
+#[test]
+fn the_seed_falls_back_to_dev_urandom() {
+    let elf = lower(&compile_src(SEED)).unwrap_or_else(|e| panic!("{e}"));
+    let run = |cfg: Config| {
+        let (stop, m) = run_sim(&elf, &[], cfg);
+        assert_eq!(stop, Stop::Exit(0));
+        assert!(m.urandom_fds.is_empty(), "left open: {:?}", m.urandom_fds);
+        lines(&m.stdout).unwrap()
+    };
+    let seed = run(Config::default());
+    assert_ne!(seed, vec![0, 0]);
+    for errno in [38, 1, 4] {
+        let cfg = Config {
+            getrandom_errno: errno,
+            ..Config::default()
+        };
+        assert_eq!(run(cfg), seed, "getrandom fails with {errno}");
+    }
+    let none = Config {
+        getrandom_errno: 38,
+        urandom: false,
+        ..Config::default()
+    };
+    assert_eq!(run(none), vec![0, 0]);
+    #[cfg(unix)]
+    if flag("ONURI_QEMU_AARCH64") {
+        let r = process("seed", &elf, &[], true);
+        let _ = std::fs::remove_file(exe_path("qemu", "seed"));
+        let (out, end, _) = r.unwrap();
+        assert_eq!((out.len(), end), (2, End::Ok));
+        assert_ne!(out, vec![0, 0]);
+    }
+}

@@ -538,7 +538,7 @@ fn syscalls_misc() {
 #[test]
 fn unsupported_syscalls_stop() {
     for (nr, regs) in [
-        (56u64, vec![]),
+        (220u64, vec![]),
         (113, vec![(0usize, 99u64)]),
         (222, vec![(3, 0x02)]),
         (261, vec![(0, 5)]),

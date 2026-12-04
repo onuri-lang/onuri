@@ -52,7 +52,8 @@
 //! inputs are the decimal command-line arguments, each output is one decimal
 //! line on stdout. `@input(i)` with `i >= input_len` exits with status 2
 //! (the interpreter reports a runtime error there). After `entry` returns
-//! the process exits with status 0. `@rand_seed() -> u64` is `getrandom`;
+//! the process exits with status 0. `@rand_seed() -> u64` is `getrandom`,
+//! or 8 bytes of `/dev/urandom` when that fails (ADR-0030 amendment 2);
 //! `@clock_now_ms() -> u64` is `clock_gettime(CLOCK_MONOTONIC)` in ms since
 //! start. host.net is not supported yet.
 //!
@@ -247,6 +248,9 @@ struct Stubs {
 
 /// Linux AArch64 syscall numbers (asm-generic).
 mod nr {
+    pub const OPENAT: i64 = 56;
+    pub const CLOSE: i64 = 57;
+    pub const READ: i64 = 63;
     pub const WRITE: i64 = 64;
     pub const EXIT: i64 = 93;
     pub const CLOCK_GETTIME: i64 = 113;
@@ -1559,17 +1563,42 @@ impl<'m> Cg<'m> {
             self.e(alias::ret())?;
         }
         if let Some(&l) = self.rt.get("rand_seed") {
-            // getrandom(buf, 8, 0): the `Map` hash seed (RFC-0007 4.2). A failed call keeps the
-            // buffer's zero; the seed is then fixed, not unsafe.
+            // getrandom(buf, 8, 0): the `Map` hash seed (RFC-0007 4.2). When it fails (a kernel
+            // older than Linux 3.17, which some devices of Android API levels 21 to 25 run, gives
+            // ENOSYS; no Android app seccomp filter blocks it, ADR-0030 amendment 2), 8 bytes of
+            // /dev/urandom instead. When both fail the buffer keeps its zero: the seed is then
+            // fixed, not unsafe. Frame: [sp] the seed, [sp+8] the fd, [sp+16] the path.
+            let done = self.a.label();
             self.bind(l)?;
-            self.add_imm(SP, SP, -16)?;
+            self.add_imm(SP, SP, -32)?;
             self.st(ZR, SP, 0)?;
             self.mov(X0, SP)?;
             self.imm(X1, 8)?;
             self.imm(X2, 0)?;
             self.sys(nr::GETRANDOM)?;
+            self.cmp_imm(X0, 8)?;
+            self.bc(Cond::Eq, done)?;
+            self.imm(T0, i64::from_le_bytes(*b"/dev/ura"))?;
+            self.st(T0, SP, 16)?;
+            self.imm(T0, i64::from(u32::from_le_bytes(*b"ndom")))?;
+            self.st(T0, SP, 24)?;
+            // openat(AT_FDCWD, "/dev/urandom", O_RDONLY | O_CLOEXEC, 0)
+            self.imm(X0, -100)?;
+            self.add_imm(X1, SP, 16)?;
+            self.imm(X2, 0o2000000)?;
+            self.imm(Reg::X3, 0)?;
+            self.sys(nr::OPENAT)?;
+            self.cmp_imm(X0, 0)?;
+            self.bc(Cond::Lt, done)?;
+            self.st(X0, SP, 8)?;
+            self.mov(X1, SP)?;
+            self.imm(X2, 8)?;
+            self.sys(nr::READ)?;
+            self.ld(X0, SP, 8)?;
+            self.sys(nr::CLOSE)?;
+            self.bind(done)?;
             self.ld(X0, SP, 0)?;
-            self.add_imm(SP, SP, 16)?;
+            self.add_imm(SP, SP, 32)?;
             self.e(alias::ret())?;
         }
         if let Some(&l) = self.rt.get("clock.raw") {
@@ -1865,16 +1894,24 @@ impl<'m> Cg<'m> {
                 get(n)?;
                 Ty::Unit
             }
-            Op::Call(f, args) | Op::CallExtern(f, args) => {
+            // A function and an extern may share a name (a source `fn rand_seed` next to the
+            // `Map` seed import, #168): each call kind looks only in its own table.
+            Op::Call(f, args) => {
                 for a in args {
                     get(a)?;
                 }
-                if let Some(g) = self.m.func(f) {
-                    g.ret.clone()
-                } else if let Some(e) = self.m.ext(f) {
-                    e.ret.clone()
-                } else {
-                    return Err(format!("unknown function {f}"));
+                match self.m.func(f) {
+                    Some(g) => g.ret.clone(),
+                    None => return Err(format!("unknown function {f}")),
+                }
+            }
+            Op::CallExtern(f, args) => {
+                for a in args {
+                    get(a)?;
+                }
+                match self.m.ext(f) {
+                    Some(e) => e.ret.clone(),
+                    None => return Err(format!("call_extern {f}: not an extern")),
                 }
             }
             Op::CriticalEnter | Op::CriticalExit => Ty::Unit,
@@ -1962,11 +1999,16 @@ impl<'m> Cg<'m> {
     }
 
     /// The parameter types of the function or extern `f`.
-    fn sig(&self, f: &str) -> Option<Vec<Ty>> {
-        if let Some(g) = self.m.func(f) {
-            Some(g.params.iter().map(|(_, t)| t.clone()).collect())
-        } else {
-            self.m.ext(f).map(|e| e.params.clone())
+    /// The parameter types of a call's callee: a function for `call`, an extern for
+    /// `call_extern`, never the other (#168).
+    fn sig(&self, op: &Op) -> Option<Vec<Ty>> {
+        match op {
+            Op::Call(f, _) => self
+                .m
+                .func(f)
+                .map(|g| g.params.iter().map(|(_, t)| t.clone()).collect()),
+            Op::CallExtern(f, _) => self.m.ext(f).map(|e| e.params.clone()),
+            _ => None,
         }
     }
 
@@ -1979,7 +2021,9 @@ impl<'m> Cg<'m> {
         for b in &f.blocks {
             for i in &b.insts {
                 if let Op::Call(g, _) | Op::CallExtern(g, _) = &i.op {
-                    let ps = self.sig(g).ok_or_else(|| format!("unknown function {g}"))?;
+                    let ps = self
+                        .sig(&i.op)
+                        .ok_or_else(|| format!("unknown function {g}"))?;
                     out_slots = out_slots.max(arg_locs(ps.iter()).1);
                 }
                 if let Op::CallIndirect(_, args) = &i.op {

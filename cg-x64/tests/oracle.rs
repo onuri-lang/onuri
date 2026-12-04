@@ -634,3 +634,57 @@ fn function_pointer_programs_from_source_are_unsupported_target() {
         assert!(e.contains("unsupported_target"), "{name}: {e}");
     }
 }
+
+/// #168: a function and an extern of the same name (a source `fn rand_seed` next to the `Map`
+/// seed import). `call_extern` takes the extern's type (`u64`) and `call` the function's
+/// (`u32`); the backend used to type both from the function and refused the `u64` store.
+const SAME_NAME: &str = "onuri.ir 0
+extern fn @output(u32) -> unit
+extern fn @rand_seed() -> u64
+fn @rand_seed(%x: u32) -> u32 {
+^entry:
+    %one = const u32 1
+    %r = add.wrap %x, %one
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = stack.alloc u64
+    %q = stack.alloc u32
+    %s = call_extern @rand_seed()
+    store %p, %s
+    %t = load %p
+    %d = sub.wrap %t, %s
+    %d32 = trunc.u32 %d
+    call_extern @output(%d32)
+    %six = const u32 6
+    %l = call @rand_seed(%six)
+    store %q, %l
+    %v = load %q
+    call_extern @output(%v)
+    ret
+}
+";
+
+#[test]
+fn a_function_and_an_extern_may_share_a_name() {
+    let m = onuri_interp::parse::parse(SAME_NAME).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let elf = lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let path = std::env::temp_dir().join(format!("cg-x64-same-name-{}", std::process::id()));
+        write_exe(&path, &elf);
+        let out = spawn(
+            std::process::Command::new(&path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .wait_with_output()
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n7\n");
+    }
+    let _ = elf;
+}

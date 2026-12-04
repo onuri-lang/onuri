@@ -2047,3 +2047,38 @@ fn function_pointer_programs_from_source_are_unsupported_target() {
         assert_eq!(e.kind, "unsupported_target", "{name}: {}", e.to_json());
     }
 }
+
+/// #168: a function and an extern of the same name. The Thumb backend has no `Map` seed
+/// (`@rand_seed` is unsupported here), so the clash is made with `@output`: `call` takes the
+/// function's type (`u64`, stored to a `u64` slot) and `call_extern` the extern's, as on the
+/// interpreter.
+#[test]
+fn a_function_and_an_extern_may_share_a_name() {
+    let src = "onuri.ir 0
+extern fn @output(u32) -> unit
+fn @output(%x: u32) -> u64 {
+^entry:
+    %w = zext.u64 %x
+    %one = const u64 1
+    %r = add.wrap %w, %one
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = stack.alloc u64
+    %six = const u32 6
+    %l = call @output(%six)
+    store %p, %l
+    %t = load %p
+    %v = trunc.u32 %t
+    call_extern @output(%v)
+    ret
+}
+";
+    let m = parse(src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let want = expected(&m, Some(&[]));
+    assert_eq!(want, ("O 00000007\nret\n".into(), 0));
+    let img = lower(&m, &opts_for(Some(&[]))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(sim(&img.elf, false), Ok(want));
+}

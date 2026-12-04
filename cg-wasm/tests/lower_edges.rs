@@ -255,3 +255,56 @@ fn function_pointers_are_unsupported_wasm() {
         );
     }
 }
+
+/// #168: a function and an extern of the same name (a source `fn rand_seed` next to the `Map`
+/// seed import). `call_extern` reaches the `js.rand_seed` import with its `u64` type and `call`
+/// the function with its `u32` one; outputs `0` (the seed stored and reloaded) and `7`.
+#[test]
+fn a_function_and_an_extern_may_share_a_name() {
+    let m = ir("onuri.ir 0
+extern fn @output(u32) -> unit
+extern fn @rand_seed() -> u64
+fn @rand_seed(%x: u32) -> u32 {
+^entry:
+    %one = const u32 1
+    %r = add.wrap %x, %one
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = stack.alloc u64
+    %q = stack.alloc u32
+    %s = call_extern @rand_seed()
+    store %p, %s
+    %t = load %p
+    %d = sub.wrap %t, %s
+    %d32 = trunc.u32 %d
+    call_extern @output(%d32)
+    %six = const u32 6
+    %l = call @rand_seed(%six)
+    store %q, %l
+    %v = load %q
+    call_extern @output(%v)
+    ret
+}
+");
+    let l = lower(&m, &Options::default()).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let names: Vec<&str> = l.imports.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["output", "rand_seed"]);
+    let dir = common::work_dir("same_name");
+    std::fs::write(dir.join("m.wasm"), &l.wasm).unwrap();
+    std::fs::write(
+        dir.join("t.mjs"),
+        "import {readFileSync} from \"node:fs\";\nconst out = [];\n\
+         const b = readFileSync(new URL(\"m.wasm\", import.meta.url));\n\
+         new WebAssembly.Instance(new WebAssembly.Module(b), {js: {output: v => out.push(v >>> 0), \
+         rand_seed: () => 0x0123456789abcdefn}}).exports._start();\n\
+         console.log(\"O \" + out.join(\",\"));\n",
+    )
+    .unwrap();
+    match common::run(&dir, "t.mjs") {
+        Some(out) => assert_eq!(out.trim(), "O 0,7"),
+        None => common::skip("a_function_and_an_extern_may_share_a_name"),
+    }
+}

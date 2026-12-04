@@ -42,7 +42,11 @@
 //!   rt_sigaction and rt_sigprocmask (accepted; no signal is ever
 //!   delivered), getrlimit, setrlimit, prlimit64, getpid, brk, mmap
 //!   (anonymous only), munmap, mprotect, getrandom (a seeded generator, so
-//!   runs repeat). Any other syscall stops with [`Stop::Syscall`]. The
+//!   runs repeat), and openat of `/dev/urandom` only (read-only; its reads
+//!   come from the same generator, and any other path is `ENOENT`).
+//!   [`Config::getrandom_errno`] and [`Config::urandom`] model a kernel
+//!   without `getrandom` and a system without `/dev/urandom`. Any other
+//!   syscall stops with [`Stop::Syscall`]. The
 //!   exclusive monitor is cleared by every syscall, as by an exception
 //!   return.
 //! - Shared libraries: [`Machine::load_so`] is a minimal dynamic loader
@@ -81,6 +85,13 @@ pub struct Config {
     pub passthrough: bool,
     /// Seed of the `getrandom` and `AT_RANDOM` bytes.
     pub seed: u64,
+    /// When nonzero, `getrandom` fails with this errno instead of filling the
+    /// buffer: `ENOSYS` (38) models a kernel older than Linux 3.17, which some
+    /// devices of Android API levels 21 to 25 run.
+    pub getrandom_errno: u64,
+    /// Whether `/dev/urandom` exists (`openat` of it fails with `ENOENT`
+    /// otherwise).
+    pub urandom: bool,
 }
 
 impl Default for Config {
@@ -89,6 +100,8 @@ impl Default for Config {
             stack_size: 256 << 20,
             passthrough: false,
             seed: 0x0123_4567_89AB_CDEF,
+            getrandom_errno: 0,
+            urandom: true,
         }
     }
 }
@@ -219,13 +232,20 @@ pub struct Machine {
     mmap_top: u64,
     rng: u64,
     start: std::time::Instant,
+    /// The open descriptors of `/dev/urandom` (each `openat` takes the lowest
+    /// free descriptor from 3).
+    pub urandom_fds: Vec<u64>,
 }
 
+const ENOENT: u64 = 2;
 const EBADF: u64 = 9;
 const ENOMEM: u64 = 12;
 const EFAULT: u64 = 14;
 const EEXIST: u64 = 17;
 const EINVAL: u64 = 22;
+const EACCES: u64 = 13;
+const EMFILE: u64 = 24;
+const ENAMETOOLONG: u64 = 36;
 
 fn err(e: u64) -> u64 {
     e.wrapping_neg()
@@ -267,6 +287,7 @@ impl Machine {
             brk: 0,
             mmap_top: MMAP_TOP,
             start: std::time::Instant::now(),
+            urandom_fds: Vec::new(),
         }
     }
 
@@ -538,6 +559,40 @@ impl Machine {
         Stop::StepLimit
     }
 
+    /// `openat` of an absolute `path` (the directory descriptor is unused).
+    fn sys_openat(&mut self, path: u64, flags: u64) -> u64 {
+        let mut name = Vec::new();
+        loop {
+            if name.len() >= 4096 {
+                return err(ENAMETOOLONG);
+            }
+            let mut b = [0u8];
+            if self
+                .mem
+                .read(path.wrapping_add(name.len() as u64), &mut b, PROT_READ)
+                .is_err()
+            {
+                return err(EFAULT);
+            }
+            if b[0] == 0 {
+                break;
+            }
+            name.push(b[0]);
+        }
+        if name != b"/dev/urandom" || !self.cfg.urandom {
+            return err(ENOENT);
+        }
+        // O_ACCMODE: only O_RDONLY.
+        if flags & 3 != 0 {
+            return err(EACCES);
+        }
+        let Some(fd) = (3..1024).find(|f| !self.urandom_fds.contains(f)) else {
+            return err(EMFILE);
+        };
+        self.urandom_fds.push(fd);
+        fd
+    }
+
     fn fill_random(&mut self, buf: &mut [u8]) {
         for b in buf {
             // xorshift64*
@@ -584,7 +639,14 @@ impl Machine {
         let r = match nr {
             // read
             63 => {
-                if a[0] != 0 {
+                if self.urandom_fds.contains(&a[0]) {
+                    let mut buf = vec![0u8; a[2].min(1 << 20) as usize];
+                    self.fill_random(&mut buf);
+                    match self.mem.write(a[1], &buf, false) {
+                        Ok(()) => buf.len() as u64,
+                        Err(_) => err(EFAULT),
+                    }
+                } else if a[0] != 0 {
                     err(EBADF)
                 } else {
                     let len = a[2].min(1 << 20) as usize;
@@ -636,10 +698,15 @@ impl Machine {
             57 => {
                 if a[0] <= 2 {
                     0
+                } else if let Some(k) = self.urandom_fds.iter().position(|&f| f == a[0]) {
+                    self.urandom_fds.remove(k);
+                    0
                 } else {
                     err(EBADF)
                 }
             }
+            // openat(dirfd, path, flags, mode): `/dev/urandom` read-only, nothing else.
+            56 => self.sys_openat(a[1], a[2]),
             // exit, exit_group
             93 | 94 => return Err(Trap::Exit(a[0] as i32)),
             // nanosleep
@@ -726,6 +793,7 @@ impl Machine {
                 _ => err(EINVAL),
             },
             // getrandom
+            278 if self.cfg.getrandom_errno != 0 => err(self.cfg.getrandom_errno),
             278 => {
                 let mut buf = vec![0u8; a[1].min(1 << 20) as usize];
                 self.fill_random(&mut buf);

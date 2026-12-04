@@ -1920,16 +1920,24 @@ impl<'m> Cg<'m> {
                 get(n)?;
                 Ty::Unit
             }
-            Op::Call(f, args) | Op::CallExtern(f, args) => {
+            // A function and an extern may share a name (a source `fn rand_seed` next to the
+            // `Map` seed import, #168): each call kind looks only in its own table.
+            Op::Call(f, args) => {
                 for a in args {
                     get(a)?;
                 }
-                if let Some(g) = self.m.func(f) {
-                    g.ret.clone()
-                } else if let Some(e) = self.m.ext(f) {
-                    e.ret.clone()
-                } else {
-                    return Err(format!("unknown function {f}"));
+                match self.m.func(f) {
+                    Some(g) => g.ret.clone(),
+                    None => return Err(format!("unknown function {f}")),
+                }
+            }
+            Op::CallExtern(f, args) => {
+                for a in args {
+                    get(a)?;
+                }
+                match self.m.ext(f) {
+                    Some(e) => e.ret.clone(),
+                    None => return Err(format!("call_extern {f}: not an extern")),
                 }
             }
             Op::CriticalEnter | Op::CriticalExit => Ty::Unit,
