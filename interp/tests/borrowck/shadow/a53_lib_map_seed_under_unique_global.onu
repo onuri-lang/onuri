@@ -1,0 +1,8 @@
+// ir: accept — ADR-0030 (borrow fuzzer seed 30009323, C library): `f0(&mut G)` inserts into a `Map`, whose generated `rebuild` reads the seed from the host (`@rand_seed`); an export truncates `G`, but the host contract says `rand_seed` calls nothing back, as the frontend assumes (no rule B, no entry guard)
+// lib
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var M: Map<u32, u32> = Map::new();
+#[export("ex")] pub fn ex() { G.truncate(0); }
+fn f0(g: &mut FixedVec<u32, 4>) -> u32 { M.insert(1u32, 2u32); return g.len(); }
+#[export("run")] pub fn run() -> u32 { let _ = G.push(1u32); return f0(&mut G); }
