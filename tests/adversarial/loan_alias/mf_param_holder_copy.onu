@@ -1,0 +1,5 @@
+// reject: as mf_block_copy_local, the holder is a `&mut` parameter
+extern fn output(v: u32);
+resource struct HM { d: &mut [u32], at: u32 }
+fn f(h: &mut HM) { let s = { h.d }; let t = { h.d }; t[0] = 1u32; output(s[0]); }
+#[entry] fn main() { var a = [1u32, 2, 3, 4]; var hm = HM { d: &mut a[0..2], at: 0 }; f(&mut hm); }

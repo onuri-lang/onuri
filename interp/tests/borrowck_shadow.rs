@@ -399,3 +399,39 @@ fn long_chains_and_cycles_reach_their_fixpoint() {
         );
     }
 }
+
+/// ADR-0030: in a C library, the `Map` generator's seed read (`@rand_seed` called by
+/// `@Map<…>.rebuild`) re-enters nothing, while a call of `rand_seed` that the source wrote keeps
+/// the foreign summary (the union over the exports, §8.3.3). Outside a C library both are
+/// runtime imports.
+#[test]
+fn only_the_generated_seed_read_is_trusted_in_a_c_library() {
+    let src = "extern fn rand_seed() -> u64;
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var M: Map<u32, u32> = Map::new();
+#[export(\"ex\")] pub fn ex() { G.truncate(0); }
+fn seed() -> u64 { return unsafe { rand_seed() }; }
+#[export(\"run\")] pub fn run() -> u32 { M.insert(1u32, 2u32); return seed() as u32; }";
+    for lib in [true, false] {
+        let (m, funcs) = borrowck::with_marked(|| {
+            if lib {
+                onuri_interp::front::compile_library(src, Candidate::A)
+            } else {
+                onuri_interp::front::compile_with(src, Candidate::A)
+            }
+        });
+        let mk = borrowck::Marked {
+            module: m.unwrap(),
+            funcs,
+        };
+        let sums: BTreeMap<String, Summary> = loans::summaries_of(&mk).into_iter().collect();
+        let rebuild = &sums["@Map<u32, u32>.rebuild"];
+        assert!(rebuild.writes.is_empty(), "lib {lib}: {rebuild:?}");
+        let seed = &sums["@seed"];
+        assert_eq!(
+            seed.writes.iter().any(|g| g.contains('G')),
+            lib,
+            "lib {lib}: {seed:?}"
+        );
+    }
+}

@@ -1,0 +1,13 @@
+// reject: borrow fuzzer seed 90007785, reduced: two `&mut` copies of one `&mut` view field through block values (`{ hm13.d }`), one written while the other is used; a `&mut` view field is never copied as a `&mut` (RFC-0013 §5.3, M8-2)
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+resource struct HM { d: &mut [u32], at: u32 }
+fn wr(s: &mut [u32]) { if s.len() > 0 { s[0] = 8u32; } }
+#[entry] fn main() {
+    let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32);
+    var hm13 = HM { d: &mut G[0u32..2], at: 0 };
+    let s16 = { hm13.d };
+    let s17 = { hm13.d };
+    wr(&mut s17[0..s17.len()]);
+    output(s16[1]);
+}

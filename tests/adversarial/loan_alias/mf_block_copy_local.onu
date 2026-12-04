@@ -1,0 +1,9 @@
+// reject: as mf_block_copy_global, a local array
+extern fn output(v: u32);
+resource struct HM { d: &mut [u32], at: u32 }
+fn wr(s: &mut [u32]) { if s.len() > 0 { s[0] = 8u32; } }
+#[entry] fn main() {
+    var a = [1u32, 2, 3, 4];
+    var hm = HM { d: &mut a[0..2], at: 0 };
+    let s = { hm.d }; let t = { hm.d }; wr(&mut t[0..2]); output(s[1]);
+}
