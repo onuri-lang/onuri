@@ -1,0 +1,12 @@
+// reject: as mf_block_copy_local, through `match` arms
+extern fn output(v: u32);
+resource struct HM { d: &mut [u32], at: u32 }
+#[entry] fn main() {
+    var a = [1u32, 2, 3, 4];
+    var hm = HM { d: &mut a[0..2], at: 0 };
+    let o: Option<u32> = Some(1u32);
+    let s = match o { Some(x) => hm.d, None => hm.d };
+    let t = match o { Some(x) => hm.d, None => hm.d };
+    t[0] = 5;
+    output(s[1]);
+}
