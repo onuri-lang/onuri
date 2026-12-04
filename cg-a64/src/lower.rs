@@ -465,6 +465,18 @@ pub struct SoImage {
     pub code: Vec<(String, CodeKind, u64, u64)>,
 }
 
+/// `@rand_seed() -> u64`, the `Map` hash seed (spec/ir-v0.md §7): the runtime's `getrandom`
+/// routine in an executable and in a shared library alike.
+fn is_seed(name: &str, params: &[Ty], ret: &Ty) -> bool {
+    name == "rand_seed"
+        && params.is_empty()
+        && *ret
+            == (Ty::Int {
+                signed: false,
+                bits: 64,
+            })
+}
+
 /// Lowers `m` to an AArch64 `ET_DYN` shared library for the NDK (ADR-0010
 /// criteria 1b, 1d), written by [`crate::elf_so`].
 ///
@@ -482,7 +494,9 @@ pub struct SoImage {
 ///   `needed` libraries define, and a `call_extern` is a `BL` to its PLT
 ///   stub, which jumps through the GOT. The static runtime's externs
 ///   (`input`, `output`, ...) have no meaning in a library and are imports
-///   like any other.
+///   like any other, except `@rand_seed() -> u64` (the `Map` seed), which
+///   is the runtime's own `getrandom` routine here too: no host provides
+///   it, so none can call back from it (ADR-0030).
 /// - **Exports.** Exactly the `export("sym")` functions are defined in
 ///   `.dynsym` (RFC-0008 9.1). They follow AAPCS64, as every lowered
 ///   function does, so C calls them directly.
@@ -807,9 +821,16 @@ impl<'m> Cg<'m> {
         }
         if let Some(pic) = &mut cg.pic {
             // A library imports every extern that kept code calls from its `needed`
-            // libraries.
+            // libraries, except the `Map` seed: `@rand_seed() -> u64` is the runtime's own
+            // `getrandom` routine, as in an executable, so no host provides it and none can
+            // call back from it (ADR-0030).
             for e in &m.externs {
                 let name = e.name.trim_start_matches('@');
+                if is_seed(name, &e.params, &e.ret) {
+                    let l = cg.a.label();
+                    cg.rt.insert(name.to_string(), l);
+                    continue;
+                }
                 pic.by_name.insert(name.to_string(), pic.imports.len());
                 pic.imports.push(name.to_string());
             }
@@ -2324,7 +2345,11 @@ impl<'m> Cg<'m> {
             Op::CallExtern(f, args) => {
                 let name = f.trim_start_matches('@');
                 let l = match &self.pic {
-                    Some(pic) => pic.by_name.get(name).map(|&k| Callee::Import(k)),
+                    Some(pic) => pic
+                        .by_name
+                        .get(name)
+                        .map(|&k| Callee::Import(k))
+                        .or_else(|| self.rt.get(name).map(|&l| Callee::Label(l))),
                     None => self.rt.get(name).map(|&l| Callee::Label(l)),
                 };
                 let (Some(l), Some(e)) = (l, self.m.ext(f)) else {
