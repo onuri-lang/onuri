@@ -2833,8 +2833,9 @@ fn no_reentry(m: &Module, caller: &str, e: &str) -> bool {
     runtime_import(m, e)
         || (e == "@rand_seed"
             && caller.starts_with("@Map<")
-            && m.ext(e)
-                .is_some_and(|x| super::lower::runtime_import_types("rand_seed", &x.params, &x.ret)))
+            && m.ext(e).is_some_and(|x| {
+                super::lower::runtime_import_types("rand_seed", &x.params, &x.ret)
+            }))
 }
 
 /// The functions whose summaries the analysis of each function of `m` may read (§5.6), by
