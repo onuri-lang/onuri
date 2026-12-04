@@ -316,7 +316,7 @@ Shared rules for all candidates: plain types copy; `resource` types move; a move
 - Types `&T` and `&mut T`. Expressions `&x`, `&mut x`, `*r`.
 - References may be returned and stored in struct fields. Lifetimes are written `&'a T` when the checker cannot infer them. (v0 frontend: no lifetime annotations; only the elision rule below.)
 - Elision: a function with exactly one reference parameter returns references tied to it.
-- Rule: while a `&mut` to a place is live, no other reference to it is used; while a `&` is live, the place is not mutated. (v0 frontend: a whole array or resource is one place, so `&mut a[0..2]` and `&a[2..4]` conflict, as in Rust without `split_at_mut`.) **Liveness is non-lexical:** a reference is live from where it is created to its last use.
+- Rule: while a `&mut` to a place is live, no other reference to it is used; while a `&` is live, the place is not mutated. (v0 frontend: a whole array or resource is one place, so `&mut a[0..2]` and `&a[2..4]` conflict, as in Rust without `split_at_mut`.) **Liveness is non-lexical:** a reference is live from where it is created to its last use. From RFC-0013 M3, when the IR borrow check decides alone, the first half reads: while a `&mut` is live, nothing else changes the place, and nothing borrowed from it is in use when it changes through the `&mut`; a plain read of the place under a live `&mut` compiles (ADR-0029). Until then the v0 frontend's rule above decides.
 - By-value passing of a `resource` moves it (section 3).
 - Slices: `&buf[a..b]`, `&mut buf[a..b]` → `&[T]`, `&mut [T]`.
 - v0 frontend scope and approximations:

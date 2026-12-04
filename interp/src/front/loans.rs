@@ -429,12 +429,19 @@ pub struct Summary {
     pub ties: BTreeSet<usize>,
     /// The pointer parameters it may write through (§5.6), directly or through a callee.
     pub writes_through: BTreeSet<usize>,
+    /// Globals it may access atomically by name (§8.3.4): an atomic access may write, so a
+    /// caller checks it as one (`Acc::Atomic`), not as a read (ADR-0029).
+    pub atomics: BTreeSet<String>,
+    /// The pointer parameters it may access atomically through, directly or through a callee
+    /// (`Ring` methods through `&Ring`): the caller's shared argument there is an atomic access.
+    pub atomics_through: BTreeSet<usize>,
 }
 
 impl Summary {
     fn absorb(&mut self, o: &Summary) {
         self.reads.extend(o.reads.iter().cloned());
         self.writes.extend(o.writes.iter().cloned());
+        self.atomics.extend(o.atomics.iter().cloned());
     }
 }
 
@@ -472,6 +479,7 @@ impl<'m> Sums<'m> {
                     f.absorb(x);
                     f.stores_borrowed.extend(x.stores_borrowed.iter().copied());
                     f.ties.extend(x.ties.iter().copied());
+                    f.atomics_through.extend(x.atomics_through.iter().copied());
                 }
             }
             return (f, true);
@@ -484,6 +492,7 @@ impl<'m> Sums<'m> {
                 s.absorb(x);
                 s.stores_borrowed.extend(x.stores_borrowed.iter().copied());
                 s.ties.extend(x.ties.iter().copied());
+                s.atomics_through.extend(x.atomics_through.iter().copied());
             }
         }
         let foreign = !checks_class(sig);
@@ -524,6 +533,8 @@ impl State {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Acc {
     Read,
+    /// An atomic access: it may write, so it conflicts with an active unique loan (§8.3.4).
+    Atomic,
     Write,
 }
 
@@ -1237,7 +1248,11 @@ impl<'a> Fa<'a> {
         what: &str,
         rule: &'static str,
     ) {
-        if !self.checking || at.is_empty() {
+        // A read by another pointer never conflicts (§5.5, ADR-0029): it sees the current
+        // memory, and a pointer it keeps is itself a loan, which a later write through a
+        // unique loan conflicts with while it is live. Only a write, a free or a move (and an
+        // atomic access, which may write) can invalidate what a live loan points to.
+        if !self.checking || at.is_empty() || acc == Acc::Read {
             return;
         }
         for l in live.iter() {
@@ -1245,7 +1260,7 @@ impl<'a> Fa<'a> {
                 continue;
             }
             let k = self.kind_at(l, st);
-            if acc == Acc::Read && (k != Kind::Unique || !self.live_uniq.has(l)) {
+            if acc == Acc::Atomic && (k != Kind::Unique || !self.live_uniq.has(l)) {
                 continue;
             }
             if !self.paths.any_overlap(&self.loans[l].paths, at) {
@@ -1262,7 +1277,7 @@ impl<'a> Fa<'a> {
                 if acc == Acc::Write {
                     "may change or free"
                 } else {
-                    "reads"
+                    "atomically accesses"
                 },
                 self.at.map_or(String::new(), |(b, k)| format!(
                     ", at `{}`",
@@ -1555,12 +1570,17 @@ impl<'a> Fa<'a> {
                     let g = g.clone();
                     match acc {
                         Acc::Read => self.sum.reads.insert(g),
+                        Acc::Atomic => self.sum.atomics.insert(g),
                         Acc::Write => self.sum.writes.insert(g),
                     };
                 }
                 Root::Param(i) | Root::Ext(i, _) if acc == Acc::Write => {
                     let i = *i;
                     self.sum.writes_through.insert(i);
+                }
+                Root::Param(i) | Root::Ext(i, _) if acc == Acc::Atomic => {
+                    let i = *i;
+                    self.sum.atomics_through.insert(i);
                 }
                 _ => {}
             }
@@ -1804,6 +1824,12 @@ impl<'a> Fa<'a> {
                     Some(Effect::OutSlot { .. }) => (Some(Acc::Write), true),
                     _ => (None, false),
                 };
+                // A shared argument the callee may access atomically through (a `Ring`
+                // method through `&Ring`) is an atomic access, which may write (§8.3.4).
+                let acc = match acc {
+                    Some(Acc::Read) if sum.atomics_through.contains(&j) => Some(Acc::Atomic),
+                    a => a,
+                };
                 let owned = matches!(
                     call.and_then(|c| c.args.get(j)),
                     Some(ArgKind::Owned | ArgKind::Copy)
@@ -1819,6 +1845,8 @@ impl<'a> Fa<'a> {
                 for l in stored.iter() {
                     let la = if acc == Some(Acc::Write) && self.loans[l].kind != Kind::Shared {
                         Acc::Write
+                    } else if acc == Some(Acc::Atomic) {
+                        Acc::Atomic
                     } else {
                         Acc::Read
                     };
@@ -1868,7 +1896,7 @@ impl<'a> Fa<'a> {
                     origin.union(&made);
                     for (ps, ea) in &a.entries {
                         self.conflict(
-                            if acc == Acc::Write { *ea } else { Acc::Read },
+                            if acc == Acc::Read { Acc::Read } else { *ea },
                             ps,
                             &origin,
                             &live_l,
@@ -1958,11 +1986,12 @@ impl<'a> Fa<'a> {
                         {
                             continue;
                         }
-                        let ea = if acc == Acc::Write { *ea } else { Acc::Read };
+                        let ea = if acc == Acc::Read { Acc::Read } else { *ea };
                         for p in ps {
                             if let Root::Global(g) = self.paths.root_of(*p)
                                 && (sum.writes.contains(g)
-                                    || (ea == Acc::Write && sum.reads.contains(g)))
+                                    || (ea == Acc::Write
+                                        && (sum.reads.contains(g) || sum.atomics.contains(g))))
                             {
                                 let msg = format!(
                                     "{what} is lent a borrow of the global `{g}`, which it may change by name while the borrow is in use"
@@ -1979,7 +2008,11 @@ impl<'a> Fa<'a> {
                     }
                 }
                 // The callee's effects on globals by name (§7.1, §8.3.3).
-                for (acc, gs) in [(Acc::Write, &sum.writes), (Acc::Read, &sum.reads)] {
+                for (acc, gs) in [
+                    (Acc::Write, &sum.writes),
+                    (Acc::Atomic, &sum.atomics),
+                    (Acc::Read, &sum.reads),
+                ] {
                     for g in gs {
                         let p = self.paths.root(Root::Global(g.clone()));
                         let rule = if matches!(i.op, Op::CallExtern(..)) {
@@ -2022,10 +2055,7 @@ impl<'a> Fa<'a> {
                 for (j, a) in av.iter().enumerate() {
                     if let Some(acc) = a.acc {
                         for (ps, ea) in &a.entries {
-                            self.summary_access(
-                                if acc == Acc::Write { *ea } else { Acc::Read },
-                                ps,
-                            );
+                            self.summary_access(if acc == Acc::Read { Acc::Read } else { *ea }, ps);
                         }
                     }
                     if a.acc == Some(Acc::Write)
@@ -2163,9 +2193,13 @@ impl<'a> Fa<'a> {
                 Effect::Read { ptr } | Effect::Atomic { ptr } => {
                     let pi = self.info(ptr);
                     if let Some(ll) = &live_l {
-                        let w = format!("the read of line {line}");
+                        let (acc, w) = if matches!(e, Effect::Atomic { .. }) {
+                            (Acc::Atomic, format!("the atomic access of line {line}"))
+                        } else {
+                            (Acc::Read, format!("the read of line {line}"))
+                        };
                         self.conflict(
-                            Acc::Read,
+                            acc,
                             &pi.paths,
                             &pi.origin,
                             ll,
@@ -2176,7 +2210,12 @@ impl<'a> Fa<'a> {
                         );
                     }
                     if !self.checking {
-                        self.summary_access(Acc::Read, &pi.paths);
+                        let acc = if matches!(e, Effect::Atomic { .. }) {
+                            Acc::Atomic
+                        } else {
+                            Acc::Read
+                        };
+                        self.summary_access(acc, &pi.paths);
                     }
                     if self.want_reads
                         && matches!(e, Effect::Read { .. })
@@ -3007,13 +3046,14 @@ fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec
     for c in sccs(&deps) {
         let cyclic = c.len() > 1 || deps[c[0]].contains(&c[0]);
         let in_c: HashSet<usize> = c.iter().copied().collect();
-        // A summary only grows, and each growth adds at least one fact: a global read or
-        // written, or a parameter in `ties`, `stores_borrowed` or `writes_through`. So at most
+        // A summary only grows, and each growth adds at least one fact: a global read, written
+        // or accessed atomically, or a parameter in `ties`, `stores_borrowed`, `writes_through`
+        // or `atomics_through`. So at most
         // `height` growths happen in the component, each re-queuing at most every member; past
         // that bound something is wrong, and the check fails closed.
         let height: usize = c
             .iter()
-            .map(|&i| 2 * nglobals + 3 * m.fns[i].params.len() + 1)
+            .map(|&i| 3 * nglobals + 4 * m.fns[i].params.len() + 1)
             .sum();
         let limit = c.len() * (height + 1);
         let mut queue: std::collections::VecDeque<usize> = c.iter().copied().collect();
@@ -3039,6 +3079,7 @@ fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec
             s2.stores_borrowed.extend(s.stores_borrowed);
             s2.ties.extend(s.ties);
             s2.writes_through.extend(s.writes_through);
+            s2.atomics_through.extend(s.atomics_through);
             if s2 != sums.by_fn[name] {
                 sums.by_fn.insert(name.clone(), s2);
                 if entries.contains(&i) {
@@ -3086,6 +3127,7 @@ fn reference_summaries(mk: &Marked) -> Sums<'_> {
             s2.stores_borrowed.extend(s.stores_borrowed);
             s2.ties.extend(s.ties);
             s2.writes_through.extend(s.writes_through);
+            s2.atomics_through.extend(s.atomics_through);
             next.insert(f.name.clone(), s2);
         }
         let foreign = Sums::foreign_of(&entries, m, &next);

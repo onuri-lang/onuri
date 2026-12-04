@@ -1,4 +1,4 @@
-// ir: reject — borrow fuzzer seed 9130325 (review of #150), reduced: `sel(&G)` reads `G` while a `&mut` view of `G` (`s4`, written through) is still used later. The old checker accepts reads of a global under its `&mut` view (laxer than Rust; a change of `G` there is rejected); it runs clean. Recorded in disagree.txt.
+// ir: accept — borrow fuzzer seed 9130325 (review of #150), reduced: `sel(&G)` reads `G` while a `&mut` view of `G` (`s4`, written through) is still used later. A read never conflicts with a live loan (ADR-0029): it sees the current memory and keeps no loan past the call, so this is memory safe; the old checker accepts it too (its block value `{ let q3 = 2u32; s2 }` loses that `s4` is `&mut`).
 extern fn output(v: u32);
 global var G: FixedVec<u32, 4> = FixedVec::new();
 fn selm(s: &mut [u32]) -> &mut [u32] { return &mut s[0..s.len()]; }

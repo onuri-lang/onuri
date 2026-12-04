@@ -611,10 +611,9 @@ fn mkh(h: H) -> Tok { var g = h; return mkh2(&mut g); }
 /// view, a reborrow or a holder is read first too (syntax-v0 §6, *Order*), exactly as when the
 /// temporary borrows the place `&mut` itself. The old checker rejects these reads (the place is
 /// used while the reference is still to be used, Rust's E0503). The IR check, which decides
-/// alone from M3, accepts a read under a unique loan nothing has written through yet (ADR-0023
-/// decision 5), so with the old checker off they must run with §6's values; lowering first made
-/// the temporary before the read (`(a + 10) + (a + 10)`). Once a write went through the
-/// reference, the read conflicts and the IR check rejects it.
+/// alone from M3, accepts a read under a unique loan (ADR-0023 decision 5, ADR-0029), so with
+/// the old checker off they must run with §6's values; lowering first made the temporary before
+/// the read (`(a + 10) + (a + 10)`).
 #[test]
 fn reads_through_a_reference_before_a_temporary_come_first() {
     let pre = "global var trace: u64 = 0;
@@ -665,19 +664,22 @@ fn deref_then(r: &mut u32) -> u32 { return *r + peek(&mkm(r)); }
         assert_eq!(run_off(&s), 12_011, "{body}");
     }
     // A write through the reference, or a reborrow of it (a unique use of `ra`), before the
-    // read: the read of `a` now conflicts with `ra`, and the IR check alone rejects it (lowered
-    // the old way, it accepted both and printed 30 and 22).
-    for body in [
-        "var a = 1u32; let ra = &mut a; *ra = 5; let r = a + peek(&mkm(ra)); out(r);",
-        "var a = 1u32; let ra = &mut a; let rb = ra; out(a + peek(&mkm(rb))); out(a);",
+    // read: a read never conflicts with a live loan in the IR check (ADR-0029), so these run
+    // with the old checker off too, and the read still comes first, with §6's values: 5 + 15
+    // and 1 + 11 (lowered the old way, they printed 30 and 22). The old checker rejects them.
+    for (body, want) in [
+        (
+            "var a = 1u32; let ra = &mut a; *ra = 5; let r = a + peek(&mkm(ra)); out(r);",
+            20,
+        ),
+        (
+            "var a = 1u32; let ra = &mut a; let rb = ra; out(a + peek(&mkm(rb))); out(a);",
+            12_011,
+        ),
     ] {
         let s = src(body);
         reject(&s);
-        let ir = borrowck::shadow(&s, Candidate::A, false).ir.unwrap();
-        assert!(
-            ir.iter().any(|d| d.msg.contains("still in use")),
-            "{body}: the IR check accepts: {ir:?}"
-        );
+        assert_eq!(run_off(&s), want, "{body}");
     }
     // Both checkers accept, with Rust's values: a read through the reference itself (`*r`,
     // before the temporary), a place the reference does not reach, and a read after the

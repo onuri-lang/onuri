@@ -1,0 +1,10 @@
+// ir: reject — ADR-0029 boundary, local: the view `t` of `a` formed under the written `&mut` view `s` is in use across a write through `s`
+extern fn output(v: u32);
+#[entry] fn main() {
+    var a = [1u32, 2, 3, 4];
+    let s = &mut a[0..2];
+    s[0] = 3;
+    let t = &a[0..2];
+    s[1] = 5;
+    output(t[1]);
+}

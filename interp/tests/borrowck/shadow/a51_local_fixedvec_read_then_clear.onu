@@ -1,0 +1,12 @@
+// ir: reject — ADR-0029 boundary, a local `FixedVec`: a view read under `&mut v` is in use after `r.clear()` through the unique loan
+extern fn output(v: u32);
+fn rd(s: &[u32]) -> u32 { if s.len() > 0 { return s[0]; } return 0; }
+#[entry] fn main() {
+    var v: FixedVec<u32, 4> = FixedVec::new();
+    let _ = v.push(1u32);
+    let r = &mut v;
+    let _ = r.push(2u32);
+    let t = v.as_slice();
+    r.clear();
+    output(rd(t));
+}
