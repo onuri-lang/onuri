@@ -1986,9 +1986,14 @@ impl<'m> Cg<'m> {
             });
         };
         let mut wide: HashMap<String, i64> = HashMap::new();
-        for b in &f.blocks {
-            for (p, _) in &b.params {
-                alloc(&mut wide, p);
+        for (bi, b) in f.blocks.iter().enumerate() {
+            // The entry block's parameters, when present, restate the function's (spec/ir-v0.md
+            // section 8): they are the caller's argument slots above, not new values. A frame
+            // slot for them would shadow the argument and read as garbage.
+            if bi > 0 {
+                for (p, _) in &b.params {
+                    alloc(&mut wide, p);
+                }
             }
             for i in &b.insts {
                 if let Some(d) = &i.dest {
