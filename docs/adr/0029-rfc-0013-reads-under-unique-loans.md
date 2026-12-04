@@ -30,7 +30,7 @@ Tests (`interp/tests/borrowck/shadow/`): accepted and clean under the debug chec
 
 - R4: `a41` is accepted, and the old-accepts / IR-rejects count of the borrow fuzzer for this class is 0. On the corpora, no other verdict changes; `a42`, `a49` and `a52` are `old-rejects-new-accepts` (`precision`) entries in `disagree.txt`.
 - From M3, when the IR check decides alone, syntax-v0 §6's reference rule reads: while a `&mut` is live, nothing else changes the place, and nothing borrowed from it is in use when it changes. Plain reads under a live `&mut` compile. This is the second place (after ADR-0023 decision 5) where Onuri's rule is weaker than Rust's exclusivity; it adds no feature (R10) and stays memory safe. A backend that wants `noalias` for `&mut` needs a later RFC, as §8.5 already says.
-- Evaluation order matters more for such reads: their value depends on whether they run before or after a write through the `&mut`. Lowering must follow syntax-v0 §6's order, which §11.6 already makes an M3 blocker for every program (the `order` entries of `disagree.txt`), not only for these.
+- Evaluation order matters more for such reads: their value depends on whether they run before or after a write through the `&mut`. Lowering must follow syntax-v0 §6's order, which §11.6 already makes an M3 blocker for every program (the `order` entries of `disagree.txt`), not only for these. `temporaries.rs::reads_through_a_reference_before_a_temporary_come_first` had pinned the IR check's rejection of a read after a write through the reference (`*ra = 5; a + peek(&mkm(ra))`, which the old lowering ran as 30 instead of 20); it now runs both such programs with the old checker off and checks §6's values (20, and 12 then 11).
 
 ## Revert
 
