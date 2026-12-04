@@ -727,6 +727,7 @@ impl<'a> Ev<'a> {
             line,
             tasks: None,
             tasks_n: None,
+            jni: None,
         }));
         // A side lowering to fold one const: not the program's marked IR (RFC-0013 §4.3).
         let m =

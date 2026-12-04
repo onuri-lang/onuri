@@ -79,6 +79,26 @@ thread_local! {
     static C_LIBRARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    // The program has `#[export(jni = …)]` natives (`front::jni`, ADR-0031): its JNI handle
+    // types are the interim structs whose `raw` field only `unsafe` code reads or sets.
+    static JNI_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `name` is an interim JNI handle type of the program being lowered (ADR-0031).
+fn jni_handle(name: &str) -> bool {
+    JNI_PROGRAM.with(|j| j.get()) && super::jni::is_handle(name)
+}
+
+fn jni_raw_unsafe(line: usize, name: &str) -> Diag {
+    boundary::unsafe_required(
+        line,
+        format!(
+            "`{name}` is a JNI handle (ADR-0031): its reference is read and a handle is made only inside `unsafe`, so safe code can neither forge one nor keep its bits"
+        ),
+    )
+}
+
 /// Runs `f` with C-library lowering on (RFC-0014 §3.2), restoring the old mode after.
 pub fn with_c_library<T>(f: impl FnOnce() -> T) -> T {
     // Restores the old mode also when `f` unwinds.
@@ -92,7 +112,7 @@ pub fn with_c_library<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn c_library() -> bool {
+pub(super) fn c_library() -> bool {
     C_LIBRARY.with(|c| c.get())
 }
 
@@ -463,7 +483,7 @@ fn same_holder(place: &Expr, value: &Expr) -> bool {
 }
 
 /// Every expression in `stmts`, outermost first.
-fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
+pub(super) fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
     fn ex<'e>(e: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
         f(e);
         match &e.kind {
@@ -1324,7 +1344,7 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 /// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
 /// Built-in functions called by a bare name (`addr_of(x)`): lowering treats a call of one of
 /// these names as the built-in, so no function, extern or exported symbol may take the name.
-pub const BUILTIN_FNS: &[&str] = &["addr_of", "export_addr"];
+pub const BUILTIN_FNS: &[&str] = &["addr_of", "export_addr", "jnix_register"];
 
 /// `mem::take(&mut p)` and `mem::replace(&mut p, v)` (RFC-0012 §4.7.1): the only ways to take a
 /// movable value out of a place that must stay whole, such as a `global var` (B1).
@@ -1662,6 +1682,13 @@ fn u64t() -> Ty {
     Ty::Int {
         signed: false,
         bits: 64,
+    }
+}
+
+fn i32t() -> Ty {
+    Ty::Int {
+        signed: true,
+        bits: 32,
     }
 }
 
@@ -2903,6 +2930,9 @@ impl Fx<'_> {
             ExprKind::Call(name, args) if MEM_FNS.contains(&name.as_str()) => {
                 let t = self.lower_mem(name, args, line)?;
                 (None, t)
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[2] => {
+                (Some(self.jni_register(args, line)?), i32t())
             }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[0] => {
                 if self.unsafe_depth == 0 {
@@ -5289,6 +5319,7 @@ impl Fx<'_> {
             ExprKind::ArrayRepeatN(..) => None,
             ExprKind::Var(n) => self.name_ty(n),
             ExprKind::Call(f, _) if f == BUILTIN_FNS[1] => Some(u64t()),
+            ExprKind::Call(f, _) if f == BUILTIN_FNS[2] => Some(i32t()),
             ExprKind::Call(f, _) if MEM_FNS.contains(&f.as_str()) => self.mem_ty(e),
             ExprKind::Call(f, _) => {
                 let s = self.sigs.get(f)?;
@@ -6720,6 +6751,9 @@ impl Fx<'_> {
                     .iter()
                     .position(|x| x == f && !x.starts_with('.'))
                     .ok_or_else(|| err(line, format!("`{name}` has no field `{f}`")))?;
+                if jni_handle(name) && self.unsafe_depth == 0 {
+                    return Err(jni_raw_unsafe(line, name));
+                }
                 match boundary::c_field(name, k) {
                     Some(boundary::CField::Raw(_)) if self.unsafe_depth == 0 => {
                         return Err(boundary::unsafe_required(
@@ -8041,6 +8075,9 @@ impl Fx<'_> {
     ) -> R<()> {
         let info = resource(tyname)
             .ok_or_else(|| err(line, format!("unknown resource type `{tyname}`")))?;
+        if jni_handle(tyname) && self.unsafe_depth == 0 {
+            return Err(jni_raw_unsafe(line, tyname));
+        }
         if let Some(l) = boundary::layout_c(tyname) {
             return self.construct_c(dst, tyname, &info, &l, inits, line);
         }
@@ -11406,6 +11443,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
 }
 
 fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
+    // RFC-0011 4.5: `#[export(jni = …)]` natives get their glue and `JNI_OnLoad` (ADR-0031).
+    let expanded = super::jni::expand(items_in, c_library())?;
+    JNI_PROGRAM.with(|j| j.set(expanded.is_some()));
+    let items_in: &[Item] = expanded.as_deref().unwrap_or(items_in);
     let mut flat = Vec::new();
     let mut rc_fns = std::collections::HashSet::new();
     flatten(items_in, false, cand, &mut flat, &mut rc_fns)?;

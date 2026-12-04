@@ -9,58 +9,58 @@
 // reaches Onuri. A lone surrogate is not text (S7): the call throws
 // `IllegalArgumentException` and returns null. So is a string longer than the buffer.
 //
-// This is the interim form of ADR-0024 until RFC-0011's `std::jni` and `#[export(jni = …)]`
-// exist (core steps 3 and 5, Android step 3): the JNI names are written by hand, a Java object
-// is a raw `u64` handle (as `ANativeWindow*` is in the L1 litmus), and the function table is
-// a `#[layout(c)]` struct read through the raw pointer in `JNIEnv` with `(*env.functions).f`,
-// inside `unsafe`. Every entry of the table that this library calls is declared with its JNI
-// index (jni.h); the others are `u64` padding. `cg-a64/tests/jni.rs` checks the indices
-// against the JDK's jni.h when one is installed.
+// The natives are RFC-0011's `#[export(jni = …)]` form (section 4.5, ADR-0031): the compiler
+// generates `JNI_OnLoad`, which checks the class, its loader and each method's declaration and
+// binds both natives with `RegisterNatives`; the library exports no `Java_…` symbol. The glue
+// checks that `s` is a `java.lang.String` (`IsInstanceOf`) before `echo` runs, and turns
+// `Err(JniError::Exception)` into the pending exception Java sees.
+//
+// Until `std::jni` (RFC-0011 core step 5) gives `jni::read_str` and `jni::new_str`, the string
+// calls are raw JNI: this file declares the part of the `JNIEnv` table it calls (`Table`, with
+// each entry's jni.h index; the other slots are `u64` padding), reaches it through `Env`'s raw
+// `functions` pointer inside `unsafe`, and passes a handle's reference as `s.raw`, which is
+// read only inside `unsafe` (ADR-0031). `cg-a64/tests/jni_roundtrip.rs` checks the indices.
 //
 // Threads: Java may call `echo` on any thread at once (RFC-0011 section 4.8), so it touches no
-// plain global. `JNI_OnLoad` records that it ran in an `Atomic`, which `Echo.loaded()` reads.
-// No function's address is taken, so no helper is an any-thread root (ADR-0022).
+// global. No function's address is taken, so no helper is an any-thread root (ADR-0022).
 
-#[layout(c)] pub struct JNIEnv { functions: *JNINativeInterface }
-#[layout(c)] pub struct JavaVM { functions: *JNIInvokeInterface }
-
-// struct JNIInvokeInterface (jni.h): reserved0..2, DestroyJavaVM, AttachCurrentThread,
-// DetachCurrentThread, then GetEnv at index 6.
-#[layout(c)] pub struct JNIInvokeInterface {
-    r0: [u64; 6],
-    get_env: Option<unsafe fn(&JavaVM, &mut u64, i32) -> i32>,                    // 6
-}
-
-// struct JNINativeInterface (jni.h), up to ExceptionCheck (JNI 1.6). Object handles are `u64`;
+// struct JNINativeInterface (jni.h), the entries `echo` calls. Object references are `u64`;
 // `jboolean` is `u8`; `jsize` and `jint` are `i32`; `jchar` is `u16`.
-#[layout(c)] pub struct JNINativeInterface {
+#[layout(c)] pub struct Table {
     r0: [u64; 6],
-    find_class: Option<unsafe fn(&JNIEnv, &[u8; 64]) -> u64>,                      // 6
+    find_class: Option<unsafe fn(&Env, &[u8; 64]) -> u64>,                      // 6
     r7: [u64; 7],
-    throw_new: Option<unsafe fn(&JNIEnv, u64, &[u8; 64]) -> i32>,                  // 14
+    throw_new: Option<unsafe fn(&Env, u64, &[u8; 64]) -> i32>,                  // 14
     r15: [u64; 148],
-    new_string: Option<unsafe fn(&JNIEnv, &[u16; 1024], i32) -> u64>,              // 163
-    get_string_length: Option<unsafe fn(&JNIEnv, u64) -> i32>,                     // 164
+    new_string: Option<unsafe fn(&Env, &[u16; 1024], i32) -> u64>,              // 163
+    get_string_length: Option<unsafe fn(&Env, u64) -> i32>,                     // 164
     r165: [u64; 55],
-    get_string_region: Option<unsafe fn(&JNIEnv, u64, i32, i32, &mut [u16; 1024])>, // 220
+    get_string_region: Option<unsafe fn(&Env, u64, i32, i32, &mut [u16; 1024])>, // 220
     r221: [u64; 7],
-    exception_check: Option<unsafe fn(&JNIEnv) -> u8>,                             // 228
+    exception_check: Option<unsafe fn(&Env) -> u8>,                             // 228
 }
+#[layout(c)] pub struct TableAt { p: *Table }
 
-const JNI_VERSION_1_6: i32 = 0x00010006;
-const JNI_OK: i32 = 0;
-const JNI_ERR: i32 = -1;
 // UTF-16 units one call reads; a longer string throws (RFC-0011 section 4.9, `TooLong`).
 const CAP: u32 = 1024;
 
-global var LOADED: Atomic<u32> = 0;
+// The `JNIEnv` table of this call, as `Table`.
+fn table(env: &Env) -> TableAt {
+    var t = TableAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the `JNIEnv*` of the current call; its first word is the table.
+        t.p = env.functions;
+    }
+    return t;
+}
 
 // Whether an exception is pending. A table without the entry counts as one, so the caller
 // returns at once (a JVM always has it; this only keeps a broken table from going further).
-fn exception_check(env: &JNIEnv) -> bool {
+fn exception_check(env: &Env) -> bool {
+    let t = table(env);
     unsafe {
-        // Invariant: `env` is the `JNIEnv*` of the current call and its table is the JVM's.
-        let f = (*env.functions).exception_check;
+        // Invariant: `t` is the JVM's table for `env`.
+        let f = (*t.p).exception_check;
         match f {
             Some(g) => { return g(env) != 0u8; }
             None => { return true; }
@@ -69,34 +69,37 @@ fn exception_check(env: &JNIEnv) -> bool {
 }
 
 // `GetStringLength`; -1 if the table has no entry.
-fn string_length(env: &JNIEnv, s: u64) -> i32 {
+fn string_length(env: &Env, s: &JString) -> i32 {
+    let t = table(env);
     unsafe {
-        // Invariant: `s` is the non-null `jstring` the JVM passed to this call.
-        let f = (*env.functions).get_string_length;
+        // Invariant: `s` is a live `jstring` of this call (the glue checked its class).
+        let f = (*t.p).get_string_length;
         match f {
-            Some(g) => { return g(env, s); }
+            Some(g) => { return g(env, s.raw); }
             None => { return -1; }
         }
     }
 }
 
 // `GetStringRegion(s, 0, n, units)`; the caller checks for an exception afterwards.
-fn string_region(env: &JNIEnv, s: u64, n: i32, units: &mut [u16; 1024]) -> bool {
+fn string_region(env: &Env, s: &JString, n: i32, units: &mut [u16; 1024]) -> bool {
+    let t = table(env);
     unsafe {
         // Invariant: 0 <= n <= 1024, checked by the caller, so the JVM writes inside `units`.
-        let f = (*env.functions).get_string_region;
+        let f = (*t.p).get_string_region;
         match f {
-            Some(g) => { g(env, s, 0, n, units); return true; }
+            Some(g) => { g(env, s.raw, 0, n, units); return true; }
             None => { return false; }
         }
     }
 }
 
 // `NewString(units, n)`: a new local reference, or 0 with `OutOfMemoryError` pending.
-fn new_string(env: &JNIEnv, units: &[u16; 1024], n: i32) -> u64 {
+fn new_string(env: &Env, units: &[u16; 1024], n: i32) -> u64 {
+    let t = table(env);
     unsafe {
         // Invariant: 0 <= n <= 1024, so the JVM reads inside `units`.
-        let f = (*env.functions).new_string;
+        let f = (*t.p).new_string;
         match f {
             Some(g) => { return g(env, units, n); }
             None => { return 0u64; }
@@ -117,87 +120,67 @@ fn put_cstr(dst: &mut [u8; 64], s: &[u8]) {
     }
 }
 
-// Throws `java.lang.IllegalArgumentException(msg)`. If `FindClass` fails, the
-// `NoClassDefFoundError` it leaves pending is what Java sees (RFC-0011 section 4.12).
-// The class name and message are ASCII, so they are valid Modified UTF-8.
-fn throw_iae(env: &JNIEnv, msg: &[u8]) {
+// Throws `java.lang.IllegalArgumentException(msg)` and gives the `Err` that leaves it pending
+// for Java. If `FindClass` fails, the `NoClassDefFoundError` it leaves pending is what Java
+// sees (RFC-0011 section 4.12). The class name and message are ASCII, so they are valid
+// Modified UTF-8.
+fn throw_iae(env: &Env, msg: &[u8]) -> JniError {
     var name = [0u8; 64];
     put_cstr(&mut name, &b"java/lang/IllegalArgumentException");
     var text = [0u8; 64];
     put_cstr(&mut text, msg);
+    let t = table(env);
     unsafe {
         // Invariant: no exception is pending (every caller has just checked), and both
         // strings are NUL-terminated inside their arrays.
-        let fc = (*env.functions).find_class;
-        let tn = (*env.functions).throw_new;
+        let fc = (*t.p).find_class;
+        let tn = (*t.p).throw_new;
         match fc {
             Some(f) => {
                 let cls = f(env, &name);
-                if cls == 0u64 { return; }
-                match tn {
-                    Some(t) => { let _ = t(env, cls, &text); }
-                    None => {}
+                if cls != 0u64 {
+                    match tn {
+                        Some(g) => { let _ = g(env, cls, &text); }
+                        None => {}
+                    }
                 }
             }
             None => {}
         }
     }
+    return JniError::Exception;
 }
 
-// The JVM calls this once, when `System.loadLibrary` loads the library, on that thread. The
-// library needs JNI 1.6 (`GetStringRegion` is 1.2, `ExceptionCheck` 1.2): if `GetEnv` refuses
-// that version or gives no `JNIEnv`, the load fails (`JNI_ERR`, `UnsatisfiedLinkError`).
-#[export("JNI_OnLoad")]
-pub fn jni_on_load(vm: &JavaVM, reserved: *u8) -> i32 {
-    var env = 0u64;
-    unsafe {
-        // Invariant: `vm` is the `JavaVM*` the JVM passed; `env` is written by `GetEnv`.
-        let f = (*vm.functions).get_env;
-        match f {
-            Some(g) => {
-                if g(vm, &mut env, JNI_VERSION_1_6) != JNI_OK || env == 0u64 {
-                    return JNI_ERR;
-                }
-            }
-            None => { return JNI_ERR; }
-        }
-    }
-    LOADED.store(1);
-    return JNI_VERSION_1_6;
-}
-
-// `static native boolean loaded()`: whether `JNI_OnLoad` ran in this process.
-#[export("Java_dev_onuri_jni_Echo_loaded")]
-pub fn loaded(env: &JNIEnv, cls: u64) -> u8 {
-    return LOADED.load() as u8;
+// `static native boolean loaded()`: true. Only a registered native can be called, and
+// `RegisterNatives` runs only in the generated `JNI_OnLoad`, after its checks.
+#[export(jni = "dev.onuri.jni.Echo.loaded")]
+pub fn loaded(env: &Env, cls: &JClass) -> bool {
+    return true;
 }
 
 // `static native String echo(String s)`: the same text back, as a new string; null for null.
-#[export("Java_dev_onuri_jni_Echo_echo")]
-pub fn echo(env: &JNIEnv, cls: u64, s: u64) -> u64 {
-    if s == 0u64 {
-        return unsafe { 0u64 };
-    }
-    let n = string_length(env, s);
+#[export(jni = "dev.onuri.jni.Echo.echo")]
+pub fn echo(env: &Env, cls: &JClass, s: Option<&JString>) -> Result<Option<&JString>, JniError> {
+    let js: &JString = match s {
+        Some(x) => x,
+        None => { return Ok(None); }
+    };
+    let n = string_length(env, js);
     if exception_check(env) {
-        return unsafe { 0u64 };
+        return Err(JniError::Exception);
     }
     if n < 0 || n > CAP as i32 {
-        throw_iae(env, &b"onuri: string longer than 1024 UTF-16 units");
-        return unsafe { 0u64 };
+        return Err(throw_iae(env, &b"onuri: string longer than 1024 UTF-16 units"));
     }
     var units = [0u16; 1024];
-    if !string_region(env, s, n, &mut units) || exception_check(env) {
-        return unsafe { 0u64 };
+    if !string_region(env, js, n, &mut units) || exception_check(env) {
+        return Err(JniError::Exception);
     }
     var bytes = [0u8; 3072];
     var m = 0u32;
     match text::utf16_to_utf8(&units[0..n as u32], &mut bytes) {
         Ok(len) => { m = len; }
-        Err(_) => {
-            throw_iae(env, &b"onuri: lone surrogate (not text)");
-            return unsafe { 0u64 };
-        }
+        Err(_) => { return Err(throw_iae(env, &b"onuri: lone surrogate (not text)")); }
     }
     var out = [0u16; 1024];
     var k = 0u32;
@@ -206,16 +189,21 @@ pub fn echo(env: &JNIEnv, cls: u64, s: u64) -> u64 {
             match text::utf8_to_utf16(t, &mut out) {
                 Ok(len) => { k = len; }
                 Err(_) => {
-                    throw_iae(env, &b"onuri: string longer than 1024 UTF-16 units");
-                    return unsafe { 0u64 };
+                    return Err(throw_iae(env, &b"onuri: string longer than 1024 UTF-16 units"));
                 }
             }
         }
-        Err(_) => {
-            throw_iae(env, &b"onuri: invalid UTF-8");
-            return unsafe { 0u64 };
-        }
+        Err(_) => { return Err(throw_iae(env, &b"onuri: invalid UTF-8")); }
     }
     let r = new_string(env, &out, k as i32);
-    return unsafe { r };
+    if r == 0u64 {
+        // `NewString` failed: `OutOfMemoryError` is pending (or the table has no entry, and
+        // the glue throws `IllegalStateException`).
+        return Err(JniError::Exception);
+    }
+    unsafe {
+        // Invariant: `r` is the new local reference `NewString` returned for this call.
+        let h = JString { raw: r };
+        return Ok(Some(h));
+    }
 }

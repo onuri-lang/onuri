@@ -1,4 +1,5 @@
-//! A static AArch64 test host for the JNI library (criterion 1c, ADR-0024),
+//! A static AArch64 test host for the JNI library (criterion 1c, ADR-0024,
+//! ADR-0031),
 //! assembled here with `cg_a64::asm`, so it runs where no arm64 toolchain or
 //! JDK is installed: on a64-sim and under `qemu-aarch64`.
 //!
@@ -20,12 +21,20 @@
 //! may. A Java string is an object `{ len: u32, pad: u32, units: [u16] }` and
 //! its handle is its address.
 //!
+//! The generated `JNI_OnLoad` runs its checks against simple mocks: one
+//! class handle for every `FindClass`, one app class loader (`LOADER`) that
+//! is neither the platform loader (`PLATFORM`) nor an instance of anything
+//! `IsInstanceOf` is asked about, a reflected method (`REFL`) whose
+//! declaring class is the class, and `NewGlobalRef` as the identity.
+//! `RegisterNatives` takes exactly one method and records its `fnPtr`.
+//!
 //! `_start` calls `JNI_OnLoad(vm, NULL)` (must return `JNI_VERSION_1_6`),
-//! `loaded()` (must be 1), then `echo` on every case, and writes one byte
-//! per check to stdout, then a newline, and exits 0: `P` passed, `F`
-//! failed, `X` a callee-saved register (X25–X28) changed. A case expects
-//! either the same text back as a new string, or null with the
-//! `IllegalArgumentException` that `ThrowNew` raised pending.
+//! checks that it registered two natives, calls the first (`loaded()`, must
+//! be 1), then the second (`echo`) on every case, and writes one byte per
+//! check to stdout, then a newline, and exits 0: `P` passed, `F` failed, `X`
+//! a callee-saved register (X25–X28) changed. A case expects either the same
+//! text back as a new string, or null with the `IllegalArgumentException`
+//! that `ThrowNew` raised pending.
 
 #![allow(dead_code)]
 
@@ -45,6 +54,13 @@ const D_VM: u64 = 0x8;
 const D_PENDING: u64 = 0x10;
 const D_ARENA: u64 = 0x18;
 const D_CLS: u64 = 0x20;
+const D_LOADER: u64 = 0x28;
+const D_PLATFORM: u64 = 0x30;
+const D_REFL: u64 = 0x38;
+const D_MID: u64 = 0x40;
+/// How many natives `RegisterNatives` recorded, then their `fnPtr`s.
+const D_REGN: u64 = 0x48;
+const D_REG: u64 = 0x50;
 const D_ENV_TABLE: u64 = 0x100;
 const D_VM_TABLE: u64 = 0x900;
 const D_OUT: u64 = 0xA00;
@@ -55,6 +71,10 @@ const ARENA: u64 = 0x4_0000;
 const ENV: u64 = DATA + D_ENV;
 const VM: u64 = DATA + D_VM;
 const CLS: u64 = DATA + D_CLS;
+const LOADER: u64 = DATA + D_LOADER;
+const PLATFORM: u64 = DATA + D_PLATFORM;
+const REFL: u64 = DATA + D_REFL;
+const MID: u64 = DATA + D_MID;
 const JUNK_HI: u64 = 0x5a5a_a5a5_0000_0000;
 
 /// What one `echo` case expects.
@@ -346,6 +366,93 @@ pub fn build(so: &[u8], cases: &[(Vec<u16>, Expect)], exports: impl Fn(&str) -> 
     a.mov(x(0), 0);
     a.junk_ret(32);
 
+    // A mock that returns the constant `v` as a result of `bits` (64: a
+    // reference or id; 32: a `jint`).
+    let konst = |a: &mut A, v: u64, bits: u32| -> u64 {
+        let at = a.0.here() as u64;
+        a.entry(ENV, false, bad_env, pending);
+        a.mov(x(0), v);
+        a.junk_ret(bits);
+        at
+    };
+    let ensure_capacity = konst(&mut a, 0, 32);
+    let get_method_id = konst(&mut a, MID, 64);
+    let call_static_object = konst(&mut a, PLATFORM, 64);
+    let to_reflected = konst(&mut a, REFL, 64);
+
+    // CallObjectMethodA(env, obj, mid, args): `getDeclaringClass` of the
+    // reflected method is the class; `getClassLoader` of anything is LOADER.
+    let call_object = a.0.here() as u64;
+    a.entry(ENV, false, bad_env, pending);
+    let not_refl = a.label();
+    a.mov(x(9), REFL);
+    a.cmp(x(1), x(9));
+    a.bc(Cond::Ne, not_refl);
+    a.mov(x(0), CLS);
+    a.junk_ret(64);
+    a.bind(not_refl);
+    a.mov(x(0), LOADER);
+    a.junk_ret(64);
+
+    // IsSameObject(env, a, b): a == b.
+    let is_same = a.0.here() as u64;
+    a.entry(ENV, false, bad_env, pending);
+    a.cmp(x(1), x(2));
+    a.i(alias::cset(Width::W, x(0), Cond::Eq).unwrap());
+    a.junk_ret(8);
+
+    // IsInstanceOf(env, obj, cls): every object but the loader.
+    let is_instance = a.0.here() as u64;
+    a.entry(ENV, false, bad_env, pending);
+    a.mov(x(9), LOADER);
+    a.cmp(x(1), x(9));
+    a.i(alias::cset(Width::W, x(0), Cond::Ne).unwrap());
+    a.junk_ret(8);
+
+    // NewGlobalRef(env, obj): obj.
+    let new_global = a.0.here() as u64;
+    a.entry(ENV, false, bad_env, pending);
+    a.mov_reg(x(0), x(1));
+    a.junk_ret(64);
+
+    // DeleteLocalRef(env, obj): exempt.
+    let delete_local = a.0.here() as u64;
+    a.entry(ENV, true, bad_env, pending);
+    a.junk_ret(0);
+
+    // RegisterNatives(env, cls, methods, 1): records `methods[0].fnPtr`.
+    let register = a.0.here() as u64;
+    a.entry(ENV, false, bad_env, pending);
+    a.i(alias::sxtw(x(3), x(3)));
+    a.cmp_imm(x(3), 1);
+    a.bc(Cond::Ne, bad_arg);
+    a.mov(x(9), CLS);
+    a.cmp(x(1), x(9));
+    a.bc(Cond::Ne, bad_arg);
+    a.data();
+    a.ld(MemOp::Ldr64, x(11), x(9), D_REGN as u32);
+    a.cmp_imm(x(11), 4);
+    a.bc(Cond::Hs, bad_arg);
+    a.ld(MemOp::Ldr64, x(12), x(2), 16);
+    a.add(x(13), x(9), D_REG as u32);
+    a.add_reg(x(13), x(13), x(11), 3);
+    a.i(Inst::Ldst {
+        op: MemOp::Str64,
+        rt: x(12),
+        addr: Addr::base(x(13)),
+    });
+    a.add(x(11), x(11), 1);
+    a.i(Inst::Ldst {
+        op: MemOp::Str64,
+        rt: x(11),
+        addr: Addr::Uimm {
+            rn: x(9),
+            off: D_REGN as u32,
+        },
+    });
+    a.mov(x(0), 0);
+    a.junk_ret(32);
+
     // GetEnv(vm, penv, version): JNI_EVERSION above 1.6.
     let get_env = a.0.here() as u64;
     a.entry(VM, true, bad_env, pending);
@@ -386,12 +493,17 @@ pub fn build(so: &[u8], cases: &[(Vec<u16>, Expect)], exports: impl Fn(&str) -> 
     let put = |a: &mut A| {
         a.ld_post(MemOp::Strb, x(9), x(21), 1);
     };
-    // Calls the export at `addr`; X9 = 'X' if X25–X28 changed, else 0.
+    // Calls the code at `addr`, or (`addr` < 0x1000) at the address the
+    // data segment holds at that offset; X24 = 'X' if X25–X28 changed, else 0.
     let call = |a: &mut A, addr: u64| {
         for k in 25..=28u8 {
             a.mov(x(k), JUNK_HI | (k as u64) << 8);
         }
-        a.mov(x(16), addr);
+        if addr < 0x1000 {
+            a.ld(MemOp::Ldr64, x(16), x(19), addr as u32);
+        } else {
+            a.mov(x(16), addr);
+        }
         a.i(Inst::Blr { rn: x(16) });
         let (same, end) = (a.label(), a.label());
         for k in 25..=28u8 {
@@ -435,10 +547,14 @@ pub fn build(so: &[u8], cases: &[(Vec<u16>, Expect)], exports: impl Fn(&str) -> 
     a.orr(Width::W, x(0), Reg::ZR, x(0));
     a.cmp(x(0), x(11));
     verdict(&mut a, Cond::Eq);
-    // loaded() == 1
+    // Two natives registered.
+    a.ld(MemOp::Ldr64, x(9), x(19), D_REGN as u32);
+    a.cmp_imm(x(9), 2);
+    verdict(&mut a, Cond::Eq);
+    // loaded() == 1, the first native registered.
     a.mov(x(0), ENV);
     a.mov(x(1), CLS);
-    call(&mut a, exports("Java_dev_onuri_jni_Echo_loaded"));
+    call(&mut a, D_REG);
     a.and_imm(Width::X, x(0), x(0), 0xff);
     a.cmp_imm(x(0), 1);
     verdict(&mut a, Cond::Eq);
@@ -453,7 +569,7 @@ pub fn build(so: &[u8], cases: &[(Vec<u16>, Expect)], exports: impl Fn(&str) -> 
     a.mov(x(0), ENV);
     a.mov(x(1), CLS);
     a.mov_reg(x(2), x(23));
-    call(&mut a, exports("Java_dev_onuri_jni_Echo_echo"));
+    call(&mut a, D_REG + 8);
     a.ld(MemOp::Ldr64, x(11), x(20), 8);
     let (throws, fail, pass, next) = (a.label(), a.label(), a.label(), a.label());
     a.cmp_imm(x(11), 2);
@@ -541,6 +657,16 @@ pub fn build(so: &[u8], cases: &[(Vec<u16>, Expect)], exports: impl Fn(&str) -> 
             "ExceptionCheck" => exception_check,
             "FindClass" => find_class,
             "ThrowNew" => throw_new,
+            "EnsureLocalCapacity" => ensure_capacity,
+            "GetMethodID" | "GetStaticMethodID" => get_method_id,
+            "CallObjectMethodA" => call_object,
+            "CallStaticObjectMethodA" => call_static_object,
+            "ToReflectedMethod" => to_reflected,
+            "IsSameObject" => is_same,
+            "IsInstanceOf" => is_instance,
+            "NewGlobalRef" => new_global,
+            "DeleteLocalRef" => delete_local,
+            "RegisterNatives" => register,
             n if n.starts_with("reserved") => continue,
             _ => stub,
         };
