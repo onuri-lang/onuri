@@ -119,6 +119,18 @@ thread_local! {
     static CAND_A: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether `e` copies a stored view out of its field: `h.d`, also inside `unsafe { … }`. Such a
+/// copy is a shared view, whatever the field's type: a `&mut` view field is never copied as a
+/// `&mut` (syntax-v0 §6; RFC-0013 §5.3, M8-2), whether it is bound directly (`let t = h.d;`) or
+/// through a block, `if`, `match` or `unsafe` value (`let t = { h.d };`).
+fn copies_view_field(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Field(..) => true,
+        ExprKind::UnsafeBlock(st, x) if st.is_empty() => copies_view_field(x),
+        _ => false,
+    }
+}
+
 /// Values of this type are copied, not moved (scalars, and arrays and structs of copyable parts).
 fn is_copy(t: &Ty) -> bool {
     match t {
@@ -4659,7 +4671,8 @@ impl Fx<'_> {
             | ExprKind::Try(..) => {
                 let (p, et, len, m, k) =
                     self.view_as(e, borrowck::Marker::Shared, borrowck::Role::Let, e)?;
-                return Ok(Binding::Slice(p, et, len, m, k));
+                // `unsafe { h.d }` copies the stored view as `h.d` does: shared.
+                return Ok(Binding::Slice(p, et, len, m && !copies_view_field(e), k));
             }
             // A stored view copied out of its field (`let t = tok.text;`) is shared.
             ExprKind::Field(..) => {
@@ -7695,7 +7708,9 @@ impl Fx<'_> {
                     }
                     _ => self.view(e)?,
                 };
-                *m &= vm && !matches!(e.kind, ExprKind::Inout(_));
+                // A stored view copied out of its field is shared, as `let t = h.d;` is: a
+                // `&mut` view field is never copied as a `&mut` (RFC-0013 §5.3, M8-2).
+                *m &= vm && !matches!(e.kind, ExprKind::Inout(_)) && !copies_view_field(e);
                 match got {
                     Some((gt, gk, gl)) if *gt != et || *gk != k => {
                         return Err(err(

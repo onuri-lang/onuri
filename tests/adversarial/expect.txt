@@ -2364,6 +2364,38 @@ reject type line=5 msg=the index changes `p`, which it indexes into; bind the in
 == loan_alias/judge0018b_u1_vec_arr_seq.onu
 reject type line=5 msg=this parameter is a reference; pass `&mut x`
 
+== loan_alias/mf_block_copy_global.onu
+reject type line=11 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/mf_block_copy_local.onu
+reject type line=8 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/mf_block_copy_read_ok.onu
+accept
+[]: interp [3] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/mf_block_copy_write.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_if_copy.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_in_place_ok.onu
+accept
+[]: interp [14] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/mf_match_copy.onu
+reject type line=10 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_nested_copy.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_param_holder_copy.onu
+reject type line=4 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_unsafe_copy.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
 == loan_alias/p6_h1.onu
 reject type rule=move_while_borrowed line=8
 
