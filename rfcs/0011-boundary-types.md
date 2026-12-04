@@ -958,6 +958,23 @@ The JNI round trip of ADR-0010 criterion 1c is built ahead of core steps 3–5 a
 | J2 | `JNIEnv` holds `*JNINativeInterface`, whose entries take `&JNIEnv`: the frontend reported "`JNIEnv` contains itself". | A raw-pointer field's pointee is not needed to lay out a `#[layout(c)]` struct (it is a `u64`, C1), so the frontend no longer waits for it. A cycle by value, or through a reference with no raw pointer between, is still an error. |
 | J3 | `#[export(jni = …)]`, the generated `JNI_OnLoad` and `std::jni` do not exist yet. | The 1c test library (`cg-a64/tests/jni/echo.onu`) writes `Java_…` and `JNI_OnLoad` by hand and holds Java objects as `u64` handles, as L1 does under ADR-0014. It reads strings only through `GetStringLength`/`GetStringRegion` and makes them with `NewString`, as section 4.9 prescribes. It moves to `#[export(jni = …)]` and `jni::read_str`/`jni::new_str` when those land, and `jni_export_form` then rejects the interim names. |
 
+**Core step 3 and Android step 3: the JNI export form (ADR-0031).**
+
+`#[export(jni = …)]`, the generated `JNI_OnLoad` and the export glue are built ahead of core steps 4–5 (`extern type`, `host.jni`, `std::jni`). These gaps were decided (agent, ADR-0007 principles 2, 3 and 6):
+
+| # | Gap | Decision |
+|---|---|---|
+| X1 | Handles are `extern type`s (section 4.3), which do not exist yet, and v0 has no `Option<&T>` value. | Interim: in a package with a native, `&JString` (each of the eleven handles of section 4.12) is a generated struct holding the reference; a bare `JString` type and `&mut JString` are `boundary_type`; making one and reading its reference (`raw`) need `unsafe`. No handle outlives its call because every native is an any-thread root (no plain global, task or heap there). `Env` is the `#[layout(c)]` `JNIEnv`. Replaced by core step 5. |
+| X2 | A `JNINativeMethod` holds Onuri addresses, which source cannot store (C1). | The glue and `JNI_OnLoad` are generated Onuri source, lowered and checked with the program; one built-in, `jnix_register`, callable only by generated code, builds the record in IR and calls `RegisterNatives` with one method. |
+| X3 | `JNI_OnLoad` gets its `JNIEnv*` from `GetEnv` as a word, and IR passes no reference made from an integer (J1). | The load code holds it as a `u64` and reads the table through a `u64`-typed view. `#[jni_on_load]` (which needs `&Env` at load) and the `Vm` cell come with core step 5; `#[jni_on_load]` is `not_in_v0` until then. |
+| X4 | `GetStaticMethodID`, `GetMethodID` and HotSpot's `RegisterNatives` find a superclass's method, so a target could bind a native of a class the loader checks never saw. | Before any registration, each target class must declare its method itself (`ToReflectedMethod`, `getDeclaringClass`, `IsSameObject`); otherwise the load fails. |
+| X5 | How the platform loader is recognised on both VMs, and what a probe's failure means. | `IsSameObject` with `ClassLoader.getPlatformClassLoader()` where it exists (HotSpot), and `IsInstanceOf` `java.lang.BootClassLoader` where that exists (ART); a probe's exception is cleared only when it is the expected `NoSuchMethodError` or `NoClassDefFoundError`, and any other fails the load. A `jboolean` counts as true only when it is 1. |
+| X6 | Section 4.5 deletes the cached classes on failure, but after a registration a native may already run on another thread and read them (B6-1's scenario). | They are deleted only while no class was registered; afterwards they are kept (at most 11 global references, on a failed load only). |
+| X7 | Limits of this step. | `ui_thread` natives wait for the UI thread that Android step 4 records; natives are declared in the root file; names, descriptors and messages fit 511 bytes of Modified UTF-8; `class` is a keyword, so the static receiver is `cls: &JClass`. Each is `not_in_v0`. `jni_export_form` also covers `JNI_OnUnload` and the static-library forms `JNI_OnLoad_L`/`JNI_OnUnload_L`. |
+| X8 | The minimum SDK for B6-1 (I6). | JNI libraries need API 23, where bionic honours `DF_1_NODELETE`; the writer keeps API 21 for C-only libraries. A stated requirement until `SoOptions` has a target API level. |
+
+The 1c library (`cg-a64/tests/jni/echo.onu`) now uses this form (J3): it exports only `JNI_OnLoad`, and `jni_export_form` rejects its old names.
+
 ## 11. Deferred: typed JNI member access
 
 Calling Java methods and reading or writing Java fields through typed ids was the part of `std::jni` that kept producing holes: H1 and H3 in pass 3, then B1, B2 and B3 in pass 4. It is not in v0. Until a later RFC, member access is raw JNI inside `unsafe { env.raw() }`, and a `std` domain extension may wrap a specific call behind a safe function with its invariant stated (section 4.12).

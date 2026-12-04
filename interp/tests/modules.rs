@@ -467,8 +467,8 @@ fn export_collisions_are_rejected() {
     // Two exports of one symbol in different modules: both files named.
     let d = err(&[
         ("main.onu", "#[entry]\nfn main() {}"),
-        ("a.onu", "#[export(\"Java_App_init\")]\npub fn init() {}"),
-        ("b.onu", "#[export(\"Java_App_init\")]\npub fn start() {}"),
+        ("a.onu", "#[export(\"app_init\")]\npub fn init() {}"),
+        ("b.onu", "#[export(\"app_init\")]\npub fn start() {}"),
     ]);
     assert!(d.msg.contains("exported twice"), "{}", d.to_json());
     assert!(d.msg.contains("a.onu") && d.msg.contains("b.onu"));
@@ -993,8 +993,8 @@ fn export_rules_and_source_names_in_diagnostics() {
     // Collisions: the line of the export and of the other declaration.
     let d = err(&[
         ("main.onu", "#[entry]\nfn main() {}"),
-        ("a.onu", "\n#[export(\"Java_App_init\")]\npub fn init() {}"),
-        ("b.onu", "#[export(\"Java_App_init\")]\npub fn start() {}"),
+        ("a.onu", "\n#[export(\"app_init\")]\npub fn init() {}"),
+        ("b.onu", "#[export(\"app_init\")]\npub fn start() {}"),
     ]);
     assert_eq!((field(&d, "file"), d.line), ("b.onu", 2));
     assert_eq!(
@@ -1124,7 +1124,7 @@ fn builtin_names_are_not_symbols() {
     assert_eq!(d.kind, "module", "{}", d.to_json());
     assert!(d.msg.contains("built-in"), "{}", d.msg);
     assert_eq!((field(&d, "file"), d.line), ("c.onu", 3));
-    assert_eq!(field(&d, "builtins"), "addr_of, export_addr");
+    assert_eq!(field(&d, "builtins"), "addr_of, export_addr, jnix_register");
     // A root function and an extern keep their names in IR too.
     let d = err(&[(
         "main.onu",

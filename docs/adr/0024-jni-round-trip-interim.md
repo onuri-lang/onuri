@@ -1,6 +1,6 @@
 # ADR-0024: The JNI round trip before `std::jni` (criterion 1c, interim)
 
-- **Status:** Accepted
+- **Status:** Accepted; decision 3 superseded by ADR-0031 (the 1c library uses `#[export(jni = …)]`)
 - **Date:** 2026-12-03
 - **Decided by:** the Android-lane author under ADR-0007 principle 2. Each decision is within RFC-0011's accepted text or is an interim form that RFC-0011's own steps replace, so it is easy to reverse (principle 6).
 - **Decides:** how criterion 1c (ADR-0010) is built and tested before RFC-0011's `std::jni` and `#[export(jni = …)]` exist
