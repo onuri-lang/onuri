@@ -448,12 +448,12 @@ struct Sums<'m> {
 }
 
 impl<'m> Sums<'m> {
-    fn foreign_of(m: &Module, by_fn: &HashMap<String, Summary>) -> Summary {
+    /// The foreign summary (§8.3.3): the union of what every function foreign code may enter
+    /// may do (`entries`, [`foreign_entries`]).
+    fn foreign_of(entries: &[usize], m: &Module, by_fn: &HashMap<String, Summary>) -> Summary {
         let mut s = Summary::default();
-        for f in &m.fns {
-            if f.attrs.export.is_some()
-                && let Some(x) = by_fn.get(&f.name)
-            {
+        for &i in entries {
+            if let Some(x) = by_fn.get(&m.fns[i].name) {
                 s.absorb(x);
             }
         }
@@ -2825,16 +2825,39 @@ fn runtime_import(m: &Module, e: &str) -> bool {
 /// index into `m.fns`: its direct callees; every export for an extern that may re-enter one
 /// (the foreign summary, §8.3.3); the address-taken functions and every export for a
 /// `call_indirect` (`IndirectSummary`, §5.4). `body(i)` is the IR the analysis sees.
-fn summary_deps<'m>(m: &'m Module, body: impl Fn(usize) -> &'m Func) -> Vec<Vec<usize>> {
+/// The functions foreign code may enter (§8.3.3), by index into `m.fns`: every export, and
+/// every address-taken function whose pointer may reach foreign code (`check::foreign_route`,
+/// ADR-0022: passed to an extern, in an export's signature, stored to memory, `inttoptr`
+/// memory, or any of them in a C library). A callback registered with foreign code is entered
+/// like an export (#161).
+fn foreign_entries(m: &Module) -> Vec<usize> {
+    let routed = crate::check::foreign_routed(m);
+    // The one-pass version must agree with `foreign_route` function by function.
+    debug_assert_eq!(
+        routed,
+        m.address_taken()
+            .iter()
+            .filter(|g| crate::check::foreign_route(m, g).is_some())
+            .map(|g| g.name.clone())
+            .collect::<HashSet<String>>()
+    );
+    (0..m.fns.len())
+        .filter(|&i| m.fns[i].attrs.export.is_some() || routed.contains(&m.fns[i].name))
+        .collect()
+}
+
+fn summary_deps<'m>(
+    m: &'m Module,
+    entries: &[usize],
+    body: impl Fn(usize) -> &'m Func,
+) -> Vec<Vec<usize>> {
     let idx: HashMap<&str, usize> = m
         .fns
         .iter()
         .enumerate()
         .map(|(i, f)| (f.name.as_str(), i))
         .collect();
-    let exports: Vec<usize> = (0..m.fns.len())
-        .filter(|i| m.fns[*i].attrs.export.is_some())
-        .collect();
+    let exports = entries;
     let taken: Vec<usize> = m
         .address_taken()
         .iter()
@@ -2911,7 +2934,8 @@ fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
                         break;
                     }
                 }
-                c.sort_unstable();
+                // Popped from the stack: the members discovered last (the callees, in a call
+                // graph) come first.
                 out.push(c);
             }
         }
@@ -2923,8 +2947,11 @@ fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
 ///
 /// Bottom-up over the call graph's strongly connected components (§14.4 item 13): a function
 /// outside a cycle is analysed once, after every function whose summary it reads, and the same
-/// dataflow gives its errors when `check` is set; the functions of a cycle are analysed again
-/// until none of their summaries grows (at most 256 rounds, then the check fails closed).
+/// dataflow gives its errors when `check` is set. The functions of a cycle are analysed in the
+/// order Tarjan's stack gives them (callees first) and then from a worklist: a function is
+/// analysed again only when a summary it reads grew. Each growth adds a fact, so the number of
+/// analyses is bounded by the component's lattice height; past that bound (a bug) the check
+/// fails closed.
 ///
 /// The first version ([`reference_summaries`]) analysed every function again each round and
 /// kept the union over rounds. That union can hold a stale read: in an early round a call of a
@@ -2950,41 +2977,63 @@ fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec
     let mut errs: HashMap<&'m str, Vec<Err>> = HashMap::new();
     let mf_of = |i: usize| marked.get(m.fns[i].name.as_str()).copied();
     let body = |i: usize| mf_of(i).map_or(&m.fns[i], |x| &x.func);
-    let deps = summary_deps(m, body);
+    let entries = foreign_entries(m);
+    let deps = summary_deps(m, &entries, body);
+    // Who reads whose summary, for the worklist inside a component.
+    let mut rdeps: Vec<Vec<usize>> = vec![Vec::new(); m.fns.len()];
+    for (i, ds) in deps.iter().enumerate() {
+        for &d in ds {
+            rdeps[d].push(i);
+        }
+    }
+    let nglobals = m.globals.len();
     for c in sccs(&deps) {
         let cyclic = c.len() > 1 || deps[c[0]].contains(&c[0]);
-        let mut rounds = 0;
-        loop {
-            let mut grew = false;
-            for &i in &c {
-                // Outside a cycle every summary this analysis reads is final, so the same
-                // dataflow also gives the check's errors.
-                let ck = check && !cyclic && mf_of(i).is_some();
-                let (s, e) = Fa::new(m, body(i), mf_of(i), &sums, false).run(ck);
-                if let Some(e) = e {
-                    errs.insert(m.fns[i].name.as_str(), e);
-                }
-                let name = &m.fns[i].name;
-                let mut s2 = sums.by_fn[name].clone();
-                s2.absorb(&s);
-                s2.stores_borrowed.extend(s.stores_borrowed);
-                s2.ties.extend(s.ties);
-                s2.writes_through.extend(s.writes_through);
-                if s2 != sums.by_fn[name] {
-                    grew = true;
-                    sums.by_fn.insert(name.clone(), s2);
-                    if m.fns[i].attrs.export.is_some() {
-                        sums.foreign = Sums::foreign_of(m, &sums.by_fn);
-                    }
-                }
-            }
-            rounds += 1;
-            if !cyclic || !grew {
-                break;
-            }
-            if rounds >= 256 {
+        let in_c: HashSet<usize> = c.iter().copied().collect();
+        // A summary only grows, and each growth adds at least one fact: a global read or
+        // written, or a parameter in `ties`, `stores_borrowed` or `writes_through`. So at most
+        // `height` growths happen in the component, each re-queuing at most every member; past
+        // that bound something is wrong, and the check fails closed.
+        let height: usize = c
+            .iter()
+            .map(|&i| 2 * nglobals + 3 * m.fns[i].params.len() + 1)
+            .sum();
+        let limit = c.len() * (height + 1);
+        let mut queue: std::collections::VecDeque<usize> = c.iter().copied().collect();
+        let mut queued: HashSet<usize> = in_c.clone();
+        let mut analyses = 0usize;
+        while let Some(i) = queue.pop_front() {
+            queued.remove(&i);
+            analyses += 1;
+            if analyses > limit {
                 sums.complete = false;
                 break;
+            }
+            // Outside a cycle every summary this analysis reads is final, so the same
+            // dataflow also gives the check's errors.
+            let ck = check && !cyclic && mf_of(i).is_some();
+            let (s, e) = Fa::new(m, body(i), mf_of(i), &sums, false).run(ck);
+            if let Some(e) = e {
+                errs.insert(m.fns[i].name.as_str(), e);
+            }
+            let name = &m.fns[i].name;
+            let mut s2 = sums.by_fn[name].clone();
+            s2.absorb(&s);
+            s2.stores_borrowed.extend(s.stores_borrowed);
+            s2.ties.extend(s.ties);
+            s2.writes_through.extend(s.writes_through);
+            if s2 != sums.by_fn[name] {
+                sums.by_fn.insert(name.clone(), s2);
+                if entries.contains(&i) {
+                    sums.foreign = Sums::foreign_of(&entries, m, &sums.by_fn);
+                }
+                // Every member that reads this summary (through the foreign summary too:
+                // the dependencies include it) is analysed again.
+                for &j in &rdeps[i] {
+                    if in_c.contains(&j) && queued.insert(j) {
+                        queue.push_back(j);
+                    }
+                }
             }
         }
     }
@@ -2998,6 +3047,7 @@ fn reference_summaries(mk: &Marked) -> Sums<'_> {
     let m = &mk.module;
     let marked: HashMap<&str, &MarkedFunc> =
         mk.funcs.iter().map(|f| (f.func.name.as_str(), f)).collect();
+    let entries = foreign_entries(m);
     let mut sums = Sums {
         m,
         by_fn: m
@@ -3021,7 +3071,7 @@ fn reference_summaries(mk: &Marked) -> Sums<'_> {
             s2.writes_through.extend(s.writes_through);
             next.insert(f.name.clone(), s2);
         }
-        let foreign = Sums::foreign_of(m, &next);
+        let foreign = Sums::foreign_of(&entries, m, &next);
         let done = next == sums.by_fn && foreign == sums.foreign;
         sums.by_fn = next;
         sums.foreign = foreign;
@@ -3189,7 +3239,9 @@ fn @main() -> u32 {{
         let c = sccs(&deps);
         assert_eq!(c.len(), 4, "{c:?}");
         let at = |x: usize| c.iter().position(|k| k.contains(&x)).unwrap();
-        assert_eq!(c[at(1)], vec![1, 2]);
+        let mut one = c[at(1)].clone();
+        one.sort_unstable();
+        assert_eq!(one, vec![1, 2]);
         assert!(at(1) < at(0), "{c:?}");
         assert_eq!(c[at(3)], vec![3]);
         assert_eq!(c[at(4)], vec![4]);

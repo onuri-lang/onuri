@@ -760,6 +760,11 @@ fn global_touches(
     // and looper callbacks), and into every function whose C address it was given
     // (`export_addr`). A foreign-reaching call counts as what these may do (`entered_*`).
     let mut reentry: HashSet<String> = HashSet::new();
+    // #161: a function used as a value (its address flows anywhere but a direct call) may
+    // reach foreign code by routes the frontend cannot follow (a local, a call result, an
+    // array element, a struct field, a raw pointer to it), so it is an enterable root: foreign
+    // code may call it during an extern call, like an export. Rule B applies only at calls
+    // that may reach foreign code, so a program without them is not affected.
     {
         for f in fns {
             if f.attrs.export.is_some() {
@@ -774,6 +779,11 @@ fn global_touches(
                             ..
                         },
                     ] = args.as_slice()
+                    && known.contains_key(t.as_str())
+                {
+                    reentry.insert(t.clone());
+                }
+                if let ExprKind::Var(t) = &e.kind
                     && known.contains_key(t.as_str())
                 {
                     reentry.insert(t.clone());
@@ -1094,7 +1104,7 @@ fn foreign_err(g: &str, line: usize, rule: &str) -> Diag {
     err(
         line,
         format!(
-            "`{g}` is borrowed across a call that may run foreign code (an `extern fn`, or a function that calls one), and foreign code may re-enter the program through an `#[export]` that uses `{g}`; end the borrow before the call, or copy what the call needs first"
+            "`{g}` is borrowed across a call that may run foreign code (an `extern fn`, or a function that calls one), and foreign code may re-enter the program through an `#[export]`, or a function whose address it was given, that uses `{g}`; end the borrow before the call, or copy what the call needs first"
         ),
     )
     .with("rule", rule)
@@ -1106,7 +1116,7 @@ fn foreign_err(g: &str, line: usize, rule: &str) -> Diag {
 fn drop_how(rule: &str, g: &str) -> String {
     if rule == "foreign_call_under_global_borrow" {
         format!(
-            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that may change `{g}`"
+            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]`, or a function whose address it was given, that may change `{g}`"
         )
     } else {
         format!("may change `{g}`")

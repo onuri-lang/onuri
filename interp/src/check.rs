@@ -1014,7 +1014,7 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
 /// depth in an extern's signature, an export's signature or the target of `inttoptr` (memory
 /// foreign code shares), or **stored to memory** (`store`, `copy.bytes`), where other code may
 /// read its bits as an integer and hand them on (ADR-0022).
-fn foreign_route(m: &Module, g: &Func) -> Option<String> {
+pub(crate) fn foreign_route(m: &Module, g: &Func) -> Option<String> {
     if m.c_library {
         return Some("is in a C library, where foreign code may hold it".into());
     }
@@ -1063,6 +1063,80 @@ fn foreign_route(m: &Module, g: &Func) -> Option<String> {
         }
     }
     None
+}
+
+/// The address-taken functions for which [`foreign_route`] finds a route, in one pass over the
+/// module (#161): the function pointer signatures that may reach foreign code (in an extern's
+/// or an export's signature, the target of `inttoptr`, a value stored or copied to memory) are
+/// collected once, and each address-taken function is matched against them.
+pub(crate) fn foreign_routed(m: &Module) -> HashSet<String> {
+    let taken = m.address_taken();
+    if m.c_library {
+        return taken.iter().map(|g| g.name.clone()).collect();
+    }
+    let mut routed: HashSet<String> = HashSet::new();
+    // The functions some type in `tys` routes, added to `routed`; whether any is left.
+    let route = |tys: &[Ty], routed: &mut HashSet<String>| {
+        let mut sigs: Vec<&FnSig> = Vec::new();
+        for t in tys {
+            let mut v = Vec::new();
+            fnptr_sigs(t, &mut v);
+            for s in v {
+                if !sigs.contains(&s) {
+                    sigs.push(s);
+                }
+            }
+        }
+        let hit: Vec<String> = taken
+            .iter()
+            .filter(|g| !routed.contains(&g.name))
+            .filter(|g| {
+                let own = Ty::FnPtr(Box::new(g.sig()));
+                sigs.iter()
+                    .any(|s| coerces(&own, &Ty::FnPtr(Box::new((*s).clone()))))
+            })
+            .map(|g| g.name.clone())
+            .collect();
+        routed.extend(hit);
+        routed.len() < taken.len()
+    };
+    // Signatures first: they need no types of values (usually they route every callback).
+    let mut tys: Vec<Ty> = Vec::new();
+    for e in &m.externs {
+        tys.extend(e.params.iter().cloned());
+        tys.push(e.ret.clone());
+    }
+    for f in m.fns.iter().filter(|f| f.attrs.export.is_some()) {
+        tys.extend(f.params.iter().map(|p| p.1.clone()));
+        tys.push(f.ret.clone());
+    }
+    if !route(&tys, &mut routed) {
+        return routed;
+    }
+    // Then memory: `inttoptr` targets and values stored or copied.
+    let mut tys: Vec<Ty> = Vec::new();
+    for f in &m.fns {
+        let ty = value_types(m, f);
+        let pointee = |p: &str| match ty.get(p) {
+            Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+            _ => None,
+        };
+        for i in insts(f) {
+            match &i.op {
+                Op::IntToPtr(_, t) => tys.push(t.clone()),
+                Op::Store(_, v) | Op::AtomicStore(_, v) | Op::VolatileStore(_, v) => {
+                    tys.extend(ty.get(v.as_str()).cloned());
+                }
+                Op::CopyBytes(d, s, _) => {
+                    tys.extend(pointee(d));
+                    tys.extend(pointee(s));
+                }
+                _ => {}
+            }
+        }
+    }
+    route(&tys, &mut routed);
+    routed
 }
 
 /// Every function pointer signature in `t`, at any depth.

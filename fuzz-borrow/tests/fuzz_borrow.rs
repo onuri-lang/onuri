@@ -277,7 +277,8 @@ fn the_minimizer_keeps_the_failure() {
 /// `data/fuzz_borrow/`: minimized findings, all rejected now. The `pre100_*` programs are
 /// holes PR #100 closed (the fuzzer rediscovers them on the frontend before it); the
 /// `fixed139_*` programs are the holes it found on main, closed by #139 (#141, #142, #143,
-/// #145). An open hole's repro would be named otherwise, fault under the debug checks and be
+/// #145); `fixed161_*` is #161 (a callback handed to foreign code re-enters during an extern
+/// call, under the host's `register`). An open hole's repro would be named otherwise, fault under the debug checks and be
 /// covered by an entry of [`KNOWN_HOLES`].
 #[test]
 fn minimized_findings() {
@@ -288,7 +289,10 @@ fn minimized_findings() {
         let name = p.file_name().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(&p).unwrap();
         let v = fuzz::run_source(&src);
-        if name.starts_with("pre100_") || name.starts_with("fixed139_") {
+        if name.starts_with("pre100_")
+            || name.starts_with("fixed139_")
+            || name.starts_with("fixed161_")
+        {
             assert!(matches!(v, Verdict::Rejected(_)), "{name}: {v:?}");
         } else {
             assert!(
@@ -298,7 +302,7 @@ fn minimized_findings() {
         }
         n += 1;
     }
-    assert_eq!(n, 10);
+    assert_eq!(n, 11);
 }
 
 /// An open hole the smoke test tolerates until it is fixed: its tracking issue, the fault

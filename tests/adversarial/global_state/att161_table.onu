@@ -1,0 +1,16 @@
+// Adversarial corpus: #161, a callback foreign code may get is entered like an export
+// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+fn quiet() { output(5); }
+#[layout(c)] struct Tab { on: Option<unsafe fn()>, n: u32 }
+#[entry] fn main() {
+    let _ = G.push(1);
+    var t = Tab { on: Some(cb), n: 0 };
+    let s = G.as_slice();
+    unsafe { ext_call(); }
+    output(s[0]);
+    output(t.n);
+}

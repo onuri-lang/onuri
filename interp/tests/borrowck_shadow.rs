@@ -209,10 +209,13 @@ fn differs_from_reference(sh: &Shadow) -> Option<String> {
         return None;
     };
     let fast: Vec<String> = ir.iter().map(Diag::to_json).collect();
-    let slow: Vec<String> = loans::reference_check(mk)
-        .iter()
-        .map(Diag::to_json)
-        .collect();
+    let reference = loans::reference_check(mk);
+    // The first version stopped after 256 rounds and failed closed (a 300-function chain or
+    // cycle, §14.4 item 13); the worklist reaches the fixpoint there.
+    if reference.iter().any(|d| rule(d) == "internal_no_fixpoint") {
+        return None;
+    }
+    let slow: Vec<String> = reference.iter().map(Diag::to_json).collect();
     if fast != slow {
         return Some(format!("errors {fast:?}, the reference's {slow:?}"));
     }
@@ -340,4 +343,59 @@ fn peek(v: &Vec<u32>) -> u32 { return v.len(); }
         "{sums:?}"
     );
     assert!(sums["@peek"].writes_through.is_empty(), "{sums:?}");
+}
+
+/// §14.4 item 13 (review of #159): a 300-function chain and a 300-function cycle, numbered
+/// both ways round. The worklist reaches the summaries' fixpoint (the first version gave up
+/// after 256 rounds and failed closed): a callee 300 calls away that clears `G` conflicts with
+/// the view `main` holds across the call, and one that only prints does not.
+#[test]
+fn long_chains_and_cycles_reach_their_fixpoint() {
+    const N: usize = 300;
+    let hdr = "extern fn output(v: u32);\nglobal var G: FixedVec<u32, 4> = FixedVec::new();\n";
+    let main = "#[entry] fn main() {\n    let _ = G.push(1);\n    let s = G.as_slice();\n    f0(3);\n    output(s[0]);\n}\n";
+    let act = |bad: bool| if bad { "G.clear();" } else { "output(n);" };
+    let chain = |bad: bool| {
+        let mut s = hdr.to_string();
+        for i in 0..N {
+            let body = if i == N - 1 {
+                act(bad).to_string()
+            } else {
+                format!("f{}(n);", i + 1)
+            };
+            s += &format!("fn f{i}(n: u32) {{ {body} }}\n");
+        }
+        s + main
+    };
+    let cycle = |bad: bool, reverse: bool| {
+        let mut s = hdr.to_string();
+        for i in 0..N {
+            let (next, writer) = if reverse {
+                ((i + N - 1) % N, 1)
+            } else {
+                ((i + 1) % N, N - 1)
+            };
+            let a = if i == writer { act(bad) } else { "" };
+            s += &format!("fn f{i}(n: u32) {{ {a} if n > 0 {{ f{next}(n - 1); }} }}\n");
+        }
+        s + main
+    };
+    let cases = [
+        ("chain", chain(true), chain(false)),
+        ("forward cycle", cycle(true, false), cycle(false, false)),
+        ("reverse cycle", cycle(true, true), cycle(false, true)),
+    ];
+    for (what, bad, ok) in &cases {
+        let e = shadow(bad).ir.unwrap();
+        assert!(
+            !e.is_empty() && e.iter().all(|d| rule(d) == "borrow_conflict"),
+            "{what}: {e:?}"
+        );
+        assert_eq!(
+            shadow(ok).ir_accepts(),
+            Some(true),
+            "{what}: {:?}",
+            shadow(ok).ir
+        );
+    }
 }
