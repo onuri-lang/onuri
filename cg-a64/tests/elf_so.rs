@@ -692,3 +692,59 @@ fn dynamic_section_has_nodelete() {
         _ => eprintln!("skipped: readelf is not installed; the ELF reader checked FLAGS_1"),
     }
 }
+
+/// ADR-0030: a C library with a seeded `Map` reads the seed with the runtime's own `getrandom`
+/// routine, as an executable does. `@rand_seed` is not an import, so no host provides it and
+/// none can call back into the library from it: the library loads with no symbol resolved and
+/// its export runs (the simulator answers `getrandom` from its seeded generator).
+#[test]
+fn a_map_seed_is_not_imported_by_a_shared_library() {
+    let src = "global var M: Map<u32, u32> = Map::new();
+#[cap(ui_thread)] #[export(\"count\")] pub fn count(n: u32) -> u32 {
+    var i = 0u32;
+    while i < n { M.insert(i, i * 2); i = i + 1; }
+    let k = 3u32;
+    match M.get(&k) { Some(v) => { return M.len() + v; } None => { return 0; } }
+}
+";
+    let m = onuri_interp::front::compile_library(src, onuri_interp::front::Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert!(
+        m.fns.iter().any(|f| f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(&i.op, onuri_interp::ir::Op::CallExtern(e, _) if e == "@rand_seed"))),
+        "the map reads no seed"
+    );
+    let so = cg_a64::lower::lower_so(
+        &m,
+        &cg_a64::lower::SoOptions {
+            soname: "libseed.so".into(),
+            needed: vec![],
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let p = check_so(&so.file, &["count"], &[]);
+    let imports: Vec<&str> = p.syms[1..]
+        .iter()
+        .filter(|s| s.shndx == 0)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(imports.is_empty(), "{imports:?}");
+    let mut vm = Machine::new(Config::default());
+    vm.setup_stack(&[b"host"], &[], None).unwrap();
+    let fns = vm.map_host_fns(HOST_FNS, 0).unwrap();
+    let lib = vm
+        .load_so(&so.file, LIB_BASE, 16384, &mut |_| None)
+        .unwrap();
+    let r = vm.call(
+        &fns,
+        lib.export("count").unwrap(),
+        &[5],
+        10_000_000,
+        &mut |_, i| Err(format!("no host function {i}")),
+    );
+    // Five entries, and `M[3] == 6`.
+    assert_eq!(r, Ok(11));
+}

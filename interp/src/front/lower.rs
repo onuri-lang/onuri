@@ -12033,6 +12033,16 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     ));
                 }
                 let ret = boundary::raw_word(ret, *line)?;
+                // The `Map` generator calls `@rand_seed() -> u64` and reuses a declaration the
+                // source wrote: any other signature would hand it a seed of the wrong width
+                // (ADR-0030).
+                if name == "rand_seed" && (!ps.is_empty() || ret != u64t()) {
+                    return Err(err(
+                        *line,
+                        "`rand_seed` is the runtime's `Map` seed import: declare it as `extern fn rand_seed() -> u64;` or use another name",
+                    )
+                    .with("rule", "runtime_import_signature"));
+                }
                 m.externs.push(ir::Extern {
                     name: format!("@{name}"),
                     params: ps.clone(),
