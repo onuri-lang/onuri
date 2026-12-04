@@ -1128,8 +1128,9 @@ impl<'a> Fa<'a> {
             },
             Op::CallExtern(e, _) => {
                 // A runtime import calls no program code (RFC-0012 §4.7.3), outside a C
-                // library; any other extern may re-enter every host-callable root (§8.3.3).
-                if runtime_import(self.m, e) {
+                // library, and neither does the `Map` generator's seed read in one (ADR-0030);
+                // any other extern may re-enter every host-callable root (§8.3.3).
+                if no_reentry(self.m, &self.f.name, e) {
                     (Summary::default(), false)
                 } else {
                     (self.sums.foreign.clone(), false)
@@ -2821,6 +2822,21 @@ fn runtime_import(m: &Module, e: &str) -> bool {
             .is_some_and(|x| super::lower::runtime_import_types(name, &x.params, &x.ret))
 }
 
+/// Whether `caller`'s call of extern `e` calls no program code: a runtime import outside a C
+/// library ([`runtime_import`]), or, in any module, `@rand_seed() -> u64` called by a `Map`'s
+/// generated functions (ADR-0030). The source cannot name those functions, and the frontend
+/// already treats that call as one that never re-enters (`global_touches`, no entry guard).
+/// The trust is the host contract of syntax-v0 §3 (RFC-0012 §4.7.3): a host that gives a C
+/// library `rand_seed` does not call back into the library from it. A call of `rand_seed`
+/// that the source wrote keeps the foreign summary in a C library.
+fn no_reentry(m: &Module, caller: &str, e: &str) -> bool {
+    runtime_import(m, e)
+        || (e == "@rand_seed"
+            && caller.starts_with("@Map<")
+            && m.ext(e)
+                .is_some_and(|x| super::lower::runtime_import_types("rand_seed", &x.params, &x.ret)))
+}
+
 /// The functions whose summaries the analysis of each function of `m` may read (§5.6), by
 /// index into `m.fns`: its direct callees; every export for an extern that may re-enter one
 /// (the foreign summary, §8.3.3); the address-taken functions and every export for a
@@ -2869,7 +2885,7 @@ fn summary_deps<'m>(
             for ins in body(i).blocks.iter().flat_map(|b| &b.insts) {
                 match &ins.op {
                     Op::Call(c, _) => d.extend(idx.get(c.as_str()).copied()),
-                    Op::CallExtern(e, _) if !runtime_import(m, e) => {
+                    Op::CallExtern(e, _) if !no_reentry(m, &body(i).name, e) => {
                         d.extend(exports.iter().copied());
                     }
                     Op::CallIndirect(..) => {
