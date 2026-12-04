@@ -64,3 +64,5 @@ interp/tests/borrowck/shadow/a41_read_under_written_mut_view.onu	old-accepts-new
 tests/adversarial/temporaries/att160r_b1.onu	old-rejects-new-accepts	order: as att118b_n19.onu, through a function pointer `fp(ra)` (review of #160, B1)
 tests/adversarial/temporaries/att160r_b2.onu	old-rejects-new-accepts	order: as att118b_n19.onu, the whole array `arr` (bound early as a copy) through the holder `h` moved into a writer (review of #160, B2)
 tests/adversarial/global_state/att161_internal.onu	old-rejects-new-accepts	rule-B: `cb` is used as a value only inside the program; the frontend cannot follow where a function pointer goes, so every function used as a value is an enterable root (#161, review of #162), while the IR check finds no route to foreign code (`check::foreign_route`)
+tests/adversarial/temporaries/att162r_shadow_inner.onu	old-rejects-new-accepts	precision: the old checker tracks loans by name, so the inner `a` (a new binding) looks borrowed by `ra`; Rust and the IR check accept (review of #162)
+tests/adversarial/temporaries/att162r_shadow_same.onu	old-rejects-new-accepts	precision: as att162r_shadow_inner.onu, `a` bound again in the same scope

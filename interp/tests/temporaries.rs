@@ -561,6 +561,25 @@ fn mkh(h: H) -> Tok { var g = h; return mkh2(&mut g); }
         let d = reject(&src(body));
         assert_eq!(rule(&d), Some("temporary_order"), "{body}: {}", d.to_json());
     }
+    // Review of #162: only the binding `&mut` borrowed is changed for certain. A later `a`
+    // that shadows it (in an inner block, or bound again in the same scope) is another place:
+    // its borrow overlaps nothing, as in Rust: no `temporary_order`. (The old checker tracks
+    // loans by name and still rejects these; the IR check alone accepts them.) 5 + 11, then the
+    // outer `a` is 11 (the inner `a` is 5).
+    for body in [
+        "var a = 1u32; let ra = &mut a; { var a = 5u32; let r = rd(&a, &mkm(ra)); out(r); } out(a);",
+        "var a = 1u32; let ra = &mut a; var a = 5u32; let r = rd(&a, &mkm(ra)); out(r); out(a);",
+    ] {
+        let want = if body.contains("{ var a") {
+            16_011
+        } else {
+            16_005
+        };
+        if let Err(d) = compile(&src(body)) {
+            assert_ne!(rule(&d), Some("temporary_order"), "{body}: {}", d.to_json());
+        }
+        assert_eq!(run_off(&src(body)), want, "{body}");
+    }
     // B3: an earlier `ra` in a block or a branch, and a `for` variable `x`, reached `a` and
     // `arr`; the later `ra` and `x` reach only `b`. Accepted by both checkers, values as on
     // `main`: 3 + 12, then 12; and 2 + 15, then 15.

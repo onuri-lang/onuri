@@ -4274,6 +4274,12 @@ accept
 accept
 [0]: interp [17015] ok | x64 same | a64 same | thumb same | wasm same
 
+== temporaries/att162r_shadow_inner.onu
+reject type line=17 msg=`a` is used while `ra` (a `&mut` borrow of it) is still in use
+
+== temporaries/att162r_shadow_same.onu
+reject type line=17 msg=`a` is used while `ra` (a `&mut` borrow of it) is still in use
+
 == value_scope/att113_d03.onu
 reject type line=16 msg=`return` cannot leave a `critical` block
 

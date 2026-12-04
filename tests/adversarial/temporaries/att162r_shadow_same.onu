@@ -1,0 +1,17 @@
+// Adversarial corpus: review of #162, a shadowing binding is not the place an exact `&mut` changes
+// cases: 0
+extern fn output(v: u32);
+global var trace: u64 = 0;
+fn out(x: u32) { trace = trace * 1000 + (x as u64); }
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { }
+fn mkm(a: &mut u32) -> Tok { *a = *a + 10; return Tok { id: *a }; }
+fn peek(t: &Tok) -> u32 { return t.id; }
+fn rd(x: &u32, t: &Tok) -> u32 { return *x + t.id; }
+fn add2(x: [u32; 2], y: u32) -> u32 { return x[0] + y; }
+fn incr(x: &mut u32) -> u32 { *x = *x + 10; return *x; }
+fn bump(x: &mut u32) -> u32 { return *x; }
+resource struct H { a: &mut [u32], n: u32 }
+fn mkh2(g: &mut H) -> Tok { g.a[0] = g.a[0] + 10; return Tok { id: g.a[0] }; }
+fn mkh(h: H) -> Tok { var g = h; return mkh2(&mut g); }
+#[entry] fn main() { var a = 1u32; let ra = &mut a; var a = 5u32; let r = rd(&a, &mkm(ra)); out(r); out(a); output(trace as u32); }
