@@ -1143,7 +1143,11 @@ impl G {
             .enumerate()
             .map(|(k, t)| (format!("%p{k}"), t.clone()))
             .collect();
-        self.open("entry".into(), vec![]);
+        // Every other function restates its parameters on the entry block (spec/ir-v0.md
+        // section 8 allows both forms; cg-x64 once read restated ones as 0). Chosen by index, not
+        // by the generator's stream, so every seed keeps the program it had.
+        let restate = if idx % 2 == 1 { params.clone() } else { vec![] };
+        self.open("entry".into(), restate);
         for (n, t) in &params {
             match t {
                 Ty::Ptr { pointee, .. } => self.f.objs.push(Obj {
