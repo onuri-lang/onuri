@@ -237,6 +237,8 @@ pub(crate) fn rewrite(items: &mut [Item]) -> R<()> {
                         .collect(),
                 ],
                 exact: vec![HashMap::new()],
+                ids: vec![HashMap::new()],
+                next_id: 0,
                 n: &mut n,
             };
             let body = std::mem::take(&mut f.body);
@@ -260,7 +262,13 @@ struct Pass<'a> {
     /// Per scope, the bindings that are exactly `&mut x…` of a place rooted in a binding `x`
     /// that is no reference itself: a change through one is a change of `x` for certain, as
     /// `&mut x…` written in the temporary would be (Rust's E0502 for an earlier borrow).
-    exact: Vec<HashMap<String, String>>,
+    /// The target is the binding of `x` the `&mut` borrowed (its identity, [`Pass::binding_of`]),
+    /// so a later binding that shadows `x` is not changed for certain (review of #162).
+    exact: Vec<HashMap<String, (String, Option<u64>)>>,
+    /// Per scope (beside `locals`), the identity of each binding of a name in it: a name bound
+    /// again, in the same scope or an inner one, is another binding.
+    ids: Vec<HashMap<String, u64>>,
+    next_id: u64,
     n: &'a mut usize,
 }
 
@@ -520,7 +528,9 @@ impl<'a> Pass<'a> {
     fn changes(&self, e: &Expr, out: &mut Muts) {
         let def = |n: Option<String>, out: &mut Muts| {
             if let Some(n) = n {
-                if let Some(x) = self.exact_of(&n) {
+                if let Some((x, id)) = self.exact_of(&n)
+                    && self.binding_of(x) == *id
+                {
                     out.def.insert(x.clone());
                 }
                 out.def.insert(n.clone());
@@ -574,8 +584,14 @@ impl<'a> Pass<'a> {
         self.refs[i].get(n)
     }
 
+    /// The identity of the binding `n` names here (`None` outside every local scope: a global).
+    fn binding_of(&self, n: &str) -> Option<u64> {
+        let i = self.locals.iter().rposition(|s| s.contains(n))?;
+        self.ids[i].get(n).copied()
+    }
+
     /// The place the innermost binding of `n` is exactly `&mut` of, if it is.
-    fn exact_of(&self, n: &str) -> Option<&String> {
+    fn exact_of(&self, n: &str) -> Option<&(String, Option<u64>)> {
         let i = self.locals.iter().rposition(|s| s.contains(n))?;
         self.exact[i].get(n)
     }
@@ -589,6 +605,12 @@ impl<'a> Pass<'a> {
     }
 
     fn push_scope(&mut self, names: HashSet<String>) {
+        let mut ids = HashMap::new();
+        for n in &names {
+            self.next_id += 1;
+            ids.insert(n.clone(), self.next_id);
+        }
+        self.ids.push(ids);
         self.locals.push(names);
         self.refs.push(HashMap::new());
         self.exact.push(HashMap::new());
@@ -596,6 +618,7 @@ impl<'a> Pass<'a> {
 
     fn pop_scope(&mut self) {
         self.locals.pop();
+        self.ids.pop();
         self.refs.pop();
         self.exact.pop();
     }
@@ -632,9 +655,13 @@ impl<'a> Pass<'a> {
             ExprKind::MutBorrow(p) => root_name(p).filter(|x| r.len() == 1 && r.contains(x)),
             _ => None,
         };
+        let entry = exact.map(|x| {
+            let id = self.binding_of(&x);
+            (x, id)
+        });
         let ex = self.exact.last_mut().unwrap();
-        match exact {
-            Some(x) => ex.insert(name.to_string(), x),
+        match entry {
+            Some(e) => ex.insert(name.to_string(), e),
             None => ex.remove(name),
         };
         let top = self.refs.last_mut().unwrap();
@@ -688,6 +715,9 @@ impl<'a> Pass<'a> {
 
     fn local(&mut self, n: &str) {
         self.locals.last_mut().unwrap().insert(n.to_string());
+        self.next_id += 1;
+        let id = self.next_id;
+        self.ids.last_mut().unwrap().insert(n.to_string(), id);
     }
 
     /// Whether `e` may stay where it is when a temporary made later in the statement is
