@@ -234,6 +234,19 @@ An access is safe only if the index was checked against the current length. A le
 
 So a generated `truncate` that reads `self.len` once and then runs destructors that pop the same collection is rejected, whether its later accesses have a `bounds.check` or not. A view formed by `view()` reads its length with its base, so the length loan is live across any call in its bounds.
 
+#### 5.9.1 Amendment: the reading as implemented (ADR-0036; an agent decision, to confirm)
+
+Read literally, the third point rejects the generators' own `pop`, `truncate` and `push` (issue #174). The rule as it runs:
+
+- **Which loads.** An integer `load` from a field of a std collection's header is a candidate; its use decides. A view's length copied out of a holder field or a local is part of a view value, not a length loan.
+- **Live until.** A length loan is live while a value carrying it (computed from the load by integer arithmetic, also through block arguments) is still going to justify an access: as the index of an `elem.addr`, or as the bound of the `bounds.check` such a value passed earlier in the access's block. A value that passes a `bounds.check` is justified by that check's bound, not by the lengths it was computed from.
+- **What ends it.** Any write of the path that the function cannot see into: a call that writes it through an argument or by name, a `copy.bytes`, a `move`, a `storage.dead`, a free. The function's own `store` to the path ends it too, **unless the stored value is derived from that very load**: then the function still knows the length (`pop` stores `len - 1` and moves out the slot at `len - 1`).
+- **Calls.** A call with a source signature writes everything under a `&mut` argument (5.4). A call without one (generated code calling generated code) writes the fields of the pointee that the callee's summary names (two levels deep), so `push` keeps the length across `grow` and `Map.insert` across `reserve_total`.
+- **Destructors in a generated collection method.** Its receiver may be a whole global (ADR-0023 decision 4). A call there that may change a global by name ends every length loan on the receiver (7.2 rule 2, now checked for lengths).
+- **Slices.** A slice's length is an SSA value; the fourth point needs no rule (the slice pointer's loan protects the elements).
+
+A view of elements is a pointer and has its own loan (5.2): a shrink under a live view is a conflict of that loan with the shrinking call's `&mut` receiver. The length loan adds the integer case only. The rule id is `length_loan_conflict`.
+
 ## 6. Evaluation order
 
 ### 6.1 The rules
@@ -778,6 +791,16 @@ Still M1: nothing here changes a verdict or a normal run. Issue #175 (the tracke
 5. **`a2` agreement per pointer** (issue #181 item 2). The test of 14.5 item 4 now requires, for each pointer `keep_across_await` loses, that pointer's own loan among those the IR check finds live across a `suspend` (`loans::a2_loans_of`), and has a case with two lost pointers in one function.
 6. **E8** (issue #181 item 4). IR tests for the exit rule: a pointer stored to a slot and loaded again after the exit, a write after the exit, an exit inside a loop, and a section entered in the handler. A function whose section depths `check::critical_depths` cannot compute is reported as `internal_critical_depths` instead of being checked with the rule off.
 7. **Corpus and numbers** (issue #181 items 3 and 6). `tests/adversarial/borrowck_stage3/join_mut_view_in_two_shared_holders_ok.onu` pins the IR-only acceptance the review found, with its `disagree.txt` entry. 14.5 item 9 said 2,214 programs with 764 accepted by both and 886 not lowered; the test on `main` at 8849efd prints 2,227, 767 and 896, and item 9 now says so. On this branch (2,238 programs): both accept 767, both reject 533, not lowered with the loan pass off 896, old rejects and IR accepts 42, old accepts and IR rejects 0, errors in generated functions 0; the agreement test: 76 async programs, 47 lowered, 7 lost pointers, each with its own `a2` loan.
+
+### 14.7 Before stage 4: length loans (agent, ADR-0007; ADR-0036, to confirm)
+
+Still M1. Issue #174 is the second entry condition of stage 4 that 14.5 item 7 left.
+
+1. **The reading** is 5.9.1; ADR-0036 has the reasons and how to revert each part. It is an agent decision that waits for confirmation (ADR-0017).
+2. **In the check.** `front::loans` computes, per function, which collection-header lengths are live after each instruction and reports `length_loan_conflict` on a write of a live length's path (`Fa::len_analysis`, `Fa::len_conflict`). Summaries gain the fields a callee writes under each pointer parameter (internal). No generator changed.
+3. **Both directions.** Unsafe, rejected: a `store` of another value to the length between the load and the access it bounds; a callee that writes the length where `push` calls `grow`; an access after a destructor call at an index from the length read before it, in a generated method (each an edit of a generated function, `loans::tests::a_length_loan_*`); in source, a view used after `pop`, `truncate`, `clear` or `remove`, a view whose bound clears the collection, a global's view used after a callee cleared it (`tests/adversarial/length_loans`, six programs, each with `length_loan_conflict` from the IR check). Safe, accepted: every generated function as emitted; the same store after the access; the destructor that cannot change a global; the shrink after the view's last use; an index from an old length that is checked against the new one (it traps); `truncate` of a global whose destructor clears, pops and pushes that global (six programs).
+4. **Results.** On the corpora (2,250 programs with the twelve new ones): both accept 773, both reject 539, not lowered with the loan pass off 896, old rejects and IR accepts 42 (the same 42 as before the rule: no IR-only acceptance was lost), old accepts and IR rejects 0, errors in generated functions 0. `oir-fuzz-borrow fuzz --shadow --reference`, 22,000 programs each from seeds 174100000 and, as C libraries, 174200000: `old_accepts_ir_rejects` 0, `ir_holes` 0, `reference_mismatches` 0, `holes` 0, with 891 and 871 IR-only acceptances run clean under the tracker of 14.6 in both growth modes. The first run of the rule, with every integer load a candidate and one level of fields, rejected `Map.insert` in 34 corpus programs and the safe copy of a view out of a holder (`a02_copy_out_then_consume`); both were the rule, and are decisions 2 and 3 of ADR-0036.
+5. **Left.** Pointers into the receiver held across a destructor in a generated method are still trusted to the generators (ADR-0036 decision 4); the tracker checks them at run time. `Ring`'s indices are atomics, not loads, and are no length loans.
 
 ## 15. Alternatives considered
 

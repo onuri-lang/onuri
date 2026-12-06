@@ -1,0 +1,9 @@
+// Adversarial corpus (RFC-0013 §5.9, §6.3 Fixed-type row, issue #174): the bound of a view is a call that clears the collection the view is of. The base and its length are read first, so the range would be checked against the stale length. Must be rejected.
+extern fn output(v: u32);
+fn wipe(f: &mut FixedVec<u32, 4>) -> u32 { f.clear(); return 2; }
+#[entry] fn main() {
+    var f: FixedVec<u32, 4> = FixedVec::new();
+    let _ = f.push(1); let _ = f.push(2);
+    let s = &f[0..wipe(&mut f)];
+    output(s[1]);
+}

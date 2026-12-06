@@ -1,0 +1,11 @@
+// Adversarial corpus (RFC-0013 §5.9, issue #174, ADR-0036): control. A length read as a number, a callee that clears the collection, and an index computed from the old length: the index is checked against the length read after the call, so the old length is no loan and the access traps.
+extern fn output(v: u32);
+fn wipe(f: &mut FixedVec<u32, 4>) { f.clear(); }
+#[entry] fn main() {
+    var f: FixedVec<u32, 4> = FixedVec::new();
+    let _ = f.push(1); let _ = f.push(2);
+    let n = f.len();
+    wipe(&mut f);
+    output(n);
+    output(f[n - 1]);
+}

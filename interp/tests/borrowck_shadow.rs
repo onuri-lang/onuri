@@ -402,8 +402,14 @@ fn long_chains_and_cycles_reach_their_fixpoint() {
     ];
     for (what, bad, ok) in &cases {
         let e = shadow(bad).ir.unwrap();
+        // The view's pointers conflict with the callee's write (`borrow_conflict`), and so
+        // does the length the view was formed from (§5.9, `length_loan_conflict`).
         assert!(
-            !e.is_empty() && e.iter().all(|d| rule(d) == "borrow_conflict"),
+            e.iter().any(|d| rule(d) == "borrow_conflict")
+                && e.iter().all(|d| {
+                    let r = rule(d);
+                    r == "borrow_conflict" || r == "length_loan_conflict"
+                }),
             "{what}: {e:?}"
         );
         assert_eq!(
@@ -449,4 +455,45 @@ fn seed() -> u64 { return unsafe { rand_seed() }; }
             "lib {lib}: {seed:?}"
         );
     }
+}
+
+/// RFC-0013 §5.9 (issue #174, ADR-0036): the boundary of the length loans on source programs
+/// (`tests/adversarial/length_loans`). A view used after the collection shrank, a view whose
+/// bound is a call that clears the collection, and a view of a global used after a callee
+/// cleared it are rejected by both checkers, and the IR check names the stale length
+/// (`length_loan_conflict`). The controls (`*_ok`, `*_traps`) are accepted by both: the view's
+/// last use is before the shrink, an index from an old length is checked against the new one,
+/// and the generated `truncate` holds no length across a destructor that changes the global.
+#[test]
+fn length_loans_reject_a_stale_length_and_accept_the_shrink_after_the_last_use() {
+    let dir = repo().join("tests/adversarial/length_loans");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let (mut rejected, mut accepted) = (0, 0);
+    let mut bad = Vec::new();
+    for f in files {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let sh = shadow(&std::fs::read_to_string(&f).unwrap());
+        let control = name.ends_with("_ok.onu") || name.ends_with("_traps.onu");
+        if control {
+            accepted += 1;
+            if sh.old.is_err() || sh.ir_accepts() != Some(true) {
+                bad.push(format!(
+                    "{name}: a control is rejected: {:?} {:?}",
+                    sh.old, sh.ir
+                ));
+            }
+        } else {
+            rejected += 1;
+            let ir = sh.ir.clone().unwrap_or_default();
+            if sh.old.is_ok() || !ir.iter().any(|d| rule(d) == "length_loan_conflict") {
+                bad.push(format!("{name}: {:?} {ir:?}", sh.old));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(rejected >= 6 && accepted >= 6, "{rejected} {accepted}");
 }
