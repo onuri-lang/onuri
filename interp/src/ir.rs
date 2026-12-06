@@ -484,6 +484,38 @@ impl<'m> Structs<'m> {
         }
     }
 
+    /// Whether `t`, or a type inside it at any depth (a field, an element, a pointee, a
+    /// function pointer's signature), satisfies `f`, looking through a struct written by name
+    /// only into its definition (each name once, so a struct that points at itself ends).
+    pub fn any_inside(&self, t: &Ty, f: &impl Fn(&Ty) -> bool) -> bool {
+        fn go(st: &Structs, t: &Ty, f: &impl Fn(&Ty) -> bool, seen: &mut Vec<String>) -> bool {
+            if f(t) {
+                return true;
+            }
+            match t {
+                Ty::Ptr { pointee: e, .. } | Ty::Array(e, _) => go(st, e, f, seen),
+                Ty::Struct(n, fs) if fs.is_empty() => {
+                    if seen.contains(n) {
+                        return false;
+                    }
+                    seen.push(n.clone());
+                    st.defined(n)
+                        .is_some_and(|fs| fs.iter().any(|t| go(st, t, f, seen)))
+                }
+                Ty::Struct(_, fs) => fs.iter().any(|t| go(st, t, f, seen)),
+                Ty::FnPtr(s) => s.params.iter().chain([&s.ret]).any(|t| go(st, t, f, seen)),
+                _ => false,
+            }
+        }
+        go(self, t, f, &mut Vec::new())
+    }
+
+    /// [`Ty::has_fnptr`] that also looks through a struct written by name only: a function
+    /// pointer field of its definition counts (ADR-0038 decision 8).
+    pub fn has_fnptr(&self, t: &Ty) -> bool {
+        self.any_inside(t, &|t| matches!(t, Ty::FnPtr(_)))
+    }
+
     /// The fields of the struct `t` points at, resolved as [`Structs::fields`]; `None` when
     /// `t` is not a pointer to a struct.
     pub fn pointee_fields<'a>(&self, t: &'a Ty) -> Option<&'a [Ty]>
@@ -641,6 +673,8 @@ impl Module {
     /// `cg-thumb` in stage 2, RFC-0011 section 4.2) rejects the module with
     /// `unsupported_target` naming it, before lowering anything.
     pub fn fnptr_use(&self) -> Option<(String, usize, &'static str)> {
+        let st = self.structs();
+        let has = |t: &Ty| st.has_fnptr(t);
         for f in &self.fns {
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
                 let what = match &i.op {
@@ -654,27 +688,22 @@ impl Module {
             }
         }
         for g in &self.globals {
-            if g.ty.has_fnptr() {
+            if has(&g.ty) {
                 return Some((g.name.clone(), 0, "fnptr"));
             }
         }
         for e in &self.externs {
-            if e.params.iter().chain([&e.ret]).any(Ty::has_fnptr) {
+            if e.params.iter().chain([&e.ret]).any(has) {
                 return Some((e.name.clone(), 0, "fnptr"));
             }
         }
         for f in &self.fns {
             let found = |line, what| Some((f.name.clone(), line, what));
-            if f.params
-                .iter()
-                .map(|p| &p.1)
-                .chain([&f.ret])
-                .any(Ty::has_fnptr)
-            {
+            if f.params.iter().map(|p| &p.1).chain([&f.ret]).any(has) {
                 return found(f.line, "fnptr");
             }
             for b in &f.blocks {
-                if b.params.iter().any(|p| p.1.has_fnptr()) {
+                if b.params.iter().any(|p| has(&p.1)) {
                     return found(b.term_line, "fnptr");
                 }
                 for i in &b.insts {
@@ -686,7 +715,7 @@ impl Module {
                         | Op::HeapAllocN(t, _)
                         | Op::HeapTryAllocN(t, _, _)
                         | Op::GpuSharedAlloc(t)
-                            if t.has_fnptr() =>
+                            if has(t) =>
                         {
                             "fnptr"
                         }

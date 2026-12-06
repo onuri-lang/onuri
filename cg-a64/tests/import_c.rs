@@ -159,7 +159,7 @@ fn sim(file: &[u8], without: Option<&str>) -> Result<Sim, String> {
             .map(|i| fns.addr(i))
     };
     let lib = m.load_so(file, LIB_BASE, 4096, &mut resolve)?;
-    let exports = ["run", "diff", "byte", "truth", "word"]
+    let exports = ["run", "diff", "byte", "truth", "word", "both"]
         .into_iter()
         .filter_map(|n| lib.export(n).map(|a| (n, a)))
         .collect();
@@ -434,4 +434,44 @@ fn only_a_shared_library_has_imports() {
     m.externs[0].attrs.import = Some(("/data/local/tmp/evil.so".into(), "getpid".into()));
     let e = so(&m, &[]).expect_err("a path");
     assert!(e.contains("not a path"), "{e}");
+}
+
+/// A function and an imported extern of one name (spec section 4: separate tables, #168):
+/// `call @twice` runs the module's function, `call_extern @twice` the library's, in a
+/// library as in an executable. The module's `@twice` is not exported, so the file defines
+/// no `twice` that could stand for the import.
+#[test]
+fn an_import_and_a_function_of_one_name_stay_apart() {
+    let mut m = module(SRC);
+    let extra = onuri_interp::parse::parse(
+        "onuri.ir 0\nfn @twice(%v: u32) -> u32 {\n^entry:\n    %three = const u32 3\n    %r = mul.wrap %v, %three\n    ret %r\n}\nexport(\"both\")\nfn @both(%a: u32) -> u32 {\n^entry:\n    %mine = call @twice(%a)\n    %lib = call_extern @twice(%a)\n    %r = add.wrap %mine, %lib\n    ret %r\n}\n",
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    m.fns.extend(extra.fns);
+    check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    let file = so(&m, &["libplain.so"]).unwrap();
+    let p = check_so(
+        &file,
+        &["run", "diff", "byte", "truth", "word", "both"],
+        &["libplain.so", "libc.so", "libmodel.so"],
+    );
+    assert!(
+        p.syms
+            .iter()
+            .filter(|s| s.name == "twice")
+            .all(|s| s.shndx == 0),
+        "the file defines a `twice`"
+    );
+    let mut s = sim(&file, None).unwrap();
+    let mut vm = Vm::new(&m, ModelHost::default()).unwrap();
+    for a in [0u32, 1, 7, 0x8000_0001, u32::MAX] {
+        let native = s.call("both", &[a as u64]).unwrap() as u32;
+        assert_eq!(native, a.wrapping_mul(5), "{a}");
+        let v = Val::Int {
+            v: a as u64,
+            bits: 32,
+            signed: false,
+        };
+        assert_eq!(native as u64, interp(&mut vm, "both", vec![v]), "{a}");
+    }
 }

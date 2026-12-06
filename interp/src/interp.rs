@@ -2195,31 +2195,42 @@ impl<'m, H: Host> Machine<'m, H> {
         })
     }
 
-    /// A host's result is a value of the extern's declared result type. The verifier types
-    /// the result by the declaration (spec section 8, ADR-0038), so a host value of another
-    /// type (an integer for `-> bool`) would be a mistyped value that no later check sees.
+    /// A struct type written without fields, as the module's definition of that name
+    /// (ADR-0038 decision 8; a name the module never gives fields is the empty struct): every
+    /// backend steps `field.addr` and sizes an element by that definition, never by the
+    /// name-only spelling's empty list.
+    fn resolve_struct(&self, t: Ty) -> Ty {
+        match t {
+            Ty::Struct(n, fs) if fs.is_empty() => {
+                let fs = self.structs.defined(&n).map_or(fs, <[Ty]>::to_vec);
+                Ty::Struct(n, fs)
+            }
+            t => t,
+        }
+    }
+
     /// A pointer to a struct written without fields, as one to the module's definition of
-    /// that name (ADR-0038 decision 8): every backend steps `field.addr` by that definition.
+    /// that name ([`Machine::resolve_struct`]).
     fn named_struct(&self, v: Val) -> Val {
         match v {
             Val::Ptr {
                 loc,
                 volatile,
-                pointee: Ty::Struct(n, fs),
+                pointee,
                 tag,
-            } if fs.is_empty() => {
-                let fs = self.structs.defined(&n).map_or(fs, <[Ty]>::to_vec);
-                Val::Ptr {
-                    loc,
-                    volatile,
-                    pointee: Ty::Struct(n, fs),
-                    tag,
-                }
-            }
+            } => Val::Ptr {
+                loc,
+                volatile,
+                pointee: self.resolve_struct(pointee),
+                tag,
+            },
             v => v,
         }
     }
 
+    /// A host's result is a value of the extern's declared result type. The verifier types
+    /// the result by the declaration (spec section 8, ADR-0038), so a host value of another
+    /// type (an integer for `-> bool`) would be a mistyped value that no later check sees.
     fn extern_result(&self, f: &str, v: &Val, line: usize) -> Result<(), Fault> {
         let Some(e) = self.module.ext(f) else {
             return Ok(());
@@ -2638,10 +2649,11 @@ impl<'m, H: Host> Machine<'m, H> {
                     Val::Int { v, signed, bits },
                 ) => {
                     // Pointer to an array -> pointer to its element; pointer to an element -> pointer further along.
-                    let elem = match pointee {
+                    // A struct element written by name only steps by its definition.
+                    let elem = self.resolve_struct(match pointee {
                         Ty::Array(e, _) => *e,
                         t => t,
-                    };
+                    });
                     // The index keeps its type's sign: a negative signed index moves backwards.
                     // Two's-complement wrapping, so a pointer may leave the object and come
                     // back; only an access outside the object is an error (`resolve`).
@@ -2667,13 +2679,21 @@ impl<'m, H: Host> Machine<'m, H> {
                     },
                     Val::Int { v, signed, bits },
                 ) => {
-                    let elem = match pointee {
+                    let elem = self.resolve_struct(match pointee {
                         Ty::Array(e, _) => *e,
                         t => t,
+                    });
+                    // The element's byte size, never that of a spelling without one (a
+                    // struct written by name only has none: it is resolved above).
+                    let Some(size) = elem.size() else {
+                        return Err(rt(
+                            line,
+                            format!("elem.addr: the element type {elem:?} has no size"),
+                        ));
                     };
                     let i = to_i128(v, signed, bits) as u64;
                     Val::Ptr {
-                        loc: Loc::Mmio(addr.wrapping_add(i.wrapping_mul(elem.size().unwrap_or(0)))),
+                        loc: Loc::Mmio(addr.wrapping_add(i.wrapping_mul(size))),
                         volatile,
                         pointee: elem,
                         tag,

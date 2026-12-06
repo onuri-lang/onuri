@@ -360,16 +360,10 @@ fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     }
 }
 
-/// Whether `t` holds a `cap(no_heap)` function pointer type at any depth.
-fn has_no_heap_fnptr(t: &Ty) -> bool {
-    match t {
-        Ty::FnPtr(s) => {
-            s.no_heap || s.params.iter().any(has_no_heap_fnptr) || has_no_heap_fnptr(&s.ret)
-        }
-        Ty::Ptr { pointee, .. } | Ty::Array(pointee, _) => has_no_heap_fnptr(pointee),
-        Ty::Struct(_, fs) => fs.iter().any(has_no_heap_fnptr),
-        _ => false,
-    }
+/// Whether `t` holds a `cap(no_heap)` function pointer type at any depth, a struct written
+/// by name only included (its definition's fields).
+fn has_no_heap_fnptr(st: &Structs, t: &Ty) -> bool {
+    st.any_inside(t, &|t| matches!(t, Ty::FnPtr(s) if s.no_heap))
 }
 
 fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSet<&'a str> {
@@ -401,7 +395,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
             // parameter or behind a pointer.
             let mut vals: Vec<(&str, &Ty)> = ty.iter().map(|(v, t)| (*v, t)).collect();
             vals.sort_by_key(|v| v.0);
-            if let Some((v, _)) = vals.into_iter().find(|(_, t)| t.has_fnptr()) {
+            if let Some((v, _)) = vals.into_iter().find(|(_, t)| st.has_fnptr(t)) {
                 errs.push(
                     cap_err(
                         "gpu",
@@ -628,7 +622,11 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     // address-taken function (foreign code may call the last two with any pointer), nor in
     // the target of `inttoptr` (memory foreign code may have written), at any depth.
     for e in &m.externs {
-        if e.params.iter().chain([&e.ret]).any(has_no_heap_fnptr) {
+        if e.params
+            .iter()
+            .chain([&e.ret])
+            .any(|t| has_no_heap_fnptr(&st, t))
+        {
             errs.push(
                 Diag::new(
                     "capability",
@@ -650,7 +648,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                 .iter()
                 .map(|(_, t)| t)
                 .chain([&f.ret])
-                .any(has_no_heap_fnptr)
+                .any(|t| has_no_heap_fnptr(&st, t))
         {
             errs.push(cap_err(
                 "no_heap",
@@ -661,7 +659,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
         for i in insts(f) {
             if let Op::IntToPtr(_, t) = &i.op
-                && has_no_heap_fnptr(t)
+                && has_no_heap_fnptr(&st, t)
             {
                 errs.push(cap_err(
                     "no_heap",
@@ -2351,6 +2349,96 @@ fn root_rules(m: &Module, errs: &mut Vec<Diag>) {
     }
 }
 
+/// The first volatile pointer type inside `t` (`t` included, at any depth) whose pointee
+/// holds a struct: is one, or is an array whose elements are, at any depth.
+fn volatile_struct(t: &Ty) -> Option<&Ty> {
+    fn holds_struct(t: &Ty) -> bool {
+        match t {
+            Ty::Struct(..) => true,
+            Ty::Array(e, _) => holds_struct(e),
+            _ => false,
+        }
+    }
+    match t {
+        Ty::Ptr {
+            volatile: true,
+            pointee,
+            ..
+        } if holds_struct(pointee) => Some(t),
+        Ty::Ptr { pointee: e, .. } | Ty::Array(e, _) => volatile_struct(e),
+        Ty::Struct(_, fs) => fs.iter().find_map(volatile_struct),
+        Ty::FnPtr(s) => s.params.iter().chain([&s.ret]).find_map(volatile_struct),
+        _ => None,
+    }
+}
+
+/// A volatile pointer points at an integer or an array of integers, never at a struct
+/// (ADR-0038 decision 10): IR v0 defines no layout for a block of device registers written
+/// as a struct (the interpreter stepped `field.addr`/`elem.addr` through one by packed
+/// offsets, cg-thumb by aligned ones), and no producer needs one. Checked on every type the
+/// module writes, at any depth, so no value of such a type exists: `field.addr` never steps
+/// through a volatile pointer, and `inttoptr` makes no volatile struct pointer.
+fn volatile_rules(m: &Module, errs: &mut Vec<Diag>) {
+    let msg = |t: &Ty| {
+        format!(
+            "{}: a volatile pointer points at an integer or an array of integers, not at a struct: IR v0 defines no layout for device registers written as a struct (ADR-0038 decision 10)",
+            fmt_ty(t)
+        )
+    };
+    for (n, fs) in &m.struct_defs {
+        if let Some(v) = fs.iter().find_map(volatile_struct) {
+            errs.push(Diag::new("verify", 0, format!("struct {n}: {}", msg(v))));
+        }
+    }
+    for e in &m.externs {
+        if let Some(v) = e.params.iter().chain([&e.ret]).find_map(volatile_struct) {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("extern fn @{}: {}", e.name, msg(v)),
+            ));
+        }
+    }
+    for g in &m.globals {
+        if let Some(v) = volatile_struct(&g.ty) {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("global @{}: {}", g.name, msg(v)),
+            ));
+        }
+    }
+    for f in &m.fns {
+        let mut at = |line: usize, t: &Ty| {
+            if let Some(v) = volatile_struct(t) {
+                errs.push(verify_err(f, line, msg(v)));
+            }
+        };
+        f.params.iter().for_each(|(_, t)| at(f.line, t));
+        at(f.line, &f.ret);
+        for b in &f.blocks {
+            b.params.iter().for_each(|(_, t)| at(b.term_line, t));
+            for i in &b.insts {
+                match &i.op {
+                    Op::Const(t, _)
+                    | Op::Zext(t, _)
+                    | Op::Sext(t, _)
+                    | Op::Trunc(t, _)
+                    | Op::IntToPtr(_, t)
+                    | Op::FnPtrNull(t)
+                    | Op::StackAlloc(t)
+                    | Op::HeapAlloc(t)
+                    | Op::HeapAllocN(t, _)
+                    | Op::HeapTryAllocN(t, ..)
+                    | Op::GpuSharedAlloc(t)
+                    | Op::FCvt(t, _) => at(i.line, t),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Verifier rules (spec/ir-v0.md section 8) that keep the interpreter and the backends in step.
 /// Run by `check`, `Machine::new` and the backends before anything executes.
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
@@ -2358,6 +2446,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
     unique_names(m, &mut errs);
     let st = m.structs();
     struct_rules(m, &st, &mut errs);
+    volatile_rules(m, &mut errs);
     root_rules(m, &mut errs);
     for g in &m.globals {
         let u8t = Ty::Int {
@@ -2444,7 +2533,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         // A global's initializer is a literal, which cannot name a function, and IR v0 has no
         // null literal of a `fnptr` (`fnptr.null` is an instruction). RFC-0011 section 9 item
         // 11 needs a relocation form first.
-        if g.ty.has_fnptr() {
+        if st.has_fnptr(&g.ty) {
             errs.push(Diag::new(
                 "verify",
                 0,

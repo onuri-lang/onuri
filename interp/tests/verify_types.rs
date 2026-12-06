@@ -1000,22 +1000,16 @@ fn a_step_through_a_volatile_pointer_stays_volatile() {
         &main_fn(&format!("{pre}{arr}    store %q, %one\n    ret")),
         "store: ptr<volatile u32, private> is volatile",
     );
-    // A register block as a struct: the field pointer is volatile too.
-    let regs = st("Regs", vec![u(32), u(32)]);
-    let m = with_structs(
-        &main_fn(&format!(
-            "{pre}    %p = inttoptr %a, ptr<volatile [u8; 9], private>\n    %q = field.addr %p, 1\n    store %q, %one\n    ret"
-        )),
-        &[(9, regs.clone())],
+    // A register block as a nested array: every step stays volatile.
+    let grid = "    %p = inttoptr %a, ptr<volatile [[u32; 2]; 3], private>\n    %r = elem.addr %p, %z\n    %q = elem.addr %r, %z\n";
+    accepts(&main_fn(&format!(
+        "{pre}{grid}    volatile.store %q, %one\n    ret"
+    )));
+    rejects(
+        &main_fn(&format!("{pre}{grid}    store %q, %one\n    ret")),
+        "store: ptr<volatile u32, private> is volatile",
     );
-    verify_err(&m, "store: ptr<volatile u32, private> is volatile");
-    let m = with_structs(
-        &main_fn(&format!(
-            "{pre}    %p = inttoptr %a, ptr<volatile [u8; 9], private>\n    %q = field.addr %p, 1\n    volatile.store %q, %one\n    ret"
-        )),
-        &[(9, regs)],
-    );
-    verify(&m).unwrap();
+    // A register block written as a struct is not in v0 (decision 10, the next test).
 }
 
 /// `heap.try_alloc_n` stores the new pointer through its destination: a plain pointer to a
@@ -1109,4 +1103,229 @@ fn a_module_defines_its_structs() {
         &clash,
         "struct A is written with two different field lists, {u32, u32} and {u64}",
     );
+}
+
+/// 201 = `R {u32, u8, u16, [u32; 2]}` (packed, its fields are at 0, 4, 5, 7; aligned, at 0,
+/// 4, 6, 8), 202 = `Q {u32, u32}`, 203 = `Q` written without fields.
+fn device_defs() -> Vec<(u64, Ty)> {
+    vec![
+        (
+            201,
+            st("R", vec![u(32), u(8), u(16), Ty::Array(Box::new(u(32)), 2)]),
+        ),
+        (202, st("Q", vec![u(32), u(32)])),
+        (203, st("Q", vec![])),
+    ]
+}
+
+fn device_module(body: &str) -> Module {
+    with_structs(
+        &format!(
+            "onuri.ir 0\nextern fn @output(u32) -> unit\nglobal @dev: u64 = 1073872896\n{body}"
+        ),
+        &device_defs(),
+    )
+}
+
+fn vol(t: Ty) -> Ty {
+    Ty::Ptr {
+        volatile: true,
+        pointee: Box::new(t),
+        space: onuri_interp::ir::Space::Private,
+    }
+}
+
+/// ADR-0038 decision 10: a volatile pointer points at an integer or an array of integers,
+/// never at a struct. IR v0 defines no layout for device registers written as a struct, and
+/// the implementations disagreed (review round 2 of #194, modules built in Rust; the frontend
+/// writes only `Volatile<integer>`): through `ptr<volatile R>` the interpreter stepped by
+/// packed offsets and cg-thumb by aligned ones (`volatile.store` through `field.addr %p, 2`:
+/// 0x40020005 against 0x40020006; `elem.addr (field.addr %p, 3), 1`: 0x4002000b against
+/// 0x4002000c; the stride of `[R; 2]` too), and a name-only `ptr<volatile Q>` retyped by a
+/// block parameter stepped by the size of the name-only spelling, 0, on the interpreter
+/// (base+4 against Thumb's base+0xc). Every one of them is a `verify` error now, wherever the
+/// type is written.
+#[test]
+fn a_volatile_pointer_points_at_no_struct() {
+    let what = "a volatile pointer points at an integer or an array of integers, not at a struct";
+    let main = |body: &str| {
+        device_module(&format!(
+            "entry\nfn @main() -> unit {{\n^entry:\n    %a = const u64 1073872896\n    %one = const u32 1\n    %v = const u32 7\n{body}    ret\n}}\n"
+        ))
+    };
+    // The review's first module: fields of `R`, and an element of a field.
+    verify_err(
+        &main(
+            "    %p = inttoptr %a, ptr<volatile [u8; 201], private>\n    %f = field.addr %p, 2\n    %h = const u16 5\n    volatile.store %f, %h\n",
+        ),
+        what,
+    );
+    verify_err(
+        &main(
+            "    %p = inttoptr %a, ptr<volatile [u8; 201], private>\n    %f = field.addr %p, 3\n    %e = elem.addr %f, %one\n    volatile.store %e, %v\n",
+        ),
+        what,
+    );
+    // A struct inside an array, at any depth: the stride of `[R; 2]`.
+    for arr in ["[[u8; 201]; 2]", "[[[u8; 202]; 2]; 3]"] {
+        verify_err(
+            &main(&format!(
+                "    %p = inttoptr %a, ptr<volatile {arr}, private>\n    %e = elem.addr %p, %one\n"
+            )),
+            what,
+        );
+    }
+    // By name only, with the definition in `struct_defs`.
+    let mut named = main(
+        "    %p = inttoptr %a, ptr<volatile [u8; 203], private>\n    %f = field.addr %p, 1\n    volatile.store %f, %v\n",
+    );
+    named.struct_defs.push(("Q".into(), vec![u(32), u(32)]));
+    verify_err(&named, what);
+    // The review's second module: the name-only pointer retyped by a block parameter.
+    let hop = main(
+        "    %p = inttoptr %a, ptr<volatile [u8; 203], private>\n    br ^j(%p)\n^j(%q: ptr<volatile [u8; 202], private>):\n    %e = elem.addr %q, %one\n    %f = field.addr %e, 1\n    volatile.store %f, %v\n",
+    );
+    verify_err(&hop, what);
+    // The type is rejected wherever it is written, not only at `inttoptr`: a parameter, a
+    // block parameter, a slot that holds such a pointer, a global, an extern, a function
+    // pointer's signature, a struct definition.
+    let param = device_module(
+        "fn @wr(%q: ptr<volatile [u8; 202], private>) -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n",
+    );
+    verify_err(&param, what);
+    // The address in a global, loaded, then made a device pointer.
+    let global = main(
+        "    %g = global.addr @dev\n    %x = load %g\n    %p = inttoptr %x, ptr<volatile [u8; 202], private>\n    %f = field.addr %p, 0\n    volatile.store %f, %v\n",
+    );
+    verify_err(&global, what);
+    let slot = main("    %s = stack.alloc ptr<volatile [u8; 202], private>\n");
+    verify_err(&slot, what);
+    let mut in_global = main("");
+    in_global.globals[0].ty = Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(vol(st("Q", vec![u(32), u(32)]))),
+        space: onuri_interp::ir::Space::Private,
+    };
+    verify_err(&in_global, what);
+    let mut in_extern = main("");
+    in_extern.externs[0].params[0] = vol(st("Q", vec![]));
+    verify_err(&in_extern, what);
+    let mut in_def = main("");
+    in_def
+        .struct_defs
+        .push(("Dev".into(), vec![u(32), vol(st("Q", vec![u(32), u(32)]))]));
+    verify_err(&in_def, what);
+    let mut in_sig = main("    %s = stack.alloc ptr<volatile [u8; 202], private>\n");
+    if let Op::StackAlloc(t) = &mut in_sig.fns[0].blocks[0].insts[3].op {
+        *t = Ty::FnPtr(Box::new(onuri_interp::ir::FnSig {
+            params: vec![vol(st("Q", vec![]))],
+            ret: Ty::Unit,
+            no_heap: false,
+            ui_thread: false,
+            src: Default::default(),
+        }));
+    } else {
+        panic!("the stack.alloc");
+    }
+    verify_err(&in_sig, what);
+    // Accepted: integers and arrays of integers (where the interpreter and Thumb agree:
+    // tests/adversarial/run.rs, `volatile_register_programs_agree_on_mmio_traces`), and a
+    // non-volatile pointer to a struct at a foreign address (the `#[layout(c)]` form of
+    // spec section 4, which this rule does not touch).
+    verify(&main(
+        "    %p = inttoptr %a, ptr<volatile [[u16; 2]; 2], private>\n    %r = elem.addr %p, %one\n    %e = elem.addr %r, %one\n    %h = const u16 5\n    volatile.store %e, %h\n",
+    ))
+    .unwrap();
+    verify(&main(
+        "    %p = inttoptr %a, ptr<[u8; 202], private>\n    %f = field.addr %p, 1\n",
+    ))
+    .unwrap();
+}
+
+/// The interpreter never steps by the size of a struct written by name only (#194 review
+/// round 2, defence in depth for the non-volatile foreign pointer): a pointer made by
+/// `inttoptr` to the name-only `Q` and retyped by a block parameter to `Q {u32, u32}` kept
+/// the name-only pointee in the interpreter's value, and `elem.addr` stepped by its size, 0.
+/// Element 1, field 1 is base + 12, as every backend computes from the static type.
+#[test]
+fn elem_addr_steps_by_the_definition_of_a_name_only_struct() {
+    use onuri_interp::interp::{Ext, Host, Memory, Val};
+    /// Maps every foreign address: a `u32` load there reads the address's low word.
+    struct Echo(Vec<u64>);
+    impl Host for Echo {
+        fn call(&mut self, _: &str, a: &[Val], _: &mut Memory) -> Result<Ext, String> {
+            if let [Val::Int { v, .. }] = a {
+                self.0.push(*v);
+            }
+            Ok(Ext::Ret(Val::Unit))
+        }
+        fn mmio_read(&mut self, _: u64, _: u8) -> u64 {
+            0
+        }
+        fn mmio_write(&mut self, _: u64, _: u64) {}
+        fn foreign_load(&mut self, addr: u64, _: &Ty) -> Option<Result<Val, String>> {
+            Some(Ok(Val::Int {
+                v: addr & 0xffff_ffff,
+                signed: false,
+                bits: 32,
+            }))
+        }
+    }
+    let m = device_module(
+        "entry\nfn @main() -> unit {\n^entry:\n    %a = const u64 1073872896\n    %p = inttoptr %a, ptr<[u8; 203], private>\n    br ^j(%p)\n^j(%q: ptr<[u8; 202], private>):\n    %one = const u32 1\n    %e = elem.addr %q, %one\n    %f = field.addr %e, 1\n    %x = load %f\n    call_extern @output(%x)\n    ret\n}\n",
+    );
+    verify(&m).unwrap();
+    let mut vm = Machine::new(&m, Echo(vec![])).unwrap();
+    vm.run_entry().unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(vm.host.0, vec![0x4002_000c]);
+}
+
+/// The function-pointer checks look through a struct written by name only into its
+/// definition (#194 review round 2; #190 item 10). Before, two modules built in Rust were
+/// accepted: an `export cap(no_heap)` function taking `ptr<H>` where `H`'s definition holds
+/// a `cap(no_heap)` function pointer (a pointer foreign code wrote, typed `no_heap`), and a
+/// `cap(gpu)` kernel taking `ptr<F>` where `F`'s definition holds a function pointer.
+#[test]
+fn function_pointer_checks_look_through_a_name_only_struct() {
+    let sig = |no_heap| {
+        Ty::FnPtr(Box::new(onuri_interp::ir::FnSig {
+            params: vec![],
+            ret: Ty::Unit,
+            no_heap,
+            ui_thread: false,
+            src: Default::default(),
+        }))
+    };
+    let build = |head: &str, def: Vec<Ty>| {
+        let mut m = with_structs(
+            &format!(
+                "onuri.ir 0\n{head}fn @e(%p: ptr<[u8; 105], private>) -> unit {{\n^entry:\n    ret\n}}\n"
+            ),
+            &defs(),
+        );
+        m.struct_defs.push(("B".into(), def));
+        m
+    };
+    let export = build("export(\"e\")\ncap(no_heap)\n", vec![sig(true)]);
+    let e = check(&export).expect_err("export");
+    assert!(
+        e.iter().any(|d| d
+            .msg
+            .contains("has a `cap(no_heap)` function pointer in its signature")),
+        "{e:?}"
+    );
+    check(&build("export(\"e\")\ncap(no_heap)\n", vec![u(32)])).unwrap();
+    let kernel = build("handler(kernel)\ncap(gpu)\n", vec![sig(false), u(32)]);
+    let e = check(&kernel).expect_err("kernel");
+    assert!(
+        e.iter().any(|d| d.msg.contains("which `cap(gpu)` forbids")),
+        "{e:?}"
+    );
+    check(&build("handler(kernel)\ncap(gpu)\n", vec![u(32)])).unwrap();
+    // The backends without function pointers see it too (`Module::fnptr_use`).
+    assert_eq!(
+        build("", vec![sig(false)]).fnptr_use().map(|u| u.2),
+        Some("fnptr")
+    );
+    assert_eq!(build("", vec![u(32)]).fnptr_use(), None);
 }
