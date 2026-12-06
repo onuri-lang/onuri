@@ -450,6 +450,54 @@ pub fn uses_jni(toks: &[lex::Token]) -> bool {
     })
 }
 
+thread_local! {
+    /// Set by [`with_one_thread`].
+    static ONE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`thread_rule`] off: the program is compiled as for a JVM with one thread.
+/// Only for tests of `host.jni` that show what a program the rule rejects would do (the drop
+/// paths of a `Global<T>` kept in a `global`, ADR-0041 decision 3). No JVM has one thread, and
+/// `cg-a64` runs the rule again on what it lowers, so nothing compiled this way becomes a
+/// library.
+pub fn with_one_thread<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ONE_THREAD.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ONE_THREAD.with(|c| c.replace(true)));
+    f()
+}
+
+/// RFC-0011 4.8, "Concurrent entries" (S1), for a library with a JNI native (ADR-0041
+/// decision 3). Java may call a native on any thread, and two threads may call the same
+/// native at once, so a JNI library is a program for a target with threads on every backend,
+/// the interpreter included (`host.jni` has Java threads): a `global var` a native reaches,
+/// directly or through a function, must be an `Atomic`, and `critical` is not a lock between
+/// threads (`thread_shared_global`). This is the rule the native backends already apply to
+/// every library ([`crate::check::threads`]); here it is applied when the program is
+/// compiled, so that what the interpreter accepts and runs is what can be built. In
+/// particular a `global var` cannot keep a `Global<T>` across native calls: two Java threads
+/// pushing or popping at once would delete one reference twice.
+pub(super) fn thread_rule(m: &crate::ir::Module) -> R<()> {
+    if ONE_THREAD.with(|c| c.get()) || !m.fns.iter().any(|f| f.name.starts_with("@jnix_glue_")) {
+        return Ok(());
+    }
+    crate::check::threads(m, false).map_err(|mut e| {
+        let d = e.remove(0);
+        if d.msg.contains("without an atomic") {
+            d.with(
+                "fix",
+                "a JNI native runs on any Java thread, also twice at once: keep the state in an `Atomic<T>`; a `Global<T>` lives inside one native call and the frames it opens until UI slots arrive (RFC-0011 4.4)",
+            )
+        } else {
+            d
+        }
+    })
+}
+
 /// ADR-0034 (issue #177 items 2 and 6): a file of a package with a JNI native names nothing
 /// generated, anywhere: not as a type, a struct literal, a call, a path or a definition. The
 /// tokens are checked, so no position is missed, and the line is the user's. A definition is
@@ -1031,6 +1079,11 @@ const NATIVE_ENTRIES: &[(&str, &str, &str)] = &[
     ("NewGlobalRef", "new_global_ref", "&Env, u64) -> u64"),
     ("DeleteLocalRef", "delete_local_ref", "&Env, u64)"),
     ("NewLocalRef", "new_local_ref", "&Env, u64) -> u64"),
+    (
+        "EnsureLocalCapacity",
+        "ensure_local_capacity",
+        "&Env, i32) -> i32",
+    ),
     ("NewString", "new_string", "&Env, &mut u16, i32) -> u64"),
     ("GetStringLength", "get_string_length", "&Env, u64) -> i32"),
     (
@@ -1268,6 +1321,11 @@ fn jnix_n_pending(env: &Env) -> bool {
 }
 
 // Throws `class(msg)`. If `FindClass` fails, its `NoClassDefFoundError` is what Java sees.
+// The class reference is one local the native did not ask for: `EnsureLocalCapacity(1)` makes
+// room for it first, so a native that filled its frame still gets its exception (ADR-0041
+// decision 2). If that fails, the JVM's `OutOfMemoryError` is what Java sees; a JVM that
+// fails without one (HotSpot, for a capacity it refuses) still gets the lookup, so Java never
+// gets a silent result.
 fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
     var c = [0u8; 512];
     jnix_name(&mut c, cn);
@@ -1276,6 +1334,13 @@ fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
     unsafe {
         // Invariant: no exception is pending (every caller checked), and both strings are
         // NUL-terminated Modified UTF-8 inside their buffers.
+        let g = (*env.functions).ensure_local_capacity;
+        match g {
+            Some(f) => {
+                if f(env, 1) != 0 && jnix_n_pending(env) { return; }
+            }
+            None => {}
+        }
         let fc = (*env.functions).find_class;
         let tn = (*env.functions).throw_new;
         match fc {

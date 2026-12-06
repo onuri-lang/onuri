@@ -117,6 +117,36 @@ enum Obj {
     Throwable(String, String),
     /// An instance of a class without behaviour here (`java/lang/Integer`).
     Other(String),
+    /// A primitive array of this family (`"Int"`): its elements are in `Jvm::arrays`, by the
+    /// object's identity, so every reference to it sees the same elements.
+    Array(&'static str),
+}
+
+/// The primitive array families of JNI: (name in the function names, element size in bytes).
+const FAMILIES: [(&str, usize); 7] = [
+    ("Byte", 1),
+    ("Char", 2),
+    ("Short", 2),
+    ("Int", 4),
+    ("Long", 8),
+    ("Float", 4),
+    ("Double", 8),
+];
+
+/// `New<P>Array`, `Get<P>ArrayRegion` or `Set<P>ArrayRegion`: (what, family, element size).
+fn array_fn(name: &str) -> Option<(&'static str, &'static str, usize)> {
+    for (what, tail) in [
+        ("New", "Array"),
+        ("Get", "ArrayRegion"),
+        ("Set", "ArrayRegion"),
+    ] {
+        if let Some(p) = name.strip_prefix(what).and_then(|r| r.strip_suffix(tail))
+            && let Some((f, size)) = FAMILIES.iter().find(|(f, _)| *f == p)
+        {
+            return Some((what, f, *size));
+        }
+    }
+    None
 }
 
 /// A Java class of the model.
@@ -166,6 +196,18 @@ impl Model {
             ("java/lang/NoSuchMethodError", Some("java/lang/Error")),
             ("java/lang/NoClassDefFoundError", Some("java/lang/Error")),
             ("java/lang/OutOfMemoryError", Some("java/lang/Error")),
+            (
+                "java/lang/IndexOutOfBoundsException",
+                Some("java/lang/RuntimeException"),
+            ),
+            (
+                "java/lang/ArrayIndexOutOfBoundsException",
+                Some("java/lang/IndexOutOfBoundsException"),
+            ),
+            (
+                "java/lang/NegativeArraySizeException",
+                Some("java/lang/RuntimeException"),
+            ),
         ]
         .iter()
         .map(|(n, s)| JClass {
@@ -287,6 +329,17 @@ struct Jvm {
     unregistered: Vec<String>,
     /// What `GetEnv` was asked for.
     asked_version: Option<i32>,
+    /// The frames `PushLocalFrame` pushed and `PopLocalFrame` has not popped: the `live` and
+    /// `frame_cap` of the frame below each.
+    frames: Vec<(usize, usize)>,
+    /// The frame each live local reference was made in: 0 is the native call's own frame.
+    depth: HashMap<u64, usize>,
+    /// The elements of each primitive array, little-endian, by the object's identity.
+    arrays: HashMap<u64, Vec<u8>>,
+    /// The most local references live at once in one frame, since the test cleared it.
+    max_live: usize,
+    /// Every local reference made in a pushed frame that `PopLocalFrame` freed.
+    popped: usize,
 }
 
 /// JNI functions that may be called with an exception pending (JNI
@@ -351,6 +404,11 @@ impl Jvm {
             register_calls: Vec::new(),
             unregistered: Vec::new(),
             asked_version: None,
+            frames: Vec::new(),
+            depth: HashMap::new(),
+            arrays: HashMap::new(),
+            max_live: 0,
+            popped: 0,
         }
     }
 
@@ -364,9 +422,27 @@ impl Jvm {
         self.next += 0x10;
         self.locals += 1;
         self.live += 1;
+        self.max_live = self.max_live.max(self.live);
         self.refs.insert(self.next, (o, false));
         self.ids.insert(self.next, id);
+        self.depth.insert(self.next, self.frames.len());
         self.next
+    }
+
+    /// A new primitive array of `len` zero elements, as a local reference.
+    fn array(&mut self, family: &'static str, len: usize) -> u64 {
+        let size = FAMILIES.iter().find(|(f, _)| *f == family).unwrap().1;
+        let h = self.local(Obj::Array(family));
+        self.arrays.insert(self.ids[&h], vec![0; len * size]);
+        h
+    }
+
+    /// The elements of the array `h` refers to, which must be of `family`.
+    fn elements(&mut self, h: u64, family: &str, what: &str) -> Result<&mut Vec<u8>, String> {
+        match self.obj(h, what)? {
+            Obj::Array(f) if f == family => Ok(self.arrays.get_mut(&self.ids[&h]).unwrap()),
+            o => Err(format!("{what}: {o:?} is not a {family} array")),
+        }
     }
 
     /// The identity of `o` when a reference to it is made: a class and a loader are one
@@ -413,6 +489,7 @@ impl Jvm {
             Obj::Str(_) => "java/lang/String".into(),
             Obj::Method(_) => "java/lang/reflect/Method".into(),
             Obj::Throwable(t, _) | Obj::Other(t) => t.clone(),
+            Obj::Array(f) => format!("[{}", &f[..1]),
         };
         self.model.is_subclass(&rt, c)
     }
@@ -726,10 +803,95 @@ impl Jvm {
                     Some((_, g)) if *g == global => {
                         self.refs.remove(&m.x[1]);
                         if !global {
-                            self.live = self.live.saturating_sub(1);
+                            // The entry is free again in the frame the reference was made in.
+                            match self.depth.remove(&m.x[1]) {
+                                Some(d) if d < self.frames.len() => {
+                                    self.frames[d].0 = self.frames[d].0.saturating_sub(1)
+                                }
+                                _ => self.live = self.live.saturating_sub(1),
+                            }
                         }
                     }
                     _ => return Err(format!("{name} of {:#x}", m.x[1])),
+                }
+                0
+            }
+            "NewLocalRef" => {
+                // JNI: NULL for NULL.
+                if m.x[1] == 0 {
+                    return Ok(0);
+                }
+                let o = self.obj(m.x[1], name)?;
+                let id = self.ids[&m.x[1]];
+                self.local_of(o, id)
+            }
+            "PushLocalFrame" => {
+                if int(1) < 0 {
+                    return Err(format!("PushLocalFrame({})", int(1)));
+                }
+                self.frames.push((self.live, self.frame_cap));
+                (self.live, self.frame_cap) = (0, int(1) as usize);
+                0
+            }
+            "PopLocalFrame" => {
+                let Some((live, cap)) = self.frames.pop() else {
+                    return Err("PopLocalFrame without a PushLocalFrame in this call".into());
+                };
+                if m.x[1] != 0 {
+                    return Err("PopLocalFrame with a result: std::jni passes NULL".into());
+                }
+                // Every local reference of the popped frame is dead.
+                let d = self.frames.len() + 1;
+                let dead: Vec<u64> = self
+                    .depth
+                    .iter()
+                    .filter(|(_, k)| **k >= d)
+                    .map(|(h, _)| *h)
+                    .collect();
+                for h in dead {
+                    self.depth.remove(&h);
+                    self.refs.remove(&h);
+                    self.popped += 1;
+                }
+                (self.live, self.frame_cap) = (live, cap);
+                0
+            }
+            "GetArrayLength" => match self.obj(m.x[1], name)? {
+                Obj::Array(f) => {
+                    let size = FAMILIES.iter().find(|(g, _)| *g == f).unwrap().1;
+                    (self.arrays[&self.ids[&m.x[1]]].len() / size) as u64
+                }
+                o => return Err(format!("GetArrayLength of {o:?}")),
+            },
+            _ if array_fn(name).is_some() => {
+                let (what, family, size) = array_fn(name).unwrap();
+                if what == "New" {
+                    if int(1) < 0 {
+                        return Err(format!("{name}({})", int(1)));
+                    }
+                    return Ok(self.array(family, int(1) as usize));
+                }
+                let (a, start, len, buf) = (m.x[1], int(2), int(3), m.x[4]);
+                let data = self.elements(a, family, name)?;
+                let n = data.len() / size;
+                if start < 0 || len < 0 || start as usize + len as usize > n {
+                    self.raise("java/lang/ArrayIndexOutOfBoundsException", "region");
+                    return Ok(0);
+                }
+                // The JVM copies exactly `len` elements: a buffer shorter than that is a
+                // copy past it, which the simulator's memory map sees only at a page's end.
+                let (from, to) = (start as usize * size, (start + len) as usize * size);
+                if what == "Get" {
+                    let part = data[from..to].to_vec();
+                    m.mem
+                        .write(buf, &part, false)
+                        .map_err(|a| format!("{name}: buffer {a:#x} not writable"))?;
+                } else {
+                    let mut part = vec![0u8; to - from];
+                    m.mem
+                        .read(buf, &mut part, mem::PROT_READ)
+                        .map_err(|a| format!("{name}: buffer {a:#x} not readable"))?;
+                    self.elements(a, family, name)?[from..to].copy_from_slice(&part);
                 }
                 0
             }
@@ -840,7 +1002,9 @@ fn ret_kind(name: &str) -> Ret {
         | "EnsureLocalCapacity"
         | "GetJavaVM"
         | "RegisterNatives"
-        | "UnregisterNatives" => Ret::Int,
+        | "UnregisterNatives"
+        | "PushLocalFrame"
+        | "GetArrayLength" => Ret::Int,
         "ExceptionCheck" | "IsSameObject" | "IsInstanceOf" | "IsAssignableFrom" => Ret::Bool,
         "NewString"
         | "FindClass"
@@ -850,7 +1014,10 @@ fn ret_kind(name: &str) -> Ret {
         | "CallStaticObjectMethodA"
         | "ToReflectedMethod"
         | "NewGlobalRef"
+        | "NewLocalRef"
+        | "PopLocalFrame"
         | "ExceptionOccurred" => Ret::Ptr,
+        _ if matches!(array_fn(name), Some(("New", _, _))) => Ret::Ptr,
         _ => Ret::Void,
     }
 }
@@ -944,8 +1111,19 @@ impl Sim {
         let d: Vec<u64> = m.vreg[8..16].to_vec();
         jvm.locals = 0;
         let r = m.call(fns, addr, args, LIMIT, &mut |m, i| jvm.host(m, i));
-        // The call's frame ends with it: the next call starts with 16 entries again.
+        // A frame pushed and not popped when the native returns is what CheckJNI aborts on.
+        let unpaired = jvm.frames.len();
+        // The call's frame ends with it: the next call starts with 16 entries again. What
+        // it returned is still a live reference for the test to read (as a JVM hands it to
+        // the Java caller), and so are the references the test made.
+        jvm.frames.clear();
+        jvm.depth.clear();
         (jvm.live, jvm.frame_cap) = (0, 16);
+        if r.is_ok() && unpaired != 0 {
+            return Err(format!(
+                "the native returned with {unpaired} local frame(s) pushed and not popped"
+            ));
+        }
         let r = r.map_err(|e| match e {
             a64_sim::CallError::Stop(a64_sim::Stop::Signal { .. }) => {
                 format!("{e} (trap kind {:?})", trap_at(m))
@@ -1162,6 +1340,465 @@ fn the_interpreter_on_host_jni_agrees_with_a64_sim() {
         "cg-a64 jni round trip: a64-sim agrees with the interpreter on host.jni ({} cases)",
         cases.len()
     );
+}
+
+/// `std::jni` on `host.jni`, safe code only (ADR-0037): strings, arrays, frames, global
+/// references, the `Vm` cell, `throw_new`, `#[jni_on_load]`.
+const STD: &str = include_str!("../../tests/adversarial/jni_host/std_jni.onu");
+/// The error paths of `std::jni` (ADR-0041): run-time messages, frames of no capacity.
+const STD_ERRORS: &str = include_str!("../../tests/adversarial/jni_host/std_errors.onu");
+
+/// The `// jni: method args…` lines of a corpus program (docs/process/adversarial-corpus.md);
+/// `@thread` is kept as a method name.
+fn jni_lines(src: &str) -> Vec<(String, Vec<String>)> {
+    src.lines()
+        .filter_map(|l| l.strip_prefix("// jni: "))
+        .map(|l| {
+            let mut it = l.split_whitespace().map(String::from);
+            (it.next().unwrap(), it.collect())
+        })
+        .collect()
+}
+
+/// A mock with the app classes the natives of `src` need, each declared as `host.jni`
+/// declares it (`Model::for_source`).
+fn std_sim(src: &str, file: &[u8], fault: Fault) -> Sim {
+    let mut model = Model::hotspot();
+    for n in onuri_interp::front::jni::natives_of(src).unwrap() {
+        if model.class(&n.class).is_none() {
+            model.classes.push(app_class(&n.class, &[]));
+        }
+        model
+            .class_mut(&n.class)
+            .methods
+            .push((n.method, n.desc, n.is_static, true));
+    }
+    Sim::with(file, fault, model, 4096)
+}
+
+/// What one call left, on either side: the result (a string's units, an integer or null) or
+/// how it was stopped, the pending exception, and the JNI calls in order.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    result: Result<String, &'static str>,
+    pending: Option<(String, String)>,
+    calls: Vec<&'static str>,
+}
+
+/// RFC-0011 core step 5 as machine code (issue #185 item 4): every `// jni:` call of a
+/// `std::jni` corpus program on the interpreter's `host.jni` and, lowered to AArch64, on
+/// `a64-sim` against the mock. Both must make the same JNI calls in the same order, give the
+/// same result and leave the same exception, at load (`#[jni_on_load]` through
+/// `jnix_env_call`, the `Vm` cell) and for every call; a call the interpreter stops with a
+/// `std::jni` trap must stop at a trap instruction, and one `host.jni` refuses (more locals
+/// than the frame holds) must be refused by the mock too. Returns the JNI functions the
+/// native code called.
+fn std_agrees(src: &str) -> BTreeSet<&'static str> {
+    use onuri_interp::jni_host as ij;
+    let m = module(src);
+    let file = build_as(src, "libonuri_t.so").file;
+    let natives = onuri_interp::front::jni::natives_of(src).unwrap();
+    let fresh = || {
+        let mut sim = std_sim(src, &file, Fault::None);
+        assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+        sim
+    };
+    let mut sim = fresh();
+    let mut used: BTreeSet<&'static str> = sim.jvm.calls.iter().copied().collect();
+    let mut stops = (0, 0);
+    let lines = jni_lines(src);
+    onuri_interp::interp::with_stack(|| {
+        let model = ij::Model::for_source(src).unwrap();
+        let mut vm = onuri_interp::interp::Machine::new(&m, ij::JniHost::new(model)).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap() as u64, JNI_VERSION_1_6);
+        assert_eq!(vm.host.jvm.calls, sim.jvm.calls, "the calls of JNI_OnLoad");
+        assert_eq!(vm.host.jvm.global_count(), sim.jvm.global_count());
+        assert_eq!(vm.host.jvm.local_count(), 0);
+        for (name, args) in &lines {
+            if name == "@thread" {
+                // The mock has one thread; the interpreter goes on on a second Java thread,
+                // which must change nothing the native code can see.
+                let t = vm.host.jvm.new_thread(true);
+                vm.host.jvm.set_thread(t);
+                continue;
+            }
+            let what = format!("{name} {}", args.join(" "));
+            let n = natives.iter().find(|n| n.method == *name).unwrap();
+            let rets_string = n.desc.ends_with("Ljava/lang/String;");
+            // The arguments, for each side.
+            let mut ia = Vec::new();
+            let mut sa = Vec::new();
+            for a in args {
+                let units: Option<Vec<u16>> = match a.strip_prefix("s:") {
+                    Some(t) => Some(t.encode_utf16().collect()),
+                    None => a.strip_prefix("u:").map(|t| {
+                        t.split(',')
+                            .map(|x| u16::from_str_radix(x, 16).unwrap())
+                            .collect()
+                    }),
+                };
+                match (units, a.as_str()) {
+                    (Some(u), _) => {
+                        sa.push(sim.jvm.string(&u));
+                        ia.push(ij::JVal::L(Some(ij::Obj::Str(u))));
+                    }
+                    (None, "null") => {
+                        sa.push(0);
+                        ia.push(ij::JVal::L(None));
+                    }
+                    (None, k) => {
+                        let k: i32 = k.parse().unwrap();
+                        // A `jint` in a register: junk above the low 32 bits.
+                        sa.push(JUNK | k as u32 as u64);
+                        ia.push(ij::JVal::I(k));
+                    }
+                }
+            }
+            let before = vm.host.jvm.calls.len();
+            let out = vm.call_native(&n.class, name, &n.desc, None, &ia);
+            let interp = Seen {
+                result: match out {
+                    Ok(ij::JVal::I(v)) => Ok(v.to_string()),
+                    Ok(ij::JVal::L(Some(ij::Obj::Str(u)))) => Ok(format!("{u:x?}")),
+                    Ok(ij::JVal::L(None)) => Ok("null".into()),
+                    Ok(o) => panic!("{what}: {o:?}"),
+                    Err(d) if d.kind == "trap" => Err("trap"),
+                    Err(d) => {
+                        assert!(
+                            d.msg.contains("local reference table overflow"),
+                            "{what}: {}",
+                            d.to_json()
+                        );
+                        Err("overflow")
+                    }
+                },
+                pending: vm.host.jvm.pending(),
+                calls: vm.host.jvm.calls[before..].to_vec(),
+            };
+            vm.host.jvm.clear_pending();
+            let r = sim.call_static(&n.class, name, &n.desc, &sa);
+            let native = Seen {
+                result: match &r {
+                    Ok(0) if rets_string => Ok("null".into()),
+                    Ok(h) if rets_string => match sim.jvm.obj(*h, "result").unwrap() {
+                        Obj::Str(u) => Ok(format!("{u:x?}")),
+                        o => panic!("{what}: {o:?}"),
+                    },
+                    Ok(v) => Ok((*v as u32 as i32).to_string()),
+                    Err(e) if e.contains("trap kind Some(\"trap\")") => Err("trap"),
+                    Err(e) if e.contains("local reference table overflow") => Err("overflow"),
+                    Err(e) => panic!("{what}: a64-sim: {e}"),
+                },
+                pending: pending(&sim.jvm),
+                calls: sim.jvm.calls.clone(),
+            };
+            used.extend(sim.jvm.calls.iter().copied());
+            assert_eq!(native, interp, "{what}");
+            match native.result {
+                Ok(_) => sim.jvm.pending = None,
+                // The process is gone after a trap or an abort: a new one for the next call.
+                Err(e) => {
+                    if e == "trap" {
+                        stops.0 += 1;
+                    } else {
+                        stops.1 += 1;
+                    }
+                    sim = fresh();
+                }
+            }
+        }
+    });
+    println!(
+        "cg-a64 std::jni: a64-sim agrees with the interpreter on host.jni ({} calls, {} traps, {} overflows)",
+        lines.iter().filter(|l| l.0 != "@thread").count(),
+        stops.0,
+        stops.1
+    );
+    used
+}
+
+#[test]
+fn std_jni_runs_as_aarch64_code_and_agrees_with_the_interpreter() {
+    let used = std_agrees(STD);
+    // What was only lowered before (issue #185 item 4) is called here as machine code.
+    for f in [
+        "PushLocalFrame",
+        "PopLocalFrame",
+        "NewGlobalRef",
+        "DeleteGlobalRef",
+        "NewLocalRef",
+        "GetJavaVM",
+        "GetEnv",
+        "ThrowNew",
+        "IsAssignableFrom",
+        "ExceptionOccurred",
+        "ExceptionClear",
+        "GetArrayLength",
+        "EnsureLocalCapacity",
+    ] {
+        assert!(used.contains(f), "{f} was never called: {used:?}");
+    }
+    for (p, _) in FAMILIES {
+        for f in [
+            format!("New{p}Array"),
+            format!("Get{p}ArrayRegion"),
+            format!("Set{p}ArrayRegion"),
+        ] {
+            assert!(used.contains(f.as_str()), "{f} was never called");
+        }
+    }
+}
+
+#[test]
+fn std_jni_error_paths_run_as_aarch64_code_and_agree_with_the_interpreter() {
+    let used = std_agrees(STD_ERRORS);
+    assert!(used.contains("EnsureLocalCapacity") && used.contains("ThrowNew"));
+}
+
+/// ADR-0041 decision 5 (issue #185 item 5): `lower_so` takes the `inttoptr` `Env` pointer of
+/// `#[jni_on_load]` as a call argument in exactly the shape `jnix_env_call` generates, and
+/// in no looser one. Each case edits the IR of a library that lowers, in one way, into IR
+/// the verifier still accepts; `lower_so` must then refuse the pointer as foreign memory.
+#[test]
+fn the_load_time_env_pointer_is_accepted_in_one_shape_only() {
+    use cg_a64::lower::{SoOptions, lower_so};
+    use onuri_interp::ir::{Block, Func, Inst, Lit, Module, Op, Space, Term, Ty};
+    let src = "#[export(jni = \"dev.x.L.f\")]\npub fn f(env: &Env, cls: &JClass) -> Result<i32, JniError> { return Ok(1); }\n#[jni_on_load]\nfn load(env: &Env) -> Result<(), JniError> { return Ok(()); }\n";
+    let good = module(src);
+    let lower = |m: &Module| {
+        lower_so(
+            m,
+            &SoOptions {
+                soname: "libonuri_t.so".into(),
+                needed: vec![],
+            },
+        )
+        .map(|_| ())
+    };
+    lower(&good).unwrap();
+    // Where the generated call is: (function, block, index of the `inttoptr`).
+    let at = |m: &Module| {
+        let f = m.fns.iter().position(|f| f.name == "@jnix_load").unwrap();
+        let (b, k) = m.fns[f]
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, bl)| {
+                bl.insts
+                    .iter()
+                    .position(|i| {
+                        matches!(&i.op, Op::IntToPtr(_, Ty::Ptr { pointee, .. })
+                            if matches!(&**pointee, Ty::Struct(n, _) if n == "Env"))
+                    })
+                    .map(|k| (b, k))
+            })
+            .unwrap();
+        (f, b, k)
+    };
+    let (f, b, k) = at(&good);
+    // The shape, as generated.
+    {
+        let i = &good.fns[f].blocks[b].insts;
+        assert!(matches!(&i[k - 1].op, Op::FuncAddr(g) if g == "@jnix_on_load_w"));
+        assert!(matches!(&i[k].op, Op::IntToPtr(a, _) if *a == good.fns[f].params[0].0));
+        assert!(matches!(&i[k + 1].op, Op::CallIndirect(..)));
+    }
+    let u64t = Ty::Int {
+        signed: false,
+        bits: 64,
+    };
+    let konst = |dest: &str, v: i128| Inst {
+        dest: Some(dest.into()),
+        op: Op::Const(u64t.clone(), Lit::Int(v)),
+        line: 0,
+    };
+    type Edit<'a> = Box<dyn Fn(&mut Module) + 'a>;
+    let cases: Vec<(&str, Edit)> = vec![
+        (
+            "in a function that is not the generated load",
+            Box::new(|m| {
+                m.fns[f].name = "@other_load".into();
+                for g in m.fns.iter_mut() {
+                    for i in g.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
+                        if let Op::Call(n, _) = &mut i.op
+                            && n == "@jnix_load"
+                        {
+                            *n = "@other_load".into();
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "to a callee that is not the generated wrapper",
+            Box::new(|m| {
+                let mut w = m.func("@jnix_on_load_w").unwrap().clone();
+                w.name = "@user_w".into();
+                m.fns.push(w);
+                m.fns[f].blocks[b].insts[k - 1].op = Op::FuncAddr("@user_w".into());
+            }),
+        ),
+        (
+            "through a second call_indirect",
+            Box::new(|m| {
+                let mut again = m.fns[f].blocks[b].insts[k + 1].clone();
+                again.dest = Some("%again".into());
+                m.fns[f].blocks[b].insts.insert(k + 2, again);
+            }),
+        ),
+        (
+            "from an address that is not the load's `JNIEnv*`",
+            Box::new(|m| {
+                m.fns[f].blocks[b]
+                    .insts
+                    .insert(k - 1, konst("%forged", 4096));
+                if let Op::IntToPtr(a, _) = &mut m.fns[f].blocks[b].insts[k + 1].op {
+                    *a = "%forged".into();
+                }
+            }),
+        ),
+        (
+            "with another instruction before the call",
+            Box::new(|m| m.fns[f].blocks[b].insts.insert(k + 1, konst("%between", 0))),
+        ),
+        (
+            "with a second `Env` pointer in the function",
+            Box::new(|m| {
+                let mut again = m.fns[f].blocks[b].insts[k].clone();
+                again.dest = Some("%again".into());
+                m.fns[f].blocks[b].insts.insert(k + 2, again);
+            }),
+        ),
+        (
+            "with the generated load exported",
+            Box::new(|m| {
+                m.fns[f].name = "@jnix_load2".into();
+                m.fns[f].attrs.export = Some("jnix_load2".into());
+                for g in m.fns.iter_mut() {
+                    for i in g.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
+                        if let Op::Call(n, _) = &mut i.op
+                            && n == "@jnix_load"
+                        {
+                            *n = "@jnix_load2".into();
+                        }
+                    }
+                }
+            }),
+        ),
+    ];
+    let mut refused = 0;
+    for (what, edit) in &cases {
+        let mut m = good.clone();
+        edit(&mut m);
+        let verified = onuri_interp::check::verify(&m);
+        let e = lower(&m).expect_err(what);
+        if verified.is_ok() {
+            // Well-formed IR: it is this check that refuses it.
+            assert!(
+                e.contains("points into foreign C memory") && e.contains("a call argument"),
+                "{what}: {e}"
+            );
+            refused += 1;
+        }
+        println!("{what}: {}", &e[..e.len().min(160)]);
+    }
+    // Every case is IR the verifier accepts, so it is this check that refuses each: among
+    // them the shapes the old check took (another function, another callee, a second call,
+    // a forged address).
+    assert_eq!(refused, cases.len());
+
+    // The pointer's type. A change of it in the whole library is not IR the verifier accepts
+    // (natives take the same `Env`), so these are the three functions alone: an export that
+    // calls the load, the load with the generated call, and a wrapper that returns 0.
+    let i32t = Ty::Int {
+        signed: true,
+        bits: 32,
+    };
+    let small = |t: Ty| {
+        let inst = |dest: &str, op: Op| Inst {
+            dest: Some(dest.into()),
+            op,
+            line: 0,
+        };
+        let func = |name: &str, pt: Ty, export: Option<&str>, insts: Vec<Inst>, ret: &str| Func {
+            name: name.into(),
+            params: vec![("%a".into(), pt)],
+            ret: i32t.clone(),
+            attrs: onuri_interp::ir::Attrs {
+                export: export.map(String::from),
+                ..Default::default()
+            },
+            blocks: vec![Block {
+                label: "entry".into(),
+                params: vec![],
+                insts,
+                term: Term::Ret(Some(ret.into())),
+                term_line: 0,
+            }],
+            line: 0,
+        };
+        let mut m = good.clone();
+        m.fns = vec![
+            func(
+                "@e",
+                u64t.clone(),
+                Some("e"),
+                vec![inst("%r", Op::Call("@jnix_load".into(), vec!["%a".into()]))],
+                "%r",
+            ),
+            func(
+                "@jnix_load",
+                u64t.clone(),
+                None,
+                vec![
+                    inst("%fp", Op::FuncAddr("@jnix_on_load_w".into())),
+                    inst("%p", Op::IntToPtr("%a".into(), t.clone())),
+                    inst("%r", Op::CallIndirect("%fp".into(), vec!["%p".into()])),
+                ],
+                "%r",
+            ),
+            func(
+                "@jnix_on_load_w",
+                t,
+                None,
+                vec![inst("%z", Op::Const(i32t.clone(), Lit::Int(0)))],
+                "%z",
+            ),
+        ];
+        m
+    };
+    let env = |fields: usize, volatile: bool, space: Space| Ty::Ptr {
+        volatile,
+        pointee: Box::new(Ty::Struct("Env".into(), vec![u64t.clone(); fields])),
+        space,
+    };
+    let m = small(env(1, false, Space::Private));
+    onuri_interp::check::verify(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    lower(&m).unwrap();
+    for (what, t) in [
+        ("a volatile pointer", env(1, true, Space::Private)),
+        (
+            "a pointer of another address space",
+            env(1, false, Space::Shared),
+        ),
+        (
+            "a struct named `Env` of another layout",
+            env(2, false, Space::Private),
+        ),
+        (
+            "a struct of the layout with another name",
+            Ty::Ptr {
+                volatile: false,
+                pointee: Box::new(Ty::Struct("Env2".into(), vec![u64t.clone()])),
+                space: Space::Private,
+            },
+        ),
+    ] {
+        let m = small(t);
+        onuri_interp::check::verify(&m).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let e = lower(&m).expect_err(what);
+        println!("{what}: {}", &e[..e.len().min(160)]);
+    }
 }
 
 /// `tests/adversarial/jni_host/spec_edges.onu`: raw JNI at the edges of the specification
@@ -1580,7 +2217,16 @@ fn an_object_of_another_class_is_refused_before_onuri_runs() {
         &sim.jvm,
         "onuri: parameter `s` of dev.onuri.jni.Echo.echo is not a java.lang.String",
     );
-    assert_eq!(sim.jvm.calls, ["IsInstanceOf", "FindClass", "ThrowNew"]);
+    // The glue asks for room for the class reference it makes (ADR-0041 decision 2).
+    assert_eq!(
+        sim.jvm.calls,
+        [
+            "IsInstanceOf",
+            "EnsureLocalCapacity",
+            "FindClass",
+            "ThrowNew"
+        ]
+    );
 }
 
 #[test]
@@ -1707,8 +2353,8 @@ fn echo_is_safe_code_on_std_jni() {
             "NewString"
         ]
     );
-    // And one refusal: the class is looked up, checked to be a `Throwable`, thrown, and the
-    // two class references are deleted.
+    // And one refusal: room for the two class references is asked for (ADR-0041), the class
+    // is looked up, checked to be a `Throwable`, thrown, and the two references are deleted.
     let (r, jvm) = echo_once(&so(), &[0xDC00], Fault::None);
     assert_eq!(r.unwrap(), 0);
     assert_eq!(
@@ -1720,6 +2366,7 @@ fn echo_is_safe_code_on_std_jni() {
             "GetStringRegion",
             "ExceptionCheck",
             "ExceptionCheck",
+            "EnsureLocalCapacity",
             "FindClass",
             "FindClass",
             "IsAssignableFrom",

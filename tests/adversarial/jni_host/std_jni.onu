@@ -167,7 +167,8 @@ pub fn run(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> Result<i32, 
         return Err(jni::throw_new(env, "java.lang.Error", "x"));
     }
     if k == 10 {
-        // A 4-byte UTF-8 form is not Modified UTF-8: trap `jni_bad_name`.
+        // A message is text, not a name: its 4-byte UTF-8 form reaches the JVM as a
+        // surrogate pair in Modified UTF-8 (ADR-0041; before it, trap `jni_bad_name`).
         return Err(jni::throw_new(env, "java/lang/Error", "😀"));
     }
     if k == 11 {

@@ -1352,9 +1352,15 @@ impl Fx<'_> {
         let (Some(fp), Ty::FnPtr(sig)) = self.expr(f, None)? else {
             return Err(err(line, "`jnix_env_call` takes a function pointer"));
         };
+        // Exactly `fn(&Env) -> i32`, as written in source: not `&mut Env`, not another
+        // struct, no capability (ADR-0041 decision 5). `cg-a64` accepts the pointer made
+        // here only in this form.
         let [pt @ Ty::Ptr { .. }] = sig.params.as_slice() else {
             return Err(err(line, "`jnix_env_call` takes a `fn(&Env) -> i32`"));
         };
+        if fn_name(&sig) != "fn(&Env) -> i32" {
+            return Err(err(line, "`jnix_env_call` takes a `fn(&Env) -> i32`"));
+        }
         let p = self.emit(Op::IntToPtr(env, pt.clone()), line);
         Ok(self.emit(Op::CallIndirect(fp, vec![p]), line))
     }

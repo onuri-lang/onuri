@@ -1215,6 +1215,7 @@ impl Parsed {
             all.extend(super::text_library());
         }
         let module = lower::lower(&all, self.cand).map_err(source_diag)?;
+        super::jni::thread_rule(&module).map_err(source_diag)?;
         Ok(Package {
             module,
             interfaces,
