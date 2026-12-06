@@ -1,0 +1,15 @@
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+global var ONCE: u32 = 0;
+fn close(c: Conn) {
+    output(c.id);
+    if c.id == 3 { if ONCE == 0 { ONCE = 1; critical { G.clear(); } } }
+}
+fn fill(k: u32) { critical { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } } }
+#[entry] fn main() {
+    fill(5);
+    var l = 0u32;
+    critical { G.truncate(1); l = G.len(); }
+    output(100 + l);
+}

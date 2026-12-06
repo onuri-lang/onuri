@@ -450,3 +450,46 @@ fn seed() -> u64 { return unsafe { rand_seed() }; }
         );
     }
 }
+
+/// RFC-0013 §5.9 with no static length rule (issue #174, ADR-0045): the programs of
+/// `tests/adversarial/length_loans`. A view used after the collection shrank, a view whose
+/// bound is a call that clears the collection, and a view of a global used after a callee
+/// cleared it are rejected by both checkers, the IR check by the rules it has: the view is a
+/// pointer, and its loan conflicts with the shrinking call whatever integers exist. If the IR
+/// check accepted one of them, a safe source program could hold a stale length and ADR-0045's
+/// claim would be false. The controls (`*_ok`, `*_traps`) are accepted by both: the view's
+/// last use is before the shrink, an index from an old length is checked against the new one,
+/// and the generated `truncate` holds no length across a destructor that changes the global.
+#[test]
+fn a_stale_length_in_source_is_rejected_by_the_pointer_rules_alone() {
+    let dir = repo().join("tests/adversarial/length_loans");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let (mut rejected, mut accepted) = (0, 0);
+    let mut bad = Vec::new();
+    for f in files {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let sh = shadow(&std::fs::read_to_string(&f).unwrap());
+        let control = name.ends_with("_ok.onu") || name.ends_with("_traps.onu");
+        if control {
+            accepted += 1;
+            if sh.old.is_err() || sh.ir_accepts() != Some(true) {
+                bad.push(format!(
+                    "{name}: a control is rejected: {:?} {:?}",
+                    sh.old, sh.ir
+                ));
+            }
+        } else {
+            rejected += 1;
+            let ir = sh.ir.clone().unwrap_or_default();
+            if sh.old.is_ok() || ir.is_empty() {
+                bad.push(format!("{name}: {:?} {ir:?}", sh.old));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(rejected >= 6 && accepted >= 6, "{rejected} {accepted}");
+}

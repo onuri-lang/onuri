@@ -1,0 +1,6 @@
+# Review round 1 of #186, H2: the bounds checks of `swap` are in its entry block and the
+# accesses in the next one; a `truncate(v, 0)` between them.
+fn @Vec<u32>.swap
+ins 1 0
+  %z = const u32 0
+  call @Vec<u32>.truncate(%v, %z)

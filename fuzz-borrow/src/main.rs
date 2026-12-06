@@ -3,6 +3,26 @@
 //!   oir-fuzz-borrow fuzz [--seed S] [--count N | --secs T] [--threads J] [--legacy]
 //!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow [--reference]]
 //!   oir-fuzz-borrow shadow PATH... [--threads J]         RFC-0013 M1 comparison per file
+//!   oir-fuzz-borrow model [--n N] [--deep] [--only TEXT] [--threads J] [--scripts DIR]
+//!                                                       the generated collection functions
+//!                                                       against the reference model, every
+//!                                                       state up to N elements (ADR-0045);
+//!                                                       `--scripts`: which hand-written
+//!                                                       mutants (`*.ed`) the model kills
+//!   oir-fuzz-borrow mutate --model [--n N] [--deep] [--only TEXT] [--per K] [--kinds a,b]
+//!                          [--seed S] [--threads J] [--out DIR]
+//!                                                       mutate the generated functions of the
+//!                                                       model's drivers: a mutant no case
+//!                                                       kills is a survivor (written to DIR)
+//!   oir-fuzz-borrow mutate [PATH...] [--seed S] [--count N] [--per K] [--threads J]
+//!                          [--kinds a,b] [--c-library] [--out DIR]
+//!                                                       the same mutants of accepted source
+//!                                                       programs: which the IR check rejects
+//!                                                       and which fault under the debug
+//!                                                       checks and the tracker (a report)
+//!   oir-fuzz-borrow dropsites [PATH...] [--seed S] [--count N]
+//!                                                       where user destructors run inside
+//!                                                       generated functions (a recorder)
 //!   oir-fuzz-borrow gen SEED [--legacy] [--c-library]   print one program
 //!   oir-fuzz-borrow run FILE... [--unchecked] [--physical-only]
 //!                                                       run programs with the debug checks and
@@ -173,6 +193,339 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("fuzz") => fuzz(&args),
+        Some("mutate") => {
+            // RFC-0013 §5.9: mutants of the generated collection functions (module docs of
+            // `onuri_fuzz_borrow::mutate`). Bases: the files given, else generated programs.
+            let mut files = Vec::new();
+            let mut skip = false;
+            for a in &args[2..] {
+                if skip {
+                    skip = false;
+                } else if a.starts_with("--") {
+                    skip = !matches!(
+                        a.as_str(),
+                        "--c-library" | "--legacy" | "--no-scope-views" | "--model" | "--deep"
+                    );
+                } else {
+                    files.extend(
+                        onuri_fuzz_borrow::onu_files(std::path::Path::new(a))
+                            .into_iter()
+                            .filter(|f| f.is_file()),
+                    );
+                }
+            }
+            let seed: u64 = arg(&args, "--seed").unwrap_or(1);
+            let count: u64 = arg(&args, "--count").unwrap_or(1000);
+            let per: usize = arg(&args, "--per").unwrap_or(8);
+            let threads: usize = arg(&args, "--threads").unwrap_or(1);
+            let out: String = arg(&args, "--out").unwrap_or_else(|| "mutate-out".to_string());
+            // `--kinds a,b`: only these mutations (default: all).
+            let kinds: Vec<onuri_fuzz_borrow::mutate::Kind> = match arg::<String>(&args, "--kinds")
+            {
+                None => onuri_fuzz_borrow::mutate::Kind::ALL.to_vec(),
+                Some(ks) => {
+                    let mut out = Vec::new();
+                    for k in ks.split(',') {
+                        match onuri_fuzz_borrow::mutate::Kind::ALL
+                            .iter()
+                            .find(|x| x.name() == k)
+                        {
+                            Some(x) => out.push(*x),
+                            None => {
+                                eprintln!("mutate: unknown kind `{k}`");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+            if args.iter().any(|a| a == "--model") {
+                // ADR-0045: the mutants of the model's drivers, judged by the reference model.
+                // `--n N` (default 4), `--deep`, `--only TEXT`, `--per K` sites a driver.
+                use onuri_fuzz_borrow::model;
+                let n: u32 = arg(&args, "--n").unwrap_or(4);
+                let deep = args.iter().any(|a| a == "--deep");
+                let only: Option<String> = arg(&args, "--only");
+                let families: Vec<Vec<model::Config>> = model::families(n)
+                    .into_iter()
+                    .filter(|f| {
+                        only.as_ref()
+                            .is_none_or(|o| f[0].name().contains(o.as_str()))
+                    })
+                    .collect();
+                let next = AtomicU64::new(0);
+                let all = Mutex::new(onuri_fuzz_borrow::mutate::ModelStats::default());
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        std::thread::Builder::new()
+                            .stack_size(256 << 20)
+                            .spawn_scoped(s, || {
+                                loop {
+                                    let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                                    let Some(f) = families.get(i) else { break };
+                                    let Some(family) = model::family(f, n, deep) else {
+                                        eprintln!(
+                                            "{}: the family does not agree with the model",
+                                            f[0].name()
+                                        );
+                                        all.lock().unwrap().invalid += 1_000_000;
+                                        continue;
+                                    };
+                                    let st = onuri_fuzz_borrow::mutate::mutate_model(
+                                        &family,
+                                        seed + i as u64,
+                                        per,
+                                        &kinds,
+                                    );
+                                    eprintln!(
+                                        "{} ({} drivers): {}",
+                                        f[0].name(),
+                                        f.len(),
+                                        st.to_json()
+                                    );
+                                    all.lock().unwrap().add(st);
+                                }
+                            })
+                            .unwrap();
+                    }
+                });
+                let st = all.into_inner().unwrap();
+                let _ = std::fs::create_dir_all(&out);
+                for (k, (driver, site, ir)) in st.survivors.iter().enumerate() {
+                    let _ = std::fs::write(
+                        format!("{out}/survivor-{}.txt", k + 1),
+                        format!(
+                            "// drivers: {driver}\n// mutation: {}\n{ir}",
+                            site.describe()
+                        ),
+                    );
+                }
+                println!("{}", st.to_json());
+                return if st.survivors.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            let total = if files.is_empty() {
+                count
+            } else {
+                files.len() as u64
+            };
+            let c = cfg(&args);
+            let next = AtomicU64::new(0);
+            let all = Mutex::new((onuri_fuzz_borrow::mutate::Stats::default(), 0u64));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn_scoped(s, || {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= total {
+                                    break;
+                                }
+                                let (src, what) = match files.get(i as usize) {
+                                    Some(f) => (
+                                        std::fs::read_to_string(f).unwrap_or_default(),
+                                        f.display().to_string(),
+                                    ),
+                                    None => (generate(seed + i, c), format!("seed {}", seed + i)),
+                                };
+                                let (st, holes) = onuri_fuzz_borrow::mutate::mutate_source_kinds(
+                                    &src,
+                                    seed + i,
+                                    per,
+                                    &kinds,
+                                );
+                                let mut g = all.lock().unwrap();
+                                g.0.add(&st);
+                                for h in holes {
+                                    g.1 += 1;
+                                    let _ = std::fs::create_dir_all(&out);
+                                    let _ = std::fs::write(
+                                        format!("{out}/mutant-hole-{}.txt", g.1),
+                                        format!(
+                                            "// base: {what}\n// mutation: {}\n// fault: {}\n{}\n// ---- program ----\n{src}",
+                                            h.site.describe(),
+                                            h.diag,
+                                            h.ir
+                                        ),
+                                    );
+                                    eprintln!("HOLE: {what}: {}: {}", h.site.describe(), h.diag);
+                                }
+                            }
+                        })
+                        .unwrap();
+                }
+            });
+            let st = all.into_inner().unwrap().0;
+            println!("{}", st.to_json());
+            // A report: with no static length rule, "accepted and faults" is expected.
+            if st.internal == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("model") => {
+            // ADR-0045: the generated collection functions against the reference model
+            // (`onuri_fuzz_borrow::model`). `--n N`: states up to N elements (default 4);
+            // `--deep`: two-command cases and two-command re-entry scripts as well;
+            // `--only TEXT`: the drivers whose name contains TEXT.
+            use onuri_fuzz_borrow::model;
+            let n: u32 = arg(&args, "--n").unwrap_or(4);
+            let deep = args.iter().any(|a| a == "--deep");
+            let only: Option<String> = arg(&args, "--only");
+            let threads: usize = arg(&args, "--threads").unwrap_or(1);
+            // `--scripts DIR`: the hand-written mutants (`*.ed`) instead: which does the model
+            // kill, for every number of elements up to N.
+            if let Some(dir) = arg::<String>(&args, "--scripts") {
+                let mut files: Vec<_> = std::fs::read_dir(&dir)
+                    .map(|d| d.filter_map(|e| Some(e.ok()?.path())).collect())
+                    .unwrap_or_default();
+                files.retain(|f: &std::path::PathBuf| f.extension().is_some_and(|e| e == "ed"));
+                files.sort();
+                let mut survived = 0;
+                for f in &files {
+                    let script = std::fs::read_to_string(f).unwrap_or_default();
+                    let mut line = format!("{}:", f.file_name().unwrap().to_string_lossy());
+                    for k in 1..=n {
+                        let t = std::time::Instant::now();
+                        let r = match model::kills_script(&script, k, deep) {
+                            Ok(Some(_)) => "killed".to_string(),
+                            Ok(None) => "SURVIVES".to_string(),
+                            Err(e) => format!("error ({})", e.lines().next().unwrap_or("")),
+                        };
+                        if k == n && r != "killed" {
+                            survived += 1;
+                        }
+                        line.push_str(&format!(" N={k} {r} ({:.1}s)", t.elapsed().as_secs_f64()));
+                    }
+                    println!("{line}");
+                }
+                println!(
+                    "{{\"scripts\": {}, \"not_killed_at_n\": {survived}}}",
+                    files.len()
+                );
+                return if survived == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            let t0 = std::time::Instant::now();
+            let configs: Vec<model::Config> = model::configs(n)
+                .into_iter()
+                .filter(|c| only.as_ref().is_none_or(|o| c.name().contains(o.as_str())))
+                .collect();
+            let next = AtomicU64::new(0);
+            let total = Mutex::new((0u64, 0u64));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn_scoped(s, || {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                                let Some(c) = configs.get(i) else { break };
+                                let t = std::time::Instant::now();
+                                let d = match model::driver(c) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        println!("{}: does not compile: {e}", c.name());
+                                        total.lock().unwrap().1 += 1;
+                                        continue;
+                                    }
+                                };
+                                let suite = model::suite(c, n, deep);
+                                let ok = match model::validate(&suite, &d.module, &d.checks) {
+                                    None => {
+                                        println!(
+                                            "{}: {} cases agree ({:.1}s)",
+                                            c.name(),
+                                            suite.cases.len(),
+                                            t.elapsed().as_secs_f64()
+                                        );
+                                        true
+                                    }
+                                    Some(m) => {
+                                        println!("{}: MISMATCH\n{}", c.name(), m.describe());
+                                        false
+                                    }
+                                };
+                                let mut g = total.lock().unwrap();
+                                g.0 += suite.cases.len() as u64;
+                                g.1 += u64::from(!ok);
+                            }
+                        })
+                        .unwrap();
+                }
+            });
+            let (runs, bad) = total.into_inner().unwrap();
+            println!(
+                "{{\"n\": {n}, \"deep\": {deep}, \"runs\": {runs}, \"drivers_failing\": {bad}, \"seconds\": {:.1}}}",
+                t0.elapsed().as_secs_f64()
+            );
+            if bad == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("dropsites") => {
+            // Where user destructors run inside generated collection functions (ADR-0045): the
+            // accepted programs among the files given (or generated from `--seed`, `--count`)
+            // are run with the debug checks, and each destructor entry under a generated
+            // function is counted by the stack of generated functions.
+            let mut files = Vec::new();
+            let mut skip = false;
+            for a in &args[2..] {
+                if skip {
+                    skip = false;
+                } else if a.starts_with("--") {
+                    skip = !matches!(a.as_str(), "--c-library" | "--legacy" | "--no-scope-views");
+                } else {
+                    files.extend(
+                        onuri_fuzz_borrow::onu_files(std::path::Path::new(a))
+                            .into_iter()
+                            .filter(|f| f.is_file()),
+                    );
+                }
+            }
+            let seed: u64 = arg(&args, "--seed").unwrap_or(1);
+            let count: u64 = arg(&args, "--count").unwrap_or(1000);
+            let total = if files.is_empty() {
+                count
+            } else {
+                files.len() as u64
+            };
+            let c = cfg(&args);
+            let (mut all, mut ran) = (std::collections::BTreeMap::<String, u64>::new(), 0u64);
+            let big = std::thread::Builder::new().stack_size(256 << 20);
+            let work = || {
+                for i in 0..total {
+                    let src = match files.get(i as usize) {
+                        Some(f) => std::fs::read_to_string(f).unwrap_or_default(),
+                        None => generate(seed + i, c),
+                    };
+                    let (v, sites) = onuri_fuzz_borrow::record_drop_sites(|| run_source(&src));
+                    ran += u64::from(!matches!(v, Verdict::Rejected(_)));
+                    for (k, n) in sites {
+                        *all.entry(k).or_default() += n;
+                    }
+                }
+            };
+            std::thread::scope(|s| {
+                big.spawn_scoped(s, work).unwrap();
+            });
+            println!("programs {total}, accepted and run {ran}");
+            for (k, n) in &all {
+                println!("{n:>9}  {k}");
+            }
+            ExitCode::SUCCESS
+        }
         Some("shadow") => {
             // RFC-0013 M1: the frontend against the IR borrow check, per file, one line each.
             let mut files = Vec::new();

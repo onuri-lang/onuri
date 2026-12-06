@@ -1,0 +1,5 @@
+fn @Vec<u32>.pop
+ins 2 4
+  %need = const u32 64
+  %f = const bool false
+  %g = call @Vec<u32>.grow(%v, %need, %f)

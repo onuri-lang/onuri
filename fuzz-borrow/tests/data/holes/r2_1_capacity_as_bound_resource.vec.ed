@@ -1,0 +1,9 @@
+fn @Vec<Conn>.pop
+ins 2 6
+  %cp = field.addr %v, 2
+  %cap = load %cp
+  bounds.check %v11, %cap
+del 2 3
+ins 2 3
+  %z = const u32 0
+  call @Vec<Conn>.truncate(%v, %z)

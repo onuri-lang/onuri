@@ -1,0 +1,53 @@
+# The mutants of the CI sample that no case kills
+# (`the_generated_collections_agree_with_the_model_and_their_mutants_do_not`;
+# `oir-fuzz-borrow mutate --model --n 3 --per 16 --seed 45000 --out DIR` writes each with
+# what it changed). One a line: the first driver that has the mutated function, the mutation,
+# and after ` # ` why no case tells it from the generated function:
+#
+#   equivalent    no program can tell (read and argued);
+#   unobservable  a program could tell only through something the language rejects;
+#   dead here     the changed path is not taken by the drivers that have this function text;
+#   unread        not explained yet. Each of these is an open finding of ADR-0045 decision 4.
+#
+# A survivor that is not listed, or a listed one that is now killed, fails the test.
+FixedVec<Res> cap 3 | shrink_store in @drop.FixedVec<Conn, 3>: load at (0, 2), applied at (0, 3) # equivalent: the glue has read the length and nothing reads it after the glue (its parameter is a value being dropped, which no name reaches)
+Vec<Scalar> tight max 3 | hoist_load in @Vec<u32>.grow: load at (16, 3), applied at (0, 6) # equivalent: `grow` never writes the length, so the load moved to the entry reads the same value
+Vec<Scalar> max 6 | flip_cmp in @Vec<u32>.grow: load at (9, 1), applied at (0, 0) # equivalent: the comparison picks the larger of two capacities; when they are equal both arms give the same one
+FixedMap<Scalar> cap 3 global | hoist_load in @FixedMap<u32, u32, 3>.remove: load at (3, 13), applied at (0, 3) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+FixedMap<Scalar> cap 3 global | store_after_call in @FixedMap<u32, u32, 3>.insert: load at (0, 2), applied at (0, 5) # equivalent: the store of the result's tag moves behind the call of `find`, which does not read the result
+FixedMap<Scalar> cap 3 global | hoist_load in @FixedMap<u32, u32, 3>.insert: load at (3, 1), applied at (0, 8) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+FixedMap<Pair> cap 3 global | hoist_load in @FixedMap<u32, P, 3>.insert: load at (3, 1), applied at (0, 8) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+FixedMap<Pair> cap 3 global | store_after_call in @FixedMap<u32, P, 3>.insert: load at (0, 2), applied at (0, 5) # equivalent: the store of the result's tag moves behind the call of `find`, which does not read the result
+FixedMap<Pair> cap 3 global | hoist_load in @FixedMap<u32, P, 3>.remove: load at (3, 13), applied at (0, 3) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+Vec<Pair> | hoist_load in @Vec<P>.grow: load at (20, 3), applied at (0, 6) # equivalent: `grow` never writes the length, so the load moved to the entry reads the same value
+Vec<Pair> max 6 | flip_cmp in @Vec<P>.grow: load at (7, 4), applied at (0, 0) # equivalent: the comparison picks the larger of two capacities; when they are equal both arms give the same one
+Vec<Res> tight max 3 | shrink_store in @Vec<Conn>.grow: load at (0, 4), applied at (7, 4) # dead here: the capacity is zeroed before the allocation and stored again after it, so only a failed allocation shows it; the drivers with this text of `grow` (an injected `max_cap`) run with no heap limit. Not checked on the plain text
+Vec<Res> tight max 3 | store_after_call in @Vec<Conn>.truncate: load at (2, 3), applied at (2, 9) # unobservable: the length is lowered after the destructor call, not before it (what #71 fixed). Only a destructor that reaches the vector by name can tell, and a `Vec` of resources cannot be a global (RFC-0012 4.7.1). The same change to `FixedVec.truncate` is killed (`r1_h1`, and the re-entry cases)
+Vec<Nested> | hoist_load in @Vec<Vec<u32>>.grow: load at (20, 3), applied at (0, 6) # equivalent: `grow` never writes the length, so the load moved to the entry reads the same value
+Vec<Nested> tight max 3 | store_after_call in @Vec<Vec<u32>>.truncate: load at (2, 3), applied at (2, 9) # unobservable: the length is lowered after the destructor call, not before it (what #71 fixed). Only a destructor that reaches the vector by name can tell, and a `Vec` of resources cannot be a global (RFC-0012 4.7.1). The same change to `FixedVec.truncate` is killed (`r1_h1`, and the re-entry cases)
+Vec<Nested> | const_bump in @Vec<u32>.grow: load at (22, 0), applied at (0, 0) # dead here: the copy loop of the inner vectors, which never grow while they hold elements. Not checked in the family where this function is the outer type
+FixedMap<Res> cap 3 | hoist_load in @FixedMap<u32, Conn, 3>.remove: load at (3, 13), applied at (0, 3) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+FixedMap<Res> cap 3 | store_after_call in @FixedMap<u32, Conn, 3>.insert: load at (0, 2), applied at (0, 5) # equivalent: the store of the result's tag moves behind the call of `find`, which does not read the result
+FixedMap<Res> cap 3 | shrink_store in @drop.FixedVec<Entry<u32, Conn>, 3>: load at (0, 2), applied at (2, 3) # equivalent: the glue has read the length and nothing reads it after the glue (its parameter is a value being dropped, which no name reaches)
+FixedMap<Res> cap 3 | hoist_load in @FixedMap<u32, Conn, 3>.insert: load at (3, 1), applied at (0, 8) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+Vec<OptRes> max 6 | hoist_load in @Vec<Option<Conn>>.grow: load at (20, 3), applied at (0, 6) # equivalent: `grow` never writes the length, so the load moved to the entry reads the same value
+Vec<OptRes> tight max 3 | store_after_call in @Vec<Option<Conn>>.truncate: load at (2, 3), applied at (2, 9) # unobservable: the length is lowered after the destructor call, not before it (what #71 fixed). Only a destructor that reaches the vector by name can tell, and a `Vec` of resources cannot be a global (RFC-0012 4.7.1). The same change to `FixedVec.truncate` is killed (`r1_h1`, and the re-entry cases)
+Vec<OptRes> | shrink_store in @Vec<Option<Conn>>.grow: load at (0, 4), applied at (20, 5) # equivalent: the capacity is zeroed after the allocation and stored again before `grow` returns
+FixedMap<OptRes> cap 3 | hoist_load in @FixedMap<u32, Option<Conn>, 3>.insert: load at (3, 1), applied at (0, 8) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+FixedMap<OptRes> cap 3 | store_after_call in @FixedMap<u32, Option<Conn>, 3>.insert: load at (0, 2), applied at (0, 5) # equivalent: the store of the result's tag moves behind the call of `find`, which does not read the result
+FixedMap<OptRes> cap 3 | shrink_store in @drop.FixedVec<Entry<u32, Option<Conn>>, 3>: load at (0, 2), applied at (2, 2) # equivalent: the glue has read the length and nothing reads it after the glue (its parameter is a value being dropped, which no name reaches)
+FixedMap<OptRes> cap 3 | hoist_load in @FixedMap<u32, Option<Conn>, 3>.remove: load at (3, 13), applied at (0, 3) # equivalent: nothing between the entry and the load writes the entries' length (`find` only reads, and the stores between are to the result)
+FixedVec<Nested> cap 3 | const_bump in @drop.Result<(), Conn>: load at (0, 2), applied at (2, 0) # dead here: the `Err` arm of the result of `push` in `mk`, which never fails
+Map<Scalar> max 6 | hoist_load in @Map<u32, u32>.rebuild: load at (15, 2), applied at (0, 7) # unread
+Map<Scalar> tight max 3 | drop_reload in @Map<u32, u32>.find: load at (3, 1), applied at (0, 3) # equivalent: the table size is loaded twice with nothing between
+Map<Scalar> tight max 3 | shrink_store in @Map<u32, u32>.rebuild: load at (9, 2), applied at (12, 1) # unread
+Map<Res> max 6 | hoist_load in @Map<u32, Conn>.reserve_total: load at (3, 1), applied at (0, 4) # equivalent: the load of the table size moves to the end of the entry block, after the call of `grow` on the entries, which is all that runs between
+Map<Res> tight max 3 | drop_reload in @Map<u32, Conn>.find: load at (3, 1), applied at (0, 3) # equivalent: the table size is loaded twice with nothing between
+Map<Res> | flip_cmp in @Vec<Entry<u32, Conn>>.grow: load at (11, 1), applied at (0, 0) # equivalent: the comparison picks the larger of two capacities; when they are equal both arms give the same one
+Map<Res> tight max 3 | shrink_store in @Map<u32, Conn>.rebuild: load at (0, 4), applied at (11, 0) # unread
+Map<Pair> tight | hoist_load in @Vec<Entry<u32, P>>.grow: load at (16, 3), applied at (0, 6) # equivalent: `grow` never writes the length, so the load moved to the entry reads the same value
+Map<Pair> tight max 3 | drop_reload in @Map<u32, P>.find: load at (3, 1), applied at (0, 3) # equivalent: the table size is loaded twice with nothing between
+Map<Pair> tight max 3 | shrink_store in @Map<u32, P>.rebuild: load at (0, 4), applied at (10, 0) # unread
+Map<OptRes> max 6 | shrink_store in @Vec<Entry<u32, Option<Conn>>>.grow: load at (0, 4), applied at (11, 1) # dead here: the capacity is zeroed before the allocation and stored again after it, so only a failed allocation shows it; the drivers with this text of `grow` (an injected `max_cap`) run with no heap limit. Not checked on the plain text
+Map<OptRes> tight | hoist_load in @Vec<Entry<u32, Option<Conn>>>.grow: load at (16, 3), applied at (0, 6) # equivalent: `grow` never writes the length, so the load moved to the entry reads the same value
+Map<OptRes> tight max 3 | drop_reload in @Map<u32, Option<Conn>>.find: load at (3, 1), applied at (0, 3) # equivalent: the table size is loaded twice with nothing between

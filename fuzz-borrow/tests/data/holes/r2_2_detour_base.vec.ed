@@ -1,0 +1,12 @@
+fn @Vec<u32>.pop
+del 2 6
+ins 2 6
+  %cap = const u32 1048576
+  bounds.check %v11, %cap
+  %z0 = const u32 0
+  %b0 = elem.addr %v14, %z0
+  %v15 = elem.addr %b0, %v11
+del 2 3
+ins 2 3
+  %z = const u32 0
+  call @Vec<u32>.truncate(%v, %z)

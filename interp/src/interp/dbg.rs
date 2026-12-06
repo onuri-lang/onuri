@@ -94,6 +94,34 @@
 //! Nothing enables the feature, so the `oir` that ships never reads the variable
 //! (`interp/tests/loan_tracker_env.rs`).
 //!
+//! # Drop accounting and what a method's own code does (issue #201)
+//!
+//! Three things the checks above could not see, and now do. None depends on the loan rules, so
+//! they run with and without the loan tracker.
+//!
+//! - **Each resource value is dropped once.** A slot remembers which value it holds: a `store`
+//!   makes a new one, and a `copy.bytes` of a type that holds a resource (a type with a
+//!   `#[drop]` function, [`DebugChecks::destructors`]) carries the value to its destination,
+//!   since a resource is never copied, only moved. When a destructor is entered on a value it
+//!   already ran on (through another copy of it), that is a `double drop`. When the drop glue
+//!   of a `Vec` or `FixedVec` of resources returns and an element below the length has not
+//!   had its destructor run (it was pushed while the glue ran), that is a `lost drop`.
+//! - **A dropped element is gone at once.** When a destructor returns, the value it ran on is
+//!   dead (loan tracker), also when drop glue called it for an element or a field, so a later
+//!   destructor of the same drop that reads it is a stale read. Only the destructor that a
+//!   type's own glue calls on the same value is not the end of it: the glue drops the fields
+//!   after it.
+//! - **A method's own shrinking store.** When a collection method stores a lower length into
+//!   its receiver, the element slots from the new length up to the old one are dead from that
+//!   instruction on, not only when the method returns. The exception is a store of exactly
+//!   one less: the slot at the new length is the element the method is moving out (`pop`,
+//!   `truncate`, `swap_remove`), and it dies when the method returns or calls a destructor.
+//! - **`copy.bytes` reads.** Copying a struct out of a slot that is past its collection's
+//!   length is a stale read like a `load`. A fixed collection moved whole still copies its
+//!   spare slots: the spare capacity of every `FixedVec`, `FixedString` and `FixedMap` inside
+//!   the copied type is exempt, and so is a slot that is dead for another reason (the unused
+//!   payload of an enum that was dropped and written again).
+//!
 //! Both models assume `&` gives no interior mutability: nothing may change memory a live `&`
 //! view covers. That holds for the subset the fuzzer generates (no `Atomic` behind `&`, no
 //! `Ring`, whose methods are atomic); a program that writes through `&Atomic<T>` would be a
@@ -210,7 +238,14 @@ pub(super) enum Cause {
     Call,
     Move,
     Dead,
+    /// Dead because its collection's length no longer covers it (the other deaths are
+    /// [`Cause::Dead`]: a scope end, a destructor).
+    Spare,
 }
+
+/// What the debug checks know of a running `copy.bytes`: whether it carries the values it
+/// copies, and the source slots (object, from, to) that may be dead.
+pub(super) type CopyPlan = (bool, Vec<(usize, usize, usize)>);
 
 #[derive(Default)]
 pub(super) struct Dbg {
@@ -234,14 +269,39 @@ pub(super) struct Dbg {
     pub receivers: Vec<super::Val>,
     /// The innermost running call is drop glue (`@drop.T`).
     pub in_glue: bool,
+    /// What the innermost running call was called on, if it is drop glue: (object, slot, type).
+    pub glue_arg: Option<(usize, u64, crate::ir::Ty)>,
+    /// The length slot of each collection method's receiver now running (innermost last), in
+    /// both modes: a lower length stored there kills the slots it uncovers at once.
+    pub recv_len: Vec<Option<(super::Val, usize, usize)>>,
+    /// The resource types of the program: the struct each `#[drop]` function takes, and that
+    /// function.
+    pub res_types: HashMap<String, String>,
+    /// The value each slot holds, for the slots that were asked ([`Dbg::value`]).
+    vids: HashMap<(usize, usize), u64>,
+    next_vid: u64,
+    /// The (value, destructor) pairs that ran.
+    dropped: HashSet<(u64, u32)>,
+    /// Test use only ([`Machine::record_drop_sites`](super::Machine::record_drop_sites)): the
+    /// generated collection functions now running, outermost first, each with the global that what
+    /// it was called on lies in, if any; and how often a `#[drop]` function was entered under
+    /// each such stack.
+    pub gen_frames: Option<Vec<(String, Option<usize>)>>,
+    pub drop_sites: std::collections::BTreeMap<String, u64>,
+    /// The `copy.bytes` now running: whether it carries the values it copies, and the source
+    /// slots (object, from, to) that may be dead (spare capacity copied with its collection).
+    pub copy: Option<CopyPlan>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Access {
     Read,
     Write,
-    /// The source of `copy.bytes`: a dead slot may be copied (a fixed collection moved whole).
+    /// The source of `copy.bytes` inside spare capacity that is copied with its collection: a
+    /// dead slot may be copied (a fixed collection moved whole).
     Copy,
+    /// The source of any other `copy.bytes`: a slot past its collection's length may not.
+    CopyLive,
     /// A call argument written through (a deep write): the loan must be valid, the slot
     /// need not be live. (The message still names a reborrow, which no longer checks.)
     Use,
@@ -287,9 +347,23 @@ impl Dbg {
 
     /// Check one access to slot `i` of object `o` through a pointer with tag `tag`.
     pub fn check(&self, tag: u32, o: usize, i: usize, a: Access) -> Result<(), String> {
+        if a == Access::CopyLive
+            && self.dead.contains(&(o, i))
+            && self.last.get(&(o, i)).is_some_and(|l| l.2 == Cause::Spare)
+        {
+            return Err(
+                "debug check: stale read: `copy.bytes` from a slot past its collection's current length (the element was moved out or the collection shrank)"
+                    .into(),
+            );
+        }
         if a == Access::Read && self.dead.contains(&(o, i)) {
             return Err(
-                if self.last.get(&(o, i)).is_some_and(|l| l.2 == Cause::Dead) && self.loans {
+                if self
+                    .last
+                    .get(&(o, i))
+                    .is_some_and(|l| matches!(l.2, Cause::Dead | Cause::Spare))
+                    && self.loans
+                {
                     "debug check: stale read: the slot holds no value (it is past its collection's current length, its scope ended, or its destructor ran)"
                     .into()
                 } else {
@@ -389,7 +463,7 @@ impl Dbg {
                 Cause::Write => "written through another path",
                 Cause::Call => "lent to a call as `&mut` or given to it by value",
                 Cause::Move => "moved out",
-                Cause::Dead =>
+                Cause::Dead | Cause::Spare =>
                     "left without a value (its collection shrank, its scope ended or its destructor ran)",
             }
         ))
@@ -401,6 +475,39 @@ impl Dbg {
         self.clock += 1;
         self.last.insert((o, i), (self.clock, tag, Cause::Write));
         self.dead.remove(&(o, i));
+        self.vids.remove(&(o, i));
+    }
+
+    /// The value slot `i` of `o` holds (module docs, drop accounting).
+    pub fn value(&mut self, o: usize, i: usize) -> u64 {
+        let next = &mut self.next_vid;
+        *self.vids.entry((o, i)).or_insert_with(|| {
+            *next += 1;
+            *next
+        })
+    }
+
+    /// The destructor `f` is entered on the value whose first slot is `i` of `o`: an error if
+    /// it already ran on that value; else what to pass to [`Dbg::drop_done`] when it returns.
+    pub fn drop_enter(&mut self, f: &str, o: usize, i: usize) -> Result<(u64, u32), String> {
+        let key = (self.value(o, i), self.name(f));
+        if self.dropped.contains(&key) {
+            return Err(format!(
+                "debug check: double drop: the destructor `{}` runs on a value it already ran on (the value was moved out and dropped, and a copy of it stayed behind)",
+                f.trim_start_matches('@')
+            ));
+        }
+        Ok(key)
+    }
+
+    pub fn drop_done(&mut self, key: (u64, u32)) {
+        self.dropped.insert(key);
+    }
+
+    /// Whether the destructor `f` ran on the value in slot `i` of `o`.
+    pub fn was_dropped(&mut self, f: &str, o: usize, i: usize) -> bool {
+        let key = (self.value(o, i), self.name(f));
+        self.dropped.contains(&key)
     }
 
     /// Slot `i` of `o` counts as written through `tag` (a deep write of §5.4); its value and
@@ -416,16 +523,25 @@ impl Dbg {
         if self.dead.contains(&src) {
             self.dead.insert(dst);
         }
+        if self.copy.as_ref().is_some_and(|c| c.0) {
+            let v = self.value(src.0, src.1);
+            self.vids.insert(dst, v);
+        }
     }
 
     /// Slots `lo..hi` of `o` no longer hold a value. `by` is the tag of the pointer whose
     /// owner emptied them (a collection method's receiver, a destructor's argument, the slot of
     /// a `storage.dead`): loans that pointer was not derived from are invalid from now on.
     pub fn kill(&mut self, by: u32, o: usize, lo: usize, hi: usize) {
+        self.kill_as(by, o, lo, hi, Cause::Dead)
+    }
+
+    /// [`kill`](Self::kill) with its cause: [`Cause::Spare`] for slots past a length.
+    pub fn kill_as(&mut self, by: u32, o: usize, lo: usize, hi: usize, cause: Cause) {
         for i in lo..hi {
             if self.dead.insert((o, i)) {
                 self.clock += 1;
-                self.last.insert((o, i), (self.clock, by, Cause::Dead));
+                self.last.insert((o, i), (self.clock, by, cause));
             }
         }
     }
@@ -438,6 +554,11 @@ impl Dbg {
     /// returns.
     pub fn destroys(&self, f: &str) -> bool {
         f.starts_with("@drop.") || self.cfg.destructors.contains(f)
+    }
+
+    /// Whether `f` is a `#[drop]` function.
+    pub fn is_destructor(&self, f: &str) -> bool {
+        self.cfg.destructors.contains(f)
     }
 
     fn name(&mut self, func: &str) -> u32 {

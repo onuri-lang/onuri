@@ -1,0 +1,33 @@
+# Review round 1 of #186, H1: `truncate` as it was before #71. The length is read once, each
+# element is dropped where it lies, from the front, and the length is stored at the end.
+fn @FixedVec<Conn, 8>.truncate
+term 3
+  cond_br %shrink, ^set, ^done
+ins 3 0
+  %lpe = field.addr %v, 1
+  %cur = load %lpe
+  %shrink = lt %n, %cur
+del 2 0 9
+ins 2 0
+  %v11 = field.addr %v, 0
+  %v12 = elem.addr %v11, %j
+  %one = const u32 1
+  %j1 = add.trap %j, %one
+  store %ctr, %j1
+  call @close(%v12)
+del 1 0 3
+ins 1 0
+  %j = load %ctr
+  %v7 = lt %j, %len0
+ins 0 1
+  %ctr = stack.alloc u32
+  store %ctr, %n
+  %lp0 = field.addr %v, 1
+  %len0 = load %lp0
+newblock
+  ^set:
+    %lps = field.addr %v, 1
+    store %lps, %n
+    br ^done
+  ^done:
+    ret

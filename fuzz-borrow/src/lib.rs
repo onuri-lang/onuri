@@ -26,6 +26,9 @@
 //! The generator only knows the syntax; it does not try to write programs the checker
 //! accepts. Most programs are rejected, and those are not looked at further.
 
+pub mod model;
+pub mod mutate;
+
 use onuri_interp::Diag;
 use onuri_interp::front::{Candidate, borrowck, compile_library, compile_with, ref_params};
 use onuri_interp::interp::{DebugChecks, Ext, Host, Machine, Memory, Val};
@@ -1452,6 +1455,8 @@ pub enum Verdict {
 fn classify(d: &Diag) -> Option<String> {
     let m = &d.msg;
     let hole = [
+        "double drop",
+        "lost drop",
         "dynamic loan violation",
         "stale read through a shared view",
         "stale read",
@@ -1593,6 +1598,22 @@ pub fn physical_checks_only<T>(f: impl FnOnce() -> T) -> T {
 }
 
 thread_local! {
+    /// When set ([`record_drop_sites`]): the destructor entries under generated collection
+    /// functions that the runs of this thread counted (`Machine::drop_sites`).
+    static DROP_SITES: std::cell::RefCell<Option<std::collections::BTreeMap<String, u64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with every run of this thread counting where user destructors run inside generated
+/// collection functions; gives the counts by stack of generated functions (ADR-0045).
+pub fn record_drop_sites<T>(f: impl FnOnce() -> T) -> (T, std::collections::BTreeMap<String, u64>) {
+    let old = DROP_SITES.with(|d| d.replace(Some(Default::default())));
+    let r = f();
+    let got = DROP_SITES.with(|d| d.replace(old)).unwrap_or_default();
+    (r, got)
+}
+
+thread_local! {
     /// The functions that ran without their marked IR in the runs of this thread
     /// ([`take_untracked`]).
     static UNTRACKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1688,7 +1709,20 @@ pub fn run_marked(marked: &borrowck::Marked, checks: DebugChecks, src: &str) -> 
         if let Some(l) = &loans {
             vm.enable_loan_tracker(l);
         }
+        let sites = DROP_SITES.with(|d| d.borrow().is_some());
+        if sites {
+            vm.record_drop_sites();
+        }
         let r = vm.run_entry();
+        if sites {
+            DROP_SITES.with(|d| {
+                if let Some(all) = d.borrow_mut().as_mut() {
+                    for (k, n) in vm.drop_sites() {
+                        *all.entry(k).or_default() += n;
+                    }
+                }
+            });
+        }
         // A marker the tracker skipped is a loan it did not follow: counted with the
         // functions that ran untracked ([`take_untracked`]).
         UNTRACKED.with(|u| {

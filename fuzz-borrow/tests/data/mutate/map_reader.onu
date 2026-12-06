@@ -1,0 +1,10 @@
+// Mutation base (RFC-0013 §5.9, review of #186): a `Map` read through `&self` methods (`contains_key`, `get`, `len`). A store put into `@Map<u32, u32>.find` makes a reader a writer: the mutation mode found that the IR check took the method's `&self` kind on trust (tests/adversarial/global_state/att109b_x03.onu was the base).
+extern fn output(v: u32);
+fn f(x: u32) -> u32 {
+    var m: Map<u32, u32> = Map::new();
+    let o = m.insert(2, 5);
+    let _ = o;
+    if m.contains_key(&x) { return 1; }
+    return m.len();
+}
+#[entry] fn main() { output(f(1)); output(f(2)); }

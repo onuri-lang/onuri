@@ -1,0 +1,23 @@
+fn @FixedVec<Conn, 8>.truncate
+del 2 0 6
+ins 2 0
+  %v8 = const u32 1
+  %v9 = sub.trap %j, %v8
+  store %ctr, %v9
+  %v10 = field.addr %v, 1
+  store %v10, %v9
+  %fresh = load %v10
+  %g = ne %v9, %fresh
+  %v11 = field.addr %v, 0
+  %v12 = elem.addr %v11, %v9
+del 1 0 3
+ins 1 0
+  %j = load %ctr
+  %v7 = lt %n, %j
+ins 0 1
+  %ctr = stack.alloc u32
+  %lp0 = field.addr %v, 1
+  %len0 = load %lp0
+  %na = not %len0
+  %nb = not %na
+  store %ctr, %nb
