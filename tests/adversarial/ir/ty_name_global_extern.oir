@@ -1,0 +1,12 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, names and roots; review round 1 of #194, ADR-0038 decision 9): a global and an extern of one name
+extern fn @output(u32) -> unit
+global @output: u32 = 5
+entry
+fn @main() -> unit {
+^entry:
+    %p = global.addr @output
+    %v = load %p
+    call_extern @output(%v)
+    ret
+}

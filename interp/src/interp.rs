@@ -806,6 +806,9 @@ impl Memory {
 
 pub struct Machine<'m, H: Host> {
     module: &'m Module,
+    /// The module's struct definitions: a pointer to a struct written without fields is
+    /// stepped by `field.addr` as one to the definition (ADR-0038 decision 8).
+    structs: crate::ir::Structs<'m>,
     /// The functions `ir::prune` keeps: only these may run (RFC-0012 §4.9, the interpreter
     /// runs the pruned module).
     kept: HashSet<&'m str>,
@@ -1149,6 +1152,7 @@ impl<'m, H: Host> Machine<'m, H> {
         prune::require_in(&kept, "the interpreter host", host.ir_roots())?;
         let mut m = Machine {
             module,
+            structs: module.structs(),
             kept: kept.fns,
             indirect: crate::check::call_indirect_types(module),
             taken: module
@@ -2467,6 +2471,70 @@ impl<'m, H: Host> Machine<'m, H> {
         })
     }
 
+    /// A struct type written without fields, as the module's definition of that name
+    /// (ADR-0038 decision 8; a name the module never gives fields is the empty struct): every
+    /// backend steps `field.addr` and sizes an element by that definition, never by the
+    /// name-only spelling's empty list.
+    fn resolve_struct(&self, t: Ty) -> Ty {
+        match t {
+            Ty::Struct(n, fs) if fs.is_empty() => {
+                let fs = self.structs.defined(&n).map_or(fs, <[Ty]>::to_vec);
+                Ty::Struct(n, fs)
+            }
+            t => t,
+        }
+    }
+
+    /// A pointer to a struct written without fields, as one to the module's definition of
+    /// that name ([`Machine::resolve_struct`]).
+    fn named_struct(&self, v: Val) -> Val {
+        match v {
+            Val::Ptr {
+                loc,
+                volatile,
+                pointee,
+                tag,
+            } => Val::Ptr {
+                loc,
+                volatile,
+                pointee: self.resolve_struct(pointee),
+                tag,
+            },
+            v => v,
+        }
+    }
+
+    /// A host's result is a value of the extern's declared result type. The verifier types
+    /// the result by the declaration (spec section 8, ADR-0038), so a host value of another
+    /// type (an integer for `-> bool`) would be a mistyped value that no later check sees.
+    fn extern_result(&self, f: &str, v: &Val, line: usize) -> Result<(), Fault> {
+        let Some(e) = self.module.ext(f) else {
+            return Ok(());
+        };
+        let ok = match (v, &e.ret) {
+            (Val::Unit, Ty::Unit)
+            | (Val::Bool(_), Ty::Bool)
+            | (Val::Ptr { .. }, Ty::Ptr { .. }) => true,
+            (Val::Int { signed, bits, .. }, Ty::Int { signed: s, bits: b }) => {
+                signed == s && bits == b
+            }
+            // A function pointer is its code address.
+            (Val::Int { bits: 64, .. }, Ty::FnPtr(_)) => true,
+            (Val::Float { bits, .. }, Ty::Float { bits: b }) => bits == b,
+            _ => false,
+        };
+        if ok {
+            return Ok(());
+        }
+        Err(rt(
+            line,
+            format!(
+                "the host gave {v:?} for extern `{f}`, which is declared to return {:?}",
+                e.ret
+            ),
+        ))
+    }
+
     fn step(&mut self, inst: &'m Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
         let line = inst.line;
         let get = |n: &str| {
@@ -2854,10 +2922,11 @@ impl<'m, H: Host> Machine<'m, H> {
                     Val::Int { v, signed, bits },
                 ) => {
                     // Pointer to an array -> pointer to its element; pointer to an element -> pointer further along.
-                    let elem = match pointee {
+                    // A struct element written by name only steps by its definition.
+                    let elem = self.resolve_struct(match pointee {
                         Ty::Array(e, _) => *e,
                         t => t,
-                    };
+                    });
                     // The index keeps its type's sign: a negative signed index moves backwards.
                     // Two's-complement wrapping, so a pointer may leave the object and come
                     // back; only an access outside the object is an error (`resolve`).
@@ -2877,20 +2946,28 @@ impl<'m, H: Host> Machine<'m, H> {
                 (
                     Val::Ptr {
                         loc: Loc::Mmio(addr),
-                        volatile: false,
+                        volatile,
                         pointee,
                         tag,
                     },
                     Val::Int { v, signed, bits },
                 ) => {
-                    let elem = match pointee {
+                    let elem = self.resolve_struct(match pointee {
                         Ty::Array(e, _) => *e,
                         t => t,
+                    });
+                    // The element's byte size, never that of a spelling without one (a
+                    // struct written by name only has none: it is resolved above).
+                    let Some(size) = elem.size() else {
+                        return Err(rt(
+                            line,
+                            format!("elem.addr: the element type {elem:?} has no size"),
+                        ));
                     };
                     let i = to_i128(v, signed, bits) as u64;
                     Val::Ptr {
-                        loc: Loc::Mmio(addr.wrapping_add(i.wrapping_mul(elem.size().unwrap_or(0)))),
-                        volatile: false,
+                        loc: Loc::Mmio(addr.wrapping_add(i.wrapping_mul(size))),
+                        volatile,
                         pointee: elem,
                         tag,
                     }
@@ -2904,7 +2981,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     ));
                 }
             },
-            Op::FieldAddr(p, k) => match get(p)? {
+            Op::FieldAddr(p, k) => match self.named_struct(get(p)?) {
                 Val::Ptr {
                     loc: Loc::Obj { obj, idx },
                     volatile,
@@ -2926,14 +3003,14 @@ impl<'m, H: Host> Machine<'m, H> {
                 // packed (the frontend wrote the padding), so the offset is the sizes before.
                 Val::Ptr {
                     loc: Loc::Mmio(addr),
-                    volatile: false,
+                    volatile,
                     pointee: Ty::Struct(_, fs),
                     tag,
                 } if (*k as usize) < fs.len() => {
                     let off: u64 = fs[..*k as usize].iter().filter_map(Ty::size).sum();
                     Val::Ptr {
                         loc: Loc::Mmio(addr.wrapping_add(off)),
-                        volatile: false,
+                        volatile,
                         pointee: fs[*k as usize].clone(),
                         tag,
                     }
@@ -3040,11 +3117,13 @@ impl<'m, H: Host> Machine<'m, H> {
                     self.seed_reads += 1;
                     // RFC-0007: the `Map` hash seed. Every interpreter host gives the same fixed
                     // seed, so runs replay exactly; native hosted targets ask the OS.
-                    return Ok(Val::Int {
+                    let seed = Val::Int {
                         v: self.map_seed,
                         signed: false,
                         bits: 64,
-                    });
+                    };
+                    self.extern_result(f, &seed, line)?;
+                    return Ok(seed);
                 }
                 if name == "wfi" && (self.critical > 0 || self.irq_depth > 0) {
                     return Err(rt(
@@ -3057,19 +3136,26 @@ impl<'m, H: Host> Machine<'m, H> {
                     .call(name, &args, &mut self.mem)
                     .map_err(|m| rt(line, m))?
                 {
-                    Ext::Ret(v) => v,
+                    Ext::Ret(v) => {
+                        self.extern_result(f, &v, line)?;
+                        v
+                    }
                     Ext::Halt => return Err(Fault::Halt),
+                    // The call itself gives `unit`, whatever the host runs meanwhile.
                     Ext::Interrupts(irqs) => {
+                        self.extern_result(f, &Val::Unit, line)?;
                         for irq in irqs {
                             self.interrupt(irq, line)?;
                         }
                         Val::Unit
                     }
-                    Ext::Reenter(f) => {
-                        self.call(&f, Vec::new(), line)?;
+                    Ext::Reenter(g) => {
+                        self.extern_result(f, &Val::Unit, line)?;
+                        self.call(&g, Vec::new(), line)?;
                         Val::Unit
                     }
                     Ext::Call { addr, args, ret } => {
+                        self.extern_result(f, &ret, line)?;
                         let f = self.fn_at(addr).ok_or_else(|| {
                             rt(
                                 line,

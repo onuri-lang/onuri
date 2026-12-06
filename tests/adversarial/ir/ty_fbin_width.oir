@@ -1,0 +1,13 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): fadd of an f32 and an f64
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const f32 1.5
+    %b = const f64 2.25
+    %c = fadd %a, %b
+    %z = fcvt.u32 %c
+    call_extern @output(%z)
+    ret
+}

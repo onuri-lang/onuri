@@ -672,21 +672,59 @@ fn dynamic_out_of_bounds_is_an_interpreter_error() {
 
 #[test]
 fn literals_the_interpreter_refuses_are_refused() {
-    // Review of #158, B1: each of these is a run-time error in the interpreter.
-    for (decl, why) in [
-        ("const bool 1", "not a `bool`"),
-        ("const i32 3000000000", "does not fit `i32`"),
-        ("const i32 -2147483649", "does not fit `i32`"),
-        ("const u32 -1", "does not fit `u32`"),
-        ("const u32 4294967296", "does not fit `u32`"),
-        ("const i32 1.5", "not a `i32`"),
+    // Review of #158, B1: each of these was a run-time error in the interpreter. The IR
+    // verifier now refuses them before any consumer (spec/ir-v0.md section 8, ADR-0038).
+    for decl in [
+        "const bool 1",
+        "const i32 3000000000",
+        "const i32 -2147483649",
+        "const u32 -1",
+        "const u32 4294967296",
+        "const i32 1.5",
     ] {
-        rejects(
-            &kernel(OUT, &format!("    %c = {decl}\n    ret\n")),
-            "const",
-            why,
+        let m = module(&kernel(OUT, &format!("    %c = {decl}\n    ret\n")));
+        let e = cg_spirv::lower(&m, &cg_spirv::Options::default())
+            .err()
+            .unwrap_or_else(|| panic!("lowered `{decl}`"));
+        assert_eq!(e.kind, "verify", "{}", e.to_json());
+        assert!(
+            e.msg.contains("is not a literal of that type"),
+            "{decl}: {}",
+            e.to_json()
         );
     }
+}
+
+/// The review that led to ADR-0038: a `u32` passed to a `bool` block parameter lowered to an
+/// `OpStore` of a `u32` id into a `bool` variable (`scan` only looked at the parameter being a
+/// scalar), which `spirv-val` rejects and drivers run anyway: 0xfffffffd on the interpreter, 1
+/// on NVIDIA, 0 on lavapipe. `check::check` runs before lowering and now refuses the module.
+#[test]
+fn ill_typed_block_arguments_are_refused_by_the_verifier() {
+    let tail = "    %nz = zext.i32 %n\n    %z = const u32 0\n    %p = elem.addr %out, %z\n    store %p, %nz\n    ret\n";
+    let bad = kernel(
+        OUT,
+        &format!("    %two = const u32 2\n    br ^j(%two)\n^j(%b: bool):\n    %n = not %b\n{tail}"),
+    );
+    let e = cg_spirv::lower(&module(&bad), &cg_spirv::Options::default())
+        .expect_err("an ill-typed block argument lowered");
+    assert_eq!(e.kind, "verify", "{}", e.to_json());
+    assert!(
+        e.msg
+            .contains("block argument %two to ^j(%b): the value is u32, the parameter is bool"),
+        "{}",
+        e.to_json()
+    );
+    // The same edge with a `bool` lowers to a valid module.
+    lowers(
+        "bool_block_argument",
+        &kernel(
+            OUT,
+            &format!(
+                "    %t = const bool true\n    br ^j(%t)\n^j(%b: bool):\n    %n = not %b\n{tail}"
+            ),
+        ),
+    );
 }
 
 #[test]

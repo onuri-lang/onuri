@@ -141,9 +141,10 @@ fn rejects_unsupported_programs() {
     let wrap = |body: &str| {
         format!("onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}\n")
     };
+    // The IR verifier refuses it before the backend does (spec section 8, types).
     rejects(
         &wrap("    %x = const u32 1\n    heap.free %x"),
-        "expected a pointer",
+        "heap.free: needs a pointer",
     );
     // Sizes that overflow u64 are verify errors; a huge representable one
     // lowers (and traps at run time as a failed allocation).
@@ -204,7 +205,10 @@ fn rejects_unsupported_programs() {
         "onuri.ir 0\nentry\nfn @main(%a: u32) -> unit {\n^entry:\n    ret\n}\n",
         "no parameters",
     );
-    rejects(&wrap("    %x = const u8 256"), "does not fit");
+    rejects(
+        &wrap("    %x = const u8 256"),
+        "is not a literal of that type",
+    );
     let switch = |v: &str, cases: &str| {
         format!(
             "onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n    %v = const {v}\n    switch %v, ^d{cases}\n^a:\n    ret\n^d:\n    ret\n}}\n"
@@ -217,13 +221,16 @@ fn rejects_unsupported_programs() {
     rejects(&wrap("    %x = add.wrap %nope, %nope"), "undefined value");
     rejects(
         &wrap("    %a = const u32 1\n    %b = const u64 1\n    %x = add.wrap %a, %b"),
-        "do not match",
+        "add: needs two operands of one integer type",
     );
     rejects(
         &wrap("    %p = stack.alloc [u32; 4]\n    %v = load %p"),
-        "cannot load",
+        "load: needs a pointer to one scalar",
     );
-    rejects(&wrap("    %x = call @nope()"), "unknown function");
+    rejects(
+        &wrap("    %x = call @nope()"),
+        "call `@nope`: no such function",
+    );
     // An IR function called through `call_extern` is an error, not a panic.
     rejects(
         "onuri.ir 0\nfn @f() -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    call_extern @f()\n    ret\n}\n",

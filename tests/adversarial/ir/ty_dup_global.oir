@@ -1,0 +1,15 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, names and roots; review round 1 of #194, ADR-0038 decision 9): two globals of one name; the verifier typed global.addr by the first (bool) and the interpreter kept the last (u32 2): interpreter, x64, a64 [4294967293], thumb [3], wasm [0]
+extern fn @output(u32) -> unit
+global @g: bool = true
+global @g: u32 = 2
+entry
+fn @main() -> unit {
+^entry:
+    %p = global.addr @g
+    %v = load %p
+    %n = not %v
+    %z = zext.u32 %n
+    call_extern @output(%z)
+    ret
+}

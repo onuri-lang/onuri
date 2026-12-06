@@ -868,13 +868,13 @@ fn rejects_unsupported_programs() {
         ))
         .contains("volatile access")
     );
-    // No volatile bool (the interpreter has none either).
+    // No volatile bool (the interpreter has none either): the verifier refuses it first.
     assert!(
         lower_err(&main_ir(
             "unit",
             "  %a = const u64 0x40020000\n  %p = inttoptr %a, ptr<volatile bool, private>\n  %t = const bool true\n  volatile.store %p, %t\n  ret"
         ))
-        .contains("8 to 32-bit integers only")
+        .contains("volatile.store: needs a pointer to a volatile integer")
     );
     // The IR verifier runs first.
     assert!(

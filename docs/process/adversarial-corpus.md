@@ -18,7 +18,7 @@ with a header naming the scratch folder it came from:
 | `global_drops` | re-entrant drops inside a global, whole-global moves; assignment over a global that owns resources while their destructor uses it (`att187_*`) | #121, #187 |
 | `scope_drops` | scope-end drops that change a global a live view borrows | #122 |
 | `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
-| `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |
+| `ir` | IR text the verifier must refuse, Wasm-subset probes; `ty_*`: ill-typed IR that every implementation ran differently before the verifier's type rules | verifier, #129, ADR-0038 |
 | `borrowck_stage3` | generated `swap` and `Map` code on every backend, views across `await`, views of a handler-shared global around `critical` | RFC-0013 stage 3 |
 | `jni_export` | `#[export(jni = …)]`: forged `Env`/`JavaVM`/handles, generated names, two targets, float natives | #171 |
 | `import_c` | `#[import(c = "lib.so")]`: a call or an address in safe code (also from a JNI native and through a helper), a dropped result, a path or two names as the library, the attribute on a function or an export or written twice, two files binding one symbol to two libraries, an import under the runtime's name across a global borrow, the `Map` seed as an import, an import under `cap(gpu)`; `ir/import_*.oir` for the IR attribute | ADR-0043 |
@@ -69,6 +69,8 @@ honest.
      (`steps=1001 of 1000` after `timed out: step budget …`). The backends have no budget,
      so they are only lowered (`lowered` or `n/a`), not run.
    - `// lib` compiles it in C-library mode (`compile_library`).
+   - `// candidate: c` compiles it with memory candidate C (`#![memory(rc)]` classes); every
+     other program is candidate A.
    - `// reenter: @fn [k]`, `// host re-enters on `output``: the interpreter host re-enters
      the program the way foreign code would (also used for any program with an `ext_call`
      extern).

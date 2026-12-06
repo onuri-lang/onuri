@@ -581,10 +581,14 @@ fn rejects_unsupported_programs() {
         "onuri.ir 0\nentry\nfn @main(%a: u32) -> unit {\n^entry:\n    ret\n}\n",
         "no parameters",
     );
-    rejects(&wrap("    %x = const u8 256"), "does not fit");
+    // The IR verifier refuses these two before the backend sees them (spec section 8, types).
+    rejects(
+        &wrap("    %x = const u8 256"),
+        "is not a literal of that type",
+    );
     rejects(
         &wrap("    %p = stack.alloc [u32; 4]\n    %v = load %p"),
-        "cannot load",
+        "load: needs a pointer to one scalar",
     );
     let src = std::fs::read_to_string(root().join("pilot/reference/relay.a.onu")).unwrap();
     let m = compile_with(&src, Candidate::A).unwrap();

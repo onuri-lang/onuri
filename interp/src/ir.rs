@@ -413,6 +413,15 @@ pub struct Module {
     /// so a function of IR text that merely has such a name is metered like any other
     /// (ADR-0042 decision 7).
     pub std_colls: bool,
+    /// Struct definitions by name (ADR-0038 decision 8): the field list of a struct that
+    /// the module may name without fields (`Ty::Struct(name, [])`, a class object behind a
+    /// class value) even where no type in the module writes the fields. A struct name has
+    /// one field list in a module: `check::verify` rejects a second definition of a name and
+    /// a type that writes other fields for it. See [`Module::structs`].
+    ///
+    /// Like struct types themselves, the definitions have no text form yet: `parse` gives
+    /// none, and `ir::prune` keeps them all.
+    pub struct_defs: Vec<(String, Vec<Ty>)>,
 }
 
 impl Func {
@@ -454,7 +463,153 @@ impl Func {
     }
 }
 
+/// The struct types of a module by name (ADR-0038 decision 8): a struct name has one field
+/// list in a module, and a struct written with no fields (`Ty::Struct(name, [])`) names that
+/// one definition (a class object, whose type may refer to itself). The definition is the
+/// module's own ([`Module::struct_defs`]) or, without one, the first type in the module that
+/// writes the name with fields. `check::verify` rejects a module that gives one name two
+/// different field lists, so the first one is the one.
+#[derive(Debug, Default)]
+pub struct Structs<'m>(std::collections::HashMap<&'m str, &'m [Ty]>);
+
+impl<'m> Structs<'m> {
+    /// The field list the module gives the struct `name`, when it writes one with fields.
+    pub fn defined(&self, name: &str) -> Option<&'m [Ty]> {
+        self.0.get(name).copied()
+    }
+
+    /// The fields of the struct type `Struct(name, fs)`: `fs` itself, or for the name-only
+    /// spelling the module's definition (none when the module has none: an empty struct).
+    pub fn fields<'a>(&self, name: &str, fs: &'a [Ty]) -> &'a [Ty]
+    where
+        'm: 'a,
+    {
+        if fs.is_empty() {
+            self.defined(name).unwrap_or(fs)
+        } else {
+            fs
+        }
+    }
+
+    /// Whether `t`, or a type inside it at any depth (a field, an element, a pointee, a
+    /// function pointer's signature), satisfies `f`, looking through a struct written by name
+    /// only into its definition (each name once, so a struct that points at itself ends).
+    pub fn any_inside(&self, t: &Ty, f: &impl Fn(&Ty) -> bool) -> bool {
+        fn go(st: &Structs, t: &Ty, f: &impl Fn(&Ty) -> bool, seen: &mut Vec<String>) -> bool {
+            if f(t) {
+                return true;
+            }
+            match t {
+                Ty::Ptr { pointee: e, .. } | Ty::Array(e, _) => go(st, e, f, seen),
+                Ty::Struct(n, fs) if fs.is_empty() => {
+                    if seen.contains(n) {
+                        return false;
+                    }
+                    seen.push(n.clone());
+                    st.defined(n)
+                        .is_some_and(|fs| fs.iter().any(|t| go(st, t, f, seen)))
+                }
+                Ty::Struct(_, fs) => fs.iter().any(|t| go(st, t, f, seen)),
+                Ty::FnPtr(s) => s.params.iter().chain([&s.ret]).any(|t| go(st, t, f, seen)),
+                _ => false,
+            }
+        }
+        go(self, t, f, &mut Vec::new())
+    }
+
+    /// [`Ty::has_fnptr`] that also looks through a struct written by name only: a function
+    /// pointer field of its definition counts (ADR-0038 decision 8).
+    pub fn has_fnptr(&self, t: &Ty) -> bool {
+        self.any_inside(t, &|t| matches!(t, Ty::FnPtr(_)))
+    }
+
+    /// The fields of the struct `t` points at, resolved as [`Structs::fields`]; `None` when
+    /// `t` is not a pointer to a struct.
+    pub fn pointee_fields<'a>(&self, t: &'a Ty) -> Option<&'a [Ty]>
+    where
+        'm: 'a,
+    {
+        match t {
+            Ty::Ptr { pointee, .. } => match &**pointee {
+                Ty::Struct(n, fs) => Some(self.fields(n, fs)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 impl Module {
+    /// Calls `f` on every type the module writes (signatures, globals, block parameters and
+    /// the type operands of instructions), not on the types nested inside them.
+    pub fn each_ty<'m>(&'m self, mut f: impl FnMut(&'m Ty)) {
+        for e in &self.externs {
+            e.params.iter().for_each(&mut f);
+            f(&e.ret);
+        }
+        for g in &self.globals {
+            f(&g.ty);
+        }
+        for g in &self.fns {
+            g.params.iter().for_each(|(_, t)| f(t));
+            f(&g.ret);
+            for b in &g.blocks {
+                b.params.iter().for_each(|(_, t)| f(t));
+                for i in &b.insts {
+                    match &i.op {
+                        Op::Const(t, _)
+                        | Op::Zext(t, _)
+                        | Op::Sext(t, _)
+                        | Op::Trunc(t, _)
+                        | Op::IntToPtr(_, t)
+                        | Op::FnPtrNull(t)
+                        | Op::StackAlloc(t)
+                        | Op::HeapAlloc(t)
+                        | Op::HeapAllocN(t, _)
+                        | Op::HeapTryAllocN(t, ..)
+                        | Op::GpuSharedAlloc(t)
+                        | Op::FCvt(t, _) => f(t),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The module's struct definitions: for each struct name, its entry in
+    /// [`Module::struct_defs`], else the first field list a type writes for it (see
+    /// [`Structs`]).
+    pub fn structs(&self) -> Structs<'_> {
+        fn walk<'m>(t: &'m Ty, s: &mut Structs<'m>) {
+            match t {
+                Ty::Struct(n, fs) => {
+                    if !fs.is_empty() {
+                        s.0.entry(n.as_str()).or_insert(fs.as_slice());
+                    }
+                    fs.iter().for_each(|f| walk(f, s));
+                }
+                Ty::Array(e, _) => walk(e, s),
+                Ty::Ptr { pointee, .. } => walk(pointee, s),
+                Ty::FnPtr(sig) => {
+                    sig.params.iter().for_each(|p| walk(p, s));
+                    walk(&sig.ret, s);
+                }
+                _ => {}
+            }
+        }
+        let mut s = Structs::default();
+        for (n, fs) in &self.struct_defs {
+            if !fs.is_empty() {
+                s.0.entry(n.as_str()).or_insert(fs.as_slice());
+            }
+        }
+        for (_, fs) in &self.struct_defs {
+            fs.iter().for_each(|f| walk(f, &mut s));
+        }
+        self.each_ty(|t| walk(t, &mut s));
+        s
+    }
+
     /// Erases the source-only parts of every function-pointer type in the module ([`SrcFn`]):
     /// the frontend calls it last, so IR types are only what the IR text format can say.
     pub fn erase_source_types(&mut self) {
@@ -464,6 +619,9 @@ impl Module {
         }
         for g in &mut self.globals {
             g.ty.erase_source();
+        }
+        for (_, fs) in &mut self.struct_defs {
+            fs.iter_mut().for_each(Ty::erase_source);
         }
         self.fns.iter_mut().for_each(Func::erase_source_types);
     }
@@ -522,6 +680,8 @@ impl Module {
     /// `cg-thumb` in stage 2, RFC-0011 section 4.2) rejects the module with
     /// `unsupported_target` naming it, before lowering anything.
     pub fn fnptr_use(&self) -> Option<(String, usize, &'static str)> {
+        let st = self.structs();
+        let has = |t: &Ty| st.has_fnptr(t);
         for f in &self.fns {
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
                 let what = match &i.op {
@@ -535,27 +695,22 @@ impl Module {
             }
         }
         for g in &self.globals {
-            if g.ty.has_fnptr() {
+            if has(&g.ty) {
                 return Some((g.name.clone(), 0, "fnptr"));
             }
         }
         for e in &self.externs {
-            if e.params.iter().chain([&e.ret]).any(Ty::has_fnptr) {
+            if e.params.iter().chain([&e.ret]).any(has) {
                 return Some((e.name.clone(), 0, "fnptr"));
             }
         }
         for f in &self.fns {
             let found = |line, what| Some((f.name.clone(), line, what));
-            if f.params
-                .iter()
-                .map(|p| &p.1)
-                .chain([&f.ret])
-                .any(Ty::has_fnptr)
-            {
+            if f.params.iter().map(|p| &p.1).chain([&f.ret]).any(has) {
                 return found(f.line, "fnptr");
             }
             for b in &f.blocks {
-                if b.params.iter().any(|p| p.1.has_fnptr()) {
+                if b.params.iter().any(|p| has(&p.1)) {
                     return found(b.term_line, "fnptr");
                 }
                 for i in &b.insts {
@@ -567,7 +722,7 @@ impl Module {
                         | Op::HeapAllocN(t, _)
                         | Op::HeapTryAllocN(t, _, _)
                         | Op::GpuSharedAlloc(t)
-                            if t.has_fnptr() =>
+                            if has(t) =>
                         {
                             "fnptr"
                         }

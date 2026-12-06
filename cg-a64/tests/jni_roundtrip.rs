@@ -1827,6 +1827,16 @@ fn the_load_time_env_pointer_is_accepted_in_one_shape_only() {
         ),
     ] {
         let m = small(t);
+        // A volatile pointer to a struct is a `verify` error since review round 2 of #194
+        // (ADR-0038 decision 10), before `lower` sees the shape.
+        if what == "a volatile pointer" {
+            let e = onuri_interp::check::verify(&m).expect_err(what);
+            assert!(
+                e.iter().any(|d| d.msg.contains("ADR-0038 decision 10")),
+                "{e:?}"
+            );
+            continue;
+        }
         onuri_interp::check::verify(&m).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let e = lower(&m).expect_err(what);
         println!("{what}: {}", &e[..e.len().min(160)]);

@@ -778,6 +778,9 @@ impl<'a> Fa<'a> {
                 .iter()
                 .map(|b| b.params.len() + b.insts.len())
                 .sum::<usize>();
+        // No struct table: a `field.addr` through a class pointer stays untyped here, as the
+        // borrow checker has always seen it (the verifier types it, ADR-0038 decision 8).
+        let structs = crate::ir::Structs::default();
         let mut ty: FxMap<&'a str, Ty> = FxMap::with_capacity_and_hasher(nv, Default::default());
         for (n, t) in &f.params {
             ty.insert(n.as_str(), t.clone());
@@ -806,7 +809,7 @@ impl<'a> Fa<'a> {
                 let t = match bc::def(&i.op) {
                     Def::Loan { base, .. } => ty.get(base).cloned(),
                     _ if bc::marker(&i.op).is_some() => None,
-                    _ => result_ty(m, &i.op, &ty),
+                    _ => result_ty(m, &structs, &i.op, &ty),
                 };
                 if let Some(t) = t {
                     ty.insert(d, t);
