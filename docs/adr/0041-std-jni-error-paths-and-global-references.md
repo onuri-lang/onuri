@@ -69,12 +69,13 @@ No other program changes its verdict: of the corpus, one program moves from "acc
 
 | Path | Result |
 |---|---|
-| `G.clear()`, `G.truncate(1)`, `G = FixedVec::new()`, `let _ = G.pop()`, `G.swap_remove(0)`, each on another Java thread than the one that made the references, then again on the emptied collection | each reference deleted once; a second pass deletes nothing |
+| `G.clear()`, `G.truncate(1)`, `let _ = G.pop()`, `G.swap_remove(0)`, each on another Java thread than the one that made the references, then again on the emptied collection | each reference deleted once; a second pass deletes nothing |
 | `G.pop()` and a use of the value through `new_local_ref_string` | the object is the string that was kept; deleted once after the use |
-| `M.insert(7, g)` over a key that is there, `M.remove(&7)`, `M = FixedMap::new()` | the old value is given back and dropped once; the rest once |
+| `M.insert(7, g)` over a key that is there, `M.remove(&7)` | the old value is given back and dropped once; the rest once |
+| `G = FixedVec::new()`, `M = FixedMap::new()` (assignment over the whole global) | before ADR-0040 (on 4ddd18e): each reference deleted once. Since ADR-0040: `global_reentrant_drop` at compile time, with or without the thread rule |
 | `G.clear()` from a C export on a thread Java did not start and that is not attached | trap `jni_drop_detached` before any `DeleteGlobalRef`; the references are still live |
 
-So there is no double `DeleteGlobalRef` and no drop on a detached thread that goes unnoticed in this shape; what is unsound is only the concurrency, which the rule rejects. PR #189 (issue #187: a whole-global assignment whose elements' destructor uses that global) does not meet this case: the destructor of a `Global<T>` uses the `Vm` cell (`JNIX_VM`, an `Atomic`) and the JVM, never the collection, and `DeleteGlobalRef` runs no Java code that could re-enter a native. With #189 merged the assignment form stays accepted by that rule and rejected by this one.
+So there is no double `DeleteGlobalRef` and no drop on a detached thread that goes unnoticed in this shape; what is unsound is only the concurrency, which the rule rejects. ADR-0040 (#189, issue #187) rejects the assignment form by itself: a whole-global assignment drops in place, and the destructor of a `Global<T>` calls the JVM through the `JNIEnv` table, which for the checker may reach every address-taken function, among them the native's glue, which uses the global. That is conservative for this destructor (`DeleteGlobalRef` runs no Java code and re-enters nothing) and costs nothing here, since the thread rule rejects every form.
 
 Tests: `natives_run_on_any_thread` (`interp/tests/jni_export.rs`: a plain global, through a helper, in `critical`, from `#[jni_on_load]`, `FixedVec` and `FixedMap` of `Global<JString>`, the heap form, the controls), `a_global_reference_in_a_global_is_refused_and_would_be_deleted_once` (`interp/tests/jni_host.rs`), `tests/adversarial/jni_host/global_in_global.onu`.
 

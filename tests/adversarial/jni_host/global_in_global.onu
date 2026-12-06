@@ -47,10 +47,10 @@ pub fn put(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> Result<i32, 
             }
         }
     }
-    // The in-place drops: every element's destructor runs once.
+    // The in-place drops: every element's destructor runs once. (An assignment over the
+    // whole global, `G = FixedVec::new();`, is `global_reentrant_drop` by itself, ADR-0040.)
     if k == 4 { critical { G.clear(); r = 4; } }
     if k == 5 { critical { G.truncate(1); r = 5; } }
-    if k == 6 { critical { G = FixedVec::new(); r = 6; } }
     if k == 7 { critical { let _ = G.pop(); r = 7; } }
     if k == 8 { critical { if G.len() > 0 { let _ = G.swap_remove(0); } r = 8; } }
     if k == 10 {
@@ -59,7 +59,6 @@ pub fn put(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> Result<i32, 
         critical { match M.insert(7, g) { Ok(o) => { let _ = o; r = M.len() as i32; } Err(e) => { let _ = e; r = -2; } } }
     }
     if k == 11 { critical { let _ = M.remove(&7); r = 11; } }
-    if k == 12 { critical { M = FixedMap::new(); r = 12; } }
     return Ok(r);
 }
 

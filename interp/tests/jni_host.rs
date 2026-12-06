@@ -1916,6 +1916,23 @@ fn a_global_reference_in_a_global_is_refused_and_would_be_deleted_once() {
     // that drops it. The host refuses a second `DeleteGlobalRef` of a reference and any use
     // after it, so a double drop or a stale use would be an error here, not a count.
     let m = onuri_interp::front::jni::with_one_thread(|| lib(KEEP));
+    // An assignment over the whole global is refused by a second rule as well (ADR-0040):
+    // the destructor calls the JVM through the `JNIEnv` table, and a call through a pointer
+    // may reach the native again, which uses the global.
+    for (from, to) in [
+        ("G.clear(); r = 4;", "G = FixedVec::new(); r = 4;"),
+        (
+            "let _ = M.remove(&7); r = 11;",
+            "M = FixedMap::new(); r = 11;",
+        ),
+    ] {
+        assert!(KEEP.contains(from));
+        let d = onuri_interp::front::jni::with_one_thread(|| {
+            compile_library(&KEEP.replace(from, to), Candidate::A)
+        })
+        .unwrap_err();
+        assert_eq!(rule(&d), "global_reentrant_drop", "{}", d.to_json());
+    }
     with_stack(|| {
         let mut vm = Machine::new(&m, JniHost::new(Model::for_source(KEEP).unwrap())).unwrap();
         assert_eq!(vm.jni_on_load().unwrap(), JNI_VERSION_1_6);
@@ -1956,7 +1973,7 @@ fn a_global_reference_in_a_global_is_refused_and_would_be_deleted_once() {
                 }
             };
         // (the path, the references it deletes, what `G` holds after)
-        for (k, deleted, left) in [(4, 3, 0), (5, 2, 1), (6, 3, 0), (7, 1, 2), (8, 1, 2)] {
+        for (k, deleted, left) in [(4, 3, 0), (5, 2, 1), (7, 1, 2), (8, 1, 2)] {
             fill(vm, &mut put);
             assert_eq!(vm.host.jvm.global_count(), rest + 3);
             // The path runs on another Java thread than the one that made the references.
@@ -1982,8 +1999,8 @@ fn a_global_reference_in_a_global_is_refused_and_would_be_deleted_once() {
         assert_eq!(put(vm, 3, "x"), 1);
         assert_eq!(put(vm, 3, "x"), -4);
         assert_eq!(vm.host.jvm.global_count(), rest);
-        // `FixedMap`: an insert over a key that is there drops the old value once; `remove`
-        // and an assignment over the map drop what is left once.
+        // `FixedMap`: an insert over a key that is there drops the old value once, and
+        // `remove` what is left.
         assert_eq!(put(vm, 10, "first"), 1);
         assert_eq!((deletes(vm), vm.host.jvm.global_count()), (0, rest + 1));
         assert_eq!(put(vm, 10, "second"), 1);
@@ -1992,9 +2009,6 @@ fn a_global_reference_in_a_global_is_refused_and_would_be_deleted_once() {
         assert_eq!((deletes(vm), vm.host.jvm.global_count()), (1, rest));
         assert_eq!(put(vm, 11, "x"), 11);
         assert_eq!(deletes(vm), 0);
-        assert_eq!(put(vm, 10, "third"), 1);
-        assert_eq!(put(vm, 12, "x"), 12);
-        assert_eq!((deletes(vm), vm.host.jvm.global_count()), (1, rest));
         // A thread Java did not start, not attached: the drop traps `jni_drop_detached`
         // before any JNI call through an `Env`, and the reference is still live.
         fill(vm, &mut put);
