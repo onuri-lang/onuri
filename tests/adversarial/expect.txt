@@ -2347,7 +2347,10 @@ reject type rule=private_item line=6
 
 == jni_export/floats.onu
 accept
-host: interp [] error runtime live=0 held=0 | a64-so ok
+host: jni load=65542 natives=2 globals=1 | a64-so ok
+jni f 1.5 2 0.25: D(3.75) locals=0 globals=1
+jni g -0.0 null: F(-0.0) locals=0 globals=1
+jni g 3.5 s:x: F(3.5) locals=0 globals=1
 
 == jni_export/forge_env.onu
 reject type rule=unsafe_required line=6
@@ -2359,27 +2362,221 @@ reject type rule=unsafe_required line=6
 reject type rule=unsafe_required line=6
 
 == jni_export/forge_null_vm.onu
-reject type rule=unsafe_required line=6
+reject type rule=private_item line=6
 
 == jni_export/forge_vm.onu
-reject type rule=unsafe_required line=6
+reject type rule=private_item line=6
 
 == jni_export/jni_and_c_export.onu
 reject parse line=6 msg=a function is either a JNI native (`#[export(jni = "…")]`) or a C export (`#[export("sym")]`), not both
 
 == jni_export/local_names.onu
 accept
-host: interp [] error runtime live=0 held=0 | a64-so ok
+host: jni load=65542 natives=1 globals=1 | a64-so ok
+jni f s:x: String("x") locals=0 globals=1
+jni f null: L(None) locals=0 globals=1
 
 == jni_export/plain_global_via_callee.onu
 accept
-host: interp [] error runtime live=0 held=0 | a64-so n/a
+host: jni load=65542 natives=1 globals=0 | a64-so n/a
 
 == jni_export/read_handle.onu
 reject type rule=unsafe_required line=6
 
 == jni_export/two_targets.onu
 reject parse line=5 msg=`#[export(jni = "…")]` is written once: a function implements one Java method (RFC-0011 4.5)
+
+== jni_host/buffer_bounds.onu
+accept
+host: jni load=65542 natives=1 globals=1 | a64-so ok
+jni run 1 s:ABCDEFGH: error GetStringRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 2 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 3 s:ABCDEFGH: error NewString: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 4 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 5 s:ABCDEFGH: error GetIntArrayRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 6 s:ABCDEFGH: I(7) locals=0 globals=1
+jni run 7 s:ABCDEFGH: error SetIntArrayRegion: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 8 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 9 s:ABCDEFGH: error FindClass: a C string is not NUL-terminated inside its buffer (4 bytes) locals=0 globals=1
+jni run 10 s:ABCDEFGH: I(1) locals=0 globals=1
+jni run 11 s:ABCDEFGH: error GetStringRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 12 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 13 s:ABCDEFGH: error NewString: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 14 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 15 s:ABCDEFGH: error GetIntArrayRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 16 s:ABCDEFGH: I(7) locals=0 globals=1
+jni run 17 s:ABCDEFGH: error SetIntArrayRegion: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 18 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 21 s:ABCDEFGH: error GetStringRegion: writes 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 22 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 23 s:ABCDEFGH: error NewString: reads 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 24 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 25 s:ABCDEFGH: error GetIntArrayRegion: writes 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 26 s:ABCDEFGH: I(8) locals=0 globals=1
+jni run 27 s:ABCDEFGH: error SetIntArrayRegion: reads 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 28 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 29 s:ABCDEFGH: error GetStringRegion: writes 2 element(s) through a buffer of 1: element 1 is outside the buffer locals=0 globals=1
+jni run 30 s:ABCDEFGH: I(7007) locals=0 globals=1
+
+== jni_host/def_jni_onload.onu
+reject type rule=jni_reserved line=4
+
+== jni_host/def_jnix_global.onu
+reject type rule=jni_reserved line=4
+
+== jni_host/def_jnix_struct.onu
+reject type rule=jni_reserved line=4
+
+== jni_host/dup_export.onu
+reject parse line=4 msg=`#[export("s2")]` after `#[export("s1")]`: a function is exported under one symbol
+
+== jni_host/env_by_value_param.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_copy_array.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_block.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_if.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_let.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_repeat.onu
+reject type line=6 msg=`env` is a `Env` (plain data, copied): bind it with `let`, pass it, read a field or `match` it
+
+== jni_host/env_copy_typed.onu
+reject parse rule=boundary_type line=6
+
+== jni_host/env_copy_unsafe.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_var.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_field.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_in_array.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_in_option.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_mut_ref.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_raw_ptr.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_reborrow_ok.onu
+accept
+host: jni load=65542 natives=1 globals=0 | a64-so ok
+jni a: Z(1) locals=0 globals=0
+
+== jni_host/env_result.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/fc_tn_names.onu
+accept
+host: jni load=65542 natives=1 globals=1 | a64-so ok
+jni a s:x: I(6) locals=0 globals=1
+jni a null: I(0) pending=java/lang/IllegalStateException("onuri: JniError::Detached") locals=0 globals=1
+jni a obj:java/lang/Integer: I(0) pending=java/lang/IllegalArgumentException("onuri: parameter `s` of dev.x.A.a is not a java.lang.String") locals=0 globals=1
+
+== jni_host/name_call_on_load.onu
+reject type rule=private_item line=4
+
+== jni_host/name_in_mod.onu
+reject type rule=private_item line=4
+
+== jni_host/name_load_env_literal.onu
+reject type rule=private_item line=4
+
+== jni_host/name_path.onu
+reject type rule=private_item line=4
+
+== jni_host/name_struct_field.onu
+reject type rule=private_item line=4
+
+== jni_host/name_vm_type.onu
+reject type rule=private_item line=4
+
+== jni_host/raw_attacks.onu
+accept
+host: jni load=65542 natives=3 globals=1 | a64-so ok
+jni run 1 s:abcd: error GetStringLength: stale reference 0x77000130: its local frame was popped (PopLocalFrame) locals=0 globals=1
+jni run 2 s:abcd: error GetStringLength: stale reference 0x77000160: deleted by DeleteLocalRef locals=0 globals=1
+jni run 3 s:abcd: I(0) locals=0 globals=1
+jni run 4 s:abcd: error GetStringLength: stale reference 0x77000190: its native call returned locals=0 globals=1
+jni run 5 s:abcd: error jni_exception_pending: GetStringLength called with an exception pending (java/lang/IllegalStateException) pending=java/lang/IllegalStateException("attack") locals=0 globals=1
+jni run 6 s:abcd: error NewString: local reference table overflow: the frame holds 16 references and JNI guarantees room only for the capacity it has (16); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni run 7 s:abcd: I(17) locals=0 globals=1
+jni run 8 s:abcd: I(40) locals=0 globals=1
+jni run 9 s:abcd: error GetStringLength of a non-string locals=0 globals=1
+jni run 10 s:abcd: error GetStringLength: a null reference locals=0 globals=1
+jni run 11 s:abcd: error GetStringLength: 0x1234 is not a reference the JVM made (forged) locals=0 globals=1
+jni run 12 s:abcd: error ThrowNew of java/lang/String, not a Throwable locals=0 globals=1
+jni run 13 s:abcd: error FindClass: not Modified UTF-8: [e0] locals=0 globals=1
+jni run 14 s:abcd: error FindClass: not Modified UTF-8: [70, 2f, f0, 9f, 98, 80] locals=0 globals=1
+jni run 15 s:abcd: I(0) locals=0 globals=1
+jni run 15 s:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: error GetStringRegion: writes 80 element(s) through a buffer of 64: element 64 is outside the buffer locals=0 globals=1
+jni run 16 s:abcd: error PopLocalFrame without a frame `PushLocalFrame` pushed: it would pop the frame of the native call locals=0 globals=1
+jni run 17 s:abcd: error the native returned with 1 local frame(s) pushed and not popped locals=0 globals=1
+jni run 18 s:abcd: I(3) locals=0 globals=1
+jni run 19 s:abcd: error DeleteGlobalRef: stale reference 0x77000870: deleted by DeleteGlobalRef locals=0 globals=1
+jni run 20 s:abcd: error DeleteLocalRef of 0x770008a0, which is a global reference locals=0 globals=2
+jni run 21 s:abcd: error GetStringLength: the JNIEnv argument points into the program's memory: a copy or a forged `Env`, not the JNIEnv the JVM gave this thread locals=0 globals=2
+jni run 22 s:abcd: I(4) locals=0 globals=2
+jni run 23 s:abcd: I(4) locals=0 globals=2
+jni run 24 s:abcd: I(805) locals=0 globals=2
+jni run 25 s:abcd: I(1) pending=java/lang/ArrayIndexOutOfBoundsException("region") locals=0 globals=2
+jni run 26 s:abcd: error GetIntArrayRegion: java/lang/String is not a `int[]` locals=0 globals=2
+jni run 27 s:abcd: I(4) locals=0 globals=2
+jni run 28 s:abcd: I(4) locals=0 globals=2
+jni run 28 null: I(-1) locals=0 globals=2
+jni run 28 ref:0x77000010: error IsInstanceOf: stale reference 0x77000010: its native call returned locals=0 globals=2
+jni run 28 obj:java/lang/Integer: I(0) pending=java/lang/IllegalArgumentException("onuri: parameter `s` of dev.x.Att.run is not a java.lang.String") locals=0 globals=2
+jni run 29 s:abcd: error GetStringLength of a non-string locals=0 globals=2
+jni run 30 s:abcd: I(1) pending=java/lang/OutOfMemoryError("Java heap space") locals=0 globals=2
+jni obj 0: String("AAA") locals=0 globals=2
+jni obj 1: error the result of obj: stale reference 0x77000ad0: deleted by DeleteLocalRef locals=0 globals=2
+jni obj 2: error the result of obj is a java/lang/Class, not the java/lang/String of its descriptor locals=0 globals=2
+jni obj 4: error the result of obj: stale reference 0x77000b30: its local frame was popped (PopLocalFrame) locals=0 globals=2
+jni obj 5: error the result of obj: 0x77000008 is not a reference the JVM made (forged) locals=0 globals=2
+jni flag true: Z(0) locals=0 globals=2
+jni flag 2: trap boundary_bool: argument 0 of flag is 2 as a `bool` locals=0 globals=2
+jni @thread 1
+jni run 23 s:abcd: error GetStringLength: the JNIEnv of thread 0 used on thread 1 locals=0 globals=2
+jni run 22 s:abcd: I(4) locals=0 globals=2
+
+== jni_host/spec_edges.onu
+accept
+host: jni load=65542 natives=2 globals=1 | a64-so ok
+jni edge 1 s:abcd: I(0) locals=0 globals=1
+jni edge 2 s:abcd: I(0) pending=java/lang/IllegalStateException("") locals=0 globals=1
+jni edge 3 s:abcd: I(0) locals=0 globals=1
+jni edge 4 s:abcd: error NewString: a NULL buffer with length 3 locals=0 globals=1
+jni edge 5 s:abcd: I(1010) locals=0 globals=1
+jni edge 6 s:abcd: I(11) locals=0 globals=1
+jni edge 7 s:abcd: I(0) locals=0 globals=1
+jni edge 8 s:abcd: error NewString: local reference table overflow: the frame holds 16 references and JNI guarantees room only for the capacity it has (16); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni edge 9 s:abcd: I(17) locals=0 globals=1
+jni edge 10 s:abcd: I(1) locals=0 globals=1
+jni ver 65542: I(0) locals=0 globals=1
+jni ver 65540: I(0) locals=0 globals=1
+jni ver 65538: I(0) locals=0 globals=1
+jni ver 65537: I(0) locals=0 globals=1
+jni ver 0: I(-3) locals=0 globals=1
+jni ver 7: I(-3) locals=0 globals=1
+jni ver 65539: I(-3) locals=0 globals=1
+jni ver 65541: I(-3) locals=0 globals=1
+jni ver 65544: I(-3) locals=0 globals=1
+jni ver -2147483648: I(-3) locals=0 globals=1
+jni ver -1: I(-3) locals=0 globals=1
 
 == loan_alias/att159r_chain_bad.onu
 reject type rule=global_borrow_call line=306

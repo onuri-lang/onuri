@@ -1,0 +1,421 @@
+// From the review of #180 (`host.jni`, ADR-0034 decisions 3, 4 and 6, findings N1 to N5): the
+// places where the host or the mock JVM of `cg-a64/tests/jni_roundtrip.rs` did not follow the
+// JNI specification, or the two disagreed. `interp/tests/jni_host.rs` and the differential
+// test of `cg-a64/tests/jni_roundtrip.rs` include this file.
+// `edge(k, s)`: `PushLocalFrame` with an exception pending, which JNI allows (1);
+// `ThrowNew(cls, NULL)` (2); `NewString(NULL, 0)` (3) and `NewString(NULL, 3)`, an error (4);
+// `IsSameObject` is identity, so two strings of the same text are not the same object (5);
+// `IsInstanceOf(NULL, cls)` is true (6); `DeleteLocalRef(NULL)`, `DeleteGlobalRef(NULL)` and
+// `NewGlobalRef(NULL)` (7); 17 locals in a frame of 16 (8; legal with `EnsureLocalCapacity`,
+// 9); `FindClass` of the app class inside a native (10). `ver(v)`: `GetEnv` with version `v`
+// (0 when granted; else the error, plus 1000 if `*penv` was not set to NULL).
+// The C exports are what a thread the program started runs (only `interp/tests/jni_host.rs`
+// calls them): `reattach` uses the `JNIEnv*` of an attach after a detach and a new attach;
+// `lookup` calls `FindClass` with no Java frame.
+// lib
+// jni: edge 1 s:abcd
+// jni: edge 2 s:abcd
+// jni: edge 3 s:abcd
+// jni: edge 4 s:abcd
+// jni: edge 5 s:abcd
+// jni: edge 6 s:abcd
+// jni: edge 7 s:abcd
+// jni: edge 8 s:abcd
+// jni: edge 9 s:abcd
+// jni: edge 10 s:abcd
+// jni: ver 65542
+// jni: ver 65540
+// jni: ver 65538
+// jni: ver 65537
+// jni: ver 0
+// jni: ver 7
+// jni: ver 65539
+// jni: ver 65541
+// jni: ver 65544
+// jni: ver -2147483648
+// jni: ver -1
+
+// struct JNINativeInterface_ (jni.h): the entries used, each at its slot. `ThrowNew` takes
+// its message as a word, to pass NULL.
+#[layout(c)] pub struct Tb {
+    r0: [u64; 6],
+    find: Option<unsafe fn(&Env, &[u8; 64]) -> u64>, // 6 FindClass
+    r7: [u64; 7],
+    throw_new: Option<unsafe fn(&Env, u64, u64) -> i32>, // 14 ThrowNew
+    r15: [u64; 2],
+    clear: Option<unsafe fn(&Env)>, // 17 ExceptionClear
+    r18: [u64; 1],
+    push: Option<unsafe fn(&Env, i32) -> i32>, // 19 PushLocalFrame
+    pop: Option<unsafe fn(&Env, u64) -> u64>, // 20 PopLocalFrame
+    new_global: Option<unsafe fn(&Env, u64) -> u64>, // 21 NewGlobalRef
+    delete_global: Option<unsafe fn(&Env, u64)>, // 22 DeleteGlobalRef
+    delete_local: Option<unsafe fn(&Env, u64)>, // 23 DeleteLocalRef
+    same: Option<unsafe fn(&Env, u64, u64) -> u8>, // 24 IsSameObject
+    r25: [u64; 1],
+    ensure: Option<unsafe fn(&Env, i32) -> i32>, // 26 EnsureLocalCapacity
+    r27: [u64; 5],
+    instance_of: Option<unsafe fn(&Env, u64, u64) -> u8>, // 32 IsInstanceOf
+    r33: [u64; 130],
+    new_string: Option<unsafe fn(&Env, &[u16; 4], i32) -> u64>, // 163 NewString
+    length: Option<unsafe fn(&Env, u64) -> i32>, // 164 GetStringLength
+    r165: [u64; 54],
+    get_vm: Option<unsafe fn(&Env, &mut u64) -> i32>, // 219 GetJavaVM
+    r220: [u64; 8],
+    check: Option<unsafe fn(&Env) -> u8>, // 228 ExceptionCheck
+}
+#[layout(c)] pub struct TbAt { p: *Tb }
+// `NewString` with its characters as a word, to pass NULL.
+#[layout(c)] pub struct Tn {
+    r0: [u64; 163],
+    new_string_null: Option<unsafe fn(&Env, u64, i32) -> u64>, // 163
+}
+#[layout(c)] pub struct TnAt { p: *Tn }
+
+fn tb(env: &Env) -> TbAt {
+    var t = TbAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the `JNIEnv*` of the call; its first word is the table.
+        t.p = env.functions;
+    }
+    return t;
+}
+
+// The JNI calls as they are (the failure value when the slot is null). None states an
+// invariant: the callers below pass what the comment at the top says.
+fn find(env: &Env, n: &[u8; 64]) -> u64 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).find;
+        match f { Some(g) => { return g(env, n); } None => { return 0u64; } }
+    }
+}
+fn throw_new(env: &Env, c: u64, m: u64) -> i32 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).throw_new;
+        match f { Some(g) => { return g(env, c, m); } None => { return -1; } }
+    }
+}
+fn clear(env: &Env) {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).clear;
+        match f { Some(g) => { g(env); } None => {  } }
+    }
+}
+fn push(env: &Env, n: i32) -> i32 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).push;
+        match f { Some(g) => { return g(env, n); } None => { return -1; } }
+    }
+}
+fn pop(env: &Env, r: u64) -> u64 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).pop;
+        match f { Some(g) => { return g(env, r); } None => { return 0u64; } }
+    }
+}
+fn new_global(env: &Env, r: u64) -> u64 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).new_global;
+        match f { Some(g) => { return g(env, r); } None => { return 0u64; } }
+    }
+}
+fn delete_global(env: &Env, r: u64) {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).delete_global;
+        match f { Some(g) => { g(env, r); } None => {  } }
+    }
+}
+fn delete_local(env: &Env, r: u64) {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).delete_local;
+        match f { Some(g) => { g(env, r); } None => {  } }
+    }
+}
+fn same(env: &Env, a: u64, b: u64) -> u8 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).same;
+        match f { Some(g) => { return g(env, a, b); } None => { return 9u8; } }
+    }
+}
+fn ensure(env: &Env, n: i32) -> i32 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).ensure;
+        match f { Some(g) => { return g(env, n); } None => { return -1; } }
+    }
+}
+fn instance_of(env: &Env, o: u64, c: u64) -> u8 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).instance_of;
+        match f { Some(g) => { return g(env, o, c); } None => { return 9u8; } }
+    }
+}
+fn new_string(env: &Env, b: &[u16; 4], n: i32) -> u64 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).new_string;
+        match f { Some(g) => { return g(env, b, n); } None => { return 0u64; } }
+    }
+}
+fn length(env: &Env, s: u64) -> i32 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).length;
+        match f { Some(g) => { return g(env, s); } None => { return -1; } }
+    }
+}
+fn get_vm(env: &Env, out: &mut u64) -> i32 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).get_vm;
+        match f { Some(g) => { return g(env, out); } None => { return -1; } }
+    }
+}
+fn check(env: &Env) -> u8 {
+    let t = tb(env);
+    unsafe {
+        let f = (*t.p).check;
+        match f { Some(g) => { return g(env); } None => { return 9u8; } }
+    }
+}
+fn new_string_null(env: &Env, n: i32) -> u64 {
+    var t = TnAt { p: 0 };
+    unsafe {
+        // Invariant: as in `tb`.
+        t.p = env.functions;
+        let f = (*t.p).new_string_null;
+        match f { Some(g) => { return g(env, 0u64, n); } None => { return 0u64; } }
+    }
+}
+
+// The same through a `JNIEnv*` held as a word, as a thread that attached itself has it, and
+// the `JavaVM` table.
+#[layout(c)] pub struct Tw {
+    r0: [u64; 4],
+    version_w: Option<unsafe fn(u64) -> i32>, // 4 GetVersion
+    r5: [u64; 1],
+    find_w: Option<unsafe fn(u64, &[u8; 64]) -> u64>, // 6 FindClass
+    r7: [u64; 10],
+    clear_w: Option<unsafe fn(u64)>, // 17 ExceptionClear
+    r18: [u64; 210],
+    check_w: Option<unsafe fn(u64) -> u8>, // 228 ExceptionCheck
+}
+#[layout(c)] pub struct Ew { functions: *Tw }
+#[layout(c)] pub struct EwAt { p: *Ew }
+#[layout(c)] pub struct TwAt { p: *Tw }
+#[layout(c)] pub struct Inv {
+    r0: [u64; 4],
+    attach: Option<unsafe fn(u64, &mut u64, u64) -> i32>,  // 4 AttachCurrentThread
+    detach: Option<unsafe fn(u64) -> i32>,                 // 5 DetachCurrentThread
+    get_env: Option<unsafe fn(u64, &mut u64, i32) -> i32>, // 6 GetEnv
+}
+#[layout(c)] pub struct VmW { functions: *Inv }
+#[layout(c)] pub struct VmAt { p: *VmW }
+#[layout(c)] pub struct InvAt { p: *Inv }
+
+// The table behind the `JNIEnv*` `e`: a read of the `JNIEnv`'s own word.
+fn tw(e: u64) -> TwAt {
+    var a = EwAt { p: 0 };
+    var t = TwAt { p: 0 };
+    unsafe {
+        a.p = e;
+        t.p = (*a.p).functions;
+    }
+    return t;
+}
+fn inv(vm: u64) -> InvAt {
+    var a = VmAt { p: 0 };
+    var t = InvAt { p: 0 };
+    unsafe {
+        a.p = vm;
+        t.p = (*a.p).functions;
+    }
+    return t;
+}
+fn attach(vm: u64, out: &mut u64) -> i32 {
+    let t = inv(vm);
+    unsafe {
+        let f = (*t.p).attach;
+        match f { Some(g) => { return g(vm, out, 0u64); } None => { return -9; } }
+    }
+}
+fn detach(vm: u64) -> i32 {
+    let t = inv(vm);
+    unsafe {
+        let f = (*t.p).detach;
+        match f { Some(g) => { return g(vm); } None => { return -9; } }
+    }
+}
+fn get_env(vm: u64, out: &mut u64, v: i32) -> i32 {
+    let t = inv(vm);
+    unsafe {
+        let f = (*t.p).get_env;
+        match f { Some(g) => { return g(vm, out, v); } None => { return -9; } }
+    }
+}
+// `GetVersion` found in the table of `table_of` and called with the `JNIEnv*` `e`.
+fn version_w(table_of: u64, e: u64) -> i32 {
+    let t = tw(table_of);
+    unsafe {
+        let f = (*t.p).version_w;
+        match f { Some(g) => { return g(e); } None => { return -1; } }
+    }
+}
+
+fn name(dst: &mut [u8; 64], s: &[u8]) {
+    var i = 0u32;
+    while i < s.len() && i < 63 {
+        dst[i] = s[i];
+        i += 1;
+    }
+    while i < 64 {
+        dst[i] = 0u8;
+        i += 1;
+    }
+}
+
+fn raw_of(s: Option<&JString>) -> u64 {
+    match s {
+        Some(x) => { unsafe { return x.raw; } }
+        None => { return 0u64; }
+    }
+}
+
+fn class_of(env: &Env, n: &[u8]) -> u64 {
+    var b = [0u8; 64];
+    name(&mut b, n);
+    return find(env, &b);
+}
+
+fn four(env: &Env) -> u64 {
+    let u = [0x41u16; 4];
+    return new_string(env, &u, 4);
+}
+
+#[export(jni = "dev.x.Edge.edge")]
+pub fn edge(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> i32 {
+    let sr = raw_of(s);
+    if k == 1 {
+        let c = class_of(env, &b"java/lang/IllegalStateException");
+        let _ = throw_new(env, c, 0u64);
+        // With the exception pending: a frame, and its end.
+        let r = push(env, 4);
+        let _ = pop(env, 0u64);
+        clear(env);
+        return r;
+    }
+    if k == 2 {
+        let c = class_of(env, &b"java/lang/IllegalStateException");
+        return throw_new(env, c, 0u64);
+    }
+    if k == 3 { return length(env, new_string_null(env, 0)); }
+    if k == 4 { return length(env, new_string_null(env, 3)); }
+    if k == 5 {
+        let g = new_global(env, sr);
+        let a = same(env, sr, g) as i32;
+        let b = same(env, four(env), four(env)) as i32;
+        let c = same(env, 0u64, 0u64) as i32;
+        let d = same(env, sr, 0u64) as i32;
+        delete_global(env, g);
+        return a * 1000 + b * 100 + c * 10 + d;
+    }
+    if k == 6 {
+        let c = class_of(env, &b"java/lang/String");
+        return (instance_of(env, 0u64, c) as i32) * 10 + (instance_of(env, sr, c) as i32);
+    }
+    if k == 7 {
+        delete_local(env, 0u64);
+        delete_global(env, 0u64);
+        if new_global(env, 0u64) != 0u64 { return 1; }
+        return 0;
+    }
+    if k == 8 || k == 9 {
+        if k == 9 { let _ = ensure(env, 32); }
+        var i = 0;
+        while i < 17 {
+            let _ = four(env);
+            i += 1;
+        }
+        return i;
+    }
+    if k == 10 {
+        if class_of(env, &b"dev/x/Edge") != 0u64 { return 1; }
+        clear(env);
+        return 0;
+    }
+    return -100;
+}
+
+#[export(jni = "dev.x.Edge.ver")]
+pub fn ver(env: &Env, cls: &JClass, v: i32) -> i32 {
+    var vm = 0u64;
+    if get_vm(env, &mut vm) != 0 { return -100; }
+    var e = 0x1111u64;
+    let r = get_env(vm, &mut e, v);
+    if r == 0 {
+        if e == 0u64 { return 2000; }
+        return 0;
+    }
+    if e != 0u64 { return r + 1000; }
+    return r;
+}
+
+// Attach, detach, attach again: the second `JNIEnv*` is another one. `k`: 0 uses the second;
+// 1 reads the table word of the first; 2 calls through the second's table with the first as
+// the `JNIEnv*`.
+#[export("reattach")]
+pub fn reattach(vm: u64, k: i32) -> i32 {
+    var e1 = 0u64;
+    if attach(vm, &mut e1) != 0 { return -1; }
+    if detach(vm) != 0 { return -2; }
+    var e2 = 0u64;
+    if attach(vm, &mut e2) != 0 { return -3; }
+    if e2 == e1 { return -4; }
+    var v = 0;
+    if k == 0 { v = version_w(e2, e2); }
+    if k == 1 { v = version_w(e1, e1); }
+    if k == 2 { v = version_w(e2, e1); }
+    if detach(vm) != 0 { return -5; }
+    return v;
+}
+
+// `FindClass` on a thread the program attached (no Java frame): 1 found, 0 not found (the
+// exception is cleared), for the app class (0), `java/lang/String` (1) and `p/Other` (2).
+#[export("lookup")]
+pub fn lookup(vm: u64, k: i32) -> i32 {
+    var e = 0u64;
+    if attach(vm, &mut e) != 0 { return -1; }
+    var b = [0u8; 64];
+    if k == 0 { name(&mut b, &b"dev/x/Edge"); }
+    if k == 1 { name(&mut b, &b"java/lang/String"); }
+    if k == 2 { name(&mut b, &b"p/Other"); }
+    let t = tw(e);
+    var r = -6;
+    unsafe {
+        let f = (*t.p).find_w;
+        match f {
+            Some(g) => { if g(e, &b) != 0u64 { r = 1; } else { r = 0; } }
+            None => {}
+        }
+        if r == 0 {
+            let h = (*t.p).check_w;
+            match h {
+                Some(g) => { if g(e) != 1u8 { r = -7; } }
+                None => { r = -8; }
+            }
+            let c = (*t.p).clear_w;
+            match c { Some(g) => { g(e); } None => {} }
+        }
+    }
+    if detach(vm) != 0 { return -5; }
+    return r;
+}

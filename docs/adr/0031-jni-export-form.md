@@ -78,7 +78,7 @@ Section 4.5 deletes the cached global references on failure. Two things make tha
 The rule is therefore about the reference, not about the call:
 
 1. **Publish once.** A load makes a global reference only for a slot `JNIX_CLS_k` that is empty, keeps it in its own frame (`own`), and stores it in the slot only after every check and every `NewGlobalRef` succeeded, just before the first `RegisterNatives`. A slot that is already full is used as it is: the load makes no reference for it and never writes it.
-2. **A published reference is never deleted or replaced**, by any path of any load. The glue reads the slot once per check; whatever it read stays valid for the life of the process.
+2. **A published reference is never deleted**, by any path of any load. (It may be replaced once, when two first loads race, as the cost paragraph below says: the reference it replaces stays allocated, so whatever a native read stays valid. Wording corrected by ADR-0034, issue #177 item 5.) The glue reads the slot once per check; whatever it read stays valid for the life of the process.
 3. **A failed load deletes only `own`**: references it made and has not published, which no other code has seen. After the publish step `own` is empty, so a failing `RegisterNatives` unregisters and deletes nothing.
 4. **A later load registers again.** It runs every check and every `RegisterNatives` with the same glue addresses. A second class loader's target class is another class and needs its own binding, so returning early when the slots are full would be wrong.
 
@@ -95,7 +95,7 @@ To revert: store each new reference in `jnix_load` as it is made and delete the 
 - **`#[cap(ui_thread)]` natives.** Their entry check compares with the UI thread the NativeActivity glue records (Android step 4, RFC-0011 §9 item 16). Until then a native runs on any thread.
 - **Natives outside the root file** (`lib.onu`): the generated `JNI_OnLoad` names them by their root names.
 - **Names over 511 bytes** of Modified UTF-8 (class, method, descriptor, messages): the glue's buffers are 512 bytes.
-- **A C library only**: the interpreter has no JNI host until core step 4.
+- **A C library only**: the interpreter had no JNI host until core step 4 (`host.jni`, ADR-0034, which runs such a library).
 
 `class` is a keyword in v0, so the static receiver is written `cls: &JClass`.
 

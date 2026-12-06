@@ -202,9 +202,14 @@ fn the_receiver_is_this_jobject_or_cls_jclass() {
 
 #[test]
 fn the_first_parameter_is_env() {
-    for first in ["env: u64", "env: &JObject", "env: &mut Env"] {
+    for first in ["env: u64", "env: &JObject"] {
         rejects(&NATIVE.replace("env: &Env", first), "jni_export_form");
     }
+    // `&mut Env` is no type at all: the `JNIEnv` is only shared (ADR-0034).
+    rejects(
+        &NATIVE.replace("env: &Env", "env: &mut Env"),
+        "boundary_type",
+    );
 }
 
 #[test]
@@ -285,17 +290,24 @@ fn safe_code_never_makes_an_env_or_a_vm() {
     for body in [
         "let e = Env { functions: 0 }; return f(&e, cls, s);",
         "let e = Env { functions: 4096 }; return f(&e, cls, s);",
-        "let v = JniXVm { functions: 0 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
-        "let v = JniXVm { functions: 4096 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
     ] {
         rejects(&NATIVE.replace("return Ok(s);", body), "unsafe_required");
+    }
+    // The `JavaVM` struct and `JNI_OnLoad` are generated names: user code does
+    // not name them at all, `unsafe` or not (ADR-0034, issue #177 item 2).
+    for body in [
+        "let v = JniXVm { functions: 0 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
+        "let v = JniXVm { functions: 4096 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
+        "let v = unsafe { JniXVm { functions: 0 } }; return Ok(s);",
+    ] {
+        rejects(&NATIVE.replace("return Ok(s);", body), "private_item");
     }
     // Also in a helper; another file of the package cannot make one either.
     rejects(
         &format!(
             "{NATIVE}\nfn a() -> i32 {{ let v = JniXVm {{ functions: 0 }}; return JNI_OnLoad(&v, 0); }}\n"
         ),
-        "unsafe_required",
+        "private_item",
     );
     let files = vec![
         ("lib.onu".to_string(), format!("use pkg::a;\n{NATIVE}")),

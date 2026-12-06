@@ -1,0 +1,643 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034): the attack library of
+// `interp/tests/jni_host.rs`, which includes this file.
+// Attacks: raw JNI that a JVM leaves undefined, one per `run(k, …)`: a local reference used
+// after `PopLocalFrame` (1), after `DeleteLocalRef` (2) and after its native returned (3, 4);
+// a call with an exception pending (5); 17 locals in a frame of 16 (6; legal with
+// `EnsureLocalCapacity`, 7, or a frame per iteration, 8); a class, null and a forged value as
+// a string (9, 10, 11); `ThrowNew` of a class that is no `Throwable` (12); names that are not
+// Modified UTF-8 (13, 14); a copy past the buffer (15, with a longer string); unpaired frames
+// (16, 17; 18 is the legal pair with a result); a global reference deleted twice (19) and
+// deleted as a local (20); a `JNIEnv` built at another address (21); a `JNIEnv*` cached on one
+// thread and used on another (22, 23); primitive arrays (24, 25, 26, 29, 30); the exempt calls
+// (27); `NewLocalRef` and `IsSameObject` (28). `obj(k)` returns a stale, wrong-class or forged
+// reference; `flag` gets a `jboolean` of 2. `host.jni` must stop each attack and name it.
+// lib
+// jni: run 1 s:abcd
+// jni: run 2 s:abcd
+// jni: run 3 s:abcd
+// jni: run 4 s:abcd
+// jni: run 5 s:abcd
+// jni: run 6 s:abcd
+// jni: run 7 s:abcd
+// jni: run 8 s:abcd
+// jni: run 9 s:abcd
+// jni: run 10 s:abcd
+// jni: run 11 s:abcd
+// jni: run 12 s:abcd
+// jni: run 13 s:abcd
+// jni: run 14 s:abcd
+// jni: run 15 s:abcd
+// jni: run 15 s:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+// jni: run 16 s:abcd
+// jni: run 17 s:abcd
+// jni: run 18 s:abcd
+// jni: run 19 s:abcd
+// jni: run 20 s:abcd
+// jni: run 21 s:abcd
+// jni: run 22 s:abcd
+// jni: run 23 s:abcd
+// jni: run 24 s:abcd
+// jni: run 25 s:abcd
+// jni: run 26 s:abcd
+// jni: run 27 s:abcd
+// jni: run 28 s:abcd
+// jni: run 28 null
+// jni: run 28 ref:0x77000010
+// jni: run 28 obj:java/lang/Integer
+// jni: run 29 s:abcd
+// jni: run 30 s:abcd
+// jni: obj 0
+// jni: obj 1
+// jni: obj 2
+// jni: obj 4
+// jni: obj 5
+// jni: flag true
+// jni: flag 2
+// jni: @thread
+// jni: run 23 s:abcd
+// jni: run 22 s:abcd
+
+// struct JNINativeInterface_ (jni.h): the entries the attacks call, each at its slot.
+#[layout(c)] pub struct Table {
+    r0: [u64; 6],
+    j_FindClass: Option<unsafe fn(&Env, &[u8; 64]) -> u64>, // 6
+    r7: [u64; 7],
+    j_ThrowNew: Option<unsafe fn(&Env, u64, &[u8; 64]) -> i32>, // 14
+    j_ExceptionOccurred: Option<unsafe fn(&Env) -> u64>, // 15
+    r16: [u64; 1],
+    j_ExceptionClear: Option<unsafe fn(&Env)>, // 17
+    r18: [u64; 1],
+    j_PushLocalFrame: Option<unsafe fn(&Env, i32) -> i32>, // 19
+    j_PopLocalFrame: Option<unsafe fn(&Env, u64) -> u64>, // 20
+    j_NewGlobalRef: Option<unsafe fn(&Env, u64) -> u64>, // 21
+    j_DeleteGlobalRef: Option<unsafe fn(&Env, u64)>, // 22
+    j_DeleteLocalRef: Option<unsafe fn(&Env, u64)>, // 23
+    j_IsSameObject: Option<unsafe fn(&Env, u64, u64) -> u8>, // 24
+    j_NewLocalRef: Option<unsafe fn(&Env, u64) -> u64>, // 25
+    j_EnsureLocalCapacity: Option<unsafe fn(&Env, i32) -> i32>, // 26
+    r27: [u64; 136],
+    j_NewString: Option<unsafe fn(&Env, &[u16; 64], i32) -> u64>, // 163
+    j_GetStringLength: Option<unsafe fn(&Env, u64) -> i32>, // 164
+    r165: [u64; 6],
+    j_GetArrayLength: Option<unsafe fn(&Env, u64) -> i32>, // 171
+    r172: [u64; 7],
+    j_NewIntArray: Option<unsafe fn(&Env, i32) -> u64>, // 179
+    r180: [u64; 23],
+    j_GetIntArrayRegion: Option<unsafe fn(&Env, u64, i32, i32, &mut [i32; 8])>, // 203
+    r204: [u64; 7],
+    j_SetIntArrayRegion: Option<unsafe fn(&Env, u64, i32, i32, &[i32; 8])>, // 211
+    r212: [u64; 7],
+    j_GetJavaVM: Option<unsafe fn(&Env, &mut u64) -> i32>, // 219
+    j_GetStringRegion: Option<unsafe fn(&Env, u64, i32, i32, &mut [u16; 64])>, // 220
+    r221: [u64; 7],
+    j_ExceptionCheck: Option<unsafe fn(&Env) -> u8>, // 228
+}
+#[layout(c)] pub struct TableAt { p: *Table }
+
+fn tbl(env: &Env) -> TableAt {
+    var t = TableAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the `JNIEnv*` of the call; its first word is the table.
+        t.p = env.functions;
+    }
+    return t;
+}
+
+// One wrapper per entry: the JNI call as it is, or the entry's failure value when the slot
+// is null. None states an invariant: the callers below break them on purpose.
+fn j_FindClass(env: &Env, a0: &[u8; 64]) -> u64 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_FindClass;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return 0u64; }
+        }
+    }
+}
+fn j_ThrowNew(env: &Env, a0: u64, a1: &[u8; 64]) -> i32 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_ThrowNew;
+        match f {
+            Some(g) => { return g(env, a0, a1); }
+            None => { return -1; }
+        }
+    }
+}
+fn j_ExceptionOccurred(env: &Env) -> u64 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_ExceptionOccurred;
+        match f {
+            Some(g) => { return g(env); }
+            None => { return 0u64; }
+        }
+    }
+}
+fn j_ExceptionClear(env: &Env) {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_ExceptionClear;
+        match f {
+            Some(g) => { g(env); }
+            None => {  }
+        }
+    }
+}
+fn j_PushLocalFrame(env: &Env, a0: i32) -> i32 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_PushLocalFrame;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return -1; }
+        }
+    }
+}
+fn j_PopLocalFrame(env: &Env, a0: u64) -> u64 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_PopLocalFrame;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return 0u64; }
+        }
+    }
+}
+fn j_NewGlobalRef(env: &Env, a0: u64) -> u64 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_NewGlobalRef;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return 0u64; }
+        }
+    }
+}
+fn j_DeleteGlobalRef(env: &Env, a0: u64) {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_DeleteGlobalRef;
+        match f {
+            Some(g) => { g(env, a0); }
+            None => {  }
+        }
+    }
+}
+fn j_DeleteLocalRef(env: &Env, a0: u64) {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_DeleteLocalRef;
+        match f {
+            Some(g) => { g(env, a0); }
+            None => {  }
+        }
+    }
+}
+fn j_IsSameObject(env: &Env, a0: u64, a1: u64) -> u8 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_IsSameObject;
+        match f {
+            Some(g) => { return g(env, a0, a1); }
+            None => { return 2u8; }
+        }
+    }
+}
+fn j_NewLocalRef(env: &Env, a0: u64) -> u64 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_NewLocalRef;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return 0u64; }
+        }
+    }
+}
+fn j_EnsureLocalCapacity(env: &Env, a0: i32) -> i32 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_EnsureLocalCapacity;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return -1; }
+        }
+    }
+}
+fn j_NewString(env: &Env, a0: &[u16; 64], a1: i32) -> u64 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_NewString;
+        match f {
+            Some(g) => { return g(env, a0, a1); }
+            None => { return 0u64; }
+        }
+    }
+}
+fn j_GetStringLength(env: &Env, a0: u64) -> i32 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_GetStringLength;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return -1; }
+        }
+    }
+}
+fn j_GetArrayLength(env: &Env, a0: u64) -> i32 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_GetArrayLength;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return -1; }
+        }
+    }
+}
+fn j_NewIntArray(env: &Env, a0: i32) -> u64 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_NewIntArray;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return 0u64; }
+        }
+    }
+}
+fn j_GetIntArrayRegion(env: &Env, a0: u64, a1: i32, a2: i32, a3: &mut [i32; 8]) {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_GetIntArrayRegion;
+        match f {
+            Some(g) => { g(env, a0, a1, a2, a3); }
+            None => {  }
+        }
+    }
+}
+fn j_SetIntArrayRegion(env: &Env, a0: u64, a1: i32, a2: i32, a3: &[i32; 8]) {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_SetIntArrayRegion;
+        match f {
+            Some(g) => { g(env, a0, a1, a2, a3); }
+            None => {  }
+        }
+    }
+}
+fn j_GetJavaVM(env: &Env, a0: &mut u64) -> i32 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_GetJavaVM;
+        match f {
+            Some(g) => { return g(env, a0); }
+            None => { return -1; }
+        }
+    }
+}
+fn j_GetStringRegion(env: &Env, a0: u64, a1: i32, a2: i32, a3: &mut [u16; 64]) {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_GetStringRegion;
+        match f {
+            Some(g) => { g(env, a0, a1, a2, a3); }
+            None => {  }
+        }
+    }
+}
+fn j_ExceptionCheck(env: &Env) -> u8 {
+    let t = tbl(env);
+    unsafe {
+        let f = (*t.p).j_ExceptionCheck;
+        match f {
+            Some(g) => { return g(env); }
+            None => { return 1u8; }
+        }
+    }
+}
+
+global STASH: Atomic<u64> = 0;
+
+fn raw_of(s: Option<&JString>) -> u64 {
+    match s {
+        Some(x) => { unsafe { return x.raw; } }
+        None => { return 0u64; }
+    }
+}
+
+fn name(dst: &mut [u8; 64], s: &[u8]) {
+    var i = 0u32;
+    while i < s.len() && i < 63 {
+        dst[i] = s[i];
+        i += 1;
+    }
+    while i < 64 {
+        dst[i] = 0u8;
+        i += 1;
+    }
+}
+
+fn find(env: &Env, n: &[u8]) -> u64 {
+    var b = [0u8; 64];
+    name(&mut b, n);
+    return j_FindClass(env, &b);
+}
+
+fn throw(env: &Env, cn: &[u8]) -> i32 {
+    let c = find(env, cn);
+    var m = [0u8; 64];
+    name(&mut m, &b"attack");
+    return j_ThrowNew(env, c, &m);
+}
+
+// A new string of three units: a local reference.
+fn new3(env: &Env) -> u64 {
+    let u = [0x41u16; 64];
+    return j_NewString(env, &u, 3);
+}
+
+// A `JNIEnv` view whose calls take the `JNIEnv*` as a word, as code that cached one has it,
+// and the `JavaVM` table.
+#[layout(c)] pub struct T2 {
+    r0: [u64; 4],
+    get_version: Option<unsafe fn(u64) -> i32>,            // 4
+    r5: [u64; 159],
+    get_string_length: Option<unsafe fn(u64, u64) -> i32>, // 164
+}
+#[layout(c)] pub struct E2 { functions: *T2 }
+#[layout(c)] pub struct EnvAt { p: *E2 }
+#[layout(c)] pub struct T2At { p: *T2 }
+#[layout(c)] pub struct Inv {
+    r0: [u64; 4],
+    attach: Option<unsafe fn(u64, &mut u64, u64) -> i32>,  // 4
+    detach: Option<unsafe fn(u64) -> i32>,                 // 5
+    get_env: Option<unsafe fn(u64, &mut u64, i32) -> i32>, // 6
+}
+#[layout(c)] pub struct VmW { functions: *Inv }
+#[layout(c)] pub struct VmAt { p: *VmW }
+#[layout(c)] pub struct InvAt { p: *Inv }
+
+fn t2(e: u64) -> T2At {
+    var a = EnvAt { p: 0 };
+    var t = T2At { p: 0 };
+    unsafe {
+        a.p = e;
+        t.p = (*a.p).functions;
+    }
+    return t;
+}
+
+fn version_of(e: u64) -> i32 {
+    let t = t2(e);
+    unsafe {
+        let f = (*t.p).get_version;
+        match f {
+            Some(g) => { return g(e); }
+            None => { return -1; }
+        }
+    }
+}
+
+fn length_through(e: u64, s: u64) -> i32 {
+    let t = t2(e);
+    unsafe {
+        let f = (*t.p).get_string_length;
+        match f {
+            Some(g) => { return g(e, s); }
+            None => { return -1; }
+        }
+    }
+}
+
+fn inv(vm: u64) -> InvAt {
+    var a = VmAt { p: 0 };
+    var t = InvAt { p: 0 };
+    unsafe {
+        a.p = vm;
+        t.p = (*a.p).functions;
+    }
+    return t;
+}
+
+fn get_env(vm: u64, out: &mut u64) -> i32 {
+    let t = inv(vm);
+    unsafe {
+        let f = (*t.p).get_env;
+        match f {
+            Some(g) => { return g(vm, out, 0x00010006); }
+            None => { return -9; }
+        }
+    }
+}
+
+fn attach(vm: u64, out: &mut u64) -> i32 {
+    let t = inv(vm);
+    unsafe {
+        let f = (*t.p).attach;
+        match f {
+            Some(g) => { return g(vm, out, 0u64); }
+            None => { return -9; }
+        }
+    }
+}
+
+fn detach(vm: u64) -> i32 {
+    let t = inv(vm);
+    unsafe {
+        let f = (*t.p).detach;
+        match f {
+            Some(g) => { return g(vm); }
+            None => { return -9; }
+        }
+    }
+}
+
+// A `JNIEnv` built field by field at another address (issue #177 item 1, the `unsafe` form).
+fn forged(env: &Env, s: u64) -> i32 {
+    unsafe {
+        var e = Env { functions: 0 };
+        e.functions = env.functions;
+        return j_GetStringLength(&e, s);
+    }
+}
+
+#[export(jni = "dev.x.Att.run")]
+pub fn run(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> i32 {
+    let sr = raw_of(s);
+    if k == 1 {
+        let _ = j_PushLocalFrame(env, 4);
+        let r = new3(env);
+        let _ = j_PopLocalFrame(env, 0u64);
+        return j_GetStringLength(env, r);
+    }
+    if k == 2 {
+        let r = new3(env);
+        j_DeleteLocalRef(env, r);
+        return j_GetStringLength(env, r);
+    }
+    if k == 3 {
+        STASH.store(new3(env));
+        return 0;
+    }
+    if k == 4 { return j_GetStringLength(env, STASH.load()); }
+    if k == 5 {
+        let _ = throw(env, &b"java/lang/IllegalStateException");
+        return j_GetStringLength(env, sr);
+    }
+    if k == 6 || k == 7 {
+        if k == 7 { let _ = j_EnsureLocalCapacity(env, 32); }
+        var i = 0;
+        while i < 17 {
+            let _ = new3(env);
+            i += 1;
+        }
+        return i;
+    }
+    if k == 8 {
+        var i = 0;
+        while i < 40 {
+            let _ = j_PushLocalFrame(env, 4);
+            let _ = new3(env);
+            let _ = j_PopLocalFrame(env, 0u64);
+            i += 1;
+        }
+        return i;
+    }
+    if k == 9 { unsafe { return j_GetStringLength(env, cls.raw); } }
+    if k == 10 { return j_GetStringLength(env, 0u64); }
+    if k == 11 { return j_GetStringLength(env, 0x1234u64); }
+    if k == 12 { return throw(env, &b"java/lang/String"); }
+    if k == 13 {
+        let _ = find(env, &b"\xe0");
+        return 0;
+    }
+    if k == 14 {
+        let _ = find(env, &b"p/\xf0\x9f\x98\x80");
+        return 0;
+    }
+    if k == 15 {
+        var u = [0u16; 64];
+        j_GetStringRegion(env, sr, 0, j_GetStringLength(env, sr), &mut u);
+        return 0;
+    }
+    if k == 16 {
+        let _ = j_PopLocalFrame(env, 0u64);
+        return 0;
+    }
+    if k == 17 { return j_PushLocalFrame(env, 4); }
+    if k == 18 {
+        let _ = j_PushLocalFrame(env, 4);
+        let r = new3(env);
+        let kept = j_PopLocalFrame(env, r);
+        return j_GetStringLength(env, kept);
+    }
+    if k == 19 {
+        let g = j_NewGlobalRef(env, sr);
+        j_DeleteGlobalRef(env, g);
+        j_DeleteGlobalRef(env, g);
+        return 0;
+    }
+    if k == 20 {
+        let g = j_NewGlobalRef(env, sr);
+        j_DeleteLocalRef(env, g);
+        return 0;
+    }
+    if k == 21 { return forged(env, sr); }
+    if k == 22 {
+        var vm = 0u64;
+        let _ = j_GetJavaVM(env, &mut vm);
+        var e = 0u64;
+        if get_env(vm, &mut e) != 0 { return -1; }
+        STASH.store(e);
+        return length_through(e, sr);
+    }
+    if k == 23 { return length_through(STASH.load(), sr); }
+    if k == 24 {
+        let a = j_NewIntArray(env, 8);
+        let v = [1, 2, 3, 4, 5, 6, 7, -8];
+        j_SetIntArrayRegion(env, a, 0, 8, &v);
+        var out = [0; 8];
+        j_GetIntArrayRegion(env, a, 5, 3, &mut out);
+        return out[0] + out[1] + out[2] + 100 * j_GetArrayLength(env, a);
+    }
+    if k == 25 {
+        let a = j_NewIntArray(env, 4);
+        let v = [0; 8];
+        j_SetIntArrayRegion(env, a, 2, 3, &v);
+        if j_ExceptionCheck(env) == 1u8 { return 1; }
+        return 0;
+    }
+    if k == 26 {
+        var out = [0; 8];
+        j_GetIntArrayRegion(env, sr, 0, 1, &mut out);
+        return 0;
+    }
+    if k == 27 {
+        let _ = throw(env, &b"java/lang/IllegalStateException");
+        let x = j_ExceptionOccurred(env);
+        if j_ExceptionCheck(env) != 1u8 { return -1; }
+        j_ExceptionClear(env);
+        j_DeleteLocalRef(env, x);
+        return j_GetStringLength(env, sr);
+    }
+    if k == 28 {
+        let l = j_NewLocalRef(env, sr);
+        if l == sr { return -1; }
+        if j_IsSameObject(env, l, sr) != 1u8 { return -2; }
+        if j_IsSameObject(env, l, 0u64) != 0u8 { return -3; }
+        return j_GetStringLength(env, l);
+    }
+    if k == 29 {
+        let a = j_NewIntArray(env, 4);
+        return j_GetStringLength(env, a);
+    }
+    if k == 30 {
+        // An array no heap holds: null with `OutOfMemoryError` pending.
+        let a = j_NewIntArray(env, 0x7fffffff);
+        if a != 0u64 { return -1; }
+        return j_ExceptionCheck(env) as i32;
+    }
+    return -100;
+}
+
+// Returns a reference: 0 a new string; 1 a deleted one; 2 a `Class`; 4 one of a popped frame;
+// 5 a value the JVM never made.
+#[export(jni = "dev.x.Att.obj")]
+pub fn obj(env: &Env, cls: &JClass, k: i32) -> Option<&JString> {
+    var r = new3(env);
+    if k == 1 { j_DeleteLocalRef(env, r); }
+    if k == 2 { r = find(env, &b"java/lang/Class"); }
+    if k == 4 {
+        let _ = j_PushLocalFrame(env, 4);
+        r = new3(env);
+        let _ = j_PopLocalFrame(env, 0u64);
+    }
+    if k == 5 { r = 0x77000008u64; }
+    unsafe {
+        let h = JString { raw: r };
+        return Some(h);
+    }
+}
+
+#[export(jni = "dev.x.Att.flag")]
+pub fn flag(env: &Env, cls: &JClass, b: bool) -> bool {
+    return !b;
+}
+
+// What a thread the program started runs: `GetEnv` (detached), attach, a call, detach.
+// `k`: 1 uses the `JNIEnv*` after the detach, 2 stays attached, 3 only detaches.
+#[export("worker")]
+pub fn worker(vm: u64, k: i32) -> i32 {
+    var e = 0u64;
+    if k == 3 { return detach(vm); }
+    let d = get_env(vm, &mut e);
+    if d != -2 || e != 0u64 { return -1; }
+    if attach(vm, &mut e) != 0 { return -2; }
+    var again = 0u64;
+    if get_env(vm, &mut again) != 0 || again != e { return -3; }
+    let v = version_of(e);
+    if k == 2 { return v; }
+    if detach(vm) != 0 { return -4; }
+    if k == 1 { return version_of(e); }
+    return v;
+}
