@@ -1,0 +1,12 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. A `&mut Vec`, a write by name into the `Vec`'s buffer (memory the reference owns through the buffer pointer, not the slots it points at), then the reference passed as a `&mut` argument.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+fn get1(r: &mut Vec<u32>) -> u32 { return r[1]; }
+#[entry] fn main() {
+    var v: Vec<u32> = Vec::new();
+    v.push(1); v.push(2); v.push(3);
+    let r = &mut v;
+    v[1] = 7;
+    output(get1(r));
+}

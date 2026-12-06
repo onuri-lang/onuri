@@ -1,0 +1,16 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. In a function that also makes an (unrelated) indirect call: a view kept in a holder across a `remove` and a `push`.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+fn double(x: u32) -> u32 { return x * 2; }
+resource struct H { d: &[u32], at: u32 }
+#[entry] fn main() {
+    let f: fn(u32) -> u32 = double;
+    let x = f(1);
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2); let _ = fv.push(3);
+    let h = H { d: fv.as_slice(), at: 0u32 };
+    let _ = fv.remove(0);
+    let _ = fv.push(5);
+    output(h.d[2] + x);
+}

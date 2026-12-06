@@ -1,0 +1,10 @@
+// RFC-0013 §11.4 (issue #175), rejected by both checkers; run with the loan pass off. A view of a local collection used after the collection was moved to another name: the storage is the same and nothing was written.
+// tracker: fault
+// physical: clean
+#[entry] fn main() -> u32 {
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let s = fv.as_slice();
+    let w = fv;
+    return s[0] + w.len();
+}

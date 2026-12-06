@@ -57,11 +57,16 @@ pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
 /// The reference parameters of each function of a single-file candidate-A program, read by
 /// the parser, for the interpreter's debug checks (`Machine::enable_debug_checks`): `&T` and
 /// `&mut T` parameters, with the length parameter of a view (`&[T]`, `&str`, `&CStr`). The
-/// IR names follow the lowering: `@f`, `%arg.s` and `%arg.s.len`.
+/// IR names follow the lowering: `@f`, `%arg.s` and `%arg.s.len`. Also the destructors the
+/// resources name (`#[drop(f)]`), for the loan tracker's poisoning (RFC-0013 §11.4).
 pub fn ref_params(src: &str) -> Result<crate::interp::DebugChecks, Diag> {
     use parse::{Item, TyExpr};
     let mut protect = std::collections::HashMap::new();
+    let mut destructors = std::collections::HashSet::new();
     for it in parse::parse(lex::lex(src)?)? {
+        if let Item::Resource { drop: Some(d), .. } = &it {
+            destructors.insert(format!("@{d}"));
+        }
         let Item::Fn(f) = it else { continue };
         let ps: Vec<crate::interp::Protect> = f
             .params
@@ -83,7 +88,10 @@ pub fn ref_params(src: &str) -> Result<crate::interp::DebugChecks, Diag> {
             protect.insert(format!("@{}", f.name), ps);
         }
     }
-    Ok(crate::interp::DebugChecks { protect })
+    Ok(crate::interp::DebugChecks {
+        protect,
+        destructors,
+    })
 }
 
 /// [`compile_with`] for a C library (RFC-0014 §3.2): a program a C host enters through its
