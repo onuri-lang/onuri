@@ -868,7 +868,8 @@ fn remark(mf: &MarkedFunc, fin: &Func) -> Option<(Func, Moved)> {
 ///   instructions and terminators that used it in `mf`, except those the rewrite replaced. So
 ///   no marked operand is lost to another instruction, and none is attached to an instruction
 ///   other than the one whose captured form used it.
-/// - No two instructions of `mf` are at one place.
+/// - No two instructions of `mf` are at one place, and the instructions of one block of `mf`
+///   that are in one block of `out` are there in the same order.
 ///
 /// A use the rewrite replaced is a view of a text literal computed again from the literal's
 /// address, or an integer (`keep_across_await`): the first points into read-only static data,
@@ -914,10 +915,16 @@ pub(crate) fn remark_holds(mf: &MarkedFunc, out: &Func, at: &Moved) -> bool {
         (t, names)
     };
     for (mi, mb) in mf.func.blocks.iter().enumerate() {
+        // The order of a block's instructions is kept: within one block of `out`, a later
+        // instruction of the marked block is further down.
+        let mut last: HashMap<usize, usize> = HashMap::new();
         for (k, m) in mb.insts.iter().enumerate() {
             let Some(&(fi, j)) = at.get(&(mi, k)) else {
                 return false;
             };
+            if last.insert(fi, j).is_some_and(|l| l >= j) {
+                return false;
+            }
             let Some(o) = out.blocks.get(fi).and_then(|b| b.insts.get(j)) else {
                 return false;
             };

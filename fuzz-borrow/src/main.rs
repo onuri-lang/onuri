@@ -473,5 +473,15 @@ fn fuzz(args: &[String]) -> ExitCode {
         seen.lock().unwrap().iter().collect::<Vec<_>>(),
         start.elapsed().as_secs_f64()
     );
+    // A campaign that found anything fails: a hole, an internal error, a function the tracker
+    // could not follow, and in shadow mode a hole of the IR check or a summary that differs
+    // from the reference's.
+    let shadow_bad = shadow_mode
+        && [2, 4]
+            .iter()
+            .any(|&i| sh_counts[i].load(Ordering::Relaxed) != 0);
+    if n[2] != 0 || n[3] != 0 || untracked[0].load(Ordering::Relaxed) != 0 || shadow_bad {
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

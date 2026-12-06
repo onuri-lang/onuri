@@ -1028,7 +1028,13 @@ fn the_tracker_follows_a_poll_function_and_a_function_with_an_indirect_call() {
 /// global gets a guard in front of its body; an export's function-pointer parameters get a
 /// null check. Each splits the entry block or inserts instructions. Such a
 /// function used to run as plain IR (`borrowck::loan_funcs` left it out without a word);
-/// its markers are now put back, and a stale view in it faults.
+/// its markers are now put back.
+///
+/// What this test shows: with both checkers on, `@main` and `@go` are rewritten, every marker
+/// is in the function the tracker runs, nothing is untracked and the program runs clean. Its
+/// last part shows that a stale view in this `@main` faults, but that run is with the old
+/// checker off, where `@main` gets no guard: it is not a fault inside a rewritten function.
+/// That is `a_loan_stays_on_its_store_when_a_spill_shares_its_line` (a poll function).
 #[test]
 fn the_tracker_follows_a_guarded_root() {
     let program = |stale: &str| {
@@ -1077,6 +1083,184 @@ global var G: FixedVec<u32, 4> = FixedVec::new();
         diag.contains("of `@main`") && diag.contains("moved out"),
         "{diag}"
     );
+}
+
+/// Review of #182, round 3. The tracker's model is per slot (ADR-0035 decision 2), and a
+/// `borrow.*` marker checks no slot itself: its operand is the place a view is formed from,
+/// before the range is applied, so the marker cannot know which slots the new view covers.
+/// It used to check the one slot its operand points at, and for an empty view at the end of
+/// an array that slot is the next field: a sound program (the IR check accepts it; the old
+/// checker rejects it) faulted at `&mut s[0..0]`.
+///
+/// Each sentence of the ADR's list is a case here. With `let s = &mut a[0..4]; a[2] = 7;`
+/// (rejected by both checkers; every slot stays allocated and filled):
+#[test]
+fn a_loan_is_checked_at_the_slots_touched_and_a_reborrow_touches_none() {
+    let clean = |src: &str| {
+        assert_eq!(
+            fuzz::run_source_without_old_checker(src),
+            Verdict::Clean,
+            "{src}"
+        )
+    };
+    // The false fault: an empty view of `p.x` points at `p.y`.
+    let empty = |s: &str, q: &str| {
+        format!(
+            "extern fn output(v: u32);
+struct P {{ x: [u32; 2], y: u32 }}
+#[entry] fn main() {{
+    var p = P {{ x: [1u32, 2], y: 3 }};
+    let s = {s};
+    p.y = 7;
+    let q = {q};
+    output(p.y + q.len());
+}}
+"
+        )
+    };
+    for (s, q) in [
+        ("&mut p.x[2..2]", "&mut s[0..0]"),
+        ("&p.x[2..2]", "&s[0..0]"),
+        ("&mut p.x[2..2]", "s"),
+    ] {
+        let src = empty(s, q);
+        clean(&src);
+        // Sound, and the IR check says so.
+        let mk = borrowck::test_only_without_old_checker(|| {
+            borrowck::compile_marked(&src, Candidate::A)
+        })
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        assert!(
+            onuri_interp::front::loans::check(&mk).is_empty(),
+            "the IR check rejects:\n{src}"
+        );
+    }
+    // Its twin of length one: the slot is `p.x[1]`, written by name while `s` is live. Both
+    // checkers reject it, and the write through the reborrow faults.
+    let twin = "extern fn output(v: u32);
+struct P { x: [u32; 2], y: u32 }
+#[entry] fn main() {
+    var p = P { x: [1u32, 2], y: 3 };
+    let s = &mut p.x[1..2];
+    p.x[1] = 7;
+    let q = &mut s[0..1];
+    q[0] = 4;
+    output(p.y + q.len());
+}
+";
+    assert!(matches!(fuzz::run_source(twin), Verdict::Rejected(_)));
+    let diag = tracker_fault(twin);
+    assert!(diag.contains("written through another path"), "{diag}");
+
+    let stale = |rest: &str| {
+        format!(
+            "extern fn output(v: u32);
+fn touch(s: &mut [u32]) {{ if s.len() > 0 {{ s[0] = 8u32; }} }}
+#[entry] fn main() {{
+    var a = [1u32, 2, 3, 4];
+    let s = &mut a[0..4];
+    a[2] = 7;
+    {rest}
+    output(a[0]);
+}}
+"
+        )
+    };
+    let faults = |rest: &str, what: &str| {
+        let src = stale(rest);
+        assert!(
+            matches!(fuzz::run_source(&src), Verdict::Rejected(_)),
+            "{src}"
+        );
+        let diag = tracker_fault(&src);
+        assert!(diag.contains(what), "{rest}: {diag}");
+    };
+    // A stale `&mut` used only on slots not written since runs clean, reborrowed or not.
+    clean(&stale("s[0] = 1;"));
+    clean(&stale("let q = &mut s[0..2]; q[0] = 1;"));
+    clean(&stale("let q = s; q[0] = 1;"));
+    clean(&stale("let q = &mut s[2..4]; q[1] = 1;"));
+    clean(&stale("let q = &mut s[2..4]; output(q.len());"));
+    // It faults on the slot that was written: directly, through a reborrow (which carries
+    // its parent's loan: nothing is laundered), and at a call (a deep write checks every
+    // slot under the view first).
+    faults("s[2] = 1;", "written through another path");
+    faults(
+        "let q = &mut s[0..4]; q[2] = 1;",
+        "written through another path",
+    );
+    faults(
+        "let q = &mut s[2..4]; q[0] = 1;",
+        "written through another path",
+    );
+    faults("let q = s; q[2] = 1;", "written through another path");
+    faults(
+        "touch(s);",
+        "a reborrow or a call argument through a stale pointer",
+    );
+    faults(
+        "let q = &mut s[0..2]; let r = &mut s[1..4]; touch(r); let _ = q;",
+        "a reborrow or a call argument through a stale pointer",
+    );
+    faults(
+        "let q = &mut s[0..4]; touch(q);",
+        "a reborrow or a call argument through a stale pointer",
+    );
+    // A zero-length view covers no slot: stale, and handed to a call, it is no fault.
+    let src = stale("touch(s);").replace("&mut a[0..4]", "&mut a[2..2]");
+    assert!(matches!(fuzz::run_source(&src), Verdict::Rejected(_)));
+    clean(&src);
+}
+
+/// A marker whose operand has no value when it runs does nothing, so the loan, move or scope
+/// end it stands for is not tracked. The machine records the function
+/// (`Machine::loan_markers_skipped`) and the harness counts it with the untracked ones, so
+/// such a run is never evidence.
+#[test]
+fn a_marker_the_tracker_skips_makes_its_function_untracked() {
+    let src = "extern fn output(v: u32);
+resource struct R { v: u32 }
+fn take(r: R) -> u32 { return r.v; }
+#[entry] fn main() {
+    var a = [1u32, 2, 3, 4];
+    let r = R { v: 1 };
+    let s = &a[0..2];
+    output(s[1] + take(r));
+}
+";
+    let mut mk =
+        borrowck::compile_marked(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    fuzz::take_untracked();
+    assert_eq!(
+        fuzz::run_marked(&mk, ref_params(src).unwrap(), src),
+        Verdict::Clean
+    );
+    assert!(fuzz::take_untracked().is_empty());
+    // Point one `move` or `storage.dead` marker of `@main` at a value that does not exist.
+    let main = mk
+        .funcs
+        .iter_mut()
+        .find(|f| f.func.name == "@main")
+        .unwrap();
+    let m = main
+        .func
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.insts)
+        .find(|i| {
+            matches!(
+                borrowck::marker(&i.op),
+                Some((borrowck::Marker::Move | borrowck::Marker::StorageDead, _, _))
+            )
+        })
+        .expect("a move or storage.dead marker");
+    let Op::Call(_, args) = &mut m.op else {
+        unreachable!()
+    };
+    args[0] = "%no.such.value".into();
+    assert!(borrowck::loan_funcs(&mk).untracked.is_empty());
+    let _ = fuzz::run_marked(&mk, ref_params(src).unwrap(), src);
+    assert_eq!(fuzz::take_untracked(), ["@main"]);
 }
 
 /// Review of #182, round 2. `borrowck::remark` puts the markers back into a function the

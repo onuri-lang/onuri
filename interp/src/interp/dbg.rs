@@ -53,8 +53,11 @@
 //!   deep access): a `move` marker; a call's `&mut` and by-value resource arguments, as the
 //!   call side table names them (so `v.remove(0)` invalidates every view of `v`, whichever
 //!   slots it happens to touch); and entering a function with a `&mut` parameter.
-//!   A `borrow.*` marker on a pointer whose loan is already invalid is a violation too (a
-//!   reborrow uses its parent), and so is passing one as such an argument: before a deep
+//!   A `borrow.*` marker checks no slot: the loan it makes is a child of its operand's and
+//!   is ended wherever that one is, so an access through it is checked against the parent
+//!   too (the marker's operand is the place a view is formed from, so it does not know which
+//!   slots the new view covers; an empty view covers none). Passing a pointer whose loan is
+//!   already invalid as a `&mut` or by-value argument is a violation: before a deep
 //!   write stamps a slot as written through its loan, that loan is checked for the slot, for
 //!   everything the write covers (the whole extent of a `&mut` view, by its length, and the
 //!   buffers the value owns), at the call and again at the callee's entry. A stamp without
@@ -239,7 +242,8 @@ pub(super) enum Access {
     Write,
     /// The source of `copy.bytes`: a dead slot may be copied (a fixed collection moved whole).
     Copy,
-    /// A reborrow or a call argument: the loan must be valid, the slot need not be live.
+    /// A call argument written through (a deep write): the loan must be valid, the slot
+    /// need not be live. (The message still names a reborrow, which no longer checks.)
     Use,
 }
 
