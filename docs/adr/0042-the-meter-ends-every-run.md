@@ -88,7 +88,7 @@ Every way a run makes progress, and what bounds it:
 | `host.gpu` (`launch`) | decision 2; a kernel that spins: decision 1; through `gpu.barrier`: an instruction per turn |
 | The debug checks (`exec_dbg`) | per call, bounded by the call's parameters |
 
-## Known limits (tracked, not fixed here)
+## Known limits (documented here, not fixed; no issue is filed yet)
 
 - **A function with a std collection name is not charged per instruction.** `std_call_cost` goes by name (`@Vec<…>.m`, `@Map<…>.m`), so hand-written IR that defines `@Vec<u32>.spin` with a loop of instructions is bounded by the deadline but not by the step budget. Source programs cannot define such a function (the frontend generates those names). A run of untrusted IR text should set a deadline, as the pilot grader does.
 - **Memory.** The interpreter keeps the slots of freed and returned objects, so a metered run's memory grows with its steps (up to 2^22 slots per step). A budget bounds time, not memory; the pilot runs cases in child processes.
