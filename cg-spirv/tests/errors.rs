@@ -701,11 +701,13 @@ fn more_than_32_scalar_parameters_are_refused() {
     lowers("push_32", &kernel(&params.join(", "), "    ret\n"));
 }
 
-/// The guard of the generated-kernel runs (`tests/smith.rs`, its reducer): the interpreter's
-/// step meter counts instructions, not terminators, so a kernel that spins in an empty block
-/// never spends a step budget. `interp_guarded` gives it up at its wall-clock limit: an
-/// error, not a hang. A kernel that leaves a `bool` in an integer buffer (the reducer made
-/// one before it kept types) is an error too, not a panic.
+/// The guard of the generated-kernel runs (`tests/smith.rs`, its reducer): a kernel that spins
+/// in an empty block spends its step budget (the interpreter charges a cycle of blocks
+/// without instructions, ADR-0042), or reaches its wall-clock limit when the budget is out of
+/// reach: an error, not a hang, and the run has ended. Any number of such runs leaves the
+/// guard working (it used to refuse every run after four it had given up). A kernel that
+/// leaves a `bool` in an integer buffer (the reducer made one before it kept types) is an
+/// error too, not a panic.
 #[test]
 fn a_kernel_that_never_ends_or_is_ill_typed_is_an_error_of_the_guarded_run() {
     let case = |body: &str| common::corpus::Case {
@@ -719,11 +721,19 @@ fn a_kernel_that_never_ends_or_is_ill_typed_is_an_error_of_the_guarded_run() {
         groups: [1, 1],
         size: [1, 1],
     };
-    let wall = std::time::Duration::from_secs(2);
+    let spin = case("    br ^l\n^l:\n    br ^l\n");
+    let long = std::time::Duration::from_secs(60);
+    for _ in 0..8 {
+        let e = common::interp_guarded(&spin, 1000, long).unwrap_err();
+        assert!(e.contains("timed out: step budget"), "{e}");
+    }
+    // With a budget out of reach, the wall-clock limit ends it.
+    let wall = std::time::Duration::from_millis(500);
     let start = std::time::Instant::now();
-    let e = common::interp_guarded(&case("    br ^l\n^l:\n    br ^l\n"), 1000, wall).unwrap_err();
-    assert!(e.contains("timed out"), "{e}");
-    assert!(start.elapsed() < 5 * wall, "{:?}", start.elapsed());
+    let e = common::interp_guarded(&spin, u64::MAX, wall).unwrap_err();
+    assert!(e.contains("timed out: wall-clock deadline"), "{e}");
+    assert!(start.elapsed() >= wall, "{:?}", start.elapsed());
+    assert!(start.elapsed() < 60 * wall, "{:?}", start.elapsed());
     // A loop with an instruction in it is ended by the step budget, long before the limit.
     let e = common::interp_guarded(
         &case("    br ^l\n^l:\n    %z = const u32 0\n    br ^l\n"),

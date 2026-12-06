@@ -18,9 +18,9 @@
 //! verifies, is well typed and passes `spirv-val` when that is set.
 //!
 //! Every run of the interpreter here has a step budget and a wall-clock limit
-//! (`common::interp_guarded`): the step meter does not count terminators, so `^l: br ^l`
-//! would otherwise never end. One test function in this binary, so no other thread reads the
-//! environment while it is set.
+//! (`common::interp_guarded`), which the interpreter's meter enforces for every kernel, one
+//! that spins in `^l: br ^l` included (ADR-0042). One test function in this binary, so no
+//! other thread reads the environment while it is set.
 
 mod common;
 #[path = "common/vk.rs"]
@@ -58,8 +58,9 @@ fn case(k: &Kernel) -> Case {
 }
 
 /// The wall-clock limit of one candidate's interpreter run in the reducer. A candidate that
-/// passes it by is given up (`common::interp_guarded`), and after `common::MAX_ABANDONED` of
-/// those every later candidate is refused, so the reducer ends.
+/// passes it by is refused (`common::interp_guarded`: its run has ended, nothing is left
+/// running), like one that spends [`REDUCE_STEPS`]; every later candidate is still judged on
+/// its own run (issue #196 item 3).
 const REDUCE_WALL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The step budget of one candidate in the reducer: a tenth of the smoke run's, so a candidate
