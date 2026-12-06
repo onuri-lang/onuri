@@ -51,4 +51,4 @@ We can test a candidate driver on the same machine. We have not tested a driver 
 
 ---
 
-Sources in this repository: `docs/adr/0039-nvidia-local-array-and-single-trip-loop.md` (decisions 1–3), `docs/adr/0027-cg-spirv-scaffold-interim.md` (decision 6), `bench/results/2026-12-06/gpu-smith/` (the two minimal kernels as Onuri IR, with launch sizes and inputs).
+Sources in this repository: `docs/adr/0039-nvidia-local-array-and-single-trip-loop.md` (decisions 1–3), `docs/adr/0027-cg-spirv-scaffold-interim.md` (decision 6), `cg-spirv/tests/common/corpus.rs@e9e67d4`, `driver_cases` (the two minimal kernels as Onuri IR, with launch sizes and inputs: `nv_local_array_seed_501` and `nv_loop_once_eq_not`, the kernel of seed 1188). Note: the record's `nvidia-seed-501.min.oir` (`bench/results/2026-12-06/gpu-smith/`), as first written by the test's reducer, was not a valid module (ADR-0039 Context); the corpus cases are the sources.

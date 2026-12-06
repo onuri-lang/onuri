@@ -1,6 +1,6 @@
 # ADR-0049: RFC-0013 §5.9 length loans: no static rule in v0; the entry conditions of stage 4 (M2)
 
-- **Status:** Accepted (takes effect when ADR-0044 is on `main`). The amendment of RFC-0013 it calls for needs its own adversarial pass (below).
+- **Status:** Accepted on merge (takes effect when ADR-0044 is on `main`). The amendment of RFC-0013 it calls for needs its own adversarial pass (below).
 - **Date:** 2026-12-07
 - **Decided by:** the decision agent (for Lumina), under CONSTITUTION 6.7 and ADR-0044 decision 2, rules 3–5. It confirms, with four amendments, "option C", which the coordinator chose after an idea round.
 - **Applies to:** issue #174; PR #186 and its ADR-0036; issues #200 and #201; RFC-0013 §5.9, §6.2, §6.3, §7.2, §12; ADR-0032 Consequences; ADR-0035
@@ -24,6 +24,7 @@ That observation is this ADR's load-bearing claim. Entry condition 2 below is th
 
 - RFC-0013 §5.9's static rule is not implemented in v0. PR #186 is closed without merging, and ADR-0036 is withdrawn (ADR-0048).
 - Kept from #186, each landing as its own pull request: the mutation mode `oir-fuzz-borrow mutate`; the rule `generated_writes_shared` (#200); the twelve programs of `tests/adversarial/length_loans` with their verdicts; the pre-#71 `truncate` and the edited `swap` as must-reject IR tests of the validation below.
+- The coordinator closes #186 only after the kept parts are in their own pull requests; until then #186 stays open as their source.
 
 Why, in ADR-0044's order:
 - **Safety first.** The static rule failed two adversarial reviews, each time by accepting programs that fault. A rule that complex, wrong in ways two reviews keep finding, is worse than no rule plus a direct test of the finite thing it protects. Nothing unsafe is accepted today without it: in M1 the old checker decides.

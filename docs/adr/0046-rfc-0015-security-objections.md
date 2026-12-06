@@ -1,6 +1,6 @@
 # ADR-0046: RFC-0015: the five security objections and ADR-0028, decided
 
-- **Status:** Accepted (takes effect when ADR-0044 is on `main`)
+- **Status:** Accepted on merge (takes effect when ADR-0044 is on `main`)
 - **Date:** 2026-12-07
 - **Decided by:** the decision agent (for Lumina), under CONSTITUTION 6.7 and ADR-0044 decision 2, rules 3 and 4
 - **Applies to:** PR #157 (RFC-0015 device code, ADR-0028); pushed to that branch as `3eda42f`

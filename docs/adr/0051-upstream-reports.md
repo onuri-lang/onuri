@@ -1,6 +1,6 @@
 # ADR-0051: Upstream reports: the NVIDIA driver defects and the lavapipe crash are reported
 
-- **Status:** Accepted (takes effect when ADR-0044 is on `main`)
+- **Status:** Accepted on merge (takes effect when ADR-0044 is on `main`)
 - **Date:** 2026-12-07
 - **Decided by:** the decision agent (for Lumina), under CONSTITUTION 6.7 and ADR-0044 decision 5 (outside and irreversible actions)
 - **Applies to:** ADR-0027 decision 6 (`OpSRem`); ADR-0039 decisions 1–3; issues #183 and #196 item 1; `bench/results/2026-12-06/gpu-smith/` and `gpu-smith-adr-0039/`; `docs/upstream/`
@@ -9,8 +9,8 @@
 
 `cg-spirv` works around three defects of the NVIDIA Linux driver 580.178.04 on a GeForce GTX 1050 Ti, each found by comparing the device with the reference interpreter and with lavapipe:
 1. `OpSRem` gives a wrong result for negative operands (ADR-0027 decision 6; probe `srem_probe`);
-2. a value stored to a one-element `Function` array and loaded back through a non-constant index reads as 0 (ADR-0039 decision 1; `nvidia-seed-501.min.oir`);
-3. inside a loop that runs once, a comparison with `not` of a `LocalInvocationId` component whose workgroup size is 1 gives the wrong result (ADR-0039 decision 2; `nvidia-seed-1188.min.oir`).
+2. a value stored to a one-element `Function` array and loaded back through a non-constant index reads as 0 (ADR-0039 decision 1; `cg-spirv/tests/common/corpus.rs@e9e67d4` `driver_cases`, the case `nv_local_array_seed_501`). Note: the record's `nvidia-seed-501.min.oir` as first written, made by the test's reducer, was not a valid module (ADR-0039 Context); the record's README says the file was later replaced by the hand-reduced kernel, but this ADR rests on the corpus case;
+3. inside a loop that runs once, a comparison with `not` of a `LocalInvocationId` component whose workgroup size is 1 gives the wrong result (ADR-0039 decision 2; `cg-spirv/tests/common/corpus.rs@e9e67d4` `driver_cases`, the case `nv_loop_once_eq_not`, which the record's README names as seed 1188's kernel).
 
 One valid module crashes Mesa's lavapipe (llvmpipe, Mesa 25.1.5, LLVM 15.0.7) with SIGSEGV (ADR-0039 decision 3; #196 item 1; `lavapipe-crash-seed-16991.min.oir`). Its cause is not isolated.
 

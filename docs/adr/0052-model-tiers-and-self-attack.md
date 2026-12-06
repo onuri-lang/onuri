@@ -1,6 +1,6 @@
 # ADR-0052: Model tiers for mechanical work, and self-attack before a pull request
 
-- **Status:** Accepted (takes effect when ADR-0044 is on `main`)
+- **Status:** Accepted on merge (takes effect when ADR-0044 is on `main`)
 - **Date:** 2026-12-07
 - **Decided by:**
   - Lumina, on 2026-12-07, on reducing token use without lowering quality: "알아 결정해봐 저거들도" ("you decide those too"), as relayed by the coordinator.
