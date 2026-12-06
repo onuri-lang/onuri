@@ -1,0 +1,14 @@
+// pr71: main=run=43211 ir=accept — later probes (dd, s1): `clear`/`truncate` with a destructor that reaches the same global
+global var log: [u32; 16] = [0u32; 16];
+global var n: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) {
+    critical { if n < 16 { log[n] = c.id; } n = n + 1; }
+    if c.id == 1 { critical { G.clear(); } }
+    if c.id == 3 { critical { let p = G.pop(); let _ = p; } }
+    if c.id == 5 { critical { match G.push(Conn { id: 9 }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+}
+fn fill(k: u32) { critical { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } } }
+fn logged() -> u32 { var r = 0u32; var i = 0u32; critical { while i < n { r = r * 10 + log[i]; i = i + 1; } } return r; }
+#[entry] fn main() -> u32 { fill(4); var l = 0u32; var f = 0u32; critical { G.truncate(1); l = G.len(); f = G[0].id; } return logged() * 100 + l * 10 + f; }

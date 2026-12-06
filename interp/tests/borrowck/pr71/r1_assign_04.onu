@@ -1,0 +1,9 @@
+// pr71: main=run=714302 ir=accept — round 1: the right side of `=`/`op=` runs before the place (O4); a use after free only under the order before 27524a7
+fn g(v: &mut Vec<u32>) -> u32 { for i in 0u32..100 { v.push(i); } return 7; }
+resource struct S { v: Vec<u32> }
+fn gs(s: &mut S) -> u32 { return g(&mut s.v); }
+fn rs(a: &[u32], b: u32) -> u32 { return a.len() + b; }
+#[entry] fn main() -> u32 { var s = S { v: Vec::new() }; s.v.push(1); s.v.push(1);
+            s.v[0] = g(&mut s.v); let a = s.v[0];
+            s.v[1] = gs(&mut s); s.v[1] += gs(&mut s);
+            return a * 100000 + s.v[1] * 1000 + s.v.len(); }

@@ -15,7 +15,9 @@
 //!
 //! With `--shadow` each program also goes through RFC-0013's IR borrow check (M1, shadow
 //! mode). A program the old checker rejects and the IR check accepts is run with the old
-//! checker's loan pass off: a fault there is an IR-check hole (`ir-hole-<class>-<seed>.onu`).
+//! checker's loan pass off, with the normal capacities and then with every growth of a `Vec`
+//! reallocating (RFC-0013 §11.4): a fault there is an IR-check hole
+//! (`ir-hole-<class>-<seed>.onu`).
 //! A program the old checker accepts and the IR check rejects is an IR imprecision when it
 //! runs clean (the first few are kept as `ir-strict-<seed>.onu`), and a frontend hole when it
 //! faults (as without `--shadow`).

@@ -1,0 +1,10 @@
+// Adversarial corpus (RFC-0013 stage 3, §8.1 agreement): a view of a task local is used after an `await`; `keep_across_await` cannot keep its pointer, and the IR check finds its loan live across the `suspend`.
+extern fn output(v: u32);
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) {
+    var a = [1u32, 2];
+    let s = &a[0..2];
+    let x = await tick();
+    output(s[0] + x + k);
+}
+#[entry] fn main() { t::start(0, 1); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); }

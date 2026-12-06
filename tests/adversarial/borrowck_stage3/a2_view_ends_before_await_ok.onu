@@ -1,0 +1,21 @@
+// Adversarial corpus (RFC-0013 stage 3, §8.1 agreement): control. The view ends before the `await` and is formed again after it; a literal's view crosses it.
+// cases: 0 | 3
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+global var tk: u32 = 0;
+fn tick(w: Waker) -> Option<u32> { tk = tk + 1; if tk % 2 == 1 { return None; } return Some(tk); }
+#[tasks(1)] async fn t(k: u32) {
+    var a = [1u32, 2];
+    let lit = "abc";
+    let s = &a[0..2];
+    output(s[0] + k);
+    let x = await tick();
+    let s2 = &a[0..2];
+    output(s2[1] + x + lit.byte_len());
+}
+#[entry] fn main() {
+    t::start(0, input(0));
+    var i = 0u32; var d = false;
+    while i < 4 && !d { d = t::poll(0, Waker { slot: 0, gen: 1 }); i += 1; }
+    output(99);
+}

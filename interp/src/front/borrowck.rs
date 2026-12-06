@@ -305,6 +305,97 @@ pub fn test_only_without_old_checker<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    /// Every growth of a `Vec` reallocates ([`test_only_tight_growth`]).
+    static TIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a `Vec` grows to exactly what is needed on this thread.
+pub(crate) fn tight_growth() -> bool {
+    TIGHT.with(Cell::get)
+}
+
+/// RFC-0013 §11.4, the physical part of the ground truth: a program compiled inside `f` grows
+/// a `Vec` (and a `Map`'s entries) to exactly the capacity it needs, so every growth
+/// reallocates and frees the old buffer, and any pointer kept into it is a use after free on
+/// the interpreter. Capacities differ from a normal build, so only the faults of such a run
+/// mean anything, not its outputs. Nothing that compiles a program to ship calls this.
+#[doc(hidden)]
+pub fn test_only_tight_growth<T>(f: impl FnOnce() -> T) -> T {
+    struct G(bool);
+    impl Drop for G {
+        fn drop(&mut self) {
+            TIGHT.with(|c| c.set(self.0));
+        }
+    }
+    let _g = G(TIGHT.with(|c| c.replace(true)));
+    f()
+}
+
+thread_local! {
+    /// The values `keep_across_await` could not keep ([`test_only_collect_lost`]).
+    static LOST: RefCell<Option<Vec<Lost>>> = const { RefCell::new(None) };
+}
+
+/// A value an `async fn` defines before an `await` and uses after it, that
+/// `keep_across_await` cannot keep (it is no view of a text literal): the frontend's
+/// `a2_borrow_across_await`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lost {
+    /// The poll function (`@f.poll`).
+    pub func: String,
+    /// The lost SSA value, as named after the markers are erased.
+    pub value: String,
+    /// The line of the use after the `await`.
+    pub line: usize,
+}
+
+/// RFC-0013 §8.1, "The two checks must agree": the test mode in which `keep_across_await`
+/// records each value it cannot keep instead of rejecting the program, so that the IR check
+/// can be run on the same poll function and asked for its `a2_borrow_across_await`. The module
+/// compiled this way uses values that are undefined after a resume: it is for the check only
+/// and must never run. Nothing that compiles or runs a program calls this.
+#[doc(hidden)]
+pub fn test_only_collect_lost<T>(f: impl FnOnce() -> T) -> (T, Vec<Lost>) {
+    struct G(Option<Vec<Lost>>);
+    impl Drop for G {
+        fn drop(&mut self) {
+            LOST.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let g = G(LOST.with(|c| c.borrow_mut().replace(Vec::new())));
+    let r = f();
+    let lost = LOST.with(|c| c.borrow_mut().take());
+    drop(g);
+    (r, lost.unwrap_or_default())
+}
+
+/// In [`test_only_collect_lost`]: record a lost value (its function is filled in by
+/// [`lost_in`]) and say that the caller must not reject it.
+pub(crate) fn lost(value: &str, line: usize) -> bool {
+    LOST.with(|c| {
+        c.borrow_mut().as_mut().is_some_and(|v| {
+            v.push(Lost {
+                func: String::new(),
+                value: value.to_string(),
+                line,
+            });
+            true
+        })
+    })
+}
+
+/// Name the function of the lost values recorded since the last call.
+pub(crate) fn lost_in(func: &str) {
+    LOST.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            for l in v.iter_mut().filter(|l| l.func.is_empty()) {
+                l.func = func.to_string();
+            }
+        }
+    });
+}
+
 /// Whether lowering emits markers.
 pub(crate) fn emitting() -> bool {
     EMIT.with(Cell::get)
