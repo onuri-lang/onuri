@@ -7,6 +7,7 @@
 - **Required by:** RFC-0011 section 8, core step 5; ADR-0010 criteria 1c and 3a; ADR-0034 decision 1 ("core step 5 is not in this step")
 - **Amends:** ADR-0031 decision 7 and RFC-0011 section 10.7 X3 (`#[jni_on_load]` is no longer `not_in_v0`); ADR-0024 decision 1 (one more use of an `inttoptr` struct pointer in `lower_so`, decision 7 below)
 - **Follow-ups:** issue #185
+- **Amended by:** ADR-0041 (a message of `throw_new` is transcoded and cut, not trapped on; `std` asks for the local references of its error paths; the reason a `Global<T>` does not outlive a native call; the exact shape of decision 7's pointer; the trap of a missing `ExceptionCheck`)
 
 ## Context
 
@@ -36,7 +37,7 @@ v0 has neither methods on these types nor generic functions, so a function that 
 Three signatures differ from the RFC because of v0 limits (issue #185 items 6 to 8):
 
 - `jni::read_str(env, s, &mut units, &mut bytes) -> Result<u32, StrError>` gives the number of bytes written; the text is `text::from_utf8(&bytes[0..n])`. v0 cannot return a view inside a `Result`.
-- `jni::throw_new(env, class: &str, msg: &str) -> JniError`. The frontend has no `c"…"` literal. `std` checks both strings (strict Modified UTF-8, and a binary class name for `class`) and copies them into 512-byte NUL-terminated buffers of its own, so the JVM never reads a string that safe code terminated.
+- `jni::throw_new(env, class: &str, msg: &str) -> JniError`. The frontend has no `c"…"` literal. `std` checks both strings (strict Modified UTF-8, and a binary class name for `class`) and copies them into 512-byte NUL-terminated buffers of its own, so the JVM never reads a string that safe code terminated. (ADR-0041 decision 1: the message is transcoded to Modified UTF-8 and cut at 511 bytes instead of checked; only the class name traps.)
 - `jni::with_local_frame(env, capacity, obj, &mut cx, f)` takes the name of a function. `expand` replaces each call by a call of a generated wrapper for `f`: `PushLocalFrame`, `f(env, obj, cx)`, `PopLocalFrame`.
 
 To revert: delete `jni_std.onu`, `std_source` and the `jni::` path in the parser; `echo.onu` returns to the form of ADR-0031 (`git show 6c21d63:cg-a64/tests/jni/echo.onu`).
@@ -100,7 +101,7 @@ To revert: map the codes to `Err(JniError::Version)` in `jni_std.onu`.
 - **`Vm` cell.** `JNIX_VM: Atomic<u64>`. The generated `JNI_OnLoad` calls `GetJavaVM` and stores the result before it registers a native, in programs that use `jni::vm` or a `Global<T>` (others load exactly as before, which keeps the 1c library's load unchanged). v0's `Atomic` has no compare-and-swap, so the store is "if empty, store"; every writer stores the same `JavaVM*` (a process has one), so the result is what a compare-and-swap from empty gives.
 - **`Global<T>`'s destructor** reads the cell, calls `GetEnv` and `DeleteGlobalRef`; `jni_no_vm` and `jni_drop_detached` are its two traps.
 - **`#[jni_on_load]`.** `fn f(env: &Env) -> Result<(), JniError>`, at most one, only in a library with a native. The generated `JNI_OnLoad` runs it after the last registration, inside `PushLocalFrame(16)`/`PopLocalFrame`. An `Err`, or an exception it leaves pending, fails the load by the path of section 4.5 (unregister, `JNI_ERR`).
-- **Deferred** (issue #185): `vm.attach_current_thread` and `with_local_frame_on` (they need `#[import(c)]` for the `pthread` key); `Global::get` (needs a borrow of two owners; `new_local_ref_<c>` covers it); a place to keep a `Global<T>` across native calls (a `global` cannot hold a resource; UI slots are Android step 4); the `onCreate` glue's store of `activity->vm`; `std::js`.
+- **Deferred** (issue #185): `vm.attach_current_thread` and `with_local_frame_on` (they need `#[import(c)]` for the `pthread` key); `Global::get` (needs a borrow of two owners; `new_local_ref_<c>` covers it); a place to keep a `Global<T>` across native calls (a `global var` a native reaches is `thread_shared_global`, which the frontend applies to every JNI library since ADR-0041 decision 3; UI slots are Android step 4. The first text here said "a `global` cannot hold a resource", which is false for a fixed collection); the `onCreate` glue's store of `activity->vm`; `std::js`.
 
 Because nothing attaches a thread, every thread that runs safe JNI code is a Java thread, which is always attached. So `jni_drop_detached` and "detach with live references" have no safe path in this step. They must be tested when attach arrives.
 
@@ -108,7 +109,7 @@ To revert: `#[jni_on_load]` back to `not_in_v0` in `parse.rs`; delete `Extra::vm
 
 ### 7. One more use of an `inttoptr` pointer in `lower_so`
 
-`JNI_OnLoad` has its `JNIEnv*` as a word from `GetEnv`, and `#[jni_on_load]` takes `&Env`. A builtin only generated code may call (`jnix_env_call`) makes the pointer and calls the function through its address. `cg-a64`'s `foreign_struct_ptrs` accepted an `inttoptr` struct pointer only as the base of a read; it now also accepts the `inttoptr` result itself, to the struct `Env`, as an argument of `call_indirect`. That is the pointer a JVM gives a native. A pointer stepped from it stays read-only (spec/ir-v0.md section 4).
+`JNI_OnLoad` has its `JNIEnv*` as a word from `GetEnv`, and `#[jni_on_load]` takes `&Env`. A builtin only generated code may call (`jnix_env_call`) makes the pointer and calls the function through its address. `cg-a64`'s `foreign_struct_ptrs` accepted an `inttoptr` struct pointer only as the base of a read; it now also accepts the `inttoptr` result itself, to the struct `Env`, as an argument of `call_indirect`. That is the pointer a JVM gives a native. A pointer stepped from it stays read-only (spec/ir-v0.md section 4). (ADR-0041 decision 5 narrows this to the one generated shape.)
 
 Both builtins and `jnix_register` are now refused outside a program with a native as well (`private_item`); `jnix_register` was reachable there before.
 
@@ -145,5 +146,5 @@ To revert: delete the function and `read_str_lossy`.
 
 - Safe Onuri can read and make Java strings, copy primitive arrays, throw, keep an object for the length of a call and bound its local references, and the 1c library is safe code.
 - The form differs from the RFC's in names (free functions, one per class) and in three signatures; a program written today changes when methods, generics and `c"…"` arrive. Issue #185 lists each.
-- `Global<T>` cannot yet outlive a native call, so the A4 pattern of section 4.4 is still open.
+- `Global<T>` cannot yet outlive a native call (ADR-0041 decision 3 has the reason and the tests), so the A4 pattern of section 4.4 is still open.
 - Next: Android step 4 (the NativeActivity glue, UI slots, `host.android`'s A1 table) and attach (`#[import(c)]`); then criterion 3a's remaining JNI item is typed member access (RFC-0011 section 11), which is a later RFC.
