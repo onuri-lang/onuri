@@ -1,6 +1,6 @@
 # ADR-0028: RFC-0015 after pass 3: a closed v0 device profile, mandatory defensive lowering, a mechanized gate
 
-- **Status:** Proposed, revised once after judge run 1 refuted it (ground 3). A fresh judge re-checks this revision (ADR-0017 decision 2, step 3). The security part (decision 3, and decision 7 item 1) goes to Lumina (ADR-0017 decision 2: "A security objection goes to Lumina").
+- **Status:** Accepted on 2026-12-07 as amended by [ADR-0046](0046-rfc-0015-security-objections.md) (the decision agent, for Lumina; CONSTITUTION 6.7). Judge run 2 did not refute the revision. The security part (decision 3, and decision 7) was routed to Lumina under ADR-0017 and came to the decision agent under ADR-0044 decision 8. ADR-0046 changes three things here: the global extent is `min(OpArrayLength, len)` (decision 2); rows (a)–(d) of RFC-0015 §12 also bind the test host (decision 3, objection 5); the second row of decision 6 and the items of decision 7 go to the decision agent, not to Lumina.
 - **Date:** 2026-12-04
 - **Decided by:** (agent) the coordinator, under ADR-0017 decision 2, step 1, after consulting an advisor. Text drafted by the AI/GPU lane's RFC author.
 - **Judge runs:**
@@ -93,7 +93,7 @@ To revert: restore RFC-0015's scope as it was at `1356158`, and reopen pass 3's 
 
 - **One access form.** `cg-spirv` uses one flat-offset access form into runtime arrays (and into one-dimensional arrays for the other spaces).
 - **Whole-span guards.** Every `global`, `shared`, `constant` and private-array access, atomics included, is guarded on its whole span `[off, off + size)`, as unsigned 64-bit.
-- **No elision on global memory.** Guards on `global` memory are never elided in v0, and never on the strength of the host's length or of a `bounds.check` against it. The global extent is the `OpArrayLength` of the binding. `shared`, `private` and `constant` guards may be elided only from static facts.
+- **No elision on global memory.** Guards on `global` memory are never elided in v0, and never on the strength of the host's length or of a `bounds.check` against it. The global extent is `min(OpArrayLength, len)`: the `OpArrayLength` of the binding, cut to the length argument, which can only shrink it (amended by ADR-0046 decision 1; was "the `OpArrayLength` of the binding"). `shared`, `private` and `constant` guards may be elided only from static facts.
 - **R7.** RFC-0015's R7 is amended: the guards are not zero-cost.
 - **Canary probes.** Guard canary probes run per device. A disagreement makes the device unsupported for all kernels.
 - **Second layer.** `robustBufferAccess` is enabled as a second layer (Context).
@@ -158,12 +158,14 @@ This ADR adds a number for RFC-0015 only:
 | Signal | Action |
 |---|---|
 | The first blocking finding inside the profile after this revision: from pass 4, the security re-review, or a rule defect the gate finds (judge run 2, D4) | A judged per-case ADR, which may narrow once more: at most **one** further narrowing for RFC-0015 |
-| A second blocking finding inside the profile, or a narrowing that would break L1/L2 (RFC-0015 R5) or ADR-0003's kernel-aliasing condition | Lumina |
+| A second blocking finding inside the profile, or a narrowing that would break L1/L2 (RFC-0015 R5) or ADR-0003's kernel-aliasing condition | The decision agent (amended by ADR-0046 decision 8; was "Lumina") |
 
 To revert: a new ADR with another number.
 
 
-### 7. For Lumina
+### 7. For Lumina (decided by the decision agent in ADR-0046, 2026-12-07)
+
+All three items below are decided: item 1 by ADR-0046 decisions 1–5, items 2 and 3 by its decision 7. The text is kept as written.
 
 1. The answers to the five security objections and the `extent` trap that answers judge run 1's security line (decision 3; CONSTITUTION 6.6). Acceptance of RFC-0015 waits on her. The gate of decision 5 does not wait, because its implementation PR stays unmerged.
 2. The reading of ADR-0003's kernel-aliasing condition that RFC-0015 §14.3 already lists. It is not changed here, but decision 6 names it as a reason to escalate.

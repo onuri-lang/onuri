@@ -1,6 +1,6 @@
 # RFC-0015: Device code
 
-- **Status:** Draft. Nothing here is implemented. Pass 1 (`6c89226`, 5 blocking) and pass 2 (`0c507e7`, 4 blocking) were applied. Pass 3 (`1356158`) found 3 more blocking findings, and the security review (CONSTITUTION 6.6) raised 5 objections. That crossed ADR-0025 decision 7's "RFC acceptance" stop line. The per-case decision is [ADR-0028](../docs/adr/0028-rfc-0015-stop-line.md), revised after its first judge run refuted it on ground 3 (`debates/stop-lines/0028/judge.md`). This revision narrows the RFC to a **closed v0 device profile** (section 3.1) and makes defensive lowering mandatory (section 6.3). Pass 4 runs only after the mechanized adversary of section 16.1 reports zero failures against the real implementation. The review records are in `debates/rfc-0015/`. Domain reviews have not run yet.
+- **Status:** Draft. Nothing here is implemented. Pass 1 (`6c89226`, 5 blocking) and pass 2 (`0c507e7`, 4 blocking) were applied. Pass 3 (`1356158`) found 3 more blocking findings, and the security review (CONSTITUTION 6.6) raised 5 objections. That crossed ADR-0025 decision 7's "RFC acceptance" stop line. The per-case decision is [ADR-0028](../docs/adr/0028-rfc-0015-stop-line.md), revised after its first judge run refuted it on ground 3 (`debates/stop-lines/0028/judge.md`). This revision narrows the RFC to a **closed v0 device profile** (section 3.1) and makes defensive lowering mandatory (section 6.3). Pass 4 runs only after the mechanized adversary of section 16.1 reports zero failures against the real implementation. The review records are in `debates/rfc-0015/`. Domain reviews have not run yet. **2026-12-07:** the five security objections and ADR-0028 are decided by the decision agent ([ADR-0046](../docs/adr/0046-rfc-0015-security-objections.md)); ADR-0028 is Accepted as amended there. Still needed before acceptance: the gate of 16.1 with zero violations, adversarial pass 4 and the security re-review on this text, and the domain reviews of section 15.
 - **Author:** AI/GPU lane (RFC-A of ADR-0025 decision 9)
 - **Reviewers:** core domains with veto (embedded, server, Android, AI/GPU; CONSTITUTION 6.3); Web (advisory); security (6.6)
 - **Domain reviews requested:** core (embedded, server, Android), Web advisory, security
@@ -434,7 +434,7 @@ At a uniform site these values are never used, because the workgroup returns.
 - **One access form.** `cg-spirv` lowers every `global`, `shared`, `constant` and private-array access, atomics included, to one flat element offset into a runtime array (`global`) or a one-dimensional array (the others). Per-dimension access chains are not emitted. The interpreter's flattened slots and the device then address the same element (pass 3, B2; security objection 2).
 - **Whole-span unsigned guards.**
   - The guard checks the access's whole span `[off, off + size)`, with `off` and `size` in elements of the flat array. It is computed as unsigned 64-bit, from the classified index (8.3) converted with its signedness, so no wrap or negative offset passes.
-  - For `global` buffers, the extent is the number of elements `OpArrayLength` reports for the bound runtime array. The length argument is not used for the guard; it is only the `bounds.check` operand.
+  - For `global` buffers, the extent is `min(OpArrayLength, len)`: the number of elements `OpArrayLength` reports for the bound runtime array, cut to the length argument. It is computed once per buffer at kernel entry (ADR-0046 decision 1; the security review's own wording for objection 1). The length argument can only shrink the extent, never widen it, so nothing is trusted from the host. The device's extent is then the interpreter's binding (section 11) whatever range the host bound, and R2 does not rest on RFC-B's row (a).
   - For the other spaces, the extent is the static size.
   - An access that fails the guard is skipped: a load gives the zero of its type, and a store or atomic does nothing.
 - **No elision on `global` memory in v0** (this also answers pass 3, non-blocking 7). Global guards are never removed, and never on the strength of the host's length argument or of a `bounds.check` against it (security objection 1). Guards on `shared`, `private` and `constant` memory may be elided only from static facts: constants, `gpu.local_id` against the workgroup size, and static array sizes.
@@ -935,6 +935,8 @@ RFC-A decides what a kernel *means*. RFC-B decides how a host program *launches*
   - The host validates it before use: the site index is in the module's table, and the workgroup and local ids are inside the launch's grid. A record that fails validation is reported as a device fault, never trusted.
 - **(d) Borrows until the fence.** Every buffer passed to a launch stays borrowed (RFC-0013 §8.5) until that dispatch's fence has signalled. This includes concurrent launches: two in-flight launches may share a buffer only if neither writes it, atomics included.
 
+**The test host is the first launch (ADR-0046 decision 5).** Rows (a)–(d) bind every host that launches a kernel, not only RFC-B's. The test-only host of `cg-spirv/tests` meets them from the implementation PR of 16.3 on: exact descriptor ranges, zero-filled fresh buffers, a trap record with its own binding that is reset and validated, and no reuse of a buffer before the fence. A test checks each.
+
 **Duties of RFC-B** (named here, decided there):
 - **(e) Read-back validation.** Data read back from a device is untrusted input to host code, like any foreign data: typed reads only, no pointer reconstruction.
 - **(f) The code split.** Host and device code are compiled, packaged and loaded separately. No device module is reachable as host code, and no host function is reachable from a kernel (4.3, `gpu_shared_instance`).
@@ -1017,7 +1019,8 @@ Each row becomes a test in `tests/adversarial/gpu/` (ADR-0025 Consequences) with
 | R30 | race, workgroup width | `OWN2` with `W = n + gpu::workgroup_id(0)` (guard and index on the same `W`) | Reject `gpu_race` (G: `W` is not `GU`; N1) |
 | R31 | atomic result | the ticket kernel: `let t = gpu::atomic_add(count[0], 1u32, acq_rel, device); if t == groups - 1u32 { out[0] = … }` | Reject `gpu_atomic_result` (N3) |
 | T9 | trap, spin-wait | `let q = 7u32 / (lid + d); if lid == 0 { s[lid] = 1u32; } gpu::barrier(); while s[0] == 0u32 { … }` with `d = 0` (invocation 0 traps, so its store is dropped) | Trap (division by zero); terminates, because the workgroup ends at the barrier (N2); the record names `lid = 0`. The interpreter's step budget is not reached |
-| T10 | extent | hand-written IR that stores to `c[gid]` with no `bounds.check`, launched with a length argument larger than the bound buffer | Inside the profile, so the verifier accepts it. On the device, the unelided whole-span guard against `OpArrayLength` (6.3), which does not use the length argument, skips the store and records a trap of kind `extent`. The launch fails with that record. The interpreter records the same `extent` trap and fails the same way. Never a write outside the binding, and never a silent success (ADR-0028 decision 3) |
+| T10 | extent | hand-written IR that stores to `c[gid]` with no `bounds.check`, launched with a length argument larger than the bound buffer | Inside the profile, so the verifier accepts it. On the device, the unelided whole-span guard against `min(OpArrayLength, len)` (6.3), which the length argument cannot widen, skips the store and records a trap of kind `extent`. The launch fails with that record. The interpreter records the same `extent` trap and fails the same way. Never a write outside the binding, and never a silent success (ADR-0028 decision 3) |
+| T10b | extent | the same IR, launched with a length argument *smaller* than the bound range, storing at an index between the two | Inside the profile. The guard's extent is `min(OpArrayLength, len)`, so the device skips the store and records `extent`, as the interpreter does for an access outside the binding `[ptr, ptr + len)`. Never a silent store past the slice, whatever range the host bound (ADR-0046 decision 1) |
 | P1 | profile | `field.addr` on a `global` or `shared` pointer (hand-written IR) | Reject `gpu_form` |
 | P2 | profile, span | `copy.bytes` from a `shared` array into a `global` buffer, with a span that crosses invocations' elements (pass 3, B3) | Reject `gpu_form` |
 | P3 | profile, atomics | `atomic.store` to `c[0]` in one invocation and `atomic.rmw add` to `c[0]` in others (pass 3, B1) | Reject `gpu_form` |
@@ -1082,17 +1085,18 @@ The attack IDs are kept stable so that reviewers can add rows. (The `R`, `T`, `M
    - `vulkanMemoryModel` and `vulkanMemoryModelDeviceScope`;
    - `shaderZeroInitializeWorkgroupMemory`;
    - `shaderSharedFloat32AtomicAdd`, `shaderSharedInt64Atomics`.
-6. **Zeroing shared memory at kernel exit**, so that an Onuri kernel leaves no data for later work (security hardening note). Today that direction is stated as the driver's responsibility (13.1); the cost is one more barrier and a store share per invocation.
+6. **Zeroing shared memory at kernel exit**, so that an Onuri kernel leaves no data for later work (security hardening note). Today that direction is stated as the driver's responsibility (13.1); the cost is one more barrier and a store share per invocation. **Decided open for v0, with a probe (ADR-0046 decision 6):** the device record of ADR-0025 decision 8 gains a leftover probe, run by the test host: an Onuri kernel fills its shared and private memory with a pattern, then a hand-written listener module (test code, not Onuri output) reads its own uninitialized shared and private memory. If the listener reads the pattern on a device, that is a hole shown by a reproducer: zeroing at exit becomes mandatory on that device before any kernel counts as supported there.
 7. *(Closed.)* Pass 3's non-blocking findings 1–11 are applied (15.1).
 8. **Compile time** of the inlined analysis on large kernels. Revisit with summaries if it exceeds the rest of the frontend on any measured program (as RFC-0013 §14.2 item 7).
 
-### 14.3 For Lumina to confirm or revert (ADR-0017 decision 2, step 4)
+### 14.3 Decided by the decision agent (ADR-0046)
 
-0. **The resolutions of the five security objections (CONSTITUTION 6.6; ADR-0017: "A security objection goes to Lumina").** Each is mapped to what answers it in section 15.1, pass 3; closure is the security re-review's and Lumina's. This includes the `extent` trap that answers judge run 1's security line on row T10. Work on the gate (16.1) continues meanwhile; acceptance does not.
+This section listed four items for Lumina. Under CONSTITUTION 6.7 (v0.3) and ADR-0044 they came to the decision agent, which decided them on 2026-12-07 in ADR-0046. Each has a "To revert" there.
 
-1. **ADR-0003's kernel-aliasing condition** named two means: "a per-grid view type, or `unsafe` plus a race check between barrier phases". Section 8 meets the condition's goal, data-race freedom in safe code, by a third means: a static rule on IR. ADR-0003 is Lumina's decision. The means is an agent reading under ADR-0007 principle 3, and it is listed here.
-2. **`f64` on SPIR-V** (10.2 item 3) narrows ADR-0025 decision 10's reading of G4 until a measurement. ADR-0025 decision 10 is an agent reading too, so this is listed for visibility, not because it is reserved.
-3. **Gate work while the case is hers.** ADR-0017 decision 2 step 3: a judge's security concern sends the case to Lumina "before work continues". Judge run 1 reported one (T10). The coordinator reads step 3 as letting gate work (16.1) proceed on the unmerged implementation PR meanwhile, because nothing merges and nothing is accepted. That reading is put to her explicitly, pending her answer (ADR-0028, judge run 2).
+0. **The five security objections** (CONSTITUTION 6.6). Decided one by one (ADR-0046 decisions 1–5): the answers of 15.1 stand, with two changes. The global extent is `min(OpArrayLength, len)` (6.3, row T10b). Rows (a)–(d) of section 12 also bind the test host. The decision settles the design trade-offs. It does not replace the security re-review, which looks for a reproducer against this text; an objection shown by a reproducer is never waived.
+1. **ADR-0003's kernel-aliasing condition** is met by the third means of section 8, a static rule on IR. Confirmed (ADR-0046 decision 7), on the condition that the gate of 16.1 reports zero violations.
+2. **`f64` on SPIR-V** stays `unsupported_spirv` (10.2 item 3). Confirmed (ADR-0046 decision 7).
+3. **Gate work proceeds** on the unmerged implementation PR. Confirmed (ADR-0046 decision 7): nothing merges and nothing is accepted before the passes.
 
 ## 15. Domain review and adversarial passes
 
@@ -1244,7 +1248,7 @@ ADR-0028 does **not** amend ADR-0025 decision 7. Its "RFC acceptance" row govern
 | Signal | Action |
 |---|---|
 | The first blocking finding inside the profile after this revision (in pass 4, the security re-review, or a rule defect the gate finds: an accepted kernel that races, makes an unrecorded access outside an object or binding, depends on the schedule, or makes the interpreter disagree with lavapipe) | A judged per-case ADR. It may narrow the profile once more: at most **one** further narrowing for RFC-0015 |
-| A second blocking finding inside the profile, or a narrowing that would break L1/L2 (R5) or ADR-0003's kernel-aliasing condition | Lumina |
+| A second blocking finding inside the profile, or a narrowing that would break L1/L2 (R5) or ADR-0003's kernel-aliasing condition | The decision agent (CONSTITUTION 6.7; ADR-0046 decision 8) |
 
 
 ### 16.3 Implementation plan (built before acceptance, merged after)
