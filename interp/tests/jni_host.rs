@@ -585,7 +585,8 @@ fn a_native_thread_attaches_and_detaches() {
         assert!(!vm.host.jvm.threads[t].attached);
         // Its `JNIEnv` after `DetachCurrentThread` is no longer one.
         let d = vm.call_c("worker", &[VM, 1]).unwrap_err();
-        assert!(d.msg.contains("thread 1 is not attached"), "{}", d.msg);
+        assert!(d.msg.contains("stale JNIEnv"), "{}", d.msg);
+        assert!(d.msg.contains("thread 1 detached"), "{}", d.msg);
         // Left attached, it stays attached; `GetEnv` then succeeds, which `worker` reports.
         vm.call_c("worker", &[VM, 2]).unwrap();
         assert!(vm.host.jvm.threads[t].attached);
@@ -608,6 +609,264 @@ fn a_native_thread_attaches_and_detaches() {
             "{}",
             d.msg
         );
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round 1 of #180: the buffer a call was given (B1), and the JNI specification at
+// its edges (N1 to N5).
+// ---------------------------------------------------------------------------------------
+
+/// `tests/adversarial/jni_host/buffer_bounds.onu`: copies through a buffer that is part of a
+/// larger memory object.
+const BUF: &str = include_str!("../../tests/adversarial/jni_host/buffer_bounds.onu");
+
+fn with_buf<T: Send>(f: impl FnOnce(&mut Machine<JniHost>) -> T + Send) -> T {
+    with_loaded(BUF, Model::for_source(BUF).unwrap(), f)
+}
+
+fn buf(vm: &mut Machine<JniHost>, k: i32) -> Result<JVal, Diag> {
+    vm.call_native(
+        "dev/x/Buf",
+        "run",
+        RUN,
+        None,
+        &[JVal::I(k), jstr("ABCDEFGH")],
+    )
+}
+
+/// Attack `k` and `k + 2 * step`, … of the four families are stopped and named; the call
+/// after each (`k + 1`) is the legal form and gives `legal`.
+fn buffer_family(first: i32, legal: [i32; 4]) {
+    let fns = [
+        ("GetStringRegion", "writes"),
+        ("NewString", "reads"),
+        ("GetIntArrayRegion", "writes"),
+        ("SetIntArrayRegion", "reads"),
+    ];
+    with_buf(|vm| {
+        for (i, (f, verb)) in fns.iter().enumerate() {
+            let k = first + 2 * i as i32;
+            let d = buf(vm, k).expect_err("the host let the copy through");
+            assert!(d.msg.contains(f), "{k}: {}", d.msg);
+            assert!(d.msg.contains(verb), "{k}: {}", d.msg);
+            assert!(d.msg.contains("outside the buffer"), "{k}: {}", d.msg);
+            assert!(d.msg.contains("through a buffer of 4"), "{k}: {}", d.msg);
+            // Nothing was copied and no exception is left; the same call inside the buffer
+            // works and leaves the neighbour as it was.
+            assert_eq!(vm.host.jvm.pending(), None, "{k}");
+            assert_eq!(buf(vm, k + 1).unwrap(), JVal::I(legal[i]), "{}", k + 1);
+        }
+    });
+}
+
+#[test]
+fn a_copy_past_a_struct_field_is_named() {
+    // `Two { a: [u16; 4], b: [u16; 4] }`, the call gets `&mut w.a` and a count of 8: the
+    // reproducer of the review, where `w.b` was overwritten without an error.
+    buffer_family(1, [6807, 4, 7, 500]);
+}
+
+#[test]
+fn a_copy_past_a_row_of_an_array_is_named() {
+    // `[[T; 4]; 2]`, the call gets `&mut m[0]` and a count of 8.
+    buffer_family(11, [6807, 4, 7, 500]);
+}
+
+#[test]
+fn a_copy_past_the_array_of_an_element_pointer_is_named() {
+    // `&mut w.u[4]` of a field `u: [T; 8]`, a count of 5: the pointer's type has no length,
+    // the allocation's has.
+    buffer_family(21, [6807, 4, 8, 500]);
+    with_buf(|vm| {
+        // A pointer to a lone value is a buffer of one.
+        let d = buf(vm, 29).unwrap_err();
+        assert!(
+            d.msg
+                .contains("GetStringRegion: writes 2 element(s) through a buffer of 1"),
+            "{}",
+            d.msg
+        );
+    });
+}
+
+#[test]
+fn a_c_string_ends_inside_its_buffer() {
+    with_buf(|vm| {
+        // Four bytes without a NUL in `a: [u8; 4]`; the NUL is in the next field.
+        let d = buf(vm, 9).unwrap_err();
+        assert!(d.msg.contains("FindClass"), "{}", d.msg);
+        assert!(
+            d.msg.contains("not NUL-terminated inside its buffer"),
+            "{}",
+            d.msg
+        );
+        assert_eq!(buf(vm, 10).unwrap(), JVal::I(1));
+    });
+}
+
+#[test]
+fn the_stated_limit_of_the_buffer_check() {
+    // ADR-0034 decision 3: a pointer to element 2 of `[u16; 8]` that the program means as a
+    // range of two is bounded by the array's end, not by the range: six units are written
+    // and nothing is reported. If this starts to fail, the host got stricter: update the ADR
+    // and `spec/ir-v0.md`.
+    with_buf(|vm| assert_eq!(buf(vm, 30).unwrap(), JVal::I(7007)));
+}
+
+/// `tests/adversarial/jni_host/spec_edges.onu`.
+const EDGES: &str = include_str!("../../tests/adversarial/jni_host/spec_edges.onu");
+const EDGE: &str = "dev/x/Edge";
+
+fn with_edges<T: Send>(model: Model, f: impl FnOnce(&mut Machine<JniHost>) -> T + Send) -> T {
+    with_loaded(EDGES, model, f)
+}
+
+fn edges_model() -> Model {
+    Model::for_source(EDGES).unwrap()
+}
+
+fn edge(vm: &mut Machine<JniHost>, k: i32) -> Result<JVal, Diag> {
+    vm.call_native(EDGE, "edge", RUN, None, &[JVal::I(k), jstr("abcd")])
+}
+
+#[test]
+fn get_env_grants_only_the_jni_versions_the_jvm_has() {
+    with_edges(edges_model(), |vm| {
+        let ver = |vm: &mut Machine<JniHost>, v: i32| {
+            vm.call_native(EDGE, "ver", "(I)I", None, &[JVal::I(v)])
+                .unwrap()
+        };
+        for v in [0x10001, 0x10002, 0x10004, 0x10006] {
+            assert_eq!(ver(vm, v), JVal::I(0), "{v:#x}");
+        }
+        // Not a version constant, or one above the JVM's: `JNI_EVERSION`, and NULL in `*penv`
+        // (`ver` adds 1000 when it is not).
+        for v in [
+            0,
+            7,
+            0x10003,
+            0x10005,
+            0x10007,
+            0x10008,
+            0x90000,
+            0x7fff_ffff,
+            i32::MIN,
+            -1,
+        ] {
+            assert_eq!(ver(vm, v), JVal::I(JNI_EVERSION), "{v:#x}");
+        }
+        // A newer JVM grants its own constants and still nothing between them.
+        vm.host.jvm.max_version = 0x0009_0000;
+        assert_eq!(ver(vm, 0x10008), JVal::I(0));
+        assert_eq!(ver(vm, 0x90000), JVal::I(0));
+        assert_eq!(ver(vm, 0x10007), JVal::I(JNI_EVERSION));
+        assert_eq!(ver(vm, 0xa0000), JVal::I(JNI_EVERSION));
+    });
+    assert!(version_supported(0x10006, JNI_VERSION_1_6));
+    assert!(!version_supported(0x10006, 0x10004));
+}
+
+#[test]
+fn the_jnienv_of_an_earlier_attach_is_stale() {
+    for (k, want) in [
+        // A read of the old `JNIEnv`'s table word.
+        (1, "read at"),
+        // A call through the live table with the old `JNIEnv*`.
+        (2, "GetVersion: stale JNIEnv"),
+    ] {
+        with_edges(edges_model(), |vm| {
+            let t = vm.host.jvm.new_thread(false);
+            vm.host.jvm.set_thread(t);
+            // The second attach gives another address (`reattach` checks it) that works.
+            assert_eq!(
+                vm.call_c("reattach", &[VM, 0]).unwrap() as i32,
+                JNI_VERSION_1_6
+            );
+            assert_eq!(vm.host.jvm.env_of(t), 0);
+            let d = vm.call_c("reattach", &[VM, k]).unwrap_err();
+            assert!(d.msg.contains(want), "{k}: {}", d.msg);
+            assert!(d.msg.contains("stale JNIEnv"), "{k}: {}", d.msg);
+            assert!(d.msg.contains("thread 1 detached"), "{k}: {}", d.msg);
+            // The thread is attached (the failed run did not reach its detach) with a
+            // `JNIEnv` no other attach had.
+            let e = vm.host.jvm.env_of(t);
+            assert!(e != 0 && e != vm.host.jvm.env_of(0));
+        });
+    }
+}
+
+#[test]
+fn find_class_without_a_java_frame_uses_the_system_loader() {
+    let lookup = |vm: &mut Machine<JniHost>, k: u64| {
+        let t = vm.host.jvm.new_thread(false);
+        vm.host.jvm.set_thread(t);
+        let r = vm.call_c("lookup", &[VM, k]).unwrap() as i32;
+        assert_eq!(vm.host.jvm.pending(), None);
+        vm.host.jvm.set_thread(0);
+        r
+    };
+    // HotSpot: the system loader is the application loader. It finds the app class and the
+    // boot classes, not a class of another loader.
+    let mut hotspot = edges_model();
+    let mut other = app_class("p/Other", &[]);
+    other.loader = APP2;
+    hotspot.classes.push(other);
+    with_edges(hotspot, |vm| {
+        assert_eq!(lookup(vm, 0), 1);
+        assert_eq!(lookup(vm, 1), 1);
+        assert_eq!(lookup(vm, 2), 0);
+        // Inside a native the class of the native is found.
+        assert_eq!(edge(vm, 10).unwrap(), JVal::I(1));
+    });
+    // ART: a thread the program attached does not see the app's classes.
+    let mut art = Model::art();
+    art.classes
+        .extend(edges_model().classes.into_iter().filter(|c| c.name == EDGE));
+    with_edges(art, |vm| {
+        assert_eq!(lookup(vm, 0), 0);
+        assert_eq!(lookup(vm, 1), 1);
+        assert_eq!(edge(vm, 10).unwrap(), JVal::I(1));
+    });
+}
+
+#[test]
+fn the_host_follows_the_jni_specification_at_its_edges() {
+    with_edges(edges_model(), |vm| {
+        // `PushLocalFrame` is one of the calls JNI allows with an exception pending.
+        assert_eq!(edge(vm, 1).unwrap(), JVal::I(0));
+        assert_eq!(vm.host.jvm.pending(), None);
+        assert!(EXEMPT.contains(&"PushLocalFrame"));
+        // `ThrowNew(cls, NULL)`: a throwable without a message.
+        assert_eq!(edge(vm, 2).unwrap(), JVal::I(0));
+        assert_eq!(
+            vm.host.jvm.pending(),
+            Some(("java/lang/IllegalStateException".into(), String::new()))
+        );
+        vm.host.jvm.clear_pending();
+        // `NewString(NULL, 0)` is the empty string; with a length it is an error.
+        assert_eq!(edge(vm, 3).unwrap(), JVal::I(0));
+        let d = edge(vm, 4).unwrap_err();
+        assert!(
+            d.msg.contains("NewString: a NULL buffer with length 3"),
+            "{}",
+            d.msg
+        );
+        // `IsSameObject` is identity: a global of the string is the string, two new strings
+        // of one text are two objects, NULL is NULL only.
+        assert_eq!(edge(vm, 5).unwrap(), JVal::I(1010));
+        // `IsInstanceOf(NULL, cls)` is true.
+        assert_eq!(edge(vm, 6).unwrap(), JVal::I(11));
+        // `DeleteLocalRef(NULL)`, `DeleteGlobalRef(NULL)`; `NewGlobalRef(NULL)` is NULL.
+        assert_eq!(edge(vm, 7).unwrap(), JVal::I(0));
+        assert_eq!(vm.host.jvm.global_count(), 1);
+        let d = edge(vm, 8).unwrap_err();
+        assert!(
+            d.msg.contains("local reference table overflow"),
+            "{}",
+            d.msg
+        );
+        assert_eq!(edge(vm, 9).unwrap(), JVal::I(17));
     });
 }
 

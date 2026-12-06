@@ -266,6 +266,19 @@ struct Jvm {
     locals: usize,
     /// `EnsureLocalCapacity` asked for.
     capacity: Option<i32>,
+    /// Local references live in the frame of the current (or next) native call: those the
+    /// test made for its arguments and those the call made, less the deleted ones.
+    live: usize,
+    /// What that frame holds: JNI's 16, or more after `EnsureLocalCapacity` (as `host.jni`,
+    /// ADR-0034 decision 3).
+    frame_cap: usize,
+    /// The object each reference refers to (`IsSameObject` is identity): one per class and
+    /// per loader, a new one for every other object made.
+    ids: HashMap<u64, u64>,
+    canon: HashMap<String, u64>,
+    next_id: u64,
+    /// The identity of the pending exception.
+    pending_id: u64,
     /// Bound natives: (declaring class, name, descriptor) -> code address.
     natives: BTreeMap<(String, String, String), u64>,
     /// Each `RegisterNatives` call: (class, [(name, descriptor)]).
@@ -277,8 +290,9 @@ struct Jvm {
 }
 
 /// JNI functions that may be called with an exception pending (JNI
-/// specification, "Exceptions"; CheckJNI aborts on any other).
-const EXEMPT: [&str; 10] = [
+/// specification, "Exception Handling"; CheckJNI aborts on any other).
+const EXEMPT: [&str; 11] = [
+    "PushLocalFrame",
     "ExceptionCheck",
     "ExceptionOccurred",
     "ExceptionClear",
@@ -327,6 +341,12 @@ impl Jvm {
             calls: Vec::new(),
             locals: 0,
             capacity: None,
+            live: 0,
+            frame_cap: 16,
+            ids: HashMap::new(),
+            canon: HashMap::new(),
+            next_id: 0,
+            pending_id: 0,
             natives: BTreeMap::new(),
             register_calls: Vec::new(),
             unregistered: Vec::new(),
@@ -335,10 +355,29 @@ impl Jvm {
     }
 
     fn local(&mut self, o: Obj) -> u64 {
+        let id = self.identity(&o);
+        self.local_of(o, id)
+    }
+
+    /// A new local reference to the object with identity `id`.
+    fn local_of(&mut self, o: Obj, id: u64) -> u64 {
         self.next += 0x10;
         self.locals += 1;
+        self.live += 1;
         self.refs.insert(self.next, (o, false));
+        self.ids.insert(self.next, id);
         self.next
+    }
+
+    /// The identity of `o` when a reference to it is made: a class and a loader are one
+    /// object each; anything else is a new object.
+    fn identity(&mut self, o: &Obj) -> u64 {
+        self.next_id += 1;
+        let fresh = self.next_id;
+        match o {
+            Obj::Class(_) | Obj::Loader(_) => *self.canon.entry(format!("{o:?}")).or_insert(fresh),
+            _ => fresh,
+        }
     }
 
     fn string(&mut self, units: &[u16]) -> u64 {
@@ -361,6 +400,8 @@ impl Jvm {
 
     fn raise(&mut self, class: &str, msg: &str) {
         assert!(self.pending.is_none(), "raise with an exception pending");
+        self.next_id += 1;
+        self.pending_id = self.next_id;
         self.pending = Some(Obj::Throwable(class.into(), msg.into()));
     }
 
@@ -397,7 +438,14 @@ impl Jvm {
                 ));
             }
             self.calls.push(name);
-            (name, self.env_fn(m, name)?)
+            let r = self.env_fn(m, name)?;
+            if self.live > self.frame_cap {
+                return Err(format!(
+                    "{name}: local reference table overflow: the frame holds {} references, more than its capacity ({})",
+                    self.live, self.frame_cap
+                ));
+            }
+            (name, r)
         } else {
             let name = VM_FNS[i - ENV_FNS.len()];
             if m.x[0] != VM {
@@ -524,10 +572,16 @@ impl Jvm {
                 if len < 0 {
                     return Err(format!("NewString with length {len}"));
                 }
+                // JNI: the characters may be NULL, and then the length must be 0.
+                if p == 0 && len != 0 {
+                    return Err(format!("NewString: a NULL buffer with length {len}"));
+                }
                 let mut bytes = vec![0u8; 2 * len as usize];
-                m.mem
-                    .read(p, &mut bytes, mem::PROT_READ)
-                    .map_err(|a| format!("NewString: buffer {a:#x} not readable"))?;
+                if p != 0 {
+                    m.mem
+                        .read(p, &mut bytes, mem::PROT_READ)
+                        .map_err(|a| format!("NewString: buffer {a:#x} not readable"))?;
+                }
                 let units: Vec<u16> = bytes
                     .chunks(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -541,7 +595,7 @@ impl Jvm {
             }
             "ExceptionCheck" => self.pending.is_some() as u64,
             "ExceptionOccurred" => match self.pending.clone() {
-                Some(o) => self.local(o),
+                Some(o) => self.local_of(o, self.pending_id),
                 None => 0,
             },
             "ExceptionClear" => {
@@ -553,6 +607,7 @@ impl Jvm {
                 if !matches!(o, Obj::Throwable(..)) {
                     return Err(format!("Throw of {o:?}"));
                 }
+                self.pending_id = self.ids[&m.x[1]];
                 self.pending = Some(o);
                 0
             }
@@ -572,7 +627,12 @@ impl Jvm {
                 if !self.model.is_subclass(&class, "java/lang/Throwable") {
                     return Err(format!("ThrowNew of {class}, not a Throwable"));
                 }
-                let msg = from_mutf8(&cstr_bytes(m, m.x[2])?)?;
+                // JNI: the message may be NULL (a throwable without one; "" here).
+                let msg = if m.x[2] == 0 {
+                    String::new()
+                } else {
+                    from_mutf8(&cstr_bytes(m, m.x[2])?)?
+                };
                 self.raise(&class, &msg);
                 0
             }
@@ -612,39 +672,55 @@ impl Jvm {
                 self.local(Obj::Method(mid.0))
             }
             "IsSameObject" => {
-                let a = if m.x[1] == 0 {
-                    None
-                } else {
-                    Some(self.obj(m.x[1], name)?)
+                // Identity, not equality: two strings of one text are two objects.
+                let id = |h: u64| -> Result<Option<u64>, String> {
+                    if h == 0 {
+                        return Ok(None);
+                    }
+                    self.obj(h, name)?;
+                    Ok(Some(self.ids[&h]))
                 };
-                let b = if m.x[2] == 0 {
-                    None
-                } else {
-                    Some(self.obj(m.x[2], name)?)
-                };
-                (a == b) as u64
+                (id(m.x[1])? == id(m.x[2])?) as u64
             }
             "IsInstanceOf" => {
-                let o = self.obj(m.x[1], name)?;
                 let c = self.class_name(m.x[2], name)?;
-                self.instance_of(&o, &c) as u64
+                // JNI: a NULL object can be cast to any class.
+                if m.x[1] == 0 {
+                    1
+                } else {
+                    let o = self.obj(m.x[1], name)?;
+                    self.instance_of(&o, &c) as u64
+                }
             }
             "NewGlobalRef" => {
+                // JNI: NULL for NULL.
+                if m.x[1] == 0 {
+                    return Ok(0);
+                }
                 let o = self.obj(m.x[1], name)?;
                 let k = self.calls.iter().filter(|c| **c == name).count() - 1;
                 if self.fault == Fault::GlobalRefOomAt(k) {
                     self.raise("java/lang/OutOfMemoryError", "fault");
                     return Ok(0);
                 }
+                let id = self.ids[&m.x[1]];
                 self.next += 0x10;
                 self.refs.insert(self.next, (o, true));
+                self.ids.insert(self.next, id);
                 self.next
             }
             "DeleteGlobalRef" | "DeleteLocalRef" => {
+                // JNI: NULL is ignored.
+                if m.x[1] == 0 {
+                    return Ok(0);
+                }
                 let global = name == "DeleteGlobalRef";
                 match self.refs.get(&m.x[1]) {
                     Some((_, g)) if *g == global => {
                         self.refs.remove(&m.x[1]);
+                        if !global {
+                            self.live = self.live.saturating_sub(1);
+                        }
                     }
                     _ => return Err(format!("{name} of {:#x}", m.x[1])),
                 }
@@ -652,6 +728,16 @@ impl Jvm {
             }
             "EnsureLocalCapacity" => {
                 self.capacity = Some(int(1));
+                if int(1) < 0 {
+                    return Err(format!("EnsureLocalCapacity({})", int(1)));
+                }
+                self.frame_cap = self.frame_cap.max(self.live + int(1) as usize);
+                0
+            }
+            "GetJavaVM" => {
+                m.mem
+                    .write(m.x[1], &VM.to_le_bytes(), false)
+                    .map_err(|a| format!("GetJavaVM: {a:#x} not writable"))?;
                 0
             }
             "RegisterNatives" => {
@@ -711,17 +797,19 @@ impl Jvm {
             "GetEnv" => {
                 let (penv, version) = (m.x[1], m.x[2] as u32 as i32);
                 self.asked_version = Some(version);
+                // A JVM of JNI 1.6 grants the version constants up to its own and nothing else
+                // (0, 7, 0x10003, a negative number). The JNI specification: `*penv` is NULL
+                // when the version is refused.
+                let known = [0x10001, 0x10002, 0x10004, 0x10006].contains(&version);
                 let (code, env) = match self.fault {
-                    Fault::GetEnvVersion => (JNI_EVERSION as u32 as u64, None),
-                    Fault::GetEnvNull => (JNI_OK, Some(0)),
-                    _ if version as u64 > JNI_VERSION_1_6 => (JNI_EVERSION as u32 as u64, None),
-                    _ => (JNI_OK, Some(ENV)),
+                    Fault::GetEnvVersion => (JNI_EVERSION as u32 as u64, 0),
+                    Fault::GetEnvNull => (JNI_OK, 0),
+                    _ if !known => (JNI_EVERSION as u32 as u64, 0),
+                    _ => (JNI_OK, ENV),
                 };
-                if let Some(e) = env {
-                    m.mem
-                        .write(penv, &e.to_le_bytes(), false)
-                        .map_err(|a| format!("GetEnv: {a:#x} not writable"))?;
-                }
+                m.mem
+                    .write(penv, &env.to_le_bytes(), false)
+                    .map_err(|a| format!("GetEnv: {a:#x} not writable"))?;
                 Ok(code)
             }
             other => Err(format!("the library called {other}, which it never needs")),
@@ -743,6 +831,7 @@ fn ret_kind(name: &str) -> Ret {
         | "Throw"
         | "GetEnv"
         | "EnsureLocalCapacity"
+        | "GetJavaVM"
         | "RegisterNatives"
         | "UnregisterNatives" => Ret::Int,
         "ExceptionCheck" | "IsSameObject" | "IsInstanceOf" => Ret::Bool,
@@ -847,14 +936,15 @@ impl Sim {
         let x18 = m.x[18];
         let d: Vec<u64> = m.vreg[8..16].to_vec();
         jvm.locals = 0;
-        let r = m
-            .call(fns, addr, args, LIMIT, &mut |m, i| jvm.host(m, i))
-            .map_err(|e| match e {
-                a64_sim::CallError::Stop(a64_sim::Stop::Signal { .. }) => {
-                    format!("{e} (trap kind {:?})", trap_at(m))
-                }
-                e => e.to_string(),
-            })?;
+        let r = m.call(fns, addr, args, LIMIT, &mut |m, i| jvm.host(m, i));
+        // The call's frame ends with it: the next call starts with 16 entries again.
+        (jvm.live, jvm.frame_cap) = (0, 16);
+        let r = r.map_err(|e| match e {
+            a64_sim::CallError::Stop(a64_sim::Stop::Signal { .. }) => {
+                format!("{e} (trap kind {:?})", trap_at(m))
+            }
+            e => e.to_string(),
+        })?;
         if m.x[18] != x18 {
             return Err("x18 (platform register) changed".into());
         }
@@ -1065,6 +1155,141 @@ fn the_interpreter_on_host_jni_agrees_with_a64_sim() {
         "cg-a64 jni round trip: a64-sim agrees with the interpreter on host.jni ({} cases)",
         cases.len()
     );
+}
+
+/// `tests/adversarial/jni_host/spec_edges.onu`: raw JNI at the edges of the specification
+/// (review of #180, N1, N4 and N5).
+const EDGES: &str = include_str!("../../tests/adversarial/jni_host/spec_edges.onu");
+
+#[test]
+fn the_two_java_models_agree_at_the_edges_of_the_specification() {
+    use onuri_interp::jni_host as ij;
+    const EDGE: &str = "dev/x/Edge";
+    const EDGE_DESC: &str = "(ILjava/lang/String;)I";
+    let m = module(EDGES);
+    let mut sim = lib(
+        EDGES,
+        vec![app_class(
+            EDGE,
+            &[("edge", EDGE_DESC, true, true), ("ver", "(I)I", true, true)],
+        )],
+    );
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    // What both runs are compared by: the result (an error by the part of its text that names
+    // it), the exception left pending and the JNI calls made, in order.
+    type Seen = (
+        Result<i32, &'static str>,
+        Option<(String, String)>,
+        Vec<&'static str>,
+    );
+    let named = |e: &str| -> &'static str {
+        for part in [
+            "local reference table overflow",
+            "NewString: a NULL buffer with length 3",
+        ] {
+            if e.contains(part) {
+                return part;
+            }
+        }
+        panic!("an error neither model should give: {e}")
+    };
+    onuri_interp::interp::with_stack(|| {
+        let model = ij::Model::for_source(EDGES).unwrap();
+        let mut vm = onuri_interp::interp::Machine::new(&m, ij::JniHost::new(model)).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap() as u64, JNI_VERSION_1_6);
+        assert_eq!(vm.host.jvm.calls, sim.jvm.calls, "the calls of JNI_OnLoad");
+        let mut both = |name: &str, desc: &str, k: i32, with_string: bool| -> Seen {
+            let mut args = vec![k as u32 as u64];
+            let mut jargs = vec![ij::JVal::I(k)];
+            if with_string {
+                args.push(sim.jvm.string(&[0x61, 0x62, 0x63, 0x64]));
+                jargs.push(ij::JVal::L(Some(ij::Obj::Str(vec![
+                    0x61, 0x62, 0x63, 0x64,
+                ]))));
+            }
+            let native: Seen = (
+                sim.call_static(EDGE, name, desc, &args)
+                    .map(|r| r as u32 as i32)
+                    .map_err(|e| named(&e)),
+                pending(&sim.jvm),
+                sim.jvm.calls.clone(),
+            );
+            sim.jvm.pending = None;
+            let before = vm.host.jvm.calls.len();
+            let interp: Seen = (
+                vm.call_native(EDGE, name, desc, None, &jargs)
+                    .map(|v| match v {
+                        ij::JVal::I(v) => v,
+                        o => panic!("{o:?}"),
+                    })
+                    .map_err(|d| named(&d.msg)),
+                vm.host.jvm.pending(),
+                vm.host.jvm.calls[before..].to_vec(),
+            );
+            vm.host.jvm.clear_pending();
+            assert_eq!(native, interp, "{name}({k})");
+            native
+        };
+        // `edge(1)` needs `PushLocalFrame`, which the mock does not have.
+        let mut seen = Vec::new();
+        for k in 2..=10 {
+            seen.push((k, both("edge", EDGE_DESC, k, true)));
+        }
+        let result = |k: i32| seen.iter().find(|s| s.0 == k).unwrap().1.clone();
+        // The calls are made, and both models answer as the JNI specification says:
+        // `ThrowNew(cls, NULL)`, `NewString(NULL, 0)` and `(NULL, 3)`, `IsSameObject`
+        // (identity), `IsInstanceOf(NULL, cls)`, the three NULL references, 17 locals.
+        assert_eq!(result(2).0, Ok(0));
+        assert_eq!(
+            result(2).1,
+            Some(("java/lang/IllegalStateException".into(), String::new()))
+        );
+        assert_eq!(result(3).0, Ok(0));
+        assert_eq!(result(4).0, Err("NewString: a NULL buffer with length 3"));
+        assert_eq!(result(5).0, Ok(1010));
+        assert_eq!(
+            result(5).2.iter().filter(|c| **c == "IsSameObject").count(),
+            4
+        );
+        assert_eq!(result(6).0, Ok(11));
+        // (After the glue's own `IsInstanceOf` of the string argument.)
+        assert_eq!(
+            result(7).2,
+            [
+                "IsInstanceOf",
+                "DeleteLocalRef",
+                "DeleteGlobalRef",
+                "NewGlobalRef"
+            ]
+        );
+        assert_eq!(result(7).0, Ok(0));
+        assert_eq!(result(8).0, Err("local reference table overflow"));
+        assert_eq!(result(9).0, Ok(17));
+        assert_eq!(result(10).0, Ok(1));
+        // `GetEnv`: the version constants up to 1.6 and nothing else; `*penv` is NULL when
+        // refused (`ver` adds 1000 to the error when it is not).
+        for v in [
+            0x10006,
+            0x10004,
+            0x10002,
+            0x10001,
+            0,
+            7,
+            0x10003,
+            0x10005,
+            0x10008,
+            i32::MIN,
+            -1,
+        ] {
+            let want = if matches!(v, 0x10001 | 0x10002 | 0x10004 | 0x10006) {
+                0
+            } else {
+                JNI_EVERSION
+            };
+            assert_eq!(both("ver", "(I)I", v, false).0, Ok(want), "GetEnv({v:#x})");
+        }
+    });
+    println!("cg-a64 jni round trip: the mock JVM and host.jni agree at the edges of JNI");
 }
 
 #[test]

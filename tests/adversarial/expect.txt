@@ -2386,6 +2386,38 @@ reject type rule=unsafe_required line=6
 == jni_export/two_targets.onu
 reject parse line=5 msg=`#[export(jni = "…")]` is written once: a function implements one Java method (RFC-0011 4.5)
 
+== jni_host/buffer_bounds.onu
+accept
+host: jni load=65542 natives=1 globals=1 | a64-so ok
+jni run 1 s:ABCDEFGH: error GetStringRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 2 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 3 s:ABCDEFGH: error NewString: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 4 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 5 s:ABCDEFGH: error GetIntArrayRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 6 s:ABCDEFGH: I(7) locals=0 globals=1
+jni run 7 s:ABCDEFGH: error SetIntArrayRegion: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 8 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 9 s:ABCDEFGH: error FindClass: a C string is not NUL-terminated inside its buffer (4 bytes) locals=0 globals=1
+jni run 10 s:ABCDEFGH: I(1) locals=0 globals=1
+jni run 11 s:ABCDEFGH: error GetStringRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 12 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 13 s:ABCDEFGH: error NewString: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 14 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 15 s:ABCDEFGH: error GetIntArrayRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 16 s:ABCDEFGH: I(7) locals=0 globals=1
+jni run 17 s:ABCDEFGH: error SetIntArrayRegion: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 18 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 21 s:ABCDEFGH: error GetStringRegion: writes 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 22 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 23 s:ABCDEFGH: error NewString: reads 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 24 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 25 s:ABCDEFGH: error GetIntArrayRegion: writes 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 26 s:ABCDEFGH: I(8) locals=0 globals=1
+jni run 27 s:ABCDEFGH: error SetIntArrayRegion: reads 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 28 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 29 s:ABCDEFGH: error GetStringRegion: writes 2 element(s) through a buffer of 1: element 1 is outside the buffer locals=0 globals=1
+jni run 30 s:ABCDEFGH: I(7007) locals=0 globals=1
+
 == jni_host/def_jni_onload.onu
 reject type rule=jni_reserved line=4
 
@@ -2491,7 +2523,7 @@ jni run 12 s:abcd: error ThrowNew of java/lang/String, not a Throwable locals=0 
 jni run 13 s:abcd: error FindClass: not Modified UTF-8: [e0] locals=0 globals=1
 jni run 14 s:abcd: error FindClass: not Modified UTF-8: [70, 2f, f0, 9f, 98, 80] locals=0 globals=1
 jni run 15 s:abcd: I(0) locals=0 globals=1
-jni run 15 s:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: error GetStringRegion: writes element 64 of 80 outside the buffer (out-of-bounds memory access: slot 64 of 64) locals=0 globals=1
+jni run 15 s:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: error GetStringRegion: writes 80 element(s) through a buffer of 64: element 64 is outside the buffer locals=0 globals=1
 jni run 16 s:abcd: error PopLocalFrame without a frame `PushLocalFrame` pushed: it would pop the frame of the native call locals=0 globals=1
 jni run 17 s:abcd: error the native returned with 1 local frame(s) pushed and not popped locals=0 globals=1
 jni run 18 s:abcd: I(3) locals=0 globals=1
@@ -2520,6 +2552,31 @@ jni flag 2: trap boundary_bool: argument 0 of flag is 2 as a `bool` locals=0 glo
 jni @thread 1
 jni run 23 s:abcd: error GetStringLength: the JNIEnv of thread 0 used on thread 1 locals=0 globals=2
 jni run 22 s:abcd: I(4) locals=0 globals=2
+
+== jni_host/spec_edges.onu
+accept
+host: jni load=65542 natives=2 globals=1 | a64-so ok
+jni edge 1 s:abcd: I(0) locals=0 globals=1
+jni edge 2 s:abcd: I(0) pending=java/lang/IllegalStateException("") locals=0 globals=1
+jni edge 3 s:abcd: I(0) locals=0 globals=1
+jni edge 4 s:abcd: error NewString: a NULL buffer with length 3 locals=0 globals=1
+jni edge 5 s:abcd: I(1010) locals=0 globals=1
+jni edge 6 s:abcd: I(11) locals=0 globals=1
+jni edge 7 s:abcd: I(0) locals=0 globals=1
+jni edge 8 s:abcd: error NewString: local reference table overflow: the frame holds 16 references and JNI guarantees room only for the capacity it has (16); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni edge 9 s:abcd: I(17) locals=0 globals=1
+jni edge 10 s:abcd: I(1) locals=0 globals=1
+jni ver 65542: I(0) locals=0 globals=1
+jni ver 65540: I(0) locals=0 globals=1
+jni ver 65538: I(0) locals=0 globals=1
+jni ver 65537: I(0) locals=0 globals=1
+jni ver 0: I(-3) locals=0 globals=1
+jni ver 7: I(-3) locals=0 globals=1
+jni ver 65539: I(-3) locals=0 globals=1
+jni ver 65541: I(-3) locals=0 globals=1
+jni ver 65544: I(-3) locals=0 globals=1
+jni ver -2147483648: I(-3) locals=0 globals=1
+jni ver -1: I(-3) locals=0 globals=1
 
 == loan_alias/att159r_chain_bad.onu
 reject type rule=global_borrow_call line=306

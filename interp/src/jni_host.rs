@@ -6,7 +6,7 @@
 //! each native with `RegisterNatives`; [`Machine::call_native`] then calls a native through the
 //! code address it registered, as a Java call of the method would.
 //!
-//! **Tables.** A `JNIEnv*` and the `JavaVM*` are foreign addresses ([`env_addr`], [`VM`]). Each
+//! **Tables.** A `JNIEnv*` and the `JavaVM*` are foreign addresses ([`Jvm::env_of`], [`VM`]). Each
 //! holds one word, the address of its function table ([`ENV_TABLE`], [`VM_TABLE`]), laid out as
 //! jni.h's `JNINativeInterface_` and `JNIInvokeInterface_` (`front::jni::ENV_FNS`, `VM_FNS`):
 //! every slot is the address of a host function ([`HOST_FNS`]), so the program reaches them the
@@ -19,6 +19,8 @@
 //!
 //! - **The `JNIEnv`.** Every call passes the `JNIEnv*` of the current thread, at the address
 //!   the JVM gave. A copy (`let e = *env;`), a forged one and another thread's are errors.
+//!   Each attach gives a new address, so the `JNIEnv*` of an earlier attach of the same thread
+//!   is stale: a call through it and a read of its table word are errors.
 //! - **Local references** live in frames. A native call and an attached thread get a frame
 //!   with JNI's 16 guaranteed entries; `PushLocalFrame(n)` and `EnsureLocalCapacity(n)` give
 //!   more. A local made past the capacity is an error (`local reference table overflow`); a
@@ -29,11 +31,28 @@
 //!   (`jni_exception_pending`) unless JNI allows it ([`EXEMPT`]).
 //! - **Threads.** A thread is a Java thread (always attached) or a native one, attached by
 //!   `AttachCurrentThread` and detached by `DetachCurrentThread`; `GetEnv` on a detached
-//!   thread gives `JNI_EDETACHED`. The interpreter runs one thread at a time; the driver
-//!   chooses it with [`Jvm::set_thread`].
+//!   thread gives `JNI_EDETACHED`, and for anything but a JNI version constant the JVM has
+//!   ([`version_supported`]) `JNI_EVERSION`; both write NULL. The interpreter runs one thread
+//!   at a time; the driver chooses it with [`Jvm::set_thread`].
+//! - **Class lookup.** `FindClass` inside a native call or a load finds every class of the
+//!   model by name (the glue checks the loader of what it gets). With no Java frame (a thread
+//!   the program attached) it resolves through the system class loader: on HotSpot the
+//!   application loader ([`APP`], which delegates to [`PLATFORM`] and the boot loader, so a
+//!   class of another loader such as [`APP2`] is not found); on ART a loader that sees the
+//!   boot classes only, so no app class is found (`NoClassDefFoundError`).
 //! - **Types.** A reference passed where a class, a string, an array of one kind or a
 //!   `Throwable` is needed must be one; a buffer must hold the element type the function
 //!   copies (`jchar` is `u16`) and be large enough; names are strict Modified UTF-8.
+//! - **Buffers.** A copy of `n` elements through a pointer (`GetStringRegion`, `NewString`,
+//!   `Get<P>ArrayRegion`, `Set<P>ArrayRegion`), a C string and the records of
+//!   `RegisterNatives` stay inside the buffer the pointer names (`Args::room`): at most the
+//!   array length of the pointer's type (`&mut [u16; 4]`: 4), and at most what lies between
+//!   the pointed element and the end of the innermost array of the allocation it is an
+//!   element of ([`Memory::extent`]; one element for a pointer to a lone value or a struct
+//!   field). What is **not** bounded: a pointer to element `i` of an array of `N` that the
+//!   program means as a shorter range (a view `a[i..j]` passed as its data pointer) may be
+//!   copied through up to the array's end, `N - i` elements; the length of a view is not part
+//!   of the pointer.
 //! - **Results.** As a C callee, the host leaves junk above every `jint` and `jboolean` result.
 //!
 //! The Java side ([`Model`]) is the one `cg-a64/tests/jni_roundtrip.rs` models for the native
@@ -44,12 +63,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::Diag;
 use crate::front::jni::{ENV_FNS, VM_FNS};
-use crate::interp::{Ext, Host, Loc, Machine, Memory, Outcome, Val, code_addr};
+use crate::interp::{Ext, Host, Loc, Machine, Memory, Outcome, Val, code_addr, slots};
 use crate::ir::Ty;
 
-/// The `JNIEnv` of thread 0; thread `t`'s is [`env_addr`]`(t)`. One word: [`ENV_TABLE`].
+/// The first `JNIEnv` the JVM gives (thread 0's); every later one (a new thread, a new attach
+/// of a native thread) is [`ENV_STRIDE`] above the one before. One word: [`ENV_TABLE`].
 pub const ENV_BASE: u64 = 0x5000_0000;
-const ENV_STRIDE: u64 = 0x1000;
+pub const ENV_STRIDE: u64 = 0x1000;
 /// `JNINativeInterface_`: one word per entry of `ENV_FNS`.
 pub const ENV_TABLE: u64 = 0x5800_0000;
 /// The `JavaVM`: one word, [`VM_TABLE`].
@@ -69,6 +89,26 @@ pub const JNI_ERR: i32 = -1;
 pub const JNI_EDETACHED: i32 = -2;
 pub const JNI_EVERSION: i32 = -3;
 pub const JNI_VERSION_1_6: i32 = 0x0001_0006;
+/// The JNI version constants of jni.h (1.1, 1.2, 1.4, 1.6, 1.8, 9, 10, 19, 20, 21).
+pub const JNI_VERSIONS: [i32; 10] = [
+    0x0001_0001,
+    0x0001_0002,
+    0x0001_0004,
+    0x0001_0006,
+    0x0001_0008,
+    0x0009_0000,
+    0x000a_0000,
+    0x0013_0000,
+    0x0014_0000,
+    0x0015_0000,
+];
+
+/// Whether a JVM whose newest JNI version is `max` grants `version` in `GetEnv`: only a
+/// version constant of jni.h, and none above its own. Any other value (0, 7, `0x10003`, a
+/// negative number) is `JNI_EVERSION`, as in a JVM.
+pub fn version_supported(version: i32, max: i32) -> bool {
+    JNI_VERSIONS.contains(&version) && version <= max
+}
 
 /// Loaders: 0 is the boot loader (`null` in Java).
 pub const APP: u32 = 1;
@@ -77,24 +117,34 @@ pub const PLATFORM: u32 = 3;
 /// ART's `java.lang.BootClassLoader` instance.
 pub const ART_BOOT: u32 = 4;
 
-/// The `JNIEnv*` of thread `t`.
-pub fn env_addr(t: usize) -> u64 {
-    ENV_BASE + ENV_STRIDE * t as u64
-}
-
-/// JNI functions that may be called with an exception pending (JNI specification,
-/// "Exceptions"; RFC-0011 section 4.7). CheckJNI aborts on any other.
-pub const EXEMPT: [&str; 10] = [
+/// JNI functions that may be called with an exception pending: the list of the JNI
+/// specification (chapter 2, "Exception Handling"), of which RFC-0011 section 4.7 names the
+/// ones `std::jni` uses. CheckJNI aborts on any other. The `Release…` functions,
+/// `DeleteWeakGlobalRef` and `MonitorExit` are on the list although the model does not
+/// provide them: calling one names it as not provided, with or without an exception.
+pub const EXEMPT: [&str; 22] = [
     "ExceptionCheck",
     "ExceptionOccurred",
     "ExceptionClear",
     "ExceptionDescribe",
     "DeleteLocalRef",
     "DeleteGlobalRef",
+    "DeleteWeakGlobalRef",
+    "PushLocalFrame",
     "PopLocalFrame",
+    "MonitorExit",
     "ReleaseStringChars",
     "ReleaseStringUTFChars",
     "ReleaseStringCritical",
+    "ReleasePrimitiveArrayCritical",
+    "ReleaseBooleanArrayElements",
+    "ReleaseByteArrayElements",
+    "ReleaseCharArrayElements",
+    "ReleaseShortArrayElements",
+    "ReleaseIntArrayElements",
+    "ReleaseLongArrayElements",
+    "ReleaseFloatArrayElements",
+    "ReleaseDoubleArrayElements",
 ];
 
 /// The primitive array kinds: descriptor letter, JNI name part, element bits, signed, float.
@@ -345,6 +395,8 @@ pub struct Thread {
     /// A Java thread is always attached and is never detached by native code.
     pub java: bool,
     pub attached: bool,
+    /// Its `JNIEnv*` while it is attached (0 otherwise): a new address at every attach.
+    env: u64,
     frames: Vec<Frame>,
     /// The pending exception (an object).
     pending: Option<usize>,
@@ -366,6 +418,9 @@ pub struct Jvm {
     next_ref: u64,
     next_frame: u64,
     mids: Vec<Mid>,
+    /// The thread each `JNIEnv` address was given to, in the order given: number `k` is at
+    /// `ENV_BASE + ENV_STRIDE * k`. It is live while it is its thread's [`Thread::env`].
+    envs: Vec<usize>,
     pub threads: Vec<Thread>,
     pub current: usize,
     /// Every JNI function called, in order.
@@ -482,10 +537,52 @@ impl Args<'_> {
         }
     }
 
-    /// The NUL-terminated bytes argument `k` points at, without the NUL.
+    /// Whether argument `k` is NULL (the word 0, not a pointer into the program's memory).
+    fn null(&self, k: usize) -> bool {
+        matches!(self.v.get(k), Some(Val::Int { v: 0, .. }))
+    }
+
+    /// The most values of `es` slots each that a copy through `p` may touch: the array length
+    /// of the pointer's type and what the allocation holds from the pointed element to the
+    /// end of the innermost array it is an element of ([`Memory::extent`]), whichever is
+    /// less. `None`: neither is known (the memory object's end is then the only bound).
+    fn room(&self, p: &Val, es: u64) -> Option<u64> {
+        let by_type = match p {
+            Val::Ptr {
+                pointee: Ty::Array(e, n),
+                ..
+            } => Some(n * slots(e) / es),
+            _ => None,
+        };
+        match (by_type, self.mem.extent(p, es)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// A copy of `n` elements through the buffer argument `k` stays inside the buffer.
+    fn fits(&self, k: usize, n: usize, verb: &str) -> Result<(), String> {
+        match self.room(self.ptr(k)?, 1) {
+            Some(m) if n as u64 > m => Err(format!(
+                "{}: {verb} {n} element(s) through a buffer of {m}: element {m} is outside the buffer",
+                self.name
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The NUL-terminated bytes `p` points at, without the NUL.
     fn cstr_at(&self, p: &Val) -> Result<Vec<u8>, String> {
+        let room = self.room(p, 1);
         let mut out = Vec::new();
         loop {
+            if room.is_some_and(|m| out.len() as u64 >= m) {
+                return Err(format!(
+                    "{}: a C string is not NUL-terminated inside its buffer ({} bytes)",
+                    self.name,
+                    out.len()
+                ));
+            }
             match self.mem.read(p, out.len() as u64) {
                 Ok(Val::Int { v: 0, bits: 8, .. }) => return Ok(out),
                 Ok(Val::Int { v, bits: 8, .. }) => out.push(v as u8),
@@ -545,6 +642,7 @@ impl Args<'_> {
 
     /// `n` elements of the buffer argument `k`, as bits.
     fn read_buf(&self, k: usize, n: usize) -> Result<Vec<u64>, String> {
+        self.fits(k, n, "reads")?;
         let p = self.ptr(k)?;
         (0..n)
             .map(|i| match self.mem.read(p, i as u64) {
@@ -562,6 +660,7 @@ impl Args<'_> {
 
     /// Writes `vals` (bits) as elements of type `t` to the buffer argument `k`.
     fn write_buf(&mut self, k: usize, t: &Ty, vals: &[u64]) -> Result<(), String> {
+        self.fits(k, vals.len(), "writes")?;
         let p = self.ptr(k)?.clone();
         for (i, v) in vals.iter().enumerate() {
             let val = match t {
@@ -619,6 +718,7 @@ impl Jvm {
             next_ref: 0x7700_0000,
             next_frame: 0,
             mids: Vec::new(),
+            envs: Vec::new(),
             threads: Vec::new(),
             current: 0,
             calls: Vec::new(),
@@ -642,7 +742,37 @@ impl Jvm {
             attached: java,
             ..Thread::default()
         });
-        self.threads.len() - 1
+        let t = self.threads.len() - 1;
+        if java {
+            self.new_env(t).expect("a JNIEnv address for a Java thread");
+        }
+        t
+    }
+
+    /// Gives thread `t` a `JNIEnv` at an address no thread had before.
+    fn new_env(&mut self, t: usize) -> Result<u64, String> {
+        let e = ENV_BASE + ENV_STRIDE * self.envs.len() as u64;
+        if e >= ENV_TABLE {
+            return Err("the model has no JNIEnv address left (too many attaches)".into());
+        }
+        self.envs.push(t);
+        self.threads[t].env = e;
+        Ok(e)
+    }
+
+    /// The `JNIEnv*` of thread `t`: 0 while it is not attached.
+    pub fn env_of(&self, t: usize) -> u64 {
+        self.threads[t].env
+    }
+
+    /// The thread the JVM gave the `JNIEnv` address `e` to, and whether it is still that
+    /// thread's `JNIEnv` (not after a detach).
+    fn env_owner(&self, e: u64) -> Option<(usize, bool)> {
+        if e < ENV_BASE || !(e - ENV_BASE).is_multiple_of(ENV_STRIDE) {
+            return None;
+        }
+        let t = *self.envs.get(((e - ENV_BASE) / ENV_STRIDE) as usize)?;
+        Some((t, self.threads[t].env == e))
     }
 
     /// Makes thread `t` the one that runs.
@@ -932,23 +1062,11 @@ impl Jvm {
             return Ok(JUNK | (r as u32 as u64));
         }
         let name = ENV_FNS[i];
-        match v.first() {
+        let e = match v.first() {
             Some(Val::Ptr {
                 loc: Loc::Mmio(e), ..
             })
-            | Some(Val::Int { v: e, .. })
-                if *e == env_addr(t) => {}
-            Some(Val::Ptr {
-                loc: Loc::Mmio(e), ..
-            })
-            | Some(Val::Int { v: e, .. })
-                if (0..self.threads.len()).any(|k| env_addr(k) == *e) =>
-            {
-                return Err(format!(
-                    "{name}: the JNIEnv of thread {} used on thread {t}",
-                    (e - ENV_BASE) / ENV_STRIDE
-                ));
-            }
+            | Some(Val::Int { v: e, .. }) => *e,
             Some(Val::Ptr {
                 loc: Loc::Obj { .. },
                 ..
@@ -959,6 +1077,22 @@ impl Jvm {
             }
             other => {
                 return Err(format!("{name}: {other:?} is not the JNIEnv"));
+            }
+        };
+        match self.env_owner(e) {
+            Some((o, false)) => {
+                return Err(format!(
+                    "{name}: stale JNIEnv {e:#x}: thread {o} detached after the JVM gave it (a JNIEnv is valid from its attach to its detach)"
+                ));
+            }
+            Some((o, true)) if o != t => {
+                return Err(format!(
+                    "{name}: the JNIEnv of thread {o} used on thread {t}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(format!("{name}: {:?} is not the JNIEnv", v.first()));
             }
         }
         if !self.threads[t].attached {
@@ -1084,12 +1218,19 @@ impl Jvm {
                 if len < 0 {
                     return Err(format!("NewString with length {len}"));
                 }
-                a.elem(1, 16, false, false)?;
-                let units: Vec<u16> = a
-                    .read_buf(1, len as usize)?
-                    .iter()
-                    .map(|u| *u as u16)
-                    .collect();
+                // JNI: the characters may be NULL, and then the length must be 0.
+                let units: Vec<u16> = if a.null(1) {
+                    if len != 0 {
+                        return Err(format!("NewString: a NULL buffer with length {len}"));
+                    }
+                    Vec::new()
+                } else {
+                    a.elem(1, 16, false, false)?;
+                    a.read_buf(1, len as usize)?
+                        .iter()
+                        .map(|u| *u as u16)
+                        .collect()
+                };
                 let k = self.intern(Obj::Str(units));
                 self.local_to(k, name)?
             }
@@ -1139,7 +1280,15 @@ impl Jvm {
             "FindClass" => {
                 a.count(2)?;
                 let n = a.text(1)?;
-                if self.model.class(&n).is_none() {
+                // With a Java frame (a native call, a load) the model finds a class by name.
+                // Without one the lookup goes through the system class loader: HotSpot's
+                // application loader, which delegates to the platform and boot loaders; on
+                // ART a loader that sees the boot classes only (RFC-0011 section 4.12).
+                let (framed, art) = (self.threads[self.current].depth > 0, self.model.art);
+                let seen = self.model.class(&n).is_some_and(|c| {
+                    framed || c.loader == 0 || (!art && matches!(c.loader, APP | PLATFORM))
+                });
+                if !seen {
                     self.raise("java/lang/NoClassDefFoundError", &n);
                     0
                 } else {
@@ -1153,7 +1302,8 @@ impl Jvm {
                 if !self.model.is_subclass(&class, "java/lang/Throwable") {
                     return Err(format!("ThrowNew of {class}, not a Throwable"));
                 }
-                let msg = a.text(2)?;
+                // JNI: the message may be NULL (a throwable without one; "" in the model).
+                let msg = if a.null(2) { String::new() } else { a.text(2)? };
                 self.raise(&class, &msg);
                 0
             }
@@ -1374,6 +1524,13 @@ impl Jvm {
                     return Err(format!("RegisterNatives with {n} methods"));
                 }
                 let rec = a.ptr(2)?.clone();
+                if let Some(m) = a.room(&rec, 3)
+                    && n as u64 > m
+                {
+                    return Err(format!(
+                        "RegisterNatives: reads {n} record(s) through an array of {m}: record {m} is outside the buffer"
+                    ));
+                }
                 let mut list = Vec::new();
                 let mut bound = Vec::new();
                 for i in 0..n as u64 {
@@ -1438,14 +1595,15 @@ impl Jvm {
                     a.write_word(1, 0)?;
                     return Ok(JNI_EDETACHED);
                 }
-                if version > self.max_version {
+                // The JNI specification: NULL in `*penv` with either failure.
+                if !version_supported(version, self.max_version) {
                     a.write_word(1, 0)?;
                     return Ok(JNI_EVERSION);
                 }
                 let e = if self.faults.contains(&Fault::GetEnvNull) {
                     0
                 } else {
-                    env_addr(t)
+                    self.env_of(t)
                 };
                 a.write_word(1, e)?;
                 Ok(JNI_OK)
@@ -1453,10 +1611,11 @@ impl Jvm {
             "AttachCurrentThread" | "AttachCurrentThreadAsDaemon" => {
                 a.count(3)?;
                 if !self.threads[t].attached {
+                    self.new_env(t)?;
                     self.threads[t].attached = true;
                     self.push_frame(16, true);
                 }
-                a.write_word(1, env_addr(t))?;
+                a.write_word(1, self.env_of(t))?;
                 Ok(JNI_OK)
             }
             "DetachCurrentThread" => {
@@ -1474,6 +1633,7 @@ impl Jvm {
                     self.pop_frame("its thread was detached (DetachCurrentThread)");
                 }
                 self.threads[t].attached = false;
+                self.threads[t].env = 0;
                 self.threads[t].pending = None;
                 Ok(JNI_OK)
             }
@@ -1564,7 +1724,12 @@ impl Host for JniHost {
         let j = &self.jvm;
         let v = if addr == VM {
             VM_TABLE
-        } else if (0..j.threads.len()).any(|t| env_addr(t) == addr) {
+        } else if let Some((t, live)) = j.env_owner(addr) {
+            if !live {
+                return Some(Err(format!(
+                    "read at {addr:#x}: a stale JNIEnv: thread {t} detached after the JVM gave it (a JNIEnv is valid from its attach to its detach)"
+                )));
+            }
             ENV_TABLE
         } else if (ENV_TABLE..ENV_TABLE + 8 * ENV_FNS.len() as u64).contains(&addr)
             && addr.is_multiple_of(8)
@@ -1824,7 +1989,7 @@ impl Machine<'_, JniHost> {
             )));
         }
         let params: Vec<Ty> = f.params.iter().map(|p| p.1.clone()).collect();
-        let env = self.foreign_ptr(addr, name, 0, env_addr(self.host.jvm.current))?;
+        let env = self.foreign_ptr(addr, name, 0, self.host.jvm.env_of(self.host.jvm.current))?;
         let class = class.to_string();
         let args = args.to_vec();
         let name_s = name.to_string();

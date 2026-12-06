@@ -195,6 +195,9 @@ struct Obj {
     readonly: bool,
     /// Returned by `heap.alloc*`: the only objects `heap.free` accepts.
     heap: bool,
+    /// The type the object was allocated as (its slots are that type's scalar leaves), when
+    /// the allocation knows it: what [`Memory::extent`] reads.
+    ty: Option<Ty>,
 }
 
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
@@ -239,8 +242,64 @@ impl Memory {
             freed: false,
             readonly: false,
             heap: false,
+            ty: None,
         });
         self.objs.len() - 1
+    }
+
+    /// [`Memory::alloc`] of one value of type `t`, whose layout the object remembers.
+    fn alloc_ty(&mut self, t: Ty) -> usize {
+        let obj = self.alloc(slots(&t), None);
+        self.objs[obj].ty = Some(t);
+        obj
+    }
+
+    /// How many consecutive values of `es` slots each lie between the slot `p` points at and
+    /// the end of the innermost array of its memory object that this slot starts an element
+    /// of (an array whose elements tile such a value: `es` is a multiple of their slots); 1
+    /// when it starts no such element (a struct field, a lone value). `None` when `p` is no
+    /// pointer into an object whose allocation type is known.
+    /// Hosts bound a foreign copy through a pointer with it (`host.jni`, ADR-0034 decision 3):
+    /// the memory object is the whole struct or array a pointer was derived from, so its end
+    /// alone would let a copy run from one field into the next.
+    pub fn extent(&self, p: &Val, es: u64) -> Option<u64> {
+        fn walk(t: &Ty, at: u64, es: u64) -> Option<u64> {
+            match t {
+                Ty::Array(e, n) => {
+                    let s = slots(e);
+                    if s == 0 || at >= s * n {
+                        return None;
+                    }
+                    let (k, r) = (at / s, at % s);
+                    walk(e, r, es).or((r == 0 && es.is_multiple_of(s)).then(|| (n - k) / (es / s)))
+                }
+                Ty::Struct(_, fs) => {
+                    let mut base = 0;
+                    for f in fs {
+                        let s = slots(f);
+                        if at < base + s {
+                            return walk(f, at - base, es);
+                        }
+                        base += s;
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        let Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            ..
+        } = p
+        else {
+            return None;
+        };
+        let o = &self.objs[*obj];
+        let t = o.ty.as_ref()?;
+        if *idx >= o.slots.len() as u64 {
+            return Some(0);
+        }
+        Some(walk(t, *idx, es).unwrap_or(1))
     }
 
     fn resolve(&self, p: &Val, off: u64) -> Result<(usize, usize), String> {
@@ -309,6 +368,7 @@ impl Memory {
     pub fn alloc_array(&mut self, elem: Ty, vals: Vec<Val>) -> Val {
         let n = vals.len() as u64;
         let obj = self.alloc(n, None);
+        self.objs[obj].ty = Some(Ty::Array(Box::new(elem.clone()), n));
         for (k, v) in vals.into_iter().enumerate() {
             self.objs[obj].slots[k] = Some(v);
         }
@@ -795,6 +855,13 @@ impl<'m, H: Host> Machine<'m, H> {
             if let Some(bs) = &g.bytes {
                 let idx = m.mem.alloc(bs.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
+                o.ty = Some(Ty::Array(
+                    Box::new(Ty::Int {
+                        signed: false,
+                        bits: 8,
+                    }),
+                    bs.len() as u64,
+                ));
                 for (slot, b) in o.slots.iter_mut().zip(bs) {
                     *slot = Some(Val::Int {
                         v: *b as u64,
@@ -819,6 +886,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
                 let idx = m.mem.alloc(vals.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
+                if slots(&g.ty) == o.slots.len() as u64 {
+                    o.ty = Some(g.ty.clone());
+                }
                 for (slot, v) in o.slots.iter_mut().zip(vals) {
                     *slot = Some(v);
                 }
@@ -858,8 +928,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Err(Fault::Halt) => unreachable!(),
                 });
             }
-            let n = slots(&g.ty);
-            let idx = m.mem.alloc(n, None);
+            let idx = m.mem.alloc_ty(g.ty.clone());
             for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
                 *s = vals[k % vals.len()].clone();
             }
@@ -1420,6 +1489,7 @@ impl<'m, H: Host> Machine<'m, H> {
         self.heap_live = live;
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
+        self.mem.objs[obj].ty = Some(Ty::Array(Box::new(t.clone()), n));
         Some(Val::Ptr {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
@@ -1431,7 +1501,7 @@ impl<'m, H: Host> Machine<'m, H> {
     fn new_obj(&mut self, t: &Ty) -> Val {
         Val::Ptr {
             loc: Loc::Obj {
-                obj: self.mem.alloc(slots(t), None),
+                obj: self.mem.alloc_ty(t.clone()),
                 idx: 0,
             },
             volatile: false,
