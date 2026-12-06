@@ -1,0 +1,18 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): an i32 passed to a u32 block parameter on a switch edge (signedness)
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %m = const i32 -1
+    %one = const u32 1
+    %s = const u32 0
+    switch %s, ^d(%one), 0: ^j(%m)
+^j(%b: u32):
+    %k = const u32 1
+    %sh = shr %b, %k
+    call_extern @output(%sh)
+    ret
+^d(%c: u32):
+    ret
+}

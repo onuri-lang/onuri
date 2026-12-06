@@ -1,0 +1,13 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): elem.addr on a u64
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u64 4096
+    %i = const u32 1
+    %p = elem.addr %a, %i
+    %seven = const u32 7
+    call_extern @output(%seven)
+    ret
+}

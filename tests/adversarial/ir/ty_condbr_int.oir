@@ -1,0 +1,17 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): cond_br on a u32 2
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %two = const u32 2
+    %one = const u32 1
+    %zero = const u32 0
+    cond_br %two, ^t, ^e
+^t:
+    call_extern @output(%one)
+    ret
+^e:
+    call_extern @output(%zero)
+    ret
+}

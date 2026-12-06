@@ -1,0 +1,14 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): plain load and store through a volatile pointer
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u64 1073807360
+    %p = inttoptr %a, ptr<volatile u32, private>
+    %one = const u32 1
+    store %p, %one
+    %x = load %p
+    call_extern @output(%x)
+    ret
+}

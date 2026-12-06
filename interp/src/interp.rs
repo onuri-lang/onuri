@@ -2191,6 +2191,37 @@ impl<'m, H: Host> Machine<'m, H> {
         })
     }
 
+    /// A host's result is a value of the extern's declared result type. The verifier types
+    /// the result by the declaration (spec section 8, ADR-0038), so a host value of another
+    /// type (an integer for `-> bool`) would be a mistyped value that no later check sees.
+    fn extern_result(&self, f: &str, v: &Val, line: usize) -> Result<(), Fault> {
+        let Some(e) = self.module.ext(f) else {
+            return Ok(());
+        };
+        let ok = match (v, &e.ret) {
+            (Val::Unit, Ty::Unit)
+            | (Val::Bool(_), Ty::Bool)
+            | (Val::Ptr { .. }, Ty::Ptr { .. }) => true,
+            (Val::Int { signed, bits, .. }, Ty::Int { signed: s, bits: b }) => {
+                signed == s && bits == b
+            }
+            // A function pointer is its code address.
+            (Val::Int { bits: 64, .. }, Ty::FnPtr(_)) => true,
+            (Val::Float { bits, .. }, Ty::Float { bits: b }) => bits == b,
+            _ => false,
+        };
+        if ok {
+            return Ok(());
+        }
+        Err(rt(
+            line,
+            format!(
+                "the host gave {v:?} for extern `{f}`, which is declared to return {:?}",
+                e.ret
+            ),
+        ))
+    }
+
     fn step(&mut self, inst: &'m Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
         let line = inst.line;
         let get = |n: &str| {
@@ -2765,11 +2796,13 @@ impl<'m, H: Host> Machine<'m, H> {
                     self.seed_reads += 1;
                     // RFC-0007: the `Map` hash seed. Every interpreter host gives the same fixed
                     // seed, so runs replay exactly; native hosted targets ask the OS.
-                    return Ok(Val::Int {
+                    let seed = Val::Int {
                         v: self.map_seed,
                         signed: false,
                         bits: 64,
-                    });
+                    };
+                    self.extern_result(f, &seed, line)?;
+                    return Ok(seed);
                 }
                 if name == "wfi" && (self.critical > 0 || self.irq_depth > 0) {
                     return Err(rt(
@@ -2782,7 +2815,10 @@ impl<'m, H: Host> Machine<'m, H> {
                     .call(name, &args, &mut self.mem)
                     .map_err(|m| rt(line, m))?
                 {
-                    Ext::Ret(v) => v,
+                    Ext::Ret(v) => {
+                        self.extern_result(f, &v, line)?;
+                        v
+                    }
                     Ext::Halt => return Err(Fault::Halt),
                     Ext::Interrupts(irqs) => {
                         for irq in irqs {
@@ -2795,6 +2831,7 @@ impl<'m, H: Host> Machine<'m, H> {
                         Val::Unit
                     }
                     Ext::Call { addr, args, ret } => {
+                        self.extern_result(f, &ret, line)?;
                         let f = self.fn_at(addr).ok_or_else(|| {
                             rt(
                                 line,

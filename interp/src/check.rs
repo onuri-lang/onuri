@@ -129,8 +129,7 @@ pub fn coerces(from: &Ty, to: &Ty) -> bool {
 /// Where a value of type `from` flows into a slot of type `to` (a `ret`, a block argument, a
 /// `store`, a `copy.bytes`) and either holds a function pointer, the types must agree by
 /// [`coerces`]: a function pointer never changes its signature on the way (RFC-0011 section
-/// 4.2), which keeps [`indirect_targets`] complete. Other types keep v0's lax rule (spec
-/// section 8: no full type checker yet).
+/// 4.2), which keeps [`indirect_targets`] complete. Every other type is [`value_rules`]'.
 fn fnptr_flow(from: &Ty, to: &Ty) -> bool {
     !(from.has_fnptr() || to.has_fnptr()) || coerces(from, to)
 }
@@ -181,15 +180,7 @@ fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
         {
             bad(line, format!("ret {v}"), from, &f.ret);
         }
-        let jumps: Vec<(&String, &Vec<String>)> = match &b.term {
-            Term::Br(l, a) => vec![(l, a)],
-            Term::CondBr(_, (l1, a1), (l2, a2)) => vec![(l1, a1), (l2, a2)],
-            Term::Switch(_, (d, da), cases) => std::iter::once((d, da))
-                .chain(cases.iter().map(|(_, (l, a))| (l, a)))
-                .collect(),
-            _ => vec![],
-        };
-        for (l, args) in jumps {
+        for (l, args) in jumps(&b.term) {
             let Some(t) = f.blocks.iter().find(|x| &x.label == l) else {
                 continue;
             };
@@ -1729,8 +1720,14 @@ pub fn same_but_space(a: &Ty, b: &Ty) -> bool {
             },
         ) => v1 == v2 && same_but_space(p1, p2),
         (Ty::Array(x, n), Ty::Array(y, k)) => n == k && same_but_space(x, y),
+        // Structs are nominal. One written with no fields names a struct whose layout is
+        // given elsewhere (a class object, which may refer to itself: ADR-0038 decision 8).
         (Ty::Struct(n1, f1), Ty::Struct(n2, f2)) => {
-            n1 == n2 && f1.len() == f2.len() && f1.iter().zip(f2).all(|(x, y)| same_but_space(x, y))
+            n1 == n2
+                && (f1.is_empty()
+                    || f2.is_empty()
+                    || (f1.len() == f2.len()
+                        && f1.iter().zip(f2).all(|(x, y)| same_but_space(x, y))))
         }
         _ => a == b,
     }
@@ -1796,6 +1793,382 @@ fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>
     }
 }
 
+/// A type one value holds: an integer, a `bool`, a float, a pointer or a function pointer.
+/// Memory is read and written one such slot at a time (`load`, `store`, the atomics).
+fn scalar(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Ptr { .. } | Ty::FnPtr(_)
+    )
+}
+
+/// Whether `l` is a value of the scalar type `t`, as `const` writes one: an integer in range, a
+/// `bool` literal, a float or (converted once) an integer for a float type.
+fn lit_fits(t: &Ty, l: &Lit) -> bool {
+    match (t, l) {
+        (Ty::Int { signed, bits }, Lit::Int(v)) => {
+            let (lo, hi) = if *signed {
+                (-(1i128 << (bits - 1)), 1i128 << (bits - 1))
+            } else {
+                (0, 1i128 << bits)
+            };
+            *v >= lo && *v < hi
+        }
+        (Ty::Bool, Lit::Bool(_)) => true,
+        (Ty::Float { .. }, Lit::Float(..) | Lit::Int(_)) => true,
+        _ => false,
+    }
+}
+
+/// The scalar leaves of `t`, in layout order (arrays once: every element is alike).
+fn scalar_leaves<'t>(t: &'t Ty, out: &mut Vec<&'t Ty>) {
+    match t {
+        Ty::Array(e, _) => scalar_leaves(e, out),
+        Ty::Struct(_, fs) => fs.iter().for_each(|f| scalar_leaves(f, out)),
+        Ty::Unit => {}
+        t => out.push(t),
+    }
+}
+
+fn fmt_lit(l: &Lit) -> String {
+    match l {
+        Lit::Int(v) => v.to_string(),
+        Lit::Bool(b) => b.to_string(),
+        Lit::Float(d, _) => format!("{d:?}"),
+    }
+}
+
+/// Whether a value of type `from` may sit where `to` is expected (a `ret`, a block argument,
+/// a `store`), function pointers aside: the same type up to pointer address spaces
+/// ([`same_but_space`], as for call arguments). A type that holds a function pointer is
+/// [`fnptr_flows`]' to judge, which reports it in its own words.
+fn value_flow(from: &Ty, to: &Ty) -> bool {
+    from.has_fnptr() || to.has_fnptr() || same_but_space(from, to)
+}
+
+/// The type rules (spec/ir-v0.md section 8, ADR-0038): every value has a type, and every use
+/// of a value is of that type. The interpreter's values carry their types and the backends'
+/// do not, so without these rules one module computes different results on each: a `u32` 2
+/// that reaches a `bool` block parameter is 2 on the interpreter (`not` gives 0xfffffffd) and
+/// a byte the backends treat as 0 or 1 (`not` gives 3, or 0, or 1). ADR-0007: such a module
+/// is refused, never run.
+///
+/// Call arguments are [`call_types`]' and function-pointer flows [`fnptr_flows`]'; the
+/// conversion widths, `field.addr`, `bounds.check`, the `heap.*_n` operands and `switch`
+/// are checked in [`verify`] itself.
+fn value_rules(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+    let ptr = |v: &str| match ty.get(v) {
+        Some(Ty::Ptr {
+            volatile, pointee, ..
+        }) => Some((*volatile, &**pointee)),
+        _ => None,
+    };
+    let show = |v: &str| ty.get(v).map_or("?".to_string(), fmt_ty);
+    for bl in &f.blocks {
+        for i in &bl.insts {
+            // An operand without a type is reported where it is defined (or as undefined).
+            if operands(&i.op).iter().any(|v| !ty.contains_key(v)) {
+                continue;
+            }
+            let t = |v: &str| &ty[v];
+            let mut e: Vec<String> = Vec::new();
+            match &i.op {
+                Op::Const(t, l) if !lit_fits(t, l) => e.push(format!(
+                    "const {}: `{}` is not a literal of that type",
+                    fmt_ty(t),
+                    fmt_lit(l)
+                )),
+                Op::Bin(op, _, a, b) => {
+                    let bits = matches!(op, BinOp::And | BinOp::Or | BinOp::Xor);
+                    let ok = t(a) == t(b)
+                        && match t(a) {
+                            Ty::Int { .. } => true,
+                            Ty::Bool => bits,
+                            _ => false,
+                        };
+                    if !ok {
+                        e.push(format!(
+                            "{}: needs two operands of one integer type{}, got {} and {}",
+                            format!("{op:?}").to_lowercase(),
+                            if bits { " or two `bool`s" } else { "" },
+                            show(a),
+                            show(b)
+                        ));
+                    }
+                }
+                Op::Not(a) if !matches!(t(a), Ty::Int { .. } | Ty::Bool) => e.push(format!(
+                    "not: needs an integer or a `bool`, got {}",
+                    show(a)
+                )),
+                Op::Cmp(c, a, b) => {
+                    let ok = t(a) == t(b)
+                        && match t(a) {
+                            Ty::Int { .. } | Ty::Float { .. } => true,
+                            Ty::Bool => matches!(c, CmpOp::Eq | CmpOp::Ne),
+                            _ => false,
+                        };
+                    if !ok {
+                        e.push(format!(
+                            "{}: needs two integers or two floats of one type (`eq`/`ne` also two `bool`s), got {} and {}",
+                            format!("{c:?}").to_lowercase(),
+                            show(a),
+                            show(b)
+                        ));
+                    }
+                }
+                Op::Zext(to, a) | Op::Sext(to, a) | Op::Trunc(to, a) => {
+                    let name = match &i.op {
+                        Op::Zext(..) => "zext",
+                        Op::Sext(..) => "sext",
+                        _ => "trunc",
+                    };
+                    if !matches!(to, Ty::Int { .. }) || width(t(a)).is_none() {
+                        e.push(format!(
+                            "{name}.{}: converts an integer or a `bool` to an integer type, got {}",
+                            fmt_ty(to),
+                            show(a)
+                        ));
+                    }
+                }
+                Op::FCvt(to, a) => {
+                    let ok = matches!(
+                        (to, t(a)),
+                        (Ty::Float { .. }, Ty::Float { .. } | Ty::Int { .. })
+                            | (Ty::Int { .. }, Ty::Float { .. })
+                    );
+                    if !ok {
+                        e.push(format!(
+                            "fcvt.{}: converts between a float and an integer or between floats, got {}",
+                            fmt_ty(to),
+                            show(a)
+                        ));
+                    }
+                }
+                Op::FBin(op, a, b) if !(matches!(t(a), Ty::Float { .. }) && t(a) == t(b)) => {
+                    e.push(format!(
+                        "f{}: needs two floats of one type, got {} and {}",
+                        format!("{op:?}").to_lowercase(),
+                        show(a),
+                        show(b)
+                    ))
+                }
+                Op::FNeg(a) if !matches!(t(a), Ty::Float { .. }) => {
+                    e.push(format!("fneg: needs a float, got {}", show(a)))
+                }
+                Op::IntToPtr(a, to)
+                    if !(matches!(to, Ty::Ptr { .. }) && matches!(t(a), Ty::Int { .. })) =>
+                {
+                    e.push(format!(
+                        "inttoptr: makes a pointer type from an integer, got {} to {}",
+                        show(a),
+                        fmt_ty(to)
+                    ))
+                }
+                Op::ElemAddr(p, _) if ptr(p).is_none() => {
+                    e.push(format!("elem.addr: needs a pointer, got {}", show(p)))
+                }
+                Op::HeapFree(p) if !matches!(ptr(p), Some((false, _))) => e.push(format!(
+                    "heap.free: needs a pointer that is not volatile, got {}",
+                    show(p)
+                )),
+                Op::CopyBytes(d, s, n) => {
+                    match (ptr(d), ptr(s)) {
+                        (Some((false, x)), Some((false, y))) => {
+                            // Memory that holds a function pointer: `fnptr_flows` reports it.
+                            if !(x.has_fnptr() || y.has_fnptr()) && !same_but_space(x, y) {
+                                e.push(format!(
+                                    "copy.bytes: both pointers need the same pointee type, got {} and {}",
+                                    show(d),
+                                    show(s)
+                                ));
+                            }
+                        }
+                        _ => e.push(format!(
+                            "copy.bytes: needs two pointers that are not volatile, got {} and {}",
+                            show(d),
+                            show(s)
+                        )),
+                    }
+                    if !matches!(t(n), Ty::Int { .. }) {
+                        e.push(format!(
+                            "copy.bytes: the count must be an integer, got {}",
+                            show(n)
+                        ));
+                    }
+                }
+                Op::Load(p) | Op::AtomicLoad(p) => {
+                    let name = if matches!(i.op, Op::Load(_)) {
+                        "load"
+                    } else {
+                        "atomic.load"
+                    };
+                    match ptr(p) {
+                        Some((false, x)) if scalar(x) => {}
+                        Some((true, _)) => e.push(format!(
+                            "{name}: {} is volatile; only volatile.load and volatile.store access it (E7)",
+                            show(p)
+                        )),
+                        _ => e.push(format!(
+                            "{name}: needs a pointer to one scalar (an integer, `bool`, float or pointer), got {}; reach a field or an element with field.addr or elem.addr",
+                            show(p)
+                        )),
+                    }
+                }
+                Op::Store(p, v) | Op::AtomicStore(p, v) => {
+                    let name = if matches!(i.op, Op::Store(..)) {
+                        "store"
+                    } else {
+                        "atomic.store"
+                    };
+                    match ptr(p) {
+                        Some((false, x)) if scalar(x) => {
+                            if !value_flow(t(v), x) {
+                                e.push(format!(
+                                    "{name}: the value {v} is {}, the pointer {p} points at {}",
+                                    show(v),
+                                    fmt_ty(x)
+                                ));
+                            }
+                        }
+                        Some((true, _)) => e.push(format!(
+                            "{name}: {} is volatile; only volatile.load and volatile.store access it (E7)",
+                            show(p)
+                        )),
+                        _ => e.push(format!(
+                            "{name}: needs a pointer to one scalar (an integer, `bool`, float or pointer), got {}; reach a field or an element with field.addr or elem.addr",
+                            show(p)
+                        )),
+                    }
+                }
+                Op::VolatileLoad(p) if !matches!(ptr(p), Some((true, Ty::Int { .. }))) => {
+                    e.push(format!(
+                        "volatile.load: needs a pointer to a volatile integer, got {}",
+                        show(p)
+                    ))
+                }
+                Op::VolatileStore(p, v) => match ptr(p) {
+                    Some((true, x @ Ty::Int { .. })) => {
+                        if t(v) != x {
+                            e.push(format!(
+                                "volatile.store: the value {v} is {}, the pointer {p} points at {}",
+                                show(v),
+                                fmt_ty(x)
+                            ));
+                        }
+                    }
+                    _ => e.push(format!(
+                        "volatile.store: needs a pointer to a volatile integer, got {}",
+                        show(p)
+                    )),
+                },
+                Op::AtomicAdd { ptr: p, val, .. } => match ptr(p) {
+                    Some((false, x @ (Ty::Int { .. } | Ty::Float { .. }))) => {
+                        if t(val) != x {
+                            e.push(format!(
+                                "atomic.rmw add: the value {val} is {}, the pointer {p} points at {}",
+                                show(val),
+                                fmt_ty(x)
+                            ));
+                        }
+                    }
+                    _ => e.push(format!(
+                        "atomic.rmw add: needs a pointer to an integer or a float that is not volatile, got {}",
+                        show(p)
+                    )),
+                },
+                Op::Call(c, _) if m.func(c).is_none() && !c.starts_with("@#") => {
+                    e.push(format!("call `{c}`: no such function"))
+                }
+                Op::GlobalAddr(g) if !m.globals.iter().any(|x| &x.name == g) => {
+                    e.push(format!("global.addr `{g}`: no such global"))
+                }
+                _ => {}
+            }
+            // Every value has a type. One that an error above explains is not reported twice.
+            if let Some(d) = &i.dest
+                && !ty.contains_key(d.as_str())
+                && e.is_empty()
+                && !matches!(
+                    i.op,
+                    Op::FuncAddr(_) | Op::CallExtern(..) | Op::FieldAddr(..)
+                )
+                && !matches!(&i.op, Op::Call(c, _) if c.starts_with("@#"))
+            {
+                e.push(format!(
+                    "`{d}` has no type: this instruction gives no value, or its operands do not give it one"
+                ));
+            }
+            errs.extend(e.into_iter().map(|msg| verify_err(f, i.line, msg)));
+        }
+        let line = bl.term_line;
+        let mut bad = |msg: String| errs.push(verify_err(f, line, msg));
+        match &bl.term {
+            Term::Ret(Some(v)) => {
+                if let Some(from) = ty.get(v.as_str())
+                    && !value_flow(from, &f.ret)
+                {
+                    bad(format!(
+                        "ret {v}: the value is {}, the function returns {}",
+                        fmt_ty(from),
+                        fmt_ty(&f.ret)
+                    ));
+                }
+            }
+            Term::Ret(None) if f.ret != Ty::Unit => bad(format!(
+                "ret: the function returns {}, so `ret` needs a value",
+                fmt_ty(&f.ret)
+            )),
+            Term::CondBr(c, ..) => {
+                if let Some(t) = ty.get(c.as_str())
+                    && *t != Ty::Bool
+                {
+                    bad(format!("cond_br: needs a `bool`, got {}", fmt_ty(t)));
+                }
+            }
+            _ => {}
+        }
+        // Every edge: the block exists, takes as many arguments as it is given, and each
+        // argument has the parameter's type.
+        for (l, args) in jumps(&bl.term) {
+            let Some(to) = f.blocks.iter().find(|x| &x.label == l) else {
+                bad(format!("branch to `^{l}`: no such block"));
+                continue;
+            };
+            if args.len() != to.params.len() {
+                bad(format!(
+                    "branch to `^{l}`: the block takes {} argument(s), got {}",
+                    to.params.len(),
+                    args.len()
+                ));
+                continue;
+            }
+            for (a, (pn, pt)) in args.iter().zip(&to.params) {
+                if let Some(from) = ty.get(a.as_str())
+                    && !value_flow(from, pt)
+                {
+                    bad(format!(
+                        "block argument {a} to ^{l}({pn}): the value is {}, the parameter is {}",
+                        fmt_ty(from),
+                        fmt_ty(pt)
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Every edge of a terminator: the target label and the arguments passed to it.
+fn jumps(t: &Term) -> Vec<(&String, &Vec<String>)> {
+    match t {
+        Term::Br(l, a) => vec![(l, a)],
+        Term::CondBr(_, (l1, a1), (l2, a2)) => vec![(l1, a1), (l2, a2)],
+        Term::Switch(_, (d, da), cases) => std::iter::once((d, da))
+            .chain(cases.iter().map(|(_, (l, a))| (l, a)))
+            .collect(),
+        _ => vec![],
+    }
+}
+
 /// Verifier rules (spec/ir-v0.md section 8) that keep the interpreter and the backends in step.
 /// Run by `check`, `Machine::new` and the backends before anything executes.
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
@@ -1853,6 +2226,34 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                 0,
                 format!("global {}: the type's size overflows 64 bits", g.name),
             ));
+        }
+        // A writable global's literal sets every scalar leaf (section 2): it must be a value
+        // of each leaf's type. `0` also makes a `bool` field of a struct false, and a pointer
+        // field starts unset whatever the literal.
+        if !g.is_rodata() {
+            let mut elem = &g.ty;
+            while let Ty::Array(e, _) = elem {
+                elem = e;
+            }
+            let in_struct = matches!(elem, Ty::Struct(..));
+            let mut leaves = Vec::new();
+            scalar_leaves(elem, &mut leaves);
+            if let Some(t) = leaves.into_iter().find(|t| {
+                !(matches!(t, Ty::Ptr { .. } | Ty::FnPtr(_))
+                    || lit_fits(t, &g.init)
+                    || (in_struct && **t == Ty::Bool && g.init == Lit::Int(0)))
+            }) {
+                errs.push(Diag::new(
+                    "verify",
+                    0,
+                    format!(
+                        "global {}: `{}` is not a literal of {}",
+                        g.name,
+                        fmt_lit(&g.init),
+                        fmt_ty(t)
+                    ),
+                ));
+            }
         }
         // A global's initializer is a literal, which cannot name a function, and IR v0 has no
         // null literal of a `fnptr` (`fnptr.null` is an instruction). RFC-0011 section 9 item
@@ -1930,6 +2331,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         verify_ssa(f, &mut errs);
         let ty = value_types(m, f);
         call_types(m, f, &ty, &mut errs);
+        value_rules(m, f, &ty, &mut errs);
         fnptr_flows(f, &ty, &mut errs);
         pointer_steps(f, &ty, &mut errs);
         let mut names: Vec<&&str> = ty.keys().collect();
@@ -2469,8 +2871,8 @@ fn width(t: &Ty) -> Option<u8> {
 }
 
 /// Static type of every value whose type can be inferred.
-// ponytail: values whose type cannot be inferred (ill-typed IR) are skipped, not rejected; a full
-// type checker belongs here when section 8's "types" rule is implemented.
+/// A value whose type cannot be inferred is left out; [`value_rules`] rejects the instruction
+/// that defines it.
 fn value_types<'a>(m: &Module, f: &'a Func) -> HashMap<&'a str, Ty> {
     let mut ty: HashMap<&str, Ty> = f
         .params

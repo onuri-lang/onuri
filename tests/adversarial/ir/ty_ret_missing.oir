@@ -1,0 +1,17 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): ret without a value from a function that returns u32
+extern fn @output(u32) -> unit
+fn @f() -> u32 {
+^entry:
+    ret
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %seven = const u32 7
+    call_extern @output(%seven)
+    %b = call @f()
+    call_extern @output(%b)
+    ret
+}

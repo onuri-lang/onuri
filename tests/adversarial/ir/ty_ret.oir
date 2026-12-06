@@ -1,0 +1,20 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): ret of a u32 from a function that returns bool
+extern fn @output(u32) -> unit
+fn @f() -> bool {
+^entry:
+    %two = const u32 2
+    ret %two
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %b = call @f()
+    %z = zext.u32 %b
+    call_extern @output(%z)
+    %n = not %b
+    %nz = zext.u32 %n
+    call_extern @output(%nz)
+    ret
+}

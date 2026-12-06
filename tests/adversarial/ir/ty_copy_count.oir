@@ -1,0 +1,20 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): copy.bytes with a bool count
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc [u32; 2]
+    %b = stack.alloc [u32; 2]
+    %i0 = const u32 0
+    %a0 = elem.addr %a, %i0
+    %b0 = elem.addr %b, %i0
+    %x = const u32 5
+    store %a0, %x
+    store %b0, %i0
+    %n = const bool true
+    copy.bytes %b0, %a0, %n
+    %v = load %b0
+    call_extern @output(%v)
+    ret
+}
