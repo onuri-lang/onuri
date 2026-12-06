@@ -1,0 +1,27 @@
+; irsmith gpu profile, seed 1188, reduced by the test's reducer to 101 lines and then by hand to 12 instructions (ADR-0039 decision 2)
+; launch @k: groups [1, 1], workgroup size [1, 1]
+; before ADR-0039's loop control: buffer 0 word 0: interpreter and lavapipe 0x00000000, NVIDIA 580.178.04 0x00000001
+; argument 0: buffer of 4 words: 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef
+onuri.ir 0
+cap(gpu)
+handler(kernel)
+fn @k(%out: ptr<i32, global>) -> unit {
+^entry:
+    %lx = gpu.local_id 0
+    %po = elem.addr %out, %lx
+    %v = not %lx
+    %z = const u32 0
+    %one = const u32 1
+    br ^h(%z)
+^h(%i: u32):
+    %c = lt %i, %one
+    cond_br %c, ^b, ^x
+^b:
+    %i1 = add.wrap %i, %one
+    %q = eq %i, %v
+    %r = zext.i32 %q
+    store %po, %r
+    br ^h(%i1)
+^x:
+    ret
+}

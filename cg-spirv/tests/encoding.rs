@@ -213,6 +213,7 @@ fn every_float_operation_is_no_contraction_and_modes_are_declared() {
         &cg_spirv::Options {
             local_size: float.size,
             denorm_preserve: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -442,5 +443,99 @@ fn two_kernels_make_two_entry_points() {
     assert_eq!(
         insts.iter().filter(|i| i.opcode == op::ENTRY_POINT).count(),
         2
+    );
+}
+
+/// ADR-0039: every `stack.alloc` array is a `Function` variable with an `OpConstantNull`
+/// initializer of its type, and `gpu.local_id` is read from the built-in only in a dimension
+/// of size more than 1 (it is the constant 0 elsewhere). Both work around defects of the
+/// NVIDIA driver 580.178.04 (issue #183); `tests/vulkan.rs` probes the driver without them.
+/// Every loop has the loop control `None`: llvmpipe fails on both others.
+#[test]
+fn local_arrays_are_initialized_and_a_local_id_of_size_1_is_constant() {
+    let (mut arrays, mut loops, mut reads) = (0, 0, 0);
+    for c in common::corpus::corpus() {
+        let words = common::lower_case(&c);
+        let (_, insts) = decode(&words).unwrap();
+        // Result id -> (opcode, operands) of the types and constants.
+        let def = |id: u32| {
+            insts
+                .iter()
+                .find(|i| match i.opcode {
+                    op::TYPE_ARRAY | op::TYPE_POINTER => i.operands[0] == id,
+                    op::CONSTANT_NULL => i.operands[1] == id,
+                    _ => false,
+                })
+                .unwrap_or_else(|| panic!("{}: no definition of %{id}", c.name))
+        };
+        for i in &insts {
+            if i.opcode == op::LOOP_MERGE {
+                assert_eq!(i.operands[2], 0, "{}", c.name);
+                loops += 1;
+            }
+            if i.opcode == op::VARIABLE && i.operands[2] == en::SC_FUNCTION {
+                let pointee = def(i.operands[0]).operands[2];
+                let is_array = insts
+                    .iter()
+                    .any(|t| t.opcode == op::TYPE_ARRAY && t.operands[0] == pointee);
+                if is_array {
+                    assert_eq!(i.operands.len(), 4, "{}: no initializer", c.name);
+                    let init = def(i.operands[3]);
+                    assert_eq!(
+                        (init.opcode, init.operands[0]),
+                        (op::CONSTANT_NULL, pointee),
+                        "{}",
+                        c.name
+                    );
+                    arrays += 1;
+                } else {
+                    assert_eq!(i.operands.len(), 3, "{}: a scalar has none", c.name);
+                }
+            }
+        }
+        // No component of the built-in is read where the workgroup has size 1.
+        let lid = insts.iter().find_map(|i| {
+            (i.opcode == op::DECORATE
+                && i.operands[1..] == [en::DEC_BUILTIN, en::BUILTIN_LOCAL_INVOCATION_ID])
+            .then(|| i.operands[0])
+        });
+        let loads: Vec<u32> = insts
+            .iter()
+            .filter(|i| i.opcode == op::LOAD && Some(i.operands[2]) == lid)
+            .map(|i| i.operands[1])
+            .collect();
+        assert_eq!(lid.is_some(), !loads.is_empty(), "{}", c.name);
+        for i in &insts {
+            if i.opcode == op::COMPOSITE_EXTRACT && loads.contains(&i.operands[2]) {
+                let d = i.operands[3] as usize;
+                assert!(d < 2 && c.size[d] > 1, "{}: local id {d}", c.name);
+                reads += 1;
+            }
+        }
+        // The probe form has no initializer, and reads the built-in wherever the kernel does.
+        let (_, raw) = decode(&common::lower_without_adr_0039(&c)).unwrap();
+        assert!(
+            raw.iter()
+                .all(|i| i.opcode != op::VARIABLE || i.operands.len() == 3),
+            "{}",
+            c.name
+        );
+        let uses = common::module(&c.src)
+            .fns
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, onuri_interp::ir::Op::GpuLocalId(_)));
+        assert_eq!(
+            raw.iter().any(|i| i.opcode == op::DECORATE
+                && i.operands[1..] == [en::DEC_BUILTIN, en::BUILTIN_LOCAL_INVOCATION_ID]),
+            uses,
+            "{}",
+            c.name
+        );
+    }
+    assert!(
+        arrays >= 10 && loops >= 10 && reads >= 10,
+        "{arrays} arrays, {loops} loops, {reads} reads of the local id"
     );
 }

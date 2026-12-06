@@ -1,74 +1,28 @@
-; irsmith gpu profile, seed 501
+; irsmith gpu profile, seed 501, reduced by hand to 16 instructions (review of #184; ADR-0039 decision 1)
 ; launch @k: groups [3, 1], workgroup size [7, 1]
-; reduced; seed 501: buffer 3 word 0: interpreter 0xfffffc4c, device 0xfffffffd
-; argument 0: buffer of 42 words: 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef
-; argument 1: buffer of 49 words: 0xffffffff 0xffffffe9 0xffffffc9 0x5 0xffffffd0 0x7 0x19 0x80000001 0x80000001 0x10 0xed6becb6 0x871ef230 0x80000000 0x17 0x31 0x2b0e16bb 0x80000001 0x2 0xffffffff 0x33 0xe1a0d788 0xe315d196 0xfffffff6 0xa 0x9303fc25 0x2b 0x3 0xffffffe1 0xffffffe1 0xfffffff4 0x2a 0xffffffc7 0xb6e3a712 0xffffffd0 0xffffffce 0x2 0x19 0xfffffffd 0xfffffff9 0x13b2c587 0x8f8f3987 0xffffffe4 0xb155ea9e 0x3e 0x8 0x18 0xb35f1f08 0xf25c7963 0x7
-; argument 2: buffer of 2 words: 0xffffffde 0xffffffee
-; argument 3: buffer of 9 words: 0xfffffffd 0xffffffcc 0xfffffff3 0xffffffec 0x2 0xb98faf99 0x2 0x80000001 0xfffffff0
-; argument 4: buffer of 3 words: 0xdeadbeef 0xdeadbeef 0xdeadbeef
-; argument 5: scalar 0xffffffd3
+; before ADR-0039's initializer: buffer 0, every word: interpreter and lavapipe 0xffffffd3, NVIDIA 580.178.04 0x00000000
+; argument 0: buffer of 21 words: 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef
+; argument 1: buffer of 4 words: 0x1 0x2 0x3 0x4
+; argument 2: scalar 0xffffffd3
 onuri.ir 0
 cap(gpu)
 handler(kernel)
-fn @k(%out: ptr<i32, global>, %a: ptr<u32, global>, %b: ptr<u32, global>, %bins: ptr<i32, global>, %wg: ptr<u32, global>, %s0: i32) -> unit {
+fn @k(%out: ptr<i32, global>, %bins: ptr<i32, global>, %s0: i32) -> unit {
 ^entry:
+    %lx = gpu.local_id 0
+    %wx = gpu.workgroup_id 0
+    %sx = const u32 7
+    %wxs = mul.wrap %wx, %sx
+    %gid = add.wrap %wxs, %lx
+    %own = elem.addr %out, %gid
     %arr = stack.alloc [i32; 1]
     %c1 = const u32 0
     %p2 = elem.addr %arr, %c1
     store %p2, %s0
-    %first12 = const u32 0
-    br ^init14
-^init14:
-    br ^go15
-^go15:
-    %c16 = const u32 3
-    %c23 = const u32 0
-    %c24 = const u32 1
-    br ^h17(%c23, %s0)
-^h17(%i20: u32, %acc21: i32):
-    %q25 = lt %i20, %c16
-    cond_br %q25, ^b18, ^x19(%acc21)
-^b18:
-    %i26 = add.wrap %i20, %c24
-    %d37 = const i32 0
-    br ^h17(%i26, %d37)
-^x19(%r22: i32):
-    br ^t41
-^t41:
-    %d50 = const u32 0
-    br ^j39(%d50)
-^j39(%m40: u32):
-    br ^e56
-^e56:
     %c71 = const i32 0
     %x72 = and %s0, %c71
     %p70 = elem.addr %arr, %x72
     %v73 = load %p70
-    %x75 = const u32 0
-    %p76 = elem.addr %bins, %x75
-    %old77 = atomic.rmw add %p76, %v73, seq_cst, device
-    br ^j53(%first12)
-^j53(%m54: bool):
-    br ^t88
-^t88:
-    %v89 = const i32 0
-    %c98 = const u32 0
-    %c100 = const u32 58
-    br ^h92(%c98, %c100)
-^h92(%i95: u32, %acc96: u32):
-    br ^x94(%acc96)
-^x94(%r97: u32):
-    %c115 = const u32 0
-    br ^h109(%c115, %v89)
-^h109(%i112: u32, %acc113: i32):
-    br ^x111(%acc113)
-^x111(%r114: i32):
-    %q130 = const u32 0
-    br ^j86(%q130)
-^j86(%m87: bool):
-    br ^w183
-^w183:
-    br ^end184
-^end184:
+    store %own, %v73
     ret
 }
