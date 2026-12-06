@@ -111,10 +111,11 @@ To revert: read the built-in in every dimension when the probe line `cg-spirv pr
 
 ### 3. What the evidence shows, and what it cannot
 
-- **Shown:** the 11 kernels and the 19 pinned kernels agree on both devices; two campaigns of 10,000 kernels (the original seeds 1 to 10000, and the fresh seeds 10001 to 20000) have 0 mismatches on lavapipe and on the GTX 1050 Ti. The numbers are in the record.
+- **Shown:** the 11 kernels and the 19 pinned kernels agree on both devices; two campaigns of 10,000 kernels (the original seeds 1 to 10000, and the fresh seeds 10001 to 20000) have 0 mismatches on lavapipe and on the GTX 1050 Ti, and so has a third with the profile of decision 7. The numbers are in the record.
+- **One kernel of the fresh range crashes lavapipe** (seed 16991): 9999 of its 10,000 agree there, and the GTX 1050 Ti agrees on all. The crash is Mesa's and older than this ADR: the module is valid and crashes llvmpipe 25.1.5 as `cg-spirv` lowered it before (loop control `None`, no initializer, the built-in local id). It is not a wrong result, so nothing is refused for it; a campaign that meets it ends without a result, and the seed is then found by running the range in parts. Its cause is not isolated. A reduction is in the record (`lavapipe-crash-seed-16991.min.oir`). It may be the crash `DontUnroll` makes frequent (decision 2).
 - **Not shown:** that the two changes remove the defects' cause. They remove every mismatch found. For decision 2 in particular, the driver may go wrong for another value it knows; none was found (constants, the workgroup id, buffer words and expressions that are 0 for another reason all agree). A defect that shows in about 1 of 1,000 generated kernels (decision 1) or 1 of 10,000 (decision 2) may have forms a campaign of this size does not make.
 - **So the driver stays under test.** The smoke run and the oracle corpus run on the GTX 1050 Ti in every local device run, and a campaign on that device is recorded beside each lavapipe campaign (ADR-0033 decision 5). A new mismatch is a new case of ADR-0025 decision 7's row.
-- **Reporting to NVIDIA** is an external action, so it is Lumina's (ADR-0017 exceptions). The two minimal modules are in the record.
+- **Reporting to NVIDIA** is an external action, so it is Lumina's (ADR-0017 exceptions). The two minimal modules are in the first campaign's record (`bench/results/2026-12-06/gpu-smith/`).
 
 To revert: none needed; this is a statement of limits.
 
@@ -172,5 +173,5 @@ To revert: restore the two restrictions in the profile and the refusals' test; t
 - **Criterion 5b** still counts lavapipe only. On the GTX 1050 Ti the smoke run and the oracle now pass.
 - **Three driver workarounds are now in the lowering:** no `OpSRem` (ADR-0027 decision 6), the array initializer and the constant local id. Each has a probe that says when it can go.
 - **`cg_spirv::Options` has a field for the probe**, `builtin_local_id_of_size_1`, which no other caller sets.
-- **Two defects in Mesa are recorded too** (decision 2): llvmpipe 25.1.5 crashes on valid modules with `DontUnroll`, and does not finish compiling one with `Unroll`. `cg-spirv` emits neither. Reporting them upstream is Lumina's, like the NVIDIA ones.
+- **Defects in Mesa are recorded too** (decisions 2 and 3): llvmpipe 25.1.5 crashes on valid modules with `DontUnroll`, does not finish compiling one with `Unroll`, and crashes on one of 30,000 with `None`. `cg-spirv` emits `None`. The last one is open: a campaign on lavapipe can end in a crash of the driver. Reporting them upstream is Lumina's, like the NVIDIA ones.
 - Dissent: none recorded.
