@@ -105,6 +105,9 @@ pub struct FnDecl {
     /// `#[export(jni = "pkg.Class.method")]` (RFC-0011 4.5): the Java native method this
     /// function implements. Frontend-only: the generated glue registers it (`front::jni`).
     pub jni: Option<String>,
+    /// `#[jni_on_load]` (RFC-0011 4.8): the program's load work, called by the generated
+    /// `JNI_OnLoad` after it registered the natives.
+    pub jni_on_load: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -397,6 +400,8 @@ struct P {
     jni: bool,
     /// `#[export(jni = "…")]` was written before the item being parsed.
     jni_target: Option<String>,
+    /// `#[jni_on_load]` was written before the item being parsed.
+    jni_on_load: bool,
 }
 
 type R<T> = Result<T, Diag>;
@@ -618,6 +623,21 @@ impl P {
                 ))
                 .with("rule", "boundary_type"));
         }
+        // RFC-0011 4.4: `Global<JString>`, an owned JNI global reference (`front::jni`,
+        // ADR-0037): one generated resource per handle type.
+        if self.jni && name == "Global" && self.is("<") {
+            self.expect("<")?;
+            let h = self.ident()?;
+            if !super::jni::is_handle(&h) {
+                return Err(self
+                    .err(format!(
+                        "`Global<{h}>`: a global reference holds one of std's JNI classes (`Global<JString>`, `Global<JObject>`, …; RFC-0011 4.12)"
+                    ))
+                    .with("rule", "binding_mismatch"));
+            }
+            self.expect(">")?;
+            return Ok(TyExpr::Named(super::jni::global_ty(&h)));
+        }
         if STD_TYPES.contains(&name.as_str()) {
             self.expect("<")?;
             let (mut args, mut n) = (Vec::new(), None);
@@ -674,9 +694,18 @@ impl P {
         while self.eat("#[") {
             let name = self.ident()?;
             if name == "jni_on_load" {
-                return Err(self
-                    .err("`#[jni_on_load]` is not in v0 yet: it comes with `std::jni` (RFC-0011 section 8, core step 5; ADR-0031)")
-                    .with("rule", "not_in_v0"));
+                // RFC-0011 4.8: the generated `JNI_OnLoad` calls it (`front::jni`, ADR-0037).
+                if !self.jni {
+                    return Err(self
+                        .err("`#[jni_on_load]` belongs to a library with a JNI native: the generated `JNI_OnLoad` calls it after it registered the natives (RFC-0011 4.8, ADR-0037)")
+                        .with("rule", "not_in_v0"));
+                }
+                if self.jni_on_load {
+                    return Err(self.err("`#[jni_on_load]` is written once"));
+                }
+                self.jni_on_load = true;
+                self.expect("]")?;
+                continue;
             }
             if name != "entry" && name != "must_use" {
                 self.expect("(")?;
@@ -896,9 +925,18 @@ impl P {
         let mut attrs = Attrs::default();
         self.layout_c = false;
         self.jni_target = None;
+        self.jni_on_load = false;
         let (drop, must_use, tasks, tasks_n) = self.attrs(&mut attrs)?;
         let layout_c = std::mem::take(&mut self.layout_c);
         let jni = self.jni_target.take();
+        let jni_on_load = std::mem::take(&mut self.jni_on_load);
+        let on_fn = self.is_kw("fn")
+            || (self.is_kw("pub") && matches!(self.peek_at(1), Tok::Ident(s) if s == "fn"));
+        if jni_on_load && (!on_fn || jni.is_some() || attrs.export.is_some()) {
+            return Err(self.err(
+                "`#[jni_on_load]` belongs on a plain `fn f(env: &Env) -> Result<(), JniError>` (RFC-0011 4.8)",
+            ));
+        }
         if jni.is_some()
             && !self.is_kw("fn")
             && !(self.is_kw("pub") && matches!(self.peek_at(1), Tok::Ident(s) if s == "fn"))
@@ -1166,6 +1204,7 @@ impl P {
                 tasks,
                 tasks_n,
                 jni,
+                jni_on_load,
             }));
         }
         Err(self.err(format!(
@@ -1873,8 +1912,12 @@ impl P {
                         text: Default::default(),
                     });
                 }
-                // RFC-0006 library functions: `text::from_utf8(b)` calls `text.from_utf8`.
-                if matches!(name.as_str(), "text" | "CStr") && self.eat("::") {
+                // RFC-0006 library functions: `text::from_utf8(b)` calls `text.from_utf8`; in a
+                // package with a JNI native, `jni::read_str(…)` calls std's `jni.read_str`
+                // (RFC-0011 4.12, ADR-0037).
+                if (matches!(name.as_str(), "text" | "CStr") || (self.jni && name == "jni"))
+                    && self.eat("::")
+                {
                     let f = self.ident()?;
                     let args = self.args()?;
                     return Ok(Expr {
@@ -2081,6 +2124,7 @@ pub fn parse_file_jni(toks: Vec<Token>, src: Option<&str>, jni: bool) -> R<File>
         layout_c: false,
         jni,
         jni_target: None,
+        jni_on_load: false,
     };
     let mut panic = None;
     while p.is("#![") && matches!(p.peek_at(1), Tok::Ident(a) if a == "panic") {

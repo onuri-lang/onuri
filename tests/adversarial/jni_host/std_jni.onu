@@ -1,0 +1,468 @@
+// RFC-0011 core step 5 (ADR-0037): `std::jni` on `host.jni`. Every case is safe code (no
+// `unsafe` in this file): what a JVM leaves undefined must be unreachable from it, so each
+// case either works, returns an `Err` with the exception Java sees, or is stopped by a trap of
+// `std::jni` (`jni_exception_pending`, `jni_bad_name`, `jni_not_throwable`). The two cases the
+// host itself stops (14 and 15, `local reference table overflow`) are the ones RFC-0011 4.10
+// leaves to the JVM: a program that makes more locals than its frame holds.
+// `interp/tests/jni_host.rs` runs the same cases and checks the JNI calls made.
+// lib
+// jni: run 1 s:ABC
+// jni: run 1 s:한글😀
+// jni: run 2 s:ABCDE
+// jni: run 3 s:한글
+// jni: run 4 u:41,d800,42
+// jni: run 5 u:41,d800,42
+// jni: run 7 s:x
+// jni: run 8 s:x
+// jni: run 9 s:x
+// jni: run 10 s:x
+// jni: run 11 s:x
+// jni: run 12 s:x
+// jni: run 13 s:x
+// jni: run 14 s:x
+// jni: run 15 s:x
+// jni: run 16 s:kept
+// jni: run 17 s:kept
+// jni: run 18 s:x
+// jni: run 19 s:x
+// jni: run 20 s:x
+// jni: run 21 s:x
+// jni: run 22 s:x
+// jni: run 24 s:x
+// jni: run 25 s:kept
+// jni: run 26 s:x
+// jni: run 27 s:x
+// jni: run 28 null
+// jni: mk 1 s:x
+// jni: mk 2 s:x
+// jni: mk 3 s:round😀trip
+// jni: mk 4 s:x
+// jni: mk 5 s:kept
+// jni: mk 6 u:41,dc00
+// jni: ints 1
+// jni: ints 2
+// jni: ints 3
+// jni: ints 4
+// jni: ints 5
+// jni: ints 6
+// jni: ints 7
+// jni: ints 8
+// jni: ints 9
+// jni: @thread
+// jni: run 1 s:ABC
+// jni: run 16 s:kept
+// jni: mk 3 s:other
+
+struct Count { n: u32, made: u32 }
+
+// A frame callee: `made` new strings, all locals of the frame.
+fn make_strings(env: &Env, obj: &JString, cx: &mut Count) -> Result<(), JniError> {
+    var units = [0u16; 8];
+    var i = 0u32;
+    while i < cx.made {
+        match jni::new_str(env, "local", &mut units) {
+            Ok(_) => { cx.n += 1; }
+            Err(StrError::Jni(e)) => { return Err(e); }
+            Err(_) => { return Err(JniError::Version); }
+        }
+        i += 1;
+    }
+    return Ok(());
+}
+
+// A frame callee that throws: the frame is popped with the exception pending.
+fn throws(env: &Env, obj: &JString, cx: &mut Count) -> Result<(), JniError> {
+    cx.n += 1;
+    return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", "from the frame"));
+}
+
+resource struct Kept { g: Global<JString>, n: u32 }
+
+// A frame callee whose context owns a global reference: it reads the kept string.
+fn read_kept(env: &Env, obj: &JString, cx: &mut Kept) -> Result<(), JniError> {
+    let s = jni::new_local_ref_string(env, &cx.g)?;
+    var units = [0u16; 16];
+    var bytes = [0u8; 48];
+    match jni::read_str(env, s, &mut units, &mut bytes) {
+        Ok(n) => { cx.n = n; }
+        Err(StrError::Jni(e)) => { return Err(e); }
+        Err(_) => { return Err(JniError::Version); }
+    }
+    return Ok(());
+}
+
+fn code(e: StrError) -> Result<i32, JniError> {
+    match e {
+        StrError::Jni(e) => { return Err(e); }
+        StrError::TooLong(n) => { return Ok(1000 + n as i32); }
+        StrError::Text(e) => {
+            match e.kind {
+                TranscodeErrorKind::Invalid => { return Ok(3000 + e.at as i32); }
+                TranscodeErrorKind::DstFull => { return Ok(2000 + e.at as i32); }
+            }
+        }
+    }
+}
+
+fn read(env: &Env, s: &JString, lossy: bool) -> Result<i32, JniError> {
+    var units = [0u16; 16];
+    var bytes = [0u8; 48];
+    if lossy {
+        match jni::read_str_lossy(env, s, &mut units, &mut bytes) {
+            Ok(n) => { return Ok(n as i32); }
+            Err(e) => { return code(e); }
+        }
+    }
+    match jni::read_str(env, s, &mut units, &mut bytes) {
+        Ok(n) => { return Ok(n as i32); }
+        Err(e) => { return code(e); }
+    }
+}
+
+#[export(jni = "dev.x.Std.run")]
+pub fn run(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> Result<i32, JniError> {
+    let js: &JString = match s {
+        Some(x) => x,
+        None => {
+            // 28: null is `None`; no JNI call is made with it.
+            return Ok(-28);
+        }
+    };
+    if k == 1 { return read(env, js, false); }
+    if k == 2 {
+        // A string longer than the UTF-16 buffer: `TooLong(len)`, nothing copied.
+        var units = [7u16; 4];
+        var bytes = [0u8; 48];
+        match jni::read_str(env, js, &mut units, &mut bytes) {
+            Err(StrError::TooLong(n)) => { return Ok(1000 + n as i32 + units[0] as i32); }
+            _ => { return Ok(-1); }
+        }
+    }
+    if k == 3 {
+        // The UTF-8 buffer is too small: `DstFull` at the unit that did not fit.
+        var units = [0u16; 16];
+        var bytes = [0u8; 4];
+        match jni::read_str(env, js, &mut units, &mut bytes) {
+            Err(StrError::Text(e)) => { return Ok(2000 + e.at as i32); }
+            _ => { return Ok(-1); }
+        }
+    }
+    if k == 4 { return read(env, js, false); }
+    if k == 5 { return read(env, js, true); }
+    if k == 7 {
+        // A JNI call with an exception pending: trap `jni_exception_pending`.
+        let e = jni::throw_new(env, "java/lang/IllegalStateException", "pending");
+        return read(env, js, false);
+    }
+    if k == 8 {
+        // Handled first: the exception is taken (a local reference) and cleared.
+        let e = jni::throw_new(env, "java/lang/IllegalStateException", "taken");
+        match jni::take_exception(env) {
+            Some(t) => { return read(env, js, false); }
+            None => { return Ok(-1); }
+        }
+    }
+    if k == 9 {
+        // Dots: not a JNI class name. Trap `jni_bad_name` before any JNI call.
+        return Err(jni::throw_new(env, "java.lang.Error", "x"));
+    }
+    if k == 10 {
+        // A 4-byte UTF-8 form is not Modified UTF-8: trap `jni_bad_name`.
+        return Err(jni::throw_new(env, "java/lang/Error", "😀"));
+    }
+    if k == 11 {
+        // No such class: `NoClassDefFoundError` is what Java sees.
+        return Err(jni::throw_new(env, "no/Such", "x"));
+    }
+    if k == 12 {
+        // Not a `Throwable`: trap `jni_not_throwable`.
+        return Err(jni::throw_new(env, "java/lang/String", "x"));
+    }
+    if k == 13 {
+        // 5 frames of 10 locals each: 50 locals, never more than 10 at once.
+        var cx = Count { n: 0, made: 10 };
+        var i = 0;
+        while i < 5 {
+            jni::with_local_frame(env, 10, js, &mut cx, make_strings)?;
+            i += 1;
+        }
+        return Ok(cx.n as i32);
+    }
+    if k == 14 {
+        // The same 50 locals without a frame: the 16 entries of the native call run out.
+        var cx = Count { n: 0, made: 50 };
+        make_strings(env, js, &mut cx)?;
+        return Ok(cx.n as i32);
+    }
+    if k == 15 {
+        // A frame of 2 holds 2.
+        var cx = Count { n: 0, made: 3 };
+        jni::with_local_frame(env, 2, js, &mut cx, make_strings)?;
+        return Ok(cx.n as i32);
+    }
+    if k == 16 {
+        // A global reference: made, read through a new local, deleted at the scope's end.
+        let g = jni::new_global_ref_string(env, js)?;
+        let again = jni::new_local_ref_string(env, &g)?;
+        return read(env, again, false);
+    }
+    if k == 17 {
+        // Dropped on the way out of an `Err`, with the exception pending: no trap.
+        let g = jni::new_global_ref_string(env, js)?;
+        return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", "with a global live"));
+    }
+    if k == 18 {
+        match jni::take_exception(env) {
+            Some(t) => { return Ok(1); }
+            None => { return Ok(0); }
+        }
+    }
+    if k == 19 {
+        // A frame is not pushed with an exception pending: trap `jni_exception_pending`.
+        let e = jni::throw_new(env, "java/lang/IllegalStateException", "pending");
+        var cx = Count { n: 0, made: 1 };
+        jni::with_local_frame(env, 4, js, &mut cx, make_strings)?;
+        return Ok(cx.n as i32);
+    }
+    if k == 20 {
+        var cx = Count { n: 0, made: 0 };
+        jni::with_local_frame(env, 4, js, &mut cx, throws)?;
+        return Ok(-1);
+    }
+    if k == 21 {
+        // An upcast is the same reference; the object is still the string.
+        let o = jni::as_object_string(js);
+        let g = jni::new_global_ref_object(env, o)?;
+        let l = jni::new_local_ref_object(env, &g)?;
+        return read(env, js, false);
+    }
+    if k == 22 {
+        // A negative capacity is not passed to the JVM.
+        var cx = Count { n: 0, made: 1 };
+        jni::with_local_frame(env, -1, js, &mut cx, make_strings)?;
+        return Ok(cx.n as i32);
+    }
+    if k == 24 {
+        let v = jni::vm();
+        return Ok(1);
+    }
+    if k == 25 {
+        // An owned global reference in a frame's context.
+        let g = jni::new_global_ref_string(env, js)?;
+        var cx = Kept { g: g, n: 0 };
+        jni::with_local_frame(env, 4, js, &mut cx, read_kept)?;
+        return Ok(cx.n as i32);
+    }
+    if k == 26 {
+        // An empty class name and a name that ends in `/`: trap `jni_bad_name`.
+        return Err(jni::throw_new(env, "java/lang/", "x"));
+    }
+    if k == 27 {
+        // A class name with `[`: an array descriptor is not a class to throw.
+        return Err(jni::throw_new(env, "[I", "x"));
+    }
+    return Ok(-100);
+}
+
+// Strings made here and given to Java.
+#[export(jni = "dev.x.Std.mk")]
+pub fn mk(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> Result<Option<&JString>, JniError> {
+    let js: &JString = match s { Some(x) => x, None => { return Ok(None); } };
+    var units = [0u16; 16];
+    var bytes = [0u8; 48];
+    if k == 1 {
+        match jni::new_str(env, "한글 text 😀", &mut units) {
+            Ok(r) => { return Ok(Some(r)); }
+            Err(StrError::Jni(e)) => { return Err(e); }
+            Err(_) => { return Ok(None); }
+        }
+    }
+    if k == 2 {
+        // The empty text is the empty string.
+        match jni::new_str(env, "", &mut units) {
+            Ok(r) => { return Ok(Some(r)); }
+            Err(StrError::Jni(e)) => { return Err(e); }
+            Err(_) => { return Ok(None); }
+        }
+    }
+    if k == 3 || k == 6 {
+        // The round trip of criterion 1c: read, decode, encode, a new string. 6 reads lossy.
+        var n = 0u32;
+        if k == 6 {
+            match jni::read_str_lossy(env, js, &mut units, &mut bytes) {
+                Ok(m) => { n = m; }
+                Err(StrError::Jni(e)) => { return Err(e); }
+                Err(_) => { return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", "not text")); }
+            }
+        } else {
+            match jni::read_str(env, js, &mut units, &mut bytes) {
+                Ok(m) => { n = m; }
+                Err(StrError::Jni(e)) => { return Err(e); }
+                Err(_) => { return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", "not text")); }
+            }
+        }
+        var out = [0u16; 16];
+        match text::from_utf8(&bytes[0..n]) {
+            Ok(t) => {
+                match jni::new_str(env, t, &mut out) {
+                    Ok(r) => { return Ok(Some(r)); }
+                    Err(StrError::Jni(e)) => { return Err(e); }
+                    Err(_) => { return Ok(None); }
+                }
+            }
+            Err(_) => { return Ok(None); }
+        }
+    }
+    if k == 4 {
+        // Text that needs more units than the buffer has: `TooLong(needed)`, no string.
+        var small = [0u16; 4];
+        match jni::new_str(env, "five😀", &mut small) {
+            Err(StrError::TooLong(n)) => {
+                if n == 6 { return Ok(None); }
+                return Ok(Some(js));
+            }
+            _ => { return Ok(Some(js)); }
+        }
+    }
+    if k == 5 {
+        // A kept object goes back to Java as a new local; the global is deleted first.
+        let g = jni::new_global_ref_string(env, js)?;
+        let l = jni::new_local_ref_string(env, &g)?;
+        return Ok(Some(l));
+    }
+    return Ok(None);
+}
+
+fn sum(b: &[i32]) -> i32 {
+    var t = 0;
+    for x in b { t += x; }
+    return t;
+}
+
+// Primitive arrays.
+#[export(jni = "dev.x.Std.ints")]
+pub fn ints(env: &Env, cls: &JClass, k: i32) -> Result<i32, JniError> {
+    if k == 1 {
+        let a = jni::new_int_array(env, 5)?;
+        return Ok(jni::get_int_array_length(env, a));
+    }
+    if k == 2 || k == 3 {
+        // Set and get whole; 3 reads a range that is not inside the array:
+        // `ArrayIndexOutOfBoundsException`, nothing copied.
+        let a = jni::new_int_array(env, 4)?;
+        let src = [1, 2, 3, 4];
+        jni::set_int_array_region(env, a, 0, &src)?;
+        var dst = [0; 4];
+        var at = 0;
+        if k == 3 { at = 2; }
+        jni::get_int_array_region(env, a, at, &mut dst)?;
+        return Ok(sum(&dst));
+    }
+    if k == 4 {
+        // 70 elements cross the 64-element buffer of `set_int_array_region`.
+        let a = jni::new_int_array(env, 70)?;
+        var src = [0; 70];
+        var i = 0u32;
+        while i < 70 { src[i] = i as i32 + 1; i += 1; }
+        jni::set_int_array_region(env, a, 0, &src)?;
+        var dst = [0; 70];
+        jni::get_int_array_region(env, a, 0, &mut dst)?;
+        return Ok(sum(&dst) * 100 + dst[64]);
+    }
+    if k == 5 {
+        // A negative length never reaches the JVM: `NegativeArraySizeException`.
+        let a = jni::new_int_array(env, -1)?;
+        return Ok(-1);
+    }
+    if k == 6 {
+        // A part of a buffer: exactly `b[2..4]` is written; its neighbours stay 7.
+        let a = jni::new_int_array(env, 4)?;
+        let src = [1, 2, 3, 4];
+        jni::set_int_array_region(env, a, 0, &src)?;
+        var b = [7; 6];
+        jni::get_int_array_region(env, a, 1, &mut b[2..4])?;
+        return Ok(b[0] * 100000 + b[1] * 10000 + b[2] * 1000 + b[3] * 100 + b[4] * 10 + b[5]);
+    }
+    if k == 7 {
+        // A part of an array: `src[1..3]` goes to elements 2 and 3; a write past the end is
+        // refused before anything is written.
+        let a = jni::new_int_array(env, 4)?;
+        let src = [5, 6, 7, 8];
+        jni::set_int_array_region(env, a, 2, &src[1..3])?;
+        var dst = [0; 4];
+        jni::get_int_array_region(env, a, 0, &mut dst)?;
+        match jni::set_int_array_region(env, a, 3, &src) {
+            Ok(_) => { return Ok(-1); }
+            Err(_) => {}
+        }
+        match jni::take_exception(env) {
+            Some(t) => {}
+            None => { return Ok(-2); }
+        }
+        var after = [0; 4];
+        jni::get_int_array_region(env, a, 0, &mut after)?;
+        return Ok(dst[2] * 1000 + dst[3] * 100 + sum(&after));
+    }
+    if k == 8 {
+        // An empty range at the array's end is inside it; one element past it is not.
+        let a = jni::new_int_array(env, 4)?;
+        var none = [0; 4];
+        jni::get_int_array_region(env, a, 4, &mut none[0..0])?;
+        jni::get_int_array_region(env, a, 5, &mut none[0..0])?;
+        return Ok(-1);
+    }
+    if k == 9 {
+        // The other six families: set, get, compare.
+        let b = jni::new_byte_array(env, 2)?;
+        let bs = [-1i8, 2i8];
+        jni::set_byte_array_region(env, b, 0, &bs)?;
+        var bd = [0i8; 2];
+        jni::get_byte_array_region(env, b, 0, &mut bd)?;
+        let c = jni::new_char_array(env, 2)?;
+        let cs = [0xD800u16, 0x41u16];
+        jni::set_char_array_region(env, c, 0, &cs)?;
+        var cd = [0u16; 2];
+        jni::get_char_array_region(env, c, 0, &mut cd)?;
+        let h = jni::new_short_array(env, 2)?;
+        let hs = [-300i16, 300i16];
+        jni::set_short_array_region(env, h, 0, &hs)?;
+        var hd = [0i16; 2];
+        jni::get_short_array_region(env, h, 0, &mut hd)?;
+        let l = jni::new_long_array(env, 2)?;
+        let ls = [-5000000000i64, 5000000000i64];
+        jni::set_long_array_region(env, l, 0, &ls)?;
+        var ld = [0i64; 2];
+        jni::get_long_array_region(env, l, 0, &mut ld)?;
+        let f = jni::new_float_array(env, 2)?;
+        let fs = [1.5f32, -0.25f32];
+        jni::set_float_array_region(env, f, 0, &fs)?;
+        var fd = [0.0f32; 2];
+        jni::get_float_array_region(env, f, 0, &mut fd)?;
+        let d = jni::new_double_array(env, 2)?;
+        let ds = [1.5, -0.25];
+        jni::set_double_array_region(env, d, 0, &ds)?;
+        var dd = [0.0; 2];
+        jni::get_double_array_region(env, d, 0, &mut dd)?;
+        var ok = 0;
+        if bd[0] == -1i8 && bd[1] == 2i8 { ok += 1; }
+        if cd[0] == 0xD800u16 && cd[1] == 0x41u16 { ok += 1; }
+        if hd[0] == -300i16 && hd[1] == 300i16 { ok += 1; }
+        if ld[0] == -5000000000i64 && ld[1] == 5000000000i64 { ok += 1; }
+        if fd[0] == 1.5f32 && fd[1] == -0.25f32 { ok += 1; }
+        if dd[0] == 1.5 && dd[1] == -0.25 { ok += 1; }
+        return Ok(ok * 10 + jni::get_byte_array_length(env, b) + jni::get_double_array_length(env, d));
+    }
+    return Ok(-100);
+}
+
+// The program's load work (RFC-0011 4.8): it runs after the registrations, inside a local
+// frame of its own, so the string it makes is gone when `JNI_OnLoad` returns.
+#[jni_on_load]
+fn on_load(env: &Env) -> Result<(), JniError> {
+    var units = [0u16; 8];
+    match jni::new_str(env, "loaded", &mut units) {
+        Ok(_) => { return Ok(()); }
+        Err(StrError::Jni(e)) => { return Err(e); }
+        Err(_) => { return Err(JniError::Version); }
+    }
+}

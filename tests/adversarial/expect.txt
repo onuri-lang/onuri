@@ -2582,6 +2582,56 @@ jni ver 65544: I(-3) locals=0 globals=1
 jni ver -2147483648: I(-3) locals=0 globals=1
 jni ver -1: I(-3) locals=0 globals=1
 
+== jni_host/std_jni.onu
+accept
+host: jni load=65542 natives=3 globals=1 | a64-so ok
+jni run 1 s:ABC: I(3) locals=0 globals=1
+jni run 1 s:한글😀: I(10) locals=0 globals=1
+jni run 2 s:ABCDE: I(1012) locals=0 globals=1
+jni run 3 s:한글: I(2001) locals=0 globals=1
+jni run 4 u:41,d800,42: I(3001) locals=0 globals=1
+jni run 5 u:41,d800,42: I(5) locals=0 globals=1
+jni run 7 s:x: trap jni_exception_pending: std::jni stopped the program pending=java/lang/IllegalStateException("pending") locals=0 globals=1
+jni run 8 s:x: I(1) locals=0 globals=1
+jni run 9 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 10 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 11 s:x: I(0) pending=java/lang/NoClassDefFoundError("no/Such") locals=0 globals=1
+jni run 12 s:x: trap jni_not_throwable: std::jni stopped the program locals=0 globals=1
+jni run 13 s:x: I(50) locals=0 globals=1
+jni run 14 s:x: error NewString: local reference table overflow: the frame holds 16 references and JNI guarantees room only for the capacity it has (16); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni run 15 s:x: error NewString: local reference table overflow: the frame holds 2 references and JNI guarantees room only for the capacity it has (2); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni run 16 s:kept: I(4) locals=0 globals=1
+jni run 17 s:kept: I(0) pending=java/lang/IllegalArgumentException("with a global live") locals=0 globals=1
+jni run 18 s:x: I(0) locals=0 globals=1
+jni run 19 s:x: trap jni_exception_pending: std::jni stopped the program pending=java/lang/IllegalStateException("pending") locals=0 globals=1
+jni run 20 s:x: I(0) pending=java/lang/IllegalArgumentException("from the frame") locals=0 globals=1
+jni run 21 s:x: I(1) locals=0 globals=1
+jni run 22 s:x: I(0) pending=java/lang/IllegalStateException("onuri: JniError::OutOfMemory") locals=0 globals=1
+jni run 24 s:x: I(1) locals=0 globals=1
+jni run 25 s:kept: I(4) locals=0 globals=1
+jni run 26 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 27 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 28 null: I(-28) locals=0 globals=1
+jni mk 1 s:x: String("한글 text 😀") locals=0 globals=1
+jni mk 2 s:x: String("") locals=0 globals=1
+jni mk 3 s:round😀trip: String("round😀trip") locals=0 globals=1
+jni mk 4 s:x: L(None) locals=0 globals=1
+jni mk 5 s:kept: String("kept") locals=0 globals=1
+jni mk 6 u:41,dc00: String("A�") locals=0 globals=1
+jni ints 1: I(5) locals=0 globals=1
+jni ints 2: I(10) locals=0 globals=1
+jni ints 3: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni ints 4: I(248565) locals=0 globals=1
+jni ints 5: I(0) pending=java/lang/NegativeArraySizeException("onuri: negative array length") locals=0 globals=1
+jni ints 6: I(772377) locals=0 globals=1
+jni ints 7: I(6713) locals=0 globals=1
+jni ints 8: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni ints 9: I(64) locals=0 globals=1
+jni @thread 1
+jni run 1 s:ABC: I(3) locals=0 globals=1
+jni run 16 s:kept: I(4) locals=0 globals=1
+jni mk 3 s:other: String("other") locals=0 globals=1
+
 == loan_alias/att159r_chain_bad.onu
 reject type rule=global_borrow_call line=306
 

@@ -1533,6 +1533,7 @@ fn stub(f: &FnDecl) -> FnDecl {
         tasks: None,
         tasks_n: None,
         jni: None,
+        jni_on_load: false,
     }
 }
 

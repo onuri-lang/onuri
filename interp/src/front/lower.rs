@@ -87,7 +87,7 @@ thread_local! {
 
 /// Whether `name` is an interim JNI handle type of the program being lowered (ADR-0031).
 fn jni_handle(name: &str) -> bool {
-    JNI_PROGRAM.with(|j| j.get()) && super::jni::is_handle(name)
+    JNI_PROGRAM.with(|j| j.get()) && super::jni::is_opaque(name)
 }
 
 /// Whether `name` is `Env` or the `JavaVM` struct of the program being lowered (ADR-0031): the
@@ -100,7 +100,10 @@ fn jni_raw_unsafe(line: usize, name: &str) -> Diag {
     boundary::unsafe_required(
         line,
         format!(
-            "`{name}` is a JNI handle (ADR-0031): its reference is read and a handle is made only inside `unsafe`, so safe code can neither forge one nor keep its bits"
+            "`{name}` is a JNI handle (ADR-0031): its reference is read and a handle is made only inside `unsafe`, so safe code can neither forge one nor keep its bits",
+            name = name
+                .strip_prefix("JniXGlobal_")
+                .map_or(name.to_string(), |h| format!("Global<{h}>"))
         ),
     )
 }
@@ -601,8 +604,122 @@ pub(super) fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
     }
 }
 
+/// [`each_expr`] with each expression mutable: `f` sees an expression before its parts, and
+/// what it leaves there is then walked.
+pub(super) fn each_expr_mut(stmts: &mut [Stmt], f: &mut impl FnMut(&mut Expr)) {
+    fn ex(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+        f(e);
+        match &mut e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => {}
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x)
+            | ExprKind::Inout(x)
+            | ExprKind::MutBorrow(x)
+            | ExprKind::Deref(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::Await(x) => ex(x, f),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) | ExprKind::Span(a, b) => {
+                ex(a, f);
+                ex(b, f);
+            }
+            ExprKind::Range(a, b, c) => {
+                ex(a, f);
+                ex(b, f);
+                ex(c, f);
+            }
+            ExprKind::Call(_, xs)
+            | ExprKind::ArrayList(xs)
+            | ExprKind::Static(_, _, xs)
+            | ExprKind::Variant(_, _, xs) => xs.iter_mut().for_each(|x| ex(x, f)),
+            ExprKind::Method(r, _, xs) => {
+                ex(r, f);
+                xs.iter_mut().for_each(|x| ex(x, f));
+            }
+            ExprKind::StructLit(_, fs) => fs.iter_mut().for_each(|(_, x)| ex(x, f)),
+            ExprKind::UnsafeBlock(st, x) => {
+                each_expr_mut(st, f);
+                ex(x, f);
+            }
+            // RFC-0012 4.3: every branch of a joined value.
+            ExprKind::Block(st, tail) => {
+                each_expr_mut(st, f);
+                if let Some(t) = tail {
+                    ex(t, f);
+                }
+            }
+            ExprKind::If(c, t, els) => {
+                ex(c, f);
+                ex(t, f);
+                if let Some(x) = els {
+                    ex(x, f);
+                }
+            }
+            ExprKind::Match(x, arms) => {
+                ex(x, f);
+                arms.iter_mut().for_each(|(_, b)| ex(b, f));
+            }
+            ExprKind::Return(v) => {
+                if let Some(v) = v {
+                    ex(v, f);
+                }
+            }
+            ExprKind::Break(_) | ExprKind::Continue(_) => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Tail(e)
+            | Stmt::Return(Some(e), _) => ex(e, f),
+            Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+                ex(target, f);
+                ex(value, f);
+            }
+            Stmt::If { cond, then, els } => {
+                ex(cond, f);
+                each_expr_mut(then, f);
+                each_expr_mut(els, f);
+            }
+            Stmt::While { cond, body } => {
+                ex(cond, f);
+                each_expr_mut(body, f);
+            }
+            Stmt::For {
+                iter, end, body, ..
+            } => {
+                ex(iter, f);
+                if let Some((e, _)) = end {
+                    ex(e, f);
+                }
+                each_expr_mut(body, f);
+            }
+            Stmt::Labeled(_, s) => each_expr_mut(std::slice::from_mut(&mut **s), f),
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => {
+                each_expr_mut(b, f)
+            }
+            Stmt::Match { scrut, arms, .. } => {
+                ex(scrut, f);
+                arms.iter_mut().for_each(|(_, b)| each_expr_mut(b, f));
+            }
+            Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => {}
+        }
+    }
+}
+
 /// Every statement in `stmts`, nested ones included (not those of `unsafe { … }` value blocks).
-fn each_stmt<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Stmt)) {
+pub(super) fn each_stmt<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Stmt)) {
     for s in stmts {
         f(s);
         match s {
@@ -1350,7 +1467,13 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 /// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
 /// Built-in functions called by a bare name (`addr_of(x)`): lowering treats a call of one of
 /// these names as the built-in, so no function, extern or exported symbol may take the name.
-pub const BUILTIN_FNS: &[&str] = &["addr_of", "export_addr", "jnix_register"];
+pub const BUILTIN_FNS: &[&str] = &[
+    "addr_of",
+    "export_addr",
+    "jnix_register",
+    "jnix_trap",
+    "jnix_env_call",
+];
 
 /// `mem::take(&mut p)` and `mem::replace(&mut p, v)` (RFC-0012 §4.7.1): the only ways to take a
 /// movable value out of a place that must stay whole, such as a `global var` (B1).
@@ -2937,8 +3060,40 @@ impl Fx<'_> {
                 let t = self.lower_mem(name, args, line)?;
                 (None, t)
             }
+            ExprKind::Call(name, _)
+                if BUILTIN_FNS[2..].contains(&name.as_str()) && !JNI_PROGRAM.with(|j| j.get()) =>
+            {
+                // These make a pointer from an integer or end the program: only the JNI glue
+                // of a program with a native calls them (`front::jni` refuses the names there).
+                return Err(Diag::new(
+                    "private_item",
+                    line,
+                    format!(
+                        "`{name}` is generated JNI glue (ADR-0031): user code does not name it"
+                    ),
+                ));
+            }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[2] => {
                 (Some(self.jni_register(args, line)?), i32t())
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[3] => {
+                // `jnix_trap(N)`, made only by `std::jni` (ADR-0037): IR `trap N`. What
+                // follows is never reached; the value is there for `let _ = jnix_trap(N);`.
+                let [
+                    Expr {
+                        kind: ExprKind::Int(n, _),
+                        ..
+                    },
+                ] = args.as_slice()
+                else {
+                    return Err(err(line, "`jnix_trap` takes a trap code"));
+                };
+                let next = self.new_label();
+                self.finish(Term::Trap(Some(*n as u32)), line, next);
+                (Some(self.konst(i32t(), 0, line)), i32t())
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[4] => {
+                (Some(self.jni_env_call(args, line)?), i32t())
             }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[0] => {
                 if self.unsafe_depth == 0 {
@@ -5325,7 +5480,7 @@ impl Fx<'_> {
             ExprKind::ArrayRepeatN(..) => None,
             ExprKind::Var(n) => self.name_ty(n),
             ExprKind::Call(f, _) if f == BUILTIN_FNS[1] => Some(u64t()),
-            ExprKind::Call(f, _) if f == BUILTIN_FNS[2] => Some(i32t()),
+            ExprKind::Call(f, _) if BUILTIN_FNS[2..].contains(&f.as_str()) => Some(i32t()),
             ExprKind::Call(f, _) if MEM_FNS.contains(&f.as_str()) => self.mem_ty(e),
             ExprKind::Call(f, _) => {
                 let s = self.sigs.get(f)?;

@@ -246,7 +246,7 @@ fn unused_text_library_is_removed() {
     use onuri_interp::ir::prune;
     let m = module();
     let text_fns = m.fns.iter().filter(|f| f.name.contains("text.")).count();
-    assert_eq!((m.fns.len(), text_fns), (21, 15));
+    assert_eq!((m.fns.len(), text_fns), (22, 16));
     let p = prune(&m, &[]).unwrap();
     assert_eq!(p.fns.len(), 6);
     assert!(

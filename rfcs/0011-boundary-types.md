@@ -989,6 +989,24 @@ The interpreter's JVM is built ahead of core step 5 (`std::jni`, `extern type`) 
 | H6 | Generated names (issue #177 items 2, 3, 6) and duplicate exports (item 4). | A file of a package with a native names no `JniX…`, `jnix_…`, `JNIX_…` item or `JNI_OnLoad` in any position, checked on its tokens: a definition is `jni_reserved`, any other use `private_item`, both on the user's line. `fc` and `tn` join the glue's hygiene list. A second `#[export("sym")]` on one function is a parse error. |
 | H7 | Where the Java side is modelled. | `interp::jni_host::Model` repeats the model of `cg-a64/tests/jni_roundtrip.rs` (classes, loaders, declared methods, HotSpot and ART). The two are tied by a differential test (same JNI calls in the same order, same results and exceptions, at load and for every input of the 1c corpus) and merge when the mock moves to the shared model (#179). |
 
+**Core step 5, JNI part: `std::jni` (ADR-0037).**
+
+`std::jni` is v0 source the frontend adds to a program with a native. The surface of section 4.12 is there except attach (`vm.attach_current_thread`, `with_local_frame_on`) and `Global::get`. These gaps between the text above and v0 were decided (agent, ADR-0007 principles 2 and 6; issue #185 tracks each):
+
+| # | Gap | Decision |
+|---|---|---|
+| S1 | Sections 4.4 and 4.12 write methods and generics (`env.new_global_ref(r)`, `with_local_frame<O, C>`, `env.get_array_length(a)`); v0 has neither on these types. | Free functions `jni::f(env, …)`, one name per class or array family (`jni::new_global_ref_string`, `jni::get_int_array_length`). `Global<T>` is written as here and is a generated resource per class. `jni::with_local_frame` takes the name of the callee, and the compiler generates the push, call and pop for it. |
+| S2 | `read_str` returns `Result<&str, StrError>` (section 4.9), and v0 cannot return a view inside a `Result`. | It returns the number of UTF-8 bytes written; the text is `text::from_utf8(&bytes[0..n])`. |
+| S3 | `throw_new` takes `&CStr` (section 4.12), and the frontend has no `c"…"` literal. | It takes `&str`; `std` runs the checks of section 4.12 step 1 and copies both strings into NUL-terminated buffers of its own (511 bytes each), so no string that safe code terminated reaches the JVM. |
+| S4 | Handles are not `extern type` borrows yet (X1), so the borrow checker does not give `boundary_handle_escapes` (section 4.4). | Checked on written types: a handle type or `&Env`, at any depth, is not a field, an enum payload, a `global`, a `const` or part of a task; the context of a frame callee holds none (`frame_context_borrows`). Every nominal type is then free of handles, and only a global outlives a native call. |
+| S5 | Section 4.7's `jni_exception_pending` needs a place to be checked. | Each `std::jni` function that makes a call JNI does not allow with an exception pending starts with `ExceptionCheck`, and checks again after each call that may throw. |
+| S6 | The `Vm` cell's store is a compare-and-swap (section 4.8); v0's `Atomic` has none. | "If empty, store": every writer stores the same `JavaVM*`. The store is generated only in a program that uses `jni::vm` or a `Global<T>`. |
+| S7 | `#[jni_on_load]` needs an `&Env` made from the word `GetEnv` wrote (X3). | A builtin only generated code may call makes the pointer and calls the function; `lower_so` accepts an `inttoptr` `Env` pointer as that one call argument (spec/ir-v0.md section 4). |
+| S8 | A `JNIEnv` table without an entry `std` needs (a mock; no JVM). | trap `jni_no_function`. |
+| S9 | Where a `Global<T>` is kept across native calls: a `global` cannot hold a resource, and UI slots (section 4.4) are Android step 4. | Open: a `Global<T>` lives inside one native call and its frames until then. |
+
+The 1c library is now safe code on `jni::read_str`, `jni::new_str` and `jni::throw_new`; the Java side and what Java observes are unchanged. ADR-0037 decision 2 has the table of what a JVM leaves undefined, the rule for each row and its test.
+
 ## 11. Deferred: typed JNI member access
 
 Calling Java methods and reading or writing Java fields through typed ids was the part of `std::jni` that kept producing holes: H1 and H3 in pass 3, then B1, B2 and B3 in pass 4. It is not in v0. Until a later RFC, member access is raw JNI inside `unsafe { env.raw() }`, and a `std` domain extension may wrap a specific call behind a safe function with its invariant stated (section 4.12).

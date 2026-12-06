@@ -392,6 +392,62 @@ fn a5_non_bmp_is_one_scalar() {
     );
 }
 
+/// `text::utf16_to_utf8_lossy` (RFC-0011 section 4.9) against Rust's `String::from_utf16_lossy`:
+/// 1000 + the byte count when the bytes are equal and are text, and what the strict function
+/// says of the same units is checked beside it.
+#[test]
+fn utf16_lossy_replaces_each_lone_surrogate_and_nothing_else() {
+    let cases: [&[u16]; 9] = [
+        &[0x41, 0xD800],                   // lone high at the end
+        &[0xD800, 0x41],                   // high without a low
+        &[0xDC00, 0x41],                   // lone low
+        &[0xD800, 0xD800, 0xDC00],         // a lone high, then a pair
+        &[0xDBFF, 0xDFFF],                 // the last scalar, a pair
+        &[0xDC00, 0xD800],                 // low then high: two lone ones
+        &[0xD55C, 0xAE00, 0xD83D, 0xDE00], // Hangul and a pair: unchanged
+        &[0xFEFF, 0x41],                   // a leading U+FEFF stays
+        &[0xD800],
+    ];
+    for units in cases {
+        let want = String::from_utf16_lossy(units);
+        let mut check = String::new();
+        for (i, b) in want.bytes().enumerate() {
+            check.push_str(&format!("if b[{i}] != {b}u8 {{ return {}; }}\n", 100 + i));
+        }
+        let body = format!(
+            r#"var b = [0u8; 16];
+    match text::utf16_to_utf8_lossy(&u[0..{n}], &mut b) {{
+        Ok(m) => {{
+            if m != {len} {{ return 1; }}
+            {check}
+            match text::from_utf8(&b[0..m]) {{ Ok(_) => {{ return 1000 + m; }} Err(_) => {{ return 2; }} }}
+        }}
+        Err(_) => {{ return 3; }}
+    }}"#,
+            n = units.len(),
+            len = want.len()
+        );
+        assert_eq!(
+            ret(&utf16_prog(units, &body)),
+            1000 + want.len() as u64,
+            "{units:x?}"
+        );
+    }
+    // Only `DstFull` can fail: three bytes of U+FFFD do not fit in two, and `at` is the unit.
+    let full = r#"var b = [0u8; 3];
+    match text::utf16_to_utf8_lossy(&u[0..2], &mut b) {
+        Ok(n) => { return n; }
+        Err(e) => { match e.kind {
+            TranscodeErrorKind::Invalid => { return 1000 + e.at; }
+            TranscodeErrorKind::DstFull => { return 2000 + e.at; } } }
+    }"#;
+    assert_eq!(ret(&utf16_prog(&[0x41, 0xD800], full)), 2001);
+    // The strict function still refuses the same units.
+    let strict = r#"var b = [0u8; 8];
+    match text::utf16_to_utf8(&u[0..2], &mut b) { Ok(n) => { return n; } Err(e) => { return 1000 + e.at; } }"#;
+    assert_eq!(ret(&utf16_prog(&[0x41, 0xD800], strict)), 1001);
+}
+
 #[test]
 fn utf16_errors() {
     let prog = |units: &[u16], cap: usize| {
