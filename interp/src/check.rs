@@ -173,6 +173,13 @@ fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
             _ => {}
         }
     }
+    // The first block of each label, as a search would find it.
+    let index: HashMap<&str, &Block> = f
+        .blocks
+        .iter()
+        .rev()
+        .map(|b| (b.label.as_str(), b))
+        .collect();
     for b in &f.blocks {
         let line = b.term_line;
         if let Term::Ret(Some(v)) = &b.term
@@ -190,7 +197,7 @@ fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
             _ => vec![],
         };
         for (l, args) in jumps {
-            let Some(t) = f.blocks.iter().find(|x| &x.label == l) else {
+            let Some(&t) = index.get(l.as_str()) else {
                 continue;
             };
             for (a, (pn, pt)) in args.iter().zip(&t.params) {

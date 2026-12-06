@@ -234,7 +234,10 @@ in-process (library use, tests), also has a step budget: the one its task's text
 program's own code; a call of a std collection function costs a fixed amount modelled on
 compiled code, and copies cost by size (`interp::std_call_cost`, ADR-0020 decision 6). A loop
 with nothing in it (`loop { }`) costs one step a turn, so it spends the budget like any other
-loop that does not end (ADR-0042); no other program's count is affected. A task
+loop that does not end (ADR-0042); no other program's count is affected. A run also has
+a memory limit: 2^25 interpreter slots (the error `memory limit`), and the child process of a
+case 4 GiB of address space on Unix (a failure of that case that names the limit); grade
+submissions you do not trust through the `pilot` binary, not in process (ADR-0042 decision 6). A task
 text may state per-case limits
 (`**Time limit per case:** Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.`);
 the graders apply them (ADR-0020).

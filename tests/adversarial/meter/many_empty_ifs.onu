@@ -1,0 +1,34 @@
+// Adversarial corpus (ADR-0042 decisions 3 and 8): a loop body of empty `if`s. Each turn is
+// 3 steps and dozens of branches that are not steps (none repeats a block without an
+// instruction). The count is the instructions alone; the branches pace the deadline.
+// steps: 3000
+extern fn input_len() -> u32;
+
+#[entry]
+fn main() {
+    let c = input_len() == 0;
+    var i = 0u32;
+    while i < 4000000000 {
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        if c { }
+        i = i + 1;
+    }
+}

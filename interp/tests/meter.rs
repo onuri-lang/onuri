@@ -75,13 +75,13 @@ fn a_self_loop_ends_under_the_issues_settings() {
 fn a_self_loop_reaches_the_deadline() {
     let m = main_of(SELF_LOOP);
     // A deadline and no budget. The deadline is already past, so the first time the meter
-    // reads the clock ends the run: after `DEADLINE_EVERY` charged branches, however slow
-    // the machine is.
+    // reads the clock ends the run: within `DEADLINE_EVERY` branches (a charged branch is
+    // two units of work: a branch and a step), however slow the machine is.
     let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
     vm.deadline = Some(Instant::now());
     let d = vm.run_entry().unwrap_err();
     assert_eq!(d.msg, "timed out: wall-clock deadline exceeded");
-    assert_eq!(vm.steps(), DEADLINE_EVERY);
+    assert!(vm.steps() <= DEADLINE_EVERY, "{}", vm.steps());
     // And a deadline in the future is met close to it (the bound is generous: a loaded
     // machine).
     let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
@@ -319,4 +319,294 @@ fn large_copies_reach_the_deadline_by_their_size() {
         "{}",
         vm.stats.byte_copies
     );
+}
+
+/// The reviewer's program (PR #197, review round 1, item A): a loop whose body is `k` empty
+/// `if`s. Every turn takes about `2k` branches for 3 steps, none of them in a cycle without
+/// instructions, so none is charged.
+fn many_ifs(k: usize) -> Module {
+    let src = format!(
+        "extern fn input_len() -> u32;\n#[entry]\nfn main() {{\n    let c = input_len() == 0;\n    var i = 0u32;\n    while i < 4000000000 {{\n{}        i = i + 1;\n    }}\n}}\n",
+        "        if c { }\n".repeat(k)
+    );
+    compile_with(&src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()))
+}
+
+/// Free branches pace the deadline check, and a branch does not search the function's blocks.
+/// Before, the clock was read every 2^20 instructions only and each branch cost a scan of the
+/// blocks: with 300 `if`s a 1 s deadline was met after 23 s (with a budget of 100,000 steps)
+/// or 212 s (alone); with 2,000, 3,000 steps took 31 s.
+#[test]
+fn free_branches_pace_the_deadline_and_cost_no_search() {
+    for k in [300usize, 2000] {
+        let m = many_ifs(k);
+        // Deterministic: with a deadline already past, the run ends at the first read of the
+        // clock, after 2^20 units of work. A turn is more than `k` of them and 3 steps.
+        let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+        vm.deadline = Some(Instant::now());
+        let d = vm.run_entry().unwrap_err();
+        assert_eq!(d.msg, "timed out: wall-clock deadline exceeded", "{k}");
+        assert!(
+            vm.steps() <= 8 * DEADLINE_EVERY / k as u64,
+            "{k}: {}",
+            vm.steps()
+        );
+        // On the clock: a 1 s deadline (and a budget out of reach) is met within about twice
+        // that; the bound here is wider for a loaded machine.
+        let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+        vm.step_limit = Some(600_000_000);
+        let start = Instant::now();
+        vm.deadline = Some(start + Duration::from_secs(1));
+        let d = vm.run_entry().unwrap_err();
+        assert_eq!(d.msg, "timed out: wall-clock deadline exceeded", "{k}");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{k}: {:?}",
+            start.elapsed()
+        );
+        eprintln!(
+            "{k} ifs: a 1 s deadline ended the run after {:?}",
+            start.elapsed()
+        );
+        // A step budget alone: 3,000 steps are 1,000 turns, about 2,000 * k branches. The
+        // time of a budget is bounded by steps times the function's blocks (ADR-0042).
+        let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+        vm.step_limit = Some(3_000);
+        let start = Instant::now();
+        let d = vm.run_entry().unwrap_err();
+        assert_eq!(
+            d.msg, "timed out: step budget of 3000 steps exceeded",
+            "{k}"
+        );
+        assert_eq!(vm.steps(), 3_001);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{k}: {:?}",
+            start.elapsed()
+        );
+        eprintln!("{k} ifs: 3,000 steps took {:?}", start.elapsed());
+    }
+}
+
+/// A ring of `n` empty blocks in IR text: `^b0: br ^b1` … `^b{n-1}: br ^b0`.
+fn ring(n: usize) -> Module {
+    let mut body = String::from("^entry:\n    br ^b0\n");
+    for i in 0..n {
+        body += &format!("^b{i}:\n    br ^b{}\n", (i + 1) % n);
+    }
+    main_of(&body)
+}
+
+/// A function of very many blocks: the first lap of the ring is free (no block repeats), the
+/// second is charged, and no branch costs a search of the blocks. With 30,000 and 300,000
+/// blocks, 1,000 steps and a 1 s deadline used to be killed after 300 s.
+#[test]
+fn rings_of_many_empty_blocks_end() {
+    for n in [30_000usize, 300_000] {
+        let m = ring(n);
+        let start = Instant::now();
+        let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+        let built = start.elapsed();
+        vm.step_limit = Some(1_000);
+        vm.deadline = Some(Instant::now() + Duration::from_secs(1));
+        let run = Instant::now();
+        let d = vm.run_entry().unwrap_err();
+        assert!(d.msg.starts_with("timed out"), "{n}: {}", d.msg);
+        // Whichever limit came first, the run itself ends near the deadline.
+        assert!(
+            run.elapsed() < Duration::from_secs(6),
+            "{n}: {:?}",
+            run.elapsed()
+        );
+        // The budget is what ends it when the machine is not overloaded: the n + 1 branches
+        // of the first lap are free, the next 1,001 are steps.
+        if d.msg.contains("step budget") {
+            assert_eq!(vm.steps(), 1_001, "{n}");
+        }
+        eprintln!(
+            "ring of {n}: verified in {built:?}, ran in {:?}",
+            run.elapsed()
+        );
+    }
+}
+
+/// A launch checks its workgroup size before it builds the invocations: 16,384 x 16,384 of
+/// them used to abort the process on a 20 GiB allocation.
+#[test]
+fn a_launch_refuses_a_workgroup_it_cannot_hold() {
+    let m = kernel("    ret\n");
+    let mut vm = Machine::new(&m, EmbeddedHost::new(0)).unwrap();
+    let d = vm.launch("@k", vec![], [1, 1], [16384, 16384]).unwrap_err();
+    assert!(
+        d.msg.contains("more than the interpreter runs at once"),
+        "{}",
+        d.msg
+    );
+    let d = vm
+        .launch("@k", vec![], [1, 1], [u32::MAX, u32::MAX])
+        .unwrap_err();
+    assert!(
+        d.msg.contains("more than the interpreter runs at once"),
+        "{}",
+        d.msg
+    );
+    // The largest workgroup runs.
+    vm.launch("@k", vec![], [1, 1], [256, 256]).unwrap();
+}
+
+/// `loop { }` under the loan tracker (RFC-0013 §11.4): markers are not instructions, so a
+/// cycle of blocks that hold nothing, or only markers, is still charged, and the frame loop of
+/// the tracker passes the meter on to its branches.
+#[test]
+fn an_empty_loop_spends_the_budget_under_the_loan_tracker() {
+    use onuri_interp::front::borrowck;
+    for src in [
+        "#[entry] fn main() { loop { } }",
+        "fn spin() { loop { } }\n#[entry] fn main() { var x = 1u32; let r = &mut x; *r = 2; spin(); }",
+    ] {
+        let (m, funcs) = borrowck::with_marked(|| compile_with(src, Candidate::A));
+        let marked = borrowck::Marked {
+            module: m.unwrap_or_else(|d| panic!("{}", d.to_json())),
+            funcs,
+        };
+        let loans = borrowck::loan_funcs(&marked);
+        assert!(loans.untracked.is_empty(), "{src}: {:?}", loans.untracked);
+        let mut vm = Machine::new(&marked.module, TaskHost::new(vec![])).unwrap();
+        vm.enable_loan_tracker(&loans);
+        vm.step_limit = Some(1000);
+        let d = vm.run_entry().unwrap_err();
+        assert_eq!(
+            d.msg, "timed out: step budget of 1000 steps exceeded",
+            "{src}"
+        );
+        assert_eq!(vm.steps(), 1001, "{src}");
+        let mut vm = Machine::new(&marked.module, TaskHost::new(vec![])).unwrap();
+        vm.enable_loan_tracker(&loans);
+        vm.deadline = Some(Instant::now());
+        let d = vm.run_entry().unwrap_err();
+        assert_eq!(d.msg, "timed out: wall-clock deadline exceeded", "{src}");
+    }
+}
+
+/// A freed heap object keeps a tombstone, not its storage: a loop that allocates and frees
+/// 2^20 slots a turn holds one such buffer, not one per turn (it held 164 MB more per step of
+/// a 2^22-slot buffer). Use after free and a second free are still errors.
+#[test]
+fn a_freed_heap_object_gives_its_storage_back() {
+    let m = main_of(
+        "^entry:\n    %n = const u64 1048576\n    br ^l\n^l:\n    %a = heap.alloc_n u32, %n\n    heap.free %a\n    br ^l\n",
+    );
+    let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    vm.step_limit = Some(100);
+    let d = vm.run_entry().unwrap_err();
+    assert_eq!(d.msg, "timed out: step budget of 100 steps exceeded");
+    // 50 buffers were made; at most one is held.
+    assert!(vm.stats.heap_ops >= 98, "{}", vm.stats.heap_ops);
+    assert!(vm.mem_slots() <= 1_048_576 + 16, "{}", vm.mem_slots());
+    for (body, want) in [
+        (
+            "^entry:\n    %n = const u64 4\n    %a = heap.alloc_n u32, %n\n    heap.free %a\n    %x = load %a\n    ret\n",
+            "use after free",
+        ),
+        (
+            "^entry:\n    %n = const u64 4\n    %a = heap.alloc_n u32, %n\n    heap.free %a\n    heap.free %a\n    ret\n",
+            "use after free",
+        ),
+    ] {
+        let m = main_of(body);
+        let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+        let d = vm.run_entry().unwrap_err();
+        assert!(d.msg.contains(want), "{body}: {}", d.msg);
+    }
+}
+
+/// The stack objects of calls that returned are kept, so a run's memory grows with its calls.
+/// The run's memory limit ends it with an error instead of exhausting the host.
+#[test]
+fn the_memory_limit_ends_a_run_that_keeps_too_much() {
+    // The reviewer's source program: a `Vec` of 4,000,000 elements per turn, dropped at the
+    // end of the turn. It reached 2.8 GB in 620 steps; its buffers are now given back.
+    let m = compile_with(
+        "#[entry]\nfn main() {\n    var i = 0u32;\n    while i < 20 {\n        let v: Vec<u32> = Vec::with_capacity(4000000);\n        i = i + 1;\n    }\n}\n",
+        Candidate::A,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    vm.step_limit = Some(1_000_000);
+    vm.run_entry().unwrap();
+    assert!(vm.mem_slots() < 4_100_000, "{}", vm.mem_slots());
+    // A callee with a large local, called in a loop: every call keeps its array.
+    let m = compile_with(
+        "fn f(i: u32) -> u32 {\n    var a = [0u32; 100000];\n    a[0] = i;\n    return a[0];\n}\n#[entry]\nfn main() {\n    var i = 0u32;\n    while i < 4000000000 {\n        i = f(i) + 1;\n    }\n}\n",
+        Candidate::A,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    vm.step_limit = Some(2_000_000_000);
+    vm.mem_limit = Some(1 << 22);
+    let d = vm.run_entry().unwrap_err();
+    assert_eq!(d.kind, "runtime");
+    assert!(
+        d.msg
+            .starts_with("memory limit: an object of 100000 slot(s)"),
+        "{}",
+        d.msg
+    );
+    assert!(vm.mem_slots() <= 1 << 22);
+    // One object larger than the limit is refused before it is made.
+    let m = main_of("^entry:\n    %a = stack.alloc [[u32; 65536]; 65536]\n    ret\n");
+    let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    let d = vm.run_entry().unwrap_err();
+    assert!(
+        d.msg
+            .starts_with("memory limit: an object of 4294967296 slot(s)"),
+        "{}",
+        d.msg
+    );
+}
+
+/// The fixed cost of a std collection call replaces its instructions only in a module the
+/// frontend made (`Module::std_colls`). IR text that merely names a function like one is
+/// metered like any other: it used to escape the step budget.
+#[test]
+fn a_function_of_ir_text_named_like_a_std_method_is_metered() {
+    for name in ["@Vec<u32>.spin", "@drop.Vec<u32>", "@Map<u32, u32>.hash"] {
+        let m = parse(&format!(
+            "onuri.ir 0\nfn {name}() -> unit {{\n^entry:\n    br ^l\n^l:\n    %x = const u32 1\n    br ^l\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    %r = call {name}()\n    ret\n}}\n"
+        ))
+        .unwrap_or_else(|d| panic!("{name}: {}", d.to_json()));
+        let (r, steps) = run_steps(&m, 1000);
+        assert_eq!(
+            r.unwrap_err(),
+            "timed out: step budget of 1000 steps exceeded",
+            "{name}"
+        );
+        assert_eq!(steps, 1001, "{name}");
+    }
+    // A module from source keeps the fixed costs: `push` is 3 steps, not its instructions.
+    let m = compile_with(
+        "#[entry]\nfn main() {\n    var v: Vec<u32> = Vec::new();\n    v.push(1);\n}\n",
+        Candidate::A,
+    )
+    .unwrap();
+    assert!(m.std_colls);
+    let (r, steps) = run_steps(&m, 1_000_000);
+    r.unwrap();
+    assert!(steps < 100, "{steps}");
+}
+
+/// One instruction that is charged by size can pass the budget by more than one step: the
+/// count reported is what was charged (ADR-0042, "Known limits").
+#[test]
+fn a_large_copy_passes_the_budget_by_its_size() {
+    let m = main_of(
+        "^entry:\n    %n = const u64 4194304\n    %a = heap.alloc_n u32, %n\n    %b = heap.alloc_n u32, %n\n    br ^l\n^l:\n    copy.bytes %a, %b, %n\n    br ^l\n",
+    );
+    let (r, steps) = run_steps(&m, 1000);
+    assert_eq!(
+        r.unwrap_err(),
+        "timed out: step budget of 1000 steps exceeded"
+    );
+    // The first copy is 2^22 slots at 8 slots a step: 2^19 steps in one instruction.
+    assert!(steps > 1 << 19 && steps <= 1000 + (1 << 19) + 8, "{steps}");
 }

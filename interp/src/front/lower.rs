@@ -13073,6 +13073,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         guard_roots(&mut m, &checked);
     }
     m.c_library = c_library();
+    m.std_colls = true;
     boundary::gpu_layout_check(&m)?;
     // N2d: foreign code may pass null for a function-pointer parameter.
     boundary::entry_null_checks(&mut m);

@@ -493,6 +493,13 @@ fn not_compiled(total: usize, e: String) -> Grade {
 /// deadline, so in-process grading cannot hang on a program that never ends either. A run that
 /// spends its budget or passes its deadline timed out, as a child process that is killed does:
 /// the later cases are not run (ADR-0020).
+///
+/// **Grade a submission that is not trusted only after [`isolate_onuri_runs`].** In this
+/// process a run is bounded in time (budget and deadline) and in interpreter memory
+/// (`interp::MEM_SLOTS`, 2.5 GiB of slots, per run), but it shares the grader's address space:
+/// what the interpreter does not count (the values of a deep recursion, a host's buffers) is
+/// the grader's memory, and an abort is the grader's. A child process has an address-space
+/// limit ([`ONURI_CHILD_MEM_BYTES`]) and can die alone (ADR-0042 decision 6).
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     grade_onuri(task, cand, &[("main.onu".into(), src.into())], hidden)
 }
@@ -662,6 +669,21 @@ static CASE_RUNNER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLoc
 static ONURI_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(RUN_TIMEOUT.as_millis() as u64);
 
+/// The address-space limit of a child process that runs one Onuri case, in bytes; tests may
+/// lower it ([`set_onuri_child_memory`]). The interpreter's own limit comes first
+/// (`interp::MEM_SLOTS`: 2.5 GiB of slots, a clean `memory limit` error); this one is
+/// the operating system's, for whatever that does not count.
+static ONURI_CHILD_MEM: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(ONURI_CHILD_MEM_BYTES);
+
+/// The default address-space limit of a child process that runs one Onuri case (Unix).
+pub const ONURI_CHILD_MEM_BYTES: u64 = 4 << 30;
+
+/// Set the address-space limit of isolated Onuri runs. For tests of the limit.
+pub fn set_onuri_child_memory(bytes: u64) {
+    ONURI_CHILD_MEM.store(bytes, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The first argument of a child process that runs one Onuri case.
 const RUN_CASE_ARG: &str = "__onuri-run-case";
 
@@ -756,7 +778,21 @@ fn run_onuri_child(
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let mut child = Command::new(exe)
+    // On Unix the child runs under an address-space limit (`ulimit -v`, RLIMIT_AS), set by a
+    // shell that then becomes the runner: a submission that exhausts memory ends its own
+    // process, not the machine. Elsewhere there is no such limit.
+    let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
+    let mut cmd = if cfg!(unix) {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(format!("ulimit -v {} && exec \"$@\"", mem / 1024))
+            .arg("sh")
+            .arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    };
+    let mut child = cmd
         .arg(RUN_CASE_ARG)
         .arg(format!("{cand:?}"))
         .arg(file)
@@ -784,7 +820,10 @@ fn run_onuri_child(
     };
     let text = std::fs::read_to_string(&results).unwrap_or_default();
     if !status.success() || !text.ends_with("end\n") {
-        return Err("crashed (for example, the stack overflowed)".into());
+        return Err(format!(
+            "crashed (for example, the stack overflowed, or the process passed its memory limit of {} MiB)",
+            mem >> 20
+        ));
     }
     let mut r = Run {
         output: Vec::new(),
