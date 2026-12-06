@@ -35,6 +35,8 @@ Readings of her words that a decision rests on. Each stands until she reverts it
 
 | Date | Decision | ADR | PR |
 |---|---|---|---|
+| 2026-12-07 | CI: #206 (ADR-0050 decisions 2, 3) approved by the decision agent at `f2c8122` after the reviewer; approvals `docs/decisions/approvals/206-f2c8122-reviewer.md` and `206-f2c8122-decision-agent.md` | [ADR-0050](../adr/0050-ci-decisions.md) | #206 |
+| 2026-12-07 | CI: #155 (ADR-0050 decision 1) approved at `4e18839` after the reviewer; approvals `docs/decisions/approvals/155-4e18839-reviewer.md` and `155-4e18839-decision-agent.md` | [ADR-0050](../adr/0050-ci-decisions.md) | #155 |
 | 2026-12-07 | Model tiers: mechanical work on a smaller model, with three limits (no conflicts in source code; same test results; evidence quoted). Self-attack before a pull request (teeth, mutants, sentences, parity); scoped re-reviews; the small-fix path never for soundness or security fixes | [ADR-0052](../adr/0052-model-tiers-and-self-attack.md) | #205 |
 | 2026-12-07 | Upstream: the three NVIDIA 580.178.04 defects and the lavapipe crash are reported, once a standalone package reproduces each; texts in `docs/upstream/`; sending is Lumina's hand | [ADR-0051](../adr/0051-upstream-reports.md) | #205 |
 | 2026-12-07 | CI: #155 approved at `9a9917c`; the `a64-native` 1b step approved as written; `gpu-lavapipe` approved with a timeout and a version print; #156 split (`stage2-heavy` approved in principle with a timeout, the `qemu-aarch64` job rejected); workflow hardening approved in principle (read-only permissions, timeouts, actions pinned by hash); no self-hosted GPU runner; `main` protection written down, not applied until Lumina has seen it | [ADR-0050](../adr/0050-ci-decisions.md) | #205 |
