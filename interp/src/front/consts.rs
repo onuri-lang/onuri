@@ -29,6 +29,33 @@ fn err(line: usize, msg: impl Into<String>) -> Diag {
     Diag::new("type", line, msg)
 }
 
+/// The most scalar values (and texts) one const may hold (ADR-0042 decision 10). A const is
+/// folded element by element and its array becomes IR `rodata` with one literal per scalar,
+/// so `const T: [u32; 16000000] = [7; 16000000];` took gigabytes to compile. The largest
+/// const in the repository holds 256; a const over the limit is a compile error.
+pub const CONST_LEAVES_LIMIT: u64 = 1 << 16;
+
+/// The scalar values a value of `t` holds (an enum: its tag and its largest variant), up to
+/// `u64::MAX`.
+fn const_leaves(t: &CTy) -> u64 {
+    match t {
+        CTy::Array(e, n) => const_leaves(e).saturating_mul(*n),
+        CTy::Struct(_, fs) => fs
+            .iter()
+            .fold(0u64, |a, (_, f)| a.saturating_add(const_leaves(f))),
+        CTy::Enum(_, vs) => vs
+            .iter()
+            .map(|(_, ps)| {
+                ps.iter()
+                    .fold(0u64, |a, p| a.saturating_add(const_leaves(p)))
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+        _ => 1,
+    }
+}
+
 /// The type of a const value.
 #[derive(Debug, Clone, PartialEq)]
 enum CTy {
@@ -348,6 +375,16 @@ impl<'a> Ev<'a> {
         self.stack.push(n.to_string());
         let saved = std::mem::replace(&mut self.current, n.to_string());
         let r = self.cty(ty, dl, true).and_then(|t| {
+            let k = const_leaves(&t);
+            if k > CONST_LEAVES_LIMIT {
+                return Err(err(
+                    dl,
+                    format!(
+                        "const `{n}` holds {k} values, more than a const may ({CONST_LEAVES_LIMIT}; ADR-0042): it is folded and stored value by value, so make it a `global var` or compute it at run time"
+                    ),
+                )
+                .with("rule", "const_too_large"));
+            }
             let v = self.fold(init, &t)?;
             Ok((t, v))
         });

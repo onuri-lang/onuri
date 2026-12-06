@@ -552,10 +552,10 @@ impl Args<'_> {
     /// less. `None`: neither is known (the memory object's end is then the only bound).
     fn room(&self, p: &Val, es: u64) -> Option<u64> {
         let by_type = match p {
-            Val::Ptr {
-                pointee: Ty::Array(e, n),
-                ..
-            } => Some(n * slots(e) / es),
+            Val::Ptr { pointee, .. } => match &**pointee {
+                Ty::Array(e, n) => Some(n * slots(e) / es),
+                _ => None,
+            },
             _ => None,
         };
         match (by_type, self.mem.extent(p, es)) {
@@ -617,7 +617,7 @@ impl Args<'_> {
         let Val::Ptr { pointee, .. } = self.ptr(k)? else {
             unreachable!()
         };
-        let e = match pointee {
+        let e = match &**pointee {
             Ty::Array(e, _) => (**e).clone(),
             t => t.clone(),
         };
@@ -1879,7 +1879,7 @@ impl Machine<'_, JniHost> {
             Some(Ty::Ptr { pointee, .. }) => Ok(Val::Ptr {
                 loc: Loc::Mmio(at),
                 volatile: false,
-                pointee: (**pointee).clone(),
+                pointee: std::sync::Arc::new((**pointee).clone()),
                 tag: 0,
             }),
             other => Err(host_err(format!(
@@ -1941,7 +1941,7 @@ impl Machine<'_, JniHost> {
                 Ty::Ptr { pointee, .. } => Val::Ptr {
                     loc: Loc::Mmio(*r),
                     volatile: false,
-                    pointee: (**pointee).clone(),
+                    pointee: std::sync::Arc::new((**pointee).clone()),
                     tag: 0,
                 },
                 t => return Err(host_err(format!("`{sym}`: a parameter of type {t:?}"))),

@@ -495,37 +495,26 @@ fn not_compiled(total: usize, e: String) -> Grade {
 /// the later cases are not run (ADR-0020).
 ///
 /// **Grade a submission that is not trusted only after [`isolate_onuri_runs`].** In this
-/// process a run is bounded in time (budget and deadline) and in interpreter memory
-/// (`interp::MEM_SLOTS`, 2.5 GiB of slots, per run), but it shares the grader's address space:
-/// what the interpreter does not count (the values of a deep recursion, a host's buffers) is
-/// the grader's memory, and an abort is the grader's. A child process has an address-space
-/// limit ([`ONURI_CHILD_MEM_BYTES`]) and can die alone (ADR-0042 decision 6).
+/// process the compile is bounded only by the frontend's limits (a const's values, a type's
+/// size: ADR-0042 decision 10) and a run in time (budget and deadline) and in interpreter
+/// memory (`interp::MEM_SLOTS`), but both share the grader's address space: what they do not
+/// count is the grader's memory, and an abort is the grader's. After it, the compile and each
+/// case run in a child process with an address-space limit ([`ONURI_CHILD_MEM_BYTES`]) and a
+/// wall-clock limit, which can die alone (ADR-0042 decisions 6 and 9).
 pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
     grade_onuri(task, cand, &[("main.onu".into(), src.into())], hidden)
 }
 
 /// [`grade`] for a submission of one file (`main.onu`) or a package (RFC-0008: `main.onu` and
 /// its modules, compiled with [`crate::front::modules::compile_package`]).
+///
+/// After [`isolate_onuri_runs`] this process does not parse, compile or check the submission:
+/// a child process does, under the same address-space limit as a case and a wall-clock limit
+/// of its own ([`set_onuri_compile_timeout`]), and reports the first error as data (ADR-0042
+/// decision 9). The grade is the one an in-process compile gives, the same error text.
 pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
     let package = !(files.len() == 1 && files[0].0 == "main.onu");
-    let m = if package {
-        match crate::front::modules::compile_package(files, cand) {
-            Ok(p) => match p.check() {
-                Ok(_) => p.module,
-                Err(ds) => return not_compiled(cs.len(), ds[0].to_json()),
-            },
-            Err(d) => return not_compiled(cs.len(), d.to_json()),
-        }
-    } else {
-        match compile_with(&files[0].1, cand) {
-            Ok(m) => m,
-            Err(d) => return not_compiled(cs.len(), d.to_json()),
-        }
-    };
-    if let Err(ds) = crate::check::check(&m) {
-        return not_compiled(cs.len(), ds[0].to_json());
-    }
     let steps = onuri_steps(task);
     if let Some(exe) = CASE_RUNNER.get() {
         let dir = temp_dir();
@@ -539,6 +528,11 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
             std::fs::write(&file, &files[0].1).expect("write the submission");
             file
         };
+        // Compile and check once, in a child; each case's child compiles again to run it.
+        if let Err(e) = compile_onuri_child(exe, cand, &file, &dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return not_compiled(cs.len(), e);
+        }
         let mut timed_out = false;
         let g = tally(task, &cs, |input| {
             if timed_out {
@@ -551,6 +545,10 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
         let _ = std::fs::remove_dir_all(&dir);
         return g;
     }
+    let m = match compile_checked(cand, files, package) {
+        Ok(m) => m,
+        Err(e) => return not_compiled(cs.len(), e),
+    };
     // In-process, the clock only guards against a stuck run: the step budget is the limit, and
     // a slow build (tests at opt-level 1) must not fail a case that a release grader passes.
     let wall = onuri_wall_limit(true);
@@ -563,6 +561,26 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
         timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
         r
     })
+}
+
+/// Compile a submission and run the IR checks on it, as grading does: a package (`package`)
+/// with [`crate::front::modules::compile_package`] and its own check (which names the file of
+/// an error), a single file with [`compile_with`]; then [`crate::check::check`]. The error is
+/// the first diagnostic as JSON, the text a grade reports.
+fn compile_checked(
+    cand: Candidate,
+    files: &[(String, String)],
+    package: bool,
+) -> Result<crate::ir::Module, String> {
+    let m = if package {
+        let p = crate::front::modules::compile_package(files, cand).map_err(|d| d.to_json())?;
+        p.check().map_err(|ds| ds[0].to_json())?;
+        p.module
+    } else {
+        compile_with(&files[0].1, cand).map_err(|d| d.to_json())?
+    };
+    crate::check::check(&m).map_err(|ds| ds[0].to_json())?;
+    Ok(m)
 }
 
 /// The wall-clock limit of one Onuri case: 30 s (tests may lower it), or for a task with
@@ -684,8 +702,37 @@ pub fn set_onuri_child_memory(bytes: u64) {
     ONURI_CHILD_MEM.store(bytes, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// The wall-clock limit of the child process that compiles and checks an Onuri submission
+/// before its cases run ([`grade_onuri`]); tests may lower it.
+static ONURI_COMPILE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(ONURI_COMPILE_TIMEOUT.as_millis() as u64);
+
+/// The default wall-clock limit of compiling and checking an Onuri submission in a child
+/// process. The largest reference compiles in well under a second.
+pub const ONURI_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Set the wall-clock limit of compiling an isolated Onuri submission. For tests of the limit.
+pub fn set_onuri_compile_timeout(limit: std::time::Duration) {
+    ONURI_COMPILE_TIMEOUT_MS.store(
+        limit.as_millis() as u64,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
 /// The first argument of a child process that runs one Onuri case.
 const RUN_CASE_ARG: &str = "__onuri-run-case";
+
+/// The most bytes of one case's results the grader reads (ADR-0042 decision 9): a results
+/// line is at most 17 bytes, so this is millions of outputs, and the largest expected output
+/// of any case is far below it.
+const RUN_REPORT_BYTES: u64 = 64 << 20;
+
+/// The first argument of a child process that compiles and checks an Onuri submission.
+const COMPILE_ARG: &str = "__onuri-compile";
+
+/// The most bytes of a child's results or error output the grader reads: far more than a
+/// diagnostic takes, so a well-behaved child's report is never cut.
+const CHILD_REPORT_BYTES: u64 = 1 << 20;
 
 const TIMED_OUT: &str = "timed out";
 
@@ -709,6 +756,9 @@ pub fn set_onuri_run_timeout(limit: std::time::Duration) {
 /// stdout and give the exit code; otherwise `None`. Call it first thing in `main`.
 pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(COMPILE_ARG) {
+        return Some(compile_child(&args));
+    }
     if args.get(1).map(String::as_str) != Some(RUN_CASE_ARG) {
         return None;
     }
@@ -719,11 +769,7 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     let (Some(cand), Some(file), Some(input)) = (args.get(2), args.get(3), args.get(4)) else {
         return Some(std::process::ExitCode::from(2));
     };
-    let cand = match cand.as_str() {
-        "A" => Candidate::A,
-        "B" => Candidate::B,
-        _ => Candidate::C,
-    };
+    let cand = parse_cand(cand);
     let input: Vec<u32> = input
         .split(',')
         .filter(|s| !s.is_empty())
@@ -761,6 +807,146 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     })
 }
 
+fn parse_cand(c: &str) -> Candidate {
+    match c {
+        "A" => Candidate::A,
+        "B" => Candidate::B,
+        _ => Candidate::C,
+    }
+}
+
+/// The child process of [`compile_onuri_child`]: compile and check the submission at
+/// `args[3]` (a package directory or a single file) under candidate `args[2]`, and write
+/// `ok` or `error` and the first diagnostic to stdout, then `end`.
+fn compile_child(args: &[String]) -> std::process::ExitCode {
+    let (Some(cand), Some(file)) = (args.get(2), args.get(3)) else {
+        return std::process::ExitCode::from(2);
+    };
+    let cand = parse_cand(cand);
+    let path = std::path::Path::new(file);
+    let result = if path.is_dir() {
+        crate::front::modules::load_dir(path)
+            .map_err(|d| d.to_json())
+            .and_then(|files| compile_checked(cand, &files, true))
+    } else {
+        let src = std::fs::read_to_string(path).unwrap_or_default();
+        compile_checked(cand, &[("main.onu".into(), src)], false)
+    };
+    let text = match result {
+        Ok(_) => "ok\nend\n".to_string(),
+        Err(e) => format!("error\n{e}\nend\n"),
+    };
+    use std::io::Write;
+    if std::io::stdout().write_all(text.as_bytes()).is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
+/// A command that runs `exe` as a child of the grader. On Unix the child runs under an
+/// address-space limit (`ulimit -v`, RLIMIT_AS) of `mem` bytes, set by a shell that then
+/// becomes `exe`: a submission that exhausts memory ends its own process, not the machine.
+/// Elsewhere there is no such limit.
+fn limited_command(exe: &std::path::Path, mem: u64) -> std::process::Command {
+    use std::process::Command;
+    if cfg!(unix) {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(format!("ulimit -v {} && exec \"$@\"", mem / 1024))
+            .arg("sh")
+            .arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    }
+}
+
+/// Wait for `child` at most `limit`; `None` when it was killed for passing it.
+fn wait_limited(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(Some(s));
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// At most [`CHILD_REPORT_BYTES`] of the file at `path`, as text.
+fn read_capped(path: &std::path::Path) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(CHILD_REPORT_BYTES).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Compile and check the Onuri submission at `file` in a child process of `exe` (see
+/// [`compile_child`]), under the address-space limit of a case and the compile time limit.
+/// `Err` is the grade's error: the first diagnostic, as an in-process compile gives it, or
+/// that the compile passed a limit or crashed.
+fn compile_onuri_child(
+    exe: &std::path::Path,
+    cand: Candidate,
+    file: &std::path::Path,
+    dir: &std::path::Path,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    let (results, errors) = (dir.join("compiled"), dir.join("compile.err"));
+    let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
+    let limit = std::time::Duration::from_millis(
+        ONURI_COMPILE_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    let mut child = limited_command(exe, mem)
+        .arg(COMPILE_ARG)
+        .arg(format!("{cand:?}"))
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&results).map_err(|e| e.to_string())?)
+        .stderr(std::fs::File::create(&errors).map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| format!("cannot start the compiler process: {e}"))?;
+    let Some(status) = wait_limited(&mut child, limit)? else {
+        return Err(format!(
+            "compile exceeded the time limit of {} s",
+            limit.as_secs_f64()
+        ));
+    };
+    let text = read_capped(&results);
+    if status.success() {
+        if text == "ok\nend\n" {
+            return Ok(());
+        }
+        if let Some(e) = text
+            .strip_prefix("error\n")
+            .and_then(|t| t.strip_suffix("\nend\n"))
+        {
+            return Err(e.to_string());
+        }
+    }
+    // An allocation the address-space limit refused aborts with Rust's message on stderr.
+    if read_capped(&errors).contains("memory allocation of") {
+        return Err(format!(
+            "compile exceeded the memory limit of {} MiB",
+            mem >> 20
+        ));
+    }
+    Err(format!(
+        "compile crashed (for example, the stack overflowed, or the process passed its memory limit of {} MiB)",
+        mem >> 20
+    ))
+}
+
 /// Run one case of the Onuri program in `file` in a child process of `exe`.
 fn run_onuri_child(
     exe: &std::path::Path,
@@ -771,28 +957,15 @@ fn run_onuri_child(
     steps: u64,
     limited: bool,
 ) -> Result<Run, String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let results = dir.join("results");
     let input = input
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    // On Unix the child runs under an address-space limit (`ulimit -v`, RLIMIT_AS), set by a
-    // shell that then becomes the runner: a submission that exhausts memory ends its own
-    // process, not the machine. Elsewhere there is no such limit.
     let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
-    let mut cmd = if cfg!(unix) {
-        let mut c = Command::new("/bin/sh");
-        c.arg("-c")
-            .arg(format!("ulimit -v {} && exec \"$@\"", mem / 1024))
-            .arg("sh")
-            .arg(exe);
-        c
-    } else {
-        Command::new(exe)
-    };
-    let mut child = cmd
+    let mut child = limited_command(exe, mem)
         .arg(RUN_CASE_ARG)
         .arg(format!("{cand:?}"))
         .arg(file)
@@ -805,19 +978,17 @@ fn run_onuri_child(
         .map_err(|e| format!("cannot start the case runner: {e}"))?;
     // A task with stated limits is timed by its step budget, which does not depend on the
     // machine or the build; the wall clock only guards against a stuck process.
-    let limit = onuri_wall_limit(limited);
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-            break s;
-        }
-        if start.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(TIMED_OUT.into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let Some(status) = wait_limited(&mut child, onuri_wall_limit(limited))? else {
+        return Err(TIMED_OUT.into());
     };
+    // The results grow with the program's output, which only the child's memory bounds: the
+    // grader reads them only up to a size no task's expected output comes near.
+    if std::fs::metadata(&results).is_ok_and(|m| m.len() > RUN_REPORT_BYTES) {
+        return Err(format!(
+            "the program wrote more output than the grader reads ({} MiB of results)",
+            RUN_REPORT_BYTES >> 20
+        ));
+    }
     let text = std::fs::read_to_string(&results).unwrap_or_default();
     if !status.success() || !text.ends_with("end\n") {
         return Err(format!(

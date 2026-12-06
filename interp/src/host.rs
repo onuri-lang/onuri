@@ -636,7 +636,7 @@ fn typed(v: &Val, signed: bool, bits: u8, what: &str) -> Result<u64, String> {
 
 fn byte_ptr(v: &Val, elem: &Ty, what: &str) -> Result<(), String> {
     match v {
-        Val::Ptr { pointee, .. } if pointee == elem => Ok(()),
+        Val::Ptr { pointee, .. } if **pointee == *elem => Ok(()),
         other => Err(format!(
             "{what}: expected a ptr<{elem:?}> argument, got {other:?}"
         )),

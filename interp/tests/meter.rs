@@ -500,9 +500,9 @@ fn a_freed_heap_object_gives_its_storage_back() {
     vm.step_limit = Some(100);
     let d = vm.run_entry().unwrap_err();
     assert_eq!(d.msg, "timed out: step budget of 100 steps exceeded");
-    // 50 buffers were made; at most one is held.
+    // 50 buffers were made; at most one is held, and the records of all (one slot each).
     assert!(vm.stats.heap_ops >= 98, "{}", vm.stats.heap_ops);
-    assert!(vm.mem_slots() <= 1_048_576 + 16, "{}", vm.mem_slots());
+    assert!(vm.mem_slots() <= 1_048_576 + 64, "{}", vm.mem_slots());
     for (body, want) in [
         (
             "^entry:\n    %n = const u64 4\n    %a = heap.alloc_n u32, %n\n    heap.free %a\n    %x = load %a\n    ret\n",
@@ -609,4 +609,123 @@ fn a_large_copy_passes_the_budget_by_its_size() {
     );
     // The first copy is 2^22 slots at 8 slots a step: 2^19 steps in one instruction.
     assert!(steps > 1 << 19 && steps <= 1000 + (1 << 19) + 8, "{steps}");
+}
+
+/// The review's nested structs (round 2 of #197): `S0 { a: u8, b: u8 }` and
+/// `Si { a: S(i-1), b: S(i-1) }`, and a loop that reads `p.a.a…a` through a reference to the
+/// largest. IR spells a struct type with every field written out, so the type doubles per
+/// level.
+fn nested_structs(d: usize) -> String {
+    let mut s = String::from("extern fn output(v: u32);\nstruct S0 { a: u8, b: u8 }\n");
+    for i in 1..d {
+        s += &format!("struct S{i} {{ a: S{}, b: S{} }}\n", i - 1, i - 1);
+    }
+    s += &format!(
+        "fn f(p: &S{}) -> u8 {{ return p{}; }}\n",
+        d - 1,
+        ".a".repeat(d)
+    );
+    s += &format!(
+        "#[entry]\nfn main() {{\n    let x: S{} = mk{}();\n    var s = 0u32; var i = 0u32;\n    while i < 4000000000 {{ s = s + (f(&x) as u32); i = i + 1; }}\n    output(s);\n}}\n",
+        d - 1,
+        d - 1
+    );
+    s += "fn mk0() -> S0 { return S0 { a: 1, b: 2 }; }\n";
+    for i in 1..d {
+        s += &format!(
+            "fn mk{i}() -> S{i} {{ return S{i} {{ a: mk{}(), b: mk{}() }}; }}\n",
+            i - 1,
+            i - 1
+        );
+    }
+    s
+}
+
+/// A pointer step through a large struct type cost the type's size (the pointee was copied
+/// per `load`, `field.addr` summed the slots of the fields before), and none of it counted
+/// toward the deadline: with a 1 s deadline the review's program took 6 s at depth 8 and
+/// 80 s at depth 12. Types are now shared and offsets measured once (ADR-0042 decision 11),
+/// and a type past `TYPE_NODES_LIMIT` (depth 16) is a compile error (decision 10).
+#[test]
+fn a_pointer_step_through_a_large_struct_costs_no_more_than_through_a_small_one() {
+    let mut rates = Vec::new();
+    for d in [3, 8, 12] {
+        let m = compile_with(&nested_structs(d), Candidate::A)
+            .unwrap_or_else(|e| panic!("depth {d}: {}", e.to_json()));
+        let (msg, took, steps) = with_stack(|| {
+            let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+            vm.deadline = Some(Instant::now() + Duration::from_secs(1));
+            let t = Instant::now();
+            let d = vm.run_entry().unwrap_err();
+            (d.msg, t.elapsed(), vm.steps())
+        });
+        assert_eq!(msg, "timed out: wall-clock deadline exceeded", "depth {d}");
+        // Twice the deadline, with room for a loaded machine.
+        assert!(took < Duration::from_secs(3), "depth {d}: {took:?}");
+        eprintln!("depth {d}: {steps} steps in {took:?}");
+        rates.push((d, steps as f64 / took.as_secs_f64()));
+    }
+    // The same loop runs as many steps a second at depth 12 as at depth 3, up to the noise of
+    // a shared machine (it ran 2^9 times slower before).
+    let (small, large) = (rates[0].1, rates[2].1);
+    assert!(large > small / 4.0, "{rates:?}");
+    let e = compile_with(&nested_structs(16), Candidate::A).unwrap_err();
+    assert_eq!(
+        e.extra
+            .iter()
+            .find(|(k, _)| *k == "rule")
+            .map(|(_, v)| v.as_str()),
+        Some("type_too_large"),
+        "{}",
+        e.to_json()
+    );
+}
+
+/// A global is a memory object like any other: one past the run's memory limit is the clean
+/// `memory limit` error, not an allocation that aborts the process (review round 2 of #197:
+/// `global var G: [u8; 2000000000]` aborted in `Machine::new`).
+#[test]
+fn a_global_past_the_memory_limit_is_an_error_not_an_abort() {
+    let m = compile_with(
+        "extern fn output(v: u32);\nglobal var G: [u8; 2000000000] = [0; 2000000000];\n#[entry]\nfn main() {\n    G[5] = 1;\n    output(G[5] as u32);\n}\n",
+        Candidate::A,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let Err(d) = Machine::new(&m, TaskHost::new(vec![])) else {
+        panic!("a global of 2e9 slots was allocated");
+    };
+    assert!(
+        d.msg
+            .starts_with("memory limit: an object of 2000000000 slot(s)"),
+        "{}",
+        d.msg
+    );
+    let m = parse(
+        "onuri.ir 0\nglobal @g: [u64; 1073741824] = 0\nentry\nfn @main() -> unit {\n^entry:\n    %p = global.addr @g\n    ret\n}\n",
+    )
+    .unwrap();
+    let Err(d) = Machine::new(&m, TaskHost::new(vec![])) else {
+        panic!("a global of 2^30 slots was allocated");
+    };
+    assert!(d.msg.starts_with("memory limit:"), "{}", d.msg);
+}
+
+/// A freed heap object keeps its record (a tombstone), which counts toward the memory limit:
+/// a loop of `heap.alloc` and `heap.free` grew the host's memory by about 56 bytes a turn
+/// with nothing to end it but the step budget (review round 2 of #197).
+#[test]
+fn the_records_of_freed_objects_count_toward_the_memory_limit() {
+    let m =
+        main_of("^entry:\n    br ^l\n^l:\n    %a = heap.alloc u32\n    heap.free %a\n    br ^l\n");
+    let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    vm.step_limit = Some(10_000_000);
+    vm.mem_limit = Some(100_000);
+    let d = vm.run_entry().unwrap_err();
+    assert!(
+        d.msg.starts_with("memory limit: an object of 1 slot(s)"),
+        "{}",
+        d.msg
+    );
+    // Every turn left one record: about 100,000 turns of 2 steps.
+    assert!((190_000..=200_010).contains(&vm.steps()), "{}", vm.steps());
 }

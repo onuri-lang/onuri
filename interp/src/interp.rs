@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Diag;
 use crate::ir::*;
@@ -26,7 +27,9 @@ pub enum Val {
     Ptr {
         loc: Loc,
         volatile: bool,
-        pointee: Ty,
+        /// Shared, never copied per pointer: a pointer step costs the same for a type of any
+        /// size (ADR-0042 decision 11). An `Arc`, so that a value can cross threads.
+        pointee: Arc<Ty>,
         /// The borrow tag of the debug checks ([`Machine::enable_debug_checks`]) this pointer
         /// was derived from; 0 for none. Only the debug checks set it, so it is always 0 in a
         /// normal run.
@@ -218,21 +221,124 @@ type Targets = Rc<[Box<[usize]>]>;
 /// host's buffer), of a type shared by every object allocated as it.
 #[derive(Clone)]
 enum ObjTy {
-    One(Rc<Ty>),
-    Array(Rc<Ty>, u64),
+    One(Arc<Ty>),
+    Array(Arc<Ty>, u64),
 }
 
-/// Allocation types by the address of the IR type an allocation names. The type is borrowed
-/// from the module for the machine's whole life (`'m`), so an address names one type.
+/// What a pointer step needs to know of a type, computed once per type (ADR-0042 decision
+/// 11): `field.addr` and `elem.addr` read offsets here instead of summing the slots of the
+/// fields before, and take the field's or element's type as a shared [`Arc`].
+struct Shape {
+    slots: u64,
+    /// An array's element type.
+    elem: Option<Arc<Ty>>,
+    /// A struct's fields: the slot offset and type of each.
+    fields: Box<[(u64, Arc<Ty>)]>,
+    /// A struct's fields at a foreign address: the bytes of the sized fields before each.
+    bytes: Box<[u64]>,
+    /// [`Ty::size`].
+    size: Option<u64>,
+}
+
+/// A hasher for addresses (the keys of [`TyCache`]): a multiply, not SipHash, since a pointer
+/// step looks a type up.
 #[derive(Default)]
-struct TyCache(HashMap<usize, Rc<Ty>>);
+struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29);
+    }
+}
+
+type AddrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
+
+/// The interpreter's types, each shared: by the address of the IR type an instruction names
+/// (borrowed from the module for the machine's whole life, `'m`, so an address names one
+/// type), and by the address of every [`Arc`] the machine made, which the cache holds so that
+/// the address stays that type's. A type is copied once into an `Arc`, and once more for each
+/// field or element type a pointer step reaches, never per instruction (ADR-0042 decision 11).
+#[derive(Default)]
+struct TyCache {
+    by_ir: AddrMap<Arc<Ty>>,
+    /// Every `Arc` made here, and its shape once a pointer step needed it.
+    made: AddrMap<(Arc<Ty>, Option<Rc<Shape>>)>,
+    /// A struct written by name only, resolved to the module's definition, by name.
+    named: HashMap<String, Arc<Ty>>,
+}
 
 impl TyCache {
-    fn get<'m>(&mut self, t: &'m Ty, _module: &'m Module) -> Rc<Ty> {
-        self.0
-            .entry(t as *const Ty as usize)
-            .or_insert_with(|| Rc::new(t.clone()))
-            .clone()
+    fn get<'m>(&mut self, t: &'m Ty, _module: &'m Module) -> Arc<Ty> {
+        if let Some(r) = self.by_ir.get(&(t as *const Ty as usize)) {
+            return r.clone();
+        }
+        let r = self.keep(Arc::new(t.clone()));
+        self.by_ir.insert(t as *const Ty as usize, r.clone());
+        r
+    }
+
+    /// Hold `r`, so that its address names its type for the machine's life.
+    fn keep(&mut self, r: Arc<Ty>) -> Arc<Ty> {
+        self.made
+            .entry(Arc::as_ptr(&r) as usize)
+            .or_insert_with(|| (r.clone(), None));
+        r
+    }
+
+    /// The shape of `t`. A type the cache made is measured once and keeps its shape (and the
+    /// cache keeps the field and element types it gives); any other (a host's) is measured
+    /// each time, which costs its size.
+    fn shape(&mut self, t: &Arc<Ty>) -> Rc<Shape> {
+        let key = Arc::as_ptr(t) as usize;
+        match self.made.get(&key) {
+            Some((_, Some(s))) => s.clone(),
+            Some((_, None)) => {
+                let s = Rc::new(self.measure(t, true));
+                self.made.get_mut(&key).expect("made").1 = Some(s.clone());
+                s
+            }
+            None => Rc::new(self.measure(t, false)),
+        }
+    }
+
+    fn measure(&mut self, t: &Ty, keep: bool) -> Shape {
+        let mut rc = |t: &Ty| {
+            let r = Arc::new(t.clone());
+            if keep { self.keep(r) } else { r }
+        };
+        let (elem, fields, bytes) = match t {
+            Ty::Array(e, _) => (Some(rc(e)), Vec::new(), Vec::new()),
+            Ty::Struct(_, fs) => {
+                let (mut at, mut by) = (0u64, 0u64);
+                let mut fields = Vec::with_capacity(fs.len());
+                let mut bytes = Vec::with_capacity(fs.len());
+                for f in fs {
+                    fields.push((at, rc(f)));
+                    bytes.push(by);
+                    at = at.saturating_add(slots(f));
+                    by = by.wrapping_add(f.size().unwrap_or(0));
+                }
+                (None, fields, bytes)
+            }
+            _ => (None, Vec::new(), Vec::new()),
+        };
+        Shape {
+            slots: slots(t),
+            elem,
+            fields: fields.into(),
+            bytes: bytes.into(),
+            size: t.size(),
+        }
     }
 }
 
@@ -247,8 +353,9 @@ pub struct Memory {
     /// ([`Machine::check_limits`], ADR-0042): one per slot allocated or copied, per branch of
     /// a metered frame, and per marker and slot the loan tracker handles.
     work: u64,
-    /// Slots of every object whose storage is still held: all of them, but heap objects that
-    /// were freed in a run without debug checks ([`Machine::mem_limit`]).
+    /// Slots of every object whose storage is still held (all of them, but heap objects that
+    /// were freed in a run without debug checks), plus one per object for its record, which
+    /// stays when the object is freed ([`Machine::mem_limit`], [`OBJ_RECORD_SLOTS`]).
     retained: u64,
 }
 
@@ -261,10 +368,11 @@ fn tag_of(p: &Val) -> u32 {
 }
 
 /// Number of slots a value of this type occupies (arrays are flattened).
+/// Saturating: a type of IR text can name more than `u64::MAX` slots, which no limit admits.
 pub(crate) fn slots(t: &Ty) -> u64 {
     match t {
-        Ty::Array(e, n) => slots(e) * n,
-        Ty::Struct(_, fs) => fs.iter().map(slots).sum(),
+        Ty::Array(e, n) => slots(e).saturating_mul(*n),
+        Ty::Struct(_, fs) => fs.iter().fold(0u64, |a, f| a.saturating_add(slots(f))),
         _ => 1,
     }
 }
@@ -281,7 +389,7 @@ fn leaf_tys<'t>(t: &'t Ty, out: &mut Vec<&'t Ty>) {
 impl Memory {
     fn alloc(&mut self, n: u64, init: Option<Val>) -> usize {
         self.work += n;
-        self.retained += n;
+        self.retained += n + OBJ_RECORD_SLOTS;
         self.objs.push(Obj {
             slots: vec![init; n as usize],
             freed: false,
@@ -293,7 +401,7 @@ impl Memory {
     }
 
     /// [`Memory::alloc`] of one value of type `t`, whose layout the object remembers.
-    fn alloc_ty(&mut self, t: Rc<Ty>) -> usize {
+    fn alloc_ty(&mut self, t: Arc<Ty>) -> usize {
         let obj = self.alloc(slots(&t), None);
         self.objs[obj].ty = Some(ObjTy::One(t));
         obj
@@ -427,7 +535,8 @@ impl Memory {
     pub fn alloc_array(&mut self, elem: Ty, vals: Vec<Val>) -> Val {
         let n = vals.len() as u64;
         let obj = self.alloc(n, None);
-        self.objs[obj].ty = Some(ObjTy::Array(Rc::new(elem.clone()), n));
+        let elem = Arc::new(elem);
+        self.objs[obj].ty = Some(ObjTy::Array(elem.clone(), n));
         for (k, v) in vals.into_iter().enumerate() {
             self.objs[obj].slots[k] = Some(v);
         }
@@ -729,10 +838,13 @@ impl Memory {
     fn dbg_coll(&mut self, p: &Val) {
         let Val::Ptr {
             loc: Loc::Obj { obj, idx },
-            pointee: Ty::Struct(n, fs),
+            pointee,
             ..
         } = p
         else {
+            return;
+        };
+        let Ty::Struct(n, fs) = &**pointee else {
             return;
         };
         let (obj, idx, by) = (*obj, *idx as usize, tag_of(p));
@@ -780,7 +892,7 @@ impl Memory {
                     idx: idx as u64,
                 },
                 volatile: false,
-                pointee: st.clone(),
+                pointee: Arc::new(st.clone()),
                 tag: by,
             });
         }
@@ -1045,8 +1157,14 @@ pub const HEAP_OBJ_SLOTS: u64 = 1 << 22;
 /// The most heap slots live at once when the run sets no `heap_limit`.
 pub const HEAP_LIVE_SLOTS: u64 = 1 << 24;
 /// The most slots a run's memory objects hold at once when it sets no `mem_limit`
-/// ([`Machine::mem_limit`]). A slot is 80 bytes of the host's memory: 2.7 GB at the limit.
+/// ([`Machine::mem_limit`]). A slot is 40 bytes of the host's memory (an object's record
+/// about 56, counted as [`OBJ_RECORD_SLOTS`]): at most 1.9 GB at the limit.
 pub const MEM_SLOTS: u64 = 1 << 25;
+/// What the record of one memory object counts toward `mem_limit`, in slots, live or freed:
+/// a freed heap object gives its slots back but keeps its record (a tombstone, so that a
+/// later access is `use after free`), and a loop of `heap.alloc` and `heap.free` would
+/// otherwise grow the host's memory by its records without limit (ADR-0042 decision 6).
+pub const OBJ_RECORD_SLOTS: u64 = 1;
 /// The most invocations of one workgroup of a launch (`size[0] * size[1]`): they are all
 /// alive at once, between barriers. Vulkan's `maxComputeWorkGroupInvocations` is far lower.
 pub const WORKGROUP_INVOCATIONS: u64 = 1 << 16;
@@ -1216,11 +1334,25 @@ impl<'m, H: Host> Machine<'m, H> {
             .iter()
             .filter(|g| kept.globals.contains(g.name.as_str()))
         {
+            // Globals are memory objects of the run like any other: under `mem_limit` (the
+            // default here; a caller sets its own after `new`), so a huge one is the clean
+            // `memory limit` error, not an allocation that aborts the process (ADR-0042).
+            let k = match (&g.bytes, &g.elems) {
+                (Some(bs), _) => bs.len() as u64,
+                (_, Some(es)) => es.len() as u64,
+                _ => slots(&g.ty),
+            };
+            if let Err(f) = m.mem_room(k, 0) {
+                return Err(match f {
+                    Fault::Err(d) => d,
+                    Fault::Halt => unreachable!("mem_room only fails"),
+                });
+            }
             if let Some(bs) = &g.bytes {
                 let idx = m.mem.alloc(bs.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
                 o.ty = Some(ObjTy::Array(
-                    Rc::new(Ty::Int {
+                    Arc::new(Ty::Int {
                         signed: false,
                         bits: 8,
                     }),
@@ -1251,7 +1383,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 let idx = m.mem.alloc(vals.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
                 if slots(&g.ty) == o.slots.len() as u64 {
-                    o.ty = Some(ObjTy::One(Rc::new(g.ty.clone())));
+                    o.ty = Some(ObjTy::One(Arc::new(g.ty.clone())));
                 }
                 for (slot, v) in o.slots.iter_mut().zip(vals) {
                     *slot = Some(v);
@@ -1292,7 +1424,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Err(Fault::Halt) => unreachable!(),
                 });
             }
-            let idx = m.mem.alloc_ty(Rc::new(g.ty.clone()));
+            let idx = m.mem.alloc_ty(Arc::new(g.ty.clone()));
             for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
                 *s = vals[k % vals.len()].clone();
             }
@@ -1450,10 +1582,17 @@ impl<'m, H: Host> Machine<'m, H> {
         self.mem.retained
     }
 
-    /// Room for an object of `k` slots, or the `memory limit` error that ends the run.
+    /// Room for an object of `k` slots (and its record), or the `memory limit` error that
+    /// ends the run.
     fn mem_room(&self, k: u64, line: usize) -> Result<(), Fault> {
         let limit = self.mem_limit.unwrap_or(MEM_SLOTS);
-        if self.mem.retained.saturating_add(k) > limit {
+        if self
+            .mem
+            .retained
+            .saturating_add(k)
+            .saturating_add(OBJ_RECORD_SLOTS)
+            > limit
+        {
             return Err(rt(
                 line,
                 format!(
@@ -2311,7 +2450,14 @@ impl<'m, H: Host> Machine<'m, H> {
     /// An allocation the program can handle fails that way (`None`); one that would pass the
     /// run's memory limit ([`Machine::mem_limit`]) ends the run.
     fn heap_obj(&mut self, t: &'m Ty, n: u64, line: usize) -> Result<Option<Val>, Fault> {
-        let Some(k) = slots(t).checked_mul(n).filter(|&k| k <= HEAP_OBJ_SLOTS) else {
+        let r = self.tys.get(t, self.module);
+        let Some(k) = self
+            .tys
+            .shape(&r)
+            .slots
+            .checked_mul(n)
+            .filter(|&k| k <= HEAP_OBJ_SLOTS)
+        else {
             return Ok(None);
         };
         let live = self.heap_live + k;
@@ -2322,22 +2468,25 @@ impl<'m, H: Host> Machine<'m, H> {
         self.heap_live = live;
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
-        self.mem.objs[obj].ty = Some(ObjTy::Array(self.tys.get(t, self.module), n));
+        self.mem.objs[obj].ty = Some(ObjTy::Array(r.clone(), n));
         Ok(Some(Val::Ptr {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
-            pointee: t.clone(),
+            pointee: r,
             tag: 0,
         }))
     }
 
     fn new_obj(&mut self, t: &'m Ty, line: usize) -> Result<Val, Fault> {
-        self.mem_room(slots(t), line)?;
-        let obj = self.mem.alloc_ty(self.tys.get(t, self.module));
+        let r = self.tys.get(t, self.module);
+        let n = self.tys.shape(&r).slots;
+        self.mem_room(n, line)?;
+        let obj = self.mem.alloc(n, None);
+        self.mem.objs[obj].ty = Some(ObjTy::One(r.clone()));
         Ok(Val::Ptr {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
-            pointee: t.clone(),
+            pointee: r,
             tag: 0,
         })
     }
@@ -2475,19 +2624,37 @@ impl<'m, H: Host> Machine<'m, H> {
     /// (ADR-0038 decision 8; a name the module never gives fields is the empty struct): every
     /// backend steps `field.addr` and sizes an element by that definition, never by the
     /// name-only spelling's empty list.
-    fn resolve_struct(&self, t: Ty) -> Ty {
-        match t {
-            Ty::Struct(n, fs) if fs.is_empty() => {
-                let fs = self.structs.defined(&n).map_or(fs, <[Ty]>::to_vec);
-                Ty::Struct(n, fs)
-            }
-            t => t,
+    fn resolve_struct(&mut self, t: Arc<Ty>) -> Arc<Ty> {
+        let Ty::Struct(n, fs) = &*t else {
+            return t;
+        };
+        if !fs.is_empty() {
+            return t;
         }
+        if let Some(r) = self.tys.named.get(n) {
+            return r.clone();
+        }
+        let r = match self.structs.defined(n) {
+            Some(d) => self.tys.keep(Arc::new(Ty::Struct(n.clone(), d.to_vec()))),
+            None => t.clone(),
+        };
+        self.tys.named.insert(n.clone(), r.clone());
+        r
+    }
+
+    /// The type `elem.addr` steps over through a pointer to `pointee`: an array's element, else
+    /// the pointee itself, a struct written by name only resolved ([`Machine::resolve_struct`]).
+    fn elem_of(&mut self, pointee: Arc<Ty>) -> Arc<Ty> {
+        let elem = match &*pointee {
+            Ty::Array(..) => self.tys.shape(&pointee).elem.clone().expect("an array"),
+            _ => pointee,
+        };
+        self.resolve_struct(elem)
     }
 
     /// A pointer to a struct written without fields, as one to the module's definition of
     /// that name ([`Machine::resolve_struct`]).
-    fn named_struct(&self, v: Val) -> Val {
+    fn named_struct(&mut self, v: Val) -> Val {
         match v {
             Val::Ptr {
                 loc,
@@ -2743,7 +2910,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 Val::Ptr {
                     loc: Loc::Mmio(v),
                     volatile: *volatile,
-                    pointee: (**pointee).clone(),
+                    pointee: self.tys.get(pointee, self.module),
                     tag: 0,
                 }
             }
@@ -2752,11 +2919,11 @@ impl<'m, H: Host> Machine<'m, H> {
                     .globals
                     .get(g)
                     .ok_or_else(|| rt(line, format!("unknown global `{g}`")))?;
-                let ty = (*self.global_tys.get(g.as_str()).unwrap()).clone();
+                let ty = self.global_tys.get(g.as_str()).unwrap();
                 Val::Ptr {
                     loc: Loc::Obj { obj: idx, idx: 0 },
                     volatile: false,
-                    pointee: ty,
+                    pointee: self.tys.get(ty, self.module),
                     tag: 0,
                 }
             }
@@ -2837,10 +3004,8 @@ impl<'m, H: Host> Machine<'m, H> {
             }
             Op::Load(p) | Op::AtomicLoad(p) => {
                 let p = get(p)?;
-                if let Val::Ptr {
-                    pointee: Ty::Array(..),
-                    ..
-                } = p
+                if let Val::Ptr { pointee, .. } = &p
+                    && let Ty::Array(..) = **pointee
                 {
                     return Err(rt(line, "cannot load a whole array; use elem.addr"));
                 }
@@ -2923,10 +3088,12 @@ impl<'m, H: Host> Machine<'m, H> {
                 ) => {
                     // Pointer to an array -> pointer to its element; pointer to an element -> pointer further along.
                     // A struct element written by name only steps by its definition.
-                    let elem = self.resolve_struct(match pointee {
-                        Ty::Array(e, _) => *e,
-                        t => t,
-                    });
+                    let elem = self.elem_of(pointee);
+                    // A scalar is one slot; anything else is measured once (`TyCache`).
+                    let es = match *elem {
+                        Ty::Array(..) | Ty::Struct(..) => self.tys.shape(&elem).slots,
+                        _ => 1,
+                    };
                     // The index keeps its type's sign: a negative signed index moves backwards.
                     // Two's-complement wrapping, so a pointer may leave the object and come
                     // back; only an access outside the object is an error (`resolve`).
@@ -2934,7 +3101,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Val::Ptr {
                         loc: Loc::Obj {
                             obj,
-                            idx: idx.wrapping_add(i.wrapping_mul(slots(&elem))),
+                            idx: idx.wrapping_add(i.wrapping_mul(es)),
                         },
                         volatile,
                         pointee: elem,
@@ -2952,13 +3119,10 @@ impl<'m, H: Host> Machine<'m, H> {
                     },
                     Val::Int { v, signed, bits },
                 ) => {
-                    let elem = self.resolve_struct(match pointee {
-                        Ty::Array(e, _) => *e,
-                        t => t,
-                    });
+                    let elem = self.elem_of(pointee);
                     // The element's byte size, never that of a spelling without one (a
                     // struct written by name only has none: it is resolved above).
-                    let Some(size) = elem.size() else {
+                    let Some(size) = self.tys.shape(&elem).size else {
                         return Err(rt(
                             line,
                             format!("elem.addr: the element type {elem:?} has no size"),
@@ -2983,35 +3147,28 @@ impl<'m, H: Host> Machine<'m, H> {
             },
             Op::FieldAddr(p, k) => match self.named_struct(get(p)?) {
                 Val::Ptr {
-                    loc: Loc::Obj { obj, idx },
+                    loc,
                     volatile,
-                    pointee: Ty::Struct(_, fs),
+                    pointee,
                     tag,
-                } if (*k as usize) < fs.len() => {
-                    let off: u64 = fs[..*k as usize].iter().map(slots).sum();
-                    Val::Ptr {
-                        loc: Loc::Obj {
+                } if matches!(&*pointee, Ty::Struct(_, fs) if (*k as usize) < fs.len()) => {
+                    // The offset and the field's type, measured once per type (`TyCache`).
+                    let shape = self.tys.shape(&pointee);
+                    let (off, ft) = shape.fields[*k as usize].clone();
+                    let loc = match loc {
+                        Loc::Obj { obj, idx } => Loc::Obj {
                             obj,
                             idx: idx + off,
                         },
-                        volatile,
-                        pointee: fs[*k as usize].clone(),
-                        tag,
-                    }
-                }
-                // A field of a `#[layout(c)]` struct at a foreign address: IR structs are
-                // packed (the frontend wrote the padding), so the offset is the sizes before.
-                Val::Ptr {
-                    loc: Loc::Mmio(addr),
-                    volatile,
-                    pointee: Ty::Struct(_, fs),
-                    tag,
-                } if (*k as usize) < fs.len() => {
-                    let off: u64 = fs[..*k as usize].iter().filter_map(Ty::size).sum();
+                        // A field of a `#[layout(c)]` struct at a foreign address: IR structs
+                        // are packed (the frontend wrote the padding), so the offset is the
+                        // sizes before.
+                        Loc::Mmio(addr) => Loc::Mmio(addr.wrapping_add(shape.bytes[*k as usize])),
+                    };
                     Val::Ptr {
-                        loc: Loc::Mmio(addr.wrapping_add(off)),
+                        loc,
                         volatile,
-                        pointee: fs[*k as usize].clone(),
+                        pointee: ft,
                         tag,
                     }
                 }
@@ -3044,9 +3201,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 Val::Ptr {
                     loc: Loc::Mmio(addr),
                     volatile: true,
-                    pointee: Ty::Int { signed, bits },
+                    pointee,
                     ..
-                } => Val::Int {
+                } if let Ty::Int { signed, bits } = *pointee => Val::Int {
                     v: mask(self.host.mmio_read(addr, bits), bits),
                     signed,
                     bits,
