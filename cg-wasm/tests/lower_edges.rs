@@ -256,6 +256,28 @@ fn function_pointers_are_unsupported_wasm() {
     }
 }
 
+/// RFC-0011 section 4.5: on Wasm the one import module is `js`. An `import("lib", "sym")`
+/// that names a C library is refused, also when nothing calls it; it is never bound to a JS
+/// function that happens to have the symbol's name.
+#[test]
+fn a_c_library_import_is_unsupported_wasm() {
+    for body in ["    %t = call_extern @now()\n    ret", "    ret"] {
+        let src = format!(
+            "onuri.ir 0\nimport(\"libc.so\", \"now\")\nextern fn @now() -> u64\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n"
+        );
+        let m = ir(&src);
+        let Err(d) = lower(&m, &Options::default()) else {
+            panic!("lowered, but must fail:\n{src}");
+        };
+        assert_eq!(d.kind, UNSUPPORTED, "{}", d.to_json());
+        assert!(
+            d.extra.contains(&("inst", "import".to_string())) && d.msg.contains("libc.so"),
+            "{}",
+            d.to_json()
+        );
+    }
+}
+
 /// #168: a function and an extern of the same name (a source `fn rand_seed` next to the `Map`
 /// seed import). `call_extern` reaches the `js.rand_seed` import with its `u64` type and `call`
 /// the function with its `u32` one; outputs `0` (the seed stored and reloaded) and `7`.

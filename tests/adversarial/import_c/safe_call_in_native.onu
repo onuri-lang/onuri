@@ -1,0 +1,11 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: a JNI native, which is safe code Java calls on any thread, calls a C import with
+// a value Java chose, without `unsafe`.
+// lib
+#[import(c = "libc.so")]
+extern fn free(p: u64);
+#[export(jni = "dev.x.Imp.release")]
+pub fn release(env: &Env, cls: &JClass, p: i64) -> i32 {
+    free(p as u64);
+    return 1;
+}

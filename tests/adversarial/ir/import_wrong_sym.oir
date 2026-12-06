@@ -1,0 +1,13 @@
+onuri.ir 0
+; From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+; Attacks: an import whose symbol is not the extern's name: a call of `@getpid` bound to
+; another function.
+import("libc.so", "system")
+extern fn @getpid() -> i32
+
+entry
+fn @main() -> u32 {
+^entry:
+    %r = const u32 1
+    ret %r
+}

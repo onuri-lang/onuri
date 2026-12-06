@@ -1,0 +1,13 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Control: the value form `unsafe { f() }` and the statement form both count as `unsafe`;
+// a call after the block is outside it again.
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 {
+    let p = unsafe { getpid() };
+    unsafe { let _ = getpid(); }
+    let q = getpid();
+    if p == q { return 1; }
+    return 0;
+}

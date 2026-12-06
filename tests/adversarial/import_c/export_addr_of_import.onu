@@ -1,0 +1,9 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: `export_addr`, the interim way to get a code address as an integer, on an import.
+// lib
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+#[export("run")]
+pub fn run(a: u32) -> u64 {
+    return unsafe { export_addr(getpid) };
+}

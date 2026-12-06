@@ -2413,6 +2413,99 @@ reject type rule=move_out_of_global line=4
 == global_state/attw_m27.onu
 reject type rule=move_out_of_global line=5
 
+== import_c/addr_in_unsafe.onu
+reject type rule=not_in_v0 line=9
+
+== import_c/addr_safe.onu
+reject type rule=unsafe_required line=8
+
+== import_c/addr_unsafe_fn_outside_unsafe.onu
+reject type rule=unsafe_required line=7
+
+== import_c/discard_on_purpose.onu
+accept
+host: interp [] ok ret=13 calls=["host_status", "host_note", "host_status"] live=0 held=0 | a64-so ok
+
+== import_c/discard_result.onu
+reject unused_result line=8 msg=the result of `#[must_use]` extern `close` is never used; a `Result` must be used
+
+== import_c/drop_is_import.onu
+reject type line=6 msg=destructor `close` must be `fn close(x: Conn)`
+
+== import_c/export_addr_of_import.onu
+reject module line=8 msg=`export_addr(getpid)`: `getpid` is not a function in scope
+
+== import_c/gpu_call.onu
+check-reject capability line=7 msg=calls the C import `@getpid` under `cap(gpu)`: device code calls no C library (RFC-0011 4.10)
+
+== import_c/gpu_call_no_heap.onu
+check-reject capability line=9 msg=calls the C import `@getpid` under `cap(gpu)`: device code calls no C library (RFC-0011 4.10)
+
+== import_c/js_key.onu
+reject parse rule=not_in_v0 line=4
+
+== import_c/lib_empty.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_origin.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_path.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_relative.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_space.onu
+reject parse rule=import_form line=3
+
+== import_c/on_export.onu
+reject parse rule=import_form line=6
+
+== import_c/on_fn.onu
+reject parse rule=import_form line=4
+
+== import_c/pub_import.onu
+accept
+[]: interp [] ok (ret=1) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== import_c/pub_import_pkg
+reject module line=2 msg=`extern fn getpid` cannot be `pub`: externs are not namespaced; each module that calls it declares it (RFC-0008 4.3)
+
+== import_c/runtime_name_control.onu
+accept
+[]: interp [1] ok (ret=4) | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== import_c/runtime_name_under_borrow.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== import_c/safe_call.onu
+reject type rule=unsafe_required line=8
+
+== import_c/safe_call_in_native.onu
+reject type rule=unsafe_required line=9
+
+== import_c/safe_call_via_helper.onu
+reject type rule=unsafe_required line=7
+
+== import_c/safe_call_void.onu
+reject type rule=unsafe_required line=7
+
+== import_c/seed_import.onu
+reject type rule=runtime_import_signature line=5
+
+== import_c/spawn_import.onu
+reject type rule=fn_name_shadowed line=9
+
+== import_c/twice.onu
+reject parse rule=import_form line=5
+
+== import_c/two_libs
+reject module line=2 msg=`extern fn getpid` is declared differently in main.onu and a.onu: it has `#[import(c = "libc.so")]` in main.onu and `#[import(c = "libevil.so")]` in a.onu. An extern is one program-wide symbol, so every declaration has the same parameter types, return type and capabilities (RFC-0008 4.3)
+
+== import_c/unsafe_block_value.onu
+reject type rule=unsafe_required line=10
+
 == ir/adv_backedge_bad.oir
 verify-reject verify line=12 msg=`^d` branches to the entry block `^entry`, which runs once per call
 
@@ -2473,6 +2566,19 @@ verify-reject verify line=11 msg=`%k` is used in `^j`, which its definition in `
 == ir/adv_unreachpred_ok.oir
 accept
 []: interp [] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/import_ok.oir
+accept
+[]: interp [] ok (ret=1) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== ir/import_on_fn.oir
+verify-reject verify line=5 msg=import(…) belongs on an `extern fn`: a function with a body is not imported
+
+== ir/import_path.oir
+verify-reject verify line=0 msg=import("/data/local/tmp/libevil.so", "getpid"): the library is a file name (letters, digits, `.`, `_`, `+`, `-`), not a path
+
+== ir/import_wrong_sym.oir
+verify-reject verify line=0 msg=import("libc.so", "system") must name the extern's own symbol `@getpid`
 
 == ir/probes129_p01_zero_alloc.oir
 accept

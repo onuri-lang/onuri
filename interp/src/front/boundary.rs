@@ -53,9 +53,23 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
     static LAYOUT_C: std::cell::RefCell<HashMap<String, CLayout>> =
         std::cell::RefCell::new(HashMap::new());
+    /// The `#[import(c = …)]` externs, by name (RFC-0011 4.5).
+    static C_IMPORTS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// Whether `n` is an `#[import(c = …)]` extern: every call of it needs `unsafe` (RFC-0011
+/// 4.10, N1).
+pub(super) fn c_import(n: &str) -> bool {
+    C_IMPORTS.with(|t| t.borrow().contains(n))
+}
+
+pub(super) fn set_c_import(n: &str) {
+    C_IMPORTS.with(|t| t.borrow_mut().insert(n.to_string()));
 }
 
 pub(super) fn reset() {
+    C_IMPORTS.with(|t| t.borrow_mut().clear());
     FN_TYS.with(|t| t.borrow_mut().clear());
     FN_ITEMS.with(|t| t.borrow_mut().clear());
     LAYOUT_C.with(|t| t.borrow_mut().clear());
@@ -945,7 +959,7 @@ impl Fx<'_> {
                 err(
                     line,
                     format!(
-                        "the address of the C function `{n}` is not in v0 yet: it needs `#[import(c = …)]` and an import address in IR (RFC-0011 section 8, core step 3)"
+                        "the address of the C function `{n}` is not in v0 yet: IR has no form for the address of an import (`func.addr` names a function with a body; RFC-0011 section 10.7, C5)"
                     ),
                 )
                 .with("rule", "not_in_v0")

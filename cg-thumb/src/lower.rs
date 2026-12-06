@@ -2711,6 +2711,20 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
         .with("inst", inst)
         .with("fn", item));
     }
+    // RFC-0011 sections 4.6 and 4.10: Thumb has no foreign calls; an image is one flash
+    // image with nothing to bind an import. Read from the module as written.
+    if let Some((item, lib)) = m.import_use() {
+        return Err(onuri_interp::Diag::new(
+            "unsupported_target",
+            0,
+            format!(
+                "import(\"{lib}\", …) is not supported by the Thumb backend: a flash image has no dynamic imports (RFC-0011 4.6, 4.10)"
+            ),
+        )
+        .with("target", "thumbv7m")
+        .with("inst", "import")
+        .with("fn", item));
+    }
     // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
     onuri_interp::check::threads(m, false).map_err(|e| e[0].clone())?;
     // A global `Vec` or `Map` (RFC-0012 §4.7.1) is static data, but using it needs the heap.

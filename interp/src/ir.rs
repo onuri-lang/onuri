@@ -149,6 +149,24 @@ pub struct Attrs {
     /// platform only ever calls on the UI thread, so it belongs to the main context instead of
     /// the any-thread one.
     pub ui_thread: bool,
+    /// `import("lib", "sym")` on an `extern fn` (RFC-0011 §4.5, §7): the C function `sym`
+    /// (the extern's own name) of the library `lib`, bound when the image is loaded
+    /// (`DT_NEEDED`, `.dynsym`, PLT/GOT on `cg-a64`). Never on a function.
+    pub import: Option<(String, String)>,
+}
+
+/// Whether `lib` may be the library of an `import("lib", "sym")` (RFC-0011 §4.5): a file name
+/// the loader searches for, as it stands in `DT_NEEDED`. Letters, digits and `. _ + -` only,
+/// not starting with `.` or `-`: a `/` would make the loader open a path instead of searching
+/// its library directories, and a NUL or a space is no file name any linker writes
+/// (ADR-0043 decision 3).
+pub fn import_lib_ok(lib: &str) -> bool {
+    !lib.is_empty()
+        && lib.len() <= 255
+        && !lib.starts_with(['.', '-'])
+        && lib
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
 impl Attrs {
@@ -473,6 +491,19 @@ impl Module {
             .iter()
             .filter(|f| named.contains(f.name.as_str()) && f.attrs.export.is_none())
             .collect()
+    }
+
+    /// The first `import("lib", "sym")` extern of the module, as (extern, library). A backend
+    /// whose images have no dynamic imports (`cg-x64` and `cg-thumb`, RFC-0011 sections 4.10
+    /// and 7; a static `cg-a64` executable) rejects the module with `unsupported_target`
+    /// naming it, on the module as written (spec/ir-v0.md section 8.1).
+    pub fn import_use(&self) -> Option<(&str, &str)> {
+        self.externs.iter().find_map(|e| {
+            e.attrs
+                .import
+                .as_ref()
+                .map(|(lib, _)| (e.name.as_str(), lib.as_str()))
+        })
     }
 
     /// The first use of RFC-0011's function-pointer IR in the module, as (item, line,

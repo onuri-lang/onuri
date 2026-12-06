@@ -1,0 +1,14 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: RFC-0011 4.10: imports under `cap(gpu)`, with the import declared `no_heap` so
+// that the heap rule does not catch the call first.
+#[import(c = "libc.so")]
+#[cap(no_heap)]
+extern fn getpid() -> i32;
+#[cap(gpu)]
+fn k(a: u32) -> u32 {
+    let p = unsafe { getpid() };
+    if p == 0 { return 0; }
+    return a;
+}
+#[entry]
+fn main() -> u32 { return k(1); }

@@ -295,6 +295,22 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         .with("fn", item)
         .to_json());
     }
+    // RFC-0011 sections 4.10 and 7: this backend writes static executables, so a C import
+    // has nothing to bind it. Read from the module as written: an import no code calls is
+    // refused too (spec/ir-v0.md section 8.1).
+    if let Some((item, lib)) = m.import_use() {
+        return Err(onuri_interp::Diag::new(
+            "unsupported_target",
+            0,
+            format!(
+                "import(\"{lib}\", …) is not supported by the x86-64 backend in stage 2: its images are static executables with no dynamic imports (RFC-0011 4.10)"
+            ),
+        )
+        .with("target", "x86-64")
+        .with("inst", "import")
+        .with("fn", item)
+        .to_json());
+    }
     // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
     onuri_interp::check::threads(m, false).map_err(|e| e[0].to_json())?;
     let declared = m;

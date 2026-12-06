@@ -1,0 +1,9 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: N1: the address typed `unsafe fn`, but taken outside `unsafe`.
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 {
+    let f: unsafe fn() -> i32 = getpid;
+    return 1;
+}
