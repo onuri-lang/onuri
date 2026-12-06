@@ -741,7 +741,8 @@ impl Classes {
 /// The three instructions are next to each other in one block; `%p` and `%fp` have no other
 /// use; `%env` is the function's own parameter, the word `GetEnv` wrote; `Env` is the one-word
 /// struct a `JNIEnv` is; the pointer is neither volatile nor in another space; and the function
-/// holds no other `inttoptr` to a struct named `Env`. `None` for every other shape: the
+/// holds no other `inttoptr` to a struct named `Env`; and `@jnix_load` is called only by the
+/// exported `@JNI_OnLoad` and its address is never taken. `None` for every other shape: the
 /// pointer is then foreign memory like any other, which no call takes. IR pointers carry no
 /// mutability (`&Env` and `&mut Env` are one type), so what keeps the callee from writing
 /// through it is the same as for a native's own `env`: the frontend, which generates
@@ -764,6 +765,20 @@ fn env_call<'f>(m: &Module, f: &'f Func) -> Option<&'f str> {
         return None;
     };
     if f.name != "@jnix_load" || f.attrs.export.is_some() || *wt != u64t || f.ret != i32t {
+        return None;
+    }
+    // Its callers: the word is what `GetEnv` wrote only when the generated `JNI_OnLoad` passes
+    // it. So every `call @jnix_load` is in the function exported as `JNI_OnLoad`, and no
+    // function takes its address (a pointer could be called with any word).
+    let from_on_load = m.fns.iter().all(|g| {
+        let on_load = g.name == "@JNI_OnLoad" && g.attrs.export.as_deref() == Some("JNI_OnLoad");
+        g.blocks.iter().flat_map(|b| &b.insts).all(|i| match &i.op {
+            Op::Call(n, _) => n != "@jnix_load" || on_load,
+            Op::FuncAddr(n) => n != "@jnix_load",
+            _ => true,
+        })
+    });
+    if !from_on_load {
         return None;
     }
     let callee = m.func("@jnix_on_load_w")?;

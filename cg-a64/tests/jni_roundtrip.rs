@@ -358,28 +358,11 @@ const EXEMPT: [&str; 11] = [
     "ReleaseStringCritical",
 ];
 
-/// A Modified UTF-8 C string as text (surrogate pairs joined).
+/// A Modified UTF-8 C string as text (surrogate pairs joined), strictly: the decoder of
+/// `host.jni`, so the mock refuses what that host refuses (a stray or missing continuation
+/// byte, an overlong form, a 4-byte form; issue #185).
 fn from_mutf8(b: &[u8]) -> Result<String, String> {
-    let mut units = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i] as u32;
-        let (u, w) = if c < 0x80 && c != 0 {
-            (c, 1)
-        } else if c & 0xE0 == 0xC0 && i + 1 < b.len() {
-            (((c & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F), 2)
-        } else if c & 0xF0 == 0xE0 && i + 2 < b.len() {
-            (
-                ((c & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F),
-                3,
-            )
-        } else {
-            return Err(format!("not Modified UTF-8: {b:x?}"));
-        };
-        units.push(u as u16);
-        i += w;
-    }
-    String::from_utf16(&units).map_err(|e| e.to_string())
+    onuri_interp::jni_host::from_mutf8(b)
 }
 
 impl Jvm {
@@ -1670,6 +1653,55 @@ fn the_load_time_env_pointer_is_accepted_in_one_shape_only() {
             }),
         ),
         (
+            "with a second caller of the generated load",
+            Box::new(|m| {
+                let mut g = m.fns[f].clone();
+                g.name = "@user_caller".into();
+                // An export, so that it is kept: code no root reaches is pruned before the check.
+                g.attrs.export = Some("user_caller".into());
+                g.blocks = vec![Block {
+                    label: "entry".into(),
+                    params: vec![],
+                    insts: vec![Inst {
+                        dest: Some("%r".into()),
+                        op: Op::Call("@jnix_load".into(), vec![g.params[0].0.clone()]),
+                        line: 0,
+                    }],
+                    term: Term::Ret(Some("%r".into())),
+                    term_line: 0,
+                }];
+                m.fns.push(g);
+            }),
+        ),
+        (
+            "with the address of the generated load taken",
+            Box::new(|m| {
+                let mut g = m.fns[f].clone();
+                g.name = "@user_taker".into();
+                // An export, so that it is kept: code no root reaches is pruned before the check.
+                g.attrs.export = Some("user_taker".into());
+                g.blocks = vec![Block {
+                    label: "entry".into(),
+                    params: vec![],
+                    insts: vec![
+                        Inst {
+                            dest: Some("%fp".into()),
+                            op: Op::FuncAddr("@jnix_load".into()),
+                            line: 0,
+                        },
+                        Inst {
+                            dest: Some("%r".into()),
+                            op: Op::CallIndirect("%fp".into(), vec![g.params[0].0.clone()]),
+                            line: 0,
+                        },
+                    ],
+                    term: Term::Ret(Some("%r".into())),
+                    term_line: 0,
+                }];
+                m.fns.push(g);
+            }),
+        ),
+        (
             "with the generated load exported",
             Box::new(|m| {
                 m.fns[f].name = "@jnix_load2".into();
@@ -1740,9 +1772,9 @@ fn the_load_time_env_pointer_is_accepted_in_one_shape_only() {
         let mut m = good.clone();
         m.fns = vec![
             func(
-                "@e",
+                "@JNI_OnLoad",
                 u64t.clone(),
-                Some("e"),
+                Some("JNI_OnLoad"),
                 vec![inst("%r", Op::Call("@jnix_load".into(), vec!["%a".into()]))],
                 "%r",
             ),

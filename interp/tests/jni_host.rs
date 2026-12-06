@@ -1817,14 +1817,52 @@ fn std_error_paths_need_no_room_in_the_callers_frame() {
             assert_eq!(pending(vm), "java/lang/OutOfMemoryError");
         },
     );
-    // A table without the entry: `std` stops (`jni_no_function`); the glue, which has no
-    // trap to give, goes on to its lookup and throw.
+    // A table without the entry: `std` stops (`jni_no_function`), and so does the glue
+    // (ADR-0043 decision 1).
     with_errs(vec![Fault::NullEntry("EnsureLocalCapacity")], |vm| {
         std_trap(ecall(vm, "frames", 1, 0).0, "jni_no_function");
+    });
+    with_errs(vec![Fault::NullEntry("EnsureLocalCapacity")], |vm| {
         let (r, calls) = full(vm, 14);
+        std_trap(r, "jni_no_function");
+        assert!(!calls.contains(&"FindClass"), "{calls:?}");
+    });
+}
+
+#[test]
+fn the_glue_never_gives_java_a_silent_result_for_an_err() {
+    // A native returned `Err` with nothing pending (`full` returns `Err(JniError::Version)`).
+    // The glue needs four table entries to tell Java: `ExceptionCheck`,
+    // `EnsureLocalCapacity`, `FindClass`, `ThrowNew`. A table without one of them (a mock; no
+    // JVM) used to give Java 0 with no exception, or a 17th local in a full frame; each is
+    // now the trap `jni_no_function`, and no call follows the missing one (issue #185,
+    // ADR-0043 decision 1).
+    for (slot, after) in [
+        ("ExceptionCheck", "EnsureLocalCapacity"),
+        ("EnsureLocalCapacity", "FindClass"),
+        ("FindClass", "ThrowNew"),
+        ("ThrowNew", "DeleteLocalRef"),
+    ] {
+        for made in [0, 15] {
+            with_errs(vec![Fault::NullEntry(slot)], |vm| {
+                let (r, calls) = full(vm, made);
+                std_trap(r, "jni_no_function");
+                assert!(!calls.contains(&after), "{slot} {made}: {calls:?}");
+                assert_eq!(vm.host.jvm.pending(), None, "{slot} {made}");
+            });
+        }
+    }
+    // With every entry there: the exception that names the variant.
+    with_errs(vec![], |vm| {
+        let (r, _) = full(vm, 0);
         assert_eq!(r.unwrap(), JVal::I(0));
-        assert!(!calls.contains(&"EnsureLocalCapacity"), "{calls:?}");
-        assert_eq!(pending(vm), "java/lang/IllegalStateException");
+        assert_eq!(
+            vm.host.jvm.pending(),
+            Some((
+                "java/lang/IllegalStateException".into(),
+                "onuri: JniError::Version".into()
+            ))
+        );
     });
 }
 
