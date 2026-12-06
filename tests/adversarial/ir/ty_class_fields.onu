@@ -1,0 +1,20 @@
+// Adversarial corpus (IR verifier, struct definitions; review round 1 of #194, ADR-0038 decision 8): class values are pointers to a struct written by name only; field.addr through them is typed by the class's definition and every backend steps by it (cg-wasm computed offset 0 for every field)
+// candidate: c
+extern fn output(v: u32);
+mod m {
+    #![memory(rc)]
+    class Leaf { v: u32, w: u32 }
+    class Pair { a: Leaf, n: u64, b: Leaf }
+    fn sum(p: Pair) -> u32 { return p.a.v + p.b.w + (p.n as u32); }
+    #[entry] fn main() {
+        let x = Leaf { v: 5u32, w: 9u32 };
+        let y = x;
+        y.v = 7u32;
+        output(x.v);
+        output(x.w);
+        let p = Pair { a: x, n: 1000u64, b: Leaf { v: 100u32, w: 200u32 } };
+        output(sum(p));
+        p.b.w = 3u32;
+        output(sum(p));
+    }
+}

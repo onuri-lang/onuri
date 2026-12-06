@@ -330,3 +330,41 @@ fn @main() -> unit {
         None => common::skip("a_function_and_an_extern_may_share_a_name"),
     }
 }
+
+/// #190 item 6 (review of #194): an import declared to return `bool` that gives a value other
+/// than 0 or 1 traps (`js_bad_value`). The call used to take any non-zero value as `true`:
+/// `@input_len() -> bool` with two inputs printed [0] where the interpreter stops with an
+/// error, as it does for any host result that is not of the declared type.
+#[test]
+fn a_bool_import_result_is_zero_or_one() {
+    let m = ir(
+        "onuri.ir 0\nextern fn @flag() -> bool\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %b = call_extern @flag()\n    %n = not %b\n    %z = zext.u32 %n\n    call_extern @output(%z)\n    ret\n}\n",
+    );
+    let l = lower(&m, &Options::default()).unwrap();
+    let dir = common::work_dir("bool_import");
+    std::fs::write(dir.join("m.wasm"), &l.wasm).unwrap();
+    let js = "import {readFileSync} from \"node:fs\";\n\
+        const mod = new WebAssembly.Module(readFileSync(new URL(\"m.wasm\", import.meta.url)));\n\
+        for (const v of [0, 1, true, 2, -1, 256]) {\n  const out = [];\n  let end = \"ok\";\n  \
+        try { new WebAssembly.Instance(mod, {js: {flag: () => v, output: x => out.push(x >>> 0)}}).exports._start(); }\n  \
+        catch (e) { end = e instanceof WebAssembly.RuntimeError ? \"trap\" : \"other \" + e; }\n  \
+        console.log(`O ${String(v)} ${end} [${out.join(\",\")}]`);\n}\nconsole.log(\"DONE\");\n";
+    std::fs::write(dir.join("t.mjs"), js).unwrap();
+    let Some(out) = common::run(&dir, "t.mjs") else {
+        return common::skip("cg-wasm node bool_import");
+    };
+    let got: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("O ")).collect();
+    assert_eq!(
+        got,
+        [
+            "0 ok [1]",
+            "1 ok [0]",
+            "true ok [0]",
+            "2 trap []",
+            "-1 trap []",
+            "256 trap []"
+        ],
+        "{out}"
+    );
+    println!("cg-wasm node bool_import: PASS");
+}

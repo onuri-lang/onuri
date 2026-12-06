@@ -1,0 +1,24 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): copy.bytes between pointers to u32 and to u8
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc [u32; 2]
+    %b = stack.alloc [u8; 8]
+    %i0 = const u32 0
+    %i1 = const u32 1
+    %a0 = elem.addr %a, %i0
+    %a1 = elem.addr %a, %i1
+    %b0 = elem.addr %b, %i0
+    %b1 = elem.addr %b, %i1
+    %x = const u32 16909060
+    store %a0, %x
+    store %a1, %x
+    %n = const u32 2
+    copy.bytes %b0, %a0, %n
+    %v = load %b1
+    %z = zext.u32 %v
+    call_extern @output(%z)
+    ret
+}

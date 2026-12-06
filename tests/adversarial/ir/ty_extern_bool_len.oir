@@ -1,0 +1,14 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; review round 1 of #194, #190 item 6): the host's u32 input_len declared as a bool; the interpreter stops, and wasm printed [0] (it took any non-zero import result for true)
+; cases: 300 7
+extern fn @output(u32) -> unit
+extern fn @input_len() -> bool
+entry
+fn @main() -> unit {
+^entry:
+    %v = call_extern @input_len()
+    %n = not %v
+    %w = zext.u32 %n
+    call_extern @output(%w)
+    ret
+}

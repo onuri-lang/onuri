@@ -1,0 +1,19 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): a bool global initialized with 2, a u8 global with 300
+extern fn @output(u32) -> unit
+global @b: bool = 2
+global @c: u8 = 300
+entry
+fn @main() -> unit {
+^entry:
+    %p = global.addr @b
+    %b = load %p
+    %n = not %b
+    %nz = zext.u32 %n
+    call_extern @output(%nz)
+    %q = global.addr @c
+    %c = load %q
+    %cz = zext.u32 %c
+    call_extern @output(%cz)
+    ret
+}

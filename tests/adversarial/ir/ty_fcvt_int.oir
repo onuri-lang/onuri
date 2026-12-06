@@ -1,0 +1,11 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): fcvt from u64 to u32 (an integer conversion that neither traps nor is trunc)
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u64 4294967298
+    %z = fcvt.u32 %a
+    call_extern @output(%z)
+    ret
+}

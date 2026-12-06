@@ -1,0 +1,11 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier; review round 1 of #194, recorded in #190): critical.exit without an enter in a module with no interrupt handler; the interpreter stops with an error, the backends print [5]
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    critical.exit
+    %v = const u32 5
+    call_extern @output(%v)
+    ret
+}

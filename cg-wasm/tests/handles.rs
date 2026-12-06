@@ -376,7 +376,7 @@ fn tables_only_when_used() {
 fn listener_calls_the_export_and_checks_the_type() {
     let src = r#"onuri.ir 0
 extern fn @listen(i32, ptr<u8, private>, u32, i32, u32) -> unit
-global @got: u32 = 0
+global @seen: u32 = 0
 
 export("on")
 fn @on(%el: i32, %first32: u32) -> unit {
@@ -412,7 +412,7 @@ fn @on(%el: i32, %first32: u32) -> unit {
 export("on_event")
 fn @on_event(%node: i32, %kind: u32) -> unit {
 ^entry:
-    %g = global.addr @got
+    %g = global.addr @seen
     %n = zext.u32 %node
     %s = add.wrap %n, %kind
     store %g, %s
@@ -422,7 +422,7 @@ fn @on_event(%node: i32, %kind: u32) -> unit {
 export("got")
 fn @got() -> u32 {
 ^entry:
-    %g = global.addr @got
+    %g = global.addr @seen
     %v = load %g
     ret %v
 }

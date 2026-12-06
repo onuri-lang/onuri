@@ -883,6 +883,9 @@ struct Built {
 /// The module-level facts every function body needs.
 struct Ctx<'a> {
     m: &'a IrModule,
+    /// The module's struct definitions: `field.addr` through a struct written without
+    /// fields steps by the definition of its name (ADR-0038 decision 8).
+    structs: onuri_interp::ir::Structs<'a>,
     /// Wasm index of each IR function.
     funcs: HashMap<&'a str, FuncIdx>,
     /// Wasm index of each extern (its import or its glue): a separate table, since a function
@@ -1369,6 +1372,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
     }
 
     let cx = Ctx {
+        structs: m.structs(),
         m,
         funcs,
         externs,
@@ -1982,9 +1986,13 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                         _ => ty.get(p.as_str()).cloned().unwrap_or(Ty::Unit),
                     },
                     Op::FieldAddr(p, k) => match pointee(ty.get(p.as_str())) {
-                        Some(Ty::Struct(_, fs)) => {
-                            ptr_to(fs.get(*k as usize).cloned().unwrap_or(Ty::Unit))
-                        }
+                        Some(Ty::Struct(n, fs)) => ptr_to(
+                            cx.structs
+                                .fields(n, fs)
+                                .get(*k as usize)
+                                .cloned()
+                                .unwrap_or(Ty::Unit),
+                        ),
                         _ => Ty::Unit,
                     },
                     Op::Load(p) | Op::AtomicLoad(p) => {
@@ -2594,10 +2602,18 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
             }
             Op::FieldAddr(p, k) => {
                 let pt = self.ty(p)?;
+                // Never an offset over an empty field list (#190 item 2): a struct without
+                // a definition has no field to point at.
                 let fs = match pointee(Some(&pt)) {
-                    Some(Ty::Struct(_, fs)) => fs.clone(),
+                    Some(Ty::Struct(n, fs)) => self.cx.structs.fields(n, fs).to_vec(),
                     _ => return Err(unsupported(self.line, "field.addr of a non-struct")),
                 };
+                if (*k as usize) >= fs.len() {
+                    return Err(unsupported(
+                        self.line,
+                        "field.addr of a field the struct does not have",
+                    ));
+                }
                 let mut off = 0u32;
                 for f in fs.iter().take(*k as usize) {
                     off = off
@@ -2721,9 +2737,15 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                 let ret = self.cx.m.ext(g).map_or(Ty::Unit, |e| e.ret.clone());
                 match ret {
                     Ty::Unit => Ok(()),
-                    // A host may give any `i32` for a bool.
+                    // A host may give any `i32` for a bool: one that is not 0 or 1 is not a
+                    // `bool`, and the call traps `js_bad_value` (the interpreter stops with
+                    // an error there, cg-a64 traps `boundary_bool`; #190 item 6), as silent
+                    // normalizing would run on with a value the host never gave.
                     Ty::Bool => {
-                        self.ops([Instr::I32Const(0), Instr::Num(I32Ne)])?;
+                        let l = self.scratch32();
+                        self.ops([Instr::LocalTee(l.0), Instr::I32Const(1), Instr::Num(I32GtU)])?;
+                        self.trap_if(T_VALUE)?;
+                        self.op(Instr::LocalGet(l.0))?;
                         self.set(d)
                     }
                     _ => self.set(d),

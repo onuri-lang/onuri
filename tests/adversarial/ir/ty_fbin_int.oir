@@ -1,0 +1,11 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): fadd of two u32
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u32 1
+    %c = fadd %a, %a
+    call_extern @output(%c)
+    ret
+}

@@ -13073,6 +13073,16 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         guard_roots(&mut m, &checked);
     }
     m.c_library = c_library();
+    // Every class's object layout, by name: a class value is a pointer to the name-only
+    // spelling (`class_ptr`), which the verifier and the backends resolve through these
+    // definitions (ADR-0038 decision 8), also for a class the program never allocates.
+    let mut classes: Vec<String> = CLASSES.with(|c| c.borrow().keys().cloned().collect());
+    classes.sort();
+    for name in classes {
+        if let Ty::Struct(n, fs) = class_object(&name) {
+            m.struct_defs.push((n, fs));
+        }
+    }
     boundary::gpu_layout_check(&m)?;
     // N2d: foreign code may pass null for a function-pointer parameter.
     boundary::entry_null_checks(&mut m);
