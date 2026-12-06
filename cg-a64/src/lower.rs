@@ -699,6 +699,113 @@ impl Classes {
     }
 }
 
+/// The value that is the `JNIEnv*` of `#[jni_on_load]`, when `f` holds exactly what the
+/// frontend's `jnix_env_call` generates in the generated load function (ADR-0041 decision 5):
+///
+/// ```text
+/// fn @jnix_load(%env: u64) -> i32          ; not an export
+///     %fp = func.addr @jnix_on_load_w      ; fn @jnix_on_load_w(ptr<{Env}, private>) -> i32
+///     %p = inttoptr %env, ptr<{Env}, private>
+///     %r = call_indirect %fp(%p)
+/// ```
+///
+/// The three instructions are next to each other in one block; `%p` and `%fp` have no other
+/// use; `%env` is the function's own parameter, the word `GetEnv` wrote; `Env` is the one-word
+/// struct a `JNIEnv` is; the pointer is neither volatile nor in another space; and the function
+/// holds no other `inttoptr` to a struct named `Env`. `None` for every other shape: the
+/// pointer is then foreign memory like any other, which no call takes. IR pointers carry no
+/// mutability (`&Env` and `&mut Env` are one type), so what keeps the callee from writing
+/// through it is the same as for a native's own `env`: the frontend, which generates
+/// `@jnix_on_load_w` with a `&Env` parameter.
+fn env_call<'f>(m: &Module, f: &'f Func) -> Option<&'f str> {
+    let u64t = Ty::Int {
+        signed: false,
+        bits: 64,
+    };
+    let i32t = Ty::Int {
+        signed: true,
+        bits: 32,
+    };
+    let env_ptr = Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(Ty::Struct("Env".into(), vec![u64t.clone()])),
+        space: Space::Private,
+    };
+    let [(word, wt)] = f.params.as_slice() else {
+        return None;
+    };
+    if f.name != "@jnix_load" || f.attrs.export.is_some() || *wt != u64t || f.ret != i32t {
+        return None;
+    }
+    let callee = m.func("@jnix_on_load_w")?;
+    if callee.attrs.export.is_some()
+        || callee.ret != i32t
+        || callee.params.len() != 1
+        || callee.params[0].1 != env_ptr
+    {
+        return None;
+    }
+    let is_env = |i: &onuri_interp::ir::Inst| {
+        matches!(&i.op, Op::IntToPtr(_, Ty::Ptr { pointee, .. })
+            if matches!(&**pointee, Ty::Struct(n, _) if n == "Env"))
+    };
+    let all = || f.blocks.iter().flat_map(|b| &b.insts);
+    if all().filter(|i| is_env(i)).count() != 1 {
+        return None;
+    }
+    let (b, k) = f
+        .blocks
+        .iter()
+        .find_map(|b| b.insts.iter().position(is_env).map(|k| (b, k)))?;
+    let (get, cast, call) = (
+        b.insts.get(k.checked_sub(1)?)?,
+        &b.insts[k],
+        b.insts.get(k + 1)?,
+    );
+    let (fp, p) = (get.dest.as_deref()?, cast.dest.as_deref()?);
+    let shape = matches!(&get.op, Op::FuncAddr(g) if g == "@jnix_on_load_w")
+        && matches!(&cast.op, Op::IntToPtr(a, t) if a == word && *t == env_ptr)
+        && matches!(&call.op, Op::CallIndirect(c, args) if c == fp && args.as_slice() == [p]);
+    if !shape {
+        return None;
+    }
+    // No other use of the pointer or of the code address, in an instruction or a terminator.
+    let uses = |v: &str| {
+        let in_insts = all()
+            .flat_map(|i| onuri_interp::check::operands(&i.op))
+            .filter(|o| *o == v)
+            .count();
+        let in_terms = f
+            .blocks
+            .iter()
+            .flat_map(|b| term_operands(&b.term))
+            .filter(|o| *o == v)
+            .count();
+        in_insts + in_terms
+    };
+    (uses(p) == 1 && uses(fp) == 1).then_some(p)
+}
+
+/// The values a terminator reads.
+fn term_operands(t: &Term) -> Vec<&str> {
+    match t {
+        Term::Br(_, a) => a.iter().map(String::as_str).collect(),
+        Term::CondBr(c, (_, a), (_, x)) => std::iter::once(c.as_str())
+            .chain(a.iter().map(String::as_str))
+            .chain(x.iter().map(String::as_str))
+            .collect(),
+        Term::Switch(c, (_, a), cs) => std::iter::once(c.as_str())
+            .chain(a.iter().map(String::as_str))
+            .chain(
+                cs.iter()
+                    .flat_map(|(_, (_, x))| x.iter().map(String::as_str)),
+            )
+            .collect(),
+        Term::Ret(Some(v)) => vec![v.as_str()],
+        Term::Ret(None) | Term::Trap(_) => vec![],
+    }
+}
+
 /// The pointers into foreign C memory that an `inttoptr` to a non-volatile struct pointer
 /// gives (a `#[layout(c)]` struct foreign code handed over, ADR-0024 decision 1), and every
 /// `field.addr`/`elem.addr` derived from one, are only stepped through and read: such a value
@@ -707,26 +814,13 @@ impl Classes {
 /// the IR-level relaxation is exactly the read the frontend's `(*s.f).g` makes
 /// (spec/ir-v0.md section 4).
 ///
-/// One more use is accepted (ADR-0037): the `inttoptr` result itself, to the struct `Env`,
-/// as an argument of `call_indirect`. It is the `JNIEnv*` that `GetEnv` wrote at load, given
-/// to `#[jni_on_load]` as the JVM gives a native its `env`; the callee is a foreign entry
-/// (`func.addr`), so it already takes that pointer from foreign code. An address stepped
-/// from it stays read-only.
-fn foreign_struct_ptrs(f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
+/// One more use is accepted (ADR-0037 decision 7, tightened by ADR-0041 decision 5): the
+/// `JNIEnv*` that `GetEnv` wrote at load, given to `#[jni_on_load]` as the JVM gives a native
+/// its `env`. It is accepted in exactly the form the frontend's `jnix_env_call` generates
+/// ([`env_call`]) and in no other.
+fn foreign_struct_ptrs(m: &Module, f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
     let mut foreign: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let env_words: std::collections::HashSet<&str> = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| match (&i.op, i.dest.as_deref()) {
-            (Op::IntToPtr(_, Ty::Ptr { pointee, .. }), Some(d))
-                if matches!(&**pointee, Ty::Struct(n, _) if n == "Env") =>
-            {
-                Some(d)
-            }
-            _ => None,
-        })
-        .collect();
+    let env_call = env_call(m, f);
     // `field.addr` may come before the `inttoptr` it uses in block order: repeat to a fixpoint.
     loop {
         let before = foreign.len();
@@ -765,33 +859,17 @@ fn foreign_struct_ptrs(f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
                 Op::FieldAddr(p, _) | Op::ElemAddr(p, _) | Op::Load(p) => Some(p.as_str()),
                 _ => None,
             };
-            let env_arg = |v: &str| {
-                matches!(&i.op, Op::CallIndirect(fp, args)
-                    if fp != v && env_words.contains(v) && args.iter().any(|a| a == v))
-            };
+            let env_arg = |v: &str| env_call == Some(v) && matches!(&i.op, Op::CallIndirect(..));
             for v in onuri_interp::check::operands(&i.op) {
                 if foreign.contains(v) && allowed != Some(v) && !env_arg(v) {
                     return bad(op_name(&i.op), v, i.line);
                 }
             }
         }
-        let args: Vec<&str> = match &b.term {
-            Term::Br(_, a) => a.iter().map(String::as_str).collect(),
-            Term::CondBr(c, (_, a), (_, x)) => std::iter::once(c.as_str())
-                .chain(a.iter().map(String::as_str))
-                .chain(x.iter().map(String::as_str))
-                .collect(),
-            Term::Switch(c, (_, a), cs) => std::iter::once(c.as_str())
-                .chain(a.iter().map(String::as_str))
-                .chain(
-                    cs.iter()
-                        .flat_map(|(_, (_, x))| x.iter().map(String::as_str)),
-                )
-                .collect(),
-            Term::Ret(Some(v)) => vec![v.as_str()],
-            Term::Ret(None) | Term::Trap(_) => vec![],
-        };
-        if let Some(v) = args.into_iter().find(|v| foreign.contains(v)) {
+        if let Some(v) = term_operands(&b.term)
+            .into_iter()
+            .find(|v| foreign.contains(v))
+        {
             return bad("a return or a block argument", v, b.term_line);
         }
     }
@@ -2037,7 +2115,7 @@ impl<'m> Cg<'m> {
 
     fn func(&mut self, f: &Func) -> R<()> {
         let ty = self.types(f)?;
-        foreign_struct_ptrs(f, &ty)?;
+        foreign_struct_ptrs(self.m, f, &ty)?;
         // The outgoing stack-argument area: the most any call here needs.
         let mut out_slots = 0;
         let mut max_args = 0;
