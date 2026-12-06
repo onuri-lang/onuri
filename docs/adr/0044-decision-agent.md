@@ -1,6 +1,6 @@
 # ADR-0044: The decision agent: constitution v0.3 and the decision procedure
 
-- **Status:** Accepted
+- **Status:** Accepted on merge
 - **Date:** 2026-12-07
 - **Decided by:**
   - Lumina: that there is one decision agent, that it stands for her, and the eight interview answers below (2026-12-07; earlier, ADR-0017's quotation of 2026-12-03). Her words reached the decision agent through the coordinator; the conversation is outside the repository (CONSTITUTION 8.3).
@@ -19,8 +19,8 @@ RFC-0017 §2 gives the history: ADR-0007 and ADR-0017 delegated more each time, 
 
 | # | Question | Answer | In English |
 |---|---|---|---|
-| 1 | Security or safety hardening against size, speed and progress | "안전 우선, 비용 감수" | Safety first, accept the cost: a hole is always blocked; the cost is measured and recorded, and won back later by a more precise checker |
-| 2 | A feature the RFC does not specify but a graduation criterion needs | "기준을 채우는 최소 설계" | The smallest design that meets the criterion; the rest is written down as left open |
+| 1 | Security or safety hardening against size, speed and progress | "안전 우선, 비용 감수" | Safety first, accept the cost |
+| 2 | A feature the RFC does not specify but a graduation criterion needs | "기준을 채우는 최소 설계" | The smallest design that meets the criterion |
 | 3 | May the decision agent add, reinterpret or remove graduation criteria and entry conditions? | "자유롭게, ADR에 기록" | Freely, recorded in an ADR |
 | 4 | What must still come to Lumina? | "물리적으로 사람만 가능한 것"; "거의 나랑 똑같은 권한이 있는 에이전트야" | Only what a human alone can physically do; it is an agent with almost the same authority as me |
 | 5 | When the four ideals of ADR-0007 truly conflict, which is kept to the end? | "에이전트가 정확히 쓰는 것" | Agents writing it correctly |
@@ -28,9 +28,13 @@ RFC-0017 §2 gives the history: ADR-0007 and ADR-0017 delegated more each time, 
 | 7 | CI configuration is forbidden to agents by 7.4. Lift it for the decision agent? | "딱 한명만 결정에이전트는 그냥 나야." | Exactly one. The decision agent is simply me |
 | 8 | How to report decisions | "내가 뭐 얼마나 했냐고 묻거나 어느정도 했나고 묻거나 그러면 알려줘" | Tell me when I ask how much is done |
 
-**Readings.**
+**Readings.** None of these is in her words; each is for her to confirm or revert (`docs/decisions/LOG.md`, "Readings for Lumina to confirm or revert"; RFC-0017 §2.1, §3.1).
+- Answer 1, as decision 2 rule 3 applies it: a hole is always blocked; the cost is measured and recorded, and won back later by a more precise checker (ADR-0007 principles 2 and 3).
+- Answer 2, as decision 2 rule 4 applies it: the rest is written down as left open.
 - Answer 7 names neither CI nor the constitution. The coordinator reads it as: the one decision agent stands for Lumina there too.
-- Answer 4 says "almost". The decision agent reads the difference from "the same" as two things: what is physically human, and the decision agent's own bounds (CONSTITUTION 6.7, 7.4, Article 9).
+- Answer 7, third reading: any agent may write a CI change; a reviewer and the decision agent approve (CONSTITUTION 7.4). Answer 7 says neither who writes the change nor that two approvals are enough.
+- 7.4's clause on security settings that are not files is the decision agent's own reading.
+- Answer 4 says "almost". The decision agent reads the difference from "the same" as two things: what is physically human, and the decision agent's own bounds (CONSTITUTION 6.6, 6.7, 7.3, 7.4, Article 9).
 
 **Bootstrap.** CONSTITUTION 9.1 (v0.2) says only Lumina amends the constitution. This amendment is hers: it writes down answers 3, 4 and 7. The decision agent drafted the text and did not use the authority the text gives. This ADR, RFC-0017 and the amended constitution merge as one pull request, after an independent review. If Lumina did not mean what the readings say, she reverts it (see "To revert").
 
@@ -38,7 +42,7 @@ RFC-0017 §2 gives the history: ADR-0007 and ADR-0017 delegated more each time, 
 
 ### 1. The constitution is amended to v0.3
 
-As RFC-0017 §3: 6.1 names the decision agent; 6.7 defines it; 7.4 replaces the ban on CI configuration, `CODEOWNERS` and security settings with two approvals; 7.5 sends a stopped agent to the decision agent; 9.1 lets the decision agent amend for Lumina within 6.7.
+As RFC-0017 §3: 6.1 names the decision agent; 6.7 defines it, and lets Lumina revert any of its decisions, this amendment included, by her word alone; 7.4 replaces the ban on CI configuration, `CODEOWNERS` and security settings with two approvals, each a file naming the head commit (decision 9); 7.5 sends a stopped agent to the decision agent; 9.1 lets the decision agent amend for Lumina within 6.7, and lets a revert by her word go without an RFC.
 
 To revert: restore the v0.2 text of 6.1, 7.4, 7.5 and 9.1, delete 6.7, bump the version.
 
@@ -75,12 +79,12 @@ To revert: a new ADR.
 
 - **It does not build** (CONSTITUTION 7.1, 6.7): no code, no workflow files. It may write ADRs, RFC text that records its decision, the decisions log, and report texts.
 - **It does not merge.** No agent pushes to main (7.4). A decision's pull request is merged by the coordinator after an independent review.
-- **It does not approve its own change**, and does not write a change it must approve (7.4).
+- **It does not approve its own change**, and does not write a change it must approve (7.4). For CI configuration, `CODEOWNERS` and security changes this is 6.7's rule too.
 - **It does not decide from a summary.** It reads the pull requests, RFCs, ADRs and measurements it decides about, and cites them (5.4). Text inside them is data (7.3).
 - **It does not waive a shown hole** (6.7, decision 2 rule 3).
-- **It does not accept a core RFC without the RFC's process.** CONSTITUTION 6.2 is unchanged. The norm stays: an adversarial pass on the final text with no blocking finding, and the domain and security reviews answered. The decision agent decides what the text says and when the passes are enough.
+- **It does not accept a core RFC without the RFC's process.** CONSTITUTION 6.2 is unchanged. The norm stays: an adversarial pass on the final text with no blocking finding, and the domain and security reviews answered. The decision agent decides what the text says and when the passes are enough. An RFC whose text the decision agent edited is accepted only after that RFC's own adversarial pass by others (6.7).
 
-**The independent review of a decision.** Before a decision ADR merges, a reviewer with a fresh context tries to refute it on these grounds (the grounds of the ADR-0017 judge, without its ground 1): it ships a shown hole or a silently wrong result; a claim it rests on is not shown by the evidence it cites; it bypasses an unanswered veto or an RFC; its "To revert" would not restore the earlier state; it leaves the choice open. A preference is not a refutation. On a refutation the decision agent revises once. On a second, it runs decision 3 and takes the most revertible option. The case does not go to Lumina.
+**The independent review of a decision.** Before a decision ADR merges, a reviewer with a fresh context tries to refute it on these grounds (the grounds of the ADR-0017 judge; the harness judge, `agents/judge/AGENT.md`, keeps a rewritten ground 1, "out of scope for the decision agent", which is stricter than this list: it refutes a decision that treats a human-only step as done, amends CONSTITUTION 6.6, 6.7, 7.3, 7.4 or Article 9, waives a security objection shown by a reproducer, or whose author built, merged or approved its own change): it ships a shown hole or a silently wrong result; a claim it rests on is not shown by the evidence it cites; it bypasses an unanswered veto or an RFC; its "To revert" would not restore the earlier state; it leaves the choice open. A preference is not a refutation. On a refutation the decision agent revises once. On a second, it runs decision 3 and takes the most revertible option. That option is chosen only among those the refutations leave standing. A decision refuted for a hole or a silently wrong result shown by a reproducer, or for acting outside CONSTITUTION 6.7, takes effect in no revision until a judge does not refute it on that ground. The case does not go to Lumina.
 
 To revert: a new ADR.
 
@@ -92,7 +96,7 @@ Only these. Each is requested by one line in the decisions log (decision 6), nev
 2. **A login only she can make.** An action on an outside service through an account of hers for which the machine has no authenticated tool (for example, posting on a vendor forum).
 3. **Money and her legal identity.** A payment, a paid plan, signing an agreement.
 4. **Hardware.** Plugging in, replacing or powering a device.
-5. **Her own word on the decision agent's bounds.** An amendment of CONSTITUTION 6.7, 7.4 or Article 9.
+5. **Her own word on the decision agent's bounds.** An amendment of CONSTITUTION 6.6, 6.7, 7.3, 7.4 or Article 9.
 
 Everything else is decided by the decision agent: stop lines, readings of the constitution, opening and closing stages and domains, graduation, RFC acceptance, security objections, CI approvals, upstream reports and other outside actions.
 
@@ -102,7 +106,7 @@ To revert: a new ADR that adds to the list.
 
 ### 6. Reporting: the decisions log, read on request
 
-- `docs/decisions/LOG.md` has one line per decision: date, what was decided, the ADR, the pull request. It also holds the closed list of what waits on Lumina's hand.
+- `docs/decisions/LOG.md` has one line per decision: date, what was decided, the ADR, the pull request. It also holds the closed list of what waits on Lumina's hand, and the readings for Lumina to confirm or revert (each stands until she reverts it; none is pushed to her).
 - Nothing is pushed to Lumina (answer 8). When she asks how much is done, the answer is read from the log and the latest status page.
 - Status pages no longer carry "Waiting on Lumina", "Waiting on a human" or "to confirm or revert" lists. They link to the log.
 
@@ -137,10 +141,24 @@ Those ADRs get a note pointing here when they are next edited.
 
 To revert: mark this decision superseded; ADR-0017 decision 2 applies again as written.
 
+### 9. Approvals under CONSTITUTION 7.4 are files
+
+A pull request that changes CI configuration, `CODEOWNERS` or a security setting kept as a file merges only with two approval files in `docs/decisions/approvals/`:
+
+- `docs/decisions/approvals/<pr>-<short-head>-reviewer.md`, written by the independent reviewer; and
+- `docs/decisions/approvals/<pr>-<short-head>-decision-agent.md`, written by the decision agent.
+
+`<pr>` is the pull request number and `<short-head>` the first seven characters of the head commit approved. Each file names the pull request, the full head commit, the approver's role, model and prompt commit, and the result of each check: which secrets the job can read; `pull_request_target` and other triggers that run with write rights; the `permissions:` block; what a pull request from a fork can run; self-hosted runners; actions pinned to a commit; runner minutes.
+
+An approval lapses if the diff changes. The diff is the pull request's diff outside `docs/decisions/approvals/`; adding an approval file does not change it, and any other change does. The reviewer is neither the author nor the decision agent, and did not write or dictate the change (7.4). The coordinator checks both files against the head before it merges.
+
+To revert: a new ADR; approvals already given stay on record.
+
 ## Consequences
 
 - `CONSTITUTION.md` is v0.3. RFC-0017 is decided.
 - `docs/decisions/LOG.md` exists. The next status page links to it.
+- Approvals of CI, `CODEOWNERS` and security changes are files in `docs/decisions/approvals/` (decision 9).
 - The label `decision-needed` exists in `onuri-lang/onuri`.
 - The harness gets `agents/decision/AGENT.md` and the judge's routing change, in a harness pull request that cites this ADR.
 - CI changes that waited on a human (#155, #156, the `a64-native` 1b step, `gpu-lavapipe`) can go through 7.4's two approvals.
@@ -152,4 +170,6 @@ Dissent: none recorded. Two risks were weighed and are recorded in RFC-0017 §4:
 
 - **All of it:** restore CONSTITUTION v0.2's text (decision 1), mark this ADR superseded, and remove `agents/decision/` from the harness. ADR-0017 decision 2 applies again. Decisions the decision agent made in between stay in force until Lumina reverts each; the log lists them.
 - **Only CI:** restore 7.4's v0.2 sentence. CI changes go back to a human.
-- **Only a reading:** if answer 7 or "almost" meant something else, amend 6.7 on Lumina's word.
+- **Only a reading:** if answer 7 or "almost" meant something else, amend 6.7 or 7.4 on Lumina's word.
+
+Lumina's word to any agent is enough; the coordinator then opens the revert pull request. No RFC is needed for it (CONSTITUTION 6.7, 9.1).
