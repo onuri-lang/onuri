@@ -616,18 +616,6 @@ impl Memory {
         }
     }
 
-    /// Loan tracker: `p` is reborrowed or passed on, which uses its loan.
-    fn dbg_use(&self, p: &Val) -> Result<(), String> {
-        if let (Some(d), Some((o, lo, hi))) = (&self.dbg, self.dbg_pointee(p))
-            && !self.objs[o].freed
-        {
-            for i in lo..hi {
-                d.check(tag_of(p), o, i, dbg::Access::Use)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Loan tracker: everything under `p`, taken as `n` values of its pointee type
     /// ([`dbg_under`](Self::dbg_under)), is used and then counts as written through tag `by`
     /// (a `move`, a `&mut` or by-value argument: RFC-0013 §5.4's deep write). Every slot is
@@ -1640,8 +1628,14 @@ impl<'m, H: Host> Machine<'m, H> {
         };
         match act {
             LoanAct::Borrow { unique, line } => {
-                // A reborrow uses the loan it borrows from.
-                self.mem.dbg_use(&v).map_err(|m| rt(inst.line, m))?;
+                // The new loan is a child of the operand's: it is ended wherever its parent
+                // is, slot by slot, so an access through it is checked against the parent
+                // too. The marker itself checks no slot. Its operand is the place the view is
+                // formed from, before the range is applied, so it cannot know which slots the
+                // new view covers: it checked the one slot the operand points at, and for an
+                // empty view that slot belongs to something else (review round 3 of #182:
+                // `&mut s[0..0]` where `s` is `&mut p.x[2..2]` points at `p.y`, and a write
+                // of `p.y` made the reborrow a fault in a sound program).
                 if let (Val::Ptr { tag, .. }, Some(d)) = (&mut v, self.mem.dbg.as_mut()) {
                     *tag = d.borrowed(*tag, *unique, &f.name, *line);
                 }
