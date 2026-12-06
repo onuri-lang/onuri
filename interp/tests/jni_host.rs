@@ -691,6 +691,45 @@ fn a_copy_past_the_array_of_an_element_pointer_is_named() {
 }
 
 #[test]
+fn the_field_of_a_one_slot_struct_in_an_array_is_a_buffer_of_one() {
+    // #179 N-a: `[W1; 3]` with `W1 { v: u16 }`, the call gets `&mut xs[1].v` and a count of
+    // 2. The struct and its field share a slot, so the host took the pointer for one to a row
+    // of structs and let the copy run into `xs[2].v`.
+    with_buf(|vm| {
+        let d = buf(vm, 31).unwrap_err();
+        assert!(
+            d.msg
+                .contains("GetStringRegion: writes 2 element(s) through a buffer of 1"),
+            "{}",
+            d.msg
+        );
+        assert_eq!(buf(vm, 32).unwrap(), JVal::I(0x41 * 100 + 7));
+    });
+}
+
+#[test]
+fn register_natives_reads_its_records_inside_the_array_it_was_given() {
+    // #179 N-e: one `JNINativeMethod` and `nMethods` = 2.
+    with_buf(|vm| {
+        let d = buf(vm, 33).unwrap_err();
+        assert!(
+            d.msg.contains(
+                "RegisterNatives: reads 2 record(s) through an array of 1: record 1 is outside the buffer"
+            ),
+            "{}",
+            d.msg
+        );
+        // Nothing was bound by the refused call, and the one record with a NULL name is
+        // refused for its name.
+        assert_eq!(vm.host.jvm.register_calls.len(), 1);
+        let d = buf(vm, 34).unwrap_err();
+        assert!(d.msg.contains("RegisterNatives"), "{}", d.msg);
+        assert!(!d.msg.contains("outside the buffer"), "{}", d.msg);
+        assert_eq!(vm.host.jvm.register_calls.len(), 1);
+    });
+}
+
+#[test]
 fn a_c_string_ends_inside_its_buffer() {
     with_buf(|vm| {
         // Four bytes without a NUL in `a: [u8; 4]`; the NUL is in the next field.

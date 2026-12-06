@@ -2417,6 +2417,10 @@ jni run 27 s:ABCDEFGH: error SetIntArrayRegion: reads 5 element(s) through a buf
 jni run 28 s:ABCDEFGH: I(500) locals=0 globals=1
 jni run 29 s:ABCDEFGH: error GetStringRegion: writes 2 element(s) through a buffer of 1: element 1 is outside the buffer locals=0 globals=1
 jni run 30 s:ABCDEFGH: I(7007) locals=0 globals=1
+jni run 31 s:ABCDEFGH: error GetStringRegion: writes 2 element(s) through a buffer of 1: element 1 is outside the buffer locals=0 globals=1
+jni run 32 s:ABCDEFGH: I(6507) locals=0 globals=1
+jni run 33 s:ABCDEFGH: error RegisterNatives: reads 2 record(s) through an array of 1: record 1 is outside the buffer locals=0 globals=1
+jni run 34 s:ABCDEFGH: error RegisterNatives: a C string is not NUL-terminated inside its buffer (expected a pointer, got Int { v: 0, signed: false, bits: 64 }) locals=0 globals=1
 
 == jni_host/def_jni_onload.onu
 reject type rule=jni_reserved line=4
