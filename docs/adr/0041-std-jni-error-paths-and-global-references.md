@@ -84,7 +84,7 @@ To revert: delete the call of `thread_rule` in `front::modules::link`. A JNI lib
 
 Tests only. The mock JVM of `cg-a64/tests/jni_roundtrip.rs` gained `PushLocalFrame`/`PopLocalFrame` (a stack of frames, each with its capacity; a pop frees the frame's references; a native that returns with a frame pushed is an error), `NewLocalRef`, `GetArrayLength` and the 21 primitive array functions (elements shared by every reference to the array, the family checked, a range outside the array raises).
 
-`std_jni_runs_as_aarch64_code_and_agrees_with_the_interpreter` and `std_jni_error_paths_run_as_aarch64_code_and_agree_with_the_interpreter` run every `// jni:` call of `std_jni.onu` (46) and `std_errors.onu` (42) on `host.jni` and, lowered by `lower_so`, on `a64-sim`: the same JNI calls in the same order, the same result, the same pending exception, at load and for each call. A call the interpreter stops with a `std::jni` trap must stop at a trap instruction (7), and one `host.jni` refuses for more locals than the frame holds must be refused by the mock (3). This executes what was only lowered before: frames, `Global<T>` made and dropped, `#[jni_on_load]` through `jnix_env_call`, the `Vm` cell (`GetJavaVM`, `GetEnv`), the array functions of all seven families, and `throw_new`.
+`std_jni_runs_as_aarch64_code_and_agrees_with_the_interpreter` and `std_jni_error_paths_run_as_aarch64_code_and_agree_with_the_interpreter` run every `// jni:` call of `std_jni.onu` (45) and `std_errors.onu` (41) on `host.jni` and, lowered by `lower_so`, on `a64-sim`: the same JNI calls in the same order, the same result, the same pending exception, at load and for each call. A call the interpreter stops with a `std::jni` trap must stop at a trap instruction (7), and one `host.jni` refuses for more locals than the frame holds must be refused by the mock (3). This executes what was only lowered before: frames, `Global<T>` made and dropped, `#[jni_on_load]` through `jnix_env_call`, the `Vm` cell (`GetJavaVM`, `GetEnv`), the array functions of all seven families, and `throw_new`.
 
 To revert: delete the two tests; the mock's additions are unused then.
 
@@ -136,7 +136,7 @@ Not run here: the real-JVM run (`ONURI_JNI_JVM=1`, CI's `a64-native` job); this 
 - `cargo test -p onuri-interp --test jni_host`: 46 tests (5 new, 2 extended).
 - `cargo test -p onuri-interp --test jni_export`: 24 tests (`natives_run_on_any_thread` rewritten).
 - `cargo test -p cg-a64 --test jni_roundtrip`: 34 tests (3 new).
-- `tests/adversarial/jni_host/std_errors.onu` (42 calls, accepted, lowers to a `.so`), `global_in_global.onu` (rejected, `thread_shared_global`); `jni_export/plain_global_via_callee.onu` is now rejected by the frontend; `std_jni.onu` case 10 throws instead of trapping.
+- `tests/adversarial/jni_host/std_errors.onu` (41 calls on two threads, accepted, lowers to a `.so`), `global_in_global.onu` (rejected, `thread_shared_global`); `jni_export/plain_global_via_callee.onu` is now rejected by the frontend; `std_jni.onu` case 10 throws instead of trapping.
 
 ## Consequences
 
