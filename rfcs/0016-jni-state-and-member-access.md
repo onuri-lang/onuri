@@ -1,10 +1,28 @@
-# RFC-0016 (draft): JNI libraries: state across native calls, and typed member access
+# RFC-0016 (draft): JNI libraries: state across native calls, typed member access, and the E3 bound across an import
 
-- **Status:** Draft. Nothing here is accepted and nothing is implemented. Written by the core/Android-lane implementing agent because the items below are not specified by accepted text, so they could not be built under ADR-0017 and CONSTITUTION 6.2. It is a list of candidates and questions for Lumina and the reviewers, not a decided design. A sound design of Part B needs its own adversarial soundness review (ADR-0011 decision 9).
+- **Status:** Draft. Scope decided on 2026-12-07 by the decision agent ([ADR-0047](../docs/adr/0047-rfc-0016-scope.md); section 0). **Part C is proposed for acceptance** as an amendment of RFC-0011 section 4.2; it needs an adversarial pass and the embedded, Android and security reviews. **Parts A and B are outside stage 2** and stay a record of candidates, with the constraints section 0 fixes. Nothing here is implemented. First written by the core/Android-lane implementing agent, because these items are not specified by accepted text and could not be built under CONSTITUTION 6.2.
 - **Author:** core/Android lane (agent)
 - **Reviewers:** Android (core, veto); security (CONSTITUTION 6.6); server and embedded for Part C
 - **Depends on:** RFC-0011 (sections 4.4, 4.8, 4.12, 9 item 16, 11), RFC-0012 section 4.7, ADR-0031, ADR-0034, ADR-0037, ADR-0041, ADR-0043
-- **Would decide:** (A) where a JNI library that has no NativeActivity keeps state, a `Global<T>` included, between native calls; (B) how Onuri calls Java methods and reads Java fields without `unsafe`; (C) what the E3 stack bound means across a C import
+- **Decides (Part C only, once accepted):** what the E3 stack bound means across a C import (RFC-0011 section 4.2, 10.7 M9)
+- **Would decide, in a later stage:** (A) where a JNI library that has no NativeActivity keeps state, a `Global<T>` included, between native calls; (B) how Onuri calls Java methods and reads Java fields without `unsafe`
+
+## 0. What is decided (ADR-0047)
+
+The questions of sections 2.4, 3.3 and 4 were written for the maintainer. They came to the decision agent (CONSTITUTION 6.7), which decided them by the rule "the smallest design that meets the current stage's criterion; the rest is written down as left open" (ADR-0044 decision 2). Each decision has a "To revert" in ADR-0047.
+
+**Part A, state across native calls: outside stage 2.**
+- Criteria 1b and 1c need no state across native calls, and criterion 3a's users are 1c and 2d (ADR-0010 decision 3). So nothing in Part A is built in stage 2 (question 2.4.1), and ADR-0047 decision 1 reads criterion 3a without it.
+- No lock in `std` in stage 2 (question 2.4.3).
+- **The precision question of #185 is answered: the rejection is correct.** A `global var` written only in `#[jni_on_load]` and read by natives is not safe in general: `JNI_OnLoad` can run twice on one image, for a second class loader (ADR-0031 decision 6), so the second write can race with a native that reads. This is not a checker that is too coarse (ADR-0007 principle 3 does not apply). What stage 2 owes is the message: `thread_shared_global` on such a global says that the load function can run again, and that an `Atomic<T>` is the form that works today.
+- Left open, with three constraints on whoever takes Part A up:
+  1. load-time state is a std type with a defined second `set` (candidate A3, `Once<T>`), not a language rule "assigned only at load" (questions 2.4.4 and 2.4.5);
+  2. a capability that promises the Android main thread is verified against the main looper, never taken from whichever thread registered (question 2.4.2);
+  3. a lock (A2) comes only with its own adversarial soundness pass.
+
+**Part B, typed member access: outside stage 2.** RFC-0011 section 11 already says it is not in v0, and neither 1c nor 2d calls Java (question 3.3.1). Left open, with these directions, which are not decisions: `extern type` handles land first (3.3.4); no id values in source (3.3.3); app classes only at first, platform calls through reviewed `std::android` wrappers (3.3.2); the review is on the text first and then on an implementation run on `host.jni` (3.3.5).
+
+**Part C, the E3 bound across an import: decided, section 4.1.** No false bound is ever reported. A function that can reach a C import has no stack bound. That is an error only where the bound is what protects memory.
 
 ## 1. Why this document exists
 
@@ -135,9 +153,21 @@ Candidates: (C1) keep the literal rule and accept that `no_heap` libraries with 
 
 Question: which, and does it need to be decided before imports are used by a `no_heap` library that ships (none exists today)?
 
+### 4.1 Decision: C1, by target (ADR-0047 decision 4)
+
+This amends RFC-0011 section 4.2 and closes its 10.7 row M9, once this part is accepted.
+
+1. **The rule of 4.2 stands as written.** A function from which a call that can run foreign code is reachable is on a cycle through re-entry, because foreign code may enter any export or address-taken function. Its stack bound is **unbounded**. `bound(N)` does not change that: it counts the program's own frames.
+2. **No number is reported for it.** Wherever the toolchain gives a stack bound (a diagnostic, a trace, a size report, a test), such a function is shown as `unbounded (foreign re-entry through <import>)`, never with a number that leaves re-entry out. `spec/ir-v0.md` section 4 says so in place of "re-entry through `call_extern` is not counted".
+3. **Where the bound protects memory, it is an error.** On a target whose stack has no guard (bare-metal images: `cg-thumb` today), a `no_heap` function with an unbounded stack is rejected, as E3 requires, and the message names the import. No such program exists: `cg-thumb` binds no imports (ADR-0043 decision 4).
+4. **Where the platform guards the stack, it is not an error.** In an image that the operating system loads and whose stack ends in a guard page (a `cg-a64` shared library, a dynamic `cg-x64` executable), running out of stack is a fault, not a write below the stack. There the function compiles and has no bound. The L1 and L2 libraries, which call C from exports (ADR-0043 decision 6), keep compiling.
+5. **Left open: winning the bound back.** Candidate C2, a mark on the import declaration that says the function does not call back (a trust point, like its signature), would give a number again. It is not designed here. It is taken up when a target without a stack guard gains imports, or when a hosted program needs a number, with the embedded domain's review (E3 is its hard constraint) and an adversarial pass. C3 (count one level) is rejected: it reports a number that foreign code can exceed.
+
+Tests that an implementation owes: a `no_heap` export that calls an import reports `unbounded` and never a number; the same IR is rejected for a bare-metal image, naming the import; L1 and L2 are unchanged byte for byte; every bound that existing tests record for functions that reach no import is unchanged.
+
 ## 5. What an accepted version of this RFC would add
 
-Nothing is proposed for acceptance yet. For orientation only: Part A would add a std type or two (`Once<T>`, perhaps `Mutex<T>`), one attribute for the UI-thread registration native, and a change to `check::threads`; Part B would add `#[import(jni = …)]`, generated load-time checks and calls, one or two diagnostics (`jni_nullable_result`, an access-control error), and depends on `extern type`; Part C would add either nothing, or one attribute argument and a change to `check::stack_bound`.
+Only Part C is proposed for acceptance (section 4.1): it adds no syntax, and changes `check::stack_bound`'s report and one sentence of `spec/ir-v0.md`. For orientation only, the other parts: Part A would add a std type or two (`Once<T>`, perhaps `Mutex<T>`), one attribute for the UI-thread registration native, and a change to `check::threads`; Part B would add `#[import(jni = …)]`, generated load-time checks and calls, one or two diagnostics (`jni_nullable_result`, an access-control error), and depends on `extern type`; Part C would add either nothing, or one attribute argument and a change to `check::stack_bound`.
 
 ## 6. References
 
