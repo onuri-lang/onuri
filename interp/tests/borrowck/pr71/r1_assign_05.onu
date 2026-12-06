@@ -1,0 +1,2 @@
+// pr71: main=run=572 ir=accept — round 1: the right side of `=`/`op=` runs before the place (O4); a use after free only under the order before 27524a7
+#[entry] fn main() -> u32 { var a = [1u32; 3]; a[1] = 2; a[2] = 3; var i = 0u32; a[i] = 5; a[1] += a[0]; a[2] -= 1; return a[0] * 100 + a[1] * 10 + a[2]; }

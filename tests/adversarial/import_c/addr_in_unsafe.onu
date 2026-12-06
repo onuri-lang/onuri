@@ -1,0 +1,12 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: the address inside `unsafe`: IR has no form for an import's address, so there is
+// no value of it at all (`not_in_v0`), rather than a `func.addr` of something with no body.
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 {
+    unsafe {
+        let f: unsafe fn() -> i32 = getpid;
+    }
+    return 1;
+}

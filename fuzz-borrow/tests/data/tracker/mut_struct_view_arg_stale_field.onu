@@ -1,0 +1,11 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. A `&mut` view of an array of two-field structs, a write by name to one field of the second element, then the view passed as a `&mut` argument.
+// tracker: fault
+// physical: clean
+struct P { x: u32, y: u32 }
+fn touch(s: &mut [P]) -> u32 { return s[1].y; }
+#[entry] fn main() -> u32 {
+    var a = [P { x: 1, y: 2 }, P { x: 3, y: 4 }];
+    let s = &mut a[0..2];
+    a[1].y = 9;
+    return touch(s);
+}

@@ -1,10 +1,14 @@
 //! `oir-fuzz-borrow`: the borrow-checker soundness fuzzer (the `onuri_fuzz_borrow` library).
 //!
 //!   oir-fuzz-borrow fuzz [--seed S] [--count N | --secs T] [--threads J] [--legacy]
-//!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow]
+//!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow [--reference]]
 //!   oir-fuzz-borrow shadow PATH... [--threads J]         RFC-0013 M1 comparison per file
 //!   oir-fuzz-borrow gen SEED [--legacy] [--c-library]   print one program
-//!   oir-fuzz-borrow run FILE...                          run programs with the debug checks
+//!   oir-fuzz-borrow run FILE... [--unchecked] [--physical-only]
+//!                                                       run programs with the debug checks and
+//!                                                       the loan tracker (RFC-0013 §11.4);
+//!                                                       `--unchecked`: the frontend's loan pass
+//!                                                       off; `--physical-only`: no loan tracker
 //!   oir-fuzz-borrow min FILE                             minimize a failing program
 //!
 //! `fuzz` generates programs from consecutive seeds, runs every program the frontend accepts
@@ -15,10 +19,24 @@
 //!
 //! With `--shadow` each program also goes through RFC-0013's IR borrow check (M1, shadow
 //! mode). A program the old checker rejects and the IR check accepts is run with the old
-//! checker's loan pass off: a fault there is an IR-check hole (`ir-hole-<class>-<seed>.onu`).
+//! checker's loan pass off, with the normal capacities and then with every growth of a `Vec`
+//! reallocating (RFC-0013 §11.4): a fault there is an IR-check hole
+//! (`ir-hole-<class>-<seed>.onu`).
 //! A program the old checker accepts and the IR check rejects is an IR imprecision when it
 //! runs clean (the first few are kept as `ir-strict-<seed>.onu`), and a frontend hole when it
 //! faults (as without `--shadow`).
+//!
+//! With `--reference` as well, the IR check's errors on each program are compared with its
+//! first version's pipeline (RFC-0013 §14.4 item 13); a difference is written as
+//! `ir-reference-<seed>.onu` and counted.
+//!
+//! **Untracked functions.** The loan tracker runs each source function's marked IR. A function
+//! whose marked IR cannot be lined up with the compiled function runs as plain IR, and the
+//! tracker sees no loan marker, `move` or scope end in it. Every campaign prints how many
+//! programs had such a function (`untracked_programs`, `untracked_functions`; the programs are
+//! kept as `untracked-<seed>.onu`), and with `--shadow` the programs only the IR check accepts
+//! that ran clean are split into `ir_only_clean_tracked`, which is the evidence for RFC-0013
+//! stage 4, and `ir_only_clean_untracked_not_evidence`, which is not. `run` names them too.
 
 use std::collections::HashSet;
 use std::process::ExitCode;
@@ -108,9 +126,29 @@ fn main() -> ExitCode {
                         return ExitCode::from(2);
                     }
                 };
-                let v = run_source(&src);
+                // `--unchecked`: with the frontend's loan pass off (a program the checker
+                // rejects still runs); `--physical-only`: without the loan tracker.
+                let go = || {
+                    if args.iter().any(|a| a == "--unchecked") {
+                        onuri_fuzz_borrow::run_source_without_old_checker(&src)
+                    } else {
+                        run_source(&src)
+                    }
+                };
+                let v = if args.iter().any(|a| a == "--physical-only") {
+                    onuri_fuzz_borrow::physical_checks_only(go)
+                } else {
+                    go()
+                };
                 bad |= matches!(v, Verdict::Hole { .. } | Verdict::Internal { .. });
                 println!("{f}: {v:?}");
+                let un = onuri_fuzz_borrow::take_untracked();
+                if !un.is_empty() {
+                    println!(
+                        "{f}: UNTRACKED (ran as plain IR, the loan tracker saw no marker in them; this run is no evidence about their loans): {}",
+                        un.join(", ")
+                    );
+                }
             }
             if bad {
                 ExitCode::FAILURE
@@ -242,23 +280,33 @@ fn fuzz(args: &[String]) -> ExitCode {
     ]);
     let seen: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let shadow_mode = args.iter().any(|a| a == "--shadow");
+    let reference = shadow_mode && args.iter().any(|a| a == "--reference");
     // Shadow mode: old accepts and IR rejects; old rejects and IR accepts; of those, IR holes;
-    // both reject.
+    // both reject; reference mismatches; and, of the programs only the IR check accepts, those
+    // that ran clean with every function tracked (the evidence for stage 4) and those that ran
+    // clean with a function the tracker could not follow (not evidence).
     let sh_counts = Arc::new([
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
     ]);
+    // Programs that ran with a function the loan tracker could not follow, and how many such
+    // functions (`onuri_fuzz_borrow::take_untracked`).
+    let untracked = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let start = Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
-            let (next, counts, seen, out, sh_counts) = (
+            let (next, counts, seen, out, sh_counts, untracked) = (
                 next.clone(),
                 counts.clone(),
                 seen.clone(),
                 out.clone(),
                 sh_counts.clone(),
+                untracked.clone(),
             );
             std::thread::Builder::new()
                 .stack_size(256 << 20)
@@ -272,6 +320,18 @@ fn fuzz(args: &[String]) -> ExitCode {
                             break;
                         }
                         let src = generate(seed, c);
+                        onuri_fuzz_borrow::take_untracked();
+                        let mut ir_only_clean = false;
+                        if reference
+                            && let Some(why) = onuri_fuzz_borrow::reference_mismatch(&src)
+                        {
+                            sh_counts[4].fetch_add(1, Ordering::Relaxed);
+                            let _ = std::fs::write(
+                                format!("{out}/ir-reference-{seed}.onu"),
+                                format!("{src}/*\n{why}\n*/\n"),
+                            );
+                            println!("{{\"seed\": {seed}, \"class\": \"ir-reference\"}}");
+                        }
                         let v = if shadow_mode {
                             match onuri_fuzz_borrow::shadow(&src) {
                                 Shadow::BothAccept => run_source(&src),
@@ -298,6 +358,7 @@ fn fuzz(args: &[String]) -> ExitCode {
                                 }
                                 Shadow::OldRejectsIrAccepts { run, .. } => {
                                     sh_counts[1].fetch_add(1, Ordering::Relaxed);
+                                    ir_only_clean = matches!(run, Verdict::Clean);
                                     if let Verdict::Hole { class, .. } = &run {
                                         sh_counts[2].fetch_add(1, Ordering::Relaxed);
                                         let class = class.replace(' ', "-");
@@ -331,6 +392,26 @@ fn fuzz(args: &[String]) -> ExitCode {
                             run_source(&src)
                         };
                         counts[0].fetch_add(1, Ordering::Relaxed);
+                        // A program with a function the tracker could not follow is counted
+                        // and kept; if only the IR check accepts it, its clean run is counted
+                        // apart and is not evidence.
+                        let un = onuri_fuzz_borrow::take_untracked();
+                        if !un.is_empty() {
+                            untracked[0].fetch_add(1, Ordering::Relaxed);
+                            untracked[1].fetch_add(un.len() as u64, Ordering::Relaxed);
+                            let _ = std::fs::write(
+                                format!("{out}/untracked-{seed}.onu"),
+                                format!("{src}// untracked: {}\n", un.join(", ")),
+                            );
+                            println!(
+                                "{{\"seed\": {seed}, \"class\": \"untracked\", \"functions\": {:?}, \"ir_only_acceptance\": {ir_only_clean}}}",
+                                un
+                            );
+                        }
+                        if ir_only_clean {
+                            sh_counts[if un.is_empty() { 5 } else { 6 }]
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         match &v {
                             Verdict::Rejected(_) => continue,
                             Verdict::Clean => {
@@ -377,18 +458,30 @@ fn fuzz(args: &[String]) -> ExitCode {
             .map(|c| c.load(Ordering::Relaxed))
             .collect();
         println!(
-            "{{\"shadow\": {{\"old_accepts_ir_rejects\": {}, \"old_rejects_ir_accepts\": {}, \"ir_holes\": {}, \"both_reject\": {}}}}}",
-            m[0], m[1], m[2], m[3]
+            "{{\"shadow\": {{\"old_accepts_ir_rejects\": {}, \"old_rejects_ir_accepts\": {}, \"ir_holes\": {}, \"both_reject\": {}, \"reference_mismatches\": {}, \"ir_only_clean_tracked\": {}, \"ir_only_clean_untracked_not_evidence\": {}}}}}",
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6]
         );
     }
     println!(
-        "{{\"programs\": {}, \"accepted\": {}, \"holes\": {}, \"internal\": {}, \"classes\": {:?}, \"secs\": {:.1}}}",
+        "{{\"programs\": {}, \"accepted\": {}, \"holes\": {}, \"internal\": {}, \"untracked_programs\": {}, \"untracked_functions\": {}, \"classes\": {:?}, \"secs\": {:.1}}}",
         n[0],
         n[1],
         n[2],
         n[3],
+        untracked[0].load(Ordering::Relaxed),
+        untracked[1].load(Ordering::Relaxed),
         seen.lock().unwrap().iter().collect::<Vec<_>>(),
         start.elapsed().as_secs_f64()
     );
+    // A campaign that found anything fails: a hole, an internal error, a function the tracker
+    // could not follow, and in shadow mode a hole of the IR check or a summary that differs
+    // from the reference's.
+    let shadow_bad = shadow_mode
+        && [2, 4]
+            .iter()
+            .any(|&i| sh_counts[i].load(Ordering::Relaxed) != 0);
+    if n[2] != 0 || n[3] != 0 || untracked[0].load(Ordering::Relaxed) != 0 || shadow_bad {
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

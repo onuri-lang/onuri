@@ -9,7 +9,9 @@
 //! - on the corpora (`interp/tests/data`, the adversarial corpus, the borrow fuzzer's
 //!   reproducers, the probes and the attack list) every program on which the two checkers
 //!   disagree is listed in `tests/borrowck/disagree.txt` with its direction and reason, and
-//!   every listed program still disagrees (§10, "Disagreement is a test failure").
+//!   every listed program still disagrees (§10, "Disagreement is a test failure");
+//! - on the same corpora, the IR check reports no error inside a generated function (a
+//!   collection method, drop glue, the text library; §5.6, stage 3).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use onuri_interp::Diag;
 use onuri_interp::front::Candidate;
 use onuri_interp::front::borrowck::{self, Shadow};
+use onuri_interp::front::loans::{self, Summary};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -197,12 +200,54 @@ fn recorded() -> BTreeMap<String, String> {
     out
 }
 
+/// §14.4 item 13: the check (summaries bottom-up over the call graph's components, one
+/// dataflow per function for its summary and its errors) against the first version's
+/// pipeline (every function analysed again each round, then a fresh analysis per function for
+/// its errors). The errors must be the same, message for message. The summaries must be the
+/// same except for a stale read the first version may keep (`loans::summaries`): a global it
+/// reads that this check does not is one it writes.
+fn differs_from_reference(sh: &Shadow) -> Option<String> {
+    let (Some(ir), Some(mk)) = (&sh.ir, &sh.marked) else {
+        return None;
+    };
+    let fast: Vec<String> = ir.iter().map(Diag::to_json).collect();
+    let reference = loans::reference_check(mk);
+    // The first version stopped after 256 rounds and failed closed (a 300-function chain or
+    // cycle, §14.4 item 13); the worklist reaches the fixpoint there.
+    if reference.iter().any(|d| rule(d) == "internal_no_fixpoint") {
+        return None;
+    }
+    let slow: Vec<String> = reference.iter().map(Diag::to_json).collect();
+    if fast != slow {
+        return Some(format!("errors {fast:?}, the reference's {slow:?}"));
+    }
+    let new: BTreeMap<String, Summary> = loans::summaries_of(mk).into_iter().collect();
+    let old: BTreeMap<String, Summary> = loans::reference_summaries_of(mk).into_iter().collect();
+    for (f, o) in &old {
+        let Some(n) = new.get(f) else {
+            return Some(format!("{f}: no summary"));
+        };
+        let same = n.writes == o.writes
+            && n.stores_borrowed == o.stores_borrowed
+            && n.ties == o.ties
+            && n.writes_through == o.writes_through
+            && n.reads.is_subset(&o.reads)
+            && o.reads.difference(&n.reads).all(|g| n.writes.contains(g));
+        if !same {
+            return Some(format!("{f}: summary {n:?}, the reference's {o:?}"));
+        }
+    }
+    (new.len() != old.len()).then(|| "a different set of functions".into())
+}
+
 #[test]
 fn every_disagreement_on_the_corpora_is_recorded() {
     let files = corpus();
     assert!(files.len() > 2000, "{} corpus programs", files.len());
     let next = AtomicUsize::new(0);
     let found: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let reference: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let generated: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let counts: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
     std::thread::scope(|s| {
         for _ in 0..3 {
@@ -213,6 +258,19 @@ fn every_disagreement_on_the_corpora_is_recorded() {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(f) = files.get(i) else { break };
                         let sh = shadow_of(f);
+                        if let Some(why) = differs_from_reference(&sh) {
+                            reference.lock().unwrap().push(format!("{f}: {why}"));
+                        }
+                        // §5.6, "Generated code is checked" (stage 3): no error inside a
+                        // function lowering generated, whatever the program's own verdict.
+                        for d in sh.ir.iter().flatten() {
+                            if d.extra.iter().any(|(k, _)| *k == "generated") {
+                                generated
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{f}: {}", d.to_json()));
+                            }
+                        }
                         let class = match (&sh.old, &sh.ir) {
                             (Ok(()), Some(e)) if e.is_empty() => "both accept",
                             (Ok(()), Some(e)) => {
@@ -241,6 +299,10 @@ fn every_disagreement_on_the_corpora_is_recorded() {
     });
     let found = found.into_inner().unwrap();
     let counts = counts.into_inner().unwrap();
+    let reference = reference.into_inner().unwrap();
+    assert!(reference.is_empty(), "{}", reference.join("\n"));
+    let generated = generated.into_inner().unwrap();
+    assert!(generated.is_empty(), "{}", generated.join("\n"));
     eprintln!(
         "RFC-0013 M1 shadow comparison over {} programs: {counts:?}",
         files.len()
@@ -296,4 +358,95 @@ fn peek(v: &Vec<u32>) -> u32 { return v.len(); }
         "{sums:?}"
     );
     assert!(sums["@peek"].writes_through.is_empty(), "{sums:?}");
+}
+
+/// §14.4 item 13 (review of #159): a 300-function chain and a 300-function cycle, numbered
+/// both ways round. The worklist reaches the summaries' fixpoint (the first version gave up
+/// after 256 rounds and failed closed): a callee 300 calls away that clears `G` conflicts with
+/// the view `main` holds across the call, and one that only prints does not.
+#[test]
+fn long_chains_and_cycles_reach_their_fixpoint() {
+    const N: usize = 300;
+    let hdr = "extern fn output(v: u32);\nglobal var G: FixedVec<u32, 4> = FixedVec::new();\n";
+    let main = "#[entry] fn main() {\n    let _ = G.push(1);\n    let s = G.as_slice();\n    f0(3);\n    output(s[0]);\n}\n";
+    let act = |bad: bool| if bad { "G.clear();" } else { "output(n);" };
+    let chain = |bad: bool| {
+        let mut s = hdr.to_string();
+        for i in 0..N {
+            let body = if i == N - 1 {
+                act(bad).to_string()
+            } else {
+                format!("f{}(n);", i + 1)
+            };
+            s += &format!("fn f{i}(n: u32) {{ {body} }}\n");
+        }
+        s + main
+    };
+    let cycle = |bad: bool, reverse: bool| {
+        let mut s = hdr.to_string();
+        for i in 0..N {
+            let (next, writer) = if reverse {
+                ((i + N - 1) % N, 1)
+            } else {
+                ((i + 1) % N, N - 1)
+            };
+            let a = if i == writer { act(bad) } else { "" };
+            s += &format!("fn f{i}(n: u32) {{ {a} if n > 0 {{ f{next}(n - 1); }} }}\n");
+        }
+        s + main
+    };
+    let cases = [
+        ("chain", chain(true), chain(false)),
+        ("forward cycle", cycle(true, false), cycle(false, false)),
+        ("reverse cycle", cycle(true, true), cycle(false, true)),
+    ];
+    for (what, bad, ok) in &cases {
+        let e = shadow(bad).ir.unwrap();
+        assert!(
+            !e.is_empty() && e.iter().all(|d| rule(d) == "borrow_conflict"),
+            "{what}: {e:?}"
+        );
+        assert_eq!(
+            shadow(ok).ir_accepts(),
+            Some(true),
+            "{what}: {:?}",
+            shadow(ok).ir
+        );
+    }
+}
+
+/// ADR-0030: in a C library, the `Map` generator's seed read (`@rand_seed` called by
+/// `@Map<…>.rebuild`) re-enters nothing, while a call of `rand_seed` that the source wrote keeps
+/// the foreign summary (the union over the exports, §8.3.3). Outside a C library both are
+/// runtime imports.
+#[test]
+fn only_the_generated_seed_read_is_trusted_in_a_c_library() {
+    let src = "extern fn rand_seed() -> u64;
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var M: Map<u32, u32> = Map::new();
+#[export(\"ex\")] pub fn ex() { G.truncate(0); }
+fn seed() -> u64 { return unsafe { rand_seed() }; }
+#[export(\"run\")] pub fn run() -> u32 { M.insert(1u32, 2u32); return seed() as u32; }";
+    for lib in [true, false] {
+        let (m, funcs) = borrowck::with_marked(|| {
+            if lib {
+                onuri_interp::front::compile_library(src, Candidate::A)
+            } else {
+                onuri_interp::front::compile_with(src, Candidate::A)
+            }
+        });
+        let mk = borrowck::Marked {
+            module: m.unwrap(),
+            funcs,
+        };
+        let sums: BTreeMap<String, Summary> = loans::summaries_of(&mk).into_iter().collect();
+        let rebuild = &sums["@Map<u32, u32>.rebuild"];
+        assert!(rebuild.writes.is_empty(), "lib {lib}: {rebuild:?}");
+        let seed = &sums["@seed"];
+        assert_eq!(
+            seed.writes.iter().any(|g| g.contains('G')),
+            lib,
+            "lib {lib}: {seed:?}"
+        );
+    }
 }

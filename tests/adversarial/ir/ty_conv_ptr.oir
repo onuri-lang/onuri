@@ -1,0 +1,14 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): trunc of a pointer to u32 (a ptrtoint IR v0 does not have)
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc u32
+    %z = trunc.u32 %a
+    %zero = const u32 0
+    %c = ne %z, %z
+    %o = zext.u32 %c
+    call_extern @output(%o)
+    ret
+}

@@ -1,0 +1,6 @@
+// From the adversarial review of PR #171 (RFC-0011 core step 3, ADR-0031).
+// Attacks: a non-null JNIEnv made by safe code.
+// lib
+#[export(jni = "dev.x.Echo.f")]
+pub fn f(env: &Env, cls: &JClass, s: Option<&JString>) -> Option<&JString> { return s; }
+fn a() -> i32 { let e = Env { functions: 4096 }; return 1; }

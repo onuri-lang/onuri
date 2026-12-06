@@ -1,0 +1,13 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): a branch that passes fewer arguments than the block takes
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %one = const u32 1
+    br ^j(%one)
+^j(%a: u32, %b: u32):
+    call_extern @output(%a)
+    call_extern @output(%b)
+    ret
+}

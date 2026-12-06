@@ -1,0 +1,8 @@
+// Adversarial corpus (#187): control: the destructor changes another global, not the one assigned over
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+global var N: u32 = 0;
+fn close(c: Conn) { output(c.id); N = N + 1; }
+fn fill(k: u32) { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+#[entry] fn main() { fill(4); G = FixedVec::new(); output(900 + N); output(G.len()); }

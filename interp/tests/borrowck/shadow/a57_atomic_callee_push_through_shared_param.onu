@@ -1,0 +1,4 @@
+// ir: reject — review of #164, B1: as a56, `pushp(&q)` pushes through the shared parameter, then `r.pop()`
+extern fn output(v: u32);
+fn pushp(q: &Ring<u32, 4>) { let _ = q.push(7u32); }
+#[entry] fn main() { var q: Ring<u32, 4> = Ring::new(); let r = &mut q; let _ = r.push(1u32); pushp(&q); match r.pop() { Some(x) => { output(x); } None => { output(0); } } }

@@ -1,0 +1,12 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): not of an f64
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const f64 1.5
+    %c = not %a
+    %z = fcvt.u32 %c
+    call_extern @output(%z)
+    ret
+}

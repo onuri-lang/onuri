@@ -692,3 +692,182 @@ fn dynamic_section_has_nodelete() {
         _ => eprintln!("skipped: readelf is not installed; the ELF reader checked FLAGS_1"),
     }
 }
+
+/// ADR-0030: a C library with a seeded `Map` reads the seed with the runtime's own `getrandom`
+/// routine, as an executable does. `@rand_seed` is not an import, so no host provides it and
+/// none can call back into the library from it: the library loads with no symbol resolved and
+/// its export runs (the simulator answers `getrandom` from its seeded generator).
+#[test]
+fn a_map_seed_is_not_imported_by_a_shared_library() {
+    let src = "global var M: Map<u32, u32> = Map::new();
+#[cap(ui_thread)] #[export(\"count\")] pub fn count(n: u32) -> u32 {
+    var i = 0u32;
+    while i < n { M.insert(i, i * 2); i = i + 1; }
+    let k = 3u32;
+    match M.get(&k) { Some(v) => { return M.len() + v; } None => { return 0; } }
+}
+";
+    let m = onuri_interp::front::compile_library(src, onuri_interp::front::Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert!(
+        m.fns.iter().any(|f| f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(&i.op, onuri_interp::ir::Op::CallExtern(e, _) if e == "@rand_seed"))),
+        "the map reads no seed"
+    );
+    let so = cg_a64::lower::lower_so(
+        &m,
+        &cg_a64::lower::SoOptions {
+            soname: "libseed.so".into(),
+            needed: vec![],
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let p = check_so(&so.file, &["count"], &[]);
+    let imports: Vec<&str> = p.syms[1..]
+        .iter()
+        .filter(|s| s.shndx == 0)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(imports.is_empty(), "{imports:?}");
+    let mut vm = Machine::new(Config::default());
+    vm.setup_stack(&[b"host"], &[], None).unwrap();
+    let fns = vm.map_host_fns(HOST_FNS, 0).unwrap();
+    let lib = vm
+        .load_so(&so.file, LIB_BASE, 16384, &mut |_| None)
+        .unwrap();
+    let r = vm.call(
+        &fns,
+        lib.export("count").unwrap(),
+        &[5],
+        10_000_000,
+        &mut |_, i| Err(format!("no host function {i}")),
+    );
+    // Five entries, and `M[3] == 6`.
+    assert_eq!(r, Ok(11));
+}
+
+/// #168: a function `@rand_seed` next to a seeded `Map`. The `Map` calls the extern
+/// `@rand_seed() -> u64` and the code calls the function `@rand_seed() -> u32`; the backend typed
+/// `call_extern @rand_seed` with the function's `u32` and refused the seed store. The frontend
+/// now rejects a source `fn rand_seed` (`runtime_import_name`), so the module is built from
+/// `fn local_seed` renamed in the IR, which the IR allows.
+#[test]
+fn a_function_named_rand_seed_is_not_the_map_seed() {
+    let src = "global var M: Map<u32, u32> = Map::new();
+fn local_seed() -> u32 { return 7u32; }
+#[cap(ui_thread)] #[export(\"count\")] pub fn count(n: u32) -> u32 {
+    var i = 0u32;
+    while i < n { M.insert(i, i * 2); i = i + 1; }
+    let k = 3u32;
+    match M.get(&k) { Some(v) => { return M.len() + v + local_seed(); } None => { return 0; } }
+}
+";
+    let d = onuri_interp::front::compile_library(
+        &src.replace("local_seed", "rand_seed"),
+        onuri_interp::front::Candidate::A,
+    )
+    .unwrap_err();
+    assert!(d.msg.contains("`rand_seed`"), "{}", d.to_json());
+    let mut m = onuri_interp::front::compile_library(src, onuri_interp::front::Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    for f in &mut m.fns {
+        if f.name == "@local_seed" {
+            f.name = "@rand_seed".into();
+        }
+        for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            if let onuri_interp::ir::Op::Call(g, _) = &mut i.op
+                && g == "@local_seed"
+            {
+                *g = "@rand_seed".into();
+            }
+        }
+    }
+    assert!(m.func("@rand_seed").is_some() && m.ext("@rand_seed").is_some());
+    let so = cg_a64::lower::lower_so(
+        &m,
+        &cg_a64::lower::SoOptions {
+            soname: "libseed.so".into(),
+            needed: vec![],
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // The local `rand_seed` is a function, not an import, and the seed is still not imported.
+    let p = check_so(&so.file, &["count"], &[]);
+    let imports: Vec<&str> = p.syms[1..]
+        .iter()
+        .filter(|s| s.shndx == 0)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(imports.is_empty(), "{imports:?}");
+    let mut vm = Machine::new(Config::default());
+    vm.setup_stack(&[b"host"], &[], None).unwrap();
+    let fns = vm.map_host_fns(HOST_FNS, 0).unwrap();
+    let lib = vm
+        .load_so(&so.file, LIB_BASE, 16384, &mut |_| None)
+        .unwrap();
+    let r = vm.call(
+        &fns,
+        lib.export("count").unwrap(),
+        &[5],
+        10_000_000,
+        &mut |_, i| Err(format!("no host function {i}")),
+    );
+    // Five entries, `M[3] == 6`, and the local `rand_seed()` is 7.
+    assert_eq!(r, Ok(18));
+}
+
+/// #168: a shared library's seed routine falls back to `/dev/urandom` when `getrandom` fails
+/// (`ENOSYS` on a kernel older than Linux 3.17, which some devices of Android API levels 21 to
+/// 25 run), and closes it; with neither the seed is 0. The simulator answers `getrandom` and
+/// `/dev/urandom` from one generator, so the fallback gives the same seed.
+#[test]
+fn a_shared_library_seed_falls_back_to_dev_urandom() {
+    let src = "extern fn rand_seed() -> u64;
+#[cap(ui_thread)] #[export(\"seed\")] pub fn seed() -> u32 { let s = unsafe { rand_seed() }; return s as u32; }
+";
+    let m = onuri_interp::front::compile_library(src, onuri_interp::front::Candidate::A)
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let so = cg_a64::lower::lower_so(
+        &m,
+        &cg_a64::lower::SoOptions {
+            soname: "libseed.so".into(),
+            needed: vec![],
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let p = check_so(&so.file, &["seed"], &[]);
+    assert!(p.syms[1..].iter().all(|s| s.shndx != 0), "an import");
+    let run = |cfg: Config| {
+        let mut vm = Machine::new(cfg);
+        vm.setup_stack(&[b"host"], &[], None).unwrap();
+        let fns = vm.map_host_fns(HOST_FNS, 0).unwrap();
+        let lib = vm
+            .load_so(&so.file, LIB_BASE, 16384, &mut |_| None)
+            .unwrap();
+        let r = vm.call(
+            &fns,
+            lib.export("seed").unwrap(),
+            &[],
+            10_000_000,
+            &mut |_, i| Err(format!("no host function {i}")),
+        );
+        assert!(vm.urandom_fds.is_empty(), "left open: {:?}", vm.urandom_fds);
+        r.unwrap()
+    };
+    let seed = run(Config::default());
+    assert_ne!(seed, 0);
+    let enosys = Config {
+        getrandom_errno: 38,
+        ..Config::default()
+    };
+    assert_eq!(run(enosys), seed);
+    let none = Config {
+        getrandom_errno: 38,
+        urandom: false,
+        ..Config::default()
+    };
+    assert_eq!(run(none), 0);
+}

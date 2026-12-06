@@ -2,6 +2,251 @@
 # Regenerate with ADV_BLESS=1 and review the diff: never bless away a regression.
 # `known-bug:` marks a live bug (the observation is today's wrong behaviour).
 
+== borrowck_stage3/a2_mut_view_in_loop.onu
+reject type rule=a2_borrow_across_await line=6
+
+== borrowck_stage3/a2_tied_result_one_branch.onu
+reject type rule=a2_borrow_across_await line=8
+
+== borrowck_stage3/a2_view_ends_before_await_ok.onu
+accept
+[0]: interp [1, 7, 99] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [4, 7, 99] ok | x64 same | a64 same | thumb same | wasm same
+
+== borrowck_stage3/a2_view_of_task_local.onu
+reject type rule=a2_borrow_across_await line=6
+
+== borrowck_stage3/e8_break_out_of_critical.onu
+reject type line=15 msg=`break`/`continue` cannot leave a `critical` block
+
+== borrowck_stage3/e8_holder_assigned_in_critical.onu
+reject type line=15 msg=cannot assign a resource to `h`; bind a new name with `let`
+
+== borrowck_stage3/e8_holder_field_assigned_in_critical.onu
+reject type line=15 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== borrowck_stage3/e8_ref_formed_before_critical.onu
+check-reject capability line=15 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== borrowck_stage3/e8_view_inside_critical_ok.onu
+accept
+[]: interp [] error (runtime: the pilot host has no extern `timer_start` taking 2 argument(s)) | x64 n/a | a64 n/a | thumb ran [] ok | wasm n/a
+
+== borrowck_stage3/gen_map_place.onu
+accept
+[0]: interp [20, 154380, 117139, 3101, 87129, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [20, 156780, 118139, 4101, 88129, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[7]: interp [20, 171180, 124139, 10101, 94129, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/gen_map_struct_key.onu
+accept
+[0]: interp [1, 24, 296] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [1, 24, 296] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/gen_swap_fixed.onu
+accept
+[0]: interp [321, 107, 214, 0] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [107, 321, 214, 0] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [321, 107, 214, 0] ok | x64 same | a64 same | thumb same | wasm same
+[4]: interp [] trap | x64 same | a64 same | thumb same | wasm same
+
+== borrowck_stage3/gen_swap_resource.onu
+accept
+[0]: interp [320, 210, 100, 4, 1003, 1001, 1002, 1000] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [320, 100, 210, 4, 1003, 1001, 1002, 1000] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [320, 210, 100, 4, 1003, 1001, 1002, 1000] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/gen_swap_vec.onu
+accept
+[0]: interp [51, 11, 31, 21, 41, 1, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [1, 41, 31, 21, 11, 51, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [1, 11, 21, 31, 41, 51, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+[3]: interp [1, 11, 21, 31, 41, 51, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/join_mut_view_in_holder_during_for.onu
+reject type line=8 msg=`s` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== borrowck_stage3/join_mut_view_in_two_shared_holders_ok.onu
+reject type line=9 msg=`s` is used while `h` (a `&mut` borrow of it) is still in use
+
+== borrowck_stage3/join_view_in_holder_then_write.onu
+reject type line=7 msg=`s` is changed while `h` borrows it
+
+== borrowck_stage3/join_view_in_shared_holder_ok.onu
+accept
+[0]: interp [1, 20, 300, 1239] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [399] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_a01.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a02.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a03.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a04.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a05.onu
+reject type rule=global_reentrant_drop line=5
+
+== global_drops/att187_a06.onu
+reject type rule=global_reentrant_drop line=8
+
+== global_drops/att187_a07.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a08.onu
+reject type rule=global_reentrant_drop line=6
+
+== global_drops/att187_a09.onu
+reject type rule=global_reentrant_drop line=6
+
+== global_drops/att187_a10.onu
+reject type rule=global_reentrant_drop line=8
+
+== global_drops/att187_a11.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a12.onu
+reject type rule=global_reentrant_drop line=6
+
+== global_drops/att187_a13.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== global_drops/att187_a14.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== global_drops/att187_a15.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a16.onu
+reject type rule=foreign_call_under_global_borrow line=10
+
+== global_drops/att187_a17_pkg
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_b01.onu
+reject type line=7 msg=cannot assign over this Conn: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b02.onu
+reject type line=7 msg=cannot assign over this FixedVec<Conn, 2>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b03.onu
+reject type line=7 msg=cannot assign over this FixedVec<Conn, 8>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b04.onu
+reject type line=7 msg=cannot assign over this FixedVec<Conn, 8>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b05.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_b06.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_b07.onu
+reject type line=5 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_b08.onu
+reject type line=4 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_b09.onu
+reject type rule=global_holds_resource line=4
+
+== global_drops/att187_b10.onu
+reject type rule=global_holds_resource line=4
+
+== global_drops/att187_b11.onu
+reject type line=5 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_b12.onu
+reject type line=4 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_c01.onu
+accept
+[]: interp [1, 2, 3, 4, 904, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c02.onu
+accept
+[]: interp [900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c03.onu
+accept
+[]: interp [10, 11, 3, 2, 1, 12, 900, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c04.onu
+accept
+[]: interp [1, 3, 904, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c05.onu
+accept
+[]: interp [3, 1, 4, 900, 7, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c06.onu
+accept
+[]: interp [902, 1, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c07.onu
+accept
+[]: interp [904] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c08.onu
+accept
+[]: interp [4, 3, 2, 1, 900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c09.onu
+accept
+[]: interp [900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c10.onu
+accept
+[]: interp [1, 4, 3, 2, 1, 900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c11.onu
+accept
+host: interp [1, 2, 3, 901] ok live=0 held=0
+
+== global_drops/att187_c12.onu
+accept
+host: interp [] ok calls=["host_poke"] live=0 held=0 | a64-so n/a
+
+== global_drops/att187_d01.onu
+reject type line=8 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_drops/att187_d02.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_d03.onu
+reject type rule=global_borrow_call line=10
+
+== global_drops/att187_d04.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_d05.onu
+reject type line=9 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_drops/att187_d06.onu
+reject type line=9 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_drops/att187_d07.onu
+reject type line=8 msg=`G` is borrowed with `&mut` by this `for` loop for the whole loop, so the body may not use it; iterate `0..n` by index instead
+
+== global_drops/att187_d08.onu
+reject type rule=global_borrow_call line=9
+
+== global_drops/att187_d09.onu
+reject type line=11 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_drops/att187_e01.onu
+accept
+[]: interp [5, 6, 7, 7, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_e02.onu
+accept
+[]: interp [0, 0, 0] ok | x64 same | a64 same | thumb same | wasm same
+
 == global_drops/q_d_f1.onu
 accept
 []: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same
@@ -1257,8 +1502,7 @@ accept
 []: interp [1] ok live=4 held=4 | x64 n/a | a64 same | thumb n/a | wasm n/a
 
 == global_state/att109_s10.onu
-accept
-[]: interp [1] ok live=4 held=4 | x64 n/a | a64 n/a | thumb n/a | wasm same
+check-reject capability line=6 msg=calls `u`, which is `#[cap(ui_thread)]` (UI thread only), from `a`, which may run on a background thread (A7). Mark `a` `#[cap(ui_thread)]` if only the UI thread runs it, or post the work to the UI thread
 
 == global_state/att109_s11.onu
 accept
@@ -1989,6 +2233,51 @@ reject type rule=global_borrow_call line=7
 == global_state/att109r_x11.onu
 reject type rule=global_borrow_call line=7
 
+== global_state/att161_copy.onu
+accept
+host: interp [1] ok calls=["host_register"] live=0 held=0
+
+== global_state/att161_internal.onu
+reject type rule=foreign_call_under_global_borrow line=14
+
+== global_state/att161_lib.onu
+reject type rule=foreign_call_under_global_borrow line=11
+
+== global_state/att161_quiet.onu
+accept
+host: interp [5, 1] ok calls=["host_register"] live=0 held=0
+
+== global_state/att161_register.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att161_table.onu
+reject type rule=foreign_call_under_global_borrow line=12
+
+== global_state/att161_table_field.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/att161_wrapper.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== global_state/att162r_k1.onu
+reject type rule=foreign_call_under_global_borrow line=16
+
+== global_state/att162r_k2.onu
+reject type rule=foreign_call_under_global_borrow line=16
+
+== global_state/att162r_k3.onu
+reject type rule=foreign_call_under_global_borrow line=17
+
+== global_state/att162r_k4.onu
+accept
+host: interp [5, 1] ok calls=["host_give"] live=0 held=0
+
+== global_state/att162r_k5.onu
+reject type rule=foreign_call_under_global_borrow line=14
+
+== global_state/att162r_k6.onu
+reject type rule=foreign_call_under_global_borrow line=16
+
 == global_state/attf_a01.onu
 reject type rule=foreign_call_under_global_borrow line=13
 
@@ -2127,6 +2416,99 @@ reject type rule=move_out_of_global line=4
 == global_state/attw_m27.onu
 reject type rule=move_out_of_global line=5
 
+== import_c/addr_in_unsafe.onu
+reject type rule=not_in_v0 line=9
+
+== import_c/addr_safe.onu
+reject type rule=unsafe_required line=8
+
+== import_c/addr_unsafe_fn_outside_unsafe.onu
+reject type rule=unsafe_required line=7
+
+== import_c/discard_on_purpose.onu
+accept
+host: interp [] ok ret=13 calls=["host_status", "host_note", "host_status"] live=0 held=0 | a64-so ok
+
+== import_c/discard_result.onu
+reject unused_result line=8 msg=the result of `#[must_use]` extern `close` is never used; a `Result` must be used
+
+== import_c/drop_is_import.onu
+reject type line=6 msg=destructor `close` must be `fn close(x: Conn)`
+
+== import_c/export_addr_of_import.onu
+reject module line=8 msg=`export_addr(getpid)`: `getpid` is not a function in scope
+
+== import_c/gpu_call.onu
+check-reject capability line=7 msg=calls the C import `@getpid` under `cap(gpu)`: device code calls no C library (RFC-0011 4.10)
+
+== import_c/gpu_call_no_heap.onu
+check-reject capability line=9 msg=calls the C import `@getpid` under `cap(gpu)`: device code calls no C library (RFC-0011 4.10)
+
+== import_c/js_key.onu
+reject parse rule=not_in_v0 line=4
+
+== import_c/lib_empty.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_origin.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_path.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_relative.onu
+reject parse rule=import_form line=3
+
+== import_c/lib_space.onu
+reject parse rule=import_form line=3
+
+== import_c/on_export.onu
+reject parse rule=import_form line=6
+
+== import_c/on_fn.onu
+reject parse rule=import_form line=4
+
+== import_c/pub_import.onu
+accept
+[]: interp [] ok (ret=1) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== import_c/pub_import_pkg
+reject module line=2 msg=`extern fn getpid` cannot be `pub`: externs are not namespaced; each module that calls it declares it (RFC-0008 4.3)
+
+== import_c/runtime_name_control.onu
+accept
+[]: interp [1] ok (ret=4) | x64 n/a | a64 n/a | thumb n/a | wasm same
+
+== import_c/runtime_name_under_borrow.onu
+reject type rule=foreign_call_under_global_borrow line=13
+
+== import_c/safe_call.onu
+reject type rule=unsafe_required line=8
+
+== import_c/safe_call_in_native.onu
+reject type rule=unsafe_required line=9
+
+== import_c/safe_call_via_helper.onu
+reject type rule=unsafe_required line=7
+
+== import_c/safe_call_void.onu
+reject type rule=unsafe_required line=7
+
+== import_c/seed_import.onu
+reject type rule=runtime_import_signature line=5
+
+== import_c/spawn_import.onu
+reject type rule=fn_name_shadowed line=9
+
+== import_c/twice.onu
+reject parse rule=import_form line=5
+
+== import_c/two_libs
+reject module line=2 msg=`extern fn getpid` is declared differently in main.onu and a.onu: it has `#[import(c = "libc.so")]` in main.onu and `#[import(c = "libevil.so")]` in a.onu. An extern is one program-wide symbol, so every declaration has the same parameter types, return type and capabilities (RFC-0008 4.3)
+
+== import_c/unsafe_block_value.onu
+reject type rule=unsafe_required line=10
+
 == ir/adv_backedge_bad.oir
 verify-reject verify line=12 msg=`^d` branches to the entry block `^entry`, which runs once per call
 
@@ -2188,6 +2570,19 @@ verify-reject verify line=11 msg=`%k` is used in `^j`, which its definition in `
 accept
 []: interp [] ok | x64 same | a64 same | thumb same | wasm same
 
+== ir/import_ok.oir
+accept
+[]: interp [] ok (ret=1) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== ir/import_on_fn.oir
+verify-reject verify line=5 msg=import(…) belongs on an `extern fn`: a function with a body is not imported
+
+== ir/import_path.oir
+verify-reject verify line=0 msg=import("/data/local/tmp/libevil.so", "getpid"): the library is a file name (letters, digits, `.`, `_`, `+`, `-`), not a path
+
+== ir/import_wrong_sym.oir
+verify-reject verify line=0 msg=import("libc.so", "system") must name the extern's own symbol `@getpid`
+
 == ir/probes129_p01_zero_alloc.oir
 accept
 []: interp [7] ok | x64 same | a64 same | thumb same | wasm same
@@ -2222,6 +2617,547 @@ accept
 == ir/probes129b_q02_zero_array.onu
 accept
 []: interp [3] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/ty_atomic_rmw.oir
+verify-reject verify line=11 msg=atomic.rmw add: the value %v is u64, the pointer %a points at u32
+
+== ir/ty_atomic_store.oir
+verify-reject verify line=15 msg=atomic.store: the value %v is u64, the pointer %p0 points at u32
+
+== ir/ty_bin_bool.oir
+verify-reject verify line=8 msg=add: needs two operands of one integer type, got bool and bool
+
+== ir/ty_bin_ptr.oir
+verify-reject verify line=13 msg=add: needs two operands of one integer type, got ptr<u32, private> and u64
+
+== ir/ty_bin_width.oir
+verify-reject verify line=9 msg=add: needs two operands of one integer type, got u32 and u64
+
+== ir/ty_blockarg_br.oir
+verify-reject verify line=8 msg=block argument %two to ^j(%b): the value is u32, the parameter is bool
+
+== ir/ty_blockarg_condbr.oir
+verify-reject verify line=9 msg=block argument %big to ^j(%b): the value is u64, the parameter is u8
+
+== ir/ty_blockarg_count.oir
+verify-reject verify line=8 msg=branch to `^j`: the block takes 2 argument(s), got 1
+
+== ir/ty_blockarg_ok.oir
+accept
+[]: interp [1, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/ty_blockarg_switch.oir
+verify-reject verify line=10 msg=block argument %m to ^j(%b): the value is i32, the parameter is u32
+
+== ir/ty_call_unknown.oir
+verify-reject verify line=9 msg=call `@nowhere`: no such function
+
+== ir/ty_class_field_ref.onu
+accept
+[]: interp [49, 5] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/ty_class_fields.onu
+accept
+[]: interp [7, 9, 1207, 1010] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/ty_class_unallocated.onu
+accept
+[]: interp [18] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/ty_cmp_bool_order.oir
+verify-reject verify line=9 msg=lt: needs two integers or two floats of one type (`eq`/`ne` also two `bool`s), got bool and bool
+
+== ir/ty_cmp_sign.oir
+verify-reject verify line=9 msg=lt: needs two integers or two floats of one type (`eq`/`ne` also two `bool`s), got i32 and u32
+
+== ir/ty_condbr_int.oir
+verify-reject verify line=10 msg=cond_br: needs a `bool`, got u32
+
+== ir/ty_const_kind.oir
+verify-reject verify line=7 msg=const bool: `2` is not a literal of that type
+
+== ir/ty_const_range.oir
+verify-reject verify line=7 msg=const u8: `300` is not a literal of that type
+
+== ir/ty_conv_float.oir
+verify-reject verify line=8 msg=zext.u32: converts an integer or a `bool` to an integer type, got f32
+
+== ir/ty_conv_ptr.oir
+verify-reject verify line=8 msg=trunc.u32: converts an integer or a `bool` to an integer type, got ptr<u32, private>
+
+== ir/ty_copy_count.oir
+verify-reject verify line=16 msg=copy.bytes: the count must be an integer, got bool
+
+== ir/ty_copy_pointee.oir
+verify-reject verify line=19 msg=copy.bytes: both pointers need the same pointee type, got ptr<u8, private> and ptr<u32, private>
+
+== ir/ty_critical_exit.oir
+known-bug: #190 item 9, an unbalanced critical.exit passes the verifier when the module has no interrupt handler; the interpreter stops and the backends run on
+accept
+[]: interp [] error (runtime: critical.exit without critical.enter) | x64 DIFF [5] ok | a64 DIFF [5] ok | thumb n/a | wasm DIFF [5] ok
+
+== ir/ty_dup_extern.oir
+verify-reject verify line=0 msg=extern `@input` is declared more than once
+
+== ir/ty_dup_fn.oir
+verify-reject verify line=9 msg=function `@f` is defined more than once
+
+== ir/ty_dup_global.oir
+verify-reject verify line=0 msg=global `@g` is defined more than once
+
+== ir/ty_dup_global_rodata.oir
+verify-reject verify line=0 msg=global `@g` is defined more than once
+
+== ir/ty_elemaddr_nonptr.oir
+verify-reject verify line=9 msg=elem.addr: needs a pointer, got u64
+
+== ir/ty_entry_param.oir
+verify-reject verify line=5 msg=the entry function takes no parameters: nothing passes it arguments
+
+== ir/ty_entry_result_ok.oir
+accept
+[]: interp [1] ok (ret=true) | x64 same | a64 same | thumb same | wasm same
+
+== ir/ty_entry_two.oir
+verify-reject verify line=12 msg=a module has one `entry` function, and this is a second
+
+== ir/ty_extern_bool_len.oir
+accept
+[300, 7]: interp [] error (runtime: the host gave Int { v: 2, signed: false, bits: 32 } for extern `@input_len`, which is declared to return Bool) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== ir/ty_extern_ret.oir
+accept
+[2]: interp [] error (runtime: the host gave Int { v: 2, signed: false, bits: 32 } for extern `@input`, which is declared to return Bool) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== ir/ty_fbin_int.oir
+verify-reject verify line=8 msg=fadd: needs two floats of one type, got u32 and u32
+
+== ir/ty_fbin_width.oir
+verify-reject verify line=9 msg=fadd: needs two floats of one type, got f32 and f64
+
+== ir/ty_fcvt_int.oir
+verify-reject verify line=8 msg=fcvt.u32: converts between a float and an integer or between floats, got u64
+
+== ir/ty_global_init.oir
+verify-reject verify line=0 msg=global @b: `2` is not a literal of bool
+
+== ir/ty_handler_sig.oir
+verify-reject verify line=5 msg=an interrupt handler takes no parameters and returns unit: nothing passes it arguments or reads its result
+
+== ir/ty_heapfree_nonptr.oir
+verify-reject verify line=8 msg=heap.free: needs a pointer that is not volatile, got u64
+
+== ir/ty_inttoptr_src.oir
+verify-reject verify line=8 msg=inttoptr: makes a pointer type from an integer, got bool to ptr<volatile u32, private>
+
+== ir/ty_load_nonptr.oir
+verify-reject verify line=8 msg=load: needs a pointer to one scalar (an integer, `bool`, float or pointer), got u64; reach a field or an element with field.addr or elem.addr
+
+== ir/ty_name_fn_extern_ok.oir
+accept
+[]: interp [3] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/ty_name_global_extern.oir
+verify-reject verify line=0 msg=`@output` is both a global and an extern
+
+== ir/ty_name_global_fn.oir
+verify-reject verify line=5 msg=`@f` is both a global and a function
+
+== ir/ty_not_float.oir
+verify-reject verify line=8 msg=not: needs an integer or a `bool`, got f64
+
+== ir/ty_ret.oir
+verify-reject verify line=7 msg=ret %two: the value is u32, the function returns bool
+
+== ir/ty_ret_missing.oir
+verify-reject verify line=6 msg=ret: the function returns u32, so `ret` needs a value
+
+== ir/ty_store.oir
+verify-reject verify line=15 msg=store: the value %v is u32, the pointer %p0 points at u8
+
+== ir/ty_store_bool.oir
+verify-reject verify line=9 msg=store: the value %two is u32, the pointer %a points at bool
+
+== ir/ty_try_alloc_voldst.oir
+verify-reject verify line=10 msg=heap.try_alloc_n u32: the destination must be a pointer to ptr<u32>, neither volatile, got ptr<volatile ptr<u32, private>, private>
+
+== ir/ty_unit_value.oir
+verify-reject verify line=9 msg=`%u` has no type: this instruction gives no value, or its operands do not give it one
+
+== ir/ty_volatile_elem_ok.oir
+accept
+[]: interp [0] ok | x64 n/a | a64 n/a | thumb same | wasm n/a
+
+== ir/ty_volatile_elem_plain.oir
+verify-reject verify line=12 msg=store: ptr<volatile u32, private> is volatile; only volatile.load and volatile.store access it (E7)
+
+== ir/ty_volatile_plain.oir
+verify-reject verify line=10 msg=store: ptr<volatile u32, private> is volatile; only volatile.load and volatile.store access it (E7)
+
+== ir/ty_volatile_store_width.oir
+verify-reject verify line=10 msg=volatile.store: the value %one is u8, the pointer %p points at u32
+
+== jni_export/cached_class_store.onu
+reject type rule=private_item line=6
+
+== jni_export/call_load.onu
+reject type rule=private_item line=6
+
+== jni_export/floats.onu
+accept
+host: jni load=65542 natives=2 globals=1 | a64-so ok
+jni f 1.5 2 0.25: D(3.75) locals=0 globals=1
+jni g -0.0 null: F(-0.0) locals=0 globals=1
+jni g 3.5 s:x: F(3.5) locals=0 globals=1
+
+== jni_export/forge_env.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/forge_handle.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/forge_null_env.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/forge_null_vm.onu
+reject type rule=private_item line=6
+
+== jni_export/forge_vm.onu
+reject type rule=private_item line=6
+
+== jni_export/jni_and_c_export.onu
+reject parse line=6 msg=a function is either a JNI native (`#[export(jni = "…")]`) or a C export (`#[export("sym")]`), not both
+
+== jni_export/local_names.onu
+accept
+host: jni load=65542 natives=1 globals=1 | a64-so ok
+jni f s:x: String("x") locals=0 globals=1
+jni f null: L(None) locals=0 globals=1
+
+== jni_export/plain_global_via_callee.onu
+reject capability rule=thread_shared_global line=5
+
+== jni_export/read_handle.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/two_targets.onu
+reject parse line=5 msg=`#[export(jni = "…")]` is written once: a function implements one Java method (RFC-0011 4.5)
+
+== jni_host/buffer_bounds.onu
+accept
+host: jni load=65542 natives=1 globals=1 | a64-so ok
+jni run 1 s:ABCDEFGH: error GetStringRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 2 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 3 s:ABCDEFGH: error NewString: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 4 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 5 s:ABCDEFGH: error GetIntArrayRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 6 s:ABCDEFGH: I(7) locals=0 globals=1
+jni run 7 s:ABCDEFGH: error SetIntArrayRegion: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 8 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 9 s:ABCDEFGH: error FindClass: a C string is not NUL-terminated inside its buffer (4 bytes) locals=0 globals=1
+jni run 10 s:ABCDEFGH: I(1) locals=0 globals=1
+jni run 11 s:ABCDEFGH: error GetStringRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 12 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 13 s:ABCDEFGH: error NewString: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 14 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 15 s:ABCDEFGH: error GetIntArrayRegion: writes 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 16 s:ABCDEFGH: I(7) locals=0 globals=1
+jni run 17 s:ABCDEFGH: error SetIntArrayRegion: reads 8 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 18 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 21 s:ABCDEFGH: error GetStringRegion: writes 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 22 s:ABCDEFGH: I(6807) locals=0 globals=1
+jni run 23 s:ABCDEFGH: error NewString: reads 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 24 s:ABCDEFGH: I(4) locals=0 globals=1
+jni run 25 s:ABCDEFGH: error GetIntArrayRegion: writes 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 26 s:ABCDEFGH: I(8) locals=0 globals=1
+jni run 27 s:ABCDEFGH: error SetIntArrayRegion: reads 5 element(s) through a buffer of 4: element 4 is outside the buffer locals=0 globals=1
+jni run 28 s:ABCDEFGH: I(500) locals=0 globals=1
+jni run 29 s:ABCDEFGH: error GetStringRegion: writes 2 element(s) through a buffer of 1: element 1 is outside the buffer locals=0 globals=1
+jni run 30 s:ABCDEFGH: I(7007) locals=0 globals=1
+jni run 31 s:ABCDEFGH: error GetStringRegion: writes 2 element(s) through a buffer of 1: element 1 is outside the buffer locals=0 globals=1
+jni run 32 s:ABCDEFGH: I(6507) locals=0 globals=1
+jni run 33 s:ABCDEFGH: error RegisterNatives: reads 2 record(s) through an array of 1: record 1 is outside the buffer locals=0 globals=1
+jni run 34 s:ABCDEFGH: error RegisterNatives: a C string is not NUL-terminated inside its buffer (expected a pointer, got Int { v: 0, signed: false, bits: 64 }) locals=0 globals=1
+
+== jni_host/def_jni_onload.onu
+reject type rule=jni_reserved line=4
+
+== jni_host/def_jnix_global.onu
+reject type rule=jni_reserved line=4
+
+== jni_host/def_jnix_struct.onu
+reject type rule=jni_reserved line=4
+
+== jni_host/dup_export.onu
+reject parse line=4 msg=`#[export("s2")]` after `#[export("s1")]`: a function is exported under one symbol
+
+== jni_host/env_by_value_param.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_copy_array.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_block.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_if.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_let.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_repeat.onu
+reject type line=6 msg=`env` is a `Env` (plain data, copied): bind it with `let`, pass it, read a field or `match` it
+
+== jni_host/env_copy_typed.onu
+reject parse rule=boundary_type line=6
+
+== jni_host/env_copy_unsafe.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_copy_var.onu
+reject type rule=boundary_type line=6
+
+== jni_host/env_field.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_in_array.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_in_option.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_mut_ref.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_raw_ptr.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/env_reborrow_ok.onu
+accept
+host: jni load=65542 natives=1 globals=0 | a64-so ok
+jni a: Z(1) locals=0 globals=0
+
+== jni_host/env_result.onu
+reject parse rule=boundary_type line=4
+
+== jni_host/fc_tn_names.onu
+accept
+host: jni load=65542 natives=1 globals=1 | a64-so ok
+jni a s:x: I(6) locals=0 globals=1
+jni a null: I(0) pending=java/lang/IllegalStateException("onuri: JniError::Detached") locals=0 globals=1
+jni a obj:java/lang/Integer: I(0) pending=java/lang/IllegalArgumentException("onuri: parameter `s` of dev.x.A.a is not a java.lang.String") locals=0 globals=1
+
+== jni_host/global_in_global.onu
+reject capability rule=thread_shared_global line=33
+
+== jni_host/name_call_on_load.onu
+reject type rule=private_item line=4
+
+== jni_host/name_in_mod.onu
+reject type rule=private_item line=4
+
+== jni_host/name_load_env_literal.onu
+reject type rule=private_item line=4
+
+== jni_host/name_path.onu
+reject type rule=private_item line=4
+
+== jni_host/name_struct_field.onu
+reject type rule=private_item line=4
+
+== jni_host/name_vm_type.onu
+reject type rule=private_item line=4
+
+== jni_host/raw_attacks.onu
+accept
+host: jni load=65542 natives=3 globals=1 | a64-so ok
+jni run 1 s:abcd: error GetStringLength: stale reference 0x77000130: its local frame was popped (PopLocalFrame) locals=0 globals=1
+jni run 2 s:abcd: error GetStringLength: stale reference 0x77000160: deleted by DeleteLocalRef locals=0 globals=1
+jni run 3 s:abcd: I(0) locals=0 globals=1
+jni run 4 s:abcd: error GetStringLength: stale reference 0x77000190: its native call returned locals=0 globals=1
+jni run 5 s:abcd: error jni_exception_pending: GetStringLength called with an exception pending (java/lang/IllegalStateException) pending=java/lang/IllegalStateException("attack") locals=0 globals=1
+jni run 6 s:abcd: error NewString: local reference table overflow: the frame holds 16 references and JNI guarantees room only for the capacity it has (16); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni run 7 s:abcd: I(17) locals=0 globals=1
+jni run 8 s:abcd: I(40) locals=0 globals=1
+jni run 9 s:abcd: error GetStringLength of a non-string locals=0 globals=1
+jni run 10 s:abcd: error GetStringLength: a null reference locals=0 globals=1
+jni run 11 s:abcd: error GetStringLength: 0x1234 is not a reference the JVM made (forged) locals=0 globals=1
+jni run 12 s:abcd: error ThrowNew of java/lang/String, not a Throwable locals=0 globals=1
+jni run 13 s:abcd: error FindClass: not Modified UTF-8: [e0] locals=0 globals=1
+jni run 14 s:abcd: error FindClass: not Modified UTF-8: [70, 2f, f0, 9f, 98, 80] locals=0 globals=1
+jni run 15 s:abcd: I(0) locals=0 globals=1
+jni run 15 s:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: error GetStringRegion: writes 80 element(s) through a buffer of 64: element 64 is outside the buffer locals=0 globals=1
+jni run 16 s:abcd: error PopLocalFrame without a frame `PushLocalFrame` pushed: it would pop the frame of the native call locals=0 globals=1
+jni run 17 s:abcd: error the native returned with 1 local frame(s) pushed and not popped locals=0 globals=1
+jni run 18 s:abcd: I(3) locals=0 globals=1
+jni run 19 s:abcd: error DeleteGlobalRef: stale reference 0x77000870: deleted by DeleteGlobalRef locals=0 globals=1
+jni run 20 s:abcd: error DeleteLocalRef of 0x770008a0, which is a global reference locals=0 globals=2
+jni run 21 s:abcd: error GetStringLength: the JNIEnv argument points into the program's memory: a copy or a forged `Env`, not the JNIEnv the JVM gave this thread locals=0 globals=2
+jni run 22 s:abcd: I(4) locals=0 globals=2
+jni run 23 s:abcd: I(4) locals=0 globals=2
+jni run 24 s:abcd: I(805) locals=0 globals=2
+jni run 25 s:abcd: I(1) pending=java/lang/ArrayIndexOutOfBoundsException("region") locals=0 globals=2
+jni run 26 s:abcd: error GetIntArrayRegion: java/lang/String is not a `int[]` locals=0 globals=2
+jni run 27 s:abcd: I(4) locals=0 globals=2
+jni run 28 s:abcd: I(4) locals=0 globals=2
+jni run 28 null: I(-1) locals=0 globals=2
+jni run 28 ref:0x77000010: error IsInstanceOf: stale reference 0x77000010: its native call returned locals=0 globals=2
+jni run 28 obj:java/lang/Integer: I(0) pending=java/lang/IllegalArgumentException("onuri: parameter `s` of dev.x.Att.run is not a java.lang.String") locals=0 globals=2
+jni run 29 s:abcd: error GetStringLength of a non-string locals=0 globals=2
+jni run 30 s:abcd: I(1) pending=java/lang/OutOfMemoryError("Java heap space") locals=0 globals=2
+jni obj 0: String("AAA") locals=0 globals=2
+jni obj 1: error the result of obj: stale reference 0x77000ad0: deleted by DeleteLocalRef locals=0 globals=2
+jni obj 2: error the result of obj is a java/lang/Class, not the java/lang/String of its descriptor locals=0 globals=2
+jni obj 4: error the result of obj: stale reference 0x77000b30: its local frame was popped (PopLocalFrame) locals=0 globals=2
+jni obj 5: error the result of obj: 0x77000008 is not a reference the JVM made (forged) locals=0 globals=2
+jni flag true: Z(0) locals=0 globals=2
+jni flag 2: trap boundary_bool: argument 0 of flag is 2 as a `bool` locals=0 globals=2
+jni @thread 1
+jni run 23 s:abcd: error GetStringLength: the JNIEnv of thread 0 used on thread 1 locals=0 globals=2
+jni run 22 s:abcd: I(4) locals=0 globals=2
+
+== jni_host/spec_edges.onu
+accept
+host: jni load=65542 natives=2 globals=1 | a64-so ok
+jni edge 1 s:abcd: I(0) locals=0 globals=1
+jni edge 2 s:abcd: I(0) pending=java/lang/IllegalStateException("") locals=0 globals=1
+jni edge 3 s:abcd: I(0) locals=0 globals=1
+jni edge 4 s:abcd: error NewString: a NULL buffer with length 3 locals=0 globals=1
+jni edge 5 s:abcd: I(1010) locals=0 globals=1
+jni edge 6 s:abcd: I(11) locals=0 globals=1
+jni edge 7 s:abcd: I(0) locals=0 globals=1
+jni edge 8 s:abcd: error NewString: local reference table overflow: the frame holds 16 references and JNI guarantees room only for the capacity it has (16); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni edge 9 s:abcd: I(17) locals=0 globals=1
+jni edge 10 s:abcd: I(1) locals=0 globals=1
+jni ver 65542: I(0) locals=0 globals=1
+jni ver 65540: I(0) locals=0 globals=1
+jni ver 65538: I(0) locals=0 globals=1
+jni ver 65537: I(0) locals=0 globals=1
+jni ver 0: I(-3) locals=0 globals=1
+jni ver 7: I(-3) locals=0 globals=1
+jni ver 65539: I(-3) locals=0 globals=1
+jni ver 65541: I(-3) locals=0 globals=1
+jni ver 65544: I(-3) locals=0 globals=1
+jni ver -2147483648: I(-3) locals=0 globals=1
+jni ver -1: I(-3) locals=0 globals=1
+
+== jni_host/std_errors.onu
+accept
+host: jni load=65542 natives=4 globals=1 | a64-so ok
+jni msg 0 3: I(0) pending=java/lang/IllegalArgumentException("aaa") locals=0 globals=1
+jni msg 0 511: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") locals=0 globals=1
+jni msg 0 512: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 0 600: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 0 5000: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 1 510: I(0) pending=java/lang/IllegalArgumentException("ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé") locals=0 globals=1
+jni msg 1 512: I(0) pending=java/lang/IllegalArgumentException("éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…") locals=0 globals=1
+jni msg 2 510: I(0) pending=java/lang/IllegalArgumentException("한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한") locals=0 globals=1
+jni msg 2 513: I(0) pending=java/lang/IllegalArgumentException("한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한…") locals=0 globals=1
+jni msg 3 4: I(0) pending=java/lang/IllegalArgumentException("😀") locals=0 globals=1
+jni msg 3 340: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀") locals=0 globals=1
+jni msg 3 344: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…") locals=0 globals=1
+jni msg 3 5000: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…") locals=0 globals=1
+jni msg 4 1: I(0) pending=java/lang/IllegalArgumentException("\0") locals=0 globals=1
+jni msg 4 255: I(0) pending=java/lang/IllegalArgumentException("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") locals=0 globals=1
+jni msg 4 256: I(0) pending=java/lang/IllegalArgumentException("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0…") locals=0 globals=1
+jni msg 5 509: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀") locals=0 globals=1
+jni msg 6 512: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 9 3: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni rethrow s:plain: I(0) pending=java/lang/IllegalStateException("plain") locals=0 globals=1
+jni rethrow s:한글😀: I(0) pending=java/lang/IllegalStateException("한글😀") locals=0 globals=1
+jni rethrow u:41,0,42: I(0) pending=java/lang/IllegalStateException("A\0B") locals=0 globals=1
+jni rethrow u:d83d,de00,0,d83d,de00: I(0) pending=java/lang/IllegalStateException("😀\0😀") locals=0 globals=1
+jni rethrow u:41,d800: I(0) pending=java/lang/IllegalArgumentException("not text") locals=0 globals=1
+jni rethrow null: I(-28) locals=0 globals=1
+jni frames 1 0: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 1 1: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 2 0: I(0) pending=java/lang/NegativeArraySizeException("onuri: negative array length") locals=0 globals=1
+jni frames 3 0: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni frames 4 0: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni frames 5 0: I(0) pending=java/lang/NoClassDefFoundError("no/Such") locals=0 globals=1
+jni frames 6 1: I(0) pending=java/lang/IllegalStateException("second") locals=0 globals=1
+jni frames 6 0: I(0) pending=java/lang/IllegalStateException("second") locals=0 globals=1
+jni frames 7 0: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 7 1: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 8 0: I(13) locals=0 globals=1
+jni frames 9 0: error NewIntArray: local reference table overflow: the frame holds 0 references and JNI guarantees room only for the capacity it has (0); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni full 14: I(0) pending=java/lang/IllegalStateException("onuri: JniError::Version") locals=0 globals=1
+jni full 15: I(0) pending=java/lang/IllegalStateException("onuri: JniError::Version") locals=0 globals=1
+jni @thread 1
+jni msg 3 344: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…") locals=0 globals=1
+jni frames 1 0: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+
+== jni_host/std_jni.onu
+accept
+host: jni load=65542 natives=3 globals=1 | a64-so ok
+jni run 1 s:ABC: I(3) locals=0 globals=1
+jni run 1 s:한글😀: I(10) locals=0 globals=1
+jni run 2 s:ABCDE: I(1012) locals=0 globals=1
+jni run 3 s:한글: I(2001) locals=0 globals=1
+jni run 4 u:41,d800,42: I(3001) locals=0 globals=1
+jni run 5 u:41,d800,42: I(5) locals=0 globals=1
+jni run 7 s:x: trap jni_exception_pending: std::jni stopped the program pending=java/lang/IllegalStateException("pending") locals=0 globals=1
+jni run 8 s:x: I(1) locals=0 globals=1
+jni run 9 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 10 s:x: I(0) pending=java/lang/Error("😀") locals=0 globals=1
+jni run 11 s:x: I(0) pending=java/lang/NoClassDefFoundError("no/Such") locals=0 globals=1
+jni run 12 s:x: trap jni_not_throwable: std::jni stopped the program locals=0 globals=1
+jni run 13 s:x: I(50) locals=0 globals=1
+jni run 14 s:x: error NewString: local reference table overflow: the frame holds 16 references and JNI guarantees room only for the capacity it has (16); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni run 15 s:x: error NewString: local reference table overflow: the frame holds 2 references and JNI guarantees room only for the capacity it has (2); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni run 16 s:kept: I(4) locals=0 globals=1
+jni run 17 s:kept: I(0) pending=java/lang/IllegalArgumentException("with a global live") locals=0 globals=1
+jni run 18 s:x: I(0) locals=0 globals=1
+jni run 19 s:x: trap jni_exception_pending: std::jni stopped the program pending=java/lang/IllegalStateException("pending") locals=0 globals=1
+jni run 20 s:x: I(0) pending=java/lang/IllegalArgumentException("from the frame") locals=0 globals=1
+jni run 21 s:x: I(1) locals=0 globals=1
+jni run 22 s:x: I(0) pending=java/lang/IllegalStateException("onuri: JniError::OutOfMemory") locals=0 globals=1
+jni run 24 s:x: I(1) locals=0 globals=1
+jni run 25 s:kept: I(4) locals=0 globals=1
+jni run 26 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 27 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 28 null: I(-28) locals=0 globals=1
+jni mk 1 s:x: String("한글 text 😀") locals=0 globals=1
+jni mk 2 s:x: String("") locals=0 globals=1
+jni mk 3 s:round😀trip: String("round😀trip") locals=0 globals=1
+jni mk 4 s:x: L(None) locals=0 globals=1
+jni mk 5 s:kept: String("kept") locals=0 globals=1
+jni mk 6 u:41,dc00: String("A�") locals=0 globals=1
+jni ints 1: I(5) locals=0 globals=1
+jni ints 2: I(10) locals=0 globals=1
+jni ints 3: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni ints 4: I(248565) locals=0 globals=1
+jni ints 5: I(0) pending=java/lang/NegativeArraySizeException("onuri: negative array length") locals=0 globals=1
+jni ints 6: I(772377) locals=0 globals=1
+jni ints 7: I(6713) locals=0 globals=1
+jni ints 8: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni ints 9: I(64) locals=0 globals=1
+jni @thread 1
+jni run 1 s:ABC: I(3) locals=0 globals=1
+jni run 16 s:kept: I(4) locals=0 globals=1
+jni mk 3 s:other: String("other") locals=0 globals=1
+
+== loan_alias/att159r_chain_bad.onu
+reject type rule=global_borrow_call line=306
+
+== loan_alias/att159r_chain_ok.onu
+accept
+[]: interp [1, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/att159r_cycle_fwd_bad.onu
+reject type rule=global_borrow_call line=306
+
+== loan_alias/att159r_cycle_fwd_ok.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/att159r_cycle_rev_bad.onu
+reject type rule=global_borrow_call line=306
+
+== loan_alias/att159r_cycle_rev_ok.onu
+accept
+[]: interp [1] ok | x64 same | a64 same | thumb same | wasm same
 
 == loan_alias/judge0018_holder_disjoint.onu
 accept
@@ -2298,6 +3234,38 @@ reject type line=5 msg=the index changes `p`, which it indexes into; bind the in
 
 == loan_alias/judge0018b_u1_vec_arr_seq.onu
 reject type line=5 msg=this parameter is a reference; pass `&mut x`
+
+== loan_alias/mf_block_copy_global.onu
+reject type line=11 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/mf_block_copy_local.onu
+reject type line=8 msg=an `inout` argument must be declared with `var` (or be `inout` itself)
+
+== loan_alias/mf_block_copy_read_ok.onu
+accept
+[]: interp [3] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/mf_block_copy_write.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_if_copy.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_in_place_ok.onu
+accept
+[]: interp [14] ok | x64 same | a64 same | thumb same | wasm same
+
+== loan_alias/mf_match_copy.onu
+reject type line=10 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_nested_copy.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_param_holder_copy.onu
+reject type line=4 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
+
+== loan_alias/mf_unsafe_copy.onu
+reject type line=8 msg=cannot assign here: an array declared with `let` (use `var`) or a shared `&` view
 
 == loan_alias/p6_h1.onu
 reject type rule=move_while_borrowed line=8
@@ -4190,6 +5158,30 @@ accept
 == temporaries/att118c_x01.onu
 accept
 []: interp [1003, 3, 7, 3, 303, 1003, 703, 1003] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att160r_b1.onu
+reject type line=17 msg=`a` is used while `ra` (a `&mut` borrow of it) is still in use
+
+== temporaries/att160r_b2.onu
+reject type line=17 msg=`arr` is used while `h` (a `&mut` borrow of it) is still in use
+
+== temporaries/att160r_b3a.onu
+accept
+[0]: interp [15012] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att160r_b3b.onu
+accept
+[0]: interp [15012] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att160r_b3c.onu
+accept
+[0]: interp [17015] ok | x64 same | a64 same | thumb same | wasm same
+
+== temporaries/att162r_shadow_inner.onu
+reject type line=17 msg=`a` is used while `ra` (a `&mut` borrow of it) is still in use
+
+== temporaries/att162r_shadow_same.onu
+reject type line=17 msg=`a` is used while `ra` (a `&mut` borrow of it) is still in use
 
 == value_scope/att113_d03.onu
 reject type line=16 msg=`return` cannot leave a `critical` block

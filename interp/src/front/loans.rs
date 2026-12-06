@@ -1,5 +1,5 @@
-//! RFC-0013 stage 2 (§12; migration step M1 of §10): the IR borrow check of §5, run in shadow
-//! mode on the marked IR that [`super::borrowck`] captures.
+//! RFC-0013 stages 2 and 3 (§12; migration step M1 of §10): the IR borrow check of §5, run in
+//! shadow mode on the marked IR that [`super::borrowck`] captures.
 //!
 //! The check works on what lowering emitted, in the order it runs (§4.2):
 //! - **paths** (§5.1): a root (a stack slot, a global, a `rodata` object, a pointer parameter's
@@ -25,17 +25,73 @@
 //! elision rule; this only narrows a result's origin to what the callee can return, and the
 //! callee is checked against it (§14.4).
 //!
-//! What stage 2 does not do yet (RFC-0013 §14.4): length loans (§5.9), E8 (`critical.exit`,
-//! §8.3.1), V1–V4 (§7.3, stage 4), reporting errors inside generated functions (their
-//! summaries are used), and §9's full four-part diagnostics.
+//! **Stage 3** (§12, "Calls and context"; §14.5, ADR-0032), still in shadow mode:
+//! - the functions lowering generates (collection methods, drop glue, the text library) pass
+//!   the same conflict rule (§5.6); an error there carries a `generated` field;
+//! - E8 (§8.3.1): a loan on a global shared with an interrupt handler is dead at the
+//!   `critical.exit` that unmasks interrupts.
+//!
+//! What it does not do yet (RFC-0013 §14.5 item 7): length loans (§5.9), `#[no_reentry]`
+//! (§8.3.3), V1–V4 (§7.3, stage 4), the escape and return rules inside generated functions,
+//! and §9's full four-part diagnostics.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 use crate::Diag;
 use crate::check::{checks_class, coerces, result_ty};
 use crate::ir::{FnSig, Func, Module, Op, Term, Ty};
 
 use super::borrowck::{self as bc, ArgKind, CallSite, Def, Effect, Marked, MarkedFunc, Marker};
+
+// ---------------------------------------------------------------------------------------------
+// Fast hashing
+
+/// The Fx hash (as rustc uses): the per-function maps are keyed by small integers and value
+/// names, and nothing iterates them, so a fast hash changes no result.
+#[derive(Default, Clone, Copy)]
+struct Fx(u64);
+
+impl Hasher for Fx {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, r) = bytes.as_chunks::<8>();
+        for w in words {
+            self.add(u64::from_le_bytes(*w));
+        }
+        if !r.is_empty() {
+            let mut b = [0u8; 8];
+            b[..r.len()].copy_from_slice(r);
+            self.add(u64::from_le_bytes(b) ^ ((r.len() as u64) << 56));
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Fx {
+    #[inline]
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type FxSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
 
 // ---------------------------------------------------------------------------------------------
 // Bit sets
@@ -83,12 +139,38 @@ impl Bits {
     fn is_empty(&self) -> bool {
         self.0.iter().all(|w| *w == 0)
     }
+    /// `self ∪= o \ {skip}`, without building `o \ {skip}`.
+    fn union_except(&mut self, o: &Bits, skip: usize) -> bool {
+        if self.0.len() < o.0.len() {
+            self.0.resize(o.0.len(), 0);
+        }
+        let mut ch = false;
+        for (i, (a, b)) in self.0.iter_mut().zip(&o.0).enumerate() {
+            let b = if i == skip / 64 {
+                *b & !(1 << (skip % 64))
+            } else {
+                *b
+            };
+            let n = *a | b;
+            if n != *a {
+                *a = n;
+                ch = true;
+            }
+        }
+        ch
+    }
+    /// The members in ascending order.
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(i, w)| {
-            let w = *w;
-            (0..64)
-                .filter(move |b| (w >> b) & 1 == 1)
-                .map(move |b| i * 64 + b)
+            let mut w = *w;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let b = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(i * 64 + b)
+            })
         })
     }
 }
@@ -126,9 +208,11 @@ const MAXP: usize = 10;
 #[derive(Default)]
 struct Paths {
     roots: Vec<Root>,
-    rix: HashMap<Root, u32>,
+    rix: FxMap<Root, u32>,
     tab: Vec<(u32, Vec<Proj>)>,
-    ix: HashMap<(u32, Vec<Proj>), u32>,
+    ix: FxMap<(u32, Vec<Proj>), u32>,
+    /// `ext(p, [x])`, once computed.
+    ext1: FxMap<(u32, Proj), u32>,
 }
 
 impl Paths {
@@ -153,9 +237,18 @@ impl Paths {
         i
     }
     fn ext(&mut self, p: u32, add: &[Proj]) -> u32 {
+        if let [x] = add
+            && let Some(&q) = self.ext1.get(&(p, *x))
+        {
+            return q;
+        }
         let (r, mut proj) = self.tab[p as usize].clone();
         proj.extend_from_slice(add);
-        self.path(r, proj)
+        let q = self.path(r, proj);
+        if let [x] = add {
+            self.ext1.insert((p, *x), q);
+        }
+        q
     }
     fn root_of(&self, p: u32) -> &Root {
         &self.roots[self.tab[p as usize].0 as usize]
@@ -317,13 +410,13 @@ enum Src {
 }
 
 #[derive(Clone, Debug)]
-struct Loan {
+struct Loan<'a> {
     kind: Kind,
     src: Src,
     paths: BTreeSet<u32>,
     parents: Bits,
     line: usize,
-    value: String,
+    value: Cow<'a, str>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -342,12 +435,19 @@ pub struct Summary {
     pub ties: BTreeSet<usize>,
     /// The pointer parameters it may write through (§5.6), directly or through a callee.
     pub writes_through: BTreeSet<usize>,
+    /// Globals it may access atomically by name (§8.3.4): an atomic access may write, so a
+    /// caller checks it as one (`Acc::Atomic`), not as a read (ADR-0029).
+    pub atomics: BTreeSet<String>,
+    /// The pointer parameters it may access atomically through, directly or through a callee
+    /// (`Ring` methods through `&Ring`): the caller's shared argument there is an atomic access.
+    pub atomics_through: BTreeSet<usize>,
 }
 
 impl Summary {
     fn absorb(&mut self, o: &Summary) {
         self.reads.extend(o.reads.iter().cloned());
         self.writes.extend(o.writes.iter().cloned());
+        self.atomics.extend(o.atomics.iter().cloned());
     }
 }
 
@@ -358,15 +458,17 @@ struct Sums<'m> {
     foreign: Summary,
     /// The summaries reached their fixpoint (else the check fails closed).
     complete: bool,
+    /// The globals shared with an interrupt handler (E8, §8.3.1).
+    shared: HashSet<String>,
 }
 
 impl<'m> Sums<'m> {
-    fn foreign_of(m: &Module, by_fn: &HashMap<String, Summary>) -> Summary {
+    /// The foreign summary (§8.3.3): the union of what every function foreign code may enter
+    /// may do (`entries`, [`foreign_entries`]).
+    fn foreign_of(entries: &[usize], m: &Module, by_fn: &HashMap<String, Summary>) -> Summary {
         let mut s = Summary::default();
-        for f in &m.fns {
-            if f.attrs.export.is_some()
-                && let Some(x) = by_fn.get(&f.name)
-            {
+        for &i in entries {
+            if let Some(x) = by_fn.get(&m.fns[i].name) {
                 s.absorb(x);
             }
         }
@@ -385,6 +487,7 @@ impl<'m> Sums<'m> {
                     f.absorb(x);
                     f.stores_borrowed.extend(x.stores_borrowed.iter().copied());
                     f.ties.extend(x.ties.iter().copied());
+                    f.atomics_through.extend(x.atomics_through.iter().copied());
                 }
             }
             return (f, true);
@@ -397,6 +500,7 @@ impl<'m> Sums<'m> {
                 s.absorb(x);
                 s.stores_borrowed.extend(x.stores_borrowed.iter().copied());
                 s.ties.extend(x.ties.iter().copied());
+                s.atomics_through.extend(x.atomics_through.iter().copied());
             }
         }
         let foreign = !checks_class(sig);
@@ -437,7 +541,20 @@ impl State {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Acc {
     Read,
+    /// An atomic access: it may write, so it conflicts with an active unique loan (§8.3.4).
+    Atomic,
     Write,
+}
+
+/// An instruction's definition, as [`Fa::inst`] needs it on every visit.
+#[derive(Clone, Copy)]
+struct DInfo {
+    /// The result is a pointer.
+    ptr: bool,
+    /// A load of an owning pointer ([`Fa::owning_load`]).
+    owning: bool,
+    /// The loan the result is ([`Fa::own`]).
+    own: Option<usize>,
 }
 
 /// One error of the check, before it becomes a [`Diag`].
@@ -452,35 +569,115 @@ struct Fa<'a> {
     f: &'a Func,
     mf: Option<&'a MarkedFunc>,
     sums: &'a Sums<'a>,
-    ty: HashMap<String, Ty>,
-    defs: HashMap<String, (usize, usize)>,
+    /// The type of each value (fixed after [`Fa::new`]; shared so a reader needs no clone).
+    ty: Rc<FxMap<&'a str, Ty>>,
+    defs: FxMap<&'a str, (usize, usize)>,
     pkind: Vec<ArgKind>,
     task_global: Option<String>,
     succ: Vec<Vec<usize>>,
+    /// The actions of each instruction, once computed ([`Fa::eff`]).
+    eff: Vec<Vec<Option<Rc<[Effect<'a>]>>>>,
+    /// Per instruction, what its definition is.
+    dinfo: Vec<Vec<DInfo>>,
+    /// Block index by label.
+    bix: FxMap<&'a str, usize>,
     paths: Paths,
-    loans: Vec<Loan>,
-    own: HashMap<String, usize>,
-    call_loan: HashMap<(usize, usize), usize>,
-    fb: HashMap<u32, usize>,
-    vid: HashMap<String, usize>,
-    vals: Vec<VInfo>,
+    loans: Vec<Loan<'a>>,
+    own: FxMap<&'a str, usize>,
+    call_loan: FxMap<(usize, usize), usize>,
+    fb: FxMap<u32, usize>,
+    vid: FxMap<&'a str, usize>,
+    /// What each value may point to and carry, shared so that reading it needs no copy.
+    vals: Vec<Rc<VInfo>>,
     changed: bool,
     /// After the dataflow: the transitive parents of each loan.
     anc: Vec<Bits>,
     sum: Summary,
     errs: Vec<Err>,
-    reported: HashSet<usize>,
+    reported: FxSet<usize>,
     checking: bool,
-    /// The instruction being checked, as IR text (for messages).
-    at: Option<String>,
+    /// The instruction being checked (block, index), printed as IR text in messages.
+    at: Option<(usize, usize)>,
     /// The loan the instruction being checked makes: it acts after the instruction's accesses.
     cur_def: Option<usize>,
     /// The mode of each borrowed location stored to (see [`Fa::loc_mode`]).
-    umode: HashMap<u32, bool>,
+    umode: FxMap<u32, bool>,
     /// The live loans that a live value may still write through (see [`Fa::live_loans`]).
     live_uniq: Bits,
     /// The forward dataflow reached its fixpoint.
     converged: bool,
+    /// [`Fa::inst`] lists every memory location a load reads (for liveness); only the pass
+    /// after the dataflow needs them.
+    want_reads: bool,
+    /// E8 (§8.3.1): the critical-section depth before each instruction, when the function has
+    /// a `critical.exit` and the module has a global shared with an interrupt handler.
+    crit: Option<Vec<Vec<u32>>>,
+    /// The values with a use that is not the pointer of an `atomic.*` access (nor an address
+    /// derived for one): only these make a loan on a shared global a plain access (§8.3.4).
+    plain_used: FxSet<&'a str>,
+    /// Why [`Fa::crit`] could not be computed for a function E8's exit rule applies to.
+    crit_err: Option<(usize, String)>,
+    /// Every loan found live across a `suspend` (§8.1), whether or not it was reported (a loan
+    /// is reported once, under its first rule): for the agreement test ([`a2_loans_of`]).
+    a2: Vec<usize>,
+}
+
+/// Whether E8's exit rule (§8.3.1) has anything to check in `f`.
+fn checking_e8(f: &Func, sums: &Sums) -> bool {
+    !sums.shared.is_empty()
+        && f.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i.op, Op::CriticalExit)))
+}
+
+/// The values of `f` with a plain use: any use but the pointer operand of an `atomic.*`
+/// access, or the base of a `field.addr`/`elem.addr` whose result has no plain use either.
+fn plain_used(f: &Func) -> FxSet<&str> {
+    let mut out: FxSet<&str> = FxSet::default();
+    let mut derived: Vec<(&str, &str)> = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            let atomic = match &i.op {
+                Op::AtomicLoad(p) | Op::AtomicStore(p, _) | Op::AtomicAdd { ptr: p, .. } => {
+                    Some(p.as_str())
+                }
+                _ => None,
+            };
+            match (&i.op, &i.dest) {
+                (Op::FieldAddr(x, _), Some(d)) => derived.push((x, d)),
+                (Op::ElemAddr(x, ix), Some(d)) => {
+                    derived.push((x, d));
+                    out.insert(ix);
+                }
+                _ => {
+                    if let Some((_, _, Some(o))) = bc::marker(&i.op) {
+                        // A `borrow.*` marker passes its operand on as `%bk.<site>`.
+                        if let Some(d) = &i.dest {
+                            derived.push((o, d));
+                        }
+                        continue;
+                    }
+                    for (n, o) in operands(&i.op).into_iter().enumerate() {
+                        if !(n == 0 && Some(o) == atomic) {
+                            out.insert(o);
+                        }
+                    }
+                }
+            }
+        }
+        out.extend(term_operands(&b.term));
+    }
+    loop {
+        let n = out.len();
+        for (x, d) in &derived {
+            if out.contains(d) {
+                out.insert(x);
+            }
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
 }
 
 fn is_ptr(t: Option<&Ty>) -> bool {
@@ -576,44 +773,52 @@ impl<'a> Fa<'a> {
         sums: &'a Sums<'a>,
         checking: bool,
     ) -> Self {
-        let mut ty: HashMap<String, Ty> = HashMap::new();
+        let nv = f.params.len()
+            + f.blocks
+                .iter()
+                .map(|b| b.params.len() + b.insts.len())
+                .sum::<usize>();
+        // No struct table: a `field.addr` through a class pointer stays untyped here, as the
+        // borrow checker has always seen it (the verifier types it, ADR-0038 decision 8).
+        let structs = crate::ir::Structs::default();
+        let mut ty: FxMap<&'a str, Ty> = FxMap::with_capacity_and_hasher(nv, Default::default());
         for (n, t) in &f.params {
-            ty.insert(n.clone(), t.clone());
+            ty.insert(n.as_str(), t.clone());
         }
         for b in &f.blocks {
             for (n, t) in &b.params {
-                ty.insert(n.clone(), t.clone());
+                ty.insert(n.as_str(), t.clone());
             }
         }
-        let mut defs = HashMap::new();
+        let mut defs = FxMap::with_capacity_and_hasher(nv, Default::default());
         for (bi, b) in f.blocks.iter().enumerate() {
             for (k, i) in b.insts.iter().enumerate() {
                 if let Some(d) = &i.dest {
-                    defs.insert(d.clone(), (bi, k));
+                    defs.insert(d.as_str(), (bi, k));
                 }
             }
         }
         loop {
             let mut progress = false;
+            let mut untyped = 0;
             for i in f.blocks.iter().flat_map(|b| &b.insts) {
                 let Some(d) = i.dest.as_deref().filter(|d| !ty.contains_key(*d)) else {
                     continue;
                 };
+                untyped += 1;
                 let t = match bc::def(&i.op) {
                     Def::Loan { base, .. } => ty.get(base).cloned(),
                     _ if bc::marker(&i.op).is_some() => None,
-                    _ => {
-                        let view: HashMap<&str, Ty> =
-                            ty.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-                        result_ty(m, &i.op, &view)
-                    }
+                    _ => result_ty(m, &structs, &i.op, &ty),
                 };
                 if let Some(t) = t {
-                    ty.insert(d.to_string(), t);
+                    ty.insert(d, t);
                     progress = true;
+                    untyped -= 1;
                 }
             }
-            if !progress {
+            // Another round types nothing new once every value has a type.
+            if !progress || untyped == 0 {
                 break;
             }
         }
@@ -635,7 +840,7 @@ impl<'a> Fa<'a> {
             .name
             .strip_suffix(".poll")
             .map(|base| format!("{base}.tasks"));
-        let bix: HashMap<&str, usize> = f
+        let bix: FxMap<&'a str, usize> = f
             .blocks
             .iter()
             .enumerate()
@@ -671,59 +876,93 @@ impl<'a> Fa<'a> {
             f,
             mf,
             sums,
-            ty,
+            ty: Rc::new(ty),
             defs,
             pkind,
             task_global,
             succ,
+            eff: f.blocks.iter().map(|b| vec![None; b.insts.len()]).collect(),
+            bix,
+            dinfo: Vec::new(),
             paths: Paths::default(),
             loans: Vec::new(),
-            own: HashMap::new(),
-            call_loan: HashMap::new(),
-            fb: HashMap::new(),
-            vid: HashMap::new(),
+            own: FxMap::default(),
+            call_loan: FxMap::default(),
+            fb: FxMap::default(),
+            vid: FxMap::default(),
             vals: Vec::new(),
             changed: false,
             anc: Vec::new(),
             sum: Summary::default(),
             errs: Vec::new(),
-            reported: HashSet::new(),
+            reported: FxSet::default(),
             checking,
             at: None,
             cur_def: None,
-            umode: HashMap::new(),
+            umode: FxMap::default(),
             live_uniq: Bits::default(),
             converged: false,
+            want_reads: false,
+            crit: None,
+            plain_used: FxSet::default(),
+            crit_err: None,
+            a2: Vec::new(),
         };
         fa.init();
+        if checking_e8(f, sums) {
+            // Unbalanced sections (`check::check` rejects such a module) leave E8's exit rule
+            // with no depths to work from: the check then fails closed (`check_rest`).
+            match crate::check::critical_depths(f) {
+                Ok(d) => fa.crit = Some(d),
+                Err(d) => fa.crit_err = Some((d.line, d.msg)),
+            }
+            fa.plain_used = plain_used(f);
+        }
+        // What each instruction's definition is, looked up once.
+        let mut dinfo = Vec::with_capacity(f.blocks.len());
+        for b in &f.blocks {
+            let mut v = Vec::with_capacity(b.insts.len());
+            for i in &b.insts {
+                let dty = i.dest.as_deref().and_then(|d| fa.ty.get(d));
+                let ptr = is_ptr(dty);
+                let owning = match bc::def(&i.op) {
+                    Def::Loaded { ptr: p } if ptr => fa.owning_load(p, dty),
+                    _ => false,
+                };
+                let own = i.dest.as_deref().and_then(|d| fa.own.get(d)).copied();
+                v.push(DInfo { ptr, owning, own });
+            }
+            dinfo.push(v);
+        }
+        fa.dinfo = dinfo;
         fa
     }
 
-    fn val(&mut self, v: &str) -> usize {
+    fn val(&mut self, v: &'a str) -> usize {
         if let Some(i) = self.vid.get(v) {
             return *i;
         }
         let i = self.vals.len();
-        self.vid.insert(v.to_string(), i);
-        self.vals.push(VInfo::default());
+        self.vid.insert(v, i);
+        self.vals.push(Rc::default());
         i
     }
 
-    fn info(&self, v: &str) -> VInfo {
+    fn info(&self, v: &str) -> Rc<VInfo> {
         self.vid
             .get(v)
-            .map(|i| self.vals[*i].clone())
+            .map(|i| Rc::clone(&self.vals[*i]))
             .unwrap_or_default()
     }
 
-    fn new_loan(&mut self, kind: Kind, src: Src, line: usize, value: &str) -> usize {
+    fn new_loan(&mut self, kind: Kind, src: Src, line: usize, value: Cow<'a, str>) -> usize {
         self.loans.push(Loan {
             kind,
             src,
             paths: BTreeSet::new(),
             parents: Bits::default(),
             line,
-            value: value.to_string(),
+            value,
         });
         self.loans.len() - 1
     }
@@ -739,11 +978,12 @@ impl<'a> Fa<'a> {
                 Some(ArgKind::Shared) => Kind::Shared,
                 _ => Kind::Unique,
             };
-            let l = self.new_loan(kind, Src::Param(i), self.f.line, n);
+            let l = self.new_loan(kind, Src::Param(i), self.f.line, n.as_str().into());
             let p = self.paths.root(Root::Param(i));
             self.loans[l].paths.insert(p);
-            self.vals[v].paths.insert(p);
-            self.vals[v].origin.set(l);
+            let x = Rc::make_mut(&mut self.vals[v]);
+            x.paths.insert(p);
+            x.origin.set(l);
         }
         // Every pointer-typed value that is not a root is a loan.
         let f = self.f;
@@ -754,8 +994,9 @@ impl<'a> Fa<'a> {
                 // reference of its own: lowering marks no borrow there, and a pointer no marker
                 // explains is still a loan (§4.2, default deny).
                 if matches!(t, Ty::Ptr { .. }) {
-                    let l = self.new_loan(Kind::Infer, Src::Internal, b.term_line, n);
-                    self.own.insert(n.clone(), l);
+                    let l =
+                        self.new_loan(Kind::Infer, Src::Internal, b.term_line, n.as_str().into());
+                    self.own.insert(n.as_str(), l);
                 }
             }
             for i in &b.insts {
@@ -766,7 +1007,7 @@ impl<'a> Fa<'a> {
                 if bi == 0 && self.task_global.is_some() {
                     continue;
                 }
-                let ptr = is_ptr(self.ty.get(d));
+                let ptr = is_ptr(self.ty.get(d.as_str()));
                 let (kind, src) = match bc::def(&i.op) {
                     Def::Loan { marker, .. } => {
                         let site = bc::marker(&i.op).map_or(0, |(_, s, _)| s);
@@ -782,8 +1023,8 @@ impl<'a> Fa<'a> {
                     Def::Result { .. } if ptr => (Kind::Infer, Src::Result),
                     _ => continue,
                 };
-                let l = self.new_loan(kind, src, i.line, d);
-                self.own.insert(d.clone(), l);
+                let l = self.new_loan(kind, src, i.line, d.as_str().into());
+                self.own.insert(d.as_str(), l);
             }
         }
     }
@@ -853,7 +1094,7 @@ impl<'a> Fa<'a> {
             }
             _ => (self.paths.ext(p, &[Proj::D]), None, Kind::Infer),
         };
-        let l = self.new_loan(kind, Src::Field, line, &self.paths.show(p));
+        let l = self.new_loan(kind, Src::Field, line, self.paths.show(p).into());
         self.loans[l].paths.insert(path);
         if let Some(pl) = parent {
             self.loans[l].parents.set(pl);
@@ -957,21 +1198,20 @@ impl<'a> Fa<'a> {
     // -----------------------------------------------------------------------------------------
     // Values
 
-    fn grow_val(&mut self, d: &str, paths: &BTreeSet<u32>, origin: &Bits) {
+    fn grow_val(&mut self, d: &'a str, paths: &BTreeSet<u32>, origin: &Bits) {
         let i = self.val(d);
         let mut ch = false;
+        let x = Rc::make_mut(&mut self.vals[i]);
         for p in paths {
-            ch |= self.vals[i].paths.insert(*p);
+            ch |= x.paths.insert(*p);
         }
-        ch |= self.vals[i].origin.union(origin);
+        ch |= x.origin.union(origin);
         if let Some(&l) = self.own.get(d) {
             for p in paths {
                 ch |= self.loans[l].paths.insert(*p);
             }
-            let mut par = origin.clone();
-            par.unset(l);
-            ch |= self.loans[l].parents.union(&par);
-            ch |= self.vals[i].origin.set(l);
+            ch |= self.loans[l].parents.union_except(origin, l);
+            ch |= Rc::make_mut(&mut self.vals[i]).origin.set(l);
         }
         self.changed |= ch;
     }
@@ -992,13 +1232,9 @@ impl<'a> Fa<'a> {
             },
             Op::CallExtern(e, _) => {
                 // A runtime import calls no program code (RFC-0012 §4.7.3), outside a C
-                // library; any other extern may re-enter every host-callable root (§8.3.3).
-                let name = e.strip_prefix('@').unwrap_or(e);
-                let rt = !self.m.c_library
-                    && self.m.ext(e).is_some_and(|x| {
-                        super::lower::runtime_import_types(name, &x.params, &x.ret)
-                    });
-                if rt {
+                // library, and neither does the `Map` generator's seed read in one (ADR-0030);
+                // any other extern may re-enter every host-callable root (§8.3.3).
+                if no_reentry(self.m, &self.f.name, e) {
                     (Summary::default(), false)
                 } else {
                     (self.sums.foreign.clone(), false)
@@ -1039,7 +1275,7 @@ impl<'a> Fa<'a> {
             None => match self.call_loan.get(&(bi, k)) {
                 Some(l) => *l,
                 None => {
-                    let l = self.new_loan(Kind::Infer, Src::Result, line, "a call's result");
+                    let l = self.new_loan(Kind::Infer, Src::Result, line, "a call's result".into());
                     self.call_loan.insert((bi, k), l);
                     l
                 }
@@ -1105,7 +1341,11 @@ impl<'a> Fa<'a> {
         what: &str,
         rule: &'static str,
     ) {
-        if !self.checking || at.is_empty() {
+        // A read by another pointer never conflicts (§5.5, ADR-0029): it sees the current
+        // memory, and a pointer it keeps is itself a loan, which a later write through a
+        // unique loan conflicts with while it is live. Only a write, a free or a move (and an
+        // atomic access, which may write) can invalidate what a live loan points to.
+        if !self.checking || at.is_empty() || acc == Acc::Read {
             return;
         }
         for l in live.iter() {
@@ -1113,7 +1353,7 @@ impl<'a> Fa<'a> {
                 continue;
             }
             let k = self.kind_at(l, st);
-            if acc == Acc::Read && (k != Kind::Unique || !self.live_uniq.has(l)) {
+            if acc == Acc::Atomic && (k != Kind::Unique || !self.live_uniq.has(l)) {
                 continue;
             }
             if !self.paths.any_overlap(&self.loans[l].paths, at) {
@@ -1130,11 +1370,12 @@ impl<'a> Fa<'a> {
                 if acc == Acc::Write {
                     "may change or free"
                 } else {
-                    "reads"
+                    "atomically accesses"
                 },
-                self.at
-                    .as_deref()
-                    .map_or(String::new(), |a| format!(", at `{a}`"))
+                self.at.map_or(String::new(), |(b, k)| format!(
+                    ", at `{}`",
+                    crate::ir::print::inst(&self.f.blocks[b].insts[k])
+                ))
             );
             self.report(Some(l), rule, line, msg);
         }
@@ -1422,6 +1663,7 @@ impl<'a> Fa<'a> {
                     let g = g.clone();
                     match acc {
                         Acc::Read => self.sum.reads.insert(g),
+                        Acc::Atomic => self.sum.atomics.insert(g),
                         Acc::Write => self.sum.writes.insert(g),
                     };
                 }
@@ -1429,9 +1671,24 @@ impl<'a> Fa<'a> {
                     let i = *i;
                     self.sum.writes_through.insert(i);
                 }
+                Root::Param(i) | Root::Ext(i, _) if acc == Acc::Atomic => {
+                    let i = *i;
+                    self.sum.atomics_through.insert(i);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// [`Fa::effects_at`], computed once per instruction: the summaries are fixed while one
+    /// function is analysed.
+    fn eff(&mut self, bi: usize, k: usize) -> Rc<[Effect<'a>]> {
+        if let Some(e) = &self.eff[bi][k] {
+            return Rc::clone(e);
+        }
+        let e: Rc<[Effect<'a>]> = self.effects_at(bi, k).into();
+        self.eff[bi][k] = Some(Rc::clone(&e));
+        e
     }
 
     /// The actions of instruction `k` of block `bi` (§5.4). A call with no side-table entry
@@ -1541,9 +1798,10 @@ impl<'a> Fa<'a> {
         let i = &f.blocks[bi].insts[k];
         let line = i.line;
         if live.is_some() {
-            self.at = Some(crate::ir::print::inst(i));
+            self.at = Some((bi, k));
         }
-        self.cur_def = i.dest.as_deref().and_then(|d| self.own.get(d)).copied();
+        let di = self.dinfo[bi][k];
+        self.cur_def = di.own;
         let call: Option<&CallSite> = self.mf.and_then(|m| m.call(bi, k));
         let mut reads: Vec<u32> = Vec::new();
         let mut kills: Vec<u32> = Vec::new();
@@ -1553,7 +1811,6 @@ impl<'a> Fa<'a> {
         ) && bc::marker(&i.op).is_none();
         // ---- The definition.
         if let Some(d) = &i.dest {
-            let dty = self.ty.get(d.as_str()).cloned();
             match bc::def(&i.op) {
                 Def::Root => {
                     let r = match &i.op {
@@ -1587,14 +1844,16 @@ impl<'a> Fa<'a> {
                     let bi_ = self.info(base);
                     self.grow_val(d, &bi_.paths, &bi_.origin);
                 }
-                Def::Loaded { ptr } if is_ptr(dty.as_ref()) => {
+                Def::Loaded { ptr } if di.ptr => {
                     let pi = self.info(ptr);
-                    reads.extend(
-                        st.mem
-                            .keys()
-                            .filter(|k| pi.paths.iter().any(|p| self.paths.overlap(*p, **k))),
-                    );
-                    if self.owning_load(ptr, dty.as_ref()) {
+                    if self.want_reads {
+                        reads.extend(
+                            st.mem
+                                .keys()
+                                .filter(|k| pi.paths.iter().any(|p| self.paths.overlap(*p, **k))),
+                        );
+                    }
+                    if di.owning {
                         let ps: BTreeSet<u32> = pi
                             .paths
                             .iter()
@@ -1635,7 +1894,7 @@ impl<'a> Fa<'a> {
                 Op::CallIndirect(_, a) => (None, a.as_slice()),
                 _ => unreachable!(),
             };
-            let effects = self.effects_at(bi, k);
+            let effects = self.eff(bi, k);
             let (sum, all) = self.callee(&i.op);
             // Per argument: its access, its deep paths with the access through each stored
             // loan, and the loans the access uses (§5.3, "A deep access uses what is stored
@@ -1658,6 +1917,12 @@ impl<'a> Fa<'a> {
                     Some(Effect::OutSlot { .. }) => (Some(Acc::Write), true),
                     _ => (None, false),
                 };
+                // A shared argument the callee may access atomically through (a `Ring`
+                // method through `&Ring`) is an atomic access, which may write (§8.3.4).
+                let acc = match acc {
+                    Some(Acc::Read) if sum.atomics_through.contains(&j) => Some(Acc::Atomic),
+                    a => a,
+                };
                 let owned = matches!(
                     call.and_then(|c| c.args.get(j)),
                     Some(ArgKind::Owned | ArgKind::Copy)
@@ -1673,6 +1938,8 @@ impl<'a> Fa<'a> {
                 for l in stored.iter() {
                     let la = if acc == Some(Acc::Write) && self.loans[l].kind != Kind::Shared {
                         Acc::Write
+                    } else if acc == Some(Acc::Atomic) {
+                        Acc::Atomic
                     } else {
                         Acc::Read
                     };
@@ -1683,8 +1950,8 @@ impl<'a> Fa<'a> {
                     acc,
                     out,
                     owned,
-                    paths: ai.paths,
-                    origin: ai.origin,
+                    paths: ai.paths.clone(),
+                    origin: ai.origin.clone(),
                     stored,
                     entries,
                 });
@@ -1722,7 +1989,7 @@ impl<'a> Fa<'a> {
                     origin.union(&made);
                     for (ps, ea) in &a.entries {
                         self.conflict(
-                            if acc == Acc::Write { *ea } else { Acc::Read },
+                            if acc == Acc::Read { Acc::Read } else { *ea },
                             ps,
                             &origin,
                             &live_l,
@@ -1812,11 +2079,12 @@ impl<'a> Fa<'a> {
                         {
                             continue;
                         }
-                        let ea = if acc == Acc::Write { *ea } else { Acc::Read };
+                        let ea = if acc == Acc::Read { Acc::Read } else { *ea };
                         for p in ps {
                             if let Root::Global(g) = self.paths.root_of(*p)
                                 && (sum.writes.contains(g)
-                                    || (ea == Acc::Write && sum.reads.contains(g)))
+                                    || (ea == Acc::Write
+                                        && (sum.reads.contains(g) || sum.atomics.contains(g))))
                             {
                                 let msg = format!(
                                     "{what} is lent a borrow of the global `{g}`, which it may change by name while the borrow is in use"
@@ -1833,7 +2101,11 @@ impl<'a> Fa<'a> {
                     }
                 }
                 // The callee's effects on globals by name (§7.1, §8.3.3).
-                for (acc, gs) in [(Acc::Write, &sum.writes), (Acc::Read, &sum.reads)] {
+                for (acc, gs) in [
+                    (Acc::Write, &sum.writes),
+                    (Acc::Atomic, &sum.atomics),
+                    (Acc::Read, &sum.reads),
+                ] {
                     for g in gs {
                         let p = self.paths.root(Root::Global(g.clone()));
                         let rule = if matches!(i.op, Op::CallExtern(..)) {
@@ -1876,10 +2148,7 @@ impl<'a> Fa<'a> {
                 for (j, a) in av.iter().enumerate() {
                     if let Some(acc) = a.acc {
                         for (ps, ea) in &a.entries {
-                            self.summary_access(
-                                if acc == Acc::Write { *ea } else { Acc::Read },
-                                ps,
-                            );
+                            self.summary_access(if acc == Acc::Read { Acc::Read } else { *ea }, ps);
                         }
                     }
                     if a.acc == Some(Acc::Write)
@@ -1903,14 +2172,14 @@ impl<'a> Fa<'a> {
                 }
             }
             // The result and the result slots (§5.6).
-            let dest_ptr = i.dest.as_deref().is_some_and(|d| is_ptr(self.ty.get(d)));
+            let dest_ptr = di.ptr;
             let has_out = av.iter().any(|a| a.out);
             let no_table = call.is_none() && !matches!(i.op, Op::CallExtern(..));
             if dest_ptr || has_out || (no_table && !sum.ties.is_empty()) {
                 let (ps, o, _) = self.tie_origin(bi, k, args, &sum, all, st);
                 if dest_ptr {
-                    let d = i.dest.clone().unwrap();
-                    self.grow_val(&d, &ps, &o);
+                    let d = i.dest.as_deref().unwrap();
+                    self.grow_val(d, &ps, &o);
                 }
                 for (j, a) in av.iter().enumerate() {
                     let is_out = a.out;
@@ -1986,10 +2255,13 @@ impl<'a> Fa<'a> {
             return (reads, kills);
         }
         // ---- Every other instruction: its actions.
-        let effects = self.effects_at(bi, k);
-        let live_l = live.map(|(s, m)| self.live_loans_after(st, s, m, &effects));
+        let effects = self.eff(bi, k);
+        // Only an action is checked against the live loans.
+        let live_l = live
+            .filter(|_| !effects.is_empty())
+            .map(|(s, m)| self.live_loans(st, s, m));
         let mut writes_through = Bits::default();
-        for e in &effects {
+        for e in effects.iter() {
             match e {
                 Effect::Write { ptr } | Effect::WriteAll { ptr } => {
                     writes_through.union(&self.info(ptr).origin);
@@ -2009,14 +2281,18 @@ impl<'a> Fa<'a> {
                 _ => {}
             }
         }
-        for e in &effects {
+        for e in effects.iter() {
             match e {
                 Effect::Read { ptr } | Effect::Atomic { ptr } => {
                     let pi = self.info(ptr);
                     if let Some(ll) = &live_l {
-                        let w = format!("the read of line {line}");
+                        let (acc, w) = if matches!(e, Effect::Atomic { .. }) {
+                            (Acc::Atomic, format!("the atomic access of line {line}"))
+                        } else {
+                            (Acc::Read, format!("the read of line {line}"))
+                        };
                         self.conflict(
-                            Acc::Read,
+                            acc,
                             &pi.paths,
                             &pi.origin,
                             ll,
@@ -2027,9 +2303,15 @@ impl<'a> Fa<'a> {
                         );
                     }
                     if !self.checking {
-                        self.summary_access(Acc::Read, &pi.paths);
+                        let acc = if matches!(e, Effect::Atomic { .. }) {
+                            Acc::Atomic
+                        } else {
+                            Acc::Read
+                        };
+                        self.summary_access(acc, &pi.paths);
                     }
-                    if matches!(e, Effect::Read { .. })
+                    if self.want_reads
+                        && matches!(e, Effect::Read { .. })
                         && !matches!(i.op, Op::Load(_) | Op::VolatileLoad(_))
                     {
                         reads.extend(
@@ -2062,8 +2344,12 @@ impl<'a> Fa<'a> {
                         let l = match self.call_loan.get(&key) {
                             Some(l) => *l,
                             None => {
-                                let l =
-                                    self.new_loan(Kind::Infer, Src::Alloc, line, "a heap buffer");
+                                let l = self.new_loan(
+                                    Kind::Infer,
+                                    Src::Alloc,
+                                    line,
+                                    "a heap buffer".into(),
+                                );
                                 let p = self.paths.root(Root::Heap(format!("alloc.{bi}.{k}")));
                                 self.loans[l].paths.insert(p);
                                 self.call_loan.insert(key, l);
@@ -2082,8 +2368,7 @@ impl<'a> Fa<'a> {
                         continue;
                     }
                     // Storing an owning pointer moves ownership; loads from it give `P^`.
-                    let vty = self.ty.get(*value).cloned();
-                    if self.owning_load(into, vty.as_ref()) {
+                    if self.owning_load(into, self.ty.get(*value)) {
                         continue;
                     }
                     let mode = self.loc_mode(into);
@@ -2183,7 +2468,7 @@ impl<'a> Fa<'a> {
                     let pi = self.info(ptr);
                     if let Some(ll) = &live_l {
                         let d = i.dest.clone().unwrap_or_default();
-                        let o = self.info(&d).origin;
+                        let o = self.info(&d).origin.clone();
                         let acc = if *kind == Marker::Unique {
                             Acc::Write
                         } else {
@@ -2248,13 +2533,43 @@ impl<'a> Fa<'a> {
                                     "{} is still in use across `await` (line {line})",
                                     self.describe(l)
                                 );
+                                if self.checking {
+                                    self.a2.push(l);
+                                }
                                 self.report(Some(l), "a2_borrow_across_await", line, msg);
                             }
                         }
                     }
                 }
+                Effect::CriticalExit => {
+                    // E8 (§8.3.1): a loan on a global shared with an interrupt handler is dead
+                    // at the exit that unmasks interrupts (depth 1 before it), unless it is
+                    // only ever the pointer of an atomic access (§8.3.4).
+                    let outer =
+                        self.crit.as_ref().and_then(|d| d.get(bi)?.get(k).copied()) == Some(1);
+                    if let (true, Some(ll)) = (outer, &live_l) {
+                        for l in ll.iter() {
+                            let g = self.loans[l].paths.iter().find_map(|p| {
+                                match self.paths.root_of(*p) {
+                                    Root::Global(g) if self.sums.shared.contains(g) => {
+                                        Some(g.clone())
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            let Some(g) = g else { continue };
+                            if !self.plain_used.contains(&*self.loans[l].value) {
+                                continue;
+                            }
+                            let msg = format!(
+                                "{} is still in use after the critical section ends (line {line}); `{g}` is shared with an interrupt handler (E8)",
+                                self.describe(l)
+                            );
+                            self.report(Some(l), "e8_borrow_outlives_critical", line, msg);
+                        }
+                    }
+                }
                 Effect::Use { .. }
-                | Effect::CriticalExit
                 | Effect::Return { .. }
                 | Effect::DeepRead { .. }
                 | Effect::DeepWrite { .. }
@@ -2265,10 +2580,6 @@ impl<'a> Fa<'a> {
         }
         Self::activate(st, &writes_through);
         (reads, kills)
-    }
-
-    fn live_loans_after(&mut self, st: &State, ssa: &Bits, mem: &Bits, _e: &[Effect]) -> Bits {
-        self.live_loans(st, ssa, mem)
     }
 
     fn site_text(&self, bi: usize, k: usize) -> String {
@@ -2283,13 +2594,12 @@ impl<'a> Fa<'a> {
         let b = &f.blocks[bi];
         // Block arguments flow into the target's parameters.
         for (l, args) in targets(&b.term) {
-            let Some(ti) = f.blocks.iter().position(|x| x.label == l) else {
+            let Some(&ti) = self.bix.get(l) else {
                 continue;
             };
             for ((pn, _), a) in f.blocks[ti].params.iter().zip(args) {
                 let ai = self.info(a);
-                let pn = pn.clone();
-                self.grow_val(&pn, &ai.paths, &ai.origin);
+                self.grow_val(pn, &ai.paths, &ai.origin);
             }
         }
         if let Term::Ret(Some(v)) = &b.term {
@@ -2383,8 +2693,8 @@ impl<'a> Fa<'a> {
         let mut uniq = Bits::default();
         for (bi, b) in f.blocks.iter().enumerate() {
             for k in 0..b.insts.len() {
-                for e in self.effects_at(bi, k) {
-                    let p = match e {
+                for e in self.eff(bi, k).iter() {
+                    let p = match *e {
                         Effect::Write { ptr } | Effect::WriteAll { ptr } => ptr,
                         Effect::CopyOrigins { into, .. } => into,
                         Effect::DeepWrite { arg } => arg,
@@ -2392,7 +2702,7 @@ impl<'a> Fa<'a> {
                         Effect::Move { place } => place,
                         _ => continue,
                     };
-                    let o = self.info(p).origin;
+                    let o = self.info(p).origin.clone();
                     let mut tp = Bits::default();
                     for l in o.iter() {
                         if self.loans[l].kind == Kind::TwoPhase {
@@ -2438,14 +2748,22 @@ impl<'a> Fa<'a> {
         self.sum
     }
 
-    fn check(mut self) -> Vec<Err> {
+    fn check(self) -> Vec<Err> {
+        self.check_a2().0
+    }
+
+    /// [`Fa::check`], and the value of every loan live across a `suspend`.
+    fn check_a2(mut self) -> (Vec<Err>, Vec<String>) {
         let inn = self.forward();
         if !self.converged {
-            return vec![Err {
-                rule: "internal_no_fixpoint",
-                line: self.f.line,
-                msg: "the borrow check's dataflow did not reach its fixpoint".into(),
-            }];
+            return (
+                vec![Err {
+                    rule: "internal_no_fixpoint",
+                    line: self.f.line,
+                    msg: "the borrow check's dataflow did not reach its fixpoint".into(),
+                }],
+                Vec::new(),
+            );
         }
         self.ancestors();
         self.infer_kinds();
@@ -2455,6 +2773,7 @@ impl<'a> Fa<'a> {
         // Per instruction: memory locations read and overwritten (for liveness).
         let mut rk: Vec<Vec<(Vec<u32>, Vec<u32>)>> = vec![Vec::new(); n];
         self.checking = false;
+        self.want_reads = true;
         for bi in 0..n {
             let Some(mut st) = inn[bi].clone() else {
                 continue;
@@ -2465,6 +2784,82 @@ impl<'a> Fa<'a> {
             }
         }
         self.checking = true;
+        self.want_reads = false;
+        self.check_all(&inn, &rk)
+    }
+
+    /// The summary and, with `check`, the errors, from one forward dataflow (§14.4 item 13).
+    ///
+    /// The same as [`Fa::summarize`] followed by [`Fa::check`] on a fresh analysis with the
+    /// same summaries: summary mode and check mode differ only in what they write to
+    /// [`Fa::sum`] and in the checks, which need the live sets and so run only after the
+    /// dataflow; the pass that collects the summary is the pass that collects what each
+    /// instruction reads and overwrites.
+    fn run(mut self, check: bool) -> (Summary, Option<Vec<Err>>) {
+        self.checking = false;
+        let inn = self.forward();
+        self.ancestors();
+        self.infer_kinds();
+        self.sum = Summary::default();
+        let n = self.f.blocks.len();
+        let mut rk: Vec<Vec<(Vec<u32>, Vec<u32>)>> = vec![Vec::new(); n];
+        self.want_reads = true;
+        for (bi, st) in inn.iter().enumerate() {
+            let Some(mut st) = st.clone() else { continue };
+            for k in 0..self.f.blocks[bi].insts.len() {
+                let r = self.inst(bi, k, &mut st, None);
+                rk[bi].push(r);
+            }
+            self.term(bi, &st, None);
+        }
+        self.want_reads = false;
+        let np = self.f.params.len();
+        let mut sum = std::mem::take(&mut self.sum);
+        sum.ties.retain(|i| *i < np);
+        sum.stores_borrowed.retain(|i| *i < np);
+        if !check {
+            return (sum, None);
+        }
+        if !self.converged {
+            return (
+                sum,
+                Some(vec![Err {
+                    rule: "internal_no_fixpoint",
+                    line: self.f.line,
+                    msg: "the borrow check's dataflow did not reach its fixpoint".into(),
+                }]),
+            );
+        }
+        self.checking = true;
+        (sum, Some(self.check_rest(&inn, &rk)))
+    }
+
+    /// The checks of [`Fa::check`] after the dataflow: liveness, then every instruction with
+    /// the live values and locations after it.
+    fn check_rest(self, inn: &[Option<State>], rk: &[Vec<(Vec<u32>, Vec<u32>)>]) -> Vec<Err> {
+        self.check_all(inn, rk).0
+    }
+
+    /// The errors, and the value of every loan live across a `suspend` ([`Fa::a2`]).
+    fn check_all(
+        mut self,
+        inn: &[Option<State>],
+        rk: &[Vec<(Vec<u32>, Vec<u32>)>],
+    ) -> (Vec<Err>, Vec<String>) {
+        if let Some((line, why)) = self.crit_err.take() {
+            // E8's exit rule (§8.3.1) cannot run without the section depths. `check::check`
+            // rejects the module for the same reason, so no program gets here; if one ever
+            // does, the rule is not silently off.
+            self.errs.push(Err {
+                rule: "internal_critical_depths",
+                line,
+                msg: format!(
+                    "the critical sections do not balance ({why}), so E8's exit rule cannot be checked"
+                ),
+            });
+        }
+        let f = self.f;
+        let n = f.blocks.len();
         // Backward liveness of values and of memory locations.
         let mut use_v: Vec<Vec<Vec<usize>>> = Vec::with_capacity(n);
         for b in &f.blocks {
@@ -2489,12 +2884,17 @@ impl<'a> Fa<'a> {
             );
             use_v.push(per);
         }
-        let def_v = |fa: &Fa, bi: usize, k: usize| -> Option<usize> {
-            f.blocks[bi].insts[k]
-                .dest
-                .as_deref()
-                .and_then(|d| fa.vid.get(d).copied())
-        };
+        let dv: Vec<Vec<Option<usize>>> = f
+            .blocks
+            .iter()
+            .map(|b| {
+                b.insts
+                    .iter()
+                    .map(|i| i.dest.as_deref().and_then(|d| self.vid.get(d).copied()))
+                    .collect()
+            })
+            .collect();
+        let def_v = |_: &Fa, bi: usize, k: usize| -> Option<usize> { dv[bi][k] };
         let mut lin: Vec<(Bits, Bits)> = vec![(Bits::default(), Bits::default()); n];
         let mut lout: Vec<(Bits, Bits)> = vec![(Bits::default(), Bits::default()); n];
         loop {
@@ -2528,7 +2928,7 @@ impl<'a> Fa<'a> {
                     }
                 }
                 for (pn, _) in &f.blocks[bi].params {
-                    if let Some(x) = self.vid.get(pn) {
+                    if let Some(x) = self.vid.get(pn.as_str()) {
                         sv.unset(*x);
                     }
                 }
@@ -2541,20 +2941,40 @@ impl<'a> Fa<'a> {
                 break;
             }
         }
-        // The checks, with the live values and locations after each instruction.
+        // The checks, with the live values and locations after each instruction. The sets
+        // after each instruction of a block are kept in one buffer: (offset, value words,
+        // location words) per instruction.
+        let mut flat: Vec<u64> = Vec::new();
+        let mut at_k: Vec<(usize, usize, usize)> = Vec::new();
+        let keep = |flat: &mut Vec<u64>, sv: &Bits, sm: &Bits| {
+            let o = flat.len();
+            flat.extend_from_slice(&sv.0);
+            flat.extend_from_slice(&sm.0);
+            (o, sv.0.len(), sm.0.len())
+        };
+        let (mut a, mut b) = (Bits::default(), Bits::default());
+        let load =
+            |flat: &[u64], (o, lv, lm): (usize, usize, usize), a: &mut Bits, b: &mut Bits| {
+                a.0.clear();
+                a.0.extend_from_slice(&flat[o..o + lv]);
+                b.0.clear();
+                b.0.extend_from_slice(&flat[o + lv..o + lv + lm]);
+            };
         for bi in 0..n {
             let Some(mut st) = inn[bi].clone() else {
                 continue;
             };
             let ni = f.blocks[bi].insts.len();
-            let mut after: Vec<(Bits, Bits)> = vec![(Bits::default(), Bits::default()); ni + 1];
+            flat.clear();
+            at_k.clear();
+            at_k.resize(ni + 1, (0, 0, 0));
             let (mut sv, mut sm) = lout[bi].clone();
-            after[ni] = (sv.clone(), sm.clone());
+            at_k[ni] = keep(&mut flat, &sv, &sm);
             for x in &use_v[bi][ni] {
                 sv.set(*x);
             }
             for k in (0..ni).rev() {
-                after[k] = (sv.clone(), sm.clone());
+                at_k[k] = keep(&mut flat, &sv, &sm);
                 if let Some(d) = def_v(&self, bi, k) {
                     sv.unset(d);
                 }
@@ -2570,21 +2990,193 @@ impl<'a> Fa<'a> {
                     }
                 }
             }
-            for (k, (a, b)) in after.iter().take(ni).enumerate() {
-                self.inst(bi, k, &mut st, Some((a, b)));
+            for (k, at) in at_k.iter().take(ni).enumerate() {
+                load(&flat, *at, &mut a, &mut b);
+                self.inst(bi, k, &mut st, Some((&a, &b)));
             }
-            let (a, b) = after[ni].clone();
+            load(&flat, at_k[ni], &mut a, &mut b);
             self.term(bi, &st, Some((&a, &b)));
         }
-        self.errs
+        let a2 = self
+            .a2
+            .iter()
+            .map(|&l| self.loans[l].value.to_string())
+            .collect();
+        (self.errs, a2)
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Whole program
 
+/// Whether a call of extern `e` calls no program code: a runtime import outside a C library
+/// (RFC-0012 §4.7.3). Any other extern may re-enter every host-callable root (§8.3.3).
+fn runtime_import(m: &Module, e: &str) -> bool {
+    let name = e.strip_prefix('@').unwrap_or(e);
+    // An `import("lib", "sym")` is a C function of a library, whatever its name: it may call
+    // back (RFC-0011 4.5).
+    !m.c_library
+        && m.ext(e).is_some_and(|x| {
+            x.attrs.import.is_none() && super::lower::runtime_import_types(name, &x.params, &x.ret)
+        })
+}
+
+/// Whether `caller`'s call of extern `e` calls no program code: a runtime import outside a C
+/// library ([`runtime_import`]), or, in any module, `@rand_seed() -> u64` called by a `Map`'s
+/// generated functions (ADR-0030). The source cannot name those functions, and the frontend
+/// already treats that call as one that never re-enters (`global_touches`, no entry guard).
+/// The trust is the host contract of syntax-v0 §3 (RFC-0012 §4.7.3): a host that gives a C
+/// library `rand_seed` does not call back into the library from it. A call of `rand_seed`
+/// that the source wrote keeps the foreign summary in a C library.
+fn no_reentry(m: &Module, caller: &str, e: &str) -> bool {
+    runtime_import(m, e)
+        || (e == "@rand_seed"
+            && caller.starts_with("@Map<")
+            && m.ext(e).is_some_and(|x| {
+                super::lower::runtime_import_types("rand_seed", &x.params, &x.ret)
+            }))
+}
+
+/// The functions whose summaries the analysis of each function of `m` may read (§5.6), by
+/// index into `m.fns`: its direct callees; every export for an extern that may re-enter one
+/// (the foreign summary, §8.3.3); the address-taken functions and every export for a
+/// `call_indirect` (`IndirectSummary`, §5.4). `body(i)` is the IR the analysis sees.
+/// The functions foreign code may enter (§8.3.3), by index into `m.fns`: every export, and
+/// every address-taken function whose pointer may reach foreign code (`check::foreign_route`,
+/// ADR-0022: passed to an extern, in an export's signature, stored to memory, `inttoptr`
+/// memory, or any of them in a C library). A callback registered with foreign code is entered
+/// like an export (#161).
+fn foreign_entries(m: &Module) -> Vec<usize> {
+    let routed = crate::check::foreign_routed(m);
+    // The one-pass version must agree with `foreign_route` function by function.
+    debug_assert_eq!(
+        routed,
+        m.address_taken()
+            .iter()
+            .filter(|g| crate::check::foreign_route(m, g).is_some())
+            .map(|g| g.name.clone())
+            .collect::<HashSet<String>>()
+    );
+    (0..m.fns.len())
+        .filter(|&i| m.fns[i].attrs.export.is_some() || routed.contains(&m.fns[i].name))
+        .collect()
+}
+
+fn summary_deps<'m>(
+    m: &'m Module,
+    entries: &[usize],
+    body: impl Fn(usize) -> &'m Func,
+) -> Vec<Vec<usize>> {
+    let idx: HashMap<&str, usize> = m
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let exports = entries;
+    let taken: Vec<usize> = m
+        .address_taken()
+        .iter()
+        .filter_map(|f| idx.get(f.name.as_str()).copied())
+        .collect();
+    (0..m.fns.len())
+        .map(|i| {
+            let mut d: BTreeSet<usize> = BTreeSet::new();
+            for ins in body(i).blocks.iter().flat_map(|b| &b.insts) {
+                match &ins.op {
+                    Op::Call(c, _) => d.extend(idx.get(c.as_str()).copied()),
+                    Op::CallExtern(e, _) if !no_reentry(m, &body(i).name, e) => {
+                        d.extend(exports.iter().copied());
+                    }
+                    Op::CallIndirect(..) => {
+                        d.extend(taken.iter().copied());
+                        d.extend(exports.iter().copied());
+                    }
+                    _ => {}
+                }
+            }
+            d.into_iter().collect()
+        })
+        .collect()
+}
+
+/// The strongly connected components of `deps` (Tarjan), each one after every component it
+/// depends on: callees before callers.
+fn sccs(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = deps.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut next = 0usize;
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        // (node, next edge to visit)
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on[root] = true;
+        while let Some(&mut (v, ref mut e)) = work.last_mut() {
+            if let Some(&w) = deps[v].get(*e) {
+                *e += 1;
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(u, _)) = work.last() {
+                low[u] = low[u].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut c = Vec::new();
+                loop {
+                    let w = stack.pop().expect("tarjan stack");
+                    on[w] = false;
+                    c.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                // Popped from the stack: the members discovered last (the callees, in a call
+                // graph) come first.
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 /// The summaries of every function of `mk`, to a fixpoint (§5.6).
-fn summaries<'m>(mk: &'m Marked) -> Sums<'m> {
+///
+/// Bottom-up over the call graph's strongly connected components (§14.4 item 13): a function
+/// outside a cycle is analysed once, after every function whose summary it reads, and the same
+/// dataflow gives its errors when `check` is set. The functions of a cycle are analysed in the
+/// order Tarjan's stack gives them (callees first) and then from a worklist: a function is
+/// analysed again only when a summary it reads grew. Each growth adds a fact, so the number of
+/// analyses is bounded by the component's lattice height; past that bound (a bug) the check
+/// fails closed.
+///
+/// The first version ([`reference_summaries`]) analysed every function again each round and
+/// kept the union over rounds. That union can hold a stale read: in an early round a call of a
+/// callee whose `writes_through` is not known yet is a deep read, so the caller's summary reads
+/// the global it passes; once the callee's summary is known the call is a deep write and the
+/// summary writes that global too. Here the callee's summary is final first, so only the
+/// write is recorded. A write of a global conflicts wherever a read of it does (§5.5), so the
+/// verdicts and errors are the same; `borrowck_shadow.rs` checks both on the corpora.
+fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec<Err>>) {
     let m = &mk.module;
     let marked: HashMap<&str, &MarkedFunc> =
         mk.funcs.iter().map(|f| (f.func.name.as_str(), f)).collect();
@@ -2596,7 +3188,95 @@ fn summaries<'m>(mk: &'m Marked) -> Sums<'m> {
             .map(|f| (f.name.clone(), Summary::default()))
             .collect(),
         foreign: Summary::default(),
+        complete: true,
+        shared: crate::check::handler_shared_globals(m),
+    };
+    let mut errs: HashMap<&'m str, Vec<Err>> = HashMap::new();
+    let mf_of = |i: usize| marked.get(m.fns[i].name.as_str()).copied();
+    let body = |i: usize| mf_of(i).map_or(&m.fns[i], |x| &x.func);
+    let entries = foreign_entries(m);
+    let deps = summary_deps(m, &entries, body);
+    // Who reads whose summary, for the worklist inside a component.
+    let mut rdeps: Vec<Vec<usize>> = vec![Vec::new(); m.fns.len()];
+    for (i, ds) in deps.iter().enumerate() {
+        for &d in ds {
+            rdeps[d].push(i);
+        }
+    }
+    let nglobals = m.globals.len();
+    for c in sccs(&deps) {
+        let cyclic = c.len() > 1 || deps[c[0]].contains(&c[0]);
+        let in_c: HashSet<usize> = c.iter().copied().collect();
+        // A summary only grows, and each growth adds at least one fact: a global read, written
+        // or accessed atomically, or a parameter in `ties`, `stores_borrowed`, `writes_through`
+        // or `atomics_through`. So at most
+        // `height` growths happen in the component, each re-queuing at most every member; past
+        // that bound something is wrong, and the check fails closed.
+        let height: usize = c
+            .iter()
+            .map(|&i| 3 * nglobals + 4 * m.fns[i].params.len() + 1)
+            .sum();
+        let limit = c.len() * (height + 1);
+        let mut queue: std::collections::VecDeque<usize> = c.iter().copied().collect();
+        let mut queued: HashSet<usize> = in_c.clone();
+        let mut analyses = 0usize;
+        while let Some(i) = queue.pop_front() {
+            queued.remove(&i);
+            analyses += 1;
+            if analyses > limit {
+                sums.complete = false;
+                break;
+            }
+            // Outside a cycle every summary this analysis reads is final, so the same
+            // dataflow also gives the check's errors.
+            let ck = check && !cyclic;
+            let (s, e) = Fa::new(m, body(i), mf_of(i), &sums, false).run(ck);
+            if let Some(e) = e {
+                errs.insert(m.fns[i].name.as_str(), e);
+            }
+            let name = &m.fns[i].name;
+            let mut s2 = sums.by_fn[name].clone();
+            s2.absorb(&s);
+            s2.stores_borrowed.extend(s.stores_borrowed);
+            s2.ties.extend(s.ties);
+            s2.writes_through.extend(s.writes_through);
+            s2.atomics_through.extend(s.atomics_through);
+            if s2 != sums.by_fn[name] {
+                sums.by_fn.insert(name.clone(), s2);
+                if entries.contains(&i) {
+                    sums.foreign = Sums::foreign_of(&entries, m, &sums.by_fn);
+                }
+                // Every member that reads this summary (through the foreign summary too:
+                // the dependencies include it) is analysed again.
+                for &j in &rdeps[i] {
+                    if in_c.contains(&j) && queued.insert(j) {
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+    }
+    (sums, errs)
+}
+
+/// The summaries as the first version computed them: every function analysed again each round
+/// until no summary changes (at most 256 rounds). Kept as the reference for tests
+/// ([`reference_check`]); it costs rounds × the whole program.
+fn reference_summaries(mk: &Marked) -> Sums<'_> {
+    let m = &mk.module;
+    let marked: HashMap<&str, &MarkedFunc> =
+        mk.funcs.iter().map(|f| (f.func.name.as_str(), f)).collect();
+    let entries = foreign_entries(m);
+    let mut sums = Sums {
+        m,
+        by_fn: m
+            .fns
+            .iter()
+            .map(|f| (f.name.clone(), Summary::default()))
+            .collect(),
+        foreign: Summary::default(),
         complete: false,
+        shared: crate::check::handler_shared_globals(m),
     };
     for _ in 0..256 {
         let mut next: HashMap<String, Summary> = HashMap::new();
@@ -2609,9 +3289,10 @@ fn summaries<'m>(mk: &'m Marked) -> Sums<'m> {
             s2.stores_borrowed.extend(s.stores_borrowed);
             s2.ties.extend(s.ties);
             s2.writes_through.extend(s.writes_through);
+            s2.atomics_through.extend(s.atomics_through);
             next.insert(f.name.clone(), s2);
         }
-        let foreign = Sums::foreign_of(m, &next);
+        let foreign = Sums::foreign_of(&entries, m, &next);
         let done = next == sums.by_fn && foreign == sums.foreign;
         sums.by_fn = next;
         sums.foreign = foreign;
@@ -2623,10 +3304,7 @@ fn summaries<'m>(mk: &'m Marked) -> Sums<'m> {
     sums
 }
 
-/// The IR borrow check of RFC-0013 §5 on a compiled program's marked IR: every error, sorted
-/// by line. Each is a `Diag` of kind `borrow` with a `rule` (§9). Empty when it accepts.
-pub fn check(mk: &Marked) -> Vec<Diag> {
-    let sums = summaries(mk);
+fn diags(mk: &Marked, sums: &Sums, mut errs: HashMap<&str, Vec<Err>>) -> Vec<Diag> {
     let mut out: Vec<Diag> = Vec::new();
     if !sums.complete {
         out.push(
@@ -2638,8 +3316,12 @@ pub fn check(mk: &Marked) -> Vec<Diag> {
             .with("rule", "internal_no_fixpoint"),
         );
     }
+    let marked: HashMap<&str, &MarkedFunc> =
+        mk.funcs.iter().map(|f| (f.func.name.as_str(), f)).collect();
     for mf in &mk.funcs {
-        let errs = Fa::new(&mk.module, &mf.func, Some(mf), &sums, true).check();
+        let errs = errs
+            .remove(mf.func.name.as_str())
+            .unwrap_or_else(|| Fa::new(&mk.module, &mf.func, Some(mf), sums, true).check());
         for e in errs {
             out.push(
                 Diag::new("borrow", e.line, format!("{}: {}", mf.func.name, e.msg))
@@ -2647,13 +3329,92 @@ pub fn check(mk: &Marked) -> Vec<Diag> {
             );
         }
     }
+    // §5.6, "Generated code is checked": the functions lowering generates (collection methods,
+    // drop glue, the text library, a task's `start` and `cancel`) pass the same conflict rule.
+    // An error here is a bug of the generator, not of the program, and fails closed all the
+    // same; `generated` names the function, since such IR has no source line.
+    for f in &mk.module.fns {
+        if marked.contains_key(f.name.as_str()) {
+            continue;
+        }
+        let errs = errs
+            .remove(f.name.as_str())
+            .unwrap_or_else(|| Fa::new(&mk.module, f, None, sums, true).check());
+        for e in errs {
+            out.push(
+                Diag::new(
+                    "borrow",
+                    e.line,
+                    format!("generated function {}: {}", f.name, e.msg),
+                )
+                .with("rule", e.rule)
+                .with("generated", f.name.clone()),
+            );
+        }
+    }
     out.sort_by_key(|d| d.line);
     out
 }
 
+/// [`check`] as the first version ran it: [`reference_summaries`], then a fresh analysis of each
+/// function for its errors. For tests: [`check`] must give the same diagnostics.
+#[doc(hidden)]
+pub fn reference_check(mk: &Marked) -> Vec<Diag> {
+    let sums = reference_summaries(mk);
+    diags(mk, &sums, HashMap::new())
+}
+
+/// The summaries of [`reference_check`] (for tests).
+#[doc(hidden)]
+pub fn reference_summaries_of(mk: &Marked) -> Vec<(String, Summary)> {
+    let mut v: Vec<(String, Summary)> = reference_summaries(mk).by_fn.into_iter().collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// The IR borrow check of RFC-0013 §5 on a compiled program's marked IR: every error, sorted
+/// by line. Each is a `Diag` of kind `borrow` with a `rule` (§9). Empty when it accepts.
+pub fn check(mk: &Marked) -> Vec<Diag> {
+    let (sums, errs) = summaries(mk, true);
+    diags(mk, &sums, errs)
+}
+
+/// The pointer-typed values of the marked function `name` (for §8.1's agreement test, which
+/// asks whether a value `keep_across_await` lost is a pointer).
+#[doc(hidden)]
+pub fn pointer_values_of(mk: &Marked, name: &str) -> BTreeSet<String> {
+    let (sums, _) = summaries(mk, false);
+    let Some(mf) = mk.funcs.iter().find(|f| f.func.name == name) else {
+        return BTreeSet::new();
+    };
+    let fa = Fa::new(&mk.module, &mf.func, Some(mf), &sums, false);
+    fa.ty
+        .iter()
+        .filter(|(_, t)| matches!(t, Ty::Ptr { .. }))
+        .map(|(v, _)| v.to_string())
+        .collect()
+}
+
+/// For §8.1's agreement test, per lost pointer (issue #181 item 2): the values of the marked
+/// function `name` that are a loan the check finds live across a `suspend`
+/// (`a2_borrow_across_await`), each under the name it has once the markers are erased, which is
+/// how `keep_across_await` names what it loses.
+#[doc(hidden)]
+pub fn a2_loans_of(mk: &Marked, name: &str) -> BTreeSet<String> {
+    let (sums, _) = summaries(mk, false);
+    let Some(mf) = mk.funcs.iter().find(|f| f.func.name == name) else {
+        return BTreeSet::new();
+    };
+    let ren = bc::erase(&mut mf.func.clone());
+    let (_, a2) = Fa::new(&mk.module, &mf.func, Some(mf), &sums, true).check_a2();
+    a2.into_iter()
+        .map(|v| ren.get(&v).cloned().unwrap_or(v))
+        .collect()
+}
+
 /// The summary of each function (for tests and `oir dump --markers`).
 pub fn summaries_of(mk: &Marked) -> Vec<(String, Summary)> {
-    let s = summaries(mk);
+    let (s, _) = summaries(mk, false);
     let mut v: Vec<(String, Summary)> = s.by_fn.into_iter().collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
     v
@@ -2715,6 +3476,7 @@ fn @main() -> u32 {{
             calls: Vec::new(),
             locals: Vec::new(),
             params: Vec::new(),
+            rewrite: Default::default(),
         };
         Marked {
             module,
@@ -2748,5 +3510,498 @@ fn @main() -> u32 {{
             e.iter().any(|d| d.msg.contains("@G")),
             "expected the foreign summary through a plain fnptr: {e:?}"
         );
+    }
+
+    /// A module of IR text with no marked function: every function is checked as generated
+    /// code is (§5.6).
+    fn unmarked(src: &str) -> Marked {
+        Marked {
+            module: crate::parse::parse(src).unwrap_or_else(|d| panic!("{}", d.to_json())),
+            funcs: Vec::new(),
+        }
+    }
+
+    fn rules(e: &[Diag]) -> Vec<(String, Option<String>)> {
+        let get = |d: &Diag, k: &str| {
+            d.extra
+                .iter()
+                .find(|(x, _)| *x == k)
+                .map(|(_, v)| v.clone())
+        };
+        e.iter()
+            .map(|d| (get(d, "rule").unwrap(), get(d, "generated")))
+            .collect()
+    }
+
+    /// §5.6, "Generated code is checked": the shapes the generator had before stage 3, as IR.
+    /// `swap` kept two element pointers of one buffer across a write through either; `insert`
+    /// kept the address of the map's entries across `reserve_total(%m, …)`; `place` took the
+    /// map as `&mut` beside a key inside it. Each is a conflict in the generated function, and
+    /// the shape the generator emits now is accepted.
+    #[test]
+    fn errors_inside_generated_functions_are_reported() {
+        let swap = |held: bool| {
+            let again = if held {
+                ""
+            } else {
+                "    %q2 = elem.addr %v, %j\n"
+            };
+            let q = if held { "%q" } else { "%q2" };
+            format!(
+                "onuri.ir 0
+fn @FixedVec<u32, 4>.swap(%v: ptr<[u32; 4], private>, %i: u32, %j: u32) -> unit {{
+  ^entry:
+    %t = stack.alloc u32
+    %p = elem.addr %v, %i
+    %x = load %p
+    store %t, %x
+    %q = elem.addr %v, %j
+    %y = load %q
+    store %p, %y
+{again}    %z = load %t
+    store {q}, %z
+    ret
+}}
+"
+            )
+        };
+        let e = check(&unmarked(&swap(true)));
+        assert_eq!(
+            rules(&e),
+            vec![(
+                "borrow_conflict".to_string(),
+                Some("@FixedVec<u32, 4>.swap".to_string())
+            )],
+            "{e:?}"
+        );
+        let e = check(&unmarked(&swap(false)));
+        assert!(e.is_empty(), "{e:?}");
+
+        // A callee that writes through its parameter, and a caller that keeps an address
+        // under the same parameter across the call, or passes one beside it.
+        let caller = |body: &str| {
+            format!(
+                "onuri.ir 0
+fn @grow(%m: ptr<[u32; 4], private>) -> unit {{
+  ^entry:
+    %z = const u32 0
+    %p = elem.addr %m, %z
+    store %p, %z
+    ret
+}}
+fn @place(%m: ptr<[u32; 4], private>, %k: ptr<u32, private>) -> unit {{
+  ^entry:
+    %z = const u32 0
+    %p = elem.addr %m, %z
+    %x = load %k
+    store %p, %x
+    ret
+}}
+fn @insert(%m: ptr<[u32; 4], private>) -> u32 {{
+  ^entry:
+    %one = const u32 1
+{body}}}
+"
+            )
+        };
+        let held = caller(
+            "    %e = elem.addr %m, %one
+    call @grow(%m)
+    %x = load %e
+    ret %x
+",
+        );
+        let e = check(&unmarked(&held));
+        assert_eq!(
+            rules(&e),
+            vec![("borrow_conflict".to_string(), Some("@insert".to_string()))],
+            "{e:?}"
+        );
+        let again = caller(
+            "    call @grow(%m)
+    %e = elem.addr %m, %one
+    %x = load %e
+    ret %x
+",
+        );
+        assert!(check(&unmarked(&again)).is_empty());
+        let beside = caller(
+            "    %e = elem.addr %m, %one
+    call @place(%m, %e)
+    ret %one
+",
+        );
+        let e = check(&unmarked(&beside));
+        assert!(
+            rules(&e).contains(&(
+                "borrow_conflict_args".to_string(),
+                Some("@insert".to_string())
+            )),
+            "{e:?}"
+        );
+        // The first version's pipeline reports the same.
+        for src in [swap(true), swap(false), held, again, beside] {
+            let mk = unmarked(&src);
+            let f: Vec<String> = check(&mk).iter().map(Diag::to_json).collect();
+            let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+            assert_eq!(f, r);
+        }
+    }
+
+    /// E8 (§8.3.1) on IR: `@G` is touched by an interrupt handler and by `@main`. A pointer
+    /// into it that is formed inside the critical section and read after the section's exit is
+    /// `e8_borrow_outlives_critical`; read before the exit, or used after it only as the pointer
+    /// of an atomic access (§8.3.4), it is accepted; and a global no handler touches is not
+    /// shared. (`check::check` rejects the first form as a plain access outside `critical`
+    /// too; the frontend never emits it.)
+    #[test]
+    fn a_loan_on_a_handler_shared_global_ends_with_its_critical_section() {
+        let prog = |main: &str| {
+            format!(
+                "onuri.ir 0
+global @G: [u32; 4] = 0
+global @L: [u32; 4] = 0
+handler(interrupt(1))
+fn @irq() -> unit {{
+  ^entry:
+    critical.enter
+    %g = global.addr @G
+    %z = const u32 0
+    %p = elem.addr %g, %z
+    store %p, %z
+    critical.exit
+    ret
+}}
+entry
+fn @main() -> u32 {{
+  ^entry:
+    %z = const u32 0
+{main}}}
+"
+            )
+        };
+        let e8 = |main: &str| {
+            let mk = unmarked(&prog(main));
+            let e = check(&mk);
+            let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+            assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
+            rules(&e).into_iter().map(|(r, _)| r).collect::<Vec<_>>()
+        };
+        // Read after the exit.
+        assert_eq!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    ret %x
+"),
+            vec!["e8_borrow_outlives_critical"]
+        );
+        // Read inside the section.
+        assert!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %x = load %p
+    critical.exit
+    ret %x
+")
+            .is_empty()
+        );
+        // Only the inner exit of a nested section passed: interrupts are still masked.
+        assert!(
+            e8("    critical.enter
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    critical.exit
+    ret %x
+")
+            .is_empty()
+        );
+        // An atomic access after the exit (§8.3.4).
+        assert!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = atomic.load %p, relaxed, system
+    ret %x
+")
+            .is_empty()
+        );
+        // A global the handler never touches.
+        assert!(
+            e8("    critical.enter
+    %g = global.addr @L
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    ret %x
+")
+            .is_empty()
+        );
+        // On one path only: the loan is live at the exit when the read may follow it.
+        assert_eq!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %c = load %p
+    critical.exit
+    %b = eq %c, %z
+    cond_br %b, ^a, ^b
+  ^a:
+    %x = load %p
+    ret %x
+  ^b:
+    ret %z
+"),
+            vec!["e8_borrow_outlives_critical"]
+        );
+    }
+
+    /// E8's exit rule (§8.3.1) on IR, for the four tests below (the cases the review of #178
+    /// asked for, issue #181 item 4): `@G` is touched by an interrupt handler `@irq` and by
+    /// `@main`, whose bodies after `%z = const u32 0` are `irq` and `main`. Gives each error's
+    /// rule and function, after checking that the reference pipeline reports the same.
+    fn e8_exit(irq: &str, main: &str) -> Vec<(String, String)> {
+        let mk = unmarked(&format!(
+            "onuri.ir 0
+global @G: [u32; 4] = 0
+handler(interrupt(1))
+fn @irq() -> unit {{
+  ^entry:
+    %z = const u32 0
+{irq}}}
+entry
+fn @main() -> u32 {{
+  ^entry:
+    %z = const u32 0
+{main}}}
+"
+        ));
+        let e = check(&mk);
+        let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+        assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
+        e.iter()
+            .map(|d| {
+                let f = d.msg.split(':').next().unwrap().to_string();
+                (rules(std::slice::from_ref(d))[0].0.clone(), f)
+            })
+            .collect()
+    }
+
+    /// A handler that touches `@G` inside its own section and keeps nothing.
+    const E8_IRQ: &str = "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    store %p, %z
+    critical.exit
+    ret
+";
+
+    fn e8_outlives(f: &str) -> Vec<(String, String)> {
+        vec![("e8_borrow_outlives_critical".to_string(), f.to_string())]
+    }
+
+    /// E8's exit rule: a pointer stored to a slot inside the section, loaded and read after
+    /// the exit, outlives the section; loaded and read inside it, nothing does.
+    #[test]
+    fn e8_exit_rule_a_pointer_stored_and_loaded_again_after_the_exit() {
+        assert_eq!(
+            e8_exit(
+                E8_IRQ,
+                "    %s = stack.alloc ptr<u32, private>
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    store %s, %p
+    critical.exit
+    %q = load %s
+    %x = load %q
+    ret %x
+"
+            ),
+            e8_outlives("generated function @main")
+        );
+        assert!(
+            e8_exit(
+                E8_IRQ,
+                "    %s = stack.alloc ptr<u32, private>
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    store %s, %p
+    %q = load %s
+    %x = load %q
+    critical.exit
+    ret %x
+"
+            )
+            .is_empty()
+        );
+    }
+
+    /// E8's exit rule: a write after the exit through a pointer formed inside the section.
+    #[test]
+    fn e8_exit_rule_a_write_after_the_exit() {
+        assert_eq!(
+            e8_exit(
+                E8_IRQ,
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    store %p, %z
+    ret %z
+"
+            ),
+            e8_outlives("generated function @main")
+        );
+    }
+
+    /// E8's exit rule with an exit inside a loop. Each iteration with its own section and
+    /// pointer is accepted; a pointer formed in an earlier section and read in each
+    /// iteration's is live at every exit the back edge follows.
+    #[test]
+    fn e8_exit_rule_an_exit_inside_a_loop() {
+        assert!(
+            e8_exit(
+                E8_IRQ,
+                "    br ^head
+  ^head:
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %c = load %p
+    critical.exit
+    %b = eq %c, %z
+    cond_br %b, ^out, ^head
+  ^out:
+    ret %c
+"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            e8_exit(
+                E8_IRQ,
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    br ^head
+  ^head:
+    %c = load %p
+    critical.exit
+    %b = eq %c, %z
+    cond_br %b, ^out, ^again
+  ^again:
+    critical.enter
+    br ^head
+  ^out:
+    ret %c
+"
+            ),
+            e8_outlives("generated function @main")
+        );
+    }
+
+    /// E8's exit rule on the handler side ("the handler side is the same rule"): a pointer the
+    /// handler forms in its own section and uses after it.
+    #[test]
+    fn e8_exit_rule_the_handler_side() {
+        assert_eq!(
+            e8_exit(
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    store %p, %x
+    ret
+",
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %x = load %p
+    critical.exit
+    ret %x
+"
+            ),
+            e8_outlives("generated function @irq")
+        );
+    }
+
+    /// Issue #181 item 4: when the section depths cannot be computed (an exit with no enter),
+    /// E8's exit rule has nothing to work from. The check then fails closed instead of running
+    /// with the rule off. (`check::check` rejects such a module before any back end.)
+    #[test]
+    fn unbalanced_critical_sections_fail_closed() {
+        let mk = unmarked(
+            "onuri.ir 0
+global @G: [u32; 4] = 0
+handler(interrupt(1))
+fn @irq() -> unit {
+  ^entry:
+    critical.enter
+    %g = global.addr @G
+    %z = const u32 0
+    %p = elem.addr %g, %z
+    store %p, %z
+    critical.exit
+    ret
+}
+entry
+fn @main() -> u32 {
+  ^entry:
+    %z = const u32 0
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    ret %x
+}
+",
+        );
+        assert!(crate::check::check(&mk.module).is_err());
+        let e = check(&mk);
+        let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+        assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
+        assert!(
+            rules(&e)
+                .iter()
+                .any(|(r, _)| r == "internal_critical_depths"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn components_come_callees_first() {
+        // 0 → 1 → 2 → 1 (a cycle of 1 and 2), 3 → 3 (recursion), 4 alone.
+        let deps = vec![vec![1], vec![2], vec![1], vec![3], vec![]];
+        let c = sccs(&deps);
+        assert_eq!(c.len(), 4, "{c:?}");
+        let at = |x: usize| c.iter().position(|k| k.contains(&x)).unwrap();
+        let mut one = c[at(1)].clone();
+        one.sort_unstable();
+        assert_eq!(one, vec![1, 2]);
+        assert!(at(1) < at(0), "{c:?}");
+        assert_eq!(c[at(3)], vec![3]);
+        assert_eq!(c[at(4)], vec![4]);
+    }
+
+    #[test]
+    fn the_check_equals_the_reference_through_call_indirect() {
+        // The extern and indirect dependencies (§5.4, §8.3.3) put `@w` before `@main`.
+        for taken in ["@w", "@r"] {
+            let mk = program(taken);
+            let f: Vec<String> = check(&mk).iter().map(Diag::to_json).collect();
+            let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+            assert_eq!(f, r);
+            assert_eq!(summaries_of(&mk), reference_summaries_of(&mk));
+        }
     }
 }

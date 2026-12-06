@@ -1,0 +1,16 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; review round 1 of #194, ADR-0038 decision 4): plain store and load through elem.addr of a volatile pointer; the step dropped the flag (a runtime error on the interpreter, a crash on thumb)
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u64 1073807360
+    %p = inttoptr %a, ptr<volatile u32, private>
+    %z = const u32 0
+    %q = elem.addr %p, %z
+    %one = const u32 1
+    store %q, %one
+    %x = load %q
+    call_extern @output(%x)
+    ret
+}

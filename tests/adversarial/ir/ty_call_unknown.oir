@@ -1,0 +1,11 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): a call of a function the module does not define
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %seven = const u32 7
+    call_extern @output(%seven)
+    %x = call @nowhere()
+    ret
+}

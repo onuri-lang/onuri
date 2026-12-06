@@ -1,0 +1,12 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): add of a u32 and a u64
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u32 4294967295
+    %b = const u64 4294967297
+    %c = add.wrap %a, %b
+    call_extern @output(%c)
+    ret
+}

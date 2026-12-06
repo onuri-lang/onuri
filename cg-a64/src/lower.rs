@@ -52,7 +52,8 @@
 //! inputs are the decimal command-line arguments, each output is one decimal
 //! line on stdout. `@input(i)` with `i >= input_len` exits with status 2
 //! (the interpreter reports a runtime error there). After `entry` returns
-//! the process exits with status 0. `@rand_seed() -> u64` is `getrandom`;
+//! the process exits with status 0. `@rand_seed() -> u64` is `getrandom`,
+//! or 8 bytes of `/dev/urandom` when that fails (ADR-0030 amendment 2);
 //! `@clock_now_ms() -> u64` is `clock_gettime(CLOCK_MONOTONIC)` in ms since
 //! start. host.net is not supported yet.
 //!
@@ -247,6 +248,9 @@ struct Stubs {
 
 /// Linux AArch64 syscall numbers (asm-generic).
 mod nr {
+    pub const OPENAT: i64 = 56;
+    pub const CLOSE: i64 = 57;
+    pub const READ: i64 = 63;
     pub const WRITE: i64 = 64;
     pub const EXIT: i64 = 93;
     pub const CLOCK_GETTIME: i64 = 113;
@@ -398,6 +402,22 @@ pub const IR_ROOTS: &[&str] = &[];
 /// `@clock_now_ms`).
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    // RFC-0011 sections 4.5 and 4.6: an import is bound by the dynamic loader, and this form
+    // is a static executable with none. A shared library has them (`lower_so`). Read from
+    // the module as written (spec/ir-v0.md section 8.1).
+    if let Some((item, lib)) = m.import_use() {
+        return Err(onuri_interp::Diag::new(
+            "unsupported_target",
+            0,
+            format!(
+                "import(\"{lib}\", …) needs a shared library: a static AArch64 executable has no dynamic imports (RFC-0011 4.5); build the program as a C library"
+            ),
+        )
+        .with("target", "aarch64 static executable")
+        .with("inst", "import")
+        .with("fn", item)
+        .to_json());
+    }
     // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
     onuri_interp::check::threads(m, false).map_err(|e| e[0].to_json())?;
     let declared = m;
@@ -436,7 +456,9 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
 pub struct SoOptions {
     /// `DT_SONAME`, for example `libonuri_l1.so`.
     pub soname: String,
-    /// `DT_NEEDED`, in order (for example `libandroid.so`, `liblog.so`).
+    /// `DT_NEEDED`, in order (for example `libandroid.so`, `liblog.so`): the libraries of the
+    /// externs that carry no `import("lib", "sym")`. The library of each import that kept
+    /// code calls is added after these (RFC-0011 4.5).
     pub needed: Vec<String>,
 }
 
@@ -465,6 +487,18 @@ pub struct SoImage {
     pub code: Vec<(String, CodeKind, u64, u64)>,
 }
 
+/// `@rand_seed() -> u64`, the `Map` hash seed (spec/ir-v0.md §7): the runtime's `getrandom`
+/// routine in an executable and in a shared library alike.
+fn is_seed(name: &str, params: &[Ty], ret: &Ty) -> bool {
+    name == "rand_seed"
+        && params.is_empty()
+        && *ret
+            == (Ty::Int {
+                signed: false,
+                bits: 64,
+            })
+}
+
 /// Lowers `m` to an AArch64 `ET_DYN` shared library for the NDK (ADR-0010
 /// criteria 1b, 1d), written by [`crate::elf_so`].
 ///
@@ -482,7 +516,9 @@ pub struct SoImage {
 ///   `needed` libraries define, and a `call_extern` is a `BL` to its PLT
 ///   stub, which jumps through the GOT. The static runtime's externs
 ///   (`input`, `output`, ...) have no meaning in a library and are imports
-///   like any other.
+///   like any other, except `@rand_seed() -> u64` (the `Map` seed), which
+///   is the runtime's own `getrandom` routine here too: no host provides
+///   it, so none can call back from it (ADR-0030).
 /// - **Exports.** Exactly the `export("sym")` functions are defined in
 ///   `.dynsym` (RFC-0008 9.1). They follow AAPCS64, as every lowered
 ///   function does, so C calls them directly.
@@ -534,9 +570,20 @@ pub fn lower_so(m: &Module, opts: &SoOptions) -> R<SoImage> {
             addend: 0,
         })
         .collect();
+    // `DT_NEEDED`: the caller's list, then the library of each `import("lib", "sym")` that
+    // kept code calls, in declaration order, once each (RFC-0011 4.5). An import nothing
+    // calls was pruned and adds no library.
+    let mut needed = opts.needed.clone();
+    for e in &m.externs {
+        if let Some((lib, _)) = &e.attrs.import
+            && !needed.contains(lib)
+        {
+            needed.push(lib.clone());
+        }
+    }
     let so = SharedObject {
         soname: opts.soname.clone(),
-        needed: opts.needed.clone(),
+        needed,
         text: cg.a.finish()?,
         data,
         exports: exports
@@ -681,6 +728,128 @@ impl Classes {
     }
 }
 
+/// The value that is the `JNIEnv*` of `#[jni_on_load]`, when `f` holds exactly what the
+/// frontend's `jnix_env_call` generates in the generated load function (ADR-0041 decision 5):
+///
+/// ```text
+/// fn @jnix_load(%env: u64) -> i32          ; not an export
+///     %fp = func.addr @jnix_on_load_w      ; fn @jnix_on_load_w(ptr<{Env}, private>) -> i32
+///     %p = inttoptr %env, ptr<{Env}, private>
+///     %r = call_indirect %fp(%p)
+/// ```
+///
+/// The three instructions are next to each other in one block; `%p` and `%fp` have no other
+/// use; `%env` is the function's own parameter, the word `GetEnv` wrote; `Env` is the one-word
+/// struct a `JNIEnv` is; the pointer is neither volatile nor in another space; and the function
+/// holds no other `inttoptr` to a struct named `Env`; and `@jnix_load` is called only by the
+/// exported `@JNI_OnLoad` and its address is never taken. `None` for every other shape: the
+/// pointer is then foreign memory like any other, which no call takes. IR pointers carry no
+/// mutability (`&Env` and `&mut Env` are one type), so what keeps the callee from writing
+/// through it is the same as for a native's own `env`: the frontend, which generates
+/// `@jnix_on_load_w` with a `&Env` parameter.
+fn env_call<'f>(m: &Module, f: &'f Func) -> Option<&'f str> {
+    let u64t = Ty::Int {
+        signed: false,
+        bits: 64,
+    };
+    let i32t = Ty::Int {
+        signed: true,
+        bits: 32,
+    };
+    let env_ptr = Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(Ty::Struct("Env".into(), vec![u64t.clone()])),
+        space: Space::Private,
+    };
+    let [(word, wt)] = f.params.as_slice() else {
+        return None;
+    };
+    if f.name != "@jnix_load" || f.attrs.export.is_some() || *wt != u64t || f.ret != i32t {
+        return None;
+    }
+    // Its callers: the word is what `GetEnv` wrote only when the generated `JNI_OnLoad` passes
+    // it. So every `call @jnix_load` is in the function exported as `JNI_OnLoad`, and no
+    // function takes its address (a pointer could be called with any word).
+    let from_on_load = m.fns.iter().all(|g| {
+        let on_load = g.name == "@JNI_OnLoad" && g.attrs.export.as_deref() == Some("JNI_OnLoad");
+        g.blocks.iter().flat_map(|b| &b.insts).all(|i| match &i.op {
+            Op::Call(n, _) => n != "@jnix_load" || on_load,
+            Op::FuncAddr(n) => n != "@jnix_load",
+            _ => true,
+        })
+    });
+    if !from_on_load {
+        return None;
+    }
+    let callee = m.func("@jnix_on_load_w")?;
+    if callee.attrs.export.is_some()
+        || callee.ret != i32t
+        || callee.params.len() != 1
+        || callee.params[0].1 != env_ptr
+    {
+        return None;
+    }
+    let is_env = |i: &onuri_interp::ir::Inst| {
+        matches!(&i.op, Op::IntToPtr(_, Ty::Ptr { pointee, .. })
+            if matches!(&**pointee, Ty::Struct(n, _) if n == "Env"))
+    };
+    let all = || f.blocks.iter().flat_map(|b| &b.insts);
+    if all().filter(|i| is_env(i)).count() != 1 {
+        return None;
+    }
+    let (b, k) = f
+        .blocks
+        .iter()
+        .find_map(|b| b.insts.iter().position(is_env).map(|k| (b, k)))?;
+    let (get, cast, call) = (
+        b.insts.get(k.checked_sub(1)?)?,
+        &b.insts[k],
+        b.insts.get(k + 1)?,
+    );
+    let (fp, p) = (get.dest.as_deref()?, cast.dest.as_deref()?);
+    let shape = matches!(&get.op, Op::FuncAddr(g) if g == "@jnix_on_load_w")
+        && matches!(&cast.op, Op::IntToPtr(a, t) if a == word && *t == env_ptr)
+        && matches!(&call.op, Op::CallIndirect(c, args) if c == fp && args.as_slice() == [p]);
+    if !shape {
+        return None;
+    }
+    // No other use of the pointer or of the code address, in an instruction or a terminator.
+    let uses = |v: &str| {
+        let in_insts = all()
+            .flat_map(|i| onuri_interp::check::operands(&i.op))
+            .filter(|o| *o == v)
+            .count();
+        let in_terms = f
+            .blocks
+            .iter()
+            .flat_map(|b| term_operands(&b.term))
+            .filter(|o| *o == v)
+            .count();
+        in_insts + in_terms
+    };
+    (uses(p) == 1 && uses(fp) == 1).then_some(p)
+}
+
+/// The values a terminator reads.
+fn term_operands(t: &Term) -> Vec<&str> {
+    match t {
+        Term::Br(_, a) => a.iter().map(String::as_str).collect(),
+        Term::CondBr(c, (_, a), (_, x)) => std::iter::once(c.as_str())
+            .chain(a.iter().map(String::as_str))
+            .chain(x.iter().map(String::as_str))
+            .collect(),
+        Term::Switch(c, (_, a), cs) => std::iter::once(c.as_str())
+            .chain(a.iter().map(String::as_str))
+            .chain(
+                cs.iter()
+                    .flat_map(|(_, (_, x))| x.iter().map(String::as_str)),
+            )
+            .collect(),
+        Term::Ret(Some(v)) => vec![v.as_str()],
+        Term::Ret(None) | Term::Trap(_) => vec![],
+    }
+}
+
 /// The pointers into foreign C memory that an `inttoptr` to a non-volatile struct pointer
 /// gives (a `#[layout(c)]` struct foreign code handed over, ADR-0024 decision 1), and every
 /// `field.addr`/`elem.addr` derived from one, are only stepped through and read: such a value
@@ -688,8 +857,14 @@ impl Classes {
 /// atomic, `copy.bytes`, `heap.free`, call argument, return or block argument takes one, so
 /// the IR-level relaxation is exactly the read the frontend's `(*s.f).g` makes
 /// (spec/ir-v0.md section 4).
-fn foreign_struct_ptrs(f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
+///
+/// One more use is accepted (ADR-0037 decision 7, tightened by ADR-0041 decision 5): the
+/// `JNIEnv*` that `GetEnv` wrote at load, given to `#[jni_on_load]` as the JVM gives a native
+/// its `env`. It is accepted in exactly the form the frontend's `jnix_env_call` generates
+/// ([`env_call`]) and in no other.
+fn foreign_struct_ptrs(m: &Module, f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
     let mut foreign: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let env_call = env_call(m, f);
     // `field.addr` may come before the `inttoptr` it uses in block order: repeat to a fixpoint.
     loop {
         let before = foreign.len();
@@ -728,29 +903,17 @@ fn foreign_struct_ptrs(f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
                 Op::FieldAddr(p, _) | Op::ElemAddr(p, _) | Op::Load(p) => Some(p.as_str()),
                 _ => None,
             };
+            let env_arg = |v: &str| env_call == Some(v) && matches!(&i.op, Op::CallIndirect(..));
             for v in onuri_interp::check::operands(&i.op) {
-                if foreign.contains(v) && allowed != Some(v) {
+                if foreign.contains(v) && allowed != Some(v) && !env_arg(v) {
                     return bad(op_name(&i.op), v, i.line);
                 }
             }
         }
-        let args: Vec<&str> = match &b.term {
-            Term::Br(_, a) => a.iter().map(String::as_str).collect(),
-            Term::CondBr(c, (_, a), (_, x)) => std::iter::once(c.as_str())
-                .chain(a.iter().map(String::as_str))
-                .chain(x.iter().map(String::as_str))
-                .collect(),
-            Term::Switch(c, (_, a), cs) => std::iter::once(c.as_str())
-                .chain(a.iter().map(String::as_str))
-                .chain(
-                    cs.iter()
-                        .flat_map(|(_, (_, x))| x.iter().map(String::as_str)),
-                )
-                .collect(),
-            Term::Ret(Some(v)) => vec![v.as_str()],
-            Term::Ret(None) | Term::Trap(_) => vec![],
-        };
-        if let Some(v) = args.into_iter().find(|v| foreign.contains(v)) {
+        if let Some(v) = term_operands(&b.term)
+            .into_iter()
+            .find(|v| foreign.contains(v))
+        {
             return bad("a return or a block argument", v, b.term_line);
         }
     }
@@ -778,6 +941,7 @@ impl<'m> Cg<'m> {
     /// externs an executable checks against its runtime (spec/ir-v0.md section 8.1).
     fn new(m: &'m Module, declared: &Module, pic: Option<Pic>) -> R<Self> {
         let mut cg = Cg {
+            structs: m.structs(),
             a: Asm::new(),
             m,
             fns: HashMap::new(),
@@ -807,9 +971,21 @@ impl<'m> Cg<'m> {
         }
         if let Some(pic) = &mut cg.pic {
             // A library imports every extern that kept code calls from its `needed`
-            // libraries.
+            // libraries, except the `Map` seed: `@rand_seed() -> u64` is the runtime's own
+            // `getrandom` routine, as in an executable, so no host provides it and none can
+            // call back from it (ADR-0030).
             for e in &m.externs {
                 let name = e.name.trim_start_matches('@');
+                if is_seed(name, &e.params, &e.ret) {
+                    if e.attrs.import.is_some() {
+                        return Err(format!(
+                            "extern @{name}: the `Map` seed is the runtime's own routine and is never imported from a library (ADR-0030)"
+                        ));
+                    }
+                    let l = cg.a.label();
+                    cg.rt.insert(name.to_string(), l);
+                    continue;
+                }
                 pic.by_name.insert(name.to_string(), pic.imports.len());
                 pic.imports.push(name.to_string());
             }
@@ -918,6 +1094,9 @@ impl<'m> Cg<'m> {
 struct Cg<'m> {
     a: Asm,
     m: &'m Module,
+    /// The module's struct definitions: `field.addr` through a struct written without
+    /// fields steps by the definition of its name (ADR-0038 decision 8).
+    structs: onuri_interp::ir::Structs<'m>,
     fns: HashMap<String, Label>,
     /// Address and type of each global.
     globals: HashMap<String, (u64, Ty)>,
@@ -1538,17 +1717,42 @@ impl<'m> Cg<'m> {
             self.e(alias::ret())?;
         }
         if let Some(&l) = self.rt.get("rand_seed") {
-            // getrandom(buf, 8, 0): the `Map` hash seed (RFC-0007 4.2). A failed call keeps the
-            // buffer's zero; the seed is then fixed, not unsafe.
+            // getrandom(buf, 8, 0): the `Map` hash seed (RFC-0007 4.2). When it fails (a kernel
+            // older than Linux 3.17, which some devices of Android API levels 21 to 25 run, gives
+            // ENOSYS; no Android app seccomp filter blocks it, ADR-0030 amendment 2), 8 bytes of
+            // /dev/urandom instead. When both fail the buffer keeps its zero: the seed is then
+            // fixed, not unsafe. Frame: [sp] the seed, [sp+8] the fd, [sp+16] the path.
+            let done = self.a.label();
             self.bind(l)?;
-            self.add_imm(SP, SP, -16)?;
+            self.add_imm(SP, SP, -32)?;
             self.st(ZR, SP, 0)?;
             self.mov(X0, SP)?;
             self.imm(X1, 8)?;
             self.imm(X2, 0)?;
             self.sys(nr::GETRANDOM)?;
+            self.cmp_imm(X0, 8)?;
+            self.bc(Cond::Eq, done)?;
+            self.imm(T0, i64::from_le_bytes(*b"/dev/ura"))?;
+            self.st(T0, SP, 16)?;
+            self.imm(T0, i64::from(u32::from_le_bytes(*b"ndom")))?;
+            self.st(T0, SP, 24)?;
+            // openat(AT_FDCWD, "/dev/urandom", O_RDONLY | O_CLOEXEC, 0)
+            self.imm(X0, -100)?;
+            self.add_imm(X1, SP, 16)?;
+            self.imm(X2, 0o2000000)?;
+            self.imm(Reg::X3, 0)?;
+            self.sys(nr::OPENAT)?;
+            self.cmp_imm(X0, 0)?;
+            self.bc(Cond::Lt, done)?;
+            self.st(X0, SP, 8)?;
+            self.mov(X1, SP)?;
+            self.imm(X2, 8)?;
+            self.sys(nr::READ)?;
+            self.ld(X0, SP, 8)?;
+            self.sys(nr::CLOSE)?;
+            self.bind(done)?;
             self.ld(X0, SP, 0)?;
-            self.add_imm(SP, SP, 16)?;
+            self.add_imm(SP, SP, 32)?;
             self.e(alias::ret())?;
         }
         if let Some(&l) = self.rt.get("clock.raw") {
@@ -1798,8 +2002,8 @@ impl<'m> Cg<'m> {
             Op::FieldAddr(p, k) => {
                 let pt = get(p)?;
                 match pointee(pt)? {
-                    Ty::Struct(_, fs) if (*k as usize) < fs.len() => {
-                        ptr_to(pt, fs[*k as usize].clone())
+                    Ty::Struct(n, fs) if (*k as usize) < self.structs.fields(n, fs).len() => {
+                        ptr_to(pt, self.structs.fields(n, fs)[*k as usize].clone())
                     }
                     t => return Err(format!("field.addr {k} on a pointer to {t:?}")),
                 }
@@ -1844,16 +2048,24 @@ impl<'m> Cg<'m> {
                 get(n)?;
                 Ty::Unit
             }
-            Op::Call(f, args) | Op::CallExtern(f, args) => {
+            // A function and an extern may share a name (a source `fn rand_seed` next to the
+            // `Map` seed import, #168): each call kind looks only in its own table.
+            Op::Call(f, args) => {
                 for a in args {
                     get(a)?;
                 }
-                if let Some(g) = self.m.func(f) {
-                    g.ret.clone()
-                } else if let Some(e) = self.m.ext(f) {
-                    e.ret.clone()
-                } else {
-                    return Err(format!("unknown function {f}"));
+                match self.m.func(f) {
+                    Some(g) => g.ret.clone(),
+                    None => return Err(format!("unknown function {f}")),
+                }
+            }
+            Op::CallExtern(f, args) => {
+                for a in args {
+                    get(a)?;
+                }
+                match self.m.ext(f) {
+                    Some(e) => e.ret.clone(),
+                    None => return Err(format!("call_extern {f}: not an extern")),
                 }
             }
             Op::CriticalEnter | Op::CriticalExit => Ty::Unit,
@@ -1941,24 +2153,31 @@ impl<'m> Cg<'m> {
     }
 
     /// The parameter types of the function or extern `f`.
-    fn sig(&self, f: &str) -> Option<Vec<Ty>> {
-        if let Some(g) = self.m.func(f) {
-            Some(g.params.iter().map(|(_, t)| t.clone()).collect())
-        } else {
-            self.m.ext(f).map(|e| e.params.clone())
+    /// The parameter types of a call's callee: a function for `call`, an extern for
+    /// `call_extern`, never the other (#168).
+    fn sig(&self, op: &Op) -> Option<Vec<Ty>> {
+        match op {
+            Op::Call(f, _) => self
+                .m
+                .func(f)
+                .map(|g| g.params.iter().map(|(_, t)| t.clone()).collect()),
+            Op::CallExtern(f, _) => self.m.ext(f).map(|e| e.params.clone()),
+            _ => None,
         }
     }
 
     fn func(&mut self, f: &Func) -> R<()> {
         let ty = self.types(f)?;
-        foreign_struct_ptrs(f, &ty)?;
+        foreign_struct_ptrs(self.m, f, &ty)?;
         // The outgoing stack-argument area: the most any call here needs.
         let mut out_slots = 0;
         let mut max_args = 0;
         for b in &f.blocks {
             for i in &b.insts {
                 if let Op::Call(g, _) | Op::CallExtern(g, _) = &i.op {
-                    let ps = self.sig(g).ok_or_else(|| format!("unknown function {g}"))?;
+                    let ps = self
+                        .sig(&i.op)
+                        .ok_or_else(|| format!("unknown function {g}"))?;
                     out_slots = out_slots.max(arg_locs(ps.iter()).1);
                 }
                 if let Op::CallIndirect(_, args) = &i.op {
@@ -2246,9 +2465,18 @@ impl<'m> Cg<'m> {
                 }
             }
             Op::FieldAddr(p, k) => {
-                let Ty::Struct(_, fs) = pointee(fr.ty(p)?)? else {
+                let Ty::Struct(n, fs) = pointee(fr.ty(p)?)? else {
                     return Err("field.addr needs a struct pointer".into());
                 };
+                // Never an offset over an empty field list: a struct without a definition
+                // has no field to point at.
+                let fs = self.structs.fields(n, fs);
+                if (*k as usize) >= fs.len() {
+                    return Err(format!(
+                        "field.addr {k}: struct {n} has {} field(s)",
+                        fs.len()
+                    ));
+                }
                 let off: u64 = fs[..*k as usize].iter().map(size).sum();
                 self.get(fr, T0, p)?;
                 self.add_imm(T0, T0, off as i64)?;
@@ -2324,7 +2552,11 @@ impl<'m> Cg<'m> {
             Op::CallExtern(f, args) => {
                 let name = f.trim_start_matches('@');
                 let l = match &self.pic {
-                    Some(pic) => pic.by_name.get(name).map(|&k| Callee::Import(k)),
+                    Some(pic) => pic
+                        .by_name
+                        .get(name)
+                        .map(|&k| Callee::Import(k))
+                        .or_else(|| self.rt.get(name).map(|&l| Callee::Label(l))),
                     None => self.rt.get(name).map(|&l| Callee::Label(l)),
                 };
                 let (Some(l), Some(e)) = (l, self.m.ext(f)) else {

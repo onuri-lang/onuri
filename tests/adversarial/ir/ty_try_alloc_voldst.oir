@@ -1,0 +1,12 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; review round 1 of #194, ADR-0038 decision 4): heap.try_alloc_n with a volatile destination (its success path is a plain store)
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u64 1073807360
+    %d = inttoptr %a, ptr<volatile ptr<u32, private>, private>
+    %n = const u32 1
+    %ok = heap.try_alloc_n u32, %n, %d
+    ret
+}

@@ -53,9 +53,23 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
     static LAYOUT_C: std::cell::RefCell<HashMap<String, CLayout>> =
         std::cell::RefCell::new(HashMap::new());
+    /// The `#[import(c = …)]` externs, by name (RFC-0011 4.5).
+    static C_IMPORTS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// Whether `n` is an `#[import(c = …)]` extern: every call of it needs `unsafe` (RFC-0011
+/// 4.10, N1).
+pub(super) fn c_import(n: &str) -> bool {
+    C_IMPORTS.with(|t| t.borrow().contains(n))
+}
+
+pub(super) fn set_c_import(n: &str) {
+    C_IMPORTS.with(|t| t.borrow_mut().insert(n.to_string()));
 }
 
 pub(super) fn reset() {
+    C_IMPORTS.with(|t| t.borrow_mut().clear());
     FN_TYS.with(|t| t.borrow_mut().clear());
     FN_ITEMS.with(|t| t.borrow_mut().clear());
     LAYOUT_C.with(|t| t.borrow_mut().clear());
@@ -909,7 +923,9 @@ pub(super) fn entry_null_checks(m: &mut ir::Module) {
             } else {
                 Vec::new()
             };
-            insts.push(super::inst(&c, Op::FnPtrIsNull(p), line));
+            let test = super::inst(&c, Op::FnPtrIsNull(p), line);
+            super::borrowck::rewrote(&f.name, [test.clone()], []);
+            insts.push(test);
             let b = ir::Block {
                 label,
                 params: if j == 0 {
@@ -945,7 +961,7 @@ impl Fx<'_> {
                 err(
                     line,
                     format!(
-                        "the address of the C function `{n}` is not in v0 yet: it needs `#[import(c = …)]` and an import address in IR (RFC-0011 section 8, core step 3)"
+                        "the address of the C function `{n}` is not in v0 yet: IR has no form for the address of an import (`func.addr` names a function with a body; RFC-0011 section 10.7, C5)"
                     ),
                 )
                 .with("rule", "not_in_v0")
@@ -1330,5 +1346,106 @@ impl Fx<'_> {
             }
         }
         Ok(())
+    }
+}
+
+impl Fx<'_> {
+    /// `jnix_env_call(env, f)`, made only by the generated `JNI_OnLoad` (ADR-0037): calls
+    /// `f: fn(&Env) -> i32` with the load's `JNIEnv*`, which `GetEnv` wrote as a `u64`. This
+    /// is the one place a reference is made from an integer and passed on: the word is the
+    /// `JNIEnv*` the JVM gave this thread, which is what a native's `env` parameter is.
+    pub(super) fn jni_env_call(&mut self, args: &[Expr], line: usize) -> R<String> {
+        let [env, f] = args else {
+            return Err(err(line, "`jnix_env_call` takes two arguments"));
+        };
+        let u64t = Ty::Int {
+            signed: false,
+            bits: 64,
+        };
+        let (Some(env), _) = self.expr(env, Some(&u64t))? else {
+            return Err(err(line, "`jnix_env_call`: env"));
+        };
+        let (Some(fp), Ty::FnPtr(sig)) = self.expr(f, None)? else {
+            return Err(err(line, "`jnix_env_call` takes a function pointer"));
+        };
+        // Exactly `fn(&Env) -> i32`, as written in source: not `&mut Env`, not another
+        // struct, no capability (ADR-0041 decision 5). `cg-a64` accepts the pointer made
+        // here only in this form.
+        let [pt @ Ty::Ptr { .. }] = sig.params.as_slice() else {
+            return Err(err(line, "`jnix_env_call` takes a `fn(&Env) -> i32`"));
+        };
+        if fn_name(&sig) != "fn(&Env) -> i32" {
+            return Err(err(line, "`jnix_env_call` takes a `fn(&Env) -> i32`"));
+        }
+        let p = self.emit(Op::IntToPtr(env, pt.clone()), line);
+        Ok(self.emit(Op::CallIndirect(fp, vec![p]), line))
+    }
+
+    /// `jnix_register(env, cls, name, sig, f)`, made only by the generated `JNI_OnLoad`
+    /// (`front::jni`, ADR-0031): `RegisterNatives(env, cls, &method, 1)` with a
+    /// `JNINativeMethod { name, signature, fnPtr }` on the stack. The record holds Onuri
+    /// addresses (the two name buffers and the glue's code address), which only IR can store:
+    /// source has no `ptrtoint` (section 10.7, C1). `env` is the load's `JNIEnv*` as a `u64`;
+    /// the table is read like `(*s.f).g` (ADR-0024 decision 1). The caller has checked that the
+    /// `RegisterNatives` slot is not null.
+    pub(super) fn jni_register(&mut self, args: &[Expr], line: usize) -> R<String> {
+        let [env, cls, name, sig, f] = args else {
+            return Err(err(line, "`jnix_register` takes five arguments"));
+        };
+        let u64t = Ty::Int {
+            signed: false,
+            bits: 64,
+        };
+        let i32t = Ty::Int {
+            signed: true,
+            bits: 32,
+        };
+        let (Some(env), _) = self.expr(env, Some(&u64t))? else {
+            return Err(err(line, "`jnix_register`: env"));
+        };
+        let (Some(cls), _) = self.expr(cls, Some(&u64t))? else {
+            return Err(err(line, "`jnix_register`: class"));
+        };
+        let (name, name_ty, _) = self.place(name)?;
+        let (sig, sig_ty, _) = self.place(sig)?;
+        let (Some(fp), fty @ Ty::FnPtr(_)) = self.expr(f, None)? else {
+            return Err(err(line, "`jnix_register` takes a function pointer"));
+        };
+        let ptr = |t: Ty| Ty::Ptr {
+            volatile: false,
+            pointee: Box::new(t),
+            space: ir::Space::Private,
+        };
+        let tag = self.fresh("");
+        let nm = Ty::Struct(
+            format!("jnix.NativeMethod{tag}"),
+            vec![ptr(name_ty), ptr(sig_ty), fty],
+        );
+        let m = self.slot(nm.clone(), line);
+        for (k, v) in [name, sig, fp].into_iter().enumerate() {
+            let a = self.emit(Op::FieldAddr(m.clone(), k as u32), line);
+            self.emit_void(Op::Store(a, v), line);
+        }
+        let word = Ty::Struct("jnix.EnvWord".into(), vec![u64t.clone()]);
+        let p = self.emit(Op::IntToPtr(env.clone(), ptr(word)), line);
+        let w = self.emit(Op::FieldAddr(p, 0), line);
+        let table = self.emit(Op::Load(w), line);
+        let rn = ir::FnSig {
+            params: vec![u64t.clone(), u64t.clone(), ptr(nm), i32t.clone()],
+            ret: i32t.clone(),
+            no_heap: false,
+            ui_thread: false,
+            src: Default::default(),
+        };
+        let slot = super::super::jni::env_index("RegisterNatives") as u64;
+        let view = Ty::Struct(
+            format!("jnix.RegisterNatives{tag}"),
+            vec![Ty::Array(Box::new(u64t), slot), Ty::FnPtr(Box::new(rn))],
+        );
+        let t = self.emit(Op::IntToPtr(table, ptr(view)), line);
+        let fa = self.emit(Op::FieldAddr(t, 1), line);
+        let rnf = self.emit(Op::Load(fa), line);
+        let one = self.emit(Op::Const(i32t, ir::Lit::Int(1)), line);
+        Ok(self.emit(Op::CallIndirect(rnf, vec![env, cls, m, one]), line))
     }
 }

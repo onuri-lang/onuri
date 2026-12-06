@@ -1,0 +1,14 @@
+// Adversarial corpus (IR verifier, struct definitions; review round 1 of #194, ADR-0038 decision 8): a class the program uses in a signature and never allocates; no type in the module writes its fields, so its layout comes from the module's struct definitions
+// candidate: c
+extern fn output(v: u32);
+mod m {
+    #![memory(rc)]
+    class Leaf { v: u32, w: u32 }
+    class Pair { a: Leaf, b: Leaf }
+    fn sum(p: Pair) -> u32 { return p.a.v + p.b.w; }
+    fn twice(l: Leaf) -> u32 { return l.w + l.w; }
+    #[entry] fn main() {
+        let x = Leaf { v: 5u32, w: 9u32 };
+        output(twice(x));
+    }
+}

@@ -116,12 +116,13 @@ fn recursion_needs_a_bound() {
 }
 
 #[test]
-fn plain_access_to_device_memory_is_a_runtime_error() {
-    // E7
+fn plain_access_to_device_memory_is_a_verify_error() {
+    // E7: the verifier refuses a plain access through a volatile pointer (spec section 8,
+    // ADR-0038); before, the interpreter stopped at run time and Thumb stored.
     let src = L1.replace("volatile.store %led, %w", "store %led, %w");
     let m = parse(&src).unwrap();
-    let mut vm = Machine::new(&m, EmbeddedHost::new(2)).unwrap();
-    let d = vm.run_entry().unwrap_err();
+    let d = Machine::new(&m, EmbeddedHost::new(2)).err().unwrap();
+    assert_eq!(d.kind, "verify", "{d:?}");
     assert!(d.msg.contains("E7"), "{d:?}");
 }
 

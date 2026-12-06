@@ -1,0 +1,21 @@
+// RFC-0013 §11.4 (review of #182, round 2), rejected by both checkers; run with the loan pass off. Control of async_stale_mut_store_beside_a_spill: no view of a literal with a dynamic bound, so nothing is spilled.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+extern fn input(i: u32) -> u32;
+global var tk: u32 = 0;
+fn tick(w: Waker) -> Option<u32> { tk = tk + 1; if tk % 2 == 1 { return None; } return Some(tk); }
+#[tasks(1)] async fn t(k: u32) {
+    let lit = "abcdef";
+    var n = 1u32;
+    let x = await tick();
+    let j = input(1); let r = &mut n; n = 5; let part = [7u32]; *r = j;
+    let y = await tick();
+    output(n + x + y + part[0] as u32);
+}
+#[entry] fn main() {
+    t::start(0, 1);
+    var i = 0u32; var d = false;
+    while i < 12 && !d { d = t::poll(0, Waker { slot: 0, gen: 1 }); i += 1; }
+    output(99);
+}

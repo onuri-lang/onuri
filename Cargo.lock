@@ -15,6 +15,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cg-spirv"
+version = "0.1.0"
+dependencies = [
+ "irsmith",
+ "onuri-interp",
+]
+
+[[package]]
 name = "cg-thumb"
 version = "0.1.0"
 dependencies = [

@@ -8,6 +8,8 @@
 //!     of each backend and class are also minimized to `<backend>-<seed>.oir` (N = 3). Exits
 //!     1 on any mismatch, rejection, timeout or unusable program.
 //! irsmith show SEED             Prints the program of SEED.
+//! irsmith show-gpu SEED         Prints the kernel of SEED of the `gpu` profile with its launch
+//!                               (compared on a device by `cg-spirv/tests/smith.rs`).
 //! irsmith check FILE.oir        Runs a repro (its `; cases:` line) everywhere and prints the ends.
 //! irsmith reduce FILE.oir --backend B --case "1 2" [--budget N]
 //! irsmith cover [--from S] [--count N]
@@ -63,7 +65,7 @@ fn die(msg: &str) -> ! {
 fn main() {
     let mut all: Vec<String> = std::env::args().skip(1).collect();
     if all.is_empty() {
-        die("usage: irsmith run|show|check|reduce|cover … (see the source docs)");
+        die("usage: irsmith run|show|show-gpu|check|reduce|cover … (see the source docs)");
     }
     let cmd = all.remove(0);
     let mut a = Args { rest: all };
@@ -77,6 +79,14 @@ fn main() {
                 .unwrap_or_else(|| die("show SEED"));
             let p = generator::generate(seed);
             print!("{}", repro_text(&p.module, &p.cases, &[header(&p)]));
+        }
+        "show-gpu" => {
+            let seed: u64 = a
+                .rest
+                .first()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| die("show-gpu SEED"));
+            print!("{}", irsmith::gpu::generate(seed).repro(&[]));
         }
         "check" => cmd_check(&mut a),
         "reduce" => cmd_reduce(&mut a),

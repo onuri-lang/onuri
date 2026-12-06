@@ -655,6 +655,27 @@ const FNPTR_USES: [(&str, &str); 5] = [
     ("fnptr", "    ret"),
 ];
 
+/// RFC-0011 sections 4.6 and 4.10: Thumb has no foreign calls, so an `import("lib", "sym")`
+/// extern is `unsupported_target`, also when no code calls it.
+#[test]
+fn imports_are_unsupported_target() {
+    for body in ["    call_extern @wfi()\n    ret", "    ret"] {
+        let src = format!(
+            "onuri.ir 0\nimport(\"libc.so\", \"wfi\")\nextern fn @wfi() -> unit\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n"
+        );
+        let m = parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let Err(e) = lower(&m, &opts()) else {
+            panic!("lowered, but must fail:\n{src}");
+        };
+        assert_eq!(e.kind, "unsupported_target", "{}", e.to_json());
+        assert!(
+            e.extra.contains(&("inst", "import".to_string())),
+            "{}",
+            e.to_json()
+        );
+    }
+}
+
 /// RFC-0011 section 4.2: embedded is in maintenance, so cg-thumb rejects every function
 /// pointer form with a structured `unsupported_target` error naming it, and never
 /// miscompiles one. The last case has a `fnptr` only in a signature.
@@ -847,13 +868,13 @@ fn rejects_unsupported_programs() {
         ))
         .contains("volatile access")
     );
-    // No volatile bool (the interpreter has none either).
+    // No volatile bool (the interpreter has none either): the verifier refuses it first.
     assert!(
         lower_err(&main_ir(
             "unit",
             "  %a = const u64 0x40020000\n  %p = inttoptr %a, ptr<volatile bool, private>\n  %t = const bool true\n  volatile.store %p, %t\n  ret"
         ))
-        .contains("8 to 32-bit integers only")
+        .contains("volatile.store: needs a pointer to a volatile integer")
     );
     // The IR verifier runs first.
     assert!(
@@ -2046,4 +2067,39 @@ fn function_pointer_programs_from_source_are_unsupported_target() {
         };
         assert_eq!(e.kind, "unsupported_target", "{name}: {}", e.to_json());
     }
+}
+
+/// #168: a function and an extern of the same name. The Thumb backend has no `Map` seed
+/// (`@rand_seed` is unsupported here), so the clash is made with `@output`: `call` takes the
+/// function's type (`u64`, stored to a `u64` slot) and `call_extern` the extern's, as on the
+/// interpreter.
+#[test]
+fn a_function_and_an_extern_may_share_a_name() {
+    let src = "onuri.ir 0
+extern fn @output(u32) -> unit
+fn @output(%x: u32) -> u64 {
+^entry:
+    %w = zext.u64 %x
+    %one = const u64 1
+    %r = add.wrap %w, %one
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = stack.alloc u64
+    %six = const u32 6
+    %l = call @output(%six)
+    store %p, %l
+    %t = load %p
+    %v = trunc.u32 %t
+    call_extern @output(%v)
+    ret
+}
+";
+    let m = parse(src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let want = expected(&m, Some(&[]));
+    assert_eq!(want, ("O 00000007\nret\n".into(), 0));
+    let img = lower(&m, &opts_for(Some(&[]))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(sim(&img.elf, false), Ok(want));
 }

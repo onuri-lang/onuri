@@ -678,6 +678,24 @@ pub fn lower(m: &IrModule, opts: &Options) -> R<Lowered> {
         .with("inst", inst)
         .with("fn", item));
     }
+    // RFC-0011 section 4.5: on Wasm the one import module is `js`. A C library cannot be
+    // bound here, so `import("libc.so", …)` is refused, on the module as written.
+    if let Some(e) = m
+        .externs
+        .iter()
+        .find(|e| matches!(&e.attrs.import, Some((lib, _)) if lib != "js"))
+    {
+        let lib = &e.attrs.import.as_ref().expect("matched above").0;
+        return Err(unsupported(
+            0,
+            format!(
+                "{}: import(\"{lib}\", …) names a C library; a Wasm module imports only from `js` (RFC-0011 4.5)",
+                e.name
+            ),
+        )
+        .with("inst", "import")
+        .with("fn", e.name.clone()));
+    }
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;
     onuri_interp::ir::prune::require(&pruned, "cg-wasm", IR_ROOTS)?;
     // The first build offers every trap stub and records which ones the
@@ -865,7 +883,14 @@ struct Built {
 /// The module-level facts every function body needs.
 struct Ctx<'a> {
     m: &'a IrModule,
+    /// The module's struct definitions: `field.addr` through a struct written without
+    /// fields steps by the definition of its name (ADR-0038 decision 8).
+    structs: onuri_interp::ir::Structs<'a>,
+    /// Wasm index of each IR function.
     funcs: HashMap<&'a str, FuncIdx>,
+    /// Wasm index of each extern (its import or its glue): a separate table, since a function
+    /// and an extern may share a name (#168).
+    externs: HashMap<&'a str, FuncIdx>,
     globals: HashMap<&'a str, u32>,
     sp: Option<GlobalIdx>,
     stack_top: u32,
@@ -931,6 +956,8 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
     let (scoped, owned) = tables_needed(plans, opts);
     let mut w = Module::new();
     let mut funcs = HashMap::new();
+    // Externs apart from functions: a function and an extern may share a name (#168).
+    let mut externs = HashMap::new();
     let mut imports: Vec<(String, FuncType)> = Vec::new();
     let mut import_sigs = Vec::new();
     let mut bound: Vec<Option<Bound>> = Vec::new();
@@ -977,7 +1004,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
             Plan::Raw => {
                 let ty = raw_import_type(e, name, &mut host_reads_memory)?;
                 let idx = add_import(&mut w, name, ty, sig, None)?;
-                funcs.insert(e.name.as_str(), idx);
+                externs.insert(e.name.as_str(), idx);
                 (None, None)
             }
             Plan::Direct(si) => {
@@ -989,7 +1016,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
                     sig,
                     Some(Bound::Js(si.clone())),
                 )?;
-                funcs.insert(e.name.as_str(), idx);
+                externs.insert(e.name.as_str(), idx);
                 (None, None)
             }
             Plan::Js(si) => {
@@ -1091,7 +1118,7 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
         }
         let rs: Vec<ValType> = val_type(&e.ret, 0)?.into_iter().collect();
         let idx = w.declare_func(FuncType::new(&ps, &rs)).map_err(internal)?;
-        funcs.insert(e.name.as_str(), idx);
+        externs.insert(e.name.as_str(), idx);
         glue_fns.push(Some(idx));
     }
     // Export types: overrides checked against the IR, the rest derived.
@@ -1345,8 +1372,10 @@ fn build(m: &IrModule, opts: &Options, plans: &[Plan], kinds: &[usize]) -> R<Bui
     }
 
     let cx = Ctx {
+        structs: m.structs(),
         m,
         funcs,
+        externs,
         globals,
         sp,
         stack_top,
@@ -1957,9 +1986,13 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                         _ => ty.get(p.as_str()).cloned().unwrap_or(Ty::Unit),
                     },
                     Op::FieldAddr(p, k) => match pointee(ty.get(p.as_str())) {
-                        Some(Ty::Struct(_, fs)) => {
-                            ptr_to(fs.get(*k as usize).cloned().unwrap_or(Ty::Unit))
-                        }
+                        Some(Ty::Struct(n, fs)) => ptr_to(
+                            cx.structs
+                                .fields(n, fs)
+                                .get(*k as usize)
+                                .cloned()
+                                .unwrap_or(Ty::Unit),
+                        ),
                         _ => Ty::Unit,
                     },
                     Op::Load(p) | Op::AtomicLoad(p) => {
@@ -2569,10 +2602,18 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
             }
             Op::FieldAddr(p, k) => {
                 let pt = self.ty(p)?;
+                // Never an offset over an empty field list (#190 item 2): a struct without
+                // a definition has no field to point at.
                 let fs = match pointee(Some(&pt)) {
-                    Some(Ty::Struct(_, fs)) => fs.clone(),
+                    Some(Ty::Struct(n, fs)) => self.cx.structs.fields(n, fs).to_vec(),
                     _ => return Err(unsupported(self.line, "field.addr of a non-struct")),
                 };
+                if (*k as usize) >= fs.len() {
+                    return Err(unsupported(
+                        self.line,
+                        "field.addr of a field the struct does not have",
+                    ));
+                }
                 let mut off = 0u32;
                 for f in fs.iter().take(*k as usize) {
                     off = off
@@ -2688,7 +2729,7 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                 Ok(())
             }
             Op::CallExtern(g, args) => {
-                let idx = self.cx.funcs[g.as_str()];
+                let idx = self.cx.externs[g.as_str()];
                 for a in args {
                     self.get(a)?;
                 }
@@ -2696,9 +2737,15 @@ impl<'a, 'm, 'u> Fx<'a, 'm, 'u> {
                 let ret = self.cx.m.ext(g).map_or(Ty::Unit, |e| e.ret.clone());
                 match ret {
                     Ty::Unit => Ok(()),
-                    // A host may give any `i32` for a bool.
+                    // A host may give any `i32` for a bool: one that is not 0 or 1 is not a
+                    // `bool`, and the call traps `js_bad_value` (the interpreter stops with
+                    // an error there, cg-a64 traps `boundary_bool`; #190 item 6), as silent
+                    // normalizing would run on with a value the host never gave.
                     Ty::Bool => {
-                        self.ops([Instr::I32Const(0), Instr::Num(I32Ne)])?;
+                        let l = self.scratch32();
+                        self.ops([Instr::LocalTee(l.0), Instr::I32Const(1), Instr::Num(I32GtU)])?;
+                        self.trap_if(T_VALUE)?;
+                        self.op(Instr::LocalGet(l.0))?;
                         self.set(d)
                     }
                     _ => self.set(d),

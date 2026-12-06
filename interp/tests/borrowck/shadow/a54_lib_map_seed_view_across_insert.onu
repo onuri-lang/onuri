@@ -1,0 +1,11 @@
+// ir: accept — ADR-0030, C library: a view of `G` live across `M.insert`, whose only extern call is the seed read; the export that clears `G` cannot run from it
+// lib
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var M: Map<u32, u32> = Map::new();
+#[export("ex")] pub fn ex() { G.clear(); }
+#[export("run")] pub fn run() -> u32 {
+    let _ = G.push(1u32);
+    let s = G.as_slice();
+    M.insert(1u32, 2u32);
+    return s[0];
+}

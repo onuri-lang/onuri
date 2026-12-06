@@ -1,0 +1,9 @@
+// Adversarial corpus (#187): the assignment sits in both branches of an `if` (one in `critical`) while a view is live
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var GD: FixedVec<Conn, 4> = FixedVec::new();
+fn close(c: Conn) { G.clear(); }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); let _ = GD.push(Conn { id: 1 }); }
+fn mk() -> FixedVec<Conn, 4> { return FixedVec::new(); }
+#[entry] fn main() { fill(); let s = G.as_slice(); if s.len() > 9 { GD = mk(); } else { critical { GD = FixedVec::new(); } } output(s[2]); }

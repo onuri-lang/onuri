@@ -1,0 +1,7 @@
+// reenter: @cb
+extern fn output(v: u32);
+extern fn ext_call();
+extern fn register(f: unsafe fn());
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn cb() { G.clear(); }
+#[entry] fn main() { let _ = G.push(1); unsafe { register(cb); } let s = G.as_slice(); unsafe { ext_call(); } output(s[0]); }

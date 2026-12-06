@@ -295,6 +295,22 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
         .with("fn", item)
         .to_json());
     }
+    // RFC-0011 sections 4.10 and 7: this backend writes static executables, so a C import
+    // has nothing to bind it. Read from the module as written: an import no code calls is
+    // refused too (spec/ir-v0.md section 8.1).
+    if let Some((item, lib)) = m.import_use() {
+        return Err(onuri_interp::Diag::new(
+            "unsupported_target",
+            0,
+            format!(
+                "import(\"{lib}\", …) is not supported by the x86-64 backend in stage 2: its images are static executables with no dynamic imports (RFC-0011 4.10)"
+            ),
+        )
+        .with("target", "x86-64")
+        .with("inst", "import")
+        .with("fn", item)
+        .to_json());
+    }
     // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
     onuri_interp::check::threads(m, false).map_err(|e| e[0].to_json())?;
     let declared = m;
@@ -304,6 +320,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
     let mut a = Asm::new();
     let trap = a.label();
     let mut cg = Cg {
+        structs: m.structs(),
         a,
         m,
         fns: HashMap::new(),
@@ -437,6 +454,9 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
 struct Cg<'m> {
     a: Asm,
     m: &'m Module,
+    /// The module's struct definitions: `field.addr` through a struct written without
+    /// fields steps by the definition of its name (ADR-0038 decision 8).
+    structs: onuri_interp::ir::Structs<'m>,
     fns: HashMap<String, Label>,
     /// Address and type of each global.
     globals: HashMap<String, (i32, Ty)>,
@@ -1870,8 +1890,8 @@ impl<'m> Cg<'m> {
             Op::FieldAddr(p, k) => {
                 let pt = get(p)?;
                 match pointee(pt)? {
-                    Ty::Struct(_, fs) if (*k as usize) < fs.len() => {
-                        ptr_to(pt, fs[*k as usize].clone())
+                    Ty::Struct(n, fs) if (*k as usize) < self.structs.fields(n, fs).len() => {
+                        ptr_to(pt, self.structs.fields(n, fs)[*k as usize].clone())
                     }
                     t => return Err(format!("field.addr {k} on a pointer to {t:?}")),
                 }
@@ -1920,16 +1940,24 @@ impl<'m> Cg<'m> {
                 get(n)?;
                 Ty::Unit
             }
-            Op::Call(f, args) | Op::CallExtern(f, args) => {
+            // A function and an extern may share a name (a source `fn rand_seed` next to the
+            // `Map` seed import, #168): each call kind looks only in its own table.
+            Op::Call(f, args) => {
                 for a in args {
                     get(a)?;
                 }
-                if let Some(g) = self.m.func(f) {
-                    g.ret.clone()
-                } else if let Some(e) = self.m.ext(f) {
-                    e.ret.clone()
-                } else {
-                    return Err(format!("unknown function {f}"));
+                match self.m.func(f) {
+                    Some(g) => g.ret.clone(),
+                    None => return Err(format!("unknown function {f}")),
+                }
+            }
+            Op::CallExtern(f, args) => {
+                for a in args {
+                    get(a)?;
+                }
+                match self.m.ext(f) {
+                    Some(e) => e.ret.clone(),
+                    None => return Err(format!("call_extern {f}: not an extern")),
                 }
             }
             Op::CriticalEnter | Op::CriticalExit => Ty::Unit,
@@ -1986,9 +2014,14 @@ impl<'m> Cg<'m> {
             });
         };
         let mut wide: HashMap<String, i64> = HashMap::new();
-        for b in &f.blocks {
-            for (p, _) in &b.params {
-                alloc(&mut wide, p);
+        for (bi, b) in f.blocks.iter().enumerate() {
+            // The entry block's parameters, when present, restate the function's (spec/ir-v0.md
+            // section 8): they are the caller's argument slots above, not new values. A frame
+            // slot for them would shadow the argument and read as garbage.
+            if bi > 0 {
+                for (p, _) in &b.params {
+                    alloc(&mut wide, p);
+                }
             }
             for i in &b.insts {
                 if let Some(d) = &i.dest {
@@ -2225,9 +2258,18 @@ impl<'m> Cg<'m> {
                 self.alu(AluOp::Add, RAX, RCX)?;
             }
             Op::FieldAddr(p, k) => {
-                let Ty::Struct(_, fs) = pointee(fr.ty(p)?)? else {
+                let Ty::Struct(n, fs) = pointee(fr.ty(p)?)? else {
                     return Err("field.addr needs a struct pointer".into());
                 };
+                // Never an offset over an empty field list: a struct without a definition
+                // has no field to point at.
+                let fs = self.structs.fields(n, fs);
+                if (*k as usize) >= fs.len() {
+                    return Err(format!(
+                        "field.addr {k}: struct {n} has {} field(s)",
+                        fs.len()
+                    ));
+                }
                 let off: u64 = fs[..*k as usize].iter().map(size).sum();
                 self.ld(RAX, fr.at(p)?)?;
                 // An offset past i32 (a field of a huge heap object) is added from a register.

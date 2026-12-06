@@ -1,0 +1,12 @@
+// ir: accept — ADR-0029: `G.len()` read under a written `&mut G` is a number; after `r.truncate(0)` the index `G[n - 1]` is checked against the current length (a bounds trap, not a stale read)
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn f1() -> u32 {
+    let r = &mut G;
+    let _ = r.push(5u32);
+    let n = G.len();
+    r.truncate(0);
+    let _ = r.push(6u32);
+    return n;
+}
+#[entry] fn main() { let _ = G.push(1u32); let n = f1(); output(G[n - 1]); }

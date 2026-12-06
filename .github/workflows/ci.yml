@@ -73,6 +73,12 @@ jobs:
           ONURI_JNI_JVM=1 cargo test -p cg-a64 --test jni_roundtrip -- --nocapture jvm_round_trip 2>&1 | tee jni.log
           grep -F 'cg-a64 jni round trip: PASS on a real JVM' jni.log
           grep -E 'onuri jni round trip: PASS [0-9]+ cases on aarch64' jni.log
+      - run: |
+          set -o pipefail
+          cargo test -p cg-a64 --test android_native native_host -- --nocapture 2>&1 | tee android.log
+          grep -E '^cg-a64 android native host: L1 PASS \(2 scripts\) on native arm64$' android.log
+          grep -E '^cg-a64 android native host: L2 PASS \(3 scripts, 7 background threads\) on native arm64$' android.log
+          grep -E '^cg-a64 android native host: attacks PASS \([0-9]+ cases\) on native arm64$' android.log
   wasm-node:
     # ADR-0010 decision 7 (2b-2d): the cg-wasm tests that run modules and the
     # generated JS shim on Node.js LTS. Each prints `cg-wasm node <name>: PASS`
@@ -110,3 +116,23 @@ jobs:
           grep -E '^selfhost thumb2: full interpreter run matches the Rust encoder \([0-9]+ images\)$' selfhost.log
           grep -E '^selfhost thumb2 \(interpreter, full\): the image files of [0-9]+ images of [0-9]+ oracle programs .* match the Rust back end$' selfhost.log
           grep -E '^selfhost thumb2 \(x86-64\): the image files of [0-9]+ images of [0-9]+ oracle programs .* match the Rust back end$' selfhost.log
+  gpu-lavapipe:
+    # ADR-0025 decision 8 (5b on lavapipe): spirv-val, the oracle corpus and
+    # the irsmith gpu smoke run (ADR-0033) on Mesa's software Vulkan.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 spirv-tools
+      - run: dpkg-query -W mesa-vulkan-drivers libvulkan1 spirv-tools
+      - run: rustup toolchain install stable --profile minimal
+      # Fail if validation, the oracle or the smoke run was skipped.
+      - run: |
+          set -o pipefail
+          spirv-val --version
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json ONURI_VULKAN=1 ONURI_SPIRV_VAL=spirv-val \
+            cargo test --release -p cg-spirv -- --nocapture --test-threads=1 2>&1 | tee gpu.log
+          grep -E '^cg-spirv spirv-val: ([0-9]+) modules, \1 valid$' gpu.log
+          grep -E '^cg-spirv vulkan oracle \(.*\): [0-9]+ kernels PASS$' gpu.log
+          grep -E '^cg-spirv gpu smith spirv-val: 200 modules, 200 valid$' gpu.log
+          grep -E '^cg-spirv gpu smith \(.*\): 200 kernels, 200 agree, 0 mismatches$' gpu.log

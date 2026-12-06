@@ -1,6 +1,6 @@
 # ADR-0024: The JNI round trip before `std::jni` (criterion 1c, interim)
 
-- **Status:** Accepted
+- **Status:** Accepted; decision 3 superseded by ADR-0031 (the 1c library uses `#[export(jni = …)]`)
 - **Date:** 2026-12-03
 - **Decided by:** the Android-lane author under ADR-0007 principle 2. Each decision is within RFC-0011's accepted text or is an interim form that RFC-0011's own steps replace, so it is easy to reverse (principle 6).
 - **Decides:** how criterion 1c (ADR-0010) is built and tested before RFC-0011's `std::jni` and `#[export(jni = …)]` exist
@@ -81,5 +81,5 @@ To revert: none needed; this records where the evidence comes from.
   - `IsInstanceOf` on object parameters;
   - the `jni_exception_pending` trap;
   - `std::jni`.
-- The interpreter does not run `(*s.f).g`. The native layers are the only runners of the 1c library until `host.jni` exists.
+- The interpreter did not run `(*s.f).g`; the native layers were the only runners of the 1c library until `host.jni` (RFC-0011 core step 4, ADR-0034), which runs it and is compared with them.
 - The library is `libonuri_jni.so`, 25,456 bytes. Most of that is the RFC-0006 text library. 1d's 16 KiB limit is set for L1, not for this library.

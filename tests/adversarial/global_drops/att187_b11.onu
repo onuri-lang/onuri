@@ -1,0 +1,7 @@
+// Adversarial corpus (#187): an enum payload in a global (not a global v0 has), assigned over
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+enum E { A, B(Conn) }
+global var X: E = E::A;
+fn close(c: Conn) { output(c.id); X = E::A; }
+#[entry] fn main() { X = E::B(Conn { id: 1 }); X = E::A; }

@@ -1,0 +1,8 @@
+// Adversarial corpus (#187): `v[0].clear()` through a `&mut` parameter that aliases a nested global; the destructor pops the global
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<FixedVec<Conn, 2>, 2> = FixedVec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { let _ = G.pop(); } }
+fn fill() { let _ = G.push(FixedVec::new()); let _ = G[0].push(Conn { id: 1 }); let _ = G[0].push(Conn { id: 2 }); }
+fn f(v: &mut FixedVec<FixedVec<Conn, 2>, 2>) { v[0].clear(); }
+#[entry] fn main() { fill(); f(&mut G); }

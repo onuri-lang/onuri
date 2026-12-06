@@ -1,0 +1,12 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: an import shadowed by a local of the same name, and called through it.
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+fn one() -> i32 { return 1; }
+#[entry]
+fn main() -> u32 {
+    let getpid: fn() -> i32 = one;
+    let p = getpid();
+    if p == 1 { return 1; }
+    return 0;
+}

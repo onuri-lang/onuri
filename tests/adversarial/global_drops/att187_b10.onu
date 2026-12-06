@@ -1,0 +1,6 @@
+// Adversarial corpus (#187): a global heap Map of resources (global_holds_resource), assigned over; the destructor grows it
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var M: Map<u32, Conn> = Map::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { for i in 20..60 { let _ = M.insert(i, Conn { id: i }); } } }
+#[entry] fn main() { let _ = M.insert(7, Conn { id: 1 }); let _ = M.insert(8, Conn { id: 3 }); M = Map::new(); output(900 + M.len()); }

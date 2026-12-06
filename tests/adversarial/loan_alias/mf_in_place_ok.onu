@@ -1,0 +1,9 @@
+// accept: the field used in place stays `&mut` (`&mut hm.d[..]`, `hm.d[0] = …`)
+extern fn output(v: u32);
+resource struct HM { d: &mut [u32], at: u32 }
+fn wr(s: &mut [u32]) { if s.len() > 0 { s[0] = 8u32; } }
+#[entry] fn main() {
+    var a = [1u32, 2, 3, 4];
+    var hm = HM { d: &mut a[0..2], at: 0 };
+    wr(&mut hm.d[0..2]); hm.d[1] = 6; output(hm.d[0] + hm.d[1]);
+}

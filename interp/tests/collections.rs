@@ -458,6 +458,38 @@ fn map_struct_keys_and_seed() {
     assert!(unseeded.ext("@rand_seed").is_none());
 }
 
+/// ADR-0030: the `Map` generator reuses a source declaration of `rand_seed`, so it must be
+/// `() -> u64`. Any other signature is rejected (a `-> u32` one stored a `u32` into the `u64`
+/// seed); the right one, in a program or a C library, is accepted and is the seed.
+#[test]
+fn a_source_rand_seed_must_have_the_runtime_signature() {
+    let map = "var m: Map<u32, u32> = Map::new(); let _ = m.insert(1u32, 2u32);";
+    for decl in [
+        "extern fn rand_seed() -> u32;",
+        "extern fn rand_seed() -> i64;",
+        "extern fn rand_seed(x: u32) -> u64;",
+        "extern fn rand_seed();",
+    ] {
+        let src = format!("{decl}\n#[entry] fn main() -> u32 {{ {map} return 0; }}");
+        let d = err(&src);
+        assert!(
+            d.extra
+                .iter()
+                .any(|(k, v)| *k == "rule" && v == "runtime_import_signature"),
+            "{decl}: {}",
+            d.to_json()
+        );
+        let lib =
+            format!("// lib\n{decl}\n#[export(\"f\")] pub fn f() -> u32 {{ {map} return 0; }}");
+        let d = onuri_interp::front::compile_library(&lib, Candidate::A).unwrap_err();
+        assert!(d.msg.contains("`rand_seed`"), "{decl}: {}", d.to_json());
+    }
+    let ok = format!(
+        "extern fn rand_seed() -> u64;\n#[entry] fn main() -> u32 {{ {map} return (rand_seed() as u32) - (rand_seed() as u32); }}"
+    );
+    assert_eq!(ret(&ok), 0);
+}
+
 #[test]
 fn fixed_string_is_bounded_text() {
     // RFC-0007 4.5 `FixedString<N>` over RFC-0006 text: `push_str` takes `&str` only, gives
@@ -1774,4 +1806,44 @@ fn rd(s: &[u32]) -> u32 { return s[3]; }
         "{H}#[entry] fn main() -> u32 {{ fill(); var t = 0u32; critical {{ t = rd(G.as_slice()); let s = G.as_slice(); let x = s[3]; bump(); t = t + x + G.len(); }} return t; }}"
     );
     assert_eq!(ret(&src), 4 + 4 + 1);
+}
+
+/// #168: `rand_seed` is the import the compiler adds for a seeded `Map`, so no item but that
+/// extern may take the name: a function (with or without a `Map`; a local `fn rand_seed() -> u32`
+/// used to reach the AArch64 backend, which typed the seed read from it), a global, a const or a
+/// type. In a program and in a C library alike. The extern itself stays accepted
+/// (`a_source_rand_seed_must_have_the_runtime_signature`).
+#[test]
+fn no_item_but_the_extern_may_be_named_rand_seed() {
+    let map = "var m: Map<u32, u32> = Map::new(); let _ = m.insert(1u32, 2u32);";
+    for item in [
+        "fn rand_seed() -> u32 { return 7u32; }",
+        "fn rand_seed() -> u64 { return 7u64; }",
+        "global var rand_seed: u32 = 0u32;",
+        "const rand_seed: u32 = 7u32;",
+        "struct rand_seed { x: u32 }",
+    ] {
+        for body in [map, ""] {
+            let src = format!("{item}\n#[entry] fn main() -> u32 {{ {body} return 0; }}");
+            let d = err(&src);
+            assert!(
+                d.extra
+                    .iter()
+                    .any(|(k, v)| *k == "rule" && v == "runtime_import_name"),
+                "{item}: {}",
+                d.to_json()
+            );
+            let lib = format!(
+                "// lib\n{item}\n#[cap(ui_thread)] #[export(\"f\")] pub fn f() -> u32 {{ {body} return 0; }}"
+            );
+            let d = onuri_interp::front::compile_library(&lib, Candidate::A).unwrap_err();
+            assert!(
+                d.extra
+                    .iter()
+                    .any(|(k, v)| *k == "rule" && v == "runtime_import_name"),
+                "lib {item}: {}",
+                d.to_json()
+            );
+        }
+    }
 }

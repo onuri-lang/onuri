@@ -1,0 +1,6 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034; issue #177).
+// Attacks: item 6: a user global in the generated `JNIX_` space.
+// lib
+global JNIX_MINE: Atomic<u64> = 0;
+#[export(jni = "dev.x.A.a")]
+pub fn a(env: &Env, cls: &JClass) -> bool { return true; }

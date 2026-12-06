@@ -1,0 +1,18 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, names and roots; review round 1 of #194, ADR-0038 decision 9): a global and a rodata of one name; the store was checked against the writable one
+extern fn @output(u32) -> unit
+global @g: [u8; 4] = 1
+rodata @g: [u8; 4] = b"abcd"
+entry
+fn @main() -> unit {
+^entry:
+    %p = global.addr @g
+    %i = const u32 0
+    %e = elem.addr %p, %i
+    %x = const u8 90
+    store %e, %x
+    %v = load %e
+    %z = zext.u32 %v
+    call_extern @output(%z)
+    ret
+}

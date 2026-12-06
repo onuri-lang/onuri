@@ -3,8 +3,9 @@
 //! `G.pop()`) dropped one element twice (`global_reentrant_drop`), and a whole global
 //! collection bound by value (`let w = G;`) left two owners of its resources or read
 //! uninitialized memory (`global_whole_value` on main before #109; now B1's
-//! `move_out_of_global`). The `ok` programs must still run, each
-//! destructor once.
+//! `move_out_of_global`). Assigning over a whole global whose old value owns resources drops
+//! it in place, and a destructor that uses that global is `global_reentrant_drop` too (#187,
+//! ADR-0040). The `ok` programs must still run, each destructor once.
 
 use onuri_interp::front::{Candidate, compile_with};
 use onuri_interp::host::TaskHost;
@@ -36,6 +37,9 @@ fn global_drop_programs_are_rejected_or_run_safely() {
         ("ok03", Run::Ok(5)),
         ("ok04", Run::Ok(7)),
         ("ok05", Run::Ok(211)),
+        // #187: assigning over a global drops the old value in place; here the destructor
+        // clears another global (four destructor calls, each value once).
+        ("ok06", Run::Ok(416)),
         // `truncate`, a destructor that changes `G` through a call, a computed index, a
         // resource nested in a plain holder struct.
         (
@@ -74,6 +78,27 @@ fn global_drop_programs_are_rejected_or_run_safely() {
         (
             "q5o",
             Run::Err(REENTRANT, "`clear` drops elements stored inside"),
+        ),
+        // #187 (ADR-0040): the old value of a global assigned over is dropped in place, so
+        // its destructors may not use that global: the issue's program ran 8 destructors for
+        // 4 values (w1); a destructor that only reads sees dropped entries (w2).
+        (
+            "w1",
+            Run::Err(REENTRANT, "assigning over the `global var` `G` drops"),
+        ),
+        (
+            "w2",
+            Run::Err(REENTRANT, "assigning over the `global var` `M` drops"),
+        ),
+        // The same drop while a view of another global is live: the destructor clears the
+        // viewed global (found by the borrow fuzzer once it generated the assignment).
+        (
+            "w3",
+            Run::Err("", "`G` is borrowed by this `for` loop for the whole loop"),
+        ),
+        (
+            "w4",
+            Run::Err("global_borrow_call", "`G` is changed while `s` borrows it"),
         ),
         ("z1", Run::Err(WHOLE, "cannot move `G` out of a global")),
         ("z10", Run::Err(WHOLE, "cannot move `H` out of a global")),

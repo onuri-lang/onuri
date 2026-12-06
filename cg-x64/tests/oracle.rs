@@ -141,9 +141,10 @@ fn rejects_unsupported_programs() {
     let wrap = |body: &str| {
         format!("onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n    ret\n}}\n")
     };
+    // The IR verifier refuses it before the backend does (spec section 8, types).
     rejects(
         &wrap("    %x = const u32 1\n    heap.free %x"),
-        "expected a pointer",
+        "heap.free: needs a pointer",
     );
     // Sizes that overflow u64 are verify errors; a huge representable one
     // lowers (and traps at run time as a failed allocation).
@@ -204,7 +205,10 @@ fn rejects_unsupported_programs() {
         "onuri.ir 0\nentry\nfn @main(%a: u32) -> unit {\n^entry:\n    ret\n}\n",
         "no parameters",
     );
-    rejects(&wrap("    %x = const u8 256"), "does not fit");
+    rejects(
+        &wrap("    %x = const u8 256"),
+        "is not a literal of that type",
+    );
     let switch = |v: &str, cases: &str| {
         format!(
             "onuri.ir 0\nentry\nfn @main() -> unit {{\n^entry:\n    %v = const {v}\n    switch %v, ^d{cases}\n^a:\n    ret\n^d:\n    ret\n}}\n"
@@ -217,13 +221,16 @@ fn rejects_unsupported_programs() {
     rejects(&wrap("    %x = add.wrap %nope, %nope"), "undefined value");
     rejects(
         &wrap("    %a = const u32 1\n    %b = const u64 1\n    %x = add.wrap %a, %b"),
-        "do not match",
+        "add: needs two operands of one integer type",
     );
     rejects(
         &wrap("    %p = stack.alloc [u32; 4]\n    %v = load %p"),
-        "cannot load",
+        "load: needs a pointer to one scalar",
     );
-    rejects(&wrap("    %x = call @nope()"), "unknown function");
+    rejects(
+        &wrap("    %x = call @nope()"),
+        "call `@nope`: no such function",
+    );
     // An IR function called through `call_extern` is an error, not a panic.
     rejects(
         "onuri.ir 0\nfn @f() -> unit {\n^entry:\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    call_extern @f()\n    ret\n}\n",
@@ -620,6 +627,33 @@ fn function_pointers_are_unsupported_target() {
     }
 }
 
+/// RFC-0011 sections 4.10 and 7: an `import("lib", "sym")` extern is `unsupported_target` on
+/// cg-x64, whose images are static executables, also when no code calls it (the declarations
+/// are read from the module as written); the same program without the attribute lowers.
+#[test]
+fn imports_are_unsupported_target() {
+    for body in [
+        "    %v = const u32 1\n    call_extern @output(%v)\n    ret",
+        "    ret",
+    ] {
+        let src = |attr: &str| {
+            format!(
+                "onuri.ir 0\n{attr}extern fn @output(u32) -> unit\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n"
+            )
+        };
+        let m = onuri_interp::parse::parse(&src("import(\"libc.so\", \"output\")\n"))
+            .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let e = lower(&m).expect_err("an import");
+        assert!(e.starts_with("{\"error\": \"unsupported_target\""), "{e}");
+        assert!(
+            e.contains("\"inst\": \"import\"") && e.contains("@output"),
+            "{e}"
+        );
+        let m = onuri_interp::parse::parse(&src("")).unwrap();
+        lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
 #[path = "../../cg-a64/tests/fnptr_src_corpus/mod.rs"]
 mod fnptr_src_corpus;
 
@@ -633,4 +667,58 @@ fn function_pointer_programs_from_source_are_unsupported_target() {
         let e = cg_x64::lower::lower(&m).expect_err(name);
         assert!(e.contains("unsupported_target"), "{name}: {e}");
     }
+}
+
+/// #168: a function and an extern of the same name (a source `fn rand_seed` next to the `Map`
+/// seed import). `call_extern` takes the extern's type (`u64`) and `call` the function's
+/// (`u32`); the backend used to type both from the function and refused the `u64` store.
+const SAME_NAME: &str = "onuri.ir 0
+extern fn @output(u32) -> unit
+extern fn @rand_seed() -> u64
+fn @rand_seed(%x: u32) -> u32 {
+^entry:
+    %one = const u32 1
+    %r = add.wrap %x, %one
+    ret %r
+}
+entry
+fn @main() -> unit {
+^entry:
+    %p = stack.alloc u64
+    %q = stack.alloc u32
+    %s = call_extern @rand_seed()
+    store %p, %s
+    %t = load %p
+    %d = sub.wrap %t, %s
+    %d32 = trunc.u32 %d
+    call_extern @output(%d32)
+    %six = const u32 6
+    %l = call @rand_seed(%six)
+    store %q, %l
+    %v = load %q
+    call_extern @output(%v)
+    ret
+}
+";
+
+#[test]
+fn a_function_and_an_extern_may_share_a_name() {
+    let m = onuri_interp::parse::parse(SAME_NAME).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let elf = lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let path = std::env::temp_dir().join(format!("cg-x64-same-name-{}", std::process::id()));
+        write_exe(&path, &elf);
+        let out = spawn(
+            std::process::Command::new(&path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )
+        .wait_with_output()
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n7\n");
+    }
+    let _ = elf;
 }

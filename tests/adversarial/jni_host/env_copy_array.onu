@@ -1,0 +1,6 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034; issue #177).
+// Attacks: item 1: the copy as an array element.
+// lib
+fn f(env: &Env, cls: &JClass) -> bool { return true; }
+#[export(jni = "dev.x.A.a")]
+pub fn a(env: &Env, cls: &JClass) -> bool { let a = [*env]; return f(&a[0], cls); }

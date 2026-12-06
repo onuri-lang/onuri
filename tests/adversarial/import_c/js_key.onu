@@ -1,0 +1,7 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: a JS import form of RFC-0011 4.5 in this step: it must not be taken as a C
+// library named by a JS path.
+#[import(js = "document.getElementById")]
+extern fn get_by_id(id: u32) -> u32;
+#[entry]
+fn main() -> u32 { return 1; }

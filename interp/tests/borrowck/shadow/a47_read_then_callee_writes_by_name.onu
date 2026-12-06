@@ -1,0 +1,16 @@
+// ir: reject — ADR-0029 boundary: under a live `&mut` view of `G`, a call whose callee changes `G` by name is still a conflict (§7.1)
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+fn wr(s: &mut [u32]) { if s.len() > 0 { s[0] = 3; } }
+fn rd(s: &[u32]) -> u32 { if s.len() > 1 { return s[1]; } return 0; }
+fn bump() { G[0] = 7; }
+fn sel(v: &FixedVec<u32, 4>) -> &[u32] { return v.as_slice(); }
+fn f1() -> u32 {
+    let s = G.as_mut_slice();
+    wr(&mut s[0..s.len()]);
+    let x = rd(sel(&G));
+    bump();
+    s[1] = x;
+    return s[0];
+}
+#[entry] fn main() { let _ = G.push(1u32); let _ = G.push(2u32); output(f1()); }

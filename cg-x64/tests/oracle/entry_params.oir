@@ -1,0 +1,90 @@
+onuri.ir 0
+; An entry block that restates the function's parameters (spec/ir-v0.md section 8: "the
+; entry block has no parameters or exactly the function's parameters ... which restate them
+; rather than define new values"). cg-x64 used to give the restated names fresh slots and read
+; them as 0. Mixed widths, more parameters than any target passes in registers, and a value
+; used across a loop. Input: a, b.
+; cases: 6 1 | 0 0 | 4294967295 4294967295 | 123456 7
+; random: 8 0 0
+extern fn @input_len() -> u32
+extern fn @input(u32) -> u32
+extern fn @output(u32) -> unit
+
+fn @id(%x: u32) -> u32 {
+^entry(%x: u32):
+    ret %x
+}
+
+; a + 2b + 3c + ... over ten parameters, of three widths.
+fn @mix(%a: u32, %b: u64, %c: i16, %d: u32, %e: u64, %f: u32, %g: u32, %h: u64, %i: u32, %j: u32) -> u32 {
+^entry(%a: u32, %b: u64, %c: i16, %d: u32, %e: u64, %f: u32, %g: u32, %h: u64, %i: u32, %j: u32):
+    %bw = trunc.u32 %b
+    %cu = sext.u32 %c
+    %ew = trunc.u32 %e
+    %hw = trunc.u32 %h
+    %k2 = const u32 2
+    %k3 = const u32 3
+    %k4 = const u32 4
+    %k5 = const u32 5
+    %k6 = const u32 6
+    %k7 = const u32 7
+    %k8 = const u32 8
+    %k9 = const u32 9
+    %k10 = const u32 10
+    %t2 = mul.wrap %bw, %k2
+    %t3 = mul.wrap %cu, %k3
+    %t4 = mul.wrap %d, %k4
+    %t5 = mul.wrap %ew, %k5
+    %t6 = mul.wrap %f, %k6
+    %t7 = mul.wrap %g, %k7
+    %t8 = mul.wrap %hw, %k8
+    %t9 = mul.wrap %i, %k9
+    %t10 = mul.wrap %j, %k10
+    %s1 = add.wrap %a, %t2
+    %s2 = add.wrap %s1, %t3
+    %s3 = add.wrap %s2, %t4
+    %s4 = add.wrap %s3, %t5
+    %s5 = add.wrap %s4, %t6
+    %s6 = add.wrap %s5, %t7
+    %s7 = add.wrap %s6, %t8
+    %s8 = add.wrap %s7, %t9
+    %s9 = add.wrap %s8, %t10
+    ret %s9
+}
+
+; Sums %x for %n rounds: the restated parameters are used after a branch.
+fn @rounds(%x: u32, %n: u32) -> u32 {
+^entry(%x: u32, %n: u32):
+    %z = const u32 0
+    br ^loop(%z, %z)
+^loop(%i: u32, %acc: u32):
+    %more = lt %i, %n
+    cond_br %more, ^body(%i, %acc), ^done(%acc)
+^body(%j: u32, %s: u32):
+    %s1 = add.wrap %s, %x
+    %one = const u32 1
+    %j1 = add.wrap %j, %one
+    br ^loop(%j1, %s1)
+^done(%r: u32):
+    ret %r
+}
+
+entry
+fn @main() -> unit {
+^entry:
+    %z = const u32 0
+    %one = const u32 1
+    %a = call_extern @input(%z)
+    %b = call_extern @input(%one)
+    %r0 = call @id(%a)
+    call_extern @output(%r0)
+    %b64 = zext.u64 %b
+    %a16 = trunc.i16 %a
+    %a64 = zext.u64 %a
+    %r1 = call @mix(%a, %b64, %a16, %b, %a64, %a, %b, %b64, %a, %b)
+    call_extern @output(%r1)
+    %three = const u32 3
+    %r2 = call @rounds(%a, %three)
+    call_extern @output(%r2)
+    ret
+}

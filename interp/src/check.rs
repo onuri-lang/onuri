@@ -45,7 +45,7 @@ fn callees<'a>(m: &'a Module, f: &'a Func) -> Vec<(&'a str, usize)> {
         match &i.op {
             Op::Call(c, _) => out.push((c.as_str(), i.line)),
             Op::CallIndirect(p, _) => {
-                let ty = ty.get_or_insert_with(|| value_types(m, f));
+                let ty = ty.get_or_insert_with(|| value_types(m, &m.structs(), f));
                 if let Some(Ty::FnPtr(sig)) = ty.get(p.as_str()) {
                     out.extend(
                         indirect_targets(m, sig)
@@ -83,8 +83,9 @@ pub fn in_class(g: &Func, sig: &FnSig) -> bool {
 /// address (`&Inst as *const _ as usize`), for the interpreter's class check (ADR-0022).
 pub fn call_indirect_types(m: &Module) -> HashMap<usize, FnSig> {
     let mut out = HashMap::new();
+    let st = m.structs();
     for f in &m.fns {
-        let ty = value_types(m, f);
+        let ty = value_types(m, &st, f);
         for i in insts(f) {
             if let Op::CallIndirect(p, _) = &i.op
                 && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
@@ -129,8 +130,7 @@ pub fn coerces(from: &Ty, to: &Ty) -> bool {
 /// Where a value of type `from` flows into a slot of type `to` (a `ret`, a block argument, a
 /// `store`, a `copy.bytes`) and either holds a function pointer, the types must agree by
 /// [`coerces`]: a function pointer never changes its signature on the way (RFC-0011 section
-/// 4.2), which keeps [`indirect_targets`] complete. Other types keep v0's lax rule (spec
-/// section 8: no full type checker yet).
+/// 4.2), which keeps [`indirect_targets`] complete. Every other type is [`value_rules`]'.
 fn fnptr_flow(from: &Ty, to: &Ty) -> bool {
     !(from.has_fnptr() || to.has_fnptr()) || coerces(from, to)
 }
@@ -138,13 +138,12 @@ fn fnptr_flow(from: &Ty, to: &Ty) -> bool {
 /// Every place a function pointer value flows, checked with [`fnptr_flow`].
 fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     let mut bad = |line: usize, what: String, from: &Ty, to: &Ty| {
+        let (from, to) = fmt_pair(from, to);
         errs.push(verify_err(
             f,
             line,
             format!(
-                "{what}: {} where {} is expected; a function pointer keeps its type (RFC-0011 4.2)",
-                fmt_ty(from),
-                fmt_ty(to)
+                "{what}: {from} where {to} is expected; a function pointer keeps its type (RFC-0011 4.2)"
             ),
         ))
     };
@@ -173,6 +172,7 @@ fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
             _ => {}
         }
     }
+    let index = block_index(f);
     for b in &f.blocks {
         let line = b.term_line;
         if let Term::Ret(Some(v)) = &b.term
@@ -181,16 +181,8 @@ fn fnptr_flows(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
         {
             bad(line, format!("ret {v}"), from, &f.ret);
         }
-        let jumps: Vec<(&String, &Vec<String>)> = match &b.term {
-            Term::Br(l, a) => vec![(l, a)],
-            Term::CondBr(_, (l1, a1), (l2, a2)) => vec![(l1, a1), (l2, a2)],
-            Term::Switch(_, (d, da), cases) => std::iter::once((d, da))
-                .chain(cases.iter().map(|(_, (l, a))| (l, a)))
-                .collect(),
-            _ => vec![],
-        };
-        for (l, args) in jumps {
-            let Some(t) = f.blocks.iter().find(|x| &x.label == l) else {
+        for (l, args) in jumps(&b.term) {
+            let Some(t) = index.get(l.as_str()).map(|&k| &f.blocks[k]) else {
                 continue;
             };
             for (a, (pn, pt)) in args.iter().zip(&t.params) {
@@ -368,16 +360,10 @@ fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     }
 }
 
-/// Whether `t` holds a `cap(no_heap)` function pointer type at any depth.
-fn has_no_heap_fnptr(t: &Ty) -> bool {
-    match t {
-        Ty::FnPtr(s) => {
-            s.no_heap || s.params.iter().any(has_no_heap_fnptr) || has_no_heap_fnptr(&s.ret)
-        }
-        Ty::Ptr { pointee, .. } | Ty::Array(pointee, _) => has_no_heap_fnptr(pointee),
-        Ty::Struct(_, fs) => fs.iter().any(has_no_heap_fnptr),
-        _ => false,
-    }
+/// Whether `t` holds a `cap(no_heap)` function pointer type at any depth, a struct written
+/// by name only included (its definition's fields).
+fn has_no_heap_fnptr(st: &Structs, t: &Ty) -> bool {
+    st.any_inside(t, &|t| matches!(t, Ty::FnPtr(s) if s.no_heap))
 }
 
 fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSet<&'a str> {
@@ -400,15 +386,16 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     // literals) through `global.addr`, a host address on a real device (RFC-0012 4.1, G2). The
     // check goes here: reject `global.addr` of a rodata object under `gpu`, or lower it to
     // device constant data once a GPU backend exists.
+    let st = m.structs();
     for f in m.fns.iter().filter(|f| f.attrs.is_no_heap()) {
         let cap = if f.attrs.gpu { "gpu" } else { "no_heap" };
-        let ty = value_types(m, f);
+        let ty = value_types(m, &st, f);
         if f.attrs.gpu {
             // G1: no function pointers under `gpu` (RFC-0011 section 4.2), as a value, a
             // parameter or behind a pointer.
             let mut vals: Vec<(&str, &Ty)> = ty.iter().map(|(v, t)| (*v, t)).collect();
             vals.sort_by_key(|v| v.0);
-            if let Some((v, _)) = vals.into_iter().find(|(_, t)| t.has_fnptr()) {
+            if let Some((v, _)) = vals.into_iter().find(|(_, t)| st.has_fnptr(t)) {
                 errs.push(
                     cap_err(
                         "gpu",
@@ -431,6 +418,23 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                     errs.push(
                         cap_err("gpu", f, i.line, format!("{inst} under `cap(gpu)`"))
                             .with("inst", inst),
+                    )
+                }
+                // RFC-0011 section 4.10: no import under `gpu`. A kernel runs on a device,
+                // where no C library is loaded.
+                Op::CallExtern(e, _)
+                    if f.attrs.gpu && m.ext(e).is_some_and(|x| x.attrs.import.is_some()) =>
+                {
+                    errs.push(
+                        cap_err(
+                            "gpu",
+                            f,
+                            i.line,
+                            format!(
+                                "calls the C import `{e}` under `cap(gpu)`: device code calls no C library (RFC-0011 4.10)"
+                            ),
+                        )
+                        .with("inst", "import"),
                     )
                 }
                 Op::CallIndirect(p, _) => match ty.get(p.as_str()) {
@@ -493,10 +497,105 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
     }
 
-    // A7 through pointers (RFC-0011 section 4.2): only `ui_thread` code calls a `ui_thread`
-    // pointer, as only it may call a `ui_thread` function.
+    // A7 (domains/android/VALUES.md; spec/ir-v0.md section 5): a `ui_thread` function or extern,
+    // and the `#[entry]` function (the main thread's own code), may be called only from code
+    // that runs on the UI thread. Code that may run on another thread is every function
+    // reachable over call edges from a root that is not UI: an `#[export]` without
+    // `#[cap(ui_thread)]` (C or JNI may call it from any thread), an address-taken function
+    // without it (a `pthread_create` start routine), an interrupt handler or a kernel. A call
+    // from such code to UI-only code is a compile error, not a run-time hope (criterion 1b, L2;
+    // ADR-0026). Every other function runs only on the UI thread: a helper reached only from
+    // `ui_thread` code or the entry needs no mark (checker precision, ADR-0007 principle 3), and
+    // neither does compiler-generated code (drop glue, collection methods, `main.body`). An error
+    // inside generated code is reported at the user's call or drop that reached it.
+    {
+        let taken: HashSet<&str> = m.address_taken().iter().map(|g| g.name.as_str()).collect();
+        let generated = |n: &str| n.contains('.');
+        // The functions that may run off the UI thread, each with the user call site that
+        // brought it there: (user function, line); line 0 for a root itself.
+        let mut off: HashMap<&str, (&str, usize)> = HashMap::new();
+        let mut todo: Vec<&str> = Vec::new();
+        for f in &m.fns {
+            let root = !f.attrs.ui_thread
+                && !f.attrs.entry
+                && (f.attrs.export.is_some()
+                    || taken.contains(f.name.as_str())
+                    || f.attrs.interrupt.is_some()
+                    || f.attrs.kernel);
+            if root {
+                off.insert(f.name.as_str(), (f.name.as_str(), 0));
+                todo.push(f.name.as_str());
+            }
+        }
+        while let Some(g) = todo.pop() {
+            let Some(gf) = m.func(g) else { continue };
+            let from = off[g];
+            for i in insts(gf) {
+                if let Op::Call(c, _) = &i.op
+                    && let Some(h) = m.func(c)
+                    && !h.attrs.ui_thread
+                    && !h.attrs.entry
+                    && !off.contains_key(h.name.as_str())
+                {
+                    let site = if generated(g) { from } else { (g, i.line) };
+                    off.insert(h.name.as_str(), site);
+                    todo.push(h.name.as_str());
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for f in m.fns.iter().filter(|f| off.contains_key(f.name.as_str())) {
+            for i in insts(f) {
+                let callee = match &i.op {
+                    Op::Call(c, _) => m
+                        .func(c)
+                        .filter(|g| g.attrs.ui_thread || g.attrs.entry)
+                        .map(|_| c),
+                    Op::CallExtern(c, _) => m.ext(c).filter(|e| e.attrs.ui_thread).map(|_| c),
+                    _ => None,
+                };
+                let Some(c) = callee else { continue };
+                let cn = c.trim_start_matches('@');
+                let (user, line, through) = if generated(&f.name) {
+                    let (u, l) = off[f.name.as_str()];
+                    (
+                        u,
+                        l,
+                        format!(
+                            " through `{}` (compiler-generated)",
+                            f.name.trim_start_matches('@')
+                        ),
+                    )
+                } else {
+                    (f.name.as_str(), i.line, String::new())
+                };
+                if !seen.insert((user, line, c.as_str())) {
+                    continue;
+                }
+                let un = user.trim_start_matches('@');
+                let what = if m.func(c).is_some_and(|g| g.attrs.entry) {
+                    "the `#[entry]` function (the UI thread's own code)".to_string()
+                } else {
+                    "`#[cap(ui_thread)]` (UI thread only)".to_string()
+                };
+                let uf = m.func(user).unwrap_or(f);
+                errs.push(
+                    cap_err(
+                        "ui_thread",
+                        uf,
+                        line,
+                        format!(
+                            "calls `{cn}`{through}, which is {what}, from `{un}`, which may run on a background thread (A7). Mark `{un}` `#[cap(ui_thread)]` if only the UI thread runs it, or post the work to the UI thread"
+                        ),
+                    )
+                    .with("via", format!("{} -> {c}", f.name)),
+                );
+            }
+        }
+    }
+    // Through pointers: only `ui_thread` code calls a `cap(ui_thread)` pointer.
     for f in m.fns.iter().filter(|f| !f.attrs.ui_thread) {
-        let ty = value_types(m, f);
+        let ty = value_types(m, &st, f);
         for i in insts(f) {
             if let Op::CallIndirect(p, _) = &i.op
                 && let Some(Ty::FnPtr(s)) = ty.get(p.as_str())
@@ -523,7 +622,11 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     // address-taken function (foreign code may call the last two with any pointer), nor in
     // the target of `inttoptr` (memory foreign code may have written), at any depth.
     for e in &m.externs {
-        if e.params.iter().chain([&e.ret]).any(has_no_heap_fnptr) {
+        if e.params
+            .iter()
+            .chain([&e.ret])
+            .any(|t| has_no_heap_fnptr(&st, t))
+        {
             errs.push(
                 Diag::new(
                     "capability",
@@ -545,7 +648,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                 .iter()
                 .map(|(_, t)| t)
                 .chain([&f.ret])
-                .any(has_no_heap_fnptr)
+                .any(|t| has_no_heap_fnptr(&st, t))
         {
             errs.push(cap_err(
                 "no_heap",
@@ -556,7 +659,7 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
         }
         for i in insts(f) {
             if let Op::IntToPtr(_, t) = &i.op
-                && has_no_heap_fnptr(t)
+                && has_no_heap_fnptr(&st, t)
             {
                 errs.push(cap_err(
                     "no_heap",
@@ -681,6 +784,45 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     } else {
         Err(errs)
     }
+}
+
+/// The globals shared between interrupt and main context (E8, spec/ir-v0.md §6): touched
+/// (`global.addr`) both by a function reachable from a `handler(interrupt(n))` and by one
+/// reachable from `entry` or an export. `rodata` is never written and does not count. Empty
+/// when the module has no interrupt handler.
+pub fn handler_shared_globals(m: &Module) -> HashSet<String> {
+    let irq = reachable(m, m.fns.iter().filter(|f| f.attrs.interrupt.is_some()));
+    if irq.is_empty() {
+        return HashSet::new();
+    }
+    let main = reachable(
+        m,
+        m.fns
+            .iter()
+            .filter(|f| f.attrs.entry || f.attrs.export.is_some()),
+    );
+    let mut touched: HashMap<&str, (bool, bool)> = HashMap::new();
+    for f in &m.fns {
+        let (in_irq, in_main) = (
+            irq.contains(f.name.as_str()),
+            main.contains(f.name.as_str()),
+        );
+        if !in_irq && !in_main {
+            continue;
+        }
+        for i in insts(f) {
+            if let Op::GlobalAddr(g) = &i.op {
+                let e = touched.entry(g.as_str()).or_default();
+                e.0 |= in_irq;
+                e.1 |= in_main;
+            }
+        }
+    }
+    m.globals
+        .iter()
+        .filter(|g| !g.is_rodata() && touched.get(g.name.as_str()) == Some(&(true, true)))
+        .map(|g| g.name.clone())
+        .collect()
 }
 
 /// How a function uses a global's address other than as the pointer of an `atomic.*` access.
@@ -919,7 +1061,7 @@ pub fn threads(m: &Module, one_thread: bool) -> Result<(), Vec<Diag>> {
 /// depth in an extern's signature, an export's signature or the target of `inttoptr` (memory
 /// foreign code shares), or **stored to memory** (`store`, `copy.bytes`), where other code may
 /// read its bits as an integer and hand them on (ADR-0022).
-fn foreign_route(m: &Module, g: &Func) -> Option<String> {
+pub(crate) fn foreign_route(m: &Module, g: &Func) -> Option<String> {
     if m.c_library {
         return Some("is in a C library, where foreign code may hold it".into());
     }
@@ -930,6 +1072,7 @@ fn foreign_route(m: &Module, g: &Func) -> Option<String> {
         sigs.into_iter()
             .any(|s| coerces(&own, &Ty::FnPtr(Box::new(s.clone()))))
     };
+    let st = m.structs();
     for e in &m.externs {
         if e.params.iter().chain([&e.ret]).any(fits) {
             return Some(format!("reaches foreign code through extern `{}`", e.name));
@@ -939,7 +1082,7 @@ fn foreign_route(m: &Module, g: &Func) -> Option<String> {
         if f.attrs.export.is_some() && f.params.iter().map(|p| &p.1).chain([&f.ret]).any(fits) {
             return Some(format!("reaches foreign code through export `{}`", f.name));
         }
-        let ty = value_types(m, f);
+        let ty = value_types(m, &st, f);
         let pointee = |p: &str| match ty.get(p) {
             Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
             _ => None,
@@ -970,6 +1113,81 @@ fn foreign_route(m: &Module, g: &Func) -> Option<String> {
     None
 }
 
+/// The address-taken functions for which [`foreign_route`] finds a route, in one pass over the
+/// module (#161): the function pointer signatures that may reach foreign code (in an extern's
+/// or an export's signature, the target of `inttoptr`, a value stored or copied to memory) are
+/// collected once, and each address-taken function is matched against them.
+pub(crate) fn foreign_routed(m: &Module) -> HashSet<String> {
+    let taken = m.address_taken();
+    if m.c_library {
+        return taken.iter().map(|g| g.name.clone()).collect();
+    }
+    let mut routed: HashSet<String> = HashSet::new();
+    // The functions some type in `tys` routes, added to `routed`; whether any is left.
+    let route = |tys: &[Ty], routed: &mut HashSet<String>| {
+        let mut sigs: Vec<&FnSig> = Vec::new();
+        for t in tys {
+            let mut v = Vec::new();
+            fnptr_sigs(t, &mut v);
+            for s in v {
+                if !sigs.contains(&s) {
+                    sigs.push(s);
+                }
+            }
+        }
+        let hit: Vec<String> = taken
+            .iter()
+            .filter(|g| !routed.contains(&g.name))
+            .filter(|g| {
+                let own = Ty::FnPtr(Box::new(g.sig()));
+                sigs.iter()
+                    .any(|s| coerces(&own, &Ty::FnPtr(Box::new((*s).clone()))))
+            })
+            .map(|g| g.name.clone())
+            .collect();
+        routed.extend(hit);
+        routed.len() < taken.len()
+    };
+    // Signatures first: they need no types of values (usually they route every callback).
+    let mut tys: Vec<Ty> = Vec::new();
+    for e in &m.externs {
+        tys.extend(e.params.iter().cloned());
+        tys.push(e.ret.clone());
+    }
+    for f in m.fns.iter().filter(|f| f.attrs.export.is_some()) {
+        tys.extend(f.params.iter().map(|p| p.1.clone()));
+        tys.push(f.ret.clone());
+    }
+    if !route(&tys, &mut routed) {
+        return routed;
+    }
+    // Then memory: `inttoptr` targets and values stored or copied.
+    let mut tys: Vec<Ty> = Vec::new();
+    let st = m.structs();
+    for f in &m.fns {
+        let ty = value_types(m, &st, f);
+        let pointee = |p: &str| match ty.get(p) {
+            Some(Ty::Ptr { pointee, .. }) => Some((**pointee).clone()),
+            _ => None,
+        };
+        for i in insts(f) {
+            match &i.op {
+                Op::IntToPtr(_, t) => tys.push(t.clone()),
+                Op::Store(_, v) | Op::AtomicStore(_, v) | Op::VolatileStore(_, v) => {
+                    tys.extend(ty.get(v.as_str()).cloned());
+                }
+                Op::CopyBytes(d, s, _) => {
+                    tys.extend(pointee(d));
+                    tys.extend(pointee(s));
+                }
+                _ => {}
+            }
+        }
+    }
+    route(&tys, &mut routed);
+    routed
+}
+
 /// Every function pointer signature in `t`, at any depth.
 fn fnptr_sigs<'t>(t: &'t Ty, out: &mut Vec<&'t FnSig>) {
     match t {
@@ -986,7 +1204,7 @@ fn fnptr_sigs<'t>(t: &'t Ty, out: &mut Vec<&'t FnSig>) {
 
 /// Critical-section depth before each instruction, `[block][inst]`, along the control flow.
 /// Paths that join with different depths, and an exit without an enter, are errors.
-fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
+pub(crate) fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
     let index = block_index(f);
     let mut at_entry: Vec<Option<u32>> = vec![None; f.blocks.len()];
     let mut out = vec![Vec::new(); f.blocks.len()];
@@ -1319,6 +1537,7 @@ impl Align {
 fn pointer_facts<'f>(
     f: &'f Func,
     ty: &HashMap<&str, Ty>,
+    st: &Structs,
     req: &HashMap<(String, usize), u64>,
 ) -> HashMap<&'f str, (Align, Option<usize>)> {
     let konst: HashMap<&str, i128> = insts(f)
@@ -1352,7 +1571,8 @@ fn pointer_facts<'f>(
                 // `inttoptr` is unchecked (MMIO): its address is the program's claim.
                 | Op::IntToPtr(..) => Some((Align::ROOT, None)),
                 Op::FieldAddr(p, k) => match (al.get(p.as_str()), pointee(p)) {
-                    (Some(&(a, root)), Some(Ty::Struct(_, fs))) => fs
+                    (Some(&(a, root)), Some(Ty::Struct(n, fs))) => st
+                        .fields(&n, &fs)
                         .iter()
                         .take(*k as usize)
                         .map(Ty::size)
@@ -1418,13 +1638,14 @@ fn atomic_access<'i>(op: &'i Op, ty: &HashMap<&str, Ty>) -> Option<(&'static str
 /// An atomic access of more than one byte through a pointer not provably aligned this way
 /// (one from a load, a call result or a block parameter, or a misaligned field) is an error.
 fn atomic_alignment(m: &Module, errs: &mut Vec<Diag>) {
-    let types: Vec<HashMap<&str, Ty>> = m.fns.iter().map(|f| value_types(m, f)).collect();
+    let st = m.structs();
+    let types: Vec<HashMap<&str, Ty>> = m.fns.iter().map(|f| value_types(m, &st, f)).collect();
     // The requirement of each pointer parameter, grown to a fixed point (at most 8).
     let mut req: HashMap<(String, usize), u64> = HashMap::new();
     loop {
         let mut grown = false;
         for (f, ty) in m.fns.iter().zip(&types) {
-            let facts = pointer_facts(f, ty, &req);
+            let facts = pointer_facts(f, ty, &st, &req);
             let mut need = |root: Option<usize>, n: u64, req: &mut HashMap<_, u64>| {
                 if let Some(k) = root
                     && n > 1
@@ -1455,7 +1676,7 @@ fn atomic_alignment(m: &Module, errs: &mut Vec<Diag>) {
         }
     }
     for (f, ty) in m.fns.iter().zip(&types) {
-        let facts = pointer_facts(f, ty, &req);
+        let facts = pointer_facts(f, ty, &st, &req);
         let align = |p: &str| facts.get(p).map_or(Align::ANY, |x| x.0);
         for i in insts(f) {
             if let Some((name, p, n)) = atomic_access(&i.op, ty)
@@ -1504,8 +1725,14 @@ pub fn same_but_space(a: &Ty, b: &Ty) -> bool {
             },
         ) => v1 == v2 && same_but_space(p1, p2),
         (Ty::Array(x, n), Ty::Array(y, k)) => n == k && same_but_space(x, y),
+        // Structs are nominal. One written with no fields names a struct whose layout is
+        // given elsewhere (a class object, which may refer to itself: ADR-0038 decision 8).
         (Ty::Struct(n1, f1), Ty::Struct(n2, f2)) => {
-            n1 == n2 && f1.len() == f2.len() && f1.iter().zip(f2).all(|(x, y)| same_but_space(x, y))
+            n1 == n2
+                && (f1.is_empty()
+                    || f2.is_empty()
+                    || (f1.len() == f2.len()
+                        && f1.iter().zip(f2).all(|(x, y)| same_but_space(x, y))))
         }
         _ => a == b,
     }
@@ -1557,15 +1784,656 @@ fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>
             if let Some(t) = ty.get(a.as_str())
                 && !coerces(t, p)
             {
+                let (t, p) = fmt_pair(t, p);
                 errs.push(verify_err(
                     f,
                     i.line,
-                    format!(
-                        "call {c}: argument {k} ({a}) is {}, the parameter is {}",
-                        fmt_ty(t),
-                        fmt_ty(p)
-                    ),
+                    format!("call {c}: argument {k} ({a}) is {t}, the parameter is {p}"),
                 ));
+            }
+        }
+    }
+}
+
+/// A type one value holds: an integer, a `bool`, a float, a pointer or a function pointer.
+/// Memory is read and written one such slot at a time (`load`, `store`, the atomics).
+fn scalar(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Int { .. } | Ty::Bool | Ty::Float { .. } | Ty::Ptr { .. } | Ty::FnPtr(_)
+    )
+}
+
+/// Whether `l` is a value of the scalar type `t`, as `const` writes one: an integer in range, a
+/// `bool` literal, a float or (converted once) an integer for a float type.
+fn lit_fits(t: &Ty, l: &Lit) -> bool {
+    match (t, l) {
+        (Ty::Int { signed, bits }, Lit::Int(v)) => {
+            let (lo, hi) = if *signed {
+                (-(1i128 << (bits - 1)), 1i128 << (bits - 1))
+            } else {
+                (0, 1i128 << bits)
+            };
+            *v >= lo && *v < hi
+        }
+        (Ty::Bool, Lit::Bool(_)) => true,
+        (Ty::Float { .. }, Lit::Float(..) | Lit::Int(_)) => true,
+        _ => false,
+    }
+}
+
+/// The scalar leaves of `t`, in layout order (arrays once: every element is alike).
+fn scalar_leaves<'t>(t: &'t Ty, out: &mut Vec<&'t Ty>) {
+    match t {
+        Ty::Array(e, _) => scalar_leaves(e, out),
+        Ty::Struct(_, fs) => fs.iter().for_each(|f| scalar_leaves(f, out)),
+        Ty::Unit => {}
+        t => out.push(t),
+    }
+}
+
+fn fmt_lit(l: &Lit) -> String {
+    match l {
+        Lit::Int(v) => v.to_string(),
+        Lit::Bool(b) => b.to_string(),
+        Lit::Float(d, _) => format!("{d:?}"),
+    }
+}
+
+/// Whether a value of type `from` may sit where `to` is expected (a `ret`, a block argument,
+/// a `store`), function pointers aside: the same type up to pointer address spaces
+/// ([`same_but_space`], as for call arguments). A type that holds a function pointer is
+/// [`fnptr_flows`]' to judge, which reports it in its own words.
+fn value_flow(from: &Ty, to: &Ty) -> bool {
+    from.has_fnptr() || to.has_fnptr() || same_but_space(from, to)
+}
+
+/// The type rules (spec/ir-v0.md section 8, ADR-0038): every value has a type, and every use
+/// of a value is of that type. The interpreter's values carry their types and the backends'
+/// do not, so without these rules one module computes different results on each: a `u32` 2
+/// that reaches a `bool` block parameter is 2 on the interpreter (`not` gives 0xfffffffd) and
+/// a byte the backends treat as 0 or 1 (`not` gives 3, or 0, or 1). ADR-0007: such a module
+/// is refused, never run.
+///
+/// Call arguments are [`call_types`]' and function-pointer flows [`fnptr_flows`]'; the
+/// conversion widths, `field.addr`, `bounds.check`, the `heap.*_n` operands and `switch`
+/// are checked in [`verify`] itself.
+fn value_rules(m: &Module, st: &Structs, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+    let ptr = |v: &str| match ty.get(v) {
+        Some(Ty::Ptr {
+            volatile, pointee, ..
+        }) => Some((*volatile, &**pointee)),
+        _ => None,
+    };
+    let show = |v: &str| ty.get(v).map_or("?".to_string(), fmt_ty);
+    // A pointer to a struct written without fields whose fields the module defines: the
+    // spelling has the definition's fields but no size of its own (ADR-0038 decision 8).
+    let name_only = |v: &str| matches!(ptr(v), Some((_, Ty::Struct(n, fs))) if fs.is_empty() && st.defined(n).is_some());
+    let index = block_index(f);
+    for bl in &f.blocks {
+        for i in &bl.insts {
+            // An operand without a type is reported where it is defined (or as undefined).
+            if operands(&i.op).iter().any(|v| !ty.contains_key(v)) {
+                continue;
+            }
+            let t = |v: &str| &ty[v];
+            let mut e: Vec<String> = Vec::new();
+            match &i.op {
+                Op::Const(t, l) if !lit_fits(t, l) => e.push(format!(
+                    "const {}: `{}` is not a literal of that type",
+                    fmt_ty(t),
+                    fmt_lit(l)
+                )),
+                Op::Bin(op, _, a, b) => {
+                    let bits = matches!(op, BinOp::And | BinOp::Or | BinOp::Xor);
+                    let ok = t(a) == t(b)
+                        && match t(a) {
+                            Ty::Int { .. } => true,
+                            Ty::Bool => bits,
+                            _ => false,
+                        };
+                    if !ok {
+                        e.push(format!(
+                            "{}: needs two operands of one integer type{}, got {} and {}",
+                            format!("{op:?}").to_lowercase(),
+                            if bits { " or two `bool`s" } else { "" },
+                            show(a),
+                            show(b)
+                        ));
+                    }
+                }
+                Op::Not(a) if !matches!(t(a), Ty::Int { .. } | Ty::Bool) => e.push(format!(
+                    "not: needs an integer or a `bool`, got {}",
+                    show(a)
+                )),
+                Op::Cmp(c, a, b) => {
+                    let ok = t(a) == t(b)
+                        && match t(a) {
+                            Ty::Int { .. } | Ty::Float { .. } => true,
+                            Ty::Bool => matches!(c, CmpOp::Eq | CmpOp::Ne),
+                            _ => false,
+                        };
+                    if !ok {
+                        e.push(format!(
+                            "{}: needs two integers or two floats of one type (`eq`/`ne` also two `bool`s), got {} and {}",
+                            format!("{c:?}").to_lowercase(),
+                            show(a),
+                            show(b)
+                        ));
+                    }
+                }
+                Op::Zext(to, a) | Op::Sext(to, a) | Op::Trunc(to, a) => {
+                    let name = match &i.op {
+                        Op::Zext(..) => "zext",
+                        Op::Sext(..) => "sext",
+                        _ => "trunc",
+                    };
+                    if !matches!(to, Ty::Int { .. }) || width(t(a)).is_none() {
+                        e.push(format!(
+                            "{name}.{}: converts an integer or a `bool` to an integer type, got {}",
+                            fmt_ty(to),
+                            show(a)
+                        ));
+                    }
+                }
+                Op::FCvt(to, a) => {
+                    let ok = matches!(
+                        (to, t(a)),
+                        (Ty::Float { .. }, Ty::Float { .. } | Ty::Int { .. })
+                            | (Ty::Int { .. }, Ty::Float { .. })
+                    );
+                    if !ok {
+                        e.push(format!(
+                            "fcvt.{}: converts between a float and an integer or between floats, got {}",
+                            fmt_ty(to),
+                            show(a)
+                        ));
+                    }
+                }
+                Op::FBin(op, a, b) if !(matches!(t(a), Ty::Float { .. }) && t(a) == t(b)) => {
+                    e.push(format!(
+                        "f{}: needs two floats of one type, got {} and {}",
+                        format!("{op:?}").to_lowercase(),
+                        show(a),
+                        show(b)
+                    ))
+                }
+                Op::FNeg(a) if !matches!(t(a), Ty::Float { .. }) => {
+                    e.push(format!("fneg: needs a float, got {}", show(a)))
+                }
+                Op::IntToPtr(a, to)
+                    if !(matches!(to, Ty::Ptr { .. }) && matches!(t(a), Ty::Int { .. })) =>
+                {
+                    e.push(format!(
+                        "inttoptr: makes a pointer type from an integer, got {} to {}",
+                        show(a),
+                        fmt_ty(to)
+                    ))
+                }
+                Op::ElemAddr(p, _) if ptr(p).is_none() => {
+                    e.push(format!("elem.addr: needs a pointer, got {}", show(p)))
+                }
+                Op::ElemAddr(p, _) if name_only(p) => e.push(format!(
+                    "elem.addr: {} names its struct without fields, which has no element size; step a pointer whose type writes the fields",
+                    show(p)
+                )),
+                Op::CopyBytes(d, s, _) if name_only(d) || name_only(s) => e.push(format!(
+                    "copy.bytes: {} and {}: a struct named without fields has no size to copy; use pointers whose type writes the fields",
+                    show(d),
+                    show(s)
+                )),
+                Op::HeapFree(p) if !matches!(ptr(p), Some((false, _))) => e.push(format!(
+                    "heap.free: needs a pointer that is not volatile, got {}",
+                    show(p)
+                )),
+                Op::CopyBytes(d, s, n) => {
+                    match (ptr(d), ptr(s)) {
+                        (Some((false, x)), Some((false, y))) => {
+                            // Memory that holds a function pointer: `fnptr_flows` reports it.
+                            if !(x.has_fnptr() || y.has_fnptr()) && !same_but_space(x, y) {
+                                let (x, y) = fmt_pair(t(d), t(s));
+                                e.push(format!(
+                                    "copy.bytes: both pointers need the same pointee type, got {x} and {y}"
+                                ));
+                            }
+                        }
+                        _ => e.push(format!(
+                            "copy.bytes: needs two pointers that are not volatile, got {} and {}",
+                            show(d),
+                            show(s)
+                        )),
+                    }
+                    if !matches!(t(n), Ty::Int { .. }) {
+                        e.push(format!(
+                            "copy.bytes: the count must be an integer, got {}",
+                            show(n)
+                        ));
+                    }
+                }
+                Op::Load(p) | Op::AtomicLoad(p) => {
+                    let name = if matches!(i.op, Op::Load(_)) {
+                        "load"
+                    } else {
+                        "atomic.load"
+                    };
+                    match ptr(p) {
+                        Some((false, x)) if scalar(x) => {}
+                        Some((true, _)) => e.push(format!(
+                            "{name}: {} is volatile; only volatile.load and volatile.store access it (E7)",
+                            show(p)
+                        )),
+                        _ => e.push(format!(
+                            "{name}: needs a pointer to one scalar (an integer, `bool`, float or pointer), got {}; reach a field or an element with field.addr or elem.addr",
+                            show(p)
+                        )),
+                    }
+                }
+                Op::Store(p, v) | Op::AtomicStore(p, v) => {
+                    let name = if matches!(i.op, Op::Store(..)) {
+                        "store"
+                    } else {
+                        "atomic.store"
+                    };
+                    match ptr(p) {
+                        Some((false, x)) if scalar(x) => {
+                            if !value_flow(t(v), x) {
+                                let (from, to) = fmt_pair(t(v), x);
+                                e.push(format!(
+                                    "{name}: the value {v} is {from}, the pointer {p} points at {to}"
+                                ));
+                            }
+                        }
+                        Some((true, _)) => e.push(format!(
+                            "{name}: {} is volatile; only volatile.load and volatile.store access it (E7)",
+                            show(p)
+                        )),
+                        _ => e.push(format!(
+                            "{name}: needs a pointer to one scalar (an integer, `bool`, float or pointer), got {}; reach a field or an element with field.addr or elem.addr",
+                            show(p)
+                        )),
+                    }
+                }
+                Op::VolatileLoad(p) if !matches!(ptr(p), Some((true, Ty::Int { .. }))) => {
+                    e.push(format!(
+                        "volatile.load: needs a pointer to a volatile integer, got {}",
+                        show(p)
+                    ))
+                }
+                Op::VolatileStore(p, v) => match ptr(p) {
+                    Some((true, x @ Ty::Int { .. })) => {
+                        if t(v) != x {
+                            e.push(format!(
+                                "volatile.store: the value {v} is {}, the pointer {p} points at {}",
+                                show(v),
+                                fmt_ty(x)
+                            ));
+                        }
+                    }
+                    _ => e.push(format!(
+                        "volatile.store: needs a pointer to a volatile integer, got {}",
+                        show(p)
+                    )),
+                },
+                Op::AtomicAdd { ptr: p, val, .. } => match ptr(p) {
+                    Some((false, x @ (Ty::Int { .. } | Ty::Float { .. }))) => {
+                        if t(val) != x {
+                            e.push(format!(
+                                "atomic.rmw add: the value {val} is {}, the pointer {p} points at {}",
+                                show(val),
+                                fmt_ty(x)
+                            ));
+                        }
+                    }
+                    _ => e.push(format!(
+                        "atomic.rmw add: needs a pointer to an integer or a float that is not volatile, got {}",
+                        show(p)
+                    )),
+                },
+                Op::Call(c, _) if m.func(c).is_none() && !c.starts_with("@#") => {
+                    e.push(format!("call `{c}`: no such function"))
+                }
+                Op::GlobalAddr(g) if !m.globals.iter().any(|x| &x.name == g) => {
+                    e.push(format!("global.addr `{g}`: no such global"))
+                }
+                _ => {}
+            }
+            // Every value has a type. One that an error above explains is not reported twice.
+            if let Some(d) = &i.dest
+                && !ty.contains_key(d.as_str())
+                && e.is_empty()
+                && !matches!(
+                    i.op,
+                    Op::FuncAddr(_) | Op::CallExtern(..) | Op::FieldAddr(..)
+                )
+                && !matches!(&i.op, Op::Call(c, _) if c.starts_with("@#"))
+            {
+                e.push(format!(
+                    "`{d}` has no type: this instruction gives no value, or its operands do not give it one"
+                ));
+            }
+            errs.extend(e.into_iter().map(|msg| verify_err(f, i.line, msg)));
+        }
+        let line = bl.term_line;
+        let mut bad = |msg: String| errs.push(verify_err(f, line, msg));
+        match &bl.term {
+            Term::Ret(Some(v)) => {
+                if let Some(from) = ty.get(v.as_str())
+                    && !value_flow(from, &f.ret)
+                {
+                    let (from, to) = fmt_pair(from, &f.ret);
+                    bad(format!(
+                        "ret {v}: the value is {from}, the function returns {to}"
+                    ));
+                }
+            }
+            Term::Ret(None) if f.ret != Ty::Unit => bad(format!(
+                "ret: the function returns {}, so `ret` needs a value",
+                fmt_ty(&f.ret)
+            )),
+            Term::CondBr(c, ..) => {
+                if let Some(t) = ty.get(c.as_str())
+                    && *t != Ty::Bool
+                {
+                    bad(format!("cond_br: needs a `bool`, got {}", fmt_ty(t)));
+                }
+            }
+            _ => {}
+        }
+        // Every edge: the block exists, takes as many arguments as it is given, and each
+        // argument has the parameter's type.
+        for (l, args) in jumps(&bl.term) {
+            let Some(to) = index.get(l.as_str()).map(|&k| &f.blocks[k]) else {
+                bad(format!("branch to `^{l}`: no such block"));
+                continue;
+            };
+            if args.len() != to.params.len() {
+                bad(format!(
+                    "branch to `^{l}`: the block takes {} argument(s), got {}",
+                    to.params.len(),
+                    args.len()
+                ));
+                continue;
+            }
+            for (a, (pn, pt)) in args.iter().zip(&to.params) {
+                if let Some(from) = ty.get(a.as_str())
+                    && !value_flow(from, pt)
+                {
+                    let (from, to) = fmt_pair(from, pt);
+                    bad(format!(
+                        "block argument {a} to ^{l}({pn}): the value is {from}, the parameter is {to}"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Every edge of a terminator: the target label and the arguments passed to it.
+fn jumps(t: &Term) -> Vec<(&String, &Vec<String>)> {
+    match t {
+        Term::Br(l, a) => vec![(l, a)],
+        Term::CondBr(_, (l1, a1), (l2, a2)) => vec![(l1, a1), (l2, a2)],
+        Term::Switch(_, (d, da), cases) => std::iter::once((d, da))
+            .chain(cases.iter().map(|(_, (l, a))| (l, a)))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// One definition per name (spec/ir-v0.md section 8, "Names"): the interpreter's tables keep
+/// the last definition of a name and the verifier and the backends look up the first, so a
+/// second `global`/`rodata`, function or extern of one name is a different program on each.
+/// A function and an extern may share a name (section 4: separate tables, `call` names the
+/// one and `call_extern` the other, #168); a global shares its name with neither.
+fn unique_names(m: &Module, errs: &mut Vec<Diag>) {
+    let mut bad = |line: usize, msg: String| errs.push(Diag::new("verify", line, msg));
+    let mut globals = HashSet::new();
+    for g in &m.globals {
+        if !globals.insert(g.name.as_str()) {
+            bad(0, format!("global `{}` is defined more than once", g.name));
+        }
+    }
+    let mut externs = HashSet::new();
+    for e in &m.externs {
+        if !externs.insert(e.name.as_str()) {
+            bad(0, format!("extern `{}` is declared more than once", e.name));
+        } else if globals.contains(e.name.as_str()) {
+            bad(0, format!("`{}` is both a global and an extern", e.name));
+        }
+    }
+    let mut fns = HashSet::new();
+    for f in &m.fns {
+        if !fns.insert(f.name.as_str()) {
+            bad(
+                f.line,
+                format!("function `{}` is defined more than once", f.name),
+            );
+        } else if globals.contains(f.name.as_str()) {
+            bad(
+                f.line,
+                format!("`{}` is both a global and a function", f.name),
+            );
+        }
+    }
+}
+
+/// Struct types are nominal (ADR-0038 decision 8): a struct name has one field list in a
+/// module. Every spelling of a name with fields has the same fields (pointer address spaces
+/// aside), which makes [`same_but_space`] an equivalence; the spelling without fields names
+/// that definition and is written only as the pointee of a pointer (a class object, whose
+/// type may refer to itself), because nothing else about it has a size.
+fn struct_rules(m: &Module, st: &Structs, errs: &mut Vec<Diag>) {
+    // What is wrong with each name, reported once.
+    let mut clash: Vec<(&str, String)> = Vec::new();
+    let mut bare: Vec<&str> = Vec::new();
+    fn walk<'m>(
+        t: &'m Ty,
+        pointee: bool,
+        st: &Structs<'m>,
+        clash: &mut Vec<(&'m str, String)>,
+        bare: &mut Vec<&'m str>,
+    ) {
+        match t {
+            Ty::Struct(n, fs) => {
+                match st.defined(n) {
+                    Some(_) if fs.is_empty() => {
+                        if !pointee && !bare.contains(&n.as_str()) {
+                            bare.push(n);
+                        }
+                    }
+                    Some(def) => {
+                        let same = def.len() == fs.len()
+                            && def.iter().zip(fs).all(|(x, y)| same_but_space(x, y));
+                        if !same && !clash.iter().any(|c| c.0 == n) {
+                            clash.push((n, format!("{} and {}", fmt_fields(def), fmt_fields(fs))));
+                        }
+                    }
+                    None => {}
+                }
+                fs.iter().for_each(|f| walk(f, false, st, clash, bare));
+            }
+            Ty::Array(e, _) => walk(e, false, st, clash, bare),
+            Ty::Ptr { pointee, .. } => walk(pointee, true, st, clash, bare),
+            Ty::FnPtr(sig) => {
+                sig.params
+                    .iter()
+                    .for_each(|p| walk(p, false, st, clash, bare));
+                walk(&sig.ret, false, st, clash, bare);
+            }
+            _ => {}
+        }
+    }
+    // The module's own definitions: one per name, each a spelling like any other.
+    let mut defined = HashSet::new();
+    for (n, fs) in &m.struct_defs {
+        if !defined.insert(n.as_str()) {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("struct {n} is defined more than once"),
+            ));
+        }
+        if let Some(def) = st.defined(n) {
+            let same =
+                def.len() == fs.len() && def.iter().zip(fs).all(|(x, y)| same_but_space(x, y));
+            if !same && !clash.iter().any(|c| c.0 == n) {
+                clash.push((n, format!("{} and {}", fmt_fields(def), fmt_fields(fs))));
+            }
+        }
+        fs.iter()
+            .for_each(|f| walk(f, false, st, &mut clash, &mut bare));
+    }
+    m.each_ty(|t| walk(t, false, st, &mut clash, &mut bare));
+    for (n, how) in clash {
+        errs.push(Diag::new(
+            "verify",
+            0,
+            format!(
+                "struct {n} is written with two different field lists, {how}: a struct name has one field list in a module (ADR-0038 decision 8)"
+            ),
+        ));
+    }
+    for n in bare {
+        errs.push(Diag::new(
+            "verify",
+            0,
+            format!(
+                "struct {n} is written without its fields where its size is needed: only a pointer's pointee may name a struct that has fields without them (ADR-0038 decision 8)"
+            ),
+        ));
+    }
+}
+
+/// The signatures of the functions a host starts (spec/ir-v0.md section 5): the `entry`
+/// function and an interrupt handler are called with no arguments, so they take no
+/// parameters; a handler's result is read by nobody, so it returns `unit` (the `entry`
+/// function may return a value: the interpreter hands it to its caller as the run's outcome
+/// and a backend's start code drops it; the frontend emits `#[entry] fn main() -> u32`). A
+/// module has at most one `entry` and one handler per interrupt. A kernel's and an export's
+/// arguments come from the host, which checks them against the signature
+/// ([`crate::interp::Machine::launch`], `call_export`).
+fn root_rules(m: &Module, errs: &mut Vec<Diag>) {
+    let mut entry = false;
+    let mut irqs = HashSet::new();
+    for f in &m.fns {
+        if f.attrs.entry && !f.params.is_empty() {
+            errs.push(verify_err(
+                f,
+                f.line,
+                "the entry function takes no parameters: nothing passes it arguments",
+            ));
+        }
+        if f.attrs.interrupt.is_some() && (!f.params.is_empty() || f.ret != Ty::Unit) {
+            errs.push(verify_err(
+                f,
+                f.line,
+                "an interrupt handler takes no parameters and returns unit: nothing passes it arguments or reads its result",
+            ));
+        }
+        if f.attrs.entry && std::mem::replace(&mut entry, true) {
+            errs.push(verify_err(
+                f,
+                f.line,
+                "a module has one `entry` function, and this is a second",
+            ));
+        }
+        if let Some(n) = f.attrs.interrupt
+            && !irqs.insert(n)
+        {
+            errs.push(verify_err(
+                f,
+                f.line,
+                format!("a second handler for interrupt({n})"),
+            ));
+        }
+    }
+}
+
+/// The first volatile pointer type inside `t` (`t` included, at any depth) whose pointee
+/// holds a struct: is one, or is an array whose elements are, at any depth.
+fn volatile_struct(t: &Ty) -> Option<&Ty> {
+    fn holds_struct(t: &Ty) -> bool {
+        match t {
+            Ty::Struct(..) => true,
+            Ty::Array(e, _) => holds_struct(e),
+            _ => false,
+        }
+    }
+    match t {
+        Ty::Ptr {
+            volatile: true,
+            pointee,
+            ..
+        } if holds_struct(pointee) => Some(t),
+        Ty::Ptr { pointee: e, .. } | Ty::Array(e, _) => volatile_struct(e),
+        Ty::Struct(_, fs) => fs.iter().find_map(volatile_struct),
+        Ty::FnPtr(s) => s.params.iter().chain([&s.ret]).find_map(volatile_struct),
+        _ => None,
+    }
+}
+
+/// A volatile pointer points at an integer or an array of integers, never at a struct
+/// (ADR-0038 decision 10): IR v0 defines no layout for a block of device registers written
+/// as a struct (the interpreter stepped `field.addr`/`elem.addr` through one by packed
+/// offsets, cg-thumb by aligned ones), and no producer needs one. Checked on every type the
+/// module writes, at any depth, so no value of such a type exists: `field.addr` never steps
+/// through a volatile pointer, and `inttoptr` makes no volatile struct pointer.
+fn volatile_rules(m: &Module, errs: &mut Vec<Diag>) {
+    let msg = |t: &Ty| {
+        format!(
+            "{}: a volatile pointer points at an integer or an array of integers, not at a struct: IR v0 defines no layout for device registers written as a struct (ADR-0038 decision 10)",
+            fmt_ty(t)
+        )
+    };
+    for (n, fs) in &m.struct_defs {
+        if let Some(v) = fs.iter().find_map(volatile_struct) {
+            errs.push(Diag::new("verify", 0, format!("struct {n}: {}", msg(v))));
+        }
+    }
+    for e in &m.externs {
+        if let Some(v) = e.params.iter().chain([&e.ret]).find_map(volatile_struct) {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("extern fn @{}: {}", e.name, msg(v)),
+            ));
+        }
+    }
+    for g in &m.globals {
+        if let Some(v) = volatile_struct(&g.ty) {
+            errs.push(Diag::new(
+                "verify",
+                0,
+                format!("global @{}: {}", g.name, msg(v)),
+            ));
+        }
+    }
+    for f in &m.fns {
+        let mut at = |line: usize, t: &Ty| {
+            if let Some(v) = volatile_struct(t) {
+                errs.push(verify_err(f, line, msg(v)));
+            }
+        };
+        f.params.iter().for_each(|(_, t)| at(f.line, t));
+        at(f.line, &f.ret);
+        for b in &f.blocks {
+            b.params.iter().for_each(|(_, t)| at(b.term_line, t));
+            for i in &b.insts {
+                match &i.op {
+                    Op::Const(t, _)
+                    | Op::Zext(t, _)
+                    | Op::Sext(t, _)
+                    | Op::Trunc(t, _)
+                    | Op::IntToPtr(_, t)
+                    | Op::FnPtrNull(t)
+                    | Op::StackAlloc(t)
+                    | Op::HeapAlloc(t)
+                    | Op::HeapAllocN(t, _)
+                    | Op::HeapTryAllocN(t, ..)
+                    | Op::GpuSharedAlloc(t)
+                    | Op::FCvt(t, _) => at(i.line, t),
+                    _ => {}
+                }
             }
         }
     }
@@ -1575,6 +2443,11 @@ fn call_types(m: &Module, f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>
 /// Run by `check`, `Machine::new` and the backends before anything executes.
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
     let mut errs = Vec::new();
+    unique_names(m, &mut errs);
+    let st = m.structs();
+    struct_rules(m, &st, &mut errs);
+    volatile_rules(m, &mut errs);
+    root_rules(m, &mut errs);
     for g in &m.globals {
         let u8t = Ty::Int {
             signed: false,
@@ -1629,10 +2502,38 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                 format!("global {}: the type's size overflows 64 bits", g.name),
             ));
         }
+        // A writable global's literal sets every scalar leaf (section 2): it must be a value
+        // of each leaf's type. `0` also makes a `bool` field of a struct false, and a pointer
+        // field starts unset whatever the literal.
+        if !g.is_rodata() {
+            let mut elem = &g.ty;
+            while let Ty::Array(e, _) = elem {
+                elem = e;
+            }
+            let in_struct = matches!(elem, Ty::Struct(..));
+            let mut leaves = Vec::new();
+            scalar_leaves(elem, &mut leaves);
+            if let Some(t) = leaves.into_iter().find(|t| {
+                !(matches!(t, Ty::Ptr { .. } | Ty::FnPtr(_))
+                    || lit_fits(t, &g.init)
+                    || (in_struct && **t == Ty::Bool && g.init == Lit::Int(0)))
+            }) {
+                errs.push(Diag::new(
+                    "verify",
+                    0,
+                    format!(
+                        "global {}: `{}` is not a literal of {}",
+                        g.name,
+                        fmt_lit(&g.init),
+                        fmt_ty(t)
+                    ),
+                ));
+            }
+        }
         // A global's initializer is a literal, which cannot name a function, and IR v0 has no
         // null literal of a `fnptr` (`fnptr.null` is an instruction). RFC-0011 section 9 item
         // 11 needs a relocation form first.
-        if g.ty.has_fnptr() {
+        if st.has_fnptr(&g.ty) {
             errs.push(Diag::new(
                 "verify",
                 0,
@@ -1643,7 +2544,47 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
             ));
         }
     }
+    // RFC-0011 sections 4.5 and 7: `import("lib", "sym")` belongs on an `extern fn`, `sym` is
+    // the extern's own name (the symbol is never mangled), and `lib` is a library file name.
+    for e in &m.externs {
+        let Some((lib, sym)) = &e.attrs.import else {
+            continue;
+        };
+        if e.name.strip_prefix('@') != Some(sym.as_str()) {
+            errs.push(
+                Diag::new(
+                    "verify",
+                    0,
+                    format!(
+                        "import(\"{lib}\", \"{sym}\") must name the extern's own symbol `{}`",
+                        e.name
+                    ),
+                )
+                .with("fn", e.name.clone()),
+            );
+        }
+        if !crate::ir::import_lib_ok(lib) {
+            errs.push(
+                Diag::new(
+                    "verify",
+                    0,
+                    format!(
+                        "import(\"{}\", \"{sym}\"): the library is a file name (letters, digits, `.`, `_`, `+`, `-`), not a path",
+                        lib.escape_default()
+                    ),
+                )
+                .with("fn", e.name.clone()),
+            );
+        }
+    }
     for f in &m.fns {
+        if f.attrs.import.is_some() {
+            errs.push(verify_err(
+                f,
+                f.line,
+                "import(…) belongs on an `extern fn`: a function with a body is not imported",
+            ));
+        }
         if let Some(sym) = &f.attrs.export {
             // RFC-0008 9.1: the IR name is the symbol, and no extern declares it.
             if f.name.strip_prefix('@') != Some(sym.as_str()) {
@@ -1663,8 +2604,9 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         }
         rodata_stores(m, f, &mut errs);
         verify_ssa(f, &mut errs);
-        let ty = value_types(m, f);
+        let ty = value_types(m, &st, f);
         call_types(m, f, &ty, &mut errs);
+        value_rules(m, &st, f, &ty, &mut errs);
         fnptr_flows(f, &ty, &mut errs);
         pointer_steps(f, &ty, &mut errs);
         let mut names: Vec<&&str> = ty.keys().collect();
@@ -1787,17 +2729,18 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                     }
                     Op::FieldAddr(p, k) => match ty.get(p.as_str()) {
                         Some(Ty::Ptr { pointee, .. }) => match &**pointee {
-                            // An empty field list names a struct declared elsewhere (a class
-                            // object): its fields are not known here.
-                            Ty::Struct(_, fs) if fs.is_empty() || (*k as usize) < fs.len() => {}
-                            Ty::Struct(name, fs) => errs.push(verify_err(
-                                f,
-                                i.line,
-                                format!(
-                                    "field.addr {k}: struct {name} has {} field(s)",
-                                    fs.len()
-                                ),
-                            )),
+                            // A struct written without fields has the fields of the module's
+                            // one definition of its name (ADR-0038 decision 8), or none.
+                            Ty::Struct(name, fs) => {
+                                let n = st.fields(name, fs).len();
+                                if (*k as usize) >= n {
+                                    errs.push(verify_err(
+                                        f,
+                                        i.line,
+                                        format!("field.addr {k}: struct {name} has {n} field(s)"),
+                                    ));
+                                }
+                            }
                             _ => errs.push(verify_err(
                                 f,
                                 i.line,
@@ -1815,14 +2758,19 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
                         )),
                     },
                     Op::HeapTryAllocN(t, _, d) => match ty.get(d.as_str()) {
-                        Some(Ty::Ptr { pointee, .. })
-                            if matches!(&**pointee, Ty::Ptr { pointee: e, .. } if **e == *t) => {}
+                        // A plain pointer to a plain `ptr<T>` (any address spaces): the
+                        // success path is a `store` of the new pointer through it.
+                        Some(Ty::Ptr {
+                            volatile: false,
+                            pointee,
+                            ..
+                        }) if matches!(&**pointee, Ty::Ptr { volatile: false, pointee: e, .. } if same_but_space(e, t)) => {}
                         None => {}
                         Some(d) => errs.push(verify_err(
                             f,
                             i.line,
                             format!(
-                                "heap.try_alloc_n {}: the destination must be a pointer to ptr<{}>, got {}",
+                                "heap.try_alloc_n {}: the destination must be a pointer to ptr<{}>, neither volatile, got {}",
                                 fmt_ty(t),
                                 fmt_ty(t),
                                 fmt_ty(d)
@@ -2160,6 +3108,32 @@ fn verify_ssa(f: &Func, errs: &mut Vec<Diag>) {
     }
 }
 
+/// A struct's field list, `{u32, ptr<struct A, private>}` (nested structs by name).
+fn fmt_fields(fs: &[Ty]) -> String {
+    format!(
+        "{{{}}}",
+        fs.iter().map(fmt_ty).collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// Two types for one error message: as [`fmt_ty`] writes them, and with the fields of their
+/// structs when that would print the same text for both (structs of one name).
+fn fmt_pair(a: &Ty, b: &Ty) -> (String, String) {
+    fn full(t: &Ty) -> String {
+        match t {
+            Ty::Struct(n, fs) => format!("struct {n} {}", fmt_fields(fs)),
+            Ty::Array(e, n) => format!("[{}; {n}]", full(e)),
+            Ty::Ptr { pointee, .. } => {
+                let outer = fmt_ty(t);
+                outer.replacen(&fmt_ty(pointee), &full(pointee), 1)
+            }
+            t => fmt_ty(t),
+        }
+    }
+    let (x, y) = (fmt_ty(a), fmt_ty(b));
+    if x == y { (full(a), full(b)) } else { (x, y) }
+}
+
 /// A type as IR text writes it (`u32`, `ptr<u8, private>`, `[u32; 4]`); a struct by its name.
 fn fmt_ty(t: &Ty) -> String {
     match t {
@@ -2204,9 +3178,9 @@ fn width(t: &Ty) -> Option<u8> {
 }
 
 /// Static type of every value whose type can be inferred.
-// ponytail: values whose type cannot be inferred (ill-typed IR) are skipped, not rejected; a full
-// type checker belongs here when section 8's "types" rule is implemented.
-fn value_types<'a>(m: &Module, f: &'a Func) -> HashMap<&'a str, Ty> {
+/// A value whose type cannot be inferred is left out; [`value_rules`] rejects the instruction
+/// that defines it. `st` is the module's struct table ([`Module::structs`]).
+fn value_types<'a>(m: &Module, st: &Structs, f: &'a Func) -> HashMap<&'a str, Ty> {
     let mut ty: HashMap<&str, Ty> = f
         .params
         .iter()
@@ -2222,7 +3196,7 @@ fn value_types<'a>(m: &Module, f: &'a Func) -> HashMap<&'a str, Ty> {
             let Some(d) = i.dest.as_deref().filter(|d| !ty.contains_key(d)) else {
                 continue;
             };
-            if let Some(t) = result_ty(m, &i.op, &ty) {
+            if let Some(t) = result_ty(m, st, &i.op, &ty) {
                 ty.insert(d, t);
                 progress = true;
             }
@@ -2233,14 +3207,31 @@ fn value_types<'a>(m: &Module, f: &'a Func) -> HashMap<&'a str, Ty> {
     }
 }
 
-pub(crate) fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<Ty> {
+pub(crate) fn result_ty<S: std::hash::BuildHasher>(
+    m: &Module,
+    st: &Structs,
+    op: &Op,
+    ty: &HashMap<&str, Ty, S>,
+) -> Option<Ty> {
     let ptr = |t: &Ty, space| Ty::Ptr {
         volatile: false,
         pointee: Box::new(t.clone()),
         space,
     };
     let pointee = |p: &str| match ty.get(p)? {
-        Ty::Ptr { pointee, space, .. } => Some(((**pointee).clone(), *space)),
+        Ty::Ptr { pointee, .. } => Some((**pointee).clone()),
+        _ => None,
+    };
+    // `elem.addr` and `field.addr` step through a volatile pointer: the result is volatile
+    // too (ADR-0038 decision 4), so only `volatile.*` reaches the register behind it.
+    let step = |p: &str, t: &Ty| match ty.get(p)? {
+        Ty::Ptr {
+            volatile, space, ..
+        } => Some(Ty::Ptr {
+            volatile: *volatile,
+            pointee: Box::new(t.clone()),
+            space: *space,
+        }),
         _ => None,
     };
     Some(match op {
@@ -2259,11 +3250,13 @@ pub(crate) fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<T
             _ => return None,
         },
         Op::ElemAddr(p, _) => match pointee(p)? {
-            (Ty::Array(e, _), s) => ptr(&e, s),
-            (t, s) => ptr(&t, s),
+            Ty::Array(e, _) => step(p, &e)?,
+            t => step(p, &t)?,
         },
+        // A struct written without fields is typed by the module's one definition of the
+        // name (ADR-0038 decision 8).
         Op::FieldAddr(p, k) => match pointee(p)? {
-            (Ty::Struct(_, fs), s) => ptr(fs.get(*k as usize)?, s),
+            Ty::Struct(n, fs) => step(p, st.fields(&n, &fs).get(*k as usize)?)?,
             _ => return None,
         },
         Op::GlobalAddr(g) => {
@@ -2280,7 +3273,7 @@ pub(crate) fn result_ty(m: &Module, op: &Op, ty: &HashMap<&str, Ty>) -> Option<T
         Op::StackAlloc(t) | Op::HeapAlloc(t) | Op::HeapAllocN(t, _) => ptr(t, Space::Private),
         Op::GpuSharedAlloc(t) => ptr(t, Space::Shared),
         Op::Load(p) | Op::VolatileLoad(p) | Op::AtomicLoad(p) | Op::AtomicAdd { ptr: p, .. } => {
-            pointee(p)?.0
+            pointee(p)?
         }
         Op::Call(c, _) => m.func(c)?.ret.clone(),
         Op::CallExtern(c, _) => m.ext(c)?.ret.clone(),

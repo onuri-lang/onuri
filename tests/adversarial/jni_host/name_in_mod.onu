@@ -1,0 +1,6 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034; issue #177).
+// Attacks: item 2: a generated helper called from a nested module (the old check looked at top-level functions only).
+// lib
+mod m { pub fn g() { jnix_load(0); } }
+#[export(jni = "dev.x.A.a")]
+pub fn a(env: &Env, cls: &JClass) -> bool { return true; }

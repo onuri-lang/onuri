@@ -15,10 +15,14 @@ with a header naming the scratch folder it came from:
 | `global_state` | global `Vec`/`Map` state, contexts, rule S and rule B | #109 |
 | `value_scope` | value scopes that give a view and drop a resource | #113 |
 | `temporaries` | borrowed temporaries and their scopes | #118 |
-| `global_drops` | re-entrant drops inside a global, whole-global moves | #121 |
+| `global_drops` | re-entrant drops inside a global, whole-global moves; assignment over a global that owns resources while their destructor uses it (`att187_*`) | #121, #187 |
 | `scope_drops` | scope-end drops that change a global a live view borrows | #122 |
 | `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
-| `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |
+| `ir` | IR text the verifier must refuse, Wasm-subset probes; `ty_*`: ill-typed IR that every implementation ran differently before the verifier's type rules | verifier, #129, ADR-0038 |
+| `borrowck_stage3` | generated `swap` and `Map` code on every backend, views across `await`, views of a handler-shared global around `critical` | RFC-0013 stage 3 |
+| `jni_export` | `#[export(jni = …)]`: forged `Env`/`JavaVM`/handles, generated names, two targets, float natives | #171 |
+| `import_c` | `#[import(c = "lib.so")]`: a call or an address in safe code (also from a JNI native and through a helper), a dropped result, a path or two names as the library, the attribute on a function or an export or written twice, two files binding one symbol to two libraries, an import under the runtime's name across a global borrow, the `Map` seed as an import, an import under `cap(gpu)`; `ir/import_*.oir` for the IR attribute | ADR-0043 |
+| `jni_host` | `host.jni`: raw JNI a JVM leaves undefined (stale and forged references, a call with an exception pending, 17 locals in a frame of 16, a cached `JNIEnv` on another thread, unpaired frames, bad names and buffers); copies of the `JNIEnv`; generated names in every position; a copy past a buffer that is a struct field, an array row or the rest of an array (`buffer_bounds.onu`); the JNI specification's edge cases, `GetEnv` versions (`spec_edges.onu`); safe code on `std::jni` against the same host: no call with an exception pending, counts that never pass a buffer, names and classes checked before `ThrowNew`, local frames, owned global references, `#[jni_on_load]` (`std_jni.onu`, which has no `unsafe`); the error paths of `std::jni`: run-time exception messages of any length and content, every throwing path inside a local frame of capacity 0, a native that fills its own frame (`std_errors.onu`); a `Global<T>` kept in a `global var` (`global_in_global.onu`, rejected) | RFC-0011 core steps 4 and 5 (ADR-0034, ADR-0037, ADR-0041), #177, review of #180, review of #188 (#185) |
 
 Programs that no longer parse on main (syntax the language does not have) and one incomplete
 package were left out. `loan_alias/reborrow_used_after_parent.onu` is a control written for
@@ -60,12 +64,22 @@ honest.
    Markers the runner reads:
    - `// cases: 1 2 | 3` runs the program once per input group (`input(i)`).
    - `// lib` compiles it in C-library mode (`compile_library`).
+   - `// candidate: c` compiles it with memory candidate C (`#![memory(rc)]` classes); every
+     other program is candidate A.
    - `// reenter: @fn [k]`, `// host re-enters on `output``: the interpreter host re-enters
      the program the way foreign code would (also used for any program with an `ext_call`
      extern).
    - `// export: sym 0 1`: call the export `sym` with these arguments instead of the entry
      (a library has no entry). Its `host_*` externs return zero and are logged as
      `calls=[…]`.
+   - A `// lib` program with `#[export(jni = …)]` natives runs on the interpreter's JVM
+     (`host.jni`): the generated `JNI_OnLoad` against a HotSpot model that declares each
+     native, then one Java call per `// jni: method args…` line, in order on one machine.
+     Arguments follow the descriptor: an integer, a float, `true`/`false` (or a raw
+     `jboolean` byte such as `2`), `null`, `s:text` (a `String` without spaces),
+     `u:d800,41` (a `String` of these UTF-16 units), `obj:java/lang/Integer` (an instance
+     of that class), `ref:0x77000010` (a raw reference value). `// jni: @thread` continues
+     on a new Java thread.
 3. See what main does with it:
    `ADV_ONLY=$PWD/tests/adversarial/<topic>/x.onu cargo test -p onuri-adversarial -- --ignored --nocapture inspect`.
 4. `ADV_BLESS=1 cargo test -p onuri-adversarial` and commit the program with its
@@ -105,6 +119,10 @@ shown on the interpreter as `(ret=N)`.
 
 Re-entrant and library programs have a single `host:` line instead: the interpreter run with
 the re-entering host and, for a library, whether `cg-a64` builds the shared object.
+A JNI library has `host: jni load=…` (the result of `JNI_OnLoad`, the natives bound, the
+global references live, whether `cg-a64` builds the `.so`) and one `jni …` line per call: the
+result, or `error …` (the host stopped the call: what a JVM would leave undefined) or `trap …`,
+then the exception left pending (cleared before the next call) and the references still live.
 
 ## What the suite does not catch
 
@@ -114,7 +132,9 @@ the re-entering host and, for a library, whether `cg-a64` builds the shared obje
   The #133 fuzzer's scope-end check covers this class.
 - **Re-entry on the backends.** Re-entrant and library programs run only on the interpreter
   (with the re-entering host); x64, a64, Thumb and Wasm never see a host re-enter them. For a
-  library, only whether `cg-a64` builds the `.so` is recorded.
+  library, only whether `cg-a64` builds the `.so` is recorded. JNI libraries run only on
+  the interpreter's `host.jni`; `cg-a64/tests/jni_roundtrip.rs` compares the 1c library's
+  native run with it.
 - **Programs the interpreter's test host cannot run.** A program that needs an extern the test
   host lacks (an embedded timer, say) has no reference run: a backend that runs it is recorded
   as `ran …` and checked only against itself.

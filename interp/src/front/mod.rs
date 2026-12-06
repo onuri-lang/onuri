@@ -3,6 +3,7 @@
 
 pub mod borrowck;
 pub mod consts;
+pub mod jni;
 pub mod lex;
 pub mod loans;
 pub mod lower;
@@ -56,11 +57,16 @@ pub fn compile_with(src: &str, cand: Candidate) -> Result<Module, Diag> {
 /// The reference parameters of each function of a single-file candidate-A program, read by
 /// the parser, for the interpreter's debug checks (`Machine::enable_debug_checks`): `&T` and
 /// `&mut T` parameters, with the length parameter of a view (`&[T]`, `&str`, `&CStr`). The
-/// IR names follow the lowering: `@f`, `%arg.s` and `%arg.s.len`.
+/// IR names follow the lowering: `@f`, `%arg.s` and `%arg.s.len`. Also the destructors the
+/// resources name (`#[drop(f)]`), for the loan tracker's poisoning (RFC-0013 §11.4).
 pub fn ref_params(src: &str) -> Result<crate::interp::DebugChecks, Diag> {
     use parse::{Item, TyExpr};
     let mut protect = std::collections::HashMap::new();
+    let mut destructors = std::collections::HashSet::new();
     for it in parse::parse(lex::lex(src)?)? {
+        if let Item::Resource { drop: Some(d), .. } = &it {
+            destructors.insert(format!("@{d}"));
+        }
         let Item::Fn(f) = it else { continue };
         let ps: Vec<crate::interp::Protect> = f
             .params
@@ -82,7 +88,10 @@ pub fn ref_params(src: &str) -> Result<crate::interp::DebugChecks, Diag> {
             protect.insert(format!("@{}", f.name), ps);
         }
     }
-    Ok(crate::interp::DebugChecks { protect })
+    Ok(crate::interp::DebugChecks {
+        protect,
+        destructors,
+    })
 }
 
 /// [`compile_with`] for a C library (RFC-0014 §3.2): a program a C host enters through its
@@ -103,18 +112,26 @@ pub fn is_std_helper(name: &str) -> bool {
 }
 
 /// Whether a file uses text (RFC-0006), so the text library is linked in. The symbol of an
-/// `#[export("sym")]` is not text.
+/// `#[export("sym")]`, and the Java method of an `#[export(jni = "…")]`, are not text.
 fn uses_text(toks: &[lex::Token], cand: Candidate) -> bool {
-    cand == Candidate::A
-        && toks.iter().enumerate().any(|(i, t)| match &t.tok {
-            lex::Tok::Str(_) => {
-                !(i >= 2
+    // `std::jni` (RFC-0011 4.9) is built on the text library.
+    cand == Candidate::A && jni::uses_jni(toks)
+        || cand == Candidate::A
+            && toks.iter().enumerate().any(|(i, t)| match &t.tok {
+                lex::Tok::Str(_) => {
+                    !(i >= 2
                     && matches!(&toks[i - 1].tok, lex::Tok::Punct("("))
                     && matches!(&toks[i - 2].tok, lex::Tok::Ident(e) if e == "export"))
-            }
-            lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
-            _ => false,
-        })
+                    // `#[export(jni = "pkg.Class.method")]` names a Java method, not text.
+                    && !(i >= 4
+                        && matches!(&toks[i - 1].tok, lex::Tok::Punct("="))
+                        && matches!(&toks[i - 2].tok, lex::Tok::Ident(j) if j == "jni")
+                        && matches!(&toks[i - 3].tok, lex::Tok::Punct("("))
+                        && matches!(&toks[i - 4].tok, lex::Tok::Ident(e) if e == "export"))
+                }
+                lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
+                _ => false,
+            })
 }
 
 /// Names that mean a program uses text (RFC-0006), so the text library is linked in.

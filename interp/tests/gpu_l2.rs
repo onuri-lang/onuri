@@ -249,12 +249,14 @@ fn ir_atomic_rmw_add() {
     assert!(p(&ir("add %p, %b, relaxed, cluster")).is_err());
     assert!(p(&ir("add %p, %b, fast, device")).is_err());
     assert!(p(&ir("sub %p, %b, relaxed, device")).is_err());
-    // Same width, different signedness: rejected at run time.
+    // Same width, different signedness: rejected by the verifier (spec section 8, ADR-0038).
     let m = p(&ir("add %p, %b, relaxed, device").replace("%b = const u8 10", "%b = const i8 10"))
         .unwrap();
-    let e = Machine::new(&m, EmbeddedHost::new(0))
-        .unwrap()
-        .run_entry()
-        .unwrap_err();
-    assert!(e.msg.contains("do not match"), "{e:?}");
+    let e = Machine::new(&m, EmbeddedHost::new(0)).err().unwrap();
+    assert_eq!(e.kind, "verify", "{e:?}");
+    assert!(
+        e.msg
+            .contains("the value %b is i8, the pointer %p points at u8"),
+        "{e:?}"
+    );
 }

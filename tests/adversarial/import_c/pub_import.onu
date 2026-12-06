@@ -1,0 +1,6 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: a `pub` import, which other modules could then call through a path.
+#[import(c = "libc.so")]
+pub extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 { return 1; }

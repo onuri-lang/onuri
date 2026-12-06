@@ -1,0 +1,15 @@
+// ir: reject — ADR-0030 boundary, C library: `M.insert` replaces a value whose destructor calls a host extern, which may re-enter the export that clears `G` while the view `s` is live; only the generated seed read is trusted, not the rest of `insert`
+// lib
+extern fn ext_call();
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { unsafe { ext_call(); } }
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[export("ex")] pub fn ex() { G.clear(); }
+#[export("run")] pub fn run() -> u32 {
+    var m: Map<u32, Tok> = Map::new();
+    m.insert(1u32, Tok { id: 1 });
+    let _ = G.push(1u32);
+    let s = G.as_slice();
+    m.insert(1u32, Tok { id: 2 });
+    return s[0];
+}

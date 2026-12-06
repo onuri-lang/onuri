@@ -1,0 +1,9 @@
+// RFC-0013 §11.4 (issue #175), rejected by both checkers; run with the loan pass off. A shared view of an array, a write to the array by name, then a read through the view (a `let`-bound view, not a reference parameter).
+// tracker: fault
+// physical: clean
+#[entry] fn main() -> u32 {
+    var a = [1u32, 2, 3, 4];
+    let s = &a[0..2];
+    a[1] = 9;
+    return s[1];
+}

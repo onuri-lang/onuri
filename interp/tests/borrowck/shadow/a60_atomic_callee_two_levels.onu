@@ -1,0 +1,5 @@
+// ir: reject — as a56, the atomic access is two calls deep (`outer` passes the shared parameter on to `popp`)
+extern fn output(v: u32);
+fn popp(q: &Ring<u32, 4>) -> u32 { match q.pop() { Some(x) => { return x; } None => { return 0; } } }
+fn outer(q: &Ring<u32, 4>) -> u32 { return popp(q); }
+#[entry] fn main() { var q: Ring<u32, 4> = Ring::new(); let r = &mut q; let _ = r.push(1u32); let a = outer(&q); let _ = r.push(3u32); output(a); }

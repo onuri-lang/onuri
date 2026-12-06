@@ -103,8 +103,10 @@
 //! The tests of this crate parse and validate every structural property
 //! with their own ELF reader, and run the library in `a64-sim` through its
 //! minimal dynamic loader. Left for the `a64-native` CI job:
-//! - `dlopen` by the real glibc loader of the native test host, and `dlsym`
-//!   of `ANativeActivity_onCreate` and `JNI_OnLoad` (1b, 1c);
+//! - loading by the real glibc loader: the native test host of 1b
+//!   (`tests/android_native.rs`, ADR-0026) has the system's `ld.so` map L1
+//!   and L2, bind their imports to stub libraries this writer also wrote,
+//!   and bind `ANativeActivity_onCreate` for the host; `JNI_OnLoad` (1c);
 //! - `System.loadLibrary` by a real arm64 JVM, which also runs
 //!   `JNI_OnLoad` (1c);
 //! - a run on a kernel with 16 KiB pages, if the runner has one (GitHub's

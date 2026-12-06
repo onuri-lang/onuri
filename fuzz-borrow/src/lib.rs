@@ -7,24 +7,28 @@
 //! fields, resources whose destructors change globals, value scopes (block, `if` and `match`
 //! values), temporaries (`&f(x)`), `&mut` parameters and reborrows, early exits, a task with
 //! `await`, and re-entry through an `#[export]` from a foreign call (also as a C library).
+//! Globals that own resources (`GD: FixedVec<D, 4>`, `GDM: FixedMap<u32, D, 4>`) are assigned
+//! over whole, overwritten by element and changed by method while the destructor of `D` may
+//! itself use them (#187).
 //! Indexes, range bounds and `get(range)` arguments are sometimes calls that change the base
 //! or a global (`&v[0u32..pushr(&mut v)]`), so the order of a view and a change inside one
 //! expression is exercised too.
 //!
 //! [`run_source`] compiles a program and, when the frontend and the IR checker accept it,
 //! runs it on the interpreter with the debug checks on (`Machine::enable_debug_checks`,
-//! `interp::dbg`; the reference parameters come from the parser, `front::ref_params`) under
-//! several inputs and re-entry schedules. A run that ends in a debug
-//! check, a `use after free`, a read of uninitialized memory or an access outside an object is
-//! a soundness finding ([`Verdict::Hole`]); [`minimize`] shrinks it while it keeps failing the
-//! same way.
+//! `interp::dbg`; the reference parameters come from the parser, `front::ref_params`) and the
+//! loan tracker of RFC-0013 §11.4 (`Machine::enable_loan_tracker`, on the functions' marked
+//! IR), under several inputs and re-entry schedules. A run that ends in a debug
+//! check, a loan violation, a `use after free`, a read of uninitialized memory or an access
+//! outside an object is a soundness finding ([`Verdict::Hole`]); [`minimize`] shrinks it while
+//! it keeps failing the same way.
 //!
 //! The generator only knows the syntax; it does not try to write programs the checker
 //! accepts. Most programs are rejected, and those are not looked at further.
 
 use onuri_interp::Diag;
 use onuri_interp::front::{Candidate, borrowck, compile_library, compile_with, ref_params};
-use onuri_interp::interp::{Ext, Host, Machine, Memory, Val};
+use onuri_interp::interp::{DebugChecks, Ext, Host, Machine, Memory, Val};
 
 /// A small deterministic PRNG (splitmix64): the crate has no dependencies (CONSTITUTION 2.1).
 pub struct Rng(u64);
@@ -67,6 +71,9 @@ pub struct GenCfg {
     /// Views made by value scopes (`{ …; v }`, `if`/`match` values). Turning them off steers a
     /// campaign away from the holes they already find.
     pub scope_views: bool,
+    /// Global collections of resources (`GD`, `GDM`): whole-global assignment, element
+    /// overwrite and methods on them, with a destructor that may use them (#187).
+    pub res_globals: bool,
 }
 
 impl GenCfg {
@@ -77,6 +84,7 @@ impl GenCfg {
             exports: true,
             c_library: false,
             scope_views: true,
+            res_globals: true,
         }
     }
     pub fn legacy() -> Self {
@@ -86,6 +94,7 @@ impl GenCfg {
             exports: false,
             c_library: false,
             scope_views: true,
+            res_globals: false,
         }
     }
 }
@@ -145,6 +154,9 @@ enum Ret {
 
 struct Gen<'r> {
     r: &'r mut Rng,
+    /// A second stream for the resource-global statements (#187): drawing them from `r` would
+    /// change every program the earlier campaigns and recorded seeds stand for.
+    r2: Rng,
     cfg: GenCfg,
     lines: Vec<String>,
     ind: usize,
@@ -637,7 +649,44 @@ impl<'r> Gen<'r> {
         self.scopes.pop();
     }
 
+    /// A statement on a global collection of resources (#187): assigned over whole (the old
+    /// value is dropped in place), overwritten by element, or changed by a method that drops
+    /// or hands back elements, while `dd` may use the same global.
+    fn res_global_stmt(&mut self) {
+        let k = 1 + self.r2.below(6);
+        let i = self.r2.below(3);
+        let line = match self.r2.below(14) {
+            0..=2 => "GD = FixedVec::new();".to_string(),
+            3 => "GDM = FixedMap::new();".to_string(),
+            4 => {
+                // A local collection moved into the global.
+                self.fresh += 1;
+                let w = format!("gw{}", self.fresh);
+                self.line(format!("var {w}: FixedVec<D, 4> = FixedVec::new();"));
+                self.line(format!("let _ = {w}.push(D {{ id: {k}u32 }});"));
+                format!("GD = {w};")
+            }
+            5 => format!("GD[{i}u32] = D {{ id: {k}u32 }};"),
+            6 => "GD.clear();".to_string(),
+            7 => "GD.truncate(1u32);".to_string(),
+            8 => "let _ = GD.pop();".to_string(),
+            9 => format!("let _ = GD.push(D {{ id: {k}u32 }});"),
+            10 => "if GD.len() > 1u32 { GD.swap(0u32, 1u32); }".to_string(),
+            11 => format!("let _ = GDM.insert({i}u32, D {{ id: {k}u32 }});"),
+            12 => format!("let _ = GDM.remove(&{i}u32);"),
+            _ => {
+                let o = self.ext(&format!("output(GD[{i}u32].id)"), false);
+                format!("if GD.len() > {i}u32 {{ {o} }}")
+            }
+        };
+        self.line(line);
+    }
+
     fn stmt(&mut self) {
+        if self.cfg.res_globals && self.r2.pct(5) {
+            self.res_global_stmt();
+            return;
+        }
         self.depth += 1;
         let deep = self.depth > 3;
         for _ in 0..8 {
@@ -870,7 +919,15 @@ impl<'r> Gen<'r> {
                             let Some(v) = self.of_m(K::U32) else { continue };
                             format!("{} = {};", v.name, self.u32e(0))
                         }
-                        12 if self.cfg.exports => self.ext("ext_call()", false),
+                        12 if self.cfg.exports => {
+                            // #161: hand foreign code the callback `cbk` (it may call it
+                            // during a later `ext_call`, as it may call the export).
+                            if self.r.below(3) == 0 {
+                                "unsafe { register(cbk); }".to_string()
+                            } else {
+                                self.ext("ext_call()", false)
+                            }
+                        }
                         _ => {
                             // A helper call as a statement.
                             let ss: Vec<Sig> = self
@@ -1180,6 +1237,7 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     cfg.c_library = cfg.exports && cfg.c_library && r.pct(50);
     let mut g = Gen {
         r: &mut r,
+        r2: Rng::new(seed ^ 0x0187_0187_0187_0187),
         cfg,
         lines: Vec::new(),
         ind: 0,
@@ -1202,6 +1260,7 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     g.line("extern fn input(i: u32) -> u32;");
     if cfg.exports {
         g.line("extern fn ext_call();");
+        g.line("extern fn register(f: unsafe fn());");
     }
     g.line("global var G: FixedVec<u32, 4> = FixedVec::new();");
     g.line("global var GS: FixedString<8> = FixedString::new();");
@@ -1211,6 +1270,11 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     }
     if cfg.tasks {
         g.line("global var TICK: u32 = 0;");
+    }
+    if cfg.res_globals {
+        g.line("global var TOUCH: u32 = 0;");
+        g.line("global var GD: FixedVec<D, 4> = FixedVec::new();");
+        g.line("global var GDM: FixedMap<u32, D, 4> = FixedMap::new();");
     }
     g.line("resource struct H { d: &[u32], at: u32 }");
     g.line("resource struct HM { d: &mut [u32], at: u32 }");
@@ -1236,7 +1300,38 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
         }
         g.r.pick(&opts).clone()
     };
+    // #187: in some programs the destructor also uses the globals that own `D`s.
+    let dtor = if cfg.res_globals && g.r2.pct(35) {
+        let more = [
+            "if d.id == 1u32 { GD.clear(); }",
+            "GD.clear();",
+            "let _ = GD.pop();",
+            "if d.id < 3u32 { let _ = GD.push(D { id: d.id + 10u32 }); }",
+            "if GD.len() > 0u32 { TOUCH = GD[0u32].id; }",
+            "let _ = GDM.remove(&1u32);",
+            "if d.id == 1u32 { GD.truncate(1u32); }",
+        ];
+        format!("{dtor} {}", g.r2.pick(&more))
+    } else {
+        dtor
+    };
     g.line(format!("fn dd(d: D) {{ {} }}", crit(&dtor)));
+    if cfg.exports {
+        // A callback foreign code may get (`register`) and call during `ext_call` (#161).
+        let opts = [
+            "G.clear();",
+            "let _ = G.push(7u32);",
+            "GS.clear();",
+            "bump();",
+        ];
+        let mut o: Vec<String> = opts.iter().map(|x| x.to_string()).collect();
+        if !cfg.legacy {
+            o.push("GV.clear();".into());
+            o.push("let _ = GM.remove(&1u32);".into());
+        }
+        let body = g.r.pick(&o).clone();
+        g.line(format!("fn cbk() {{ {} }}", crit(&body)));
+    }
     g.line(format!(
         "fn bump() {{ {} }}",
         crit("G.clear(); let _ = G.push(9u32); GS.clear(); let _ = GS.push_str(\"z\");")
@@ -1250,6 +1345,13 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
         "G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32); GS.clear(); let _ = GS.push_str(\"abcd\");".to_string()
     } else {
         "G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32); GS.clear(); let _ = GS.push_str(\"abcd\"); GV.clear(); GV.push(5u32); GV.push(6u32); let _ = GM.insert(1u32, 7u32);".to_string()
+    };
+    let fill = if cfg.res_globals {
+        format!(
+            "{fill} if GD.len() < 3u32 {{ let _ = GD.push(D {{ id: 1u32 }}); let _ = GD.push(D {{ id: 2u32 }}); }} if GDM.len() < 2u32 {{ let _ = GDM.insert(1u32, D {{ id: 3u32 }}); let _ = GDM.insert(2u32, D {{ id: 4u32 }}); }}"
+        )
+    } else {
+        fill
     };
     g.line(format!("fn fill() {{ {} }}", crit(&fill)));
     g.line("fn idv(s: &[u32]) -> &[u32] { return s; }");
@@ -1287,6 +1389,10 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     let n = 3 + g.r.below(8);
     g.line("#[entry] fn main() {");
     g.ind += 1;
+    if cfg.exports && g.r.below(3) == 0 {
+        // #161: foreign code gets the callback first; a later `ext_call` may call it.
+        g.line("unsafe { register(cbk); }");
+    }
     if cfg.legacy {
         g.line("critical {");
         g.ind += 1;
@@ -1346,6 +1452,7 @@ pub enum Verdict {
 fn classify(d: &Diag) -> Option<String> {
     let m = &d.msg;
     let hole = [
+        "dynamic loan violation",
         "stale read through a shared view",
         "stale read",
         "use after scope end",
@@ -1375,6 +1482,9 @@ struct FuzzHost {
     reenter: String,
     ext_calls: usize,
     outputs: usize,
+    /// The code address foreign code was handed with `register` (#161): a re-entry calls it
+    /// instead of the export.
+    registered: Option<u64>,
 }
 
 impl Host for FuzzHost {
@@ -1395,10 +1505,24 @@ impl Host for FuzzHost {
             ("ext_call", []) => {
                 let k = self.ext_calls;
                 self.ext_calls += 1;
-                Ok(match self.reenter_at {
-                    Some(a) if a == k || a == usize::MAX => Ext::Reenter(self.reenter.clone()),
+                Ok(match (self.reenter_at, self.registered) {
+                    (Some(a), Some(addr)) if a == k || a == usize::MAX => Ext::Call {
+                        addr,
+                        args: Vec::new(),
+                        ret: Val::Unit,
+                    },
+                    (Some(a), None) if a == k || a == usize::MAX => {
+                        Ext::Reenter(self.reenter.clone())
+                    }
                     _ => Ext::Ret(Val::Unit),
                 })
+            }
+            // A table of callbacks handed to C (review of #162): kept by foreign code, nothing
+            // to do here.
+            ("give", [_]) => Ok(Ext::Ret(Val::Unit)),
+            ("register", [Val::Int { v, .. }]) => {
+                self.registered = Some(*v);
+                Ok(Ext::Ret(Val::Unit))
             }
             _ => Err(format!("the fuzz host has no extern `{name}`")),
         }
@@ -1424,24 +1548,105 @@ pub fn run_source_without_old_checker(src: &str) -> Verdict {
     borrowck::test_only_without_old_checker(|| run_source_as(src))
 }
 
+/// [`run_source`] (or, with `old_off`, [`run_source_without_old_checker`]) on the program
+/// compiled in RFC-0013 §11.4's physical test mode: every growth of a `Vec` reallocates and
+/// frees the old buffer (`borrowck::test_only_tight_growth`), so a pointer kept into a buffer
+/// across a growth is a use after free even where the normal capacity would have had room.
+pub fn run_source_tight(src: &str, old_off: bool) -> Verdict {
+    borrowck::test_only_tight_growth(|| {
+        if old_off {
+            run_source_without_old_checker(src)
+        } else {
+            run_source_as(src)
+        }
+    })
+}
+
+/// The ground truth for a program only the IR check accepts (RFC-0013 §10, §11.4): its run with
+/// the loan pass off under the debug checks, and, when that is clean, the same with every
+/// growth reallocating ([`run_source_tight`]).
+pub fn ground_truth_without_old_checker(src: &str) -> Verdict {
+    match run_source_without_old_checker(src) {
+        Verdict::Clean => run_source_tight(src, true),
+        v => v,
+    }
+}
+
+thread_local! {
+    /// Runs on this thread use only the physical debug checks ([`physical_checks_only`]).
+    static PHYSICAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the loan tracker of RFC-0013 §11.4 off: its runs use only the physical debug
+/// checks of #133 (dead slots past a length, freed frames, alias stamps on reference
+/// parameters), as every run did before issue #175. For the tests that show what the tracker
+/// adds, and to tell a tracker fault from a physical one.
+pub fn physical_checks_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PHYSICAL_ONLY.with(|p| p.set(self.0));
+        }
+    }
+    let _r = Reset(PHYSICAL_ONLY.with(|p| p.replace(true)));
+    f()
+}
+
+thread_local! {
+    /// The functions that ran without their marked IR in the runs of this thread
+    /// ([`take_untracked`]).
+    static UNTRACKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The source functions that the runs of this thread since the last call ran as plain IR,
+/// because their marked IR could not be lined up with the compiled function
+/// (`borrowck::loan_funcs`, `LoanFuncs::untracked`), each once.
+/// Also every function in which the tracker skipped a marker because its operand had no value
+/// (`Machine::loan_markers_skipped`). The loan tracker sees no
+/// `borrow.*` loan, no `move` and no scope end inside such a function, so a clean run of a
+/// program that has one is **not** evidence that its loans are sound (review of #182): a
+/// campaign counts these programs and reports an acceptance by the IR check alone among them
+/// apart from the others. Runs under [`physical_checks_only`] record nothing.
+pub fn take_untracked() -> Vec<String> {
+    let mut v = UNTRACKED.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    v.sort();
+    v.dedup();
+    v
+}
+
 fn run_source_as(src: &str) -> Verdict {
     let lib = is_library(src);
-    let m = if lib {
-        compile_library(src, Candidate::A)
-    } else {
-        compile_with(src, Candidate::A)
-    };
-    let m = match m {
-        Ok(m) => m,
+    // The marked IR of the program's functions is what the loan tracker runs (§11.4).
+    let (m, funcs) = borrowck::with_marked(|| {
+        if lib {
+            compile_library(src, Candidate::A)
+        } else {
+            compile_with(src, Candidate::A)
+        }
+    });
+    let marked = match m {
+        Ok(module) => borrowck::Marked { module, funcs },
         Err(d) => return Verdict::Rejected(format!("line {}: {}", d.line, d.msg)),
     };
-    if let Err(e) = onuri_interp::check::check(&m) {
-        return Verdict::Rejected(format!("ir check: {}", e[0].msg));
-    }
     let checks = match ref_params(src) {
         Ok(c) => c,
         Err(d) => return Verdict::Rejected(format!("line {}: {}", d.line, d.msg)),
     };
+    run_marked(&marked, checks, src)
+}
+
+/// Run a compiled program (its module and the marked IR of its functions) with the debug
+/// checks `checks` and, unless [`physical_checks_only`] is in effect, the loan tracker.
+/// `src` is only searched for `ext_call` and a `// reenter: @f` line.
+pub fn run_marked(marked: &borrowck::Marked, checks: DebugChecks, src: &str) -> Verdict {
+    let loans = (!PHYSICAL_ONLY.with(|p| p.get())).then(|| borrowck::loan_funcs(marked));
+    if let Some(l) = &loans {
+        UNTRACKED.with(|u| u.borrow_mut().extend(l.untracked.iter().cloned()));
+    }
+    let m = &marked.module;
+    if let Err(e) = onuri_interp::check::check(m) {
+        return Verdict::Rejected(format!("ir check: {}", e[0].msg));
+    }
     let reenters = src.contains("ext_call");
     let reenter = src
         .lines()
@@ -1466,8 +1671,9 @@ fn run_source_as(src: &str) -> Verdict {
             reenter: reenter.clone(),
             ext_calls: 0,
             outputs: 0,
+            registered: None,
         };
-        let mut vm = match Machine::new(&m, host) {
+        let mut vm = match Machine::new(m, host) {
             Ok(vm) => vm,
             Err(d) => {
                 return Verdict::Internal {
@@ -1479,7 +1685,17 @@ fn run_source_as(src: &str) -> Verdict {
         vm.step_limit = Some(STEPS);
         vm.depth_limit = Some(200);
         vm.enable_debug_checks(checks.clone());
-        if let Err(d) = vm.run_entry() {
+        if let Some(l) = &loans {
+            vm.enable_loan_tracker(l);
+        }
+        let r = vm.run_entry();
+        // A marker the tracker skipped is a loan it did not follow: counted with the
+        // functions that ran untracked ([`take_untracked`]).
+        UNTRACKED.with(|u| {
+            u.borrow_mut()
+                .extend(vm.loan_markers_skipped().iter().cloned())
+        });
+        if let Err(d) = r {
             match classify(&d) {
                 None => {}
                 Some(c) if c.starts_with("internal") => {
@@ -1605,6 +1821,9 @@ pub struct Stats {
     pub accepted: u64,
     pub holes: u64,
     pub internal: u64,
+    /// Accepted programs with a function the loan tracker could not follow
+    /// ([`take_untracked`]): their clean runs are not evidence about loans.
+    pub untracked: u64,
 }
 
 /// Generate and run the programs of seeds `first..first + n`; return the counts and every
@@ -1614,8 +1833,10 @@ pub fn campaign(first: u64, n: u64, cfg: GenCfg) -> (Stats, Vec<Finding>) {
     let mut found = Vec::new();
     for seed in first..first + n {
         let src = generate(seed, cfg);
+        take_untracked();
         let v = run_source(&src);
         st.programs += 1;
+        st.untracked += u64::from(!take_untracked().is_empty());
         match &v {
             Verdict::Rejected(_) => continue,
             Verdict::Clean => {}
@@ -1727,13 +1948,27 @@ fn compare(src: &str, sh: borrowck::Shadow) -> Shadow {
         },
         (Err(d), Some(e)) if e.is_empty() => Shadow::OldRejectsIrAccepts {
             old_rule: rule_of(d),
-            run: run(run_source_without_old_checker),
+            run: run(ground_truth_without_old_checker),
         },
         (Err(d), Some(e)) => Shadow::BothReject {
             old_rule: rule_of(d),
             ir_rule: rule_of(&e[0]),
         },
     }
+}
+
+/// RFC-0013 §14.4 item 13: whether the IR check differs on `src` from its first version's
+/// pipeline (summaries by whole-program rounds, then a fresh analysis per function), which
+/// must give the same errors. `None` when they agree or there is no IR to check.
+pub fn reference_mismatch(src: &str) -> Option<String> {
+    let sh = borrowck::shadow(src, Candidate::A, is_library(src));
+    let (ir, mk) = (sh.ir?, sh.marked?);
+    let fast: Vec<String> = ir.iter().map(Diag::to_json).collect();
+    let slow: Vec<String> = onuri_interp::front::loans::reference_check(&mk)
+        .iter()
+        .map(Diag::to_json)
+        .collect();
+    (fast != slow).then(|| format!("check {fast:?}\nreference {slow:?}"))
 }
 
 /// Every `.onu` file under `root` (recursively), sorted; package directories (with a

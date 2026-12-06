@@ -1,0 +1,16 @@
+// Adversarial corpus (RFC-0013 stage 3, §8.3.1 E8): leaving the section by `break` while a view of the shared global is bound in it.
+#[cap(no_heap)]
+extern fn timer_start(period_ms: u32, irq: u32);
+#[cap(no_heap)]
+extern fn wfi();
+global var G: [u32; 4] = [0u32; 4];
+resource struct H { d: &[u32] }
+#[cap(no_heap)] #[handler(interrupt(1))]
+fn on_tick() { critical { G[0] = G[0] + 1; } }
+#[cap(no_heap)] #[entry]
+fn main() {
+    timer_start(500, 1);
+    var x = 0u32;
+    var a = [5u32; 4];
+    var k = 0u32; while k < 2 { critical { let s = &G[0..2]; x = s[0]; if k == 1 { break; } } k += 1; } wfi();
+}

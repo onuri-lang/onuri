@@ -79,6 +79,35 @@ thread_local! {
     static C_LIBRARY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    // The program has `#[export(jni = …)]` natives (`front::jni`, ADR-0031): its JNI handle
+    // types are the interim structs whose `raw` field only `unsafe` code reads or sets.
+    static JNI_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `name` is an interim JNI handle type of the program being lowered (ADR-0031).
+fn jni_handle(name: &str) -> bool {
+    JNI_PROGRAM.with(|j| j.get()) && super::jni::is_opaque(name)
+}
+
+/// Whether `name` is `Env` or the `JavaVM` struct of the program being lowered (ADR-0031): the
+/// natives and the generated `JNI_OnLoad` read through them, so only the JVM makes one.
+fn jni_env(name: &str) -> bool {
+    JNI_PROGRAM.with(|j| j.get()) && matches!(name, "Env" | "JniXVm")
+}
+
+fn jni_raw_unsafe(line: usize, name: &str) -> Diag {
+    boundary::unsafe_required(
+        line,
+        format!(
+            "`{name}` is a JNI handle (ADR-0031): its reference is read and a handle is made only inside `unsafe`, so safe code can neither forge one nor keep its bits",
+            name = name
+                .strip_prefix("JniXGlobal_")
+                .map_or(name.to_string(), |h| format!("Global<{h}>"))
+        ),
+    )
+}
+
 /// Runs `f` with C-library lowering on (RFC-0014 §3.2), restoring the old mode after.
 pub fn with_c_library<T>(f: impl FnOnce() -> T) -> T {
     // Restores the old mode also when `f` unwinds.
@@ -92,7 +121,7 @@ pub fn with_c_library<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn c_library() -> bool {
+pub(super) fn c_library() -> bool {
     C_LIBRARY.with(|c| c.get())
 }
 
@@ -117,6 +146,18 @@ fn volatile_needs_unsafe(depth: usize, m: &str, line: usize) -> R<()> {
 thread_local! {
     // Lowering for candidate A (plain structs, enums and `match` are candidate A only).
     static CAND_A: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `e` copies a stored view out of its field: `h.d`, also inside `unsafe { … }`. Such a
+/// copy is a shared view, whatever the field's type: a `&mut` view field is never copied as a
+/// `&mut` (syntax-v0 §6; RFC-0013 §5.3, M8-2), whether it is bound directly (`let t = h.d;`) or
+/// through a block, `if`, `match` or `unsafe` value (`let t = { h.d };`).
+fn copies_view_field(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Field(..) => true,
+        ExprKind::UnsafeBlock(st, x) if st.is_empty() => copies_view_field(x),
+        _ => false,
+    }
 }
 
 /// Values of this type are copied, not moved (scalars, and arrays and structs of copyable parts).
@@ -451,7 +492,7 @@ fn same_holder(place: &Expr, value: &Expr) -> bool {
 }
 
 /// Every expression in `stmts`, outermost first.
-fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
+pub(super) fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
     fn ex<'e>(e: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
         f(e);
         match &e.kind {
@@ -563,8 +604,122 @@ fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
     }
 }
 
+/// [`each_expr`] with each expression mutable: `f` sees an expression before its parts, and
+/// what it leaves there is then walked.
+pub(super) fn each_expr_mut(stmts: &mut [Stmt], f: &mut impl FnMut(&mut Expr)) {
+    fn ex(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+        f(e);
+        match &mut e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => {}
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x)
+            | ExprKind::Inout(x)
+            | ExprKind::MutBorrow(x)
+            | ExprKind::Deref(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::Await(x) => ex(x, f),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) | ExprKind::Span(a, b) => {
+                ex(a, f);
+                ex(b, f);
+            }
+            ExprKind::Range(a, b, c) => {
+                ex(a, f);
+                ex(b, f);
+                ex(c, f);
+            }
+            ExprKind::Call(_, xs)
+            | ExprKind::ArrayList(xs)
+            | ExprKind::Static(_, _, xs)
+            | ExprKind::Variant(_, _, xs) => xs.iter_mut().for_each(|x| ex(x, f)),
+            ExprKind::Method(r, _, xs) => {
+                ex(r, f);
+                xs.iter_mut().for_each(|x| ex(x, f));
+            }
+            ExprKind::StructLit(_, fs) => fs.iter_mut().for_each(|(_, x)| ex(x, f)),
+            ExprKind::UnsafeBlock(st, x) => {
+                each_expr_mut(st, f);
+                ex(x, f);
+            }
+            // RFC-0012 4.3: every branch of a joined value.
+            ExprKind::Block(st, tail) => {
+                each_expr_mut(st, f);
+                if let Some(t) = tail {
+                    ex(t, f);
+                }
+            }
+            ExprKind::If(c, t, els) => {
+                ex(c, f);
+                ex(t, f);
+                if let Some(x) = els {
+                    ex(x, f);
+                }
+            }
+            ExprKind::Match(x, arms) => {
+                ex(x, f);
+                arms.iter_mut().for_each(|(_, b)| ex(b, f));
+            }
+            ExprKind::Return(v) => {
+                if let Some(v) = v {
+                    ex(v, f);
+                }
+            }
+            ExprKind::Break(_) | ExprKind::Continue(_) => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Tail(e)
+            | Stmt::Return(Some(e), _) => ex(e, f),
+            Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+                ex(target, f);
+                ex(value, f);
+            }
+            Stmt::If { cond, then, els } => {
+                ex(cond, f);
+                each_expr_mut(then, f);
+                each_expr_mut(els, f);
+            }
+            Stmt::While { cond, body } => {
+                ex(cond, f);
+                each_expr_mut(body, f);
+            }
+            Stmt::For {
+                iter, end, body, ..
+            } => {
+                ex(iter, f);
+                if let Some((e, _)) = end {
+                    ex(e, f);
+                }
+                each_expr_mut(body, f);
+            }
+            Stmt::Labeled(_, s) => each_expr_mut(std::slice::from_mut(&mut **s), f),
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => {
+                each_expr_mut(b, f)
+            }
+            Stmt::Match { scrut, arms, .. } => {
+                ex(scrut, f);
+                arms.iter_mut().for_each(|(_, b)| each_expr_mut(b, f));
+            }
+            Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => {}
+        }
+    }
+}
+
 /// Every statement in `stmts`, nested ones included (not those of `unsafe { … }` value blocks).
-fn each_stmt<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Stmt)) {
+pub(super) fn each_stmt<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Stmt)) {
     for s in stmts {
         f(s);
         match s {
@@ -760,6 +915,11 @@ fn global_touches(
     // and looper callbacks), and into every function whose C address it was given
     // (`export_addr`). A foreign-reaching call counts as what these may do (`entered_*`).
     let mut reentry: HashSet<String> = HashSet::new();
+    // #161: a function used as a value (its address flows anywhere but a direct call) may
+    // reach foreign code by routes the frontend cannot follow (a local, a call result, an
+    // array element, a struct field, a raw pointer to it), so it is an enterable root: foreign
+    // code may call it during an extern call, like an export. Rule B applies only at calls
+    // that may reach foreign code, so a program without them is not affected.
     {
         for f in fns {
             if f.attrs.export.is_some() {
@@ -774,6 +934,11 @@ fn global_touches(
                             ..
                         },
                     ] = args.as_slice()
+                    && known.contains_key(t.as_str())
+                {
+                    reentry.insert(t.clone());
+                }
+                if let ExprKind::Var(t) = &e.kind
                     && known.contains_key(t.as_str())
                 {
                     reentry.insert(t.clone());
@@ -897,6 +1062,10 @@ fn global_touches(
     }
 }
 
+/// The imports the compiler adds to a module by itself, which no source item but the extern may
+/// name (#168): `@rand_seed`, read by a seeded `Map`'s generated functions.
+pub(crate) const GENERATED_IMPORTS: &[&str] = &["rand_seed"];
+
 /// Whether an `extern fn` is one of the imports that Onuri's own runtimes define (the native runtimes of cg-x64, cg-a64 and
 /// cg-thumb, and the interpreter's hosts for them): they call no program code, so they never
 /// re-enter it and are not foreign-reaching (RFC-0012 §4.7.3, "runtime imports that cannot
@@ -906,8 +1075,9 @@ fn global_touches(
 /// names declared with another signature. In a C library (RFC-0014) none is exempt: each
 /// extern of a `.so` is a host import.
 fn runtime_import(name: &str, sig: &Sig) -> bool {
-    // In a C library every extern is a real host import, which may call back (RFC-0014).
-    if c_library() {
+    // In a C library every extern is a real host import, which may call back (RFC-0014), and
+    // so is an `#[import(c = …)]` in any program, whatever its name (RFC-0011 4.5).
+    if c_library() || boundary::c_import(name) {
         return false;
     }
     let params: Option<Vec<Ty>> = sig
@@ -1000,6 +1170,7 @@ fn guard_calls(m: &mut ir::Module, sites: &[(String, HashSet<usize>)], exempt: &
         let Some(f) = m.fns.iter_mut().find(|f| &f.name == name) else {
             continue;
         };
+        let mut added = Vec::new();
         for b in &mut f.blocks {
             let mut out = Vec::with_capacity(b.insts.len());
             for i in std::mem::take(&mut b.insts) {
@@ -1024,15 +1195,22 @@ fn guard_calls(m: &mut ir::Module, sites: &[(String, HashSet<usize>)], exempt: &
                     op,
                     line,
                 };
-                out.push(mk(Some(&p), Op::GlobalAddr(GUARD.into())));
-                out.push(mk(Some(&old), Op::AtomicLoad(p.clone())));
-                out.push(mk(Some(&one), Op::Const(u32t(), ir::Lit::Int(1))));
-                out.push(mk(None, Op::AtomicStore(p.clone(), one.clone())));
+                let before = [
+                    mk(Some(&p), Op::GlobalAddr(GUARD.into())),
+                    mk(Some(&old), Op::AtomicLoad(p.clone())),
+                    mk(Some(&one), Op::Const(u32t(), ir::Lit::Int(1))),
+                    mk(None, Op::AtomicStore(p.clone(), one.clone())),
+                ];
+                let after = mk(None, Op::AtomicStore(p, old));
+                added.extend(before.iter().cloned());
+                added.push(after.clone());
+                out.extend(before);
                 out.push(i);
-                out.push(mk(None, Op::AtomicStore(p, old)));
+                out.push(after);
             }
             b.insts = out;
         }
+        borrowck::rewrote(name, added, []);
     }
 }
 
@@ -1052,7 +1230,7 @@ fn guard_roots(m: &mut ir::Module, roots: &[String]) {
             line,
         };
         let mut insts = allocs;
-        insts.extend([
+        let check = [
             inst("%guard.p", Op::GlobalAddr(GUARD.into())),
             inst("%guard.v", Op::AtomicLoad("%guard.p".into())),
             inst("%guard.z", Op::Const(u32t(), ir::Lit::Int(0))),
@@ -1060,7 +1238,9 @@ fn guard_roots(m: &mut ir::Module, roots: &[String]) {
                 "%guard.on",
                 Op::Cmp(CmpOp::Ne, "%guard.v".into(), "%guard.z".into()),
             ),
-        ]);
+        ];
+        borrowck::rewrote(&f.name, check.iter().cloned(), []);
+        insts.extend(check);
         let body = ir::Block {
             label: "guard.ok".into(),
             params: Vec::new(),
@@ -1094,7 +1274,7 @@ fn foreign_err(g: &str, line: usize, rule: &str) -> Diag {
     err(
         line,
         format!(
-            "`{g}` is borrowed across a call that may run foreign code (an `extern fn`, or a function that calls one), and foreign code may re-enter the program through an `#[export]` that uses `{g}`; end the borrow before the call, or copy what the call needs first"
+            "`{g}` is borrowed across a call that may run foreign code (an `extern fn`, or a function that calls one), and foreign code may re-enter the program through an `#[export]`, or a function whose address it was given, that uses `{g}`; end the borrow before the call, or copy what the call needs first"
         ),
     )
     .with("rule", rule)
@@ -1106,7 +1286,7 @@ fn foreign_err(g: &str, line: usize, rule: &str) -> Diag {
 fn drop_how(rule: &str, g: &str) -> String {
     if rule == "foreign_call_under_global_borrow" {
         format!(
-            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that may change `{g}`"
+            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]`, or a function whose address it was given, that may change `{g}`"
         )
     } else {
         format!("may change `{g}`")
@@ -1135,6 +1315,25 @@ fn stmt_lines(st: &[Stmt], out: &mut Vec<usize>) {
             _ => {}
         });
     }
+}
+
+/// Assigning over a `global var` drops its old value in place; a destructor that run may not
+/// touch that global (`rule`: `global_reentrant_drop`, or rule B's foreign form). ADR-0040.
+fn global_assign_drop(g: &str, rule: &'static str, line: usize) -> Diag {
+    let how = if rule == "global_reentrant_drop" {
+        format!("may itself use `{g}`")
+    } else {
+        format!(
+            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that uses `{g}`"
+        )
+    };
+    err(
+        line,
+        format!(
+            "assigning over the `global var` `{g}` drops its old value in place, and a destructor of what it holds {how} (and so see elements already dropped, or drop them a second time); take the elements out first (`{g}.clear()`, or `pop`/`remove` in a loop) instead of assigning, or keep the destructor from using `{g}`"
+        ),
+    )
+    .with("rule", rule)
 }
 
 /// B1 (RFC-0012 §4.7.1): a `global var` place of a movable type is never moved from.
@@ -1298,7 +1497,13 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 /// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
 /// Built-in functions called by a bare name (`addr_of(x)`): lowering treats a call of one of
 /// these names as the built-in, so no function, extern or exported symbol may take the name.
-pub const BUILTIN_FNS: &[&str] = &["addr_of", "export_addr"];
+pub const BUILTIN_FNS: &[&str] = &[
+    "addr_of",
+    "export_addr",
+    "jnix_register",
+    "jnix_trap",
+    "jnix_env_call",
+];
 
 /// `mem::take(&mut p)` and `mem::replace(&mut p, v)` (RFC-0012 §4.7.1): the only ways to take a
 /// movable value out of a place that must stay whole, such as a `global var` (B1).
@@ -1636,6 +1841,13 @@ fn u64t() -> Ty {
     Ty::Int {
         signed: false,
         bits: 64,
+    }
+}
+
+fn i32t() -> Ty {
+    Ty::Int {
+        signed: true,
+        bits: 32,
     }
 }
 
@@ -2878,6 +3090,41 @@ impl Fx<'_> {
                 let t = self.lower_mem(name, args, line)?;
                 (None, t)
             }
+            ExprKind::Call(name, _)
+                if BUILTIN_FNS[2..].contains(&name.as_str()) && !JNI_PROGRAM.with(|j| j.get()) =>
+            {
+                // These make a pointer from an integer or end the program: only the JNI glue
+                // of a program with a native calls them (`front::jni` refuses the names there).
+                return Err(Diag::new(
+                    "private_item",
+                    line,
+                    format!(
+                        "`{name}` is generated JNI glue (ADR-0031): user code does not name it"
+                    ),
+                ));
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[2] => {
+                (Some(self.jni_register(args, line)?), i32t())
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[3] => {
+                // `jnix_trap(N)`, made only by `std::jni` (ADR-0037): IR `trap N`. What
+                // follows is never reached; the value is there for `let _ = jnix_trap(N);`.
+                let [
+                    Expr {
+                        kind: ExprKind::Int(n, _),
+                        ..
+                    },
+                ] = args.as_slice()
+                else {
+                    return Err(err(line, "`jnix_trap` takes a trap code"));
+                };
+                let next = self.new_label();
+                self.finish(Term::Trap(Some(*n as u32)), line, next);
+                (Some(self.konst(i32t(), 0, line)), i32t())
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[4] => {
+                (Some(self.jni_env_call(args, line)?), i32t())
+            }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[0] => {
                 if self.unsafe_depth == 0 {
                     return Err(err(line, "`addr_of` needs `unsafe`"));
@@ -3080,6 +3327,21 @@ impl Fx<'_> {
                     ));
                 }
                 let (psigs, ret, ext) = (sig.params.clone(), sig.ret.clone(), sig.ext);
+                if ext && self.unsafe_depth == 0 && boundary::c_import(name) {
+                    // RFC-0011 4.10 and N1: a C import is a trust point. The declaration's
+                    // signature is the program's claim about foreign code, and C trusts every
+                    // argument, so each call states its invariant inside `unsafe`.
+                    return Err(boundary::unsafe_required(
+                        line,
+                        format!(
+                            "calling the C import `{name}` needs `unsafe`: the compiler cannot check a C function's signature or what it does with its arguments (RFC-0011 4.10, N1)"
+                        ),
+                    )
+                    .with(
+                        "fix",
+                        format!("write `unsafe {{ {name}(…) }}` and state the invariant the call relies on"),
+                    ));
+                }
                 if ext
                     && self.unsafe_depth == 0
                     && psigs.iter().any(|p| {
@@ -4649,7 +4911,8 @@ impl Fx<'_> {
             | ExprKind::Try(..) => {
                 let (p, et, len, m, k) =
                     self.view_as(e, borrowck::Marker::Shared, borrowck::Role::Let, e)?;
-                return Ok(Binding::Slice(p, et, len, m, k));
+                // `unsafe { h.d }` copies the stored view as `h.d` does: shared.
+                return Ok(Binding::Slice(p, et, len, m && !copies_view_field(e), k));
             }
             // A stored view copied out of its field (`let t = tok.text;`) is shared.
             ExprKind::Field(..) => {
@@ -5262,6 +5525,7 @@ impl Fx<'_> {
             ExprKind::ArrayRepeatN(..) => None,
             ExprKind::Var(n) => self.name_ty(n),
             ExprKind::Call(f, _) if f == BUILTIN_FNS[1] => Some(u64t()),
+            ExprKind::Call(f, _) if BUILTIN_FNS[2..].contains(&f.as_str()) => Some(i32t()),
             ExprKind::Call(f, _) if MEM_FNS.contains(&f.as_str()) => self.mem_ty(e),
             ExprKind::Call(f, _) => {
                 let s = self.sigs.get(f)?;
@@ -5681,6 +5945,21 @@ impl Fx<'_> {
             self.drop_level(name)
         } else {
             0
+        };
+        // Assigning over a `global var` drops its old value in place: the destructors of what
+        // it holds run there, and may change another global (#187, ADR-0040).
+        let dl = match s {
+            Stmt::Assign {
+                target:
+                    Expr {
+                        kind: ExprKind::Var(t),
+                        ..
+                    },
+                ..
+            } if self.mut_global(name) && self.mut_global(t) => {
+                dl.max(self.drop_of_level(&self.globals[t].ty, name))
+            }
+            _ => dl,
         };
         if dl == 2 {
             return 2;
@@ -6151,11 +6430,20 @@ impl Fx<'_> {
     /// what it calls (a body not known here may change anything) or, under rule B, through
     /// foreign code it reaches re-entering the program (`call_touches`).
     fn drop_of_touches(&self, t: &Ty, g: &str) -> bool {
+        self.drop_of_level(t, g) == 2
+    }
+
+    /// What dropping a value of type `t` may do to the `global var` `g` through the
+    /// destructors it may run (0 nothing, 1 read it, 2 change it; see `drop_of_touches`).
+    fn drop_of_level(&self, t: &Ty, g: &str) -> u8 {
         let d = format!("{t:?}");
         self.touches
             .dtors
             .iter()
-            .any(|(ty, f)| d.contains(&format!("\"{ty}\"")) && self.call_touches(f, g) == 2)
+            .filter(|(ty, _)| d.contains(&format!("\"{ty}\"")))
+            .map(|(_, f)| self.call_touches(f, g))
+            .max()
+            .unwrap_or(0)
     }
 
     /// A drop in this function may run a destructor that changes the `global var` `g` (by
@@ -6693,6 +6981,9 @@ impl Fx<'_> {
                     .iter()
                     .position(|x| x == f && !x.starts_with('.'))
                     .ok_or_else(|| err(line, format!("`{name}` has no field `{f}`")))?;
+                if jni_handle(name) && self.unsafe_depth == 0 {
+                    return Err(jni_raw_unsafe(line, name));
+                }
                 match boundary::c_field(name, k) {
                     Some(boundary::CField::Raw(_)) if self.unsafe_depth == 0 => {
                         return Err(boundary::unsafe_required(
@@ -7685,7 +7976,9 @@ impl Fx<'_> {
                     }
                     _ => self.view(e)?,
                 };
-                *m &= vm && !matches!(e.kind, ExprKind::Inout(_));
+                // A stored view copied out of its field is shared, as `let t = h.d;` is: a
+                // `&mut` view field is never copied as a `&mut` (RFC-0013 §5.3, M8-2).
+                *m &= vm && !matches!(e.kind, ExprKind::Inout(_)) && !copies_view_field(e);
                 match got {
                     Some((gt, gk, gl)) if *gt != et || *gk != k => {
                         return Err(err(
@@ -8012,6 +8305,17 @@ impl Fx<'_> {
     ) -> R<()> {
         let info = resource(tyname)
             .ok_or_else(|| err(line, format!("unknown resource type `{tyname}`")))?;
+        if jni_handle(tyname) && self.unsafe_depth == 0 {
+            return Err(jni_raw_unsafe(line, tyname));
+        }
+        if jni_env(tyname) && self.unsafe_depth == 0 {
+            return Err(boundary::unsafe_required(
+                line,
+                format!(
+                    "`{tyname}` is the JVM's own pointer (ADR-0031): safe code gets one from the JVM and never makes one, a null one included"
+                ),
+            ));
+        }
         if let Some(l) = boundary::layout_c(tyname) {
             return self.construct_c(dst, tyname, &info, &l, inits, line);
         }
@@ -8185,6 +8489,26 @@ impl Fx<'_> {
             borrowck::Marker::Shared
         };
         let (p, et, len, vm, k) = self.view_as(inner, mk, borrowck::Role::Holder, e)?;
+        // RFC-0013 §4.3: a view joined from the branches of an `if`, a `match` or a block has
+        // no marker of its own. Stored in a `&` field it is a shared reborrow of whatever the
+        // branches gave, like a `&mut` view name stored there; without the marker the store
+        // would read as a move of the branches' unique parents (§5.5, "Moving a unique loan").
+        let p = if !fm
+            && matches!(
+                e.kind,
+                ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+            ) {
+            self.bk_mark(
+                borrowck::Marker::Shared,
+                Some(p),
+                borrowck::Role::Holder,
+                Self::bk_text(e),
+                line,
+            )
+            .expect("a borrow marker has an operand")
+        } else {
+            p
+        };
         if k != fk {
             return Err(view_mismatch(line, &fet, fk, &et, k));
         }
@@ -8358,6 +8682,20 @@ impl Fx<'_> {
             }
             ExprKind::Variant(q, v, args) => self.construct_variant(dst, q, v, args, ty, line),
             ExprKind::Deref(x) => {
+                // ADR-0034 (issue #177 item 1): a `JNIEnv` or `JavaVM` copied to another
+                // address is not one. Neither is ever read out of its reference.
+                if let Ty::Struct(n, _) = ty
+                    && jni_env(n)
+                {
+                    return Err(Diag::new(
+                        "type",
+                        line,
+                        format!(
+                            "`*` of a `&{n}`: the JVM's `{n}` is valid only at the address the JVM gave; pass the `&{n}` on instead of copying it (RFC-0011 4.4, ADR-0034)"
+                        ),
+                    )
+                    .with("rule", "boundary_type"));
+                }
                 let x = self.deref_target(x, line)?;
                 self.move_into(dst, x, ty)
             }
@@ -9870,6 +10208,17 @@ impl Fx<'_> {
                     self.bind(name, b);
                     return Ok(());
                 }
+                // A whole array read before a temporary that may change it (#149): the part is
+                // bound early as a copy, as a by-value array argument would copy it there.
+                if super::temps::is_early(name)
+                    && let ExprKind::Var(src) = &init.kind
+                    && let Some(Binding::Slot(from, at @ Ty::Array(..), _)) = self.lookup(src)
+                {
+                    let slot = self.slot(at.clone(), *line);
+                    self.copy_val(&slot, &from, &at, *line);
+                    self.bind(name, Binding::Slot(slot, at, false));
+                    return Ok(());
+                }
                 if let ExprKind::Bytes(bs) = &init.kind {
                     let (slot, at) = self.bytes_array(bs, *line);
                     if want.as_ref().is_some_and(|w| *w != at) {
@@ -10185,6 +10534,31 @@ impl Fx<'_> {
                     }
                     let t = g.ty.clone();
                     if let Ty::Struct(tn, _) = &t {
+                        // The old value is dropped in place, by drop glue that walks it with
+                        // the length it read first: a destructor that changes `target` (by
+                        // name, or through foreign code re-entering the program) would have
+                        // elements dropped twice or never, and one that reads it sees the
+                        // elements already dropped. The assignment's drop is a borrow of the
+                        // global across the destructor's call (rule B, RFC-0012 §4.7.3;
+                        // ADR-0040, #187).
+                        if resource(tn).is_some_and(|i| i.glue.is_some()) {
+                            // The drop is on the assignment's own line: that is the call an
+                            // entry the compiler cannot see is guarded around.
+                            let part = [Stmt::Expr(Expr {
+                                kind: ExprKind::Var(target.clone()),
+                                line: *line,
+                                text: Default::default(),
+                            })];
+                            let (g, at) = (target.clone(), *line);
+                            if let Some(rule) = self.rule_b_as(
+                                &g,
+                                |fx| fx.drop_of_level(&t, &g) > 0,
+                                &part,
+                                "global_reentrant_drop",
+                            ) {
+                                return Err(global_assign_drop(&g, rule, at));
+                            }
+                        }
                         // A global `Vec`, `Map` or struct: the new value is built first, then the
                         // old one is dropped in place and replaced (RFC-0012 §4.7.1).
                         let tmp = self.slot(t.clone(), *line);
@@ -11366,6 +11740,10 @@ pub fn lower(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
 }
 
 fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
+    // RFC-0011 4.5: `#[export(jni = …)]` natives get their glue and `JNI_OnLoad` (ADR-0031).
+    let expanded = super::jni::expand(items_in, c_library())?;
+    JNI_PROGRAM.with(|j| j.set(expanded.is_some()));
+    let items_in: &[Item] = expanded.as_deref().unwrap_or(items_in);
     let mut flat = Vec::new();
     let mut rc_fns = std::collections::HashSet::new();
     flatten(items_in, false, cand, &mut flat, &mut rc_fns)?;
@@ -11400,6 +11778,19 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
             || matches!(name.as_str(), "AllocError" | "Entry" | "Heap")
         {
             return Err(err(line, format!("`{name}` is a std name (RFC-0007)")));
+        }
+        // An import the compiler adds itself (the `Map` seed) shares its IR name with any item
+        // of that name. The IR allows a function and an extern of one name and the backends keep
+        // them apart, but a reader of the IR, a symbol table or a profile could not; only the
+        // extern itself may take the name (#168, ADR-0030 amendment 2).
+        if GENERATED_IMPORTS.contains(&name.as_str()) && !matches!(it, Item::Extern { .. }) {
+            return Err(err(
+                line,
+                format!(
+                    "`{name}` is the runtime's `Map` seed import (`@{name}`): only `extern fn {name}() -> u64;` may take the name"
+                ),
+            )
+            .with("rule", "runtime_import_name"));
         }
         if cand != Candidate::A && matches!(it, Item::Struct { .. } | Item::Enum { .. }) {
             return Err(err(
@@ -11997,6 +12388,33 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     ));
                 }
                 let ret = boundary::raw_word(ret, *line)?;
+                if let Some((lib, _)) = &attrs.import {
+                    // ADR-0030: `@rand_seed() -> u64` is the runtime's own routine in every
+                    // image; an import of that name would let a library choose the `Map` seed.
+                    if name == "rand_seed" {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "`rand_seed` is the runtime's `Map` seed import and is never bound to a library: remove `#[import(c = \"{lib}\")]` or use another name"
+                            ),
+                        )
+                        .with("rule", "runtime_import_signature"));
+                    }
+                    boundary::set_c_import(name);
+                }
+                // RFC-0011 4.5 (S4): an import whose result is not `()` is must-use by
+                // default; `let _ = f();` discards it on purpose.
+                let must_use = &(*must_use || (attrs.import.is_some() && ret != Ty::Unit));
+                // The `Map` generator calls `@rand_seed() -> u64` and reuses a declaration the
+                // source wrote: any other signature would hand it a seed of the wrong width
+                // (ADR-0030).
+                if name == "rand_seed" && (!ps.is_empty() || ret != u64t()) {
+                    return Err(err(
+                        *line,
+                        "`rand_seed` is the runtime's `Map` seed import: declare it as `extern fn rand_seed() -> u64;` or use another name",
+                    )
+                    .with("rule", "runtime_import_signature"));
+                }
                 m.externs.push(ir::Extern {
                     name: format!("@{name}"),
                     params: ps.clone(),
@@ -12508,7 +12926,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 }
             }
             // May add plain fields to the state (the values it keeps for views of literals).
-            keep_across_await(
+            let kept = keep_across_await(
                 &mut fx.blocks,
                 &fx.val_names,
                 &fx.view_lens,
@@ -12516,6 +12934,8 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 fx.globals,
                 &mut cx,
             )?;
+            borrowck::rewrote(&format!("@{}.poll", f.name), kept.inserted, kept.renamed);
+            borrowck::lost_in(&format!("@{}.poll", f.name));
             let mut fields = vec![u32t()];
             fields.extend(cx.fields.iter().cloned());
             let state = Ty::Struct(format!("{}.state", f.name), fields);
@@ -12653,6 +13073,16 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         guard_roots(&mut m, &checked);
     }
     m.c_library = c_library();
+    // Every class's object layout, by name: a class value is a pointer to the name-only
+    // spelling (`class_ptr`), which the verifier and the backends resolve through these
+    // definitions (ADR-0038 decision 8), also for a class the program never allocates.
+    let mut classes: Vec<String> = CLASSES.with(|c| c.borrow().keys().cloned().collect());
+    classes.sort();
+    for name in classes {
+        if let Ty::Struct(n, fs) = class_object(&name) {
+            m.struct_defs.push((n, fs));
+        }
+    }
     boundary::gpu_layout_check(&m)?;
     // N2d: foreign code may pass null for a function-pointer parameter.
     boundary::entry_null_checks(&mut m);
@@ -12895,7 +13325,7 @@ fn keep_across_await(
     sigs: &HashMap<String, Sig>,
     globals: &HashMap<String, GlobalInfo>,
     cx: &mut TaskCx,
-) -> R<()> {
+) -> R<Kept> {
     // (block, instruction or `None` for the terminator, lost value, line)
     let mut lost: Vec<(usize, Option<usize>, String, usize)> = Vec::new();
     let mut seen: HashSet<(usize, Option<usize>, String)> = HashSet::new();
@@ -12990,7 +13420,7 @@ fn keep_across_await(
             .collect();
     }
     if lost.is_empty() {
-        return Ok(());
+        return Ok(Kept::default());
     }
 
     // Where each value is defined: block and instruction (`None`: a block parameter).
@@ -13022,8 +13452,14 @@ fn keep_across_await(
                 .get(v)
                 .is_some_and(|ps| ps.iter().all(|p| literal_ptr(p, &d)))
         };
+        let mut skip: HashSet<String> = HashSet::new();
         for (_, _, v, line) in &lost {
             if literal_ptr(v, &d) || literal_len(v) {
+                continue;
+            }
+            // RFC-0013 §8.1's agreement test: record it and leave the use as it is.
+            if borrowck::lost(v, *line) {
+                skip.insert(v.clone());
                 continue;
             }
             let what = names
@@ -13047,6 +13483,7 @@ fn keep_across_await(
             )
             .with("rule", "a2_borrow_across_await"));
         }
+        lost.retain(|(_, _, v, _)| !skip.contains(v));
         let int_of = |v: &str| int_ty(v, cx, &d);
         let mut fresh = 0usize;
         let mut sites: Vec<(usize, Option<usize>)> =
@@ -13080,15 +13517,14 @@ fn keep_across_await(
             inserts.push((bi, pos, s.out));
         }
     }
+    let mut kept = Kept::default();
     for (v, t) in &spill {
         cx.fields.push(t.clone());
         let k = cx.fields.len() as u32;
         let line = blocks[0].term_line;
-        blocks[0].insts.push(inst(
-            &keep_slot(v),
-            Op::FieldAddr("%task.st".into(), k),
-            line,
-        ));
+        let slot = inst(&keep_slot(v), Op::FieldAddr("%task.st".into(), k), line);
+        kept.inserted.push(slot.clone());
+        blocks[0].insts.push(slot);
         let (bi, at) = def[v];
         let (pos, line) = match at {
             Some(k) => (k + 1, blocks[bi].insts[k].line),
@@ -13110,13 +13546,27 @@ fn keep_across_await(
                 o.clone_from(&to);
             }
         }
+        // `to` is fresh (`%keep.N`), or `from` itself when it is still defined there.
+        if to != from {
+            kept.renamed.push((to, from));
+        }
     }
     // Last position first, so the earlier positions stay valid.
     inserts.sort_by_key(|(b, p, _)| std::cmp::Reverse((*b, *p)));
     for (bi, pos, is) in inserts {
+        kept.inserted.extend(is.iter().cloned());
         blocks[bi].insts.splice(pos..pos, is);
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// What `keep_across_await` did to a poll function, for the loan tracker's marked IR
+/// (`borrowck::rewrote`): the instructions it inserted, and each fresh name with the value it
+/// replaced at a use.
+#[derive(Default)]
+struct Kept {
+    inserted: Vec<Inst>,
+    renamed: Vec<(String, String)>,
 }
 
 /// One use of lost values in `keep_across_await`: the instructions that compute them again
@@ -13857,7 +14307,8 @@ fn @t(%c: bool) -> u32 {{
             &HashMap::new(),
             &HashMap::new(),
             &mut cx,
-        );
+        )
+        .map(|_| ());
         assert!(cx.fields.is_empty());
         r
     }

@@ -1,0 +1,8 @@
+// Adversarial corpus (#187): a local collection moved into the global (`G = w`)
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { G.clear(); } }
+fn fill(k: u32) { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+fn fresh() -> FixedVec<Conn, 8> { var v: FixedVec<Conn, 8> = FixedVec::new(); let _ = v.push(Conn { id: 50 }); return v; }
+#[entry] fn main() { fill(4); let w = fresh(); G = w; output(900 + G.len()); }

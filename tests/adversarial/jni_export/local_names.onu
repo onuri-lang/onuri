@@ -1,0 +1,12 @@
+// From the adversarial review of PR #171 (RFC-0011 core step 3, ADR-0031).
+// Attacks: program functions named like the locals of the generated glue.
+// lib
+// jni: f s:x
+// jni: f null
+#[export(jni = "dev.x.Echo.f")]
+pub fn f(env: &Env, cls: &JClass, s: Option<&JString>) -> Option<&JString> { return s; }
+fn a0() -> i32 { return 1; }
+fn env() -> i32 { return 2; }
+fn own() -> i32 { return 3; }
+fn w0() -> i32 { return 4; }
+fn f0() -> i32 { return 5; }
