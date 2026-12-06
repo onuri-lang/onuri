@@ -8214,6 +8214,26 @@ impl Fx<'_> {
             borrowck::Marker::Shared
         };
         let (p, et, len, vm, k) = self.view_as(inner, mk, borrowck::Role::Holder, e)?;
+        // RFC-0013 §4.3: a view joined from the branches of an `if`, a `match` or a block has
+        // no marker of its own. Stored in a `&` field it is a shared reborrow of whatever the
+        // branches gave, like a `&mut` view name stored there; without the marker the store
+        // would read as a move of the branches' unique parents (§5.5, "Moving a unique loan").
+        let p = if !fm
+            && matches!(
+                e.kind,
+                ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..)
+            ) {
+            self.bk_mark(
+                borrowck::Marker::Shared,
+                Some(p),
+                borrowck::Role::Holder,
+                Self::bk_text(e),
+                line,
+            )
+            .expect("a borrow marker has an operand")
+        } else {
+            p
+        };
         if k != fk {
             return Err(view_mismatch(line, &fet, fk, &et, k));
         }
@@ -12579,6 +12599,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 fx.globals,
                 &mut cx,
             )?;
+            borrowck::lost_in(&format!("@{}.poll", f.name));
             let mut fields = vec![u32t()];
             fields.extend(cx.fields.iter().cloned());
             let state = Ty::Struct(format!("{}.state", f.name), fields);
@@ -13085,8 +13106,14 @@ fn keep_across_await(
                 .get(v)
                 .is_some_and(|ps| ps.iter().all(|p| literal_ptr(p, &d)))
         };
+        let mut skip: HashSet<String> = HashSet::new();
         for (_, _, v, line) in &lost {
             if literal_ptr(v, &d) || literal_len(v) {
+                continue;
+            }
+            // RFC-0013 §8.1's agreement test: record it and leave the use as it is.
+            if borrowck::lost(v, *line) {
+                skip.insert(v.clone());
                 continue;
             }
             let what = names
@@ -13110,6 +13137,7 @@ fn keep_across_await(
             )
             .with("rule", "a2_borrow_across_await"));
         }
+        lost.retain(|(_, _, v, _)| !skip.contains(v));
         let int_of = |v: &str| int_ty(v, cx, &d);
         let mut fresh = 0usize;
         let mut sites: Vec<(usize, Option<usize>)> =

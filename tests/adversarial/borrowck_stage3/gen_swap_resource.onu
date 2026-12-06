@@ -1,0 +1,21 @@
+// Adversarial corpus (RFC-0013 stage 3, generated code is checked): `swap` on elements that are not plain data (`Vec<Vec<u32>>`, a `FixedVec` of resources): moved, never copied or dropped.
+// cases: 0 | 1 | 2
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(t: Tok) { output(1000 + t.id); }
+#[entry] fn main() {
+    var vv: Vec<Vec<u32>> = Vec::new();
+    for i in 0u32..3 { var w: Vec<u32> = Vec::new(); for j in 0u32..i + 1 { w.push(i * 10 + j); } vv.push(w); }
+    let k = input(0);
+    vv.swap(k, 2);
+    vv.swap(0, k);
+    vv.swap(1, 1);
+    for i in 0u32..3 { output(vv[i].len() * 100 + vv[i][0]); }
+    var f: FixedVec<Tok, 4> = FixedVec::new();
+    for i in 0u32..4 { match f.push(Tok { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } }
+    f.swap(k, 3);
+    f.swap(3, k);
+    f.swap(0, 3);
+    output(f.len());
+}

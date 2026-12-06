@@ -1,5 +1,5 @@
-//! RFC-0013 stage 2 (§12; migration step M1 of §10): the IR borrow check of §5, run in shadow
-//! mode on the marked IR that [`super::borrowck`] captures.
+//! RFC-0013 stages 2 and 3 (§12; migration step M1 of §10): the IR borrow check of §5, run in
+//! shadow mode on the marked IR that [`super::borrowck`] captures.
 //!
 //! The check works on what lowering emitted, in the order it runs (§4.2):
 //! - **paths** (§5.1): a root (a stack slot, a global, a `rodata` object, a pointer parameter's
@@ -25,9 +25,15 @@
 //! elision rule; this only narrows a result's origin to what the callee can return, and the
 //! callee is checked against it (§14.4).
 //!
-//! What stage 2 does not do yet (RFC-0013 §14.4): length loans (§5.9), E8 (`critical.exit`,
-//! §8.3.1), V1–V4 (§7.3, stage 4), reporting errors inside generated functions (their
-//! summaries are used), and §9's full four-part diagnostics.
+//! **Stage 3** (§12, "Calls and context"; §14.5, ADR-0032), still in shadow mode:
+//! - the functions lowering generates (collection methods, drop glue, the text library) pass
+//!   the same conflict rule (§5.6); an error there carries a `generated` field;
+//! - E8 (§8.3.1): a loan on a global shared with an interrupt handler is dead at the
+//!   `critical.exit` that unmasks interrupts.
+//!
+//! What it does not do yet (RFC-0013 §14.5 item 7): length loans (§5.9), `#[no_reentry]`
+//! (§8.3.3), V1–V4 (§7.3, stage 4), the escape and return rules inside generated functions,
+//! and §9's full four-part diagnostics.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -452,6 +458,8 @@ struct Sums<'m> {
     foreign: Summary,
     /// The summaries reached their fixpoint (else the check fails closed).
     complete: bool,
+    /// The globals shared with an interrupt handler (E8, §8.3.1).
+    shared: HashSet<String>,
 }
 
 impl<'m> Sums<'m> {
@@ -601,6 +609,70 @@ struct Fa<'a> {
     /// [`Fa::inst`] lists every memory location a load reads (for liveness); only the pass
     /// after the dataflow needs them.
     want_reads: bool,
+    /// E8 (§8.3.1): the critical-section depth before each instruction, when the function has
+    /// a `critical.exit` and the module has a global shared with an interrupt handler.
+    crit: Option<Vec<Vec<u32>>>,
+    /// The values with a use that is not the pointer of an `atomic.*` access (nor an address
+    /// derived for one): only these make a loan on a shared global a plain access (§8.3.4).
+    plain_used: FxSet<&'a str>,
+}
+
+/// Whether E8's exit rule (§8.3.1) has anything to check in `f`.
+fn checking_e8(f: &Func, sums: &Sums) -> bool {
+    !sums.shared.is_empty()
+        && f.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i.op, Op::CriticalExit)))
+}
+
+/// The values of `f` with a plain use: any use but the pointer operand of an `atomic.*`
+/// access, or the base of a `field.addr`/`elem.addr` whose result has no plain use either.
+fn plain_used(f: &Func) -> FxSet<&str> {
+    let mut out: FxSet<&str> = FxSet::default();
+    let mut derived: Vec<(&str, &str)> = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            let atomic = match &i.op {
+                Op::AtomicLoad(p) | Op::AtomicStore(p, _) | Op::AtomicAdd { ptr: p, .. } => {
+                    Some(p.as_str())
+                }
+                _ => None,
+            };
+            match (&i.op, &i.dest) {
+                (Op::FieldAddr(x, _), Some(d)) => derived.push((x, d)),
+                (Op::ElemAddr(x, ix), Some(d)) => {
+                    derived.push((x, d));
+                    out.insert(ix);
+                }
+                _ => {
+                    if let Some((_, _, Some(o))) = bc::marker(&i.op) {
+                        // A `borrow.*` marker passes its operand on as `%bk.<site>`.
+                        if let Some(d) = &i.dest {
+                            derived.push((o, d));
+                        }
+                        continue;
+                    }
+                    for (n, o) in operands(&i.op).into_iter().enumerate() {
+                        if !(n == 0 && Some(o) == atomic) {
+                            out.insert(o);
+                        }
+                    }
+                }
+            }
+        }
+        out.extend(term_operands(&b.term));
+    }
+    loop {
+        let n = out.len();
+        for (x, d) in &derived {
+            if out.contains(d) {
+                out.insert(x);
+            }
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
 }
 
 fn is_ptr(t: Option<&Ty>) -> bool {
@@ -823,8 +895,14 @@ impl<'a> Fa<'a> {
             live_uniq: Bits::default(),
             converged: false,
             want_reads: false,
+            crit: None,
+            plain_used: FxSet::default(),
         };
         fa.init();
+        if checking_e8(f, sums) {
+            fa.crit = crate::check::critical_depths(f).ok();
+            fa.plain_used = plain_used(f);
+        }
         // What each instruction's definition is, looked up once.
         let mut dinfo = Vec::with_capacity(f.blocks.len());
         for b in &f.blocks {
@@ -2445,8 +2523,35 @@ impl<'a> Fa<'a> {
                         }
                     }
                 }
+                Effect::CriticalExit => {
+                    // E8 (§8.3.1): a loan on a global shared with an interrupt handler is dead
+                    // at the exit that unmasks interrupts (depth 1 before it), unless it is
+                    // only ever the pointer of an atomic access (§8.3.4).
+                    let outer =
+                        self.crit.as_ref().and_then(|d| d.get(bi)?.get(k).copied()) == Some(1);
+                    if let (true, Some(ll)) = (outer, &live_l) {
+                        for l in ll.iter() {
+                            let g = self.loans[l].paths.iter().find_map(|p| {
+                                match self.paths.root_of(*p) {
+                                    Root::Global(g) if self.sums.shared.contains(g) => {
+                                        Some(g.clone())
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            let Some(g) = g else { continue };
+                            if !self.plain_used.contains(&*self.loans[l].value) {
+                                continue;
+                            }
+                            let msg = format!(
+                                "{} is still in use after the critical section ends (line {line}); `{g}` is shared with an interrupt handler (E8)",
+                                self.describe(l)
+                            );
+                            self.report(Some(l), "e8_borrow_outlives_critical", line, msg);
+                        }
+                    }
+                }
                 Effect::Use { .. }
-                | Effect::CriticalExit
                 | Effect::Return { .. }
                 | Effect::DeepRead { .. }
                 | Effect::DeepWrite { .. }
@@ -3029,6 +3134,7 @@ fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec
             .collect(),
         foreign: Summary::default(),
         complete: true,
+        shared: crate::check::handler_shared_globals(m),
     };
     let mut errs: HashMap<&'m str, Vec<Err>> = HashMap::new();
     let mf_of = |i: usize| marked.get(m.fns[i].name.as_str()).copied();
@@ -3068,7 +3174,7 @@ fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec
             }
             // Outside a cycle every summary this analysis reads is final, so the same
             // dataflow also gives the check's errors.
-            let ck = check && !cyclic && mf_of(i).is_some();
+            let ck = check && !cyclic;
             let (s, e) = Fa::new(m, body(i), mf_of(i), &sums, false).run(ck);
             if let Some(e) = e {
                 errs.insert(m.fns[i].name.as_str(), e);
@@ -3115,6 +3221,7 @@ fn reference_summaries(mk: &Marked) -> Sums<'_> {
             .collect(),
         foreign: Summary::default(),
         complete: false,
+        shared: crate::check::handler_shared_globals(m),
     };
     for _ in 0..256 {
         let mut next: HashMap<String, Summary> = HashMap::new();
@@ -3154,6 +3261,8 @@ fn diags(mk: &Marked, sums: &Sums, mut errs: HashMap<&str, Vec<Err>>) -> Vec<Dia
             .with("rule", "internal_no_fixpoint"),
         );
     }
+    let marked: HashMap<&str, &MarkedFunc> =
+        mk.funcs.iter().map(|f| (f.func.name.as_str(), f)).collect();
     for mf in &mk.funcs {
         let errs = errs
             .remove(mf.func.name.as_str())
@@ -3162,6 +3271,29 @@ fn diags(mk: &Marked, sums: &Sums, mut errs: HashMap<&str, Vec<Err>>) -> Vec<Dia
             out.push(
                 Diag::new("borrow", e.line, format!("{}: {}", mf.func.name, e.msg))
                     .with("rule", e.rule),
+            );
+        }
+    }
+    // §5.6, "Generated code is checked": the functions lowering generates (collection methods,
+    // drop glue, the text library, a task's `start` and `cancel`) pass the same conflict rule.
+    // An error here is a bug of the generator, not of the program, and fails closed all the
+    // same; `generated` names the function, since such IR has no source line.
+    for f in &mk.module.fns {
+        if marked.contains_key(f.name.as_str()) {
+            continue;
+        }
+        let errs = errs
+            .remove(f.name.as_str())
+            .unwrap_or_else(|| Fa::new(&mk.module, f, None, sums, true).check());
+        for e in errs {
+            out.push(
+                Diag::new(
+                    "borrow",
+                    e.line,
+                    format!("generated function {}: {}", f.name, e.msg),
+                )
+                .with("rule", e.rule)
+                .with("generated", f.name.clone()),
             );
         }
     }
@@ -3190,6 +3322,22 @@ pub fn reference_summaries_of(mk: &Marked) -> Vec<(String, Summary)> {
 pub fn check(mk: &Marked) -> Vec<Diag> {
     let (sums, errs) = summaries(mk, true);
     diags(mk, &sums, errs)
+}
+
+/// The pointer-typed values of the marked function `name` (for §8.1's agreement test, which
+/// asks whether a value `keep_across_await` lost is a pointer).
+#[doc(hidden)]
+pub fn pointer_values_of(mk: &Marked, name: &str) -> BTreeSet<String> {
+    let (sums, _) = summaries(mk, false);
+    let Some(mf) = mk.funcs.iter().find(|f| f.func.name == name) else {
+        return BTreeSet::new();
+    };
+    let fa = Fa::new(&mk.module, &mf.func, Some(mf), &sums, false);
+    fa.ty
+        .iter()
+        .filter(|(_, t)| matches!(t, Ty::Ptr { .. }))
+        .map(|(v, _)| v.to_string())
+        .collect()
 }
 
 /// The summary of each function (for tests and `oir dump --markers`).
@@ -3288,6 +3436,257 @@ fn @main() -> u32 {{
         assert!(
             e.iter().any(|d| d.msg.contains("@G")),
             "expected the foreign summary through a plain fnptr: {e:?}"
+        );
+    }
+
+    /// A module of IR text with no marked function: every function is checked as generated
+    /// code is (§5.6).
+    fn unmarked(src: &str) -> Marked {
+        Marked {
+            module: crate::parse::parse(src).unwrap_or_else(|d| panic!("{}", d.to_json())),
+            funcs: Vec::new(),
+        }
+    }
+
+    fn rules(e: &[Diag]) -> Vec<(String, Option<String>)> {
+        let get = |d: &Diag, k: &str| {
+            d.extra
+                .iter()
+                .find(|(x, _)| *x == k)
+                .map(|(_, v)| v.clone())
+        };
+        e.iter()
+            .map(|d| (get(d, "rule").unwrap(), get(d, "generated")))
+            .collect()
+    }
+
+    /// §5.6, "Generated code is checked": the shapes the generator had before stage 3, as IR.
+    /// `swap` kept two element pointers of one buffer across a write through either; `insert`
+    /// kept the address of the map's entries across `reserve_total(%m, …)`; `place` took the
+    /// map as `&mut` beside a key inside it. Each is a conflict in the generated function, and
+    /// the shape the generator emits now is accepted.
+    #[test]
+    fn errors_inside_generated_functions_are_reported() {
+        let swap = |held: bool| {
+            let again = if held {
+                ""
+            } else {
+                "    %q2 = elem.addr %v, %j\n"
+            };
+            let q = if held { "%q" } else { "%q2" };
+            format!(
+                "onuri.ir 0
+fn @FixedVec<u32, 4>.swap(%v: ptr<[u32; 4], private>, %i: u32, %j: u32) -> unit {{
+  ^entry:
+    %t = stack.alloc u32
+    %p = elem.addr %v, %i
+    %x = load %p
+    store %t, %x
+    %q = elem.addr %v, %j
+    %y = load %q
+    store %p, %y
+{again}    %z = load %t
+    store {q}, %z
+    ret
+}}
+"
+            )
+        };
+        let e = check(&unmarked(&swap(true)));
+        assert_eq!(
+            rules(&e),
+            vec![(
+                "borrow_conflict".to_string(),
+                Some("@FixedVec<u32, 4>.swap".to_string())
+            )],
+            "{e:?}"
+        );
+        let e = check(&unmarked(&swap(false)));
+        assert!(e.is_empty(), "{e:?}");
+
+        // A callee that writes through its parameter, and a caller that keeps an address
+        // under the same parameter across the call, or passes one beside it.
+        let caller = |body: &str| {
+            format!(
+                "onuri.ir 0
+fn @grow(%m: ptr<[u32; 4], private>) -> unit {{
+  ^entry:
+    %z = const u32 0
+    %p = elem.addr %m, %z
+    store %p, %z
+    ret
+}}
+fn @place(%m: ptr<[u32; 4], private>, %k: ptr<u32, private>) -> unit {{
+  ^entry:
+    %z = const u32 0
+    %p = elem.addr %m, %z
+    %x = load %k
+    store %p, %x
+    ret
+}}
+fn @insert(%m: ptr<[u32; 4], private>) -> u32 {{
+  ^entry:
+    %one = const u32 1
+{body}}}
+"
+            )
+        };
+        let held = caller(
+            "    %e = elem.addr %m, %one
+    call @grow(%m)
+    %x = load %e
+    ret %x
+",
+        );
+        let e = check(&unmarked(&held));
+        assert_eq!(
+            rules(&e),
+            vec![("borrow_conflict".to_string(), Some("@insert".to_string()))],
+            "{e:?}"
+        );
+        let again = caller(
+            "    call @grow(%m)
+    %e = elem.addr %m, %one
+    %x = load %e
+    ret %x
+",
+        );
+        assert!(check(&unmarked(&again)).is_empty());
+        let beside = caller(
+            "    %e = elem.addr %m, %one
+    call @place(%m, %e)
+    ret %one
+",
+        );
+        let e = check(&unmarked(&beside));
+        assert!(
+            rules(&e).contains(&(
+                "borrow_conflict_args".to_string(),
+                Some("@insert".to_string())
+            )),
+            "{e:?}"
+        );
+        // The first version's pipeline reports the same.
+        for src in [swap(true), swap(false), held, again, beside] {
+            let mk = unmarked(&src);
+            let f: Vec<String> = check(&mk).iter().map(Diag::to_json).collect();
+            let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+            assert_eq!(f, r);
+        }
+    }
+
+    /// E8 (§8.3.1) on IR: `@G` is touched by an interrupt handler and by `@main`. A pointer
+    /// into it that is formed inside the critical section and read after the section's exit is
+    /// `e8_borrow_outlives_critical`; read before the exit, or used after it only as the pointer
+    /// of an atomic access (§8.3.4), it is accepted; and a global no handler touches is not
+    /// shared. (`check::check` rejects the first form as a plain access outside `critical`
+    /// too; the frontend never emits it.)
+    #[test]
+    fn a_loan_on_a_handler_shared_global_ends_with_its_critical_section() {
+        let prog = |main: &str| {
+            format!(
+                "onuri.ir 0
+global @G: [u32; 4] = 0
+global @L: [u32; 4] = 0
+handler(interrupt(1))
+fn @irq() -> unit {{
+  ^entry:
+    critical.enter
+    %g = global.addr @G
+    %z = const u32 0
+    %p = elem.addr %g, %z
+    store %p, %z
+    critical.exit
+    ret
+}}
+entry
+fn @main() -> u32 {{
+  ^entry:
+    %z = const u32 0
+{main}}}
+"
+            )
+        };
+        let e8 = |main: &str| {
+            let mk = unmarked(&prog(main));
+            let e = check(&mk);
+            let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+            assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
+            rules(&e).into_iter().map(|(r, _)| r).collect::<Vec<_>>()
+        };
+        // Read after the exit.
+        assert_eq!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    ret %x
+"),
+            vec!["e8_borrow_outlives_critical"]
+        );
+        // Read inside the section.
+        assert!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %x = load %p
+    critical.exit
+    ret %x
+")
+            .is_empty()
+        );
+        // Only the inner exit of a nested section passed: interrupts are still masked.
+        assert!(
+            e8("    critical.enter
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    critical.exit
+    ret %x
+")
+            .is_empty()
+        );
+        // An atomic access after the exit (§8.3.4).
+        assert!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = atomic.load %p, relaxed, system
+    ret %x
+")
+            .is_empty()
+        );
+        // A global the handler never touches.
+        assert!(
+            e8("    critical.enter
+    %g = global.addr @L
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    ret %x
+")
+            .is_empty()
+        );
+        // On one path only: the loan is live at the exit when the read may follow it.
+        assert_eq!(
+            e8("    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %c = load %p
+    critical.exit
+    %b = eq %c, %z
+    cond_br %b, ^a, ^b
+  ^a:
+    %x = load %p
+    ret %x
+  ^b:
+    ret %z
+"),
+            vec!["e8_borrow_outlives_critical"]
         );
     }
 

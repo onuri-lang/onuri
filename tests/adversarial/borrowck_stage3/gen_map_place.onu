@@ -1,0 +1,18 @@
+// Adversarial corpus (RFC-0013 stage 3, generated code is checked): `Map.place` reads its key from the entry (it is no longer passed a pointer into the map beside `&mut` of the map); inserts across several rebuilds, replaced values, removals that rebuild the index.
+// cases: 0 | 1 | 7
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[entry] fn main() {
+    var m: Map<u32, u32> = Map::new_unseeded();
+    let k = input(0);
+    for i in 0u32..40 { let _ = m.insert(i * 3 + k, i); }
+    for i in 0u32..40 { let _ = m.insert(i * 3 + k, i + 100); }
+    for i in 0u32..20 { let _ = m.remove(&(i * 6 + k)); }
+    output(m.len());
+    var s = 0u32;
+    for i in 0u32..130 { match m.get(&i) { Some(x) => { s = s + x * (i + 1); } None => { } } }
+    output(s);
+    for i in 0u32..m.len() { match m.entry_at(i) { Some(e) => { if i < 3 { output(e.key * 1000 + e.value); } } None => { } } }
+    let _ = m.insert(9999u32, 1u32);
+    match m.get(&9999u32) { Some(x) => { output(x); } None => { output(0); } }
+}

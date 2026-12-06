@@ -688,7 +688,8 @@ fn every_recorded_ir_acceptance_runs_clean() {
             continue;
         }
         let src = std::fs::read_to_string(root.join(cols[0])).unwrap();
-        let v = fuzz::run_source_without_old_checker(&src);
+        // With the normal capacities, and with every growth reallocating (§11.4).
+        let v = fuzz::ground_truth_without_old_checker(&src);
         if !matches!(v, Verdict::Clean) {
             bad.push(format!("{}: {v:?}", cols[0]));
         }
@@ -696,4 +697,79 @@ fn every_recorded_ir_acceptance_runs_clean() {
     }
     assert!(n >= 25, "{n} entries");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// RFC-0013 §11.1, §11.4: every program of the #71 regression suite that is accepted
+/// (`main=run=N`) runs clean under the debug checks, with the normal capacities and with every
+/// growth of a `Vec` reallocating and freeing the old buffer. The four round-1 assignment
+/// programs were use after free under the evaluation order before 27524a7; this is the run
+/// that shows they are safe under the order stage 1 ships (§14.1 item 2).
+#[test]
+fn the_accepted_pr71_programs_run_clean_under_the_debug_checks() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("interp/tests/borrowck/pr71");
+    let mut n = 0;
+    let mut bad = Vec::new();
+    for f in fuzz::onu_files(&dir) {
+        let src = std::fs::read_to_string(&f).unwrap();
+        if !src.starts_with("// pr71: main=run=") {
+            continue;
+        }
+        for (what, v) in [
+            ("normal", fuzz::run_source(&src)),
+            ("tight", fuzz::run_source_tight(&src, false)),
+        ] {
+            if !matches!(v, Verdict::Clean) {
+                bad.push(format!("{} ({what}): {v:?}", f.display()));
+            }
+        }
+        n += 1;
+    }
+    assert!(n >= 14, "{n} accepted programs");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// §11.4's physical mode finds what the normal capacities hide: a pointer into a `Vec`'s
+/// buffer held across a `push` that has room is not a use after free, and with every growth
+/// reallocating it is. (The IR edit stands for a checker that missed it.)
+#[test]
+fn tight_growth_turns_a_held_buffer_pointer_into_a_use_after_free() {
+    use onuri_interp::front::borrowck;
+    let src = "extern fn output(v: u32);
+#[entry] fn main() { var v: Vec<u32> = Vec::new(); v.push(1); v.push(2); let a = v[0]; v.push(3); output(a + v[0]); }";
+    for tight in [false, true] {
+        let mut m = if tight {
+            borrowck::test_only_tight_growth(|| compile_with(src, Candidate::A))
+        } else {
+            compile_with(src, Candidate::A)
+        }
+        .unwrap();
+        // Make the last `v[0]` read through the buffer pointer loaded for the first one.
+        let main = m.fns.iter_mut().find(|f| f.name == "@main").unwrap();
+        let mut first: Option<String> = None;
+        let mut edits = 0;
+        for b in &mut main.blocks {
+            for i in &mut b.insts {
+                if let (Op::ElemAddr(buf, _), Some(_)) = (&mut i.op, &i.dest) {
+                    match &first {
+                        None => first = Some(buf.clone()),
+                        Some(p) => {
+                            buf.clone_from(p);
+                            edits += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(edits, 1, "the program reads `v[0]` twice");
+        let r = run(&m, None);
+        if tight {
+            let e = r.unwrap_err();
+            assert!(e.contains("use after free"), "{e}");
+        } else {
+            r.unwrap();
+        }
+    }
 }

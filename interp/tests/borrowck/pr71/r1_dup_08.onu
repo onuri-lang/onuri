@@ -1,0 +1,14 @@
+// pr71: main=run=783 ir=accept — round 1: a resource element is not copied out by index (move check)
+global var log: [u32; 16] = [0u32; 16];
+global var n: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { log[n] = c.id; n = n + 1; }
+fn logged() -> u32 { var r = 0u32; var i = 0u32; while i < n { r = r * 10 + log[i]; i = i + 1; } return r; }
+fn id(c: &Conn) -> u32 { return c.id; }
+struct P { x: u32 }
+#[entry] fn main() -> u32 { var v: Vec<Conn> = Vec::new(); v.push(Conn { id: 7 }); v.push(Conn { id: 8 });
+    var ps: Vec<P> = Vec::new(); ps.push(P { x: 3 }); var p = ps[0];
+    let k = v[0].id;
+    v.swap(0, 1);
+    let c = v.remove(0); let s = id(&c);
+    return k * 100 + s * 10 + p.x; }

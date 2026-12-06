@@ -68,3 +68,5 @@ tests/adversarial/temporaries/att162r_shadow_same.onu	old-rejects-new-accepts	pr
 interp/tests/borrowck/shadow/a42_read_under_written_view_ok.onu	old-rejects-new-accepts	precision: ADR-0029, a read of `G` under a written `&mut` view of it keeps no loan live across the view's next write
 interp/tests/borrowck/shadow/a49_local_read_under_written_view_ok.onu	old-rejects-new-accepts	precision: ADR-0029, as a42 on a local array
 interp/tests/borrowck/shadow/a52_len_read_under_unique_then_truncate.onu	old-rejects-new-accepts	precision: ADR-0029, `G.len()` read under `&mut G` is a number; the later index is checked against the current length
+interp/tests/borrowck/pr71/r1_nested_05.onu	old-rejects-new-accepts	order: #71 round 1, `w[g(&mut w)]`: on `main` the index runs before `w`'s length and buffer pointer are read (§6.1, "O2 against main"), so no pointer into `w` is live across `g`; stage 4 switches lowering to O2 and the IR check then rejects it (§6.3, the `ctl` row)
+interp/tests/borrowck/pr71/r4_ctl.onu	old-rejects-new-accepts	order: #71 round 4 `ctl`, `output(v[h(&mut v)])`: as r1_nested_05.onu

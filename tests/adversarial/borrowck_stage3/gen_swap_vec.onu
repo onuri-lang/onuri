@@ -1,0 +1,16 @@
+// Adversarial corpus (RFC-0013 stage 3, generated code is checked): `Vec.swap` takes each element address once (no two element pointers live across a write); every pair, i == j included.
+// cases: 0 | 1 | 2 | 3
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+#[entry] fn main() {
+    var v: Vec<u32> = Vec::new();
+    for i in 0u32..6 { v.push(i * 10 + 1); }
+    let k = input(0);
+    v.swap(k, 5 - k);
+    v.swap(k, k);
+    v.swap(0, 5);
+    v.swap(5, 0);
+    v.swap(2, 3);
+    for i in 0u32..6 { output(v[i]); }
+    output(v.len());
+}

@@ -1,0 +1,7 @@
+// pr71: main=reject ir=none — round 4, `g1`
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(1000 + c.id); }
+global var G: FixedVec<Conn, 2> = FixedVec::new();
+fn ch() { critical { let c = G.pop(); match c { Some(x) => {} None => {} } } }
+#[entry] fn main() { critical { let _ = G.push(Conn { id: 7 }); let r = &G[0]; ch(); output(r.id); } }

@@ -1,0 +1,18 @@
+// Adversarial corpus (RFC-0013 stage 3): a joined `&mut` view stored in a `&mut` holder field is still a move of the unique borrow: inside a `for` over a view of the same slice it is rejected.
+// cases: 0
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+resource struct HM { d: &mut [u32], at: u32 }
+fn f0(s: &mut [u32], k: u32) -> u32 {
+    var sum = 0u32;
+    for e1 in &s[0..s.len()] {
+        let h = HM { d: if k == 2 { &mut s[1..3] } else { &mut s[0..1] }, at: 5u32 };
+        sum += h.d[0];
+        sum += e1;
+    }
+    return sum;
+}
+#[entry] fn main() {
+    var a = [1u32, 20, 300];
+    output(f0(&mut a[0..3], input(0)));
+}

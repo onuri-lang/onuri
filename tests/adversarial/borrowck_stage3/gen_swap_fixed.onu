@@ -1,0 +1,13 @@
+// Adversarial corpus (RFC-0013 stage 3, generated code is checked): `FixedVec.swap` with no heap (also on Thumb-2), struct elements, out-of-range index traps.
+// cases: 0 | 1 | 3 | 4
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+struct P { x: u32, y: u32 }
+#[entry] fn main() {
+    var f: FixedVec<P, 4> = FixedVec::new();
+    for i in 0u32..4 { let _ = f.push(P { x: i, y: i * 7 }); }
+    let k = input(0);
+    f.swap(0, k);
+    f.swap(k, 3);
+    for i in 0u32..4 { let p = f[i]; output(p.x * 100 + p.y); }
+}

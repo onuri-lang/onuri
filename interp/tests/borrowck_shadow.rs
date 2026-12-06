@@ -9,7 +9,9 @@
 //! - on the corpora (`interp/tests/data`, the adversarial corpus, the borrow fuzzer's
 //!   reproducers, the probes and the attack list) every program on which the two checkers
 //!   disagree is listed in `tests/borrowck/disagree.txt` with its direction and reason, and
-//!   every listed program still disagrees (§10, "Disagreement is a test failure").
+//!   every listed program still disagrees (§10, "Disagreement is a test failure");
+//! - on the same corpora, the IR check reports no error inside a generated function (a
+//!   collection method, drop glue, the text library; §5.6, stage 3).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -245,6 +247,7 @@ fn every_disagreement_on_the_corpora_is_recorded() {
     let next = AtomicUsize::new(0);
     let found: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
     let reference: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let generated: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let counts: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
     std::thread::scope(|s| {
         for _ in 0..3 {
@@ -257,6 +260,16 @@ fn every_disagreement_on_the_corpora_is_recorded() {
                         let sh = shadow_of(f);
                         if let Some(why) = differs_from_reference(&sh) {
                             reference.lock().unwrap().push(format!("{f}: {why}"));
+                        }
+                        // §5.6, "Generated code is checked" (stage 3): no error inside a
+                        // function lowering generated, whatever the program's own verdict.
+                        for d in sh.ir.iter().flatten() {
+                            if d.extra.iter().any(|(k, _)| *k == "generated") {
+                                generated
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{f}: {}", d.to_json()));
+                            }
                         }
                         let class = match (&sh.old, &sh.ir) {
                             (Ok(()), Some(e)) if e.is_empty() => "both accept",
@@ -288,6 +301,8 @@ fn every_disagreement_on_the_corpora_is_recorded() {
     let counts = counts.into_inner().unwrap();
     let reference = reference.into_inner().unwrap();
     assert!(reference.is_empty(), "{}", reference.join("\n"));
+    let generated = generated.into_inner().unwrap();
+    assert!(generated.is_empty(), "{}", generated.join("\n"));
     eprintln!(
         "RFC-0013 M1 shadow comparison over {} programs: {counts:?}",
         files.len()

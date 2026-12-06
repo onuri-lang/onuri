@@ -1,0 +1,5 @@
+// pr71: main=reject ir=reject — #71 review (round not recorded): names of the same block are typed for the borrow check
+fn eat(t: FixedString<8>) { }
+fn g(v: &mut FixedVec<u32, 1024>) { for i in 0u32..1000 { let _ = v.push(i); } }
+resource struct Scan { data: &[u32], at: u32 }
+#[entry] fn main() -> u32 { var v: FixedVec<u32, 1024> = FixedVec::new(); let _ = v.push(42); let s = Scan { data: v.as_slice(), at: 0 }; let s2 = s; let d = s2.data; g(&mut v); return d[0]; }

@@ -1,0 +1,20 @@
+// Adversarial corpus (RFC-0013 stage 3): control. A view joined from the branches of an `if` and stored in a `&` holder field is a shared reborrow, not a move of the `&mut` parameter it came from: the `for` loop's own shared view of `s` stays usable. Found by oir-fuzz-borrow --shadow (seed 83001606): the IR check rejected it before the join had a marker.
+// cases: 0 | 2
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+resource struct H { d: &[u32], at: u32 }
+fn idv(s: &[u32]) -> &[u32] { return s; }
+fn f0(s: &mut [u32], k: u32) -> u32 {
+    var sum = 0u32;
+    for e1 in &s[0..s.len()] {
+        let h = H { d: if k == 2 { &s[1..s.len()] } else { { output(e1); idv(s) } }, at: 5u32 };
+        sum += h.d[0] + e1 + h.at;
+        let g = H { d: if k == 2 { &s[0..1] } else { &s[2..3] }, at: 1u32 };
+        sum += g.d[0];
+    }
+    return sum;
+}
+#[entry] fn main() {
+    var a = [1u32, 20, 300];
+    output(f0(&mut a[0..3], input(0)));
+}
