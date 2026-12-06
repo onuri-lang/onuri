@@ -2,8 +2,9 @@
 // (`jvm_round_trip`, with ONURI_JNI_JVM=1) builds libonuri_jni.so from
 // `cg-a64/tests/jni/echo.onu`, writes the corpus file and runs this class
 // with -Xcheck:jni. Each corpus line is `S` (the same text must come back)
-// or `T` (IllegalArgumentException, a lone surrogate or a string longer
-// than the library's buffer), then the string's UTF-16 units in hex. The
+// or `T` (IllegalArgumentException with the library's exact message: a
+// lone surrogate or a string longer than the library's buffer), then the
+// string's UTF-16 units in hex. The
 // natives are bound by the generated `JNI_OnLoad` with `RegisterNatives`
 // (RFC-0011 4.5, ADR-0031). Then: a library whose Java declaration differs
 // must fail to load (`Bad`), and a library whose class loader was collected
@@ -66,8 +67,18 @@ public final class Echo {
             } catch (IllegalArgumentException e) {
                 if (!f[0].equals("T")) {
                     why = "unexpected " + e;
-                } else if (!e.getMessage().startsWith("onuri: ")) {
-                    why = "wrong message " + e.getMessage();
+                } else {
+                    // The exact message (issue #185): the library tests the
+                    // length before it reads the units, so a string past
+                    // its 1024-unit buffer is refused for its length
+                    // whatever it holds; any other `T` line is a lone
+                    // surrogate.
+                    String want = s.length() > 1024
+                            ? "onuri: string longer than 1024 UTF-16 units"
+                            : "onuri: lone surrogate (not text)";
+                    if (!want.equals(e.getMessage())) {
+                        why = "wrong message " + e.getMessage();
+                    }
                 }
             }
             if (why != null) {

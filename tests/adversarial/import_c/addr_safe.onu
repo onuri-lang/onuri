@@ -1,0 +1,12 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: N1 (B6-2): the address of an import as a safe function pointer, which would then
+// be called with no `unsafe` anywhere.
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 {
+    let f: fn() -> i32 = getpid;
+    let p = f();
+    if p == 0 { return 0; }
+    return 1;
+}

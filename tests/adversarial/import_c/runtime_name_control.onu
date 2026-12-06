@@ -1,0 +1,13 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Control for runtime_name_under_borrow.onu: the same program with the runtime's `output`.
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[export("poke")]
+pub fn poke() { G.clear(); }
+#[entry]
+fn main() -> u32 {
+    let _ = G.push(4);
+    let s = G.as_slice();
+    output(1);
+    return s[0];
+}

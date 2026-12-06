@@ -460,6 +460,7 @@ thread_local! {
 /// paths of a `Global<T>` kept in a `global`, ADR-0041 decision 3). No JVM has one thread, and
 /// `cg-a64` runs the rule again on what it lowers, so nothing compiled this way becomes a
 /// library.
+#[doc(hidden)]
 pub fn with_one_thread<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -491,6 +492,13 @@ pub(super) fn thread_rule(m: &crate::ir::Module) -> R<()> {
             d.with(
                 "fix",
                 "a JNI native runs on any Java thread, also twice at once: keep the state in an `Atomic<T>`; a `Global<T>` lives inside one native call and the frames it opens until UI slots arrive (RFC-0011 4.4)",
+            )
+        } else if d.msg.contains("may allocate or free on the heap") {
+            // The checker's own advice is `#[cap(ui_thread)]`, which a native cannot have yet
+            // (`not_in_v0`, ADR-0031 X7).
+            d.with(
+                "fix",
+                "a JNI native runs on any Java thread, also twice at once, and the heap has no lock: use a fixed collection (`FixedVec<T, N>`, `FixedMap<K, V, N>`) or an array there; a `#[cap(ui_thread)]` native is not in v0 (RFC-0011 4.8)",
             )
         } else {
             d
@@ -1308,16 +1316,19 @@ fn jnix_name(dst: &mut [u8; 512], src: &[u8]) {
     }
 }
 
-// Whether an exception is pending; a table without the entry counts as one.
+// Whether an exception is pending. A table without the entry traps `jni_no_function`: the
+// glue cannot tell Java anything without it, and a return would be a silent 0 (ADR-0043
+// decision 1). No JVM has such a table.
 fn jnix_n_pending(env: &Env) -> bool {
     unsafe {
         // Invariant: `env` is the `JNIEnv*` of the current native call.
         let g = (*env.functions).exception_check;
         match g {
             Some(f) => { return f(env) != 0u8; }
-            None => { return true; }
+            None => { let _ = jnix_trap(16); }
         }
     }
+    return true;
 }
 
 // Throws `class(msg)`. If `FindClass` fails, its `NoClassDefFoundError` is what Java sees.
@@ -1325,7 +1336,8 @@ fn jnix_n_pending(env: &Env) -> bool {
 // room for it first, so a native that filled its frame still gets its exception (ADR-0041
 // decision 2). If that fails, the JVM's `OutOfMemoryError` is what Java sees; a JVM that
 // fails without one (HotSpot, for a capacity it refuses) still gets the lookup, so Java never
-// gets a silent result.
+// gets a silent result. A table without one of the four entries traps `jni_no_function`
+// (ADR-0043 decision 1): returning would give Java 0 or null with no exception.
 fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
     var c = [0u8; 512];
     jnix_name(&mut c, cn);
@@ -1339,7 +1351,7 @@ fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
             Some(f) => {
                 if f(env, 1) != 0 && jnix_n_pending(env) { return; }
             }
-            None => {}
+            None => { let _ = jnix_trap(16); }
         }
         let fc = (*env.functions).find_class;
         let tn = (*env.functions).throw_new;
@@ -1349,10 +1361,10 @@ fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
                 if k == 0u64 { return; }
                 match tn {
                     Some(t) => { let _ = t(env, k, &m); }
-                    None => {}
+                    None => { let _ = jnix_trap(16); }
                 }
             }
-            None => {}
+            None => { let _ = jnix_trap(16); }
         }
     }
 }

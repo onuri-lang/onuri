@@ -1,0 +1,10 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: RFC-0011 4.5 "Must use" (S4): the status an import returns, dropped unnoticed.
+// No `#[must_use]` is written.
+#[import(c = "libc.so")]
+extern fn close(fd: i32) -> i32;
+#[entry]
+fn main() -> u32 {
+    unsafe { close(3); }
+    return 1;
+}

@@ -1321,6 +1321,24 @@ fn extern_mismatch(a: &Item, am: &Module, b: &Item, bm: &Module) -> Option<(Stri
             ),
         ));
     }
+    if aa.import != ab.import {
+        let lib = |a: &ir::Attrs| match &a.import {
+            Some((l, _)) => format!("`#[import(c = \"{l}\")]`"),
+            None => "no `#[import(…)]`".to_string(),
+        };
+        return Some((
+            format!(
+                "it has {} in {} and {} in {}",
+                lib(aa),
+                am.file,
+                lib(ab),
+                bm.file
+            ),
+            format!(
+                "write the same `#[import(c = …)]` on every declaration of `{name}`: a symbol is bound to one library"
+            ),
+        ));
+    }
     if aa != ab {
         return Some((
             "their capabilities differ".to_string(),

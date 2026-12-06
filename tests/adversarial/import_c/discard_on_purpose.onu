@@ -1,0 +1,22 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Control: the result discarded on purpose with `let _ =`; the unused import `never` gives
+// no library. Runs on the interpreter with the host standing for the library (`host_*`).
+// lib
+// export: run 3
+#[import(c = "libhost.so")]
+extern fn host_status(v: u32) -> i32;
+#[import(c = "libhost.so")]
+extern fn host_note(v: u32);
+#[import(c = "libnever.so")]
+extern fn never(v: u32) -> u32;
+#[export("run")]
+pub fn run(a: u32) -> u32 {
+    // Invariant: the host's functions take and return these C types and keep no pointer.
+    unsafe {
+        let _ = host_status(a);
+        host_note(a +% 1);
+    }
+    let s = unsafe { host_status(7) };
+    if s != 0 { return 0; }
+    return a +% 10;
+}

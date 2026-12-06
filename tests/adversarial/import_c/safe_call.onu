@@ -1,0 +1,11 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: a call of a C import in safe code, with scalar arguments only (in an executable a
+// plain extern with scalars is a safe call). RFC-0011 4.10: `unsafe_required`.
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 {
+    let p = getpid();
+    if p == 0 { return 0; }
+    return 1;
+}

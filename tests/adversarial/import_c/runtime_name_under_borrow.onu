@@ -1,0 +1,16 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: `output(u32)` is a runtime function of an executable, whose call never re-enters
+// the program, so a view of a global may live across it. The C function `output` of a
+// library may call back into `poke`, which empties what the view reads (N9).
+#[import(c = "libc.so")]
+extern fn output(v: u32);
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[export("poke")]
+pub fn poke() { G.clear(); }
+#[entry]
+fn main() -> u32 {
+    let _ = G.push(4);
+    let s = G.as_slice();
+    unsafe { output(1); }
+    return s[0];
+}

@@ -783,6 +783,54 @@ impl P {
                     }
                     self.expect(")")?;
                 }
+                "import" => {
+                    // `#[import(c = "libandroid.so")]` (RFC-0011 4.5): the C function of
+                    // that name in that library, bound when the image is loaded.
+                    let key = self.ident()?;
+                    if !self.eat("=") {
+                        return Err(self.err(format!(
+                            "write the library as a string: `#[import({key} = \"lib.so\")]` (RFC-0011 4.5)"
+                        )));
+                    }
+                    let Tok::Str(lib) = self.next() else {
+                        return Err(self.err(format!(
+                            "write the library as a string: `#[import({key} = \"lib.so\")]` (RFC-0011 4.5)"
+                        )));
+                    };
+                    match key.as_str() {
+                        "c" => {}
+                        "js" | "js_method" | "js_get" | "js_set" => {
+                            return Err(self
+                                .err(format!(
+                                    "`#[import({key} = …)]` is not in v0 yet: JS imports are bound by the Web lowering's bindings until the frontend has `&Js` and `js_type` handles (RFC-0011 4.5, ADR-0021)"
+                                ))
+                                .with("rule", "not_in_v0"));
+                        }
+                        _ => {
+                            return Err(self
+                                .err(format!(
+                                    "`#[import({key} = …)]`: unknown binding `{key}`; a C import is `#[import(c = \"lib.so\")]` (RFC-0011 4.5)"
+                                ))
+                                .with("rule", "import_form"));
+                        }
+                    }
+                    if !crate::ir::import_lib_ok(&lib) {
+                        return Err(self
+                            .err(format!(
+                                "`#[import(c = \"{}\")]`: the library is a file name the loader searches for (letters, digits, `.`, `_`, `+`, `-`; for example `libandroid.so`), not a path (RFC-0011 4.5)",
+                                lib.escape_default()
+                            ))
+                            .with("rule", "import_form"));
+                    }
+                    if a.import.is_some() {
+                        return Err(self
+                            .err("`#[import(…)]` is written once: a function is imported from one library")
+                            .with("rule", "import_form"));
+                    }
+                    // The symbol is the function's name (set where the item is parsed).
+                    a.import = Some((lib, String::new()));
+                    self.expect(")")?;
+                }
                 "handler" => {
                     let kind = self.ident()?;
                     if kind == "kernel" {
@@ -966,6 +1014,11 @@ impl P {
         if attrs.export.is_some() && !self.is_kw("fn") {
             return Err(self.err("`#[export(\"sym\")]` belongs on a `pub fn` (RFC-0008 9.1)"));
         }
+        if attrs.import.is_some() && !self.is_kw("extern") {
+            return Err(self
+                .err("`#[import(c = …)]` belongs on an `extern fn` declaration: `#[import(c = \"lib.so\")] extern fn name(…) -> T;` (RFC-0011 4.5)")
+                .with("rule", "import_form"));
+        }
         if must_use && !self.is_kw("extern") {
             return Err(self.err("`#[must_use]` belongs on an `extern fn` in v0"));
         }
@@ -1108,6 +1161,11 @@ impl P {
             let params = self.params()?;
             let ret = self.ret()?;
             self.expect(";")?;
+            let mut attrs = attrs;
+            if let Some((_, sym)) = &mut attrs.import {
+                // RFC-0011 4.5: the symbol is the function name, never mangled.
+                sym.clone_from(&name);
+            }
             return Ok(Item::Extern {
                 name,
                 params,

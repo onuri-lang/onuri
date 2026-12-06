@@ -123,6 +123,9 @@ fn attrs(a: &Attrs, out: &mut String) {
     if a.kernel {
         out.push_str("handler(kernel)\n");
     }
+    if let Some((lib, sym)) = &a.import {
+        let _ = writeln!(out, "import(\"{lib}\", \"{sym}\")");
+    }
     if let Some(s) = &a.export {
         let _ = writeln!(out, "export(\"{s}\")");
     }

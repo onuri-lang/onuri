@@ -1,0 +1,2 @@
+#[import(c = "libc.so")]
+pub extern fn getpid() -> i32;

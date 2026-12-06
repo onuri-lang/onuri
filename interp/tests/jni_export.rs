@@ -464,6 +464,32 @@ fn natives_run_on_any_thread() {
         ),
         "global_holds_resource",
     );
+    // The heap is one global with no lock (the heap clause of the thread rule; RFC-0012
+    // 10.12): a native that grows a local `Vec` is refused on the interpreter as it always
+    // was on `cg-a64` (ADR-0041 decision 3, as amended). The fix names what a native can
+    // write today, not `#[cap(ui_thread)]`, which is `not_in_v0` for a native.
+    let d = rejects(
+        &NATIVE.replace(
+            "return Ok(s);",
+            "var v: Vec<u32> = Vec::new(); v.push(1); return Ok(s);",
+        ),
+        "thread_shared_global",
+    );
+    assert!(
+        d.msg.contains("may allocate or free on the heap"),
+        "{}",
+        d.to_json()
+    );
+    let fix = d
+        .extra
+        .iter()
+        .find(|(k, _)| *k == "fix")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_else(|| panic!("{}", d.to_json()));
+    assert!(
+        fix.contains("FixedVec<T, N>") && fix.contains("is not in v0"),
+        "{fix}"
+    );
     // An `Atomic` is fine, and so is a global no native reaches.
     let m = accepts(&format!(
         "global N: Atomic<u32> = 0;\n{}",

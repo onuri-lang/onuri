@@ -678,6 +678,24 @@ pub fn lower(m: &IrModule, opts: &Options) -> R<Lowered> {
         .with("inst", inst)
         .with("fn", item));
     }
+    // RFC-0011 section 4.5: on Wasm the one import module is `js`. A C library cannot be
+    // bound here, so `import("libc.so", …)` is refused, on the module as written.
+    if let Some(e) = m
+        .externs
+        .iter()
+        .find(|e| matches!(&e.attrs.import, Some((lib, _)) if lib != "js"))
+    {
+        let lib = &e.attrs.import.as_ref().expect("matched above").0;
+        return Err(unsupported(
+            0,
+            format!(
+                "{}: import(\"{lib}\", …) names a C library; a Wasm module imports only from `js` (RFC-0011 4.5)",
+                e.name
+            ),
+        )
+        .with("inst", "import")
+        .with("fn", e.name.clone()));
+    }
     let pruned = onuri_interp::ir::prune(m, IR_ROOTS)?;
     onuri_interp::ir::prune::require(&pruned, "cg-wasm", IR_ROOTS)?;
     // The first build offers every trap stub and records which ones the

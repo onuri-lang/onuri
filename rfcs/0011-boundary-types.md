@@ -1010,6 +1010,23 @@ The interpreter's JVM is built ahead of core step 5 (`std::jni`, `extern type`) 
 
 The 1c library is now safe code on `jni::read_str`, `jni::new_str` and `jni::throw_new`; the Java side and what Java observes are unchanged. ADR-0037 decision 2 has the table of what a JVM leaves undefined, the rule for each row and its test.
 
+**Core step 3, the import half: `#[import(c = …)]` (ADR-0043).**
+
+Section 4.5's C import is built after the export half (ADR-0031) and `std::jni`. These gaps between the text above and what is built were decided (agent, ADR-0007 principles 2 and 3):
+
+| # | Gap | Decision |
+|---|---|---|
+| M1 | Section 4.5 says "`lib` is the ELF library" and not how it is spelled; a `DT_NEEDED` entry with a `/` is a path the loader opens, and `$ORIGIN` is expanded. | A library is a file name: 1 to 255 bytes of ASCII letters, digits and `. _ + -`, not starting with `.` or `-` (`import_form`; the verifier applies the same rule to IR). |
+| M2 | Where the attribute may stand and how often; the JS keys. | On an `extern fn`, once (`import_form` otherwise). `js`, `js_method`, `js_get` and `js_set` are `not_in_v0` until the frontend has `&Js` and `js_type` handles (ADR-0021 decision 4). |
+| M3 | Section 4.10 demands `unsafe` for "calling any C import"; an executable's `extern fn` with scalar arguments was a safe call (a runtime function). | Every call of an import is `unsafe_required`, in every kind of program. A plain `extern fn` keeps its rules. The address stays `not_in_v0` inside `unsafe` (C5): IR has no form for it. |
+| M4 | An import with the name and signature of a runtime function (`output(u32)`), which the global-borrow rules know not to call back. | An import is foreign-reaching whatever its name (N9), in the frontend and in the shadow IR check. |
+| M5 | Several files declare one extern (RFC-0008 4.3). | Every declaration names the same library, or none does. |
+| M6 | The `Map` seed `@rand_seed` (ADR-0030). | Never an import (`runtime_import_signature`; `lower_so` refuses the IR). |
+| M7 | Which images have imports. | A `cg-a64` shared library: `DT_NEEDED` is the builder's list, then the library of each import that kept code calls, once each. A static `cg-a64` executable, `cg-x64` and `cg-thumb`: `unsupported_target`, read from the module as written. `cg-wasm`: only the module `js`. The interpreter: the host provides the function by its symbol. |
+| M8 | Section 4.10's "imports … under `cap(gpu)`". | `check::check` rejects a `call_extern` of an import in a `gpu` function (`capability`). |
+| M9 | Section 4.2's foreign re-entry in the E3 bound (I5: "it lands with the frontend's imports"). | **Open, for the maintainer** (ADR-0043 decision 6): read literally, every `no_heap` export that calls an import is on a re-entry cycle and so unbounded, and `bound(N)` does not count foreign re-entry. Not counted yet. |
+| M10 | The example's `w: &ANativeWindow` parameter. | Needs `extern type`; an import takes what an `extern fn` took (scalars, raw pointers, function pointer types). |
+
 ## 11. Deferred: typed JNI member access
 
 Calling Java methods and reading or writing Java fields through typed ids was the part of `std::jni` that kept producing holes: H1 and H3 in pass 3, then B1, B2 and B3 in pass 4. It is not in v0. Until a later RFC, member access is raw JNI inside `unsafe { env.raw() }`, and a `std` domain extension may wrap a specific call behind a safe function with its invariant stated (section 4.12).
