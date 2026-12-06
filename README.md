@@ -14,6 +14,7 @@ Whether AI agents write correct Onuri more reliably than they write existing lan
 |---|---|
 | `CONSTITUTION.md` | Project rules. Highest-ranking document |
 | `docs/adr/` | Decision records |
+| `docs/decisions/` | The decision agent's log: one line per decision, and what waits on Lumina's hand (ADR-0044) |
 | `rfcs/` | Proposals for core changes |
 | `spec/` | Language and IR specifications |
 | `domains/<domain>/VALUES.md` | What each domain needs from the core, with litmus programs |
