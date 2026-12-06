@@ -320,6 +320,7 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
     let mut a = Asm::new();
     let trap = a.label();
     let mut cg = Cg {
+        structs: m.structs(),
         a,
         m,
         fns: HashMap::new(),
@@ -453,6 +454,9 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
 struct Cg<'m> {
     a: Asm,
     m: &'m Module,
+    /// The module's struct definitions: `field.addr` through a struct written without
+    /// fields steps by the definition of its name (ADR-0038 decision 8).
+    structs: onuri_interp::ir::Structs<'m>,
     fns: HashMap<String, Label>,
     /// Address and type of each global.
     globals: HashMap<String, (i32, Ty)>,
@@ -1886,8 +1890,8 @@ impl<'m> Cg<'m> {
             Op::FieldAddr(p, k) => {
                 let pt = get(p)?;
                 match pointee(pt)? {
-                    Ty::Struct(_, fs) if (*k as usize) < fs.len() => {
-                        ptr_to(pt, fs[*k as usize].clone())
+                    Ty::Struct(n, fs) if (*k as usize) < self.structs.fields(n, fs).len() => {
+                        ptr_to(pt, self.structs.fields(n, fs)[*k as usize].clone())
                     }
                     t => return Err(format!("field.addr {k} on a pointer to {t:?}")),
                 }
@@ -2254,9 +2258,18 @@ impl<'m> Cg<'m> {
                 self.alu(AluOp::Add, RAX, RCX)?;
             }
             Op::FieldAddr(p, k) => {
-                let Ty::Struct(_, fs) = pointee(fr.ty(p)?)? else {
+                let Ty::Struct(n, fs) = pointee(fr.ty(p)?)? else {
                     return Err("field.addr needs a struct pointer".into());
                 };
+                // Never an offset over an empty field list: a struct without a definition
+                // has no field to point at.
+                let fs = self.structs.fields(n, fs);
+                if (*k as usize) >= fs.len() {
+                    return Err(format!(
+                        "field.addr {k}: struct {n} has {} field(s)",
+                        fs.len()
+                    ));
+                }
                 let off: u64 = fs[..*k as usize].iter().map(size).sum();
                 self.ld(RAX, fr.at(p)?)?;
                 // An offset past i32 (a field of a huge heap object) is added from a register.

@@ -188,6 +188,7 @@ pub fn prune(m: &Module, runtime: &[&str]) -> Result<Module, Diag> {
             .cloned()
             .collect(),
         c_library: m.c_library,
+        struct_defs: m.struct_defs.clone(),
     };
     Ok(out)
 }

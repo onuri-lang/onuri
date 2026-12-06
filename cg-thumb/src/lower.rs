@@ -546,6 +546,9 @@ struct Runtime {
 struct E<'m> {
     a: Asm,
     m: &'m Module,
+    /// The module's struct definitions: `field.addr` through a struct written without
+    /// fields steps by the definition of its name (ADR-0038 decision 8).
+    structs: onuri_interp::ir::Structs<'m>,
     o: &'m Options,
     fns: HashMap<&'m str, Label>,
     globals: HashMap<&'m str, u32>,
@@ -1439,7 +1442,7 @@ impl<'m> E<'m> {
     // ------------------------------------------------------------ functions
 
     fn func(&mut self, f: &'m Func) -> R<()> {
-        let mut fx = frame(self.m, f, &mut self.a)?;
+        let mut fx = frame(self.m, &self.structs, f, &mut self.a)?;
         let label = self.fns[f.name.as_str()];
         self.a.bind(label);
         self.i(Inst::Push {
@@ -1754,10 +1757,10 @@ impl<'m> E<'m> {
             }
             Op::FieldAddr(p, k) => {
                 let pt = self.ld(fx, p, R0)?;
-                let Some(Ty::Struct(_, fs)) = pointee(&pt) else {
+                let Some(Ty::Struct(n, fs)) = pointee(&pt) else {
                     return Err(fx.err("field.addr needs a pointer to a struct"));
                 };
-                let off = *field_offsets(fs)
+                let off = *field_offsets(self.structs.fields(n, fs))
                     .get(*k as usize)
                     .ok_or_else(|| fx.err(format!("no field {k}")))?;
                 self.add_imm(R0, R0, off);
@@ -2294,7 +2297,11 @@ fn ovf_cond(op: BinOp, signed: bool) -> Cond {
 // ---------------------------------------------------------------- analysis
 
 /// Type of every value in `f`.
-fn value_types<'m>(m: &'m Module, f: &'m Func) -> R<HashMap<&'m str, Ty>> {
+fn value_types<'m>(
+    m: &'m Module,
+    structs: &onuri_interp::ir::Structs<'m>,
+    f: &'m Func,
+) -> R<HashMap<&'m str, Ty>> {
     let mut ty: HashMap<&str, Ty> = HashMap::new();
     for (n, t) in f
         .params
@@ -2338,7 +2345,11 @@ fn value_types<'m>(m: &'m Module, f: &'m Func) -> R<HashMap<&'m str, Ty>> {
                     _ => None,
                 }),
                 Op::FieldAddr(p, k) => match pt(p) {
-                    Some(Ty::Struct(_, fs)) => fs.get(*k as usize).cloned().map(ptr_to),
+                    Some(Ty::Struct(n, fs)) => structs
+                        .fields(&n, &fs)
+                        .get(*k as usize)
+                        .cloned()
+                        .map(ptr_to),
                     _ => None,
                 },
                 Op::GlobalAddr(g) => m
@@ -2480,9 +2491,14 @@ fn critical_depths(f: &Func) -> R<(Vec<Vec<u32>>, u32)> {
 /// Frame layout, from SP up: outgoing stack arguments, value slots (8 bytes
 /// each), block-argument scratch, saved PRIMASK per critical depth,
 /// `stack.alloc` objects. Then the pushed r4 and LR, then incoming stack arguments.
-fn frame<'m>(m: &'m Module, f: &'m Func, a: &mut Asm) -> R<F<'m>> {
+fn frame<'m>(
+    m: &'m Module,
+    structs: &onuri_interp::ir::Structs<'m>,
+    f: &'m Func,
+    a: &mut Asm,
+) -> R<F<'m>> {
     let err = |line: usize, msg: String| cg(line, &f.name, msg);
-    let types = value_types(m, f)?;
+    let types = value_types(m, structs, f)?;
     let mut out = 0;
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         let tys: Vec<Ty> = match &inst.op {
@@ -2802,6 +2818,7 @@ fn lower_with(m: &Module, o: &Options, trace: bool) -> R<(Image, Option<AsmTrace
     let rt = runtime_labels(&mut a);
     let fns = m.fns.iter().map(|f| (f.name.as_str(), a.label())).collect();
     let mut e = E {
+        structs: m.structs(),
         a,
         m,
         o,

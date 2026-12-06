@@ -1,0 +1,11 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): a bool constant written as the integer 2
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const bool 2
+    %z = zext.u32 %a
+    call_extern @output(%z)
+    ret
+}

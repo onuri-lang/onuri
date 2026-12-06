@@ -1,0 +1,23 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): store of a u32 through a pointer to u8 (width; the next element)
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc [u8; 4]
+    %i0 = const u32 0
+    %i1 = const u32 1
+    %p0 = elem.addr %a, %i0
+    %p1 = elem.addr %a, %i1
+    %seven = const u8 7
+    store %p1, %seven
+    %v = const u32 4660
+    store %p0, %v
+    %x = load %p0
+    %xz = zext.u32 %x
+    call_extern @output(%xz)
+    %y = load %p1
+    %yz = zext.u32 %y
+    call_extern @output(%yz)
+    ret
+}

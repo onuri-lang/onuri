@@ -1,0 +1,15 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): the unit result of a store used as an operand
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc u32
+    %one = const u32 1
+    %u = store %a, %one
+    %b = stack.alloc u32
+    store %b, %u
+    %x = load %b
+    call_extern @output(%x)
+    ret
+}

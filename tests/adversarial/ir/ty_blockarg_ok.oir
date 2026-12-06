@@ -1,0 +1,25 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): control for ty_blockarg_*: every edge passes values of the parameter types
+extern fn @output(u32) -> unit
+
+entry
+fn @main() -> unit {
+^entry:
+    %t = const bool true
+    %x = const u8 52
+    %s = const u32 1
+    switch %s, ^k(%x), 1: ^j(%t), 2: ^k(%x)
+^j(%b: bool):
+    %z = zext.u32 %b
+    call_extern @output(%z)
+    %n = not %b
+    %nz = zext.u32 %n
+    call_extern @output(%nz)
+    cond_br %n, ^k(%x), ^done
+^k(%c: u8):
+    %cz = zext.u32 %c
+    call_extern @output(%cz)
+    br ^done
+^done:
+    ret
+}

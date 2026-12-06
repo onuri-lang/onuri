@@ -1,0 +1,15 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; the review behind ADR-0038): atomic.rmw add of a u64 to a u32
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc u32
+    %five = const u32 5
+    store %a, %five
+    %v = const u64 4294967297
+    %old = atomic.rmw add %a, %v, seq_cst, system
+    %x = load %a
+    call_extern @output(%x)
+    ret
+}
