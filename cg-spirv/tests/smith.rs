@@ -12,7 +12,8 @@
 //! recorded campaigns use 10,000 or more) and `ONURI_GPU_SMITH_SEED` the first seed
 //! (default 1). A mismatch prints the seed and the first differing word, and writes the
 //! kernel with its launch to `target/tmp/gpu-smith/seed-<seed>.oir`; the test fails after
-//! the whole run, listing every such seed. One test function in this binary, so no other
+//! the whole run, listing every such seed. With `ONURI_GPU_SMITH_REDUCE=1` the first four
+//! mismatching kernels are also shrunk to `seed-<seed>.min.oir`. One test function in this binary, so no other
 //! thread reads the environment while it is set.
 
 mod common;
@@ -50,6 +51,138 @@ fn case(k: &Kernel) -> Case {
     }
 }
 
+/// What the device and the interpreter say about `k`: `Some(first difference)` when both run
+/// and differ, `None` when they agree or the kernel is not usable (it does not parse, lower
+/// or run on the interpreter).
+fn differs(k: &Kernel, dev: &vk::Vk) -> Option<String> {
+    let module = onuri_interp::parse::parse(&k.src).ok()?;
+    let opts = cg_spirv::Options {
+        local_size: k.size,
+        denorm_preserve: false,
+    };
+    let spv = cg_spirv::lower(&module, &opts).ok()?;
+    let c = case(k);
+    let want = common::interp_within(&c, Some(common::STEP_LIMIT)).ok()?;
+    let args: Vec<vk::Arg> = k
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Buf(w) => vk::Arg::Buf(w.clone()),
+            Arg::Scalar(v) => vk::Arg::Scalar(*v),
+        })
+        .collect();
+    let got = dev.run(&spv, gpu::KERNEL, &args, k.groups).ok()?;
+    common::compare(&c, &want, &got).err()
+}
+
+/// Shrinks a mismatching kernel line by line while the device still differs from the
+/// interpreter: an instruction is deleted or replaced by a zero constant, a `cond_br` by a
+/// `br` to one of its targets. The interpreter still checks bounds and unwritten memory in
+/// what is left, but not races, so read the result before trusting it (ADR-0033).
+fn reduce(k: &Kernel, dev: &vk::Vk) -> Kernel {
+    let mut best = k.clone();
+    // Bounded: a candidate that no longer ends costs a whole step budget on the interpreter.
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(120);
+    loop {
+        let mut progress = false;
+        let mut i = 0;
+        loop {
+            let lines: Vec<&str> = best.src.lines().collect();
+            if i >= lines.len() || start.elapsed() > limit {
+                break;
+            }
+            let l = lines[i];
+            let mut tries: Vec<Option<String>> = Vec::new();
+            // A loop's counter stays as it is, so every candidate still ends.
+            let counter = l.trim_start().starts_with("%i") && l.contains(" = add.wrap %i");
+            if l.starts_with("    ") && l.trim() != "ret" && !counter {
+                tries.push(None);
+                if let Some((d, rhs)) = l.split_once(" = ") {
+                    if !rhs.starts_with("const ") {
+                        for z in ["u32 0", "i32 0", "bool false", "u32 1", "i32 1"] {
+                            tries.push(Some(format!("{d} = const {z}")));
+                        }
+                    }
+                } else if let Some(rest) = l.trim().strip_prefix("cond_br ") {
+                    // `cond_br %c, ^a(args), ^b(args)`: split at the comma outside brackets.
+                    let rest = rest.split_once(", ").map_or("", |x| x.1);
+                    let mut depth = 0;
+                    let mut cut = None;
+                    for (n, ch) in rest.char_indices() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            ',' if depth == 0 => cut = Some(n),
+                            _ => {}
+                        }
+                    }
+                    if let Some(n) = cut {
+                        tries.push(Some(format!("    br {}", &rest[..n])));
+                        tries.push(Some(format!("    br {}", rest[n + 1..].trim())));
+                    }
+                }
+            }
+            let mut took = false;
+            for t in tries {
+                let mut ls: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+                match t {
+                    None => {
+                        ls.remove(i);
+                    }
+                    Some(x) => ls[i] = x,
+                }
+                let cand = Kernel {
+                    src: ls.join("\n") + "\n",
+                    ..best.clone()
+                };
+                if differs(&cand, dev).is_some() {
+                    took = lines.len() != ls.len();
+                    let changed = cand.src != best.src;
+                    best = cand;
+                    progress |= changed;
+                    break;
+                }
+            }
+            if !took {
+                i += 1;
+            }
+        }
+        // Blocks nothing branches to any more.
+        let src = best.src.clone();
+        let mut out = String::new();
+        let mut keep = true;
+        for l in src.lines() {
+            if l.starts_with('^') {
+                let label = l.split(['(', ':']).next().unwrap();
+                keep = label == "^entry"
+                    || src.lines().any(|x| {
+                        x.starts_with("    ")
+                            && x.split(|c: char| !(c.is_alphanumeric() || c == '^' || c == '_'))
+                                .any(|w| w == label)
+                    });
+            }
+            if keep || l == "}" {
+                out += l;
+                out.push('\n');
+            }
+        }
+        if out != best.src {
+            let cand = Kernel {
+                src: out,
+                ..best.clone()
+            };
+            if differs(&cand, dev).is_some() {
+                best = cand;
+                progress = true;
+            }
+        }
+        if !progress || start.elapsed() > limit {
+            return best;
+        }
+    }
+}
+
 #[test]
 fn gpu_smith() {
     let n = env_u64("ONURI_GPU_SMITH_N", N);
@@ -72,6 +205,8 @@ fn gpu_smith() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("gpu-smith");
     std::fs::create_dir_all(&dir).unwrap();
 
+    let reduce_on = std::env::var("ONURI_GPU_SMITH_REDUCE").is_ok_and(|v| v == "1");
+    let mut mismatched: Vec<Kernel> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
     let mut fail = |k: &Kernel, what: String| {
         let path = dir.join(format!("seed-{}.oir", k.seed));
@@ -136,7 +271,7 @@ fn gpu_smith() {
             }
         };
         words += spv.len();
-        let want = match common::interp(&c) {
+        let want = match common::interp_within(&c, Some(common::STEP_LIMIT)) {
             Ok(w) => w,
             Err(e) => {
                 fail(&k, format!("interpreter: {e}"));
@@ -168,9 +303,26 @@ fn gpu_smith() {
                 Err(e) => fail(&k, format!("device: {e}")),
                 Ok(got) => match common::compare(&c, &want, &got) {
                     Ok(()) => agree += 1,
-                    Err(e) => fail(&k, format!("MISMATCH: {e}")),
+                    Err(e) => {
+                        fail(&k, format!("MISMATCH: {e}"));
+                        mismatched.push(k.clone());
+                    }
                 },
             }
+        }
+    }
+    if let (true, Some(d)) = (reduce_on, &dev) {
+        for k in mismatched.iter().take(4) {
+            let small = reduce(k, d);
+            let what = differs(&small, d).unwrap_or_default();
+            let path = dir.join(format!("seed-{}.min.oir", k.seed));
+            std::fs::write(&path, small.repro(&[format!("reduced; {what}")])).unwrap();
+            println!(
+                "cg-spirv gpu smith seed {}: reduced to {} lines ({})",
+                k.seed,
+                small.src.lines().count(),
+                path.display()
+            );
         }
     }
     // The validated modules are only scratch: remove this run's (a campaign writes thousands).

@@ -1,0 +1,57 @@
+== lvp-10k
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv gpu smith: 10000 kernels (seeds 1..=10000), 12251373 SPIR-V words; with barriers 4573, loops 7893, barrier loops 1028, selections 8487, early returns 3292, atomics 7529, stack slots 6969, 2-D 3021
+cg-spirv gpu smith spirv-val: 10000 modules, 10000 valid
+cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 10000 kernels, 10000 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 139.16s
+== nv-10k
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv gpu smith seed 6: MISMATCH: seed 6: buffer 0 word 0: interpreter 0x59436a1c, device 0x59192396 (target/tmp/gpu-smith/seed-6.oir)
+cg-spirv gpu smith seed 302: MISMATCH: seed 302: buffer 0 word 0: interpreter 0xbec01411, device 0x4df0fa4e (target/tmp/gpu-smith/seed-302.oir)
+cg-spirv gpu smith seed 501: MISMATCH: seed 501: buffer 3 word 0: interpreter 0xffffffd0, device 0xfffffffd (target/tmp/gpu-smith/seed-501.oir)
+cg-spirv gpu smith seed 1188: MISMATCH: seed 1188: buffer 0 word 0: interpreter 0x675d0a2b, device 0x7bb55e65 (target/tmp/gpu-smith/seed-1188.oir)
+cg-spirv gpu smith seed 2183: MISMATCH: seed 2183: buffer 0 word 0: interpreter 0xe611eb19, device 0xe5e7a493 (target/tmp/gpu-smith/seed-2183.oir)
+cg-spirv gpu smith seed 2311: MISMATCH: seed 2311: buffer 0 word 0: interpreter 0x8718f1e0, device 0xbfd5c067 (target/tmp/gpu-smith/seed-2311.oir)
+cg-spirv gpu smith seed 2608: MISMATCH: seed 2608: buffer 0 word 0: interpreter 0xb45d3d0a, device 0xb9c2467c (target/tmp/gpu-smith/seed-2608.oir)
+cg-spirv gpu smith seed 2666: MISMATCH: seed 2666: buffer 0 word 0: interpreter 0xb9477afd, device 0xb792a25e (target/tmp/gpu-smith/seed-2666.oir)
+cg-spirv gpu smith seed 4353: MISMATCH: seed 4353: buffer 0 word 0: interpreter 0xe9356551, device 0x27a28a11 (target/tmp/gpu-smith/seed-4353.oir)
+cg-spirv gpu smith seed 6495: MISMATCH: seed 6495: buffer 0 word 0: interpreter 0xe7c5b687, device 0xd7984407 (target/tmp/gpu-smith/seed-6495.oir)
+cg-spirv gpu smith seed 8099: MISMATCH: seed 8099: buffer 0 word 0: interpreter 0xe5166583, device 0xe5166581 (target/tmp/gpu-smith/seed-8099.oir)
+cg-spirv gpu smith: 10000 kernels (seeds 1..=10000), 12251373 SPIR-V words; with barriers 4573, loops 7893, barrier loops 1028, selections 8487, early returns 3292, atomics 7529, stack slots 6969, 2-D 3021
+cg-spirv gpu smith spirv-val: 10000 modules, 10000 valid
+cg-spirv gpu smith (NVIDIA GeForce GTX 1050 Ti): 10000 kernels, 9989 agree, 11 mismatches
+thread 'gpu_smith' (95479) panicked at cg-spirv/tests/smith.rs:217:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 259.78s
+error: test failed, to rerun pass `-p cg-spirv --test smith`
+== lvp-all
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv gpu smith: 200 kernels (seeds 1..=200), 245248 SPIR-V words; with barriers 100, loops 150, barrier loops 29, selections 171, early returns 70, atomics 141, stack slots 130, 2-D 61
+cg-spirv gpu smith spirv-val: 200 modules, 200 valid
+cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 200 kernels, 200 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.41s
+cg-spirv spirv-val: 19 modules, 19 valid
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv device bits: shaderSignedZeroInfNanPreserveFloat32=1 shaderRoundingModeRTEFloat32=1 shaderDenormPreserveFloat32=0 shaderBufferFloat32AtomicAdd=1
+cg-spirv probe OpSRem (OpTypeInt 32 1, dynamic divisor): matches
+cg-spirv probe OpSRem (OpTypeInt 32 1, constant 3): matches
+cg-spirv probe OpSRem (OpTypeInt 32 1, constant -3): matches
+cg-spirv probe OpSRem (OpTypeInt 32 0, dynamic divisor): matches
+cg-spirv probe OpSRem (OpTypeInt 32 0, constant 3): matches
+cg-spirv probe OpSRem (OpTypeInt 32 0, constant -3): matches
+cg-spirv probe OpSRem: all cases correct
+cg-spirv vulkan oracle (llvmpipe (LLVM 15.0.7, 256 bits)): 20 kernels PASS
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.49s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== nv-all
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv gpu smith seed 6: MISMATCH: seed 6: buffer 0 word 0: interpreter 0x59436a1c, device 0x59192396 (target/tmp/gpu-smith/seed-6.oir)
+cg-spirv gpu smith: 200 kernels (seeds 1..=200), 245248 SPIR-V words; with barriers 100, loops 150, barrier loops 29, selections 171, early returns 70, atomics 141, stack slots 130, 2-D 61
+cg-spirv gpu smith spirv-val: 200 modules, 200 valid
+cg-spirv gpu smith (NVIDIA GeForce GTX 1050 Ti): 200 kernels, 199 agree, 1 mismatches
+thread 'gpu_smith' (176776) panicked at cg-spirv/tests/smith.rs:217:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.65s
+error: test failed, to rerun pass `-p cg-spirv --test smith`
