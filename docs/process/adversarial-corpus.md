@@ -15,7 +15,7 @@ with a header naming the scratch folder it came from:
 | `global_state` | global `Vec`/`Map` state, contexts, rule S and rule B | #109 |
 | `value_scope` | value scopes that give a view and drop a resource | #113 |
 | `temporaries` | borrowed temporaries and their scopes | #118 |
-| `global_drops` | re-entrant drops inside a global, whole-global moves | #121 |
+| `global_drops` | re-entrant drops inside a global, whole-global moves; assignment over a global that owns resources while their destructor uses it (`att187_*`) | #121, #187 |
 | `scope_drops` | scope-end drops that change a global a live view borrows | #122 |
 | `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
 | `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |

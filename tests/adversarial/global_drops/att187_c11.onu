@@ -1,0 +1,10 @@
+// Adversarial corpus (#187): control: the destructor reaches foreign code, but the export it may re-enter does not use the global
+// reenter: @ex 0
+extern fn output(v: u32);
+extern fn ext_call();
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+global var N: u32 = 0;
+fn close(c: Conn) { output(c.id); if c.id == 1 { ext_call(); } }
+#[export("ex")] pub fn ex() { N = N + 1; }
+#[entry] fn main() { let _ = G.push(Conn { id: 1 }); let _ = G.push(Conn { id: 2 }); let _ = G.push(Conn { id: 3 }); G = FixedVec::new(); output(900 + N); }

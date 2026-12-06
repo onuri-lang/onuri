@@ -1,0 +1,8 @@
+// Adversarial corpus (#187): the destructor changes the global through a helper
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn wipe() { G.clear(); }
+fn close(c: Conn) { output(c.id); if c.id == 1 { wipe(); } }
+fn fill(k: u32) { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+#[entry] fn main() { fill(4); G = FixedVec::new(); }

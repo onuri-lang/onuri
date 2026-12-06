@@ -1,0 +1,8 @@
+// Adversarial corpus (#187): assigning over one global inside a `for` over a view of another; the destructor clears the viewed one
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var GD: FixedVec<Conn, 4> = FixedVec::new();
+fn close(c: Conn) { G.clear(); }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); let _ = GD.push(Conn { id: 1 }); }
+#[entry] fn main() { fill(); for e in G.as_slice() { output(e); GD = FixedVec::new(); } }

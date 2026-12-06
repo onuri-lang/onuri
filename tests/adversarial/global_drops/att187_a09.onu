@@ -1,0 +1,6 @@
+// Adversarial corpus (#187): a global FixedMap assigned over whole; the destructor removes another entry
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var M: FixedMap<u32, Conn, 4> = FixedMap::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { let _ = M.remove(&8); } }
+#[entry] fn main() { let _ = M.insert(7, Conn { id: 1 }); let _ = M.insert(8, Conn { id: 3 }); M = FixedMap::new(); }

@@ -1,0 +1,7 @@
+// Adversarial corpus (#187): element overwrite `G[0] = Conn { .. }` (v0 never assigns over a value that owns a resource)
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { G.clear(); } }
+fn fill(k: u32) { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+#[entry] fn main() { fill(4); G[0] = Conn { id: 9 }; }

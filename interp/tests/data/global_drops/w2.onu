@@ -1,0 +1,5 @@
+#[drop(close)] resource struct Conn { id: u32 }
+global var SEEN: u32 = 0;
+global var M: FixedMap<u32, Conn, 4> = FixedMap::new();
+fn close(c: Conn) { SEEN = SEEN + M.len(); }
+#[entry] fn main() -> u32 { let _ = M.insert(7, Conn { id: 1 }); let _ = M.insert(8, Conn { id: 3 }); M = FixedMap::new(); return SEEN; }

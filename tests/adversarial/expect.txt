@@ -74,6 +74,176 @@ accept
 [0]: interp [1, 20, 300, 1239] ok | x64 same | a64 same | thumb same | wasm same
 [2]: interp [399] ok | x64 same | a64 same | thumb same | wasm same
 
+== global_drops/att187_a01.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a02.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a03.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a04.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a05.onu
+reject type rule=global_reentrant_drop line=5
+
+== global_drops/att187_a06.onu
+reject type rule=global_reentrant_drop line=8
+
+== global_drops/att187_a07.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a08.onu
+reject type rule=global_reentrant_drop line=6
+
+== global_drops/att187_a09.onu
+reject type rule=global_reentrant_drop line=6
+
+== global_drops/att187_a10.onu
+reject type rule=global_reentrant_drop line=8
+
+== global_drops/att187_a11.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a12.onu
+reject type rule=global_reentrant_drop line=6
+
+== global_drops/att187_a13.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== global_drops/att187_a14.onu
+reject type rule=foreign_call_under_global_borrow line=9
+
+== global_drops/att187_a15.onu
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_a16.onu
+reject type rule=foreign_call_under_global_borrow line=10
+
+== global_drops/att187_a17_pkg
+reject type rule=global_reentrant_drop line=7
+
+== global_drops/att187_b01.onu
+reject type line=7 msg=cannot assign over this Conn: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b02.onu
+reject type line=7 msg=cannot assign over this FixedVec<Conn, 2>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b03.onu
+reject type line=7 msg=cannot assign over this FixedVec<Conn, 8>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b04.onu
+reject type line=7 msg=cannot assign over this FixedVec<Conn, 8>: its type owns a resource, so the old value needs a drop, and v0 never assigns over such a value; assign its plain fields instead
+
+== global_drops/att187_b05.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_b06.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_b07.onu
+reject type line=5 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_b08.onu
+reject type line=4 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_b09.onu
+reject type rule=global_holds_resource line=4
+
+== global_drops/att187_b10.onu
+reject type rule=global_holds_resource line=4
+
+== global_drops/att187_b11.onu
+reject type line=5 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_b12.onu
+reject type line=4 msg=a global needs a literal initializer of its type
+
+== global_drops/att187_c01.onu
+accept
+[]: interp [1, 2, 3, 4, 904, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c02.onu
+accept
+[]: interp [900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c03.onu
+accept
+[]: interp [10, 11, 3, 2, 1, 12, 900, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c04.onu
+accept
+[]: interp [1, 3, 904, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c05.onu
+accept
+[]: interp [3, 1, 4, 900, 7, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c06.onu
+accept
+[]: interp [902, 1, 2] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c07.onu
+accept
+[]: interp [904] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c08.onu
+accept
+[]: interp [4, 3, 2, 1, 900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c09.onu
+accept
+[]: interp [900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c10.onu
+accept
+[]: interp [1, 4, 3, 2, 1, 900] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_c11.onu
+accept
+host: interp [1, 2, 3, 901] ok live=0 held=0
+
+== global_drops/att187_c12.onu
+accept
+host: interp [] ok calls=["host_poke"] live=0 held=0 | a64-so n/a
+
+== global_drops/att187_d01.onu
+reject type line=8 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_drops/att187_d02.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_d03.onu
+reject type rule=global_borrow_call line=10
+
+== global_drops/att187_d04.onu
+reject type rule=global_borrow_call line=8
+
+== global_drops/att187_d05.onu
+reject type line=9 msg=`G` is lent to an earlier argument and changed by a later one (overlapping access); bind the later argument with `let` first
+
+== global_drops/att187_d06.onu
+reject type line=9 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_drops/att187_d07.onu
+reject type line=8 msg=`G` is borrowed with `&mut` by this `for` loop for the whole loop, so the body may not use it; iterate `0..n` by index instead
+
+== global_drops/att187_d08.onu
+reject type rule=global_borrow_call line=9
+
+== global_drops/att187_d09.onu
+reject type line=11 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== global_drops/att187_e01.onu
+accept
+[]: interp [5, 6, 7, 7, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== global_drops/att187_e02.onu
+accept
+[]: interp [0, 0, 0] ok | x64 same | a64 same | thumb same | wasm same
+
 == global_drops/q_d_f1.onu
 accept
 []: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same

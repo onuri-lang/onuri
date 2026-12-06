@@ -1,0 +1,9 @@
+// Adversarial corpus (#187): the assignment sits in a block argument after a view argument
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var GD: FixedVec<Conn, 4> = FixedVec::new();
+fn close(c: Conn) { G.clear(); }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); let _ = GD.push(Conn { id: 1 }); }
+fn rd(s: &[u32], i: u32) -> u32 { return s[i]; }
+#[entry] fn main() { fill(); output(rd(G.as_slice(), { GD = FixedVec::new(); 2 })); }

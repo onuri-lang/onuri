@@ -1,0 +1,4 @@
+// Adversarial corpus (#187): a package: the global, its resource and the assignment in a module (imports form a DAG, so the destructor can only reach the global from there)
+use pkg::store::fill;
+use pkg::store::reset;
+#[entry] fn main() -> u32 { fill(); return reset(); }
