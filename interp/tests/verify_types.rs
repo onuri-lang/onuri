@@ -1328,4 +1328,14 @@ fn function_pointer_checks_look_through_a_name_only_struct() {
         Some("fnptr")
     );
     assert_eq!(build("", vec![u(32)]).fnptr_use(), None);
+    // A global may not hold a function pointer, also behind a name-only spelling.
+    let mut global = build("", vec![sig(false)]);
+    global.globals.push(onuri_interp::ir::Global {
+        name: "@g".into(),
+        ty: global.fns[0].params[0].1.clone(),
+        init: onuri_interp::ir::Lit::Int(0),
+        bytes: None,
+        elems: None,
+    });
+    verify_err(&global, "a global may not hold a function pointer");
 }
