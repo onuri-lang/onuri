@@ -4,7 +4,7 @@
 - **Date:** 2026-12-06
 - **Decided by:** the AI/GPU-lane author under ADR-0007 principles 2 and 6. Each decision is a backend form that changes no meaning, or a stricter refusal, so each is easy to reverse.
 - **Judge run:** none. ADR-0025 decision 7's driver-disagreement row asks for a per-case ADR under ADR-0017 decision 2 when a program is counted as unsupported on a device. No program is: as in ADR-0027 decision 6, every program passes on both devices with the workarounds, and this ADR records them. If the coordinator reads the row as applying, the judge run is theirs to start; this ADR carries what the row asks for (the specification text and a minimal module for each defect).
-- **Decides:** what `cg-spirv` does about the 11 mismatches of the first `gpu` campaign on the NVIDIA driver 580.178.04 (issue #183) and three hardenings the review of #184 asked for
+- **Decides:** what `cg-spirv` does about the 11 mismatches of the first `gpu` campaign on the NVIDIA driver 580.178.04 (issue #183), three hardenings the review of #184 asked for, and the two refused shapes of issue #173
 - **Required by:** ADR-0025 decision 7 (driver-disagreement row); ADR-0033 Consequences ("The cause is not isolated, and no workaround is made without it"); ADR-0007 principle 2 (a silently wrong result is blocked before merge)
 - **Precedent:** ADR-0027 decision 6 (`OpSRem`)
 
@@ -101,7 +101,7 @@ So the driver goes wrong where it knows that a component of the local id is 0 be
 **Why not a loop control.** It was this change's first form, and both controls that remove the defect fail on Mesa's llvmpipe 25.1.5 (LLVM 15.0.7), on valid modules that run with `None`:
 
 - **`DontUnroll`: SIGSEGV.** The first such kernel is seed 967 of the profile. A reduced kernel is `cg-spirv/tests/common/lavapipe_dont_unroll_seed_967.oir`. It is a corpus program, so a later change of the loop control meets it; no test runs its crashing form, because the crash would end the test process.
-- **`Unroll`: the compiler does not finish.** Seeds 1 to 10000 of the profile ran, but a kernel of a wider profile (the one that makes the shapes of issue #173) did not compile in 14 minutes; with `None` or `DontUnroll` it takes under a second.
+- **`Unroll`: the compiler does not finish.** Seeds 1 to 10000 of the profile ran. After decision 7 widened the profile, seed 284 did not compile in 14 minutes (with `None` or `DontUnroll`: under a second).
 
 So every `OpLoopMerge` keeps the loop control `None`, as before this ADR. `tests/encoding.rs` pins it.
 
@@ -148,11 +148,27 @@ The table kept in device memory (ADR-0033 decision 4) is now the corpus program 
 
 To revert: none needed.
 
+### 7. The two structured shapes of issue #173 lower, and the profile makes them
+
+ADR-0033 decision 3 left two shapes out of the profile because `cfg::structure` refused them. Both now lower (`cg-spirv/src/cfg.rs`):
+
+- **A `return` inside one arm of a selection whose other paths join.** When the arms of a conditional branch have no common block because a path returns, the merge is the one block that the branch immediately dominates and that is entered from two places (`join_after`). The returning path ends inside its arm. With no such block, or more than one, the graph is refused as before.
+- **A loop with both a `break` and a `return`.** A loop with two ways out keeps one as its exit and takes the other into the loop as a tail. The exit is now the one most branches of the loop go to, because every `break` may go to the merge block, while a tail is laid out inside one arm.
+
+Neither change gives another layout to a graph that structured before, except a loop whose two ways out are entered equally often, where either choice is a valid layout.
+
+- **Tests:** four corpus programs (`issue_173_cases`), run on every device; the minimal kernels of the issue in `tests/errors.rs`, which now must lower.
+- **The profile** makes an early return anywhere a statement may be (`irsmith/src/gpu.rs`). So a seed no longer gives the kernel it gave before: the campaigns of decisions 1 to 3 were run on the commit before this change, and one more on the commit with it. The record names both.
+- **Uniformity is unchanged:** a `return` taken in non-uniform control flow still makes every barrier of the kernel refused (`uniform.rs`), whatever the layout.
+
+To revert: restore the two restrictions in the profile and the refusals' test; the layout code can stay.
+
 ## Consequences
 
+- **Issue #173** can close: both shapes lower and the profile covers them.
 - **Issue #183** can close: both causes are isolated, each has a minimal valid module, a workaround and a probe.
 - **The record of the first campaign is corrected.** `bench/results/2026-12-06/gpu-smith/nvidia-seed-501.min.oir` was not a valid module (the reducer had put `const u32 0` into `bool` block parameters, so its difference proved nothing). It is replaced by the valid 16-instruction kernel, `nvidia-seed-1188.min.oir` is added, and the record's README says so.
-- **The oracle corpus** grows from 19 to 40 modules (criterion 5b asks for 100): the 19 pinned kernels, issue #115's table and the kernel that crashes llvmpipe with `DontUnroll`.
+- **The oracle corpus** grows from 19 to 44 modules (criterion 5b asks for 100): the 19 pinned kernels, issue #115's table, the kernel that crashes llvmpipe with `DontUnroll`, and the four of issue #173.
 - **Criterion 5b** still counts lavapipe only. On the GTX 1050 Ti the smoke run and the oracle now pass.
 - **Three driver workarounds are now in the lowering:** no `OpSRem` (ADR-0027 decision 6), the array initializer and the constant local id. Each has a probe that says when it can go.
 - **`cg_spirv::Options` has a field for the probe**, `builtin_local_id_of_size_1`, which no other caller sets.

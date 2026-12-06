@@ -70,7 +70,7 @@ Both are compile errors, never a wrong module. They are shipped and tracked unde
 - **Pinned:** `structured_shapes_that_are_still_refused` in `cg-spirv/tests/errors.rs` holds a minimal kernel for each. It fails when one starts to lower.
 - **Blocked meanwhile:** by the refusal itself. The profile makes neither shape, so the fuzzer does not cover them on a device.
 
-To revert: when `cfg::structure` lays the two shapes out, move the two kernels to the oracle corpus and remove the two restrictions in `irsmith/src/gpu.rs` (`arms`, `broke`, `returned`).
+To revert: when `cfg::structure` lays the two shapes out, move the two kernels to the oracle corpus and remove the two restrictions in `irsmith/src/gpu.rs` (`arms`, `broke`, `returned`). (Done in ADR-0039 decision 7.)
 
 ### 4. Issue #115: the backend refuses the address; the language rule stays with RFC-0015
 

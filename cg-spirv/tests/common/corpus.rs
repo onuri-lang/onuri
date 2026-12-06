@@ -1061,6 +1061,7 @@ fn @grid2d(%out: ptr<u32, global>) -> unit {
     cases.push(matmul_case(257, 129, 65));
     cases.push(device_table_case());
     cases.extend(driver_cases());
+    cases.extend(issue_173_cases());
     // ADR-0039 decision 2: with `DontUnroll` on its loops this module crashes llvmpipe
     // (Mesa 25.1.5). It is here so that a change of the loop control meets it.
     cases.push(from_repro(
@@ -1068,6 +1069,110 @@ fn @grid2d(%out: ptr<u32, global>) -> unit {
         include_str!("lavapipe_dont_unroll_seed_967.oir"),
     ));
     cases
+}
+
+/// The two structured shapes of issue #173, which `cfg` refused at first (ADR-0033 decision
+/// 3): a `return` inside one arm of a selection whose other paths join, and a loop with both
+/// a `break` and a `return`, in either order. 8 invocations, each with its own input word, so
+/// every path is taken by some invocation.
+pub fn issue_173_cases() -> Vec<Case> {
+    let params = "%out: ptr<u32, global>, %a: ptr<u32, global>";
+    let pre = "    %l = gpu.local_id 0\n    %po = elem.addr %out, %l\n    %pa = elem.addr %a, %l\n    %x = load %pa\n    %z = const u32 0\n    %one = const u32 1\n    %two = const u32 2\n    %three = const u32 3\n    %c77 = const u32 77\n    %c100 = const u32 100\n";
+    let case = |name: &str, body: &str| Case {
+        name: name.into(),
+        src: format!("{}{pre}{body}}}\n", header("k", params)),
+        kernel: "k",
+        args: vec![
+            A::Buf(vec![SENTINEL; 8]),
+            A::Buf(vec![0, 1, 2, 3, 7, 200, 0xFFFF_FFFF, 100]),
+        ],
+        groups: [1, 1],
+        size: [8, 1],
+    };
+    // if x == 0 { m = 1 } else { if x > 100 { out = 77; return } m = x * 2 }; out = m + 3
+    let ret_in_arm = "    %q = eq %x, %z
+    cond_br %q, ^t, ^e
+^t:
+    br ^j(%one)
+^e:
+    %q2 = gt %x, %c100
+    cond_br %q2, ^r, ^k
+^r:
+    store %po, %c77
+    ret
+^k:
+    %d = mul.wrap %x, %two
+    br ^j(%d)
+^j(%m: u32):
+    %y = add.wrap %m, %three
+    store %po, %y
+    ret
+";
+    // The same inside a loop, where the join is followed by the back edge.
+    let ret_in_arm_in_loop = "    br ^h(%z, %z)
+^h(%i: u32, %acc: u32):
+    %c = lt %i, %three
+    cond_br %c, ^b, ^x(%acc)
+^b:
+    %i1 = add.wrap %i, %one
+    %q = eq %x, %i
+    cond_br %q, ^t, ^e
+^t:
+    br ^j(%one)
+^e:
+    %q2 = gt %x, %c100
+    cond_br %q2, ^r, ^k
+^r:
+    store %po, %c77
+    ret
+^k:
+    br ^j(%two)
+^j(%m: u32):
+    %acc1 = add.wrap %acc, %m
+    br ^h(%i1, %acc1)
+^x(%res: u32):
+    store %po, %res
+    ret
+";
+    // for i in 0..3 { acc += i + 1; if FIRST; if SECOND }: a `break` when x == i, a `return`
+    // (after a store) when x > 100, in the two orders.
+    let loop_with = |first: &str, second: &str| {
+        format!(
+            "    br ^h(%z, %z)
+^h(%i: u32, %acc: u32):
+    %c = lt %i, %three
+    cond_br %c, ^b, ^x(%acc)
+^b:
+    %i1 = add.wrap %i, %one
+    %acc1 = add.wrap %acc, %i1
+    %q = eq %x, %i
+    %q2 = gt %x, %c100
+    cond_br {first}, ^k
+^k:
+    cond_br {second}, ^k2
+^r:
+    store %po, %c77
+    ret
+^k2:
+    br ^h(%i1, %acc1)
+^x(%res: u32):
+    store %po, %res
+    ret
+"
+        )
+    };
+    vec![
+        case("return_in_selection_arm", ret_in_arm),
+        case("return_in_selection_arm_in_loop", ret_in_arm_in_loop),
+        case(
+            "loop_break_then_return",
+            &loop_with("%q, ^x(%acc1)", "%q2, ^r"),
+        ),
+        case(
+            "loop_return_then_break",
+            &loop_with("%q2, ^r", "%q, ^x(%acc1)"),
+        ),
+    ]
 }
 
 /// A case from the text `irsmith`'s `Kernel::repro` writes (and `tests/smith.rs` saves for a

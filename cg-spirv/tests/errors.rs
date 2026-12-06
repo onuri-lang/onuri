@@ -447,22 +447,19 @@ fn ill_typed_kernels_are_refused_whatever_the_verifier_accepts() {
     );
 }
 
-/// Two shapes a structured source program can have that `cfg` refuses today (found by the
-/// `gpu` profile of `irsmith`, ADR-0033 decision 3; tracked in issue #173). A refusal is a
-/// compile error, never a wrong module; the profile avoids both shapes until they lower. When
-/// one starts to lower, move it to the corpus and let the profile make it.
+/// The two shapes of issue #173 (found by the `gpu` profile of `irsmith`, ADR-0033 decision
+/// 3) lower: a `return` inside one arm of a selection whose other paths join, and a loop with
+/// both a `break` and a `return`. These are the minimal kernels `cfg` refused at first; the
+/// corpus has kernels of the same shapes with results (`issue_173_cases`), and the profile
+/// makes both shapes.
 #[test]
-fn structured_shapes_that_are_still_refused() {
+fn the_structured_shapes_of_issue_173_lower() {
     // A `return` inside one arm of a selection whose arms otherwise join.
     let ret_in_arm = kernel(
         OUT,
         "    %z = const i32 0\n    %c = lt %v, %z\n    cond_br %c, ^t, ^e\n^t:\n    br ^j\n^e:\n    %d = gt %v, %z\n    cond_br %d, ^r, ^k\n^r:\n    ret\n^k:\n    br ^j\n^j:\n    ret\n",
     );
-    rejects(
-        &ret_in_arm,
-        "control flow",
-        "a join of two constructs that do not nest",
-    );
+    lowers("return_in_arm", &ret_in_arm);
     // A loop with both a `break` and a `return` in its body, in either order.
     let loop_with = |first: &str, second: &str| {
         kernel(
@@ -473,15 +470,17 @@ fn structured_shapes_that_are_still_refused() {
         )
     };
     for (first, second) in [("^x", "^r"), ("^r", "^x")] {
-        rejects(
-            &loop_with(first, second),
-            "control flow",
-            "a block entered from two constructs",
-        );
+        lowers("loop_break_and_return", &loop_with(first, second));
     }
-    // Each alone lowers: the loop with only the `break`, and with only the `return`.
     lowers("loop_break_only", &loop_with("^x", "^k2"));
     lowers("loop_return_only", &loop_with("^r", "^k2"));
+    // Two joins after one branch still do not structure: the paths that do not return must
+    // meet at one block.
+    let two_joins = kernel(
+        OUT,
+        "    %z = const i32 0\n    %c = lt %v, %z\n    %d = gt %v, %z\n    cond_br %c, ^a, ^b\n^a:\n    cond_br %d, ^j1, ^j2\n^b:\n    cond_br %d, ^j1, ^j2\n^j1:\n    ret\n^j2:\n    ret\n",
+    );
+    rejects(&two_joins, "control flow", "");
 }
 
 #[test]
