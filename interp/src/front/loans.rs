@@ -3915,6 +3915,7 @@ fn @main() -> u32 {{
             calls: Vec::new(),
             locals: Vec::new(),
             params: Vec::new(),
+            rewrite: Default::default(),
         };
         Marked {
             module,
@@ -4372,15 +4373,13 @@ fn quiet(c: Mute) { }
         );
     }
 
-    /// E8's exit rule (§8.3.1), the cases the review of #178 asked for (issue #181 item 4): a
-    /// pointer stored to a slot and loaded again after the exit; a write after the exit; an
-    /// exit inside a loop; and a section entered in the handler itself ("the handler side is
-    /// the same rule").
-    #[test]
-    fn e8_exit_rule_stored_pointers_writes_loops_and_the_handler_side() {
-        let prog = |irq: &str, main: &str| {
-            format!(
-                "onuri.ir 0
+    /// E8's exit rule (§8.3.1) on IR, for the four tests below (the cases the review of #178
+    /// asked for, issue #181 item 4): `@G` is touched by an interrupt handler `@irq` and by
+    /// `@main`, whose bodies after `%z = const u32 0` are `irq` and `main`. Gives each error's
+    /// rule and function, after checking that the reference pipeline reports the same.
+    fn e8_exit(irq: &str, main: &str) -> Vec<(String, String)> {
+        let mk = unmarked(&format!(
+            "onuri.ir 0
 global @G: [u32; 4] = 0
 handler(interrupt(1))
 fn @irq() -> unit {{
@@ -4393,32 +4392,38 @@ fn @main() -> u32 {{
     %z = const u32 0
 {main}}}
 "
-            )
-        };
-        const IRQ: &str = "    critical.enter
+        ));
+        let e = check(&mk);
+        let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+        assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
+        e.iter()
+            .map(|d| {
+                let f = d.msg.split(':').next().unwrap().to_string();
+                (rules(std::slice::from_ref(d))[0].0.clone(), f)
+            })
+            .collect()
+    }
+
+    /// A handler that touches `@G` inside its own section and keeps nothing.
+    const E8_IRQ: &str = "    critical.enter
     %g = global.addr @G
     %p = elem.addr %g, %z
     store %p, %z
     critical.exit
     ret
 ";
-        let e8 = |irq: &str, main: &str| {
-            let mk = unmarked(&prog(irq, main));
-            let e = check(&mk);
-            let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
-            assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
-            e.iter()
-                .map(|d| {
-                    let f = d.msg.split(':').next().unwrap().to_string();
-                    (rules(std::slice::from_ref(d))[0].0.clone(), f)
-                })
-                .collect::<Vec<_>>()
-        };
-        let bad = |f: &str| vec![("e8_borrow_outlives_critical".to_string(), f.to_string())];
-        // Stored to a slot inside the section, loaded and read after the exit.
+
+    fn e8_outlives(f: &str) -> Vec<(String, String)> {
+        vec![("e8_borrow_outlives_critical".to_string(), f.to_string())]
+    }
+
+    /// E8's exit rule: a pointer stored to a slot inside the section, loaded and read after
+    /// the exit, outlives the section; loaded and read inside it, nothing does.
+    #[test]
+    fn e8_exit_rule_a_pointer_stored_and_loaded_again_after_the_exit() {
         assert_eq!(
-            e8(
-                IRQ,
+            e8_exit(
+                E8_IRQ,
                 "    %s = stack.alloc ptr<u32, private>
     critical.enter
     %g = global.addr @G
@@ -4430,12 +4435,11 @@ fn @main() -> u32 {{
     ret %x
 "
             ),
-            bad("generated function @main")
+            e8_outlives("generated function @main")
         );
-        // The same, loaded inside the section: nothing outlives it.
         assert!(
-            e8(
-                IRQ,
+            e8_exit(
+                E8_IRQ,
                 "    %s = stack.alloc ptr<u32, private>
     critical.enter
     %g = global.addr @G
@@ -4449,10 +4453,14 @@ fn @main() -> u32 {{
             )
             .is_empty()
         );
-        // A write after the exit.
+    }
+
+    /// E8's exit rule: a write after the exit through a pointer formed inside the section.
+    #[test]
+    fn e8_exit_rule_a_write_after_the_exit() {
         assert_eq!(
-            e8(
-                IRQ,
+            e8_exit(
+                E8_IRQ,
                 "    critical.enter
     %g = global.addr @G
     %p = elem.addr %g, %z
@@ -4461,12 +4469,18 @@ fn @main() -> u32 {{
     ret %z
 "
             ),
-            bad("generated function @main")
+            e8_outlives("generated function @main")
         );
-        // An exit inside a loop, each iteration with its own section and pointer: accepted.
+    }
+
+    /// E8's exit rule with an exit inside a loop. Each iteration with its own section and
+    /// pointer is accepted; a pointer formed in an earlier section and read in each
+    /// iteration's is live at every exit the back edge follows.
+    #[test]
+    fn e8_exit_rule_an_exit_inside_a_loop() {
         assert!(
-            e8(
-                IRQ,
+            e8_exit(
+                E8_IRQ,
                 "    br ^head
   ^head:
     critical.enter
@@ -4482,11 +4496,9 @@ fn @main() -> u32 {{
             )
             .is_empty()
         );
-        // An exit inside a loop, the pointer formed in an earlier section and read in each
-        // iteration's: it is live at every exit the back edge follows.
         assert_eq!(
-            e8(
-                IRQ,
+            e8_exit(
+                E8_IRQ,
                 "    critical.enter
     %g = global.addr @G
     %p = elem.addr %g, %z
@@ -4503,11 +4515,16 @@ fn @main() -> u32 {{
     ret %c
 "
             ),
-            bad("generated function @main")
+            e8_outlives("generated function @main")
         );
-        // The handler side: a pointer the handler forms in its own section and reads after it.
+    }
+
+    /// E8's exit rule on the handler side ("the handler side is the same rule"): a pointer the
+    /// handler forms in its own section and uses after it.
+    #[test]
+    fn e8_exit_rule_the_handler_side() {
         assert_eq!(
-            e8(
+            e8_exit(
                 "    critical.enter
     %g = global.addr @G
     %p = elem.addr %g, %z
@@ -4524,7 +4541,7 @@ fn @main() -> u32 {{
     ret %x
 "
             ),
-            bad("generated function @irq")
+            e8_outlives("generated function @irq")
         );
     }
 

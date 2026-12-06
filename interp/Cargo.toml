@@ -7,6 +7,15 @@ edition = "2024"
 
 [dependencies]
 
+[features]
+# Test use only (RFC-0013 §11.4, ADR-0035 decision 5). Only a build with this feature reads
+# `ONURI_TEST_LOAN_TRACKER`, which starts every `Machine` with the loan tracker on, so that
+# the whole test suite can be run under it:
+#   ONURI_TEST_LOAN_TRACKER=1 cargo test --workspace --features onuri-interp/test-loan-tracker
+# Off by default, and nothing enables it: a shipped `oir` never looks at the variable
+# (`interp/tests/loan_tracker_env.rs`).
+test-loan-tracker = []
+
 [[bin]]
 name = "oir"
 path = "src/main.rs"

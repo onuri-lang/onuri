@@ -1,0 +1,6 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034; issue #177).
+// Attacks: item 4: two plain exports on one function (the first was dropped silently).
+// lib
+#[export("s1")] #[export("s2")] pub fn g() {}
+#[export(jni = "dev.x.A.a")]
+pub fn a(env: &Env, cls: &JClass) -> bool { return true; }

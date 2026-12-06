@@ -110,6 +110,25 @@ pub trait Host {
     fn reentered(&mut self, _ret: &Val) -> Result<(), String> {
         Ok(())
     }
+    /// A plain `load` of a `ty` at the foreign address `addr`: the read behind `(*s.f).g`
+    /// (RFC-0011 section 10.7, J1), which lowers to `inttoptr` to a non-volatile pointer,
+    /// `field.addr` and `load`. `None`: this host maps nothing there (`host.jni` maps the
+    /// `JNIEnv` and `JavaVM` tables, RFC-0011 core step 4).
+    fn foreign_load(&mut self, _addr: u64, _ty: &Ty) -> Option<Result<Val, String>> {
+        None
+    }
+    /// A `call_indirect` through the foreign code address `addr` (no function of the module):
+    /// the result in a C register, which the interpreter reads at the call's result type as a
+    /// backend does after a foreign call (narrow integers cut, a `bool` above 1 a
+    /// `boundary_bool` trap; a float as its bits). `None`: no host function is there.
+    fn foreign_call(
+        &mut self,
+        _addr: u64,
+        _args: &[Val],
+        _mem: &mut Memory,
+    ) -> Option<Result<u64, String>> {
+        None
+    }
 }
 
 /// The workgroup an invocation belongs to and its shared memory (one object per `gpu.shared_alloc`).
@@ -176,6 +195,9 @@ struct Obj {
     readonly: bool,
     /// Returned by `heap.alloc*`: the only objects `heap.free` accepts.
     heap: bool,
+    /// The type the object was allocated as (its slots are that type's scalar leaves), when
+    /// the allocation knows it: what [`Memory::extent`] reads.
+    ty: Option<Ty>,
 }
 
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
@@ -220,8 +242,64 @@ impl Memory {
             freed: false,
             readonly: false,
             heap: false,
+            ty: None,
         });
         self.objs.len() - 1
+    }
+
+    /// [`Memory::alloc`] of one value of type `t`, whose layout the object remembers.
+    fn alloc_ty(&mut self, t: Ty) -> usize {
+        let obj = self.alloc(slots(&t), None);
+        self.objs[obj].ty = Some(t);
+        obj
+    }
+
+    /// How many consecutive values of `es` slots each lie between the slot `p` points at and
+    /// the end of the innermost array of its memory object that this slot starts an element
+    /// of (an array whose elements tile such a value: `es` is a multiple of their slots); 1
+    /// when it starts no such element (a struct field, a lone value). `None` when `p` is no
+    /// pointer into an object whose allocation type is known.
+    /// Hosts bound a foreign copy through a pointer with it (`host.jni`, ADR-0034 decision 3):
+    /// the memory object is the whole struct or array a pointer was derived from, so its end
+    /// alone would let a copy run from one field into the next.
+    pub fn extent(&self, p: &Val, es: u64) -> Option<u64> {
+        fn walk(t: &Ty, at: u64, es: u64) -> Option<u64> {
+            match t {
+                Ty::Array(e, n) => {
+                    let s = slots(e);
+                    if s == 0 || at >= s * n {
+                        return None;
+                    }
+                    let (k, r) = (at / s, at % s);
+                    walk(e, r, es).or((r == 0 && es.is_multiple_of(s)).then(|| (n - k) / (es / s)))
+                }
+                Ty::Struct(_, fs) => {
+                    let mut base = 0;
+                    for f in fs {
+                        let s = slots(f);
+                        if at < base + s {
+                            return walk(f, at - base, es);
+                        }
+                        base += s;
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        let Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            ..
+        } = p
+        else {
+            return None;
+        };
+        let o = &self.objs[*obj];
+        let t = o.ty.as_ref()?;
+        if *idx >= o.slots.len() as u64 {
+            return Some(0);
+        }
+        Some(walk(t, *idx, es).unwrap_or(1))
     }
 
     fn resolve(&self, p: &Val, off: u64) -> Result<(usize, usize), String> {
@@ -290,6 +368,7 @@ impl Memory {
     pub fn alloc_array(&mut self, elem: Ty, vals: Vec<Val>) -> Val {
         let n = vals.len() as u64;
         let obj = self.alloc(n, None);
+        self.objs[obj].ty = Some(Ty::Array(Box::new(elem.clone()), n));
         for (k, v) in vals.into_iter().enumerate() {
             self.objs[obj].slots[k] = Some(v);
         }
@@ -321,10 +400,12 @@ impl Memory {
     }
 
     /// Debug checks: tag the reference parameters of a call to `f` (their pointers in `args`)
-    /// and open the call's frame. Gives the `&mut` tags it made, which end when it returns.
-    fn dbg_enter(&mut self, f: &Func, args: &mut [Val]) -> Vec<u32> {
+    /// and open the call's frame. Gives the `&mut` tags it made, which end when it returns,
+    /// and, under the loan tracker, whether every `&mut` argument's loan was still valid for
+    /// all it covers (the call must not run when it was not; the frame is open either way).
+    fn dbg_enter(&mut self, f: &Func, args: &mut [Val]) -> (Vec<u32>, Result<(), String>) {
         let Some(d) = self.dbg.as_mut() else {
-            return Vec::new();
+            return (Vec::new(), Ok(()));
         };
         d.frames.push(Vec::new());
         let mut uniq = Vec::new();
@@ -360,23 +441,21 @@ impl Memory {
                 }
                 if p.unique {
                     uniq.push(t);
-                    stamps.push((args[k].clone(), obj, idx, hi, t));
+                    stamps.push((args[k].clone(), n, t));
                 }
             }
         }
         if self.dbg.as_ref().is_some_and(|d| d.loans) {
-            // RFC-0013 §5.4: a `&mut` argument is a write of everything under it, through it.
-            for (p, obj, lo, hi, t) in stamps {
-                let end = hi.min(self.objs[obj].slots.len() as u64);
-                let mut under = vec![(obj, lo as usize, end.max(lo) as usize)];
-                self.dbg_owned(&p, &mut under);
-                let d = self.dbg.as_mut().unwrap();
-                for (o, a, b) in under {
-                    (a..b).for_each(|i| d.stamp(t, o, i, dbg::Cause::Call));
+            // RFC-0013 §5.4: a `&mut` argument is a write of everything under it, through it:
+            // the whole extent of a view, not only the slots the callee happens to touch. The
+            // parameter's tag is new, so the check is of the loan the caller passed.
+            for (p, n, t) in stamps {
+                if let Err(e) = self.dbg_deep_write(&p, n, t, dbg::Cause::Call) {
+                    return (uniq, Err(e));
                 }
             }
         }
-        uniq
+        (uniq, Ok(()))
     }
 
     /// The slots `p` points at: one value of its pointee type, cut to its object.
@@ -399,23 +478,38 @@ impl Memory {
         })
     }
 
-    /// Adds to `out` the buffers of the `Vec`s the value at `p` holds (a `Map`'s entries and
-    /// nested ones included): the memory an owner reaches through its owning pointers
-    /// (RFC-0013 §5.4, a deep access).
-    fn dbg_owned(&self, p: &Val, out: &mut Vec<(usize, usize, usize)>) {
-        if let Val::Ptr {
+    /// Everything under `p` taken as `n` values of its pointee type (a view's length; 1 for
+    /// a reference): their slots, cut to the object, and the memory those values own through
+    /// owning pointers (the buffers of the `Vec`s they hold, a `Map`'s entries and index table,
+    /// nested ones included). RFC-0013 §5.4, a deep access.
+    fn dbg_under(&self, p: &Val, n: u64) -> Vec<(usize, usize, usize)> {
+        let Val::Ptr {
             loc: Loc::Obj { obj, idx },
             pointee,
             ..
         } = p
-        {
-            self.dbg_bufs(*obj, *idx as usize, pointee, out);
+        else {
+            return Vec::new();
+        };
+        let len = self.objs[*obj].slots.len() as u64;
+        if *idx >= len {
+            return Vec::new();
         }
+        let es = slots(pointee);
+        let hi = idx.saturating_add(n.saturating_mul(es)).min(len);
+        let mut out = vec![(*obj, *idx as usize, hi as usize)];
+        let mut at = *idx;
+        while es > 0 && at + es <= hi && out.len() < Self::MAX_RANGES {
+            self.dbg_bufs(*obj, at as usize, pointee, &mut out);
+            at += es;
+        }
+        out
     }
 
+    /// More ranges than any generated program has; stops a runaway walk.
+    const MAX_RANGES: usize = 4096;
+
     fn dbg_bufs(&self, obj: usize, at: usize, t: &Ty, out: &mut Vec<(usize, usize, usize)>) {
-        /// More ranges than any generated program has; stops a runaway walk.
-        const MAX_RANGES: usize = 4096;
         fn holds_vec(t: &Ty) -> bool {
             match t {
                 Ty::Struct(n, fs) => n.starts_with("Vec<") || fs.iter().any(holds_vec),
@@ -423,7 +517,7 @@ impl Memory {
                 _ => false,
             }
         }
-        if out.len() >= MAX_RANGES || !holds_vec(t) {
+        if out.len() >= Self::MAX_RANGES || !holds_vec(t) {
             return;
         }
         let int = |i: usize| match self.objs[obj].slots.get(i) {
@@ -456,11 +550,25 @@ impl Memory {
                     }
                 }
             }
-            Ty::Struct(_, fs) => {
+            Ty::Struct(n, fs) => {
                 let mut off = at;
                 for f in fs {
                     self.dbg_bufs(obj, off, f, out);
                     off += slots(f) as usize;
+                }
+                // A `Map` owns its index table too (one heap object of `u32`s, the field
+                // after the entries). No view of the source language points into it, but a
+                // generated method's pointer does, and a deep write covers all the map owns.
+                if n.starts_with("Map<")
+                    && let Some(store) = fs.first()
+                    && let Some(Some(Val::Ptr {
+                        loc: Loc::Obj { obj: b, idx: bi },
+                        ..
+                    })) = self.objs[obj].slots.get(at + slots(store) as usize)
+                    && self.objs[*b].heap
+                    && !self.objs[*b].freed
+                {
+                    out.push((*b, *bi as usize, self.objs[*b].slots.len()));
                 }
             }
             Ty::Array(e, n) => {
@@ -520,16 +628,35 @@ impl Memory {
         Ok(())
     }
 
-    /// Loan tracker: everything under `p` counts as written through `p` (a `move`, a `&mut`
-    /// or by-value argument).
-    fn dbg_stamp(&mut self, p: &Val, cause: dbg::Cause) {
-        let mut under: Vec<_> = self.dbg_pointee(p).into_iter().collect();
-        self.dbg_owned(p, &mut under);
-        if let Some(d) = self.dbg.as_mut() {
-            for (o, a, b) in under {
-                (a..b).for_each(|i| d.stamp(tag_of(p), o, i, cause));
+    /// Loan tracker: everything under `p`, taken as `n` values of its pointee type
+    /// ([`dbg_under`](Self::dbg_under)), is used and then counts as written through tag `by`
+    /// (a `move`, a `&mut` or by-value argument: RFC-0013 §5.4's deep write). Every slot is
+    /// checked against `p`'s loan before it is stamped: a stamp records a write through that
+    /// loan, so stamping a slot that was written through another path since the loan was made
+    /// would erase the only record of the conflict (review of #182).
+    fn dbg_deep_write(
+        &mut self,
+        p: &Val,
+        n: u64,
+        by: u32,
+        cause: dbg::Cause,
+    ) -> Result<(), String> {
+        let under = self.dbg_under(p, n);
+        let Some(d) = self.dbg.as_mut() else {
+            return Ok(());
+        };
+        for &(o, a, b) in &under {
+            // A freed object is the interpreter's own `use after free` at the access.
+            if !self.objs[o].freed {
+                for i in a..b {
+                    d.check(tag_of(p), o, i, dbg::Access::Use)?;
+                }
             }
         }
+        for (o, a, b) in under {
+            (a..b).for_each(|i| d.stamp(by, o, i, cause));
+        }
+        Ok(())
     }
 
     /// Loan tracker: the value `p` points at is gone (its scope ended, or its destructor ran).
@@ -645,6 +772,9 @@ pub struct Machine<'m, H: Host> {
     /// The marked IR the loan tracker runs ([`Machine::enable_loan_tracker`]); `None` in a
     /// normal run.
     loan_fns: Option<&'m LoanFuncs>,
+    /// The functions in which the tracker met a marker whose operand had no value
+    /// ([`Machine::loan_markers_skipped`]).
+    loan_skipped: Vec<String>,
     globals: HashMap<String, usize>,
     depth: u64,
     gpu: Option<GpuCtx>,
@@ -942,6 +1072,7 @@ impl<'m, H: Host> Machine<'m, H> {
             stats: Stats::default(),
             mem: Memory::default(),
             loan_fns: None,
+            loan_skipped: Vec::new(),
             globals: HashMap::new(),
             depth: 0,
             gpu: None,
@@ -972,6 +1103,13 @@ impl<'m, H: Host> Machine<'m, H> {
             if let Some(bs) = &g.bytes {
                 let idx = m.mem.alloc(bs.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
+                o.ty = Some(Ty::Array(
+                    Box::new(Ty::Int {
+                        signed: false,
+                        bits: 8,
+                    }),
+                    bs.len() as u64,
+                ));
                 for (slot, b) in o.slots.iter_mut().zip(bs) {
                     *slot = Some(Val::Int {
                         v: *b as u64,
@@ -996,6 +1134,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
                 let idx = m.mem.alloc(vals.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
+                if slots(&g.ty) == o.slots.len() as u64 {
+                    o.ty = Some(g.ty.clone());
+                }
                 for (slot, v) in o.slots.iter_mut().zip(vals) {
                     *slot = Some(v);
                 }
@@ -1035,15 +1176,17 @@ impl<'m, H: Host> Machine<'m, H> {
                     Err(Fault::Halt) => unreachable!(),
                 });
             }
-            let n = slots(&g.ty);
-            let idx = m.mem.alloc(n, None);
+            let idx = m.mem.alloc_ty(g.ty.clone());
             for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
                 *s = vals[k % vals.len()].clone();
             }
             m.globals.insert(g.name.clone(), idx);
         }
         // Test use only (module docs of `interp::dbg`): the whole test suite can be run under
-        // the loan tracker to show it raises no false fault.
+        // the loan tracker to show it raises no false fault. Only a build with the
+        // `test-loan-tracker` feature, which nothing enables by default, reads the variable:
+        // a shipped binary does not look at it.
+        #[cfg(feature = "test-loan-tracker")]
         if std::env::var_os("ONURI_TEST_LOAN_TRACKER").is_some() {
             m.enable_debug_checks(DebugChecks::default());
             m.mem.dbg.as_mut().unwrap().loans = true;
@@ -1287,7 +1430,7 @@ impl<'m, H: Host> Machine<'m, H> {
             .flatten();
         let loans = self.mem.dbg.as_ref().is_some_and(|d| d.loans);
         if !loans {
-            let uniq = self.mem.dbg_enter(f, &mut args);
+            let (uniq, _) = self.mem.dbg_enter(f, &mut args);
             let mut fr = Frame::new(f, args);
             let r = self.run_frame(f, &mut fr, false);
             self.mem.dbg_leave(&uniq);
@@ -1342,10 +1485,14 @@ impl<'m, H: Host> Machine<'m, H> {
         if let (Some(p), Some(d)) = (&recv, self.mem.dbg.as_mut()) {
             d.receivers.push(p.clone());
         }
-        let uniq = self.mem.dbg_enter(f, &mut args);
+        let (uniq, entered) = self.mem.dbg_enter(f, &mut args);
         let body = lf.map_or(f, |l| &l.func);
         let mut fr = Frame::new(body, args);
-        let r = self.run_frame_loans(body, lf, &mut fr);
+        let r = match entered {
+            Ok(()) => self.run_frame_loans(body, lf, &mut fr),
+            // A `&mut` argument whose loan is no longer valid: the call does not run.
+            Err(m) => Err(rt(f.line, m)),
+        };
         self.mem.dbg_leave(&uniq);
         if let Some(d) = self.mem.dbg.as_mut() {
             d.in_glue = in_glue;
@@ -1373,6 +1520,15 @@ impl<'m, H: Host> Machine<'m, H> {
         self.mem.dbg = Some(Box::new(dbg::Dbg::new(cfg)));
     }
 
+    /// The functions in which the loan tracker skipped a `borrow.*`, `move` or `storage.dead`
+    /// marker because its operand had no value in the frame, once per skipped marker. No
+    /// program the frontend compiles has one (every marker's operand is defined before it); a
+    /// run that reports any did not track that loan, and `oir-fuzz-borrow` counts the function
+    /// as untracked.
+    pub fn loan_markers_skipped(&self) -> &[String] {
+        &self.loan_skipped
+    }
+
     /// Turn on the loan tracker of RFC-0013 §11.4 as well (module docs of `interp::dbg`), for
     /// the rest of this run: every pointer carries its loan, a write invalidates the loans it
     /// does not go through, and a slot is poisoned after a move-out, a scope end and a
@@ -1386,6 +1542,27 @@ impl<'m, H: Host> Machine<'m, H> {
             .dbg
             .get_or_insert_with(|| Box::new(dbg::Dbg::new(DebugChecks::default())))
             .loans = true;
+        // The class check of a `call_indirect` finds the instruction's static type by its
+        // address (ADR-0022). The marked copy of a function holds the same `call_indirect`s
+        // in the same order (erasing the markers gives the module's function), so each one
+        // gets the type of the module's.
+        for (name, lf) in &funcs.funcs {
+            let Some(plain) = self.module.func(name) else {
+                continue;
+            };
+            let indirect = |f: &'m Func| {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|i| matches!(i.op, Op::CallIndirect(..)))
+                    .map(|i| i as *const Inst as usize)
+            };
+            for (marked, module) in indirect(&lf.func).zip(indirect(plain)) {
+                if let Some(sig) = self.indirect.get(&module).cloned() {
+                    self.indirect.insert(marked, sig);
+                }
+            }
+        }
         self.loan_fns = Some(funcs);
     }
 
@@ -1453,6 +1630,12 @@ impl<'m, H: Host> Machine<'m, H> {
             return Ok(());
         };
         let Some(mut v) = a.first().and_then(|n| fr.env.get(n.as_str())).cloned() else {
+            // A marker whose operand has no value does nothing, so its loan, move or scope
+            // end is not tracked: say so instead of passing silently
+            // ([`Machine::loan_markers_skipped`]).
+            if !matches!(act, LoanAct::Skip | LoanAct::Run | LoanAct::Call(_)) {
+                self.loan_skipped.push(f.name.clone());
+            }
             return Ok(());
         };
         match act {
@@ -1467,8 +1650,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
             }
             LoanAct::Move => {
-                self.mem.dbg_use(&v).map_err(|m| rt(inst.line, m))?;
-                self.mem.dbg_stamp(&v, dbg::Cause::Move);
+                self.mem
+                    .dbg_deep_write(&v, 1, tag_of(&v), dbg::Cause::Move)
+                    .map_err(|m| rt(inst.line, m))?;
             }
             LoanAct::Dead => self.mem.dbg_kill(&v),
             LoanAct::Run | LoanAct::Skip | LoanAct::Call(_) => {}
@@ -1487,9 +1671,29 @@ impl<'m, H: Host> Machine<'m, H> {
         let (Op::Call(_, a) | Op::CallExtern(_, a) | Op::CallIndirect(_, a)) = &inst.op else {
             return Ok(());
         };
-        for v in ws.iter().filter_map(|&k| env.get(a.get(k)?.as_str())) {
-            self.mem.dbg_use(v).map_err(|m| rt(inst.line, m))?;
-            self.mem.dbg_stamp(v, dbg::Cause::Call);
+        // A view is passed as its pointer and its length: lowering names the length's
+        // parameter after the pointer's (`%arg.s`, `%arg.s.len`).
+        let callee = match &inst.op {
+            Op::Call(g, _) => self.module.func(g),
+            _ => None,
+        };
+        for &k in ws {
+            let Some(v) = a.get(k).and_then(|n| env.get(n.as_str())) else {
+                continue;
+            };
+            let n = callee
+                .and_then(|f| {
+                    let (p, l) = (f.params.get(k)?, f.params.get(k + 1)?);
+                    (l.0.strip_suffix(".len") == Some(p.0.as_str())).then_some(())?;
+                    match env.get(a.get(k + 1)?.as_str())? {
+                        Val::Int { v, .. } => Some(*v),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(1);
+            self.mem
+                .dbg_deep_write(v, n, tag_of(v), dbg::Cause::Call)
+                .map_err(|m| rt(inst.line, m))?;
         }
         Ok(())
     }
@@ -1810,6 +2014,7 @@ impl<'m, H: Host> Machine<'m, H> {
         self.heap_live = live;
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
+        self.mem.objs[obj].ty = Some(Ty::Array(Box::new(t.clone()), n));
         Some(Val::Ptr {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
@@ -1821,7 +2026,7 @@ impl<'m, H: Host> Machine<'m, H> {
     fn new_obj(&mut self, t: &Ty) -> Val {
         Val::Ptr {
             loc: Loc::Obj {
-                obj: self.mem.alloc(slots(t), None),
+                obj: self.mem.alloc_ty(t.clone()),
                 idx: 0,
             },
             volatile: false,
@@ -1881,14 +2086,80 @@ impl<'m, H: Host> Machine<'m, H> {
             ));
         }
         let Some(f) = f else {
-            return Err(rt(
-                line,
-                format!("call_indirect through `{p}`, which points at no function"),
-            ));
+            return self.foreign_call(inst, p, a, env);
         };
         let args = call_args(a, env, line)?;
         self.call(&f.name, args, line)
             .map_err(|e| at_call(e, &f.name, line))
+    }
+
+    /// `call_indirect` through an address that is no function of the module: a host function
+    /// ([`Host::foreign_call`]), or nothing (a runtime error; natively a fault).
+    #[inline(never)]
+    fn foreign_call(
+        &mut self,
+        inst: &Inst,
+        p: &str,
+        a: &[String],
+        env: &HashMap<&str, Val>,
+    ) -> Result<Val, Fault> {
+        let line = inst.line;
+        let none = || {
+            rt(
+                line,
+                format!("call_indirect through `{p}`, which points at no function"),
+            )
+        };
+        let Some(Val::Int { v: addr, .. }) = env.get(p) else {
+            return Err(none());
+        };
+        let args = call_args(a, env, line)?;
+        let r = match self.host.foreign_call(*addr, &args, &mut self.mem) {
+            Some(r) => r.map_err(|m| rt(line, m))?,
+            None => return Err(none()),
+        };
+        let ret = self
+            .indirect
+            .get(&(inst as *const Inst as usize))
+            .map(|s| s.ret.clone())
+            .ok_or_else(|| rt(line, "call_indirect without a static type"))?;
+        Ok(match ret {
+            Ty::Unit => Val::Unit,
+            Ty::Int { signed, bits } => Val::Int {
+                v: mask(r, bits),
+                signed,
+                bits,
+            },
+            // RFC-0011 section 10.7 (I3): a foreign `bool` is 0 or 1, checked at the boundary.
+            Ty::Bool if r & 0xff > 1 => {
+                return Err(Fault::Err(
+                    Diag::new(
+                        "trap",
+                        line,
+                        format!(
+                            "boundary_bool: foreign code returned {} as a `bool`",
+                            r & 0xff
+                        ),
+                    )
+                    .with("trap", "boundary_bool"),
+                ));
+            }
+            Ty::Bool => Val::Bool(r & 0xff == 1),
+            Ty::Float { bits: 32 } => Val::Float {
+                v: f32::from_bits(r as u32) as f64,
+                bits: 32,
+            },
+            Ty::Float { bits } => Val::Float {
+                v: f64::from_bits(r),
+                bits,
+            },
+            t => {
+                return Err(rt(
+                    line,
+                    format!("a foreign call cannot return {t:?} to the interpreter"),
+                ));
+            }
+        })
     }
 
     fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
@@ -2203,6 +2474,19 @@ impl<'m, H: Host> Machine<'m, H> {
                 {
                     return Err(rt(line, "cannot load a whole array; use elem.addr"));
                 }
+                if let (
+                    Op::Load(_),
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr),
+                        volatile: false,
+                        pointee,
+                        ..
+                    },
+                ) = (&inst.op, &p)
+                    && let Some(r) = self.host.foreign_load(*addr, pointee)
+                {
+                    return r.map_err(|m| rt(line, m));
+                }
                 self.mem.read(&p, 0).map_err(|m| rt(line, m))?
             }
             Op::Store(p, v) | Op::AtomicStore(p, v) => {
@@ -2286,6 +2570,29 @@ impl<'m, H: Host> Machine<'m, H> {
                         tag,
                     }
                 }
+                // A foreign address (`inttoptr`, RFC-0011 section 10.7 J1): byte arithmetic, as
+                // natively. Only a host that maps the address can be read there.
+                (
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr),
+                        volatile: false,
+                        pointee,
+                        tag,
+                    },
+                    Val::Int { v, signed, bits },
+                ) => {
+                    let elem = match pointee {
+                        Ty::Array(e, _) => *e,
+                        t => t,
+                    };
+                    let i = to_i128(v, signed, bits) as u64;
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr.wrapping_add(i.wrapping_mul(elem.size().unwrap_or(0)))),
+                        volatile: false,
+                        pointee: elem,
+                        tag,
+                    }
+                }
                 (p, i) => {
                     return Err(rt(
                         line,
@@ -2309,6 +2616,22 @@ impl<'m, H: Host> Machine<'m, H> {
                             idx: idx + off,
                         },
                         volatile,
+                        pointee: fs[*k as usize].clone(),
+                        tag,
+                    }
+                }
+                // A field of a `#[layout(c)]` struct at a foreign address: IR structs are
+                // packed (the frontend wrote the padding), so the offset is the sizes before.
+                Val::Ptr {
+                    loc: Loc::Mmio(addr),
+                    volatile: false,
+                    pointee: Ty::Struct(_, fs),
+                    tag,
+                } if (*k as usize) < fs.len() => {
+                    let off: u64 = fs[..*k as usize].iter().filter_map(Ty::size).sum();
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr.wrapping_add(off)),
+                        volatile: false,
                         pointee: fs[*k as usize].clone(),
                         tag,
                     }

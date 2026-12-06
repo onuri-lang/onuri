@@ -40,7 +40,10 @@
 //!   borrowed pointer loaded from memory keeps the tag it was stored with (§5.3). The
 //!   program's functions run as their *marked* IR ([`LoanFuncs`]), so each `borrow.shared`,
 //!   `borrow.unique` and `borrow.two_phase` marker of §4.3 makes the loan the static check
-//!   sees, with its kind and source line.
+//!   sees, with its kind and source line. Every source function does: a task's poll function,
+//!   a function with a `call_indirect`, and a function the frontend rewrote after its marked
+//!   IR was captured (an entry guard, a null check) included. One that could not be run that
+//!   way is named in [`LoanFuncs::untracked`] and counted by the fuzzer, never run silently.
 //! - **A write invalidates the loans it does not go through** (§5.5). Each slot remembers its
 //!   last write and the tag it went through. An access through a tag `t` is a
 //!   `dynamic loan violation` when the slot was written, after `t` or one of its ancestors
@@ -51,7 +54,11 @@
 //!   call side table names them (so `v.remove(0)` invalidates every view of `v`, whichever
 //!   slots it happens to touch); and entering a function with a `&mut` parameter.
 //!   A `borrow.*` marker on a pointer whose loan is already invalid is a violation too (a
-//!   reborrow uses its parent), and so is passing one as such an argument.
+//!   reborrow uses its parent), and so is passing one as such an argument: before a deep
+//!   write stamps a slot as written through its loan, that loan is checked for the slot, for
+//!   everything the write covers (the whole extent of a `&mut` view, by its length, and the
+//!   buffers the value owns), at the call and again at the callee's entry. A stamp without
+//!   the check would erase the record of the conflicting write it should have reported.
 //! - **Poisoned slots.** A slot is dead, as past a collection's length, after its
 //!   `storage.dead` marker, after the destructor or drop glue called on it returned, and,
 //!   inside a collection method, past the length the method has stored when it calls a
@@ -69,16 +76,20 @@
 //! The tracker follows the rules of §5.4 and §5.5 on the instructions that run; the physical
 //! checks above and `borrowck::test_only_tight_growth` do not depend on them. What it does not
 //! model: loan kinds beyond "a write through a shared loan" (a unique loan moved while a loan
-//! derived from it is live, E0505), `suspend`, and the end of a scope inside a function that
-//! has no marked IR (generated functions, a task's poll function), where it falls back to the
-//! tags of address computations.
+//! derived from it is live, E0505), `suspend` (a task keeps no pointer across an `await`, so
+//! there is no tag to carry over; `a2` is the static rule), and the end of a scope inside a
+//! generated function (a collection method, drop glue, a task's `start` and `cancel`), which
+//! has no markers: there it follows the tags of address computations.
 //!
-//! **The whole test suite under the tracker.** With the environment variable
-//! `ONURI_TEST_LOAN_TRACKER` set, every [`Machine`](super::Machine) starts with the debug
-//! checks and the tracker on (no reference parameters named, no marked IR: address
-//! computations, ownership and poisoning only). `ONURI_TEST_LOAN_TRACKER=1 cargo test
-//! --workspace` then shows that no test program trips it; the tests that expect a particular
-//! fault of the plain interpreter are the only ones that may differ. Nothing sets it.
+//! **The whole test suite under the tracker.** In a build with the cargo feature
+//! `test-loan-tracker`, and only there, the environment variable `ONURI_TEST_LOAN_TRACKER`
+//! makes every [`Machine`](super::Machine) start with the debug checks and the tracker on (no
+//! reference parameters named, no marked IR: address computations, ownership and poisoning
+//! only). `ONURI_TEST_LOAN_TRACKER=1 cargo test --workspace --features
+//! onuri-interp/test-loan-tracker` then shows that no test program trips it; the tests that
+//! expect a particular fault of the plain interpreter are the only ones that may differ.
+//! Nothing enables the feature, so the `oir` that ships never reads the variable
+//! (`interp/tests/loan_tracker_env.rs`).
 //!
 //! Both models assume `&` gives no interior mutability: nothing may change memory a live `&`
 //! view covers. That holds for the subset the fuzzer generates (no `Atomic` behind `&`, no
@@ -137,10 +148,17 @@ pub struct LoanFunc {
 }
 
 /// The functions of a program that the loan tracker runs as marked IR, by IR name
-/// (`front::borrowck::loan_funcs` builds it). A function not listed runs as it is.
+/// (`front::borrowck::loan_funcs` builds it). A function not listed runs as it is: a generated
+/// function, which has no markers and is followed by its address computations alone, or one
+/// of `untracked`.
 #[derive(Debug, Clone, Default)]
 pub struct LoanFuncs {
     pub funcs: HashMap<String, LoanFunc>,
+    /// The source functions whose marked IR could not be lined up with the module's function
+    /// (`front::borrowck::loan_funcs`). They run as plain IR, so the tracker sees no `borrow.*`
+    /// loan, no `move` and no scope end in them: a clean run of a program with one is not
+    /// evidence that its loans are sound, and `oir-fuzz-borrow` counts and reports them.
+    pub untracked: Vec<String>,
 }
 
 /// What a tag is.

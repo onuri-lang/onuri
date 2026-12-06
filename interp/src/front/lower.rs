@@ -1052,6 +1052,7 @@ fn guard_calls(m: &mut ir::Module, sites: &[(String, HashSet<usize>)], exempt: &
         let Some(f) = m.fns.iter_mut().find(|f| &f.name == name) else {
             continue;
         };
+        let mut added = Vec::new();
         for b in &mut f.blocks {
             let mut out = Vec::with_capacity(b.insts.len());
             for i in std::mem::take(&mut b.insts) {
@@ -1076,15 +1077,22 @@ fn guard_calls(m: &mut ir::Module, sites: &[(String, HashSet<usize>)], exempt: &
                     op,
                     line,
                 };
-                out.push(mk(Some(&p), Op::GlobalAddr(GUARD.into())));
-                out.push(mk(Some(&old), Op::AtomicLoad(p.clone())));
-                out.push(mk(Some(&one), Op::Const(u32t(), ir::Lit::Int(1))));
-                out.push(mk(None, Op::AtomicStore(p.clone(), one.clone())));
+                let before = [
+                    mk(Some(&p), Op::GlobalAddr(GUARD.into())),
+                    mk(Some(&old), Op::AtomicLoad(p.clone())),
+                    mk(Some(&one), Op::Const(u32t(), ir::Lit::Int(1))),
+                    mk(None, Op::AtomicStore(p.clone(), one.clone())),
+                ];
+                let after = mk(None, Op::AtomicStore(p, old));
+                added.extend(before.iter().cloned());
+                added.push(after.clone());
+                out.extend(before);
                 out.push(i);
-                out.push(mk(None, Op::AtomicStore(p, old)));
+                out.push(after);
             }
             b.insts = out;
         }
+        borrowck::rewrote(name, added, []);
     }
 }
 
@@ -1104,7 +1112,7 @@ fn guard_roots(m: &mut ir::Module, roots: &[String]) {
             line,
         };
         let mut insts = allocs;
-        insts.extend([
+        let check = [
             inst("%guard.p", Op::GlobalAddr(GUARD.into())),
             inst("%guard.v", Op::AtomicLoad("%guard.p".into())),
             inst("%guard.z", Op::Const(u32t(), ir::Lit::Int(0))),
@@ -1112,7 +1120,9 @@ fn guard_roots(m: &mut ir::Module, roots: &[String]) {
                 "%guard.on",
                 Op::Cmp(CmpOp::Ne, "%guard.v".into(), "%guard.z".into()),
             ),
-        ]);
+        ];
+        borrowck::rewrote(&f.name, check.iter().cloned(), []);
+        insts.extend(check);
         let body = ir::Block {
             label: "guard.ok".into(),
             params: Vec::new(),
@@ -8458,6 +8468,20 @@ impl Fx<'_> {
             }
             ExprKind::Variant(q, v, args) => self.construct_variant(dst, q, v, args, ty, line),
             ExprKind::Deref(x) => {
+                // ADR-0034 (issue #177 item 1): a `JNIEnv` or `JavaVM` copied to another
+                // address is not one. Neither is ever read out of its reference.
+                if let Ty::Struct(n, _) = ty
+                    && jni_env(n)
+                {
+                    return Err(Diag::new(
+                        "type",
+                        line,
+                        format!(
+                            "`*` of a `&{n}`: the JVM's `{n}` is valid only at the address the JVM gave; pass the `&{n}` on instead of copying it (RFC-0011 4.4, ADR-0034)"
+                        ),
+                    )
+                    .with("rule", "boundary_type"));
+                }
                 let x = self.deref_target(x, line)?;
                 self.move_into(dst, x, ty)
             }
@@ -12646,7 +12670,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 }
             }
             // May add plain fields to the state (the values it keeps for views of literals).
-            keep_across_await(
+            let kept = keep_across_await(
                 &mut fx.blocks,
                 &fx.val_names,
                 &fx.view_lens,
@@ -12654,6 +12678,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                 fx.globals,
                 &mut cx,
             )?;
+            borrowck::rewrote(&format!("@{}.poll", f.name), kept.inserted, kept.renamed);
             borrowck::lost_in(&format!("@{}.poll", f.name));
             let mut fields = vec![u32t()];
             fields.extend(cx.fields.iter().cloned());
@@ -13034,7 +13059,7 @@ fn keep_across_await(
     sigs: &HashMap<String, Sig>,
     globals: &HashMap<String, GlobalInfo>,
     cx: &mut TaskCx,
-) -> R<()> {
+) -> R<Kept> {
     // (block, instruction or `None` for the terminator, lost value, line)
     let mut lost: Vec<(usize, Option<usize>, String, usize)> = Vec::new();
     let mut seen: HashSet<(usize, Option<usize>, String)> = HashSet::new();
@@ -13129,7 +13154,7 @@ fn keep_across_await(
             .collect();
     }
     if lost.is_empty() {
-        return Ok(());
+        return Ok(Kept::default());
     }
 
     // Where each value is defined: block and instruction (`None`: a block parameter).
@@ -13226,15 +13251,14 @@ fn keep_across_await(
             inserts.push((bi, pos, s.out));
         }
     }
+    let mut kept = Kept::default();
     for (v, t) in &spill {
         cx.fields.push(t.clone());
         let k = cx.fields.len() as u32;
         let line = blocks[0].term_line;
-        blocks[0].insts.push(inst(
-            &keep_slot(v),
-            Op::FieldAddr("%task.st".into(), k),
-            line,
-        ));
+        let slot = inst(&keep_slot(v), Op::FieldAddr("%task.st".into(), k), line);
+        kept.inserted.push(slot.clone());
+        blocks[0].insts.push(slot);
         let (bi, at) = def[v];
         let (pos, line) = match at {
             Some(k) => (k + 1, blocks[bi].insts[k].line),
@@ -13256,13 +13280,27 @@ fn keep_across_await(
                 o.clone_from(&to);
             }
         }
+        // `to` is fresh (`%keep.N`), or `from` itself when it is still defined there.
+        if to != from {
+            kept.renamed.push((to, from));
+        }
     }
     // Last position first, so the earlier positions stay valid.
     inserts.sort_by_key(|(b, p, _)| std::cmp::Reverse((*b, *p)));
     for (bi, pos, is) in inserts {
+        kept.inserted.extend(is.iter().cloned());
         blocks[bi].insts.splice(pos..pos, is);
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// What `keep_across_await` did to a poll function, for the loan tracker's marked IR
+/// (`borrowck::rewrote`): the instructions it inserted, and each fresh name with the value it
+/// replaced at a use.
+#[derive(Default)]
+struct Kept {
+    inserted: Vec<Inst>,
+    renamed: Vec<(String, String)>,
 }
 
 /// One use of lost values in `keep_across_await`: the instructions that compute them again
@@ -14003,7 +14041,8 @@ fn @t(%c: bool) -> u32 {{
             &HashMap::new(),
             &HashMap::new(),
             &mut cx,
-        );
+        )
+        .map(|_| ());
         assert!(cx.fields.is_empty());
         r
     }

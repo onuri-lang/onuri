@@ -548,6 +548,20 @@ impl P {
                 self.next();
                 return Ok(TyExpr::Named(h));
             }
+            // ADR-0034: `Env` is the JVM's `JNIEnv`, valid only at the address the JVM gave:
+            // it is written `&Env` and nothing else, so no `Env` value exists to copy it into.
+            if self.jni
+                && matches!(self.peek(), Tok::Ident(e) if e == "Env")
+                && !matches!(self.peek_at(1), Tok::Punct("::"))
+            {
+                if m {
+                    return Err(self
+                        .err("`&mut Env`: the `JNIEnv` is the JVM's and is only shared, `&Env` (RFC-0011 4.4)")
+                        .with("rule", "boundary_type"));
+                }
+                self.next();
+                return Ok(TyExpr::Ref(false, Box::new(TyExpr::Named("Env".into()))));
+            }
             return Ok(TyExpr::Ref(m, Box::new(self.ty()?)));
         }
         if self.eat("*") {
@@ -592,6 +606,11 @@ impl P {
             return Ok(TyExpr::Result(Box::new(ok), Box::new(e)));
         }
         let name = self.ident()?;
+        if self.jni && name == "Env" && !self.is("::") {
+            return Err(self
+                .err("write `&Env`: the `JNIEnv` is valid only at the address the JVM gave, so no `Env` value, raw pointer or `&mut Env` exists (RFC-0011 4.4, ADR-0034)")
+                .with("rule", "boundary_type"));
+        }
         if self.jni && super::jni::is_handle(&name) && !self.is("::") {
             return Err(self
                 .err(format!(
@@ -699,6 +718,11 @@ impl P {
                     let Tok::Str(sym) = self.next() else {
                         return Err(self.err("write the symbol as a string: `#[export(\"sym\")]`"));
                     };
+                    if let Some(first) = &a.export {
+                        return Err(self.err(format!(
+                            "`#[export(\"{sym}\")]` after `#[export(\"{first}\")]`: a function is exported under one symbol"
+                        )));
+                    }
                     a.export = Some(sym);
                     self.expect(")")?;
                 }
@@ -2036,6 +2060,9 @@ pub fn parse_file_src(toks: Vec<Token>, src: Option<&str>) -> R<File> {
 /// [`parse_file_src`] for a file of a package that has a JNI export (`jni`, ADR-0031): a JNI
 /// handle type is written `&JString` and parsed as the interim handle `JString`.
 pub fn parse_file_jni(toks: Vec<Token>, src: Option<&str>, jni: bool) -> R<File> {
+    if jni && src.is_some() {
+        super::jni::check_user_tokens(&toks)?;
+    }
     let tasks = toks
         .windows(3)
         .filter_map(|w| match (&w[0].tok, &w[1].tok, &w[2].tok) {

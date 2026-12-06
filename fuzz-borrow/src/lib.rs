@@ -1516,6 +1516,28 @@ pub fn physical_checks_only<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    /// The functions that ran without their marked IR in the runs of this thread
+    /// ([`take_untracked`]).
+    static UNTRACKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The source functions that the runs of this thread since the last call ran as plain IR,
+/// because their marked IR could not be lined up with the compiled function
+/// (`borrowck::loan_funcs`, `LoanFuncs::untracked`), each once.
+/// Also every function in which the tracker skipped a marker because its operand had no value
+/// (`Machine::loan_markers_skipped`). The loan tracker sees no
+/// `borrow.*` loan, no `move` and no scope end inside such a function, so a clean run of a
+/// program that has one is **not** evidence that its loans are sound (review of #182): a
+/// campaign counts these programs and reports an acceptance by the IR check alone among them
+/// apart from the others. Runs under [`physical_checks_only`] record nothing.
+pub fn take_untracked() -> Vec<String> {
+    let mut v = UNTRACKED.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    v.sort();
+    v.dedup();
+    v
+}
+
 fn run_source_as(src: &str) -> Verdict {
     let lib = is_library(src);
     // The marked IR of the program's functions is what the loan tracker runs (§11.4).
@@ -1542,6 +1564,9 @@ fn run_source_as(src: &str) -> Verdict {
 /// `src` is only searched for `ext_call` and a `// reenter: @f` line.
 pub fn run_marked(marked: &borrowck::Marked, checks: DebugChecks, src: &str) -> Verdict {
     let loans = (!PHYSICAL_ONLY.with(|p| p.get())).then(|| borrowck::loan_funcs(marked));
+    if let Some(l) = &loans {
+        UNTRACKED.with(|u| u.borrow_mut().extend(l.untracked.iter().cloned()));
+    }
     let m = &marked.module;
     if let Err(e) = onuri_interp::check::check(m) {
         return Verdict::Rejected(format!("ir check: {}", e[0].msg));
@@ -1587,7 +1612,14 @@ pub fn run_marked(marked: &borrowck::Marked, checks: DebugChecks, src: &str) -> 
         if let Some(l) = &loans {
             vm.enable_loan_tracker(l);
         }
-        if let Err(d) = vm.run_entry() {
+        let r = vm.run_entry();
+        // A marker the tracker skipped is a loan it did not follow: counted with the
+        // functions that ran untracked ([`take_untracked`]).
+        UNTRACKED.with(|u| {
+            u.borrow_mut()
+                .extend(vm.loan_markers_skipped().iter().cloned())
+        });
+        if let Err(d) = r {
             match classify(&d) {
                 None => {}
                 Some(c) if c.starts_with("internal") => {
@@ -1713,6 +1745,9 @@ pub struct Stats {
     pub accepted: u64,
     pub holes: u64,
     pub internal: u64,
+    /// Accepted programs with a function the loan tracker could not follow
+    /// ([`take_untracked`]): their clean runs are not evidence about loans.
+    pub untracked: u64,
 }
 
 /// Generate and run the programs of seeds `first..first + n`; return the counts and every
@@ -1722,8 +1757,10 @@ pub fn campaign(first: u64, n: u64, cfg: GenCfg) -> (Stats, Vec<Finding>) {
     let mut found = Vec::new();
     for seed in first..first + n {
         let src = generate(seed, cfg);
+        take_untracked();
         let v = run_source(&src);
         st.programs += 1;
+        st.untracked += u64::from(!take_untracked().is_empty());
         match &v {
             Verdict::Rejected(_) => continue,
             Verdict::Clean => {}

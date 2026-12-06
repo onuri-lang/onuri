@@ -22,6 +22,7 @@ with a header naming the scratch folder it came from:
 | `borrowck_stage3` | generated `swap` and `Map` code on every backend, views across `await`, views of a handler-shared global around `critical` | RFC-0013 stage 3 |
 | `length_loans` | a view or an index bounded by a length that a callee, a destructor or a shrink changed; the shrink after the view's last use | RFC-0013 §5.9, #174 |
 | `jni_export` | `#[export(jni = …)]`: forged `Env`/`JavaVM`/handles, generated names, two targets, float natives | #171 |
+| `jni_host` | `host.jni`: raw JNI a JVM leaves undefined (stale and forged references, a call with an exception pending, 17 locals in a frame of 16, a cached `JNIEnv` on another thread, unpaired frames, bad names and buffers); copies of the `JNIEnv`; generated names in every position; a copy past a buffer that is a struct field, an array row or the rest of an array (`buffer_bounds.onu`); the JNI specification's edge cases, `GetEnv` versions (`spec_edges.onu`) | RFC-0011 core step 4 (ADR-0034), #177, review of #180 |
 
 Programs that no longer parse on main (syntax the language does not have) and one incomplete
 package were left out. `loan_alias/reborrow_used_after_parent.onu` is a control written for
@@ -69,6 +70,14 @@ honest.
    - `// export: sym 0 1`: call the export `sym` with these arguments instead of the entry
      (a library has no entry). Its `host_*` externs return zero and are logged as
      `calls=[…]`.
+   - A `// lib` program with `#[export(jni = …)]` natives runs on the interpreter's JVM
+     (`host.jni`): the generated `JNI_OnLoad` against a HotSpot model that declares each
+     native, then one Java call per `// jni: method args…` line, in order on one machine.
+     Arguments follow the descriptor: an integer, a float, `true`/`false` (or a raw
+     `jboolean` byte such as `2`), `null`, `s:text` (a `String` without spaces),
+     `u:d800,41` (a `String` of these UTF-16 units), `obj:java/lang/Integer` (an instance
+     of that class), `ref:0x77000010` (a raw reference value). `// jni: @thread` continues
+     on a new Java thread.
 3. See what main does with it:
    `ADV_ONLY=$PWD/tests/adversarial/<topic>/x.onu cargo test -p onuri-adversarial -- --ignored --nocapture inspect`.
 4. `ADV_BLESS=1 cargo test -p onuri-adversarial` and commit the program with its
@@ -108,6 +117,10 @@ shown on the interpreter as `(ret=N)`.
 
 Re-entrant and library programs have a single `host:` line instead: the interpreter run with
 the re-entering host and, for a library, whether `cg-a64` builds the shared object.
+A JNI library has `host: jni load=…` (the result of `JNI_OnLoad`, the natives bound, the
+global references live, whether `cg-a64` builds the `.so`) and one `jni …` line per call: the
+result, or `error …` (the host stopped the call: what a JVM would leave undefined) or `trap …`,
+then the exception left pending (cleared before the next call) and the references still live.
 
 ## What the suite does not catch
 
@@ -117,7 +130,9 @@ the re-entering host and, for a library, whether `cg-a64` builds the shared obje
   The #133 fuzzer's scope-end check covers this class.
 - **Re-entry on the backends.** Re-entrant and library programs run only on the interpreter
   (with the re-entering host); x64, a64, Thumb and Wasm never see a host re-enter them. For a
-  library, only whether `cg-a64` builds the `.so` is recorded.
+  library, only whether `cg-a64` builds the `.so` is recorded. JNI libraries run only on
+  the interpreter's `host.jni`; `cg-a64/tests/jni_roundtrip.rs` compares the 1c library's
+  native run with it.
 - **Programs the interpreter's test host cannot run.** A program that needs an extern the test
   host lacks (an embedded timer, say) has no reference run: a backend that runs it is recorded
   as `ran …` and checked only against itself.
