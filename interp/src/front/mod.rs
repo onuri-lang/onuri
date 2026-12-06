@@ -106,10 +106,12 @@ pub fn is_std_helper(name: &str) -> bool {
 /// Whether a file uses text (RFC-0006), so the text library is linked in. The symbol of an
 /// `#[export("sym")]`, and the Java method of an `#[export(jni = "…")]`, are not text.
 fn uses_text(toks: &[lex::Token], cand: Candidate) -> bool {
-    cand == Candidate::A
-        && toks.iter().enumerate().any(|(i, t)| match &t.tok {
-            lex::Tok::Str(_) => {
-                !(i >= 2
+    // `std::jni` (RFC-0011 4.9) is built on the text library.
+    cand == Candidate::A && jni::uses_jni(toks)
+        || cand == Candidate::A
+            && toks.iter().enumerate().any(|(i, t)| match &t.tok {
+                lex::Tok::Str(_) => {
+                    !(i >= 2
                     && matches!(&toks[i - 1].tok, lex::Tok::Punct("("))
                     && matches!(&toks[i - 2].tok, lex::Tok::Ident(e) if e == "export"))
                     // `#[export(jni = "pkg.Class.method")]` names a Java method, not text.
@@ -118,10 +120,10 @@ fn uses_text(toks: &[lex::Token], cand: Candidate) -> bool {
                         && matches!(&toks[i - 2].tok, lex::Tok::Ident(j) if j == "jni")
                         && matches!(&toks[i - 3].tok, lex::Tok::Punct("("))
                         && matches!(&toks[i - 4].tok, lex::Tok::Ident(e) if e == "export"))
-            }
-            lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
-            _ => false,
-        })
+                }
+                lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
+                _ => false,
+            })
 }
 
 /// Names that mean a program uses text (RFC-0006), so the text library is linked in.

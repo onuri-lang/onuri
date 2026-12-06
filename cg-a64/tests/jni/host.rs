@@ -409,6 +409,13 @@ pub fn build(so: &[u8], cases: &[(Vec<u16>, Expect)], exports: impl Fn(&str) -> 
     a.i(alias::cset(Width::W, x(0), Cond::Ne).unwrap());
     a.junk_ret(8);
 
+    // IsAssignableFrom(env, sub, sup): the one class handle is every class, so yes
+    // (`jni::throw_new` asks whether its class is a `Throwable`).
+    let is_assignable = a.0.here() as u64;
+    a.entry(ENV, false, bad_env, pending);
+    a.mov(x(0), 1);
+    a.junk_ret(8);
+
     // NewGlobalRef(env, obj): obj.
     let new_global = a.0.here() as u64;
     a.entry(ENV, false, bad_env, pending);
@@ -664,6 +671,7 @@ pub fn build(so: &[u8], cases: &[(Vec<u16>, Expect)], exports: impl Fn(&str) -> 
             "ToReflectedMethod" => to_reflected,
             "IsSameObject" => is_same,
             "IsInstanceOf" => is_instance,
+            "IsAssignableFrom" => is_assignable,
             "NewGlobalRef" => new_global,
             "DeleteLocalRef" => delete_local,
             "RegisterNatives" => register,

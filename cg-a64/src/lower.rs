@@ -706,8 +706,27 @@ impl Classes {
 /// atomic, `copy.bytes`, `heap.free`, call argument, return or block argument takes one, so
 /// the IR-level relaxation is exactly the read the frontend's `(*s.f).g` makes
 /// (spec/ir-v0.md section 4).
+///
+/// One more use is accepted (ADR-0037): the `inttoptr` result itself, to the struct `Env`,
+/// as an argument of `call_indirect`. It is the `JNIEnv*` that `GetEnv` wrote at load, given
+/// to `#[jni_on_load]` as the JVM gives a native its `env`; the callee is a foreign entry
+/// (`func.addr`), so it already takes that pointer from foreign code. An address stepped
+/// from it stays read-only.
 fn foreign_struct_ptrs(f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
     let mut foreign: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let env_words: std::collections::HashSet<&str> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match (&i.op, i.dest.as_deref()) {
+            (Op::IntToPtr(_, Ty::Ptr { pointee, .. }), Some(d))
+                if matches!(&**pointee, Ty::Struct(n, _) if n == "Env") =>
+            {
+                Some(d)
+            }
+            _ => None,
+        })
+        .collect();
     // `field.addr` may come before the `inttoptr` it uses in block order: repeat to a fixpoint.
     loop {
         let before = foreign.len();
@@ -746,8 +765,12 @@ fn foreign_struct_ptrs(f: &Func, ty: &HashMap<String, Ty>) -> R<()> {
                 Op::FieldAddr(p, _) | Op::ElemAddr(p, _) | Op::Load(p) => Some(p.as_str()),
                 _ => None,
             };
+            let env_arg = |v: &str| {
+                matches!(&i.op, Op::CallIndirect(fp, args)
+                    if fp != v && env_words.contains(v) && args.iter().any(|a| a == v))
+            };
             for v in onuri_interp::check::operands(&i.op) {
-                if foreign.contains(v) && allowed != Some(v) {
+                if foreign.contains(v) && allowed != Some(v) && !env_arg(v) {
                     return bad(op_name(&i.op), v, i.line);
                 }
             }

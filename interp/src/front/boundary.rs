@@ -1334,6 +1334,31 @@ impl Fx<'_> {
 }
 
 impl Fx<'_> {
+    /// `jnix_env_call(env, f)`, made only by the generated `JNI_OnLoad` (ADR-0037): calls
+    /// `f: fn(&Env) -> i32` with the load's `JNIEnv*`, which `GetEnv` wrote as a `u64`. This
+    /// is the one place a reference is made from an integer and passed on: the word is the
+    /// `JNIEnv*` the JVM gave this thread, which is what a native's `env` parameter is.
+    pub(super) fn jni_env_call(&mut self, args: &[Expr], line: usize) -> R<String> {
+        let [env, f] = args else {
+            return Err(err(line, "`jnix_env_call` takes two arguments"));
+        };
+        let u64t = Ty::Int {
+            signed: false,
+            bits: 64,
+        };
+        let (Some(env), _) = self.expr(env, Some(&u64t))? else {
+            return Err(err(line, "`jnix_env_call`: env"));
+        };
+        let (Some(fp), Ty::FnPtr(sig)) = self.expr(f, None)? else {
+            return Err(err(line, "`jnix_env_call` takes a function pointer"));
+        };
+        let [pt @ Ty::Ptr { .. }] = sig.params.as_slice() else {
+            return Err(err(line, "`jnix_env_call` takes a `fn(&Env) -> i32`"));
+        };
+        let p = self.emit(Op::IntToPtr(env, pt.clone()), line);
+        Ok(self.emit(Op::CallIndirect(fp, vec![p]), line))
+    }
+
     /// `jnix_register(env, cls, name, sig, f)`, made only by the generated `JNI_OnLoad`
     /// (`front::jni`, ADR-0031): `RegisterNatives(env, cls, &method, 1)` with a
     /// `JNINativeMethod { name, signature, fnPtr }` on the stack. The record holds Onuri

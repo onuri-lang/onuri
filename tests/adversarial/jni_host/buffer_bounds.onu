@@ -42,6 +42,10 @@
 // jni: run 28 s:ABCDEFGH
 // jni: run 29 s:ABCDEFGH
 // jni: run 30 s:ABCDEFGH
+// jni: run 31 s:ABCDEFGH
+// jni: run 32 s:ABCDEFGH
+// jni: run 33 s:ABCDEFGH
+// jni: run 34 s:ABCDEFGH
 
 // struct JNINativeInterface_ (jni.h) twice: the buffer parameters as arrays of 4, and as
 // pointers to one element (what C passes for `buf + 4`; `&mut`, since `&u16` is no boundary
@@ -71,9 +75,14 @@
     get_ints: Option<unsafe fn(&Env, u64, i32, i32, &mut i32)>, // 203
     r204: [u64; 7],
     set_ints: Option<unsafe fn(&Env, u64, i32, i32, &mut i32)>, // 211
-    r212: [u64; 8],
+    r212: [u64; 3],
+    register: Option<unsafe fn(&Env, u64, &mut Rec, i32) -> i32>, // 215 RegisterNatives
+    r216: [u64; 4],
     region: Option<unsafe fn(&Env, u64, i32, i32, &mut u16)>, // 220
 }
+// JNINativeMethod (jni.h). Source cannot store an Onuri address in it (RFC-0011 10.7, C1), so
+// its words are NULL here: what is tested is the bound, which the host checks first.
+#[layout(c)] pub struct Rec { name: *u8, sig: *u8, f: u64 }
 #[layout(c)] pub struct TEAt { p: *TE }
 
 fn ta(env: &Env) -> TAAt {
@@ -172,6 +181,13 @@ fn set_ints_at(env: &Env, a: u64, at: i32, n: i32, b: &mut i32) {
         match f { Some(g) => { g(env, a, at, n, b); } None => {} }
     }
 }
+fn register_at(env: &Env, c: u64, r: &mut Rec, n: i32) -> i32 {
+    let t = te(env);
+    unsafe {
+        let f = (*t.p).register;
+        match f { Some(g) => { return g(env, c, r, n); } None => { return -9; } }
+    }
+}
 fn region_at(env: &Env, s: u64, at: i32, n: i32, b: &mut u16) {
     let t = te(env);
     unsafe {
@@ -186,6 +202,7 @@ struct Name { a: [u8; 4], b: [u8; 4] }
 struct Lone { one: u16, t: [u16; 4] }
 struct Wide { u: [u16; 8], t: [u16; 4] }
 struct WideI { u: [i32; 8], t: [i32; 4] }
+struct W1 { v: u16 }
 
 fn raw_of(s: Option<&JString>) -> u64 {
     match s {
@@ -320,6 +337,26 @@ pub fn run(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> i32 {
         var w = Wide { u: [0u16; 8], t: [7u16; 4] };
         region_at(env, sr, 0, 6, &mut w.u[2]);
         return (w.u[7] as i32) * 100 + (w.t[0] as i32);
+    }
+    if k == 31 || k == 32 {
+        // #179 N-a: the field of a one-slot struct that is an array element is a buffer of
+        // one, not the rest of the array of structs.
+        var xs = [W1 { v: 0u16 }, W1 { v: 0u16 }, W1 { v: 7u16 }];
+        var n = 1;
+        if k == 31 { n = 2; }
+        region_at(env, sr, 0, n, &mut xs[1].v);
+        return (xs[1].v as i32) * 100 + (xs[2].v as i32);
+    }
+    if k == 33 || k == 34 {
+        // #179 N-e: `RegisterNatives` reads `nMethods` records through its pointer. One
+        // record is given: two are outside it (33). With one (34) the host goes on to the
+        // record's NULL name and names that instead.
+        let name = [0x5bu8, 0x49u8, 0u8, 0u8];
+        let c = find(env, &name);
+        var r = Rec { name: 0, sig: 0, f: 0u64 };
+        var n = 1;
+        if k == 33 { n = 2; }
+        return register_at(env, c, &mut r, n);
     }
     return -100;
 }

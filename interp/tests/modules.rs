@@ -1124,7 +1124,10 @@ fn builtin_names_are_not_symbols() {
     assert_eq!(d.kind, "module", "{}", d.to_json());
     assert!(d.msg.contains("built-in"), "{}", d.msg);
     assert_eq!((field(&d, "file"), d.line), ("c.onu", 3));
-    assert_eq!(field(&d, "builtins"), "addr_of, export_addr, jnix_register");
+    assert_eq!(
+        field(&d, "builtins"),
+        "addr_of, export_addr, jnix_register, jnix_trap, jnix_env_call"
+    );
     // A root function and an extern keep their names in IR too.
     let d = err(&[(
         "main.onu",
