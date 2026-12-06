@@ -34,6 +34,7 @@ pub mod op {
     pub const CONSTANT_TRUE: u16 = 41;
     pub const CONSTANT_FALSE: u16 = 42;
     pub const CONSTANT: u16 = 43;
+    pub const CONSTANT_NULL: u16 = 46;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_END: u16 = 56;
     pub const VARIABLE: u16 = 59;
@@ -134,6 +135,7 @@ pub mod en {
     pub const BUILTIN_WORKGROUP_ID: u32 = 26;
     pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
     // Scope (3.27)
+
     pub const SCOPE_DEVICE: u32 = 1;
     pub const SCOPE_WORKGROUP: u32 = 2;
     // Memory semantics (3.25)
@@ -318,6 +320,11 @@ impl Module {
             op::CONSTANT_FALSE
         };
         self.intern(o, vec![], Some(b))
+    }
+
+    /// `OpConstantNull` of `ty`: the zero value of a scalar or an array.
+    pub fn const_null(&mut self, ty: u32) -> u32 {
+        self.intern(op::CONSTANT_NULL, vec![], Some(ty))
     }
 
     /// A module-scope `OpVariable` (never interned: each is its own object).

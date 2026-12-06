@@ -6,6 +6,8 @@ The ADR-0025 decision 8 record for criterion 5b's fuzzing part (ADR-0033).
 - **Raw output:** `raw.txt` holds the pass lines, unedited, filtered with `grep -E 'cg-spirv |^test result|panicked'` (the 20 `vulkan case` lines of the oracle are left out, and the worktree's path prefix is removed).
 - **Machine, tools, devices:** as in `bench/results/2026-12-04/gpu/README.md`: Pop!_OS 22.04, `rustc 1.100.1`, `spirv-val` from the distribution's `spirv-tools` package (`.deb` SHA-256 `0772e56f9008e3f19c975a5715f14e85bd3a2724d328d80dba34ed35fdc459b4`, fetched with `apt-get download`, extracted with `dpkg -x`, never installed), lavapipe (llvmpipe, Mesa 25.1.5, LLVM 15.0.7) and the GTX 1050 Ti (NVIDIA 580.178.04).
 
+> **Correction (ADR-0039).** `nvidia-seed-501.min.oir` as first recorded here (65 lines, made by the test's reducer) was **not a valid module**: the reducer had put `const u32 0` into `bool` block parameters, the verifier accepted it, and `spirv-val` rejects its SPIR-V. Its difference on the NVIDIA driver therefore showed nothing. The file now holds the valid 16-instruction kernel that the review of #184 reduced by hand, and `nvidia-seed-1188.min.oir` is added: seed 1188 is a second, different defect. Both causes are isolated and worked around in ADR-0039; the campaigns after the workarounds are in `../gpu-smith-adr-0039/`. The section on the 11 mismatches below is kept as it was written, except for its "A reduced kernel" line.
+
 ## Commands
 
 ```sh
@@ -36,7 +38,7 @@ Seeds 6, 302, 501, 1188, 2183, 2311, 2608, 2666, 4353, 6495 and 8099 give other 
 
 - **The cause is not isolated.** This is the driver-disagreement case of ADR-0025 decision 7, but it is not yet shown to be a driver defect.
 - **What the 11 share:** a small `i32` stack array (`stack.alloc [i32; 1]` in ten, `[i32; 2]` in one). Most kernels with such an array agree, so the array alone is not the trigger.
-- **A reduced kernel:** `nvidia-seed-501.min.oir` (65 lines, made by the test's reducer). The interpreter and lavapipe give `0xfffffc4c` in `bins[0]`; NVIDIA leaves `0xfffffffd`, as if the value loaded from the array were 0.
+- **Reduced kernels (corrected, see above):** `nvidia-seed-501.min.oir` (16 instructions: the interpreter and lavapipe give `0xffffffd3` in every word of `out`, NVIDIA gave 0) and `nvidia-seed-1188.min.oir` (12 instructions: the interpreter and lavapipe give 0 in `out[0]`, NVIDIA gave 1). Both are valid modules, and both are corpus programs now (`nv_local_array_seed_501`, `nv_loop_once_eq_not`).
 - **Not masked:** the test fails on that device. Nothing is listed as known.
 
 ## What the generator found in `cg-spirv` before the campaign

@@ -300,8 +300,18 @@ pub fn structure(f: &Func) -> R<Structured> {
         let ex = exits(&loops[l].body);
         if ex.len() > 1 {
             // Candidates for E: an exit the header does not dominate first (it must be E).
+            // Then the exit most branches of the loop go to: every `break` may go to the
+            // merge block, while a tail taken into the loop is laid out inside one arm, so
+            // it must be entered from one place (issue #173: a loop with a `break` from two
+            // places and a `return`).
             let mut cands = ex.clone();
-            cands.sort_by_key(|&x| dom[x][h]);
+            let entered = |x: usize| {
+                preds_of[x]
+                    .iter()
+                    .filter(|p| loops[l].body.contains(p))
+                    .count()
+            };
+            cands.sort_by_key(|&x| (dom[x][h], std::cmp::Reverse(entered(x))));
             for &e in &cands {
                 let mut add: HashSet<usize> = HashSet::new();
                 let mut w: Vec<usize> = ex.iter().copied().filter(|&x| x != e).collect();
@@ -734,6 +744,13 @@ impl St<'_> {
                 return Ok(None);
             }
         }
+        // Case 2: the arms do not all end at one block, because some path returns, but the
+        // paths that do not return meet at one join (issue #173: `if a { } else { if b {
+        // return } }`). The join is the merge; the returning path ends inside its arm.
+        let merge_at = match merge_at {
+            None => self.join_after(cur, ctx),
+            m => m,
+        };
         let ms = self.new_block(None);
         // Where the arms end, and what the merge block does next.
         let (arm_stop, next) = match merge_at {
@@ -782,6 +799,40 @@ impl St<'_> {
         self.blocks[ms].sels = ctx.sels.clone();
         self.blocks[ms].loops = ctx.loops.clone();
         Ok(next)
+    }
+
+    /// The one block where the paths from the conditional branch in `cur` that do not return
+    /// meet: a block of this loop level that `cur` immediately dominates and that is entered
+    /// from two places. `None` when there is none or more than one, and for the blocks a
+    /// branch reaches specially in `ctx` (the region's end, the loop's header and exit).
+    fn join_after(&self, cur: usize, ctx: &Ctx) -> Option<usize> {
+        let n = self.f.blocks.len();
+        let level = ctx.level;
+        let special = |x: usize| {
+            ctx.stop.is_some_and(|s| s.0 == x)
+                || level.is_some_and(|l| self.loops[l].header == x || self.loops[l].exit == Some(x))
+        };
+        let mut joins = (0..n).filter(|&x| {
+            x != cur
+                && self.content[x].is_some()
+                && self.in_level(level, x)
+                && !special(x)
+                // `cur` is the immediate dominator: it dominates `x`, and every other strict
+                // dominator of `x` dominates `cur`.
+                && self.dom[x][cur]
+                && (0..n).all(|d| d == x || !self.dom[x][d] || self.dom[cur][d])
+                // Entered from two places, back edges aside.
+                && (0..n)
+                    .filter(|&p| {
+                        self.content[p].is_some()
+                            && self.succ[p].contains(&x)
+                            && !self.dom[p][x]
+                    })
+                    .count()
+                    >= 2
+        });
+        let first = joins.next()?;
+        joins.next().is_none().then_some(first)
     }
 
     /// Emits one arm starting at `x`, a successor of `cur`.

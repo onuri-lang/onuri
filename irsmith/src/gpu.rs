@@ -34,10 +34,10 @@
 //! edges to one block, counted loops with `break` and `continue`, early returns, stack slots
 //! with dynamic indices, both signednesses, 1-D and 2-D grids of one or several workgroups.
 //!
-//! Two structured shapes are left out because `cg-spirv` refuses them today (issue #173): a
-//! `return` inside a selection arm, and a loop with both a `break` and a `return`. So that a
-//! wrong instruction is seen, block arguments and the first output slot are often a digest
-//! (`acc * 31 + v`, wrapping) of the values in scope.
+//! An early return may be anywhere a statement may be: in a selection arm, and in a loop that
+//! also has a `break` (the two shapes of issue #173, which `cg-spirv` refused at first). So
+//! that a wrong instruction is seen, block arguments and the first output slot are often a
+//! digest (`acc * 31 + v`, wrapping) of the values in scope.
 //!
 //! The kernels are IR text (the corpus's form), so a failing seed prints as its own repro.
 //! The comparison on a Vulkan device is `cg-spirv/tests/smith.rs`; `irsmith` itself does not
@@ -156,10 +156,6 @@ struct Loop {
     uniform: bool,
     /// The phase the loop is entered and left in, for a loop with barriers.
     sync: bool,
-    /// A `break` of this loop is behind the current point.
-    broke: bool,
-    /// A `return` inside this loop is behind the current point.
-    returned: bool,
 }
 
 /// Where a statement list is: what it may do besides plain statements.
@@ -186,8 +182,6 @@ struct G {
     /// No enclosing selection or loop of the current point branches on a non-uniform value.
     ctx_uni: bool,
     depth: u32,
-    /// Selections the current point is inside an arm of.
-    arms: u32,
     budget: i32,
     // Parameters and entry-block values.
     out_ty: T,
@@ -267,7 +261,6 @@ pub fn generate(seed: u64) -> Kernel {
         phase: Phase::Write,
         ctx_uni: true,
         depth: 0,
-        arms: 0,
         budget: r.range(6, 40) as i32,
         out_ty: int(&mut r),
         in_ty: [int(&mut r), int(&mut r)],
@@ -993,10 +986,8 @@ impl G {
                 self.open(&then, &[]);
                 self.ctx_uni = outer_uni && c.uni;
                 self.depth += 1;
-                self.arms += 1;
                 let n = self.r.range(1, 5) as i32;
                 self.stmts(n, inner);
-                self.arms -= 1;
                 self.depth -= 1;
                 let x = self.result(jt, scope);
                 all_uni &= x.uni && y.uni;
@@ -1007,7 +998,6 @@ impl G {
                 self.line(&format!("cond_br {}, {then}, {els}", c.name));
                 self.ctx_uni = outer_uni && c.uni;
                 self.depth += 1;
-                self.arms += 1;
                 for l in [then, els] {
                     self.open(&l, &[]);
                     let n = self.r.range(0, 5) as i32;
@@ -1017,7 +1007,6 @@ impl G {
                     self.line(&format!("br {join}({})", x.name));
                     self.vals.truncate(scope);
                 }
-                self.arms -= 1;
                 self.depth -= 1;
             }
         }
@@ -1091,8 +1080,6 @@ impl G {
             acc_ty,
             uniform,
             sync,
-            broke: false,
-            returned: false,
         });
         self.depth += 1;
         let n = self.r.range(1, 7) as i32;
@@ -1141,8 +1128,7 @@ impl G {
         };
         let a = self.pick(acc_ty);
         let rest = self.label("k");
-        if !self.loops.last().expect("loop_top").returned && self.r.chance(50) {
-            self.loops.last_mut().expect("loop_top").broke = true;
+        if self.r.chance(50) {
             self.line(&format!("cond_br {}, {exit}({}), {rest}", c.name, a.name));
         } else {
             self.line(&format!(
@@ -1158,16 +1144,10 @@ impl G {
         // With barriers, no `return` may be taken in non-uniform control flow. A uniform one
         // ends the whole workgroup, so the phase it is taken in does not matter.
         let uniform = self.barriers;
-        if self.arms > 0 || self.loops.iter().any(|l| l.broke) {
-            return self.expr();
-        }
         let Some(c) = self.exit_cond(uniform) else {
             return self.expr();
         };
         self.shape.returns += 1;
-        for l in &mut self.loops {
-            l.returned = true;
-        }
         let (r, rest) = (self.label("ret"), self.label("k"));
         self.line(&format!("cond_br {}, {r}, {rest}", c.name));
         self.open(&r, &[]);

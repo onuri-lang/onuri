@@ -1059,5 +1059,428 @@ fn @grid2d(%out: ptr<u32, global>) -> unit {
     cases.push(matmul_case(33, 17, 9));
     cases.push(matmul_case(64, 64, 64));
     cases.push(matmul_case(257, 129, 65));
+    cases.push(device_table_case());
+    cases.extend(driver_cases());
+    cases.extend(issue_173_cases());
+    // ADR-0039 decision 2: with `DontUnroll` on its loops this module crashes llvmpipe
+    // (Mesa 25.1.5). It is here so that a change of the loop control meets it.
+    cases.push(from_repro(
+        "lavapipe_dont_unroll_seed_967",
+        include_str!("lavapipe_dont_unroll_seed_967.oir"),
+    ));
+    cases
+}
+
+/// The two structured shapes of issue #173, which `cfg` refused at first (ADR-0033 decision
+/// 3): a `return` inside one arm of a selection whose other paths join, and a loop with both
+/// a `break` and a `return`, in either order. 8 invocations, each with its own input word, so
+/// every path is taken by some invocation.
+pub fn issue_173_cases() -> Vec<Case> {
+    let params = "%out: ptr<u32, global>, %a: ptr<u32, global>";
+    let pre = "    %l = gpu.local_id 0\n    %po = elem.addr %out, %l\n    %pa = elem.addr %a, %l\n    %x = load %pa\n    %z = const u32 0\n    %one = const u32 1\n    %two = const u32 2\n    %three = const u32 3\n    %c77 = const u32 77\n    %c100 = const u32 100\n";
+    let case = |name: &str, body: &str| Case {
+        name: name.into(),
+        src: format!("{}{pre}{body}}}\n", header("k", params)),
+        kernel: "k",
+        args: vec![
+            A::Buf(vec![SENTINEL; 8]),
+            A::Buf(vec![0, 1, 2, 3, 7, 200, 0xFFFF_FFFF, 100]),
+        ],
+        groups: [1, 1],
+        size: [8, 1],
+    };
+    // if x == 0 { m = 1 } else { if x > 100 { out = 77; return } m = x * 2 }; out = m + 3
+    let ret_in_arm = "    %q = eq %x, %z
+    cond_br %q, ^t, ^e
+^t:
+    br ^j(%one)
+^e:
+    %q2 = gt %x, %c100
+    cond_br %q2, ^r, ^k
+^r:
+    store %po, %c77
+    ret
+^k:
+    %d = mul.wrap %x, %two
+    br ^j(%d)
+^j(%m: u32):
+    %y = add.wrap %m, %three
+    store %po, %y
+    ret
+";
+    // The same inside a loop, where the join is followed by the back edge.
+    let ret_in_arm_in_loop = "    br ^h(%z, %z)
+^h(%i: u32, %acc: u32):
+    %c = lt %i, %three
+    cond_br %c, ^b, ^x(%acc)
+^b:
+    %i1 = add.wrap %i, %one
+    %q = eq %x, %i
+    cond_br %q, ^t, ^e
+^t:
+    br ^j(%one)
+^e:
+    %q2 = gt %x, %c100
+    cond_br %q2, ^r, ^k
+^r:
+    store %po, %c77
+    ret
+^k:
+    br ^j(%two)
+^j(%m: u32):
+    %acc1 = add.wrap %acc, %m
+    br ^h(%i1, %acc1)
+^x(%res: u32):
+    store %po, %res
+    ret
+";
+    // for i in 0..3 { acc += i + 1; if FIRST; if SECOND }: a `break` when x == i, a `return`
+    // (after a store) when x > 100, in the two orders.
+    let loop_with = |first: &str, second: &str| {
+        format!(
+            "    br ^h(%z, %z)
+^h(%i: u32, %acc: u32):
+    %c = lt %i, %three
+    cond_br %c, ^b, ^x(%acc)
+^b:
+    %i1 = add.wrap %i, %one
+    %acc1 = add.wrap %acc, %i1
+    %q = eq %x, %i
+    %q2 = gt %x, %c100
+    cond_br {first}, ^k
+^k:
+    cond_br {second}, ^k2
+^r:
+    store %po, %c77
+    ret
+^k2:
+    br ^h(%i1, %acc1)
+^x(%res: u32):
+    store %po, %res
+    ret
+"
+        )
+    };
+    vec![
+        case("return_in_selection_arm", ret_in_arm),
+        case("return_in_selection_arm_in_loop", ret_in_arm_in_loop),
+        case(
+            "loop_break_then_return",
+            &loop_with("%q, ^x(%acc1)", "%q2, ^r"),
+        ),
+        case(
+            "loop_return_then_break",
+            &loop_with("%q2, ^r", "%q, ^x(%acc1)"),
+        ),
+    ]
+}
+
+/// A case from the text `irsmith`'s `Kernel::repro` writes (and `tests/smith.rs` saves for a
+/// failing seed): the kernel `@k`, with its launch and arguments in the comment lines
+/// `; launch @k: groups [x, y], workgroup size [x, y]`, `; argument N: buffer of L words: ...`
+/// and `; argument N: scalar V`.
+pub fn from_repro(name: &str, text: &str) -> Case {
+    let nums = |s: &str| -> Vec<u32> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| match w.strip_prefix("0x") {
+                Some(h) => u32::from_str_radix(h, 16),
+                None => w.parse(),
+            })
+            .map(|r| r.unwrap_or_else(|e| panic!("{name}: {e} in `{s}`")))
+            .collect()
+    };
+    let (mut groups, mut size, mut args) = ([1, 1], [1, 1], Vec::new());
+    for l in text.lines() {
+        if let Some(r) = l.strip_prefix("; launch @k: groups ") {
+            let n = nums(&r.replace("workgroup size", ""));
+            (groups, size) = ([n[0], n[1]], [n[2], n[3]]);
+        } else if let Some(r) = l.strip_prefix("; argument ") {
+            let r = r.split_once(": ").expect("argument").1;
+            match r.strip_prefix("scalar ") {
+                Some(v) => args.push(A::Scalar(nums(v)[0])),
+                None => args.push(A::Buf(nums(r.split_once(": ").expect("words").1))),
+            }
+        }
+    }
+    Case {
+        name: name.into(),
+        src: text.into(),
+        kernel: "k",
+        args,
+        groups,
+        size,
+    }
+}
+
+/// Issue #115's positive counterpart (ADR-0033 decision 4): a const table kept in device
+/// memory, a stack slot filled from constants, and read through a data-dependent index.
+/// `tests/errors.rs` checks that the same table as host `rodata` is refused and means the
+/// same on the interpreter; here the device form runs on a device too.
+pub fn device_table_case() -> Case {
+    let mut src = header("k", "%out: ptr<i32, global>, %a: ptr<u32, global>");
+    src += "    %t = stack.alloc [i32; 4]\n";
+    for (k, v) in DEVICE_TABLE.iter().enumerate() {
+        src += &format!(
+            "    %k{k} = const u32 {k}\n    %e{k} = const i32 {v}\n    %q{k} = elem.addr %t, %k{k}\n    store %q{k}, %e{k}\n"
+        );
+    }
+    src += DEVICE_TABLE_READ;
+    src += "}\n";
+    Case {
+        name: "table_in_device_memory".into(),
+        src,
+        kernel: "k",
+        args: vec![
+            A::Buf(vec![SENTINEL; 8]),
+            A::Buf(vec![0, 1, 2, 3, 7, 6, 5, 4]),
+        ],
+        groups: [1, 1],
+        size: [8, 1],
+    }
+}
+
+/// The table of [`device_table_case`].
+pub const DEVICE_TABLE: [i32; 4] = [10, -20, 30, -40];
+/// The read of [`device_table_case`]: `out[l] = t[a[l] & 3]` for the table pointer `%t`.
+pub const DEVICE_TABLE_READ: &str = "    %l = gpu.local_id 0\n    %pa = elem.addr %a, %l\n    %x = load %pa\n    %c3 = const u32 3\n    %i = and %x, %c3\n    %p = elem.addr %t, %i\n    %v = load %p\n    %po = elem.addr %out, %l\n    store %po, %v\n    ret\n";
+
+/// The name prefix of the kernels pinned for ADR-0039 decision 1 (a `stack.alloc` array, a
+/// push-constant value stored into it, an access through a non-constant index).
+pub const NV_ARRAY: &str = "nv_local_array_";
+/// The name prefix of the kernels pinned for ADR-0039 decision 2 (a loop that runs once).
+pub const NV_LOOP: &str = "nv_loop_once_";
+
+/// The kernels of issue #183 (ADR-0039): valid modules that the NVIDIA driver 580.178.04
+/// miscompiled before cg-spirv's two workarounds, and their neighbours. Each must agree with
+/// the interpreter on every device. `tests/vulkan.rs` also runs each without the workaround
+/// and reports, without gating, what the driver does then.
+pub fn driver_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+
+    // Decision 1. 21 invocations; each writes its own slot of `out`.
+    // (name, element type, array length, elements written, index, access through the
+    // dynamic pointer `%p`). Element 0 gets the push constant, the others constants.
+    let load = "    %v = load %p\n";
+    let arrays: [(&str, &str, u32, u32, &str, &str); 10] = [
+        // The reduced kernel of issue #183 (seed 501 and nine others), as the review of
+        // #184 isolated it: 16 instructions.
+        (
+            "seed_501",
+            "i32",
+            1,
+            1,
+            "    %zi = const i32 0\n    %x = and %s0, %zi\n",
+            load,
+        ),
+        (
+            "rem_local_id",
+            "i32",
+            1,
+            1,
+            "    %one = const u32 1\n    %x = rem.wrap %l, %one\n",
+            load,
+        ),
+        (
+            "and_local_id",
+            "i32",
+            1,
+            1,
+            "    %zu = const u32 0\n    %x = and %l, %zu\n",
+            load,
+        ),
+        (
+            "two_elements",
+            "i32",
+            2,
+            2,
+            "    %zi = const i32 0\n    %x = and %s0, %zi\n",
+            load,
+        ),
+        // Only element 0 is written, and only element 0 is read.
+        (
+            "two_elements_one_written",
+            "i32",
+            2,
+            1,
+            "    %zi = const i32 0\n    %x = and %s0, %zi\n",
+            load,
+        ),
+        (
+            "four_elements_one_written",
+            "i32",
+            4,
+            1,
+            "    %zi = const i32 0\n    %x = and %s0, %zi\n",
+            load,
+        ),
+        (
+            "four_elements",
+            "i32",
+            4,
+            4,
+            "    %zi = const i32 0\n    %x = and %s0, %zi\n",
+            load,
+        ),
+        // Every element is read: the index is the invocation's id modulo the length.
+        (
+            "four_elements_any_index",
+            "i32",
+            4,
+            4,
+            "    %four = const u32 4\n    %x = rem.wrap %gid, %four\n",
+            load,
+        ),
+        (
+            "u32_array",
+            "u32",
+            1,
+            1,
+            "    %zu = const u32 0\n    %x = and %s0, %zu\n",
+            load,
+        ),
+        // The store goes through the dynamic pointer as well.
+        (
+            "dynamic_store",
+            "i32",
+            1,
+            1,
+            "    %zi = const i32 0\n    %x = and %s0, %zi\n",
+            "    store %p, %s0\n    %v = load %p\n",
+        ),
+    ];
+    for (name, t, n, written, index, access) in arrays {
+        let mut src = header(
+            "k",
+            &format!("%out: ptr<{t}, global>, %bins: ptr<i32, global>, %s0: {t}"),
+        );
+        src += &gid(7);
+        src += &format!("    %own = elem.addr %out, %gid\n    %arr = stack.alloc [{t}; {n}]\n");
+        for k in 0..written {
+            src += &format!("    %c{k} = const u32 {k}\n    %p{k} = elem.addr %arr, %c{k}\n");
+            if k == 0 {
+                src += "    store %p0, %s0\n";
+            } else {
+                src += &format!(
+                    "    %e{k} = const {t} {}\n    store %p{k}, %e{k}\n",
+                    100 + k
+                );
+            }
+        }
+        src += index;
+        src += "    %p = elem.addr %arr, %x\n";
+        src += access;
+        src += "    store %own, %v\n    ret\n}\n";
+        cases.push(Case {
+            name: format!("{NV_ARRAY}{name}"),
+            src,
+            kernel: "k",
+            args: vec![
+                A::Buf(vec![SENTINEL; 21]),
+                A::Buf(vec![1, 2, 3, 4]),
+                A::Scalar(0xFFFF_FFD3),
+            ],
+            groups: [3, 1],
+            size: [7, 1],
+        });
+    }
+
+    // Decision 2. One invocation (`LocalSize 1 1 1`); a loop that runs once compares its
+    // counter, 0, with a value that is all ones: the complement of the local id, 0.
+    // (name, the value, the comparison)
+    let m = "    %m = const u32 4294967295\n";
+    let loops: [(&str, String, &str); 6] = [
+        ("eq_not", "    %v = not %l\n".into(), "eq %i, %v"),
+        ("ne_not", "    %v = not %l\n".into(), "ne %i, %v"),
+        ("ge_not", "    %v = not %l\n".into(), "ge %i, %v"),
+        ("lt_not", "    %v = not %l\n".into(), "lt %i, %v"),
+        ("eq_xor", format!("{m}    %v = xor %l, %m\n"), "eq %i, %v"),
+        (
+            "le_sub",
+            format!("{m}    %v = sub.wrap %m, %l\n"),
+            "le %v, %i",
+        ),
+    ];
+    for (name, value, cmp) in loops {
+        let mut src = header("k", "%out: ptr<i32, global>");
+        src += "    %l = gpu.local_id 0\n    %po = elem.addr %out, %l\n";
+        src += &value;
+        src += &format!(
+            "    %z = const u32 0\n    %one = const u32 1\n    br ^h(%z)\n^h(%i: u32):\n    %c = lt %i, %one\n    cond_br %c, ^b, ^x\n^b:\n    %i1 = add.wrap %i, %one\n    %q = {cmp}\n    %r = zext.i32 %q\n    store %po, %r\n    br ^h(%i1)\n^x:\n    ret\n}}\n"
+        );
+        cases.push(Case {
+            name: format!("{NV_LOOP}{name}"),
+            src,
+            kernel: "k",
+            args: vec![A::Buf(vec![SENTINEL; 4])],
+            groups: [1, 1],
+            size: [1, 1],
+        });
+    }
+    // The same with the local id in y, of a workgroup of 4 by 1, and with the product of the
+    // local id and the workgroup id: what matters is a dimension of size 1.
+    for (name, defs, size) in [
+        (
+            "local_id_y",
+            "    %lx = gpu.local_id 0\n    %l = gpu.local_id 1\n    %po = elem.addr %out, %lx\n    %v = not %l\n",
+            [4, 1],
+        ),
+        (
+            "mul_workgroup_id",
+            "    %l = gpu.local_id 0\n    %po = elem.addr %out, %l\n    %w = gpu.workgroup_id 0\n    %d = mul.wrap %w, %l\n    %v = not %d\n",
+            [1, 1],
+        ),
+    ] {
+        let mut src = header("k", "%out: ptr<i32, global>");
+        src += defs;
+        src += "    %z = const u32 0\n    %one = const u32 1\n    br ^h(%z)\n^h(%i: u32):\n    %c = lt %i, %one\n    cond_br %c, ^b, ^x\n^b:\n    %i1 = add.wrap %i, %one\n    %q = eq %i, %v\n    %r = zext.i32 %q\n    store %po, %r\n    br ^h(%i1)\n^x:\n    ret\n}\n";
+        cases.push(Case {
+            name: format!("{NV_LOOP}{name}"),
+            src,
+            kernel: "k",
+            args: vec![A::Buf(vec![SENTINEL; 4])],
+            groups: [1, 1],
+            size,
+        });
+    }
+    // The reduced kernel of seed 1188: the loop that runs once is nested in a loop that runs
+    // three times, and the result is carried out through block parameters.
+    let mut src = header("k", "%out: ptr<i32, global>, %s0: i32");
+    src += "    %l = gpu.local_id 0
+    %v = not %l
+    %three = const u32 3
+    %z = const u32 0
+    %one = const u32 1
+    br ^h(%z, %s0)
+^h(%i: u32, %acc: i32):
+    %c = lt %i, %three
+    cond_br %c, ^b, ^x(%acc)
+^b:
+    %i1 = add.wrap %i, %one
+    br ^h2(%z, %acc)
+^h2(%j: u32, %acc2: i32):
+    %c2 = lt %j, %one
+    cond_br %c2, ^b2, ^x2(%acc2)
+^b2:
+    %j1 = add.wrap %j, %one
+    %q = ge %j, %v
+    %r = zext.i32 %q
+    br ^h2(%j1, %r)
+^x2(%r2: i32):
+    br ^h(%i1, %r2)
+^x(%res: i32):
+    %po = elem.addr %out, %z
+    store %po, %res
+    ret
+}
+";
+    cases.push(Case {
+        name: format!("{NV_LOOP}seed_1188"),
+        src,
+        kernel: "k",
+        args: vec![A::Buf(vec![SENTINEL; 4]), A::Scalar(0x13)],
+        groups: [1, 1],
+        size: [1, 1],
+    });
     cases
 }
