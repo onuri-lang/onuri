@@ -1,0 +1,11 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. A `&mut` view of a `FixedVec`, an indexed write by name, then the view passed as a `&mut` argument.
+// tracker: fault
+// physical: clean
+fn touch(s: &mut [u32]) -> u32 { return s[2]; }
+#[entry] fn main() -> u32 {
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2); let _ = fv.push(3);
+    let s = fv.as_mut_slice();
+    fv[2] = 7;
+    return touch(s);
+}

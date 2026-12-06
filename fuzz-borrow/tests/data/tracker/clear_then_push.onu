@@ -1,0 +1,12 @@
+// RFC-0013 §11.4 (issue #175), rejected by both checkers; run with the loan pass off. #71 round 2: a view held in a holder, then `clear(); push(7)`: slot 0 is live again with another element.
+// tracker: fault
+// physical: clean
+resource struct H { d: &[u32], at: u32 }
+#[entry] fn main() -> u32 {
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let h = H { d: fv.as_slice(), at: 0 };
+    fv.clear();
+    let _ = fv.push(7);
+    return h.d[0];
+}

@@ -225,6 +225,31 @@ pub struct MarkedFunc {
     /// call side table's kinds seen from the callee (§5.1 parameter loans, §5.6 ties, §5.7).
     /// Empty when lowering does not know (a task's poll function has its own two).
     pub params: Vec<ArgKind>,
+    /// What the frontend did to the function after this capture ([`rewrote`]).
+    pub rewrite: Rewrite,
+}
+
+/// What the frontend's later passes did to a function after its marked IR was captured
+/// (`keep_across_await`, `guard_calls`, `guard_roots`, `boundary::entry_null_checks`), as those
+/// passes report it themselves ([`rewrote`]). [`remark`] trusts nothing else about a rewritten
+/// function: an instruction of the module's function is the rewrite's only if it is listed
+/// here, and an operand may differ from the captured one only by a rename listed here.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rewrite {
+    /// Every instruction a pass inserted, as it inserted it. Each defines a fresh name or
+    /// stores through one (`store %keep.slot.x, %x`, `atomic.store %guard.p1, …`), so none is
+    /// equal to an instruction of the captured function.
+    pub inserted: Vec<Inst>,
+    /// For each fresh name that replaced an operand of an existing instruction (`%keep.N`: a
+    /// view of a text literal computed again after an `await`, or an integer loaded back from
+    /// the task state), the value it replaced.
+    pub renamed: HashMap<String, String>,
+}
+
+impl Rewrite {
+    pub fn is_empty(&self) -> bool {
+        self.inserted.is_empty() && self.renamed.is_empty()
+    }
 }
 
 impl MarkedFunc {
@@ -318,7 +343,7 @@ pub(crate) fn tight_growth() -> bool {
 /// RFC-0013 §11.4, the physical part of the ground truth: a program compiled inside `f` grows
 /// a `Vec` (and a `Map`'s entries) to exactly the capacity it needs, so every growth
 /// reallocates and frees the old buffer, and any pointer kept into it is a use after free on
-/// the interpreter. Capacities differ from a normal build, so only the faults of such a run
+/// the interpreter. A `Map` also moves its index table at every growth (issue #175). Capacities differ from a normal build, so only the faults of such a run
 /// mean anything, not its outputs. Nothing that compiles a program to ship calls this.
 #[doc(hidden)]
 pub fn test_only_tight_growth<T>(f: impl FnOnce() -> T) -> T {
@@ -525,6 +550,445 @@ pub fn compile_marked(src: &str, cand: Candidate) -> Result<Marked, Diag> {
     Ok(Marked { module: m?, funcs })
 }
 
+/// The functions of `m` as the interpreter's loan tracker runs them (RFC-0013 §11.4,
+/// `Machine::enable_loan_tracker`): each function's marked IR with, per instruction, what the
+/// tracker does there.
+///
+/// The frontend rewrites some functions after their marked IR is captured: a task's poll
+/// function (`keep_across_await` computes the views of literals again after an `await`, and
+/// the function is marked `nonblocking`), and, in a C library, a function with a guarded
+/// foreign call or a null-checked entry. For those the markers are put back into the module's
+/// function ([`remark`]). Either way a function is listed only when erasing the markers of
+/// what the tracker runs gives exactly the module's function, so the program that runs is the
+/// program that was compiled. A function for which that fails runs as plain IR and is named
+/// in `untracked`: a run of it is no evidence about loans, and the fuzzer counts it.
+pub fn loan_funcs(m: &Marked) -> crate::interp::LoanFuncs {
+    use crate::interp::{LoanAct, LoanFunc};
+    let mut out = crate::interp::LoanFuncs::default();
+    for mf in &m.funcs {
+        // A captured function that is not in the module never runs.
+        let Some(fin) = m.module.func(&mf.func.name) else {
+            continue;
+        };
+        // The module's types are IR types: the frontend erases the source-only parts of its
+        // function-pointer types last (`Module::erase_source_types`), after the capture.
+        let mut typed = mf.clone();
+        typed.func.erase_source_types();
+        let mf = &typed;
+        let mut plain = mf.func.clone();
+        erase(&mut plain);
+        // Where each call of the marked function is in the function the tracker runs.
+        let (func, at) = if plain == *fin {
+            (mf.func.clone(), None)
+        } else if let Some((f, at)) = remark(mf, fin) {
+            (f, Some(at))
+        } else {
+            out.untracked.push(mf.func.name.clone());
+            continue;
+        };
+        let calls: HashMap<(usize, usize), &CallSite> = mf
+            .calls
+            .iter()
+            .filter_map(|c| {
+                let k = (c.block, c.inst);
+                Some((
+                    match &at {
+                        Some(at) => *at.get(&k)?,
+                        None => k,
+                    },
+                    c,
+                ))
+            })
+            .collect();
+        let acts = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .enumerate()
+                    .map(|(ii, i)| match marker(&i.op) {
+                        Some((
+                            k @ (Marker::Shared | Marker::Unique | Marker::TwoPhase),
+                            site,
+                            _,
+                        )) => LoanAct::Borrow {
+                            unique: k != Marker::Shared,
+                            line: mf.sites.get(site).map_or(i.line, |s| s.line),
+                        },
+                        Some((Marker::Move, ..)) => LoanAct::Move,
+                        Some((Marker::StorageDead, ..)) => LoanAct::Dead,
+                        Some((Marker::Suspend, ..)) => LoanAct::Skip,
+                        None => {
+                            let ws: Vec<usize> = calls.get(&(bi, ii)).map_or(Vec::new(), |c| {
+                                (0..c.args.len())
+                                    .filter(|&k| {
+                                        matches!(c.args[k], ArgKind::Unique | ArgKind::Owned)
+                                    })
+                                    .collect()
+                            });
+                            if ws.is_empty() {
+                                LoanAct::Run
+                            } else {
+                                LoanAct::Call(ws)
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        out.funcs
+            .insert(mf.func.name.clone(), LoanFunc { func, acts });
+    }
+    out
+}
+
+/// Where each instruction of a marked function (block, instruction) is in the function the
+/// tracker runs ([`remark`]).
+type Moved = HashMap<(usize, usize), (usize, usize)>;
+
+/// The operands of a terminator, in a fixed order.
+fn term_operands_mut(t: &mut Term) -> Vec<&mut String> {
+    match t {
+        Term::Br(_, a) => a.iter_mut().collect(),
+        Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c)
+            .chain(a.iter_mut())
+            .chain(d.iter_mut())
+            .collect(),
+        Term::Switch(c, (_, a), cases) => std::iter::once(c)
+            .chain(a.iter_mut())
+            .chain(cases.iter_mut().flat_map(|(_, (_, a))| a.iter_mut()))
+            .collect(),
+        Term::Ret(r) => r.iter_mut().collect(),
+        Term::Trap(_) => Vec::new(),
+    }
+}
+
+/// `fin`, the module's function, with the markers of its marked IR `mf` put back, for a
+/// function the frontend rewrote after the capture ([`loan_funcs`]). Also where each
+/// instruction of `mf` is in the result (block, instruction; the terminator of block `b` under
+/// the key `(b, usize::MAX)`, as the block of the result that ends with it).
+///
+/// The rewrites insert instructions, name some operands anew (a view of a literal computed
+/// again after an `await`), and split the entry block in front of its first instruction that
+/// is no `stack.alloc` (the re-entrancy guard of a C library's roots, the null checks of an
+/// export's function-pointer parameters). Each of them reports what it inserted and renamed
+/// ([`rewrote`], `mf.rewrite`), and the match is exact against that report:
+///
+/// - an instruction of `fin` is skipped only if the report lists it as inserted;
+/// - every other instruction of `fin` is, in order, one instruction of `mf` without its
+///   markers: of the block with the same label, and then of blocks only `fin` has that are
+///   reached from it. It has the same destination, line and operation, and each operand is the
+///   captured one or a name the report says replaced that value there (`%keep.N`);
+/// - a marker stays before the instruction it was before, and an operand keeps the marked name
+///   (`%bk.N`, which carries the loan) unless the rewrite replaced it.
+///
+/// There is no search: the next instruction that is not an inserted one either is the next
+/// captured instruction or the function is not followed. `None` then, whenever the two
+/// functions do not have the same number of such instructions, whenever erasing the result's
+/// markers does not give `fin` exactly, and whenever [`remark_holds`] fails on the result.
+fn remark(mf: &MarkedFunc, fin: &Func) -> Option<(Func, Moved)> {
+    let ren = erase(&mut mf.func.clone());
+    let res = |s: &str| ren.get(s).map_or(s.to_string(), String::clone);
+    let rw = &mf.rewrite;
+    let inserted = |f: &Inst| rw.inserted.contains(f);
+    // The operand `o` of the module's instruction is the captured operand `name`, or what the
+    // rewrite put in its place.
+    let stands = |o: &str, name: &str| {
+        let was = res(name);
+        o == was || rw.renamed.get(o).is_some_and(|v| *v == was)
+    };
+    // `f` is `m` up to the operands the rewrite renamed.
+    let same = |m: &Inst, f: &Inst| {
+        if m.dest != f.dest || m.line != f.line {
+            return false;
+        }
+        let (mut x, mo) = (f.op.clone(), crate::check::operands(&m.op));
+        let fo = crate::check::operands(&f.op);
+        if fo.len() != mo.len() || !fo.iter().zip(&mo).all(|(a, b)| stands(a, b)) {
+            return false;
+        }
+        for (a, b) in crate::check::operands_mut(&mut x).into_iter().zip(&mo) {
+            *a = b.to_string();
+        }
+        x == m.op
+    };
+    // The first instruction of block `fi` from `c` on that the rewrite did not insert, if it
+    // is `m`: `Ok(None)` when the block has no such instruction left.
+    let find = |fi: usize, c: usize, m: &Inst| -> Result<Option<usize>, ()> {
+        let rest = &fin.blocks[fi].insts[c..];
+        match rest.iter().position(|f| !inserted(f)) {
+            None => Ok(None),
+            Some(j) if same(m, &rest[j]) => Ok(Some(c + j)),
+            Some(_) => Err(()),
+        }
+    };
+    // The operand names of a terminator, and the terminator with them blanked.
+    let shape = |t: &Term| {
+        let mut t = t.clone();
+        let names: Vec<String> = term_operands_mut(&mut t)
+            .into_iter()
+            .map(std::mem::take)
+            .collect();
+        (t, names)
+    };
+    let marked: std::collections::HashSet<&str> =
+        mf.func.blocks.iter().map(|b| b.label.as_str()).collect();
+    let mut taken = std::collections::HashSet::new();
+    // The first block only `fin` has, reached from block `fi` through such blocks, where `ok`.
+    let onward =
+        |fi: usize, taken: &std::collections::HashSet<usize>, ok: &dyn Fn(usize) -> bool| {
+            let (mut work, mut seen) = (std::collections::VecDeque::from([fi]), vec![fi]);
+            while let Some(b) = work.pop_front() {
+                let labels: Vec<&String> = match &fin.blocks[b].term {
+                    Term::Br(l, _) => vec![l],
+                    Term::CondBr(_, (a, _), (c, _)) => vec![a, c],
+                    Term::Switch(_, (d, _), cases) => std::iter::once(d)
+                        .chain(cases.iter().map(|(_, (l, _))| l))
+                        .collect(),
+                    Term::Ret(_) | Term::Trap(_) => Vec::new(),
+                };
+                for l in labels {
+                    let Some(n) = fin.blocks.iter().position(|x| x.label == *l) else {
+                        continue;
+                    };
+                    if marked.contains(l.as_str()) || taken.contains(&n) || seen.contains(&n) {
+                        continue;
+                    }
+                    if ok(n) {
+                        return Some(n);
+                    }
+                    seen.push(n);
+                    work.push_back(n);
+                }
+            }
+            None
+        };
+    let mut out = fin.clone();
+    let mut at = HashMap::new();
+    let mut matched = 0usize;
+    for (mi, mb) in mf.func.blocks.iter().enumerate() {
+        let mut fi = fin.blocks.iter().position(|b| b.label == mb.label)?;
+        if mb.params != fin.blocks[fi].params {
+            return None;
+        }
+        let mut insts = Vec::with_capacity(fin.blocks[fi].insts.len() + mb.insts.len());
+        let mut c = 0;
+        // The rest of block `fi` is as the rewrite left it; the block's instructions go on in
+        // block `n`.
+        macro_rules! go_on {
+            ($n:expr) => {{
+                insts.extend(fin.blocks[fi].insts[c..].iter().cloned());
+                out.blocks[fi].insts = std::mem::take(&mut insts);
+                fi = $n;
+                taken.insert(fi);
+                c = 0;
+            }};
+        }
+        for (k, m) in mb.insts.iter().enumerate() {
+            if marker(&m.op).is_some() {
+                at.insert((mi, k), (fi, insts.len()));
+                insts.push(m.clone());
+                continue;
+            }
+            let j = match find(fi, c, m).ok()? {
+                Some(j) => j,
+                None => {
+                    let n = onward(fi, &taken, &|n| matches!(find(n, 0, m), Ok(Some(_))))?;
+                    go_on!(n);
+                    find(fi, 0, m).ok()??
+                }
+            };
+            insts.extend(fin.blocks[fi].insts[c..j].iter().cloned());
+            let mut merged = fin.blocks[fi].insts[j].clone();
+            for (o, name) in crate::check::operands_mut(&mut merged.op)
+                .into_iter()
+                .zip(crate::check::operands(&m.op))
+            {
+                // Otherwise `o` is the rewrite's name for the value (`same`).
+                if res(name) == *o {
+                    *o = name.to_string();
+                }
+            }
+            at.insert((mi, k), (fi, insts.len()));
+            insts.push(merged);
+            matched += 1;
+            c = j + 1;
+        }
+        let (mt, names) = shape(&mb.term);
+        if shape(&fin.blocks[fi].term).0 != mt
+            || fin.blocks[fi].insts[c..].iter().any(|f| !inserted(f))
+        {
+            let n = onward(fi, &taken, &|n| {
+                shape(&fin.blocks[n].term).0 == mt && fin.blocks[n].insts.iter().all(inserted)
+            })?;
+            go_on!(n);
+        }
+        insts.extend(fin.blocks[fi].insts[c..].iter().cloned());
+        out.blocks[fi].insts = insts;
+        at.insert((mi, usize::MAX), (fi, usize::MAX));
+        let ops = term_operands_mut(&mut out.blocks[fi].term);
+        if ops.len() != names.len() {
+            return None;
+        }
+        for (o, name) in ops.into_iter().zip(&names) {
+            if !stands(o, name) {
+                return None;
+            }
+            if res(name) == *o {
+                o.clone_from(name);
+            }
+        }
+    }
+    // Every instruction of `fin` is a captured one or one the rewrite inserted.
+    let own = fin
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|f| !inserted(f))
+        .count();
+    if matched != own {
+        return None;
+    }
+    let mut plain = out.clone();
+    erase(&mut plain);
+    (plain == *fin && remark_holds(mf, &out, &at)).then_some((out, at))
+}
+
+/// The post-condition of [`remark`], checked on its result and on nothing it computed on the
+/// way: `out` carries every loan of the captured function `mf` at the instruction that had it.
+/// `at` says where each instruction and terminator of `mf` is in `out`.
+///
+/// - Every marker of `mf` is in `out`, unchanged, at its place.
+/// - Every other instruction of `mf` is at its place with the same destination, line and
+///   operation, and each operand is the captured name, or a name the rewrite reports as the
+///   replacement of that value (`mf.rewrite.renamed`). The same for terminators.
+/// - Each name a marker defines (`%bk.N`) is used in `out` at exactly the operands of the
+///   instructions and terminators that used it in `mf`, except those the rewrite replaced. So
+///   no marked operand is lost to another instruction, and none is attached to an instruction
+///   other than the one whose captured form used it.
+/// - No two instructions of `mf` are at one place, and the instructions of one block of `mf`
+///   that are in one block of `out` are there in the same order.
+///
+/// A use the rewrite replaced is a view of a text literal computed again from the literal's
+/// address, or an integer (`keep_across_await`): the first points into read-only static data,
+/// which no write reaches, so the loan the marker gave it could never be invalidated.
+pub(crate) fn remark_holds(mf: &MarkedFunc, out: &Func, at: &Moved) -> bool {
+    use std::collections::HashSet;
+    const TERM: usize = usize::MAX;
+    let ren = erase(&mut mf.func.clone());
+    let res = |s: &str| ren.get(s).map_or(s.to_string(), String::clone);
+    let rw = &mf.rewrite;
+    let bk: HashSet<String> = mf
+        .func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| marker(&i.op).is_some())
+        .filter_map(|i| i.dest.clone())
+        .collect();
+    // Where `out` must use a marker's name: (name, block, instruction or `TERM`, operand).
+    let mut want: HashSet<(String, usize, usize, usize)> = HashSet::new();
+    let mut places = HashSet::new();
+    // The operands `os` of `out` at `(fi, j)` are the captured operands `ms`, or what the
+    // rewrite put in their place.
+    let mut operands = |ms: &[String], os: &[String], fi: usize, j: usize| -> bool {
+        ms.len() == os.len()
+            && ms.iter().zip(os).enumerate().all(|(n, (m, o))| {
+                if m == o {
+                    if bk.contains(m) {
+                        want.insert((m.clone(), fi, j, n));
+                    }
+                    true
+                } else {
+                    rw.renamed.get(o).is_some_and(|v| *v == res(m))
+                }
+            })
+    };
+    let names = |t: &Term| -> (Term, Vec<String>) {
+        let mut t = t.clone();
+        let names = term_operands_mut(&mut t)
+            .into_iter()
+            .map(std::mem::take)
+            .collect();
+        (t, names)
+    };
+    for (mi, mb) in mf.func.blocks.iter().enumerate() {
+        // The order of a block's instructions is kept: within one block of `out`, a later
+        // instruction of the marked block is further down.
+        let mut last: HashMap<usize, usize> = HashMap::new();
+        for (k, m) in mb.insts.iter().enumerate() {
+            let Some(&(fi, j)) = at.get(&(mi, k)) else {
+                return false;
+            };
+            if last.insert(fi, j).is_some_and(|l| l >= j) {
+                return false;
+            }
+            let Some(o) = out.blocks.get(fi).and_then(|b| b.insts.get(j)) else {
+                return false;
+            };
+            if !places.insert((fi, j)) || o.dest != m.dest || o.line != m.line {
+                return false;
+            }
+            let ms: Vec<String> = crate::check::operands(&m.op)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let os: Vec<String> = crate::check::operands(&o.op)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if marker(&m.op).is_some() {
+                // A marker is unchanged (its operand may be another marker's name).
+                if o != m || !operands(&ms, &ms, fi, j) {
+                    return false;
+                }
+                continue;
+            }
+            let mut shape = o.op.clone();
+            for (a, b) in crate::check::operands_mut(&mut shape).into_iter().zip(&ms) {
+                a.clone_from(b);
+            }
+            if shape != m.op || !operands(&ms, &os, fi, j) {
+                return false;
+            }
+        }
+        let Some(&(fi, TERM)) = at.get(&(mi, TERM)) else {
+            return false;
+        };
+        let Some(ob) = out.blocks.get(fi) else {
+            return false;
+        };
+        let ((mt, ms), (ot, os)) = (names(&mb.term), names(&ob.term));
+        if !places.insert((fi, TERM)) || mt != ot || !operands(&ms, &os, fi, TERM) {
+            return false;
+        }
+    }
+    // Every use of a marker's name in `out` is one of those, and each of those is there.
+    let mut got = 0usize;
+    for (fi, b) in out.blocks.iter().enumerate() {
+        let insts = b.insts.iter().enumerate().map(|(j, i)| {
+            let os: Vec<String> = crate::check::operands(&i.op)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            (j, os)
+        });
+        for (j, os) in insts.chain([(TERM, names(&b.term).1)]) {
+            for (n, o) in os.into_iter().enumerate() {
+                if bk.contains(&o) {
+                    if !want.contains(&(o, fi, j, n)) {
+                        return false;
+                    }
+                    got += 1;
+                }
+            }
+        }
+    }
+    got == want.len()
+}
+
 /// Lowering hands a finished function over: keep its marked IR if a [`with_marked`] runs, and
 /// erase its markers in place. Returns the renaming that erasing applied (`%bk.N` to the value
 /// it borrowed), so lowering's own tables can follow it.
@@ -550,10 +1014,31 @@ pub(crate) fn hand_over(
                 calls,
                 locals,
                 params,
+                rewrite: Rewrite::default(),
             });
         }
     });
     erase(func)
+}
+
+/// A pass of the frontend changed the function `func` after it was handed over: record the
+/// instructions it inserted and the operands it renamed (new name, the value it replaced), for
+/// [`remark`]. Every pass that changes a source function after [`hand_over`] must call this;
+/// a change that is not reported makes the function untracked ([`loan_funcs`]), never
+/// silently tracked.
+pub(crate) fn rewrote(
+    func: &str,
+    inserted: impl IntoIterator<Item = Inst>,
+    renamed: impl IntoIterator<Item = (String, String)>,
+) {
+    CAPTURE.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut()
+            && let Some(f) = v.iter_mut().rev().find(|f| f.func.name == func)
+        {
+            f.rewrite.inserted.extend(inserted);
+            f.rewrite.renamed.extend(renamed);
+        }
+    });
 }
 
 /// A function lowered earlier was renamed (`@main` to `@main.body` by the entry wrapper):
@@ -1017,5 +1502,187 @@ fn shadow_with(build: impl Fn() -> Result<ir::Module, Diag>) -> Shadow {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst(dest: &str, op: Op, line: usize) -> Inst {
+        Inst {
+            dest: (!dest.is_empty()).then(|| dest.to_string()),
+            op,
+            line,
+        }
+    }
+
+    /// A captured function with one `&mut` loan used by a store, and the function a rewrite
+    /// made of it: as `keep_across_await` does, it spills `%x` right after its definition (a
+    /// store on the same line as the marked store) and names the stored value of the marked
+    /// store anew. That is the shape of the review's reproducer (PR #182, round 2).
+    fn rewritten() -> (MarkedFunc, Func) {
+        let src = "onuri.ir 0
+fn @f() -> unit {
+  ^entry:
+    %a = stack.alloc u32
+    %slot = stack.alloc u32
+    %x = const u32 1
+    %y = const u32 2
+    store %a, %y
+    ret
+}
+";
+        let module = crate::parse::parse(src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let plain = module.func("@f").unwrap().clone();
+        // All on one source line, as the statements of the reproducer are.
+        let line = plain.blocks[0].insts[4].line;
+        let mut marked = plain.clone();
+        for i in &mut marked.blocks[0].insts {
+            i.line = line;
+        }
+        let mut fin = marked.clone();
+        marked.blocks[0]
+            .insts
+            .insert(4, marker_inst(Marker::Unique, 0, Some("%a".into()), line));
+        marked.blocks[0].insts[5].op = Op::Store("%bk.0".into(), "%y".into());
+        let spill = inst("", Op::Store("%slot".into(), "%x".into()), line);
+        let again = inst("%keep.1", Op::Load("%slot".into()), line);
+        fin.blocks[0].insts[4].op = Op::Store("%a".into(), "%keep.1".into());
+        fin.blocks[0].insts.insert(4, again.clone());
+        fin.blocks[0].insts.insert(3, spill.clone());
+        let mf = MarkedFunc {
+            func: marked,
+            sites: Vec::new(),
+            calls: Vec::new(),
+            locals: Vec::new(),
+            params: Vec::new(),
+            rewrite: Rewrite {
+                inserted: vec![spill, again],
+                renamed: HashMap::from([("%keep.1".to_string(), "%y".to_string())]),
+            },
+        };
+        (mf, fin)
+    }
+
+    /// The marked store keeps its loan through the rewrite: `%bk.0` is the address of the
+    /// store that had it, not of the spill the rewrite put in front of it.
+    #[test]
+    fn remark_keeps_a_loan_on_the_instruction_that_had_it() {
+        let (mf, fin) = rewritten();
+        let (out, at) = remark(&mf, &fin).expect("the function is followed");
+        let stores: Vec<&Op> = out.blocks[0]
+            .insts
+            .iter()
+            .map(|i| &i.op)
+            .filter(|o| matches!(o, Op::Store(..)))
+            .collect();
+        assert_eq!(
+            stores,
+            [
+                &Op::Store("%slot".into(), "%x".into()),
+                &Op::Store("%bk.0".into(), "%keep.1".into())
+            ]
+        );
+        assert!(remark_holds(&mf, &out, &at));
+        let mut plain = out.clone();
+        erase(&mut plain);
+        assert_eq!(plain, fin);
+    }
+
+    /// A rewrite that does not report what it did is not guessed at: without the list of
+    /// inserted instructions, or without the rename, the function is not followed (and
+    /// `loan_funcs` counts it as untracked).
+    #[test]
+    fn remark_follows_only_what_the_rewrite_reported() {
+        let (mf, fin) = rewritten();
+        let mut silent = mf.clone();
+        silent.rewrite = Rewrite::default();
+        assert!(remark(&silent, &fin).is_none());
+        let mut no_rename = mf.clone();
+        no_rename.rewrite.renamed.clear();
+        assert!(remark(&no_rename, &fin).is_none());
+        let mut no_spill = mf.clone();
+        no_spill.rewrite.inserted.remove(0);
+        assert!(remark(&no_spill, &fin).is_none());
+        // An instruction the rewrite inserted is never taken for a captured one, even when it
+        // has the same operation on the same line: here the report lists the real store as
+        // inserted too, so the only store left to match is the spill.
+        let mut wrong = mf.clone();
+        wrong.rewrite.inserted.push(inst(
+            "",
+            Op::Store("%a".into(), "%keep.1".into()),
+            fin.blocks[0].insts[0].line,
+        ));
+        assert!(remark(&wrong, &fin).is_none());
+        let m = Marked {
+            module: ir::Module {
+                fns: vec![fin.clone()],
+                ..crate::parse::parse("onuri.ir 0\n").unwrap()
+            },
+            funcs: vec![silent],
+        };
+        assert_eq!(loan_funcs(&m).untracked, ["@f"]);
+    }
+
+    /// The post-condition on hand-made misalignments, each of which still gives the module's
+    /// function when its markers are erased (the only test the first `remark` had): the marker
+    /// attached in front of the spill with its loan used by nothing (what the first `remark`
+    /// produced for the review's reproducer), the loan dropped from the store that had it, the
+    /// loan used by a second instruction, and two captured instructions at one place.
+    #[test]
+    fn the_post_condition_rejects_a_misaligned_loan() {
+        let (mf, fin) = rewritten();
+        let (good, at) = remark(&mf, &fin).unwrap();
+        let erased = |f: &Func| {
+            let mut p = f.clone();
+            erase(&mut p);
+            p
+        };
+        let pos = |f: &Func, op: &Op| f.blocks[0].insts.iter().position(|i| i.op == *op).unwrap();
+        let marked_store = (0usize, 5usize);
+        assert!(matches!(
+            mf.func.blocks[0].insts[marked_store.1].op,
+            Op::Store(..)
+        ));
+
+        // 1. The first `remark`: the marked store is taken to be the spill store, the module's
+        //    operands are kept, and `%bk.0` is used nowhere.
+        let mut bad = fin.clone();
+        let spill = pos(&bad, &Op::Store("%slot".into(), "%x".into()));
+        bad.blocks[0]
+            .insts
+            .insert(spill, mf.func.blocks[0].insts[4].clone());
+        let mut bad_at = Moved::new();
+        // %a, %slot, %x, the marker, the spill taken for the marked store; `%y` after it.
+        for (k, j) in [(0, 0), (1, 1), (2, 2), (4, 3), (5, 4), (3, 5)] {
+            bad_at.insert((0, k), (0, j));
+        }
+        bad_at.insert((0, usize::MAX), (0, usize::MAX));
+        assert_eq!(erased(&bad), fin, "erasing the markers shows nothing");
+        assert!(!remark_holds(&mf, &bad, &bad_at));
+
+        // 2. Every instruction at its place, but the store that had the loan lost it.
+        let mut lost = good.clone();
+        let j = at[&marked_store].1;
+        lost.blocks[0].insts[j].op = Op::Store("%a".into(), "%keep.1".into());
+        assert_eq!(erased(&lost), fin);
+        assert!(!remark_holds(&mf, &lost, &at));
+
+        // 3. The loan is also used by an instruction whose captured form did not use it.
+        let mut extra = good.clone();
+        let again = pos(&extra, &Op::Load("%slot".into()));
+        extra.blocks[0]
+            .insts
+            .push(inst("", Op::Store("%bk.0".into(), "%x".into()), 1));
+        assert!(again < extra.blocks[0].insts.len());
+        assert!(!remark_holds(&mf, &extra, &at));
+
+        // 4. Two captured instructions at one place.
+        let mut twice = at.clone();
+        twice.insert((0, 3), at[&marked_store]);
+        assert!(!remark_holds(&mf, &good, &twice));
+
+        assert!(remark_holds(&mf, &good, &at));
     }
 }

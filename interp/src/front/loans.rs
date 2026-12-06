@@ -615,6 +615,11 @@ struct Fa<'a> {
     /// The values with a use that is not the pointer of an `atomic.*` access (nor an address
     /// derived for one): only these make a loan on a shared global a plain access (§8.3.4).
     plain_used: FxSet<&'a str>,
+    /// Why [`Fa::crit`] could not be computed for a function E8's exit rule applies to.
+    crit_err: Option<(usize, String)>,
+    /// Every loan found live across a `suspend` (§8.1), whether or not it was reported (a loan
+    /// is reported once, under its first rule): for the agreement test ([`a2_loans_of`]).
+    a2: Vec<usize>,
 }
 
 /// Whether E8's exit rule (§8.3.1) has anything to check in `f`.
@@ -897,10 +902,17 @@ impl<'a> Fa<'a> {
             want_reads: false,
             crit: None,
             plain_used: FxSet::default(),
+            crit_err: None,
+            a2: Vec::new(),
         };
         fa.init();
         if checking_e8(f, sums) {
-            fa.crit = crate::check::critical_depths(f).ok();
+            // Unbalanced sections (`check::check` rejects such a module) leave E8's exit rule
+            // with no depths to work from: the check then fails closed (`check_rest`).
+            match crate::check::critical_depths(f) {
+                Ok(d) => fa.crit = Some(d),
+                Err(d) => fa.crit_err = Some((d.line, d.msg)),
+            }
             fa.plain_used = plain_used(f);
         }
         // What each instruction's definition is, looked up once.
@@ -2518,6 +2530,9 @@ impl<'a> Fa<'a> {
                                     "{} is still in use across `await` (line {line})",
                                     self.describe(l)
                                 );
+                                if self.checking {
+                                    self.a2.push(l);
+                                }
                                 self.report(Some(l), "a2_borrow_across_await", line, msg);
                             }
                         }
@@ -2730,14 +2745,22 @@ impl<'a> Fa<'a> {
         self.sum
     }
 
-    fn check(mut self) -> Vec<Err> {
+    fn check(self) -> Vec<Err> {
+        self.check_a2().0
+    }
+
+    /// [`Fa::check`], and the value of every loan live across a `suspend`.
+    fn check_a2(mut self) -> (Vec<Err>, Vec<String>) {
         let inn = self.forward();
         if !self.converged {
-            return vec![Err {
-                rule: "internal_no_fixpoint",
-                line: self.f.line,
-                msg: "the borrow check's dataflow did not reach its fixpoint".into(),
-            }];
+            return (
+                vec![Err {
+                    rule: "internal_no_fixpoint",
+                    line: self.f.line,
+                    msg: "the borrow check's dataflow did not reach its fixpoint".into(),
+                }],
+                Vec::new(),
+            );
         }
         self.ancestors();
         self.infer_kinds();
@@ -2759,7 +2782,7 @@ impl<'a> Fa<'a> {
         }
         self.checking = true;
         self.want_reads = false;
-        self.check_rest(&inn, &rk)
+        self.check_all(&inn, &rk)
     }
 
     /// The summary and, with `check`, the errors, from one forward dataflow (§14.4 item 13).
@@ -2810,7 +2833,28 @@ impl<'a> Fa<'a> {
 
     /// The checks of [`Fa::check`] after the dataflow: liveness, then every instruction with
     /// the live values and locations after it.
-    fn check_rest(mut self, inn: &[Option<State>], rk: &[Vec<(Vec<u32>, Vec<u32>)>]) -> Vec<Err> {
+    fn check_rest(self, inn: &[Option<State>], rk: &[Vec<(Vec<u32>, Vec<u32>)>]) -> Vec<Err> {
+        self.check_all(inn, rk).0
+    }
+
+    /// The errors, and the value of every loan live across a `suspend` ([`Fa::a2`]).
+    fn check_all(
+        mut self,
+        inn: &[Option<State>],
+        rk: &[Vec<(Vec<u32>, Vec<u32>)>],
+    ) -> (Vec<Err>, Vec<String>) {
+        if let Some((line, why)) = self.crit_err.take() {
+            // E8's exit rule (§8.3.1) cannot run without the section depths. `check::check`
+            // rejects the module for the same reason, so no program gets here; if one ever
+            // does, the rule is not silently off.
+            self.errs.push(Err {
+                rule: "internal_critical_depths",
+                line,
+                msg: format!(
+                    "the critical sections do not balance ({why}), so E8's exit rule cannot be checked"
+                ),
+            });
+        }
         let f = self.f;
         let n = f.blocks.len();
         // Backward liveness of values and of memory locations.
@@ -2950,7 +2994,12 @@ impl<'a> Fa<'a> {
             load(&flat, at_k[ni], &mut a, &mut b);
             self.term(bi, &st, Some((&a, &b)));
         }
-        self.errs
+        let a2 = self
+            .a2
+            .iter()
+            .map(|&l| self.loans[l].value.to_string())
+            .collect();
+        (self.errs, a2)
     }
 }
 
@@ -3343,6 +3392,23 @@ pub fn pointer_values_of(mk: &Marked, name: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// For §8.1's agreement test, per lost pointer (issue #181 item 2): the values of the marked
+/// function `name` that are a loan the check finds live across a `suspend`
+/// (`a2_borrow_across_await`), each under the name it has once the markers are erased, which is
+/// how `keep_across_await` names what it loses.
+#[doc(hidden)]
+pub fn a2_loans_of(mk: &Marked, name: &str) -> BTreeSet<String> {
+    let (sums, _) = summaries(mk, false);
+    let Some(mf) = mk.funcs.iter().find(|f| f.func.name == name) else {
+        return BTreeSet::new();
+    };
+    let ren = bc::erase(&mut mf.func.clone());
+    let (_, a2) = Fa::new(&mk.module, &mf.func, Some(mf), &sums, true).check_a2();
+    a2.into_iter()
+        .map(|v| ren.get(&v).cloned().unwrap_or(v))
+        .collect()
+}
+
 /// The summary of each function (for tests and `oir dump --markers`).
 pub fn summaries_of(mk: &Marked) -> Vec<(String, Summary)> {
     let (s, _) = summaries(mk, false);
@@ -3407,6 +3473,7 @@ fn @main() -> u32 {{
             calls: Vec::new(),
             locals: Vec::new(),
             params: Vec::new(),
+            rewrite: Default::default(),
         };
         Marked {
             module,
@@ -3690,6 +3757,221 @@ fn @main() -> u32 {{
     ret %z
 "),
             vec!["e8_borrow_outlives_critical"]
+        );
+    }
+
+    /// E8's exit rule (§8.3.1) on IR, for the four tests below (the cases the review of #178
+    /// asked for, issue #181 item 4): `@G` is touched by an interrupt handler `@irq` and by
+    /// `@main`, whose bodies after `%z = const u32 0` are `irq` and `main`. Gives each error's
+    /// rule and function, after checking that the reference pipeline reports the same.
+    fn e8_exit(irq: &str, main: &str) -> Vec<(String, String)> {
+        let mk = unmarked(&format!(
+            "onuri.ir 0
+global @G: [u32; 4] = 0
+handler(interrupt(1))
+fn @irq() -> unit {{
+  ^entry:
+    %z = const u32 0
+{irq}}}
+entry
+fn @main() -> u32 {{
+  ^entry:
+    %z = const u32 0
+{main}}}
+"
+        ));
+        let e = check(&mk);
+        let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+        assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
+        e.iter()
+            .map(|d| {
+                let f = d.msg.split(':').next().unwrap().to_string();
+                (rules(std::slice::from_ref(d))[0].0.clone(), f)
+            })
+            .collect()
+    }
+
+    /// A handler that touches `@G` inside its own section and keeps nothing.
+    const E8_IRQ: &str = "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    store %p, %z
+    critical.exit
+    ret
+";
+
+    fn e8_outlives(f: &str) -> Vec<(String, String)> {
+        vec![("e8_borrow_outlives_critical".to_string(), f.to_string())]
+    }
+
+    /// E8's exit rule: a pointer stored to a slot inside the section, loaded and read after
+    /// the exit, outlives the section; loaded and read inside it, nothing does.
+    #[test]
+    fn e8_exit_rule_a_pointer_stored_and_loaded_again_after_the_exit() {
+        assert_eq!(
+            e8_exit(
+                E8_IRQ,
+                "    %s = stack.alloc ptr<u32, private>
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    store %s, %p
+    critical.exit
+    %q = load %s
+    %x = load %q
+    ret %x
+"
+            ),
+            e8_outlives("generated function @main")
+        );
+        assert!(
+            e8_exit(
+                E8_IRQ,
+                "    %s = stack.alloc ptr<u32, private>
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    store %s, %p
+    %q = load %s
+    %x = load %q
+    critical.exit
+    ret %x
+"
+            )
+            .is_empty()
+        );
+    }
+
+    /// E8's exit rule: a write after the exit through a pointer formed inside the section.
+    #[test]
+    fn e8_exit_rule_a_write_after_the_exit() {
+        assert_eq!(
+            e8_exit(
+                E8_IRQ,
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    store %p, %z
+    ret %z
+"
+            ),
+            e8_outlives("generated function @main")
+        );
+    }
+
+    /// E8's exit rule with an exit inside a loop. Each iteration with its own section and
+    /// pointer is accepted; a pointer formed in an earlier section and read in each
+    /// iteration's is live at every exit the back edge follows.
+    #[test]
+    fn e8_exit_rule_an_exit_inside_a_loop() {
+        assert!(
+            e8_exit(
+                E8_IRQ,
+                "    br ^head
+  ^head:
+    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %c = load %p
+    critical.exit
+    %b = eq %c, %z
+    cond_br %b, ^out, ^head
+  ^out:
+    ret %c
+"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            e8_exit(
+                E8_IRQ,
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    br ^head
+  ^head:
+    %c = load %p
+    critical.exit
+    %b = eq %c, %z
+    cond_br %b, ^out, ^again
+  ^again:
+    critical.enter
+    br ^head
+  ^out:
+    ret %c
+"
+            ),
+            e8_outlives("generated function @main")
+        );
+    }
+
+    /// E8's exit rule on the handler side ("the handler side is the same rule"): a pointer the
+    /// handler forms in its own section and uses after it.
+    #[test]
+    fn e8_exit_rule_the_handler_side() {
+        assert_eq!(
+            e8_exit(
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    store %p, %x
+    ret
+",
+                "    critical.enter
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    %x = load %p
+    critical.exit
+    ret %x
+"
+            ),
+            e8_outlives("generated function @irq")
+        );
+    }
+
+    /// Issue #181 item 4: when the section depths cannot be computed (an exit with no enter),
+    /// E8's exit rule has nothing to work from. The check then fails closed instead of running
+    /// with the rule off. (`check::check` rejects such a module before any back end.)
+    #[test]
+    fn unbalanced_critical_sections_fail_closed() {
+        let mk = unmarked(
+            "onuri.ir 0
+global @G: [u32; 4] = 0
+handler(interrupt(1))
+fn @irq() -> unit {
+  ^entry:
+    critical.enter
+    %g = global.addr @G
+    %z = const u32 0
+    %p = elem.addr %g, %z
+    store %p, %z
+    critical.exit
+    ret
+}
+entry
+fn @main() -> u32 {
+  ^entry:
+    %z = const u32 0
+    %g = global.addr @G
+    %p = elem.addr %g, %z
+    critical.exit
+    %x = load %p
+    ret %x
+}
+",
+        );
+        assert!(crate::check::check(&mk.module).is_err());
+        let e = check(&mk);
+        let r: Vec<String> = reference_check(&mk).iter().map(Diag::to_json).collect();
+        assert_eq!(e.iter().map(Diag::to_json).collect::<Vec<_>>(), r);
+        assert!(
+            rules(&e)
+                .iter()
+                .any(|(r, _)| r == "internal_critical_depths"),
+            "{e:?}"
         );
     }
 

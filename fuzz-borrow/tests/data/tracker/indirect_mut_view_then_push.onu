@@ -1,0 +1,15 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. In a function that also makes an indirect call: a `&mut` view written after a `push` into spare capacity.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+fn double(x: u32) -> u32 { return x * 2; }
+#[entry] fn main() {
+    let f: fn(u32) -> u32 = double;
+    let x = f(1);
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let s = fv.as_mut_slice();
+    let _ = fv.push(5);
+    s[0] = 3;
+    output(fv[0] + x);
+}

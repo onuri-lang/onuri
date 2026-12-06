@@ -1,0 +1,13 @@
+// RFC-0013 §11.4 (issue #175), rejected by both checkers; run with the loan pass off. A view of an array inside a resource, used after the resource was dropped by its destructor: the frame is still live, so the slots can be read.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+#[drop(close)] resource struct Buf { data: [u32; 4], id: u32 }
+fn close(b: Buf) { output(b.id); }
+fn consume(b: Buf) { }
+#[entry] fn main() -> u32 {
+    let b = Buf { data: [1u32, 2, 3, 4], id: 7 };
+    let s = &b.data[0..2];
+    consume(b);
+    return s[1];
+}

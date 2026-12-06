@@ -1,0 +1,19 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. Inside an `async fn`, after an `await`: a `&mut` view of a local collection written after a `push` into spare capacity.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) {
+    let x = await tick();
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let s = fv.as_mut_slice();
+    let _ = fv.push(5);
+    s[0] = 3;
+    output(fv[0] + x);
+}
+#[entry] fn main() {
+    t::start(0, 1);
+    let _ = t::poll(0, Waker { slot: 0, gen: 1 });
+    let _ = t::poll(0, Waker { slot: 0, gen: 1 });
+}

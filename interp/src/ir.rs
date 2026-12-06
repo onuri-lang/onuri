@@ -409,6 +409,32 @@ pub struct Module {
 }
 
 impl Func {
+    /// [`Module::erase_source_types`] for one function.
+    pub fn erase_source_types(&mut self) {
+        self.params.iter_mut().for_each(|(_, t)| t.erase_source());
+        self.ret.erase_source();
+        for b in &mut self.blocks {
+            b.params.iter_mut().for_each(|(_, t)| t.erase_source());
+            for i in &mut b.insts {
+                match &mut i.op {
+                    Op::Const(t, _)
+                    | Op::Zext(t, _)
+                    | Op::Sext(t, _)
+                    | Op::Trunc(t, _)
+                    | Op::IntToPtr(_, t)
+                    | Op::FnPtrNull(t)
+                    | Op::StackAlloc(t)
+                    | Op::HeapAlloc(t)
+                    | Op::HeapAllocN(t, _)
+                    | Op::HeapTryAllocN(t, ..)
+                    | Op::GpuSharedAlloc(t)
+                    | Op::FCvt(t, _) => t.erase_source(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// The signature a `fnptr` to this function has (RFC-0011 section 4.2).
     pub fn sig(&self) -> FnSig {
         FnSig {
@@ -432,30 +458,7 @@ impl Module {
         for g in &mut self.globals {
             g.ty.erase_source();
         }
-        for f in &mut self.fns {
-            f.params.iter_mut().for_each(|(_, t)| t.erase_source());
-            f.ret.erase_source();
-            for b in &mut f.blocks {
-                b.params.iter_mut().for_each(|(_, t)| t.erase_source());
-                for i in &mut b.insts {
-                    match &mut i.op {
-                        Op::Const(t, _)
-                        | Op::Zext(t, _)
-                        | Op::Sext(t, _)
-                        | Op::Trunc(t, _)
-                        | Op::IntToPtr(_, t)
-                        | Op::FnPtrNull(t)
-                        | Op::StackAlloc(t)
-                        | Op::HeapAlloc(t)
-                        | Op::HeapAllocN(t, _)
-                        | Op::HeapTryAllocN(t, ..)
-                        | Op::GpuSharedAlloc(t)
-                        | Op::FCvt(t, _) => t.erase_source(),
-                        _ => {}
-                    }
-                }
-            }
-        }
+        self.fns.iter_mut().for_each(Func::erase_source_types);
     }
 
     /// The type of `func.addr @f`, or `None` when `@f` is not a function of the module: the
