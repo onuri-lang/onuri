@@ -772,6 +772,9 @@ pub struct Machine<'m, H: Host> {
     /// The marked IR the loan tracker runs ([`Machine::enable_loan_tracker`]); `None` in a
     /// normal run.
     loan_fns: Option<&'m LoanFuncs>,
+    /// The functions in which the tracker met a marker whose operand had no value
+    /// ([`Machine::loan_markers_skipped`]).
+    loan_skipped: Vec<String>,
     globals: HashMap<String, usize>,
     depth: u64,
     gpu: Option<GpuCtx>,
@@ -1069,6 +1072,7 @@ impl<'m, H: Host> Machine<'m, H> {
             stats: Stats::default(),
             mem: Memory::default(),
             loan_fns: None,
+            loan_skipped: Vec::new(),
             globals: HashMap::new(),
             depth: 0,
             gpu: None,
@@ -1516,6 +1520,15 @@ impl<'m, H: Host> Machine<'m, H> {
         self.mem.dbg = Some(Box::new(dbg::Dbg::new(cfg)));
     }
 
+    /// The functions in which the loan tracker skipped a `borrow.*`, `move` or `storage.dead`
+    /// marker because its operand had no value in the frame, once per skipped marker. No
+    /// program the frontend compiles has one (every marker's operand is defined before it); a
+    /// run that reports any did not track that loan, and `oir-fuzz-borrow` counts the function
+    /// as untracked.
+    pub fn loan_markers_skipped(&self) -> &[String] {
+        &self.loan_skipped
+    }
+
     /// Turn on the loan tracker of RFC-0013 §11.4 as well (module docs of `interp::dbg`), for
     /// the rest of this run: every pointer carries its loan, a write invalidates the loans it
     /// does not go through, and a slot is poisoned after a move-out, a scope end and a
@@ -1617,6 +1630,12 @@ impl<'m, H: Host> Machine<'m, H> {
             return Ok(());
         };
         let Some(mut v) = a.first().and_then(|n| fr.env.get(n.as_str())).cloned() else {
+            // A marker whose operand has no value does nothing, so its loan, move or scope
+            // end is not tracked: say so instead of passing silently
+            // ([`Machine::loan_markers_skipped`]).
+            if !matches!(act, LoanAct::Skip | LoanAct::Run | LoanAct::Call(_)) {
+                self.loan_skipped.push(f.name.clone());
+            }
             return Ok(());
         };
         match act {

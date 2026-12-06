@@ -909,7 +909,9 @@ pub(super) fn entry_null_checks(m: &mut ir::Module) {
             } else {
                 Vec::new()
             };
-            insts.push(super::inst(&c, Op::FnPtrIsNull(p), line));
+            let test = super::inst(&c, Op::FnPtrIsNull(p), line);
+            super::borrowck::rewrote(&f.name, [test.clone()], []);
+            insts.push(test);
             let b = ir::Block {
                 label,
                 params: if j == 0 {

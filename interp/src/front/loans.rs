@@ -3470,6 +3470,7 @@ fn @main() -> u32 {{
             calls: Vec::new(),
             locals: Vec::new(),
             params: Vec::new(),
+            rewrite: Default::default(),
         };
         Marked {
             module,

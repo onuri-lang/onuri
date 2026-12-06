@@ -1524,7 +1524,9 @@ thread_local! {
 
 /// The source functions that the runs of this thread since the last call ran as plain IR,
 /// because their marked IR could not be lined up with the compiled function
-/// (`borrowck::loan_funcs`, `LoanFuncs::untracked`), each once. The loan tracker sees no
+/// (`borrowck::loan_funcs`, `LoanFuncs::untracked`), each once.
+/// Also every function in which the tracker skipped a marker because its operand had no value
+/// (`Machine::loan_markers_skipped`). The loan tracker sees no
 /// `borrow.*` loan, no `move` and no scope end inside such a function, so a clean run of a
 /// program that has one is **not** evidence that its loans are sound (review of #182): a
 /// campaign counts these programs and reports an acceptance by the IR check alone among them
@@ -1610,7 +1612,14 @@ pub fn run_marked(marked: &borrowck::Marked, checks: DebugChecks, src: &str) -> 
         if let Some(l) = &loans {
             vm.enable_loan_tracker(l);
         }
-        if let Err(d) = vm.run_entry() {
+        let r = vm.run_entry();
+        // A marker the tracker skipped is a loan it did not follow: counted with the
+        // functions that ran untracked ([`take_untracked`]).
+        UNTRACKED.with(|u| {
+            u.borrow_mut()
+                .extend(vm.loan_markers_skipped().iter().cloned())
+        });
+        if let Err(d) = r {
             match classify(&d) {
                 None => {}
                 Some(c) if c.starts_with("internal") => {

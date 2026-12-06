@@ -809,7 +809,7 @@ fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
     files.sort();
     let mut faults = 0;
     let mut bad = Vec::new();
-    for want in REVIEW_182 {
+    for want in REVIEW_182.iter().chain(REVIEW_182_ROUND_2) {
         assert!(
             files.iter().any(|f| f.file_name().unwrap() == *want),
             "{want} is missing"
@@ -839,7 +839,9 @@ fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
         match &tracked {
             Verdict::Hole { class, .. }
                 if class == "dynamic loan violation"
-                    || (class == "stale read" && !REVIEW_182.contains(&name.as_str())) =>
+                    || (class == "stale read"
+                        && !REVIEW_182.contains(&name.as_str())
+                        && !REVIEW_182_ROUND_2.contains(&name.as_str())) =>
             {
                 faults += 1
             }
@@ -847,7 +849,7 @@ fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    assert!(faults >= 23, "{faults} faults");
+    assert!(faults >= 26, "{faults} faults");
 }
 
 /// The programs of `tests/data/tracker` that the review of #182 found running clean under the
@@ -1076,6 +1078,106 @@ global var G: FixedVec<u32, 4> = FixedVec::new();
         "{diag}"
     );
 }
+
+/// Review of #182, round 2. `borrowck::remark` puts the markers back into a function the
+/// frontend rewrote after the capture. Its first version matched a marked instruction with
+/// the first instruction on the same line that was the same "up to operand names", so in a
+/// poll function where `keep_across_await` spills an integer right in front of a marked store
+/// on the same source line, the loan's marker was attached to the spill and the real store
+/// ran with no loan: a write through a stale `&mut` ran clean, and since erasing the markers
+/// still gave the module's function, nothing was counted as untracked.
+///
+/// Now the match is exact against what the rewrite itself reports
+/// (`MarkedFunc::rewrite`), and a post-condition checks that every `%bk.N` is used by exactly
+/// the instructions that had it. The reproducer and its two controls fault (they are in
+/// `tests/data/tracker`, so the test above also requires both checkers to reject them, the
+/// physical checks to run them clean and no function to be untracked); the safe twin, with
+/// the write by name before the borrow, is accepted by both checkers and runs clean.
+#[test]
+fn a_loan_stays_on_its_store_when_a_spill_shares_its_line() {
+    for name in REVIEW_182_ROUND_2 {
+        let src = tracker_program(name);
+        let diag = tracker_fault(&src);
+        assert!(
+            diag.contains("a write through a stale pointer")
+                && diag.contains("unique loan made at line 12 of `@t.poll`")
+                && diag.contains("written through another path"),
+            "{name}: {diag}"
+        );
+        let mk = borrowck::test_only_without_old_checker(|| {
+            borrowck::compile_marked(&src, Candidate::A)
+        })
+        .unwrap();
+        let lf = borrowck::loan_funcs(&mk);
+        assert!(lf.untracked.is_empty(), "{name}: {:?}", lf.untracked);
+        // In the function the tracker runs, the loan of `let r = &mut n;` is the address of
+        // exactly one store, as in the captured function.
+        let stores = |f: &onuri_interp::ir::Func| -> Vec<String> {
+            let bk: Vec<&str> = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        borrowck::marker(&i.op),
+                        Some((borrowck::Marker::Unique | borrowck::Marker::TwoPhase, ..))
+                    )
+                })
+                .filter_map(|i| i.dest.as_deref())
+                .collect();
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter_map(|i| match &i.op {
+                    Op::Store(p, _) if bk.contains(&p.as_str()) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (captured, run) = (
+            stores(&mk.func("@t.poll").unwrap().func),
+            stores(&lf.funcs["@t.poll"].func),
+        );
+        assert!(!captured.is_empty(), "{name}");
+        assert_eq!(captured, run, "{name}");
+    }
+    // The poll function of the reproducer is one the rewrite changed: a spill and a renamed
+    // operand.
+    let src = tracker_program(REVIEW_182_ROUND_2[0]);
+    let mk =
+        borrowck::test_only_without_old_checker(|| borrowck::compile_marked(&src, Candidate::A))
+            .unwrap();
+    let rw = &mk.func("@t.poll").unwrap().rewrite;
+    assert!(
+        rw.inserted
+            .iter()
+            .any(|i| matches!(&i.op, Op::Store(p, _) if p.starts_with("%keep.slot.")))
+            && !rw.renamed.is_empty(),
+        "{rw:?}"
+    );
+    // The safe twin.
+    let safe = src.replace(
+        "let j = input(1); let r = &mut n; n = 5;",
+        "let j = input(1); n = 5; let r = &mut n;",
+    );
+    assert_ne!(safe, src);
+    assert!(
+        matches!(fuzz::shadow(&safe), fuzz::Shadow::BothAccept),
+        "{:?}",
+        fuzz::shadow(&safe)
+    );
+    fuzz::take_untracked();
+    assert_eq!(fuzz::run_source(&safe), Verdict::Clean);
+    assert!(fuzz::take_untracked().is_empty());
+}
+
+/// The programs of `tests/data/tracker` of the second review round of #182: the reproducer
+/// and its two controls.
+const REVIEW_182_ROUND_2: &[&str] = &[
+    "async_stale_mut_store_beside_a_spill.onu",
+    "async_stale_mut_store_own_line.onu",
+    "async_stale_mut_store_no_spill.onu",
+];
 
 /// What the tracker cannot follow is counted, never silently run: a function whose marked IR
 /// does not line up with the module's function is named in `LoanFuncs::untracked`, and a run
