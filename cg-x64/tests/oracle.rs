@@ -620,6 +620,33 @@ fn function_pointers_are_unsupported_target() {
     }
 }
 
+/// RFC-0011 sections 4.10 and 7: an `import("lib", "sym")` extern is `unsupported_target` on
+/// cg-x64, whose images are static executables, also when no code calls it (the declarations
+/// are read from the module as written); the same program without the attribute lowers.
+#[test]
+fn imports_are_unsupported_target() {
+    for body in [
+        "    %v = const u32 1\n    call_extern @output(%v)\n    ret",
+        "    ret",
+    ] {
+        let src = |attr: &str| {
+            format!(
+                "onuri.ir 0\n{attr}extern fn @output(u32) -> unit\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n"
+            )
+        };
+        let m = onuri_interp::parse::parse(&src("import(\"libc.so\", \"output\")\n"))
+            .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let e = lower(&m).expect_err("an import");
+        assert!(e.starts_with("{\"error\": \"unsupported_target\""), "{e}");
+        assert!(
+            e.contains("\"inst\": \"import\"") && e.contains("@output"),
+            "{e}"
+        );
+        let m = onuri_interp::parse::parse(&src("")).unwrap();
+        lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
 #[path = "../../cg-a64/tests/fnptr_src_corpus/mod.rs"]
 mod fnptr_src_corpus;
 

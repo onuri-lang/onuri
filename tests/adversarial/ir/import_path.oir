@@ -1,0 +1,12 @@
+onuri.ir 0
+; From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+; Attacks: a path as the library of an import.
+import("/data/local/tmp/libevil.so", "getpid")
+extern fn @getpid() -> i32
+
+entry
+fn @main() -> u32 {
+^entry:
+    %r = const u32 1
+    ret %r
+}

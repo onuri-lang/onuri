@@ -1,0 +1,10 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: a `pub` import of another file, reached through a path: the call would name
+// `pkg::a::getpid`, not the extern the `unsafe` rule knows.
+use pkg::a::getpid;
+#[entry]
+fn main() -> u32 {
+    let p = getpid();
+    if p == 0 { return 0; }
+    return 1;
+}

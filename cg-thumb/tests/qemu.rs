@@ -655,6 +655,27 @@ const FNPTR_USES: [(&str, &str); 5] = [
     ("fnptr", "    ret"),
 ];
 
+/// RFC-0011 sections 4.6 and 4.10: Thumb has no foreign calls, so an `import("lib", "sym")`
+/// extern is `unsupported_target`, also when no code calls it.
+#[test]
+fn imports_are_unsupported_target() {
+    for body in ["    call_extern @wfi()\n    ret", "    ret"] {
+        let src = format!(
+            "onuri.ir 0\nimport(\"libc.so\", \"wfi\")\nextern fn @wfi() -> unit\nentry\nfn @main() -> unit {{\n^entry:\n{body}\n}}\n"
+        );
+        let m = parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        let Err(e) = lower(&m, &opts()) else {
+            panic!("lowered, but must fail:\n{src}");
+        };
+        assert_eq!(e.kind, "unsupported_target", "{}", e.to_json());
+        assert!(
+            e.extra.contains(&("inst", "import".to_string())),
+            "{}",
+            e.to_json()
+        );
+    }
+}
+
 /// RFC-0011 section 4.2: embedded is in maintenance, so cg-thumb rejects every function
 /// pointer form with a structured `unsupported_target` error naming it, and never
 /// miscompiles one. The last case has a `fnptr` only in a signature.

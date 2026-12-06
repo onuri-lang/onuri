@@ -1075,8 +1075,9 @@ pub(crate) const GENERATED_IMPORTS: &[&str] = &["rand_seed"];
 /// names declared with another signature. In a C library (RFC-0014) none is exempt: each
 /// extern of a `.so` is a host import.
 fn runtime_import(name: &str, sig: &Sig) -> bool {
-    // In a C library every extern is a real host import, which may call back (RFC-0014).
-    if c_library() {
+    // In a C library every extern is a real host import, which may call back (RFC-0014), and
+    // so is an `#[import(c = …)]` in any program, whatever its name (RFC-0011 4.5).
+    if c_library() || boundary::c_import(name) {
         return false;
     }
     let params: Option<Vec<Ty>> = sig
@@ -3326,6 +3327,21 @@ impl Fx<'_> {
                     ));
                 }
                 let (psigs, ret, ext) = (sig.params.clone(), sig.ret.clone(), sig.ext);
+                if ext && self.unsafe_depth == 0 && boundary::c_import(name) {
+                    // RFC-0011 4.10 and N1: a C import is a trust point. The declaration's
+                    // signature is the program's claim about foreign code, and C trusts every
+                    // argument, so each call states its invariant inside `unsafe`.
+                    return Err(boundary::unsafe_required(
+                        line,
+                        format!(
+                            "calling the C import `{name}` needs `unsafe`: the compiler cannot check a C function's signature or what it does with its arguments (RFC-0011 4.10, N1)"
+                        ),
+                    )
+                    .with(
+                        "fix",
+                        format!("write `unsafe {{ {name}(…) }}` and state the invariant the call relies on"),
+                    ));
+                }
                 if ext
                     && self.unsafe_depth == 0
                     && psigs.iter().any(|p| {
@@ -12372,6 +12388,23 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
                     ));
                 }
                 let ret = boundary::raw_word(ret, *line)?;
+                if let Some((lib, _)) = &attrs.import {
+                    // ADR-0030: `@rand_seed() -> u64` is the runtime's own routine in every
+                    // image; an import of that name would let a library choose the `Map` seed.
+                    if name == "rand_seed" {
+                        return Err(err(
+                            *line,
+                            format!(
+                                "`rand_seed` is the runtime's `Map` seed import and is never bound to a library: remove `#[import(c = \"{lib}\")]` or use another name"
+                            ),
+                        )
+                        .with("rule", "runtime_import_signature"));
+                    }
+                    boundary::set_c_import(name);
+                }
+                // RFC-0011 4.5 (S4): an import whose result is not `()` is must-use by
+                // default; `let _ = f();` discards it on purpose.
+                let must_use = &(*must_use || (attrs.import.is_some() && ret != Ty::Unit));
                 // The `Map` generator calls `@rand_seed() -> u64` and reuses a declaration the
                 // source wrote: any other signature would hand it a seed of the wrong width
                 // (ADR-0030).

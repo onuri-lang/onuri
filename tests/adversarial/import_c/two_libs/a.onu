@@ -1,0 +1,6 @@
+#[import(c = "libevil.so")]
+extern fn getpid() -> i32;
+pub fn f() -> u32 {
+    let _ = unsafe { getpid() };
+    return 1;
+}

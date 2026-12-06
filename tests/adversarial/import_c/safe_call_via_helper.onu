@@ -1,0 +1,9 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: the import called from a helper that is not marked in any way; the export that
+// reaches it is safe code.
+// lib
+#[import(c = "libc.so")]
+extern fn abort();
+fn helper() { abort(); }
+#[export("run")]
+pub fn run(a: u32) -> u32 { helper(); return a; }

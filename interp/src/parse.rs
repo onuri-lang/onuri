@@ -579,6 +579,12 @@ fn attr(s: &str, attrs: &mut Attrs, line: usize) -> R<bool> {
                 .and_then(|r| r.strip_suffix("\")"))
             {
                 attrs.export = Some(sym.to_string());
+            } else if let Some((lib, sym)) = s
+                .strip_prefix("import(\"")
+                .and_then(|r| r.strip_suffix("\")"))
+                .and_then(|r| r.split_once("\", \""))
+            {
+                attrs.import = Some((lib.to_string(), sym.to_string()));
             } else {
                 return Ok(false);
             }

@@ -433,6 +433,23 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
                             .with("inst", inst),
                     )
                 }
+                // RFC-0011 section 4.10: no import under `gpu`. A kernel runs on a device,
+                // where no C library is loaded.
+                Op::CallExtern(e, _)
+                    if f.attrs.gpu && m.ext(e).is_some_and(|x| x.attrs.import.is_some()) =>
+                {
+                    errs.push(
+                        cap_err(
+                            "gpu",
+                            f,
+                            i.line,
+                            format!(
+                                "calls the C import `{e}` under `cap(gpu)`: device code calls no C library (RFC-0011 4.10)"
+                            ),
+                        )
+                        .with("inst", "import"),
+                    )
+                }
                 Op::CallIndirect(p, _) => match ty.get(p.as_str()) {
                     Some(Ty::FnPtr(s)) if s.no_heap => {}
                     Some(t) => errs.push(
@@ -1851,7 +1868,47 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
             ));
         }
     }
+    // RFC-0011 sections 4.5 and 7: `import("lib", "sym")` belongs on an `extern fn`, `sym` is
+    // the extern's own name (the symbol is never mangled), and `lib` is a library file name.
+    for e in &m.externs {
+        let Some((lib, sym)) = &e.attrs.import else {
+            continue;
+        };
+        if e.name.strip_prefix('@') != Some(sym.as_str()) {
+            errs.push(
+                Diag::new(
+                    "verify",
+                    0,
+                    format!(
+                        "import(\"{lib}\", \"{sym}\") must name the extern's own symbol `{}`",
+                        e.name
+                    ),
+                )
+                .with("fn", e.name.clone()),
+            );
+        }
+        if !crate::ir::import_lib_ok(lib) {
+            errs.push(
+                Diag::new(
+                    "verify",
+                    0,
+                    format!(
+                        "import(\"{}\", \"{sym}\"): the library is a file name (letters, digits, `.`, `_`, `+`, `-`), not a path",
+                        lib.escape_default()
+                    ),
+                )
+                .with("fn", e.name.clone()),
+            );
+        }
+    }
     for f in &m.fns {
+        if f.attrs.import.is_some() {
+            errs.push(verify_err(
+                f,
+                f.line,
+                "import(…) belongs on an `extern fn`: a function with a body is not imported",
+            ));
+        }
         if let Some(sym) = &f.attrs.export {
             // RFC-0008 9.1: the IR name is the symbol, and no extern declares it.
             if f.name.strip_prefix('@') != Some(sym.as_str()) {

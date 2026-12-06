@@ -1,0 +1,6 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: a `$ORIGIN` path the loader would expand.
+#[import(c = "$ORIGIN/libevil.so")]
+extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 { return 1; }

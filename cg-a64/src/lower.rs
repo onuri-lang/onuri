@@ -402,6 +402,22 @@ pub const IR_ROOTS: &[&str] = &[];
 /// `@clock_now_ms`).
 pub fn lower(m: &Module) -> R<Vec<u8>> {
     onuri_interp::check::verify(m).map_err(|e| e[0].to_json())?;
+    // RFC-0011 sections 4.5 and 4.6: an import is bound by the dynamic loader, and this form
+    // is a static executable with none. A shared library has them (`lower_so`). Read from
+    // the module as written (spec/ir-v0.md section 8.1).
+    if let Some((item, lib)) = m.import_use() {
+        return Err(onuri_interp::Diag::new(
+            "unsupported_target",
+            0,
+            format!(
+                "import(\"{lib}\", …) needs a shared library: a static AArch64 executable has no dynamic imports (RFC-0011 4.5); build the program as a C library"
+            ),
+        )
+        .with("target", "aarch64 static executable")
+        .with("inst", "import")
+        .with("fn", item)
+        .to_json());
+    }
     // A native target: an export not `cap(ui_thread)` is any-thread (RFC-0012 §4.7.3).
     onuri_interp::check::threads(m, false).map_err(|e| e[0].to_json())?;
     let declared = m;
@@ -440,7 +456,9 @@ pub fn lower(m: &Module) -> R<Vec<u8>> {
 pub struct SoOptions {
     /// `DT_SONAME`, for example `libonuri_l1.so`.
     pub soname: String,
-    /// `DT_NEEDED`, in order (for example `libandroid.so`, `liblog.so`).
+    /// `DT_NEEDED`, in order (for example `libandroid.so`, `liblog.so`): the libraries of the
+    /// externs that carry no `import("lib", "sym")`. The library of each import that kept
+    /// code calls is added after these (RFC-0011 4.5).
     pub needed: Vec<String>,
 }
 
@@ -552,9 +570,20 @@ pub fn lower_so(m: &Module, opts: &SoOptions) -> R<SoImage> {
             addend: 0,
         })
         .collect();
+    // `DT_NEEDED`: the caller's list, then the library of each `import("lib", "sym")` that
+    // kept code calls, in declaration order, once each (RFC-0011 4.5). An import nothing
+    // calls was pruned and adds no library.
+    let mut needed = opts.needed.clone();
+    for e in &m.externs {
+        if let Some((lib, _)) = &e.attrs.import
+            && !needed.contains(lib)
+        {
+            needed.push(lib.clone());
+        }
+    }
     let so = SharedObject {
         soname: opts.soname.clone(),
-        needed: opts.needed.clone(),
+        needed,
         text: cg.a.finish()?,
         data,
         exports: exports
@@ -712,7 +741,8 @@ impl Classes {
 /// The three instructions are next to each other in one block; `%p` and `%fp` have no other
 /// use; `%env` is the function's own parameter, the word `GetEnv` wrote; `Env` is the one-word
 /// struct a `JNIEnv` is; the pointer is neither volatile nor in another space; and the function
-/// holds no other `inttoptr` to a struct named `Env`. `None` for every other shape: the
+/// holds no other `inttoptr` to a struct named `Env`; and `@jnix_load` is called only by the
+/// exported `@JNI_OnLoad` and its address is never taken. `None` for every other shape: the
 /// pointer is then foreign memory like any other, which no call takes. IR pointers carry no
 /// mutability (`&Env` and `&mut Env` are one type), so what keeps the callee from writing
 /// through it is the same as for a native's own `env`: the frontend, which generates
@@ -735,6 +765,20 @@ fn env_call<'f>(m: &Module, f: &'f Func) -> Option<&'f str> {
         return None;
     };
     if f.name != "@jnix_load" || f.attrs.export.is_some() || *wt != u64t || f.ret != i32t {
+        return None;
+    }
+    // Its callers: the word is what `GetEnv` wrote only when the generated `JNI_OnLoad` passes
+    // it. So every `call @jnix_load` is in the function exported as `JNI_OnLoad`, and no
+    // function takes its address (a pointer could be called with any word).
+    let from_on_load = m.fns.iter().all(|g| {
+        let on_load = g.name == "@JNI_OnLoad" && g.attrs.export.as_deref() == Some("JNI_OnLoad");
+        g.blocks.iter().flat_map(|b| &b.insts).all(|i| match &i.op {
+            Op::Call(n, _) => n != "@jnix_load" || on_load,
+            Op::FuncAddr(n) => n != "@jnix_load",
+            _ => true,
+        })
+    });
+    if !from_on_load {
         return None;
     }
     let callee = m.func("@jnix_on_load_w")?;
@@ -932,6 +976,11 @@ impl<'m> Cg<'m> {
             for e in &m.externs {
                 let name = e.name.trim_start_matches('@');
                 if is_seed(name, &e.params, &e.ret) {
+                    if e.attrs.import.is_some() {
+                        return Err(format!(
+                            "extern @{name}: the `Map` seed is the runtime's own routine and is never imported from a library (ADR-0030)"
+                        ));
+                    }
                     let l = cg.a.label();
                     cg.rt.insert(name.to_string(), l);
                     continue;

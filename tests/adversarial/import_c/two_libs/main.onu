@@ -1,0 +1,11 @@
+// From the implementing PR of RFC-0011 core step 3, the import half (ADR-0043).
+// Attacks: two files bind one symbol to two libraries; the program has one IR declaration,
+// so one of them would win silently.
+use pkg::a::f;
+#[import(c = "libc.so")]
+extern fn getpid() -> i32;
+#[entry]
+fn main() -> u32 {
+    let _ = unsafe { getpid() };
+    return f();
+}

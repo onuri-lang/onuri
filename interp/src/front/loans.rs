@@ -3795,9 +3795,12 @@ impl<'a> Fa<'a> {
 /// (RFC-0012 §4.7.3). Any other extern may re-enter every host-callable root (§8.3.3).
 fn runtime_import(m: &Module, e: &str) -> bool {
     let name = e.strip_prefix('@').unwrap_or(e);
+    // An `import("lib", "sym")` is a C function of a library, whatever its name: it may call
+    // back (RFC-0011 4.5).
     !m.c_library
-        && m.ext(e)
-            .is_some_and(|x| super::lower::runtime_import_types(name, &x.params, &x.ret))
+        && m.ext(e).is_some_and(|x| {
+            x.attrs.import.is_none() && super::lower::runtime_import_types(name, &x.params, &x.ret)
+        })
 }
 
 /// Whether `caller`'s call of extern `e` calls no program code: a runtime import outside a C
