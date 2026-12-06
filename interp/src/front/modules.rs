@@ -312,6 +312,12 @@ impl Parsed {
         }
         tree.insert("pkg".to_string());
         let mut raw_deps: BTreeMap<String, Vec<(Vec<String>, usize)>> = BTreeMap::new();
+        // ADR-0031: in a package with a JNI export, every file writes JNI handles as `&JString`.
+        let jni = files.iter().any(|(_, src)| {
+            lex::lex(src)
+                .map(|t| super::jni::uses_jni(&t))
+                .unwrap_or(false)
+        });
         for (file, src) in files {
             let rel = file.strip_suffix(".onu").unwrap_or(file);
             let mut path = vec!["pkg".to_string()];
@@ -334,8 +340,8 @@ impl Parsed {
             let toks = lex::lex(src).map_err(|d| d.with("file", file.clone()))?;
             let uses_text = super::uses_text(&toks, cand);
             let written = paths(&toks);
-            let f =
-                parse::parse_file_src(toks, Some(src)).map_err(|d| d.with("file", file.clone()))?;
+            let f = parse::parse_file_jni(toks, Some(src), jni)
+                .map_err(|d| d.with("file", file.clone()))?;
             // What the module names: every `use` path (groups expanded), then `pkg::…` paths in
             // code and paths through an imported name (`use pkg::a; … a::b::f()`).
             let mut deps: Vec<(Vec<String>, usize)> =
@@ -464,8 +470,36 @@ impl Parsed {
                     mangle(name)
                 };
                 if let Item::Fn(f) = it
+                    && f.jni.is_some()
+                {
+                    if !public {
+                        return Err(derr(
+                            "module",
+                            line,
+                            &m.file,
+                            format!(
+                                "`#[export(jni = \"…\")]` belongs on a `pub fn`: write `pub fn {name}`"
+                            ),
+                        ));
+                    }
+                    if !root {
+                        return Err(derr(
+                            "module",
+                            line,
+                            &m.file,
+                            format!(
+                                "the JNI native `{name}` is declared in the package's root file for now (`lib.onu`, ADR-0031): the generated `JNI_OnLoad` names it there"
+                            ),
+                        )
+                        .with("rule", "not_in_v0"));
+                    }
+                }
+                if let Item::Fn(f) = it
                     && let Some(sym) = &f.attrs.export
                 {
+                    if let Some(d) = super::jni::form_error(sym, line) {
+                        return Err(d.with("file", m.file.clone()));
+                    }
                     if !public {
                         return Err(derr(
                             "module",
@@ -1498,6 +1532,7 @@ fn stub(f: &FnDecl) -> FnDecl {
         line: 0,
         tasks: None,
         tasks_n: None,
+        jni: None,
     }
 }
 

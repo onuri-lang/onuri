@@ -1,0 +1,474 @@
+//! RFC-0011 core step 3 in the frontend: the JNI export form
+//! (`#[export(jni = "pkg.Class.method")]`, section 4.5; ADR-0031). Every
+//! compile-time rule of section 4.10 for natives has a program that must be
+//! rejected with its rule here; the generated `JNI_OnLoad` and glue run on the
+//! mock JVM, the static host and a real JVM in `cg-a64/tests/jni_roundtrip.rs`.
+
+use onuri_interp::Diag;
+use onuri_interp::check::check;
+use onuri_interp::front::{Candidate, compile_library, compile_with, jni, lower, modules};
+use onuri_interp::ir::{Module, Op};
+
+fn lib(src: &str) -> Result<Module, Diag> {
+    compile_library(src, Candidate::A)
+}
+
+fn rule(d: &Diag) -> String {
+    d.extra
+        .iter()
+        .find(|(k, _)| *k == "rule")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+/// `src` is rejected with `want` (the `rule` key, or the diagnostic kind).
+fn rejects(src: &str, want: &str) -> Diag {
+    let d = match lib(src) {
+        Ok(_) => panic!("accepted, want {want}:\n{src}"),
+        Err(d) => d,
+    };
+    assert!(
+        rule(&d) == want || d.kind == want,
+        "want {want}, got {}\n{src}",
+        d.to_json()
+    );
+    d
+}
+
+fn accepts(src: &str) -> Module {
+    let m = lib(src).unwrap_or_else(|d| panic!("{}\n{src}", d.to_json()));
+    check(&m).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    m
+}
+
+const NATIVE: &str = r#"
+#[export(jni = "dev.x.Echo.f")]
+pub fn f(env: &Env, cls: &JClass, s: Option<&JString>) -> Result<Option<&JString>, JniError> {
+    return Ok(s);
+}
+"#;
+
+#[test]
+fn the_rfc_form_compiles() {
+    let m = accepts(NATIVE);
+    // One dynamic symbol: the generated `JNI_OnLoad`. The native itself and
+    // its glue are plain functions; the glue is bound by `RegisterNatives`.
+    let exports: Vec<&str> = m
+        .fns
+        .iter()
+        .filter_map(|f| f.attrs.export.as_deref())
+        .collect();
+    assert_eq!(exports, ["JNI_OnLoad"]);
+    // The glue reads the class it checks against with an atomic load (the
+    // global reference is written once at load with release ordering).
+    let glue = m.fns.iter().find(|f| f.name == "@jnix_glue_0").unwrap();
+    assert!(
+        glue.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(&i.op, Op::AtomicLoad(_))),
+        "the glue loads the cached class with acquire ordering"
+    );
+}
+
+#[test]
+fn descriptors_come_from_the_signature() {
+    let src = r#"
+#[export(jni = "p.C.a")]
+pub fn a(env: &Env, cls: &JClass) {}
+#[export(jni = "p.C.b")]
+pub fn b(env: &Env, this: &JObject, x: i8, y: i16, z: u16, w: i32, v: i64, s: f32, t: f64, q: bool) -> bool { return q; }
+#[export(jni = "p.C.c")]
+pub fn c(env: &Env, cls: &JClass, o: Option<&JObject>, k: Option<&JClass>, s: Option<&JString>, e: Option<&JThrowable>) -> &JObject { return cls.as_object(); }
+#[export(jni = "p.C.d")]
+pub fn d(env: &Env, cls: &JClass, a: Option<&JByteArray>, b: Option<&JCharArray>, c: Option<&JShortArray>, i: Option<&JIntArray>, j: Option<&JLongArray>, f: Option<&JFloatArray>, g: Option<&JDoubleArray>) -> Result<Option<&JIntArray>, JniError> { return Ok(i); }
+#[export(jni = "p.C.e")]
+pub fn e(env: &Env, cls: &JClass) -> Result<(), JniError> { return Ok(()); }
+"#;
+    let r = jni::registrations_of(src);
+    // `as_object` is `std::jni`'s (core step 5): the registrations do not
+    // need the bodies.
+    assert_eq!(
+        r.unwrap(),
+        [
+            ("p.C.a".to_string(), "()V".to_string()),
+            ("p.C.b".into(), "(BSCIJFDZ)Z".into()),
+            (
+                "p.C.c".into(),
+                "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Throwable;)Ljava/lang/Object;".into()
+            ),
+            ("p.C.d".into(), "([B[C[S[I[J[F[D)[I".into()),
+            ("p.C.e".into(), "()V".into()),
+        ]
+    );
+}
+
+#[test]
+fn hand_written_jni_names_are_jni_export_form() {
+    for (sym, fix) in [
+        ("Java_dev_x_Echo_f", "jni = \"dev.x.Echo.f\""),
+        ("Java_p_Outer_00024Inner_f", "jni = \"p.Outer$Inner.f\""),
+        ("Java_p_q_1r_C_m", "jni = \"p.q_r.C.m\""),
+        ("JNI_OnLoad", "jni = \"pkg.Class.method\""),
+        ("JNI_OnUnload", "jni = \"pkg.Class.method\""),
+        ("JNI_OnLoad_onuri", "jni = \"pkg.Class.method\""),
+    ] {
+        let src = format!(
+            "#[export(\"{sym}\")]\npub fn f(a: u64, b: u64) -> u64 {{ return unsafe {{ a }}; }}\n"
+        );
+        let d = rejects(&src, "jni_export_form");
+        let f = d.extra.iter().find(|(k, _)| *k == "fix").unwrap().1.clone();
+        assert!(f.contains(fix), "{sym}: {f}");
+    }
+    // The same in a program that is not a C library.
+    let d = compile_with(
+        "#[export(\"Java_a_B_c\")]\npub fn c() -> u32 { return 1; }\n",
+        Candidate::A,
+    )
+    .unwrap_err();
+    assert_eq!(rule(&d), "jni_export_form");
+}
+
+#[test]
+fn platform_classes_are_jni_export_platform() {
+    for t in [
+        "java.lang.String.f",
+        "javax.crypto.Cipher.f",
+        "jdk.internal.misc.Unsafe.f",
+        "sun.misc.Unsafe.f",
+        "com.sun.X.f",
+        "android.app.Activity.f",
+        "dalvik.system.X.f",
+        "libcore.io.X.f",
+        "com.android.X.f",
+        "org.w3c.dom.X.f",
+        "org.xml.sax.X.f",
+        "org.ietf.jgss.X.f",
+        "org.json.X.f",
+        "org.apache.http.X.f",
+        "org.apache.harmony.X.f",
+    ] {
+        rejects(&NATIVE.replace("dev.x.Echo.f", t), "jni_export_platform");
+    }
+    accepts(&NATIVE.replace("dev.x.Echo.f", "androidx.core.Echo.f"));
+}
+
+#[test]
+fn targets_are_java_names() {
+    for t in [
+        "Echo",
+        "dev.x.Echo.<init>",
+        "dev..Echo.f",
+        "dev.x.Echo.1f",
+        "dev/x/Echo.f",
+    ] {
+        rejects(&NATIVE.replace("dev.x.Echo.f", t), "jni_export_form");
+    }
+    // A nested class is its binary name; a class without a package is fine.
+    accepts(&NATIVE.replace("dev.x.Echo.f", "dev.x.Outer$Inner.f"));
+    accepts(&NATIVE.replace("dev.x.Echo.f", "Echo.f"));
+    // A name too long for the glue's buffers.
+    let long = format!("dev.{}.Echo.f", "x".repeat(600));
+    rejects(&NATIVE.replace("dev.x.Echo.f", &long), "not_in_v0");
+}
+
+#[test]
+fn an_exact_repeat_is_jni_export_duplicate() {
+    let two = format!("{NATIVE}{}", NATIVE.replace("pub fn f(", "pub fn g("));
+    rejects(&two, "jni_export_duplicate");
+    // An overload (another descriptor) is another target.
+    let overload = format!(
+        "{NATIVE}\n#[export(jni = \"dev.x.Echo.f\")]\npub fn g(env: &Env, cls: &JClass, k: i32) -> i32 {{ return k; }}\n"
+    );
+    accepts(&overload);
+}
+
+#[test]
+fn the_receiver_is_this_jobject_or_cls_jclass() {
+    for recv in [
+        "this: &JString",
+        "cls: Option<&JClass>",
+        "k: i32",
+        "e: &Env",
+    ] {
+        rejects(&NATIVE.replace("cls: &JClass", recv), "jni_export_receiver");
+    }
+    rejects(
+        "#[export(jni = \"a.B.c\")]\npub fn c(env: &Env) {}\n",
+        "jni_export_form",
+    );
+    accepts(&NATIVE.replace("cls: &JClass", "this: &JObject"));
+}
+
+#[test]
+fn the_first_parameter_is_env() {
+    for first in ["env: u64", "env: &JObject", "env: &mut Env"] {
+        rejects(&NATIVE.replace("env: &Env", first), "jni_export_form");
+    }
+}
+
+#[test]
+fn an_object_parameter_is_nullable() {
+    rejects(
+        &NATIVE.replace("s: Option<&JString>", "s: &JString"),
+        "jni_nullable_param",
+    );
+}
+
+#[test]
+fn only_java_types_cross() {
+    for p in [
+        "n: u8",
+        "n: u32",
+        "n: u64",
+        "n: &str",
+        "n: *u8",
+        "n: Option<i32>",
+        "n: [i32; 2]",
+    ] {
+        rejects(
+            &NATIVE
+                .replace("s: Option<&JString>", p)
+                .replace("return Ok(s);", "return Ok(None);"),
+            "boundary_type",
+        );
+    }
+    for r in ["u32", "Result<i32, u8>", "Option<i32>", "&Env"] {
+        rejects(
+            &format!(
+                "#[export(jni = \"a.B.c\")]\npub fn c(env: &Env, cls: &JClass) -> {r} {{ loop {{}} }}\n"
+            ),
+            "boundary_type",
+        );
+    }
+}
+
+#[test]
+fn a_handle_is_written_as_a_reference_and_never_mut() {
+    // A bare handle type (it would be a value), and `&mut` of one.
+    rejects(
+        &NATIVE.replace("s: Option<&JString>", "s: Option<JString>"),
+        "boundary_type",
+    );
+    rejects(
+        &NATIVE.replace("s: Option<&JString>", "s: Option<&mut JString>"),
+        "boundary_type",
+    );
+    rejects(
+        &format!("{NATIVE}\nfn g(s: &mut JString) {{}}\n"),
+        "boundary_type",
+    );
+}
+
+#[test]
+fn safe_code_never_forges_or_reads_a_handle() {
+    // Making a handle from an integer, and reading or setting its reference,
+    // only inside `unsafe` (ADR-0031).
+    for body in [
+        "let h = JString { raw: 5u64 }; return Ok(Some(h));",
+        "match s { Some(h) => { let r = h.raw; } None => {} } return Ok(None);",
+        "match s { Some(h) => { var g: &JString = h; g.raw = 1u64; return Ok(Some(g)); } None => {} } return Ok(None);",
+    ] {
+        rejects(&NATIVE.replace("return Ok(s);", body), "unsafe_required");
+    }
+    accepts(&NATIVE.replace(
+        "return Ok(s);",
+        "unsafe { let h = JString { raw: 5u64 }; return Ok(Some(h)); }",
+    ));
+}
+
+#[test]
+fn safe_code_never_makes_an_env_or_a_vm() {
+    // `Env { functions: 0 }` and `JniXVm { functions: 0 }` are null pointers
+    // the glue and `JNI_OnLoad` would read through (review of #171): like a
+    // handle, only `unsafe` code makes one. Null or not is the same rule.
+    for body in [
+        "let e = Env { functions: 0 }; return f(&e, cls, s);",
+        "let e = Env { functions: 4096 }; return f(&e, cls, s);",
+        "let v = JniXVm { functions: 0 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
+        "let v = JniXVm { functions: 4096 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
+    ] {
+        rejects(&NATIVE.replace("return Ok(s);", body), "unsafe_required");
+    }
+    // Also in a helper; another file of the package cannot make one either.
+    rejects(
+        &format!(
+            "{NATIVE}\nfn a() -> i32 {{ let v = JniXVm {{ functions: 0 }}; return JNI_OnLoad(&v, 0); }}\n"
+        ),
+        "unsafe_required",
+    );
+    let files = vec![
+        ("lib.onu".to_string(), format!("use pkg::a;\n{NATIVE}")),
+        (
+            "a.onu".to_string(),
+            "pub fn x() { let e = Env { functions: 0 }; }\n".to_string(),
+        ),
+    ];
+    let d = lower::with_c_library(|| modules::compile_package(&files, Candidate::A))
+        .map(|_| ())
+        .unwrap_err();
+    // The generated `Env` belongs to the root file: another file cannot name it.
+    assert!(
+        d.msg.contains("unknown resource type `Env`"),
+        "{}",
+        d.to_json()
+    );
+}
+
+#[test]
+fn generated_locals_never_meet_program_names() {
+    // Every local of the generated glue is in the reserved `jnix_v_` space,
+    // so a program function of any short name is no `fn_name_shadowed`.
+    let mut src = NATIVE.to_string();
+    for n in [
+        "own", "nb", "db", "regd", "env", "recv", "first", "i", "x", "w0", "k0", "c0", "l0", "m0",
+        "q0", "a0", "p0", "g0", "n0", "d0", "f0",
+    ] {
+        src.push_str(&format!("fn {n}() -> i32 {{ return 1; }}\n"));
+    }
+    accepts(&src);
+}
+
+#[test]
+fn one_jni_target_per_function() {
+    // Two `#[export(jni = …)]` on one function: the first was dropped
+    // silently (review of #171).
+    let d = rejects(
+        "#[export(jni = \"dev.x.Echo.g\")]\n#[export(jni = \"dev.x.Echo.h\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { return 1; }\n",
+        "parse",
+    );
+    assert!(d.msg.contains("written once"), "{}", d.msg);
+    // Also the same target twice.
+    rejects(
+        "#[export(jni = \"dev.x.Echo.g\")]\n#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { return 1; }\n",
+        "parse",
+    );
+}
+
+#[test]
+fn float_and_double_natives_compile() {
+    // The glue's own locals never take the name of a type: `f32` and `f64`
+    // were renamed with the numbered locals (review of #171). 40 natives, so
+    // every numbered local passes 32 and 64 would be next to a type's digits.
+    let mut src = String::from(
+        "#[export(jni = \"dev.x.F.f\")]\npub fn f(env: &Env, cls: &JClass, x: f32, k: i32, y: f64) -> f64 { return (x as f64) + y + (k as f64); }\n#[export(jni = \"dev.x.F.g\")]\npub fn g(env: &Env, cls: &JClass, x: f32, s: Option<&JString>) -> Result<f32, JniError> { return Ok(x); }\n",
+    );
+    for k in 0..40 {
+        src.push_str(&format!(
+            "#[export(jni = \"dev.x.F.n{k}\")]\npub fn n{k}(env: &Env, cls: &JClass, x: f64) -> f32 {{ return x as f32; }}\n"
+        ));
+    }
+    accepts(&src);
+    let r = jni::registrations_of(&src).unwrap();
+    assert_eq!(r[0], ("dev.x.F.f".to_string(), "(FID)D".to_string()));
+    assert_eq!(r[1].1, "(FLjava/lang/String;)F");
+}
+
+#[test]
+fn generated_names_are_reserved_and_private() {
+    for item in [
+        "pub struct JString { raw: u64 }",
+        "pub struct Env { x: u32 }",
+        "pub enum JniError { A }",
+        "fn jnix_load(env: u64) -> i32 { return 0; }",
+        "global JNIX_CLS_0: Atomic<u64> = 0;",
+        "struct JniXVm { x: u32 }",
+    ] {
+        rejects(&format!("{NATIVE}\n{item}\n"), "jni_reserved");
+    }
+    // A user `JNI_OnLoad` that is not an export collides with the generated one.
+    rejects(&format!("{NATIVE}\nfn JNI_OnLoad() {{}}\n"), "jni_reserved");
+    // User code does not call the generated helpers or touch the cached
+    // classes: they make raw JNI calls and are what the glue checks against.
+    for body in [
+        "let k = JNIX_CLS_0.load(); return Ok(s);",
+        "jnix_n_throw(env, &b\"x\", &b\"y\"); return Ok(s);",
+        "let n = [0u8; 512]; let r = jnix_register(0u64, 0u64, n, n, f); return Ok(s);",
+    ] {
+        rejects(&NATIVE.replace("return Ok(s);", body), "private_item");
+    }
+}
+
+#[test]
+fn natives_run_on_any_thread() {
+    // A native touches a plain global: Java may call it on two threads at
+    // once (RFC-0011 4.8).
+    let src = format!(
+        "global var N: u32 = 0;\n{}",
+        NATIVE.replace("return Ok(s);", "N = N + 1; return Ok(s);")
+    );
+    // The thread rule of a native target (`cg-a64` runs it with more than one thread).
+    let m = accepts(&src);
+    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    assert!(
+        e.iter().any(|d| rule(d) == "thread_shared_global"
+            && d.msg.contains("`@N`")
+            && d.msg.contains("jnix_glue_0")),
+        "{e:?}"
+    );
+    // An `Atomic` is fine.
+    let m = accepts(&format!(
+        "global N: Atomic<u32> = 0;\n{}",
+        NATIVE.replace("return Ok(s);", "N.store(1); return Ok(s);")
+    ));
+    onuri_interp::check::threads(&m, false).unwrap();
+}
+
+#[test]
+fn where_a_native_may_not_be() {
+    // Not in a C library: a JVM loads a `.so`.
+    let d = compile_with(NATIVE, Candidate::A).unwrap_err();
+    assert_eq!(rule(&d), "not_in_v0", "{}", d.to_json());
+    // `ui_thread`: the recorded UI thread comes with RFC-0011 Android step 4.
+    rejects(
+        &NATIVE.replace("#[export(jni", "#[cap(ui_thread)]\n#[export(jni"),
+        "not_in_v0",
+    );
+    // Not `pub`.
+    let d = lib(&NATIVE.replace("pub fn f", "fn f")).unwrap_err();
+    assert!(d.msg.contains("pub fn"), "{}", d.to_json());
+    // Both forms at once.
+    let d = lib(&NATIVE.replace(
+        "#[export(jni = \"dev.x.Echo.f\")]",
+        "#[export(jni = \"dev.x.Echo.f\")]\n#[export(\"f\")]",
+    ))
+    .unwrap_err();
+    assert!(d.msg.contains("not both"), "{}", d.to_json());
+    // `#[jni_on_load]` comes with `std::jni`.
+    rejects(
+        &format!(
+            "{NATIVE}\n#[jni_on_load]\nfn load(env: &Env) -> Result<(), JniError> {{ return Ok(()); }}\n"
+        ),
+        "not_in_v0",
+    );
+    // In a submodule: the root file only, for now (ADR-0031).
+    let files = [
+        (
+            "lib.onu".to_string(),
+            "pub fn k() -> u32 { return 1; }\n".to_string(),
+        ),
+        ("a.onu".to_string(), NATIVE.to_string()),
+    ];
+    let d = lower::with_c_library(|| modules::compile_package(&files, Candidate::A))
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(rule(&d), "not_in_v0", "{}", d.to_json());
+}
+
+#[test]
+fn programs_without_natives_keep_their_names() {
+    // `&JString` is the interim handle only in a package with a JNI native:
+    // elsewhere these are ordinary names and references.
+    let src = "
+struct JString { n: u32 }
+struct Env { k: u32 }
+fn len(s: &JString) -> u32 { return s.n; }
+#[entry]
+fn main() -> u32 {
+    let s = JString { n: 4 };
+    let e = Env { k: 1 };
+    return len(&s) + e.k;
+}
+";
+    compile_with(src, Candidate::A).unwrap();
+}

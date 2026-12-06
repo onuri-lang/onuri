@@ -1,0 +1,6 @@
+// From the adversarial review of PR #171 (RFC-0011 core step 3, ADR-0031).
+// Attacks: one function as a JNI native and a C export.
+// lib
+#[export(jni = "dev.x.Echo.g")]
+#[export("g")]
+pub fn g(env: &Env, cls: &JClass) -> i32 { return 1; }

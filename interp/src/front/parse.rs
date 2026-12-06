@@ -102,6 +102,9 @@ pub struct FnDecl {
     /// `#[tasks(N)]` with a `const` `N` (RFC-0012 4.1): its name, until it is replaced by its
     /// value (`tasks` is `Some(0)` meanwhile).
     pub tasks_n: Option<String>,
+    /// `#[export(jni = "pkg.Class.method")]` (RFC-0011 4.5): the Java native method this
+    /// function implements. Frontend-only: the generated glue registers it (`front::jni`).
+    pub jni: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -389,6 +392,11 @@ struct P {
     last_pub: bool,
     /// `#[layout(c)]` was written before the item being parsed (RFC-0011 4.1).
     layout_c: bool,
+    /// The package has a JNI export (`front::jni`): `&JString` and the other JNI handle types
+    /// are the interim by-value handles of ADR-0031.
+    jni: bool,
+    /// `#[export(jni = "…")]` was written before the item being parsed.
+    jni_target: Option<String>,
 }
 
 type R<T> = Result<T, Diag>;
@@ -523,6 +531,23 @@ impl P {
         }
         if self.eat("&") {
             let m = self.eat_kw("mut");
+            // ADR-0031: in a package with a JNI export, `&JString` is the interim handle
+            // `JString`, a copy of the JNI reference that only lives for the native call.
+            if self.jni
+                && let Tok::Ident(h) = self.peek().clone()
+                && super::jni::is_handle(&h)
+                && !matches!(self.peek_at(1), Tok::Punct("::"))
+            {
+                if m {
+                    return Err(self
+                        .err(format!(
+                            "`&mut {h}`: a JNI handle is only shared, `&{h}` (RFC-0011 4.3)"
+                        ))
+                        .with("rule", "boundary_type"));
+                }
+                self.next();
+                return Ok(TyExpr::Named(h));
+            }
             return Ok(TyExpr::Ref(m, Box::new(self.ty()?)));
         }
         if self.eat("*") {
@@ -567,6 +592,13 @@ impl P {
             return Ok(TyExpr::Result(Box::new(ok), Box::new(e)));
         }
         let name = self.ident()?;
+        if self.jni && super::jni::is_handle(&name) && !self.is("::") {
+            return Err(self
+                .err(format!(
+                    "write `&{name}`: a JNI handle is a reference that lives for the native call (RFC-0011 4.3, 4.4)"
+                ))
+                .with("rule", "boundary_type"));
+        }
         if STD_TYPES.contains(&name.as_str()) {
             self.expect("<")?;
             let (mut args, mut n) = (Vec::new(), None);
@@ -622,6 +654,11 @@ impl P {
         let (mut drop, mut must_use, mut tasks, mut tasks_n) = (None, false, None, None);
         while self.eat("#[") {
             let name = self.ident()?;
+            if name == "jni_on_load" {
+                return Err(self
+                    .err("`#[jni_on_load]` is not in v0 yet: it comes with `std::jni` (RFC-0011 section 8, core step 5; ADR-0031)")
+                    .with("rule", "not_in_v0"));
+            }
             if name != "entry" && name != "must_use" {
                 self.expect("(")?;
             }
@@ -638,6 +675,27 @@ impl P {
                     self.expect(")")?;
                 }
                 "export" => {
+                    // `#[export(jni = "pkg.Class.method")]` (RFC-0011 4.5).
+                    if matches!(self.peek(), Tok::Ident(k) if k == "jni")
+                        && matches!(self.peek_at(1), Tok::Punct("="))
+                    {
+                        self.next();
+                        self.next();
+                        let Tok::Str(t) = self.next() else {
+                            return Err(self.err(
+                                "write the Java method as a string: `#[export(jni = \"pkg.Class.method\")]`",
+                            ));
+                        };
+                        if self.jni_target.is_some() {
+                            return Err(self.err(
+                                "`#[export(jni = \"…\")]` is written once: a function implements one Java method (RFC-0011 4.5)",
+                            ));
+                        }
+                        self.jni_target = Some(t);
+                        self.expect(")")?;
+                        self.expect("]")?;
+                        continue;
+                    }
                     let Tok::Str(sym) = self.next() else {
                         return Err(self.err("write the symbol as a string: `#[export(\"sym\")]`"));
                     };
@@ -813,8 +871,21 @@ impl P {
     fn item(&mut self) -> R<Item> {
         let mut attrs = Attrs::default();
         self.layout_c = false;
+        self.jni_target = None;
         let (drop, must_use, tasks, tasks_n) = self.attrs(&mut attrs)?;
         let layout_c = std::mem::take(&mut self.layout_c);
+        let jni = self.jni_target.take();
+        if jni.is_some()
+            && !self.is_kw("fn")
+            && !(self.is_kw("pub") && matches!(self.peek_at(1), Tok::Ident(s) if s == "fn"))
+        {
+            return Err(self.err("`#[export(jni = \"…\")]` belongs on a `pub fn` (RFC-0011 4.5)"));
+        }
+        if jni.is_some() && attrs.export.is_some() {
+            return Err(self.err(
+                "a function is either a JNI native (`#[export(jni = \"…\")]`) or a C export (`#[export(\"sym\")]`), not both",
+            ));
+        }
         if layout_c
             && !self.is_kw("struct")
             && !(self.is_kw("pub") && matches!(self.peek_at(1), Tok::Ident(s) if s == "struct"))
@@ -1070,6 +1141,7 @@ impl P {
                 line,
                 tasks,
                 tasks_n,
+                jni,
             }));
         }
         Err(self.err(format!(
@@ -1958,6 +2030,12 @@ pub fn parse_file(toks: Vec<Token>) -> R<File> {
 
 /// [`parse_file`], with the source the tokens were lexed from.
 pub fn parse_file_src(toks: Vec<Token>, src: Option<&str>) -> R<File> {
+    parse_file_jni(toks, src, false)
+}
+
+/// [`parse_file_src`] for a file of a package that has a JNI export (`jni`, ADR-0031): a JNI
+/// handle type is written `&JString` and parsed as the interim handle `JString`.
+pub fn parse_file_jni(toks: Vec<Token>, src: Option<&str>, jni: bool) -> R<File> {
     let tasks = toks
         .windows(3)
         .filter_map(|w| match (&w[0].tok, &w[1].tok, &w[2].tok) {
@@ -1974,6 +2052,8 @@ pub fn parse_file_src(toks: Vec<Token>, src: Option<&str>) -> R<File> {
         tasks,
         last_pub: false,
         layout_c: false,
+        jni,
+        jni_target: None,
     };
     let mut panic = None;
     while p.is("#![") && matches!(p.peek_at(1), Tok::Ident(a) if a == "panic") {

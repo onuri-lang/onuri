@@ -3,6 +3,7 @@
 
 pub mod borrowck;
 pub mod consts;
+pub mod jni;
 pub mod lex;
 pub mod loans;
 pub mod lower;
@@ -103,7 +104,7 @@ pub fn is_std_helper(name: &str) -> bool {
 }
 
 /// Whether a file uses text (RFC-0006), so the text library is linked in. The symbol of an
-/// `#[export("sym")]` is not text.
+/// `#[export("sym")]`, and the Java method of an `#[export(jni = "…")]`, are not text.
 fn uses_text(toks: &[lex::Token], cand: Candidate) -> bool {
     cand == Candidate::A
         && toks.iter().enumerate().any(|(i, t)| match &t.tok {
@@ -111,6 +112,12 @@ fn uses_text(toks: &[lex::Token], cand: Candidate) -> bool {
                 !(i >= 2
                     && matches!(&toks[i - 1].tok, lex::Tok::Punct("("))
                     && matches!(&toks[i - 2].tok, lex::Tok::Ident(e) if e == "export"))
+                    // `#[export(jni = "pkg.Class.method")]` names a Java method, not text.
+                    && !(i >= 4
+                        && matches!(&toks[i - 1].tok, lex::Tok::Punct("="))
+                        && matches!(&toks[i - 2].tok, lex::Tok::Ident(j) if j == "jni")
+                        && matches!(&toks[i - 3].tok, lex::Tok::Punct("("))
+                        && matches!(&toks[i - 4].tok, lex::Tok::Ident(e) if e == "export"))
             }
             lex::Tok::Ident(n) => TEXT_NAMES.contains(&n.as_str()),
             _ => false,

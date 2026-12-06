@@ -1,32 +1,51 @@
-//! Criterion 1c (ADR-0010), the JNI round trip, in the layers that run
-//! without an arm64 machine (ADR-0024):
+//! Criterion 1c (ADR-0010), the JNI round trip, and RFC-0011's JNI export form
+//! (`#[export(jni = …)]`, the generated `JNI_OnLoad`, ADR-0031) in the layers
+//! that run without an arm64 machine (ADR-0024):
 //!
 //! - **a64-sim against a mock JVM.** `tests/jni/echo.onu`, lowered by
-//!   `lower_so`, is loaded by a64-sim's dynamic loader and called through
-//!   its exports as a JVM would: `JNI_OnLoad(vm, NULL)`, then
-//!   `Java_dev_onuri_jni_Echo_echo(env, cls, s)`. The `JNIEnv` and
-//!   `JavaVM` are real JNI tables (jni.h's layout: a pointer to a pointer
-//!   to the function table) whose every slot is a host function, so a call
-//!   of any entry the library does not mean to use is caught by name. The
-//!   mock checks what CheckJNI checks for these calls (the `JNIEnv` passed
-//!   back, live handles, bounds, no call but the exempt ones while an
-//!   exception is pending) and plays a hostile AAPCS64 callee: junk above
-//!   every `jint`/`jboolean` result and in every caller-saved register,
-//!   and junk the library must keep in X18, X19–X28 and D8–D15.
-//! - **The same library in a static host** (`jni_host.rs`), which runs
-//!   on a64-sim and, with `ONURI_QEMU_AARCH64=1`, under `qemu-aarch64`.
-//! - **A real JVM** (`jvm.rs`), with `ONURI_JNI_JVM=1`, on an arm64
-//!   machine.
+//!   `lower_so`, is loaded by a64-sim's dynamic loader and used as a JVM
+//!   would: `JNI_OnLoad(vm, NULL)`, which must check the classes and bind the
+//!   natives with `RegisterNatives`, then each native through the code
+//!   address it registered. The `JNIEnv` and `JavaVM` are real JNI tables
+//!   (jni.h's layout: a pointer to a pointer to the function table) whose
+//!   every slot is a host function, so a call of any entry the library does
+//!   not mean to use is caught by name. The mock models the Java side: the
+//!   classes with their class loaders, superclasses and declared methods
+//!   (static or not, native or not), `RegisterNatives` as HotSpot does it
+//!   (the method may be found in a superclass and must be native), the boot,
+//!   platform and app loaders of HotSpot, and ART's `BootClassLoader`. It
+//!   checks what CheckJNI checks (the `JNIEnv` passed back, live references,
+//!   no call but the exempt ones while an exception is pending) and plays a
+//!   hostile AAPCS64 callee: junk above every `jint`/`jboolean` result and in
+//!   every caller-saved register, and junk the library must keep in X18,
+//!   X19–X28 and D8–D15.
+//! - **The same library in a static host** (`jni/host.rs`), which runs on
+//!   a64-sim and, with `ONURI_QEMU_AARCH64=1`, under `qemu-aarch64`.
+//! - **A real JVM**, with `ONURI_JNI_JVM=1`, on an arm64 machine.
 //!
-//! The attack list of the PR is here as must-pass tests: malformed input
-//! (lone surrogates), embedded NUL, strings at and past the buffer, a
-//! length the JVM lies about, a pending exception from every JNI call the
-//! library makes, an out-of-memory `NewString`, a failing `FindClass`,
-//! null table entries, a null `jstring`, version negotiation in
-//! `JNI_OnLoad`, the local references one call makes, and that Modified
-//! UTF-8 entries are never called.
+//! The attack list of the PR is here as must-pass tests. Round trip:
+//! malformed input (lone surrogates), embedded NUL, strings at and past the
+//! buffer, a length the JVM lies about, a pending exception from every JNI
+//! call the library makes, an out-of-memory `NewString`, a failing
+//! `FindClass`, null table entries, a null `jstring`, an object of the wrong
+//! class, the local references one call makes, and that Modified UTF-8 entries
+//! are never called. Export form: version negotiation in `JNI_OnLoad`; every
+//! check before the first registration; the boot, platform and ART boot
+//! loaders and two loaders refused; a probe that fails with another exception
+//! fails the load; a Java declaration that differs (static-ness, descriptor,
+//! missing, not native) or that is inherited fails the load; a registration
+//! that fails after another unregisters it; the failure path makes no call
+//! with an exception pending and always leaves a cause for Java; the names
+//! registered are the unmangled names in Modified UTF-8 with the generated
+//! descriptors, each once; no `Java_…` symbol exists to bind a native before
+//! `JNI_OnLoad`; `Err` without a pending exception throws
+//! `IllegalStateException`; a `jboolean` other than 0 or 1 traps; a null
+//! `JNIEnv*` traps; `JNI_OnLoad` run again on the same image (a second file
+//! name or class loader), succeeding or failing at each stage, never deletes
+//! or replaces a cached class a bound native reads, and a failed load deletes
+//! only the references it made; `jfloat` and `jdouble` through the glue.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use a64_sim::{Config, HostFns, Machine, SharedLib, mem};
 
@@ -43,9 +62,18 @@ const ENV_TABLE: u64 = ENV + 0x100;
 /// `JavaVM`: one word, the address of the invocation table behind it.
 const VM: u64 = 0x5100_0000;
 const VM_TABLE: u64 = VM + 0x100;
-const LIMIT: u64 = 20_000_000;
+const LIMIT: u64 = 40_000_000;
 const JUNK: u64 = 0x5a5a_a5a5_0000_0000;
-const CLS: u64 = 0x7600_0010;
+
+const ECHO_CLASS: &str = "dev/onuri/jni/Echo";
+const ECHO_DESC: &str = "(Ljava/lang/String;)Ljava/lang/String;";
+
+/// Loaders: 0 is the boot loader (`null` in Java).
+const APP: u32 = 1;
+const APP2: u32 = 2;
+const PLATFORM: u32 = 3;
+/// ART's `java.lang.BootClassLoader` instance.
+const ART_BOOT: u32 = 4;
 
 /// What the mock does wrong on purpose.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,8 +87,8 @@ enum Fault {
     RegionThrows,
     /// `NewString` returns NULL with `OutOfMemoryError` pending.
     NewStringOom,
-    /// `FindClass` returns NULL with `NoClassDefFoundError` pending.
-    FindClassFails,
+    /// `FindClass` of this class returns NULL with `NoClassDefFoundError`.
+    NoClass(&'static str),
     /// This slot of the `JNIEnv` table is NULL.
     NullEntry(&'static str),
     /// `GetEnv` returns `JNI_EVERSION`.
@@ -69,22 +97,181 @@ enum Fault {
     GetEnvNull,
     /// The `GetEnv` slot is NULL.
     GetEnvMissing,
+    /// `GetStaticMethodID(ClassLoader, "getPlatformClassLoader")` raises
+    /// `OutOfMemoryError` instead of finding it or `NoSuchMethodError`.
+    ProbeOom,
+    /// The `k`-th `RegisterNatives` call raises `NoSuchMethodError`.
+    RegisterFailsAt(usize),
+    /// The `k`-th `NewGlobalRef` call returns NULL with `OutOfMemoryError`.
+    GlobalRefOomAt(usize),
 }
+
+/// A Java object a reference refers to.
+#[derive(Clone, Debug, PartialEq)]
+enum Obj {
+    Class(String),
+    Loader(u32),
+    Str(Vec<u16>),
+    /// A reflected method: its declaring class.
+    Method(String),
+    Throwable(String, String),
+    /// An instance of a class without behaviour here (`java/lang/Integer`).
+    Other(String),
+}
+
+/// A Java class of the model.
+#[derive(Clone, Debug)]
+struct JClass {
+    name: String,
+    /// 0: the boot loader.
+    loader: u32,
+    sup: Option<String>,
+    /// (name, descriptor, static, native).
+    methods: Vec<(String, String, bool, bool)>,
+}
+
+/// The Java side: its classes and which VM it is.
+#[derive(Clone, Debug)]
+struct Model {
+    /// ART: no `ClassLoader.getPlatformClassLoader()`, and `java.lang.BootClassLoader`.
+    art: bool,
+    classes: Vec<JClass>,
+}
+
+impl Model {
+    fn hotspot() -> Model {
+        let mut classes: Vec<JClass> = [
+            ("java/lang/Object", None),
+            ("java/lang/Class", Some("java/lang/Object")),
+            ("java/lang/String", Some("java/lang/Object")),
+            ("java/lang/Integer", Some("java/lang/Object")),
+            ("java/lang/ClassLoader", Some("java/lang/Object")),
+            ("java/lang/reflect/Method", Some("java/lang/Object")),
+            ("java/lang/Throwable", Some("java/lang/Object")),
+            ("java/lang/Error", Some("java/lang/Throwable")),
+            ("java/lang/Exception", Some("java/lang/Throwable")),
+            ("java/lang/RuntimeException", Some("java/lang/Exception")),
+            (
+                "java/lang/IllegalArgumentException",
+                Some("java/lang/RuntimeException"),
+            ),
+            (
+                "java/lang/IllegalStateException",
+                Some("java/lang/RuntimeException"),
+            ),
+            (
+                "java/lang/StringIndexOutOfBoundsException",
+                Some("java/lang/RuntimeException"),
+            ),
+            ("java/lang/NoSuchMethodError", Some("java/lang/Error")),
+            ("java/lang/NoClassDefFoundError", Some("java/lang/Error")),
+            ("java/lang/OutOfMemoryError", Some("java/lang/Error")),
+        ]
+        .iter()
+        .map(|(n, s)| JClass {
+            name: n.to_string(),
+            loader: 0,
+            sup: s.map(String::from),
+            methods: vec![],
+        })
+        .collect();
+        classes.push(app_class(
+            ECHO_CLASS,
+            &[
+                ("loaded", "()Z", true, true),
+                ("echo", ECHO_DESC, true, true),
+                ("main", "([Ljava/lang/String;)V", true, false),
+            ],
+        ));
+        Model {
+            art: false,
+            classes,
+        }
+    }
+
+    fn art() -> Model {
+        let mut m = Model::hotspot();
+        m.art = true;
+        m.classes.push(JClass {
+            name: "java/lang/BootClassLoader".into(),
+            loader: 0,
+            sup: Some("java/lang/ClassLoader".into()),
+            methods: vec![],
+        });
+        m
+    }
+
+    fn class(&self, n: &str) -> Option<&JClass> {
+        self.classes.iter().find(|c| c.name == n)
+    }
+
+    fn class_mut(&mut self, n: &str) -> &mut JClass {
+        self.classes.iter_mut().find(|c| c.name == n).unwrap()
+    }
+
+    fn is_subclass(&self, c: &str, of: &str) -> bool {
+        let mut at = Some(c.to_string());
+        while let Some(n) = at {
+            if n == of {
+                return true;
+            }
+            at = self.class(&n).and_then(|k| k.sup.clone());
+        }
+        false
+    }
+
+    /// HotSpot's `lookup_method`: the class, then its superclasses. The
+    /// declaring class and whether the method is static and native.
+    fn lookup(&self, c: &str, name: &str, desc: &str) -> Option<(String, bool, bool)> {
+        let mut at = Some(c.to_string());
+        while let Some(n) = at {
+            let k = self.class(&n)?;
+            if let Some((_, _, st, nat)) = k.methods.iter().find(|m| m.0 == name && m.1 == desc) {
+                return Some((n.clone(), *st, *nat));
+            }
+            at = k.sup.clone();
+        }
+        None
+    }
+}
+
+fn app_class(name: &str, methods: &[(&str, &str, bool, bool)]) -> JClass {
+    JClass {
+        name: name.into(),
+        loader: APP,
+        sup: Some("java/lang/Object".into()),
+        methods: methods
+            .iter()
+            .map(|(n, d, s, nat)| (n.to_string(), d.to_string(), *s, *nat))
+            .collect(),
+    }
+}
+
+/// A method id of the mock: (declaring class, name, descriptor, static).
+type Mid = (String, String, String, bool);
 
 /// The mock JVM's state.
 struct Jvm {
     fault: Fault,
-    /// Live local references to strings.
-    strings: HashMap<u64, Vec<u16>>,
-    /// Classes `FindClass` returned: handle -> name.
-    classes: HashMap<u64, String>,
+    model: Model,
+    /// Live references: handle -> (object, global).
+    refs: HashMap<u64, (Obj, bool)>,
     next: u64,
-    /// The pending exception: (class, message).
-    pending: Option<(String, String)>,
+    mids: Vec<Mid>,
+    /// The pending exception.
+    pending: Option<Obj>,
     /// Every JNI function called, in order.
     calls: Vec<&'static str>,
-    /// Local references made during the current native call.
+    /// Local references made during the current call.
     locals: usize,
+    /// `EnsureLocalCapacity` asked for.
+    capacity: Option<i32>,
+    /// Bound natives: (declaring class, name, descriptor) -> code address.
+    natives: BTreeMap<(String, String, String), u64>,
+    /// Each `RegisterNatives` call: (class, [(name, descriptor)]).
+    register_calls: Vec<(String, Vec<(String, String)>)>,
+    /// Each `UnregisterNatives` call's class.
+    unregistered: Vec<String>,
     /// What `GetEnv` was asked for.
     asked_version: Option<i32>,
 }
@@ -104,35 +291,93 @@ const EXEMPT: [&str; 10] = [
     "ReleaseStringCritical",
 ];
 
+/// A Modified UTF-8 C string as text (surrogate pairs joined).
+fn from_mutf8(b: &[u8]) -> Result<String, String> {
+    let mut units = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as u32;
+        let (u, w) = if c < 0x80 && c != 0 {
+            (c, 1)
+        } else if c & 0xE0 == 0xC0 && i + 1 < b.len() {
+            (((c & 0x1F) << 6) | (b[i + 1] as u32 & 0x3F), 2)
+        } else if c & 0xF0 == 0xE0 && i + 2 < b.len() {
+            (
+                ((c & 0x0F) << 12) | ((b[i + 1] as u32 & 0x3F) << 6) | (b[i + 2] as u32 & 0x3F),
+                3,
+            )
+        } else {
+            return Err(format!("not Modified UTF-8: {b:x?}"));
+        };
+        units.push(u as u16);
+        i += w;
+    }
+    String::from_utf16(&units).map_err(|e| e.to_string())
+}
+
 impl Jvm {
-    fn new(fault: Fault) -> Jvm {
+    fn new(fault: Fault, model: Model) -> Jvm {
         Jvm {
             fault,
-            strings: HashMap::new(),
-            classes: HashMap::new(),
+            model,
+            refs: HashMap::new(),
             next: 0x7700_0000,
+            mids: Vec::new(),
             pending: None,
             calls: Vec::new(),
             locals: 0,
+            capacity: None,
+            natives: BTreeMap::new(),
+            register_calls: Vec::new(),
+            unregistered: Vec::new(),
             asked_version: None,
         }
     }
 
-    fn new_ref(&mut self) -> u64 {
+    fn local(&mut self, o: Obj) -> u64 {
         self.next += 0x10;
         self.locals += 1;
+        self.refs.insert(self.next, (o, false));
         self.next
     }
 
     fn string(&mut self, units: &[u16]) -> u64 {
-        let h = self.new_ref();
-        self.strings.insert(h, units.to_vec());
-        h
+        self.local(Obj::Str(units.to_vec()))
+    }
+
+    fn obj(&self, h: u64, what: &str) -> Result<Obj, String> {
+        self.refs
+            .get(&h)
+            .map(|(o, _)| o.clone())
+            .ok_or_else(|| format!("{what}: {h:#x} is not a live reference"))
+    }
+
+    fn class_name(&self, h: u64, what: &str) -> Result<String, String> {
+        match self.obj(h, what)? {
+            Obj::Class(n) => Ok(n),
+            o => Err(format!("{what}: {o:?} is not a class")),
+        }
     }
 
     fn raise(&mut self, class: &str, msg: &str) {
         assert!(self.pending.is_none(), "raise with an exception pending");
-        self.pending = Some((class.into(), msg.into()));
+        self.pending = Some(Obj::Throwable(class.into(), msg.into()));
+    }
+
+    fn instance_of(&self, o: &Obj, c: &str) -> bool {
+        let rt = match o {
+            Obj::Class(_) => "java/lang/Class".to_string(),
+            Obj::Loader(k) if *k == ART_BOOT => "java/lang/BootClassLoader".into(),
+            Obj::Loader(_) => "java/lang/ClassLoader".into(),
+            Obj::Str(_) => "java/lang/String".into(),
+            Obj::Method(_) => "java/lang/reflect/Method".into(),
+            Obj::Throwable(t, _) | Obj::Other(t) => t.clone(),
+        };
+        self.model.is_subclass(&rt, c)
+    }
+
+    fn global_count(&self) -> usize {
+        self.refs.values().filter(|(_, g)| *g).count()
     }
 
     /// One call of host function `i`: arguments in X0..X7, result in X0.
@@ -183,33 +428,82 @@ impl Jvm {
         Ok(())
     }
 
+    fn mid(&mut self, mid: Mid) -> u64 {
+        self.mids.push(mid);
+        0x6600_0000 + 0x10 * self.mids.len() as u64
+    }
+
+    fn mid_of(&self, h: u64) -> Result<Mid, String> {
+        let k = (h.wrapping_sub(0x6600_0000) / 0x10) as usize;
+        if h < 0x6600_0010 || !h.is_multiple_of(0x10) || k > self.mids.len() {
+            return Err(format!("{h:#x} is not a method id"));
+        }
+        Ok(self.mids[k - 1].clone())
+    }
+
+    fn method_id(&mut self, m: &Machine, st: bool) -> Result<u64, String> {
+        let (c, name, desc) = (
+            self.class_name(m.x[1], "GetMethodID")?,
+            cstr(m, m.x[2])?,
+            cstr(m, m.x[3])?,
+        );
+        if st && c == "java/lang/ClassLoader" && name == "getPlatformClassLoader" {
+            if self.fault == Fault::ProbeOom {
+                self.raise("java/lang/OutOfMemoryError", "probe");
+                return Ok(0);
+            }
+            if !self.model.art && desc == "()Ljava/lang/ClassLoader;" {
+                return Ok(self.mid((c, name, desc, true)));
+            }
+        }
+        let known = matches!(
+            (c.as_str(), name.as_str(), desc.as_str(), st),
+            (
+                "java/lang/Class",
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                false
+            ) | (
+                "java/lang/reflect/Method",
+                "getDeclaringClass",
+                "()Ljava/lang/Class;",
+                false
+            )
+        );
+        if known {
+            return Ok(self.mid((c, name, desc, st)));
+        }
+        match self.model.lookup(&c, &name, &desc) {
+            Some((decl, s, _)) if s == st => Ok(self.mid((decl, name, desc, st))),
+            _ => {
+                self.raise("java/lang/NoSuchMethodError", &name);
+                Ok(0)
+            }
+        }
+    }
+
     fn env_fn(&mut self, m: &mut Machine, name: &'static str) -> Result<u64, String> {
         // `jint`/`jsize` arguments: a C callee reads only the low 32 bits.
         let int = |k: usize| m.x[k] as u32 as i32;
         Ok(match name {
             "GetStringLength" => {
-                let s = m.x[1];
-                let n = self
-                    .strings
-                    .get(&s)
-                    .ok_or_else(|| format!("GetStringLength of {s:#x}, not a live string"))?
-                    .len();
+                let Obj::Str(units) = self.obj(m.x[1], name)? else {
+                    return Err("GetStringLength of a non-string".into());
+                };
                 match self.fault {
                     Fault::LengthThrows => {
                         self.raise("java/lang/IllegalStateException", "length");
                         0
                     }
                     Fault::LengthIs(v) => v as u32 as u64,
-                    _ => n as u64,
+                    _ => units.len() as u64,
                 }
             }
             "GetStringRegion" => {
                 let (s, start, len, buf) = (m.x[1], int(2), int(3), m.x[4]);
-                let units = self
-                    .strings
-                    .get(&s)
-                    .ok_or_else(|| format!("GetStringRegion of {s:#x}, not a live string"))?
-                    .clone();
+                let Obj::Str(units) = self.obj(s, name)? else {
+                    return Err("GetStringRegion of a non-string".into());
+                };
                 if self.fault == Fault::RegionThrows
                     || start < 0
                     || len < 0
@@ -246,25 +540,166 @@ impl Jvm {
                 }
             }
             "ExceptionCheck" => self.pending.is_some() as u64,
+            "ExceptionOccurred" => match self.pending.clone() {
+                Some(o) => self.local(o),
+                None => 0,
+            },
+            "ExceptionClear" => {
+                self.pending = None;
+                0
+            }
+            "Throw" => {
+                let o = self.obj(m.x[1], name)?;
+                if !matches!(o, Obj::Throwable(..)) {
+                    return Err(format!("Throw of {o:?}"));
+                }
+                self.pending = Some(o);
+                0
+            }
             "FindClass" => {
-                let name = cstr(m, m.x[1])?;
-                if self.fault == Fault::FindClassFails {
-                    self.raise("java/lang/NoClassDefFoundError", &name);
+                let n = from_mutf8(&cstr_bytes(m, m.x[1])?)?;
+                if matches!(self.fault, Fault::NoClass(c) if c == n)
+                    || self.model.class(&n).is_none()
+                {
+                    self.raise("java/lang/NoClassDefFoundError", &n);
                     0
                 } else {
-                    let h = self.new_ref();
-                    self.classes.insert(h, name);
-                    h
+                    self.local(Obj::Class(n))
                 }
             }
             "ThrowNew" => {
-                let class = self
-                    .classes
-                    .get(&m.x[1])
-                    .ok_or_else(|| format!("ThrowNew of {:#x}, not a class", m.x[1]))?
-                    .clone();
-                let msg = cstr(m, m.x[2])?;
+                let class = self.class_name(m.x[1], name)?;
+                if !self.model.is_subclass(&class, "java/lang/Throwable") {
+                    return Err(format!("ThrowNew of {class}, not a Throwable"));
+                }
+                let msg = from_mutf8(&cstr_bytes(m, m.x[2])?)?;
                 self.raise(&class, &msg);
+                0
+            }
+            "GetMethodID" => self.method_id(m, false)?,
+            "GetStaticMethodID" => self.method_id(m, true)?,
+            "CallObjectMethodA" => {
+                let (o, mid) = (self.obj(m.x[1], name)?, self.mid_of(m.x[2])?);
+                match (o, mid.1.as_str()) {
+                    (Obj::Class(c), "getClassLoader") => {
+                        let l = self.model.class(&c).map_or(0, |k| k.loader);
+                        if l == 0 {
+                            0
+                        } else {
+                            self.local(Obj::Loader(l))
+                        }
+                    }
+                    (Obj::Method(c), "getDeclaringClass") => self.local(Obj::Class(c)),
+                    (o, f) => return Err(format!("CallObjectMethodA {f} on {o:?}")),
+                }
+            }
+            "CallStaticObjectMethodA" => {
+                let mid = self.mid_of(m.x[2])?;
+                if mid.1 != "getPlatformClassLoader" || self.model.art {
+                    return Err(format!("CallStaticObjectMethodA {mid:?}"));
+                }
+                self.local(Obj::Loader(PLATFORM))
+            }
+            "ToReflectedMethod" => {
+                self.class_name(m.x[1], name)?;
+                let mid = self.mid_of(m.x[2])?;
+                if (m.x[3] & 0xff != 0) != mid.3 {
+                    return Err(format!(
+                        "ToReflectedMethod: isStatic {} for {mid:?}",
+                        m.x[3]
+                    ));
+                }
+                self.local(Obj::Method(mid.0))
+            }
+            "IsSameObject" => {
+                let a = if m.x[1] == 0 {
+                    None
+                } else {
+                    Some(self.obj(m.x[1], name)?)
+                };
+                let b = if m.x[2] == 0 {
+                    None
+                } else {
+                    Some(self.obj(m.x[2], name)?)
+                };
+                (a == b) as u64
+            }
+            "IsInstanceOf" => {
+                let o = self.obj(m.x[1], name)?;
+                let c = self.class_name(m.x[2], name)?;
+                self.instance_of(&o, &c) as u64
+            }
+            "NewGlobalRef" => {
+                let o = self.obj(m.x[1], name)?;
+                let k = self.calls.iter().filter(|c| **c == name).count() - 1;
+                if self.fault == Fault::GlobalRefOomAt(k) {
+                    self.raise("java/lang/OutOfMemoryError", "fault");
+                    return Ok(0);
+                }
+                self.next += 0x10;
+                self.refs.insert(self.next, (o, true));
+                self.next
+            }
+            "DeleteGlobalRef" | "DeleteLocalRef" => {
+                let global = name == "DeleteGlobalRef";
+                match self.refs.get(&m.x[1]) {
+                    Some((_, g)) if *g == global => {
+                        self.refs.remove(&m.x[1]);
+                    }
+                    _ => return Err(format!("{name} of {:#x}", m.x[1])),
+                }
+                0
+            }
+            "EnsureLocalCapacity" => {
+                self.capacity = Some(int(1));
+                0
+            }
+            "RegisterNatives" => {
+                let c = self.class_name(m.x[1], name)?;
+                let (at, n) = (m.x[2], int(3));
+                if n < 1 {
+                    return Err(format!("RegisterNatives with {n} methods"));
+                }
+                let k = self.register_calls.len();
+                let mut list = Vec::new();
+                let mut bound = Vec::new();
+                for i in 0..n as u64 {
+                    let mut w = [0u8; 24];
+                    m.mem
+                        .read(at + 24 * i, &mut w, mem::PROT_READ)
+                        .map_err(|a| format!("RegisterNatives: {a:#x} not readable"))?;
+                    let word =
+                        |j: usize| u64::from_le_bytes(w[8 * j..8 * j + 8].try_into().unwrap());
+                    let mname = from_mutf8(&cstr_bytes(m, word(0))?)?;
+                    let desc = from_mutf8(&cstr_bytes(m, word(1))?)?;
+                    if word(2) == 0 {
+                        return Err("RegisterNatives with a null fnPtr".into());
+                    }
+                    list.push((mname.clone(), desc.clone()));
+                    bound.push((mname, desc, word(2)));
+                }
+                self.register_calls.push((c.clone(), list));
+                if self.fault == Fault::RegisterFailsAt(k) {
+                    self.raise("java/lang/NoSuchMethodError", "fault");
+                    return Ok(JNI_ERR as u32 as u64);
+                }
+                for (mname, desc, f) in bound {
+                    match self.model.lookup(&c, &mname, &desc) {
+                        Some((decl, _, true)) => {
+                            self.natives.insert((decl, mname, desc), f);
+                        }
+                        _ => {
+                            self.raise("java/lang/NoSuchMethodError", &mname);
+                            return Ok(JNI_ERR as u32 as u64);
+                        }
+                    }
+                }
+                0
+            }
+            "UnregisterNatives" => {
+                let c = self.class_name(m.x[1], name)?;
+                self.natives.retain(|(k, _, _), _| *k != c);
+                self.unregistered.push(c);
                 0
             }
             other => return Err(format!("the library called {other}, which it never needs")),
@@ -303,14 +738,28 @@ enum Ret {
 
 fn ret_kind(name: &str) -> Ret {
     match name {
-        "GetStringLength" | "ThrowNew" | "GetEnv" => Ret::Int,
-        "ExceptionCheck" => Ret::Bool,
-        "NewString" | "FindClass" => Ret::Ptr,
+        "GetStringLength"
+        | "ThrowNew"
+        | "Throw"
+        | "GetEnv"
+        | "EnsureLocalCapacity"
+        | "RegisterNatives"
+        | "UnregisterNatives" => Ret::Int,
+        "ExceptionCheck" | "IsSameObject" | "IsInstanceOf" => Ret::Bool,
+        "NewString"
+        | "FindClass"
+        | "GetMethodID"
+        | "GetStaticMethodID"
+        | "CallObjectMethodA"
+        | "CallStaticObjectMethodA"
+        | "ToReflectedMethod"
+        | "NewGlobalRef"
+        | "ExceptionOccurred" => Ret::Ptr,
         _ => Ret::Void,
     }
 }
 
-fn cstr(m: &Machine, mut at: u64) -> Result<String, String> {
+fn cstr_bytes(m: &Machine, mut at: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let mut c = [0u8];
@@ -318,11 +767,15 @@ fn cstr(m: &Machine, mut at: u64) -> Result<String, String> {
             .read(at, &mut c, mem::PROT_READ)
             .map_err(|a| format!("C string at unmapped {a:#x}"))?;
         if c[0] == 0 {
-            return String::from_utf8(out).map_err(|e| e.to_string());
+            return Ok(out);
         }
         out.push(c[0]);
         at += 1;
     }
+}
+
+fn cstr(m: &Machine, at: u64) -> Result<String, String> {
+    from_mutf8(&cstr_bytes(m, at)?)
 }
 
 /// a64-sim with the library loaded and the JNI tables in place.
@@ -335,6 +788,10 @@ struct Sim {
 
 impl Sim {
     fn new(file: &[u8], fault: Fault, page: u64) -> Sim {
+        Sim::with(file, fault, Model::hotspot(), page)
+    }
+
+    fn with(file: &[u8], fault: Fault, model: Model, page: u64) -> Sim {
         let mut m = Machine::new(Config::default());
         m.setup_stack(&[b"jvm"], &[], None).unwrap();
         let fns = m
@@ -374,13 +831,12 @@ impl Sim {
             m,
             fns,
             lib,
-            jvm: Jvm::new(fault),
+            jvm: Jvm::new(fault, model),
         }
     }
 
-    /// Calls an export as the JVM would, with callee-saved junk to keep.
-    fn call(&mut self, sym: &str, args: &[u64]) -> Result<u64, String> {
-        let addr = self.lib.export(sym).ok_or(format!("no export {sym}"))?;
+    /// Calls code at `addr` as the JVM would, with callee-saved junk to keep.
+    fn call_at(&mut self, addr: u64, args: &[u64]) -> Result<u64, String> {
         let Sim { m, fns, jvm, .. } = self;
         for (k, x) in m.x.iter_mut().enumerate().take(29).skip(18) {
             *x = JUNK | (k as u64) << 8;
@@ -409,13 +865,46 @@ impl Sim {
     }
 
     fn on_load(&mut self) -> Result<i32, String> {
+        let addr = self.lib.export("JNI_OnLoad").ok_or("no JNI_OnLoad")?;
         // `reserved` is NULL, as HotSpot and ART pass it.
-        Ok(self.call("JNI_OnLoad", &[VM, 0])? as u32 as i32)
+        Ok(self.call_at(addr, &[VM, 0])? as u32 as i32)
+    }
+
+    /// The code address bound to `class.name desc`.
+    fn native(&self, class: &str, name: &str, desc: &str) -> Option<u64> {
+        self.jvm
+            .natives
+            .get(&(class.to_string(), name.to_string(), desc.to_string()))
+            .copied()
+    }
+
+    /// A static native of `class`, called with the class as receiver.
+    fn call_static(
+        &mut self,
+        class: &str,
+        name: &str,
+        desc: &str,
+        args: &[u64],
+    ) -> Result<u64, String> {
+        let f = self
+            .native(class, name, desc)
+            .ok_or(format!("{class}.{name}{desc} is not bound"))?;
+        let c = self.jvm.local(Obj::Class(class.into()));
+        let mut a = vec![ENV, c];
+        a.extend_from_slice(args);
+        self.jvm.calls.clear();
+        self.call_at(f, &a)
     }
 
     /// `Echo.echo(s)`: the result handle (0 for null).
     fn echo(&mut self, s: u64) -> Result<u64, String> {
-        self.call("Java_dev_onuri_jni_Echo_echo", &[ENV, CLS, s])
+        self.call_static(ECHO_CLASS, "echo", ECHO_DESC, &[s])
+    }
+
+    fn loaded_echo(file: &[u8], fault: Fault) -> Sim {
+        let mut sim = Sim::new(file, fault, 16384);
+        assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+        sim
     }
 }
 
@@ -429,18 +918,25 @@ fn so() -> Vec<u8> {
     build(ECHO).file
 }
 
-/// Echo of `units` on a fresh mock: (result, the mock afterwards).
+/// Echo of `units` on a fresh, loaded mock: (result, the mock afterwards).
 fn echo_once(file: &[u8], units: &[u16], fault: Fault) -> (Result<u64, String>, Jvm) {
-    let mut sim = Sim::new(file, fault, 16384);
+    let mut sim = Sim::loaded_echo(file, fault);
     let s = sim.jvm.string(units);
-    sim.jvm.calls.clear();
     let r = sim.echo(s);
     (r, sim.jvm)
 }
 
+fn pending(jvm: &Jvm) -> Option<(String, String)> {
+    match &jvm.pending {
+        Some(Obj::Throwable(c, m)) => Some((c.clone(), m.clone())),
+        None => None,
+        o => panic!("{o:?} pending"),
+    }
+}
+
 fn iae(jvm: &Jvm, msg: &str) {
     assert_eq!(
-        jvm.pending,
+        pending(jvm),
         Some((
             "java/lang/IllegalArgumentException".to_string(),
             msg.to_string()
@@ -455,10 +951,15 @@ fn library_has_the_1d_form() {
         std::fs::write(std::path::Path::new(&dir).join(SONAME), &so.file).unwrap();
     }
     println!("{SONAME}: {} bytes", so.file.len());
+    // `JNI_OnLoad` is the only dynamic symbol: no `Java_…` name exists for a
+    // JVM to bind before `RegisterNatives` runs (attack: natives called
+    // before `JNI_OnLoad`; name mangling against registration).
     let p = so_check::check_so(&so.file, &EXPORTS, &[]);
     // No imports and nothing for the loader to relocate.
     assert!(p.relocs.is_empty(), "{:?}", p.relocs);
     assert!(p.syms[1..].iter().all(|s| s.shndx != 0));
+    let bytes = String::from_utf8_lossy(&so.file);
+    assert!(!bytes.contains("Java_"), "a Java_ name in the library");
 }
 
 #[test]
@@ -470,21 +971,26 @@ fn a5_round_trips_on_a64_sim() {
         assert_eq!(sim.jvm.asked_version, Some(JNI_VERSION_1_6 as i32));
         let mut cases: Vec<Vec<u16>> = A5.iter().map(|s| s.encode_utf16().collect()).collect();
         cases.extend(at_limits());
+        let mut used = BTreeSet::new();
         for units in &cases {
             let s = sim.jvm.string(units);
             let r = sim.echo(s).unwrap();
+            used.extend(sim.jvm.calls.iter().copied());
             assert!(sim.jvm.pending.is_none(), "{:?}", sim.jvm.pending);
             assert_ne!(r, 0, "{units:x?}");
             assert_ne!(r, s, "a new string, not the argument");
-            assert_eq!(&sim.jvm.strings[&r], units, "page {page}");
+            assert_eq!(
+                sim.jvm.obj(r, "result").unwrap(),
+                Obj::Str(units.clone()),
+                "page {page}"
+            );
             // One local reference per call (the result), within JNI's 16.
             assert_eq!(sim.jvm.locals, 1);
         }
-        let used: BTreeSet<&str> = sim.jvm.calls.iter().copied().collect();
         assert_eq!(
             used,
             BTreeSet::from([
-                "GetEnv",
+                "IsInstanceOf",
                 "GetStringLength",
                 "GetStringRegion",
                 "ExceptionCheck",
@@ -496,15 +1002,66 @@ fn a5_round_trips_on_a64_sim() {
 }
 
 #[test]
-fn jni_on_load_runs_and_negotiates_the_version() {
-    let file = so();
-    let mut sim = Sim::new(&file, Fault::None, 16384);
-    let loaded = |sim: &mut Sim| sim.call("Java_dev_onuri_jni_Echo_loaded", &[ENV, CLS]);
-    assert_eq!(loaded(&mut sim).unwrap() & 0xff, 0, "before JNI_OnLoad");
+fn jni_on_load_registers_exactly_the_natives() {
+    let mut sim = Sim::new(&so(), Fault::None, 16384);
     assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
-    assert_eq!(loaded(&mut sim).unwrap() & 0xff, 1, "after JNI_OnLoad");
+    // Each native once, by its unmangled name and the descriptor generated
+    // from the Onuri signature, one `RegisterNatives` call per method.
+    assert_eq!(
+        sim.jvm.register_calls,
+        vec![
+            (
+                ECHO_CLASS.to_string(),
+                vec![("loaded".into(), "()Z".into())]
+            ),
+            (
+                ECHO_CLASS.to_string(),
+                vec![("echo".into(), ECHO_DESC.into())]
+            ),
+        ]
+    );
+    assert_eq!(sim.jvm.natives.len(), 2);
+    assert!(sim.jvm.pending.is_none());
+    // One global reference: `java.lang.String`, which `echo`'s glue checks
+    // its argument against.
+    assert_eq!(sim.jvm.global_count(), 1);
+    // The local references `JNI_OnLoad` leaves fit what it asked for.
+    let cap = sim.jvm.capacity.unwrap() as usize;
+    let live = sim.jvm.refs.values().filter(|(_, g)| !g).count();
+    assert!(live <= cap, "{live} locals, capacity {cap}");
+    // Every check comes before the first registration (RFC-0011 4.5, B5-2).
+    let first_reg = sim
+        .jvm
+        .calls
+        .iter()
+        .position(|c| *c == "RegisterNatives")
+        .unwrap();
+    let last_check = sim
+        .jvm
+        .calls
+        .iter()
+        .rposition(|c| {
+            matches!(
+                *c,
+                "GetMethodID"
+                    | "GetStaticMethodID"
+                    | "CallObjectMethodA"
+                    | "ToReflectedMethod"
+                    | "NewGlobalRef"
+            )
+        })
+        .unwrap();
+    assert!(last_check < first_reg, "{:?}", sim.jvm.calls);
+    // `loaded()` is true once it is bound.
+    let r = sim.call_static(ECHO_CLASS, "loaded", "()Z", &[]).unwrap();
+    assert_eq!(r & 0xff, 1);
+}
+
+#[test]
+fn jni_on_load_negotiates_the_version() {
+    let file = so();
     // A JVM that refuses 1.6, gives no JNIEnv, or has no GetEnv: the load
-    // fails with JNI_ERR, and `loaded` stays false.
+    // fails with JNI_ERR before any other call, and nothing is bound.
     for fault in [
         Fault::GetEnvVersion,
         Fault::GetEnvNull,
@@ -512,16 +1069,220 @@ fn jni_on_load_runs_and_negotiates_the_version() {
     ] {
         let mut sim = Sim::new(&file, fault, 16384);
         assert_eq!(sim.on_load().unwrap(), JNI_ERR, "{fault:?}");
-        assert_eq!(loaded(&mut sim).unwrap() & 0xff, 0, "{fault:?}");
+        assert!(sim.jvm.natives.is_empty());
+        assert!(
+            sim.jvm.calls.iter().all(|c| *c == "GetEnv"),
+            "{:?}",
+            sim.jvm.calls
+        );
+    }
+}
+
+/// A load that must fail: `JNI_ERR`, a pending exception for
+/// `System.loadLibrary` to throw, and (`bound_before`) whether a class was
+/// registered before the failure.
+fn load_fails(sim: &mut Sim, bound_before: bool) -> (String, String) {
+    assert_eq!(sim.on_load().unwrap(), JNI_ERR);
+    // Nothing stays bound, the failure path unregistered what it bound, and
+    // a load that failed before it published its cached classes deleted them
+    // (ADR-0031 section 6).
+    assert!(sim.jvm.natives.is_empty(), "{:?}", sim.jvm.natives);
+    if bound_before {
+        assert!(!sim.jvm.unregistered.is_empty());
+    } else {
+        assert!(sim.jvm.unregistered.is_empty());
+        assert_eq!(sim.jvm.global_count(), 0);
+    }
+    pending(&sim.jvm).expect("a cause is pending for Java")
+}
+
+#[test]
+fn class_loaders_that_are_not_the_apps_fail_the_load() {
+    let file = so();
+    // The boot loader (`getClassLoader()` is null), HotSpot's platform
+    // loader, and ART's `BootClassLoader` (attack: class-loader confusion).
+    for (loader, art, what) in [
+        (0, false, "boot class loader"),
+        (PLATFORM, false, "platform class loader"),
+        (ART_BOOT, true, "platform class loader"),
+    ] {
+        let mut model = if art { Model::art() } else { Model::hotspot() };
+        model.class_mut(ECHO_CLASS).loader = loader;
+        let mut sim = Sim::with(&file, Fault::None, model, 16384);
+        let (c, msg) = load_fails(&mut sim, false);
+        assert_eq!(c, "java/lang/IllegalStateException");
+        assert!(
+            msg.contains(what) && msg.contains("dev.onuri.jni.Echo"),
+            "{msg}"
+        );
+        assert!(!sim.jvm.calls.contains(&"RegisterNatives"));
+    }
+    // ART with the app's loader: no `getPlatformClassLoader`, whose
+    // `NoSuchMethodError` the probe clears; the load succeeds.
+    let mut sim = Sim::with(&file, Fault::None, Model::art(), 16384);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    assert_eq!(sim.jvm.natives.len(), 2);
+    // A probe that fails with anything else fails the load (fail closed):
+    // the `OutOfMemoryError` is what Java sees.
+    let mut sim = Sim::new(&file, Fault::ProbeOom, 16384);
+    let (c, _) = load_fails(&mut sim, false);
+    assert_eq!(c, "java/lang/OutOfMemoryError");
+}
+
+#[test]
+fn a_java_declaration_that_differs_fails_the_load() {
+    let file = so();
+    type Change = Box<dyn Fn(&mut JClass)>;
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "an instance method",
+            Box::new(|c: &mut JClass| c.methods[1].2 = false),
+        ),
+        (
+            "another descriptor",
+            Box::new(|c: &mut JClass| {
+                c.methods[1].1 = "(Ljava/lang/Object;)Ljava/lang/String;".into()
+            }),
+        ),
+        (
+            "no such method",
+            Box::new(|c: &mut JClass| {
+                c.methods.remove(1);
+            }),
+        ),
+    ];
+    for (what, change) in cases {
+        let mut model = Model::hotspot();
+        change(model.class_mut(ECHO_CLASS));
+        let mut sim = Sim::with(&file, Fault::None, model, 16384);
+        // `GetStaticMethodID` finds nothing: its `NoSuchMethodError` is what
+        // `System.loadLibrary` throws, before any registration.
+        let (c, _) = load_fails(&mut sim, false);
+        assert_eq!(c, "java/lang/NoSuchMethodError", "{what}");
+        assert!(!sim.jvm.calls.contains(&"RegisterNatives"), "{what}");
+    }
+}
+
+#[test]
+fn an_inherited_native_fails_the_load() {
+    // `echo` is a native of a superclass: `GetStaticMethodID` and HotSpot's
+    // `RegisterNatives` both find it through `Echo`, which would bind a
+    // method of a class the checks never looked at. The target class itself
+    // must declare it.
+    let mut model = Model::hotspot();
+    let mut sup = app_class("dev/onuri/jni/Base", &[("echo", ECHO_DESC, true, true)]);
+    sup.loader = 0;
+    model.classes.push(sup);
+    let echo = model.class_mut(ECHO_CLASS);
+    echo.methods.remove(1);
+    echo.sup = Some("dev/onuri/jni/Base".into());
+    let mut sim = Sim::with(&so(), Fault::None, model, 16384);
+    let (c, msg) = load_fails(&mut sim, false);
+    assert_eq!(c, "java/lang/IllegalStateException");
+    assert!(msg.contains("inherited"), "{msg}");
+    assert!(!sim.jvm.calls.contains(&"RegisterNatives"));
+}
+
+#[test]
+fn a_failed_registration_unregisters_what_was_bound() {
+    let file = so();
+    // `echo` is not `native` in Java: `loaded` is bound first, then
+    // `RegisterNatives` of `echo` fails. The failure path unregisters
+    // `Echo`, makes no call with the exception pending (the mock refuses
+    // one), and throws the `NoSuchMethodError` again.
+    let mut model = Model::hotspot();
+    model.class_mut(ECHO_CLASS).methods[1].3 = false;
+    let mut sim = Sim::with(&file, Fault::None, model, 16384);
+    let (c, _) = load_fails(&mut sim, true);
+    assert_eq!(c, "java/lang/NoSuchMethodError");
+    assert_eq!(sim.jvm.unregistered, [ECHO_CLASS]);
+    // The cached `String` class stays: `loaded` was bound and may run.
+    assert_eq!(sim.jvm.global_count(), 1);
+    // A failure of the first registration keeps it too: the class was
+    // published before the registrations, and a published reference is
+    // never deleted (a native that an earlier or a concurrent load of the
+    // image bound may be reading it). The next load uses it again.
+    let mut sim = Sim::new(&file, Fault::RegisterFailsAt(0), 16384);
+    assert_eq!(sim.on_load().unwrap(), JNI_ERR);
+    assert_eq!(pending(&sim.jvm).unwrap().0, "java/lang/NoSuchMethodError");
+    assert!(sim.jvm.natives.is_empty() && sim.jvm.unregistered.is_empty());
+    assert_eq!(sim.jvm.global_count(), 1);
+    sim.jvm.pending = None;
+    sim.jvm.fault = Fault::None;
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    assert_eq!(sim.jvm.global_count(), 1);
+    // `UnregisterNatives` unbinds every native of the class, also one that
+    // another library bound (RFC-0011 Android step 3 note): stated here.
+    let mut model = Model::hotspot();
+    model
+        .class_mut(ECHO_CLASS)
+        .methods
+        .push(("other".into(), "()V".into(), true, true));
+    model.class_mut(ECHO_CLASS).methods[1].3 = false;
+    let mut sim = Sim::with(&file, Fault::None, model, 16384);
+    sim.jvm
+        .natives
+        .insert((ECHO_CLASS.into(), "other".into(), "()V".into()), 0x1234);
+    load_fails(&mut sim, true);
+    assert!(sim.jvm.natives.is_empty());
+}
+
+#[test]
+fn every_failing_jni_call_in_jni_on_load_fails_the_load() {
+    let file = so();
+    // Every class lookup, and every entry the load uses being NULL: the load
+    // fails, with a cause pending, and never calls with one pending.
+    for c in [
+        "java/lang/Class",
+        "java/lang/reflect/Method",
+        "java/lang/ClassLoader",
+        ECHO_CLASS,
+        "java/lang/String",
+    ] {
+        let mut sim = Sim::new(&file, Fault::NoClass(c), 16384);
+        let (k, _) = load_fails(&mut sim, false);
+        assert_eq!(k, "java/lang/NoClassDefFoundError", "{c}");
+    }
+    for e in [
+        "FindClass",
+        "GetMethodID",
+        "GetStaticMethodID",
+        "CallObjectMethodA",
+        "ToReflectedMethod",
+        "IsSameObject",
+        "IsInstanceOf",
+        "ExceptionCheck",
+        "ExceptionOccurred",
+        "NewGlobalRef",
+        "EnsureLocalCapacity",
+        "RegisterNatives",
+    ] {
+        let mut sim = Sim::new(&file, Fault::NullEntry(e), 16384);
+        assert_eq!(sim.on_load().unwrap(), JNI_ERR, "{e}");
+        assert!(sim.jvm.natives.is_empty(), "{e}");
+        assert!(!sim.jvm.calls.contains(&e), "{e}");
     }
 }
 
 #[test]
 fn null_jstring_gives_null_without_a_jni_call() {
-    let file = so();
-    let mut sim = Sim::new(&file, Fault::None, 16384);
+    let mut sim = Sim::loaded_echo(&so(), Fault::None);
     assert_eq!(sim.echo(0).unwrap(), 0);
     assert!(sim.jvm.calls.is_empty() && sim.jvm.pending.is_none());
+}
+
+#[test]
+fn an_object_of_another_class_is_refused_before_onuri_runs() {
+    // Java declares `echo(String)`, but raw JNI or reflection can pass any
+    // object: the glue checks it with `IsInstanceOf` (RFC-0011 4.5, U5-1).
+    let mut sim = Sim::loaded_echo(&so(), Fault::None);
+    let o = sim.jvm.local(Obj::Other("java/lang/Integer".into()));
+    assert_eq!(sim.echo(o).unwrap(), 0);
+    iae(
+        &sim.jvm,
+        "onuri: parameter `s` of dev.onuri.jni.Echo.echo is not a java.lang.String",
+    );
+    assert_eq!(sim.jvm.calls, ["IsInstanceOf", "FindClass", "ThrowNew"]);
 }
 
 #[test]
@@ -552,7 +1313,7 @@ fn too_long_and_lying_lengths_throw_before_any_copy() {
     // Shorter than the string: GetStringRegion copies that prefix.
     let (r, jvm) = echo_once(&file, &[0x61, 0x62, 0x63], Fault::LengthIs(2));
     let r = r.unwrap();
-    assert_eq!(jvm.strings[&r], [0x61, 0x62]);
+    assert_eq!(jvm.obj(r, "result").unwrap(), Obj::Str(vec![0x61, 0x62]));
 }
 
 #[test]
@@ -568,37 +1329,26 @@ fn a_pending_exception_is_left_for_java() {
     ];
     for (fault, class) in cases {
         let (r, jvm) = echo_once(&file, &[0xD55C, 0xAE00], fault);
-        // The mock fails the test if any call but the exempt ones follows.
+        // The mock fails the test if any call but the exempt ones follows:
+        // `Err(JniError::Exception)` with one pending adds only the glue's
+        // `ExceptionCheck`.
         assert_eq!(r.unwrap(), 0, "{fault:?}");
-        assert_eq!(jvm.pending.as_ref().unwrap().0, class, "{fault:?}");
+        assert_eq!(pending(&jvm).unwrap().0, class, "{fault:?}");
+        assert_eq!(jvm.calls.last(), Some(&"ExceptionCheck"), "{fault:?}");
     }
-    // FindClass failing while throwing: its NoClassDefFoundError is what
-    // Java sees, and ThrowNew is not called.
-    let (r, jvm) = echo_once(&file, &[0xD800], Fault::FindClassFails);
-    assert_eq!(r.unwrap(), 0);
-    assert_eq!(
-        jvm.pending.as_ref().unwrap().0,
-        "java/lang/NoClassDefFoundError"
-    );
-    assert!(!jvm.calls.contains(&"ThrowNew"));
 }
 
 #[test]
 fn null_table_entries_give_null() {
     let file = so();
+    // (A NULL entry that `JNI_OnLoad` needs fails the load first: below.)
     for e in [
         "GetStringLength",
         "GetStringRegion",
-        "ExceptionCheck",
         "NewString",
-        "FindClass",
         "ThrowNew",
     ] {
-        let units: &[u16] = if e == "FindClass" || e == "ThrowNew" {
-            &[0xDC00]
-        } else {
-            &[0x41]
-        };
+        let units: &[u16] = if e == "ThrowNew" { &[0xDC00] } else { &[0x41] };
         let (r, jvm) = echo_once(&file, units, Fault::NullEntry(e));
         assert_eq!(r.unwrap(), 0, "{e}");
         assert!(!jvm.calls.contains(&e), "{e}");
@@ -607,32 +1357,28 @@ fn null_table_entries_give_null() {
 
 #[test]
 fn echo_tables_use_the_jni_h_slots() {
-    // echo.onu's tables put each entry at that slot: counted from the
+    // echo.onu's table puts each entry at that slot: counted from the
     // declarations (every field is one 8-byte word or an array of them, so
     // the C layout has no padding), and named by each line's comment.
-    let slots = |tag: &str| -> HashMap<String, usize> {
-        let body = ECHO
-            .split(&format!("pub struct {tag} {{"))
-            .nth(1)
-            .unwrap()
-            .split("\n}")
-            .next()
-            .unwrap();
-        let mut at = 0;
-        let mut out = HashMap::new();
-        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let (name, ty) = line.split_once(':').unwrap();
-            if let Some(n) = ty.trim().strip_prefix("[u64; ") {
-                at += n[..n.find(']').unwrap()].parse::<usize>().unwrap();
-                continue;
-            }
-            assert!(line.ends_with(&format!("// {at}")), "{line}");
-            out.insert(name.to_string(), at);
-            at += 1;
+    let body = ECHO
+        .split("pub struct Table {")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    let mut at = 0;
+    let mut slots = HashMap::new();
+    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (name, ty) = line.split_once(':').unwrap();
+        if let Some(n) = ty.trim().strip_prefix("[u64; ") {
+            at += n[..n.find(']').unwrap()].parse::<usize>().unwrap();
+            continue;
         }
-        out
-    };
-    let env = slots("JNINativeInterface");
+        assert!(line.ends_with(&format!("// {at}")), "{line}");
+        slots.insert(name.to_string(), at);
+        at += 1;
+    }
     for (name, k) in [
         ("find_class", "FindClass"),
         ("throw_new", "ThrowNew"),
@@ -641,20 +1387,16 @@ fn echo_tables_use_the_jni_h_slots() {
         ("get_string_region", "GetStringRegion"),
         ("exception_check", "ExceptionCheck"),
     ] {
-        assert_eq!(env[name], env_fn(k), "{name}");
+        assert_eq!(slots[name], env_fn(k), "{name}");
     }
-    assert_eq!(env.len(), 6);
-    let vm = slots("JNIInvokeInterface");
-    assert_eq!(
-        vm["get_env"],
-        VM_FNS.iter().position(|n| *n == "GetEnv").unwrap()
-    );
+    assert_eq!(slots.len(), 6);
 }
 
 #[test]
 fn jni_table_layout_matches_the_jdk() {
-    // The indices this file and echo.onu use are jni.h's. Where a JDK is
-    // installed, read its jni.h and compare every entry.
+    // The indices the frontend's generated glue, this file and echo.onu use
+    // are jni.h's. Where a JDK is installed, read its jni.h and compare every
+    // entry.
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("JAVA_HOME")
         .map(|h| vec![h.into()])
         .unwrap_or_default();
@@ -700,6 +1442,435 @@ fn jni_table_layout_matches_the_jdk() {
 }
 
 // ---------------------------------------------------------------------------
+// The export form beyond `echo`: small libraries, each loaded on the mock.
+
+/// Builds `src` and loads it with `classes` added to the HotSpot model.
+fn lib(src: &str, classes: Vec<JClass>) -> Sim {
+    let file = build_as(src, "libonuri_t.so").file;
+    let mut model = Model::hotspot();
+    model.classes.extend(classes);
+    Sim::with(&file, Fault::None, model, 16384)
+}
+
+#[test]
+fn err_without_a_pending_exception_throws_illegal_state() {
+    // RFC-0011 4.7: Java never gets a silent 0 or null.
+    let src = r#"
+#[export(jni = "dev.onuri.jni.E.f")]
+pub fn f(env: &Env, cls: &JClass, k: i32) -> Result<i32, JniError> {
+    if k == 0 { return Err(JniError::Version); }
+    if k == 1 { return Err(JniError::Exception); }
+    return Ok(k + 1);
+}
+"#;
+    let mut sim = lib(
+        src,
+        vec![app_class("dev/onuri/jni/E", &[("f", "(I)I", true, true)])],
+    );
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let r = sim
+        .call_static("dev/onuri/jni/E", "f", "(I)I", &[JUNK | 41])
+        .unwrap();
+    assert_eq!(
+        r as u32, 42,
+        "the `jint` argument is extended from its low 32 bits"
+    );
+    for (k, variant) in [(0, "Version"), (1, "Exception")] {
+        let r = sim
+            .call_static("dev/onuri/jni/E", "f", "(I)I", &[k])
+            .unwrap();
+        assert_eq!(r as u32, 0);
+        assert_eq!(
+            pending(&sim.jvm),
+            Some((
+                "java/lang/IllegalStateException".into(),
+                format!("onuri: JniError::{variant}")
+            ))
+        );
+        sim.jvm.pending = None;
+    }
+}
+
+#[test]
+fn a_jboolean_other_than_0_or_1_traps() {
+    let src = r#"
+#[export(jni = "dev.onuri.jni.B.f")]
+pub fn f(env: &Env, cls: &JClass, b: bool) -> bool {
+    return !b;
+}
+"#;
+    let mut sim = lib(
+        src,
+        vec![app_class("dev/onuri/jni/B", &[("f", "(Z)Z", true, true)])],
+    );
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    assert_eq!(
+        sim.call_static("dev/onuri/jni/B", "f", "(Z)Z", &[1])
+            .unwrap()
+            & 0xff,
+        0
+    );
+    // Junk above the byte is not part of a `jboolean`.
+    assert_eq!(
+        sim.call_static("dev/onuri/jni/B", "f", "(Z)Z", &[JUNK])
+            .unwrap()
+            & 0xff,
+        1
+    );
+    let e = sim
+        .call_static("dev/onuri/jni/B", "f", "(Z)Z", &[2])
+        .unwrap_err();
+    assert!(e.contains("boundary_bool"), "{e}");
+}
+
+#[test]
+fn a_null_jnienv_traps() {
+    let mut sim = Sim::loaded_echo(&so(), Fault::None);
+    let f = sim.native(ECHO_CLASS, "loaded", "()Z").unwrap();
+    let e = sim.call_at(f, &[0, 0]).unwrap_err();
+    assert!(e.contains("boundary_null"), "{e}");
+}
+
+#[test]
+fn instance_natives_overloads_and_modified_utf8_names() {
+    // An instance native (`GetMethodID`), two overloads of one name (two
+    // targets, RFC-0011 4.5), a method name outside the BMP (registered in
+    // Modified UTF-8: two 3-byte surrogates), every primitive type, and
+    // `JObject` parameters, which are not checked.
+    let src = r#"
+#[export(jni = "dev.onuri.jni.U.g")]
+pub fn g1(env: &Env, this: &JObject, x: i32) -> i32 { return x + 1; }
+#[export(jni = "dev.onuri.jni.U.g")]
+pub fn g2(env: &Env, this: &JObject, x: i64) -> i64 { return x + 2; }
+#[export(jni = "dev.onuri.jni.U.f𠀀")]
+pub fn h(env: &Env, cls: &JClass, a: i8, b: i16, c: u16, d: bool, o: Option<&JObject>, s: Option<&JString>) -> Option<&JObject> {
+    return o;
+}
+"#;
+    let hdesc = "(BSCZLjava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;";
+    let mut sim = lib(
+        src,
+        vec![app_class(
+            "dev/onuri/jni/U",
+            &[
+                ("g", "(I)I", false, true),
+                ("g", "(J)J", false, true),
+                ("f𠀀", hdesc, true, true),
+            ],
+        )],
+    );
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let names: Vec<(String, String)> = sim
+        .jvm
+        .register_calls
+        .iter()
+        .flat_map(|(_, l)| l.clone())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("g".to_string(), "(I)I".to_string()),
+            ("g".into(), "(J)J".into()),
+            ("f𠀀".into(), hdesc.into())
+        ]
+    );
+    let u = "dev/onuri/jni/U";
+    let this = sim.jvm.local(Obj::Other(u.into()));
+    let f = sim.native(u, "g", "(J)J").unwrap();
+    assert_eq!(sim.call_at(f, &[ENV, this, 40]).unwrap(), 42);
+    let o = sim.jvm.local(Obj::Other("java/lang/Integer".into()));
+    let s = sim.jvm.string(&[0x61]);
+    let r = sim
+        .call_static(u, "f𠀀", hdesc, &[1, 2, 3, 1, o, s])
+        .unwrap();
+    assert_eq!(r, o);
+    assert!(sim.jvm.pending.is_none());
+    // The `JString` parameter is checked, the `JObject` one is not.
+    assert_eq!(sim.jvm.calls, ["IsInstanceOf"]);
+}
+
+#[test]
+fn natives_of_two_classes_share_one_loader() {
+    let src = r#"
+#[export(jni = "dev.onuri.jni.A.f")]
+pub fn fa(env: &Env, cls: &JClass) -> i32 { return 1; }
+#[export(jni = "dev.onuri.jni.B.f")]
+pub fn fb(env: &Env, cls: &JClass) -> i32 { return 2; }
+"#;
+    let classes = || {
+        vec![
+            app_class("dev/onuri/jni/A", &[("f", "()I", true, true)]),
+            app_class("dev/onuri/jni/B", &[("f", "()I", true, true)]),
+        ]
+    };
+    let mut sim = lib(src, classes());
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    assert_eq!(sim.jvm.natives.len(), 2);
+    // B in another app loader: the load fails before any registration.
+    let mut cs = classes();
+    cs[1].loader = APP2;
+    let mut sim = lib(src, cs);
+    let (c, msg) = load_fails(&mut sim, false);
+    assert_eq!(c, "java/lang/IllegalStateException");
+    assert!(msg.contains("another class loader"), "{msg}");
+}
+
+/// The global references of the mock, sorted.
+fn globals(jvm: &Jvm) -> Vec<u64> {
+    let mut g: Vec<u64> = jvm
+        .refs
+        .iter()
+        .filter(|(_, v)| v.1)
+        .map(|(k, _)| *k)
+        .collect();
+    g.sort();
+    g
+}
+
+#[test]
+fn a_second_load_that_fails_keeps_the_classes_of_the_first() {
+    // Review of #171 (B1). HotSpot calls `JNI_OnLoad` again on the same image
+    // when the file is loaded under a second name (a hard link) or by a
+    // second class loader. That load failed before any registration and
+    // deleted the cached `String` class, which the natives the first load
+    // bound still read: `echo` then refused a valid `String` through a dead
+    // global reference.
+    let mut sim = Sim::new(&so(), Fault::None, 16384);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let before = globals(&sim.jvm);
+    assert_eq!(before.len(), 1);
+    type Fail = Box<dyn Fn(&mut Jvm)>;
+    let failures: Vec<Fail> = vec![
+        // Before the class checks are done.
+        Box::new(|j| j.model.class_mut(ECHO_CLASS).loader = PLATFORM),
+        Box::new(|j| j.fault = Fault::NoClass("java/lang/reflect/Method")),
+        // At the first registration, and at the second.
+        Box::new(|j| j.fault = Fault::RegisterFailsAt(j.register_calls.len())),
+        Box::new(|j| j.fault = Fault::RegisterFailsAt(j.register_calls.len() + 1)),
+    ];
+    for (k, fail) in failures.iter().enumerate() {
+        let model = sim.jvm.model.clone();
+        fail(&mut sim.jvm);
+        sim.jvm.calls.clear();
+        assert_eq!(sim.on_load().unwrap(), JNI_ERR, "{k}");
+        assert!(pending(&sim.jvm).is_some(), "{k}");
+        sim.jvm.pending = None;
+        sim.jvm.fault = Fault::None;
+        sim.jvm.model = model;
+        // The reference the first load published is the one still live: not
+        // deleted, not replaced.
+        assert_eq!(globals(&sim.jvm), before, "{k}");
+        assert!(!sim.jvm.calls.contains(&"DeleteGlobalRef"), "{k}");
+        assert!(!sim.jvm.calls.contains(&"NewGlobalRef"), "{k}");
+        // A failed registration unregistered the class (the natives are
+        // unbound: Java gets `UnsatisfiedLinkError`, nothing dangles). The
+        // glue of a thread already inside a native still has its class.
+        let f = match sim.native(ECHO_CLASS, "echo", ECHO_DESC) {
+            Some(f) => f,
+            None => {
+                assert!(k >= 2, "{k}");
+                assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+                sim.native(ECHO_CLASS, "echo", ECHO_DESC).unwrap()
+            }
+        };
+        let s = sim.jvm.string(&[0x61]);
+        let c = sim.jvm.local(Obj::Class(ECHO_CLASS.into()));
+        sim.jvm.calls.clear();
+        let r = sim.call_at(f, &[ENV, c, s]).unwrap();
+        assert!(sim.jvm.pending.is_none(), "{k}: {:?}", sim.jvm.pending);
+        assert_eq!(sim.jvm.obj(r, "echo").unwrap(), Obj::Str(vec![0x61]), "{k}");
+        // And an object of another class is still refused.
+        let o = sim.jvm.local(Obj::Other("java/lang/Integer".into()));
+        assert_eq!(sim.echo(o).unwrap(), 0, "{k}");
+        iae(
+            &sim.jvm,
+            "onuri: parameter `s` of dev.onuri.jni.Echo.echo is not a java.lang.String",
+        );
+        sim.jvm.pending = None;
+    }
+    assert_eq!(globals(&sim.jvm), before);
+}
+
+#[test]
+fn a_second_load_uses_the_cached_classes_again() {
+    // Review of #171 (N4): every further load made new global references
+    // and dropped the old ones without deleting them (1, 2, 3, … per class).
+    let mut sim = Sim::new(&so(), Fault::None, 16384);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let before = globals(&sim.jvm);
+    for _ in 0..3 {
+        sim.jvm.calls.clear();
+        assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+        assert_eq!(globals(&sim.jvm), before);
+        assert!(!sim.jvm.calls.contains(&"NewGlobalRef"));
+        assert!(!sim.jvm.calls.contains(&"DeleteGlobalRef"));
+        // The natives are registered again, to the same code: a second class
+        // loader's `Echo` is another class that needs its own binding.
+        assert_eq!(sim.jvm.natives.len(), 2);
+        let s = sim.jvm.string(&[0x62]);
+        let r = sim.echo(s).unwrap();
+        assert_eq!(sim.jvm.obj(r, "echo").unwrap(), Obj::Str(vec![0x62]));
+    }
+}
+
+#[test]
+fn a_failed_load_deletes_only_the_references_it_made() {
+    // Two cached classes (`String`, `Throwable`). The second `NewGlobalRef`
+    // fails: the first reference was made by this load and never published,
+    // so this load deletes it; the next load starts clean.
+    let src = r#"
+#[export(jni = "dev.onuri.jni.T.f")]
+pub fn f(env: &Env, cls: &JClass, s: Option<&JString>, t: Option<&JThrowable>) -> i32 {
+    return 7;
+}
+"#;
+    let d = "(Ljava/lang/String;Ljava/lang/Throwable;)I";
+    let class = || vec![app_class("dev/onuri/jni/T", &[("f", d, true, true)])];
+    let mut sim = lib(src, class());
+    sim.jvm.fault = Fault::GlobalRefOomAt(1);
+    let (c, _) = load_fails(&mut sim, false);
+    assert_eq!(c, "java/lang/OutOfMemoryError");
+    assert_eq!(
+        sim.jvm
+            .calls
+            .iter()
+            .filter(|c| **c == "DeleteGlobalRef")
+            .count(),
+        1
+    );
+    sim.jvm.pending = None;
+    sim.jvm.fault = Fault::None;
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let two = globals(&sim.jvm);
+    assert_eq!(two.len(), 2);
+    // A later load that fails the same way makes no reference at all (both
+    // are published) and deletes none.
+    sim.jvm.fault = Fault::GlobalRefOomAt(0);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    assert_eq!(globals(&sim.jvm), two);
+    sim.jvm.fault = Fault::None;
+    let s = sim.jvm.string(&[0x61]);
+    let t = sim
+        .jvm
+        .local(Obj::Throwable("java/lang/Error".into(), "x".into()));
+    assert_eq!(
+        sim.call_static("dev/onuri/jni/T", "f", d, &[s, t]).unwrap() as u32,
+        7
+    );
+    assert_eq!(sim.jvm.calls, ["IsInstanceOf", "IsInstanceOf"]);
+    // Wrong way round: refused against the right cached class each.
+    assert_eq!(
+        sim.call_static("dev/onuri/jni/T", "f", d, &[t, s]).unwrap() as u32,
+        0
+    );
+    iae(
+        &sim.jvm,
+        "onuri: parameter `s` of dev.onuri.jni.T.f is not a java.lang.String",
+    );
+}
+
+#[test]
+fn float_and_double_natives_round_trip() {
+    // Review of #171 (N1): `f32`/`f64` natives did not compile (the glue's
+    // hygiene renamed the type names), so "every primitive type" had no
+    // float or double behind it. AAPCS64: `jfloat`/`jdouble` arguments in
+    // V0.., integers and references in X2.., the result in V0. The mock
+    // overwrites V0-V7 and V16-V31 in every JNI call, so a float that the
+    // glue keeps across `IsInstanceOf` or `ThrowNew` must be saved.
+    let src = r#"
+#[export(jni = "dev.onuri.jni.F.f")]
+pub fn f(env: &Env, cls: &JClass, x: f32, k: i32, y: f64) -> f64 {
+    return (x as f64) + y + (k as f64);
+}
+#[export(jni = "dev.onuri.jni.F.g")]
+pub fn g(env: &Env, cls: &JClass, x: f32, s: Option<&JString>) -> f32 {
+    return x + 1.0f32;
+}
+#[export(jni = "dev.onuri.jni.F.h")]
+pub fn h(env: &Env, this: &JObject, x: f64) -> Result<f64, JniError> {
+    if x < 0.0f64 { return Err(JniError::Version); }
+    return Ok(x * 2.0f64);
+}
+"#;
+    let c = "dev/onuri/jni/F";
+    let gd = "(FLjava/lang/String;)F";
+    let mut sim = lib(
+        src,
+        vec![app_class(
+            c,
+            &[
+                ("f", "(FID)D", true, true),
+                ("g", gd, true, true),
+                ("h", "(D)D", false, true),
+            ],
+        )],
+    );
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let regs: Vec<(String, String)> = sim
+        .jvm
+        .register_calls
+        .iter()
+        .flat_map(|(_, l)| l.clone())
+        .collect();
+    assert_eq!(
+        regs,
+        [
+            ("f".to_string(), "(FID)D".to_string()),
+            ("g".into(), gd.into()),
+            ("h".into(), "(D)D".into())
+        ]
+    );
+    // Junk above the 32 bits of a `jfloat` and of a `jint`.
+    sim.m.vreg[0] = (1.5f32).to_bits() as u64 | JUNK;
+    sim.m.vreg[1] = (2.25f64).to_bits();
+    sim.call_static(c, "f", "(FID)D", &[JUNK | 7]).unwrap();
+    assert_eq!(f64::from_bits(sim.m.vreg[0]), 10.75);
+    // A float kept across the glue's `IsInstanceOf`.
+    let s = sim.jvm.string(&[0x61]);
+    sim.m.vreg[0] = (1.5f32).to_bits() as u64;
+    sim.call_static(c, "g", gd, &[s]).unwrap();
+    assert_eq!(sim.jvm.calls, ["IsInstanceOf"]);
+    assert_eq!(f32::from_bits(sim.m.vreg[0] as u32), 2.5);
+    // A refused object: 0.0 and `IllegalArgumentException`.
+    let o = sim.jvm.local(Obj::Other("java/lang/Integer".into()));
+    sim.m.vreg[0] = (1.5f32).to_bits() as u64;
+    sim.call_static(c, "g", gd, &[o]).unwrap();
+    assert_eq!(f32::from_bits(sim.m.vreg[0] as u32), 0.0);
+    iae(
+        &sim.jvm,
+        "onuri: parameter `s` of dev.onuri.jni.F.g is not a java.lang.String",
+    );
+    sim.jvm.pending = None;
+    // An instance native with `Result`: `Ok`, then `Err` (0.0 and
+    // `IllegalStateException`), NaN and -0.0 bit for bit.
+    let h = sim.native(c, "h", "(D)D").unwrap();
+    let this = sim.jvm.local(Obj::Other(c.into()));
+    for (x, want) in [
+        (4.0f64, 8.0f64),
+        (-0.0, -0.0),
+        (f64::INFINITY, f64::INFINITY),
+    ] {
+        sim.m.vreg[0] = x.to_bits();
+        sim.call_at(h, &[ENV, this]).unwrap();
+        assert_eq!(sim.m.vreg[0], want.to_bits(), "{x}");
+        assert!(sim.jvm.pending.is_none());
+    }
+    sim.m.vreg[0] = f64::NAN.to_bits();
+    sim.call_at(h, &[ENV, this]).unwrap();
+    assert!(f64::from_bits(sim.m.vreg[0]).is_nan());
+    sim.m.vreg[0] = (-4.0f64).to_bits();
+    sim.call_at(h, &[ENV, this]).unwrap();
+    assert_eq!(sim.m.vreg[0], 0);
+    assert_eq!(
+        pending(&sim.jvm),
+        Some((
+            "java/lang/IllegalStateException".to_string(),
+            "onuri: JniError::Version".to_string()
+        ))
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The static host (`jni/host.rs`): the same library and corpus as one
 // AArch64 process, on a64-sim and under qemu-aarch64.
 
@@ -720,13 +1891,24 @@ fn host_elf() -> (Vec<u8>, usize) {
     let exports = std::mem::take(&mut sim.lib.exports);
     let base = sim.lib.base;
     let cases = host_cases();
+    // The natives in registration order, as the generated `JNI_OnLoad` binds
+    // them: the host calls them by that order.
+    let order: Vec<(String, String)> = onuri_interp::front::jni::registrations_of(ECHO).unwrap();
+    assert_eq!(
+        order,
+        [
+            ("dev.onuri.jni.Echo.loaded".to_string(), "()Z".to_string()),
+            ("dev.onuri.jni.Echo.echo".into(), ECHO_DESC.into())
+        ]
+    );
     let elf = host::build(&so, &cases, |n| exports[n] - base + host::SO_BASE);
     (elf, cases.len())
 }
 
-/// What the host must print: `JNI_OnLoad`, `loaded()`, then one byte per case.
+/// What the host must print: `JNI_OnLoad`, two registrations, `loaded()`,
+/// then one byte per case.
 fn host_pass(n: usize) -> String {
-    format!("{}\n", "P".repeat(2 + n))
+    format!("{}\n", "P".repeat(3 + n))
 }
 
 #[test]
@@ -767,11 +1949,25 @@ fn static_host_on_qemu() {
 
 // ---------------------------------------------------------------------------
 // A real JVM (`jni/java/dev/onuri/jni/Echo.java`): `System.loadLibrary`,
-// `JNI_OnLoad`, the corpus through `echo` under -Xcheck:jni. It needs an
+// `JNI_OnLoad`, the corpus through `echo` under -Xcheck:jni, a library whose
+// Java declaration differs (the load must fail, RFC-0011 Android step 3), and
+// a library reloaded after its class loader was collected (B6-1). It needs an
 // arm64 JVM, so it runs only with `ONURI_JNI_JVM=1` (the `a64-native` job on
-// an arm64 runner). `ONURI_JNI_JAVA` and `ONURI_JNI_JAVAC` name the
-// commands (default `java` and `javac`; `java` may be a wrapper that runs an
-// arm64 JDK under qemu-user).
+// an arm64 runner). `ONURI_JNI_JAVA` and `ONURI_JNI_JAVAC` name the commands
+// (default `java` and `javac`; `java` may be a wrapper that runs an arm64
+// JDK under qemu-user).
+
+/// A library whose `Bad.echo` returns `int` where Java declares `String`.
+const BAD: &str = r#"
+#[export(jni = "dev.onuri.jni.Bad.echo")]
+pub fn echo(env: &Env, cls: &JClass, s: Option<&JString>) -> i32 { return 0; }
+"#;
+
+/// A library for the class-loader test: `Reload.ping()` is 7.
+const RELOAD: &str = r#"
+#[export(jni = "dev.onuri.jni.Reload.ping")]
+pub fn ping(env: &Env, cls: &JClass) -> i32 { return 7; }
+"#;
 
 #[test]
 fn jvm_round_trip() {
@@ -785,6 +1981,16 @@ fn jvm_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     std::fs::write(dir.join("lib").join(SONAME), so()).unwrap();
+    std::fs::write(
+        dir.join("lib").join("libonuri_jni_bad.so"),
+        build_as(BAD, "libonuri_jni_bad.so").file,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("lib").join("libonuri_jni_reload.so"),
+        build_as(RELOAD, "libonuri_jni_reload.so").file,
+    )
+    .unwrap();
     let corpus: String = host_cases()
         .iter()
         .map(|(u, e)| {
@@ -797,24 +2003,28 @@ fn jvm_round_trip() {
         })
         .collect();
     std::fs::write(dir.join("corpus.txt"), &corpus).unwrap();
-    let src = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/jni/java/dev/onuri/jni/Echo.java"
-    );
+    let srcs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/jni/java/dev/onuri/jni/");
+    let classes = dir.join("classes");
     let st = std::process::Command::new(&javac)
-        .args(["-d", dir.join("classes").to_str().unwrap(), src])
+        .args(["-d", classes.to_str().unwrap()])
+        .args(["Echo.java", "Bad.java", "Reload.java"].map(|f| format!("{srcs}{f}")))
         .status()
         .expect("javac");
     assert!(st.success(), "javac failed");
+    // `Reload` is loaded only by its own class loader, from its own
+    // directory: move it out of the application class path.
+    std::fs::create_dir_all(dir.join("reload/dev/onuri/jni")).unwrap();
+    std::fs::rename(
+        classes.join("dev/onuri/jni/Reload.class"),
+        dir.join("reload/dev/onuri/jni/Reload.class"),
+    )
+    .unwrap();
     let out = std::process::Command::new(&java)
         .arg("-Xcheck:jni")
         .arg(format!("-Djava.library.path={}", dir.join("lib").display()))
-        .args([
-            "-cp",
-            dir.join("classes").to_str().unwrap(),
-            "dev.onuri.jni.Echo",
-        ])
+        .args(["-cp", classes.to_str().unwrap(), "dev.onuri.jni.Echo"])
         .arg(dir.join("corpus.txt"))
+        .arg(dir.join("reload"))
         .output()
         .expect("java");
     let text = format!(
@@ -833,147 +2043,4 @@ fn jvm_round_trip() {
     // CheckJNI found nothing to warn about.
     assert!(!text.contains("WARNING in native method"), "{text}");
     println!("cg-a64 jni round trip: PASS on a real JVM");
-}
-
-// ---------------------------------------------------------------------------
-// ADR-0024 decision 1 at the IR level (review of #151, F2): a pointer from
-// `inttoptr` to a struct, and every `field.addr`/`elem.addr` from it, is
-// only stepped through and read. Hand-made IR that stores through it, hands
-// it on or frees it is refused by `lower_so`.
-
-#[test]
-fn lower_so_only_reads_foreign_structs() {
-    use onuri_interp::ir::{Block, Func, Inst, Lit, Op, Term, Ty};
-    let src = "
-#[layout(c)] pub struct Env { functions: *Table }
-#[layout(c)] pub struct Table { r0: [u64; 2], n: u32 }
-#[export(\"g\")] pub fn g(e: &Env) -> u32 { return unsafe { (*e.functions).n }; }
-";
-    let m = onuri_interp::front::compile_library(src, onuri_interp::front::Candidate::A).unwrap();
-    let opts = cg_a64::lower::SoOptions {
-        soname: "libx.so".into(),
-        needed: vec![],
-    };
-    cg_a64::lower::lower_so(&m, &opts).unwrap();
-    let g = m.fns.iter().position(|f| f.name == "@g").unwrap();
-    let find = |want: fn(&Op) -> bool| -> String {
-        m.fns[g]
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .find(|i| want(&i.op))
-            .and_then(|i| i.dest.clone())
-            .unwrap()
-    };
-    let p = find(|o| matches!(o, Op::IntToPtr(..)));
-    let insts: Vec<&Inst> = m.fns[g].blocks.iter().flat_map(|b| &b.insts).collect();
-    let q = insts
-        .iter()
-        .find(|i| matches!(&i.op, Op::FieldAddr(b, _) if *b == p))
-        .and_then(|i| i.dest.clone())
-        .unwrap();
-    let v = insts
-        .iter()
-        .find(|i| matches!(&i.op, Op::Load(b) if *b == q))
-        .and_then(|i| i.dest.clone())
-        .unwrap();
-    let inst = |dest: Option<&str>, op: Op| Inst {
-        dest: dest.map(String::from),
-        op,
-        line: 99,
-    };
-    let four = inst(
-        Some("%k4"),
-        Op::Const(
-            Ty::Int {
-                signed: false,
-                bits: 32,
-            },
-            Lit::Int(4),
-        ),
-    );
-    // A function that takes the pointer, for the call case.
-    let ptr_ty = |m: &onuri_interp::ir::Module| -> Ty {
-        m.fns[g]
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .find_map(|i| match &i.op {
-                Op::IntToPtr(_, t) => Some(t.clone()),
-                _ => None,
-            })
-            .unwrap()
-    };
-    let cases: Vec<(&str, Vec<Inst>, Option<Term>)> = vec![
-        (
-            "store",
-            vec![inst(None, Op::Store(q.clone(), v.clone()))],
-            None,
-        ),
-        (
-            "atomic.load",
-            vec![inst(Some("%a"), Op::AtomicLoad(q.clone()))],
-            None,
-        ),
-        (
-            "copy.bytes",
-            vec![
-                four.clone(),
-                inst(None, Op::CopyBytes(q.clone(), q.clone(), "%k4".into())),
-            ],
-            None,
-        ),
-        ("heap.free", vec![inst(None, Op::HeapFree(p.clone()))], None),
-        (
-            "a call argument",
-            vec![inst(None, Op::Call("@sink".into(), vec![p.clone()]))],
-            None,
-        ),
-        (
-            "a return or a block argument",
-            vec![],
-            Some(Term::Ret(Some(q.clone()))),
-        ),
-    ];
-    for (what, extra, term) in cases {
-        let mut bad = m.clone();
-        let pt = ptr_ty(&bad);
-        bad.fns.push(Func {
-            name: "@sink".into(),
-            params: vec![("%x".into(), pt)],
-            ret: Ty::Unit,
-            attrs: Default::default(),
-            blocks: vec![Block {
-                label: "entry".into(),
-                params: vec![("%x".into(), ptr_ty(&m))],
-                insts: vec![],
-                term: Term::Ret(None),
-                term_line: 1,
-            }],
-            line: 1,
-        });
-        let f = &mut bad.fns[g];
-        // UI-thread only, so the thread rule (which refuses `heap.free` in any-thread
-        // code first) does not answer for this check.
-        f.attrs.ui_thread = true;
-        // At the end of the block that loads the field, where every value is defined.
-        let bi = f
-            .blocks
-            .iter()
-            .position(|b| {
-                b.insts
-                    .iter()
-                    .any(|i| i.dest.as_deref() == Some(v.as_str()))
-            })
-            .unwrap();
-        f.blocks[bi].insts.extend(extra);
-        if let Some(t) = term {
-            f.blocks[bi].term = t;
-        }
-        let e = cg_a64::lower::lower_so(&bad, &opts).unwrap_err();
-        assert!(
-            e.contains("foreign C memory") && e.contains(what),
-            "{what}: {e}"
-        );
-    }
 }

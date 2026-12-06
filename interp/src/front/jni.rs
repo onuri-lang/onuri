@@ -1,0 +1,1974 @@
+//! RFC-0011 core step 3 and Android step 3 in the frontend: `#[export(jni = "pkg.Class.method")]`
+//! natives, registered by a generated `JNI_OnLoad` with `RegisterNatives` (RFC-0011 sections
+//! 4.5, 4.12; ADR-0031).
+//!
+//! A JNI native is a plain Onuri function with the signature of section 4.5:
+//!
+//! ```text
+//! #[export(jni = "dev.onuri.jni.Echo.echo")]
+//! pub fn echo(env: &Env, cls: &JClass, s: Option<&JString>) -> Result<Option<&JString>, JniError>
+//! ```
+//!
+//! [`expand`] checks every native against the rules of section 4.5 and adds Onuri source,
+//! lowered like the program's own:
+//!
+//! - **Glue per native** (`jnix_glue_k`): the C entry the JVM calls. Its parameters are the
+//!   JNI ones (`JNIEnv*`, the receiver, the arguments; objects are `u64` references), so the
+//!   boundary checks of every address-taken function apply (`bool` is 0 or 1, narrow integers
+//!   are extended, the `JNIEnv*` is not null). It checks every object parameter whose type is
+//!   not `JObject` with `IsInstanceOf` against the class cached at load and throws
+//!   `IllegalArgumentException` naming the first one that does not match; then it calls the
+//!   native and maps its result: `Err(e)` leaves a pending exception for Java, or throws
+//!   `IllegalStateException` naming the variant when none is pending; the C result is then 0
+//!   or null (section 4.7).
+//! - **`JNI_OnLoad`**: `GetEnv` for JNI 1.6, then every check before any registration (each
+//!   target class found, its class loader neither the boot nor the platform loader, one loader
+//!   for all targets, each method's static-ness, and that the target class itself declares the
+//!   method), then the classes the glue checks against cached as global references, then
+//!   `RegisterNatives` for each method. Any failure takes the fixed path of section 4.5:
+//!   `ExceptionOccurred`, `ExceptionClear`, `UnregisterNatives` for every class registered so
+//!   far, the global references this load made and has not published deleted, then the kept
+//!   exception thrown again or an `IllegalStateException` naming the failure, and `JNI_ERR`.
+//!   A JVM may call `JNI_OnLoad` again on the same image (a second file name or class loader):
+//!   a cached class, once published, is never deleted or replaced, and a later load uses it
+//!   again and registers again (ADR-0031 section 6).
+//!
+//! No `Java_…` symbol is exported, so nothing binds a native before `RegisterNatives` does, and
+//! a hand-written `Java_…` or `JNI_OnLoad` export is `jni_export_form` ([`form_error`]).
+//!
+//! **Interim handles (ADR-0031).** `extern type` and `std::jni` are core steps 4–5. Until
+//! then a JNI handle type (`JString`, …) is a small struct holding the JNI reference, written
+//! `&JString` in a package that has a JNI native (the parser reads `&JString` as that struct;
+//! a bare `JString` type and `&mut JString` are errors). Its field `raw` is read and a handle is
+//! made only inside `unsafe`, so safe code can neither forge one nor read its bits. `Env` is the
+//! `#[layout(c)]` `JNIEnv` (`functions: *…`), so raw JNI stays `unsafe` field reads, as in
+//! ADR-0024.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use super::lex::{self, Tok};
+use super::parse::{self, ExprKind, FnDecl, Item, TyExpr};
+use crate::Diag;
+
+type R<T> = Result<T, Diag>;
+
+/// The JNI handle types of section 4.12 and the class each stands for: a binary class name or
+/// a primitive-array descriptor (section 4.3).
+pub const HANDLES: [(&str, &str); 11] = [
+    ("JObject", "java/lang/Object"),
+    ("JClass", "java/lang/Class"),
+    ("JString", "java/lang/String"),
+    ("JThrowable", "java/lang/Throwable"),
+    ("JByteArray", "[B"),
+    ("JCharArray", "[C"),
+    ("JShortArray", "[S"),
+    ("JIntArray", "[I"),
+    ("JLongArray", "[J"),
+    ("JFloatArray", "[F"),
+    ("JDoubleArray", "[D"),
+];
+
+/// Names a package with a JNI native may not define: the handles, `Env`, `JniError`, and the
+/// prefixes of the generated items.
+const RESERVED: [&str; 2] = ["Env", "JniError"];
+const RESERVED_PREFIXES: [&str; 3] = ["JniX", "jnix_", "JNIX_"];
+
+/// Class prefixes a native may not bind to (section 4.5, `jni_export_platform`).
+pub const PLATFORM: [&str; 15] = [
+    "java.",
+    "javax.",
+    "jdk.",
+    "sun.",
+    "com.sun.",
+    "android.",
+    "dalvik.",
+    "libcore.",
+    "com.android.",
+    "org.w3c.",
+    "org.xml.",
+    "org.ietf.",
+    "org.json.",
+    "org.apache.http.",
+    "org.apache.harmony.",
+];
+
+/// JNI version the generated `JNI_OnLoad` asks `GetEnv` for and returns.
+pub const JNI_VERSION_1_6: i32 = 0x0001_0006;
+
+/// Size of the buffers that hold one NUL-terminated Modified UTF-8 name, descriptor or
+/// message: a longer one is a compile error.
+const NAME_CAP: usize = 512;
+
+/// `struct JNINativeInterface_` of jni.h (JDK 17), in order: the index of each name is its
+/// slot in the table a `JNIEnv` points at.
+pub const ENV_FNS: [&str; 234] = [
+    "reserved0",
+    "reserved1",
+    "reserved2",
+    "reserved3",
+    "GetVersion",
+    "DefineClass",
+    "FindClass",
+    "FromReflectedMethod",
+    "FromReflectedField",
+    "ToReflectedMethod",
+    "GetSuperclass",
+    "IsAssignableFrom",
+    "ToReflectedField",
+    "Throw",
+    "ThrowNew",
+    "ExceptionOccurred",
+    "ExceptionDescribe",
+    "ExceptionClear",
+    "FatalError",
+    "PushLocalFrame",
+    "PopLocalFrame",
+    "NewGlobalRef",
+    "DeleteGlobalRef",
+    "DeleteLocalRef",
+    "IsSameObject",
+    "NewLocalRef",
+    "EnsureLocalCapacity",
+    "AllocObject",
+    "NewObject",
+    "NewObjectV",
+    "NewObjectA",
+    "GetObjectClass",
+    "IsInstanceOf",
+    "GetMethodID",
+    "CallObjectMethod",
+    "CallObjectMethodV",
+    "CallObjectMethodA",
+    "CallBooleanMethod",
+    "CallBooleanMethodV",
+    "CallBooleanMethodA",
+    "CallByteMethod",
+    "CallByteMethodV",
+    "CallByteMethodA",
+    "CallCharMethod",
+    "CallCharMethodV",
+    "CallCharMethodA",
+    "CallShortMethod",
+    "CallShortMethodV",
+    "CallShortMethodA",
+    "CallIntMethod",
+    "CallIntMethodV",
+    "CallIntMethodA",
+    "CallLongMethod",
+    "CallLongMethodV",
+    "CallLongMethodA",
+    "CallFloatMethod",
+    "CallFloatMethodV",
+    "CallFloatMethodA",
+    "CallDoubleMethod",
+    "CallDoubleMethodV",
+    "CallDoubleMethodA",
+    "CallVoidMethod",
+    "CallVoidMethodV",
+    "CallVoidMethodA",
+    "CallNonvirtualObjectMethod",
+    "CallNonvirtualObjectMethodV",
+    "CallNonvirtualObjectMethodA",
+    "CallNonvirtualBooleanMethod",
+    "CallNonvirtualBooleanMethodV",
+    "CallNonvirtualBooleanMethodA",
+    "CallNonvirtualByteMethod",
+    "CallNonvirtualByteMethodV",
+    "CallNonvirtualByteMethodA",
+    "CallNonvirtualCharMethod",
+    "CallNonvirtualCharMethodV",
+    "CallNonvirtualCharMethodA",
+    "CallNonvirtualShortMethod",
+    "CallNonvirtualShortMethodV",
+    "CallNonvirtualShortMethodA",
+    "CallNonvirtualIntMethod",
+    "CallNonvirtualIntMethodV",
+    "CallNonvirtualIntMethodA",
+    "CallNonvirtualLongMethod",
+    "CallNonvirtualLongMethodV",
+    "CallNonvirtualLongMethodA",
+    "CallNonvirtualFloatMethod",
+    "CallNonvirtualFloatMethodV",
+    "CallNonvirtualFloatMethodA",
+    "CallNonvirtualDoubleMethod",
+    "CallNonvirtualDoubleMethodV",
+    "CallNonvirtualDoubleMethodA",
+    "CallNonvirtualVoidMethod",
+    "CallNonvirtualVoidMethodV",
+    "CallNonvirtualVoidMethodA",
+    "GetFieldID",
+    "GetObjectField",
+    "GetBooleanField",
+    "GetByteField",
+    "GetCharField",
+    "GetShortField",
+    "GetIntField",
+    "GetLongField",
+    "GetFloatField",
+    "GetDoubleField",
+    "SetObjectField",
+    "SetBooleanField",
+    "SetByteField",
+    "SetCharField",
+    "SetShortField",
+    "SetIntField",
+    "SetLongField",
+    "SetFloatField",
+    "SetDoubleField",
+    "GetStaticMethodID",
+    "CallStaticObjectMethod",
+    "CallStaticObjectMethodV",
+    "CallStaticObjectMethodA",
+    "CallStaticBooleanMethod",
+    "CallStaticBooleanMethodV",
+    "CallStaticBooleanMethodA",
+    "CallStaticByteMethod",
+    "CallStaticByteMethodV",
+    "CallStaticByteMethodA",
+    "CallStaticCharMethod",
+    "CallStaticCharMethodV",
+    "CallStaticCharMethodA",
+    "CallStaticShortMethod",
+    "CallStaticShortMethodV",
+    "CallStaticShortMethodA",
+    "CallStaticIntMethod",
+    "CallStaticIntMethodV",
+    "CallStaticIntMethodA",
+    "CallStaticLongMethod",
+    "CallStaticLongMethodV",
+    "CallStaticLongMethodA",
+    "CallStaticFloatMethod",
+    "CallStaticFloatMethodV",
+    "CallStaticFloatMethodA",
+    "CallStaticDoubleMethod",
+    "CallStaticDoubleMethodV",
+    "CallStaticDoubleMethodA",
+    "CallStaticVoidMethod",
+    "CallStaticVoidMethodV",
+    "CallStaticVoidMethodA",
+    "GetStaticFieldID",
+    "GetStaticObjectField",
+    "GetStaticBooleanField",
+    "GetStaticByteField",
+    "GetStaticCharField",
+    "GetStaticShortField",
+    "GetStaticIntField",
+    "GetStaticLongField",
+    "GetStaticFloatField",
+    "GetStaticDoubleField",
+    "SetStaticObjectField",
+    "SetStaticBooleanField",
+    "SetStaticByteField",
+    "SetStaticCharField",
+    "SetStaticShortField",
+    "SetStaticIntField",
+    "SetStaticLongField",
+    "SetStaticFloatField",
+    "SetStaticDoubleField",
+    "NewString",
+    "GetStringLength",
+    "GetStringChars",
+    "ReleaseStringChars",
+    "NewStringUTF",
+    "GetStringUTFLength",
+    "GetStringUTFChars",
+    "ReleaseStringUTFChars",
+    "GetArrayLength",
+    "NewObjectArray",
+    "GetObjectArrayElement",
+    "SetObjectArrayElement",
+    "NewBooleanArray",
+    "NewByteArray",
+    "NewCharArray",
+    "NewShortArray",
+    "NewIntArray",
+    "NewLongArray",
+    "NewFloatArray",
+    "NewDoubleArray",
+    "GetBooleanArrayElements",
+    "GetByteArrayElements",
+    "GetCharArrayElements",
+    "GetShortArrayElements",
+    "GetIntArrayElements",
+    "GetLongArrayElements",
+    "GetFloatArrayElements",
+    "GetDoubleArrayElements",
+    "ReleaseBooleanArrayElements",
+    "ReleaseByteArrayElements",
+    "ReleaseCharArrayElements",
+    "ReleaseShortArrayElements",
+    "ReleaseIntArrayElements",
+    "ReleaseLongArrayElements",
+    "ReleaseFloatArrayElements",
+    "ReleaseDoubleArrayElements",
+    "GetBooleanArrayRegion",
+    "GetByteArrayRegion",
+    "GetCharArrayRegion",
+    "GetShortArrayRegion",
+    "GetIntArrayRegion",
+    "GetLongArrayRegion",
+    "GetFloatArrayRegion",
+    "GetDoubleArrayRegion",
+    "SetBooleanArrayRegion",
+    "SetByteArrayRegion",
+    "SetCharArrayRegion",
+    "SetShortArrayRegion",
+    "SetIntArrayRegion",
+    "SetLongArrayRegion",
+    "SetFloatArrayRegion",
+    "SetDoubleArrayRegion",
+    "RegisterNatives",
+    "UnregisterNatives",
+    "MonitorEnter",
+    "MonitorExit",
+    "GetJavaVM",
+    "GetStringRegion",
+    "GetStringUTFRegion",
+    "GetPrimitiveArrayCritical",
+    "ReleasePrimitiveArrayCritical",
+    "GetStringCritical",
+    "ReleaseStringCritical",
+    "NewWeakGlobalRef",
+    "DeleteWeakGlobalRef",
+    "ExceptionCheck",
+    "NewDirectByteBuffer",
+    "GetDirectBufferAddress",
+    "GetDirectBufferCapacity",
+    "GetObjectRefType",
+    "GetModule",
+];
+
+/// `struct JNIInvokeInterface_` of jni.h, in order.
+pub const VM_FNS: [&str; 8] = [
+    "reserved0",
+    "reserved1",
+    "reserved2",
+    "DestroyJavaVM",
+    "AttachCurrentThread",
+    "DetachCurrentThread",
+    "GetEnv",
+    "AttachCurrentThreadAsDaemon",
+];
+
+/// The slot of the `JNIEnv` table entry `name`.
+pub fn env_index(name: &str) -> usize {
+    ENV_FNS
+        .iter()
+        .position(|n| *n == name)
+        .unwrap_or_else(|| panic!("no JNI function {name}"))
+}
+
+/// Whether `n` is a JNI handle type (ADR-0031).
+pub fn is_handle(n: &str) -> bool {
+    HANDLES.iter().any(|(h, _)| *h == n)
+}
+
+fn class_of(h: &str) -> &'static str {
+    HANDLES
+        .iter()
+        .find(|(n, _)| *n == h)
+        .map(|(_, c)| *c)
+        .expect("a JNI handle type")
+}
+
+/// The JNI descriptor of a handle's class: `L…;` or a primitive-array descriptor.
+fn descriptor_of(h: &str) -> String {
+    let c = class_of(h);
+    if c.starts_with('[') {
+        c.to_string()
+    } else {
+        format!("L{c};")
+    }
+}
+
+/// Whether the tokens of a file have a JNI native: `export ( jni =`.
+pub fn uses_jni(toks: &[lex::Token]) -> bool {
+    toks.windows(4).any(|w| {
+        matches!(
+            (&w[0].tok, &w[1].tok, &w[2].tok, &w[3].tok),
+            (Tok::Ident(e), Tok::Punct("("), Tok::Ident(j), Tok::Punct("="))
+                if e == "export" && j == "jni"
+        )
+    })
+}
+
+fn rule(rule: &'static str, line: usize, msg: impl Into<String>) -> Diag {
+    Diag::new("type", line, msg).with("rule", rule)
+}
+
+/// `jni_export_form` for a hand-written JNI symbol (section 4.5): a `Java_…` name, or
+/// `JNI_OnLoad`/`JNI_OnUnload` (and their static-library forms `JNI_OnLoad_L`). The compiler
+/// generates `JNI_OnLoad` and registers every native with `RegisterNatives`.
+pub fn form_error(sym: &str, line: usize) -> Option<Diag> {
+    if sym.starts_with("Java_") {
+        let fix = match demangle(sym) {
+            Some(t) => format!(
+                "write `#[export(jni = \"{t}\")]` on `pub fn f(env: &Env, cls: &JClass, …)`; the compiler registers it with `RegisterNatives`"
+            ),
+            None => "write `#[export(jni = \"pkg.Class.method\")]`; the compiler registers it with `RegisterNatives`".into(),
+        };
+        return Some(
+            rule(
+                "jni_export_form",
+                line,
+                format!(
+                    "`{sym}` is a hand-mangled JNI name: a `Java_…` symbol cannot be checked against the Java declaration, and the mangling is easy to get wrong (`_1` for `_`, `_00024` for `$`) (RFC-0011 4.5)"
+                ),
+            )
+            .with("fix", fix),
+        );
+    }
+    if sym == "JNI_OnLoad"
+        || sym.starts_with("JNI_OnLoad_")
+        || sym == "JNI_OnUnload"
+        || sym.starts_with("JNI_OnUnload_")
+    {
+        return Some(
+            rule(
+                "jni_export_form",
+                line,
+                format!(
+                    "`{sym}` is generated by the compiler for the `#[export(jni = …)]` natives (RFC-0011 4.5)"
+                ),
+            )
+            .with(
+                "fix",
+                "drop this export and declare each native with `#[export(jni = \"pkg.Class.method\")]`; load-time work comes with `#[jni_on_load]` (RFC-0011 core step 5)",
+            ),
+        );
+    }
+    None
+}
+
+/// A `jni =` target: `pkg.Class.method`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    /// The class's binary name in JNI form (`dev/onuri/jni/Echo`).
+    pub class: String,
+    /// The class as written (`dev.onuri.jni.Echo`).
+    pub dotted: String,
+    pub method: String,
+}
+
+fn java_ident(s: &str) -> bool {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) if f.is_alphabetic() || f == '_' || f == '$' => {
+            c.all(|x| x.is_alphanumeric() || x == '_' || x == '$')
+        }
+        _ => false,
+    }
+}
+
+/// Parses and checks a `jni =` target: Java identifiers joined by `.`, the last one the method
+/// (a nested class is `Outer$Inner`, its binary name). Errors: (rule, message).
+pub fn parse_target(s: &str) -> Result<Target, (&'static str, String)> {
+    let segs: Vec<&str> = s.split('.').collect();
+    if segs.len() < 2 || segs.iter().any(|x| !java_ident(x)) {
+        return Err((
+            "jni_export_form",
+            format!(
+                "`{s}` is not a Java method: write the class's binary name and the method, joined by `.` (`dev.onuri.demo.Echo.echo`; a nested class is `Outer$Inner`)"
+            ),
+        ));
+    }
+    let (cls, method) = segs.split_at(segs.len() - 1);
+    let dotted = cls.join(".");
+    if let Some(p) = PLATFORM.iter().find(|p| dotted.starts_with(*p)) {
+        return Err((
+            "jni_export_platform",
+            format!(
+                "`{dotted}` is in `{p}…`, a JDK or platform package: a native may bind only to the app's own classes, never re-register a JDK or platform native (RFC-0011 4.5)"
+            ),
+        ));
+    }
+    Ok(Target {
+        class: cls.join("/"),
+        dotted,
+        method: method[0].to_string(),
+    })
+}
+
+/// Modified UTF-8 (JNI specification, "Modified UTF-8 Strings"): U+0000 as `C0 80`, a
+/// supplementary character as its two surrogates, three bytes each (RFC-0011 4.5, m7).
+pub fn mutf8(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |u: u32| {
+        if u != 0 && u < 0x80 {
+            out.push(u as u8);
+        } else if u < 0x800 {
+            out.push(0xC0 | (u >> 6) as u8);
+            out.push(0x80 | (u & 0x3F) as u8);
+        } else {
+            out.push(0xE0 | (u >> 12) as u8);
+            out.push(0x80 | ((u >> 6) & 0x3F) as u8);
+            out.push(0x80 | (u & 0x3F) as u8);
+        }
+    };
+    for unit in s.encode_utf16() {
+        put(unit as u32);
+    }
+    out
+}
+
+/// The JNI short name of a native (JNI specification, "Resolving Native Method Names"):
+/// `Java_`, the mangled class, `_`, the mangled method, and, for an overloaded method, `__` and
+/// the mangled argument descriptor. Onuri never exports one; [`form_error`] and the tests use it.
+pub fn mangle(class: &str, method: &str, args: Option<&str>) -> String {
+    fn esc(s: &str, out: &mut String) {
+        for c in s.chars() {
+            match c {
+                c if c.is_ascii_alphanumeric() => out.push(c),
+                '/' => out.push('_'),
+                '_' => out.push_str("_1"),
+                ';' => out.push_str("_2"),
+                '[' => out.push_str("_3"),
+                c => {
+                    let mut b = [0u16; 2];
+                    for u in c.encode_utf16(&mut b) {
+                        let _ = write!(out, "_0{u:04x}");
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::from("Java_");
+    esc(class, &mut out);
+    out.push('_');
+    esc(method, &mut out);
+    if let Some(a) = args {
+        out.push_str("__");
+        esc(a, &mut out);
+    }
+    out
+}
+
+/// The `jni =` target of a JNI short or long name (the inverse of [`mangle`], without the
+/// argument descriptor), for the fix of `jni_export_form`. `None` if it is not one.
+pub fn demangle(sym: &str) -> Option<String> {
+    let s = sym.strip_prefix("Java_")?;
+    let b: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut units: Vec<u16> = Vec::new();
+    let flush = |units: &mut Vec<u16>, out: &mut String| {
+        if !units.is_empty() {
+            out.push_str(&String::from_utf16_lossy(units));
+            units.clear();
+        }
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c != '_' {
+            if !c.is_ascii_alphanumeric() {
+                return None;
+            }
+            flush(&mut units, &mut out);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        match b.get(i + 1) {
+            Some('1') => {
+                flush(&mut units, &mut out);
+                out.push('_');
+                i += 2;
+            }
+            Some('2') | Some('3') => return None,
+            Some('0') => {
+                let hex: String = b.get(i + 2..i + 6)?.iter().collect();
+                units.push(u16::from_str_radix(&hex, 16).ok()?);
+                i += 6;
+            }
+            // `__` starts the argument descriptor of an overloaded name, unless the second
+            // `_` begins an escape (a segment that starts with `_` or a non-ASCII character).
+            Some('_') if !matches!(b.get(i + 2), Some('0' | '1')) => {
+                flush(&mut units, &mut out);
+                break;
+            }
+            Some(_) => {
+                flush(&mut units, &mut out);
+                out.push('.');
+                i += 1;
+            }
+            None => return None,
+        }
+    }
+    flush(&mut units, &mut out);
+    if out.split('.').count() < 2 || out.split('.').any(|x| !java_ident(x)) {
+        return None;
+    }
+    Some(out)
+}
+
+/// A Java type in a native's signature.
+#[derive(Debug, Clone, PartialEq)]
+enum JTy {
+    /// A primitive: its descriptor letter and Onuri type.
+    Prim(char, &'static str),
+    /// An object: the handle type, and whether Java may pass or get null (`Option<&T>`).
+    Obj(String, bool),
+}
+
+const PRIMS: [(&str, char); 8] = [
+    ("i8", 'B'),
+    ("i16", 'S'),
+    ("u16", 'C'),
+    ("i32", 'I'),
+    ("i64", 'J'),
+    ("f32", 'F'),
+    ("f64", 'D'),
+    ("bool", 'Z'),
+];
+
+fn java_ty(t: &TyExpr) -> Option<JTy> {
+    match t {
+        TyExpr::Named(n) => {
+            if let Some((o, c)) = PRIMS.iter().find(|(o, _)| o == n) {
+                return Some(JTy::Prim(*c, o));
+            }
+            is_handle(n).then(|| JTy::Obj(n.clone(), false))
+        }
+        TyExpr::Generic(g, inner) if g == "Option" => match &**inner {
+            TyExpr::Named(n) if is_handle(n) => Some(JTy::Obj(n.clone(), true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl JTy {
+    fn desc(&self) -> String {
+        match self {
+            JTy::Prim(c, _) => c.to_string(),
+            JTy::Obj(h, _) => descriptor_of(h),
+        }
+    }
+    /// The type of the C parameter or result in the glue.
+    fn c_ty(&self) -> &'static str {
+        match self {
+            JTy::Prim(_, o) => o,
+            JTy::Obj(..) => "u64",
+        }
+    }
+    fn zero(&self) -> &'static str {
+        match self {
+            JTy::Prim(_, o) => match *o {
+                "i8" => "0i8",
+                "i16" => "0i16",
+                "u16" => "0u16",
+                "i32" => "0i32",
+                "i64" => "0i64",
+                "f32" => "0.0f32",
+                "f64" => "0.0f64",
+                _ => "false",
+            },
+            JTy::Obj(..) => "0u64",
+        }
+    }
+}
+
+/// A native's result.
+#[derive(Debug, Clone, PartialEq)]
+struct Ret {
+    /// `None`: `()`, descriptor `V`.
+    ty: Option<JTy>,
+    /// `Result<B, JniError>`.
+    result: bool,
+}
+
+/// One checked native.
+#[derive(Debug, Clone)]
+struct Native {
+    user: String,
+    target: Target,
+    is_static: bool,
+    params: Vec<(String, JTy)>,
+    ret: Ret,
+    desc: String,
+}
+
+fn ty_src(t: &TyExpr) -> String {
+    let s = super::modules::ty_src(t);
+    // The parser reads `&JString` as the handle `JString` (ADR-0031): print it as written.
+    let mut out = s.clone();
+    for (h, _) in HANDLES {
+        out = out.replace(h, &format!("&{h}"));
+    }
+    out.replace("&&", "&")
+}
+
+/// Checks one native's attributes and signature (section 4.5).
+fn native(f: &FnDecl, target: &str) -> R<Native> {
+    let line = f.line;
+    let target = parse_target(target).map_err(|(r, m)| rule(r, line, m))?;
+    if f.attrs.ui_thread {
+        return Err(rule(
+            "not_in_v0",
+            line,
+            format!(
+                "`{}` is `#[cap(ui_thread)]`: a `ui_thread` JNI native checks its thread against the UI thread that the NativeActivity glue records, which comes with RFC-0011 Android step 4; until then a JNI native runs on any thread (RFC-0011 4.8, section 9 item 16)",
+                f.name
+            ),
+        ));
+    }
+    if f.attrs.gpu || f.attrs.kernel {
+        return Err(Diag::new(
+            "capability",
+            line,
+            format!(
+                "`{}` is GPU code: no boundary form exists under `cap(gpu)` (RFC-0011 4.1)",
+                f.name
+            ),
+        )
+        .with("cap", "gpu"));
+    }
+    if f.attrs.entry || f.attrs.interrupt.is_some() || f.tasks.is_some() {
+        return Err(rule(
+            "jni_export_form",
+            line,
+            format!(
+                "`{}` cannot be a JNI native: it is the entry, a handler or an `async fn`",
+                f.name
+            ),
+        ));
+    }
+    let form = |msg: &str| {
+        rule(
+            "jni_export_form",
+            line,
+            format!(
+                "`{}`: {msg}; a JNI native is `fn {}(env: &Env, cls: &JClass, …)` (static) or `fn {}(env: &Env, this: &JObject, …)` (instance) (RFC-0011 4.5)",
+                f.name, f.name, f.name
+            ),
+        )
+    };
+    let env_ok = |t: &TyExpr| matches!(t, TyExpr::Ref(false, x) if matches!(&**x, TyExpr::Named(n) if n == "Env"));
+    match f.params.first() {
+        Some(p) if env_ok(&p.ty) => {}
+        _ => return Err(form("the first parameter is `env: &Env`")),
+    }
+    let is_static = match f.params.get(1).map(|p| &p.ty) {
+        Some(TyExpr::Named(n)) if n == "JObject" => false,
+        Some(TyExpr::Named(n)) if n == "JClass" => true,
+        Some(t) => {
+            return Err(rule(
+                "jni_export_receiver",
+                line,
+                format!(
+                    "the receiver of `{}` is `{}`: it is exactly `this: &JObject` (an instance method) or `cls: &JClass` (a static method; `class` is a keyword in v0), because `RegisterNatives` never checks the receiver's class (RFC-0011 4.5, pass 4 B2)",
+                    f.name,
+                    ty_src(t)
+                ),
+            )
+            .with("fix", "write `this: &JObject` or `cls: &JClass`"));
+        }
+        None => return Err(form("the second parameter is the receiver")),
+    };
+    let mut params = Vec::new();
+    for p in &f.params[2..] {
+        match java_ty(&p.ty) {
+            Some(JTy::Obj(h, false)) => {
+                return Err(rule(
+                    "jni_nullable_param",
+                    line,
+                    format!(
+                        "parameter `{}: &{h}` of `{}`: Java may pass `null` for any object parameter (RFC-0011 4.5, H3)",
+                        p.name, f.name
+                    ),
+                )
+                .with("fix", format!("write `{}: Option<&{h}>`", p.name)));
+            }
+            Some(t) => params.push((p.name.clone(), t)),
+            None => {
+                return Err(rule(
+                    "boundary_type",
+                    line,
+                    format!(
+                        "parameter `{}: {}` of `{}` is not a Java type (RFC-0011 4.12, H4)",
+                        p.name,
+                        ty_src(&p.ty),
+                        f.name
+                    ),
+                )
+                .with(
+                    "fix",
+                    "use `i8` (byte), `i16` (short), `u16` (char), `i32` (int), `i64` (long), `f32`, `f64`, `bool` or `Option<&JObject>`, `Option<&JString>`, …: Java has no unsigned types",
+                ));
+            }
+        }
+    }
+    let (inner, result) = match &f.ret {
+        TyExpr::Result(ok, e) if matches!(&**e, TyExpr::Named(n) if n == "JniError") => {
+            (&**ok, true)
+        }
+        t => (t, false),
+    };
+    let ret = match inner {
+        TyExpr::Unit => Ret { ty: None, result },
+        t => match java_ty(t) {
+            Some(j) => Ret {
+                ty: Some(j),
+                result,
+            },
+            None => {
+                return Err(rule(
+                    "boundary_type",
+                    line,
+                    format!(
+                        "the result `{}` of `{}` is not a Java type (RFC-0011 4.5, 4.12)",
+                        ty_src(&f.ret),
+                        f.name
+                    ),
+                )
+                .with(
+                    "fix",
+                    "return `()`, a Java primitive, `&JString`, `Option<&JString>` (or another handle), or `Result<B, JniError>` of one",
+                ));
+            }
+        },
+    };
+    let desc = format!(
+        "({}){}",
+        params.iter().map(|(_, t)| t.desc()).collect::<String>(),
+        ret.ty.as_ref().map_or("V".to_string(), JTy::desc)
+    );
+    Ok(Native {
+        user: f.name.clone(),
+        target,
+        is_static,
+        params,
+        ret,
+        desc,
+    })
+}
+
+fn item_name(it: &Item) -> Option<(&str, usize)> {
+    match it {
+        Item::Fn(f) => Some((&f.name, f.line)),
+        Item::Extern { name, line, .. }
+        | Item::Global { name, line, .. }
+        | Item::Const { name, line, .. }
+        | Item::Resource { name, line, .. }
+        | Item::Class { name, line, .. }
+        | Item::Struct { name, line, .. }
+        | Item::Enum { name, line, .. }
+        | Item::Mod { name, line, .. } => Some((name, *line)),
+    }
+}
+
+fn reserved(n: &str) -> bool {
+    RESERVED.contains(&n) || is_handle(n) || RESERVED_PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
+fn generated(n: &str) -> bool {
+    RESERVED_PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
+/// A byte-string literal `b"…"` of `bytes`.
+fn lit(bytes: &[u8]) -> String {
+    let mut s = String::from("b\"");
+    for &b in bytes {
+        if (0x20..0x7f).contains(&b) && !matches!(b, b'"' | b'\\') {
+            s.push(b as char);
+        } else {
+            let _ = write!(s, "\\x{b:02x}");
+        }
+    }
+    s.push('"');
+    s
+}
+
+/// A Modified UTF-8 literal of `text`, checked to fit a name buffer.
+fn mlit(text: &str, line: usize) -> R<String> {
+    let b = mutf8(text);
+    if b.len() >= NAME_CAP {
+        return Err(rule(
+            "not_in_v0",
+            line,
+            format!(
+                "`{}…` is {} bytes in Modified UTF-8: the generated JNI glue holds names, descriptors and messages of at most {} bytes",
+                text.chars().take(40).collect::<String>(),
+                b.len(),
+                NAME_CAP - 1
+            ),
+        ));
+    }
+    Ok(lit(&b))
+}
+
+/// The JNI entries a table view declares: (slot name in jni.h, field, function pointer type).
+type Entries<'a> = &'a [(&'a str, &'a str, &'a str)];
+
+/// A `#[layout(c)]` view of the `JNIEnv` table with `entries`, the other slots `u64`.
+fn table(name: &str, entries: Entries) -> String {
+    let mut slots: Vec<(usize, &str, &str)> = entries
+        .iter()
+        .map(|(n, f, t)| (env_index(n), *f, *t))
+        .collect();
+    slots.sort();
+    let mut s = format!("#[layout(c)] pub struct {name} {{\n");
+    let mut at = 0;
+    for (k, f, t) in slots {
+        if k > at {
+            let _ = writeln!(s, "    r{at}: [u64; {}],", k - at);
+        }
+        let _ = writeln!(s, "    {f}: Option<unsafe fn({t}>, // {k}");
+        at = k + 1;
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// The JNI entries the glue of a native call uses: the `JNIEnv*` is `&Env`.
+const NATIVE_ENTRIES: &[(&str, &str, &str)] = &[
+    ("FindClass", "find_class", "&Env, &[u8; 512]) -> u64"),
+    ("ThrowNew", "throw_new", "&Env, u64, &[u8; 512]) -> i32"),
+    ("IsInstanceOf", "is_instance_of", "&Env, u64, u64) -> u8"),
+    ("ExceptionCheck", "exception_check", "&Env) -> u8"),
+];
+
+/// The JNI entries `JNI_OnLoad` uses: there the `JNIEnv*` is the `u64` `GetEnv` wrote, since
+/// IR has no reference made from an integer that may be passed on (ADR-0024 decision 1).
+const LOAD_ENTRIES: &[(&str, &str, &str)] = &[
+    ("FindClass", "find_class", "u64, &[u8; 512]) -> u64"),
+    (
+        "ToReflectedMethod",
+        "to_reflected_method",
+        "u64, u64, u64, u8) -> u64",
+    ),
+    ("Throw", "throw", "u64, u64) -> i32"),
+    ("ThrowNew", "throw_new", "u64, u64, &[u8; 512]) -> i32"),
+    ("ExceptionOccurred", "exception_occurred", "u64) -> u64"),
+    ("ExceptionClear", "exception_clear", "u64)"),
+    ("NewGlobalRef", "new_global_ref", "u64, u64) -> u64"),
+    ("DeleteGlobalRef", "delete_global_ref", "u64, u64)"),
+    ("DeleteLocalRef", "delete_local_ref", "u64, u64)"),
+    ("IsSameObject", "is_same_object", "u64, u64, u64) -> u8"),
+    (
+        "EnsureLocalCapacity",
+        "ensure_local_capacity",
+        "u64, i32) -> i32",
+    ),
+    ("IsInstanceOf", "is_instance_of", "u64, u64, u64) -> u8"),
+    (
+        "GetMethodID",
+        "get_method_id",
+        "u64, u64, &[u8; 512], &[u8; 512]) -> u64",
+    ),
+    (
+        "CallObjectMethodA",
+        "call_object_method_a",
+        "u64, u64, u64, &[u64; 1]) -> u64",
+    ),
+    (
+        "GetStaticMethodID",
+        "get_static_method_id",
+        "u64, u64, &[u8; 512], &[u8; 512]) -> u64",
+    ),
+    (
+        "CallStaticObjectMethodA",
+        "call_static_object_method_a",
+        "u64, u64, u64, &[u64; 1]) -> u64",
+    ),
+    // Read only to test for null; `jnix_register` makes the call (ADR-0031).
+    (
+        "RegisterNatives",
+        "register_natives",
+        "u64, u64, u64, i32) -> i32",
+    ),
+    (
+        "UnregisterNatives",
+        "unregister_natives",
+        "u64, u64) -> i32",
+    ),
+    ("ExceptionCheck", "exception_check", "u64) -> u8"),
+];
+
+/// A wrapper of one load-side entry: `jnix_l_<field>(env, args…)`, the entry's default when
+/// the slot is null.
+fn load_wrapper(field: &str, args: &[&str], ret: Option<(&str, &str)>) -> String {
+    let params: String = args
+        .iter()
+        .enumerate()
+        .map(|(k, t)| format!(", a{k}: {t}"))
+        .collect();
+    let call: String = (0..args.len()).map(|k| format!(", a{k}")).collect();
+    let (rt, body, none) = match ret {
+        Some((t, d)) => (
+            format!(" -> {t}"),
+            format!("return f(env{call});"),
+            format!("return {d};"),
+        ),
+        None => (String::new(), format!("f(env{call});"), String::new()),
+    };
+    format!(
+        "fn jnix_l_{field}(env: u64{params}){rt} {{
+    var t = JniXTblAt {{ p: 0 }};
+    unsafe {{
+        // Invariant: `env` is the `JNIEnv*` that `GetEnv` gave this thread, for this load.
+        t.p = jnix_l_tbl(env);
+        let g = (*t.p).{field};
+        match g {{
+            Some(f) => {{ {body} }}
+            None => {{ {none} }}
+        }}
+    }}
+}}
+"
+    )
+}
+
+/// The fixed part of the generated source: the tables, the handle types, `JniError` and the
+/// helpers.
+fn prelude() -> String {
+    let mut s = String::new();
+    s.push_str("// Generated for `#[export(jni = …)]` natives (RFC-0011 4.5, ADR-0031).\n");
+    s.push_str("#[layout(c)] pub struct Env { functions: *JniXNat }\n");
+    s.push_str(&table("JniXNat", NATIVE_ENTRIES));
+    s.push_str("#[layout(c)] pub struct JniXVm { functions: *JniXInv }\n");
+    s.push_str(
+        "#[layout(c)] pub struct JniXInv { r0: [u64; 6], get_env: Option<unsafe fn(&JniXVm, &mut u64, i32) -> i32> }\n",
+    );
+    s.push_str(&table("JniXLoad", LOAD_ENTRIES));
+    s.push_str("#[layout(c)] pub struct JniXLoadEnv { functions: *JniXLoad }\n");
+    s.push_str("#[layout(c)] pub struct JniXEnvAt { p: *JniXLoadEnv }\n");
+    s.push_str("#[layout(c)] pub struct JniXTblAt { p: *JniXLoad }\n");
+    for (h, _) in HANDLES {
+        let _ = writeln!(s, "pub struct {h} {{ raw: u64 }}");
+    }
+    s.push_str("pub enum JniError { Exception, OutOfMemory, Detached, Version }\n");
+    s.push_str(
+        "
+// Copies `src` into `dst` as a NUL-terminated string (every generated name fits).
+fn jnix_name(dst: &mut [u8; 512], src: &[u8]) {
+    var i = 0u32;
+    while i < src.len() && i < 511 {
+        dst[i] = src[i];
+        i += 1;
+    }
+    while i < 512 {
+        dst[i] = 0u8;
+        i += 1;
+    }
+}
+
+// Whether an exception is pending; a table without the entry counts as one.
+fn jnix_n_pending(env: &Env) -> bool {
+    unsafe {
+        // Invariant: `env` is the `JNIEnv*` of the current native call.
+        let g = (*env.functions).exception_check;
+        match g {
+            Some(f) => { return f(env) != 0u8; }
+            None => { return true; }
+        }
+    }
+}
+
+// Throws `class(msg)`. If `FindClass` fails, its `NoClassDefFoundError` is what Java sees.
+fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
+    var c = [0u8; 512];
+    jnix_name(&mut c, cn);
+    var m = [0u8; 512];
+    jnix_name(&mut m, msg);
+    unsafe {
+        // Invariant: no exception is pending (every caller checked), and both strings are
+        // NUL-terminated Modified UTF-8 inside their buffers.
+        let fc = (*env.functions).find_class;
+        let tn = (*env.functions).throw_new;
+        match fc {
+            Some(f) => {
+                let k = f(env, &c);
+                if k == 0u64 { return; }
+                match tn {
+                    Some(t) => { let _ = t(env, k, &m); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+// RFC-0011 4.5 (pass 5, U5-1): an object parameter is null (`None`) or an instance of the
+// class cached at load; otherwise `IllegalArgumentException(msg)` and false.
+fn jnix_n_check(env: &Env, obj: u64, cls: u64, msg: &[u8]) -> bool {
+    if obj == 0u64 { return true; }
+    if cls != 0u64 {
+        unsafe {
+            // Invariant: `obj` is a reference the JVM passed to this call, `cls` a global
+            // reference made at load.
+            let g = (*env.functions).is_instance_of;
+            match g {
+                Some(f) => {
+                    if f(env, obj, cls) == 1u8 { return true; }
+                }
+                None => {}
+            }
+        }
+    }
+    jnix_n_throw(env, &b\"java/lang/IllegalArgumentException\", msg);
+    return false;
+}
+
+// RFC-0011 4.7: a native returned `Err(e)`. A pending exception is what Java sees; with none
+// pending, `IllegalStateException` names the variant, so Java never gets a silent 0 or null.
+fn jnix_n_err(env: &Env, e: JniError) {
+    if jnix_n_pending(env) { return; }
+    match e {
+        JniError::Exception => { jnix_n_throw(env, &b\"java/lang/IllegalStateException\", &b\"onuri: JniError::Exception\"); }
+        JniError::OutOfMemory => { jnix_n_throw(env, &b\"java/lang/IllegalStateException\", &b\"onuri: JniError::OutOfMemory\"); }
+        JniError::Detached => { jnix_n_throw(env, &b\"java/lang/IllegalStateException\", &b\"onuri: JniError::Detached\"); }
+        JniError::Version => { jnix_n_throw(env, &b\"java/lang/IllegalStateException\", &b\"onuri: JniError::Version\"); }
+    }
+}
+
+// The table a load-time `JNIEnv*` points at.
+fn jnix_l_tbl(env: u64) -> u64 {
+    var e = JniXEnvAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the `JNIEnv*` that `GetEnv` gave; its first word is the table.
+        e.p = env;
+        return (*e.p).functions;
+    }
+}
+",
+    );
+    for (_, field, t) in LOAD_ENTRIES {
+        if *field == "register_natives" {
+            continue;
+        }
+        let (args, ret) = t.split_once(')').unwrap();
+        let args: Vec<&str> = args.split(", ").skip(1).collect();
+        let ret = ret.trim().strip_prefix("-> ").map(|r| {
+            (
+                r,
+                match r {
+                    // Neither true nor false: every caller lets only the one value it
+                    // expects pass, so a missing entry fails the load.
+                    "u8" => "2u8",
+                    "u64" => "0u64",
+                    _ => "-1",
+                },
+            )
+        });
+        // `jnix_l_find` and the method lookups take a name and copy it into a buffer.
+        match *field {
+            "find_class" => s.push_str(
+                "fn jnix_l_find_class(env: u64, n: &[u8]) -> u64 {
+    var b = [0u8; 512];
+    jnix_name(&mut b, n);
+    var t = JniXTblAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the load's `JNIEnv*`; `b` is NUL-terminated Modified UTF-8.
+        t.p = jnix_l_tbl(env);
+        let g = (*t.p).find_class;
+        match g {
+            Some(f) => { return f(env, &b); }
+            None => { return 0u64; }
+        }
+    }
+}
+",
+            ),
+            "throw_new" => s.push_str(
+                "fn jnix_l_throw_new(env: u64, c: u64, n: &[u8]) -> i32 {
+    var b = [0u8; 512];
+    jnix_name(&mut b, n);
+    var t = JniXTblAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the load's `JNIEnv*`; `c` a class it found; no exception pending.
+        t.p = jnix_l_tbl(env);
+        let g = (*t.p).throw_new;
+        match g {
+            Some(f) => { return f(env, c, &b); }
+            None => { return -1; }
+        }
+    }
+}
+",
+            ),
+            "get_method_id" | "get_static_method_id" => {
+                let _ = write!(
+                    s,
+                    "fn jnix_l_{field}(env: u64, c: u64, n: &[u8], d: &[u8]) -> u64 {{
+    var nb = [0u8; 512];
+    jnix_name(&mut nb, n);
+    var db = [0u8; 512];
+    jnix_name(&mut db, d);
+    var t = JniXTblAt {{ p: 0 }};
+    unsafe {{
+        // Invariant: `env` is the load's `JNIEnv*`; `c` a class it found; both strings are
+        // NUL-terminated Modified UTF-8.
+        t.p = jnix_l_tbl(env);
+        let g = (*t.p).{field};
+        match g {{
+            Some(f) => {{ return f(env, c, &nb, &db); }}
+            None => {{ return 0u64; }}
+        }}
+    }}
+}}
+"
+                );
+            }
+            _ => s.push_str(&load_wrapper(field, &args, ret)),
+        }
+    }
+    s.push_str(
+        "
+// Whether the table has `RegisterNatives` (`jnix_register` calls it).
+fn jnix_l_can_register(env: u64) -> bool {
+    var t = JniXTblAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the load's `JNIEnv*`.
+        t.p = jnix_l_tbl(env);
+        let g = (*t.p).register_natives;
+        match g {
+            Some(_) => { return true; }
+            None => { return false; }
+        }
+    }
+}
+
+fn jnix_l_pending(env: u64) -> bool {
+    return jnix_l_exception_check(env) != 0u8;
+}
+
+// The pending exception is an instance of `class` (a lookup that may legitimately find
+// nothing): clear it and say true. Any other exception stays pending (false), so the load
+// fails closed.
+fn jnix_l_absent(env: u64, cn: &[u8]) -> bool {
+    let x = jnix_l_exception_occurred(env);
+    if x == 0u64 { return false; }
+    jnix_l_exception_clear(env);
+    let c = jnix_l_find_class(env, cn);
+    if c == 0u64 { return false; }
+    if jnix_l_is_instance_of(env, x, c) == 1u8 {
+        jnix_l_delete_local_ref(env, x);
+        jnix_l_delete_local_ref(env, c);
+        return true;
+    }
+    let _ = jnix_l_throw(env, x);
+    return false;
+}
+
+// HotSpot's platform class loader (`ClassLoader.getPlatformClassLoader()`), or 0 where the
+// method does not exist (ART). False: failed, with an exception pending.
+fn jnix_l_platform(env: u64, out: &mut u64) -> bool {
+    let cl = jnix_l_find_class(env, &b\"java/lang/ClassLoader\");
+    if cl == 0u64 { return false; }
+    let m = jnix_l_get_static_method_id(env, cl, &b\"getPlatformClassLoader\", &b\"()Ljava/lang/ClassLoader;\");
+    if m == 0u64 {
+        return jnix_l_absent(env, &b\"java/lang/NoSuchMethodError\");
+    }
+    let args = [0u64; 1];
+    let p = jnix_l_call_static_object_method_a(env, cl, m, &args);
+    if jnix_l_pending(env) || p == 0u64 { return false; }
+    *out = p;
+    return true;
+}
+
+// ART's `java.lang.BootClassLoader`, or 0 where there is none (HotSpot). False: failed.
+fn jnix_l_boot_class(env: u64, out: &mut u64) -> bool {
+    let c = jnix_l_find_class(env, &b\"java/lang/BootClassLoader\");
+    if c == 0u64 {
+        return jnix_l_absent(env, &b\"java/lang/NoClassDefFoundError\");
+    }
+    *out = c;
+    return true;
+}
+
+// The loader of target class `c`: 0 fine, 1 failed (exception pending), 2 the boot loader,
+// 3 the platform loader, 4 not the loader of the first target (RFC-0011 4.5, M6-2).
+fn jnix_l_loader(env: u64, c: u64, gcl: u64, plat: u64, boot: u64, first: &mut u64) -> u32 {
+    let args = [0u64; 1];
+    let l = jnix_l_call_object_method_a(env, c, gcl, &args);
+    if jnix_l_pending(env) { return 1; }
+    if l == 0u64 { return 2; }
+    if plat != 0u64 && jnix_l_is_same_object(env, l, plat) != 0u8 { return 3; }
+    if boot != 0u64 && jnix_l_is_instance_of(env, l, boot) != 0u8 { return 3; }
+    if *first == 0u64 {
+        *first = l;
+        return 0;
+    }
+    if jnix_l_is_same_object(env, l, *first) != 1u8 { return 4; }
+    jnix_l_delete_local_ref(env, l);
+    return 0;
+}
+
+// Whether method `m` of class `c` is declared by `c` itself, not inherited (`GetMethodID`
+// and `RegisterNatives` also find a superclass's method): 0 yes, 1 failed (exception
+// pending), 2 inherited.
+fn jnix_l_declared(env: u64, c: u64, m: u64, is_static: u8, gdc: u64) -> u32 {
+    let r = jnix_l_to_reflected_method(env, c, m, is_static);
+    if r == 0u64 { return 1; }
+    let args = [0u64; 1];
+    let d = jnix_l_call_object_method_a(env, r, gdc, &args);
+    if jnix_l_pending(env) { return 1; }
+    var same = false;
+    if d != 0u64 {
+        same = jnix_l_is_same_object(env, d, c) == 1u8;
+        jnix_l_delete_local_ref(env, d);
+    }
+    jnix_l_delete_local_ref(env, r);
+    if same { return 0; }
+    return 2;
+}
+",
+    );
+    s
+}
+
+/// The generated glue and `JNI_OnLoad` for `natives`.
+fn program(natives: &[Native], line: usize) -> R<String> {
+    let mut s = prelude();
+    // Target classes in order of first use, and the classes the glue checks against.
+    let mut classes: Vec<&Target> = Vec::new();
+    for n in natives {
+        if !classes.iter().any(|c| c.class == n.target.class) {
+            classes.push(&n.target);
+        }
+    }
+    let mut checked: Vec<String> = Vec::new();
+    for n in natives {
+        for (_, t) in &n.params {
+            if let JTy::Obj(h, _) = t
+                && h != "JObject"
+                && !checked.contains(h)
+            {
+                checked.push(h.clone());
+            }
+        }
+    }
+    for k in 0..checked.len() {
+        let _ = writeln!(s, "global JNIX_CLS_{k}: Atomic<u64> = 0;");
+    }
+    // The glue of each native.
+    for (k, n) in natives.iter().enumerate() {
+        let full = format!("{}.{}", n.target.dotted, n.target.method);
+        let ret_c = n.ret.ty.as_ref().map(JTy::c_ty);
+        let zero = n.ret.ty.as_ref().map_or("", JTy::zero);
+        let ret_s = ret_c.map_or(String::new(), |t| format!(" -> {t}"));
+        let ret_stmt = if ret_c.is_some() {
+            format!("return {zero};")
+        } else {
+            "return;".into()
+        };
+        let params: String = n
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (_, t))| format!(", a{i}: {}", t.c_ty()))
+            .collect();
+        let _ = writeln!(
+            s,
+            "\n// `{full}{}`: the C entry `RegisterNatives` binds.\nfn jnix_glue_{k}(env: &Env, recv: u64{params}){ret_s} {{",
+            n.desc
+        );
+        for (i, (name, t)) in n.params.iter().enumerate() {
+            if let JTy::Obj(h, _) = t
+                && h != "JObject"
+            {
+                let c = checked.iter().position(|x| x == h).unwrap();
+                let msg = mlit(
+                    &format!(
+                        "onuri: parameter `{name}` of {full} is not a {}",
+                        class_of(h).replace('/', ".")
+                    ),
+                    line,
+                )?;
+                let _ = writeln!(
+                    s,
+                    "    if !jnix_n_check(env, a{i}, JNIX_CLS_{c}.load(), &{msg}) {{ {ret_stmt} }}"
+                );
+            }
+        }
+        s.push_str(
+            "    unsafe {\n        // Invariant: `recv` and every object argument are references the JVM passed to\n        // this call, checked above; the handles live only for the call (ADR-0031).\n",
+        );
+        let recv = if n.is_static { "JClass" } else { "JObject" };
+        let _ = writeln!(s, "        let r = {recv} {{ raw: recv }};");
+        let mut args = vec!["env".to_string(), "r".to_string()];
+        for (i, (_, t)) in n.params.iter().enumerate() {
+            match t {
+                JTy::Obj(h, _) => {
+                    let _ = writeln!(
+                        s,
+                        "        var p{i}: Option<&{h}> = None;\n        if a{i} != 0u64 {{ let h = {h} {{ raw: a{i} }}; p{i} = Some(h); }}"
+                    );
+                    args.push(format!("p{i}"));
+                }
+                JTy::Prim(..) => args.push(format!("a{i}")),
+            }
+        }
+        // The native by a placeholder: [`hygiene`] puts its name back after it renames the
+        // generated locals.
+        let call = format!("JNIX_USER_{k}({})", args.join(", "));
+        // The C result of a value `v` of the native's result type (without `Result`).
+        let give = |v: &str| -> String {
+            match &n.ret.ty {
+                None => "return;".into(),
+                Some(JTy::Prim(..)) => format!("return {v};"),
+                Some(JTy::Obj(_, false)) => format!("return {v}.raw;"),
+                Some(JTy::Obj(_, true)) => {
+                    format!(
+                        "match {v} {{ Some(h) => {{ return h.raw; }} None => {{ return 0u64; }} }}"
+                    )
+                }
+            }
+        };
+        if n.ret.result {
+            let ok = match &n.ret.ty {
+                None => "Ok(_) => { return; }".to_string(),
+                Some(_) => format!("Ok(v) => {{ {} }}", give("v")),
+            };
+            let _ = writeln!(
+                s,
+                "        match {call} {{\n            {ok}\n            Err(e) => {{ jnix_n_err(env, e); {ret_stmt} }}\n        }}"
+            );
+        } else {
+            match &n.ret.ty {
+                None => {
+                    let _ = writeln!(s, "        {call};\n        return;");
+                }
+                Some(JTy::Prim(..)) => {
+                    let _ = writeln!(s, "        return {call};");
+                }
+                Some(_) => {
+                    let _ = writeln!(s, "        let v = {call};\n        {}", give("v"));
+                }
+            }
+        }
+        s.push_str("    }\n}\n");
+    }
+
+    // `JNI_OnLoad`.
+    let nc = classes.len();
+    // The references this load made and has not published yet (one slot at least: no
+    // zero-length array).
+    let nk = checked.len().max(1);
+    let _ = write!(
+        s,
+        "
+// The failure path of RFC-0011 4.5 (M6-1): keep the pending exception, clear it, unregister
+// every class this load registered, delete the global references this load made and has not
+// published in `JNIX_CLS_k` (a published one is never deleted: a native bound by this or an
+// earlier load of the image may be reading it on another thread, ADR-0031 section 6), then
+// throw the kept exception again, or `IllegalStateException(msg)` when none was pending.
+fn jnix_l_fail(env: u64, regd: &[u64; {nc}], own: &[u64; {nk}], msg: &[u8]) -> i32 {{
+    let x = jnix_l_exception_occurred(env);
+    jnix_l_exception_clear(env);
+    var i = 0u32;
+    while i < {nc} {{
+        if regd[i] != 0u64 {{
+            let _ = jnix_l_unregister_natives(env, regd[i]);
+        }}
+        i += 1;
+    }}
+    i = 0;
+    while i < {nk} {{
+        if own[i] != 0u64 {{ jnix_l_delete_global_ref(env, own[i]); }}
+        i += 1;
+    }}
+"
+    );
+    s.push_str(
+        "    if x != 0u64 {
+        let _ = jnix_l_throw(env, x);
+    } else {
+        let c = jnix_l_find_class(env, &b\"java/lang/IllegalStateException\");
+        if c != 0u64 { let _ = jnix_l_throw_new(env, c, msg); }
+    }
+    return -1;
+}
+",
+    );
+    let _ = write!(
+        s,
+        "
+// Every check, then the cached classes, then the registrations (RFC-0011 4.5, B5-2).
+fn jnix_load(env: u64) -> i32 {{
+    var regd = [0u64; {nc}];
+    var own = [0u64; {nk}];
+    if jnix_l_ensure_local_capacity(env, {cap}) != 0 {{
+        return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: EnsureLocalCapacity failed\");
+    }}
+    let cc = jnix_l_find_class(env, &b\"java/lang/Class\");
+    if cc == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no java.lang.Class\"); }}
+    let gcl = jnix_l_get_method_id(env, cc, &b\"getClassLoader\", &b\"()Ljava/lang/ClassLoader;\");
+    if gcl == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no Class.getClassLoader\"); }}
+    let mc = jnix_l_find_class(env, &b\"java/lang/reflect/Method\");
+    if mc == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no java.lang.reflect.Method\"); }}
+    let gdc = jnix_l_get_method_id(env, mc, &b\"getDeclaringClass\", &b\"()Ljava/lang/Class;\");
+    if gdc == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no Method.getDeclaringClass\"); }}
+    var plat = 0u64;
+    if !jnix_l_platform(env, &mut plat) {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no platform class loader\"); }}
+    var boot = 0u64;
+    if !jnix_l_boot_class(env, &mut boot) {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: BootClassLoader lookup failed\"); }}
+    var first = 0u64;
+",
+        cap = 16 + 2 * nc + checked.len()
+    );
+    for (i, c) in classes.iter().enumerate() {
+        let name = mlit(&c.class, line)?;
+        let d = &c.dotted;
+        let m = |what: &str| mlit(&format!("onuri: {d} {what}"), line);
+        let _ = write!(
+            s,
+            "    let c{i} = jnix_l_find_class(env, &{name});
+    if c{i} == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    let l{i} = jnix_l_loader(env, c{i}, gcl, plat, boot, &mut first);
+    if l{i} == 1 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if l{i} == 2 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if l{i} == 3 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if l{i} == 4 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+",
+            m("is not found")?,
+            m("has no class loader")?,
+            m("is defined by the boot class loader: natives bind only to the app's classes")?,
+            m("is defined by the platform class loader: natives bind only to the app's classes")?,
+            m("has another class loader than the other targets: natives bind to one loader")?,
+        );
+    }
+    for (k, n) in natives.iter().enumerate() {
+        let i = classes
+            .iter()
+            .position(|c| c.class == n.target.class)
+            .unwrap();
+        let full = format!("{}.{}{}", n.target.dotted, n.target.method, n.desc);
+        let kind = if n.is_static { "static" } else { "instance" };
+        let lookup = if n.is_static {
+            "get_static_method_id"
+        } else {
+            "get_method_id"
+        };
+        let _ = write!(
+            s,
+            "    let m{k} = jnix_l_{lookup}(env, c{i}, &{}, &{});
+    if m{k} == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    let q{k} = jnix_l_declared(env, c{i}, m{k}, {}u8, gdc);
+    if q{k} == 1 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if q{k} == 2 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+",
+            mlit(&n.target.method, line)?,
+            mlit(&n.desc, line)?,
+            mlit(
+                &format!("onuri: no {kind} method {full}: the Java declaration differs"),
+                line
+            )?,
+            n.is_static as u8,
+            mlit(&format!("onuri: {full}: reflection failed"), line)?,
+            mlit(
+                &format!(
+                    "onuri: {full} is inherited: the class {} itself declares a native",
+                    n.target.dotted
+                ),
+                line
+            )?,
+        );
+    }
+    for (k, h) in checked.iter().enumerate() {
+        let cname = class_of(h);
+        let _ = write!(
+            s,
+            "    if JNIX_CLS_{k}.load() == 0u64 {{
+        let k{k} = jnix_l_find_class(env, &{});
+        if k{k} == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+        own[{k}] = jnix_l_new_global_ref(env, k{k});
+        if own[{k}] == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+        jnix_l_delete_local_ref(env, k{k});
+    }}
+",
+            mlit(cname, line)?,
+            mlit(&format!("onuri: no {cname}"), line)?,
+            mlit(&format!("onuri: NewGlobalRef of {cname} failed"), line)?,
+        );
+    }
+    s.push_str(
+        "    if !jnix_l_can_register(env) { return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no RegisterNatives\"); }\n",
+    );
+    // Publish: from here a native may read the cached classes, so a published reference is
+    // never deleted or replaced. A slot another load filled meanwhile keeps its reference and
+    // this load deletes its own, which nobody has seen.
+    for k in 0..checked.len() {
+        let _ = writeln!(
+            s,
+            "    if own[{k}] != 0u64 {{
+        if JNIX_CLS_{k}.load() == 0u64 {{ JNIX_CLS_{k}.store(own[{k}]); }} else {{ jnix_l_delete_global_ref(env, own[{k}]); }}
+        own[{k}] = 0;
+    }}"
+        );
+    }
+    s.push_str("    var nb = [0u8; 512];\n    var db = [0u8; 512];\n");
+    for (k, n) in natives.iter().enumerate() {
+        let i = classes
+            .iter()
+            .position(|c| c.class == n.target.class)
+            .unwrap();
+        let mut fty = String::from("fn(&Env, u64");
+        for (_, t) in &n.params {
+            fty.push_str(", ");
+            fty.push_str(t.c_ty());
+        }
+        fty.push(')');
+        if let Some(t) = &n.ret.ty {
+            fty.push_str(" -> ");
+            fty.push_str(t.c_ty());
+        }
+        let _ = write!(
+            s,
+            "    jnix_name(&mut nb, &{});
+    jnix_name(&mut db, &{});
+    let w{k}: {fty} = jnix_glue_{k};
+    if jnix_register(env, c{i}, nb, db, w{k}) != 0 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    regd[{i}] = c{i};
+",
+            mlit(&n.target.method, line)?,
+            mlit(&n.desc, line)?,
+            mlit(
+                &format!(
+                    "onuri: RegisterNatives of {}.{}{} failed",
+                    n.target.dotted, n.target.method, n.desc
+                ),
+                line
+            )?,
+        );
+    }
+    let _ = write!(
+        s,
+        "    return {JNI_VERSION_1_6};
+}}
+
+// Called by the JVM when `System.loadLibrary` loads the library: usually once, but again on
+// the same image when the file is loaded under a second name or by a second class loader
+// (ADR-0031 section 6). A JVM that refuses
+// JNI 1.6 or gives no `JNIEnv` fails the load (`JNI_ERR`); there is no `JNIEnv` to throw on.
+#[export(\"JNI_OnLoad\")]
+pub fn JNI_OnLoad(vm: &JniXVm, reserved: *u8) -> i32 {{
+    var env = 0u64;
+    unsafe {{
+        // Invariant: `vm` is the `JavaVM*` the JVM passed; `GetEnv` writes `env`.
+        let g = (*vm.functions).get_env;
+        match g {{
+            Some(f) => {{
+                if f(vm, &mut env, {JNI_VERSION_1_6}) != 0 || env == 0u64 {{ return -1; }}
+            }}
+            None => {{ return -1; }}
+        }}
+    }}
+    return jnix_load(env);
+}}
+"
+    );
+    Ok(s)
+}
+
+/// RFC-0011 4.5 for a program's items: checks every `#[export(jni = …)]` native and returns
+/// the items with the generated glue and `JNI_OnLoad` added, or `None` when the program has no
+/// native.
+pub fn expand(items: &[Item], c_library: bool) -> R<Option<Vec<Item>>> {
+    let natives: Vec<(&FnDecl, &str)> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => f.jni.as_deref().map(|t| (f, t)),
+            _ => None,
+        })
+        .collect();
+    let Some((first, _)) = natives.first() else {
+        return Ok(None);
+    };
+    if !c_library {
+        return Err(rule(
+            "not_in_v0",
+            first.line,
+            format!(
+                "`{}` is a JNI native: it belongs to a C library that a JVM loads (`compile_library`, a `.so`); the interpreter has no JNI host yet (RFC-0011 core step 4)",
+                first.name
+            ),
+        ));
+    }
+    for it in items {
+        if let Some((n, line)) = item_name(it)
+            && reserved(n)
+        {
+            return Err(rule(
+                "jni_reserved",
+                line,
+                format!(
+                    "`{n}` is reserved in a program with a JNI native: the JNI handle types, `Env`, `JniError` and the `JniX…`, `jnix_…` and `JNIX_…` items are generated (ADR-0031)"
+                ),
+            ));
+        }
+        // The generated helpers make raw JNI calls inside `unsafe`, and the cached classes are
+        // what the glue checks against: no user code names them.
+        if let Item::Fn(f) = it {
+            let mut bad = None;
+            super::lower::each_expr(&f.body, &mut |e| match &e.kind {
+                ExprKind::Var(n) | ExprKind::Call(n, _) if generated(n) => {
+                    bad.get_or_insert((n.clone(), e.line));
+                }
+                _ => {}
+            });
+            if let Some((n, line)) = bad {
+                return Err(rule(
+                    "private_item",
+                    line,
+                    format!("`{n}` is generated JNI glue (ADR-0031): user code does not name it"),
+                ));
+            }
+        }
+    }
+    let mut checked = Vec::new();
+    let mut seen: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for (f, t) in &natives {
+        let n = native(f, t)?;
+        let key = (
+            n.target.class.clone(),
+            n.target.method.clone(),
+            n.desc.clone(),
+        );
+        if let Some(prev) = seen.insert(key, f.line) {
+            return Err(rule(
+                "jni_export_duplicate",
+                f.line,
+                format!(
+                    "`{}.{}{}` is bound twice (first at line {prev}): one native per class, method and descriptor; an overload with another descriptor is another target (RFC-0011 4.5)",
+                    n.target.dotted, n.target.method, n.desc
+                ),
+            ));
+        }
+        checked.push(n);
+    }
+    let src = program(&checked, first.line)?;
+    let mut toks = lex::lex(&src).map_err(|d| internal(&src, d))?;
+    let users: Vec<String> = checked.iter().map(|n| n.user.clone()).collect();
+    hygiene(&mut toks, &users);
+    let generated_file = parse::parse_file_jni(toks, None, true).map_err(|d| internal(&src, d))?;
+    let mut out = items.to_vec();
+    let names: BTreeSet<String> = items
+        .iter()
+        .filter_map(|it| item_name(it).map(|(n, _)| n.to_string()))
+        .collect();
+    for it in generated_file.items {
+        if let Some((n, line)) = item_name(&it)
+            && names.contains(n)
+        {
+            return Err(rule(
+                "jni_reserved",
+                line,
+                format!("`{n}` is defined by the program and by the generated JNI glue"),
+            ));
+        }
+        out.push(it);
+    }
+    Ok(Some(out))
+}
+
+/// Renames every local and parameter of the generated source into the reserved `jnix_v_`
+/// space, so no program function shares its name (`fn_name_shadowed`), and puts each
+/// native's name in for its placeholder `JNIX_USER_k`.
+fn hygiene(toks: &mut [lex::Token], users: &[String]) {
+    const LOCALS: &[&str] = &[
+        "f",
+        "g",
+        "t",
+        "e",
+        "b",
+        "c",
+        "m",
+        "k",
+        "x",
+        "p",
+        "cl",
+        "l",
+        "r",
+        "d",
+        "h",
+        "v",
+        "same",
+        "args",
+        "i",
+        "own",
+        "nb",
+        "db",
+        "regd",
+        "cc",
+        "gcl",
+        "mc",
+        "gdc",
+        "plat",
+        "boot",
+        "first",
+        "recv",
+        "env",
+        "vm",
+        "reserved",
+        "dst",
+        "src",
+        "obj",
+        "cls",
+        "msg",
+        "cn",
+        "out",
+        "is_static",
+        "n",
+    ];
+    let numbered = |n: &str| {
+        n.len() >= 2
+            && matches!(
+                n.as_bytes()[0],
+                b'a' | b'p' | b'c' | b'l' | b'm' | b'q' | b'k' | b'w'
+            )
+            && n[1..].bytes().all(|b| b.is_ascii_digit())
+    };
+    for i in 0..toks.len() {
+        // `#[layout(c)]` names a layout, not a local.
+        let attr = i >= 2
+            && matches!(&toks[i - 1].tok, Tok::Punct("("))
+            && matches!(&toks[i - 2].tok, Tok::Ident(a) if a == "layout");
+        if let Tok::Ident(n) = &mut toks[i].tok
+            && !attr
+        {
+            if let Some(k) = n.strip_prefix("JNIX_USER_") {
+                *n = users[k.parse::<usize>().expect("a native's index")].clone();
+            } else if LOCALS.contains(&n.as_str()) || numbered(n) {
+                *n = format!("jnix_v_{n}");
+            }
+        }
+    }
+}
+
+fn internal(src: &str, d: Diag) -> Diag {
+    let l = src.lines().nth(d.line.saturating_sub(1)).unwrap_or("");
+    Diag::new(
+        "internal",
+        d.line,
+        format!("generated JNI glue does not parse: {} (`{l}`)", d.msg),
+    )
+}
+
+/// The registration order of a program's natives, as the generated `JNI_OnLoad` makes them:
+/// (`jni =` target, descriptor), for test hosts that bind the natives by order.
+pub fn registrations(items: &[Item]) -> R<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for it in items {
+        if let Item::Fn(f) = it
+            && let Some(t) = &f.jni
+        {
+            let n = native(f, t)?;
+            out.push((format!("{}.{}", n.target.dotted, n.target.method), n.desc));
+        }
+    }
+    Ok(out)
+}
+
+/// [`registrations`] of a one-file program's source.
+pub fn registrations_of(src: &str) -> R<Vec<(String, String)>> {
+    let toks = lex::lex(src)?;
+    let jni = uses_jni(&toks);
+    registrations(&parse::parse_file_jni(toks, Some(src), jni)?.items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mangling_follows_the_jni_specification() {
+        // JNI specification, "Resolving Native Method Names": `_1` for `_`, `_2` for `;`,
+        // `_3` for `[`, `_0xxxx` for any other character, `/` as `_`.
+        assert_eq!(
+            mangle("dev/onuri/jni/Echo", "echo", None),
+            "Java_dev_onuri_jni_Echo_echo"
+        );
+        assert_eq!(mangle("p/q_r/C", "m_n", None), "Java_p_q_1r_C_m_1n");
+        assert_eq!(
+            mangle("p/Outer$Inner", "f", None),
+            "Java_p_Outer_00024Inner_f"
+        );
+        assert_eq!(
+            mangle("p/C", "f", Some("Ljava/lang/String;[I")),
+            "Java_p_C_f__Ljava_lang_String_2_3I"
+        );
+        assert_eq!(mangle("p/한", "f", None), "Java_p__0d55c_f");
+        assert_eq!(mangle("p/C", "𠀀", None), "Java_p_C__0d840_0dc00");
+        for (t, sym) in [
+            ("dev.onuri.jni.Echo.echo", "Java_dev_onuri_jni_Echo_echo"),
+            ("p.q_r.C.m_n", "Java_p_q_1r_C_m_1n"),
+            ("p.Outer$Inner.f", "Java_p_Outer_00024Inner_f"),
+            ("p.C.f", "Java_p_C_f__Ljava_lang_String_2_3I"),
+            ("p.한.f", "Java_p__0d55c_f"),
+            ("p.C.𠀀", "Java_p_C__0d840_0dc00"),
+            ("p._q.f", "Java_p__1q_f"),
+        ] {
+            assert_eq!(demangle(sym).as_deref(), Some(t), "{sym}");
+            let tg = parse_target(t).unwrap();
+            assert!(
+                mangle(&tg.class, &tg.method, None).starts_with(sym.split("__L").next().unwrap())
+            );
+        }
+        assert_eq!(demangle("Java_"), None);
+        assert_eq!(demangle("Java_f"), None);
+        assert_eq!(demangle("JNI_OnLoad"), None);
+    }
+
+    #[test]
+    fn modified_utf8() {
+        assert_eq!(mutf8("abc"), b"abc");
+        assert_eq!(mutf8("\0"), [0xC0, 0x80]);
+        assert_eq!(mutf8("한"), "한".as_bytes());
+        // U+1D11E: two surrogates, three bytes each, never the 4-byte UTF-8 form.
+        assert_eq!(mutf8("𝄞"), [0xED, 0xA0, 0xB4, 0xED, 0xB4, 0x9E]);
+    }
+
+    #[test]
+    fn targets() {
+        let t = parse_target("dev.onuri.jni.Echo.echo").unwrap();
+        assert_eq!(t.class, "dev/onuri/jni/Echo");
+        assert_eq!(t.method, "echo");
+        assert_eq!(parse_target("Echo.echo").unwrap().class, "Echo");
+        for bad in [
+            "echo",
+            "dev.onuri..Echo.echo",
+            "dev.onuri.Echo.<init>",
+            "dev.onuri.Echo.1x",
+            "dev/onuri/Echo.echo",
+            "dev.onuri.Echo.echo(Ljava/lang/String;)",
+            "",
+        ] {
+            assert_eq!(parse_target(bad).unwrap_err().0, "jni_export_form", "{bad}");
+        }
+        for p in PLATFORM {
+            let t = format!("{p}X.f");
+            assert_eq!(
+                parse_target(&t).unwrap_err().0,
+                "jni_export_platform",
+                "{t}"
+            );
+        }
+        // Look-alikes of a platform package are app packages.
+        for ok in [
+            "javafoo.X.f",
+            "androidx.core.X.f",
+            "sunrise.X.f",
+            "com.sunny.X.f",
+            "java.f",
+        ] {
+            assert!(parse_target(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn jni_h_indices() {
+        assert_eq!(env_index("FindClass"), 6);
+        assert_eq!(env_index("ToReflectedMethod"), 9);
+        assert_eq!(env_index("IsInstanceOf"), 32);
+        assert_eq!(env_index("CallObjectMethodA"), 36);
+        assert_eq!(env_index("GetStaticMethodID"), 113);
+        assert_eq!(env_index("CallStaticObjectMethodA"), 116);
+        assert_eq!(env_index("RegisterNatives"), 215);
+        assert_eq!(env_index("UnregisterNatives"), 216);
+        assert_eq!(env_index("ExceptionCheck"), 228);
+    }
+}
