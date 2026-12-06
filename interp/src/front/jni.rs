@@ -36,13 +36,16 @@
 //! No `Java_…` symbol is exported, so nothing binds a native before `RegisterNatives` does, and
 //! a hand-written `Java_…` or `JNI_OnLoad` export is `jni_export_form` ([`form_error`]).
 //!
-//! **Interim handles (ADR-0031).** `extern type` and `std::jni` are core steps 4–5. Until
+//! **Interim handles (ADR-0031).** `extern type` and `std::jni` are core step 5. Until
 //! then a JNI handle type (`JString`, …) is a small struct holding the JNI reference, written
 //! `&JString` in a package that has a JNI native (the parser reads `&JString` as that struct;
 //! a bare `JString` type and `&mut JString` are errors). Its field `raw` is read and a handle is
 //! made only inside `unsafe`, so safe code can neither forge one nor read its bits. `Env` is the
 //! `#[layout(c)]` `JNIEnv` (`functions: *…`), so raw JNI stays `unsafe` field reads, as in
-//! ADR-0024.
+//! ADR-0024. It is written `&Env` and nothing else, and never read out of its reference
+//! (`*env`): a `JNIEnv` is valid only at the address the JVM gave (ADR-0034, issue #177).
+//!
+//! The interpreter runs such a library on `host.jni` (`crate::jni_host`, RFC-0011 core step 4).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -391,6 +394,41 @@ pub fn uses_jni(toks: &[lex::Token]) -> bool {
                 if e == "export" && j == "jni"
         )
     })
+}
+
+/// ADR-0034 (issue #177 items 2 and 6): a file of a package with a JNI native names nothing
+/// generated, anywhere: not as a type, a struct literal, a call, a path or a definition. The
+/// tokens are checked, so no position is missed, and the line is the user's. A definition is
+/// `jni_reserved`; any other use is `private_item`.
+pub fn check_user_tokens(toks: &[lex::Token]) -> R<()> {
+    const DEFS: [&str; 12] = [
+        "fn", "struct", "enum", "global", "const", "mod", "resource", "class", "type", "var",
+        "let", "extern",
+    ];
+    for (i, t) in toks.iter().enumerate() {
+        let Tok::Ident(n) = &t.tok else { continue };
+        if !generated(n) && n != "JNI_OnLoad" {
+            continue;
+        }
+        let defines =
+            i > 0 && matches!(&toks[i - 1].tok, Tok::Ident(k) if DEFS.contains(&k.as_str()));
+        return Err(if defines {
+            rule(
+                "jni_reserved",
+                t.line,
+                format!(
+                    "`{n}` is reserved in a program with a JNI native: `JNI_OnLoad` and the `JniX…`, `jnix_…` and `JNIX_…` items are generated (ADR-0031)"
+                ),
+            )
+        } else {
+            rule(
+                "private_item",
+                t.line,
+                format!("`{n}` is generated JNI glue (ADR-0031): user code does not name it"),
+            )
+        });
+    }
+    Ok(())
 }
 
 fn rule(rule: &'static str, line: usize, msg: impl Into<String>) -> Diag {
@@ -1683,7 +1721,7 @@ pub fn expand(items: &[Item], c_library: bool) -> R<Option<Vec<Item>>> {
             "not_in_v0",
             first.line,
             format!(
-                "`{}` is a JNI native: it belongs to a C library that a JVM loads (`compile_library`, a `.so`); the interpreter has no JNI host yet (RFC-0011 core step 4)",
+                "`{}` is a JNI native: it belongs to a C library that a JVM loads (`compile_library`, a `.so`; the interpreter runs one on `host.jni`), not to a program with an entry",
                 first.name
             ),
         ));
@@ -1813,6 +1851,8 @@ fn hygiene(toks: &mut [lex::Token], users: &[String]) {
         "out",
         "is_static",
         "n",
+        "fc",
+        "tn",
     ];
     let numbered = |n: &str| {
         n.len() >= 2
@@ -1858,6 +1898,37 @@ pub fn registrations(items: &[Item]) -> R<Vec<(String, String)>> {
         {
             let n = native(f, t)?;
             out.push((format!("{}.{}", n.target.dotted, n.target.method), n.desc));
+        }
+    }
+    Ok(out)
+}
+
+/// A native as the Java side must declare it, for test hosts that model the classes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeDecl {
+    /// The class's binary name in JNI form (`dev/onuri/jni/Echo`).
+    pub class: String,
+    pub method: String,
+    pub desc: String,
+    pub is_static: bool,
+}
+
+/// The natives of a one-file program's source, in registration order.
+pub fn natives_of(src: &str) -> R<Vec<NativeDecl>> {
+    let toks = lex::lex(src)?;
+    let jni = uses_jni(&toks);
+    let mut out = Vec::new();
+    for it in &parse::parse_file_jni(toks, Some(src), jni)?.items {
+        if let Item::Fn(f) = it
+            && let Some(t) = &f.jni
+        {
+            let n = native(f, t)?;
+            out.push(NativeDecl {
+                class: n.target.class,
+                method: n.target.method,
+                desc: n.desc,
+                is_static: n.is_static,
+            });
         }
     }
     Ok(out)

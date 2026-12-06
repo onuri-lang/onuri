@@ -8438,6 +8438,20 @@ impl Fx<'_> {
             }
             ExprKind::Variant(q, v, args) => self.construct_variant(dst, q, v, args, ty, line),
             ExprKind::Deref(x) => {
+                // ADR-0034 (issue #177 item 1): a `JNIEnv` or `JavaVM` copied to another
+                // address is not one. Neither is ever read out of its reference.
+                if let Ty::Struct(n, _) = ty
+                    && jni_env(n)
+                {
+                    return Err(Diag::new(
+                        "type",
+                        line,
+                        format!(
+                            "`*` of a `&{n}`: the JVM's `{n}` is valid only at the address the JVM gave; pass the `&{n}` on instead of copying it (RFC-0011 4.4, ADR-0034)"
+                        ),
+                    )
+                    .with("rule", "boundary_type"));
+                }
                 let x = self.deref_target(x, line)?;
                 self.move_into(dst, x, ty)
             }

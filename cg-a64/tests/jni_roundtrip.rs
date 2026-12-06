@@ -1001,6 +1001,72 @@ fn a5_round_trips_on_a64_sim() {
     println!("cg-a64 jni round trip: PASS on a64-sim");
 }
 
+/// RFC-0011 core step 4 (ADR-0034): the interpreter's JVM (`host.jni`) runs the same library
+/// from the same IR. It is the oracle: the native library on `a64-sim` must make the same JNI
+/// calls in the same order, return the same strings and leave the same exceptions, at load
+/// and for every input, the refused ones included.
+#[test]
+fn the_interpreter_on_host_jni_agrees_with_a64_sim() {
+    use onuri_interp::jni_host as ij;
+    let m = module(ECHO);
+    let mut sim = Sim::new(&so(), Fault::None, 4096);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let mut cases: Vec<Option<Vec<u16>>> = A5
+        .iter()
+        .map(|s| Some(s.encode_utf16().collect()))
+        .collect();
+    cases.extend(at_limits().into_iter().map(Some));
+    cases.extend([
+        None,
+        Some(vec![0xD800]),
+        Some(vec![0x41, 0xDC00, 0x42]),
+        Some(vec![0xDBFF, 0xDBFF, 0xDFFF]),
+        Some(vec![0x61; CAP + 1]),
+        Some(vec![0; 3]),
+    ]);
+    onuri_interp::interp::with_stack(|| {
+        let model = ij::Model::for_source(ECHO).unwrap();
+        let mut vm = onuri_interp::interp::Machine::new(&m, ij::JniHost::new(model)).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap() as u64, JNI_VERSION_1_6);
+        assert_eq!(vm.host.jvm.calls, sim.jvm.calls, "the calls of JNI_OnLoad");
+        assert_eq!(vm.host.jvm.register_calls, sim.jvm.register_calls);
+        assert_eq!(vm.host.jvm.global_count(), sim.jvm.global_count());
+        for units in &cases {
+            let s = units.as_ref().map_or(0, |u| sim.jvm.string(u));
+            let r = sim.echo(s).unwrap();
+            let native = (
+                (r != 0).then(|| match sim.jvm.obj(r, "result").unwrap() {
+                    Obj::Str(u) => u,
+                    o => panic!("{o:?}"),
+                }),
+                pending(&sim.jvm),
+                sim.jvm.calls.clone(),
+            );
+            sim.jvm.pending = None;
+            let before = vm.host.jvm.calls.len();
+            let arg = ij::JVal::L(units.clone().map(ij::Obj::Str));
+            let out = vm
+                .call_native(ECHO_CLASS, "echo", ECHO_DESC, None, &[arg])
+                .unwrap_or_else(|d| panic!("{units:x?}: {}", d.to_json()));
+            let interp = (
+                match out {
+                    ij::JVal::L(Some(ij::Obj::Str(u))) => Some(u),
+                    ij::JVal::L(None) => None,
+                    o => panic!("{o:?}"),
+                },
+                vm.host.jvm.pending(),
+                vm.host.jvm.calls[before..].to_vec(),
+            );
+            vm.host.jvm.clear_pending();
+            assert_eq!(native, interp, "{units:x?}");
+        }
+    });
+    println!(
+        "cg-a64 jni round trip: a64-sim agrees with the interpreter on host.jni ({} cases)",
+        cases.len()
+    );
+}
+
 #[test]
 fn jni_on_load_registers_exactly_the_natives() {
     let mut sim = Sim::new(&so(), Fault::None, 16384);

@@ -1,0 +1,7 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034; issue #177).
+// Attacks: control for item 1: the reference passed on and re-borrowed is the same JNIEnv, and runs.
+// lib
+// jni: a
+fn f(env: &Env, cls: &JClass) -> bool { return true; }
+#[export(jni = "dev.x.A.a")]
+pub fn a(env: &Env, cls: &JClass) -> bool { let r = &*env; return f(r, cls) && f(&*env, cls) && f(env, cls); }

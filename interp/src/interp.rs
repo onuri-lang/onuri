@@ -110,6 +110,25 @@ pub trait Host {
     fn reentered(&mut self, _ret: &Val) -> Result<(), String> {
         Ok(())
     }
+    /// A plain `load` of a `ty` at the foreign address `addr`: the read behind `(*s.f).g`
+    /// (RFC-0011 section 10.7, J1), which lowers to `inttoptr` to a non-volatile pointer,
+    /// `field.addr` and `load`. `None`: this host maps nothing there (`host.jni` maps the
+    /// `JNIEnv` and `JavaVM` tables, RFC-0011 core step 4).
+    fn foreign_load(&mut self, _addr: u64, _ty: &Ty) -> Option<Result<Val, String>> {
+        None
+    }
+    /// A `call_indirect` through the foreign code address `addr` (no function of the module):
+    /// the result in a C register, which the interpreter reads at the call's result type as a
+    /// backend does after a foreign call (narrow integers cut, a `bool` above 1 a
+    /// `boundary_bool` trap; a float as its bits). `None`: no host function is there.
+    fn foreign_call(
+        &mut self,
+        _addr: u64,
+        _args: &[Val],
+        _mem: &mut Memory,
+    ) -> Option<Result<u64, String>> {
+        None
+    }
 }
 
 /// The workgroup an invocation belongs to and its shared memory (one object per `gpu.shared_alloc`).
@@ -1472,14 +1491,80 @@ impl<'m, H: Host> Machine<'m, H> {
             ));
         }
         let Some(f) = f else {
-            return Err(rt(
-                line,
-                format!("call_indirect through `{p}`, which points at no function"),
-            ));
+            return self.foreign_call(inst, p, a, env);
         };
         let args = call_args(a, env, line)?;
         self.call(&f.name, args, line)
             .map_err(|e| at_call(e, &f.name, line))
+    }
+
+    /// `call_indirect` through an address that is no function of the module: a host function
+    /// ([`Host::foreign_call`]), or nothing (a runtime error; natively a fault).
+    #[inline(never)]
+    fn foreign_call(
+        &mut self,
+        inst: &Inst,
+        p: &str,
+        a: &[String],
+        env: &HashMap<&str, Val>,
+    ) -> Result<Val, Fault> {
+        let line = inst.line;
+        let none = || {
+            rt(
+                line,
+                format!("call_indirect through `{p}`, which points at no function"),
+            )
+        };
+        let Some(Val::Int { v: addr, .. }) = env.get(p) else {
+            return Err(none());
+        };
+        let args = call_args(a, env, line)?;
+        let r = match self.host.foreign_call(*addr, &args, &mut self.mem) {
+            Some(r) => r.map_err(|m| rt(line, m))?,
+            None => return Err(none()),
+        };
+        let ret = self
+            .indirect
+            .get(&(inst as *const Inst as usize))
+            .map(|s| s.ret.clone())
+            .ok_or_else(|| rt(line, "call_indirect without a static type"))?;
+        Ok(match ret {
+            Ty::Unit => Val::Unit,
+            Ty::Int { signed, bits } => Val::Int {
+                v: mask(r, bits),
+                signed,
+                bits,
+            },
+            // RFC-0011 section 10.7 (I3): a foreign `bool` is 0 or 1, checked at the boundary.
+            Ty::Bool if r & 0xff > 1 => {
+                return Err(Fault::Err(
+                    Diag::new(
+                        "trap",
+                        line,
+                        format!(
+                            "boundary_bool: foreign code returned {} as a `bool`",
+                            r & 0xff
+                        ),
+                    )
+                    .with("trap", "boundary_bool"),
+                ));
+            }
+            Ty::Bool => Val::Bool(r & 0xff == 1),
+            Ty::Float { bits: 32 } => Val::Float {
+                v: f32::from_bits(r as u32) as f64,
+                bits: 32,
+            },
+            Ty::Float { bits } => Val::Float {
+                v: f64::from_bits(r),
+                bits,
+            },
+            t => {
+                return Err(rt(
+                    line,
+                    format!("a foreign call cannot return {t:?} to the interpreter"),
+                ));
+            }
+        })
     }
 
     fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
@@ -1794,6 +1879,19 @@ impl<'m, H: Host> Machine<'m, H> {
                 {
                     return Err(rt(line, "cannot load a whole array; use elem.addr"));
                 }
+                if let (
+                    Op::Load(_),
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr),
+                        volatile: false,
+                        pointee,
+                        ..
+                    },
+                ) = (&inst.op, &p)
+                    && let Some(r) = self.host.foreign_load(*addr, pointee)
+                {
+                    return r.map_err(|m| rt(line, m));
+                }
                 self.mem.read(&p, 0).map_err(|m| rt(line, m))?
             }
             Op::Store(p, v) | Op::AtomicStore(p, v) => {
@@ -1877,6 +1975,29 @@ impl<'m, H: Host> Machine<'m, H> {
                         tag,
                     }
                 }
+                // A foreign address (`inttoptr`, RFC-0011 section 10.7 J1): byte arithmetic, as
+                // natively. Only a host that maps the address can be read there.
+                (
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr),
+                        volatile: false,
+                        pointee,
+                        tag,
+                    },
+                    Val::Int { v, signed, bits },
+                ) => {
+                    let elem = match pointee {
+                        Ty::Array(e, _) => *e,
+                        t => t,
+                    };
+                    let i = to_i128(v, signed, bits) as u64;
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr.wrapping_add(i.wrapping_mul(elem.size().unwrap_or(0)))),
+                        volatile: false,
+                        pointee: elem,
+                        tag,
+                    }
+                }
                 (p, i) => {
                     return Err(rt(
                         line,
@@ -1900,6 +2021,22 @@ impl<'m, H: Host> Machine<'m, H> {
                             idx: idx + off,
                         },
                         volatile,
+                        pointee: fs[*k as usize].clone(),
+                        tag,
+                    }
+                }
+                // A field of a `#[layout(c)]` struct at a foreign address: IR structs are
+                // packed (the frontend wrote the padding), so the offset is the sizes before.
+                Val::Ptr {
+                    loc: Loc::Mmio(addr),
+                    volatile: false,
+                    pointee: Ty::Struct(_, fs),
+                    tag,
+                } if (*k as usize) < fs.len() => {
+                    let off: u64 = fs[..*k as usize].iter().filter_map(Ty::size).sum();
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr.wrapping_add(off)),
+                        volatile: false,
                         pointee: fs[*k as usize].clone(),
                         tag,
                     }

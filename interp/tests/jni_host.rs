@@ -1,0 +1,709 @@
+//! RFC-0011 core step 4: `host.jni`, the interpreter's JVM (`onuri_interp::jni_host`,
+//! ADR-0034).
+//!
+//! Two halves. The first runs the criterion-1c library (`cg-a64/tests/jni/echo.onu`) on the
+//! interpreter: the generated `JNI_OnLoad`, `RegisterNatives`, both natives and the A5 corpus
+//! (`cg-a64/tests/jni_roundtrip.rs` compares these runs with the native library's on
+//! `a64-sim`). The second is the attack list: each test is a library whose `unsafe` raw JNI
+//! does something a JVM leaves undefined, and the host must stop the run and name it. That is
+//! what makes the host an oracle for `std::jni` (core step 5): a safe function that can be
+//! driven into any of these fails its test here instead of corrupting a JVM.
+
+use onuri_interp::Diag;
+use onuri_interp::front::{Candidate, compile_library};
+use onuri_interp::interp::{Machine, with_stack};
+use onuri_interp::ir::Module;
+use onuri_interp::jni_host::*;
+
+const ECHO: &str = include_str!("../../cg-a64/tests/jni/echo.onu");
+const ECHO_CLASS: &str = "dev/onuri/jni/Echo";
+const ECHO_DESC: &str = "(Ljava/lang/String;)Ljava/lang/String;";
+
+fn lib(src: &str) -> Module {
+    let m = compile_library(src, Candidate::A).unwrap_or_else(|d| panic!("{}\n{src}", d.to_json()));
+    onuri_interp::check::check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+    m
+}
+
+fn rule(d: &Diag) -> String {
+    d.extra
+        .iter()
+        .find(|(k, _)| *k == "rule")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn jstr(s: &str) -> JVal {
+    JVal::L(Some(Obj::Str(utf16(s))))
+}
+
+/// Runs `f` on a machine that has loaded `src` (`JNI_OnLoad` succeeded) against `model`.
+fn with_loaded<T: Send>(
+    src: &str,
+    model: Model,
+    f: impl FnOnce(&mut Machine<JniHost>) -> T + Send,
+) -> T {
+    let m = lib(src);
+    with_stack(|| {
+        let mut vm = Machine::new(&m, JniHost::new(model)).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap(), JNI_VERSION_1_6);
+        assert_eq!(vm.host.jvm.pending(), None);
+        f(&mut vm)
+    })
+}
+
+fn with_echo<T: Send>(f: impl FnOnce(&mut Machine<JniHost>) -> T + Send) -> T {
+    with_loaded(ECHO, Model::for_source(ECHO).unwrap(), f)
+}
+
+fn echo(vm: &mut Machine<JniHost>, arg: JVal) -> Result<JVal, Diag> {
+    vm.call_native(ECHO_CLASS, "echo", ECHO_DESC, None, &[arg])
+}
+
+// ---------------------------------------------------------------------------------------
+// The 1c library on the interpreter.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_1c_library_loads_and_binds_its_natives() {
+    with_echo(|vm| {
+        let j = &vm.host.jvm;
+        assert_eq!(j.asked_version, Some(JNI_VERSION_1_6));
+        assert_eq!(
+            j.register_calls,
+            vec![
+                (
+                    ECHO_CLASS.to_string(),
+                    vec![("loaded".into(), "()Z".into())]
+                ),
+                (
+                    ECHO_CLASS.to_string(),
+                    vec![("echo".into(), ECHO_DESC.into())]
+                ),
+            ]
+        );
+        assert!(j.native(ECHO_CLASS, "loaded", "()Z").is_some());
+        assert!(j.native(ECHO_CLASS, "echo", ECHO_DESC).is_some());
+        // One cached class (`java.lang.String`, for the glue's `IsInstanceOf`), and no local
+        // survives the load: the frame around `JNI_OnLoad` took them (RFC-0011 section 8, core
+        // step 6, "no locals left after load").
+        assert_eq!(j.global_count(), 1);
+        assert_eq!(j.local_count(), 0);
+        assert!(j.unregistered.is_empty());
+        assert_eq!(
+            vm.call_native(ECHO_CLASS, "loaded", "()Z", None, &[])
+                .unwrap(),
+            JVal::Z(1)
+        );
+    });
+}
+
+#[test]
+fn the_a5_corpus_round_trips_on_the_interpreter() {
+    with_echo(|vm| {
+        let mut cases: Vec<Vec<u16>> = [
+            "한글",
+            "\u{FEFF}한글",
+            "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}",
+            "😀 𝄞 𠀀",
+            "e\u{301} ñ Ω",
+            "ㅎ",
+            "하",
+            "한",
+            "한ㄱ",
+            "한그",
+            "",
+            "plain",
+            "a\0b",
+        ]
+        .iter()
+        .map(|s| utf16(s))
+        .collect();
+        cases.push(vec![0x41; 1024]);
+        cases.push(utf16(&"한".repeat(1024)));
+        for units in cases {
+            let before = vm.host.jvm.calls.len();
+            let r = echo(vm, JVal::L(Some(Obj::Str(units.clone())))).unwrap();
+            assert_eq!(r, JVal::L(Some(Obj::Str(units))));
+            let j = &vm.host.jvm;
+            assert_eq!(j.pending(), None);
+            assert_eq!(
+                &j.calls[before..],
+                [
+                    "IsInstanceOf",
+                    "GetStringLength",
+                    "ExceptionCheck",
+                    "GetStringRegion",
+                    "ExceptionCheck",
+                    "NewString"
+                ]
+            );
+            // The receiver, the argument and the result: three locals, inside JNI's 16
+            // without `EnsureLocalCapacity`; none is left when the native returns.
+            assert_eq!(j.locals_at_return, 3);
+            assert_eq!(j.local_count(), 0);
+            assert_eq!(j.global_count(), 1);
+        }
+    });
+}
+
+#[test]
+fn what_is_not_text_throws_and_null_stays_null() {
+    with_echo(|vm| {
+        // null in, null out, without a JNI call.
+        let before = vm.host.jvm.calls.len();
+        assert_eq!(echo(vm, JVal::L(None)).unwrap(), JVal::L(None));
+        assert_eq!(vm.host.jvm.calls.len(), before);
+        // A lone surrogate is not text (S7).
+        for bad in [vec![0xD800], vec![0x41, 0xDC00, 0x42], vec![0xD800, 0xD800]] {
+            assert_eq!(
+                echo(vm, JVal::L(Some(Obj::Str(bad)))).unwrap(),
+                JVal::L(None)
+            );
+            assert_eq!(
+                vm.host.jvm.pending(),
+                Some((
+                    "java/lang/IllegalArgumentException".into(),
+                    "onuri: lone surrogate (not text)".into()
+                ))
+            );
+            vm.host.jvm.clear_pending();
+        }
+        // Past the buffer: refused before any copy.
+        let before = vm.host.jvm.calls.len();
+        assert_eq!(
+            echo(vm, JVal::L(Some(Obj::Str(vec![0x41; 1025])))).unwrap(),
+            JVal::L(None)
+        );
+        assert!(!vm.host.jvm.calls[before..].contains(&"GetStringRegion"));
+        assert_eq!(
+            vm.host.jvm.pending().unwrap().1,
+            "onuri: string longer than 1024 UTF-16 units"
+        );
+        vm.host.jvm.clear_pending();
+        // An object of another class (a hostile caller through reflection or a wrong
+        // descriptor): the glue refuses it before `echo` runs.
+        assert_eq!(
+            echo(vm, JVal::L(Some(Obj::Other("java/lang/Integer".into())))).unwrap(),
+            JVal::L(None)
+        );
+        let (c, msg) = vm.host.jvm.pending().unwrap();
+        assert_eq!(c, "java/lang/IllegalArgumentException");
+        assert!(msg.contains("is not a java.lang.String"), "{msg}");
+    });
+}
+
+#[test]
+fn a_jvm_that_lies_or_fails_never_gets_a_silent_result() {
+    // A length the JVM lies about: more than the buffer and a negative one are refused; less
+    // than the string gives the shorter text.
+    for (lie, want) in [(2000, None), (-1, None), (2, Some(utf16("ab")))] {
+        with_echo(move |vm| {
+            vm.host.jvm.faults.push(Fault::LengthIs(lie));
+            let r = echo(vm, jstr("abcd")).unwrap();
+            assert_eq!(r, JVal::L(want.map(Obj::Str)));
+        });
+    }
+    // Every JNI call `echo` makes, failing with an exception: the native returns null and
+    // makes no further call but the exempt ones (the host would stop it).
+    for name in ["GetStringLength", "GetStringRegion", "NewString"] {
+        with_echo(move |vm| {
+            vm.host.jvm.faults.push(Fault::Throws {
+                name,
+                nth: 0,
+                class: "java/lang/OutOfMemoryError",
+            });
+            assert_eq!(echo(vm, jstr("abcd")).unwrap(), JVal::L(None), "{name}");
+            assert_eq!(
+                vm.host.jvm.pending().unwrap().0,
+                "java/lang/OutOfMemoryError"
+            );
+        });
+    }
+    // A table without an entry: an exception from the glue, never a silent null.
+    for name in ["GetStringLength", "GetStringRegion", "NewString"] {
+        with_echo(move |vm| {
+            vm.host.jvm.faults.push(Fault::NullEntry(name));
+            assert_eq!(echo(vm, jstr("abcd")).unwrap(), JVal::L(None), "{name}");
+            assert!(vm.host.jvm.pending().is_some(), "{name}");
+        });
+    }
+}
+
+#[test]
+fn a_failed_load_binds_nothing_and_a_second_load_binds_again() {
+    let m = lib(ECHO);
+    with_stack(|| {
+        // The Java declaration differs: `echo` is not static.
+        let mut model = Model::for_source(ECHO).unwrap();
+        model.class_mut(ECHO_CLASS).methods[1].2 = false;
+        let mut vm = Machine::new(&m, JniHost::new(model)).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap(), JNI_ERR);
+        let j = &mut vm.host.jvm;
+        assert_eq!(j.pending().unwrap().0, "java/lang/NoSuchMethodError");
+        assert!(j.natives.is_empty() && j.register_calls.is_empty());
+        assert_eq!((j.global_count(), j.local_count()), (0, 0));
+        j.clear_pending();
+        // Java fixes the class (a second class loader's copy) and loads again, twice.
+        j.model.class_mut(ECHO_CLASS).methods[1].2 = true;
+        assert_eq!(vm.jni_on_load().unwrap(), JNI_VERSION_1_6);
+        assert_eq!(vm.jni_on_load().unwrap(), JNI_VERSION_1_6);
+        // The cached class is published once and used again (ADR-0031 section 6).
+        assert_eq!(vm.host.jvm.global_count(), 1);
+        assert_eq!(echo(&mut vm, jstr("한글")).unwrap(), jstr("한글"));
+    });
+    // A JVM older than JNI 1.6, a `GetEnv` that gives NULL and a table without `GetEnv`: the
+    // load fails with `JNI_ERR`.
+    for fault in [None, Some(Fault::GetEnvNull), Some(Fault::GetEnvMissing)] {
+        with_stack(|| {
+            let mut vm = Machine::new(&m, JniHost::new(Model::for_source(ECHO).unwrap())).unwrap();
+            match fault {
+                None => vm.host.jvm.max_version = 0x0001_0004,
+                Some(f) => vm.host.jvm.faults.push(f),
+            }
+            assert_eq!(vm.jni_on_load().unwrap(), JNI_ERR);
+            assert!(vm.host.jvm.natives.is_empty());
+        });
+    }
+    // ART's loaders: no `getPlatformClassLoader`, and `BootClassLoader`.
+    with_stack(|| {
+        let mut art = Model::art();
+        art.classes.push(app_class(
+            ECHO_CLASS,
+            &[
+                ("loaded", "()Z", true, true),
+                ("echo", ECHO_DESC, true, true),
+            ],
+        ));
+        let mut vm = Machine::new(&m, JniHost::new(art)).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap(), JNI_VERSION_1_6);
+        assert_eq!(vm.host.jvm.pending(), None);
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// The attack list: raw JNI that a JVM leaves undefined. The host names each.
+// ---------------------------------------------------------------------------------------
+
+/// The attack library (also a corpus program, `tests/adversarial/jni_host/raw_attacks.onu`):
+/// a `#[layout(c)]` view of the `JNIEnv` table with one wrapper `j_<Name>(env, …)` per entry;
+/// `run(k, s)` commits attack `k`; `obj(k)` returns a reference; `flag` takes a `jboolean`;
+/// `worker` is what a thread the program started would run.
+const ATTACKS: &str = include_str!("../../tests/adversarial/jni_host/raw_attacks.onu");
+
+const ATT: &str = "dev/x/Att";
+const RUN: &str = "(ILjava/lang/String;)I";
+
+fn with_attacks<T: Send>(f: impl FnOnce(&mut Machine<JniHost>) -> T + Send) -> T {
+    with_loaded(ATTACKS, Model::for_source(ATTACKS).unwrap(), f)
+}
+
+fn run(vm: &mut Machine<JniHost>, k: i32) -> Result<JVal, Diag> {
+    vm.call_native(ATT, "run", RUN, None, &[JVal::I(k), jstr("abcd")])
+}
+
+/// Attack `k` stops the run with an error that holds every part of `want`.
+fn stops(k: i32, want: &[&str]) {
+    with_attacks(|vm| {
+        let d = run(vm, k).expect_err("the host let the attack through");
+        for w in want {
+            assert!(d.msg.contains(w), "attack {k}: want `{w}` in: {}", d.msg);
+        }
+    });
+}
+
+#[test]
+fn a_stale_local_reference_is_named() {
+    // After `PopLocalFrame`, after `DeleteLocalRef`, and after its native returned.
+    stops(1, &["GetStringLength", "stale reference", "PopLocalFrame"]);
+    stops(2, &["GetStringLength", "stale reference", "DeleteLocalRef"]);
+    with_attacks(|vm| {
+        assert_eq!(run(vm, 3).unwrap(), JVal::I(0));
+        let d = run(vm, 4).unwrap_err();
+        assert!(d.msg.contains("stale reference"), "{}", d.msg);
+        assert!(d.msg.contains("its native call returned"), "{}", d.msg);
+    });
+}
+
+#[test]
+fn a_call_with_an_exception_pending_is_named() {
+    stops(
+        5,
+        &[
+            "jni_exception_pending",
+            "GetStringLength",
+            "IllegalStateException",
+        ],
+    );
+    // The exempt calls are allowed, and clearing it makes every call legal again.
+    with_attacks(|vm| assert_eq!(run(vm, 27).unwrap(), JVal::I(4)));
+}
+
+#[test]
+fn locals_past_the_frames_capacity_are_named() {
+    stops(6, &["NewString", "local reference table overflow", "16"]);
+    // `EnsureLocalCapacity` and a frame per iteration are the two legal forms.
+    with_attacks(|vm| {
+        assert_eq!(run(vm, 7).unwrap(), JVal::I(17));
+        assert!(vm.host.jvm.max_locals > 16);
+        assert_eq!(run(vm, 8).unwrap(), JVal::I(40));
+        assert_eq!(vm.host.jvm.local_count(), 0);
+    });
+}
+
+#[test]
+fn frames_are_pushed_and_popped_in_pairs() {
+    stops(16, &["PopLocalFrame without a frame"]);
+    stops(17, &["1 local frame(s) pushed and not popped"]);
+    // `PopLocalFrame(result)` moves the result to the outer frame.
+    with_attacks(|vm| assert_eq!(run(vm, 18).unwrap(), JVal::I(3)));
+}
+
+#[test]
+fn a_reference_of_the_wrong_kind_or_class_or_none_is_named() {
+    stops(9, &["GetStringLength of a non-string"]);
+    stops(10, &["GetStringLength", "null reference"]);
+    stops(11, &["GetStringLength", "forged"]);
+    stops(12, &["ThrowNew of java/lang/String, not a Throwable"]);
+    stops(
+        26,
+        &["GetIntArrayRegion", "java/lang/String is not a `int[]`"],
+    );
+    stops(29, &["GetStringLength of a non-string"]);
+    stops(19, &["DeleteGlobalRef", "stale reference", "deleted by"]);
+    stops(20, &["DeleteLocalRef", "which is a global reference"]);
+}
+
+#[test]
+fn names_are_strict_modified_utf8() {
+    // RFC-0011 4.12 (B5-3): a truncated sequence a JVM could read past, and a 4-byte form.
+    stops(13, &["FindClass", "not Modified UTF-8"]);
+    stops(14, &["FindClass", "not Modified UTF-8"]);
+    assert_eq!(from_mutf8(&[0xC0, 0x80]).unwrap(), "\0");
+    assert_eq!(
+        from_mutf8(&[0xED, 0xA0, 0xB4, 0xED, 0xB4, 0x9E]).unwrap(),
+        "𝄞"
+    );
+    for bad in [
+        &[0xE0u8][..],
+        &[0xC1, 0x81],
+        &[0xE0, 0x80, 0x80],
+        &[0x80],
+        &[0xF0, 0x9F, 0x98, 0x80],
+        &[0xED, 0xA0, 0xB4],
+    ] {
+        assert!(from_mutf8(bad).is_err(), "{bad:x?}");
+    }
+}
+
+#[test]
+fn a_copy_past_the_buffer_is_named() {
+    with_attacks(|vm| {
+        let long = JVal::L(Some(Obj::Str(vec![0x41; 65])));
+        let d = vm
+            .call_native(ATT, "run", RUN, None, &[JVal::I(15), long])
+            .unwrap_err();
+        assert!(d.msg.contains("GetStringRegion"), "{}", d.msg);
+        assert!(d.msg.contains("outside the buffer"), "{}", d.msg);
+    });
+}
+
+#[test]
+fn a_copied_or_forged_env_is_refused_twice() {
+    // Issue #177 item 1: by the compiler in every safe and unsafe spelling of a copy …
+    let nat = |body: &str| {
+        format!(
+            "fn f(env: &Env, cls: &JClass) -> bool {{ return true; }}\n#[export(jni = \"dev.x.A.a\")]\npub fn a(env: &Env, cls: &JClass) -> bool {{ {body} }}\n"
+        )
+    };
+    for body in [
+        "let e = *env; return f(&e, cls);",
+        "var e = *env; return f(&e, cls);",
+        "unsafe { let e = *env; return f(&e, cls); }",
+        "let a = [*env]; return f(&a[0], cls);",
+        "let e = if true { *env } else { *env }; return f(&e, cls);",
+        "let e = { *env }; return f(&e, cls);",
+        "let e: Env = *env; return f(&e, cls);",
+    ] {
+        let d = compile_library(&nat(body), Candidate::A).expect_err(body);
+        assert_eq!(rule(&d), "boundary_type", "{body}: {}", d.to_json());
+    }
+    for decl in [
+        "struct W { e: Env }",
+        "fn g(e: Env) -> bool { return true; }",
+        "fn g(e: &mut Env) -> bool { return true; }",
+        "fn g(e: *Env) -> bool { return true; }",
+        "fn g(e: Option<Env>) -> bool { return true; }",
+        "fn g(e: &[Env; 2]) -> bool { return true; }",
+    ] {
+        let d = compile_library(&format!("{decl}\n{}", nat("return true;")), Candidate::A)
+            .expect_err(decl);
+        assert_eq!(rule(&d), "boundary_type", "{decl}: {}", d.to_json());
+    }
+    // … while passing the reference on, also re-borrowed, stays legal …
+    for body in [
+        "return f(env, cls);",
+        "return f(&*env, cls);",
+        "let r = &*env; return f(r, cls);",
+    ] {
+        compile_library(&nat(body), Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    }
+    // … and by the host, when `unsafe` code builds one field by field.
+    stops(21, &["GetStringLength", "a copy or a forged `Env`"]);
+}
+
+#[test]
+fn a_cached_env_on_another_thread_is_named() {
+    with_attacks(|vm| {
+        // Thread 0 caches its `JNIEnv*` (from `GetJavaVM` and `GetEnv`) and may use it.
+        assert_eq!(run(vm, 22).unwrap(), JVal::I(4));
+        assert_eq!(run(vm, 23).unwrap(), JVal::I(4));
+        // A second Java thread calls the native that uses the cached one.
+        let t = vm.host.jvm.new_thread(true);
+        vm.host.jvm.set_thread(t);
+        let d = run(vm, 23).unwrap_err();
+        assert!(
+            d.msg.contains("the JNIEnv of thread 0 used on thread 1"),
+            "{}",
+            d.msg
+        );
+        // With its own it is fine.
+        assert_eq!(run(vm, 22).unwrap(), JVal::I(4));
+    });
+}
+
+#[test]
+fn references_and_threads_in_the_model() {
+    let mut j = Jvm::new(Model::hotspot());
+    // No frame outside a native call: Java code holds objects, not JNI locals.
+    assert!(
+        j.local(Obj::Str(utf16("x")))
+            .unwrap_err()
+            .contains("no local frame")
+    );
+    // A global is valid on every thread.
+    let g = j.global(Obj::Str(utf16("g")));
+    assert_eq!(j.obj(g, "t0").unwrap(), Obj::Str(utf16("g")));
+    let t = j.new_thread(true);
+    j.set_thread(t);
+    assert_eq!(j.obj(g, "t1").unwrap(), Obj::Str(utf16("g")));
+    assert!(j.obj(g + 8, "t1").unwrap_err().contains("forged"));
+    assert!(j.obj(0, "t1").unwrap_err().contains("null"));
+}
+
+#[test]
+fn primitive_arrays_and_references_work_as_jni_says() {
+    with_attacks(|vm| {
+        // 6 + 7 + (-8) + 100 * 8.
+        assert_eq!(run(vm, 24).unwrap(), JVal::I(805));
+        // A region past the array raises `ArrayIndexOutOfBoundsException` and copies nothing.
+        assert_eq!(run(vm, 25).unwrap(), JVal::I(1));
+        assert_eq!(
+            vm.host.jvm.pending().unwrap().0,
+            "java/lang/ArrayIndexOutOfBoundsException"
+        );
+        vm.host.jvm.clear_pending();
+        // An array no heap holds: null and `OutOfMemoryError`, not an allocation in the host.
+        assert_eq!(run(vm, 30).unwrap(), JVal::I(1));
+        assert_eq!(
+            vm.host.jvm.pending().unwrap().0,
+            "java/lang/OutOfMemoryError"
+        );
+        vm.host.jvm.clear_pending();
+        assert_eq!(run(vm, 28).unwrap(), JVal::I(4));
+        // The one global is the `String` class the glue cached at load.
+        assert_eq!(
+            (vm.host.jvm.global_count(), vm.host.jvm.local_count()),
+            (1, 0)
+        );
+    });
+}
+
+#[test]
+fn what_a_native_returns_is_checked() {
+    let obj = |vm: &mut Machine<JniHost>, k: i32| {
+        vm.call_native(ATT, "obj", "(I)Ljava/lang/String;", None, &[JVal::I(k)])
+    };
+    with_attacks(|vm| {
+        assert_eq!(obj(vm, 0).unwrap(), JVal::L(Some(Obj::Str(vec![0x41; 3]))));
+        for (k, want) in [
+            (1, "stale reference"),
+            (2, "is a java/lang/Class, not the java/lang/String"),
+            (4, "stale reference"),
+            (5, "forged"),
+        ] {
+            let d = obj(vm, k).unwrap_err();
+            assert!(d.msg.contains("the result of obj"), "{}", d.msg);
+            assert!(d.msg.contains(want), "{k}: {}", d.msg);
+        }
+        // A reference the caller passes as it is (the first local the JVM ever made, long
+        // dead): named at its first use.
+        let d = vm
+            .call_native(
+                ATT,
+                "run",
+                RUN,
+                None,
+                &[JVal::I(28), JVal::Ref(0x7700_0010)],
+            )
+            .unwrap_err();
+        assert!(d.msg.contains("stale reference"), "{}", d.msg);
+    });
+}
+
+#[test]
+fn a_jboolean_other_than_0_or_1_traps_at_the_boundary() {
+    with_attacks(|vm| {
+        let f = |vm: &mut Machine<JniHost>, b: u8| {
+            vm.call_native(ATT, "flag", "(Z)Z", None, &[JVal::Z(b)])
+        };
+        assert_eq!(f(vm, 0).unwrap(), JVal::Z(1));
+        assert_eq!(f(vm, 1).unwrap(), JVal::Z(0));
+        let d = f(vm, 2).unwrap_err();
+        assert_eq!(d.kind, "trap");
+        assert!(d.msg.starts_with("boundary_bool"), "{}", d.msg);
+        // The frame of the trapped call is gone; the next call is clean.
+        assert_eq!(vm.host.jvm.local_count(), 0);
+        assert_eq!(f(vm, 1).unwrap(), JVal::Z(0));
+    });
+}
+
+#[test]
+fn a_native_thread_attaches_and_detaches() {
+    with_attacks(|vm| {
+        let t = vm.host.jvm.new_thread(false);
+        vm.host.jvm.set_thread(t);
+        // Detached: `GetEnv` gives `JNI_EDETACHED`; attached: the thread's own `JNIEnv`.
+        assert_eq!(
+            vm.call_c("worker", &[VM, 0]).unwrap() as i32,
+            JNI_VERSION_1_6
+        );
+        assert!(!vm.host.jvm.threads[t].attached);
+        // Its `JNIEnv` after `DetachCurrentThread` is no longer one.
+        let d = vm.call_c("worker", &[VM, 1]).unwrap_err();
+        assert!(d.msg.contains("thread 1 is not attached"), "{}", d.msg);
+        // Left attached, it stays attached; `GetEnv` then succeeds, which `worker` reports.
+        vm.call_c("worker", &[VM, 2]).unwrap();
+        assert!(vm.host.jvm.threads[t].attached);
+        assert_eq!(vm.call_c("worker", &[VM, 0]).unwrap() as i32, -1);
+        // A native thread never runs a native method.
+        let d = run(vm, 28).unwrap_err();
+        assert!(d.msg.contains("is not a Java thread"), "{}", d.msg);
+        // A Java thread is never detached by native code.
+        vm.host.jvm.set_thread(0);
+        let d = vm.call_c("worker", &[VM, 3]).unwrap_err();
+        assert!(
+            d.msg.contains("DetachCurrentThread on thread 0"),
+            "{}",
+            d.msg
+        );
+        // The `JavaVM*` is the JVM's.
+        let d = vm.call_c("worker", &[VM + 8, 0]).unwrap_err();
+        assert!(
+            d.msg.contains("no JNIEnv, JavaVM or JNI table entry"),
+            "{}",
+            d.msg
+        );
+    });
+}
+
+#[test]
+fn a_table_view_with_a_wrong_slot_is_named() {
+    // `GetStringLength` (164) declared one slot early (`NewString`) and one late.
+    for (pad, want) in [
+        (163, "NewString takes 3 argument(s) in C, called with 2"),
+        (
+            165,
+            "the program called GetStringChars, which host.jni does not provide",
+        ),
+    ] {
+        let src = format!(
+            r#"
+#[layout(c)] pub struct Table {{ r0: [u64; {pad}], len: Option<unsafe fn(&Env, u64) -> i32> }}
+#[layout(c)] pub struct TableAt {{ p: *Table }}
+#[export(jni = "dev.x.W.len")]
+pub fn len(env: &Env, cls: &JClass, s: Option<&JString>) -> i32 {{
+    var t = TableAt {{ p: 0 }};
+    unsafe {{
+        t.p = env.functions;
+        let f = (*t.p).len;
+        match s {{
+            Some(x) => {{ match f {{ Some(g) => {{ return g(env, x.raw); }} None => {{ return -1; }} }} }}
+            None => {{ return -2; }}
+        }}
+    }}
+}}
+"#
+        );
+        with_loaded(&src, Model::for_source(&src).unwrap(), |vm| {
+            let d = vm
+                .call_native(
+                    "dev/x/W",
+                    "len",
+                    "(Ljava/lang/String;)I",
+                    None,
+                    &[jstr("ab")],
+                )
+                .unwrap_err();
+            assert!(d.msg.contains(want), "{}", d.msg);
+        });
+    }
+}
+
+#[test]
+fn issue_177_generated_names_and_duplicate_exports() {
+    let nat = "#[export(jni = \"dev.x.A.a\")]\npub fn a(env: &Env, cls: &JClass) -> bool { return true; }\n";
+    // Item 2: no position names a generated item; item 6: a definition is reported on the
+    // user's line.
+    for (decl, want) in [
+        ("fn g(v: &JniXVm) -> i32 { return 0; }", "private_item"),
+        (
+            "fn g(v: &JniXVm) -> i32 { return JNI_OnLoad(v, 0); }",
+            "private_item",
+        ),
+        (
+            "fn g() { unsafe { let x = JniXLoadEnv { functions: 0 }; } }",
+            "private_item",
+        ),
+        ("mod m { pub fn g() { jnix_load(0); } }", "private_item"),
+        (
+            "fn g() -> u64 { return JNIX_CLS_0.load(); }",
+            "private_item",
+        ),
+        ("struct S { t: JniXTblAt }", "private_item"),
+        ("fn JNI_OnLoad() {}", "jni_reserved"),
+        ("struct JniXMine { a: u32 }", "jni_reserved"),
+        ("fn jnix_mine() {}", "jni_reserved"),
+        ("global JNIX_MINE: Atomic<u64> = 0;", "jni_reserved"),
+    ] {
+        let d = compile_library(&format!("\n\n{decl}\n{nat}"), Candidate::A).expect_err(decl);
+        assert_eq!(rule(&d), want, "{decl}: {}", d.to_json());
+        assert_eq!(d.line, 3, "{decl}: {}", d.to_json());
+    }
+    // Item 3: the glue's locals `fc` and `tn` are in the hygiene space; a program may use
+    // both names for its own functions and locals.
+    lib(&format!(
+        "fn fc() -> bool {{ return true; }}\nfn tn() -> bool {{ let fc = 1; let tn = 2; return fc + tn == 3; }}\n{nat}"
+    ));
+    // Item 4: a second plain export on one function is an error, not a silent last-wins.
+    let d = compile_library(
+        "#[export(\"s1\")] #[export(\"s2\")] pub fn g() {}\n",
+        Candidate::A,
+    )
+    .unwrap_err();
+    assert!(
+        d.msg.contains("exported under one symbol"),
+        "{}",
+        d.to_json()
+    );
+    // A program without a native keeps every one of these names.
+    let m = compile_library(
+        "struct Env { a: u32 }\nfn jnix_mine(e: Env) -> u32 { return e.a; }\n#[export(\"go\")] pub fn go() -> u32 { let e = Env { a: 7 }; return jnix_mine(e); }\n",
+        Candidate::A,
+    );
+    assert!(m.is_ok(), "{:?}", m.err().map(|d| d.to_json()));
+}
