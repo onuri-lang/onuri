@@ -686,6 +686,11 @@ impl P {
                                 "write the Java method as a string: `#[export(jni = \"pkg.Class.method\")]`",
                             ));
                         };
+                        if self.jni_target.is_some() {
+                            return Err(self.err(
+                                "`#[export(jni = \"…\")]` is written once: a function implements one Java method (RFC-0011 4.5)",
+                            ));
+                        }
                         self.jni_target = Some(t);
                         self.expect(")")?;
                         self.expect("]")?;

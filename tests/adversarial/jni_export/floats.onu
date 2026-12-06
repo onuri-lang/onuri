@@ -1,0 +1,7 @@
+// From the adversarial review of PR #171 (RFC-0011 core step 3, ADR-0031).
+// Attacks: f32/f64 parameters and results: the glue renamed the type names (did not compile).
+// lib
+#[export(jni = "dev.x.F.f")]
+pub fn f(env: &Env, cls: &JClass, x: f32, k: i32, y: f64) -> f64 { return (x as f64) + y + (k as f64); }
+#[export(jni = "dev.x.F.g")]
+pub fn g(env: &Env, cls: &JClass, x: f32, s: Option<&JString>) -> Result<f32, JniError> { return Ok(x); }

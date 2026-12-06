@@ -278,6 +278,93 @@ fn safe_code_never_forges_or_reads_a_handle() {
 }
 
 #[test]
+fn safe_code_never_makes_an_env_or_a_vm() {
+    // `Env { functions: 0 }` and `JniXVm { functions: 0 }` are null pointers
+    // the glue and `JNI_OnLoad` would read through (review of #171): like a
+    // handle, only `unsafe` code makes one. Null or not is the same rule.
+    for body in [
+        "let e = Env { functions: 0 }; return f(&e, cls, s);",
+        "let e = Env { functions: 4096 }; return f(&e, cls, s);",
+        "let v = JniXVm { functions: 0 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
+        "let v = JniXVm { functions: 4096 }; let r = JNI_OnLoad(&v, 0); return Ok(s);",
+    ] {
+        rejects(&NATIVE.replace("return Ok(s);", body), "unsafe_required");
+    }
+    // Also in a helper; another file of the package cannot make one either.
+    rejects(
+        &format!(
+            "{NATIVE}\nfn a() -> i32 {{ let v = JniXVm {{ functions: 0 }}; return JNI_OnLoad(&v, 0); }}\n"
+        ),
+        "unsafe_required",
+    );
+    let files = vec![
+        ("lib.onu".to_string(), format!("use pkg::a;\n{NATIVE}")),
+        (
+            "a.onu".to_string(),
+            "pub fn x() { let e = Env { functions: 0 }; }\n".to_string(),
+        ),
+    ];
+    let d = lower::with_c_library(|| modules::compile_package(&files, Candidate::A))
+        .map(|_| ())
+        .unwrap_err();
+    // The generated `Env` belongs to the root file: another file cannot name it.
+    assert!(
+        d.msg.contains("unknown resource type `Env`"),
+        "{}",
+        d.to_json()
+    );
+}
+
+#[test]
+fn generated_locals_never_meet_program_names() {
+    // Every local of the generated glue is in the reserved `jnix_v_` space,
+    // so a program function of any short name is no `fn_name_shadowed`.
+    let mut src = NATIVE.to_string();
+    for n in [
+        "own", "nb", "db", "regd", "env", "recv", "first", "i", "x", "w0", "k0", "c0", "l0", "m0",
+        "q0", "a0", "p0", "g0", "n0", "d0", "f0",
+    ] {
+        src.push_str(&format!("fn {n}() -> i32 {{ return 1; }}\n"));
+    }
+    accepts(&src);
+}
+
+#[test]
+fn one_jni_target_per_function() {
+    // Two `#[export(jni = …)]` on one function: the first was dropped
+    // silently (review of #171).
+    let d = rejects(
+        "#[export(jni = \"dev.x.Echo.g\")]\n#[export(jni = \"dev.x.Echo.h\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { return 1; }\n",
+        "parse",
+    );
+    assert!(d.msg.contains("written once"), "{}", d.msg);
+    // Also the same target twice.
+    rejects(
+        "#[export(jni = \"dev.x.Echo.g\")]\n#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { return 1; }\n",
+        "parse",
+    );
+}
+
+#[test]
+fn float_and_double_natives_compile() {
+    // The glue's own locals never take the name of a type: `f32` and `f64`
+    // were renamed with the numbered locals (review of #171). 40 natives, so
+    // every numbered local passes 32 and 64 would be next to a type's digits.
+    let mut src = String::from(
+        "#[export(jni = \"dev.x.F.f\")]\npub fn f(env: &Env, cls: &JClass, x: f32, k: i32, y: f64) -> f64 { return (x as f64) + y + (k as f64); }\n#[export(jni = \"dev.x.F.g\")]\npub fn g(env: &Env, cls: &JClass, x: f32, s: Option<&JString>) -> Result<f32, JniError> { return Ok(x); }\n",
+    );
+    for k in 0..40 {
+        src.push_str(&format!(
+            "#[export(jni = \"dev.x.F.n{k}\")]\npub fn n{k}(env: &Env, cls: &JClass, x: f64) -> f32 {{ return x as f32; }}\n"
+        ));
+    }
+    accepts(&src);
+    let r = jni::registrations_of(&src).unwrap();
+    assert_eq!(r[0], ("dev.x.F.f".to_string(), "(FID)D".to_string()));
+    assert_eq!(r[1].1, "(FLjava/lang/String;)F");
+}
+
+#[test]
 fn generated_names_are_reserved_and_private() {
     for item in [
         "pub struct JString { raw: u64 }",

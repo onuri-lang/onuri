@@ -40,7 +40,10 @@
 //! descriptors, each once; no `Java_…` symbol exists to bind a native before
 //! `JNI_OnLoad`; `Err` without a pending exception throws
 //! `IllegalStateException`; a `jboolean` other than 0 or 1 traps; a null
-//! `JNIEnv*` traps.
+//! `JNIEnv*` traps; `JNI_OnLoad` run again on the same image (a second file
+//! name or class loader), succeeding or failing at each stage, never deletes
+//! or replaces a cached class a bound native reads, and a failed load deletes
+//! only the references it made; `jfloat` and `jdouble` through the glue.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -99,6 +102,8 @@ enum Fault {
     ProbeOom,
     /// The `k`-th `RegisterNatives` call raises `NoSuchMethodError`.
     RegisterFailsAt(usize),
+    /// The `k`-th `NewGlobalRef` call returns NULL with `OutOfMemoryError`.
+    GlobalRefOomAt(usize),
 }
 
 /// A Java object a reference refers to.
@@ -626,6 +631,11 @@ impl Jvm {
             }
             "NewGlobalRef" => {
                 let o = self.obj(m.x[1], name)?;
+                let k = self.calls.iter().filter(|c| **c == name).count() - 1;
+                if self.fault == Fault::GlobalRefOomAt(k) {
+                    self.raise("java/lang/OutOfMemoryError", "fault");
+                    return Ok(0);
+                }
                 self.next += 0x10;
                 self.refs.insert(self.next, (o, true));
                 self.next
@@ -1074,8 +1084,8 @@ fn jni_on_load_negotiates_the_version() {
 fn load_fails(sim: &mut Sim, bound_before: bool) -> (String, String) {
     assert_eq!(sim.on_load().unwrap(), JNI_ERR);
     // Nothing stays bound, the failure path unregistered what it bound, and
-    // the cached classes are deleted unless a class was bound (a native of it
-    // may already run on another thread, ADR-0031).
+    // a load that failed before it published its cached classes deleted them
+    // (ADR-0031 section 6).
     assert!(sim.jvm.natives.is_empty(), "{:?}", sim.jvm.natives);
     if bound_before {
         assert!(!sim.jvm.unregistered.is_empty());
@@ -1188,10 +1198,19 @@ fn a_failed_registration_unregisters_what_was_bound() {
     assert_eq!(sim.jvm.unregistered, [ECHO_CLASS]);
     // The cached `String` class stays: `loaded` was bound and may run.
     assert_eq!(sim.jvm.global_count(), 1);
-    // A failure of the first registration deletes the cached class.
+    // A failure of the first registration keeps it too: the class was
+    // published before the registrations, and a published reference is
+    // never deleted (a native that an earlier or a concurrent load of the
+    // image bound may be reading it). The next load uses it again.
     let mut sim = Sim::new(&file, Fault::RegisterFailsAt(0), 16384);
-    let (c, _) = load_fails(&mut sim, false);
-    assert_eq!(c, "java/lang/NoSuchMethodError");
+    assert_eq!(sim.on_load().unwrap(), JNI_ERR);
+    assert_eq!(pending(&sim.jvm).unwrap().0, "java/lang/NoSuchMethodError");
+    assert!(sim.jvm.natives.is_empty() && sim.jvm.unregistered.is_empty());
+    assert_eq!(sim.jvm.global_count(), 1);
+    sim.jvm.pending = None;
+    sim.jvm.fault = Fault::None;
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    assert_eq!(sim.jvm.global_count(), 1);
     // `UnregisterNatives` unbinds every native of the class, also one that
     // another library bound (RFC-0011 Android step 3 note): stated here.
     let mut model = Model::hotspot();
@@ -1594,6 +1613,261 @@ pub fn fb(env: &Env, cls: &JClass) -> i32 { return 2; }
     let (c, msg) = load_fails(&mut sim, false);
     assert_eq!(c, "java/lang/IllegalStateException");
     assert!(msg.contains("another class loader"), "{msg}");
+}
+
+/// The global references of the mock, sorted.
+fn globals(jvm: &Jvm) -> Vec<u64> {
+    let mut g: Vec<u64> = jvm
+        .refs
+        .iter()
+        .filter(|(_, v)| v.1)
+        .map(|(k, _)| *k)
+        .collect();
+    g.sort();
+    g
+}
+
+#[test]
+fn a_second_load_that_fails_keeps_the_classes_of_the_first() {
+    // Review of #171 (B1). HotSpot calls `JNI_OnLoad` again on the same image
+    // when the file is loaded under a second name (a hard link) or by a
+    // second class loader. That load failed before any registration and
+    // deleted the cached `String` class, which the natives the first load
+    // bound still read: `echo` then refused a valid `String` through a dead
+    // global reference.
+    let mut sim = Sim::new(&so(), Fault::None, 16384);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let before = globals(&sim.jvm);
+    assert_eq!(before.len(), 1);
+    type Fail = Box<dyn Fn(&mut Jvm)>;
+    let failures: Vec<Fail> = vec![
+        // Before the class checks are done.
+        Box::new(|j| j.model.class_mut(ECHO_CLASS).loader = PLATFORM),
+        Box::new(|j| j.fault = Fault::NoClass("java/lang/reflect/Method")),
+        // At the first registration, and at the second.
+        Box::new(|j| j.fault = Fault::RegisterFailsAt(j.register_calls.len())),
+        Box::new(|j| j.fault = Fault::RegisterFailsAt(j.register_calls.len() + 1)),
+    ];
+    for (k, fail) in failures.iter().enumerate() {
+        let model = sim.jvm.model.clone();
+        fail(&mut sim.jvm);
+        sim.jvm.calls.clear();
+        assert_eq!(sim.on_load().unwrap(), JNI_ERR, "{k}");
+        assert!(pending(&sim.jvm).is_some(), "{k}");
+        sim.jvm.pending = None;
+        sim.jvm.fault = Fault::None;
+        sim.jvm.model = model;
+        // The reference the first load published is the one still live: not
+        // deleted, not replaced.
+        assert_eq!(globals(&sim.jvm), before, "{k}");
+        assert!(!sim.jvm.calls.contains(&"DeleteGlobalRef"), "{k}");
+        assert!(!sim.jvm.calls.contains(&"NewGlobalRef"), "{k}");
+        // A failed registration unregistered the class (the natives are
+        // unbound: Java gets `UnsatisfiedLinkError`, nothing dangles). The
+        // glue of a thread already inside a native still has its class.
+        let f = match sim.native(ECHO_CLASS, "echo", ECHO_DESC) {
+            Some(f) => f,
+            None => {
+                assert!(k >= 2, "{k}");
+                assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+                sim.native(ECHO_CLASS, "echo", ECHO_DESC).unwrap()
+            }
+        };
+        let s = sim.jvm.string(&[0x61]);
+        let c = sim.jvm.local(Obj::Class(ECHO_CLASS.into()));
+        sim.jvm.calls.clear();
+        let r = sim.call_at(f, &[ENV, c, s]).unwrap();
+        assert!(sim.jvm.pending.is_none(), "{k}: {:?}", sim.jvm.pending);
+        assert_eq!(sim.jvm.obj(r, "echo").unwrap(), Obj::Str(vec![0x61]), "{k}");
+        // And an object of another class is still refused.
+        let o = sim.jvm.local(Obj::Other("java/lang/Integer".into()));
+        assert_eq!(sim.echo(o).unwrap(), 0, "{k}");
+        iae(
+            &sim.jvm,
+            "onuri: parameter `s` of dev.onuri.jni.Echo.echo is not a java.lang.String",
+        );
+        sim.jvm.pending = None;
+    }
+    assert_eq!(globals(&sim.jvm), before);
+}
+
+#[test]
+fn a_second_load_uses_the_cached_classes_again() {
+    // Review of #171 (N4): every further load made new global references
+    // and dropped the old ones without deleting them (1, 2, 3, … per class).
+    let mut sim = Sim::new(&so(), Fault::None, 16384);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let before = globals(&sim.jvm);
+    for _ in 0..3 {
+        sim.jvm.calls.clear();
+        assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+        assert_eq!(globals(&sim.jvm), before);
+        assert!(!sim.jvm.calls.contains(&"NewGlobalRef"));
+        assert!(!sim.jvm.calls.contains(&"DeleteGlobalRef"));
+        // The natives are registered again, to the same code: a second class
+        // loader's `Echo` is another class that needs its own binding.
+        assert_eq!(sim.jvm.natives.len(), 2);
+        let s = sim.jvm.string(&[0x62]);
+        let r = sim.echo(s).unwrap();
+        assert_eq!(sim.jvm.obj(r, "echo").unwrap(), Obj::Str(vec![0x62]));
+    }
+}
+
+#[test]
+fn a_failed_load_deletes_only_the_references_it_made() {
+    // Two cached classes (`String`, `Throwable`). The second `NewGlobalRef`
+    // fails: the first reference was made by this load and never published,
+    // so this load deletes it; the next load starts clean.
+    let src = r#"
+#[export(jni = "dev.onuri.jni.T.f")]
+pub fn f(env: &Env, cls: &JClass, s: Option<&JString>, t: Option<&JThrowable>) -> i32 {
+    return 7;
+}
+"#;
+    let d = "(Ljava/lang/String;Ljava/lang/Throwable;)I";
+    let class = || vec![app_class("dev/onuri/jni/T", &[("f", d, true, true)])];
+    let mut sim = lib(src, class());
+    sim.jvm.fault = Fault::GlobalRefOomAt(1);
+    let (c, _) = load_fails(&mut sim, false);
+    assert_eq!(c, "java/lang/OutOfMemoryError");
+    assert_eq!(
+        sim.jvm
+            .calls
+            .iter()
+            .filter(|c| **c == "DeleteGlobalRef")
+            .count(),
+        1
+    );
+    sim.jvm.pending = None;
+    sim.jvm.fault = Fault::None;
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let two = globals(&sim.jvm);
+    assert_eq!(two.len(), 2);
+    // A later load that fails the same way makes no reference at all (both
+    // are published) and deletes none.
+    sim.jvm.fault = Fault::GlobalRefOomAt(0);
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    assert_eq!(globals(&sim.jvm), two);
+    sim.jvm.fault = Fault::None;
+    let s = sim.jvm.string(&[0x61]);
+    let t = sim
+        .jvm
+        .local(Obj::Throwable("java/lang/Error".into(), "x".into()));
+    assert_eq!(
+        sim.call_static("dev/onuri/jni/T", "f", d, &[s, t]).unwrap() as u32,
+        7
+    );
+    assert_eq!(sim.jvm.calls, ["IsInstanceOf", "IsInstanceOf"]);
+    // Wrong way round: refused against the right cached class each.
+    assert_eq!(
+        sim.call_static("dev/onuri/jni/T", "f", d, &[t, s]).unwrap() as u32,
+        0
+    );
+    iae(
+        &sim.jvm,
+        "onuri: parameter `s` of dev.onuri.jni.T.f is not a java.lang.String",
+    );
+}
+
+#[test]
+fn float_and_double_natives_round_trip() {
+    // Review of #171 (N1): `f32`/`f64` natives did not compile (the glue's
+    // hygiene renamed the type names), so "every primitive type" had no
+    // float or double behind it. AAPCS64: `jfloat`/`jdouble` arguments in
+    // V0.., integers and references in X2.., the result in V0. The mock
+    // overwrites V0-V7 and V16-V31 in every JNI call, so a float that the
+    // glue keeps across `IsInstanceOf` or `ThrowNew` must be saved.
+    let src = r#"
+#[export(jni = "dev.onuri.jni.F.f")]
+pub fn f(env: &Env, cls: &JClass, x: f32, k: i32, y: f64) -> f64 {
+    return (x as f64) + y + (k as f64);
+}
+#[export(jni = "dev.onuri.jni.F.g")]
+pub fn g(env: &Env, cls: &JClass, x: f32, s: Option<&JString>) -> f32 {
+    return x + 1.0f32;
+}
+#[export(jni = "dev.onuri.jni.F.h")]
+pub fn h(env: &Env, this: &JObject, x: f64) -> Result<f64, JniError> {
+    if x < 0.0f64 { return Err(JniError::Version); }
+    return Ok(x * 2.0f64);
+}
+"#;
+    let c = "dev/onuri/jni/F";
+    let gd = "(FLjava/lang/String;)F";
+    let mut sim = lib(
+        src,
+        vec![app_class(
+            c,
+            &[
+                ("f", "(FID)D", true, true),
+                ("g", gd, true, true),
+                ("h", "(D)D", false, true),
+            ],
+        )],
+    );
+    assert_eq!(sim.on_load().unwrap() as u64, JNI_VERSION_1_6);
+    let regs: Vec<(String, String)> = sim
+        .jvm
+        .register_calls
+        .iter()
+        .flat_map(|(_, l)| l.clone())
+        .collect();
+    assert_eq!(
+        regs,
+        [
+            ("f".to_string(), "(FID)D".to_string()),
+            ("g".into(), gd.into()),
+            ("h".into(), "(D)D".into())
+        ]
+    );
+    // Junk above the 32 bits of a `jfloat` and of a `jint`.
+    sim.m.vreg[0] = (1.5f32).to_bits() as u64 | JUNK;
+    sim.m.vreg[1] = (2.25f64).to_bits();
+    sim.call_static(c, "f", "(FID)D", &[JUNK | 7]).unwrap();
+    assert_eq!(f64::from_bits(sim.m.vreg[0]), 10.75);
+    // A float kept across the glue's `IsInstanceOf`.
+    let s = sim.jvm.string(&[0x61]);
+    sim.m.vreg[0] = (1.5f32).to_bits() as u64;
+    sim.call_static(c, "g", gd, &[s]).unwrap();
+    assert_eq!(sim.jvm.calls, ["IsInstanceOf"]);
+    assert_eq!(f32::from_bits(sim.m.vreg[0] as u32), 2.5);
+    // A refused object: 0.0 and `IllegalArgumentException`.
+    let o = sim.jvm.local(Obj::Other("java/lang/Integer".into()));
+    sim.m.vreg[0] = (1.5f32).to_bits() as u64;
+    sim.call_static(c, "g", gd, &[o]).unwrap();
+    assert_eq!(f32::from_bits(sim.m.vreg[0] as u32), 0.0);
+    iae(
+        &sim.jvm,
+        "onuri: parameter `s` of dev.onuri.jni.F.g is not a java.lang.String",
+    );
+    sim.jvm.pending = None;
+    // An instance native with `Result`: `Ok`, then `Err` (0.0 and
+    // `IllegalStateException`), NaN and -0.0 bit for bit.
+    let h = sim.native(c, "h", "(D)D").unwrap();
+    let this = sim.jvm.local(Obj::Other(c.into()));
+    for (x, want) in [
+        (4.0f64, 8.0f64),
+        (-0.0, -0.0),
+        (f64::INFINITY, f64::INFINITY),
+    ] {
+        sim.m.vreg[0] = x.to_bits();
+        sim.call_at(h, &[ENV, this]).unwrap();
+        assert_eq!(sim.m.vreg[0], want.to_bits(), "{x}");
+        assert!(sim.jvm.pending.is_none());
+    }
+    sim.m.vreg[0] = f64::NAN.to_bits();
+    sim.call_at(h, &[ENV, this]).unwrap();
+    assert!(f64::from_bits(sim.m.vreg[0]).is_nan());
+    sim.m.vreg[0] = (-4.0f64).to_bits();
+    sim.call_at(h, &[ENV, this]).unwrap();
+    assert_eq!(sim.m.vreg[0], 0);
+    assert_eq!(
+        pending(&sim.jvm),
+        Some((
+            "java/lang/IllegalStateException".to_string(),
+            "onuri: JniError::Version".to_string()
+        ))
+    );
 }
 
 // ---------------------------------------------------------------------------

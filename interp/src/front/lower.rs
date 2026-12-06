@@ -90,6 +90,12 @@ fn jni_handle(name: &str) -> bool {
     JNI_PROGRAM.with(|j| j.get()) && super::jni::is_handle(name)
 }
 
+/// Whether `name` is `Env` or the `JavaVM` struct of the program being lowered (ADR-0031): the
+/// natives and the generated `JNI_OnLoad` read through them, so only the JVM makes one.
+fn jni_env(name: &str) -> bool {
+    JNI_PROGRAM.with(|j| j.get()) && matches!(name, "Env" | "JniXVm")
+}
+
 fn jni_raw_unsafe(line: usize, name: &str) -> Diag {
     boundary::unsafe_required(
         line,
@@ -8077,6 +8083,14 @@ impl Fx<'_> {
             .ok_or_else(|| err(line, format!("unknown resource type `{tyname}`")))?;
         if jni_handle(tyname) && self.unsafe_depth == 0 {
             return Err(jni_raw_unsafe(line, tyname));
+        }
+        if jni_env(tyname) && self.unsafe_depth == 0 {
+            return Err(boundary::unsafe_required(
+                line,
+                format!(
+                    "`{tyname}` is the JVM's own pointer (ADR-0031): safe code gets one from the JVM and never makes one, a null one included"
+                ),
+            ));
         }
         if let Some(l) = boundary::layout_c(tyname) {
             return self.construct_c(dst, tyname, &info, &l, inits, line);

@@ -27,9 +27,11 @@
 //!   method), then the classes the glue checks against cached as global references, then
 //!   `RegisterNatives` for each method. Any failure takes the fixed path of section 4.5:
 //!   `ExceptionOccurred`, `ExceptionClear`, `UnregisterNatives` for every class registered so
-//!   far, the cached global references deleted (only while no class was registered:
-//!   ADR-0031), then the kept exception thrown again or an `IllegalStateException` naming the
-//!   failure, and `JNI_ERR`.
+//!   far, the global references this load made and has not published deleted, then the kept
+//!   exception thrown again or an `IllegalStateException` naming the failure, and `JNI_ERR`.
+//!   A JVM may call `JNI_OnLoad` again on the same image (a second file name or class loader):
+//!   a cached class, once published, is never deleted or replaced, and a later load uses it
+//!   again and registers again (ADR-0031 section 6).
 //!
 //! No `Java_…` symbol is exported, so nothing binds a native before `RegisterNatives` does, and
 //! a hand-written `Java_…` or `JNI_OnLoad` export is `jni_export_form` ([`form_error`]).
@@ -1443,37 +1445,34 @@ fn program(natives: &[Native], line: usize) -> R<String> {
 
     // `JNI_OnLoad`.
     let nc = classes.len();
+    // The references this load made and has not published yet (one slot at least: no
+    // zero-length array).
+    let nk = checked.len().max(1);
     let _ = write!(
         s,
         "
 // The failure path of RFC-0011 4.5 (M6-1): keep the pending exception, clear it, unregister
-// every class registered so far, delete the cached classes (only while no class was
-// registered: a native of one may already run on another thread, ADR-0031), then throw the
-// kept exception again, or `IllegalStateException(msg)` when none was pending.
-fn jnix_l_fail(env: u64, regd: &[u64; {nc}], msg: &[u8]) -> i32 {{
+// every class this load registered, delete the global references this load made and has not
+// published in `JNIX_CLS_k` (a published one is never deleted: a native bound by this or an
+// earlier load of the image may be reading it on another thread, ADR-0031 section 6), then
+// throw the kept exception again, or `IllegalStateException(msg)` when none was pending.
+fn jnix_l_fail(env: u64, regd: &[u64; {nc}], own: &[u64; {nk}], msg: &[u8]) -> i32 {{
     let x = jnix_l_exception_occurred(env);
     jnix_l_exception_clear(env);
-    var any = false;
     var i = 0u32;
     while i < {nc} {{
         if regd[i] != 0u64 {{
-            any = true;
             let _ = jnix_l_unregister_natives(env, regd[i]);
         }}
         i += 1;
     }}
+    i = 0;
+    while i < {nk} {{
+        if own[i] != 0u64 {{ jnix_l_delete_global_ref(env, own[i]); }}
+        i += 1;
+    }}
 "
     );
-    if !checked.is_empty() {
-        s.push_str("    if !any {\n");
-        for k in 0..checked.len() {
-            let _ = writeln!(
-                s,
-                "        let g{k} = JNIX_CLS_{k}.load();\n        if g{k} != 0u64 {{ JNIX_CLS_{k}.store(0); jnix_l_delete_global_ref(env, g{k}); }}"
-            );
-        }
-        s.push_str("    }\n");
-    }
     s.push_str(
         "    if x != 0u64 {
         let _ = jnix_l_throw(env, x);
@@ -1491,21 +1490,22 @@ fn jnix_l_fail(env: u64, regd: &[u64; {nc}], msg: &[u8]) -> i32 {{
 // Every check, then the cached classes, then the registrations (RFC-0011 4.5, B5-2).
 fn jnix_load(env: u64) -> i32 {{
     var regd = [0u64; {nc}];
+    var own = [0u64; {nk}];
     if jnix_l_ensure_local_capacity(env, {cap}) != 0 {{
-        return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: EnsureLocalCapacity failed\");
+        return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: EnsureLocalCapacity failed\");
     }}
     let cc = jnix_l_find_class(env, &b\"java/lang/Class\");
-    if cc == 0u64 {{ return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: no java.lang.Class\"); }}
+    if cc == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no java.lang.Class\"); }}
     let gcl = jnix_l_get_method_id(env, cc, &b\"getClassLoader\", &b\"()Ljava/lang/ClassLoader;\");
-    if gcl == 0u64 {{ return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: no Class.getClassLoader\"); }}
+    if gcl == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no Class.getClassLoader\"); }}
     let mc = jnix_l_find_class(env, &b\"java/lang/reflect/Method\");
-    if mc == 0u64 {{ return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: no java.lang.reflect.Method\"); }}
+    if mc == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no java.lang.reflect.Method\"); }}
     let gdc = jnix_l_get_method_id(env, mc, &b\"getDeclaringClass\", &b\"()Ljava/lang/Class;\");
-    if gdc == 0u64 {{ return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: no Method.getDeclaringClass\"); }}
+    if gdc == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no Method.getDeclaringClass\"); }}
     var plat = 0u64;
-    if !jnix_l_platform(env, &mut plat) {{ return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: no platform class loader\"); }}
+    if !jnix_l_platform(env, &mut plat) {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no platform class loader\"); }}
     var boot = 0u64;
-    if !jnix_l_boot_class(env, &mut boot) {{ return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: BootClassLoader lookup failed\"); }}
+    if !jnix_l_boot_class(env, &mut boot) {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: BootClassLoader lookup failed\"); }}
     var first = 0u64;
 ",
         cap = 16 + 2 * nc + checked.len()
@@ -1517,12 +1517,12 @@ fn jnix_load(env: u64) -> i32 {{
         let _ = write!(
             s,
             "    let c{i} = jnix_l_find_class(env, &{name});
-    if c{i} == 0u64 {{ return jnix_l_fail(env, &regd, &{}); }}
+    if c{i} == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
     let l{i} = jnix_l_loader(env, c{i}, gcl, plat, boot, &mut first);
-    if l{i} == 1 {{ return jnix_l_fail(env, &regd, &{}); }}
-    if l{i} == 2 {{ return jnix_l_fail(env, &regd, &{}); }}
-    if l{i} == 3 {{ return jnix_l_fail(env, &regd, &{}); }}
-    if l{i} == 4 {{ return jnix_l_fail(env, &regd, &{}); }}
+    if l{i} == 1 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if l{i} == 2 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if l{i} == 3 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if l{i} == 4 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
 ",
             m("is not found")?,
             m("has no class loader")?,
@@ -1546,10 +1546,10 @@ fn jnix_load(env: u64) -> i32 {{
         let _ = write!(
             s,
             "    let m{k} = jnix_l_{lookup}(env, c{i}, &{}, &{});
-    if m{k} == 0u64 {{ return jnix_l_fail(env, &regd, &{}); }}
+    if m{k} == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
     let q{k} = jnix_l_declared(env, c{i}, m{k}, {}u8, gdc);
-    if q{k} == 1 {{ return jnix_l_fail(env, &regd, &{}); }}
-    if q{k} == 2 {{ return jnix_l_fail(env, &regd, &{}); }}
+    if q{k} == 1 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+    if q{k} == 2 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
 ",
             mlit(&n.target.method, line)?,
             mlit(&n.desc, line)?,
@@ -1572,12 +1572,13 @@ fn jnix_load(env: u64) -> i32 {{
         let cname = class_of(h);
         let _ = write!(
             s,
-            "    let k{k} = jnix_l_find_class(env, &{});
-    if k{k} == 0u64 {{ return jnix_l_fail(env, &regd, &{}); }}
-    let g{k} = jnix_l_new_global_ref(env, k{k});
-    if g{k} == 0u64 {{ return jnix_l_fail(env, &regd, &{}); }}
-    jnix_l_delete_local_ref(env, k{k});
-    JNIX_CLS_{k}.store(g{k});
+            "    if JNIX_CLS_{k}.load() == 0u64 {{
+        let k{k} = jnix_l_find_class(env, &{});
+        if k{k} == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+        own[{k}] = jnix_l_new_global_ref(env, k{k});
+        if own[{k}] == 0u64 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
+        jnix_l_delete_local_ref(env, k{k});
+    }}
 ",
             mlit(cname, line)?,
             mlit(&format!("onuri: no {cname}"), line)?,
@@ -1585,8 +1586,21 @@ fn jnix_load(env: u64) -> i32 {{
         );
     }
     s.push_str(
-        "    if !jnix_l_can_register(env) { return jnix_l_fail(env, &regd, &b\"onuri: JNI_OnLoad: no RegisterNatives\"); }\n",
+        "    if !jnix_l_can_register(env) { return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no RegisterNatives\"); }\n",
     );
+    // Publish: from here a native may read the cached classes, so a published reference is
+    // never deleted or replaced. A slot another load filled meanwhile keeps its reference and
+    // this load deletes its own, which nobody has seen.
+    for k in 0..checked.len() {
+        let _ = writeln!(
+            s,
+            "    if own[{k}] != 0u64 {{
+        if JNIX_CLS_{k}.load() == 0u64 {{ JNIX_CLS_{k}.store(own[{k}]); }} else {{ jnix_l_delete_global_ref(env, own[{k}]); }}
+        own[{k}] = 0;
+    }}"
+        );
+    }
+    s.push_str("    var nb = [0u8; 512];\n    var db = [0u8; 512];\n");
     for (k, n) in natives.iter().enumerate() {
         let i = classes
             .iter()
@@ -1604,12 +1618,10 @@ fn jnix_load(env: u64) -> i32 {{
         }
         let _ = write!(
             s,
-            "    var n{k} = [0u8; 512];
-    jnix_name(&mut n{k}, &{});
-    var d{k} = [0u8; 512];
-    jnix_name(&mut d{k}, &{});
-    let f{k}: {fty} = jnix_glue_{k};
-    if jnix_register(env, c{i}, n{k}, d{k}, f{k}) != 0 {{ return jnix_l_fail(env, &regd, &{}); }}
+            "    jnix_name(&mut nb, &{});
+    jnix_name(&mut db, &{});
+    let w{k}: {fty} = jnix_glue_{k};
+    if jnix_register(env, c{i}, nb, db, w{k}) != 0 {{ return jnix_l_fail(env, &regd, &own, &{}); }}
     regd[{i}] = c{i};
 ",
             mlit(&n.target.method, line)?,
@@ -1628,7 +1640,9 @@ fn jnix_load(env: u64) -> i32 {{
         "    return {JNI_VERSION_1_6};
 }}
 
-// Called by the JVM once, when `System.loadLibrary` loads the library. A JVM that refuses
+// Called by the JVM when `System.loadLibrary` loads the library: usually once, but again on
+// the same image when the file is loaded under a second name or by a second class loader
+// (ADR-0031 section 6). A JVM that refuses
 // JNI 1.6 or gives no `JNIEnv` fails the load (`JNI_ERR`); there is no `JNIEnv` to throw on.
 #[export(\"JNI_OnLoad\")]
 pub fn JNI_OnLoad(vm: &JniXVm, reserved: *u8) -> i32 {{
@@ -1775,7 +1789,7 @@ fn hygiene(toks: &mut [lex::Token], users: &[String]) {
         "same",
         "args",
         "i",
-        "any",
+        "own",
         "nb",
         "db",
         "regd",
@@ -1804,7 +1818,7 @@ fn hygiene(toks: &mut [lex::Token], users: &[String]) {
         n.len() >= 2
             && matches!(
                 n.as_bytes()[0],
-                b'a' | b'p' | b'c' | b'l' | b'm' | b'q' | b'k' | b'g' | b'n' | b'd' | b'f'
+                b'a' | b'p' | b'c' | b'l' | b'm' | b'q' | b'k' | b'w'
             )
             && n[1..].bytes().all(|b| b.is_ascii_digit())
     };
