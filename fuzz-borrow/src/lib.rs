@@ -1470,6 +1470,30 @@ pub fn run_source_without_old_checker(src: &str) -> Verdict {
     borrowck::test_only_without_old_checker(|| run_source_as(src))
 }
 
+/// [`run_source`] (or, with `old_off`, [`run_source_without_old_checker`]) on the program
+/// compiled in RFC-0013 §11.4's physical test mode: every growth of a `Vec` reallocates and
+/// frees the old buffer (`borrowck::test_only_tight_growth`), so a pointer kept into a buffer
+/// across a growth is a use after free even where the normal capacity would have had room.
+pub fn run_source_tight(src: &str, old_off: bool) -> Verdict {
+    borrowck::test_only_tight_growth(|| {
+        if old_off {
+            run_source_without_old_checker(src)
+        } else {
+            run_source_as(src)
+        }
+    })
+}
+
+/// The ground truth for a program only the IR check accepts (RFC-0013 §10, §11.4): its run with
+/// the loan pass off under the debug checks, and, when that is clean, the same with every
+/// growth reallocating ([`run_source_tight`]).
+pub fn ground_truth_without_old_checker(src: &str) -> Verdict {
+    match run_source_without_old_checker(src) {
+        Verdict::Clean => run_source_tight(src, true),
+        v => v,
+    }
+}
+
 fn run_source_as(src: &str) -> Verdict {
     let lib = is_library(src);
     let m = if lib {
@@ -1774,7 +1798,7 @@ fn compare(src: &str, sh: borrowck::Shadow) -> Shadow {
         },
         (Err(d), Some(e)) if e.is_empty() => Shadow::OldRejectsIrAccepts {
             old_rule: rule_of(d),
-            run: run(run_source_without_old_checker),
+            run: run(ground_truth_without_old_checker),
         },
         (Err(d), Some(e)) => Shadow::BothReject {
             old_rule: rule_of(d),

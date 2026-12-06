@@ -1,0 +1,11 @@
+// Adversarial corpus (RFC-0013 stage 3, §8.1 agreement): a `&mut` view formed before a loop, written after each `await` in it.
+extern fn output(v: u32);
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) {
+    var a = [1u32, 2];
+    let s = &mut a[0..2];
+    var i = 0u32;
+    while i < 2 { let x = await tick(); s[i] = x + k; i += 1; }
+    output(a[0] + a[1]);
+}
+#[entry] fn main() { t::start(0, 1); let _ = t::poll(0, Waker { slot: 0, gen: 1 }); }

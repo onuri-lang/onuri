@@ -1,0 +1,7 @@
+// pr71: main=reject ir=none — round 4, `h13`
+extern fn output(v: u32);
+resource struct Scan { data: &[u32], at: u32 }
+fn h(v: &mut Vec<u32>) -> u32 { for i in 0u32..100 { v.push(i); } return 0; }
+fn hb(v: &mut Vec<u8>) -> u32 { for i in 0u32..100 { v.push(97u8); } return 1; }
+fn f(a: &[u32]) -> u32 { return a[0]; }
+#[entry] fn main() { var b: Vec<u8> = Vec::new(); b.push(98u8); match text::from_utf8(&b[0..hb(&mut b)]) { Ok(s) => { output(s.as_bytes()[0] as u32); } Err(_) => { output(9); } } }

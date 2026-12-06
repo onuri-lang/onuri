@@ -2,6 +2,78 @@
 # Regenerate with ADV_BLESS=1 and review the diff: never bless away a regression.
 # `known-bug:` marks a live bug (the observation is today's wrong behaviour).
 
+== borrowck_stage3/a2_mut_view_in_loop.onu
+reject type rule=a2_borrow_across_await line=6
+
+== borrowck_stage3/a2_tied_result_one_branch.onu
+reject type rule=a2_borrow_across_await line=8
+
+== borrowck_stage3/a2_view_ends_before_await_ok.onu
+accept
+[0]: interp [1, 7, 99] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [4, 7, 99] ok | x64 same | a64 same | thumb same | wasm same
+
+== borrowck_stage3/a2_view_of_task_local.onu
+reject type rule=a2_borrow_across_await line=6
+
+== borrowck_stage3/e8_break_out_of_critical.onu
+reject type line=15 msg=`break`/`continue` cannot leave a `critical` block
+
+== borrowck_stage3/e8_holder_assigned_in_critical.onu
+reject type line=15 msg=cannot assign a resource to `h`; bind a new name with `let`
+
+== borrowck_stage3/e8_holder_field_assigned_in_critical.onu
+reject type line=15 msg=expected a resource of type Struct("&[]", [Ptr { volatile: false, pointee: Int { signed: false, bits: 32 }, space: Private }, Int { signed: false, bits: 32 }]): a literal, a call or an owned name
+
+== borrowck_stage3/e8_ref_formed_before_critical.onu
+check-reject capability line=15 msg=`@G` is shared between interrupt and main code; use atomic.load/store or a critical section (E8)
+
+== borrowck_stage3/e8_view_inside_critical_ok.onu
+accept
+[]: interp [] error (runtime: the pilot host has no extern `timer_start` taking 2 argument(s)) | x64 n/a | a64 n/a | thumb ran [] ok | wasm n/a
+
+== borrowck_stage3/gen_map_place.onu
+accept
+[0]: interp [20, 154380, 117139, 3101, 87129, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [20, 156780, 118139, 4101, 88129, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+[7]: interp [20, 171180, 124139, 10101, 94129, 1] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/gen_map_struct_key.onu
+accept
+[0]: interp [1, 24, 296] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [1, 24, 296] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/gen_swap_fixed.onu
+accept
+[0]: interp [321, 107, 214, 0] ok | x64 same | a64 same | thumb same | wasm same
+[1]: interp [107, 321, 214, 0] ok | x64 same | a64 same | thumb same | wasm same
+[3]: interp [321, 107, 214, 0] ok | x64 same | a64 same | thumb same | wasm same
+[4]: interp [] trap | x64 same | a64 same | thumb same | wasm same
+
+== borrowck_stage3/gen_swap_resource.onu
+accept
+[0]: interp [320, 210, 100, 4, 1003, 1001, 1002, 1000] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [320, 100, 210, 4, 1003, 1001, 1002, 1000] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [320, 210, 100, 4, 1003, 1001, 1002, 1000] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/gen_swap_vec.onu
+accept
+[0]: interp [51, 11, 31, 21, 41, 1, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+[1]: interp [1, 41, 31, 21, 11, 51, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+[2]: interp [1, 11, 21, 31, 41, 51, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+[3]: interp [1, 11, 21, 31, 41, 51, 6] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== borrowck_stage3/join_mut_view_in_holder_during_for.onu
+reject type line=8 msg=`s` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== borrowck_stage3/join_view_in_holder_then_write.onu
+reject type line=7 msg=`s` is changed while `h` borrows it
+
+== borrowck_stage3/join_view_in_shared_holder_ok.onu
+accept
+[0]: interp [1, 20, 300, 1239] ok | x64 same | a64 same | thumb same | wasm same
+[2]: interp [399] ok | x64 same | a64 same | thumb same | wasm same
+
 == global_drops/q_d_f1.onu
 accept
 []: interp [] ok (ret=10303) | x64 same | a64 same | thumb same | wasm same

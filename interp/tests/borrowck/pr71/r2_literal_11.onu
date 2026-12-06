@@ -1,0 +1,9 @@
+// pr71: main=reject ir=reject — round 2: a view stored in a struct literal borrows its source
+fn g(v: &mut FixedVec<u32, 1024>) -> u32 { for i in 0u32..1000 { let _ = v.push(i); } return 0; }
+fn consume(v: FixedVec<u32, 1024>) { }
+fn id(x: &[u32]) -> &[u32] { return x; }
+fn idm(x: &mut [u32]) -> &mut [u32] { return x; }
+resource struct Scan { data: &[u32], at: u32 }
+resource struct MScan { data: &mut [u32], at: u32 }
+resource struct Pair { a: &[u32], b: &[u32] }
+#[entry] fn main() -> u32 { var v: FixedVec<u32, 1024> = FixedVec::new(); let _ = v.push(42); let s = Scan { data: v.as_slice(), at: 0 }; let d = s.data; v.clear(); return d[0]; }

@@ -1,0 +1,7 @@
+// pr71: main=reject ir=reject — round 1: a later argument, a method argument or an index changes a collection an earlier part points into
+fn g(v: &mut Vec<u32>) -> u32 { for i in 0u32..100 { v.push(i); } return 7; }
+resource struct S { v: Vec<u32> }
+fn gs(s: &mut S) -> u32 { return g(&mut s.v); }
+fn rs(a: &[u32], b: u32) -> u32 { return a.len() + b; }
+fn gf(f: &mut FixedVec<u32, 4>) -> u32 { f.clear(); return 0; }
+#[entry] fn main() -> u32 { var f: FixedVec<u32, 4> = FixedVec::new(); let _ = f.push(1); return rs(f.as_slice(), gf(&mut f)); }

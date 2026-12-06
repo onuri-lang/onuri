@@ -771,7 +771,13 @@ fn vec_grow(c: &Coll) -> ir::Func {
     b.void(Op::Store(nc.clone(), "%need".into()));
     let dbl = b.bin(BinOp::Add, &cap, &cap);
     let four = b.u(4);
-    for cand in [dbl, four] {
+    // RFC-0013 §11.4's test mode grows to exactly `need`, so every growth reallocates.
+    let cands = if super::borrowck::tight_growth() {
+        Vec::new()
+    } else {
+        vec![dbl, four]
+    };
+    for cand in cands {
         let cur = b.op(Op::Load(nc.clone()));
         let gt = b.cmp(CmpOp::Gt, &cand, &cur);
         let nc2 = nc.clone();
@@ -1046,14 +1052,17 @@ fn swap(c: &Coll) -> ir::Func {
     let len = b.len("%v");
     b.void(Op::BoundsCheck("%i".into(), len.clone()));
     b.void(Op::BoundsCheck("%j".into(), len));
-    let p = b.elem(c, "%v", "%i");
-    let q = b.elem(c, "%v", "%j");
     let tmp = b.slot(t.clone());
     let differ = b.cmp(CmpOp::Ne, "%i", "%j");
-    let t2 = t.clone();
+    let (t2, c2) = (t.clone(), c.clone());
     b.if_(differ, move |b| {
+        let p = b.elem(&c2, "%v", "%i");
         b.mv(&tmp, &p, &t2);
+        let q = b.elem(&c2, "%v", "%j");
         b.mv(&p, &q, &t2);
+        // `j`'s address again: no element pointer is live across the write through another
+        // one (RFC-0013 §5.5; indices are not distinguished, §5.1).
+        let q = b.elem(&c2, "%v", "%j");
         b.mv(&q, &tmp, &t2);
     });
     b.finish(
@@ -1240,12 +1249,12 @@ fn map_hash(c: &Coll) -> ir::Func {
     )
 }
 
-/// The first table slot of `%k`'s probe sequence: (slot slot, mask, table).
-fn probe_start(b: &mut B, c: &Coll) -> (String, String, String) {
+/// The first table slot of the probe sequence of the key at `k`: (slot slot, mask, table).
+fn probe_start(b: &mut B, c: &Coll, k: &str) -> (String, String, String) {
     let tcap = b.load_f("%m", 2);
     let one = b.u(1);
     let mask = b.bin(BinOp::Sub, &tcap, &one);
-    let h = b.op(Op::Call(c.f("hash"), vec!["%m".into(), "%k".into()]));
+    let h = b.op(Op::Call(c.f("hash"), vec!["%m".into(), k.into()]));
     let h = b.op(Op::Trunc(u32t(), h));
     let h = b.bin(BinOp::And, &h, &mask);
     let pos = b.slot(u32t());
@@ -1291,7 +1300,7 @@ fn map_find(c: &Coll) -> ir::Func {
             let z = b.u(0);
             b.ret(Some(z));
         });
-        let (pos, mask, tab) = probe_start(&mut b, c);
+        let (pos, mask, tab) = probe_start(&mut b, c, "%k");
         let head = b.lbl();
         b.br(&head, &head);
         let p = b.op(Op::Load(pos.clone()));
@@ -1324,10 +1333,18 @@ fn map_find(c: &Coll) -> ir::Func {
     )
 }
 
-/// `place(idx, k)`: put entry index + 1 `%idx` into the first free slot of `%k`'s probe sequence.
+/// `place(idx)`: put entry index + 1 `%idx` into the first free slot of the probe sequence of
+/// that entry's key.
 fn map_place(c: &Coll) -> ir::Func {
     let mut b = B::new();
-    let (pos, mask, tab) = probe_start(&mut b, c);
+    // The key is read from the entry itself: a caller that passed a pointer into the entries
+    // beside `%m` would lend the map twice (RFC-0013 §5.5, "Within one call").
+    let s = b.fa("%m", 0);
+    let one = b.u(1);
+    let i = b.bin(BinOp::Sub, "%idx", &one);
+    let e = b.elem(&c.store(), &s, &i);
+    let k = b.fa(&e, 0);
+    let (pos, mask, tab) = probe_start(&mut b, c, &k);
     let head = b.lbl();
     b.br(&head, &head);
     let p = b.op(Op::Load(pos.clone()));
@@ -1347,11 +1364,7 @@ fn map_place(c: &Coll) -> ir::Func {
     b.br(&head, &next);
     b.finish(
         c.f("place"),
-        vec![
-            ("%m", ptr_to(c.ty.clone())),
-            ("%idx", u32t()),
-            ("%k", ptr_to(c.key.clone())),
-        ],
+        vec![("%m", ptr_to(c.ty.clone())), ("%idx", u32t())],
         Ty::Unit,
         false,
     )
@@ -1359,7 +1372,6 @@ fn map_place(c: &Coll) -> ir::Func {
 
 /// `rebuild(nt)`: a fresh index table of `nt` slots (a power of two), filled from the entries.
 fn map_rebuild(c: &Coll) -> ir::Func {
-    let sc = c.store();
     let mut b = B::new();
     let old = b.load_f("%m", 2);
     let same = b.cmp(CmpOp::Eq, &old, "%nt");
@@ -1400,11 +1412,9 @@ fn map_rebuild(c: &Coll) -> ir::Func {
     let z = b.u(0);
     let f = c.f("place");
     b.range(&z, &len, false, move |b, j| {
-        let e = b.elem(&sc, &s, &j);
-        let kp = b.fa(&e, 0);
         let one = b.u(1);
         let j1 = b.bin(BinOp::Add, &j, &one);
-        b.void(Op::Call(f, vec!["%m".into(), j1, kp]));
+        b.void(Op::Call(f, vec!["%m".into(), j1]));
     });
     let tr = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(true)));
     b.ret(Some(tr));
@@ -1571,6 +1581,9 @@ fn map_insert(c: &Coll) -> ir::Func {
             ));
         }
     }
+    // The entries' address again: no pointer into the map is held across `reserve_total`,
+    // which may move them (RFC-0013 §5.6, "Generated code is checked").
+    let s = b.fa("%m", 0);
     let ep = b.elem(&sc, &s, &len);
     let kp = b.fa(&ep, 0);
     b.mv(&kp, "%k", &kt);
@@ -1578,7 +1591,7 @@ fn map_insert(c: &Coll) -> ir::Func {
     b.mv(&vp, "%v", &vt);
     b.store_f(&s, 1, len1.clone());
     if c.kind == Kind::Map {
-        b.void(Op::Call(c.f("place"), vec!["%m".into(), len1, kp]));
+        b.void(Op::Call(c.f("place"), vec!["%m".into(), len1]));
     }
     b.tag(&o, 1);
     let out_t = rt.unwrap_or(ot);

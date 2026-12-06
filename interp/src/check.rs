@@ -778,6 +778,45 @@ pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
     }
 }
 
+/// The globals shared between interrupt and main context (E8, spec/ir-v0.md §6): touched
+/// (`global.addr`) both by a function reachable from a `handler(interrupt(n))` and by one
+/// reachable from `entry` or an export. `rodata` is never written and does not count. Empty
+/// when the module has no interrupt handler.
+pub fn handler_shared_globals(m: &Module) -> HashSet<String> {
+    let irq = reachable(m, m.fns.iter().filter(|f| f.attrs.interrupt.is_some()));
+    if irq.is_empty() {
+        return HashSet::new();
+    }
+    let main = reachable(
+        m,
+        m.fns
+            .iter()
+            .filter(|f| f.attrs.entry || f.attrs.export.is_some()),
+    );
+    let mut touched: HashMap<&str, (bool, bool)> = HashMap::new();
+    for f in &m.fns {
+        let (in_irq, in_main) = (
+            irq.contains(f.name.as_str()),
+            main.contains(f.name.as_str()),
+        );
+        if !in_irq && !in_main {
+            continue;
+        }
+        for i in insts(f) {
+            if let Op::GlobalAddr(g) = &i.op {
+                let e = touched.entry(g.as_str()).or_default();
+                e.0 |= in_irq;
+                e.1 |= in_main;
+            }
+        }
+    }
+    m.globals
+        .iter()
+        .filter(|g| !g.is_rodata() && touched.get(g.name.as_str()) == Some(&(true, true)))
+        .map(|g| g.name.clone())
+        .collect()
+}
+
 /// How a function uses a global's address other than as the pointer of an `atomic.*` access.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Use {
@@ -1155,7 +1194,7 @@ fn fnptr_sigs<'t>(t: &'t Ty, out: &mut Vec<&'t FnSig>) {
 
 /// Critical-section depth before each instruction, `[block][inst]`, along the control flow.
 /// Paths that join with different depths, and an exit without an enter, are errors.
-fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
+pub(crate) fn critical_depths(f: &Func) -> Result<Vec<Vec<u32>>, Diag> {
     let index = block_index(f);
     let mut at_entry: Vec<Option<u32>> = vec![None; f.blocks.len()];
     let mut out = vec![Vec::new(); f.blocks.len()];

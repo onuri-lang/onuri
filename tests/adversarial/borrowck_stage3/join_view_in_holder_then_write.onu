@@ -1,0 +1,14 @@
+// Adversarial corpus (RFC-0013 stage 3): the shared reborrow a joined view makes when it is stored in a `&` holder field still lends the source. A write to the source while the holder is used afterwards is rejected.
+// cases: 0
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+resource struct H { d: &[u32], at: u32 }
+fn f0(s: &mut [u32], k: u32) -> u32 {
+    let h = H { d: if k == 2 { &s[1..s.len()] } else { &s[0..1] }, at: 5u32 };
+    s[0] = 4;
+    return h.d[0];
+}
+#[entry] fn main() {
+    var a = [1u32, 20, 300];
+    output(f0(&mut a[0..3], input(0)));
+}

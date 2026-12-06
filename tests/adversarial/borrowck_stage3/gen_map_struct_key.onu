@@ -1,0 +1,21 @@
+// Adversarial corpus (RFC-0013 stage 3, generated code is checked): `Map` with a struct key and a resource value through `place`, `rebuild` and `try_insert`.
+// cases: 0 | 2
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+struct K { a: u32, b: u16 }
+#[entry] fn main() {
+    var m: Map<K, Vec<u32>> = Map::new_unseeded();
+    let k = input(0);
+    for i in 0u32..25 {
+        var w: Vec<u32> = Vec::new();
+        for j in 0u32..(i % 3) + 1 { w.push(i + j + k); }
+        let _ = m.insert(K { a: i, b: (i % 5) as u16 }, w);
+    }
+    var w2: Vec<u32> = Vec::new(); w2.push(77);
+    match m.try_insert(K { a: 3, b: 3u16 }, w2) { Ok(o) => { match o { Some(old) => { output(old.len()); } None => { output(500); } } } Err(e) => { output(501); } }
+    let _ = m.remove(&K { a: 4, b: 4u16 });
+    output(m.len());
+    var s = 0u32;
+    for i in 0u32..25 { if m.contains_key(&K { a: i, b: (i % 5) as u16 }) { s = s + i; } }
+    output(s);
+}

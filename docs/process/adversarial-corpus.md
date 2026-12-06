@@ -19,6 +19,7 @@ with a header naming the scratch folder it came from:
 | `scope_drops` | scope-end drops that change a global a live view borrows | #122 |
 | `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
 | `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |
+| `borrowck_stage3` | generated `swap` and `Map` code on every backend, views across `await`, views of a handler-shared global around `critical` | RFC-0013 stage 3 |
 | `jni_export` | `#[export(jni = …)]`: forged `Env`/`JavaVM`/handles, generated names, two targets, float natives | #171 |
 | `jni_host` | `host.jni`: raw JNI a JVM leaves undefined (stale and forged references, a call with an exception pending, 17 locals in a frame of 16, a cached `JNIEnv` on another thread, unpaired frames, bad names and buffers); copies of the `JNIEnv`; generated names in every position | RFC-0011 core step 4 (ADR-0034), #177 |
 
