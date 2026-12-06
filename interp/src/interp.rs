@@ -1,6 +1,7 @@
 //! IR v0 interpreter (spec/ir-v0.md sections 4 and 7).
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::Diag;
 use crate::ir::*;
@@ -196,8 +197,31 @@ struct Obj {
     /// Returned by `heap.alloc*`: the only objects `heap.free` accepts.
     heap: bool,
     /// The type the object was allocated as (its slots are that type's scalar leaves), when
-    /// the allocation knows it: what [`Memory::extent`] reads.
-    ty: Option<Ty>,
+    /// the allocation knows it: what [`Memory::extent`] reads. Shared, never a copy of the
+    /// type per object (#179, N-b).
+    ty: Option<ObjTy>,
+}
+
+/// The allocation type of an [`Obj`]: one value, or `n` values in a row (a heap block, a
+/// host's buffer), of a type shared by every object allocated as it.
+#[derive(Clone)]
+enum ObjTy {
+    One(Rc<Ty>),
+    Array(Rc<Ty>, u64),
+}
+
+/// Allocation types by the address of the IR type an allocation names. The type is borrowed
+/// from the module for the machine's whole life (`'m`), so an address names one type.
+#[derive(Default)]
+struct TyCache(HashMap<usize, Rc<Ty>>);
+
+impl TyCache {
+    fn get<'m>(&mut self, t: &'m Ty, _module: &'m Module) -> Rc<Ty> {
+        self.0
+            .entry(t as *const Ty as usize)
+            .or_insert_with(|| Rc::new(t.clone()))
+            .clone()
+    }
 }
 
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
@@ -248,9 +272,9 @@ impl Memory {
     }
 
     /// [`Memory::alloc`] of one value of type `t`, whose layout the object remembers.
-    fn alloc_ty(&mut self, t: Ty) -> usize {
+    fn alloc_ty(&mut self, t: Rc<Ty>) -> usize {
         let obj = self.alloc(slots(&t), None);
-        self.objs[obj].ty = Some(t);
+        self.objs[obj].ty = Some(ObjTy::One(t));
         obj
     }
 
@@ -263,16 +287,20 @@ impl Memory {
     /// the memory object is the whole struct or array a pointer was derived from, so its end
     /// alone would let a copy run from one field into the next.
     pub fn extent(&self, p: &Val, es: u64) -> Option<u64> {
+        fn array(e: &Ty, n: u64, at: u64, es: u64) -> Option<u64> {
+            let s = slots(e);
+            if s == 0 || at >= s * n {
+                return None;
+            }
+            let (k, r) = (at / s, at % s);
+            // A struct of one slot shares its slot with its only field: a pointer there is a
+            // pointer to that field, a buffer of 1, not to a row of the structs (#179, N-a).
+            let row = r == 0 && es.is_multiple_of(s) && !(s == 1 && matches!(e, Ty::Struct(..)));
+            walk(e, r, es).or(row.then(|| (n - k) / (es / s)))
+        }
         fn walk(t: &Ty, at: u64, es: u64) -> Option<u64> {
             match t {
-                Ty::Array(e, n) => {
-                    let s = slots(e);
-                    if s == 0 || at >= s * n {
-                        return None;
-                    }
-                    let (k, r) = (at / s, at % s);
-                    walk(e, r, es).or((r == 0 && es.is_multiple_of(s)).then(|| (n - k) / (es / s)))
-                }
+                Ty::Array(e, n) => array(e, *n, at, es),
                 Ty::Struct(_, fs) => {
                     let mut base = 0;
                     for f in fs {
@@ -299,7 +327,11 @@ impl Memory {
         if *idx >= o.slots.len() as u64 {
             return Some(0);
         }
-        Some(walk(t, *idx, es).unwrap_or(1))
+        let k = match t {
+            ObjTy::One(t) => walk(t, *idx, es),
+            ObjTy::Array(e, n) => array(e, *n, *idx, es),
+        };
+        Some(k.unwrap_or(1))
     }
 
     fn resolve(&self, p: &Val, off: u64) -> Result<(usize, usize), String> {
@@ -368,7 +400,7 @@ impl Memory {
     pub fn alloc_array(&mut self, elem: Ty, vals: Vec<Val>) -> Val {
         let n = vals.len() as u64;
         let obj = self.alloc(n, None);
-        self.objs[obj].ty = Some(Ty::Array(Box::new(elem.clone()), n));
+        self.objs[obj].ty = Some(ObjTy::Array(Rc::new(elem.clone()), n));
         for (k, v) in vals.into_iter().enumerate() {
             self.objs[obj].slots[k] = Some(v);
         }
@@ -785,6 +817,8 @@ pub struct Machine<'m, H: Host> {
     /// (W1) fails instead of hanging; the benchmark's Onuri time limits are step budgets
     /// (ADR-0020). What a step is: see [`std_call_cost`].
     pub step_limit: Option<u64>,
+    /// The shared allocation types of the memory's objects (`Obj::ty`).
+    tys: TyCache,
     steps: u64,
     /// Words moved by copies and not yet charged (one step per [`WORDS_PER_STEP`]).
     moved: u64,
@@ -1071,6 +1105,7 @@ impl<'m, H: Host> Machine<'m, H> {
             heap_live: 0,
             depth_limit: None,
             step_limit: None,
+            tys: TyCache::default(),
             steps: 0,
             moved: 0,
             raw: 0,
@@ -1091,8 +1126,8 @@ impl<'m, H: Host> Machine<'m, H> {
             if let Some(bs) = &g.bytes {
                 let idx = m.mem.alloc(bs.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
-                o.ty = Some(Ty::Array(
-                    Box::new(Ty::Int {
+                o.ty = Some(ObjTy::Array(
+                    Rc::new(Ty::Int {
                         signed: false,
                         bits: 8,
                     }),
@@ -1123,7 +1158,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 let idx = m.mem.alloc(vals.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
                 if slots(&g.ty) == o.slots.len() as u64 {
-                    o.ty = Some(g.ty.clone());
+                    o.ty = Some(ObjTy::One(Rc::new(g.ty.clone())));
                 }
                 for (slot, v) in o.slots.iter_mut().zip(vals) {
                     *slot = Some(v);
@@ -1164,7 +1199,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Err(Fault::Halt) => unreachable!(),
                 });
             }
-            let idx = m.mem.alloc_ty(g.ty.clone());
+            let idx = m.mem.alloc_ty(Rc::new(g.ty.clone()));
             for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
                 *s = vals[k % vals.len()].clone();
             }
@@ -1999,7 +2034,7 @@ impl<'m, H: Host> Machine<'m, H> {
 
     /// A heap object of `n` consecutive `t`s, or `None` when the allocation fails: more than
     /// `HEAP_OBJ_SLOTS` slots, or past `heap_limit` (default `HEAP_LIVE_SLOTS`).
-    fn heap_obj(&mut self, t: &Ty, n: u64) -> Option<Val> {
+    fn heap_obj(&mut self, t: &'m Ty, n: u64) -> Option<Val> {
         let k = slots(t).checked_mul(n).filter(|&k| k <= HEAP_OBJ_SLOTS)?;
         let live = self.heap_live + k;
         if live > self.heap_limit.unwrap_or(HEAP_LIVE_SLOTS) {
@@ -2008,7 +2043,7 @@ impl<'m, H: Host> Machine<'m, H> {
         self.heap_live = live;
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
-        self.mem.objs[obj].ty = Some(Ty::Array(Box::new(t.clone()), n));
+        self.mem.objs[obj].ty = Some(ObjTy::Array(self.tys.get(t, self.module), n));
         Some(Val::Ptr {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
@@ -2017,10 +2052,10 @@ impl<'m, H: Host> Machine<'m, H> {
         })
     }
 
-    fn new_obj(&mut self, t: &Ty) -> Val {
+    fn new_obj(&mut self, t: &'m Ty) -> Val {
         Val::Ptr {
             loc: Loc::Obj {
-                obj: self.mem.alloc_ty(t.clone()),
+                obj: self.mem.alloc_ty(self.tys.get(t, self.module)),
                 idx: 0,
             },
             volatile: false,
@@ -2156,7 +2191,7 @@ impl<'m, H: Host> Machine<'m, H> {
         })
     }
 
-    fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
+    fn step(&mut self, inst: &'m Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
         let line = inst.line;
         let get = |n: &str| {
             env.get(n)

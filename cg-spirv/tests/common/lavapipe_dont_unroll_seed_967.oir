@@ -1,0 +1,141 @@
+; irsmith gpu profile, seed 967, reduced by a line reducer (ADR-0039 decision 2)
+; With the loop control DontUnroll on its loops, this valid module ends llvmpipe (Mesa 25.1.5, LLVM 15.0.7)
+; with SIGSEGV. With None or Unroll it runs. cg-spirv emits None, so as a corpus program it passes.
+; launch @k: groups [2, 1], workgroup size [7, 1]
+; argument 0: buffer of 28 words: 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef
+; argument 1: buffer of 14 words: 0x7619dd89 0x7285a0d3 0xffffffcc 0xfffffff4 0xf 0x47e5feae 0x80000000 0x37 0x7fffffff 0x7fffffff 0xffffffc6 0xffffffef 0xffffffce 0xffffffc8
+; argument 2: buffer of 6 words: 0xc4b72f0b 0x2ea11859 0x2c 0xfffffffc 0xffffffc7 0x20
+; argument 3: buffer of 3 words: 0x5652ecda 0x26 0x36
+; argument 4: buffer of 2 words: 0xdeadbeef 0xdeadbeef
+onuri.ir 0
+cap(gpu)
+handler(kernel)
+fn @k(%out: ptr<i32, global>, %a: ptr<u32, global>, %b: ptr<u32, global>, %bins: ptr<i32, global>, %wg: ptr<u32, global>) -> unit {
+^entry:
+    %lx = gpu.local_id 0
+    %wx = gpu.workgroup_id 0
+    %sx = const u32 7
+    %wxs = mul.wrap %wx, %sx
+    %gid = add.wrap %wxs, %lx
+    %zero0 = const u32 0
+    %lin = add.wrap %lx, %zero0
+    %per = const u32 2
+    %obase = mul.wrap %gid, %per
+    %arr = stack.alloc [u32; 1]
+    %c3 = const i32 17
+    %c4 = const i32 2
+    %v5 = rem.wrap %c3, %c4
+    %c7 = const u32 0
+    %x8 = and %lx, %c7
+    %p6 = elem.addr %arr, %x8
+    store %p6, %lin
+    br ^t12
+^t12:
+    %c15 = const i32 0
+    %x16 = and %v5, %c15
+    %p14 = elem.addr %arr, %x16
+    %v17 = load %p14
+    %c18 = const u32 3
+    %n19 = and %lx, %c18
+    %c26 = const u32 0
+    %c27 = const u32 1
+    br ^h20(%c26, %gid)
+^h20(%i23: u32, %acc24: u32):
+    %q28 = lt %i23, %n19
+    cond_br %q28, ^b21, ^x22(%acc24)
+^b21:
+    %i29 = add.wrap %i23, %c27
+    %c38 = const u32 0
+    br ^h32(%c38, %v5)
+^h32(%i35: u32, %acc36: i32):
+    br ^x34(%acc36)
+^x34(%r37: i32):
+    %c50 = const u32 46
+    %c51 = const u32 7
+    %n52 = and %c50, %c51
+    %c59 = const u32 0
+    %c60 = const u32 1
+    %c61 = const i32 -3
+    br ^h53(%c59, %c61)
+^h53(%i56: u32, %acc57: i32):
+    %q62 = lt %i56, %n52
+    cond_br %q62, ^b54, ^x55(%acc57)
+^b54:
+    %i63 = add.wrap %i56, %c60
+    %c64 = const i32 31
+    %v65 = or %c64, %v5
+    %c67 = const i32 47
+    %c68 = const i32 0
+    %x69 = and %c67, %c68
+    %p66 = elem.addr %arr, %x69
+    %v70 = load %p66
+    %v71 = sub.wrap %i56, %i23
+    %c72 = const u32 0
+    %x74 = add.wrap %obase, %c72
+    %p73 = elem.addr %out, %x74
+    %v75 = load %p73
+    %c76 = const i32 31
+    %d77 = mul.wrap %v75, %c76
+    %d78 = add.wrap %d77, %acc57
+    %d79 = mul.wrap %d78, %c76
+    %d80 = add.wrap %d79, %v65
+    %v81 = zext.i32 %v70
+    %d82 = mul.wrap %d80, %c76
+    %d83 = add.wrap %d82, %v81
+    %v84 = zext.i32 %v71
+    %d85 = mul.wrap %d83, %c76
+    %d86 = add.wrap %d85, %v84
+    %d87 = mul.wrap %d86, %c76
+    %d88 = add.wrap %d87, %v75
+    br ^h53(%i63, %d88)
+^x55(%r58: i32):
+    br ^t97
+^t97:
+    %c99 = const bool true
+    br ^j95(%c99)
+^j95(%m96: bool):
+    %c120 = const u32 0
+    br ^h114(%c120, %v5)
+^h114(%i117: u32, %acc118: i32):
+    br ^x116(%acc118)
+^x116(%r119: i32):
+    %c131 = const u32 1
+    %x133 = add.wrap %obase, %c131
+    %p132 = elem.addr %out, %x133
+    %v134 = atomic.rmw add %p132, %r58, acq_rel, device
+    br ^h20(%i29, %lx)
+^x22(%r25: u32):
+    %v135 = mul.wrap %v5, %v5
+    %q136 = ne %v135, %v135
+    %c137 = const u32 31
+    %c138 = const u32 14
+    %d139 = mul.wrap %c138, %c137
+    %d140 = add.wrap %d139, %v17
+    %d141 = mul.wrap %d140, %c137
+    %d142 = add.wrap %d141, %r25
+    %v143 = zext.u32 %v135
+    %d144 = mul.wrap %d142, %c137
+    %d145 = add.wrap %d144, %v143
+    %v146 = zext.u32 %q136
+    %d147 = mul.wrap %d145, %c137
+    %d148 = add.wrap %d147, %v146
+    %c149 = const u32 1
+    %d150 = and %d148, %c149
+    %q151 = eq %d150, %c149
+    br ^j10(%q151)
+^j10(%m11: bool):
+    br ^init155
+^init155:
+    br ^go156
+^go156:
+    %c164 = const u32 31
+    %d165 = mul.wrap %lin, %c164
+    %d166 = add.wrap %d165, %gid
+    %d167 = mul.wrap %d166, %c164
+    %d168 = add.wrap %d167, %lin
+    br ^w202
+^w202:
+    br ^end203
+^end203:
+    ret
+}

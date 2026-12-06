@@ -1,0 +1,6 @@
+#[drop(close)] resource struct Conn { id: u32 }
+global var CALLS: u32 = 0;
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) { critical { CALLS = CALLS + 1; if c.id == 1 { G.clear(); } } }
+fn fill(k: u32) { critical { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } } }
+#[entry] fn main() -> u32 { fill(4); critical { G = FixedVec::new(); } var n = 0u32; critical { n = CALLS; } return n; }

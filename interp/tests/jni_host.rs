@@ -128,20 +128,34 @@ fn the_a5_corpus_round_trips_on_the_interpreter() {
         for units in cases {
             let before = vm.host.jvm.calls.len();
             let r = echo(vm, JVal::L(Some(Obj::Str(units.clone())))).unwrap();
+            let empty = units.is_empty();
             assert_eq!(r, JVal::L(Some(Obj::Str(units))));
             let j = &vm.host.jvm;
             assert_eq!(j.pending(), None);
-            assert_eq!(
-                &j.calls[before..],
-                [
+            // `jni::read_str`, then `jni::new_str`: each starts with the check of RFC-0011
+            // 4.7 (no JNI call with an exception pending). The empty string has no region
+            // to copy; its length of 0 is checked against a failed call instead.
+            let want: &[&str] = if empty {
+                &[
                     "IsInstanceOf",
+                    "ExceptionCheck",
                     "GetStringLength",
                     "ExceptionCheck",
+                    "ExceptionCheck",
+                    "NewString",
+                ]
+            } else {
+                &[
+                    "IsInstanceOf",
+                    "ExceptionCheck",
+                    "GetStringLength",
                     "GetStringRegion",
                     "ExceptionCheck",
-                    "NewString"
+                    "ExceptionCheck",
+                    "NewString",
                 ]
-            );
+            };
+            assert_eq!(&j.calls[before..], want);
             // The receiver, the argument and the result: three locals, inside JNI's 16
             // without `EnsureLocalCapacity`; none is left when the native returns.
             assert_eq!(j.locals_at_return, 3);
@@ -224,14 +238,31 @@ fn a_jvm_that_lies_or_fails_never_gets_a_silent_result() {
             );
         });
     }
-    // A table without an entry: an exception from the glue, never a silent null.
+    // A table without an entry: `std::jni` stops the program (`jni_no_function`, ADR-0037),
+    // never a call through null and never a silent null.
     for name in ["GetStringLength", "GetStringRegion", "NewString"] {
         with_echo(move |vm| {
             vm.host.jvm.faults.push(Fault::NullEntry(name));
-            assert_eq!(echo(vm, jstr("abcd")).unwrap(), JVal::L(None), "{name}");
-            assert!(vm.host.jvm.pending().is_some(), "{name}");
+            let d = echo(vm, jstr("abcd")).unwrap_err();
+            assert!(d.msg.starts_with("jni_no_function"), "{name}: {}", d.msg);
         });
     }
+    // A JVM whose `GetStringLength` throws (the specification says it throws nothing): the
+    // `Err` goes back, and no call follows.
+    with_echo(|vm| {
+        vm.host.jvm.faults.push(Fault::Throws {
+            name: "GetStringLength",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        });
+        let before = vm.host.jvm.calls.len();
+        assert_eq!(echo(vm, jstr("abcd")).unwrap(), JVal::L(None));
+        assert!(!vm.host.jvm.calls[before..].contains(&"NewString"));
+        assert_eq!(
+            vm.host.jvm.pending().unwrap().0,
+            "java/lang/OutOfMemoryError"
+        );
+    });
 }
 
 #[test]
@@ -691,6 +722,45 @@ fn a_copy_past_the_array_of_an_element_pointer_is_named() {
 }
 
 #[test]
+fn the_field_of_a_one_slot_struct_in_an_array_is_a_buffer_of_one() {
+    // #179 N-a: `[W1; 3]` with `W1 { v: u16 }`, the call gets `&mut xs[1].v` and a count of
+    // 2. The struct and its field share a slot, so the host took the pointer for one to a row
+    // of structs and let the copy run into `xs[2].v`.
+    with_buf(|vm| {
+        let d = buf(vm, 31).unwrap_err();
+        assert!(
+            d.msg
+                .contains("GetStringRegion: writes 2 element(s) through a buffer of 1"),
+            "{}",
+            d.msg
+        );
+        assert_eq!(buf(vm, 32).unwrap(), JVal::I(0x41 * 100 + 7));
+    });
+}
+
+#[test]
+fn register_natives_reads_its_records_inside_the_array_it_was_given() {
+    // #179 N-e: one `JNINativeMethod` and `nMethods` = 2.
+    with_buf(|vm| {
+        let d = buf(vm, 33).unwrap_err();
+        assert!(
+            d.msg.contains(
+                "RegisterNatives: reads 2 record(s) through an array of 1: record 1 is outside the buffer"
+            ),
+            "{}",
+            d.msg
+        );
+        // Nothing was bound by the refused call, and the one record with a NULL name is
+        // refused for its name.
+        assert_eq!(vm.host.jvm.register_calls.len(), 1);
+        let d = buf(vm, 34).unwrap_err();
+        assert!(d.msg.contains("RegisterNatives"), "{}", d.msg);
+        assert!(!d.msg.contains("outside the buffer"), "{}", d.msg);
+        assert_eq!(vm.host.jvm.register_calls.len(), 1);
+    });
+}
+
+#[test]
 fn a_c_string_ends_inside_its_buffer() {
     with_buf(|vm| {
         // Four bytes without a NUL in `a: [u8; 4]`; the NUL is in the next field.
@@ -965,4 +1035,990 @@ fn issue_177_generated_names_and_duplicate_exports() {
         Candidate::A,
     );
     assert!(m.is_ok(), "{:?}", m.err().map(|d| d.to_json()));
+}
+
+// ---------------------------------------------------------------------------------------
+// `std::jni` (RFC-0011 core step 5, ADR-0037): safe code against the strict host. Each test
+// is one thing a JVM leaves undefined; the program has no `unsafe`.
+// ---------------------------------------------------------------------------------------
+
+const STD: &str = include_str!("../../tests/adversarial/jni_host/std_jni.onu");
+const STD_CLASS: &str = "dev/x/Std";
+
+fn with_std<T: Send>(f: impl FnOnce(&mut Machine<JniHost>) -> T + Send) -> T {
+    assert!(
+        !STD.contains("unsafe {"),
+        "the std::jni cases are safe code"
+    );
+    with_loaded(STD, Model::for_source(STD).unwrap(), f)
+}
+
+/// `Std.run(k, s)`, with the JNI calls it made.
+fn srun(vm: &mut Machine<JniHost>, k: i32, s: JVal) -> (Result<JVal, Diag>, Vec<&'static str>) {
+    vm.host.jvm.calls.clear();
+    let r = vm.call_native(STD_CLASS, "run", RUN, None, &[JVal::I(k), s]);
+    (r, vm.host.jvm.calls.clone())
+}
+
+fn smk(vm: &mut Machine<JniHost>, k: i32, s: JVal) -> Result<JVal, Diag> {
+    vm.host.jvm.calls.clear();
+    vm.call_native(
+        STD_CLASS,
+        "mk",
+        "(ILjava/lang/String;)Ljava/lang/String;",
+        None,
+        &[JVal::I(k), s],
+    )
+}
+
+fn sints(vm: &mut Machine<JniHost>, k: i32) -> (Result<JVal, Diag>, Vec<&'static str>) {
+    vm.host.jvm.calls.clear();
+    let r = vm.call_native(STD_CLASS, "ints", "(I)I", None, &[JVal::I(k)]);
+    (r, vm.host.jvm.calls.clone())
+}
+
+/// The call ended in the `std::jni` trap `name`.
+fn std_trap(r: Result<JVal, Diag>, name: &str) {
+    let d = r.expect_err("no trap");
+    assert_eq!(d.kind, "trap", "{}", d.to_json());
+    assert!(d.msg.starts_with(name), "want {name}: {}", d.msg);
+}
+
+fn pending_class(vm: &mut Machine<JniHost>) -> String {
+    let p = vm.host.jvm.pending().expect("an exception is pending").0;
+    vm.host.jvm.clear_pending();
+    p
+}
+
+/// A model with `faults`, loaded.
+fn with_std_faults<T: Send>(
+    faults: Vec<Fault>,
+    f: impl FnOnce(&mut Machine<JniHost>) -> T + Send,
+) -> T {
+    with_std(|vm| {
+        vm.host.jvm.faults = faults;
+        f(vm)
+    })
+}
+
+#[test]
+fn std_strings_round_trip_and_never_copy_past_a_buffer() {
+    with_std(|vm| {
+        assert_eq!(srun(vm, 1, jstr("ABC")).0.unwrap(), JVal::I(3));
+        assert_eq!(srun(vm, 1, jstr("한글😀")).0.unwrap(), JVal::I(10));
+        // Longer than the UTF-16 buffer: `TooLong(5)`, and `GetStringRegion` is not called,
+        // so the buffer keeps its 7s (1000 + 5 + 7).
+        let (r, calls) = srun(vm, 2, jstr("ABCDE"));
+        assert_eq!(r.unwrap(), JVal::I(1012));
+        assert!(calls.contains(&"GetStringLength"), "{calls:?}");
+        assert!(!calls.contains(&"GetStringRegion"), "{calls:?}");
+        // The UTF-8 side is too small: `DstFull` at unit 1; a lone surrogate is `Invalid`
+        // at its index, and U+FFFD only when the program asked for it.
+        assert_eq!(srun(vm, 3, jstr("한글")).0.unwrap(), JVal::I(2001));
+        let lone = JVal::L(Some(Obj::Str(vec![0x41, 0xD800, 0x42])));
+        assert_eq!(srun(vm, 4, lone.clone()).0.unwrap(), JVal::I(3001));
+        assert_eq!(srun(vm, 5, lone).0.unwrap(), JVal::I(5));
+        // `null` is `None`: no JNI call at all.
+        let (r, calls) = srun(vm, 28, JVal::L(None));
+        assert_eq!(r.unwrap(), JVal::I(-28));
+        assert!(calls.is_empty(), "{calls:?}");
+        // New strings.
+        assert_eq!(smk(vm, 1, jstr("x")).unwrap(), jstr("한글 text 😀"));
+        assert_eq!(smk(vm, 2, jstr("x")).unwrap(), jstr(""));
+        assert_eq!(
+            smk(vm, 3, jstr("round😀trip")).unwrap(),
+            jstr("round😀trip")
+        );
+        assert_eq!(smk(vm, 4, jstr("x")).unwrap(), JVal::L(None));
+        assert_eq!(
+            smk(vm, 6, JVal::L(Some(Obj::Str(vec![0x41, 0xDC00])))).unwrap(),
+            jstr("A\u{FFFD}")
+        );
+        assert_eq!(vm.host.jvm.local_count(), 0);
+    });
+}
+
+#[test]
+fn std_never_trusts_a_length_the_jvm_gives() {
+    // A JVM that says the string is longer than it is, or of negative length: std's count
+    // for `GetStringRegion` is at most the buffer it has (16 units), or no call is made.
+    with_std_faults(vec![Fault::LengthIs(17)], |vm| {
+        let (r, calls) = srun(vm, 1, jstr("ABC"));
+        assert_eq!(r.unwrap(), JVal::I(1017));
+        assert!(!calls.contains(&"GetStringRegion"), "{calls:?}");
+    });
+    with_std_faults(vec![Fault::LengthIs(-1)], |vm| {
+        let (r, calls) = srun(vm, 1, jstr("ABC"));
+        // `Err(JniError::Version)` with nothing pending: the glue throws.
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert!(!calls.contains(&"GetStringRegion"), "{calls:?}");
+        assert_eq!(pending_class(vm), "java/lang/IllegalStateException");
+    });
+    with_std_faults(vec![Fault::LengthIs(1 << 20)], |vm| {
+        let (r, calls) = srun(vm, 1, jstr("ABC"));
+        assert_eq!(r.unwrap(), JVal::I(1000 + (1 << 20)));
+        assert!(!calls.contains(&"GetStringRegion"), "{calls:?}");
+    });
+    // A length inside the buffer but past the string: the JVM's own range check throws
+    // (`StringIndexOutOfBoundsException`), and std returns the `Err` without decoding.
+    with_std_faults(vec![Fault::LengthIs(9)], |vm| {
+        let (r, _) = srun(vm, 1, jstr("ABC"));
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert_eq!(
+            pending_class(vm),
+            "java/lang/StringIndexOutOfBoundsException"
+        );
+    });
+}
+
+#[test]
+fn std_makes_no_jni_call_with_an_exception_pending() {
+    with_std(|vm| {
+        // 7: `throw_new`, then a read: the trap comes before `GetStringLength`.
+        let (r, calls) = srun(vm, 7, jstr("x"));
+        std_trap(r, "jni_exception_pending");
+        assert!(!calls.contains(&"GetStringLength"), "{calls:?}");
+        assert_eq!(pending_class(vm), "java/lang/IllegalStateException");
+        // 19: nor is a local frame pushed.
+        let (r, calls) = srun(vm, 19, jstr("x"));
+        std_trap(r, "jni_exception_pending");
+        assert!(!calls.contains(&"PushLocalFrame"), "{calls:?}");
+        vm.host.jvm.clear_pending();
+        // 8: taken first (`ExceptionOccurred`, `ExceptionClear`), every call is legal again.
+        let (r, calls) = srun(vm, 8, jstr("x"));
+        assert_eq!(r.unwrap(), JVal::I(1));
+        assert!(calls.contains(&"ExceptionClear"), "{calls:?}");
+        assert_eq!(vm.host.jvm.pending(), None);
+        // 18: nothing pending is `None`.
+        assert_eq!(srun(vm, 18, jstr("x")).0.unwrap(), JVal::I(0));
+        // 17 and 20: a `Global<T>` dropped and a frame popped on the way out of an `Err`,
+        // both with the exception pending: the two calls JNI allows then, and no trap.
+        let (r, calls) = srun(vm, 17, jstr("kept"));
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert!(calls.contains(&"DeleteGlobalRef"), "{calls:?}");
+        assert_eq!(pending_class(vm), "java/lang/IllegalArgumentException");
+        let (r, calls) = srun(vm, 20, jstr("x"));
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert!(calls.contains(&"PopLocalFrame"), "{calls:?}");
+        assert_eq!(pending_class(vm), "java/lang/IllegalArgumentException");
+    });
+    // A JNI call of std's that throws in the middle: the next call is not made.
+    with_std_faults(
+        vec![Fault::Throws {
+            name: "GetStringRegion",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        }],
+        |vm| {
+            let (r, _) = srun(vm, 1, jstr("ABC"));
+            assert_eq!(r.unwrap(), JVal::I(0));
+            assert_eq!(pending_class(vm), "java/lang/OutOfMemoryError");
+        },
+    );
+    with_std_faults(
+        vec![Fault::Throws {
+            name: "NewString",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        }],
+        |vm| {
+            assert_eq!(smk(vm, 1, jstr("x")).unwrap(), JVal::L(None));
+            assert_eq!(pending_class(vm), "java/lang/OutOfMemoryError");
+        },
+    );
+}
+
+#[test]
+fn std_throws_only_a_throwable_by_a_checked_name() {
+    with_std(|vm| {
+        // Not a JNI class name: stopped before any JNI call.
+        for k in [9, 26, 27] {
+            let (r, calls) = srun(vm, k, jstr("x"));
+            std_trap(r, "jni_bad_name");
+            assert!(!calls.contains(&"FindClass"), "{k}: {calls:?}");
+            assert!(!calls.contains(&"ThrowNew"), "{k}: {calls:?}");
+            assert_eq!(vm.host.jvm.pending(), None);
+        }
+        // 10: a message is not a name. Its scalar above U+FFFF is thrown, as the surrogate
+        // pair Modified UTF-8 has for it (ADR-0041 decision 1).
+        let (r, _) = srun(vm, 10, jstr("x"));
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert_eq!(
+            vm.host.jvm.pending(),
+            Some(("java/lang/Error".into(), "😀".into()))
+        );
+        vm.host.jvm.clear_pending();
+        // A class that is not there: Java sees the JVM's own error.
+        let (r, calls) = srun(vm, 11, jstr("x"));
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert!(!calls.contains(&"ThrowNew"), "{calls:?}");
+        assert_eq!(pending_class(vm), "java/lang/NoClassDefFoundError");
+        // `ThrowNew` with a class that is not a `Throwable` is undefined: never called.
+        let (r, calls) = srun(vm, 12, jstr("x"));
+        std_trap(r, "jni_not_throwable");
+        assert!(calls.contains(&"IsAssignableFrom"), "{calls:?}");
+        assert!(!calls.contains(&"ThrowNew"), "{calls:?}");
+        assert_eq!(vm.host.jvm.pending(), None);
+        // The two class references of a throw are deleted: a loop of throws fills no table.
+        let (r, calls) = srun(vm, 17, jstr("kept"));
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert_eq!(calls.iter().filter(|c| **c == "DeleteLocalRef").count(), 2);
+        vm.host.jvm.clear_pending();
+    });
+}
+
+#[test]
+fn std_local_frames_bound_the_references_and_keep_none() {
+    with_std(|vm| {
+        // 13: 50 locals in 5 frames of 10; the native's own frame never holds more than
+        // its two arguments.
+        let (r, calls) = srun(vm, 13, jstr("x"));
+        assert_eq!(r.unwrap(), JVal::I(50));
+        assert_eq!(calls.iter().filter(|c| **c == "PushLocalFrame").count(), 5);
+        assert_eq!(calls.iter().filter(|c| **c == "PopLocalFrame").count(), 5);
+        assert!(vm.host.jvm.max_locals <= 10, "{}", vm.host.jvm.max_locals);
+        assert_eq!(vm.host.jvm.locals_at_return, 2);
+        // 14 and 15: more locals than the frame holds is the program's defect, and the one
+        // thing here the JVM is left to report (ART aborts; RFC-0011 4.10).
+        for k in [14, 15] {
+            let d = srun(vm, k, jstr("x")).0.unwrap_err();
+            assert!(
+                d.msg.contains("local reference table overflow"),
+                "{}",
+                d.msg
+            );
+        }
+        // 22: a negative capacity is not passed on.
+        let (r, calls) = srun(vm, 22, jstr("x"));
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert!(!calls.contains(&"PushLocalFrame"), "{calls:?}");
+        vm.host.jvm.clear_pending();
+        // 25: what crosses a frame is an owned global reference in the context.
+        assert_eq!(srun(vm, 25, jstr("kept")).0.unwrap(), JVal::I(4));
+        assert_eq!(vm.host.jvm.global_count(), 1);
+    });
+    // `PushLocalFrame` fails: the callee does not run and nothing is popped.
+    with_std_faults(
+        vec![Fault::Throws {
+            name: "PushLocalFrame",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        }],
+        |vm| {
+            let (r, calls) = srun(vm, 13, jstr("x"));
+            assert_eq!(r.unwrap(), JVal::I(0));
+            assert!(!calls.contains(&"PopLocalFrame"), "{calls:?}");
+            assert!(!calls.contains(&"NewString"), "{calls:?}");
+            assert_eq!(pending_class(vm), "java/lang/OutOfMemoryError");
+        },
+    );
+}
+
+#[test]
+fn std_global_references_are_deleted_once_and_work_on_any_thread() {
+    with_std(|vm| {
+        // The one global at rest is the class the glue cached at load.
+        assert_eq!(vm.host.jvm.global_count(), 1);
+        let (r, calls) = srun(vm, 16, jstr("kept"));
+        assert_eq!(r.unwrap(), JVal::I(4));
+        assert_eq!(calls.iter().filter(|c| **c == "NewGlobalRef").count(), 1);
+        assert_eq!(calls.iter().filter(|c| **c == "DeleteGlobalRef").count(), 1);
+        // The destructor asks the `Vm` cell for this thread's `JNIEnv`.
+        assert!(calls.contains(&"GetEnv"), "{calls:?}");
+        assert_eq!(vm.host.jvm.global_count(), 1);
+        // 21: an upcast, a global of it and a local back.
+        assert_eq!(srun(vm, 21, jstr("x")).0.unwrap(), JVal::I(1));
+        // mk 5: the object goes back to Java as a new local after its global is deleted.
+        assert_eq!(smk(vm, 5, jstr("kept")).unwrap(), jstr("kept"));
+        assert_eq!(vm.host.jvm.global_count(), 1);
+        // The `Vm` cell was written by the load.
+        assert_eq!(srun(vm, 24, jstr("x")).0.unwrap(), JVal::I(1));
+        // The same on another Java thread: its own `JNIEnv`, its own locals.
+        let t = vm.host.jvm.new_thread(true);
+        vm.host.jvm.set_thread(t);
+        assert_eq!(srun(vm, 16, jstr("kept")).0.unwrap(), JVal::I(4));
+        assert_eq!(srun(vm, 13, jstr("x")).0.unwrap(), JVal::I(50));
+        assert_eq!(smk(vm, 3, jstr("other")).unwrap(), jstr("other"));
+        assert_eq!(
+            (vm.host.jvm.global_count(), vm.host.jvm.local_count()),
+            (1, 0)
+        );
+    });
+    // `NewGlobalRef` fails: an `Err`, no `Global` is made and so none is deleted.
+    with_std_faults(
+        vec![Fault::Throws {
+            name: "NewGlobalRef",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        }],
+        |vm| {
+            let (r, calls) = srun(vm, 16, jstr("kept"));
+            assert_eq!(r.unwrap(), JVal::I(0));
+            assert!(!calls.contains(&"DeleteGlobalRef"), "{calls:?}");
+            assert!(!calls.contains(&"NewLocalRef"), "{calls:?}");
+            assert_eq!(pending_class(vm), "java/lang/OutOfMemoryError");
+        },
+    );
+    with_std_faults(vec![Fault::NullEntry("NewGlobalRef")], |vm| {
+        std_trap(srun(vm, 16, jstr("kept")).0, "jni_no_function");
+    });
+}
+
+#[test]
+fn std_arrays_copy_exactly_the_view_they_are_given() {
+    with_std(|vm| {
+        assert_eq!(sints(vm, 1).0.unwrap(), JVal::I(5));
+        assert_eq!(sints(vm, 2).0.unwrap(), JVal::I(10));
+        // 3 and 8: a range outside the array is refused by std before the region call.
+        for k in [3, 8] {
+            let (r, calls) = sints(vm, k);
+            assert_eq!(r.unwrap(), JVal::I(0));
+            assert_eq!(
+                pending_class(vm),
+                "java/lang/ArrayIndexOutOfBoundsException"
+            );
+            if k == 3 {
+                assert!(!calls.contains(&"GetIntArrayRegion"), "{calls:?}");
+            }
+        }
+        // 4: 70 elements in two calls of at most 64.
+        let (r, calls) = sints(vm, 4);
+        assert_eq!(r.unwrap(), JVal::I(248565));
+        assert_eq!(
+            calls.iter().filter(|c| **c == "SetIntArrayRegion").count(),
+            2
+        );
+        // 5: a negative length never reaches `NewIntArray`.
+        let (r, calls) = sints(vm, 5);
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert!(!calls.contains(&"NewIntArray"), "{calls:?}");
+        assert_eq!(pending_class(vm), "java/lang/NegativeArraySizeException");
+        // 6: a part of a buffer: `b[2..4]` gets elements 1 and 2, its neighbours keep 7.
+        assert_eq!(sints(vm, 6).0.unwrap(), JVal::I(772377));
+        // 7: a part of an array; a write past its end changes nothing.
+        assert_eq!(sints(vm, 7).0.unwrap(), JVal::I(6713));
+        // 9: the other six element types.
+        assert_eq!(sints(vm, 9).0.unwrap(), JVal::I(64));
+        assert_eq!(vm.host.jvm.local_count(), 0);
+    });
+}
+
+#[test]
+fn std_stops_at_a_jni_function_the_table_lacks() {
+    for (slot, k) in [
+        ("GetStringLength", 1),
+        ("PushLocalFrame", 13),
+        ("ExceptionOccurred", 18),
+        // The check every function starts with: a table without it is `jni_no_function`,
+        // not `jni_exception_pending` (ADR-0041 decision 6).
+        ("ExceptionCheck", 1),
+        ("ExceptionCheck", 13),
+        ("ExceptionCheck", 16),
+        // `throw_new` asks for room for its two class references first.
+        ("EnsureLocalCapacity", 17),
+    ] {
+        with_std_faults(vec![Fault::NullEntry(slot)], |vm| {
+            std_trap(srun(vm, k, jstr("x")).0, "jni_no_function");
+        });
+    }
+    with_std_faults(vec![Fault::NullEntry("NewIntArray")], |vm| {
+        std_trap(sints(vm, 1).0, "jni_no_function");
+    });
+}
+
+#[test]
+fn jni_on_load_runs_after_the_registrations_in_a_frame_of_its_own() {
+    let m = lib(STD);
+    with_stack(|| {
+        let mut vm = Machine::new(&m, JniHost::new(Model::for_source(STD).unwrap())).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap(), JNI_VERSION_1_6);
+        let calls = vm.host.jvm.calls.clone();
+        let at = |n: &str| {
+            calls
+                .iter()
+                .position(|c| *c == n)
+                .unwrap_or_else(|| panic!("{n}: {calls:?}"))
+        };
+        // The `Vm` cell before any native is bound; the program's work after the last one.
+        assert!(at("GetJavaVM") < at("RegisterNatives"), "{calls:?}");
+        let last_reg = calls.iter().rposition(|c| *c == "RegisterNatives").unwrap();
+        assert!(last_reg < at("PushLocalFrame"), "{calls:?}");
+        assert!(at("PushLocalFrame") < at("NewString"), "{calls:?}");
+        assert!(at("NewString") < at("PopLocalFrame"), "{calls:?}");
+        // The string it made died with that frame; the load left nothing pending.
+        assert_eq!(vm.host.jvm.local_count(), 0);
+        assert_eq!(vm.host.jvm.pending(), None);
+        assert_eq!(vm.host.jvm.natives.len(), 3);
+    });
+    // Its `Err`, with or without an exception, fails the load: nothing stays bound.
+    for (body, want) in [
+        (
+            "return Err(jni::throw_new(env, \"java/lang/IllegalStateException\", \"no\"));",
+            "java/lang/IllegalStateException",
+        ),
+        ("return Err(JniError::Version);", "java/lang/"),
+    ] {
+        let src = format!(
+            "#[export(jni = \"dev.x.L.f\")]\npub fn f(env: &Env, cls: &JClass) -> Result<i32, JniError> {{ return Ok(1); }}\n#[jni_on_load]\nfn load(env: &Env) -> Result<(), JniError> {{ {body} }}\n"
+        );
+        let m = lib(&src);
+        with_stack(|| {
+            let mut vm = Machine::new(&m, JniHost::new(Model::for_source(&src).unwrap())).unwrap();
+            assert_eq!(vm.jni_on_load().unwrap(), -1, "JNI_ERR");
+            let (class, _) = vm
+                .host
+                .jvm
+                .pending()
+                .expect("the load failed with an exception");
+            assert!(class.starts_with(want), "{class}");
+            assert_eq!(vm.host.jvm.natives.len(), 0);
+            assert!(vm.host.jvm.unregistered.contains(&"dev/x/L".to_string()));
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The follow-ups of core step 5 (ADR-0041, issue #185): the error paths of `std::jni`.
+// ---------------------------------------------------------------------------------------
+
+const ERRS: &str = include_str!("../../tests/adversarial/jni_host/std_errors.onu");
+const ERRS_CLASS: &str = "dev/x/Errs";
+const IAE: &str = "java/lang/IllegalArgumentException";
+
+fn with_errs<T: Send>(faults: Vec<Fault>, f: impl FnOnce(&mut Machine<JniHost>) -> T + Send) -> T {
+    assert!(
+        !ERRS.contains("unsafe {"),
+        "the std::jni cases are safe code"
+    );
+    with_loaded(ERRS, Model::for_source(ERRS).unwrap(), |vm| {
+        vm.host.jvm.faults = faults;
+        f(vm)
+    })
+}
+
+/// `Errs.<name>(a, b)`, with the JNI calls it made.
+fn ecall(
+    vm: &mut Machine<JniHost>,
+    name: &str,
+    a: i32,
+    b: i32,
+) -> (Result<JVal, Diag>, Vec<&'static str>) {
+    vm.host.jvm.calls.clear();
+    let r = vm.call_native(ERRS_CLASS, name, "(II)I", None, &[JVal::I(a), JVal::I(b)]);
+    (r, vm.host.jvm.calls.clone())
+}
+
+/// `Errs.full(made)`, with the JNI calls it made.
+fn full(vm: &mut Machine<JniHost>, made: i32) -> (Result<JVal, Diag>, Vec<&'static str>) {
+    vm.host.jvm.calls.clear();
+    let r = vm.call_native(ERRS_CLASS, "full", "(I)I", None, &[JVal::I(made)]);
+    (r, vm.host.jvm.calls.clone())
+}
+
+/// The bytes a scalar takes in Modified UTF-8: U+0000 two, above U+FFFF a surrogate pair.
+fn mutf8_len(c: char) -> usize {
+    match c as u32 {
+        0 => 2,
+        0x01..=0x7F => 1,
+        0x80..=0x7FF => 2,
+        0x800..=0xFFFF => 3,
+        _ => 6,
+    }
+}
+
+/// What `jni::throw_new` gives the JVM for the message `t` (ADR-0041 decision 1): `t`, or,
+/// when its Modified UTF-8 is longer than 511 bytes, its longest prefix of whole scalars of
+/// at most 508 bytes and then `…`.
+fn thrown(t: &str) -> String {
+    if t.chars().map(mutf8_len).sum::<usize>() <= 511 {
+        return t.to_string();
+    }
+    let mut out = String::new();
+    let mut k = 0;
+    for c in t.chars() {
+        if k + mutf8_len(c) > 508 {
+            break;
+        }
+        k += mutf8_len(c);
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+/// The message `Errs.msg(kind, n)` builds (`fill` in `std_errors.onu`).
+fn built(kind: i32, n: usize) -> String {
+    match kind {
+        0 => "a".repeat(n),
+        1 => "é".repeat(n / 2),
+        2 => "한".repeat(n / 3),
+        3 => "😀".repeat(n / 4),
+        4 => "\0".repeat(n),
+        5 => "a".repeat(505) + "😀",
+        6 => "a".repeat(508) + "😀",
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn std_throw_new_takes_any_run_time_message() {
+    with_errs(vec![], |vm| {
+        // No message stops the program: every one is thrown, whole or cut at a scalar with
+        // a final `…`. The host reads the bytes as a JVM does, up to the NUL, and refuses
+        // anything that is not strict Modified UTF-8 (`from_mutf8`), so each case also shows
+        // that what `std` wrote is well formed and ends inside its buffer.
+        let mut cut = 0;
+        for (kind, n) in [
+            (0, 0),
+            (0, 3),
+            (0, 508),
+            (0, 509),
+            (0, 511),
+            (0, 512),
+            (0, 600),
+            (0, 5000),
+            (1, 2),
+            (1, 508),
+            (1, 510),
+            (1, 512),
+            (1, 5000),
+            (2, 3),
+            (2, 507),
+            (2, 510),
+            (2, 513),
+            (2, 4998),
+            (3, 4),
+            (3, 336),
+            (3, 340),
+            (3, 344),
+            (3, 5000),
+            (4, 1),
+            (4, 254),
+            (4, 255),
+            (4, 256),
+            (4, 5000),
+            (5, 509),
+            (6, 512),
+        ] {
+            let t = built(kind, n as usize);
+            assert_eq!(t.len(), n as usize);
+            let want = thrown(&t);
+            let bytes: usize = want.chars().map(mutf8_len).sum();
+            assert!(bytes <= 511, "{kind} {n}: {bytes} bytes");
+            if want != t {
+                cut += 1;
+                assert!(want.ends_with('…') && t.starts_with(want.trim_end_matches('…')));
+            }
+            let (r, calls) = ecall(vm, "msg", kind, n);
+            assert_eq!(r.unwrap(), JVal::I(0), "{kind} {n}");
+            assert_eq!(
+                vm.host.jvm.pending(),
+                Some((IAE.to_string(), want)),
+                "{kind} {n}"
+            );
+            assert!(calls.contains(&"ThrowNew"), "{kind} {n}: {calls:?}");
+            vm.host.jvm.clear_pending();
+            assert_eq!(vm.host.jvm.local_count(), 0);
+        }
+        assert_eq!(cut, 12);
+        // The edges, spelled out: 511 bytes fit; 512 do not; a pair is never split.
+        assert_eq!(thrown(&built(0, 511)), "a".repeat(511));
+        assert_eq!(thrown(&built(0, 512)), "a".repeat(508) + "…");
+        assert_eq!(thrown(&built(5, 509)), "a".repeat(505) + "😀");
+        assert_eq!(thrown(&built(6, 512)), "a".repeat(508) + "…");
+        assert_eq!(thrown(&built(3, 344)), "😀".repeat(84) + "…");
+        assert_eq!(thrown(&built(4, 256)), "\0".repeat(254) + "…");
+        // The class name is the program's own choice and is still checked: `a.a` traps
+        // before any JNI call.
+        let (r, calls) = ecall(vm, "msg", 9, 3);
+        std_trap(r, "jni_bad_name");
+        assert!(!calls.contains(&"FindClass"), "{calls:?}");
+        assert_eq!(vm.host.jvm.pending(), None);
+    });
+    // Text that Java supplied, as the message: the caller of a library cannot stop it.
+    with_errs(vec![], |vm| {
+        for (units, want) in [
+            (utf16("plain"), "plain".to_string()),
+            (utf16("한글😀"), "한글😀".to_string()),
+            (vec![0x41, 0, 0x42], "A\0B".to_string()),
+            (
+                vec![0xD83D, 0xDE00, 0, 0xD83D, 0xDE00],
+                "😀\0😀".to_string(),
+            ),
+            (vec![0], "\0".to_string()),
+            (vec![], String::new()),
+        ] {
+            let r = vm.call_native(
+                ERRS_CLASS,
+                "rethrow",
+                "(Ljava/lang/String;)I",
+                None,
+                &[JVal::L(Some(Obj::Str(units)))],
+            );
+            assert_eq!(r.unwrap(), JVal::I(0));
+            assert_eq!(
+                vm.host.jvm.pending(),
+                Some(("java/lang/IllegalStateException".to_string(), want))
+            );
+            vm.host.jvm.clear_pending();
+        }
+    });
+}
+
+#[test]
+fn a_str_that_is_not_utf8_is_still_a_well_formed_message() {
+    // A `&str` holds valid UTF-8: safe code makes one from a literal, from `text::from_utf8`
+    // (which checks) or as a part of one at scalar boundaries. Only
+    // `unsafe { text::from_utf8_unchecked }` can break that. `throw_new` does not rely on
+    // it: each byte that is not part of a valid sequence becomes U+FFFD, no index leaves the
+    // text, and the JVM still gets strict Modified UTF-8 (the host refuses anything else).
+    let src = r#"
+#[export(jni = "dev.x.Bad.f")]
+pub fn f(env: &Env, cls: &JClass, k: i32) -> Result<i32, JniError> {
+    var b = [0x61u8; 8];
+    if k == 0 { b[1] = 0x80u8; }
+    if k == 1 { b[7] = 0xE0u8; }
+    if k == 2 { b[6] = 0xF0u8; b[7] = 0x9Fu8; }
+    if k == 3 { b[1] = 0xEDu8; b[2] = 0xA0u8; b[3] = 0x80u8; }
+    if k == 4 { b[1] = 0xC0u8; b[2] = 0x80u8; }
+    if k == 5 { b[1] = 0xF4u8; b[2] = 0x90u8; b[3] = 0x80u8; b[4] = 0x80u8; }
+    if k == 6 { b[1] = 0xE0u8; b[2] = 0x80u8; b[3] = 0x80u8; }
+    if k == 7 { b[1] = 0xFFu8; }
+    let t = unsafe { text::from_utf8_unchecked(&b) };
+    return Err(jni::throw_new(env, "java/lang/IllegalStateException", t));
+}
+"#;
+    with_loaded(src, Model::for_source(src).unwrap(), |vm| {
+        for (k, want) in [
+            (0, "a\u{FFFD}aaaaaa"),
+            (1, "aaaaaaa\u{FFFD}"),
+            (2, "aaaaaa\u{FFFD}\u{FFFD}"),
+            (3, "a\u{FFFD}\u{FFFD}\u{FFFD}aaaa"),
+            (4, "a\u{FFFD}\u{FFFD}aaaaa"),
+            (5, "a\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}aaa"),
+            (6, "a\u{FFFD}\u{FFFD}\u{FFFD}aaaa"),
+            (7, "a\u{FFFD}aaaaaa"),
+        ] {
+            let r = vm.call_native("dev/x/Bad", "f", "(I)I", None, &[JVal::I(k)]);
+            assert_eq!(r.unwrap(), JVal::I(0), "{k}");
+            assert_eq!(
+                vm.host.jvm.pending(),
+                Some(("java/lang/IllegalStateException".into(), want.to_string())),
+                "{k}"
+            );
+            vm.host.jvm.clear_pending();
+        }
+    });
+}
+
+#[test]
+fn std_error_paths_need_no_room_in_the_callers_frame() {
+    let pending = |vm: &mut Machine<JniHost>| pending_class(vm);
+    with_errs(vec![], |vm| {
+        // `throw_new` in a frame of capacity 0 and 1: the exception, not an overflow. Its
+        // two class references are asked for, made and deleted inside the call.
+        for cap in [0, 1] {
+            let (r, calls) = ecall(vm, "frames", 1, cap);
+            assert_eq!(r.unwrap(), JVal::I(0), "{cap}");
+            let throw: Vec<&str> = calls
+                .iter()
+                .copied()
+                .skip_while(|c| *c != "PushLocalFrame")
+                .collect();
+            assert_eq!(
+                throw,
+                [
+                    "PushLocalFrame",
+                    "ExceptionCheck",
+                    "EnsureLocalCapacity",
+                    "FindClass",
+                    "FindClass",
+                    "IsAssignableFrom",
+                    "ThrowNew",
+                    "DeleteLocalRef",
+                    "DeleteLocalRef",
+                    "PopLocalFrame",
+                    "ExceptionCheck"
+                ],
+                "{cap}"
+            );
+            assert_eq!(pending(vm), IAE);
+            assert_eq!(vm.host.jvm.local_count(), 0);
+        }
+        // The other error paths of `std` that throw: a negative length, a range outside the
+        // array (get and set), a class that is not there, a frame inside a frame.
+        for (k, cap, want) in [
+            (2, 0, "java/lang/NegativeArraySizeException"),
+            (3, 0, "java/lang/ArrayIndexOutOfBoundsException"),
+            (4, 0, "java/lang/ArrayIndexOutOfBoundsException"),
+            (5, 0, "java/lang/NoClassDefFoundError"),
+            (6, 1, "java/lang/IllegalStateException"),
+            (7, 0, IAE),
+            (7, 1, IAE),
+        ] {
+            let (r, _) = ecall(vm, "frames", k, cap);
+            assert_eq!(r.unwrap(), JVal::I(0), "{k} {cap}");
+            assert_eq!(pending(vm), want, "{k} {cap}");
+            assert_eq!(vm.host.jvm.local_count(), 0);
+        }
+        // What makes no reference needs no capacity either.
+        assert_eq!(ecall(vm, "frames", 8, 0).0.unwrap(), JVal::I(13));
+        // A local the callee itself asks for in a frame of 0 is still the program's defect,
+        // which the JVM reports (RFC-0011 4.10): `std` hides its own need, not the caller's.
+        let d = ecall(vm, "frames", 9, 0).0.unwrap_err();
+        assert!(
+            d.msg
+                .contains("NewIntArray: local reference table overflow"),
+            "{}",
+            d.msg
+        );
+        // The glue's `IllegalStateException` for an `Err` with nothing pending, from a
+        // native that filled all 16 entries of its own frame (its class and 15 arrays).
+        for made in [14, 15] {
+            let (r, calls) = full(vm, made);
+            assert_eq!(r.unwrap(), JVal::I(0), "{made}");
+            assert!(calls.contains(&"EnsureLocalCapacity"), "{calls:?}");
+            assert_eq!(
+                vm.host.jvm.pending(),
+                Some((
+                    "java/lang/IllegalStateException".into(),
+                    "onuri: JniError::Version".into()
+                ))
+            );
+            vm.host.jvm.clear_pending();
+        }
+    });
+    // `EnsureLocalCapacity` fails: its `OutOfMemoryError` is what Java sees, and no class is
+    // looked up.
+    with_errs(
+        vec![Fault::Throws {
+            name: "EnsureLocalCapacity",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        }],
+        |vm| {
+            let (r, calls) = ecall(vm, "frames", 1, 0);
+            assert_eq!(r.unwrap(), JVal::I(0));
+            assert!(!calls.contains(&"FindClass"), "{calls:?}");
+            assert!(calls.contains(&"PopLocalFrame"), "{calls:?}");
+            assert_eq!(pending(vm), "java/lang/OutOfMemoryError");
+        },
+    );
+    with_errs(
+        vec![Fault::Throws {
+            name: "EnsureLocalCapacity",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        }],
+        |vm| {
+            let (r, calls) = full(vm, 15);
+            assert_eq!(r.unwrap(), JVal::I(0));
+            assert!(!calls.contains(&"FindClass"), "{calls:?}");
+            assert_eq!(pending(vm), "java/lang/OutOfMemoryError");
+        },
+    );
+    // A table without the entry: `std` stops (`jni_no_function`); the glue, which has no
+    // trap to give, goes on to its lookup and throw.
+    with_errs(vec![Fault::NullEntry("EnsureLocalCapacity")], |vm| {
+        std_trap(ecall(vm, "frames", 1, 0).0, "jni_no_function");
+        let (r, calls) = full(vm, 14);
+        assert_eq!(r.unwrap(), JVal::I(0));
+        assert!(!calls.contains(&"EnsureLocalCapacity"), "{calls:?}");
+        assert_eq!(pending(vm), "java/lang/IllegalStateException");
+    });
+}
+
+#[test]
+fn every_array_family_throws_its_errors_in_a_frame_of_no_capacity() {
+    // The three error paths of each primitive array family that throw (a negative length, a
+    // read and a write outside the array), each inside `jni::with_local_frame(env, 0, …)`.
+    for (p, big, t, zero) in [
+        ("byte", "Byte", "i8", "0i8"),
+        ("char", "Char", "u16", "0u16"),
+        ("short", "Short", "i16", "0i16"),
+        ("int", "Int", "i32", "0"),
+        ("long", "Long", "i64", "0i64"),
+        ("float", "Float", "f32", "0.0f32"),
+        ("double", "Double", "f64", "0.0"),
+    ] {
+        let src = format!(
+            r#"
+struct Cx {{ k: i32 }}
+fn fails(env: &Env, obj: &J{big}Array, cx: &mut Cx) -> Result<(), JniError> {{
+    if cx.k == 1 {{
+        let a = jni::new_{p}_array(env, -1)?;
+        return Ok(());
+    }}
+    var b = [{zero}; 4];
+    if cx.k == 2 {{
+        jni::get_{p}_array_region(env, obj, 1, &mut b)?;
+        return Ok(());
+    }}
+    let c: [{t}; 4] = [{zero}; 4];
+    jni::set_{p}_array_region(env, obj, -1, &c)?;
+    return Ok(());
+}}
+#[export(jni = "dev.x.Fam.f")]
+pub fn f(env: &Env, cls: &JClass, k: i32) -> Result<i32, JniError> {{
+    let a = jni::new_{p}_array(env, 4)?;
+    var cx = Cx {{ k: k }};
+    jni::with_local_frame(env, 0, a, &mut cx, fails)?;
+    return Ok(1);
+}}
+"#
+        );
+        with_loaded(&src, Model::for_source(&src).unwrap(), |vm| {
+            for (k, want) in [
+                (1, "java/lang/NegativeArraySizeException"),
+                (2, "java/lang/ArrayIndexOutOfBoundsException"),
+                (3, "java/lang/ArrayIndexOutOfBoundsException"),
+            ] {
+                vm.host.jvm.calls.clear();
+                let r = vm.call_native("dev/x/Fam", "f", "(I)I", None, &[JVal::I(k)]);
+                assert_eq!(r.unwrap(), JVal::I(0), "{p} {k}");
+                assert_eq!(pending_class(vm), want, "{p} {k}");
+                let calls = &vm.host.jvm.calls;
+                for never in [
+                    format!("Get{big}ArrayRegion"),
+                    format!("Set{big}ArrayRegion"),
+                ] {
+                    assert!(!calls.contains(&never.as_str()), "{p} {k}: {calls:?}");
+                }
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|c| **c == format!("New{big}Array"))
+                        .count(),
+                    1,
+                    "{p} {k}: a negative length never reaches the JVM"
+                );
+                assert_eq!(vm.host.jvm.local_count(), 0);
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// ADR-0041 decision 3: a `Global<T>` is not kept in a `global var`.
+// ---------------------------------------------------------------------------------------
+
+const KEEP: &str = include_str!("../../tests/adversarial/jni_host/global_in_global.onu");
+
+#[test]
+fn a_global_reference_in_a_global_is_refused_and_would_be_deleted_once() {
+    // The program is refused when it is compiled, also for the interpreter: a native runs on
+    // any Java thread, two at once, and `critical` is not a lock between threads.
+    let d = compile_library(KEEP, Candidate::A).unwrap_err();
+    assert_eq!(rule(&d), "thread_shared_global", "{}", d.to_json());
+    assert!(d.msg.contains("`@G`"), "{}", d.msg);
+    // What it would do one call at a time (the rule off, `with_one_thread`): every way a
+    // `Global<T>` leaves the collection deletes its reference exactly once, on the thread
+    // that drops it. The host refuses a second `DeleteGlobalRef` of a reference and any use
+    // after it, so a double drop or a stale use would be an error here, not a count.
+    let m = onuri_interp::front::jni::with_one_thread(|| lib(KEEP));
+    // An assignment over the whole global is refused by a second rule as well (ADR-0040):
+    // the destructor calls the JVM through the `JNIEnv` table, and a call through a pointer
+    // may reach the native again, which uses the global.
+    for (from, to) in [
+        ("G.clear(); r = 4;", "G = FixedVec::new(); r = 4;"),
+        (
+            "let _ = M.remove(&7); r = 11;",
+            "M = FixedMap::new(); r = 11;",
+        ),
+    ] {
+        assert!(KEEP.contains(from));
+        let d = onuri_interp::front::jni::with_one_thread(|| {
+            compile_library(&KEEP.replace(from, to), Candidate::A)
+        })
+        .unwrap_err();
+        assert_eq!(rule(&d), "global_reentrant_drop", "{}", d.to_json());
+    }
+    with_stack(|| {
+        let mut vm = Machine::new(&m, JniHost::new(Model::for_source(KEEP).unwrap())).unwrap();
+        assert_eq!(vm.jni_on_load().unwrap(), JNI_VERSION_1_6);
+        let vm = &mut vm;
+        let mut put = |vm: &mut Machine<JniHost>, k: i32, s: &str| -> i32 {
+            vm.host.jvm.calls.clear();
+            let r = vm
+                .call_native(
+                    "dev/x/Keep",
+                    "put",
+                    "(ILjava/lang/String;)I",
+                    None,
+                    &[JVal::I(k), jstr(s)],
+                )
+                .unwrap_or_else(|d| panic!("put {k}: {}", d.to_json()));
+            assert_eq!(vm.host.jvm.pending(), None, "put {k}");
+            assert_eq!(vm.host.jvm.local_count(), 0, "put {k}");
+            match r {
+                JVal::I(v) => v,
+                o => panic!("{o:?}"),
+            }
+        };
+        let deletes = |vm: &Machine<JniHost>| {
+            vm.host
+                .jvm
+                .calls
+                .iter()
+                .filter(|c| **c == "DeleteGlobalRef")
+                .count()
+        };
+        // One global at rest: the class the glue cached at load.
+        let rest = vm.host.jvm.global_count();
+        let fill =
+            |vm: &mut Machine<JniHost>,
+             put: &mut dyn FnMut(&mut Machine<JniHost>, i32, &str) -> i32| {
+                for (i, s) in ["a", "bb", "ccc"].iter().enumerate() {
+                    assert_eq!(put(vm, 1, s), i as i32 + 1);
+                }
+            };
+        // (the path, the references it deletes, what `G` holds after)
+        for (k, deleted, left) in [(4, 3, 0), (5, 2, 1), (7, 1, 2), (8, 1, 2)] {
+            fill(vm, &mut put);
+            assert_eq!(vm.host.jvm.global_count(), rest + 3);
+            // The path runs on another Java thread than the one that made the references.
+            let t = vm.host.jvm.new_thread(true);
+            vm.host.jvm.set_thread(t);
+            assert_eq!(put(vm, k, "x"), k);
+            assert_eq!(deletes(vm), deleted, "path {k}");
+            assert_eq!(vm.host.jvm.global_count(), rest + left, "path {k}");
+            assert_eq!(put(vm, 2, "x"), left as i32 * 10);
+            // Emptied by the same path again and by `clear`: nothing is deleted twice.
+            assert_eq!(put(vm, k, "x"), k);
+            assert_eq!(put(vm, 4, "x"), 4);
+            assert_eq!(put(vm, 4, "x"), 4);
+            assert_eq!(deletes(vm), 0, "path {k}: a second clear deletes nothing");
+            assert_eq!(vm.host.jvm.global_count(), rest, "path {k}");
+            vm.host.jvm.set_thread(0);
+        }
+        // Moved out and used: the object is still the string that was kept.
+        fill(vm, &mut put);
+        assert_eq!(put(vm, 3, "x"), 3);
+        assert_eq!(deletes(vm), 1);
+        assert_eq!(put(vm, 3, "x"), 2);
+        assert_eq!(put(vm, 3, "x"), 1);
+        assert_eq!(put(vm, 3, "x"), -4);
+        assert_eq!(vm.host.jvm.global_count(), rest);
+        // `FixedMap`: an insert over a key that is there drops the old value once, and
+        // `remove` what is left.
+        assert_eq!(put(vm, 10, "first"), 1);
+        assert_eq!((deletes(vm), vm.host.jvm.global_count()), (0, rest + 1));
+        assert_eq!(put(vm, 10, "second"), 1);
+        assert_eq!((deletes(vm), vm.host.jvm.global_count()), (1, rest + 1));
+        assert_eq!(put(vm, 11, "x"), 11);
+        assert_eq!((deletes(vm), vm.host.jvm.global_count()), (1, rest));
+        assert_eq!(put(vm, 11, "x"), 11);
+        assert_eq!(deletes(vm), 0);
+        // A thread Java did not start, not attached: the drop traps `jni_drop_detached`
+        // before any JNI call through an `Env`, and the reference is still live.
+        fill(vm, &mut put);
+        let t = vm.host.jvm.new_thread(false);
+        vm.host.jvm.set_thread(t);
+        vm.host.jvm.calls.clear();
+        let d = vm.call_c("keep_drain", &[]).unwrap_err();
+        assert_eq!(d.kind, "trap", "{}", d.to_json());
+        assert!(d.msg.starts_with("jni_drop_detached"), "{}", d.msg);
+        assert!(!vm.host.jvm.calls.contains(&"DeleteGlobalRef"));
+        assert_eq!(vm.host.jvm.global_count(), rest + 3);
+    });
 }

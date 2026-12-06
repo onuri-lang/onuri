@@ -1,0 +1,7 @@
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var GD: FixedVec<Conn, 4> = FixedVec::new();
+fn close(c: Conn) { G.clear(); }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); let _ = GD.push(Conn { id: 1 }); }
+#[entry] fn main() -> u32 { fill(); var n = 0u32; for e in G.as_slice() { n = n + e; GD = FixedVec::new(); } return n; }

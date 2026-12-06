@@ -19,6 +19,13 @@
 //!   proves it uniform), `gpu.shared_alloc`.
 //! - **Control flow:** `br`, `cond_br` and `ret` in a graph [`crate::cfg`] can structure.
 //!
+//! Operands must agree in type as the interpreter requires (both operands of a binary
+//! operation or a comparison, a stored value and its pointee, a block argument and its
+//! parameter, a `bool` condition): an ill-typed kernel is refused whatever the verifier says.
+//!
+//! **Driver workarounds** (ADR-0027 decision 6, ADR-0039): no `OpSRem`; a zero initializer on
+//! every `stack.alloc` array; `gpu.local_id` is the constant 0 in a dimension of size 1.
+//!
 //! **Interim kernel ABI** (until RFC-B item 1; ADR-0027): the `k`-th `ptr<T, global>`
 //! parameter is the storage buffer at descriptor set 0, binding `k`, a runtime array of `T`
 //! with stride 4; the scalar parameters, in order, are 4-byte members of one push-constant
@@ -43,6 +50,11 @@ pub struct Options {
     /// Declare `DenormPreserve 32` in float kernels; only for a device that reports
     /// `shaderDenormPreserveFloat32` (ADR-0025 decision 5: declared then, never required).
     pub denorm_preserve: bool,
+    /// Read `gpu.local_id` from the built-in in a dimension of size 1 too, where the lowering
+    /// otherwise gives the constant 0 (ADR-0039 decision 2). Only for the probe that reports
+    /// whether a driver still has the defect: the NVIDIA driver 580.178.04 gives wrong results
+    /// for some kernels lowered so.
+    pub builtin_local_id_of_size_1: bool,
 }
 
 impl Default for Options {
@@ -50,6 +62,7 @@ impl Default for Options {
         Options {
             local_size: [1, 1],
             denorm_preserve: false,
+            builtin_local_id_of_size_1: false,
         }
     }
 }
@@ -149,6 +162,13 @@ pub fn lower(m: &Module, opts: &Options) -> Result<Vec<u32>, Diag> {
         cx.kernel(f, &types, &s)?;
     }
     Ok(cx.m.finish())
+}
+
+/// The type of every value of the kernel `f` (parameters, block parameters and instruction
+/// results), or the refusal [`lower`] would give for its instructions and types. For tools
+/// that rewrite a kernel and must keep it well typed (the test reducer).
+pub fn value_types(f: &Func) -> Result<HashMap<String, Ty>, Diag> {
+    scan(f)
 }
 
 /// The type of every value of `f`, after checking that each instruction, terminator and
@@ -262,6 +282,7 @@ fn scan(f: &Func) -> Result<HashMap<String, Ty>, Diag> {
         check_types(f, i, &ty)?;
     }
     for b in &f.blocks {
+        check_edges(f, b, &ty)?;
         match &b.term {
             Term::Switch(..) => {
                 return Err(unsupported(
@@ -291,6 +312,65 @@ fn scan(f: &Func) -> Result<HashMap<String, Ty>, Diag> {
         }
     }
     Ok(ty)
+}
+
+/// Checks the types on the block's outgoing edges: a `cond_br` condition is `bool`, and every
+/// block argument has the type of the parameter it is stored into. The lowering keeps a block
+/// parameter in a `Function` variable of the parameter's type and stores each argument into it
+/// ([`Cx::edge_stores`]), so an argument of another type would be an `OpStore` of the wrong
+/// type: an invalid module, on which the drivers and the interpreter gave three different
+/// answers (review of #184). cg-spirv refuses it whatever the verifier accepts.
+fn check_edges(f: &Func, b: &ir::Block, ty: &HashMap<String, Ty>) -> Result<(), Diag> {
+    match &b.term {
+        Term::Br(t, args) => check_edge(f, b, "br", t, args, ty),
+        Term::CondBr(c, t, e) => {
+            if ty.get(c) != Some(&Ty::Bool) {
+                return Err(unsupported(
+                    f,
+                    b.term_line,
+                    "cond_br",
+                    format!(
+                        "ill-typed: the condition `{c}` is `{}`, not `bool`",
+                        ty.get(c).map_or("undefined".into(), ir::print::ty)
+                    ),
+                ));
+            }
+            check_edge(f, b, "cond_br", &t.0, &t.1, ty)?;
+            check_edge(f, b, "cond_br", &e.0, &e.1, ty)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_edge(
+    f: &Func,
+    b: &ir::Block,
+    name: &str,
+    target: &str,
+    args: &[String],
+    ty: &HashMap<String, Ty>,
+) -> Result<(), Diag> {
+    let no = |why: String| Err(unsupported(f, b.term_line, name, why));
+    let Some(tb) = f.blocks.iter().find(|x| x.label == target) else {
+        return no(format!("ill-formed: no block `^{target}`"));
+    };
+    if tb.params.len() != args.len() {
+        return no(format!(
+            "ill-typed: {} arguments for the {} parameters of `^{target}`",
+            args.len(),
+            tb.params.len()
+        ));
+    }
+    for ((p, pt), a) in tb.params.iter().zip(args) {
+        if ty.get(a) != Some(pt) {
+            return no(format!(
+                "ill-typed: the argument `{a}: {}` for the parameter `{p}: {}` of `^{target}`",
+                ty.get(a).map_or("undefined".into(), ir::print::ty),
+                ir::print::ty(pt)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects instructions outside the subset, before types are known.
@@ -363,6 +443,13 @@ fn check_op(f: &Func, i: &ir::Inst) -> Result<(), Diag> {
         Op::BoundsCheck(..) => {
             no("a bounds check traps on failure, and a device trap is RFC-A item 3")
         }
+        // Issue #115: `rodata` (a const table, a text literal) and every other global are host
+        // objects, and a host address is never valid on the device (G2, RFC-0012 4.1). The
+        // device's constant data is RFC-A item 4; until then the address is refused, so no
+        // lowered kernel reads through it.
+        Op::GlobalAddr(_) => no(
+            "a global or `rodata` object is host memory, and a host address is never valid on the device (G2, issue #115); device constant data is RFC-A item 4",
+        ),
         Op::Call(..) => no("calls do not lower yet; only kernel bodies do"),
         Op::Trunc(..) => no("no narrower type lowers"),
         _ => no("not in cg-spirv's subset"),
@@ -412,7 +499,17 @@ fn result_ty(o: &Op, ty: &HashMap<String, Ty>) -> Option<Ty> {
     })
 }
 
-/// Checks operand types and constant operands.
+fn mixed(a: &Ty, b: &Ty) -> String {
+    format!(
+        "ill-typed: operands of `{}` and `{}`",
+        ir::print::ty(a),
+        ir::print::ty(b)
+    )
+}
+
+/// Checks operand types and constant operands. Both operands of a binary operation or a
+/// comparison have one type, and a stored value has the pointee's type, as the interpreter
+/// requires at run time: a module with mixed types is not valid SPIR-V.
 fn check_types(f: &Func, i: &ir::Inst, ty: &HashMap<String, Ty>) -> Result<(), Diag> {
     let name = mnemonic(&i.op);
     let no = |why: String| Err(unsupported(f, i.line, &name, why));
@@ -432,6 +529,9 @@ fn check_types(f: &Func, i: &ir::Inst, ty: &HashMap<String, Ty>) -> Result<(), D
             let logic = matches!(op, BinOp::And | BinOp::Or | BinOp::Xor);
             if !(is_i32(&ta) || (logic && ta == Ty::Bool)) {
                 return no(format!("operand type `{}`", ir::print::ty(&ta)));
+            }
+            if t(b) != ta {
+                return no(mixed(&ta, &t(b)));
             }
             match op {
                 BinOp::Div | BinOp::Rem => match consts.get(b.as_str()) {
@@ -468,6 +568,7 @@ fn check_types(f: &Func, i: &ir::Inst, ty: &HashMap<String, Ty>) -> Result<(), D
                 no(format!("operand type `{}`", ir::print::ty(&ta)))
             }
         }
+        Op::Cmp(_, a, b) | Op::FBin(_, a, b) if t(a) != t(b) => no(mixed(&t(a), &t(b))),
         Op::Cmp(c, a, _) => match t(a) {
             ta if is_i32(&ta) || ta == (Ty::Float { bits: 32 }) => Ok(()),
             Ty::Bool if matches!(c, CmpOp::Eq | CmpOp::Ne) => Ok(()),
@@ -503,6 +604,13 @@ fn check_types(f: &Func, i: &ir::Inst, ty: &HashMap<String, Ty>) -> Result<(), D
                 Ty::Ptr { pointee, .. } if is_scalar(pointee) || local_object(pointee) => Ok(()),
                 pt => no(format!("pointer type `{}`", ir::print::ty(pt))),
             }
+        }
+        Op::Store(p, v) | Op::AtomicAdd { ptr: p, val: v, .. } if matches!(&ty[p], Ty::Ptr { pointee, .. } if **pointee != ty[v]) => {
+            no(format!(
+                "ill-typed: a `{}` value through `{}`",
+                ir::print::ty(&ty[v]),
+                ir::print::ty(&ty[p])
+            ))
         }
         Op::Load(p) | Op::Store(p, _) => match &ty[p] {
             Ty::Ptr { pointee, .. } if is_scalar(pointee) => Ok(()),
@@ -594,6 +702,13 @@ impl<'o> Cx<'o> {
     fn c_u32(&mut self, v: u32) -> u32 {
         let u = self.m.ty_u32();
         self.m.const_u32(u, v)
+    }
+
+    /// Whether `gpu.local_id d` is the constant 0: the workgroup has size 1 in dimension `d`
+    /// (always so in z, `LocalSize x y 1`).
+    fn local_id_is_zero(&self, d: u8) -> bool {
+        !self.opts.builtin_local_id_of_size_1
+            && self.opts.local_size.get(d as usize).is_none_or(|&n| n == 1)
     }
 
     /// The `Input` variable of a built-in `uvec3`, made once per module.
@@ -697,7 +812,7 @@ impl<'o> Cx<'o> {
                     vals.insert(d.clone(), V::Ptr(local_ptr(var, en::SC_WORKGROUP, t)));
                 }
                 match &i.op {
-                    Op::GpuLocalId(_) => {
+                    Op::GpuLocalId(d) if !self.local_id_is_zero(*d) => {
                         interface.push(self.builtin(en::BUILTIN_LOCAL_INVOCATION_ID))
                     }
                     Op::GpuWorkgroupId(_) => interface.push(self.builtin(en::BUILTIN_WORKGROUP_ID)),
@@ -753,7 +868,16 @@ impl<'o> Cx<'o> {
                             let ot = self.ty(t);
                             let pt = self.m.ty_ptr(en::SC_FUNCTION, ot);
                             let var = self.m.id();
-                            spirv::inst(&mut fc.code, op::VARIABLE, &[pt, var, en::SC_FUNCTION]);
+                            let mut operands = vec![pt, var, en::SC_FUNCTION];
+                            // An array gets a zero initializer: without one, the NVIDIA
+                            // driver 580.178.04 reads 0 through a non-constant index from an
+                            // element a push-constant value was stored into (ADR-0039
+                            // decision 1). No kernel may rely on the zero: a read before a
+                            // store is still an error on the interpreter.
+                            if matches!(t, Ty::Array(..)) {
+                                operands.push(self.m.const_null(ot));
+                            }
+                            spirv::inst(&mut fc.code, op::VARIABLE, &operands);
                             fc.vals
                                 .insert(d.clone(), V::Ptr(local_ptr(var, en::SC_FUNCTION, t)));
                         }
@@ -794,6 +918,9 @@ impl<'o> Cx<'o> {
                 SMerge::None => {}
                 SMerge::Sel(ms) => spirv::inst(&mut fc.code, op::SELECTION_MERGE, &[labels[ms], 0]),
                 SMerge::Loop(ms, c) => {
+                    // Loop control `None`. Neither other one is usable: with `DontUnroll`
+                    // Mesa's llvmpipe 25.1.5 crashes, and with `Unroll` its compiler does
+                    // not finish on some kernels (ADR-0039 decision 2).
                     spirv::inst(&mut fc.code, op::LOOP_MERGE, &[labels[ms], labels[c], 0])
                 }
             }
@@ -1132,6 +1259,13 @@ impl<'o> Cx<'o> {
                 let u = self.ty(&ptr.elem);
                 spirv::inst(&mut fc.code, op::ATOMIC_I_ADD, &[u, r, a, sc, sem, v]);
                 Some(V::Id(r))
+            }
+            // In a dimension of size 1 the local id is 0, and it is lowered as that constant:
+            // the NVIDIA driver 580.178.04 miscompiles a loop that runs once and compares
+            // with a value made from the built-in there (ADR-0039 decision 2).
+            Op::GpuLocalId(d) if self.local_id_is_zero(*d) => {
+                let u = self.m.ty_u32();
+                Some(V::Id(self.m.const_u32(u, 0)))
             }
             Op::GpuLocalId(d) | Op::GpuWorkgroupId(d) => {
                 let var = self.builtin(if matches!(i.op, Op::GpuLocalId(_)) {

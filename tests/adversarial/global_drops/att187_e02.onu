@@ -1,0 +1,8 @@
+// Adversarial corpus (#187): control: the assignment runs before the view is formed, and after its last use
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var GD: FixedVec<Conn, 4> = FixedVec::new();
+fn close(c: Conn) { G.clear(); }
+fn fill() { let _ = G.push(5); let _ = G.push(6); let _ = G.push(7); let _ = GD.push(Conn { id: 1 }); }
+#[entry] fn main() { fill(); let s = { GD = FixedVec::new(); G.as_slice() }; output(s.len()); let t = G.as_slice(); output(t.len()); GD = FixedVec::new(); output(G.len()); }

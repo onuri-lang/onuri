@@ -15,14 +15,14 @@ with a header naming the scratch folder it came from:
 | `global_state` | global `Vec`/`Map` state, contexts, rule S and rule B | #109 |
 | `value_scope` | value scopes that give a view and drop a resource | #113 |
 | `temporaries` | borrowed temporaries and their scopes | #118 |
-| `global_drops` | re-entrant drops inside a global, whole-global moves | #121 |
+| `global_drops` | re-entrant drops inside a global, whole-global moves; assignment over a global that owns resources while their destructor uses it (`att187_*`) | #121, #187 |
 | `scope_drops` | scope-end drops that change a global a live view borrows | #122 |
 | `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
 | `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |
 | `borrowck_stage3` | generated `swap` and `Map` code on every backend, views across `await`, views of a handler-shared global around `critical` | RFC-0013 stage 3 |
 | `length_loans` | a view or an index bounded by a length that a callee, a destructor or a shrink changed; the shrink after the view's last use | RFC-0013 §5.9, #174 |
 | `jni_export` | `#[export(jni = …)]`: forged `Env`/`JavaVM`/handles, generated names, two targets, float natives | #171 |
-| `jni_host` | `host.jni`: raw JNI a JVM leaves undefined (stale and forged references, a call with an exception pending, 17 locals in a frame of 16, a cached `JNIEnv` on another thread, unpaired frames, bad names and buffers); copies of the `JNIEnv`; generated names in every position; a copy past a buffer that is a struct field, an array row or the rest of an array (`buffer_bounds.onu`); the JNI specification's edge cases, `GetEnv` versions (`spec_edges.onu`) | RFC-0011 core step 4 (ADR-0034), #177, review of #180 |
+| `jni_host` | `host.jni`: raw JNI a JVM leaves undefined (stale and forged references, a call with an exception pending, 17 locals in a frame of 16, a cached `JNIEnv` on another thread, unpaired frames, bad names and buffers); copies of the `JNIEnv`; generated names in every position; a copy past a buffer that is a struct field, an array row or the rest of an array (`buffer_bounds.onu`); the JNI specification's edge cases, `GetEnv` versions (`spec_edges.onu`); safe code on `std::jni` against the same host: no call with an exception pending, counts that never pass a buffer, names and classes checked before `ThrowNew`, local frames, owned global references, `#[jni_on_load]` (`std_jni.onu`, which has no `unsafe`); the error paths of `std::jni`: run-time exception messages of any length and content, every throwing path inside a local frame of capacity 0, a native that fills its own frame (`std_errors.onu`); a `Global<T>` kept in a `global var` (`global_in_global.onu`, rejected) | RFC-0011 core steps 4 and 5 (ADR-0034, ADR-0037, ADR-0041), #177, review of #180, review of #188 (#185) |
 
 Programs that no longer parse on main (syntax the language does not have) and one incomplete
 package were left out. `loan_alias/reborrow_used_after_parent.onu` is a control written for

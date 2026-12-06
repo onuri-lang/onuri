@@ -1,0 +1,28 @@
+; irsmith gpu profile, seed 501, reduced by hand to 16 instructions (review of #184; ADR-0039 decision 1)
+; launch @k: groups [3, 1], workgroup size [7, 1]
+; before ADR-0039's initializer: buffer 0, every word: interpreter and lavapipe 0xffffffd3, NVIDIA 580.178.04 0x00000000
+; argument 0: buffer of 21 words: 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef
+; argument 1: buffer of 4 words: 0x1 0x2 0x3 0x4
+; argument 2: scalar 0xffffffd3
+onuri.ir 0
+cap(gpu)
+handler(kernel)
+fn @k(%out: ptr<i32, global>, %bins: ptr<i32, global>, %s0: i32) -> unit {
+^entry:
+    %lx = gpu.local_id 0
+    %wx = gpu.workgroup_id 0
+    %sx = const u32 7
+    %wxs = mul.wrap %wx, %sx
+    %gid = add.wrap %wxs, %lx
+    %own = elem.addr %out, %gid
+    %arr = stack.alloc [i32; 1]
+    %c1 = const u32 0
+    %p2 = elem.addr %arr, %c1
+    store %p2, %s0
+    %c71 = const i32 0
+    %x72 = and %s0, %c71
+    %p70 = elem.addr %arr, %x72
+    %v73 = load %p70
+    store %own, %v73
+    ret
+}

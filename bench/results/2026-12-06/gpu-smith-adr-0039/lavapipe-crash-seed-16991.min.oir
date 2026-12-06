@@ -1,0 +1,195 @@
+; irsmith gpu profile, seed 16991 at commit 7c2259e, reduced by a line reducer for 10 minutes (ADR-0039 decision 3)
+; This valid module ends llvmpipe (Mesa 25.1.5, LLVM 15.0.7) with SIGSEGV, as cg-spirv lowers it now and as it
+; lowered it before ADR-0039. The NVIDIA driver 580.178.04 runs it and agrees with the interpreter.
+; launch @k: groups [1, 2], workgroup size [1, 2]
+; argument 0: buffer of 8 words: 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef 0xdeadbeef
+; argument 1: buffer of 4 words: 0xffffffff 0x76235a17 0x36 0x5
+; argument 2: buffer of 30 words: 0x13 0xfffffffd 0x29 0xffffffff 0xa2b4947c 0x1 0x38 0x2223ed63 0xfffffffd 0x2dbfac8e 0xffffffc5 0x17 0x3 0xfffffffd 0x12 0xffffffc7 0xffffffd2 0x7fffffff 0xfffffffd 0x1f 0x42851b62 0x1ca59c72 0xffffffff 0x2b 0x59226fda 0x0 0xffffffc8 0xffffffe0 0x36 0xffffffe9
+; argument 3: buffer of 7 words: 0xffffffc4 0xffffffeb 0x1e 0x4cfb89e6 0xffffffde 0x208e0dfd 0x2a
+; argument 4: buffer of 2 words: 0xdeadbeef 0xdeadbeef
+onuri.ir 0
+cap(gpu)
+handler(kernel)
+fn @k(%out: ptr<i32, global>, %a: ptr<u32, global>, %b: ptr<u32, global>, %bins: ptr<i32, global>, %wg: ptr<u32, global>) -> unit {
+^entry:
+    %lx = gpu.local_id 0
+    %wx = gpu.workgroup_id 0
+    %sx = const u32 1
+    %wxs = mul.wrap %wx, %sx
+    %col = add.wrap %wxs, %lx
+    %ly = gpu.local_id 1
+    %wy = gpu.workgroup_id 1
+    %sy = const u32 2
+    %gx = const u32 1
+    %width = const u32 1
+    %wys = mul.wrap %wy, %sy
+    %row = add.wrap %wys, %ly
+    %roww = mul.wrap %row, %width
+    %gid = add.wrap %roww, %col
+    %lys = mul.wrap %ly, %sx
+    %lin = add.wrap %lys, %lx
+    %wyg = mul.wrap %wy, %gx
+    %wlin = add.wrap %wyg, %wx
+    %per = const u32 2
+    %obase = mul.wrap %gid, %per
+    %own = elem.addr %out, %obase
+    %sh = gpu.shared_alloc [u32; 2]
+    %mine = elem.addr %sh, %lin
+    br ^k4
+^k4:
+    %c8 = const u32 1
+    %v9 = shr %gid, %c8
+    %c13 = const bool false
+    br ^j11(%c13)
+^j11(%m12: bool):
+    %c15 = const u32 0
+    %first16 = eq %lin, %c15
+    br ^init17
+^init17:
+    br ^go18
+^go18:
+    %c22 = const i32 -11
+    br ^j20(%c22)
+^j20(%m21: i32):
+    %v24 = zext.i32 %wlin
+    %c33 = const u32 0
+    %c35 = const u32 4294967271
+    br ^h27(%c33, %c35)
+^h27(%i30: u32, %acc31: u32):
+    br ^x29(%acc31)
+^x29(%r32: u32):
+    %c56 = const u32 3
+    %n57 = and %wlin, %c56
+    %c64 = const u32 0
+    %c65 = const u32 1
+    br ^h58(%c64, %gid)
+^h58(%i61: u32, %acc62: u32):
+    %q66 = lt %i61, %n57
+    cond_br %q66, ^b59, ^x60(%acc62)
+^b59:
+    %i67 = add.wrap %i61, %c65
+    %c68 = const i32 -33
+    %v69 = div.trap %v24, %c68
+    %c70 = const u32 4
+    %c77 = const u32 0
+    %c78 = const u32 1
+    br ^h71(%c77, %i61)
+^h71(%i74: u32, %acc75: u32):
+    %q79 = lt %i74, %c70
+    cond_br %q79, ^b72, ^x73(%acc75)
+^b72:
+    %i80 = add.wrap %i74, %c78
+    %c81 = const u32 1
+    %n82 = and %i74, %c81
+    %c89 = const u32 0
+    %c90 = const u32 1
+    br ^h83(%c89, %acc75)
+^h83(%i86: u32, %acc87: u32):
+    %q91 = lt %i86, %n82
+    cond_br %q91, ^b84, ^x85(%acc87)
+^b84:
+    %i92 = add.wrap %i86, %c90
+    %q93 = ge %m21, %v24
+    %c94 = const u32 30
+    %x95 = rem.wrap %i61, %c94
+    %p96 = elem.addr %b, %x95
+    %v97 = load %p96
+    %v98 = zext.u32 %v69
+    %c99 = const u32 7
+    %x100 = rem.wrap %v98, %c99
+    %p101 = elem.addr %bins, %x100
+    %old102 = atomic.rmw add %p101, %v24, seq_cst, device
+    %c103 = const i32 -11
+    %v104 = sub.wrap %c103, %v24
+    %c105 = const i32 -4
+    %v106 = div.wrap %m21, %c105
+    %c107 = const u32 3
+    %v108 = shl %lin, %c107
+    %c109 = const i32 2
+    %v110 = div.trap %v69, %c109
+    %c111 = const u32 31
+    %v112 = zext.u32 %q93
+    %d113 = mul.wrap %i86, %c111
+    %d114 = add.wrap %d113, %v112
+    %d115 = mul.wrap %d114, %c111
+    %d116 = add.wrap %d115, %v97
+    %v117 = zext.u32 %v104
+    %d118 = mul.wrap %d116, %c111
+    %d119 = add.wrap %d118, %v117
+    %v120 = zext.u32 %v106
+    %d121 = mul.wrap %d119, %c111
+    %d122 = add.wrap %d121, %v120
+    %d123 = mul.wrap %d122, %c111
+    %d124 = add.wrap %d123, %v108
+    %v125 = zext.u32 %v110
+    %d126 = mul.wrap %d124, %c111
+    %d127 = add.wrap %d126, %v125
+    br ^h83(%i92, %d127)
+^x85(%r88: u32):
+    %v130 = sub.wrap %v69, %v69
+    %c139 = const u32 0
+    br ^h133(%c139, %v130)
+^h133(%i136: u32, %acc137: i32):
+    br ^x135(%acc137)
+^x135(%r138: i32):
+    %c148 = const i32 -443731137
+    %c149 = const u32 0
+    %p150 = elem.addr %own, %c149
+    store %p150, %c148
+    br ^h71(%i80, %r88)
+^x73(%r76: u32):
+    %c153 = const u32 1
+    %x155 = add.wrap %obase, %c153
+    %p154 = elem.addr %out, %x155
+    %v156 = atomic.rmw add %p154, %m21, relaxed, device
+    br ^h58(%i67, %r32)
+^x60(%r63: u32):
+    %c159 = const u32 2
+    %x160 = rem.wrap %lx, %c159
+    %p161 = elem.addr %sh, %x160
+    %c163 = const u32 2
+    br ^t170
+^t170:
+    %v172 = not %r63
+    %q173 = xor %m12, %m12
+    %c174 = const u32 31
+    %d175 = mul.wrap %r63, %c174
+    %d176 = add.wrap %d175, %v172
+    %v177 = zext.u32 %q173
+    %d178 = mul.wrap %d176, %c174
+    %d179 = add.wrap %d178, %v177
+    br ^j168(%d179)
+^j168(%m169: u32):
+    %c186 = const u32 31
+    %d187 = mul.wrap %m169, %c186
+    %d188 = add.wrap %d187, %gid
+    %d189 = mul.wrap %d188, %c186
+    %d190 = add.wrap %d189, %lin
+    %d191 = mul.wrap %d190, %c186
+    %d192 = add.wrap %d191, %wlin
+    %d193 = mul.wrap %d192, %c186
+    %d194 = add.wrap %d193, %lx
+    %d195 = mul.wrap %d194, %c186
+    %d196 = add.wrap %d195, %v9
+    %v197 = zext.u32 %m12
+    %d198 = mul.wrap %d196, %c186
+    %d199 = add.wrap %d198, %v197
+    %v200 = sext.u32 %first16
+    %d201 = mul.wrap %d199, %c186
+    %d202 = add.wrap %d201, %v200
+    %v203 = zext.u32 %m21
+    %d204 = mul.wrap %d202, %c186
+    %d205 = add.wrap %d204, %v203
+    %v206 = zext.u32 %v24
+    %d207 = mul.wrap %d205, %c186
+    %d208 = add.wrap %d207, %v206
+    %d209 = mul.wrap %d208, %c186
+    %d210 = add.wrap %d209, %r32
+    %d211 = mul.wrap %d210, %c186
+    %d212 = add.wrap %d211, %r63
+    br ^w234
+^w234:
+    br ^end235
+^end235:
+    ret
+}

@@ -228,6 +228,10 @@ impl Model {
                 "java/lang/ArrayIndexOutOfBoundsException",
                 Some("java/lang/IndexOutOfBoundsException"),
             ),
+            (
+                "java/lang/NegativeArraySizeException",
+                Some("java/lang/RuntimeException"),
+            ),
             ("java/lang/NoSuchMethodError", Some("java/lang/Error")),
             ("java/lang/NoClassDefFoundError", Some("java/lang/Error")),
             ("java/lang/OutOfMemoryError", Some("java/lang/Error")),
@@ -1812,6 +1816,30 @@ fn host_err(msg: String) -> Diag {
     Diag::new("runtime", 0, msg)
 }
 
+/// A trap of `std::jni` (IR `trap N`, `front::jni::TRAPS`) by its rule name, as the hosts'
+/// own traps are named (`boundary_bool`).
+fn named_trap(d: Diag) -> Diag {
+    let code = d
+        .extra
+        .iter()
+        .find(|(k, _)| *k == "code")
+        .and_then(|(_, v)| v.parse::<u32>().ok());
+    match code.and_then(crate::front::jni::trap_name) {
+        Some(name) if d.kind == "trap" => {
+            let line = d.line;
+            let mut n = Diag::new(
+                "trap",
+                line,
+                format!("{name}: std::jni stopped the program"),
+            )
+            .with("trap", name);
+            n.extra.extend(d.extra);
+            n
+        }
+        _ => d,
+    }
+}
+
 /// The Java types of a method descriptor's parameters and its result, one string each.
 fn split_desc(desc: &str) -> Option<(Vec<String>, String)> {
     let (args, ret) = desc.strip_prefix('(')?.split_once(')')?;
@@ -1919,7 +1947,7 @@ impl Machine<'_, JniHost> {
                 t => return Err(host_err(format!("`{sym}`: a parameter of type {t:?}"))),
             });
         }
-        match self.call_at(code_addr(k), vals)? {
+        match self.call_at(code_addr(k), vals).map_err(named_trap)? {
             Outcome::Returned(Val::Int { v, .. }) => Ok(v),
             Outcome::Returned(_) => Ok(0),
             Outcome::Halted => Err(host_err(format!("`{sym}` halted"))),
@@ -1947,7 +1975,7 @@ impl Machine<'_, JniHost> {
         }
         j.locals_at_return = j.pop_frame("its native call returned");
         j.threads[t].depth -= 1;
-        let r = r?;
+        let r = r.map_err(named_trap)?;
         if extra > 0 {
             return Err(host_err(format!(
                 "the native returned with {extra} local frame(s) pushed and not popped"

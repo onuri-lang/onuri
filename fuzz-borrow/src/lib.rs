@@ -7,6 +7,9 @@
 //! fields, resources whose destructors change globals, value scopes (block, `if` and `match`
 //! values), temporaries (`&f(x)`), `&mut` parameters and reborrows, early exits, a task with
 //! `await`, and re-entry through an `#[export]` from a foreign call (also as a C library).
+//! Globals that own resources (`GD: FixedVec<D, 4>`, `GDM: FixedMap<u32, D, 4>`) are assigned
+//! over whole, overwritten by element and changed by method while the destructor of `D` may
+//! itself use them (#187).
 //! Indexes, range bounds and `get(range)` arguments are sometimes calls that change the base
 //! or a global (`&v[0u32..pushr(&mut v)]`), so the order of a view and a change inside one
 //! expression is exercised too.
@@ -70,6 +73,9 @@ pub struct GenCfg {
     /// Views made by value scopes (`{ …; v }`, `if`/`match` values). Turning them off steers a
     /// campaign away from the holes they already find.
     pub scope_views: bool,
+    /// Global collections of resources (`GD`, `GDM`): whole-global assignment, element
+    /// overwrite and methods on them, with a destructor that may use them (#187).
+    pub res_globals: bool,
 }
 
 impl GenCfg {
@@ -80,6 +86,7 @@ impl GenCfg {
             exports: true,
             c_library: false,
             scope_views: true,
+            res_globals: true,
         }
     }
     pub fn legacy() -> Self {
@@ -89,6 +96,7 @@ impl GenCfg {
             exports: false,
             c_library: false,
             scope_views: true,
+            res_globals: false,
         }
     }
 }
@@ -148,6 +156,9 @@ enum Ret {
 
 struct Gen<'r> {
     r: &'r mut Rng,
+    /// A second stream for the resource-global statements (#187): drawing them from `r` would
+    /// change every program the earlier campaigns and recorded seeds stand for.
+    r2: Rng,
     cfg: GenCfg,
     lines: Vec<String>,
     ind: usize,
@@ -640,7 +651,44 @@ impl<'r> Gen<'r> {
         self.scopes.pop();
     }
 
+    /// A statement on a global collection of resources (#187): assigned over whole (the old
+    /// value is dropped in place), overwritten by element, or changed by a method that drops
+    /// or hands back elements, while `dd` may use the same global.
+    fn res_global_stmt(&mut self) {
+        let k = 1 + self.r2.below(6);
+        let i = self.r2.below(3);
+        let line = match self.r2.below(14) {
+            0..=2 => "GD = FixedVec::new();".to_string(),
+            3 => "GDM = FixedMap::new();".to_string(),
+            4 => {
+                // A local collection moved into the global.
+                self.fresh += 1;
+                let w = format!("gw{}", self.fresh);
+                self.line(format!("var {w}: FixedVec<D, 4> = FixedVec::new();"));
+                self.line(format!("let _ = {w}.push(D {{ id: {k}u32 }});"));
+                format!("GD = {w};")
+            }
+            5 => format!("GD[{i}u32] = D {{ id: {k}u32 }};"),
+            6 => "GD.clear();".to_string(),
+            7 => "GD.truncate(1u32);".to_string(),
+            8 => "let _ = GD.pop();".to_string(),
+            9 => format!("let _ = GD.push(D {{ id: {k}u32 }});"),
+            10 => "if GD.len() > 1u32 { GD.swap(0u32, 1u32); }".to_string(),
+            11 => format!("let _ = GDM.insert({i}u32, D {{ id: {k}u32 }});"),
+            12 => format!("let _ = GDM.remove(&{i}u32);"),
+            _ => {
+                let o = self.ext(&format!("output(GD[{i}u32].id)"), false);
+                format!("if GD.len() > {i}u32 {{ {o} }}")
+            }
+        };
+        self.line(line);
+    }
+
     fn stmt(&mut self) {
+        if self.cfg.res_globals && self.r2.pct(5) {
+            self.res_global_stmt();
+            return;
+        }
         self.depth += 1;
         let deep = self.depth > 3;
         for _ in 0..8 {
@@ -1191,6 +1239,7 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     cfg.c_library = cfg.exports && cfg.c_library && r.pct(50);
     let mut g = Gen {
         r: &mut r,
+        r2: Rng::new(seed ^ 0x0187_0187_0187_0187),
         cfg,
         lines: Vec::new(),
         ind: 0,
@@ -1224,6 +1273,11 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
     if cfg.tasks {
         g.line("global var TICK: u32 = 0;");
     }
+    if cfg.res_globals {
+        g.line("global var TOUCH: u32 = 0;");
+        g.line("global var GD: FixedVec<D, 4> = FixedVec::new();");
+        g.line("global var GDM: FixedMap<u32, D, 4> = FixedMap::new();");
+    }
     g.line("resource struct H { d: &[u32], at: u32 }");
     g.line("resource struct HM { d: &mut [u32], at: u32 }");
     g.line("#[drop(dd)] resource struct D { id: u32 }");
@@ -1247,6 +1301,21 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
             opts.push(g.ext("ext_call()", false));
         }
         g.r.pick(&opts).clone()
+    };
+    // #187: in some programs the destructor also uses the globals that own `D`s.
+    let dtor = if cfg.res_globals && g.r2.pct(35) {
+        let more = [
+            "if d.id == 1u32 { GD.clear(); }",
+            "GD.clear();",
+            "let _ = GD.pop();",
+            "if d.id < 3u32 { let _ = GD.push(D { id: d.id + 10u32 }); }",
+            "if GD.len() > 0u32 { TOUCH = GD[0u32].id; }",
+            "let _ = GDM.remove(&1u32);",
+            "if d.id == 1u32 { GD.truncate(1u32); }",
+        ];
+        format!("{dtor} {}", g.r2.pick(&more))
+    } else {
+        dtor
     };
     g.line(format!("fn dd(d: D) {{ {} }}", crit(&dtor)));
     if cfg.exports {
@@ -1278,6 +1347,13 @@ pub fn generate(seed: u64, cfg: GenCfg) -> String {
         "G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32); GS.clear(); let _ = GS.push_str(\"abcd\");".to_string()
     } else {
         "G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32); GS.clear(); let _ = GS.push_str(\"abcd\"); GV.clear(); GV.push(5u32); GV.push(6u32); let _ = GM.insert(1u32, 7u32);".to_string()
+    };
+    let fill = if cfg.res_globals {
+        format!(
+            "{fill} if GD.len() < 3u32 {{ let _ = GD.push(D {{ id: 1u32 }}); let _ = GD.push(D {{ id: 2u32 }}); }} if GDM.len() < 2u32 {{ let _ = GDM.insert(1u32, D {{ id: 3u32 }}); let _ = GDM.insert(2u32, D {{ id: 4u32 }}); }}"
+        )
+    } else {
+        fill
     };
     g.line(format!("fn fill() {{ {} }}", crit(&fill)));
     g.line("fn idv(s: &[u32]) -> &[u32] { return s; }");

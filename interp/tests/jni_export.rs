@@ -404,26 +404,79 @@ fn generated_names_are_reserved_and_private() {
 #[test]
 fn natives_run_on_any_thread() {
     // A native touches a plain global: Java may call it on two threads at
-    // once (RFC-0011 4.8).
+    // once (RFC-0011 4.8). The rule is applied when the library is compiled (ADR-0041
+    // decision 3), so the interpreter runs no program a native backend refuses for it.
     let src = format!(
         "global var N: u32 = 0;\n{}",
         NATIVE.replace("return Ok(s);", "N = N + 1; return Ok(s);")
     );
-    // The thread rule of a native target (`cg-a64` runs it with more than one thread).
-    let m = accepts(&src);
-    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    let d = rejects(&src, "thread_shared_global");
     assert!(
-        e.iter().any(|d| rule(d) == "thread_shared_global"
-            && d.msg.contains("`@N`")
-            && d.msg.contains("jnix_glue_0")),
-        "{e:?}"
+        d.kind == "capability" && d.msg.contains("`@N`") && d.msg.contains("jnix_glue_0"),
+        "{}",
+        d.to_json()
     );
-    // An `Atomic` is fine.
+    assert!(d.extra.iter().any(|(k, _)| *k == "fix"), "{}", d.to_json());
+    // Through a helper, in `critical` (a mask of interrupts, not a lock), and from
+    // `#[jni_on_load]`, which runs on the thread that loads the library.
+    for body in [
+        "fn bump() { N = N + 1; }\n#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { bump(); return 1; }",
+        "#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { critical { N = N + 1; } return 1; }",
+        "#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { return 1; }\n#[jni_on_load]\nfn load(env: &Env) -> Result<(), JniError> { N = 1; return Ok(()); }",
+    ] {
+        rejects(
+            &format!("global var N: u32 = 0;\n{body}\n"),
+            "thread_shared_global",
+        );
+    }
+    // A `Global<T>` kept in a global collection is such a global: two threads popping at
+    // once would delete one reference twice. (With the rule off, one call at a time, every
+    // drop path deletes once: `interp/tests/jni_host.rs`.)
+    for (decl, put) in [
+        (
+            "global var G: FixedVec<Global<JString>, 4> = FixedVec::new();",
+            "critical { let _ = G.push(g); }",
+        ),
+        (
+            "global var G: FixedMap<u32, Global<JString>, 4> = FixedMap::new();",
+            "critical { let _ = G.insert(1, g); }",
+        ),
+    ] {
+        let d = rejects(
+            &format!(
+                "{decl}\n{}",
+                NATIVE.replace(
+                    "return Ok(s);",
+                    &format!(
+                        "match s {{ Some(x) => {{ let g = jni::new_global_ref_string(env, x)?; {put} }} None => {{}} }} return Ok(s);"
+                    )
+                )
+            ),
+            "thread_shared_global",
+        );
+        assert!(d.msg.contains("`@G`"), "{}", d.to_json());
+    }
+    // A heap collection of them is refused as a global of any program.
+    rejects(
+        &format!(
+            "global var G: Vec<Global<JString>> = Vec::new();\n{}",
+            NATIVE
+        ),
+        "global_holds_resource",
+    );
+    // An `Atomic` is fine, and so is a global no native reaches.
     let m = accepts(&format!(
         "global N: Atomic<u32> = 0;\n{}",
         NATIVE.replace("return Ok(s);", "N.store(1); return Ok(s);")
     ));
     onuri_interp::check::threads(&m, false).unwrap();
+    accepts(&format!("global var N: u32 = 0;\n{NATIVE}"));
+    // The rule can be switched off only for tests of the host, and the native backends
+    // apply it again to what they lower.
+    let m = onuri_interp::front::jni::with_one_thread(|| accepts(&src));
+    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    assert!(e.iter().any(|d| rule(d) == "thread_shared_global"), "{e:?}");
+    rejects(&src, "thread_shared_global");
 }
 
 #[test]
@@ -446,12 +499,35 @@ fn where_a_native_may_not_be() {
     ))
     .unwrap_err();
     assert!(d.msg.contains("not both"), "{}", d.to_json());
-    // `#[jni_on_load]` comes with `std::jni`.
+    // `#[jni_on_load]` (RFC-0011 4.8) belongs to a library with a native: one, in its form.
+    let on_load = "#[jni_on_load]\nfn load(env: &Env) -> Result<(), JniError> { return Ok(()); }\n";
+    accepts(&format!("{NATIVE}\n{on_load}"));
+    rejects(
+        &format!("{on_load}\n#[export(\"q\")]\npub fn q() -> i32 {{ return 1; }}\n"),
+        "not_in_v0",
+    );
     rejects(
         &format!(
-            "{NATIVE}\n#[jni_on_load]\nfn load(env: &Env) -> Result<(), JniError> {{ return Ok(()); }}\n"
+            "{NATIVE}\n{on_load}\n{}",
+            on_load.replace("fn load", "fn again")
         ),
-        "not_in_v0",
+        "jni_export_duplicate",
+    );
+    rejects(
+        &format!(
+            "{NATIVE}\n{}",
+            on_load.replace("(env: &Env)", "(env: &Env, k: i32)")
+        ),
+        "jni_export_form",
+    );
+    rejects(
+        &format!(
+            "{NATIVE}\n{}",
+            on_load
+                .replace("Result<(), JniError>", "Result<i32, JniError>")
+                .replace("Ok(())", "Ok(1)")
+        ),
+        "jni_export_form",
     );
     // In a submodule: the root file only, for now (ADR-0031).
     let files = [
@@ -483,4 +559,176 @@ fn main() -> u32 {
 }
 ";
     compile_with(src, Candidate::A).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// `std::jni` (RFC-0011 core step 5, ADR-0037): what safe code may not write.
+// ---------------------------------------------------------------------------------------
+
+/// `NATIVE` with `rest` after it.
+fn with_native(rest: &str) -> String {
+    format!("{NATIVE}\n{rest}\n")
+}
+
+#[test]
+fn a_scoped_handle_lives_only_in_locals_parameters_and_results() {
+    // A field, an enum payload, a global, inside a collection or an `Option`: a place that
+    // outlives the native call or the local frame the reference belongs to.
+    for src in [
+        "struct S { s: &JString }",
+        "struct S { s: Option<&JString> }",
+        "struct S { s: [&JClass; 2] }",
+        "resource struct S { s: &JObject }",
+        "enum E { A, B(&JClass) }",
+        "global var G: Vec<&JString> = Vec::new();",
+        "global var G: Option<&JIntArray> = None;",
+        // The `JNIEnv*` is thread-local in the same way.
+        "struct S { e: &Env }",
+    ] {
+        let d = rejects(&with_native(src), "boundary_handle_escapes");
+        assert!(d.msg.contains("RFC-0011 4.4"), "{}", d.msg);
+    }
+    // An owned global reference is what a field holds.
+    accepts(&with_native(
+        "resource struct K { g: Global<JString>, n: u32 }",
+    ));
+    // A handle as a local, a parameter, a result and inside `Option`/`Result` there.
+    accepts(&with_native(
+        "fn pick(a: &JString, b: Option<&JString>) -> Option<&JString> { let c = a; return Some(c); }",
+    ));
+}
+
+#[test]
+fn nothing_leaves_a_local_frame_through_its_context() {
+    let call = "fn g(env: &Env, s: &JString) -> Result<(), JniError> { var c = CX; jni::with_local_frame(env, 4, s, &mut c, cb)?; return Ok(()); }";
+    let case = |cx_ty: &str, cx: &str, ret: &str| {
+        with_native(&format!(
+            "struct C {{ n: u32 }}\nfn cb(env: &Env, o: &JString, cx: &mut {cx_ty}) -> {ret} {{ return Ok(()); }}\n{}",
+            call.replace("CX", cx)
+        ))
+    };
+    accepts(&case("C", "C { n: 0 }", "Result<(), JniError>"));
+    accepts(&case("u32", "0u32", "Result<(), JniError>"));
+    // The context would carry a local reference of the frame out of it.
+    for (t, v) in [
+        ("Option<&JString>", "Some(s)"),
+        ("[&JString; 2]", "[s, s]"),
+        ("&JString", "s"),
+    ] {
+        rejects(&case(t, v, "Result<(), JniError>"), "frame_context_borrows");
+    }
+    // The callee's form: it returns no handle, and it is a named function.
+    let d = rejects(
+        &case("C", "C { n: 0 }", "Result<&JString, JniError>")
+            .replace("return Ok(()); }\nfn g", "return Ok(o); }\nfn g"),
+        "jni_frame_callee",
+    );
+    assert!(
+        d.msg.contains("must return `Result<(), JniError>`"),
+        "{}",
+        d.msg
+    );
+    rejects(
+        &with_native(&call.replace("CX", "0u32").replace(", cb)", ", 5)")),
+        "jni_frame_callee",
+    );
+    rejects(
+        &with_native(
+            &call
+                .replace("CX", "0u32")
+                .replace(", &mut c, cb)", ", &mut c)"),
+        ),
+        "jni_frame_callee",
+    );
+    // Another context type than the callee's is a type error.
+    let d = lib(&case("C", "0u32", "Result<(), JniError>")).unwrap_err();
+    assert_eq!(d.kind, "type", "{}", d.to_json());
+}
+
+#[test]
+fn std_jni_types_are_opaque_and_its_helpers_private() {
+    // The bits of an owned reference and of the `Vm` are not read; neither is forged.
+    rejects(
+        &with_native(
+            "fn g(env: &Env, s: &JString) -> Result<u64, JniError> { let k = jni::new_global_ref_string(env, s)?; return Ok(k.raw); }",
+        ),
+        "unsafe_required",
+    );
+    rejects(
+        &with_native("fn g() -> u64 { let v = jni::vm(); return v.raw; }"),
+        "unsafe_required",
+    );
+    rejects(
+        &with_native("fn g() { let v = Vm { raw: 4096 }; }"),
+        "unsafe_required",
+    );
+    rejects(
+        &with_native("fn g() { let k = JniXGlobal_JString { raw: 5 }; }"),
+        "private_item",
+    );
+    // A `Global<T>` is a resource: moved, never copied, and not used after the move that
+    // deletes it.
+    let moved = "fn eat(g: Global<JString>) {}\nfn g(env: &Env, s: &JString) -> Result<(), JniError> { let k = jni::new_global_ref_string(env, s)?; eat(k); let l = jni::new_local_ref_string(env, &k)?; return Ok(()); }";
+    let d = lib(&with_native(moved)).unwrap_err();
+    assert!(d.msg.contains("was moved"), "{}", d.to_json());
+    let copied = "fn g(env: &Env, s: &JString) -> Result<(), JniError> { let k = jni::new_global_ref_string(env, s)?; let a = k; let b = k; return Ok(()); }";
+    let d = lib(&with_native(copied)).unwrap_err();
+    assert!(d.msg.contains("was moved"), "{}", d.to_json());
+    // `Global<T>` of what is not a JNI class.
+    rejects(&with_native("fn g(x: Global<u32>) {}"), "binding_mismatch");
+    // The helpers and builtins of std are not named, in a JNI library or outside one.
+    for body in [
+        "jnix_s_pop(env);",
+        "let _ = jnix_trap(11);",
+        "let _ = jnix_s_new_local(env, 5u64);",
+        "JNIX_VM.store(5u64);",
+    ] {
+        rejects(
+            &with_native(&format!("fn g(env: &Env) {{ {body} }}")),
+            "private_item",
+        );
+    }
+    for src in [
+        "fn g() { let _ = jnix_trap(11); }\n#[export(\"q\")]\npub fn q() -> i32 { g(); return 1; }\n",
+        "fn h(x: &mut u32) -> i32 { return 0; }\n#[export(\"q\")]\npub fn q() -> i32 { let f: fn(&mut u32) -> i32 = h; return jnix_env_call(4096u64, f); }\n",
+    ] {
+        rejects(src, "private_item");
+    }
+    // The types of std are not redefined; a function std lacks is named as such.
+    for n in ["StrError", "Vm", "Global"] {
+        rejects(
+            &with_native(&format!("struct {n} {{ n: u32 }}")),
+            "jni_reserved",
+        );
+    }
+    let d = rejects(
+        &with_native("fn g(env: &Env) { jni::call_void_method(env); }"),
+        "unknown_item",
+    );
+    assert!(d.msg.contains("jni::call_void_method"), "{}", d.msg);
+}
+
+#[test]
+fn a_handle_of_another_class_or_none_is_a_type_error() {
+    // The class is in the type: a `jclass` is not read as a string, an `int[]` not as a
+    // `byte[]`, and `null` (`None`) is not passed where a reference is needed.
+    let read = |t: &str| {
+        with_native(&format!(
+            "fn g(env: &Env, s: {t}) -> i32 {{ var u = [0u16; 4]; var b = [0u8; 4]; match jni::read_str(env, s, &mut u, &mut b) {{ Ok(n) => {{ return 0; }} Err(_) => {{ return 1; }} }} }}"
+        ))
+    };
+    accepts(&read("&JString"));
+    for t in ["&JClass", "&JObject", "Option<&JString>"] {
+        assert_eq!(lib(&read(t)).unwrap_err().kind, "type");
+    }
+    let region = |a: &str, e: &str| {
+        with_native(&format!(
+            "fn g(env: &Env, a: &{a}) -> Result<(), JniError> {{ var b = [{e}; 4]; jni::get_int_array_region(env, a, 0, &mut b)?; return Ok(()); }}"
+        ))
+    };
+    accepts(&region("JIntArray", "0"));
+    // Another array class; a buffer of another element type (its size is not the array's).
+    assert_eq!(lib(&region("JByteArray", "0")).unwrap_err().kind, "type");
+    assert_eq!(lib(&region("JIntArray", "0i64")).unwrap_err().kind, "type");
+    assert_eq!(lib(&region("JIntArray", "0i8")).unwrap_err().kind, "type");
 }

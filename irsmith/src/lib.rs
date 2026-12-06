@@ -8,11 +8,16 @@
 //! repro, [`text`] prints it as IR text, and [`cover`] compares what the generated programs
 //! exercise with the hand-written oracle corpora.
 //!
+//! [`gpu`] is a separate profile for device kernels (ADR-0025 criterion 5b, ADR-0033): there a
+//! program must be made defined by construction, and the comparison runs in
+//! `cg-spirv/tests/smith.rs`.
+//!
 //! Entry points: the `irsmith` binary (`cargo run -p irsmith --release -- run --count 100000`)
 //! and the fixed-seed smoke test (`tests/smoke.rs`).
 
 pub mod cover;
 pub mod generator;
+pub mod gpu;
 pub mod reduce;
 pub mod run;
 pub mod text;

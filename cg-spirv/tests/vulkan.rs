@@ -191,6 +191,53 @@ fn vulkan_oracle() {
             "defect present"
         }
     );
+    // The two driver defects of issue #183 (ADR-0039): each pinned kernel, which passed above
+    // as cg-spirv lowers it, once more as cg-spirv lowered it before the workarounds (a valid
+    // module too). Reported, not gated: when a line says "all cases correct" on every device
+    // the lane uses, the workaround can go.
+    for (prefix, what) in [
+        (
+            common::corpus::NV_ARRAY,
+            "a local array without an initializer",
+        ),
+        (
+            common::corpus::NV_LOOP,
+            "the built-in local id in a dimension of size 1",
+        ),
+    ] {
+        let mut all_ok = true;
+        for c in corpus().iter().filter(|c| c.name.starts_with(prefix)) {
+            let probe = common::lower_without_adr_0039(c);
+            if let Some(r) = common::spirv_val(&format!("probe-{}", c.name), &probe) {
+                r.unwrap();
+            }
+            let want = interp(c).unwrap();
+            let args: Vec<vk::Arg> = c
+                .args
+                .iter()
+                .map(|a| match a {
+                    A::Buf(w) => vk::Arg::Buf(w.clone()),
+                    A::Scalar(v) => vk::Arg::Scalar(*v),
+                })
+                .collect();
+            let got = dev.run(&probe, c.kernel, &args, c.groups).unwrap();
+            match compare(c, &want, &got) {
+                Ok(()) => println!("cg-spirv probe {}: matches", c.name),
+                Err(e) => {
+                    all_ok = false;
+                    println!("cg-spirv probe {}: DIFFERS: {e}", c.name);
+                }
+            }
+        }
+        println!(
+            "cg-spirv probe {what}: {}",
+            if all_ok {
+                "all cases correct"
+            } else {
+                "defect present"
+            }
+        );
+    }
     if !unsupported.is_empty() {
         println!(
             "cg-spirv vulkan unsupported (float controls): {}",

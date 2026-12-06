@@ -1,0 +1,71 @@
+// RFC-0011 core step 5 follow-ups (ADR-0041 decision 3, issue #185 item 3; review of #188).
+// Attacks: a `Global<T>` kept across native calls in a `global var` collection, with
+// `critical` around every use. `critical` masks interrupts; it is not a lock between threads,
+// and Java calls a native on any thread, two at once: two `put 3` at the same time would pop
+// one reference twice and `DeleteGlobalRef` it twice, which a JVM leaves undefined. So the
+// program is `thread_shared_global` (RFC-0011 4.8, "Concurrent entries"), when it is
+// compiled, on every backend. Safe code only.
+// `interp/tests/jni_host.rs` compiles it with the rule off and shows that, one call at a
+// time, every drop path deletes each reference once.
+// lib
+// jni: put 1 s:a
+// jni: put 3 s:x
+
+global var G: FixedVec<Global<JString>, 4> = FixedVec::new();
+global var M: FixedMap<u32, Global<JString>, 4> = FixedMap::new();
+
+fn len(env: &Env, s: &JString) -> i32 {
+    var units = [0u16; 16];
+    var bytes = [0u8; 48];
+    match jni::read_str(env, s, &mut units, &mut bytes) {
+        Ok(n) => { return n as i32; }
+        Err(_) => { return -1; }
+    }
+}
+
+#[export(jni = "dev.x.Keep.put")]
+pub fn put(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> Result<i32, JniError> {
+    let js: &JString = match s { Some(x) => x, None => { return Ok(-28); } };
+    var r = -1;
+    if k == 1 {
+        // Kept: the reference outlives this call.
+        let g = jni::new_global_ref_string(env, js)?;
+        critical { match G.push(g) { Ok(_) => { r = G.len() as i32; } Err(x) => { let _ = x; r = -2; } } }
+    }
+    if k == 2 { critical { r = G.len() as i32 * 10 + M.len() as i32; } }
+    if k == 3 {
+        // Moved out, used through a new local, deleted at the end of the arm.
+        critical {
+            match G.pop() {
+                Some(g) => {
+                    match jni::new_local_ref_string(env, &g) {
+                        Ok(l) => { r = len(env, l); }
+                        Err(e) => { r = -3; }
+                    }
+                }
+                None => { r = -4; }
+            }
+        }
+    }
+    // The in-place drops: every element's destructor runs once. (An assignment over the
+    // whole global, `G = FixedVec::new();`, is `global_reentrant_drop` by itself, ADR-0040.)
+    if k == 4 { critical { G.clear(); r = 4; } }
+    if k == 5 { critical { G.truncate(1); r = 5; } }
+    if k == 7 { critical { let _ = G.pop(); r = 7; } }
+    if k == 8 { critical { if G.len() > 0 { let _ = G.swap_remove(0); } r = 8; } }
+    if k == 10 {
+        // An insert over a key that is there gives the old value back; it is dropped here.
+        let g = jni::new_global_ref_string(env, js)?;
+        critical { match M.insert(7, g) { Ok(o) => { let _ = o; r = M.len() as i32; } Err(e) => { let _ = e; r = -2; } } }
+    }
+    if k == 11 { critical { let _ = M.remove(&7); r = 11; } }
+    return Ok(r);
+}
+
+// A C export of the same library, for a thread Java did not start: the drop finds no
+// `JNIEnv` and traps `jni_drop_detached`.
+#[export("keep_drain")]
+pub fn keep_drain() -> i32 {
+    critical { G.clear(); }
+    return 1;
+}

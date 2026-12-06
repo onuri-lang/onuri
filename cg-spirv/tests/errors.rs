@@ -262,6 +262,227 @@ fn @k(%out: ptr<i32, global>, %v: i32) -> unit {
     assert_eq!(e.kind, "capability", "{}", e.to_json());
 }
 
+/// Issue #115: a const table and a text literal (like every global) are host memory. The
+/// verifier and the interpreter accept a kernel that reads one (the interpreter's GPU host
+/// shares the host's memory), so the backend must refuse the address: a lowered kernel never
+/// reads a host address (G2). The same table in device memory (a stack slot) lowers.
+#[test]
+fn host_rodata_and_globals_are_refused_in_kernels_issue_115() {
+    const P: &str = "%out: ptr<i32, global>, %a: ptr<u32, global>";
+    let with = |decl: &str, body: &str| {
+        format!(
+            "onuri.ir 0\n{decl}\ncap(gpu)\nhandler(kernel)\nfn @k({P}) -> unit {{\n^entry:\n{body}}}\n"
+        )
+    };
+    let read = format!(
+        "    %t = global.addr @T\n{}",
+        common::corpus::DEVICE_TABLE_READ
+    );
+    let why = "host address is never valid on the device (G2, issue #115)";
+    // A typed const table (`const T: [i32; 4]` in the frontend).
+    let table = with("rodata @T: [i32; 4] = [10, -20, 30, -40]", &read);
+    // Today the verifier accepts it and the interpreter runs it: only the backend refuses.
+    let m = module(&table);
+    onuri_interp::check::check(&m).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+    rejects(&table, "global.addr", why);
+    // A text literal's bytes.
+    let text = with(
+        "rodata @T: [u8; 4] = b\"abcd\"",
+        "    %t = global.addr @T\n    ret\n",
+    );
+    rejects(&text, "global.addr", why);
+    // The address alone is refused, also when nothing is read through it.
+    rejects(
+        &with(
+            "rodata @T: [i32; 4] = [10, -20, 30, -40]",
+            "    %t = global.addr @T\n    ret\n",
+        ),
+        "global.addr",
+        why,
+    );
+
+    // The positive counterpart: the table as device memory, filled from constants. It is a
+    // corpus kernel, so the oracle runs it on a device when one is configured
+    // (`tests/vulkan.rs`); here it lowers and means the same as the `rodata` form on the
+    // interpreter, so the refusal loses no meaning.
+    let device = common::corpus::device_table_case();
+    assert_eq!(device.src.matches("stack.alloc [i32; 4]").count(), 1);
+    assert!(
+        table.contains(common::corpus::DEVICE_TABLE_READ)
+            && device.src.contains(common::corpus::DEVICE_TABLE_READ)
+    );
+    lowers("table_in_device_memory", &device.src);
+    let host = common::corpus::Case {
+        name: "issue_115".into(),
+        src: table.clone(),
+        ..device.clone()
+    };
+    let on_device_form = common::interp(&device).unwrap();
+    assert_eq!(common::interp(&host).unwrap(), on_device_form);
+    assert_eq!(
+        on_device_form[0],
+        [10, -20, 30, -40, -40, 30, -20, 10].map(|v: i32| v as u32)
+    );
+}
+
+/// cg-spirv keeps a block parameter in a `Function` variable of the parameter's type and
+/// stores each block argument into it. An argument of another type would be an `OpStore` of
+/// the wrong type: `spirv-val` rejects that module, and the interpreter, lavapipe and the
+/// NVIDIA driver gave three different answers for one (review of #184; the reducer of
+/// `tests/smith.rs` had made it). The verifier does not check these types everywhere yet, so
+/// cg-spirv refuses an ill-typed kernel itself, whatever the verifier accepts.
+#[test]
+fn ill_typed_kernels_are_refused_whatever_the_verifier_accepts() {
+    // cg-spirv's own check (`value_types` is the scan `lower` runs after the verifier) gives
+    // `unsupported_spirv` with `why`; `lower` refuses the kernel too, with that error or,
+    // once the verifier checks the same rule, with the verifier's.
+    fn ill_typed(src: &str, inst: &str, why: &str) {
+        let m = module(src);
+        let e = cg_spirv::lower::value_types(m.func("@k").expect("@k"))
+            .err()
+            .unwrap_or_else(|| panic!("cg-spirv accepts the ill-typed `{inst}`:\n{src}"));
+        assert_eq!(e.kind, cg_spirv::UNSUPPORTED, "{}", e.to_json());
+        assert!(
+            e.extra.contains(&("inst", inst.to_string())),
+            "wanted inst {inst}: {}",
+            e.to_json()
+        );
+        assert!(e.msg.contains(why), "wanted `{why}`: {}", e.to_json());
+        assert!(
+            cg_spirv::lower(&m, &cg_spirv::Options::default()).is_err(),
+            "lowered:\n{src}"
+        );
+    }
+    // A `u32` argument for a `bool` parameter, on a `br` and on each edge of a `cond_br`.
+    let tail = "^j(%m: bool):\n    %r = zext.i32 %m\n    %z = const u32 0\n    %p = elem.addr %out, %z\n    store %p, %r\n    ret\n";
+    let why = "ill-typed: the argument `%u: u32` for the parameter `%m: bool` of `^j`";
+    ill_typed(
+        &kernel(OUT, &format!("    %u = const u32 0\n    br ^j(%u)\n{tail}")),
+        "br",
+        why,
+    );
+    for edges in ["^j(%u), ^j(%t)", "^j(%t), ^j(%u)"] {
+        ill_typed(
+            &kernel(
+                OUT,
+                &format!(
+                    "    %u = const u32 0\n    %t = const bool true\n    cond_br %t, {edges}\n{tail}"
+                ),
+            ),
+            "cond_br",
+            why,
+        );
+    }
+    // The same on two edges to different blocks, and with signedness as the only difference.
+    ill_typed(
+        &kernel(
+            OUT,
+            "    %t = const bool true\n    %u = const u32 1\n    cond_br %t, ^a, ^b(%u)\n^a:\n    ret\n^b(%w: i32):\n    %z = const u32 0\n    %p = elem.addr %out, %z\n    store %p, %w\n    ret\n",
+        ),
+        "cond_br",
+        "ill-typed: the argument `%u: u32` for the parameter `%w: i32` of `^b`",
+    );
+    // A loop's back edge.
+    ill_typed(
+        &kernel(
+            OUT,
+            "    %z = const u32 0\n    br ^h(%z)\n^h(%i: u32):\n    %n = const u32 4\n    %c = lt %i, %n\n    cond_br %c, ^b, ^x\n^b:\n    br ^h(%v)\n^x:\n    ret\n",
+        ),
+        "br",
+        "ill-typed: the argument `%v: i32` for the parameter `%i: u32` of `^h`",
+    );
+    // A condition that is not `bool`.
+    ill_typed(
+        &kernel(OUT, "    cond_br %v, ^a, ^a\n^a:\n    ret\n"),
+        "cond_br",
+        "ill-typed: the condition `%v` is `i32`, not `bool`",
+    );
+    // Operands of two types, and a stored value that is not the pointee's type.
+    ill_typed(
+        &kernel(OUT, &store_v("add.wrap %v, %z")),
+        "add.wrap",
+        "ill-typed: operands of `i32` and `u32`",
+    );
+    ill_typed(
+        &kernel(
+            OUT,
+            "    %z = const u32 0\n    %c = lt %v, %z\n    %p = elem.addr %out, %z\n    store %p, %v\n    ret\n",
+        ),
+        "lt",
+        "ill-typed: operands of `i32` and `u32`",
+    );
+    ill_typed(
+        &kernel(
+            OUT,
+            "    %z = const u32 0\n    %p = elem.addr %out, %z\n    store %p, %z\n    ret\n",
+        ),
+        "store",
+        "ill-typed: a `u32` value through `ptr<i32, global>`",
+    );
+    ill_typed(
+        &kernel(
+            OUT,
+            "    %z = const u32 0\n    %t = const bool false\n    %p = elem.addr %out, %z\n    store %p, %t\n    ret\n",
+        ),
+        "store",
+        "ill-typed: a `bool` value through `ptr<i32, global>`",
+    );
+    ill_typed(
+        &kernel(
+            OUT,
+            "    %z = const u32 0\n    %p = elem.addr %out, %z\n    %o = atomic.rmw add %p, %z, seq_cst, device\n    ret\n",
+        ),
+        "atomic.rmw add",
+        "ill-typed: a `u32` value through `ptr<i32, global>`",
+    );
+    // The well-typed neighbour lowers.
+    lowers(
+        "typed_edges",
+        &kernel(
+            OUT,
+            &format!(
+                "    %t = const bool true\n    %f = const bool false\n    cond_br %t, ^j(%t), ^j(%f)\n{tail}"
+            ),
+        ),
+    );
+}
+
+/// The two shapes of issue #173 (found by the `gpu` profile of `irsmith`, ADR-0033 decision
+/// 3) lower: a `return` inside one arm of a selection whose other paths join, and a loop with
+/// both a `break` and a `return`. These are the minimal kernels `cfg` refused at first; the
+/// corpus has kernels of the same shapes with results (`issue_173_cases`), and the profile
+/// makes both shapes.
+#[test]
+fn the_structured_shapes_of_issue_173_lower() {
+    // A `return` inside one arm of a selection whose arms otherwise join.
+    let ret_in_arm = kernel(
+        OUT,
+        "    %z = const i32 0\n    %c = lt %v, %z\n    cond_br %c, ^t, ^e\n^t:\n    br ^j\n^e:\n    %d = gt %v, %z\n    cond_br %d, ^r, ^k\n^r:\n    ret\n^k:\n    br ^j\n^j:\n    ret\n",
+    );
+    lowers("return_in_arm", &ret_in_arm);
+    // A loop with both a `break` and a `return` in its body, in either order.
+    let loop_with = |first: &str, second: &str| {
+        kernel(
+            OUT,
+            &format!(
+                "    %z = const u32 0\n    %zi = const i32 0\n    %q = eq %v, %zi\n    %q2 = lt %v, %zi\n    br ^h(%z)\n^h(%i: u32):\n    %n = const u32 4\n    %c = lt %i, %n\n    cond_br %c, ^b, ^x\n^b:\n    %one = const u32 1\n    %i1 = add.wrap %i, %one\n    cond_br %q, {first}, ^k\n^k:\n    cond_br %q2, {second}, ^k2\n^r:\n    ret\n^k2:\n    br ^h(%i1)\n^x:\n    ret\n"
+            ),
+        )
+    };
+    for (first, second) in [("^x", "^r"), ("^r", "^x")] {
+        lowers("loop_break_and_return", &loop_with(first, second));
+    }
+    lowers("loop_break_only", &loop_with("^x", "^k2"));
+    lowers("loop_return_only", &loop_with("^r", "^k2"));
+    // Two joins after one branch still do not structure: the paths that do not return must
+    // meet at one block.
+    let two_joins = kernel(
+        OUT,
+        "    %z = const i32 0\n    %c = lt %v, %z\n    %d = gt %v, %z\n    cond_br %c, ^a, ^b\n^a:\n    cond_br %d, ^j1, ^j2\n^b:\n    cond_br %d, ^j1, ^j2\n^j1:\n    ret\n^j2:\n    ret\n",
+    );
+    rejects(&two_joins, "control flow", "");
+}
+
 #[test]
 fn unstructurable_control_flow_is_rejected() {
     // An irreducible cycle: ^a and ^b are both entered from the entry.
@@ -478,4 +699,54 @@ fn more_than_32_scalar_parameters_are_refused() {
     );
     let params: Vec<String> = (0..32).map(|k| format!("%s{k}: u32")).collect();
     lowers("push_32", &kernel(&params.join(", "), "    ret\n"));
+}
+
+/// The guard of the generated-kernel runs (`tests/smith.rs`, its reducer): the interpreter's
+/// step meter counts instructions, not terminators, so a kernel that spins in an empty block
+/// never spends a step budget. `interp_guarded` gives it up at its wall-clock limit: an
+/// error, not a hang. A kernel that leaves a `bool` in an integer buffer (the reducer made
+/// one before it kept types) is an error too, not a panic.
+#[test]
+fn a_kernel_that_never_ends_or_is_ill_typed_is_an_error_of_the_guarded_run() {
+    let case = |body: &str| common::corpus::Case {
+        name: "guard".into(),
+        src: kernel(OUT, body),
+        kernel: "k",
+        args: vec![
+            common::corpus::A::Buf(vec![0; 4]),
+            common::corpus::A::Scalar(1),
+        ],
+        groups: [1, 1],
+        size: [1, 1],
+    };
+    let wall = std::time::Duration::from_secs(2);
+    let start = std::time::Instant::now();
+    let e = common::interp_guarded(&case("    br ^l\n^l:\n    br ^l\n"), 1000, wall).unwrap_err();
+    assert!(e.contains("timed out"), "{e}");
+    assert!(start.elapsed() < 5 * wall, "{:?}", start.elapsed());
+    // A loop with an instruction in it is ended by the step budget, long before the limit.
+    let e = common::interp_guarded(
+        &case("    br ^l\n^l:\n    %z = const u32 0\n    br ^l\n"),
+        1000,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap_err();
+    assert!(e.contains("step budget"), "{e}");
+    // An ill-typed store: refused by the verifier or the interpreter, or the buffer's word
+    // is refused when it is read back. Never a panic, never a result.
+    let r = common::interp_guarded(
+        &case(
+            "    %z = const u32 0\n    %t = const bool false\n    %p = elem.addr %out, %z\n    store %p, %t\n    ret\n",
+        ),
+        1000,
+        std::time::Duration::from_secs(60),
+    );
+    assert!(r.is_err(), "{r:?}");
+    // The well-formed neighbour runs.
+    let ok = common::interp_guarded(
+        &case("    %z = const u32 0\n    %p = elem.addr %out, %z\n    store %p, %v\n    ret\n"),
+        1000,
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(ok.unwrap()[0], [1, 0, 0, 0]);
 }

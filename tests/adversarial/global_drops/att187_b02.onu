@@ -1,0 +1,7 @@
+// Adversarial corpus (#187): element overwrite of a nested global collection (`G[0] = FixedVec::new()`)
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<FixedVec<Conn, 2>, 2> = FixedVec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { G.clear(); } }
+fn fill() { let _ = G.push(FixedVec::new()); let _ = G[0].push(Conn { id: 1 }); let _ = G[0].push(Conn { id: 2 }); }
+#[entry] fn main() { fill(); G[0] = FixedVec::new(); }

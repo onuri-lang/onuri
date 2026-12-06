@@ -87,7 +87,7 @@ thread_local! {
 
 /// Whether `name` is an interim JNI handle type of the program being lowered (ADR-0031).
 fn jni_handle(name: &str) -> bool {
-    JNI_PROGRAM.with(|j| j.get()) && super::jni::is_handle(name)
+    JNI_PROGRAM.with(|j| j.get()) && super::jni::is_opaque(name)
 }
 
 /// Whether `name` is `Env` or the `JavaVM` struct of the program being lowered (ADR-0031): the
@@ -100,7 +100,10 @@ fn jni_raw_unsafe(line: usize, name: &str) -> Diag {
     boundary::unsafe_required(
         line,
         format!(
-            "`{name}` is a JNI handle (ADR-0031): its reference is read and a handle is made only inside `unsafe`, so safe code can neither forge one nor keep its bits"
+            "`{name}` is a JNI handle (ADR-0031): its reference is read and a handle is made only inside `unsafe`, so safe code can neither forge one nor keep its bits",
+            name = name
+                .strip_prefix("JniXGlobal_")
+                .map_or(name.to_string(), |h| format!("Global<{h}>"))
         ),
     )
 }
@@ -601,8 +604,122 @@ pub(super) fn each_expr<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Expr)) {
     }
 }
 
+/// [`each_expr`] with each expression mutable: `f` sees an expression before its parts, and
+/// what it leaves there is then walked.
+pub(super) fn each_expr_mut(stmts: &mut [Stmt], f: &mut impl FnMut(&mut Expr)) {
+    fn ex(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
+        f(e);
+        match &mut e.kind {
+            ExprKind::Int(..)
+            | ExprKind::Float(..)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Bytes(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_) => {}
+            ExprKind::Not(x)
+            | ExprKind::Neg(x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatN(x, _)
+            | ExprKind::ConstText(_, x)
+            | ExprKind::Inout(x)
+            | ExprKind::MutBorrow(x)
+            | ExprKind::Deref(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::Await(x) => ex(x, f),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) | ExprKind::Span(a, b) => {
+                ex(a, f);
+                ex(b, f);
+            }
+            ExprKind::Range(a, b, c) => {
+                ex(a, f);
+                ex(b, f);
+                ex(c, f);
+            }
+            ExprKind::Call(_, xs)
+            | ExprKind::ArrayList(xs)
+            | ExprKind::Static(_, _, xs)
+            | ExprKind::Variant(_, _, xs) => xs.iter_mut().for_each(|x| ex(x, f)),
+            ExprKind::Method(r, _, xs) => {
+                ex(r, f);
+                xs.iter_mut().for_each(|x| ex(x, f));
+            }
+            ExprKind::StructLit(_, fs) => fs.iter_mut().for_each(|(_, x)| ex(x, f)),
+            ExprKind::UnsafeBlock(st, x) => {
+                each_expr_mut(st, f);
+                ex(x, f);
+            }
+            // RFC-0012 4.3: every branch of a joined value.
+            ExprKind::Block(st, tail) => {
+                each_expr_mut(st, f);
+                if let Some(t) = tail {
+                    ex(t, f);
+                }
+            }
+            ExprKind::If(c, t, els) => {
+                ex(c, f);
+                ex(t, f);
+                if let Some(x) = els {
+                    ex(x, f);
+                }
+            }
+            ExprKind::Match(x, arms) => {
+                ex(x, f);
+                arms.iter_mut().for_each(|(_, b)| ex(b, f));
+            }
+            ExprKind::Return(v) => {
+                if let Some(v) = v {
+                    ex(v, f);
+                }
+            }
+            ExprKind::Break(_) | ExprKind::Continue(_) => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Tail(e)
+            | Stmt::Return(Some(e), _) => ex(e, f),
+            Stmt::Assign { target, value, .. } | Stmt::OpAssign { target, value, .. } => {
+                ex(target, f);
+                ex(value, f);
+            }
+            Stmt::If { cond, then, els } => {
+                ex(cond, f);
+                each_expr_mut(then, f);
+                each_expr_mut(els, f);
+            }
+            Stmt::While { cond, body } => {
+                ex(cond, f);
+                each_expr_mut(body, f);
+            }
+            Stmt::For {
+                iter, end, body, ..
+            } => {
+                ex(iter, f);
+                if let Some((e, _)) = end {
+                    ex(e, f);
+                }
+                each_expr_mut(body, f);
+            }
+            Stmt::Labeled(_, s) => each_expr_mut(std::slice::from_mut(&mut **s), f),
+            Stmt::Loop(b, _) | Stmt::Critical(b, _) | Stmt::Block(b) | Stmt::Unsafe(b) => {
+                each_expr_mut(b, f)
+            }
+            Stmt::Match { scrut, arms, .. } => {
+                ex(scrut, f);
+                arms.iter_mut().for_each(|(_, b)| each_expr_mut(b, f));
+            }
+            Stmt::Return(None, _) | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Shared { .. } => {}
+        }
+    }
+}
+
 /// Every statement in `stmts`, nested ones included (not those of `unsafe { … }` value blocks).
-fn each_stmt<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Stmt)) {
+pub(super) fn each_stmt<'e>(stmts: &'e [Stmt], f: &mut impl FnMut(&'e Stmt)) {
     for s in stmts {
         f(s);
         match s {
@@ -1199,6 +1316,25 @@ fn stmt_lines(st: &[Stmt], out: &mut Vec<usize>) {
     }
 }
 
+/// Assigning over a `global var` drops its old value in place; a destructor that run may not
+/// touch that global (`rule`: `global_reentrant_drop`, or rule B's foreign form). ADR-0040.
+fn global_assign_drop(g: &str, rule: &'static str, line: usize) -> Diag {
+    let how = if rule == "global_reentrant_drop" {
+        format!("may itself use `{g}`")
+    } else {
+        format!(
+            "may run foreign code (an `extern fn`, or a function that calls one), which may re-enter the program through an `#[export]` that uses `{g}`"
+        )
+    };
+    err(
+        line,
+        format!(
+            "assigning over the `global var` `{g}` drops its old value in place, and a destructor of what it holds {how} (and so see elements already dropped, or drop them a second time); take the elements out first (`{g}.clear()`, or `pop`/`remove` in a loop) instead of assigning, or keep the destructor from using `{g}`"
+        ),
+    )
+    .with("rule", rule)
+}
+
 /// B1 (RFC-0012 §4.7.1): a `global var` place of a movable type is never moved from.
 fn move_out_of_global(n: &str, line: usize) -> Diag {
     err(
@@ -1360,7 +1496,13 @@ fn view_mismatch(line: usize, et: &Ty, k: VKind, ft: &Ty, fk: VKind) -> Diag {
 /// Built-ins that make views of bytes (RFC-0006); the other `text.*` functions are `text.onu`.
 /// Built-in functions called by a bare name (`addr_of(x)`): lowering treats a call of one of
 /// these names as the built-in, so no function, extern or exported symbol may take the name.
-pub const BUILTIN_FNS: &[&str] = &["addr_of", "export_addr", "jnix_register"];
+pub const BUILTIN_FNS: &[&str] = &[
+    "addr_of",
+    "export_addr",
+    "jnix_register",
+    "jnix_trap",
+    "jnix_env_call",
+];
 
 /// `mem::take(&mut p)` and `mem::replace(&mut p, v)` (RFC-0012 §4.7.1): the only ways to take a
 /// movable value out of a place that must stay whole, such as a `global var` (B1).
@@ -2947,8 +3089,40 @@ impl Fx<'_> {
                 let t = self.lower_mem(name, args, line)?;
                 (None, t)
             }
+            ExprKind::Call(name, _)
+                if BUILTIN_FNS[2..].contains(&name.as_str()) && !JNI_PROGRAM.with(|j| j.get()) =>
+            {
+                // These make a pointer from an integer or end the program: only the JNI glue
+                // of a program with a native calls them (`front::jni` refuses the names there).
+                return Err(Diag::new(
+                    "private_item",
+                    line,
+                    format!(
+                        "`{name}` is generated JNI glue (ADR-0031): user code does not name it"
+                    ),
+                ));
+            }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[2] => {
                 (Some(self.jni_register(args, line)?), i32t())
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[3] => {
+                // `jnix_trap(N)`, made only by `std::jni` (ADR-0037): IR `trap N`. What
+                // follows is never reached; the value is there for `let _ = jnix_trap(N);`.
+                let [
+                    Expr {
+                        kind: ExprKind::Int(n, _),
+                        ..
+                    },
+                ] = args.as_slice()
+                else {
+                    return Err(err(line, "`jnix_trap` takes a trap code"));
+                };
+                let next = self.new_label();
+                self.finish(Term::Trap(Some(*n as u32)), line, next);
+                (Some(self.konst(i32t(), 0, line)), i32t())
+            }
+            ExprKind::Call(name, args) if name == BUILTIN_FNS[4] => {
+                (Some(self.jni_env_call(args, line)?), i32t())
             }
             ExprKind::Call(name, args) if name == BUILTIN_FNS[0] => {
                 if self.unsafe_depth == 0 {
@@ -5335,7 +5509,7 @@ impl Fx<'_> {
             ExprKind::ArrayRepeatN(..) => None,
             ExprKind::Var(n) => self.name_ty(n),
             ExprKind::Call(f, _) if f == BUILTIN_FNS[1] => Some(u64t()),
-            ExprKind::Call(f, _) if f == BUILTIN_FNS[2] => Some(i32t()),
+            ExprKind::Call(f, _) if BUILTIN_FNS[2..].contains(&f.as_str()) => Some(i32t()),
             ExprKind::Call(f, _) if MEM_FNS.contains(&f.as_str()) => self.mem_ty(e),
             ExprKind::Call(f, _) => {
                 let s = self.sigs.get(f)?;
@@ -5755,6 +5929,21 @@ impl Fx<'_> {
             self.drop_level(name)
         } else {
             0
+        };
+        // Assigning over a `global var` drops its old value in place: the destructors of what
+        // it holds run there, and may change another global (#187, ADR-0040).
+        let dl = match s {
+            Stmt::Assign {
+                target:
+                    Expr {
+                        kind: ExprKind::Var(t),
+                        ..
+                    },
+                ..
+            } if self.mut_global(name) && self.mut_global(t) => {
+                dl.max(self.drop_of_level(&self.globals[t].ty, name))
+            }
+            _ => dl,
         };
         if dl == 2 {
             return 2;
@@ -6225,11 +6414,20 @@ impl Fx<'_> {
     /// what it calls (a body not known here may change anything) or, under rule B, through
     /// foreign code it reaches re-entering the program (`call_touches`).
     fn drop_of_touches(&self, t: &Ty, g: &str) -> bool {
+        self.drop_of_level(t, g) == 2
+    }
+
+    /// What dropping a value of type `t` may do to the `global var` `g` through the
+    /// destructors it may run (0 nothing, 1 read it, 2 change it; see `drop_of_touches`).
+    fn drop_of_level(&self, t: &Ty, g: &str) -> u8 {
         let d = format!("{t:?}");
         self.touches
             .dtors
             .iter()
-            .any(|(ty, f)| d.contains(&format!("\"{ty}\"")) && self.call_touches(f, g) == 2)
+            .filter(|(ty, _)| d.contains(&format!("\"{ty}\"")))
+            .map(|(_, f)| self.call_touches(f, g))
+            .max()
+            .unwrap_or(0)
     }
 
     /// A drop in this function may run a destructor that changes the `global var` `g` (by
@@ -10320,6 +10518,31 @@ impl Fx<'_> {
                     }
                     let t = g.ty.clone();
                     if let Ty::Struct(tn, _) = &t {
+                        // The old value is dropped in place, by drop glue that walks it with
+                        // the length it read first: a destructor that changes `target` (by
+                        // name, or through foreign code re-entering the program) would have
+                        // elements dropped twice or never, and one that reads it sees the
+                        // elements already dropped. The assignment's drop is a borrow of the
+                        // global across the destructor's call (rule B, RFC-0012 §4.7.3;
+                        // ADR-0040, #187).
+                        if resource(tn).is_some_and(|i| i.glue.is_some()) {
+                            // The drop is on the assignment's own line: that is the call an
+                            // entry the compiler cannot see is guarded around.
+                            let part = [Stmt::Expr(Expr {
+                                kind: ExprKind::Var(target.clone()),
+                                line: *line,
+                                text: Default::default(),
+                            })];
+                            let (g, at) = (target.clone(), *line);
+                            if let Some(rule) = self.rule_b_as(
+                                &g,
+                                |fx| fx.drop_of_level(&t, &g) > 0,
+                                &part,
+                                "global_reentrant_drop",
+                            ) {
+                                return Err(global_assign_drop(&g, rule, at));
+                            }
+                        }
                         // A global `Vec`, `Map` or struct: the new value is built first, then the
                         // old one is dropped in place and replaced (RFC-0012 §4.7.1).
                         let tmp = self.slot(t.clone(), *line);

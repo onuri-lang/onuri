@@ -1,0 +1,160 @@
+# 1. The campaigns of decisions 1 to 3: the test binary of commit 7c2259e
+binary of commit 7c2259e
+== lvp-seeds-1-10000
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv gpu smith: 10000 kernels (seeds 1..=10000), 12216632 SPIR-V words; with barriers 4573, loops 7893, barrier loops 1028, selections 8487, early returns 3292, atomics 7529, stack slots 6969, 2-D 3021
+cg-spirv gpu smith spirv-val: 10000 modules, 10000 valid
+cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 10000 kernels, 10000 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 595.21s
+== nv-seeds-1-10000
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv gpu smith: 10000 kernels (seeds 1..=10000), 12216632 SPIR-V words; with barriers 4573, loops 7893, barrier loops 1028, selections 8487, early returns 3292, atomics 7529, stack slots 6969, 2-D 3021
+cg-spirv gpu smith spirv-val: 10000 modules, 10000 valid
+cg-spirv gpu smith (NVIDIA GeForce GTX 1050 Ti): 10000 kernels, 10000 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 376.58s
+== lvp-seeds-10001-20000
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+== nv-seeds-10001-20000
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv gpu smith: 10000 kernels (seeds 10001..=20000), 12236116 SPIR-V words; with barriers 4453, loops 7911, barrier loops 1024, selections 8501, early returns 3275, atomics 7564, stack slots 7041, 2-D 3105
+cg-spirv gpu smith spirv-val: 10000 modules, 10000 valid
+cg-spirv gpu smith (NVIDIA GeForce GTX 1050 Ti): 10000 kernels, 10000 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 311.50s
+
+# 2. lavapipe, seeds 10001 to 20000 again in chunks (the run above ended at the device line: the driver crashed)
+seeds 10001..10500: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 10501..11000: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 11001..11500: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 11501..12000: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 12001..12500: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 12501..13000: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 13001..13500: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 13501..14000: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 14001..14500: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 14501..15000: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 15001..15500: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 15501..16000: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 16001..16500: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 16501..16990: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 490 kernels, 490 agree, 0 mismatches
+seed 16991: the process ends with SIGSEGV
+seeds 16992..17491: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 17492..17991: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 17992..18491: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 18492..18991: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 18992..19491: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 19492..19991: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 500 kernels, 500 agree, 0 mismatches
+seeds 19992..20000: cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 9 kernels, 9 agree, 0 mismatches
+== scanned up to seed 20000; 1 crashes; 402 s
+
+# 3. The campaign of decision 7: the test binary of commit 2b3ecc2
+binary of commit 2b3ecc2
+== lvp-seeds-1-10000 (the profile with early returns everywhere)
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv gpu smith: 10000 kernels (seeds 1..=10000), 12241761 SPIR-V words; with barriers 4573, loops 7908, barrier loops 1034, selections 8485, early returns 4237, atomics 7549, stack slots 6969, 2-D 3021
+cg-spirv gpu smith spirv-val: 10000 modules, 10000 valid
+cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 10000 kernels, 10000 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 337.60s
+== nvidia-seeds-1-10000 (the profile with early returns everywhere)
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv gpu smith: 10000 kernels (seeds 1..=10000), 12241761 SPIR-V words; with barriers 4573, loops 7908, barrier loops 1034, selections 8485, early returns 4237, atomics 7549, stack slots 6969, 2-D 3021
+cg-spirv gpu smith spirv-val: 10000 modules, 10000 valid
+cg-spirv gpu smith (NVIDIA GeForce GTX 1050 Ti): 10000 kernels, 10000 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 376.57s
+
+# 4. The test suites at commit 2b3ecc2 on each device
+== cargo test --release -p irsmith -p cg-spirv (lvp)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.40s
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv gpu smith: 200 kernels (seeds 1..=200), 245833 SPIR-V words; with barriers 100, loops 153, barrier loops 30, selections 171, early returns 87, atomics 143, stack slots 130, 2-D 61
+cg-spirv gpu smith spirv-val: 200 modules, 200 valid
+cg-spirv gpu smith (llvmpipe (LLVM 15.0.7, 256 bits)): 200 kernels, 200 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.73s
+cg-spirv spirv-val: 44 modules, 44 valid
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+cg-spirv device: llvmpipe (LLVM 15.0.7, 256 bits) | driver llvmpipe (Mesa 25.1.5-1pop0~1756399231~22.04~b84bab8 (LLVM 15.0.7)) raw 0x6401005 | Vulkan 1.4.311
+cg-spirv device bits: shaderSignedZeroInfNanPreserveFloat32=1 shaderRoundingModeRTEFloat32=1 shaderDenormPreserveFloat32=0 shaderBufferFloat32AtomicAdd=1
+cg-spirv probe OpSRem (OpTypeInt 32 1, dynamic divisor): matches
+cg-spirv probe OpSRem (OpTypeInt 32 1, constant 3): matches
+cg-spirv probe OpSRem (OpTypeInt 32 1, constant -3): matches
+cg-spirv probe OpSRem (OpTypeInt 32 0, dynamic divisor): matches
+cg-spirv probe OpSRem (OpTypeInt 32 0, constant 3): matches
+cg-spirv probe OpSRem (OpTypeInt 32 0, constant -3): matches
+cg-spirv probe OpSRem: all cases correct
+cg-spirv probe nv_local_array_seed_501: matches
+cg-spirv probe nv_local_array_rem_local_id: matches
+cg-spirv probe nv_local_array_and_local_id: matches
+cg-spirv probe nv_local_array_two_elements: matches
+cg-spirv probe nv_local_array_two_elements_one_written: matches
+cg-spirv probe nv_local_array_four_elements_one_written: matches
+cg-spirv probe nv_local_array_four_elements: matches
+cg-spirv probe nv_local_array_four_elements_any_index: matches
+cg-spirv probe nv_local_array_u32_array: matches
+cg-spirv probe nv_local_array_dynamic_store: matches
+cg-spirv probe a local array without an initializer: all cases correct
+cg-spirv probe nv_loop_once_eq_not: matches
+cg-spirv probe nv_loop_once_ne_not: matches
+cg-spirv probe nv_loop_once_ge_not: matches
+cg-spirv probe nv_loop_once_lt_not: matches
+cg-spirv probe nv_loop_once_eq_xor: matches
+cg-spirv probe nv_loop_once_le_sub: matches
+cg-spirv probe nv_loop_once_local_id_y: matches
+cg-spirv probe nv_loop_once_mul_workgroup_id: matches
+cg-spirv probe nv_loop_once_seed_1188: matches
+cg-spirv probe the built-in local id in a dimension of size 1: all cases correct
+cg-spirv vulkan oracle (llvmpipe (LLVM 15.0.7, 256 bits)): 45 kernels PASS
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.32s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 166.90s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== cargo test --release -p irsmith -p cg-spirv (nvidia)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.22s
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv gpu smith: 200 kernels (seeds 1..=200), 245833 SPIR-V words; with barriers 100, loops 153, barrier loops 30, selections 171, early returns 87, atomics 143, stack slots 130, 2-D 61
+cg-spirv gpu smith spirv-val: 200 modules, 200 valid
+cg-spirv gpu smith (NVIDIA GeForce GTX 1050 Ti): 200 kernels, 200 agree, 0 mismatches
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.77s
+cg-spirv spirv-val: 44 modules, 44 valid
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+cg-spirv device: NVIDIA GeForce GTX 1050 Ti | driver NVIDIA (580.178.04) raw 0x912c8100 | Vulkan 1.4.312
+cg-spirv device bits: shaderSignedZeroInfNanPreserveFloat32=1 shaderRoundingModeRTEFloat32=1 shaderDenormPreserveFloat32=0 shaderBufferFloat32AtomicAdd=1
+cg-spirv probe OpSRem (OpTypeInt 32 1, dynamic divisor): DIFFERS: pairs [(46, 3), (-46, 3), (46, -3), (-46, -3), (-7, 2), (-1, 7), (-2147483648, 7), (2147483647, -5)], want [1, -1, 1, -1, -1, -1, -2, 2], got [1, 0, 46, -46, 1, 3, 2, 2147483647]
+cg-spirv probe OpSRem (OpTypeInt 32 1, constant 3): DIFFERS: pairs [(46, 3), (-46, 3), (46, -3), (-46, -3), (-7, 2), (-1, 7), (-2147483648, 7), (2147483647, -5)], want [1, -1, 1, -1, -1, -1, -2, 1], got [1, 0, 1, 0, 0, 0, 2, 1]
+cg-spirv probe OpSRem (OpTypeInt 32 1, constant -3): DIFFERS: pairs [(46, 3), (-46, 3), (46, -3), (-46, -3), (-7, 2), (-1, 7), (-2147483648, 7), (2147483647, -5)], want [1, -1, 1, -1, -1, -1, -2, 1], got [46, -46, 46, -46, -7, 2, -2147483648, 2147483647]
+cg-spirv probe OpSRem (OpTypeInt 32 0, dynamic divisor): DIFFERS: pairs [(46, 3), (-46, 3), (46, -3), (-46, -3), (-7, 2), (-1, 7), (-2147483648, 7), (2147483647, -5)], want [1, -1, 1, -1, -1, -1, -2, 2], got [1, 0, 46, -46, 1, 3, 2, 2147483647]
+cg-spirv probe OpSRem (OpTypeInt 32 0, constant 3): DIFFERS: pairs [(46, 3), (-46, 3), (46, -3), (-46, -3), (-7, 2), (-1, 7), (-2147483648, 7), (2147483647, -5)], want [1, -1, 1, -1, -1, -1, -2, 1], got [1, 0, 1, 0, 0, 0, 2, 1]
+cg-spirv probe OpSRem (OpTypeInt 32 0, constant -3): DIFFERS: pairs [(46, 3), (-46, 3), (46, -3), (-46, -3), (-7, 2), (-1, 7), (-2147483648, 7), (2147483647, -5)], want [1, -1, 1, -1, -1, -1, -2, 1], got [46, -46, 46, -46, -7, 2, -2147483648, 2147483647]
+cg-spirv probe OpSRem: defect present
+cg-spirv probe nv_local_array_seed_501: DIFFERS: nv_local_array_seed_501: buffer 0 word 0: interpreter 0xffffffd3, device 0x00000000
+cg-spirv probe nv_local_array_rem_local_id: DIFFERS: nv_local_array_rem_local_id: buffer 0 word 0: interpreter 0xffffffd3, device 0x00000000
+cg-spirv probe nv_local_array_and_local_id: DIFFERS: nv_local_array_and_local_id: buffer 0 word 0: interpreter 0xffffffd3, device 0x00000000
+cg-spirv probe nv_local_array_two_elements: matches
+cg-spirv probe nv_local_array_two_elements_one_written: DIFFERS: nv_local_array_two_elements_one_written: buffer 0 word 0: interpreter 0xffffffd3, device 0x00000000
+cg-spirv probe nv_local_array_four_elements_one_written: DIFFERS: nv_local_array_four_elements_one_written: buffer 0 word 0: interpreter 0xffffffd3, device 0x00000000
+cg-spirv probe nv_local_array_four_elements: matches
+cg-spirv probe nv_local_array_four_elements_any_index: matches
+cg-spirv probe nv_local_array_u32_array: DIFFERS: nv_local_array_u32_array: buffer 0 word 0: interpreter 0xffffffd3, device 0x00000000
+cg-spirv probe nv_local_array_dynamic_store: DIFFERS: nv_local_array_dynamic_store: buffer 0 word 0: interpreter 0xffffffd3, device 0x00000000
+cg-spirv probe a local array without an initializer: defect present
+cg-spirv probe nv_loop_once_eq_not: DIFFERS: nv_loop_once_eq_not: buffer 0 word 0: interpreter 0x00000000, device 0x00000001
+cg-spirv probe nv_loop_once_ne_not: DIFFERS: nv_loop_once_ne_not: buffer 0 word 0: interpreter 0x00000001, device 0x00000000
+cg-spirv probe nv_loop_once_ge_not: DIFFERS: nv_loop_once_ge_not: buffer 0 word 0: interpreter 0x00000000, device 0x00000001
+cg-spirv probe nv_loop_once_lt_not: DIFFERS: nv_loop_once_lt_not: buffer 0 word 0: interpreter 0x00000001, device 0x00000000
+cg-spirv probe nv_loop_once_eq_xor: DIFFERS: nv_loop_once_eq_xor: buffer 0 word 0: interpreter 0x00000000, device 0x00000001
+cg-spirv probe nv_loop_once_le_sub: DIFFERS: nv_loop_once_le_sub: buffer 0 word 0: interpreter 0x00000000, device 0x00000001
+cg-spirv probe nv_loop_once_local_id_y: DIFFERS: nv_loop_once_local_id_y: buffer 0 word 0: interpreter 0x00000000, device 0x00000001
+cg-spirv probe nv_loop_once_mul_workgroup_id: DIFFERS: nv_loop_once_mul_workgroup_id: buffer 0 word 0: interpreter 0x00000000, device 0x00000001
+cg-spirv probe nv_loop_once_seed_1188: DIFFERS: nv_loop_once_seed_1188: buffer 0 word 0: interpreter 0x00000000, device 0x00000001
+cg-spirv probe the built-in local id in a dimension of size 1: defect present
+cg-spirv vulkan oracle (NVIDIA GeForce GTX 1050 Ti): 45 kernels PASS
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.16s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 96.35s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

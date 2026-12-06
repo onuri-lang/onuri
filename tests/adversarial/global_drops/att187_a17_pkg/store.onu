@@ -1,0 +1,9 @@
+#[drop(close)] pub resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 4> = FixedVec::new();
+fn wipe() { G.clear(); }
+fn close(c: Conn) { if c.id == 1 { wipe(); } }
+pub fn fill() { let _ = G.push(Conn { id: 1 }); let _ = G.push(Conn { id: 2 }); }
+pub fn reset() -> u32 {
+    G = FixedVec::new();
+    return G.len();
+}

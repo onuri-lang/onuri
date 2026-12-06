@@ -95,6 +95,104 @@ fn a_view_read_after_its_collection_shrank_is_a_stale_read() {
     );
 }
 
+/// #187: a global `FixedVec` of resources assigned over whole is dropped in place by glue that
+/// read the length first. A destructor that clears that global during the drop (here by an IR
+/// edit; the frontend rejects the source form as `global_reentrant_drop`) has the glue drop
+/// elements a second time, and the debug checks see the glue read past the new length.
+#[test]
+fn a_destructor_that_clears_the_global_being_assigned_over_is_a_stale_read() {
+    fault(
+        "#[drop(close)] resource struct Conn { id: u32 }
+global var GD: FixedVec<Conn, 4> = FixedVec::new();
+fn wipe() { GD.clear(); }
+fn close(c: Conn) { output(c.id); if c.id == 1u32 { nop(); } }
+#[entry] fn main() { let _ = GD.push(Conn { id: 1u32 }); let _ = GD.push(Conn { id: 2u32 }); let _ = GD.push(Conn { id: 3u32 }); GD = FixedVec::new(); }",
+        "@close",
+        "@nop",
+        "@wipe",
+        "debug check: stale read: the slot is past",
+        // Six destructor calls for three values.
+        &[1, 3, 2, 1, 2, 3],
+    );
+}
+
+/// #187: the issue's program and its neighbours are rejected, and the fuzzer's generator
+/// writes the shapes of the class (whole-global assignment, a local moved into the global,
+/// element overwrite, a destructor that uses the global), so campaigns exercise it.
+#[test]
+fn the_generator_assigns_over_global_collections_of_resources() {
+    let v = fuzz::run_source(
+        "extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { critical { G.clear(); } } }
+fn fill(k: u32) { critical { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } } }
+#[entry] fn main() { fill(4); critical { G = FixedVec::new(); } }",
+    );
+    assert!(
+        matches!(&v, Verdict::Rejected(d) if d.contains("assigning over the `global var` `G` drops")),
+        "{v:?}"
+    );
+    // The assignment's drop under a live view of another global (found by the fuzzer).
+    let v = fuzz::run_source(
+        "extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<u32, 8> = FixedVec::new();
+global var GD: FixedVec<Conn, 4> = FixedVec::new();
+fn close(c: Conn) { G.clear(); }
+#[entry] fn main() { let _ = G.push(5); let _ = GD.push(Conn { id: 1 }); for e in G.as_slice() { output(e); GD = FixedVec::new(); } }",
+    );
+    assert!(
+        matches!(&v, Verdict::Rejected(d) if d.contains("`G` is borrowed by this `for` loop")),
+        "{v:?}"
+    );
+    let shapes = [
+        "GD = FixedVec::new();",
+        "GDM = FixedMap::new();",
+        "GD = gw",
+        "] = D { id:",
+        "GD.truncate(1u32);",
+        "let _ = GDM.insert(",
+    ];
+    let mut seen = [0u32; 6];
+    // Accepted programs that assign over `GD` whole: with a destructor that leaves `GD` alone.
+    let (mut dtor, mut accepted_assign, mut rejected_by_rule) = (0, 0, 0);
+    for seed in 0..600 {
+        let src = fuzz::generate(seed, GenCfg::current());
+        for (k, s) in shapes.iter().enumerate() {
+            seen[k] += u32::from(src.contains(s));
+        }
+        let d = src.lines().find(|l| l.starts_with("fn dd(")).unwrap();
+        dtor += u32::from(d.contains("GD"));
+        if src.contains("GD = ") {
+            match fuzz::run_source(&src) {
+                Verdict::Rejected(d) => {
+                    rejected_by_rule +=
+                        u32::from(d.contains("assigning over the `global var` `GD`"))
+                }
+                Verdict::Clean => accepted_assign += 1,
+                v => panic!("seed {seed}: {v:?}\n{src}"),
+            }
+        }
+        assert!(!fuzz::generate(seed, GenCfg::legacy()).contains("GD"));
+    }
+    for (k, s) in shapes.iter().enumerate() {
+        assert!(seen[k] >= 5, "`{s}` in only {} of 600 programs", seen[k]);
+    }
+    assert!(
+        dtor >= 60,
+        "the destructor uses `GD` in only {dtor} programs"
+    );
+    assert!(
+        accepted_assign >= 5,
+        "{accepted_assign} accepted assignments"
+    );
+    assert!(
+        rejected_by_rule >= 5,
+        "{rejected_by_rule} rejected by #187's rule"
+    );
+}
+
 #[test]
 fn a_shared_view_that_sees_a_later_write_is_stale() {
     // The length is back to 4, so only the alias stamp sees it.
@@ -292,6 +390,7 @@ fn minimized_findings() {
         if name.starts_with("pre100_")
             || name.starts_with("fixed139_")
             || name.starts_with("fixed161_")
+            || name.starts_with("fixed187_")
         {
             assert!(matches!(v, Verdict::Rejected(_)), "{name}: {v:?}");
         } else {
@@ -302,7 +401,7 @@ fn minimized_findings() {
         }
         n += 1;
     }
-    assert_eq!(n, 11);
+    assert_eq!(n, 13);
 }
 
 /// An open hole the smoke test tolerates until it is fixed: its tracking issue, the fault

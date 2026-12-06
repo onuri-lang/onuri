@@ -1,0 +1,6 @@
+// Adversarial corpus (#187): control: a FixedMap insert over an existing key hands the old value back (dropped after the call)
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var M: FixedMap<u32, Conn, 4> = FixedMap::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { let _ = M.remove(&7); } }
+#[entry] fn main() { let _ = M.insert(7, Conn { id: 1 }); let _ = M.insert(8, Conn { id: 3 }); let _ = M.insert(7, Conn { id: 2 }); output(900 + M.len()); }

@@ -1,0 +1,6 @@
+// Adversarial corpus (#187): a resource as a global itself (not a global v0 has), assigned over; the destructor reads it
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var C: Conn = Conn { id: 0 };
+fn close(c: Conn) { output(c.id); output(700 + C.id); }
+#[entry] fn main() { C = Conn { id: 5 }; C = Conn { id: 6 }; }

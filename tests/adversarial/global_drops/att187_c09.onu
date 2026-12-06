@@ -1,0 +1,5 @@
+// Adversarial corpus (#187): control: a resource without a destructor in the global assigned over
+extern fn output(v: u32);
+resource struct Tok { id: u32 }
+global var G: FixedVec<Tok, 8> = FixedVec::new();
+#[entry] fn main() { let _ = G.push(Tok { id: 1 }); let _ = G.push(Tok { id: 2 }); G = FixedVec::new(); output(900 + G.len()); }

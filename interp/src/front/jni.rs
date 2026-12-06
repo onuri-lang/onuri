@@ -72,9 +72,63 @@ pub const HANDLES: [(&str, &str); 11] = [
     ("JDoubleArray", "[D"),
 ];
 
-/// Names a package with a JNI native may not define: the handles, `Env`, `JniError`, and the
-/// prefixes of the generated items.
-const RESERVED: [&str; 2] = ["Env", "JniError"];
+/// The name each handle type has in a `std::jni` function that exists once per class
+/// (`jni::new_global_ref_string`): v0 has neither generic functions nor methods (ADR-0037).
+pub const KINDS: [(&str, &str); 11] = [
+    ("JObject", "object"),
+    ("JClass", "class"),
+    ("JString", "string"),
+    ("JThrowable", "throwable"),
+    ("JByteArray", "byte_array"),
+    ("JCharArray", "char_array"),
+    ("JShortArray", "short_array"),
+    ("JIntArray", "int_array"),
+    ("JLongArray", "long_array"),
+    ("JFloatArray", "float_array"),
+    ("JDoubleArray", "double_array"),
+];
+
+/// The primitive array families of section 4.12: the JNI name part, the `std::jni` name
+/// part, the element type and its zero.
+const FAMILIES: [(&str, &str, &str, &str); 7] = [
+    ("Byte", "byte", "i8", "0i8"),
+    ("Char", "char", "u16", "0u16"),
+    ("Short", "short", "i16", "0i16"),
+    ("Int", "int", "i32", "0"),
+    ("Long", "long", "i64", "0i64"),
+    ("Float", "float", "f32", "0.0f32"),
+    ("Double", "double", "f64", "0.0"),
+];
+
+/// The trap codes of `std::jni` (IR `trap N`; RFC-0011 section 4.10), by their rule names.
+pub const TRAPS: [(u32, &str); 6] = [
+    (11, "jni_exception_pending"),
+    (12, "jni_bad_name"),
+    (13, "jni_not_throwable"),
+    (14, "jni_no_vm"),
+    (15, "jni_drop_detached"),
+    (16, "jni_no_function"),
+];
+
+/// The rule name of a `std::jni` trap code.
+pub fn trap_name(code: u32) -> Option<&'static str> {
+    TRAPS.iter().find(|(c, _)| *c == code).map(|(_, n)| *n)
+}
+
+/// The generated resource behind `Global<h>` (RFC-0011 4.4).
+pub fn global_ty(h: &str) -> String {
+    format!("JniXGlobal_{h}")
+}
+
+/// Whether `n` is a type only `std::jni` reads and makes: a handle, a `Global<T>` or `Vm`.
+/// Safe code neither builds one nor reads its `raw` field.
+pub fn is_opaque(n: &str) -> bool {
+    is_handle(n) || n.starts_with("JniXGlobal_") || n == "Vm"
+}
+
+/// Names a package with a JNI native may not define: the handles, `Env`, `JniError`, the
+/// types of `std::jni`, and the prefixes of the generated items.
+const RESERVED: [&str; 5] = ["Env", "JniError", "StrError", "Vm", "Global"];
 const RESERVED_PREFIXES: [&str; 3] = ["JniX", "jnix_", "JNIX_"];
 
 /// Class prefixes a native may not bind to (section 4.5, `jni_export_platform`).
@@ -393,6 +447,54 @@ pub fn uses_jni(toks: &[lex::Token]) -> bool {
             (Tok::Ident(e), Tok::Punct("("), Tok::Ident(j), Tok::Punct("="))
                 if e == "export" && j == "jni"
         )
+    })
+}
+
+thread_local! {
+    /// Set by [`with_one_thread`].
+    static ONE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`thread_rule`] off: the program is compiled as for a JVM with one thread.
+/// Only for tests of `host.jni` that show what a program the rule rejects would do (the drop
+/// paths of a `Global<T>` kept in a `global`, ADR-0041 decision 3). No JVM has one thread, and
+/// `cg-a64` runs the rule again on what it lowers, so nothing compiled this way becomes a
+/// library.
+pub fn with_one_thread<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ONE_THREAD.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ONE_THREAD.with(|c| c.replace(true)));
+    f()
+}
+
+/// RFC-0011 4.8, "Concurrent entries" (S1), for a library with a JNI native (ADR-0041
+/// decision 3). Java may call a native on any thread, and two threads may call the same
+/// native at once, so a JNI library is a program for a target with threads on every backend,
+/// the interpreter included (`host.jni` has Java threads): a `global var` a native reaches,
+/// directly or through a function, must be an `Atomic`, and `critical` is not a lock between
+/// threads (`thread_shared_global`). This is the rule the native backends already apply to
+/// every library ([`crate::check::threads`]); here it is applied when the program is
+/// compiled, so that what the interpreter accepts and runs is what can be built. In
+/// particular a `global var` cannot keep a `Global<T>` across native calls: two Java threads
+/// pushing or popping at once would delete one reference twice.
+pub(super) fn thread_rule(m: &crate::ir::Module) -> R<()> {
+    if ONE_THREAD.with(|c| c.get()) || !m.fns.iter().any(|f| f.name.starts_with("@jnix_glue_")) {
+        return Ok(());
+    }
+    crate::check::threads(m, false).map_err(|mut e| {
+        let d = e.remove(0);
+        if d.msg.contains("without an atomic") {
+            d.with(
+                "fix",
+                "a JNI native runs on any Java thread, also twice at once: keep the state in an `Atomic<T>`; a `Global<T>` lives inside one native call and the frames it opens until UI slots arrive (RFC-0011 4.4)",
+            )
+        } else {
+            d
+        }
     })
 }
 
@@ -937,13 +1039,11 @@ fn mlit(text: &str, line: usize) -> R<String> {
 }
 
 /// The JNI entries a table view declares: (slot name in jni.h, field, function pointer type).
-type Entries<'a> = &'a [(&'a str, &'a str, &'a str)];
-
 /// A `#[layout(c)]` view of the `JNIEnv` table with `entries`, the other slots `u64`.
-fn table(name: &str, entries: Entries) -> String {
+fn table<S: AsRef<str>>(name: &str, entries: &[(S, S, S)]) -> String {
     let mut slots: Vec<(usize, &str, &str)> = entries
         .iter()
-        .map(|(n, f, t)| (env_index(n), *f, *t))
+        .map(|(n, f, t)| (env_index(n.as_ref()), f.as_ref(), t.as_ref()))
         .collect();
     slots.sort();
     let mut s = format!("#[layout(c)] pub struct {name} {{\n");
@@ -965,7 +1065,119 @@ const NATIVE_ENTRIES: &[(&str, &str, &str)] = &[
     ("ThrowNew", "throw_new", "&Env, u64, &[u8; 512]) -> i32"),
     ("IsInstanceOf", "is_instance_of", "&Env, u64, u64) -> u8"),
     ("ExceptionCheck", "exception_check", "&Env) -> u8"),
+    // `std::jni` (core step 5, ADR-0037). A buffer is a pointer to its first element with a
+    // count the caller proved, or a whole array of std's own.
+    (
+        "IsAssignableFrom",
+        "is_assignable_from",
+        "&Env, u64, u64) -> u8",
+    ),
+    ("ExceptionOccurred", "exception_occurred", "&Env) -> u64"),
+    ("ExceptionClear", "exception_clear", "&Env)"),
+    ("PushLocalFrame", "push_local_frame", "&Env, i32) -> i32"),
+    ("PopLocalFrame", "pop_local_frame", "&Env, u64) -> u64"),
+    ("NewGlobalRef", "new_global_ref", "&Env, u64) -> u64"),
+    ("DeleteLocalRef", "delete_local_ref", "&Env, u64)"),
+    ("NewLocalRef", "new_local_ref", "&Env, u64) -> u64"),
+    (
+        "EnsureLocalCapacity",
+        "ensure_local_capacity",
+        "&Env, i32) -> i32",
+    ),
+    ("NewString", "new_string", "&Env, &mut u16, i32) -> u64"),
+    ("GetStringLength", "get_string_length", "&Env, u64) -> i32"),
+    (
+        "GetStringRegion",
+        "get_string_region",
+        "&Env, u64, i32, i32, &mut u16)",
+    ),
+    ("GetArrayLength", "get_array_length", "&Env, u64) -> i32"),
 ];
+
+/// [`NATIVE_ENTRIES`] with the three entries of each primitive array family.
+fn native_entries() -> Vec<(String, String, String)> {
+    let mut v: Vec<(String, String, String)> = NATIVE_ENTRIES
+        .iter()
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+        .collect();
+    for (big, small, t, _) in FAMILIES {
+        v.push((
+            format!("New{big}Array"),
+            format!("new_{small}_array"),
+            "&Env, i32) -> u64".into(),
+        ));
+        v.push((
+            format!("Get{big}ArrayRegion"),
+            format!("get_{small}_array_region"),
+            format!("&Env, u64, i32, i32, &mut {t})"),
+        ));
+        v.push((
+            format!("Set{big}ArrayRegion"),
+            format!("set_{small}_array_region"),
+            format!("&Env, u64, i32, i32, &[{t}; 64])"),
+        ));
+    }
+    v
+}
+
+/// `std::jni` in v0 source (`jni_std.onu`), each `//@handle` section once per JNI class and
+/// each `//@family` section once per primitive array family.
+fn std_source() -> String {
+    let src = include_str!("jni_std.onu");
+    let mut out = String::new();
+    let mut section: Option<(&str, String)> = None;
+    for line in src.lines() {
+        match (line.trim(), &mut section) {
+            ("//@handle", None) => section = Some(("handle", String::new())),
+            ("//@family", None) => section = Some(("family", String::new())),
+            ("//@end", Some((kind, body))) => {
+                if *kind == "handle" {
+                    for (h, k) in KINDS {
+                        out.push_str(&body.replace("{H}", h).replace("{h}", k));
+                    }
+                } else {
+                    for (big, small, t, z) in FAMILIES {
+                        out.push_str(
+                            &body
+                                .replace("{P}", big)
+                                .replace("{p}", small)
+                                .replace("{T}", t)
+                                .replace("{Z}", z),
+                        );
+                    }
+                }
+                section = None;
+            }
+            (_, Some((_, body))) => {
+                body.push_str(line);
+                body.push('\n');
+            }
+            (_, None) => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// The functions of `std::jni` a program may call, as `jni.name`.
+pub fn std_functions() -> Vec<String> {
+    let mut v = Vec::new();
+    for line in std_source().lines() {
+        if let Some(rest) = line.strip_prefix("fn jnix_p_")
+            && let Some((name, _)) = rest.split_once('(')
+        {
+            v.push(format!("jni.{name}"));
+        }
+    }
+    v.push(FRAME.to_string());
+    v
+}
+
+/// `jni::with_local_frame(env, capacity, obj, &mut cx, f)` (RFC-0011 4.4), as the parser
+/// gives it. [`expand`] replaces each call by a call of a wrapper generated for `f`.
+const FRAME: &str = "jni.with_local_frame";
 
 /// The JNI entries `JNI_OnLoad` uses: there the `JNIEnv*` is the `u64` `GetEnv` wrote, since
 /// IR has no reference made from an integer that may be passed on (ADR-0024 decision 1).
@@ -1022,6 +1234,10 @@ const LOAD_ENTRIES: &[(&str, &str, &str)] = &[
         "u64, u64) -> i32",
     ),
     ("ExceptionCheck", "exception_check", "u64) -> u8"),
+    // The `Vm` cell and the frame around `#[jni_on_load]` (RFC-0011 4.8, ADR-0037).
+    ("GetJavaVM", "get_java_vm", "u64, &mut u64) -> i32"),
+    ("PushLocalFrame", "push_local_frame", "u64, i32) -> i32"),
+    ("PopLocalFrame", "pop_local_frame", "u64, u64) -> u64"),
 ];
 
 /// A wrapper of one load-side entry: `jnix_l_<field>(env, args…)`, the entry's default when
@@ -1064,7 +1280,7 @@ fn prelude() -> String {
     let mut s = String::new();
     s.push_str("// Generated for `#[export(jni = …)]` natives (RFC-0011 4.5, ADR-0031).\n");
     s.push_str("#[layout(c)] pub struct Env { functions: *JniXNat }\n");
-    s.push_str(&table("JniXNat", NATIVE_ENTRIES));
+    s.push_str(&table("JniXNat", &native_entries()));
     s.push_str("#[layout(c)] pub struct JniXVm { functions: *JniXInv }\n");
     s.push_str(
         "#[layout(c)] pub struct JniXInv { r0: [u64; 6], get_env: Option<unsafe fn(&JniXVm, &mut u64, i32) -> i32> }\n",
@@ -1105,6 +1321,11 @@ fn jnix_n_pending(env: &Env) -> bool {
 }
 
 // Throws `class(msg)`. If `FindClass` fails, its `NoClassDefFoundError` is what Java sees.
+// The class reference is one local the native did not ask for: `EnsureLocalCapacity(1)` makes
+// room for it first, so a native that filled its frame still gets its exception (ADR-0041
+// decision 2). If that fails, the JVM's `OutOfMemoryError` is what Java sees; a JVM that
+// fails without one (HotSpot, for a capacity it refuses) still gets the lookup, so Java never
+// gets a silent result.
 fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
     var c = [0u8; 512];
     jnix_name(&mut c, cn);
@@ -1113,6 +1334,13 @@ fn jnix_n_throw(env: &Env, cn: &[u8], msg: &[u8]) {
     unsafe {
         // Invariant: no exception is pending (every caller checked), and both strings are
         // NUL-terminated Modified UTF-8 inside their buffers.
+        let g = (*env.functions).ensure_local_capacity;
+        match g {
+            Some(f) => {
+                if f(env, 1) != 0 && jnix_n_pending(env) { return; }
+            }
+            None => {}
+        }
         let fc = (*env.functions).find_class;
         let tn = (*env.functions).throw_new;
         match fc {
@@ -1359,8 +1587,9 @@ fn jnix_l_declared(env: u64, c: u64, m: u64, is_static: u8, gdc: u64) -> u32 {
 }
 
 /// The generated glue and `JNI_OnLoad` for `natives`.
-fn program(natives: &[Native], line: usize) -> R<String> {
+fn program(natives: &[Native], extra: &Extra, line: usize) -> R<String> {
     let mut s = prelude();
+    s.push_str(&std_source());
     // Target classes in order of first use, and the classes the glue checks against.
     let mut classes: Vec<&Target> = Vec::new();
     for n in natives {
@@ -1532,7 +1761,7 @@ fn jnix_load(env: u64) -> i32 {{
     if jnix_l_ensure_local_capacity(env, {cap}) != 0 {{
         return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: EnsureLocalCapacity failed\");
     }}
-    let cc = jnix_l_find_class(env, &b\"java/lang/Class\");
+{vm_store}    let cc = jnix_l_find_class(env, &b\"java/lang/Class\");
     if cc == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no java.lang.Class\"); }}
     let gcl = jnix_l_get_method_id(env, cc, &b\"getClassLoader\", &b\"()Ljava/lang/ClassLoader;\");
     if gcl == 0u64 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: no Class.getClassLoader\"); }}
@@ -1546,7 +1775,20 @@ fn jnix_load(env: u64) -> i32 {{
     if !jnix_l_boot_class(env, &mut boot) {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: BootClassLoader lookup failed\"); }}
     var first = 0u64;
 ",
-        cap = 16 + 2 * nc + checked.len()
+        cap = 16 + 2 * nc + checked.len(),
+        // RFC-0011 4.8: the `Vm` cell is written before any native is registered, once. Every
+        // load of the process would store the same `JavaVM*`, so a test and a store give what
+        // a compare-and-swap from empty gives (v0's `Atomic` has no `compare_exchange`).
+        vm_store = if extra.vm {
+            "    var v = 0u64;
+    if jnix_l_get_java_vm(env, &mut v) != 0 || v == 0u64 {
+        return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: GetJavaVM failed\");
+    }
+    if JNIX_VM.load() == 0u64 { JNIX_VM.store(v); }
+"
+        } else {
+            ""
+        }
     );
     for (i, c) in classes.iter().enumerate() {
         let name = mlit(&c.class, line)?;
@@ -1673,6 +1915,27 @@ fn jnix_load(env: u64) -> i32 {{
             )?,
         );
     }
+    let base = natives.len();
+    if extra.on_load {
+        // RFC-0011 4.8: the program's load work, after the registrations and inside a local
+        // frame. An `Err`, or an exception it left pending, fails the load by the fixed path
+        // of section 4.5, which unregisters first.
+        let _ = write!(
+            s,
+            "    if jnix_l_push_local_frame(env, 16) != 0 {{
+        return jnix_l_fail(env, &regd, &own, &b\"onuri: JNI_OnLoad: PushLocalFrame failed\");
+    }}
+    let q0: fn(&Env) -> i32 = jnix_on_load_w;
+    let r = jnix_env_call(env, q0);
+    let _ = jnix_l_pop_local_frame(env, 0u64);
+    if r == 1 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: #[jni_on_load] returned JniError::Exception\"); }}
+    if r == 2 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: #[jni_on_load] returned JniError::OutOfMemory\"); }}
+    if r == 3 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: #[jni_on_load] returned JniError::Detached\"); }}
+    if r != 0 {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: #[jni_on_load] returned JniError::Version\"); }}
+    if jnix_l_pending(env) {{ return jnix_l_fail(env, &regd, &own, &b\"onuri: #[jni_on_load] left an exception pending\"); }}
+"
+        );
+    }
     let _ = write!(
         s,
         "    return {JNI_VERSION_1_6};
@@ -1699,12 +1962,241 @@ pub fn JNI_OnLoad(vm: &JniXVm, reserved: *u8) -> i32 {{
 }}
 "
     );
+    if extra.on_load {
+        let _ = write!(
+            s,
+            "
+// `#[jni_on_load]` as the generated `JNI_OnLoad` calls it: 0, or the variant of its `Err`.
+fn jnix_on_load_w(env: &Env) -> i32 {{
+    match JNIX_USER_{base}(env) {{
+        Ok(_) => {{ return 0; }}
+        Err(e) => {{
+            match e {{
+                JniError::Exception => {{ return 1; }}
+                JniError::OutOfMemory => {{ return 2; }}
+                JniError::Detached => {{ return 3; }}
+                JniError::Version => {{ return 4; }}
+            }}
+        }}
+    }}
+}}
+"
+        );
+    }
+    let first = base + extra.on_load as usize;
+    for (k, obj) in extra.frames.iter().enumerate() {
+        // RFC-0011 4.4: `PushLocalFrame`, the callee, `PopLocalFrame`. The callee's locals
+        // borrow nothing that outlives it: it returns no handle, and its context holds none
+        // (`frame_context_borrows`). If the push fails, neither the callee nor the pop runs.
+        let _ = write!(
+            s,
+            "
+fn jnix_frame_{k}(env: &Env, k0: i32, a0: &{obj}, a1: &mut JniXCx) -> Result<(), JniError> {{
+    match jnix_s_push(env, k0) {{
+        Ok(_) => {{}}
+        Err(e) => {{ return Err(e); }}
+    }}
+    let r = JNIX_USER_{}(env, a0, a1);
+    jnix_s_pop(env);
+    return r;
+}}
+",
+            first + k
+        );
+    }
+    if !extra.frames.is_empty() {
+        // The context type of each wrapper is put in after parsing (`expand`).
+        s.push_str("pub struct JniXCx { raw: u64 }\n");
+    }
     Ok(s)
 }
 
+/// What a program uses of `std::jni` beyond its natives.
+#[derive(Default)]
+struct Extra {
+    /// It has a `#[jni_on_load]` function.
+    on_load: bool,
+    /// It reads the `Vm` cell (`jni::vm()`, a `Global<T>`), so `JNI_OnLoad` stores it.
+    vm: bool,
+    /// The handle type of the outer object of each `jni::with_local_frame` callee.
+    frames: Vec<String>,
+}
+
+/// The first handle type inside `t`, if any: what makes a value of `t` a scoped handle or
+/// something that holds one (RFC-0011 4.4). A function pointer type holds none.
+fn holds_handle(t: &TyExpr) -> Option<&str> {
+    match t {
+        TyExpr::Named(n) => (is_handle(n) || n == "Env").then_some(n.as_str()),
+        TyExpr::Generic(_, x)
+        | TyExpr::Array(x, _)
+        | TyExpr::ArrayN(x, _)
+        | TyExpr::Slice(x)
+        | TyExpr::Ref(_, x)
+        | TyExpr::Ptr(_, x) => holds_handle(x),
+        TyExpr::Result(a, b) => holds_handle(a).or_else(|| holds_handle(b)),
+        TyExpr::Std(_, xs, _) | TyExpr::StdN(_, xs, _) => xs.iter().find_map(holds_handle),
+        TyExpr::Unit | TyExpr::Fn { .. } => None,
+    }
+}
+
+/// RFC-0011 4.4, "what the borrow checker then gives": a scoped handle (a JNI local
+/// reference, or the `&Env` it belongs to) lives in locals, parameters and results only. It
+/// is never a field, a payload of a user enum, a global, a const or part of a task's state,
+/// so nothing keeps one after the native call or the local frame that made it has ended
+/// (ADR-0037). An owned `Global<T>` may be a field.
+fn check_handle_places(items: &[Item]) -> R<()> {
+    let escapes = |h: &str, what: String, line: usize| {
+        let shown = if h == "Env" {
+            "&Env".to_string()
+        } else {
+            format!("&{h}")
+        };
+        Err(rule(
+            "boundary_handle_escapes",
+            line,
+            format!(
+                "{what} holds a `{shown}`: a JNI local reference ends when its native call or local frame returns, so it lives only in locals, parameters and results; keep the object with `jni::new_global_ref_…(env, r)?` and store the `Global<…>` (RFC-0011 4.4)"
+            ),
+        ))
+    };
+    for it in items {
+        match it {
+            Item::Struct {
+                name, fields, line, ..
+            }
+            | Item::Resource {
+                name, fields, line, ..
+            }
+            | Item::Class {
+                name, fields, line, ..
+            } => {
+                for (f, t) in fields {
+                    if let Some(h) = holds_handle(t) {
+                        return escapes(h, format!("field `{f}` of `{name}`"), *line);
+                    }
+                }
+            }
+            Item::Enum {
+                name,
+                variants,
+                line,
+                ..
+            } => {
+                for (v, ts) in variants {
+                    if let Some(h) = ts.iter().find_map(holds_handle) {
+                        return escapes(h, format!("variant `{v}` of `{name}`"), *line);
+                    }
+                }
+            }
+            Item::Global { name, ty, line, .. } | Item::Const { name, ty, line, .. } => {
+                if let Some(h) = holds_handle(ty) {
+                    return escapes(h, format!("`{name}`"), *line);
+                }
+            }
+            Item::Fn(f) if f.tasks.is_some() || f.tasks_n.is_some() => {
+                let mut tys: Vec<&TyExpr> = f.params.iter().map(|p| &p.ty).collect();
+                tys.push(&f.ret);
+                let mut found = tys.into_iter().find_map(holds_handle).map(str::to_string);
+                super::lower::each_stmt(&f.body, &mut |st| {
+                    if let parse::Stmt::Let { ty: Some(t), .. } = st
+                        && found.is_none()
+                    {
+                        found = holds_handle(t).map(str::to_string);
+                    }
+                });
+                if let Some(h) = found {
+                    return escapes(&h, format!("the task `{}`", f.name), f.line);
+                }
+            }
+            Item::Mod { items, .. } => check_handle_places(items)?,
+            Item::Fn(_) | Item::Extern { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Every function of `items`, inline modules included.
+fn all_fns<'a>(items: &'a [Item], out: &mut Vec<&'a FnDecl>) {
+    for it in items {
+        match it {
+            Item::Fn(f) => out.push(f),
+            Item::Mod { items, .. } => all_fns(items, out),
+            _ => {}
+        }
+    }
+}
+
+fn all_fns_mut<'a>(items: &'a mut [Item], out: &mut Vec<&'a mut FnDecl>) {
+    for it in items {
+        match it {
+            Item::Fn(f) => out.push(f),
+            Item::Mod { items, .. } => all_fns_mut(items, out),
+            _ => {}
+        }
+    }
+}
+
+/// The callee of `jni::with_local_frame(env, capacity, obj, &mut cx, f)`: its outer handle
+/// type and its context type. It is `fn f(env: &Env, obj: &O, cx: &mut C) -> Result<(),
+/// JniError>` with `O` a JNI class and `C` holding no borrow (RFC-0011 4.4).
+fn frame_callee(f: &FnDecl, line: usize) -> R<(String, TyExpr)> {
+    let form = |why: &str| {
+        rule(
+            "jni_frame_callee",
+            line,
+            format!(
+                "`{}` cannot run in `jni::with_local_frame`: {why}; the callee is `fn {}(env: &Env, obj: &JObject, cx: &mut C) -> Result<(), JniError>`, with any JNI class for `obj` and plain data or owned values for `C` (RFC-0011 4.4)",
+                f.name, f.name
+            ),
+        )
+    };
+    if f.jni.is_some() || f.jni_on_load || f.attrs.export.is_some() || f.tasks.is_some() {
+        return Err(form("it is an entry or a task"));
+    }
+    let [env, obj, cx] = f.params.as_slice() else {
+        return Err(form("it must take three parameters"));
+    };
+    if env.ty != TyExpr::Ref(false, Box::new(TyExpr::Named("Env".into()))) {
+        return Err(form("its first parameter must be `env: &Env`"));
+    }
+    let TyExpr::Named(o) = &obj.ty else {
+        return Err(form("its second parameter must be a JNI handle"));
+    };
+    if !is_handle(o) {
+        return Err(form("its second parameter must be a JNI handle"));
+    }
+    let TyExpr::Ref(true, c) = &cx.ty else {
+        return Err(form("its third parameter must be `cx: &mut C`"));
+    };
+    if let Some(h) = holds_handle(c) {
+        let shown = if h == "Env" {
+            "&Env".to_string()
+        } else {
+            format!("&{h}")
+        };
+        return Err(rule(
+            "frame_context_borrows",
+            line,
+            format!(
+                "the context of `{}` holds a `{shown}`: a local reference made inside the frame would leave it through the context and be used after `PopLocalFrame`; pass plain data or an owned `Global<…>` (RFC-0011 4.4)",
+                f.name
+            ),
+        ));
+    }
+    if f.ret
+        != TyExpr::Result(
+            Box::new(TyExpr::Unit),
+            Box::new(TyExpr::Named("JniError".into())),
+        )
+    {
+        return Err(form("it must return `Result<(), JniError>`"));
+    }
+    Ok((o.clone(), (**c).clone()))
+}
+
 /// RFC-0011 4.5 for a program's items: checks every `#[export(jni = …)]` native and returns
-/// the items with the generated glue and `JNI_OnLoad` added, or `None` when the program has no
-/// native.
+/// the items with the generated glue, `JNI_OnLoad` and `std::jni` added, or `None` when the
+/// program has no native.
 pub fn expand(items: &[Item], c_library: bool) -> R<Option<Vec<Item>>> {
     let natives: Vec<(&FnDecl, &str)> = items
         .iter()
@@ -1713,7 +2205,20 @@ pub fn expand(items: &[Item], c_library: bool) -> R<Option<Vec<Item>>> {
             _ => None,
         })
         .collect();
+    let mut every = Vec::new();
+    all_fns(items, &mut every);
+    let on_load: Vec<&FnDecl> = every.iter().copied().filter(|f| f.jni_on_load).collect();
     let Some((first, _)) = natives.first() else {
+        if let Some(f) = on_load.first() {
+            return Err(rule(
+                "not_in_v0",
+                f.line,
+                format!(
+                    "`#[jni_on_load]` on `{}`: the library has no `#[export(jni = …)]` native in its root file, so no `JNI_OnLoad` is generated (RFC-0011 4.8)",
+                    f.name
+                ),
+            ));
+        }
         return Ok(None);
     };
     if !c_library {
@@ -1734,28 +2239,79 @@ pub fn expand(items: &[Item], c_library: bool) -> R<Option<Vec<Item>>> {
                 "jni_reserved",
                 line,
                 format!(
-                    "`{n}` is reserved in a program with a JNI native: the JNI handle types, `Env`, `JniError` and the `JniX…`, `jnix_…` and `JNIX_…` items are generated (ADR-0031)"
+                    "`{n}` is reserved in a program with a JNI native: the JNI handle types, `Env`, `JniError`, the types of `std::jni` (`StrError`, `Vm`, `Global`) and the `JniX…`, `jnix_…` and `JNIX_…` items are generated (ADR-0031, ADR-0037)"
                 ),
             ));
         }
+    }
+    let known = std_functions();
+    let mut extra = Extra::default();
+    for f in &every {
         // The generated helpers make raw JNI calls inside `unsafe`, and the cached classes are
         // what the glue checks against: no user code names them.
-        if let Item::Fn(f) = it {
-            let mut bad = None;
-            super::lower::each_expr(&f.body, &mut |e| match &e.kind {
-                ExprKind::Var(n) | ExprKind::Call(n, _) if generated(n) => {
-                    bad.get_or_insert((n.clone(), e.line));
-                }
-                _ => {}
-            });
-            if let Some((n, line)) = bad {
-                return Err(rule(
-                    "private_item",
-                    line,
-                    format!("`{n}` is generated JNI glue (ADR-0031): user code does not name it"),
-                ));
+        let mut bad = None;
+        let mut unknown = None;
+        super::lower::each_expr(&f.body, &mut |e| match &e.kind {
+            ExprKind::Var(n) | ExprKind::Call(n, _) if generated(n) => {
+                bad.get_or_insert((n.clone(), e.line));
             }
+            ExprKind::Call(n, _) if n.starts_with("jni.") => {
+                if !known.contains(n) {
+                    unknown.get_or_insert((n.clone(), e.line));
+                }
+                if n == "jni.vm" || n.starts_with("jni.new_global_ref_") {
+                    extra.vm = true;
+                }
+            }
+            _ => {}
+        });
+        if let Some((n, line)) = bad {
+            return Err(rule(
+                "private_item",
+                line,
+                format!("`{n}` is generated JNI glue (ADR-0031): user code does not name it"),
+            ));
         }
+        if let Some((n, line)) = unknown {
+            let n = n.replacen('.', "::", 1);
+            return Err(rule(
+                "unknown_item",
+                line,
+                format!(
+                    "`{n}` is not in `std::jni`: the v0 surface is strings, primitive arrays, exceptions, references and local frames (RFC-0011 4.12); calling a Java method or reading a field is raw JNI inside `unsafe` until typed member access is designed (section 11)"
+                ),
+            ));
+        }
+    }
+    check_handle_places(items)?;
+    if on_load.len() > 1 {
+        return Err(rule(
+            "jni_export_duplicate",
+            on_load[1].line,
+            format!(
+                "`{}` and `{}` are both `#[jni_on_load]`: a library has one (RFC-0011 4.8)",
+                on_load[0].name, on_load[1].name
+            ),
+        ));
+    }
+    if let Some(f) = on_load.first() {
+        let env_only = matches!(f.params.as_slice(), [p] if p.ty == TyExpr::Ref(false, Box::new(TyExpr::Named("Env".into()))));
+        let ret = f.ret
+            == TyExpr::Result(
+                Box::new(TyExpr::Unit),
+                Box::new(TyExpr::Named("JniError".into())),
+            );
+        if !env_only || !ret || f.tasks.is_some() {
+            return Err(rule(
+                "jni_export_form",
+                f.line,
+                format!(
+                    "`#[jni_on_load]` is `fn {}(env: &Env) -> Result<(), JniError>` (RFC-0011 4.8)",
+                    f.name
+                ),
+            ));
+        }
+        extra.on_load = true;
     }
     let mut checked = Vec::new();
     let mut seen: BTreeMap<(String, String, String), usize> = BTreeMap::new();
@@ -1778,17 +2334,92 @@ pub fn expand(items: &[Item], c_library: bool) -> R<Option<Vec<Item>>> {
         }
         checked.push(n);
     }
-    let src = program(&checked, first.line)?;
+    // `jni::with_local_frame(env, capacity, obj, &mut cx, f)`: one wrapper per callee `f`.
+    let mut out = items.to_vec();
+    let mut callees: Vec<(String, TyExpr)> = Vec::new();
+    let mut frame_err = None;
+    {
+        let sigs: BTreeMap<String, FnDecl> = every
+            .iter()
+            .map(|f| {
+                let mut g = (*f).clone();
+                g.body = Vec::new();
+                (g.name.clone(), g)
+            })
+            .collect();
+        let mut fns = Vec::new();
+        all_fns_mut(&mut out, &mut fns);
+        for f in fns {
+            super::lower::each_expr_mut(&mut f.body, &mut |e| {
+                let line = e.line;
+                let ExprKind::Call(n, args) = &mut e.kind else {
+                    return;
+                };
+                if n != FRAME || frame_err.is_some() {
+                    return;
+                }
+                let callee = match args.as_slice() {
+                    [_, _, _, _, last] => match &last.kind {
+                        ExprKind::Var(c) => sigs.get(c),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(callee) = callee else {
+                    frame_err = Some(rule(
+                        "jni_frame_callee",
+                        line,
+                        "`jni::with_local_frame(env, capacity, obj, &mut cx, f)` takes five arguments, the last one the name of a function of the program (RFC-0011 4.4)",
+                    ));
+                    return;
+                };
+                match frame_callee(callee, line) {
+                    Ok((obj, cx)) => {
+                        let k = callees
+                            .iter()
+                            .position(|(c, _)| *c == callee.name)
+                            .unwrap_or_else(|| {
+                                callees.push((callee.name.clone(), cx));
+                                extra.frames.push(obj);
+                                callees.len() - 1
+                            });
+                        args.pop();
+                        *n = format!("jnix_frame_{k}");
+                    }
+                    Err(d) => frame_err = Some(d),
+                }
+            });
+        }
+    }
+    if let Some(d) = frame_err {
+        return Err(d);
+    }
+    let src = program(&checked, &extra, first.line)?;
     let mut toks = lex::lex(&src).map_err(|d| internal(&src, d))?;
-    let users: Vec<String> = checked.iter().map(|n| n.user.clone()).collect();
+    let mut users: Vec<String> = checked.iter().map(|n| n.user.clone()).collect();
+    users.extend(on_load.first().map(|f| f.name.clone()));
+    users.extend(callees.iter().map(|(c, _)| c.clone()));
     hygiene(&mut toks, &users);
     let generated_file = parse::parse_file_jni(toks, None, true).map_err(|d| internal(&src, d))?;
-    let mut out = items.to_vec();
     let names: BTreeSet<String> = items
         .iter()
         .filter_map(|it| item_name(it).map(|(n, _)| n.to_string()))
         .collect();
-    for it in generated_file.items {
+    for mut it in generated_file.items {
+        if let Item::Fn(f) = &mut it {
+            // `std::jni`'s functions are called as `jni::f(…)`.
+            if let Some(n) = f.name.strip_prefix("jnix_p_") {
+                f.name = format!("jni.{n}");
+            }
+            // The wrapper of a frame callee takes that callee's context type.
+            if let Some(k) = f.name.strip_prefix("jnix_frame_") {
+                let k: usize = k.parse().expect("a frame wrapper's index");
+                f.params[3].ty = TyExpr::Ref(true, Box::new(callees[k].1.clone()));
+            }
+        }
+        if matches!(&it, Item::Struct { name, .. } if name == "JniXCx") {
+            continue;
+        }
         if let Some((n, line)) = item_name(&it)
             && names.contains(n)
         {

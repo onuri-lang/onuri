@@ -1,0 +1,6 @@
+// Adversarial corpus (#187): an Option payload in a global (not a global v0 has), assigned over
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var O: Option<Conn> = None;
+fn close(c: Conn) { output(c.id); match O { Some(x) => { output(500); } None => { output(600); } } }
+#[entry] fn main() { O = Some(Conn { id: 1 }); O = Some(Conn { id: 2 }); O = None; }

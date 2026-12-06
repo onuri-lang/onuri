@@ -1,0 +1,6 @@
+// Adversarial corpus (#187): Option payloads in a global collection assigned over whole
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Option<Conn>, 4> = FixedVec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { G.clear(); } }
+#[entry] fn main() { let _ = G.push(Some(Conn { id: 1 })); let _ = G.push(Some(Conn { id: 2 })); G = FixedVec::new(); }
