@@ -95,10 +95,11 @@ fn gpu_smith() {
                 gpu::generate(seed).src,
                 "seed {seed} is not deterministic"
             );
-            // The repro text is the same module.
+            // The repro text is the same module (line numbers aside).
+            let print = |src: &str| irsmith::text::print(&common::module(src), &[]);
             assert_eq!(
-                common::module(&k.repro(&["note".into()])),
-                common::module(&k.src),
+                print(&k.repro(&["note".into()])),
+                print(&k.src),
                 "seed {seed}"
             );
         }
