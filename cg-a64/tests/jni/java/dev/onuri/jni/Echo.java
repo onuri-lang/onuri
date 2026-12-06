@@ -3,10 +3,19 @@
 // `cg-a64/tests/jni/echo.onu`, writes the corpus file and runs this class
 // with -Xcheck:jni. Each corpus line is `S` (the same text must come back)
 // or `T` (IllegalArgumentException, a lone surrogate or a string longer
-// than the library's buffer), then the string's UTF-16 units in hex.
+// than the library's buffer), then the string's UTF-16 units in hex. The
+// natives are bound by the generated `JNI_OnLoad` with `RegisterNatives`
+// (RFC-0011 4.5, ADR-0031). Then: a library whose Java declaration differs
+// must fail to load (`Bad`), and a library whose class loader was collected
+// must load again and run (`Reload`, the second argument is its class
+// directory).
 package dev.onuri.jni;
 
+import java.lang.ref.WeakReference;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
 
@@ -101,6 +110,52 @@ public final class Echo {
         if (bad[0] != 0) {
             System.out.println("FAIL " + bad[0] + " wrong results from other threads");
             failed++;
+        }
+        // A Java declaration that differs: the load fails, nothing is bound.
+        try {
+            System.loadLibrary("onuri_jni_bad");
+            System.out.println("FAIL libonuri_jni_bad loaded");
+            failed++;
+        } catch (NoSuchMethodError e) {
+            // expected: the generated JNI_OnLoad's GetStaticMethodID found no
+            // `static native int echo(String)`.
+        }
+        try {
+            Bad.echo("x");
+            System.out.println("FAIL Bad.echo is bound");
+            failed++;
+        } catch (UnsatisfiedLinkError e) {
+            // expected: no `Java_…` symbol, no registration.
+        }
+        // The library of a collected class loader, loaded again.
+        if (args.length > 1) {
+            Path dir = Paths.get(args[1]);
+            WeakReference<ClassLoader> first = new WeakReference<>(null);
+            int a = 0;
+            {
+                URLClassLoader l = new URLClassLoader(new URL[] {dir.toUri().toURL()}, Echo.class.getClassLoader());
+                a = (int) Class.forName("dev.onuri.jni.Reload", true, l).getMethod("ping").invoke(null);
+                first = new WeakReference<>(l);
+                l.close();
+            }
+            int b = -1;
+            for (int i = 0; i < 100 && b < 0; i++) {
+                System.gc();
+                Thread.sleep(100);
+                if (first.get() != null) {
+                    continue;
+                }
+                try {
+                    URLClassLoader l = new URLClassLoader(new URL[] {dir.toUri().toURL()}, Echo.class.getClassLoader());
+                    b = (int) Class.forName("dev.onuri.jni.Reload", true, l).getMethod("ping").invoke(null);
+                } catch (java.lang.reflect.InvocationTargetException | ExceptionInInitializerError | UnsatisfiedLinkError e) {
+                    // the first loader's library not unloaded yet
+                }
+            }
+            if (a != 7 || b != 7) {
+                System.out.println("FAIL reload: " + a + " then " + b);
+                failed++;
+            }
         }
         if (failed == 0) {
             System.out.println("onuri jni round trip: PASS " + n + " cases on " + System.getProperty("os.arch")

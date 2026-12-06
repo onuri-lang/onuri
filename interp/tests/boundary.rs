@@ -952,11 +952,13 @@ fn layout_c_cycles_need_a_raw_pointer() {
 }
 
 #[test]
-fn a_jni_export_shares_no_plain_global() {
-    // Java may call a native on any thread at once (RFC-0011 4.8): a plain global reached
-    // from an export of a C library is `thread_shared_global`, by the frontend or the checker.
+fn a_c_export_shares_no_plain_global() {
+    // Foreign code may call an export on any thread at once (RFC-0011 4.8): a plain global
+    // reached from an export of a C library is `thread_shared_global`, by the frontend or the
+    // checker. (A JNI native is `#[export(jni = …)]`, tested in `jni_export.rs`; a hand-written
+    // `Java_…` symbol is `jni_export_form`.)
     let ds: Vec<Diag> = match lib("global var LAST: i32 = 0;
-#[export(\"Java_dev_onuri_jni_Echo_len\")] pub fn len(e: &Env, cls: u64, s: u64) -> i32 {
+#[export(\"echo_len\")] pub fn len(e: &Env, cls: u64, s: u64) -> i32 {
     var n = 0;
     unsafe { let f = (*e.functions).get; match f { Some(g) => { n = g(e, s); } None => {} } }
     LAST = n;

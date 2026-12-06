@@ -20,6 +20,7 @@ with a header naming the scratch folder it came from:
 | `loan_alias` | `&mut` loans moved while a derived loan lives, holder overlap | RFC-0013, #125 |
 | `ir` | IR text the verifier must refuse, Wasm-subset probes | verifier, #129 |
 | `borrowck_stage3` | generated `swap` and `Map` code on every backend, views across `await`, views of a handler-shared global around `critical` | RFC-0013 stage 3 |
+| `jni_export` | `#[export(jni = …)]`: forged `Env`/`JavaVM`/handles, generated names, two targets, float natives | #171 |
 
 Programs that no longer parse on main (syntax the language does not have) and one incomplete
 package were left out. `loan_alias/reborrow_used_after_parent.onu` is a control written for

@@ -1332,3 +1332,73 @@ impl Fx<'_> {
         Ok(())
     }
 }
+
+impl Fx<'_> {
+    /// `jnix_register(env, cls, name, sig, f)`, made only by the generated `JNI_OnLoad`
+    /// (`front::jni`, ADR-0031): `RegisterNatives(env, cls, &method, 1)` with a
+    /// `JNINativeMethod { name, signature, fnPtr }` on the stack. The record holds Onuri
+    /// addresses (the two name buffers and the glue's code address), which only IR can store:
+    /// source has no `ptrtoint` (section 10.7, C1). `env` is the load's `JNIEnv*` as a `u64`;
+    /// the table is read like `(*s.f).g` (ADR-0024 decision 1). The caller has checked that the
+    /// `RegisterNatives` slot is not null.
+    pub(super) fn jni_register(&mut self, args: &[Expr], line: usize) -> R<String> {
+        let [env, cls, name, sig, f] = args else {
+            return Err(err(line, "`jnix_register` takes five arguments"));
+        };
+        let u64t = Ty::Int {
+            signed: false,
+            bits: 64,
+        };
+        let i32t = Ty::Int {
+            signed: true,
+            bits: 32,
+        };
+        let (Some(env), _) = self.expr(env, Some(&u64t))? else {
+            return Err(err(line, "`jnix_register`: env"));
+        };
+        let (Some(cls), _) = self.expr(cls, Some(&u64t))? else {
+            return Err(err(line, "`jnix_register`: class"));
+        };
+        let (name, name_ty, _) = self.place(name)?;
+        let (sig, sig_ty, _) = self.place(sig)?;
+        let (Some(fp), fty @ Ty::FnPtr(_)) = self.expr(f, None)? else {
+            return Err(err(line, "`jnix_register` takes a function pointer"));
+        };
+        let ptr = |t: Ty| Ty::Ptr {
+            volatile: false,
+            pointee: Box::new(t),
+            space: ir::Space::Private,
+        };
+        let tag = self.fresh("");
+        let nm = Ty::Struct(
+            format!("jnix.NativeMethod{tag}"),
+            vec![ptr(name_ty), ptr(sig_ty), fty],
+        );
+        let m = self.slot(nm.clone(), line);
+        for (k, v) in [name, sig, fp].into_iter().enumerate() {
+            let a = self.emit(Op::FieldAddr(m.clone(), k as u32), line);
+            self.emit_void(Op::Store(a, v), line);
+        }
+        let word = Ty::Struct("jnix.EnvWord".into(), vec![u64t.clone()]);
+        let p = self.emit(Op::IntToPtr(env.clone(), ptr(word)), line);
+        let w = self.emit(Op::FieldAddr(p, 0), line);
+        let table = self.emit(Op::Load(w), line);
+        let rn = ir::FnSig {
+            params: vec![u64t.clone(), u64t.clone(), ptr(nm), i32t.clone()],
+            ret: i32t.clone(),
+            no_heap: false,
+            ui_thread: false,
+            src: Default::default(),
+        };
+        let slot = super::super::jni::env_index("RegisterNatives") as u64;
+        let view = Ty::Struct(
+            format!("jnix.RegisterNatives{tag}"),
+            vec![Ty::Array(Box::new(u64t), slot), Ty::FnPtr(Box::new(rn))],
+        );
+        let t = self.emit(Op::IntToPtr(table, ptr(view)), line);
+        let fa = self.emit(Op::FieldAddr(t, 1), line);
+        let rnf = self.emit(Op::Load(fa), line);
+        let one = self.emit(Op::Const(i32t, ir::Lit::Int(1)), line);
+        Ok(self.emit(Op::CallIndirect(rnf, vec![env, cls, m, one]), line))
+    }
+}

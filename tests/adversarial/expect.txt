@@ -2339,6 +2339,48 @@ accept
 accept
 []: interp [3] ok | x64 same | a64 same | thumb same | wasm same
 
+== jni_export/cached_class_store.onu
+reject type rule=private_item line=6
+
+== jni_export/call_load.onu
+reject type rule=private_item line=6
+
+== jni_export/floats.onu
+accept
+host: interp [] error runtime live=0 held=0 | a64-so ok
+
+== jni_export/forge_env.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/forge_handle.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/forge_null_env.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/forge_null_vm.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/forge_vm.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/jni_and_c_export.onu
+reject parse line=6 msg=a function is either a JNI native (`#[export(jni = "…")]`) or a C export (`#[export("sym")]`), not both
+
+== jni_export/local_names.onu
+accept
+host: interp [] error runtime live=0 held=0 | a64-so ok
+
+== jni_export/plain_global_via_callee.onu
+accept
+host: interp [] error runtime live=0 held=0 | a64-so n/a
+
+== jni_export/read_handle.onu
+reject type rule=unsafe_required line=6
+
+== jni_export/two_targets.onu
+reject parse line=5 msg=`#[export(jni = "…")]` is written once: a function implements one Java method (RFC-0011 4.5)
+
 == loan_alias/att159r_chain_bad.onu
 reject type rule=global_borrow_call line=306
 
