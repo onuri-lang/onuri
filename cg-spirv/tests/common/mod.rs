@@ -75,11 +75,22 @@ pub fn canon(t: &Ty, w: u32) -> u32 {
     }
 }
 
+/// The step budget of one generated kernel's launch (`tests/smith.rs`); the largest take a
+/// small part of it.
+pub const STEP_LIMIT: u64 = 50_000_000;
+
 /// Runs the case on the reference interpreter; gives every buffer afterwards.
 pub fn interp(c: &Case) -> Result<Vec<Vec<u32>>, String> {
+    interp_within(c, None)
+}
+
+/// As [`interp`], with a step budget: a kernel that does not end within `steps` is an error,
+/// not a hang (and so is never sent to a device). Metering makes the run slower.
+pub fn interp_within(c: &Case, steps: Option<u64>) -> Result<Vec<Vec<u32>>, String> {
     let m = module(&c.src);
     let f = m.func(&format!("@{}", c.kernel)).expect("kernel").clone();
     let mut vm = Machine::new(&m, EmbeddedHost::new(0)).map_err(|e| e.to_json())?;
+    vm.step_limit = steps;
     let mut args = Vec::new();
     let mut bufs = Vec::new();
     for ((_, t), a) in f.params.iter().zip(&c.args) {

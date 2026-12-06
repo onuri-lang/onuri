@@ -18,6 +18,7 @@ dependencies = [
 name = "cg-spirv"
 version = "0.1.0"
 dependencies = [
+ "irsmith",
  "onuri-interp",
 ]
 

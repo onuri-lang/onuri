@@ -7,3 +7,6 @@ edition = "2024"
 
 [dependencies]
 onuri-interp = { path = "../interp" }
+
+[dev-dependencies]
+irsmith = { path = "../irsmith" }

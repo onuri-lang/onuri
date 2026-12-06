@@ -363,6 +363,13 @@ fn check_op(f: &Func, i: &ir::Inst) -> Result<(), Diag> {
         Op::BoundsCheck(..) => {
             no("a bounds check traps on failure, and a device trap is RFC-A item 3")
         }
+        // Issue #115: `rodata` (a const table, a text literal) and every other global are host
+        // objects, and a host address is never valid on the device (G2, RFC-0012 4.1). The
+        // device's constant data is RFC-A item 4; until then the address is refused, so no
+        // lowered kernel reads through it.
+        Op::GlobalAddr(_) => no(
+            "a global or `rodata` object is host memory, and a host address is never valid on the device (G2, issue #115); device constant data is RFC-A item 4",
+        ),
         Op::Call(..) => no("calls do not lower yet; only kernel bodies do"),
         Op::Trunc(..) => no("no narrower type lowers"),
         _ => no("not in cg-spirv's subset"),

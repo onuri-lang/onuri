@@ -262,6 +262,115 @@ fn @k(%out: ptr<i32, global>, %v: i32) -> unit {
     assert_eq!(e.kind, "capability", "{}", e.to_json());
 }
 
+/// Issue #115: a const table and a text literal (like every global) are host memory. The
+/// verifier and the interpreter accept a kernel that reads one (the interpreter's GPU host
+/// shares the host's memory), so the backend must refuse the address: a lowered kernel never
+/// reads a host address (G2). The same table in device memory (a stack slot) lowers.
+#[test]
+fn host_rodata_and_globals_are_refused_in_kernels_issue_115() {
+    const P: &str = "%out: ptr<i32, global>, %a: ptr<u32, global>";
+    let with = |decl: &str, body: &str| {
+        format!(
+            "onuri.ir 0\n{decl}\ncap(gpu)\nhandler(kernel)\nfn @k({P}) -> unit {{\n^entry:\n{body}}}\n"
+        )
+    };
+    let read = |elem: &str| {
+        format!(
+            "    %t = global.addr @T\n    %l = gpu.local_id 0\n    %pa = elem.addr %a, %l\n    %x = load %pa\n    %c3 = const u32 3\n    %i = and %x, %c3\n    %p = elem.addr %t, %i\n    %v = load %p\n{elem}    %po = elem.addr %out, %l\n    store %po, %v\n    ret\n"
+        )
+    };
+    let why = "host address is never valid on the device (G2, issue #115)";
+    // A typed const table (`const T: [i32; 4]` in the frontend).
+    let table = with("rodata @T: [i32; 4] = [10, -20, 30, -40]", &read(""));
+    // Today the verifier accepts it and the interpreter runs it: only the backend refuses.
+    let m = module(&table);
+    onuri_interp::check::check(&m).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+    rejects(&table, "global.addr", why);
+    // A text literal's bytes.
+    let text = with(
+        "rodata @T: [u8; 4] = b\"abcd\"",
+        "    %t = global.addr @T\n    ret\n",
+    );
+    rejects(&text, "global.addr", why);
+    // The address alone is refused, also when nothing is read through it.
+    rejects(
+        &with(
+            "rodata @T: [i32; 4] = [10, -20, 30, -40]",
+            "    %t = global.addr @T\n    ret\n",
+        ),
+        "global.addr",
+        why,
+    );
+
+    // The positive counterpart: the table as device memory, filled from constants.
+    let mut body = String::from("    %t = stack.alloc [i32; 4]\n");
+    for (k, v) in [10, -20, 30, -40].iter().enumerate() {
+        body += &format!(
+            "    %k{k} = const u32 {k}\n    %e{k} = const i32 {v}\n    %q{k} = elem.addr %t, %k{k}\n    store %q{k}, %e{k}\n"
+        );
+    }
+    body += "    %l = gpu.local_id 0\n    %pa = elem.addr %a, %l\n    %x = load %pa\n    %c3 = const u32 3\n    %i = and %x, %c3\n    %p = elem.addr %t, %i\n    %v = load %p\n    %po = elem.addr %out, %l\n    store %po, %v\n    ret\n";
+    let device = with("", &body);
+    lowers("table_in_device_memory", &device);
+    // Both forms mean the same on the interpreter, so the refusal loses no meaning.
+    let run = |src: &str| {
+        common::interp(&common::corpus::Case {
+            name: "issue_115".into(),
+            src: src.into(),
+            kernel: "k",
+            args: vec![
+                common::corpus::A::Buf(vec![0; 8]),
+                common::corpus::A::Buf(vec![0, 1, 2, 3, 7, 6, 5, 4]),
+            ],
+            groups: [1, 1],
+            size: [8, 1],
+        })
+        .unwrap()
+    };
+    assert_eq!(run(&table), run(&device));
+    assert_eq!(
+        run(&device)[0],
+        [10, -20, 30, -40, -40, 30, -20, 10].map(|v: i32| v as u32)
+    );
+}
+
+/// Two shapes a structured source program can have that `cfg` refuses today (found by the
+/// `gpu` profile of `irsmith`, ADR-0033 decision 3; tracked in issue #173). A refusal is a
+/// compile error, never a wrong module; the profile avoids both shapes until they lower. When
+/// one starts to lower, move it to the corpus and let the profile make it.
+#[test]
+fn structured_shapes_that_are_still_refused() {
+    // A `return` inside one arm of a selection whose arms otherwise join.
+    let ret_in_arm = kernel(
+        OUT,
+        "    %z = const i32 0\n    %c = lt %v, %z\n    cond_br %c, ^t, ^e\n^t:\n    br ^j\n^e:\n    %d = gt %v, %z\n    cond_br %d, ^r, ^k\n^r:\n    ret\n^k:\n    br ^j\n^j:\n    ret\n",
+    );
+    rejects(
+        &ret_in_arm,
+        "control flow",
+        "a join of two constructs that do not nest",
+    );
+    // A loop with both a `break` and a `return` in its body, in either order.
+    let loop_with = |first: &str, second: &str| {
+        kernel(
+            OUT,
+            &format!(
+                "    %z = const u32 0\n    %zi = const i32 0\n    %q = eq %v, %zi\n    %q2 = lt %v, %zi\n    br ^h(%z)\n^h(%i: u32):\n    %n = const u32 4\n    %c = lt %i, %n\n    cond_br %c, ^b, ^x\n^b:\n    %one = const u32 1\n    %i1 = add.wrap %i, %one\n    cond_br %q, {first}, ^k\n^k:\n    cond_br %q2, {second}, ^k2\n^r:\n    ret\n^k2:\n    br ^h(%i1)\n^x:\n    ret\n"
+            ),
+        )
+    };
+    for (first, second) in [("^x", "^r"), ("^r", "^x")] {
+        rejects(
+            &loop_with(first, second),
+            "control flow",
+            "a block entered from two constructs",
+        );
+    }
+    // Each alone lowers: the loop with only the `break`, and with only the `return`.
+    lowers("loop_break_only", &loop_with("^x", "^k2"));
+    lowers("loop_return_only", &loop_with("^r", "^k2"));
+}
+
 #[test]
 fn unstructurable_control_flow_is_rejected() {
     // An irreducible cycle: ^a and ^b are both entered from the entry.
