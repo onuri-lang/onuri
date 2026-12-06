@@ -1,0 +1,325 @@
+// From the review of #180 (`host.jni`, ADR-0034 decision 3, finding B1): a copy past the
+// buffer a JNI call was given, when that buffer is part of a larger memory object. The host
+// bounded such a copy by the whole object, so it ran from one struct field or array row into
+// the next without an error, which no later test of a safe `std::jni` could then catch.
+// Attacks, one per `run(k, …)`, each with its legal form next to it. Field of a struct
+// (`Two { a, b }`, the call gets `&mut w.a`): `GetStringRegion` (1; legal 2), `NewString`
+// (3; 4), `GetIntArrayRegion` (5; 6), `SetIntArrayRegion` (7; 8), a class name with no NUL
+// inside its field (9; 10). Part of an array, a row of `[[T; 4]; 2]`: the same four (11, 13,
+// 15, 17; legal 12, 14, 16, 18). Part of an array, a pointer to element 4 of `[T; 8]` passed
+// as `&mut T` (a scalar crosses a boundary by `&mut` only): the same four past the array's end (21, 23, 25, 27; legal up to the end 22, 24,
+// 26, 28), and a pointer to a lone value used for two (29). `host.jni` must stop each attack
+// with `outside the buffer` (9: `not NUL-terminated inside its buffer`) before it copies.
+// 30 is the limit ADR-0034 decision 3 states, kept here so that a change of it is seen: a
+// pointer to element 2 of `[u16; 8]` meant as a range of two is copied through to the
+// array's end without an error, because the length of a view is not part of the pointer.
+// lib
+// jni: run 1 s:ABCDEFGH
+// jni: run 2 s:ABCDEFGH
+// jni: run 3 s:ABCDEFGH
+// jni: run 4 s:ABCDEFGH
+// jni: run 5 s:ABCDEFGH
+// jni: run 6 s:ABCDEFGH
+// jni: run 7 s:ABCDEFGH
+// jni: run 8 s:ABCDEFGH
+// jni: run 9 s:ABCDEFGH
+// jni: run 10 s:ABCDEFGH
+// jni: run 11 s:ABCDEFGH
+// jni: run 12 s:ABCDEFGH
+// jni: run 13 s:ABCDEFGH
+// jni: run 14 s:ABCDEFGH
+// jni: run 15 s:ABCDEFGH
+// jni: run 16 s:ABCDEFGH
+// jni: run 17 s:ABCDEFGH
+// jni: run 18 s:ABCDEFGH
+// jni: run 21 s:ABCDEFGH
+// jni: run 22 s:ABCDEFGH
+// jni: run 23 s:ABCDEFGH
+// jni: run 24 s:ABCDEFGH
+// jni: run 25 s:ABCDEFGH
+// jni: run 26 s:ABCDEFGH
+// jni: run 27 s:ABCDEFGH
+// jni: run 28 s:ABCDEFGH
+// jni: run 29 s:ABCDEFGH
+// jni: run 30 s:ABCDEFGH
+
+// struct JNINativeInterface_ (jni.h) twice: the buffer parameters as arrays of 4, and as
+// pointers to one element (what C passes for `buf + 4`; `&mut`, since `&u16` is no boundary
+// type).
+#[layout(c)] pub struct TA {
+    r0: [u64; 6],
+    find: Option<unsafe fn(&Env, &[u8; 4]) -> u64>, // 6 FindClass
+    r7: [u64; 10],
+    clear: Option<unsafe fn(&Env)>, // 17 ExceptionClear
+    r18: [u64; 145],
+    new_string: Option<unsafe fn(&Env, &[u16; 4], i32) -> u64>, // 163 NewString
+    length: Option<unsafe fn(&Env, u64) -> i32>, // 164 GetStringLength
+    r165: [u64; 14],
+    new_ints: Option<unsafe fn(&Env, i32) -> u64>, // 179 NewIntArray
+    r180: [u64; 23],
+    get_ints: Option<unsafe fn(&Env, u64, i32, i32, &mut [i32; 4])>, // 203 GetIntArrayRegion
+    r204: [u64; 7],
+    set_ints: Option<unsafe fn(&Env, u64, i32, i32, &[i32; 4])>, // 211 SetIntArrayRegion
+    r212: [u64; 8],
+    region: Option<unsafe fn(&Env, u64, i32, i32, &mut [u16; 4])>, // 220 GetStringRegion
+}
+#[layout(c)] pub struct TAAt { p: *TA }
+#[layout(c)] pub struct TE {
+    r0: [u64; 163],
+    new_string: Option<unsafe fn(&Env, &mut u16, i32) -> u64>, // 163
+    r164: [u64; 39],
+    get_ints: Option<unsafe fn(&Env, u64, i32, i32, &mut i32)>, // 203
+    r204: [u64; 7],
+    set_ints: Option<unsafe fn(&Env, u64, i32, i32, &mut i32)>, // 211
+    r212: [u64; 8],
+    region: Option<unsafe fn(&Env, u64, i32, i32, &mut u16)>, // 220
+}
+#[layout(c)] pub struct TEAt { p: *TE }
+
+fn ta(env: &Env) -> TAAt {
+    var t = TAAt { p: 0 };
+    unsafe {
+        // Invariant: `env` is the `JNIEnv*` of the call; its first word is the table.
+        t.p = env.functions;
+    }
+    return t;
+}
+fn te(env: &Env) -> TEAt {
+    var t = TEAt { p: 0 };
+    unsafe {
+        // Invariant: as in `ta`.
+        t.p = env.functions;
+    }
+    return t;
+}
+
+// The JNI calls as they are (0 or nothing when the slot is null). None states an invariant:
+// the callers below break them on purpose.
+fn find(env: &Env, n: &[u8; 4]) -> u64 {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).find;
+        match f { Some(g) => { return g(env, n); } None => { return 0u64; } }
+    }
+}
+fn clear(env: &Env) {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).clear;
+        match f { Some(g) => { g(env); } None => {} }
+    }
+}
+fn new_string(env: &Env, b: &[u16; 4], n: i32) -> u64 {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).new_string;
+        match f { Some(g) => { return g(env, b, n); } None => { return 0u64; } }
+    }
+}
+fn length(env: &Env, s: u64) -> i32 {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).length;
+        match f { Some(g) => { return g(env, s); } None => { return -1; } }
+    }
+}
+fn new_ints(env: &Env, n: i32) -> u64 {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).new_ints;
+        match f { Some(g) => { return g(env, n); } None => { return 0u64; } }
+    }
+}
+fn get_ints(env: &Env, a: u64, at: i32, n: i32, b: &mut [i32; 4]) {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).get_ints;
+        match f { Some(g) => { g(env, a, at, n, b); } None => {} }
+    }
+}
+fn set_ints(env: &Env, a: u64, at: i32, n: i32, b: &[i32; 4]) {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).set_ints;
+        match f { Some(g) => { g(env, a, at, n, b); } None => {} }
+    }
+}
+fn region(env: &Env, s: u64, at: i32, n: i32, b: &mut [u16; 4]) {
+    let t = ta(env);
+    unsafe {
+        let f = (*t.p).region;
+        match f { Some(g) => { g(env, s, at, n, b); } None => {} }
+    }
+}
+fn new_string_at(env: &Env, b: &mut u16, n: i32) -> u64 {
+    let t = te(env);
+    unsafe {
+        let f = (*t.p).new_string;
+        match f { Some(g) => { return g(env, b, n); } None => { return 0u64; } }
+    }
+}
+fn get_ints_at(env: &Env, a: u64, at: i32, n: i32, b: &mut i32) {
+    let t = te(env);
+    unsafe {
+        let f = (*t.p).get_ints;
+        match f { Some(g) => { g(env, a, at, n, b); } None => {} }
+    }
+}
+fn set_ints_at(env: &Env, a: u64, at: i32, n: i32, b: &mut i32) {
+    let t = te(env);
+    unsafe {
+        let f = (*t.p).set_ints;
+        match f { Some(g) => { g(env, a, at, n, b); } None => {} }
+    }
+}
+fn region_at(env: &Env, s: u64, at: i32, n: i32, b: &mut u16) {
+    let t = te(env);
+    unsafe {
+        let f = (*t.p).region;
+        match f { Some(g) => { g(env, s, at, n, b); } None => {} }
+    }
+}
+
+struct Two { a: [u16; 4], b: [u16; 4] }
+struct TwoI { a: [i32; 4], b: [i32; 4] }
+struct Name { a: [u8; 4], b: [u8; 4] }
+struct Lone { one: u16, t: [u16; 4] }
+struct Wide { u: [u16; 8], t: [u16; 4] }
+struct WideI { u: [i32; 8], t: [i32; 4] }
+
+fn raw_of(s: Option<&JString>) -> u64 {
+    match s {
+        Some(x) => { unsafe { return x.raw; } }
+        None => { return 0u64; }
+    }
+}
+
+// `run(k, s)` with `s` = "ABCDEFGH". An odd `k` is an attack and never returns; the even one
+// after it is the same call inside its buffer, and returns what shows the copy and that the
+// neighbour (7 in every element) is as it was.
+#[export(jni = "dev.x.Buf.run")]
+pub fn run(env: &Env, cls: &JClass, k: i32, s: Option<&JString>) -> i32 {
+    let sr = raw_of(s);
+    // A field of a struct.
+    if k == 1 || k == 2 {
+        var w = Two { a: [0u16; 4], b: [7u16; 4] };
+        var n = 4;
+        if k == 1 { n = 8; }
+        region(env, sr, 0, n, &mut w.a);
+        return (w.a[3] as i32) * 100 + (w.b[0] as i32);
+    }
+    if k == 3 || k == 4 {
+        let w = Two { a: [0x41u16; 4], b: [7u16; 4] };
+        var n = 4;
+        if k == 3 { n = 8; }
+        return length(env, new_string(env, &w.a, n));
+    }
+    if k == 5 || k == 6 {
+        let arr = new_ints(env, 8);
+        var w = TwoI { a: [1; 4], b: [7; 4] };
+        var n = 4;
+        if k == 5 { n = 8; }
+        get_ints(env, arr, 0, n, &mut w.a);
+        return w.a[3] * 100 + w.b[0];
+    }
+    if k == 7 || k == 8 {
+        let arr = new_ints(env, 8);
+        let w = TwoI { a: [5; 4], b: [7; 4] };
+        var n = 4;
+        if k == 7 { n = 8; }
+        set_ints(env, arr, 0, n, &w.a);
+        var out = TwoI { a: [0; 4], b: [0; 4] };
+        get_ints(env, arr, 2, 4, &mut out.a);
+        return out.a[0] * 100 + out.a[3];
+    }
+    if k == 9 || k == 10 {
+        // "[I" with its NUL inside the field, or four bytes with the NUL in the next one.
+        var w = Name { a: [0x5bu8, 0x49u8, 0u8, 0u8], b: [0u8; 4] };
+        if k == 9 {
+            w.a[2] = 0x49u8;
+            w.a[3] = 0x49u8;
+        }
+        let c = find(env, &w.a);
+        clear(env);
+        if c != 0u64 { return 1; }
+        return 0;
+    }
+    // A row of an array of arrays.
+    if k == 11 || k == 12 {
+        var m = [[7u16; 4]; 2];
+        var n = 4;
+        if k == 11 { n = 8; }
+        region(env, sr, 0, n, &mut m[0]);
+        return (m[0][3] as i32) * 100 + (m[1][0] as i32);
+    }
+    if k == 13 || k == 14 {
+        let m = [[0x41u16; 4]; 2];
+        var n = 4;
+        if k == 13 { n = 8; }
+        return length(env, new_string(env, &m[0], n));
+    }
+    if k == 15 || k == 16 {
+        let arr = new_ints(env, 8);
+        var m = [[7; 4]; 2];
+        var n = 4;
+        if k == 15 { n = 8; }
+        get_ints(env, arr, 0, n, &mut m[0]);
+        return m[0][3] * 100 + m[1][0];
+    }
+    if k == 17 || k == 18 {
+        let arr = new_ints(env, 8);
+        let m = [[5; 4]; 2];
+        var n = 4;
+        if k == 17 { n = 8; }
+        set_ints(env, arr, 0, n, &m[0]);
+        var out = TwoI { a: [0; 4], b: [0; 4] };
+        get_ints(env, arr, 2, 4, &mut out.a);
+        return out.a[0] * 100 + out.a[3];
+    }
+    // A pointer to element 4 of an array of 8 (itself a field, so the memory object goes on
+    // after it): four elements are left.
+    if k == 21 || k == 22 {
+        var w = Wide { u: [0u16; 8], t: [7u16; 4] };
+        var n = 4;
+        if k == 21 { n = 5; }
+        region_at(env, sr, 0, n, &mut w.u[4]);
+        return (w.u[7] as i32) * 100 + (w.u[3] as i32) + (w.t[0] as i32);
+    }
+    if k == 23 || k == 24 {
+        var w = Wide { u: [0x41u16; 8], t: [7u16; 4] };
+        var n = 4;
+        if k == 23 { n = 5; }
+        return length(env, new_string_at(env, &mut w.u[4], n));
+    }
+    if k == 25 || k == 26 {
+        let arr = new_ints(env, 8);
+        var w = WideI { u: [1; 8], t: [7; 4] };
+        var n = 4;
+        if k == 25 { n = 5; }
+        get_ints_at(env, arr, 0, n, &mut w.u[4]);
+        return w.u[7] * 100 + w.u[3] + w.t[0];
+    }
+    if k == 27 || k == 28 {
+        let arr = new_ints(env, 8);
+        var w = WideI { u: [5; 8], t: [7; 4] };
+        var n = 4;
+        if k == 27 { n = 5; }
+        set_ints_at(env, arr, 0, n, &mut w.u[4]);
+        var out = TwoI { a: [0; 4], b: [0; 4] };
+        get_ints(env, arr, 2, 4, &mut out.a);
+        return out.a[0] * 100 + out.a[3];
+    }
+    if k == 29 {
+        // A lone value (a field with an array after it) is a buffer of one.
+        var w = Lone { one: 0u16, t: [7u16; 4] };
+        region_at(env, sr, 0, 2, &mut w.one);
+        return (w.one as i32) + (w.t[0] as i32);
+    }
+    if k == 30 {
+        // Not stopped (the stated limit): the range meant is `u[2..4]`, six units are written.
+        var w = Wide { u: [0u16; 8], t: [7u16; 4] };
+        region_at(env, sr, 0, 6, &mut w.u[2]);
+        return (w.u[7] as i32) * 100 + (w.t[0] as i32);
+    }
+    return -100;
+}

@@ -17,6 +17,10 @@
 //! `// export: sym 0` calls that export with those arguments; the program's `host_*` externs
 //! return zero and are logged (`calls=[…]`).
 //!
+//! A library with `#[export(jni = …)]` natives runs on the interpreter's JVM (`host.jni`,
+//! RFC-0011 core step 4): the generated `JNI_OnLoad` against a HotSpot model that declares
+//! each native, then one Java call per `// jni: method args…` line ([`jni_run`]).
+//!
 //! Wasm (`cg-wasm`, the Web L1 subset) runs on Node.js when it is installed. Without Node.js
 //! (and for x64 off Linux x86-64) a column says only `lowered` or `n/a`: the runner compares
 //! that much and skips the run result.
@@ -138,6 +142,12 @@ pub fn observe(path: &Path) -> String {
         || src.contains("// export:")
         || src.contains("// host re-enters on `output`")
         || m.externs.iter().any(|e| e.name == "@ext_call");
+    if lib
+        && !path.is_dir()
+        && onuri_interp::front::jni::natives_of(&src).is_ok_and(|n| !n.is_empty())
+    {
+        return format!("accept\n{}", jni_run(&m, &src));
+    }
     if reentrant {
         return format!("accept\n{}", host_run(&m, &src, lib));
     }
@@ -635,6 +645,151 @@ impl Host for Reentry {
         0
     }
     fn mmio_write(&mut self, _addr: u64, _value: u64) {}
+}
+
+/// One argument of a `// jni:` call, by the Java type `d` of its descriptor: an integer, a
+/// float, `true`/`false` (or a raw `jboolean` byte), `null`, `s:text` (a `String`; `_` is not
+/// special, the text has no spaces), `u:d800,41` (a `String` of these UTF-16 units, hex),
+/// `obj:java/lang/Integer` (an instance of that class) or `ref:0x77000010` (a raw reference).
+fn jni_arg(d: &str, a: &str) -> onuri_interp::jni_host::JVal {
+    use onuri_interp::jni_host::{JVal, Obj};
+    let bad = || -> ! { panic!("`// jni:` argument `{a}` for the Java type `{d}`") };
+    if let Some(r) = a.strip_prefix("ref:") {
+        let r = r.trim_start_matches("0x");
+        return JVal::Ref(u64::from_str_radix(r, 16).unwrap_or_else(|_| bad()));
+    }
+    match d {
+        "Z" => JVal::Z(match a {
+            "true" => 1,
+            "false" => 0,
+            n => n.parse().unwrap_or_else(|_| bad()),
+        }),
+        "B" => JVal::B(a.parse().unwrap_or_else(|_| bad())),
+        "C" => JVal::C(a.parse().unwrap_or_else(|_| bad())),
+        "S" => JVal::S(a.parse().unwrap_or_else(|_| bad())),
+        "I" => JVal::I(a.parse().unwrap_or_else(|_| bad())),
+        "J" => JVal::J(a.parse().unwrap_or_else(|_| bad())),
+        "F" => JVal::F(a.parse().unwrap_or_else(|_| bad())),
+        "D" => JVal::D(a.parse().unwrap_or_else(|_| bad())),
+        _ if a == "null" => JVal::L(None),
+        _ => JVal::L(Some(if let Some(t) = a.strip_prefix("s:") {
+            Obj::Str(t.encode_utf16().collect())
+        } else if let Some(u) = a.strip_prefix("u:") {
+            Obj::Str(
+                u.split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| u16::from_str_radix(x, 16).unwrap_or_else(|_| bad()))
+                    .collect(),
+            )
+        } else if let Some(c) = a.strip_prefix("obj:") {
+            Obj::Other(c.to_string())
+        } else {
+            bad()
+        })),
+    }
+}
+
+/// A JNI library on `host.jni`: the load, then each `// jni: method args…` call in order on
+/// one machine (`// jni: @thread` continues on a new Java thread). One line per step: the
+/// result, the exception left pending (then cleared, as a Java caller that catches it), or
+/// the trap or host error that stopped the call.
+fn jni_run(m: &Module, src: &str) -> String {
+    use onuri_interp::jni_host::{JVal, JniHost, Model, Obj};
+    let natives = onuri_interp::front::jni::natives_of(src).unwrap();
+    let short = |s: &str| -> String { s.chars().take(200).collect() };
+    let show = |v: &JVal| match v {
+        JVal::L(Some(Obj::Str(u))) => match String::from_utf16(u) {
+            Ok(t) => format!("String({t:?})"),
+            Err(_) => format!("String({u:x?})"),
+        },
+        v => format!("{v:?}"),
+    };
+    let mut lines = onuri_interp::interp::with_stack(|| {
+        let mut vm = Machine::new(m, JniHost::new(Model::for_source(src).unwrap())).unwrap();
+        let mut out = Vec::new();
+        let pending = |vm: &mut Machine<JniHost>| match vm.host.jvm.pending() {
+            Some((c, msg)) => {
+                vm.host.jvm.clear_pending();
+                format!(" pending={c}({msg:?})")
+            }
+            None => String::new(),
+        };
+        let load = match vm.jni_on_load() {
+            Ok(v) => format!("load={v}"),
+            Err(d) if d.kind == "trap" => format!("load trap {}", short(&d.msg)),
+            Err(d) => format!("load error {}", short(&d.msg)),
+        };
+        let p = pending(&mut vm);
+        out.push(format!(
+            "host: jni {load}{p} natives={} globals={}",
+            vm.host.jvm.natives.len(),
+            vm.host.jvm.global_count()
+        ));
+        for l in src.lines() {
+            let Some(call) = l.strip_prefix("// jni: ") else {
+                continue;
+            };
+            let mut it = call.split_whitespace();
+            let name = it.next().expect("`// jni:` names a method");
+            if name == "@thread" {
+                let t = vm.host.jvm.new_thread(true);
+                vm.host.jvm.set_thread(t);
+                out.push(format!("jni @thread {t}"));
+                continue;
+            }
+            let n = natives
+                .iter()
+                .find(|n| n.method == name)
+                .unwrap_or_else(|| panic!("`// jni: {name}`: no such native"));
+            let args: Vec<&str> = it.collect();
+            let ptys = n.desc[1..n.desc.find(')').unwrap()].to_string();
+            // The parameters of the descriptor, one string each.
+            let mut tys = Vec::new();
+            let b: Vec<char> = ptys.chars().collect();
+            let mut i = 0;
+            while i < b.len() {
+                let s0 = i;
+                while b[i] == '[' {
+                    i += 1;
+                }
+                if b[i] == 'L' {
+                    while b[i] != ';' {
+                        i += 1;
+                    }
+                }
+                i += 1;
+                tys.push(b[s0..i].iter().collect::<String>());
+            }
+            assert_eq!(tys.len(), args.len(), "`// jni: {call}` arguments");
+            let vals: Vec<JVal> = tys.iter().zip(&args).map(|(d, a)| jni_arg(d, a)).collect();
+            let recv = (!n.is_static).then(|| Obj::Other(n.class.clone()));
+            let r = match vm.call_native(&n.class, &n.method, &n.desc, recv, &vals) {
+                Ok(v) => show(&v),
+                Err(d) if d.kind == "trap" => format!("trap {}", short(&d.msg)),
+                Err(d) => format!("error {}", short(&d.msg)),
+            };
+            let p = pending(&mut vm);
+            out.push(format!(
+                "jni {call}: {r}{p} locals={} globals={}",
+                vm.host.jvm.local_count(),
+                vm.host.jvm.global_count()
+            ));
+        }
+        out
+    });
+    let so = cg_a64::lower::lower_so(
+        m,
+        &cg_a64::lower::SoOptions {
+            soname: "libadv.so".into(),
+            needed: vec![],
+        },
+    );
+    lines[0] += if so.is_ok() {
+        " | a64-so ok"
+    } else {
+        " | a64-so n/a"
+    };
+    lines.join("\n")
 }
 
 fn host_run(m: &Module, src: &str, lib: bool) -> String {

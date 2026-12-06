@@ -7,6 +7,7 @@ pub mod front;
 pub mod host;
 pub mod interp;
 pub mod ir;
+pub mod jni_host;
 pub mod native_activity;
 pub mod parse;
 pub mod pilot;

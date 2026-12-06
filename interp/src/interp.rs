@@ -110,6 +110,25 @@ pub trait Host {
     fn reentered(&mut self, _ret: &Val) -> Result<(), String> {
         Ok(())
     }
+    /// A plain `load` of a `ty` at the foreign address `addr`: the read behind `(*s.f).g`
+    /// (RFC-0011 section 10.7, J1), which lowers to `inttoptr` to a non-volatile pointer,
+    /// `field.addr` and `load`. `None`: this host maps nothing there (`host.jni` maps the
+    /// `JNIEnv` and `JavaVM` tables, RFC-0011 core step 4).
+    fn foreign_load(&mut self, _addr: u64, _ty: &Ty) -> Option<Result<Val, String>> {
+        None
+    }
+    /// A `call_indirect` through the foreign code address `addr` (no function of the module):
+    /// the result in a C register, which the interpreter reads at the call's result type as a
+    /// backend does after a foreign call (narrow integers cut, a `bool` above 1 a
+    /// `boundary_bool` trap; a float as its bits). `None`: no host function is there.
+    fn foreign_call(
+        &mut self,
+        _addr: u64,
+        _args: &[Val],
+        _mem: &mut Memory,
+    ) -> Option<Result<u64, String>> {
+        None
+    }
 }
 
 /// The workgroup an invocation belongs to and its shared memory (one object per `gpu.shared_alloc`).
@@ -176,6 +195,9 @@ struct Obj {
     readonly: bool,
     /// Returned by `heap.alloc*`: the only objects `heap.free` accepts.
     heap: bool,
+    /// The type the object was allocated as (its slots are that type's scalar leaves), when
+    /// the allocation knows it: what [`Memory::extent`] reads.
+    ty: Option<Ty>,
 }
 
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
@@ -220,8 +242,64 @@ impl Memory {
             freed: false,
             readonly: false,
             heap: false,
+            ty: None,
         });
         self.objs.len() - 1
+    }
+
+    /// [`Memory::alloc`] of one value of type `t`, whose layout the object remembers.
+    fn alloc_ty(&mut self, t: Ty) -> usize {
+        let obj = self.alloc(slots(&t), None);
+        self.objs[obj].ty = Some(t);
+        obj
+    }
+
+    /// How many consecutive values of `es` slots each lie between the slot `p` points at and
+    /// the end of the innermost array of its memory object that this slot starts an element
+    /// of (an array whose elements tile such a value: `es` is a multiple of their slots); 1
+    /// when it starts no such element (a struct field, a lone value). `None` when `p` is no
+    /// pointer into an object whose allocation type is known.
+    /// Hosts bound a foreign copy through a pointer with it (`host.jni`, ADR-0034 decision 3):
+    /// the memory object is the whole struct or array a pointer was derived from, so its end
+    /// alone would let a copy run from one field into the next.
+    pub fn extent(&self, p: &Val, es: u64) -> Option<u64> {
+        fn walk(t: &Ty, at: u64, es: u64) -> Option<u64> {
+            match t {
+                Ty::Array(e, n) => {
+                    let s = slots(e);
+                    if s == 0 || at >= s * n {
+                        return None;
+                    }
+                    let (k, r) = (at / s, at % s);
+                    walk(e, r, es).or((r == 0 && es.is_multiple_of(s)).then(|| (n - k) / (es / s)))
+                }
+                Ty::Struct(_, fs) => {
+                    let mut base = 0;
+                    for f in fs {
+                        let s = slots(f);
+                        if at < base + s {
+                            return walk(f, at - base, es);
+                        }
+                        base += s;
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        let Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            ..
+        } = p
+        else {
+            return None;
+        };
+        let o = &self.objs[*obj];
+        let t = o.ty.as_ref()?;
+        if *idx >= o.slots.len() as u64 {
+            return Some(0);
+        }
+        Some(walk(t, *idx, es).unwrap_or(1))
     }
 
     fn resolve(&self, p: &Val, off: u64) -> Result<(usize, usize), String> {
@@ -290,6 +368,7 @@ impl Memory {
     pub fn alloc_array(&mut self, elem: Ty, vals: Vec<Val>) -> Val {
         let n = vals.len() as u64;
         let obj = self.alloc(n, None);
+        self.objs[obj].ty = Some(Ty::Array(Box::new(elem.clone()), n));
         for (k, v) in vals.into_iter().enumerate() {
             self.objs[obj].slots[k] = Some(v);
         }
@@ -972,6 +1051,13 @@ impl<'m, H: Host> Machine<'m, H> {
             if let Some(bs) = &g.bytes {
                 let idx = m.mem.alloc(bs.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
+                o.ty = Some(Ty::Array(
+                    Box::new(Ty::Int {
+                        signed: false,
+                        bits: 8,
+                    }),
+                    bs.len() as u64,
+                ));
                 for (slot, b) in o.slots.iter_mut().zip(bs) {
                     *slot = Some(Val::Int {
                         v: *b as u64,
@@ -996,6 +1082,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
                 let idx = m.mem.alloc(vals.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
+                if slots(&g.ty) == o.slots.len() as u64 {
+                    o.ty = Some(g.ty.clone());
+                }
                 for (slot, v) in o.slots.iter_mut().zip(vals) {
                     *slot = Some(v);
                 }
@@ -1035,8 +1124,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Err(Fault::Halt) => unreachable!(),
                 });
             }
-            let n = slots(&g.ty);
-            let idx = m.mem.alloc(n, None);
+            let idx = m.mem.alloc_ty(g.ty.clone());
             for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
                 *s = vals[k % vals.len()].clone();
             }
@@ -1810,6 +1898,7 @@ impl<'m, H: Host> Machine<'m, H> {
         self.heap_live = live;
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
+        self.mem.objs[obj].ty = Some(Ty::Array(Box::new(t.clone()), n));
         Some(Val::Ptr {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
@@ -1821,7 +1910,7 @@ impl<'m, H: Host> Machine<'m, H> {
     fn new_obj(&mut self, t: &Ty) -> Val {
         Val::Ptr {
             loc: Loc::Obj {
-                obj: self.mem.alloc(slots(t), None),
+                obj: self.mem.alloc_ty(t.clone()),
                 idx: 0,
             },
             volatile: false,
@@ -1881,14 +1970,80 @@ impl<'m, H: Host> Machine<'m, H> {
             ));
         }
         let Some(f) = f else {
-            return Err(rt(
-                line,
-                format!("call_indirect through `{p}`, which points at no function"),
-            ));
+            return self.foreign_call(inst, p, a, env);
         };
         let args = call_args(a, env, line)?;
         self.call(&f.name, args, line)
             .map_err(|e| at_call(e, &f.name, line))
+    }
+
+    /// `call_indirect` through an address that is no function of the module: a host function
+    /// ([`Host::foreign_call`]), or nothing (a runtime error; natively a fault).
+    #[inline(never)]
+    fn foreign_call(
+        &mut self,
+        inst: &Inst,
+        p: &str,
+        a: &[String],
+        env: &HashMap<&str, Val>,
+    ) -> Result<Val, Fault> {
+        let line = inst.line;
+        let none = || {
+            rt(
+                line,
+                format!("call_indirect through `{p}`, which points at no function"),
+            )
+        };
+        let Some(Val::Int { v: addr, .. }) = env.get(p) else {
+            return Err(none());
+        };
+        let args = call_args(a, env, line)?;
+        let r = match self.host.foreign_call(*addr, &args, &mut self.mem) {
+            Some(r) => r.map_err(|m| rt(line, m))?,
+            None => return Err(none()),
+        };
+        let ret = self
+            .indirect
+            .get(&(inst as *const Inst as usize))
+            .map(|s| s.ret.clone())
+            .ok_or_else(|| rt(line, "call_indirect without a static type"))?;
+        Ok(match ret {
+            Ty::Unit => Val::Unit,
+            Ty::Int { signed, bits } => Val::Int {
+                v: mask(r, bits),
+                signed,
+                bits,
+            },
+            // RFC-0011 section 10.7 (I3): a foreign `bool` is 0 or 1, checked at the boundary.
+            Ty::Bool if r & 0xff > 1 => {
+                return Err(Fault::Err(
+                    Diag::new(
+                        "trap",
+                        line,
+                        format!(
+                            "boundary_bool: foreign code returned {} as a `bool`",
+                            r & 0xff
+                        ),
+                    )
+                    .with("trap", "boundary_bool"),
+                ));
+            }
+            Ty::Bool => Val::Bool(r & 0xff == 1),
+            Ty::Float { bits: 32 } => Val::Float {
+                v: f32::from_bits(r as u32) as f64,
+                bits: 32,
+            },
+            Ty::Float { bits } => Val::Float {
+                v: f64::from_bits(r),
+                bits,
+            },
+            t => {
+                return Err(rt(
+                    line,
+                    format!("a foreign call cannot return {t:?} to the interpreter"),
+                ));
+            }
+        })
     }
 
     fn step(&mut self, inst: &Inst, env: &HashMap<&str, Val>) -> Result<Val, Fault> {
@@ -2203,6 +2358,19 @@ impl<'m, H: Host> Machine<'m, H> {
                 {
                     return Err(rt(line, "cannot load a whole array; use elem.addr"));
                 }
+                if let (
+                    Op::Load(_),
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr),
+                        volatile: false,
+                        pointee,
+                        ..
+                    },
+                ) = (&inst.op, &p)
+                    && let Some(r) = self.host.foreign_load(*addr, pointee)
+                {
+                    return r.map_err(|m| rt(line, m));
+                }
                 self.mem.read(&p, 0).map_err(|m| rt(line, m))?
             }
             Op::Store(p, v) | Op::AtomicStore(p, v) => {
@@ -2286,6 +2454,29 @@ impl<'m, H: Host> Machine<'m, H> {
                         tag,
                     }
                 }
+                // A foreign address (`inttoptr`, RFC-0011 section 10.7 J1): byte arithmetic, as
+                // natively. Only a host that maps the address can be read there.
+                (
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr),
+                        volatile: false,
+                        pointee,
+                        tag,
+                    },
+                    Val::Int { v, signed, bits },
+                ) => {
+                    let elem = match pointee {
+                        Ty::Array(e, _) => *e,
+                        t => t,
+                    };
+                    let i = to_i128(v, signed, bits) as u64;
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr.wrapping_add(i.wrapping_mul(elem.size().unwrap_or(0)))),
+                        volatile: false,
+                        pointee: elem,
+                        tag,
+                    }
+                }
                 (p, i) => {
                     return Err(rt(
                         line,
@@ -2309,6 +2500,22 @@ impl<'m, H: Host> Machine<'m, H> {
                             idx: idx + off,
                         },
                         volatile,
+                        pointee: fs[*k as usize].clone(),
+                        tag,
+                    }
+                }
+                // A field of a `#[layout(c)]` struct at a foreign address: IR structs are
+                // packed (the frontend wrote the padding), so the offset is the sizes before.
+                Val::Ptr {
+                    loc: Loc::Mmio(addr),
+                    volatile: false,
+                    pointee: Ty::Struct(_, fs),
+                    tag,
+                } if (*k as usize) < fs.len() => {
+                    let off: u64 = fs[..*k as usize].iter().filter_map(Ty::size).sum();
+                    Val::Ptr {
+                        loc: Loc::Mmio(addr.wrapping_add(off)),
+                        volatile: false,
                         pointee: fs[*k as usize].clone(),
                         tag,
                     }

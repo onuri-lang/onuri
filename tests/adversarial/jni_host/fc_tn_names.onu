@@ -1,0 +1,16 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034; issue #177).
+// Attacks: item 3: `fc` and `tn`, locals of the generated `jnix_n_throw`, as a program's functions and locals; the glue's throw path runs (`Err` with nothing pending).
+// lib
+// jni: a s:x
+// jni: a null
+// jni: a obj:java/lang/Integer
+fn fc() -> i32 { return 1; }
+fn tn() -> i32 { let fc = 2; let tn = 3; return fc + tn; }
+#[export(jni = "dev.x.A.a")]
+pub fn a(env: &Env, cls: &JClass, s: Option<&JString>) -> Result<i32, JniError> {
+    if fc() + tn() != 6 { return Ok(0); }
+    match s {
+        Some(_) => { return Ok(6); }
+        None => { return Err(JniError::Detached); }
+    }
+}

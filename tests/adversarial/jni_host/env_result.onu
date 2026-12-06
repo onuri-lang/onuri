@@ -1,0 +1,6 @@
+// From the PR of RFC-0011 core step 4 (`host.jni`, ADR-0034; issue #177).
+// Attacks: item 1: a function that returns an `Env`.
+// lib
+fn g(e: &Env) -> Env { return *e; }
+#[export(jni = "dev.x.A.a")]
+pub fn a(env: &Env, cls: &JClass) -> bool { return true; }
