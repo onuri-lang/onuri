@@ -1,0 +1,12 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. As `mut_vec_ref_arg_stale_buffer`, with the stale `&mut Vec` used as the receiver of `push` (a generated method), then read.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+#[entry] fn main() {
+    var v: Vec<u32> = Vec::new();
+    v.push(1); v.push(2); v.push(3);
+    let r = &mut v;
+    v[1] = 7;
+    r.push(4);
+    output(r[1]);
+}

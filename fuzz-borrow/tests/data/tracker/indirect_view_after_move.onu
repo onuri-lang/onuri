@@ -1,0 +1,14 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. In a function that also makes an indirect call: a view read after its collection was moved to another name.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+fn double(x: u32) -> u32 { return x * 2; }
+#[entry] fn main() {
+    let f: fn(u32) -> u32 = double;
+    let x = f(1);
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let s = fv.as_slice();
+    let w = fv;
+    output(s[1] + w.len() + x);
+}

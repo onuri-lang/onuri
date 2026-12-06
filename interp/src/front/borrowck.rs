@@ -527,28 +527,55 @@ pub fn compile_marked(src: &str, cand: Candidate) -> Result<Marked, Diag> {
 
 /// The functions of `m` as the interpreter's loan tracker runs them (RFC-0013 §11.4,
 /// `Machine::enable_loan_tracker`): each function's marked IR with, per instruction, what the
-/// tracker does there. A function is left out, and then runs as plain IR, when its marked IR
-/// is not the module's function with the markers put back (a task's poll function, which the
-/// state machine rewrites after the capture), or when it holds a `call_indirect` (the
-/// interpreter knows that instruction's type by its place in the module).
+/// tracker does there.
+///
+/// The frontend rewrites some functions after their marked IR is captured: a task's poll
+/// function (`keep_across_await` computes the views of literals again after an `await`, and
+/// the function is marked `nonblocking`), and, in a C library, a function with a guarded
+/// foreign call or a null-checked entry. For those the markers are put back into the module's
+/// function ([`remark`]). Either way a function is listed only when erasing the markers of
+/// what the tracker runs gives exactly the module's function, so the program that runs is the
+/// program that was compiled. A function for which that fails runs as plain IR and is named
+/// in `untracked`: a run of it is no evidence about loans, and the fuzzer counts it.
 pub fn loan_funcs(m: &Marked) -> crate::interp::LoanFuncs {
     use crate::interp::{LoanAct, LoanFunc};
     let mut out = crate::interp::LoanFuncs::default();
     for mf in &m.funcs {
+        // A captured function that is not in the module never runs.
+        let Some(fin) = m.module.func(&mf.func.name) else {
+            continue;
+        };
+        // The module's types are IR types: the frontend erases the source-only parts of its
+        // function-pointer types last (`Module::erase_source_types`), after the capture.
+        let mut typed = mf.clone();
+        typed.func.erase_source_types();
+        let mf = &typed;
         let mut plain = mf.func.clone();
         erase(&mut plain);
-        let indirect = plain
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i.op, Op::CallIndirect(..)));
-        if indirect || m.module.func(&plain.name) != Some(&plain) {
+        // Where each call of the marked function is in the function the tracker runs.
+        let (func, at) = if plain == *fin {
+            (mf.func.clone(), None)
+        } else if let Some((f, at)) = remark(mf, fin) {
+            (f, Some(at))
+        } else {
+            out.untracked.push(mf.func.name.clone());
             continue;
-        }
-        let calls: HashMap<(usize, usize), &CallSite> =
-            mf.calls.iter().map(|c| ((c.block, c.inst), c)).collect();
-        let acts = mf
-            .func
+        };
+        let calls: HashMap<(usize, usize), &CallSite> = mf
+            .calls
+            .iter()
+            .filter_map(|c| {
+                let k = (c.block, c.inst);
+                Some((
+                    match &at {
+                        Some(at) => *at.get(&k)?,
+                        None => k,
+                    },
+                    c,
+                ))
+            })
+            .collect();
+        let acts = func
             .blocks
             .iter()
             .enumerate()
@@ -586,15 +613,182 @@ pub fn loan_funcs(m: &Marked) -> crate::interp::LoanFuncs {
                     .collect()
             })
             .collect();
-        out.funcs.insert(
-            mf.func.name.clone(),
-            LoanFunc {
-                func: mf.func.clone(),
-                acts,
-            },
-        );
+        out.funcs
+            .insert(mf.func.name.clone(), LoanFunc { func, acts });
     }
     out
+}
+
+/// Where each instruction of a marked function (block, instruction) is in the function the
+/// tracker runs ([`remark`]).
+type Moved = HashMap<(usize, usize), (usize, usize)>;
+
+/// The operands of a terminator, in a fixed order.
+fn term_operands_mut(t: &mut Term) -> Vec<&mut String> {
+    match t {
+        Term::Br(_, a) => a.iter_mut().collect(),
+        Term::CondBr(c, (_, a), (_, d)) => std::iter::once(c)
+            .chain(a.iter_mut())
+            .chain(d.iter_mut())
+            .collect(),
+        Term::Switch(c, (_, a), cases) => std::iter::once(c)
+            .chain(a.iter_mut())
+            .chain(cases.iter_mut().flat_map(|(_, (_, a))| a.iter_mut()))
+            .collect(),
+        Term::Ret(r) => r.iter_mut().collect(),
+        Term::Trap(_) => Vec::new(),
+    }
+}
+
+/// `fin`, the module's function, with the markers of its marked IR `mf` put back, for a
+/// function the frontend rewrote after the capture ([`loan_funcs`]). Also where each
+/// instruction of `mf` is in the result (block, instruction).
+///
+/// The rewrites insert instructions, name some operands anew (a view of a literal computed
+/// again after an `await`), and split the entry block in front of its first instruction that
+/// is no `stack.alloc` (the re-entrancy guard of a C library's roots, the null checks of an
+/// export's function-pointer parameters). So the instructions of a block of `mf`, without its
+/// markers, are in order instructions of `fin`: of the block with the same label, and then of
+/// blocks only `fin` has that are reached from it. Each one is matched with the first
+/// instruction there that is the same up to operand names (an identical one if there is any);
+/// a marker stays before the instruction it was before; an operand keeps the marked name
+/// (`%bk.N`, which carries the loan) wherever the module's instruction still has the value it
+/// stands for. `None` when the two do not line up, and whenever erasing the result's markers
+/// does not give `fin` exactly: nothing here is trusted beyond that comparison.
+fn remark(mf: &MarkedFunc, fin: &Func) -> Option<(Func, Moved)> {
+    let ren = erase(&mut mf.func.clone());
+    let res = |s: &str| ren.get(s).map_or(s.to_string(), String::clone);
+    // `f` is `m` up to operand names; `exact`: with the same operands too.
+    let same = |m: &Inst, f: &Inst, exact: bool| {
+        if m.dest != f.dest || m.line != f.line {
+            return false;
+        }
+        let (mut x, mo) = (f.op.clone(), crate::check::operands(&m.op));
+        let fo = crate::check::operands(&f.op);
+        if fo.len() != mo.len() || (exact && !fo.iter().zip(&mo).all(|(a, b)| **a == res(b))) {
+            return false;
+        }
+        for (a, b) in crate::check::operands_mut(&mut x).into_iter().zip(&mo) {
+            *a = b.to_string();
+        }
+        x == m.op
+    };
+    let find = |fi: usize, c: usize, m: &Inst| {
+        let rest = &fin.blocks[fi].insts[c..];
+        rest.iter()
+            .position(|f| same(m, f, true))
+            .or_else(|| rest.iter().position(|f| same(m, f, false)))
+            .map(|j| c + j)
+    };
+    // The operand names of a terminator, and the terminator with them blanked.
+    let shape = |t: &Term| {
+        let mut t = t.clone();
+        let names: Vec<String> = term_operands_mut(&mut t)
+            .into_iter()
+            .map(std::mem::take)
+            .collect();
+        (t, names)
+    };
+    let marked: std::collections::HashSet<&str> =
+        mf.func.blocks.iter().map(|b| b.label.as_str()).collect();
+    let mut taken = std::collections::HashSet::new();
+    // The first block only `fin` has, reached from block `fi` through such blocks, where `ok`.
+    let onward =
+        |fi: usize, taken: &std::collections::HashSet<usize>, ok: &dyn Fn(usize) -> bool| {
+            let (mut work, mut seen) = (std::collections::VecDeque::from([fi]), vec![fi]);
+            while let Some(b) = work.pop_front() {
+                let labels: Vec<&String> = match &fin.blocks[b].term {
+                    Term::Br(l, _) => vec![l],
+                    Term::CondBr(_, (a, _), (c, _)) => vec![a, c],
+                    Term::Switch(_, (d, _), cases) => std::iter::once(d)
+                        .chain(cases.iter().map(|(_, (l, _))| l))
+                        .collect(),
+                    Term::Ret(_) | Term::Trap(_) => Vec::new(),
+                };
+                for l in labels {
+                    let Some(n) = fin.blocks.iter().position(|x| x.label == *l) else {
+                        continue;
+                    };
+                    if marked.contains(l.as_str()) || taken.contains(&n) || seen.contains(&n) {
+                        continue;
+                    }
+                    if ok(n) {
+                        return Some(n);
+                    }
+                    seen.push(n);
+                    work.push_back(n);
+                }
+            }
+            None
+        };
+    let mut out = fin.clone();
+    let mut at = HashMap::new();
+    for (mi, mb) in mf.func.blocks.iter().enumerate() {
+        let mut fi = fin.blocks.iter().position(|b| b.label == mb.label)?;
+        if mb.params != fin.blocks[fi].params {
+            return None;
+        }
+        let mut insts = Vec::with_capacity(fin.blocks[fi].insts.len() + mb.insts.len());
+        let mut c = 0;
+        // The rest of block `fi` is as the rewrite left it; the block's instructions go on in
+        // block `n`.
+        macro_rules! go_on {
+            ($n:expr) => {{
+                insts.extend(fin.blocks[fi].insts[c..].iter().cloned());
+                out.blocks[fi].insts = std::mem::take(&mut insts);
+                fi = $n;
+                taken.insert(fi);
+                c = 0;
+            }};
+        }
+        for (k, m) in mb.insts.iter().enumerate() {
+            if marker(&m.op).is_some() {
+                at.insert((mi, k), (fi, insts.len()));
+                insts.push(m.clone());
+                continue;
+            }
+            let j = match find(fi, c, m) {
+                Some(j) => j,
+                None => {
+                    let n = onward(fi, &taken, &|n| find(n, 0, m).is_some())?;
+                    go_on!(n);
+                    find(fi, 0, m)?
+                }
+            };
+            insts.extend(fin.blocks[fi].insts[c..j].iter().cloned());
+            let mut merged = fin.blocks[fi].insts[j].clone();
+            for (o, name) in crate::check::operands_mut(&mut merged.op)
+                .into_iter()
+                .zip(crate::check::operands(&m.op))
+            {
+                if res(name) == *o {
+                    *o = name.to_string();
+                }
+            }
+            at.insert((mi, k), (fi, insts.len()));
+            insts.push(merged);
+            c = j + 1;
+        }
+        let (mt, names) = shape(&mb.term);
+        if shape(&fin.blocks[fi].term).0 != mt {
+            let n = onward(fi, &taken, &|n| shape(&fin.blocks[n].term).0 == mt)?;
+            go_on!(n);
+        }
+        insts.extend(fin.blocks[fi].insts[c..].iter().cloned());
+        out.blocks[fi].insts = insts;
+        let ops = term_operands_mut(&mut out.blocks[fi].term);
+        if ops.len() != names.len() {
+            return None;
+        }
+        for (o, name) in ops.into_iter().zip(&names) {
+            if res(name) == *o {
+                o.clone_from(name);
+            }
+        }
+    }
+    let mut plain = out.clone();
+    erase(&mut plain);
+    (plain == *fin).then_some((out, at))
 }
 
 /// Lowering hands a finished function over: keep its marked IR if a [`with_marked`] runs, and

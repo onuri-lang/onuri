@@ -1,0 +1,17 @@
+onuri.ir 0
+; Two element pointers of one array, used in turn: valid IR that is not loan-disciplined.
+; It runs to the end on the interpreter, and faults only under the loan tracker of RFC-0013
+; section 11.4 (tests/loan_tracker_env.rs).
+entry
+fn @main() -> unit {
+^entry:
+    %a = stack.alloc [u32; 2]
+    %z = const u32 0
+    %one = const u32 1
+    %p = elem.addr %a, %z
+    %q = elem.addr %a, %z
+    store %p, %one
+    store %q, %one
+    %v = load %p
+    ret
+}

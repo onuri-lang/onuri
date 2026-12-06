@@ -1,0 +1,11 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. A `&mut` view of an array, a write by name to an element that is not the view's first, then the view's first use is as a call's `&mut` argument: the call is a deep write through a loan that is no longer valid, whichever slots the callee touches.
+// tracker: fault
+// physical: clean
+fn touch(s: &mut [u32]) -> u32 { return s[2]; }
+#[entry] fn main() -> u32 {
+    var a = [1u32, 2, 3, 4];
+    let s = &mut a[0..4];
+    a[2] = 7;
+    let x = touch(s);
+    return x + s[2];
+}

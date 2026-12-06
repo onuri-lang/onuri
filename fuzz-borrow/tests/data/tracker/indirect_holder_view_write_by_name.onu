@@ -1,0 +1,14 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. In a function that also makes an indirect call: a view kept in a holder, read after a write by name to the array it views.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+fn double(x: u32) -> u32 { return x * 2; }
+resource struct H { d: &[u32], at: u32 }
+#[entry] fn main() {
+    let f: fn(u32) -> u32 = double;
+    let x = f(1);
+    var a = [1u32, 2, 3, 4];
+    let h = H { d: &a[0..4], at: 0u32 };
+    a[2] = 7;
+    output(h.d[2] + x);
+}

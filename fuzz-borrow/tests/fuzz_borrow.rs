@@ -7,7 +7,7 @@
 //! the borrowed memory, which is exactly what the checker would have rejected in the source.
 
 use onuri_fuzz_borrow::{self as fuzz, GenCfg, Verdict};
-use onuri_interp::front::{Candidate, compile_with, ref_params};
+use onuri_interp::front::{Candidate, borrowck, compile_with, ref_params};
 use onuri_interp::interp::{DebugChecks, Ext, Host, Machine, Memory, Val};
 use onuri_interp::ir::{Module, Op, Ty};
 use onuri_interp::parse::parse;
@@ -649,10 +649,11 @@ fn smoke_2000_programs() {
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let (mut programs, mut accepted) = (0, 0);
+    let (mut programs, mut accepted, mut untracked) = (0, 0, 0);
     for (st, found) in results {
         programs += st.programs;
         accepted += st.accepted;
+        untracked += st.untracked;
         for (f, min, mv) in found {
             match &f.verdict {
                 Verdict::Hole { .. } if known_hole(&min, &mv) => {}
@@ -661,6 +662,9 @@ fn smoke_2000_programs() {
         }
     }
     assert_eq!(programs, N);
+    // Every function of every program ran under the loan tracker as its marked IR: a clean
+    // run with a function the tracker could not follow would be no evidence (review of #182).
+    assert_eq!(untracked, 0, "programs with an untracked function");
     assert!(
         accepted * 100 >= programs * 15,
         "only {accepted} of {programs} programs are accepted"
@@ -789,6 +793,10 @@ fn repo() -> std::path::PathBuf {
 /// value whose frame is still live; a write by name under a shared view; a write through the
 /// parent of a reborrow. Both checkers reject each, so they run with the loan pass off.
 ///
+/// Since the review of #182 the directory also holds the programs that review found running
+/// clean ([`REVIEW_182`]): a stale `&mut` loan whose first use is a call argument, and the
+/// classes above inside a task's poll function and inside a function with an indirect call.
+///
 /// With the physical checks of #133 alone (what every run used before #175) each runs clean:
 /// that is the hole in the ground truth. With the loan tracker each faults.
 #[test]
@@ -801,6 +809,12 @@ fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
     files.sort();
     let mut faults = 0;
     let mut bad = Vec::new();
+    for want in REVIEW_182 {
+        assert!(
+            files.iter().any(|f| f.file_name().unwrap() == *want),
+            "{want} is missing"
+        );
+    }
     for f in files {
         let name = f.file_name().unwrap().to_string_lossy().to_string();
         let src = std::fs::read_to_string(&f).unwrap();
@@ -816,10 +830,16 @@ fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
                 "{name}: the physical checks alone give {physical:?}"
             ));
         }
+        fuzz::take_untracked();
         let tracked = fuzz::run_source_without_old_checker(&src);
+        let untracked = fuzz::take_untracked();
+        if !untracked.is_empty() {
+            bad.push(format!("{name}: ran untracked: {untracked:?}"));
+        }
         match &tracked {
             Verdict::Hole { class, .. }
-                if class == "dynamic loan violation" || class == "stale read" =>
+                if class == "dynamic loan violation"
+                    || (class == "stale read" && !REVIEW_182.contains(&name.as_str())) =>
             {
                 faults += 1
             }
@@ -827,7 +847,283 @@ fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    assert!(faults >= 10, "{faults} faults");
+    assert!(faults >= 23, "{faults} faults");
+}
+
+/// The programs of `tests/data/tracker` that the review of #182 found running clean under the
+/// first tracker; each must give a `dynamic loan violation`.
+const REVIEW_182: &[&str] = &[
+    // A stale `&mut` loan whose first use is a call argument.
+    "mut_view_arg_stale_other_slot.onu",
+    "fixedvec_mut_view_arg_stale.onu",
+    "mut_vec_ref_arg_stale_buffer.onu",
+    "mut_vec_ref_method_stale_buffer.onu",
+    "mut_struct_view_arg_stale_field.onu",
+    // Their controls, which the first tracker caught: the write is to the view's first slot;
+    // the stale view is read directly.
+    "mut_view_arg_stale_first_slot.onu",
+    "mut_view_read_stale_other_slot.onu",
+    // Inside a task's poll function.
+    "async_view_after_move.onu",
+    "async_mut_view_then_push.onu",
+    // Inside a function with an indirect call.
+    "indirect_holder_view_remove_then_push.onu",
+    "indirect_view_after_move.onu",
+    "indirect_mut_view_then_push.onu",
+    "indirect_holder_view_write_by_name.onu",
+];
+
+fn tracker_program(name: &str) -> String {
+    std::fs::read_to_string(repo().join("fuzz-borrow/tests/data/tracker").join(name)).unwrap()
+}
+
+/// The diagnostic of the loan tracker's fault on `src`, run with the loan pass off.
+fn tracker_fault(src: &str) -> String {
+    match fuzz::run_source_without_old_checker(src) {
+        Verdict::Hole { class, diag, .. } if class == "dynamic loan violation" => diag,
+        v => panic!("no dynamic loan violation: {v:?}\n{src}"),
+    }
+}
+
+/// Review of #182, finding 1. Handing a `&mut` view or reference to a call is a deep write
+/// through its loan (RFC-0013 §5.4), so the loan must still be valid for **everything** under
+/// the pointer: the whole extent of a view, and the buffers of the `Vec`s the value owns. The
+/// first tracker checked only the slots the pointer itself points at and then stamped the
+/// rest as written through the loan, which erased the record of the earlier conflicting
+/// write. Each program is rejected by both checkers and now faults at the call; the same
+/// program with the write by name moved before the borrow is accepted and runs clean.
+#[test]
+fn a_stale_mut_loan_is_caught_when_its_first_use_is_a_call_argument() {
+    for name in &REVIEW_182[..5] {
+        let src = tracker_program(name);
+        let diag = tracker_fault(&src);
+        assert!(
+            diag.contains("a reborrow or a call argument through a stale pointer")
+                && diag.contains("unique loan made at line")
+                && diag.contains("written through another path"),
+            "{name}: {diag}"
+        );
+    }
+    // The controls fault too: at the call when the first slot was written, at the read when
+    // there is no call.
+    assert!(
+        tracker_fault(&tracker_program(REVIEW_182[5])).contains("a reborrow or a call argument")
+    );
+    assert!(tracker_fault(&tracker_program(REVIEW_182[6])).contains("a read through"));
+    // No false fault: the write by name comes first, or the loan has ended before it.
+    for (name, from, to) in [
+        (
+            "mut_view_arg_stale_other_slot.onu",
+            "    let s = &mut a[0..4];\n    a[2] = 7;\n",
+            "    a[2] = 7;\n    let s = &mut a[0..4];\n",
+        ),
+        (
+            "fixedvec_mut_view_arg_stale.onu",
+            "    let s = fv.as_mut_slice();\n    fv[2] = 7;\n",
+            "    fv[2] = 7;\n    let s = fv.as_mut_slice();\n",
+        ),
+        (
+            "mut_vec_ref_arg_stale_buffer.onu",
+            "    let r = &mut v;\n    v[1] = 7;\n",
+            "    v[1] = 7;\n    let r = &mut v;\n",
+        ),
+        (
+            "mut_vec_ref_method_stale_buffer.onu",
+            "    let r = &mut v;\n    v[1] = 7;\n",
+            "    v[1] = 7;\n    let r = &mut v;\n",
+        ),
+        (
+            "mut_struct_view_arg_stale_field.onu",
+            "    let s = &mut a[0..2];\n    a[1].y = 9;\n",
+            "    a[1].y = 9;\n    let s = &mut a[0..2];\n",
+        ),
+        (
+            "mut_view_arg_stale_other_slot.onu",
+            "    a[2] = 7;\n    let x = touch(s);\n    return x + s[2];\n",
+            "    let x = touch(s);\n    a[2] = 7;\n    return x + a[2];\n",
+        ),
+    ] {
+        let src = tracker_program(name);
+        assert!(src.contains(from), "{name}");
+        let ok = src.replace(from, to);
+        assert_eq!(fuzz::run_source(&ok), Verdict::Clean, "{name}:\n{ok}");
+    }
+}
+
+/// Review of #182, finding 2. A task's poll function and a function with a `call_indirect`
+/// used to run as plain IR, where the tracker sees no `borrow.*` loan, no `move` and no deep
+/// write of a call, and a view stored in a holder loses its tag. They now run as marked IR
+/// like every other source function, so the classes of
+/// `the_loan_tracker_catches_the_stale_views_the_physical_checks_miss` fault there too, and
+/// the fault names the loan the marker made in that function.
+#[test]
+fn the_tracker_follows_a_poll_function_and_a_function_with_an_indirect_call() {
+    for (name, func, how) in [
+        ("async_view_after_move.onu", "@t.poll", "moved out"),
+        ("async_mut_view_then_push.onu", "@t.poll", "lent to a call"),
+        (
+            "indirect_holder_view_remove_then_push.onu",
+            "@main",
+            "written through another path",
+        ),
+        ("indirect_view_after_move.onu", "@main", "moved out"),
+        ("indirect_mut_view_then_push.onu", "@main", "lent to a call"),
+        (
+            "indirect_holder_view_write_by_name.onu",
+            "@main",
+            "written through another path",
+        ),
+    ] {
+        let src = tracker_program(name);
+        let diag = tracker_fault(&src);
+        assert!(
+            diag.contains(&format!("of `{func}`")) && diag.contains(how),
+            "{name}: {diag}"
+        );
+        // The function runs as marked IR, and the indirect call in it still works.
+        let mk = borrowck::test_only_without_old_checker(|| {
+            borrowck::compile_marked(&src, Candidate::A)
+        })
+        .unwrap();
+        let lf = borrowck::loan_funcs(&mk);
+        assert!(lf.untracked.is_empty(), "{name}: {:?}", lf.untracked);
+        assert!(lf.funcs.contains_key(func), "{name}");
+    }
+    // No false fault: the same functions with the conflict taken out are accepted and run
+    // clean, the indirect call and the `await` included.
+    for (name, from, to) in [
+        (
+            "async_view_after_move.onu",
+            "    let w = fv;\n    output(s[1] + w.len() + x);",
+            "    output(s[1] + x);\n    let w = fv;\n    output(w.len());",
+        ),
+        (
+            "async_mut_view_then_push.onu",
+            "    let _ = fv.push(5);\n    s[0] = 3;",
+            "    s[0] = 3;\n    let _ = fv.push(5);",
+        ),
+        (
+            "indirect_holder_view_write_by_name.onu",
+            "    let h = H { d: &a[0..4], at: 0u32 };\n    a[2] = 7;",
+            "    a[2] = 7;\n    let h = H { d: &a[0..4], at: 0u32 };",
+        ),
+        (
+            "indirect_mut_view_then_push.onu",
+            "    let _ = fv.push(5);\n    s[0] = 3;",
+            "    s[0] = 3;\n    let _ = fv.push(5);",
+        ),
+    ] {
+        let src = tracker_program(name);
+        assert!(src.contains(from), "{name}");
+        let ok = src.replace(from, to);
+        assert_eq!(fuzz::run_source(&ok), Verdict::Clean, "{name}:\n{ok}");
+    }
+}
+
+/// The frontend rewrites some functions after their marked IR is captured: when a global is
+/// borrowed across a foreign call that only an entry the compiler cannot see could re-enter
+/// under, the call is bracketed and each root (the entry, an export) that may change the
+/// global gets a guard in front of its body; an export's function-pointer parameters get a
+/// null check. Each splits the entry block or inserts instructions. Such a
+/// function used to run as plain IR (`borrowck::loan_funcs` left it out without a word);
+/// its markers are now put back, and a stale view in it faults.
+#[test]
+fn the_tracker_follows_a_guarded_root() {
+    let program = |stale: &str| {
+        format!(
+            "extern fn output(v: u32);
+extern fn ext_call();
+global var G: FixedVec<u32, 4> = FixedVec::new();
+#[export(\"ex\")] pub fn ex() {{ var a = [1u32; 4]; a[0] = 2; }}
+#[export(\"go\")] pub fn go(cb: unsafe fn()) {{
+    var a = [1u32, 2, 3, 4];
+    let s = &a[0..2];
+    output(s[1]);
+}}
+#[entry] fn main() {{
+    let _ = G.push(1u32);
+    let g = G.as_slice();
+    ext_call();
+    output(g[0]);
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let s = fv.as_slice();
+{stale}}}
+"
+        )
+    };
+    let ok = program("    output(s[1]);\n    let w = fv;\n    output(w.len());\n");
+    let mk =
+        borrowck::compile_marked(&ok, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let lf = borrowck::loan_funcs(&mk);
+    assert!(lf.untracked.is_empty(), "{:?}", lf.untracked);
+    // The functions the frontend rewrote after the capture have more blocks than their marked
+    // IR, and are run with every marker in place.
+    for f in ["@main", "@go"] {
+        let (marked, run) = (&mk.func(f).unwrap().func, &lf.funcs[f].func);
+        assert!(
+            run.blocks.len() > marked.blocks.len(),
+            "{f} was not rewritten"
+        );
+        let mut plain = run.clone();
+        borrowck::erase(&mut plain);
+        assert_eq!(mk.module.func(f), Some(&plain), "{f}");
+    }
+    assert_eq!(fuzz::run_source(&ok), Verdict::Clean);
+    let diag = tracker_fault(&program("    let w = fv;\n    output(s[1] + w.len());\n"));
+    assert!(
+        diag.contains("of `@main`") && diag.contains("moved out"),
+        "{diag}"
+    );
+}
+
+/// What the tracker cannot follow is counted, never silently run: a function whose marked IR
+/// does not line up with the module's function is named in `LoanFuncs::untracked`, and a run
+/// reports it through `take_untracked`.
+#[test]
+fn a_function_the_tracker_cannot_follow_is_counted() {
+    let src = "extern fn output(v: u32);
+fn f(a: u32) -> u32 { return a + 1; }
+#[entry] fn main() { var a = [1u32, 2]; let s = &a[0..2]; output(s[1] + f(1)); }
+";
+    let mut mk = borrowck::compile_marked(src, Candidate::A).unwrap();
+    assert!(borrowck::loan_funcs(&mk).untracked.is_empty());
+    fuzz::take_untracked();
+    assert_eq!(
+        fuzz::run_marked(&mk, ref_params(src).unwrap(), src),
+        Verdict::Clean
+    );
+    assert!(fuzz::take_untracked().is_empty());
+    // The module's `@main` is no longer its marked IR without the markers.
+    let main = mk
+        .module
+        .fns
+        .iter_mut()
+        .find(|f| f.name == "@main")
+        .unwrap();
+    let k = main.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, Op::Call(..)))
+        .unwrap();
+    main.blocks[0].insts[k].op = Op::Const(
+        Ty::Int {
+            signed: false,
+            bits: 32,
+        },
+        onuri_interp::ir::Lit::Int(2),
+    );
+    let lf = borrowck::loan_funcs(&mk);
+    assert_eq!(lf.untracked, ["@main"]);
+    assert!(!lf.funcs.contains_key("@main") && lf.funcs.contains_key("@f"));
+    assert_eq!(
+        fuzz::run_marked(&mk, ref_params(src).unwrap(), src),
+        Verdict::Clean
+    );
+    assert_eq!(fuzz::take_untracked(), ["@main"]);
+    // The physical-only mode makes no claim about loans and records nothing.
+    fuzz::physical_checks_only(|| fuzz::run_marked(&mk, ref_params(src).unwrap(), src));
+    assert!(fuzz::take_untracked().is_empty());
 }
 
 /// The same class for a view into a `Vec`, which the frontend does not lower before stage 4
@@ -839,7 +1135,6 @@ fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
 /// clean, and the tracker faults. With no change of `v` between the reads it does not.
 #[test]
 fn the_loan_tracker_catches_a_stale_view_into_a_vec() {
-    use onuri_interp::front::borrowck;
     let run = |mid: &str, last: &str, physical: bool| {
         let src = format!(
             "extern fn output(v: u32);
@@ -918,53 +1213,101 @@ fn take(w: Vec<u32>) -> u32 {{ return w.len(); }}
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// The marked IR the tracker runs is the program's own: for every function the frontend lowers
-/// from source in the fuzzer's corpora, erasing the markers of the function the tracker runs
-/// gives the function of the module, and nearly every source function is run that way (a
-/// task's poll function is rewritten after the capture and runs as plain IR).
+/// The marked IR the tracker runs is the program's own, and no source function is left out:
+/// for every function the frontend lowers from source, in the fuzzer's corpora and in 1,200
+/// generated programs (half of them C libraries), erasing the markers of the function the
+/// tracker runs gives the function of the module, and none is untracked. That includes the
+/// functions the frontend rewrites after the capture (a task's poll function, a guarded root
+/// of a C library), whose markers `borrowck::loan_funcs` puts back.
 #[test]
-fn the_tracker_runs_the_marked_ir_of_the_source_functions() {
-    use onuri_interp::front::borrowck;
-    let (mut marked_fns, mut run_marked) = (0, 0);
-    for top in ["fuzz-borrow/tests/data", "interp/tests/borrowck"] {
-        for f in fuzz::onu_files(&repo().join(top)) {
-            let src = std::fs::read_to_string(&f).unwrap();
-            let Ok(mk) = borrowck::test_only_without_old_checker(|| {
-                borrowck::compile_marked(&src, Candidate::A)
-            }) else {
+fn the_tracker_runs_the_marked_ir_of_every_source_function() {
+    let (mut marked_fns, mut run_marked, mut rewritten, mut polls) = (0, 0, 0, 0);
+    let mut check = |src: &str, what: &str| {
+        let lib = fuzz::is_library(src);
+        let (m, funcs) = borrowck::test_only_without_old_checker(|| {
+            borrowck::with_marked(|| {
+                if lib {
+                    onuri_interp::front::compile_library(src, Candidate::A)
+                } else {
+                    compile_with(src, Candidate::A)
+                }
+            })
+        });
+        let Ok(module) = m else {
+            return;
+        };
+        let mk = borrowck::Marked { module, funcs };
+        let lf = borrowck::loan_funcs(&mk);
+        assert!(lf.untracked.is_empty(), "{what}: {:?}", lf.untracked);
+        for mf in &mk.funcs {
+            let name = &mf.func.name;
+            // A captured function that is not in the module never runs.
+            let Some(fin) = mk.module.func(name) else {
                 continue;
             };
-            let lf = borrowck::loan_funcs(&mk);
-            marked_fns += mk.funcs.len();
-            run_marked += lf.funcs.len();
-            for (name, l) in &lf.funcs {
-                let mut plain = l.func.clone();
-                borrowck::erase(&mut plain);
-                assert_eq!(
-                    mk.module.func(name),
-                    Some(&plain),
-                    "{}: {name}",
-                    f.display()
-                );
-                assert_eq!(l.acts.len(), l.func.blocks.len());
-                for (b, a) in l.func.blocks.iter().zip(&l.acts) {
-                    assert_eq!(b.insts.len(), a.len());
-                }
+            marked_fns += 1;
+            let l = lf
+                .funcs
+                .get(name)
+                .unwrap_or_else(|| panic!("{what}: {name} is not run as marked IR"));
+            run_marked += 1;
+            let mut typed = mf.func.clone();
+            typed.erase_source_types();
+            rewritten += usize::from(l.func != typed);
+            polls += usize::from(name.ends_with(".poll"));
+            let mut plain = l.func.clone();
+            borrowck::erase(&mut plain);
+            assert_eq!(fin, &plain, "{what}: {name}");
+            // Every marker of the captured function is still there, in order.
+            let markers = |f: &onuri_interp::ir::Func| -> Vec<onuri_interp::ir::Inst> {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|i| borrowck::marker(&i.op).is_some())
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(markers(&l.func), markers(&typed), "{what}: {name}");
+            assert_eq!(l.acts.len(), l.func.blocks.len());
+            for (b, a) in l.func.blocks.iter().zip(&l.acts) {
+                assert_eq!(b.insts.len(), a.len());
+            }
+        }
+    };
+    for top in ["fuzz-borrow/tests/data", "interp/tests/borrowck"] {
+        for f in fuzz::onu_files(&repo().join(top)) {
+            if let Ok(src) = std::fs::read_to_string(&f) {
+                check(&src, &f.display().to_string());
             }
         }
     }
-    eprintln!("loan tracker: {run_marked} of {marked_fns} source functions run as marked IR");
+    for seed in 182_000_000..182_000_600u64 {
+        for c_library in [false, true] {
+            let mut cfg = GenCfg::current();
+            cfg.c_library = c_library;
+            check(&fuzz::generate(seed, cfg), &format!("seed {seed}"));
+        }
+    }
+    eprintln!(
+        "loan tracker: {run_marked} of {marked_fns} source functions run as marked IR; {rewritten} of them rewritten after the capture, {polls} poll functions"
+    );
+    assert_eq!(run_marked, marked_fns);
     assert!(
-        marked_fns >= 300 && run_marked * 10 >= marked_fns * 9,
-        "{run_marked} of {marked_fns}"
+        marked_fns >= 300 && rewritten >= 60 && polls >= 50,
+        "{marked_fns} {rewritten} {polls}"
     );
 }
 
 /// No false fault (issue #175): every program of the corpora that the frontend accepts runs
 /// under the loan tracker exactly as under the physical checks alone. The two programs that
 /// fault are faults of the physical checks, known before the tracker: `a59` (an atomic `pop`
-/// through `&Ring`, the false alarm `interp::dbg` documents) and `att109r_r03` (a re-entered
-/// export that shrinks a global under a view, a recorded known bug).
+/// through `&Ring`, the false alarm `interp::dbg` documents) and `att109r_r03`. The second is
+/// no hole of the checker: its stale view arises only because this test's host breaks the
+/// documented host contract (it enters `ex`, a function the program does not export, from
+/// `ext_call` while a destructor runs; `spec/syntax-v0.md`, the runtime imports). No issue or
+/// known-hole entry records it, and none is needed.
+///
+/// Every function of every program is run as marked IR (no untracked function).
 #[test]
 fn the_loan_tracker_raises_no_false_fault_on_the_corpora() {
     let root = repo();
@@ -988,9 +1331,17 @@ fn the_loan_tracker_raises_no_false_fault_on_the_corpora() {
         let Ok(src) = std::fs::read_to_string(f) else {
             continue;
         };
+        fuzz::take_untracked();
         let tracked = fuzz::run_source(&src);
         if matches!(tracked, Verdict::Rejected(_)) {
             continue;
+        }
+        let untracked = fuzz::take_untracked();
+        if !untracked.is_empty() {
+            bad.push(format!(
+                "{}: ran untracked: {untracked:?}",
+                f.strip_prefix(&root).unwrap().display()
+            ));
         }
         accepted += 1;
         clean += usize::from(tracked == Verdict::Clean);

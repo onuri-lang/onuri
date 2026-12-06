@@ -1,0 +1,18 @@
+// RFC-0013 §11.4 (review of #182), rejected by both checkers; run with the loan pass off. Inside an `async fn` (the task's poll function), after an `await`: a view of a local collection read after the collection was moved to another name.
+// tracker: fault
+// physical: clean
+extern fn output(v: u32);
+fn tick(w: Waker) -> Option<u32> { return Some(1); }
+#[tasks(1)] async fn t(k: u32) {
+    let x = await tick();
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let s = fv.as_slice();
+    let w = fv;
+    output(s[1] + w.len() + x);
+}
+#[entry] fn main() {
+    t::start(0, 1);
+    let _ = t::poll(0, Waker { slot: 0, gen: 1 });
+    let _ = t::poll(0, Waker { slot: 0, gen: 1 });
+}

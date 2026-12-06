@@ -400,10 +400,12 @@ impl Memory {
     }
 
     /// Debug checks: tag the reference parameters of a call to `f` (their pointers in `args`)
-    /// and open the call's frame. Gives the `&mut` tags it made, which end when it returns.
-    fn dbg_enter(&mut self, f: &Func, args: &mut [Val]) -> Vec<u32> {
+    /// and open the call's frame. Gives the `&mut` tags it made, which end when it returns,
+    /// and, under the loan tracker, whether every `&mut` argument's loan was still valid for
+    /// all it covers (the call must not run when it was not; the frame is open either way).
+    fn dbg_enter(&mut self, f: &Func, args: &mut [Val]) -> (Vec<u32>, Result<(), String>) {
         let Some(d) = self.dbg.as_mut() else {
-            return Vec::new();
+            return (Vec::new(), Ok(()));
         };
         d.frames.push(Vec::new());
         let mut uniq = Vec::new();
@@ -439,23 +441,21 @@ impl Memory {
                 }
                 if p.unique {
                     uniq.push(t);
-                    stamps.push((args[k].clone(), obj, idx, hi, t));
+                    stamps.push((args[k].clone(), n, t));
                 }
             }
         }
         if self.dbg.as_ref().is_some_and(|d| d.loans) {
-            // RFC-0013 §5.4: a `&mut` argument is a write of everything under it, through it.
-            for (p, obj, lo, hi, t) in stamps {
-                let end = hi.min(self.objs[obj].slots.len() as u64);
-                let mut under = vec![(obj, lo as usize, end.max(lo) as usize)];
-                self.dbg_owned(&p, &mut under);
-                let d = self.dbg.as_mut().unwrap();
-                for (o, a, b) in under {
-                    (a..b).for_each(|i| d.stamp(t, o, i, dbg::Cause::Call));
+            // RFC-0013 §5.4: a `&mut` argument is a write of everything under it, through it:
+            // the whole extent of a view, not only the slots the callee happens to touch. The
+            // parameter's tag is new, so the check is of the loan the caller passed.
+            for (p, n, t) in stamps {
+                if let Err(e) = self.dbg_deep_write(&p, n, t, dbg::Cause::Call) {
+                    return (uniq, Err(e));
                 }
             }
         }
-        uniq
+        (uniq, Ok(()))
     }
 
     /// The slots `p` points at: one value of its pointee type, cut to its object.
@@ -478,23 +478,38 @@ impl Memory {
         })
     }
 
-    /// Adds to `out` the buffers of the `Vec`s the value at `p` holds (a `Map`'s entries and
-    /// nested ones included): the memory an owner reaches through its owning pointers
-    /// (RFC-0013 §5.4, a deep access).
-    fn dbg_owned(&self, p: &Val, out: &mut Vec<(usize, usize, usize)>) {
-        if let Val::Ptr {
+    /// Everything under `p` taken as `n` values of its pointee type (a view's length; 1 for
+    /// a reference): their slots, cut to the object, and the memory those values own through
+    /// owning pointers (the buffers of the `Vec`s they hold, a `Map`'s entries and index table,
+    /// nested ones included). RFC-0013 §5.4, a deep access.
+    fn dbg_under(&self, p: &Val, n: u64) -> Vec<(usize, usize, usize)> {
+        let Val::Ptr {
             loc: Loc::Obj { obj, idx },
             pointee,
             ..
         } = p
-        {
-            self.dbg_bufs(*obj, *idx as usize, pointee, out);
+        else {
+            return Vec::new();
+        };
+        let len = self.objs[*obj].slots.len() as u64;
+        if *idx >= len {
+            return Vec::new();
         }
+        let es = slots(pointee);
+        let hi = idx.saturating_add(n.saturating_mul(es)).min(len);
+        let mut out = vec![(*obj, *idx as usize, hi as usize)];
+        let mut at = *idx;
+        while es > 0 && at + es <= hi && out.len() < Self::MAX_RANGES {
+            self.dbg_bufs(*obj, at as usize, pointee, &mut out);
+            at += es;
+        }
+        out
     }
 
+    /// More ranges than any generated program has; stops a runaway walk.
+    const MAX_RANGES: usize = 4096;
+
     fn dbg_bufs(&self, obj: usize, at: usize, t: &Ty, out: &mut Vec<(usize, usize, usize)>) {
-        /// More ranges than any generated program has; stops a runaway walk.
-        const MAX_RANGES: usize = 4096;
         fn holds_vec(t: &Ty) -> bool {
             match t {
                 Ty::Struct(n, fs) => n.starts_with("Vec<") || fs.iter().any(holds_vec),
@@ -502,7 +517,7 @@ impl Memory {
                 _ => false,
             }
         }
-        if out.len() >= MAX_RANGES || !holds_vec(t) {
+        if out.len() >= Self::MAX_RANGES || !holds_vec(t) {
             return;
         }
         let int = |i: usize| match self.objs[obj].slots.get(i) {
@@ -535,11 +550,25 @@ impl Memory {
                     }
                 }
             }
-            Ty::Struct(_, fs) => {
+            Ty::Struct(n, fs) => {
                 let mut off = at;
                 for f in fs {
                     self.dbg_bufs(obj, off, f, out);
                     off += slots(f) as usize;
+                }
+                // A `Map` owns its index table too (one heap object of `u32`s, the field
+                // after the entries). No view of the source language points into it, but a
+                // generated method's pointer does, and a deep write covers all the map owns.
+                if n.starts_with("Map<")
+                    && let Some(store) = fs.first()
+                    && let Some(Some(Val::Ptr {
+                        loc: Loc::Obj { obj: b, idx: bi },
+                        ..
+                    })) = self.objs[obj].slots.get(at + slots(store) as usize)
+                    && self.objs[*b].heap
+                    && !self.objs[*b].freed
+                {
+                    out.push((*b, *bi as usize, self.objs[*b].slots.len()));
                 }
             }
             Ty::Array(e, n) => {
@@ -599,16 +628,35 @@ impl Memory {
         Ok(())
     }
 
-    /// Loan tracker: everything under `p` counts as written through `p` (a `move`, a `&mut`
-    /// or by-value argument).
-    fn dbg_stamp(&mut self, p: &Val, cause: dbg::Cause) {
-        let mut under: Vec<_> = self.dbg_pointee(p).into_iter().collect();
-        self.dbg_owned(p, &mut under);
-        if let Some(d) = self.dbg.as_mut() {
-            for (o, a, b) in under {
-                (a..b).for_each(|i| d.stamp(tag_of(p), o, i, cause));
+    /// Loan tracker: everything under `p`, taken as `n` values of its pointee type
+    /// ([`dbg_under`](Self::dbg_under)), is used and then counts as written through tag `by`
+    /// (a `move`, a `&mut` or by-value argument: RFC-0013 §5.4's deep write). Every slot is
+    /// checked against `p`'s loan before it is stamped: a stamp records a write through that
+    /// loan, so stamping a slot that was written through another path since the loan was made
+    /// would erase the only record of the conflict (review of #182).
+    fn dbg_deep_write(
+        &mut self,
+        p: &Val,
+        n: u64,
+        by: u32,
+        cause: dbg::Cause,
+    ) -> Result<(), String> {
+        let under = self.dbg_under(p, n);
+        let Some(d) = self.dbg.as_mut() else {
+            return Ok(());
+        };
+        for &(o, a, b) in &under {
+            // A freed object is the interpreter's own `use after free` at the access.
+            if !self.objs[o].freed {
+                for i in a..b {
+                    d.check(tag_of(p), o, i, dbg::Access::Use)?;
+                }
             }
         }
+        for (o, a, b) in under {
+            (a..b).for_each(|i| d.stamp(by, o, i, cause));
+        }
+        Ok(())
     }
 
     /// Loan tracker: the value `p` points at is gone (its scope ended, or its destructor ran).
@@ -1131,7 +1179,10 @@ impl<'m, H: Host> Machine<'m, H> {
             m.globals.insert(g.name.clone(), idx);
         }
         // Test use only (module docs of `interp::dbg`): the whole test suite can be run under
-        // the loan tracker to show it raises no false fault.
+        // the loan tracker to show it raises no false fault. Only a build with the
+        // `test-loan-tracker` feature, which nothing enables by default, reads the variable:
+        // a shipped binary does not look at it.
+        #[cfg(feature = "test-loan-tracker")]
         if std::env::var_os("ONURI_TEST_LOAN_TRACKER").is_some() {
             m.enable_debug_checks(DebugChecks::default());
             m.mem.dbg.as_mut().unwrap().loans = true;
@@ -1375,7 +1426,7 @@ impl<'m, H: Host> Machine<'m, H> {
             .flatten();
         let loans = self.mem.dbg.as_ref().is_some_and(|d| d.loans);
         if !loans {
-            let uniq = self.mem.dbg_enter(f, &mut args);
+            let (uniq, _) = self.mem.dbg_enter(f, &mut args);
             let mut fr = Frame::new(f, args);
             let r = self.run_frame(f, &mut fr, false);
             self.mem.dbg_leave(&uniq);
@@ -1430,10 +1481,14 @@ impl<'m, H: Host> Machine<'m, H> {
         if let (Some(p), Some(d)) = (&recv, self.mem.dbg.as_mut()) {
             d.receivers.push(p.clone());
         }
-        let uniq = self.mem.dbg_enter(f, &mut args);
+        let (uniq, entered) = self.mem.dbg_enter(f, &mut args);
         let body = lf.map_or(f, |l| &l.func);
         let mut fr = Frame::new(body, args);
-        let r = self.run_frame_loans(body, lf, &mut fr);
+        let r = match entered {
+            Ok(()) => self.run_frame_loans(body, lf, &mut fr),
+            // A `&mut` argument whose loan is no longer valid: the call does not run.
+            Err(m) => Err(rt(f.line, m)),
+        };
         self.mem.dbg_leave(&uniq);
         if let Some(d) = self.mem.dbg.as_mut() {
             d.in_glue = in_glue;
@@ -1474,6 +1529,27 @@ impl<'m, H: Host> Machine<'m, H> {
             .dbg
             .get_or_insert_with(|| Box::new(dbg::Dbg::new(DebugChecks::default())))
             .loans = true;
+        // The class check of a `call_indirect` finds the instruction's static type by its
+        // address (ADR-0022). The marked copy of a function holds the same `call_indirect`s
+        // in the same order (erasing the markers gives the module's function), so each one
+        // gets the type of the module's.
+        for (name, lf) in &funcs.funcs {
+            let Some(plain) = self.module.func(name) else {
+                continue;
+            };
+            let indirect = |f: &'m Func| {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|i| matches!(i.op, Op::CallIndirect(..)))
+                    .map(|i| i as *const Inst as usize)
+            };
+            for (marked, module) in indirect(&lf.func).zip(indirect(plain)) {
+                if let Some(sig) = self.indirect.get(&module).cloned() {
+                    self.indirect.insert(marked, sig);
+                }
+            }
+        }
         self.loan_fns = Some(funcs);
     }
 
@@ -1555,8 +1631,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
             }
             LoanAct::Move => {
-                self.mem.dbg_use(&v).map_err(|m| rt(inst.line, m))?;
-                self.mem.dbg_stamp(&v, dbg::Cause::Move);
+                self.mem
+                    .dbg_deep_write(&v, 1, tag_of(&v), dbg::Cause::Move)
+                    .map_err(|m| rt(inst.line, m))?;
             }
             LoanAct::Dead => self.mem.dbg_kill(&v),
             LoanAct::Run | LoanAct::Skip | LoanAct::Call(_) => {}
@@ -1575,9 +1652,29 @@ impl<'m, H: Host> Machine<'m, H> {
         let (Op::Call(_, a) | Op::CallExtern(_, a) | Op::CallIndirect(_, a)) = &inst.op else {
             return Ok(());
         };
-        for v in ws.iter().filter_map(|&k| env.get(a.get(k)?.as_str())) {
-            self.mem.dbg_use(v).map_err(|m| rt(inst.line, m))?;
-            self.mem.dbg_stamp(v, dbg::Cause::Call);
+        // A view is passed as its pointer and its length: lowering names the length's
+        // parameter after the pointer's (`%arg.s`, `%arg.s.len`).
+        let callee = match &inst.op {
+            Op::Call(g, _) => self.module.func(g),
+            _ => None,
+        };
+        for &k in ws {
+            let Some(v) = a.get(k).and_then(|n| env.get(n.as_str())) else {
+                continue;
+            };
+            let n = callee
+                .and_then(|f| {
+                    let (p, l) = (f.params.get(k)?, f.params.get(k + 1)?);
+                    (l.0.strip_suffix(".len") == Some(p.0.as_str())).then_some(())?;
+                    match env.get(a.get(k + 1)?.as_str())? {
+                        Val::Int { v, .. } => Some(*v),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(1);
+            self.mem
+                .dbg_deep_write(v, n, tag_of(v), dbg::Cause::Call)
+                .map_err(|m| rt(inst.line, m))?;
         }
         Ok(())
     }
