@@ -136,25 +136,34 @@ fn lost_and_marked(src: &str) -> Option<(Marked, Vec<Lost>)> {
     Some((Marked { module, funcs }, lost))
 }
 
-/// The pointers among the values `keep_across_await` lost, per poll function, and whether the
-/// IR check reports `a2_borrow_across_await` in that function.
-fn agreement(src: &str) -> Option<Vec<(String, Vec<String>, bool)>> {
+/// A poll function, and each pointer it loses with whether the IR check has its `a2` loan.
+type LostPtrs = (String, Vec<(String, bool)>);
+
+/// The pointers among the values `keep_across_await` lost, per poll function, and for each
+/// whether the IR check finds that very pointer's loan live across a `suspend`
+/// (`a2_borrow_across_await`). Per lost pointer, not per function (issue #181 item 2): a
+/// function that loses two pointers needs two loans reported.
+fn agreement(src: &str) -> Option<Vec<LostPtrs>> {
     let (mk, lost) = lost_and_marked(src)?;
-    let errs = loans::check(&mk);
     let mut by_fn: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for l in lost {
         if loans::pointer_values_of(&mk, &l.func).contains(&l.value) {
-            by_fn.entry(l.func).or_default().push(l.value);
+            let vs = by_fn.entry(l.func).or_default();
+            if !vs.contains(&l.value) {
+                vs.push(l.value);
+            }
         }
     }
     Some(
         by_fn
             .into_iter()
             .map(|(f, vs)| {
-                let a2 = errs.iter().any(|d| {
-                    rule(d) == "a2_borrow_across_await" && d.msg.starts_with(&format!("{f}:"))
+                let a2 = loans::a2_loans_of(&mk, &f);
+                let vs = vs.into_iter().map(|v| {
+                    let has = a2.contains(&v);
+                    (v, has)
                 });
-                (f, vs, a2)
+                (f, vs.collect())
             })
             .collect(),
     )
@@ -248,9 +257,13 @@ fn a_pointer_keep_across_await_cannot_keep_is_a_loan_live_across_suspend() {
         }
         let ag = agreement(&src).unwrap();
         let lost_ptr = !ag.is_empty();
-        for (f, vs, a2) in ag {
-            if !a2 {
-                bad.push(format!("{b}: {f} loses {vs:?}, and the IR check has no a2"));
+        for (f, vs) in ag {
+            for (v, a2) in vs {
+                if !a2 {
+                    bad.push(format!(
+                        "{b}: {f} loses {v}, and the IR check has no a2 for it"
+                    ));
+                }
             }
         }
         if lost_ptr != want_lost {
@@ -258,6 +271,14 @@ fn a_pointer_keep_across_await_cannot_keep_is_a_loan_live_across_suspend() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // Two pointers lost in one function: each needs its own loan reported (issue #181 item 2;
+    // one `a2` report for the function is not agreement).
+    let src = format!(
+        "{TASK}#[tasks(1)] async fn t(k: u32) {{ var a = [1u32, 2]; var b = [3u32, 4]; let s = &a[0..2]; let u = &mut b[0..2]; let x = await tick(); u[0] = x; output(s[0] + u[1]); }}"
+    );
+    let ag = agreement(&src).unwrap();
+    let vs: Vec<&(String, bool)> = ag.iter().flat_map(|(_, vs)| vs).collect();
+    assert!(vs.len() >= 2 && vs.iter().all(|(_, a2)| *a2), "{ag:?}");
     // What both keep: a view of a text literal, a view that ends before the `await`, and a
     // view formed again after it.
     for b in [
@@ -301,13 +322,15 @@ fn the_a2_checks_agree_on_every_async_program_of_the_corpora() {
         programs += 1;
         let Some(a) = agreement(&src) else { continue };
         lowered += 1;
-        for (func, vs, a2) in a {
+        for (func, vs) in a {
             lost_ptrs += vs.len();
-            if !a2 {
-                bad.push(format!(
-                    "{}: {func} loses {vs:?} across an `await`, and the IR check reports no a2",
-                    f.strip_prefix(&root).unwrap().display()
-                ));
+            for (v, a2) in vs {
+                if !a2 {
+                    bad.push(format!(
+                        "{}: {func} loses {v} across an `await`, and the IR check reports no a2 for it",
+                        f.strip_prefix(&root).unwrap().display()
+                    ));
+                }
             }
         }
     }

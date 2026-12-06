@@ -1,0 +1,11 @@
+// RFC-0013 §11.4 (issue #175), rejected by both checkers; run with the loan pass off. A `&mut` view of a `FixedVec`, then `push` writes only the slot past the view: no slot the view covers changed, but the view's loan ended at the `&mut` call (RFC-0013 §5.4, a deep write).
+// tracker: fault
+// physical: clean
+#[entry] fn main() -> u32 {
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2);
+    let s = fv.as_mut_slice();
+    let _ = fv.push(7);
+    s[0] = 5;
+    return fv[0];
+}

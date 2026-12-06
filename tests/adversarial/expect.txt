@@ -66,6 +66,9 @@ accept
 == borrowck_stage3/join_mut_view_in_holder_during_for.onu
 reject type line=8 msg=`s` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
 
+== borrowck_stage3/join_mut_view_in_two_shared_holders_ok.onu
+reject type line=9 msg=`s` is used while `h` (a `&mut` borrow of it) is still in use
+
 == borrowck_stage3/join_view_in_holder_then_write.onu
 reject type line=7 msg=`s` is changed while `h` borrows it
 

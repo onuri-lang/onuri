@@ -1,10 +1,12 @@
 //! Debug-only run-time checks for the borrow-checker soundness fuzzer
 //! (the `fuzz-borrow` crate, `oir-fuzz-borrow`). They are off unless a run calls
 //! [`Machine::enable_debug_checks`](super::Machine::enable_debug_checks); a normal run never
-//! creates this state, so its behaviour and speed do not change.
+//! creates this state, so its behaviour and speed do not change. No back end sees any of it.
 //!
 //! A program the frontend accepts must never trip one of these. Each is a fault no safe
-//! program can cause, on top of the interpreter's own `use after free`:
+//! program can cause, on top of the interpreter's own `use after free`.
+//!
+//! # The physical checks (#133)
 //!
 //! - **Stale reads (buffer generation and length).** After a call to a std collection method
 //!   (`@FixedVec<u32, 4>.clear`, `@Vec<u32>.truncate`, …) the element slots past the
@@ -24,18 +26,77 @@
 //!   - while a call with a `&mut` parameter runs, an access to the memory that parameter
 //!     covers through a pointer not derived from it is an alias of a unique borrow.
 //!
-//!   The model assumes `&` gives no interior mutability: nothing may change memory a live `&`
-//!   view covers. That holds for the subset the fuzzer generates (no `Atomic` behind `&`, no
-//!   `Ring`, whose methods are atomic); a program that writes through `&Atomic<T>` would be a
-//!   false alarm here.
+//! # The loan tracker (RFC-0013 §11.4, issue #175)
+//!
+//! [`Machine::enable_loan_tracker`](super::Machine::enable_loan_tracker) adds the part that
+//! plain memory checks miss: a view into a slot that was moved out and filled again, a view
+//! used after its owner was moved, and a read of a slot whose destructor already ran. With
+//! it on:
+//!
+//! - **Every pointer carries its loan.** A pointer made by `elem.addr` or `field.addr`, and an
+//!   owning pointer loaded from memory (a collection's buffer), gets a tag of its own whose
+//!   parent is the tag of the pointer it was made from (§5.2: every pointer value is a loan).
+//!   A pointer is stored with the marker's or parameter's loan it was computed from, and a
+//!   borrowed pointer loaded from memory keeps the tag it was stored with (§5.3). The
+//!   program's functions run as their *marked* IR ([`LoanFuncs`]), so each `borrow.shared`,
+//!   `borrow.unique` and `borrow.two_phase` marker of §4.3 makes the loan the static check
+//!   sees, with its kind and source line.
+//! - **A write invalidates the loans it does not go through** (§5.5). Each slot remembers its
+//!   last write and the tag it went through. An access through a tag `t` is a
+//!   `dynamic loan violation` when the slot was written, after `t` or one of its ancestors
+//!   was made, through a pointer that is not derived from that tag. Reads invalidate nothing
+//!   (ADR-0029). Besides `store` and `copy.bytes`, these count as a write through their
+//!   pointer, of everything under it (the buffers of the `Vec`s it holds included, §5.4's
+//!   deep access): a `move` marker; a call's `&mut` and by-value resource arguments, as the
+//!   call side table names them (so `v.remove(0)` invalidates every view of `v`, whichever
+//!   slots it happens to touch); and entering a function with a `&mut` parameter.
+//!   A `borrow.*` marker on a pointer whose loan is already invalid is a violation too (a
+//!   reborrow uses its parent), and so is passing one as such an argument.
+//! - **Poisoned slots.** A slot is dead, as past a collection's length, after its
+//!   `storage.dead` marker, after the destructor or drop glue called on it returned, and,
+//!   inside a collection method, past the length the method has stored when it calls a
+//!   destructor (the element was moved out). Emptying a slot is also a write through the
+//!   pointer whose owner emptied it, so every other loan on it is invalid from then on, even
+//!   after the slot is filled again.
+//! - **A whole global as a generated method's receiver.** `G.clear()` may run a destructor
+//!   that changes `G` by name; the generators hold nothing across that call (§7.2 rule 2), and
+//!   the static check exempts this receiver from rule B for the same reason (ADR-0023
+//!   decision 4). So the receiver loan of a std collection method on a whole global is not
+//!   invalidated by a write through another path; the loans it was made from still are
+//!   (`let r = &mut G; r.clear();`), and so is a pointer the method computed before the
+//!   destructor ran and used after it, which checks §7.2 rule 2 at run time.
+//!
+//! The tracker follows the rules of §5.4 and §5.5 on the instructions that run; the physical
+//! checks above and `borrowck::test_only_tight_growth` do not depend on them. What it does not
+//! model: loan kinds beyond "a write through a shared loan" (a unique loan moved while a loan
+//! derived from it is live, E0505), `suspend`, and the end of a scope inside a function that
+//! has no marked IR (generated functions, a task's poll function), where it falls back to the
+//! tags of address computations.
+//!
+//! **The whole test suite under the tracker.** With the environment variable
+//! `ONURI_TEST_LOAN_TRACKER` set, every [`Machine`](super::Machine) starts with the debug
+//! checks and the tracker on (no reference parameters named, no marked IR: address
+//! computations, ownership and poisoning only). `ONURI_TEST_LOAN_TRACKER=1 cargo test
+//! --workspace` then shows that no test program trips it; the tests that expect a particular
+//! fault of the plain interpreter are the only ones that may differ. Nothing sets it.
+//!
+//! Both models assume `&` gives no interior mutability: nothing may change memory a live `&`
+//! view covers. That holds for the subset the fuzzer generates (no `Atomic` behind `&`, no
+//! `Ring`, whose methods are atomic); a program that writes through `&Atomic<T>` would be a
+//! false alarm here.
 
 use std::collections::{HashMap, HashSet};
+
+use crate::ir::Func;
 
 /// What the debug checks need from the program besides its IR.
 #[derive(Debug, Clone, Default)]
 pub struct DebugChecks {
     /// For each IR function (`@f`), the reference parameters each call tags.
     pub protect: HashMap<String, Vec<Protect>>,
+    /// The IR functions that are a resource's destructor (`#[drop(f)]`). The loan tracker
+    /// poisons the value such a function was called on once it returns.
+    pub destructors: HashSet<String>,
 }
 
 /// A reference parameter: `ptr` is its IR parameter (`%arg.s`), `len` the length parameter
@@ -47,37 +108,111 @@ pub struct Protect {
     pub unique: bool,
 }
 
-/// A borrow tag. Tag ids start at 1 (0 is "untagged").
+/// What the loan tracker does at one instruction of a function's marked IR.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoanAct {
+    /// An ordinary instruction.
+    Run,
+    /// `%r = borrow.* %p`: `%r` is `%p` with a new loan (`unique` for `borrow.unique` and
+    /// `borrow.two_phase`), made at source line `line`.
+    Borrow { unique: bool, line: usize },
+    /// `move %p`: a write of everything under `%p`, through `%p`.
+    Move,
+    /// `storage.dead %p`: the slots of `%p` are dead.
+    Dead,
+    /// A marker with no run-time effect (`suspend`).
+    Skip,
+    /// A call whose side-table entry passes these arguments (by position) as `&mut` or as a
+    /// resource by value: each is a write of everything under it, through it.
+    Call(Vec<usize>),
+}
+
+/// The marked IR of one function (RFC-0013 §4.3) as the loan tracker runs it: `func` with its
+/// marker instructions in place, and for each instruction what the tracker does there.
+#[derive(Debug, Clone)]
+pub struct LoanFunc {
+    pub func: Func,
+    /// Indexed by block, then instruction.
+    pub acts: Vec<Vec<LoanAct>>,
+}
+
+/// The functions of a program that the loan tracker runs as marked IR, by IR name
+/// (`front::borrowck::loan_funcs` builds it). A function not listed runs as it is.
+#[derive(Debug, Clone, Default)]
+pub struct LoanFuncs {
+    pub funcs: HashMap<String, LoanFunc>,
+}
+
+/// What a tag is.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// An address computed from the parent's (`elem.addr`, `field.addr`, an owning pointer
+    /// loaded through it): a loan with no kind of its own. Only the loan tracker makes these.
+    Derived,
+    /// A `&` parameter, or a `borrow.shared` marker.
+    Shared,
+    /// A `&mut` parameter, or a `borrow.unique` or `borrow.two_phase` marker.
+    Unique,
+}
+
+/// A borrow tag. Tag ids start at 1 (0 is "untagged": a root, which is never invalid).
 struct Tag {
     parent: u32,
-    unique: bool,
+    kind: Kind,
+    /// The clock when the tag was made.
+    born: u64,
     /// The clock when the borrow began; for a `&` tag derived from another `&` tag, the
-    /// parent's (a reborrow of a shared borrow is as old as it).
+    /// parent's (a reborrow of a shared borrow is as old as it). Used without the loan tracker.
     stamp: u64,
+    /// A parameter's tag: the memory it covers. Empty (`lo == hi`) for every other tag.
     obj: usize,
     lo: u64,
     hi: u64,
-    func: String,
+    /// Index into [`Dbg::names`]: the function whose parameter or marker made the tag.
+    func: u32,
+    /// The source line of the marker that made the tag; 0 for a parameter.
+    line: u32,
+    /// A marker's loan on a whole global, passed as the receiver of a generated collection
+    /// method ([`Dbg::open`]): a write by another path does not invalidate it.
+    open: bool,
 }
 
-/// The most tags one run makes; past it calls stop tagging (the checks stay sound, they only
-/// see less).
-const MAX_TAGS: usize = 1 << 20;
+/// The most tags one run makes; past it nothing new is tagged (the checks stay sound, they
+/// only see less).
+const MAX_TAGS: usize = 1 << 22;
+
+/// Why a slot counts as written.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Cause {
+    Write,
+    /// A `&mut` or by-value argument of a call, or a `&mut` parameter at entry.
+    Call,
+    Move,
+    Dead,
+}
 
 #[derive(Default)]
 pub(super) struct Dbg {
     cfg: DebugChecks,
+    /// The loan tracker is on (RFC-0013 §11.4).
+    pub loans: bool,
     clock: u64,
-    /// The clock of each slot's last write or kill.
-    wepoch: HashMap<(usize, usize), u64>,
+    /// Each slot's last write or kill: when, through which tag, and what it was.
+    last: HashMap<(usize, usize), (u64, u32, Cause)>,
     dead: HashSet<(usize, usize)>,
     tags: Vec<Tag>,
+    names: Vec<String>,
     /// The `&mut` tags of the calls now running.
     live_unique: Vec<u32>,
     /// The stack objects of each running call (innermost last).
     pub frames: Vec<Vec<usize>>,
     /// Stack objects freed when their call returned.
     pub scope_freed: HashSet<usize>,
+    /// The receivers of the std collection methods now running (innermost last); kept only
+    /// with the loan tracker.
+    pub receivers: Vec<super::Val>,
+    /// The innermost running call is drop glue (`@drop.T`).
+    pub in_glue: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,6 +221,8 @@ pub(super) enum Access {
     Write,
     /// The source of `copy.bytes`: a dead slot may be copied (a fixed collection moved whole).
     Copy,
+    /// A reborrow or a call argument: the loan must be valid, the slot need not be live.
+    Use,
 }
 
 impl Dbg {
@@ -93,6 +230,7 @@ impl Dbg {
         Dbg {
             cfg,
             frames: vec![Vec::new()],
+            names: vec![String::new()],
             ..Dbg::default()
         }
     }
@@ -103,7 +241,8 @@ impl Dbg {
 
     /// Whether `t` is `anc` or was derived from it.
     fn descends(&self, mut t: u32, anc: u32) -> bool {
-        while t != 0 {
+        // A tag is younger than its parent, so the walk can stop below `anc`.
+        while t >= anc && t != 0 {
             if t == anc {
                 return true;
             }
@@ -112,12 +251,29 @@ impl Dbg {
         false
     }
 
+    /// How a message names the loan of tag `t`.
+    fn loan_name(&self, t: &Tag) -> String {
+        let f = &self.names[t.func as usize];
+        match (t.kind, t.line) {
+            (Kind::Derived, _) => "an address computed before the change".into(),
+            (Kind::Shared, 0) => format!("`&` parameter of `{f}`"),
+            (Kind::Unique, 0) => format!("`&mut` parameter of `{f}`"),
+            (Kind::Shared, l) => format!("shared loan made at line {l} of `{f}`"),
+            (Kind::Unique, l) => format!("unique loan made at line {l} of `{f}`"),
+        }
+    }
+
     /// Check one access to slot `i` of object `o` through a pointer with tag `tag`.
     pub fn check(&self, tag: u32, o: usize, i: usize, a: Access) -> Result<(), String> {
         if a == Access::Read && self.dead.contains(&(o, i)) {
             return Err(
-                "debug check: stale read: the slot is past its collection's current length (a view formed before the collection shrank)"
-                    .into(),
+                if self.last.get(&(o, i)).is_some_and(|l| l.2 == Cause::Dead) && self.loans {
+                    "debug check: stale read: the slot holds no value (it is past its collection's current length, its scope ended, or its destructor ran)"
+                    .into()
+                } else {
+                    "debug check: stale read: the slot is past its collection's current length (a view formed before the collection shrank)"
+                    .into()
+                },
             );
         }
         if a == Access::Write {
@@ -125,30 +281,35 @@ impl Dbg {
             let mut p = tag;
             while p != 0 {
                 let t = self.tag(p);
-                if !t.unique {
+                if t.kind == Kind::Shared {
                     return Err(format!(
-                        "debug check: write through a shared view (`&` parameter of `{}`)",
-                        t.func
+                        "debug check: write through a shared view ({})",
+                        self.loan_name(t)
                     ));
                 }
                 p = t.parent;
             }
         }
-        if tag != 0 && a == Access::Read {
+        if self.loans {
+            self.check_loan(tag, o, i, a)?;
+        } else if tag != 0 && a == Access::Read {
             let t = self.tag(tag);
-            if !t.unique && self.wepoch.get(&(o, i)).is_some_and(|&w| w > t.stamp) {
+            if t.kind == Kind::Shared && self.last.get(&(o, i)).is_some_and(|l| l.0 > t.stamp) {
                 return Err(format!(
-                    "debug check: stale read through a shared view (`&` parameter of `{}`): the memory was changed while the view was live",
-                    t.func
+                    "debug check: stale read through a shared view ({}): the memory was changed while the view was live",
+                    self.loan_name(t)
                 ));
             }
+        }
+        if a == Access::Use {
+            return Ok(());
         }
         for &u in &self.live_unique {
             let t = self.tag(u);
             if t.obj == o && (t.lo..t.hi).contains(&(i as u64)) && !self.descends(tag, u) {
                 return Err(format!(
                     "debug check: alias of a unique borrow: memory lent to the `&mut` parameter of `{}` is {} through another path while that call runs",
-                    t.func,
+                    self.names[t.func as usize],
                     if a == Access::Write {
                         "written"
                     } else {
@@ -160,27 +321,89 @@ impl Dbg {
         Ok(())
     }
 
-    /// Slot `i` of `o` was written: it is live and newer than every tag made before now.
-    pub fn wrote(&mut self, o: usize, i: usize) {
+    /// The loan rule (RFC-0013 §5.5, at run time): the slot's last write must have gone through
+    /// every loan of `tag`'s chain that is older than it.
+    fn check_loan(&self, tag: u32, o: usize, i: usize, a: Access) -> Result<(), String> {
+        let Some(&(when, by, cause)) = self.last.get(&(o, i)) else {
+            return Ok(());
+        };
+        // The youngest tag of the chain that is older than the write. Tags above it are older
+        // still, and a writer derived from it is derived from them too.
+        let mut t = tag;
+        while t != 0 && self.tag(t).born > when {
+            t = self.tag(t).parent;
+        }
+        // An open receiver loan (a whole global, module docs) is not invalidated itself; the
+        // loans it was made from are judged in its place.
+        loop {
+            if t == 0 || self.descends(by, t) {
+                return Ok(());
+            }
+            if !self.tag(t).open {
+                break;
+            }
+            t = self.tag(t).parent;
+        }
+        // Name the loan the stale address was computed from.
+        let mut l = self.tag(t);
+        while l.kind == Kind::Derived && l.parent != 0 {
+            l = self.tag(l.parent);
+        }
+        if l.kind == Kind::Shared && l.line == 0 && a == Access::Read {
+            return Err(format!(
+                "debug check: stale read through a shared view ({}): the memory was changed while the view was live",
+                self.loan_name(l)
+            ));
+        }
+        Err(format!(
+            "debug check: dynamic loan violation: {} through a stale pointer ({}): after it was made, the memory was {}",
+            match a {
+                Access::Write => "a write",
+                Access::Use => "a reborrow or a call argument",
+                _ => "a read",
+            },
+            self.loan_name(l),
+            match cause {
+                Cause::Write => "written through another path",
+                Cause::Call => "lent to a call as `&mut` or given to it by value",
+                Cause::Move => "moved out",
+                Cause::Dead =>
+                    "left without a value (its collection shrank, its scope ended or its destructor ran)",
+            }
+        ))
+    }
+
+    /// Slot `i` of `o` was written through `tag`: it is live, and newer than every tag made
+    /// before now.
+    pub fn wrote(&mut self, tag: u32, o: usize, i: usize) {
         self.clock += 1;
-        self.wepoch.insert((o, i), self.clock);
+        self.last.insert((o, i), (self.clock, tag, Cause::Write));
         self.dead.remove(&(o, i));
     }
 
-    /// `copy.bytes` copied a slot: the destination is dead when the source was.
-    pub fn copied(&mut self, src: (usize, usize), dst: (usize, usize)) {
-        self.wrote(dst.0, dst.1);
+    /// Slot `i` of `o` counts as written through `tag` (a deep write of §5.4); its value and
+    /// whether it is live do not change.
+    pub fn stamp(&mut self, tag: u32, o: usize, i: usize, cause: Cause) {
+        self.clock += 1;
+        self.last.insert((o, i), (self.clock, tag, cause));
+    }
+
+    /// `copy.bytes` copied a slot through `tag`: the destination is dead when the source was.
+    pub fn copied(&mut self, tag: u32, src: (usize, usize), dst: (usize, usize)) {
+        self.wrote(tag, dst.0, dst.1);
         if self.dead.contains(&src) {
             self.dead.insert(dst);
         }
     }
 
-    /// Slots `lo..hi` of `o` no longer hold an element.
-    pub fn kill(&mut self, o: usize, lo: usize, hi: usize) {
+    /// Slots `lo..hi` of `o` no longer hold a value. `by` is the tag of the pointer whose
+    /// owner emptied them (a collection method's receiver, a destructor's argument, the slot of
+    /// a `storage.dead`): loans that pointer was not derived from are invalid from now on.
+    pub fn kill(&mut self, by: u32, o: usize, lo: usize, hi: usize) {
         for i in lo..hi {
             if self.dead.insert((o, i)) {
                 self.clock += 1;
-                self.wepoch.insert((o, i), self.clock);
+                self.last.insert((o, i), (self.clock, by, Cause::Dead));
             }
         }
     }
@@ -189,7 +412,32 @@ impl Dbg {
         self.cfg.protect.get(f).cloned()
     }
 
-    /// A new tag derived from `parent` for `lo..hi` of `obj`; `None` past [`MAX_TAGS`].
+    /// Whether `f` is a destructor or drop glue: the value it was called on is gone when it
+    /// returns.
+    pub fn destroys(&self, f: &str) -> bool {
+        f.starts_with("@drop.") || self.cfg.destructors.contains(f)
+    }
+
+    fn name(&mut self, func: &str) -> u32 {
+        match self.names.iter().rposition(|n| n == func) {
+            Some(k) => k as u32,
+            None => {
+                self.names.push(func.to_string());
+                self.names.len() as u32 - 1
+            }
+        }
+    }
+
+    fn push(&mut self, t: Tag) -> Option<u32> {
+        if self.tags.len() >= MAX_TAGS {
+            return None;
+        }
+        self.tags.push(t);
+        Some(self.tags.len() as u32)
+    }
+
+    /// A new parameter tag derived from `parent` for `lo..hi` of `obj`; `None` past
+    /// [`MAX_TAGS`].
     pub fn new_tag(
         &mut self,
         parent: u32,
@@ -199,28 +447,80 @@ impl Dbg {
         hi: u64,
         func: &str,
     ) -> Option<u32> {
-        if self.tags.len() >= MAX_TAGS {
-            return None;
-        }
-        let stamp = if !unique && parent != 0 && !self.tag(parent).unique {
+        let stamp = if !unique && parent != 0 && self.tag(parent).kind == Kind::Shared {
             self.tag(parent).stamp
         } else {
             self.clock
         };
-        self.tags.push(Tag {
+        self.clock += 1;
+        let (born, func) = (self.clock, self.name(func));
+        let t = self.push(Tag {
             parent,
-            unique,
+            kind: if unique { Kind::Unique } else { Kind::Shared },
+            born,
             stamp,
             obj,
             lo,
             hi,
-            func: func.to_string(),
-        });
-        let t = self.tags.len() as u32;
+            func,
+            line: 0,
+            open: false,
+        })?;
         if unique {
             self.live_unique.push(t);
         }
         Some(t)
+    }
+
+    /// The tag of an address computed from a pointer with tag `parent` (`parent` itself past
+    /// [`MAX_TAGS`], which only sees less).
+    pub fn derived(&mut self, parent: u32) -> u32 {
+        self.loan(parent, Kind::Derived, "", 0)
+    }
+
+    /// The tag of a `borrow.*` marker at `line` of `func` on a pointer with tag `parent`.
+    pub fn borrowed(&mut self, parent: u32, unique: bool, func: &str, line: usize) -> u32 {
+        let k = if unique { Kind::Unique } else { Kind::Shared };
+        self.loan(parent, k, func, line.max(1))
+    }
+
+    fn loan(&mut self, parent: u32, kind: Kind, func: &str, line: usize) -> u32 {
+        self.clock += 1;
+        let born = self.clock;
+        let func = if func.is_empty() { 0 } else { self.name(func) };
+        self.push(Tag {
+            parent,
+            kind,
+            born,
+            stamp: born,
+            obj: 0,
+            lo: 0,
+            hi: 0,
+            func,
+            line: line as u32,
+            open: false,
+        })
+        .unwrap_or(parent)
+    }
+
+    /// The tag a pointer with tag `t` is stored in memory with: the loan it was computed from
+    /// (a marker's or a parameter's), or none. An address computation's own tag does not
+    /// outlive the value, so an owning pointer (a buffer's address written into its header)
+    /// is stored with no loan, and a later load of it starts a new one.
+    pub fn stored(&self, mut t: u32) -> u32 {
+        while t != 0 && self.tag(t).kind == Kind::Derived {
+            t = self.tag(t).parent;
+        }
+        t
+    }
+
+    /// The receiver of a generated collection method is a whole global: if its tag is a
+    /// marker's loan, a destructor the method runs may change the global by name without
+    /// invalidating it (RFC-0013 §7.2 rule 2; ADR-0023 decision 4).
+    pub fn open(&mut self, t: u32) {
+        if t != 0 && self.tag(t).kind != Kind::Derived && self.tag(t).line != 0 {
+            self.tags[t as usize - 1].open = true;
+        }
     }
 
     /// The calls that made these `&mut` tags returned.

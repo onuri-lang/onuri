@@ -1,0 +1,11 @@
+// RFC-0013 §11.4 (issue #175), rejected by both checkers; run with the loan pass off. A view of a `FixedVec`, then `swap_remove(0)` moves the last element into slot 0 and `push` fills the freed slot again: every slot the view reads is live, none was freed.
+// tracker: fault
+// physical: clean
+#[entry] fn main() -> u32 {
+    var fv: FixedVec<u32, 4> = FixedVec::new();
+    let _ = fv.push(1); let _ = fv.push(2); let _ = fv.push(3);
+    let s = fv.as_slice();
+    let _ = fv.swap_remove(0);
+    let _ = fv.push(9);
+    return s[0] + s[2];
+}

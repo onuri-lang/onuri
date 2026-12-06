@@ -1375,7 +1375,13 @@ fn map_rebuild(c: &Coll) -> ir::Func {
     let mut b = B::new();
     let old = b.load_f("%m", 2);
     let same = b.cmp(CmpOp::Eq, &old, "%nt");
-    let keep = b.op(Op::Not(same));
+    // RFC-0013 §11.4's test mode: a rebuild always moves the index table, also to one of the
+    // same size, so the old table is freed.
+    let keep = if super::borrowck::tight_growth() {
+        b.op(Op::Const(Ty::Bool, ir::Lit::Bool(true)))
+    } else {
+        b.op(Op::Not(same))
+    };
     b.if_(keep, |b| {
         // The new table first: on failure (`try`) the map is unchanged.
         let t = b.alloc_buf(&u32t(), "%nt", "%try");
@@ -1446,7 +1452,19 @@ fn map_reserve(c: &Coll) -> ir::Func {
     });
     let tcap = b.load_f("%m", 2);
     let need2 = b.bin(BinOp::Add, "%need", "%need");
-    let small = b.cmp(CmpOp::Gt, &need2, &tcap);
+    // RFC-0013 §11.4's test mode: every growth of the map rebuilds (and so reallocates) the
+    // index table, as every growth of a `Vec` reallocates its buffer, so a pointer kept into
+    // the table across a growth is a use after free. The table is still a power of two of at
+    // least twice the entries.
+    let small = if super::borrowck::tight_growth() {
+        let len = {
+            let s = b.fa("%m", 0);
+            b.len(&s)
+        };
+        b.cmp(CmpOp::Gt, "%need", &len)
+    } else {
+        b.cmp(CmpOp::Gt, &need2, &tcap)
+    };
     let f = c.f("rebuild");
     b.if_(small, move |b| {
         let t = b.slot(u32t());

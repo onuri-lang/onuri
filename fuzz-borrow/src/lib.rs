@@ -13,18 +13,19 @@
 //!
 //! [`run_source`] compiles a program and, when the frontend and the IR checker accept it,
 //! runs it on the interpreter with the debug checks on (`Machine::enable_debug_checks`,
-//! `interp::dbg`; the reference parameters come from the parser, `front::ref_params`) under
-//! several inputs and re-entry schedules. A run that ends in a debug
-//! check, a `use after free`, a read of uninitialized memory or an access outside an object is
-//! a soundness finding ([`Verdict::Hole`]); [`minimize`] shrinks it while it keeps failing the
-//! same way.
+//! `interp::dbg`; the reference parameters come from the parser, `front::ref_params`) and the
+//! loan tracker of RFC-0013 §11.4 (`Machine::enable_loan_tracker`, on the functions' marked
+//! IR), under several inputs and re-entry schedules. A run that ends in a debug
+//! check, a loan violation, a `use after free`, a read of uninitialized memory or an access
+//! outside an object is a soundness finding ([`Verdict::Hole`]); [`minimize`] shrinks it while
+//! it keeps failing the same way.
 //!
 //! The generator only knows the syntax; it does not try to write programs the checker
 //! accepts. Most programs are rejected, and those are not looked at further.
 
 use onuri_interp::Diag;
 use onuri_interp::front::{Candidate, borrowck, compile_library, compile_with, ref_params};
-use onuri_interp::interp::{Ext, Host, Machine, Memory, Val};
+use onuri_interp::interp::{DebugChecks, Ext, Host, Machine, Memory, Val};
 
 /// A small deterministic PRNG (splitmix64): the crate has no dependencies (CONSTITUTION 2.1).
 pub struct Rng(u64);
@@ -1375,6 +1376,7 @@ pub enum Verdict {
 fn classify(d: &Diag) -> Option<String> {
     let m = &d.msg;
     let hole = [
+        "dynamic loan violation",
         "stale read through a shared view",
         "stale read",
         "use after scope end",
@@ -1494,24 +1496,56 @@ pub fn ground_truth_without_old_checker(src: &str) -> Verdict {
     }
 }
 
+thread_local! {
+    /// Runs on this thread use only the physical debug checks ([`physical_checks_only`]).
+    static PHYSICAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the loan tracker of RFC-0013 §11.4 off: its runs use only the physical debug
+/// checks of #133 (dead slots past a length, freed frames, alias stamps on reference
+/// parameters), as every run did before issue #175. For the tests that show what the tracker
+/// adds, and to tell a tracker fault from a physical one.
+pub fn physical_checks_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PHYSICAL_ONLY.with(|p| p.set(self.0));
+        }
+    }
+    let _r = Reset(PHYSICAL_ONLY.with(|p| p.replace(true)));
+    f()
+}
+
 fn run_source_as(src: &str) -> Verdict {
     let lib = is_library(src);
-    let m = if lib {
-        compile_library(src, Candidate::A)
-    } else {
-        compile_with(src, Candidate::A)
-    };
-    let m = match m {
-        Ok(m) => m,
+    // The marked IR of the program's functions is what the loan tracker runs (§11.4).
+    let (m, funcs) = borrowck::with_marked(|| {
+        if lib {
+            compile_library(src, Candidate::A)
+        } else {
+            compile_with(src, Candidate::A)
+        }
+    });
+    let marked = match m {
+        Ok(module) => borrowck::Marked { module, funcs },
         Err(d) => return Verdict::Rejected(format!("line {}: {}", d.line, d.msg)),
     };
-    if let Err(e) = onuri_interp::check::check(&m) {
-        return Verdict::Rejected(format!("ir check: {}", e[0].msg));
-    }
     let checks = match ref_params(src) {
         Ok(c) => c,
         Err(d) => return Verdict::Rejected(format!("line {}: {}", d.line, d.msg)),
     };
+    run_marked(&marked, checks, src)
+}
+
+/// Run a compiled program (its module and the marked IR of its functions) with the debug
+/// checks `checks` and, unless [`physical_checks_only`] is in effect, the loan tracker.
+/// `src` is only searched for `ext_call` and a `// reenter: @f` line.
+pub fn run_marked(marked: &borrowck::Marked, checks: DebugChecks, src: &str) -> Verdict {
+    let loans = (!PHYSICAL_ONLY.with(|p| p.get())).then(|| borrowck::loan_funcs(marked));
+    let m = &marked.module;
+    if let Err(e) = onuri_interp::check::check(m) {
+        return Verdict::Rejected(format!("ir check: {}", e[0].msg));
+    }
     let reenters = src.contains("ext_call");
     let reenter = src
         .lines()
@@ -1538,7 +1572,7 @@ fn run_source_as(src: &str) -> Verdict {
             outputs: 0,
             registered: None,
         };
-        let mut vm = match Machine::new(&m, host) {
+        let mut vm = match Machine::new(m, host) {
             Ok(vm) => vm,
             Err(d) => {
                 return Verdict::Internal {
@@ -1550,6 +1584,9 @@ fn run_source_as(src: &str) -> Verdict {
         vm.step_limit = Some(STEPS);
         vm.depth_limit = Some(200);
         vm.enable_debug_checks(checks.clone());
+        if let Some(l) = &loans {
+            vm.enable_loan_tracker(l);
+        }
         if let Err(d) = vm.run_entry() {
             match classify(&d) {
                 None => {}

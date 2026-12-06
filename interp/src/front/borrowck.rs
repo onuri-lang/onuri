@@ -318,7 +318,7 @@ pub(crate) fn tight_growth() -> bool {
 /// RFC-0013 §11.4, the physical part of the ground truth: a program compiled inside `f` grows
 /// a `Vec` (and a `Map`'s entries) to exactly the capacity it needs, so every growth
 /// reallocates and frees the old buffer, and any pointer kept into it is a use after free on
-/// the interpreter. Capacities differ from a normal build, so only the faults of such a run
+/// the interpreter. A `Map` also moves its index table at every growth (issue #175). Capacities differ from a normal build, so only the faults of such a run
 /// mean anything, not its outputs. Nothing that compiles a program to ship calls this.
 #[doc(hidden)]
 pub fn test_only_tight_growth<T>(f: impl FnOnce() -> T) -> T {
@@ -523,6 +523,78 @@ pub fn with_marked<T>(f: impl FnOnce() -> T) -> (T, Vec<MarkedFunc>) {
 pub fn compile_marked(src: &str, cand: Candidate) -> Result<Marked, Diag> {
     let (m, funcs) = with_marked(|| super::compile_with(src, cand));
     Ok(Marked { module: m?, funcs })
+}
+
+/// The functions of `m` as the interpreter's loan tracker runs them (RFC-0013 §11.4,
+/// `Machine::enable_loan_tracker`): each function's marked IR with, per instruction, what the
+/// tracker does there. A function is left out, and then runs as plain IR, when its marked IR
+/// is not the module's function with the markers put back (a task's poll function, which the
+/// state machine rewrites after the capture), or when it holds a `call_indirect` (the
+/// interpreter knows that instruction's type by its place in the module).
+pub fn loan_funcs(m: &Marked) -> crate::interp::LoanFuncs {
+    use crate::interp::{LoanAct, LoanFunc};
+    let mut out = crate::interp::LoanFuncs::default();
+    for mf in &m.funcs {
+        let mut plain = mf.func.clone();
+        erase(&mut plain);
+        let indirect = plain
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::CallIndirect(..)));
+        if indirect || m.module.func(&plain.name) != Some(&plain) {
+            continue;
+        }
+        let calls: HashMap<(usize, usize), &CallSite> =
+            mf.calls.iter().map(|c| ((c.block, c.inst), c)).collect();
+        let acts = mf
+            .func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .enumerate()
+                    .map(|(ii, i)| match marker(&i.op) {
+                        Some((
+                            k @ (Marker::Shared | Marker::Unique | Marker::TwoPhase),
+                            site,
+                            _,
+                        )) => LoanAct::Borrow {
+                            unique: k != Marker::Shared,
+                            line: mf.sites.get(site).map_or(i.line, |s| s.line),
+                        },
+                        Some((Marker::Move, ..)) => LoanAct::Move,
+                        Some((Marker::StorageDead, ..)) => LoanAct::Dead,
+                        Some((Marker::Suspend, ..)) => LoanAct::Skip,
+                        None => {
+                            let ws: Vec<usize> = calls.get(&(bi, ii)).map_or(Vec::new(), |c| {
+                                (0..c.args.len())
+                                    .filter(|&k| {
+                                        matches!(c.args[k], ArgKind::Unique | ArgKind::Owned)
+                                    })
+                                    .collect()
+                            });
+                            if ws.is_empty() {
+                                LoanAct::Run
+                            } else {
+                                LoanAct::Call(ws)
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        out.funcs.insert(
+            mf.func.name.clone(),
+            LoanFunc {
+                func: mf.func.clone(),
+                acts,
+            },
+        );
+    }
+    out
 }
 
 /// Lowering hands a finished function over: keep its marked IR if a [`with_marked`] runs, and

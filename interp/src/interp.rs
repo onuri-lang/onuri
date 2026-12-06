@@ -6,7 +6,7 @@ use crate::Diag;
 use crate::ir::*;
 
 mod dbg;
-pub use dbg::{DebugChecks, Protect};
+pub use dbg::{DebugChecks, LoanAct, LoanFunc, LoanFuncs, Protect};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -309,7 +309,12 @@ impl Memory {
         if let Some(g) = &mut self.dbg {
             g.check(tag_of(src), so, si, dbg::Access::Copy)?;
             g.check(tag_of(dst), d, di, dbg::Access::Write)?;
-            g.copied((so, si), (d, di));
+            g.copied(tag_of(dst), (so, si), (d, di));
+            if g.loans
+                && let Some(v) = self.objs[so].slots[si].clone()
+            {
+                self.dbg_adopt(&v, tag_of(dst));
+            }
         }
         self.objs[d].slots[di] = self.objs[so].slots[si].clone();
         Ok(())
@@ -323,6 +328,7 @@ impl Memory {
         };
         d.frames.push(Vec::new());
         let mut uniq = Vec::new();
+        let mut stamps = Vec::new();
         for p in d.protects(&f.name).unwrap_or_default() {
             let Some(k) = f.params.iter().position(|(n, _)| *n == p.ptr) else {
                 continue;
@@ -334,23 +340,203 @@ impl Memory {
                 },
                 None => 1,
             };
-            if let Val::Ptr {
-                loc: Loc::Obj { obj, idx },
-                pointee,
-                tag,
-                ..
-            } = &mut args[k]
-            {
-                let hi = idx.saturating_add(n.saturating_mul(slots(pointee)));
-                if let Some(t) = d.new_tag(*tag, p.unique, *obj, *idx, hi, &f.name) {
-                    if p.unique {
-                        uniq.push(t);
-                    }
+            let (obj, idx, hi, parent) = match &args[k] {
+                Val::Ptr {
+                    loc: Loc::Obj { obj, idx },
+                    pointee,
+                    tag,
+                    ..
+                } => (
+                    *obj,
+                    *idx,
+                    idx.saturating_add(n.saturating_mul(slots(pointee))),
+                    *tag,
+                ),
+                _ => continue,
+            };
+            if let Some(t) = d.new_tag(parent, p.unique, obj, idx, hi, &f.name) {
+                if let Val::Ptr { tag, .. } = &mut args[k] {
                     *tag = t;
+                }
+                if p.unique {
+                    uniq.push(t);
+                    stamps.push((args[k].clone(), obj, idx, hi, t));
+                }
+            }
+        }
+        if self.dbg.as_ref().is_some_and(|d| d.loans) {
+            // RFC-0013 §5.4: a `&mut` argument is a write of everything under it, through it.
+            for (p, obj, lo, hi, t) in stamps {
+                let end = hi.min(self.objs[obj].slots.len() as u64);
+                let mut under = vec![(obj, lo as usize, end.max(lo) as usize)];
+                self.dbg_owned(&p, &mut under);
+                let d = self.dbg.as_mut().unwrap();
+                for (o, a, b) in under {
+                    (a..b).for_each(|i| d.stamp(t, o, i, dbg::Cause::Call));
                 }
             }
         }
         uniq
+    }
+
+    /// The slots `p` points at: one value of its pointee type, cut to its object.
+    fn dbg_pointee(&self, p: &Val) -> Option<(usize, usize, usize)> {
+        let Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            pointee,
+            ..
+        } = p
+        else {
+            return None;
+        };
+        let n = self.objs[*obj].slots.len() as u64;
+        (*idx < n).then(|| {
+            (
+                *obj,
+                *idx as usize,
+                idx.saturating_add(slots(pointee)).min(n) as usize,
+            )
+        })
+    }
+
+    /// Adds to `out` the buffers of the `Vec`s the value at `p` holds (a `Map`'s entries and
+    /// nested ones included): the memory an owner reaches through its owning pointers
+    /// (RFC-0013 §5.4, a deep access).
+    fn dbg_owned(&self, p: &Val, out: &mut Vec<(usize, usize, usize)>) {
+        if let Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            pointee,
+            ..
+        } = p
+        {
+            self.dbg_bufs(*obj, *idx as usize, pointee, out);
+        }
+    }
+
+    fn dbg_bufs(&self, obj: usize, at: usize, t: &Ty, out: &mut Vec<(usize, usize, usize)>) {
+        /// More ranges than any generated program has; stops a runaway walk.
+        const MAX_RANGES: usize = 4096;
+        fn holds_vec(t: &Ty) -> bool {
+            match t {
+                Ty::Struct(n, fs) => n.starts_with("Vec<") || fs.iter().any(holds_vec),
+                Ty::Array(e, _) => holds_vec(e),
+                _ => false,
+            }
+        }
+        if out.len() >= MAX_RANGES || !holds_vec(t) {
+            return;
+        }
+        let int = |i: usize| match self.objs[obj].slots.get(i) {
+            Some(Some(Val::Int { v, .. })) => Some(*v as usize),
+            _ => None,
+        };
+        match t {
+            Ty::Struct(n, fs) if n.starts_with("Vec<") => {
+                let (Some(Ty::Ptr { pointee: e, .. }), Some(len), Some(cap)) =
+                    (fs.first(), int(at + 1), int(at + 2))
+                else {
+                    return;
+                };
+                let Some(Some(Val::Ptr {
+                    loc: Loc::Obj { obj: b, idx: bi },
+                    ..
+                })) = self.objs[obj].slots.get(at)
+                else {
+                    return;
+                };
+                let (b, bi, es) = (*b, *bi as usize, slots(e) as usize);
+                if cap == 0 || self.objs[b].freed {
+                    return;
+                }
+                let end = (bi + cap * es).min(self.objs[b].slots.len());
+                out.push((b, bi, end));
+                for k in 0..len {
+                    if bi + (k + 1) * es <= end {
+                        self.dbg_bufs(b, bi + k * es, e, out);
+                    }
+                }
+            }
+            Ty::Struct(_, fs) => {
+                let mut off = at;
+                for f in fs {
+                    self.dbg_bufs(obj, off, f, out);
+                    off += slots(f) as usize;
+                }
+            }
+            Ty::Array(e, n) => {
+                let es = slots(e) as usize;
+                for k in 0..*n as usize {
+                    self.dbg_bufs(obj, at + k * es, e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Loan tracker: the pointer `v` was stored through a pointer with tag `by`. If it is an
+    /// owning pointer (the address of a heap object, with no loan), the object now belongs to
+    /// the place it was stored in: its slots, and those of the heap objects it owns in turn,
+    /// count as written through `by`. So the writes that filled a buffer before its address
+    /// was stored (a growth copies into the new buffer first; a `Vec` is built and then moved
+    /// into a field) do not invalidate the loans the buffer is reached through afterwards
+    /// (RFC-0013 §5.1: an ownership move carries no loan; §5.4, `heap.alloc`).
+    fn dbg_adopt(&mut self, v: &Val, by: u32) {
+        let base = |m: &Memory, v: &Val| match v {
+            Val::Ptr {
+                loc: Loc::Obj { obj, idx: 0 },
+                tag: 0,
+                ..
+            } if m.objs[*obj].heap && !m.objs[*obj].freed => Some(*obj),
+            _ => None,
+        };
+        let Some(o) = base(self, v) else { return };
+        let (mut work, mut seen) = (vec![o], HashSet::new());
+        while let Some(o) = work.pop() {
+            if !seen.insert(o) {
+                continue;
+            }
+            for i in 0..self.objs[o].slots.len() {
+                if let Some(x) = &self.objs[o].slots[i]
+                    && let Some(n) = base(self, x)
+                {
+                    work.push(n);
+                }
+                if let Some(d) = self.dbg.as_mut() {
+                    d.stamp(by, o, i, dbg::Cause::Write);
+                }
+            }
+        }
+    }
+
+    /// Loan tracker: `p` is reborrowed or passed on, which uses its loan.
+    fn dbg_use(&self, p: &Val) -> Result<(), String> {
+        if let (Some(d), Some((o, lo, hi))) = (&self.dbg, self.dbg_pointee(p))
+            && !self.objs[o].freed
+        {
+            for i in lo..hi {
+                d.check(tag_of(p), o, i, dbg::Access::Use)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Loan tracker: everything under `p` counts as written through `p` (a `move`, a `&mut`
+    /// or by-value argument).
+    fn dbg_stamp(&mut self, p: &Val, cause: dbg::Cause) {
+        let mut under: Vec<_> = self.dbg_pointee(p).into_iter().collect();
+        self.dbg_owned(p, &mut under);
+        if let Some(d) = self.dbg.as_mut() {
+            for (o, a, b) in under {
+                (a..b).for_each(|i| d.stamp(tag_of(p), o, i, cause));
+            }
+        }
+    }
+
+    /// Loan tracker: the value `p` points at is gone (its scope ended, or its destructor ran).
+    fn dbg_kill(&mut self, p: &Val) {
+        if let (Some((o, lo, hi)), Some(d)) = (self.dbg_pointee(p), self.dbg.as_mut()) {
+            d.kill(tag_of(p), o, lo, hi);
+        }
     }
 
     /// Debug checks: a call returned. Its `&mut` tags end and its stack objects are freed.
@@ -374,7 +560,7 @@ impl Memory {
         else {
             return;
         };
-        let (obj, idx) = (*obj, *idx as usize);
+        let (obj, idx, by) = (*obj, *idx as usize, tag_of(p));
         let int = |m: &Memory, i: usize| match m.objs[obj].slots.get(i) {
             Some(Some(Val::Int { v, .. })) => Some(*v as usize),
             _ => None,
@@ -387,7 +573,7 @@ impl Memory {
             if let Some(len) = int(self, idx + es * cap)
                 && let Some(d) = self.dbg.as_mut()
             {
-                d.kill(obj, idx + len * es, idx + cap * es);
+                d.kill(by, obj, idx + len * es, idx + cap * es);
             }
         } else if n.starts_with("Vec<") {
             let Some(Ty::Ptr { pointee: e, .. }) = fs.first() else {
@@ -407,7 +593,7 @@ impl Memory {
                 if !self.objs[b].freed
                     && let Some(d) = self.dbg.as_mut()
                 {
-                    d.kill(b, bi + len * es, end);
+                    d.kill(by, b, bi + len * es, end);
                 }
             }
         } else if (n.starts_with("Map<") || n.starts_with("FixedMap<"))
@@ -420,17 +606,23 @@ impl Memory {
                 },
                 volatile: false,
                 pointee: st.clone(),
-                tag: 0,
+                tag: by,
             });
         }
     }
 
     /// Write the slot `off` places after `p`.
-    pub fn write(&mut self, p: &Val, off: u64, v: Val) -> Result<(), String> {
+    pub fn write(&mut self, p: &Val, off: u64, mut v: Val) -> Result<(), String> {
         let (o, i) = self.resolve_mut(p, off)?;
         if let Some(d) = &mut self.dbg {
             d.check(tag_of(p), o, i, dbg::Access::Write)?;
-            d.wrote(o, i);
+            d.wrote(tag_of(p), o, i);
+            if let Val::Ptr { tag, .. } = &mut v
+                && d.loans
+            {
+                *tag = d.stored(*tag);
+                self.dbg_adopt(&v, tag_of(p));
+            }
         }
         self.objs[o].slots[i] = Some(v);
         Ok(())
@@ -450,6 +642,9 @@ pub struct Machine<'m, H: Host> {
     pub host: H,
     pub stats: Stats,
     pub mem: Memory,
+    /// The marked IR the loan tracker runs ([`Machine::enable_loan_tracker`]); `None` in a
+    /// normal run.
+    loan_fns: Option<&'m LoanFuncs>,
     globals: HashMap<String, usize>,
     depth: u64,
     gpu: Option<GpuCtx>,
@@ -746,6 +941,7 @@ impl<'m, H: Host> Machine<'m, H> {
             host,
             stats: Stats::default(),
             mem: Memory::default(),
+            loan_fns: None,
             globals: HashMap::new(),
             depth: 0,
             gpu: None,
@@ -845,6 +1041,12 @@ impl<'m, H: Host> Machine<'m, H> {
                 *s = vals[k % vals.len()].clone();
             }
             m.globals.insert(g.name.clone(), idx);
+        }
+        // Test use only (module docs of `interp::dbg`): the whole test suite can be run under
+        // the loan tracker to show it raises no false fault.
+        if std::env::var_os("ONURI_TEST_LOAN_TRACKER").is_some() {
+            m.enable_debug_checks(DebugChecks::default());
+            m.mem.dbg.as_mut().unwrap().loans = true;
         }
         Ok(m)
     }
@@ -1083,12 +1285,79 @@ impl<'m, H: Host> Machine<'m, H> {
             .any(|c| f.name.starts_with(c))
             .then(|| args.first().cloned())
             .flatten();
+        let loans = self.mem.dbg.as_ref().is_some_and(|d| d.loans);
+        if !loans {
+            let uniq = self.mem.dbg_enter(f, &mut args);
+            let mut fr = Frame::new(f, args);
+            let r = self.run_frame(f, &mut fr, false);
+            self.mem.dbg_leave(&uniq);
+            if let (Ok(_), Some(p)) = (&r, &recv) {
+                self.mem.dbg_coll(p);
+            }
+            return match r? {
+                Stop::Returned(v) => Ok(v),
+                Stop::Barrier => unreachable!("barriers are rejected outside kernel frames"),
+            };
+        }
+        // The loan tracker (RFC-0013 §11.4).
+        let lf = self.loan_fns.and_then(|l| l.funcs.get(f.name.as_str()));
+        // A destructor or drop glue: its value is gone when it returns. If a collection method
+        // called it, that method has moved the element out: the slots past the length it
+        // stored are dead before the destructor's code runs.
+        // A destructor that drop glue calls is not the end of the value: the glue drops the
+        // fields after it, and the value is gone when the glue returns.
+        let glue = f.name.starts_with("@drop.");
+        let in_glue = self
+            .mem
+            .dbg
+            .as_mut()
+            .is_some_and(|d| std::mem::replace(&mut d.in_glue, glue));
+        let destroys = self.mem.dbg.as_ref().is_some_and(|d| d.destroys(&f.name));
+        let gone = (destroys && (glue || !in_glue))
+            .then(|| args.first().cloned())
+            .flatten();
+        if destroys
+            && let Some(c) = self
+                .mem
+                .dbg
+                .as_ref()
+                .and_then(|d| d.receivers.last().cloned())
+        {
+            self.mem.dbg_coll(&c);
+        }
+        // A whole global as the receiver of a generated method: its loan stays valid when a
+        // destructor changes the global by name (module docs of `interp::dbg`).
+        if let Some(Val::Ptr {
+            loc: Loc::Obj { obj, idx: 0 },
+            pointee,
+            tag,
+            ..
+        }) = &recv
+            && self.globals.values().any(|g| g == obj)
+            && slots(pointee) == self.mem.objs[*obj].slots.len() as u64
+            && let Some(d) = self.mem.dbg.as_mut()
+        {
+            d.open(*tag);
+        }
+        if let (Some(p), Some(d)) = (&recv, self.mem.dbg.as_mut()) {
+            d.receivers.push(p.clone());
+        }
         let uniq = self.mem.dbg_enter(f, &mut args);
-        let mut fr = Frame::new(f, args);
-        let r = self.run_frame(f, &mut fr, false);
+        let body = lf.map_or(f, |l| &l.func);
+        let mut fr = Frame::new(body, args);
+        let r = self.run_frame_loans(body, lf, &mut fr);
         self.mem.dbg_leave(&uniq);
+        if let Some(d) = self.mem.dbg.as_mut() {
+            d.in_glue = in_glue;
+        }
+        if let (Some(_), Some(d)) = (&recv, self.mem.dbg.as_mut()) {
+            d.receivers.pop();
+        }
         if let (Ok(_), Some(p)) = (&r, &recv) {
             self.mem.dbg_coll(p);
+        }
+        if let (Ok(_), Some(p)) = (&r, &gone) {
+            self.mem.dbg_kill(p);
         }
         match r? {
             Stop::Returned(v) => Ok(v),
@@ -1102,6 +1371,146 @@ impl<'m, H: Host> Machine<'m, H> {
     /// never calls this behaves exactly as before.
     pub fn enable_debug_checks(&mut self, cfg: DebugChecks) {
         self.mem.dbg = Some(Box::new(dbg::Dbg::new(cfg)));
+    }
+
+    /// Turn on the loan tracker of RFC-0013 §11.4 as well (module docs of `interp::dbg`), for
+    /// the rest of this run: every pointer carries its loan, a write invalidates the loans it
+    /// does not go through, and a slot is poisoned after a move-out, a scope end and a
+    /// destructor. `funcs` is the marked IR of the program's functions
+    /// (`front::borrowck::loan_funcs`); with an empty set the tracker still follows address
+    /// computations. Call it after [`Machine::enable_debug_checks`], or it turns those on with
+    /// no reference parameters named. Test and fuzz use only: off by default, and a run that
+    /// never calls this behaves exactly as before.
+    pub fn enable_loan_tracker(&mut self, funcs: &'m LoanFuncs) {
+        self.mem
+            .dbg
+            .get_or_insert_with(|| Box::new(dbg::Dbg::new(DebugChecks::default())))
+            .loans = true;
+        self.loan_fns = Some(funcs);
+    }
+
+    /// [`run_frame`](Self::run_frame) under the loan tracker: `f` is the function's marked IR
+    /// when `lf` is given. Markers are not instructions of the program: they are not metered
+    /// and take no interrupt.
+    #[inline(never)]
+    fn run_frame_loans(
+        &mut self,
+        f: &'m Func,
+        lf: Option<&'m LoanFunc>,
+        fr: &mut Frame<'m>,
+    ) -> Result<Stop, Fault> {
+        let metered = self.step_limit.is_some() || self.deadline.is_some();
+        let std = metered && self.std_costs.contains_key(f.name.as_str());
+        loop {
+            let b = &f.blocks[fr.block];
+            while fr.inst < b.insts.len() {
+                let inst = &b.insts[fr.inst];
+                let act = lf.map_or(&LoanAct::Run, |l| &l.acts[fr.block][fr.inst]);
+                fr.inst += 1;
+                if !matches!(act, LoanAct::Run | LoanAct::Call(_)) {
+                    self.loan_marker(f, inst, act, fr)?;
+                    continue;
+                }
+                if metered {
+                    self.meter(inst, std)?;
+                }
+                if self.before(inst, false)? {
+                    return Ok(Stop::Barrier);
+                }
+                if let LoanAct::Call(ws) = act {
+                    self.loan_call_args(inst, ws, &fr.env)?;
+                }
+                let v = match &inst.op {
+                    Op::Call(g, a) => {
+                        if metered {
+                            self.steps += self.std_costs.get(g.as_str()).copied().unwrap_or(0);
+                        }
+                        self.call_inst(g, a, &fr.env, inst.line)?
+                    }
+                    Op::CallIndirect(p, a) => self.call_indirect(inst, p, a, &fr.env)?,
+                    _ => self.step(inst, &fr.env)?,
+                };
+                let v = self.loan_result(inst, v, &fr.env);
+                if let Some(d) = &inst.dest {
+                    fr.env.insert(d.as_str(), v);
+                }
+            }
+            if let Some(stop) = self.terminate(f, fr)? {
+                return Ok(stop);
+            }
+        }
+    }
+
+    /// A marker instruction of RFC-0013 §4.3 under the loan tracker.
+    fn loan_marker(
+        &mut self,
+        f: &'m Func,
+        inst: &'m Inst,
+        act: &LoanAct,
+        fr: &mut Frame<'m>,
+    ) -> Result<(), Fault> {
+        let Op::Call(_, a) = &inst.op else {
+            return Ok(());
+        };
+        let Some(mut v) = a.first().and_then(|n| fr.env.get(n.as_str())).cloned() else {
+            return Ok(());
+        };
+        match act {
+            LoanAct::Borrow { unique, line } => {
+                // A reborrow uses the loan it borrows from.
+                self.mem.dbg_use(&v).map_err(|m| rt(inst.line, m))?;
+                if let (Val::Ptr { tag, .. }, Some(d)) = (&mut v, self.mem.dbg.as_mut()) {
+                    *tag = d.borrowed(*tag, *unique, &f.name, *line);
+                }
+                if let Some(d) = &inst.dest {
+                    fr.env.insert(d.as_str(), v);
+                }
+            }
+            LoanAct::Move => {
+                self.mem.dbg_use(&v).map_err(|m| rt(inst.line, m))?;
+                self.mem.dbg_stamp(&v, dbg::Cause::Move);
+            }
+            LoanAct::Dead => self.mem.dbg_kill(&v),
+            LoanAct::Run | LoanAct::Skip | LoanAct::Call(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Loan tracker: the `&mut` and by-value resource arguments `ws` of the call `inst` are
+    /// writes of everything under them (RFC-0013 §5.4).
+    fn loan_call_args(
+        &mut self,
+        inst: &Inst,
+        ws: &[usize],
+        env: &HashMap<&str, Val>,
+    ) -> Result<(), Fault> {
+        let (Op::Call(_, a) | Op::CallExtern(_, a) | Op::CallIndirect(_, a)) = &inst.op else {
+            return Ok(());
+        };
+        for v in ws.iter().filter_map(|&k| env.get(a.get(k)?.as_str())) {
+            self.mem.dbg_use(v).map_err(|m| rt(inst.line, m))?;
+            self.mem.dbg_stamp(v, dbg::Cause::Call);
+        }
+        Ok(())
+    }
+
+    /// Loan tracker: the loan of an instruction's result. An address computed from a pointer
+    /// is a loan derived from that pointer's; so is an owning pointer loaded through one (a
+    /// pointer stored with a loan keeps it).
+    fn loan_result(&mut self, inst: &Inst, mut v: Val, env: &HashMap<&str, Val>) -> Val {
+        let Some(d) = self.mem.dbg.as_mut() else {
+            return v;
+        };
+        match (&inst.op, &mut v) {
+            (Op::ElemAddr(..) | Op::FieldAddr(..), Val::Ptr { tag, .. }) => {
+                *tag = d.derived(*tag);
+            }
+            (Op::Load(p), Val::Ptr { tag, .. }) if *tag == 0 => {
+                *tag = d.derived(env.get(p.as_str()).map_or(0, tag_of));
+            }
+            _ => {}
+        }
+        v
     }
 
     /// Run a frame until it returns, or (for a kernel frame) until it reaches `gpu.barrier`,

@@ -773,3 +773,245 @@ fn tight_growth_turns_a_held_buffer_pointer_into_a_use_after_free() {
         }
     }
 }
+
+fn repo() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// RFC-0013 §11.4, issue #175: the class plain memory checks miss. Each program of
+/// `tests/data/tracker` holds a view (or a `&mut` reborrow) across an action that ends its loan
+/// while every slot it then touches is still allocated and holds a value: a slot moved out by
+/// `remove`, `swap_remove`, `pop` or `clear` and filled again by `push`; a `push` into spare
+/// capacity; the owner moved to another name or into a callee; a destructor that ran on a
+/// value whose frame is still live; a write by name under a shared view; a write through the
+/// parent of a reborrow. Both checkers reject each, so they run with the loan pass off.
+///
+/// With the physical checks of #133 alone (what every run used before #175) each runs clean:
+/// that is the hole in the ground truth. With the loan tracker each faults.
+#[test]
+fn the_loan_tracker_catches_the_stale_views_the_physical_checks_miss() {
+    let dir = repo().join("fuzz-borrow/tests/data/tracker");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let mut faults = 0;
+    let mut bad = Vec::new();
+    for f in files {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&f).unwrap();
+        assert!(src.contains("tracker: fault"), "{name}");
+        // Both checkers reject it: the frontend, and the IR check on the IR lowered with the
+        // loan pass off.
+        if !matches!(fuzz::shadow(&src), fuzz::Shadow::BothReject { .. }) {
+            bad.push(format!("{name}: not rejected by both checkers"));
+        }
+        let physical = fuzz::physical_checks_only(|| fuzz::run_source_without_old_checker(&src));
+        if physical != Verdict::Clean {
+            bad.push(format!(
+                "{name}: the physical checks alone give {physical:?}"
+            ));
+        }
+        let tracked = fuzz::run_source_without_old_checker(&src);
+        match &tracked {
+            Verdict::Hole { class, .. }
+                if class == "dynamic loan violation" || class == "stale read" =>
+            {
+                faults += 1
+            }
+            _ => bad.push(format!("{name}: the loan tracker gives {tracked:?}")),
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(faults >= 10, "{faults} faults");
+}
+
+/// The same class for a view into a `Vec`, which the frontend does not lower before stage 4
+/// (RFC-0013 §14.5 item 5), so the view is an IR edit of an accepted program, as in
+/// `tight_growth_turns_a_held_buffer_pointer_into_a_use_after_free`: the program reads
+/// `v[0]`, changes `v`, and reads an element again; the edit makes the last read go through
+/// the buffer pointer loaded for the first (a checker that missed the view). The buffer has
+/// room, so nothing is freed and every slot read holds a value: the physical checks run
+/// clean, and the tracker faults. With no change of `v` between the reads it does not.
+#[test]
+fn the_loan_tracker_catches_a_stale_view_into_a_vec() {
+    use onuri_interp::front::borrowck;
+    let run = |mid: &str, last: &str, physical: bool| {
+        let src = format!(
+            "extern fn output(v: u32);
+fn take(w: Vec<u32>) -> u32 {{ return w.len(); }}
+#[entry] fn main() {{ var v: Vec<u32> = Vec::new(); v.push(1); v.push(2); v.push(3); let a = v[0]; {mid} output(a + {last}); }}"
+        );
+        let mut mk = borrowck::compile_marked(&src, Candidate::A).unwrap();
+        let edit = |f: &mut onuri_interp::ir::Func| {
+            let mut first: Option<String> = None;
+            let mut edits = 0;
+            for b in &mut f.blocks {
+                for i in &mut b.insts {
+                    if let (Op::ElemAddr(buf, _), Some(_)) = (&mut i.op, &i.dest) {
+                        match &first {
+                            None => first = Some(buf.clone()),
+                            Some(p) => {
+                                buf.clone_from(p);
+                                edits += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(edits, 1, "the program indexes twice: {src}");
+        };
+        edit(
+            mk.module
+                .fns
+                .iter_mut()
+                .find(|f| f.name == "@main")
+                .unwrap(),
+        );
+        edit(
+            &mut mk
+                .funcs
+                .iter_mut()
+                .find(|f| f.func.name == "@main")
+                .unwrap()
+                .func,
+        );
+        let go = || fuzz::run_marked(&mk, ref_params(&src).unwrap(), &src);
+        if physical {
+            fuzz::physical_checks_only(go)
+        } else {
+            go()
+        }
+    };
+    let cases = [
+        ("let _ = v.remove(0); v.push(9);", "v[2]"),
+        ("let _ = v.swap_remove(0); v.push(9);", "v[2]"),
+        ("let _ = v.pop(); v.push(9);", "v[2]"),
+        ("v.truncate(1); v.push(8); v.push(9);", "v[2]"),
+        ("v.clear(); v.push(7); v.push(8); v.push(9);", "v[1]"),
+        // In place: three elements in a buffer of four.
+        ("v.push(4);", "v[3]"),
+        ("let w = v;", "w[1]"),
+    ];
+    let mut bad = Vec::new();
+    for (mid, last) in cases {
+        let p = run(mid, last, true);
+        if p != Verdict::Clean {
+            bad.push(format!("`{mid}`: the physical checks alone give {p:?}"));
+        }
+        let t = run(mid, last, false);
+        if !matches!(&t, Verdict::Hole { class, .. } if class == "dynamic loan violation") {
+            bad.push(format!("`{mid}`: the loan tracker gives {t:?}"));
+        }
+    }
+    // The control: the same edit with the view's loan still live.
+    for (mid, last) in [("", "v[2]"), ("let n = v.len();", "v[n - 1]")] {
+        let t = run(mid, last, false);
+        if t != Verdict::Clean {
+            bad.push(format!("control `{mid}`: the loan tracker gives {t:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The marked IR the tracker runs is the program's own: for every function the frontend lowers
+/// from source in the fuzzer's corpora, erasing the markers of the function the tracker runs
+/// gives the function of the module, and nearly every source function is run that way (a
+/// task's poll function is rewritten after the capture and runs as plain IR).
+#[test]
+fn the_tracker_runs_the_marked_ir_of_the_source_functions() {
+    use onuri_interp::front::borrowck;
+    let (mut marked_fns, mut run_marked) = (0, 0);
+    for top in ["fuzz-borrow/tests/data", "interp/tests/borrowck"] {
+        for f in fuzz::onu_files(&repo().join(top)) {
+            let src = std::fs::read_to_string(&f).unwrap();
+            let Ok(mk) = borrowck::test_only_without_old_checker(|| {
+                borrowck::compile_marked(&src, Candidate::A)
+            }) else {
+                continue;
+            };
+            let lf = borrowck::loan_funcs(&mk);
+            marked_fns += mk.funcs.len();
+            run_marked += lf.funcs.len();
+            for (name, l) in &lf.funcs {
+                let mut plain = l.func.clone();
+                borrowck::erase(&mut plain);
+                assert_eq!(
+                    mk.module.func(name),
+                    Some(&plain),
+                    "{}: {name}",
+                    f.display()
+                );
+                assert_eq!(l.acts.len(), l.func.blocks.len());
+                for (b, a) in l.func.blocks.iter().zip(&l.acts) {
+                    assert_eq!(b.insts.len(), a.len());
+                }
+            }
+        }
+    }
+    eprintln!("loan tracker: {run_marked} of {marked_fns} source functions run as marked IR");
+    assert!(
+        marked_fns >= 300 && run_marked * 10 >= marked_fns * 9,
+        "{run_marked} of {marked_fns}"
+    );
+}
+
+/// No false fault (issue #175): every program of the corpora that the frontend accepts runs
+/// under the loan tracker exactly as under the physical checks alone. The two programs that
+/// fault are faults of the physical checks, known before the tracker: `a59` (an atomic `pop`
+/// through `&Ring`, the false alarm `interp::dbg` documents) and `att109r_r03` (a re-entered
+/// export that shrinks a global under a view, a recorded known bug).
+#[test]
+fn the_loan_tracker_raises_no_false_fault_on_the_corpora() {
+    let root = repo();
+    let mut files = Vec::new();
+    for top in [
+        "interp/tests",
+        "tests/adversarial",
+        "fuzz-borrow/tests/data",
+        "cg-x64/tests",
+        "litmus",
+        "pilot",
+        "bench/results",
+        "selfhost",
+    ] {
+        files.extend(fuzz::onu_files(&root.join(top)));
+    }
+    let (mut accepted, mut clean) = (0, 0);
+    let mut bad = Vec::new();
+    for f in &files {
+        // A package (a directory with a `main.onu`) is not a single source text.
+        let Ok(src) = std::fs::read_to_string(f) else {
+            continue;
+        };
+        let tracked = fuzz::run_source(&src);
+        if matches!(tracked, Verdict::Rejected(_)) {
+            continue;
+        }
+        accepted += 1;
+        clean += usize::from(tracked == Verdict::Clean);
+        if let Verdict::Hole { .. } = &tracked {
+            // A fault is allowed only when the physical checks alone raise the same class.
+            let physical = fuzz::physical_checks_only(|| fuzz::run_source(&src));
+            let same = match (&physical, &tracked) {
+                (Verdict::Hole { class: a, .. }, Verdict::Hole { class: b, .. }) => a == b,
+                _ => false,
+            };
+            if !same {
+                bad.push(format!(
+                    "{}: {tracked:?} (physical checks alone: {physical:?})",
+                    f.strip_prefix(&root).unwrap().display()
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "loan tracker on the corpora: {accepted} accepted programs run, {clean} clean to the end"
+    );
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(accepted >= 700 && clean >= 500, "{accepted} {clean}");
+}

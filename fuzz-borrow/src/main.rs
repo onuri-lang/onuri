@@ -4,7 +4,11 @@
 //!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow [--reference]]
 //!   oir-fuzz-borrow shadow PATH... [--threads J]         RFC-0013 M1 comparison per file
 //!   oir-fuzz-borrow gen SEED [--legacy] [--c-library]   print one program
-//!   oir-fuzz-borrow run FILE...                          run programs with the debug checks
+//!   oir-fuzz-borrow run FILE... [--unchecked] [--physical-only]
+//!                                                       run programs with the debug checks and
+//!                                                       the loan tracker (RFC-0013 §11.4);
+//!                                                       `--unchecked`: the frontend's loan pass
+//!                                                       off; `--physical-only`: no loan tracker
 //!   oir-fuzz-borrow min FILE                             minimize a failing program
 //!
 //! `fuzz` generates programs from consecutive seeds, runs every program the frontend accepts
@@ -114,7 +118,20 @@ fn main() -> ExitCode {
                         return ExitCode::from(2);
                     }
                 };
-                let v = run_source(&src);
+                // `--unchecked`: with the frontend's loan pass off (a program the checker
+                // rejects still runs); `--physical-only`: without the loan tracker.
+                let go = || {
+                    if args.iter().any(|a| a == "--unchecked") {
+                        onuri_fuzz_borrow::run_source_without_old_checker(&src)
+                    } else {
+                        run_source(&src)
+                    }
+                };
+                let v = if args.iter().any(|a| a == "--physical-only") {
+                    onuri_fuzz_borrow::physical_checks_only(go)
+                } else {
+                    go()
+                };
                 bad |= matches!(v, Verdict::Hole { .. } | Verdict::Internal { .. });
                 println!("{f}: {v:?}");
             }
