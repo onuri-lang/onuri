@@ -1,0 +1,7 @@
+// Adversarial corpus (#187): control: swap, insert, remove, swap_remove and truncate on the global itself move each element out first (every destructor runs once)
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { G.clear(); } }
+fn fill(k: u32) { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+#[entry] fn main() { fill(4); G.swap(0, 1); let _ = G.insert(0, Conn { id: 7 }); let _ = G.remove(1); let _ = G.swap_remove(0); G.truncate(1); output(900 + G.len()); }

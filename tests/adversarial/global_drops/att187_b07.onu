@@ -1,0 +1,7 @@
+// Adversarial corpus (#187): a global struct holding a collection of resources (not a global v0 has), assigned whole
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+resource struct Pool { v: FixedVec<Conn, 4>, n: u32 }
+global var P: Pool = Pool { v: FixedVec::new(), n: 0 };
+fn close(c: Conn) { output(c.id); if c.id == 1 { P.v.clear(); } }
+#[entry] fn main() { let _ = P.v.push(Conn { id: 1 }); P = Pool { v: FixedVec::new(), n: 1 }; }

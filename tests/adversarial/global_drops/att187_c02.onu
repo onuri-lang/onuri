@@ -1,0 +1,4 @@
+// Adversarial corpus (#187): control: the element type has no destructor
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+#[entry] fn main() { let _ = G.push(1); let _ = G.push(2); G = FixedVec::new(); output(900 + G.len()); }

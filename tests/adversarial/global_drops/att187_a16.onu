@@ -1,0 +1,10 @@
+// Adversarial corpus (#187): a C library: the destructor calls the host, which may call the assigning export itself again
+// lib
+// export: onuri_run
+extern fn host_poke(x: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+global var N: u32 = 0;
+fn close(c: Conn) { unsafe { host_poke(c.id); } }
+#[export("onuri_count")] pub fn count() { N = N + 1; }
+#[export("onuri_run")] pub fn run() { let _ = G.push(Conn { id: 1 }); let _ = G.push(Conn { id: 2 }); G = FixedVec::new(); }

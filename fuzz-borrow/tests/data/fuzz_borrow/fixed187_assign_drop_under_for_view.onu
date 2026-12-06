@@ -1,0 +1,17 @@
+// fixed by #187: found by the borrow fuzzer (seed 187105254): the assignment's in-place drop clears another global while a `for` views it
+global var G: FixedVec<u32, 4> = FixedVec::new();
+global var GS: FixedString<8> = FixedString::new();
+global var GV: Vec<u32> = Vec::new();
+global var GM: Map<u32, u32> = Map::new();
+global var GD: FixedVec<D, 4> = FixedVec::new();
+global var GDM: FixedMap<u32, D, 4> = FixedMap::new();
+#[drop(dd)] resource struct D { id: u32 }
+fn dd(d: D) { G.clear(); }
+fn fill() { G.clear(); let _ = G.push(1u32); let _ = G.push(2u32); let _ = G.push(3u32); let _ = G.push(4u32); GS.clear(); let _ = GS.push_str("abcd"); GV.clear(); GV.push(5u32); GV.push(6u32); let _ = GM.insert(1u32, 7u32); if GD.len() < 3u32 { let _ = GD.push(D { id: 1u32 }); let _ = GD.push(D { id: 2u32 }); } if GDM.len() < 2u32 { let _ = GDM.insert(1u32, D { id: 3u32 }); let _ = GDM.insert(2u32, D { id: 4u32 }); } }
+fn sel(v: &FixedVec<u32, 4>) -> &[u32] { return v.as_slice(); }
+#[entry] fn main() {
+    fill();
+    for e5 in sel(&G) {
+        GD = FixedVec::new();
+    }
+}

@@ -1,0 +1,6 @@
+// Adversarial corpus (#187): a global heap Vec of resources (global_holds_resource), assigned over; the destructor grows it
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: Vec<Conn> = Vec::new();
+fn close(c: Conn) { output(c.id); if c.id == 1 { for i in 20..40 { G.push(Conn { id: i }); } } }
+#[entry] fn main() { G.push(Conn { id: 1 }); G.push(Conn { id: 2 }); G = Vec::new(); output(900 + G.len()); }
