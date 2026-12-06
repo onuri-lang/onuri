@@ -1,0 +1,15 @@
+// Adversarial corpus (IR verifier, struct definitions; review round 1 of #194, ADR-0038 decision 8): a class field lent to an inout parameter and read back
+// candidate: c
+extern fn output(v: u32);
+mod m {
+    #![memory(rc)]
+    class Leaf { v: u32, w: u32 }
+    fn inc(inout x: u32) { x = x + 40u32; }
+    fn get(x: u32) -> u32 { return x; }
+    #[entry] fn main() {
+        let x = Leaf { v: 5u32, w: 9u32 };
+        inc(&x.w);
+        output(get(x.w));
+        output(get(x.v));
+    }
+}

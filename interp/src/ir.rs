@@ -406,6 +406,15 @@ pub struct Module {
     /// read from text cannot claim checks its source never had, and `lower_so` refuses it
     /// (fails closed). Only the frontend sets it.
     pub c_library: bool,
+    /// Struct definitions by name (ADR-0038 decision 8): the field list of a struct that
+    /// the module may name without fields (`Ty::Struct(name, [])`, a class object behind a
+    /// class value) even where no type in the module writes the fields. A struct name has
+    /// one field list in a module: `check::verify` rejects a second definition of a name and
+    /// a type that writes other fields for it. See [`Module::structs`].
+    ///
+    /// Like struct types themselves, the definitions have no text form yet: `parse` gives
+    /// none, and `ir::prune` keeps them all.
+    pub struct_defs: Vec<(String, Vec<Ty>)>,
 }
 
 impl Func {
@@ -447,7 +456,121 @@ impl Func {
     }
 }
 
+/// The struct types of a module by name (ADR-0038 decision 8): a struct name has one field
+/// list in a module, and a struct written with no fields (`Ty::Struct(name, [])`) names that
+/// one definition (a class object, whose type may refer to itself). The definition is the
+/// module's own ([`Module::struct_defs`]) or, without one, the first type in the module that
+/// writes the name with fields. `check::verify` rejects a module that gives one name two
+/// different field lists, so the first one is the one.
+#[derive(Debug, Default)]
+pub struct Structs<'m>(std::collections::HashMap<&'m str, &'m [Ty]>);
+
+impl<'m> Structs<'m> {
+    /// The field list the module gives the struct `name`, when it writes one with fields.
+    pub fn defined(&self, name: &str) -> Option<&'m [Ty]> {
+        self.0.get(name).copied()
+    }
+
+    /// The fields of the struct type `Struct(name, fs)`: `fs` itself, or for the name-only
+    /// spelling the module's definition (none when the module has none: an empty struct).
+    pub fn fields<'a>(&self, name: &str, fs: &'a [Ty]) -> &'a [Ty]
+    where
+        'm: 'a,
+    {
+        if fs.is_empty() {
+            self.defined(name).unwrap_or(fs)
+        } else {
+            fs
+        }
+    }
+
+    /// The fields of the struct `t` points at, resolved as [`Structs::fields`]; `None` when
+    /// `t` is not a pointer to a struct.
+    pub fn pointee_fields<'a>(&self, t: &'a Ty) -> Option<&'a [Ty]>
+    where
+        'm: 'a,
+    {
+        match t {
+            Ty::Ptr { pointee, .. } => match &**pointee {
+                Ty::Struct(n, fs) => Some(self.fields(n, fs)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 impl Module {
+    /// Calls `f` on every type the module writes (signatures, globals, block parameters and
+    /// the type operands of instructions), not on the types nested inside them.
+    pub fn each_ty<'m>(&'m self, mut f: impl FnMut(&'m Ty)) {
+        for e in &self.externs {
+            e.params.iter().for_each(&mut f);
+            f(&e.ret);
+        }
+        for g in &self.globals {
+            f(&g.ty);
+        }
+        for g in &self.fns {
+            g.params.iter().for_each(|(_, t)| f(t));
+            f(&g.ret);
+            for b in &g.blocks {
+                b.params.iter().for_each(|(_, t)| f(t));
+                for i in &b.insts {
+                    match &i.op {
+                        Op::Const(t, _)
+                        | Op::Zext(t, _)
+                        | Op::Sext(t, _)
+                        | Op::Trunc(t, _)
+                        | Op::IntToPtr(_, t)
+                        | Op::FnPtrNull(t)
+                        | Op::StackAlloc(t)
+                        | Op::HeapAlloc(t)
+                        | Op::HeapAllocN(t, _)
+                        | Op::HeapTryAllocN(t, ..)
+                        | Op::GpuSharedAlloc(t)
+                        | Op::FCvt(t, _) => f(t),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The module's struct definitions: for each struct name, its entry in
+    /// [`Module::struct_defs`], else the first field list a type writes for it (see
+    /// [`Structs`]).
+    pub fn structs(&self) -> Structs<'_> {
+        fn walk<'m>(t: &'m Ty, s: &mut Structs<'m>) {
+            match t {
+                Ty::Struct(n, fs) => {
+                    if !fs.is_empty() {
+                        s.0.entry(n.as_str()).or_insert(fs.as_slice());
+                    }
+                    fs.iter().for_each(|f| walk(f, s));
+                }
+                Ty::Array(e, _) => walk(e, s),
+                Ty::Ptr { pointee, .. } => walk(pointee, s),
+                Ty::FnPtr(sig) => {
+                    sig.params.iter().for_each(|p| walk(p, s));
+                    walk(&sig.ret, s);
+                }
+                _ => {}
+            }
+        }
+        let mut s = Structs::default();
+        for (n, fs) in &self.struct_defs {
+            if !fs.is_empty() {
+                s.0.entry(n.as_str()).or_insert(fs.as_slice());
+            }
+        }
+        for (_, fs) in &self.struct_defs {
+            fs.iter().for_each(|f| walk(f, &mut s));
+        }
+        self.each_ty(|t| walk(t, &mut s));
+        s
+    }
+
     /// Erases the source-only parts of every function-pointer type in the module ([`SrcFn`]):
     /// the frontend calls it last, so IR types are only what the IR text format can say.
     pub fn erase_source_types(&mut self) {
@@ -457,6 +580,9 @@ impl Module {
         }
         for g in &mut self.globals {
             g.ty.erase_source();
+        }
+        for (_, fs) in &mut self.struct_defs {
+            fs.iter_mut().for_each(Ty::erase_source);
         }
         self.fns.iter_mut().for_each(Func::erase_source_types);
     }

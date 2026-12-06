@@ -114,10 +114,17 @@ fn compile(path: &Path, src: &str, lib: bool) -> Result<Module, String> {
         onuri_interp::check::verify(&m).map_err(|e| format!("verify-reject {}", diag(&e[0])))?;
         return Ok(m);
     }
-    let r = if lib {
-        compile_library(src, Candidate::A)
+    // `// candidate: c` compiles with memory candidate C (`#![memory(rc)]` classes), whose
+    // class values are pointers to structs written by name only (ADR-0038 decision 8).
+    let cand = if src.contains("// candidate: c") {
+        Candidate::C
     } else {
-        compile_with(src, Candidate::A)
+        Candidate::A
+    };
+    let r = if lib {
+        compile_library(src, cand)
+    } else {
+        compile_with(src, cand)
     };
     r.map_err(|d| format!("reject {}", diag(&d)))
 }
@@ -151,13 +158,19 @@ pub fn observe(path: &Path) -> String {
     if reentrant {
         return format!("accept\n{}", host_run(&m, &src, lib));
     }
-    let mut lines = vec!["accept".to_string()];
-    let x64 = cg_x64::lower::lower(&m).ok();
-    let a64 = cg_a64::lower::lower(&m).ok();
-    let cases = cases_of(&src);
-    let wasm = run_wasm(&m, &cases);
+    format!("accept\n{}", observe_module(&m, &cases_of(&src)))
+}
+
+/// The run lines of an observation for a module that passed `check`: per case, the
+/// interpreter's run and each backend's against it. For modules no source or IR text can
+/// write (struct types have no text form), which a test builds in Rust.
+pub fn observe_module(m: &Module, cases: &[Vec<u32>]) -> String {
+    let mut lines = Vec::new();
+    let x64 = cg_x64::lower::lower(m).ok();
+    let a64 = cg_a64::lower::lower(m).ok();
+    let wasm = run_wasm(m, cases);
     for (k, c) in cases.iter().enumerate() {
-        let want = interp(&m, c);
+        let want = interp(m, c);
         let mut line = format!("{c:?}: interp {}", want.show());
         let x = match &x64 {
             Some(_) if !NATIVE_X64 => "lowered".to_string(),
@@ -165,7 +178,7 @@ pub fn observe(path: &Path) -> String {
         };
         line += &format!(" | x64 {x}");
         line += &format!(" | a64 {}", vs(&want, a64.as_ref().map(|e| run_a64(e, c))));
-        line += &format!(" | thumb {}", vs(&want, run_thumb(&m, c)));
+        line += &format!(" | thumb {}", vs(&want, run_thumb(m, c)));
         let w = match &wasm {
             Wasm::Unsupported => "n/a".to_string(),
             Wasm::NoNode => "lowered".to_string(),
@@ -477,6 +490,23 @@ for (const c of cases) {
 }
 "#;
 
+/// Whether `e` is declared as the `TaskHost` implements it (`WASM_RUNNER`'s imports), or is
+/// not one of its externs (a call of any other import is the host's error).
+fn task_host_signature(e: &onuri_interp::ir::Extern) -> bool {
+    let int = |bits| Ty::Int {
+        signed: false,
+        bits,
+    };
+    let (params, ret) = match e.name.as_str() {
+        "@input_len" => (vec![], int(32)),
+        "@input" => (vec![int(32)], int(32)),
+        "@output" => (vec![int(32)], Ty::Unit),
+        "@rand_seed" => (vec![], int(64)),
+        _ => return true,
+    };
+    e.params == params && e.ret == ret
+}
+
 fn run_wasm(m: &Module, cases: &[Vec<u32>]) -> Wasm {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -487,6 +517,13 @@ fn run_wasm(m: &Module, cases: &[Vec<u32>]) -> Wasm {
     let Ok(l) = cg_wasm::lower::lower(m, &opts) else {
         return Wasm::Unsupported;
     };
+    // This runner is the module's embedder and gives it the `TaskHost` imports: a module that
+    // declares one of them with another signature is not one this host can run, as cg-x64,
+    // cg-a64 and cg-thumb refuse it against their runtimes (#190 item 6; cg-wasm itself has
+    // no fixed host to compare with).
+    if !m.externs.iter().all(task_host_signature) {
+        return Wasm::Unsupported;
+    }
     let Some(node) = node() else {
         return Wasm::NoNode;
     };

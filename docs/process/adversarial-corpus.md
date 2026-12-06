@@ -64,6 +64,8 @@ honest.
    Markers the runner reads:
    - `// cases: 1 2 | 3` runs the program once per input group (`input(i)`).
    - `// lib` compiles it in C-library mode (`compile_library`).
+   - `// candidate: c` compiles it with memory candidate C (`#![memory(rc)]` classes); every
+     other program is candidate A.
    - `// reenter: @fn [k]`, `// host re-enters on `output``: the interpreter host re-enters
      the program the way foreign code would (also used for any program with an `ext_call`
      extern).

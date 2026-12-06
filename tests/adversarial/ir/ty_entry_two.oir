@@ -1,0 +1,17 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, names and roots; review round 1 of #194, ADR-0038 decision 9): two entry functions
+extern fn @output(u32) -> unit
+entry
+fn @other() -> unit {
+^entry:
+    %o = const u32 2
+    call_extern @output(%o)
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %o = const u32 1
+    call_extern @output(%o)
+    ret
+}

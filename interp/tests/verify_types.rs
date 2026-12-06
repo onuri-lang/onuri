@@ -622,3 +622,491 @@ fn a_host_result_is_of_the_declared_type() {
         vec![2]
     );
 }
+
+// ---- Review round 1 of ADR-0038: names, roots, struct definitions (decision 8) ----
+
+/// One definition per name: the interpreter's tables kept the last `global`, function or
+/// extern of a name and the verifier and the backends looked up the first. Two globals `@g`
+/// (`bool = true`, then `u32 = 2`) printed [4294967293] on the interpreter, x64 and a64, [3]
+/// on Thumb and [0] on Wasm.
+#[test]
+fn a_name_is_defined_once() {
+    let main = "entry\nfn @main() -> unit {\n^entry:\n    ret\n}\n";
+    let m = |decls: &str| format!("onuri.ir 0\nextern fn @output(u32) -> unit\n{decls}{main}");
+    rejects(
+        &m("global @g: bool = true\nglobal @g: u32 = 2\n"),
+        "global `@g` is defined more than once",
+    );
+    rejects(
+        &m("global @g: [u8; 4] = 1\nrodata @g: [u8; 4] = b\"abcd\"\n"),
+        "global `@g` is defined more than once",
+    );
+    rejects(
+        &m("extern fn @input(u32) -> u32\nextern fn @input(u32) -> bool\n"),
+        "extern `@input` is declared more than once",
+    );
+    let f = |ret: &str, v: &str| {
+        format!("fn @f() -> {ret} {{\n^entry:\n    %v = const {ret} {v}\n    ret %v\n}}\n")
+    };
+    rejects(
+        &m(&format!("{}{}", f("u32", "1"), f("bool", "true"))),
+        "function `@f` is defined more than once",
+    );
+    // Across kinds: a global shares its name with nothing.
+    rejects(
+        &m(&format!("global @f: u32 = 0\n{}", f("u32", "1"))),
+        "`@f` is both a global and a function",
+    );
+    rejects(
+        &m("global @output: u32 = 0\n"),
+        "`@output` is both a global and an extern",
+    );
+    // A function and an extern are separate tables (section 4, #168): `call` names the
+    // one, `call_extern` the other.
+    accepts(&m(
+        "fn @output(%x: u32) -> u32 {\n^entry:\n    call_extern @output(%x)\n    ret %x\n}\n",
+    ));
+    accepts(&m(&format!("global @g: u32 = 0\n{}", f("u32", "1"))));
+}
+
+/// Nothing passes the `entry` function or an interrupt handler an argument:
+/// `entry fn @main(%x: u32) -> u32` was a runtime error on the interpreter, printed [0] on
+/// Wasm and was refused by the native backends. The `entry` function may return a value
+/// (the frontend's `#[entry] fn main() -> u32`; the interpreter's caller reads it).
+#[test]
+fn a_root_the_host_starts_has_no_signature() {
+    let head = "onuri.ir 0\nextern fn @output(u32) -> unit\n";
+    rejects(
+        &format!("{head}entry\nfn @main(%x: u32) -> u32 {{\n^entry:\n    ret %x\n}}\n"),
+        "the entry function takes no parameters",
+    );
+    accepts(&format!(
+        "{head}entry\nfn @main() -> bool {{\n^entry:\n    %t = const bool true\n    ret %t\n}}\n"
+    ));
+    rejects(
+        &format!(
+            "{head}{}handler(interrupt(3))\nfn @h() -> u32 {{\n^entry:\n    %t = const u32 1\n    ret %t\n}}\n",
+            "entry\nfn @main() -> unit {\n^entry:\n    ret\n}\n"
+        ),
+        "an interrupt handler takes no parameters and returns unit",
+    );
+    let unit =
+        |attr: &str, name: &str| format!("{attr}\nfn {name}() -> unit {{\n^entry:\n    ret\n}}\n");
+    rejects(
+        &format!("{head}{}{}", unit("entry", "@a"), unit("entry", "@main")),
+        "a module has one `entry` function",
+    );
+    rejects(
+        &format!(
+            "{head}{}handler(interrupt(3))\nfn @h(%x: u32) -> unit {{\n^entry:\n    ret\n}}\n",
+            unit("entry", "@main")
+        ),
+        "an interrupt handler takes no parameters and returns unit",
+    );
+    rejects(
+        &format!(
+            "{head}{}{}{}",
+            unit("entry", "@main"),
+            unit("handler(interrupt(3))", "@h"),
+            unit("handler(interrupt(3))", "@k")
+        ),
+        "a second handler for interrupt(3)",
+    );
+    accepts(&format!(
+        "{head}{}{}{}",
+        unit("entry", "@main"),
+        unit("handler(interrupt(3))", "@h"),
+        unit("handler(interrupt(4))", "@k")
+    ));
+}
+
+fn u(bits: u8) -> Ty {
+    Ty::Int {
+        signed: false,
+        bits,
+    }
+}
+
+fn st(name: &str, fs: Vec<Ty>) -> Ty {
+    Ty::Struct(name.into(), fs)
+}
+
+/// Struct types have no text form: a module is parsed from text in which `[u8; N]` stands
+/// for the struct `defs` gives `N`, at any depth of the types that text can write.
+fn with_structs(src: &str, defs: &[(u64, Ty)]) -> Module {
+    fn map(t: &mut Ty, defs: &[(u64, Ty)]) {
+        match t {
+            Ty::Array(e, n) => {
+                if let Some((_, d)) = defs.iter().find(|(k, _)| k == n && **e == u(8)) {
+                    *t = d.clone();
+                } else {
+                    map(e, defs)
+                }
+            }
+            Ty::Ptr { pointee, .. } => map(pointee, defs),
+            _ => {}
+        }
+    }
+    let mut m = parse(src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    for f in &mut m.fns {
+        f.params.iter_mut().for_each(|(_, t)| map(t, defs));
+        for b in &mut f.blocks {
+            b.params.iter_mut().for_each(|(_, t)| map(t, defs));
+            for i in &mut b.insts {
+                if let Op::StackAlloc(t) | Op::HeapAlloc(t) | Op::IntToPtr(_, t) = &mut i.op {
+                    map(t, defs)
+                }
+            }
+        }
+    }
+    m
+}
+
+/// 101 = `A {u32, u32}`, 102 = `A` written without fields, 103 = `A {u64}`, 104 = `A {u32}`,
+/// 105 = `B` without fields (no module here gives `B` any), 106 = `N {u32, ptr<N>}` (a class
+/// that holds itself), 107 = `N` without fields.
+fn defs() -> Vec<(u64, Ty)> {
+    let n_ptr = Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(st("N", vec![])),
+        space: onuri_interp::ir::Space::Private,
+    };
+    vec![
+        (101, st("A", vec![u(32), u(32)])),
+        (102, st("A", vec![])),
+        (103, st("A", vec![u(64)])),
+        (104, st("A", vec![u(32)])),
+        (105, st("B", vec![])),
+        (106, st("N", vec![u(32), n_ptr])),
+        (107, st("N", vec![])),
+    ]
+}
+
+fn struct_module(body: &str) -> Module {
+    with_structs(
+        &format!("onuri.ir 0\nextern fn @output(u32) -> unit\n{body}"),
+        &defs(),
+    )
+}
+
+fn verify_err(m: &Module, what: &str) {
+    let errs = verify(m).expect_err(what);
+    assert!(
+        errs.iter()
+            .any(|d| d.kind == "verify" && d.msg.contains(what)),
+        "{errs:?} does not mention `{what}`"
+    );
+    assert!(Machine::new(m, TaskHost::new(vec![])).is_err());
+}
+
+fn runs(m: &Module) -> Vec<u32> {
+    verify(m).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut vm = Machine::new(m, TaskHost::new(vec![])).unwrap();
+    vm.run_entry().unwrap_or_else(|d| panic!("{}", d.to_json()));
+    vm.host.output.clone()
+}
+
+/// ADR-0038 decision 8: a struct name has one field list in a module. Before, `A {u32}`
+/// equalled the name-only `A`, which equalled `A {u64}`: a cast between layouts through any
+/// slot of the name-only type. The review's module (`transitive_call_write`): a `u64` store
+/// through the `A {u64}` view of a 4-byte `A {u32}` on the stack printed [4, 3] on Thumb
+/// (the neighbouring `u32` 7 overwritten) and [4, 7] elsewhere.
+#[test]
+fn a_struct_name_has_one_field_list() {
+    let what = "struct A is written with two different field lists";
+    let call = struct_module(
+        "fn @wr(%q: ptr<[u8; 103], private>) -> unit {\n^entry:\n    %g = field.addr %q, 0\n    %v = const u64 12884901892\n    store %g, %v\n    ret\n}\nentry\nfn @main() -> unit {\n^entry:\n    %o = stack.alloc [u8; 104]\n    %n = stack.alloc u32\n    %s = stack.alloc ptr<[u8; 102], private>\n    %f0 = field.addr %o, 0\n    %one = const u32 1\n    store %f0, %one\n    %seven = const u32 7\n    store %n, %seven\n    store %s, %o\n    %p = load %s\n    call @wr(%p)\n    %a = load %f0\n    call_extern @output(%a)\n    %b = load %n\n    call_extern @output(%b)\n    ret\n}\n",
+    );
+    verify_err(&call, what);
+    // The same cast through two block parameters, with no call and no memory.
+    for alloc in ["heap.alloc", "stack.alloc"] {
+        let hop = struct_module(&format!(
+            "entry\nfn @main() -> unit {{\n^entry:\n    %o = {alloc} [u8; 101]\n    br ^j(%o)\n^j(%p: ptr<[u8; 102], private>):\n    br ^k(%p)\n^k(%q: ptr<[u8; 103], private>):\n    %g = field.addr %q, 0\n    %v = load %g\n    ret\n}}\n"
+        ));
+        verify_err(&hop, what);
+    }
+    // The message writes the fields: both types are `ptr<struct A, private>` by name.
+    let direct = struct_module(
+        "entry\nfn @main() -> unit {\n^entry:\n    %o = stack.alloc [u8; 101]\n    br ^k(%o)\n^k(%q: ptr<[u8; 103], private>):\n    ret\n}\n",
+    );
+    verify_err(
+        &direct,
+        "struct A is written with two different field lists, {u32, u32} and {u64}",
+    );
+    verify_err(
+        &direct,
+        "the value is ptr<struct A {u32, u32}, private>, the parameter is ptr<struct A {u64}, private>",
+    );
+    // One definition, any number of name-only spellings of it: accepted.
+    let ok = struct_module(
+        "entry\nfn @main() -> unit {\n^entry:\n    %o = stack.alloc [u8; 101]\n    br ^j(%o)\n^j(%p: ptr<[u8; 102], private>):\n    br ^k(%p)\n^k(%q: ptr<[u8; 101], private>):\n    ret\n}\n",
+    );
+    assert_eq!(runs(&ok), Vec::<u32>::new());
+}
+
+/// `field.addr` through a struct written without fields is typed by the module's definition
+/// of the name (#190 item 2). Before, its result had no type and nothing computed from it
+/// was checked: the review's `untyped_to_bool` passed a loaded `u32` 2 to a `bool` block
+/// parameter, and cg-wasm computed every field's offset over the empty list (offset 0), so
+/// `nameonly_field1` printed [1, 9] on the interpreter and [9, 2] on Wasm.
+#[test]
+fn field_addr_through_a_name_only_struct_is_typed() {
+    let untyped = struct_module(
+        "entry\nfn @main() -> unit {\n^entry:\n    %o = heap.alloc [u8; 104]\n    %f0 = field.addr %o, 0\n    %two = const u32 2\n    store %f0, %two\n    br ^j(%o)\n^j(%p: ptr<[u8; 102], private>):\n    %g = field.addr %p, 0\n    %v = load %g\n    br ^k(%v)\n^k(%b: bool):\n    %n = not %b\n    %nz = zext.u32 %n\n    call_extern @output(%nz)\n    ret\n}\n",
+    );
+    verify_err(
+        &untyped,
+        "block argument %v to ^k(%b): the value is u32, the parameter is bool",
+    );
+    let field1 = |tail: &str| {
+        struct_module(&format!(
+            "entry\nfn @main() -> unit {{\n^entry:\n    %o = heap.alloc [u8; 101]\n    %f0 = field.addr %o, 0\n    %f1 = field.addr %o, 1\n    %one = const u32 1\n    %two = const u32 2\n    store %f0, %one\n    store %f1, %two\n    br ^j(%o)\n^j(%p: ptr<[u8; 102], private>):\n{tail}    %a = load %f0\n    call_extern @output(%a)\n    %b = load %f1\n    call_extern @output(%b)\n    ret\n}}\n"
+        ))
+    };
+    // The review's two modules: field 1 is the second `u32`, on every implementation.
+    let store = field1("    %g = field.addr %p, 1\n    %nine = const u32 9\n    store %g, %nine\n");
+    assert_eq!(runs(&store), vec![1, 9]);
+    let param = field1(
+        "    %g = field.addr %p, 1\n    br ^k(%g)\n^k(%r: ptr<u32, private>):\n    %nine = const u32 9\n    store %r, %nine\n",
+    );
+    assert_eq!(runs(&param), vec![1, 9]);
+    // The value stored is checked against the field's type, and the index against the
+    // definition's field count.
+    verify_err(
+        &field1("    %g = field.addr %p, 1\n    %nine = const u64 9\n    store %g, %nine\n"),
+        "store: the value %nine is u64, the pointer %g points at u32",
+    );
+    verify_err(
+        &field1("    %g = field.addr %p, 2\n"),
+        "field.addr 2: struct A has 2 field(s)",
+    );
+    // A struct the module gives no fields has none: no `field.addr` reaches into it (an
+    // offset over the empty list would be 0 for every index).
+    let none = struct_module(
+        "entry\nfn @main() -> unit {\n^entry:\n    %a = const u64 4096\n    %p = inttoptr %a, ptr<[u8; 105], private>\n    %g = field.addr %p, 0\n    ret\n}\n",
+    );
+    verify_err(&none, "field.addr 0: struct B has 0 field(s)");
+}
+
+/// The name-only spelling has the definition's fields but no size of its own: it is written
+/// only as a pointee, and nothing steps or copies through it by size.
+#[test]
+fn a_name_only_struct_is_written_only_as_a_pointee() {
+    let what = "struct A is written without its fields where its size is needed";
+    let pre = "    %o = stack.alloc [u8; 101]\n";
+    let m = |body: &str, tail: &str| {
+        struct_module(&format!(
+            "entry\nfn @main() -> unit {{\n^entry:\n{pre}{body}    br ^j(%o)\n^j(%p: ptr<[u8; 102], private>):\n{tail}    ret\n}}\n"
+        ))
+    };
+    verify_err(&m("    %x = stack.alloc [u8; 102]\n", ""), what);
+    verify_err(&m("    %x = heap.alloc [u8; 102]\n", ""), what);
+    verify_err(
+        &m("", "    %i = const u32 0\n    %e = elem.addr %p, %i\n"),
+        "elem.addr: ptr<struct A, private> names its struct without fields",
+    );
+    verify_err(
+        &m("", "    %n = const u32 1\n    copy.bytes %p, %p, %n\n"),
+        "copy.bytes: ptr<struct A, private> and ptr<struct A, private>: a struct named without fields has no size",
+    );
+    verify(&m("", "")).unwrap();
+    // A struct that has no fields anywhere is an empty struct, a value like any other.
+    let empty = struct_module(
+        "entry\nfn @main() -> unit {\n^entry:\n    %x = stack.alloc [u8; 105]\n    ret\n}\n",
+    );
+    verify(&empty).unwrap();
+}
+
+/// The class shape the frontend emits (candidate C): an object that holds a pointer to its
+/// own class, which only the name-only spelling can write.
+#[test]
+fn a_struct_may_point_at_itself_by_name() {
+    let list = |tail: &str| {
+        struct_module(&format!(
+            "fn @val(%n: ptr<[u8; 107], private>) -> u32 {{\n^entry:\n    %f = field.addr %n, 0\n    %v = load %f\n    ret %v\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    %a = heap.alloc [u8; 106]\n    %b = heap.alloc [u8; 106]\n    %a0 = field.addr %a, 0\n    %a1 = field.addr %a, 1\n    %b0 = field.addr %b, 0\n    %b1 = field.addr %b, 1\n    %five = const u32 5\n    %nine = const u32 9\n    store %a0, %five\n    store %b0, %nine\n    store %a1, %b\n    store %b1, %a\n    %n = load %a1\n    %nn1 = field.addr %n, 1\n    %back = load %nn1\n    %x = call @val(%n)\n    call_extern @output(%x)\n    %y = call @val(%back)\n    call_extern @output(%y)\n{tail}    ret\n}}\n"
+        ))
+    };
+    assert_eq!(runs(&list("")), vec![9, 5]);
+    // The loaded link is a pointer to `N`, not to anything else and not an integer.
+    verify_err(
+        &list("    store %a0, %n\n"),
+        "store: the value %n is ptr<struct N, private>, the pointer %a0 points at u32",
+    );
+    verify_err(
+        &list("    %z = stack.alloc ptr<[u8; 102], private>\n    store %z, %n\n"),
+        "store: the value %n is ptr<struct N, private>, the pointer %z points at ptr<struct A, private>",
+    );
+}
+
+/// The frontend's classes (candidate C) verify and run: a class value is a pointer to the
+/// name-only spelling of the class, which resolves to the fields its allocation writes.
+#[test]
+fn frontend_classes_are_typed_by_their_definition() {
+    use onuri_interp::front::{Candidate, compile_with};
+    let src = "
+extern fn output(v: u32);
+mod m {
+    #![memory(rc)]
+    class Leaf { v: u32, w: u32 }
+    class Pair { a: Leaf, n: u64, b: Leaf }
+    fn sum(p: Pair) -> u32 { return p.a.v + p.b.w + (p.n as u32); }
+    #[entry] fn main() {
+        let x = Leaf { v: 5u32, w: 9u32 };
+        x.v = 7u32;
+        let p = Pair { a: x, n: 100u64, b: Leaf { v: 1u32, w: 2u32 } };
+        output(sum(p));
+    }
+}";
+    let m = compile_with(src, Candidate::C).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert_eq!(runs(&m), vec![109]);
+    let structs = m.structs();
+    // `sum` takes the name-only spelling, and it resolves to `Pair`'s object: the frontend's
+    // reference count and the three fields.
+    let sum = m.fns.iter().find(|f| f.name.ends_with("sum")).unwrap();
+    let (_, p) = &sum.params[0];
+    assert!(
+        matches!(p, Ty::Ptr { pointee, .. } if matches!(&**pointee, Ty::Struct(_, fs) if fs.is_empty())),
+        "{p:?}"
+    );
+    assert_eq!(structs.pointee_fields(p).map(<[Ty]>::len), Some(4));
+    assert!(
+        sum.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::FieldAddr(..)))
+    );
+}
+
+/// `elem.addr` and `field.addr` step through a volatile pointer and keep it volatile
+/// (decision 4): a plain access through the result was accepted (a runtime error on the
+/// interpreter, a crash on Thumb) and a `volatile.store` through it was rejected.
+#[test]
+fn a_step_through_a_volatile_pointer_stays_volatile() {
+    let pre = "    %a = const u64 1073807360\n    %z = const u32 1\n    %one = const u32 1\n";
+    let one = "    %p = inttoptr %a, ptr<volatile u32, private>\n    %q = elem.addr %p, %z\n";
+    rejects(
+        &main_fn(&format!("{pre}{one}    store %q, %one\n    ret")),
+        "store: ptr<volatile u32, private> is volatile",
+    );
+    rejects(
+        &main_fn(&format!("{pre}{one}    %x = load %q\n    ret")),
+        "load: ptr<volatile u32, private> is volatile",
+    );
+    let arr = "    %p = inttoptr %a, ptr<volatile [u32; 4], private>\n    %q = elem.addr %p, %z\n";
+    accepts(&main_fn(&format!(
+        "{pre}{arr}    volatile.store %q, %one\n    %x = volatile.load %q\n    call_extern @output(%x)\n    ret"
+    )));
+    rejects(
+        &main_fn(&format!("{pre}{arr}    store %q, %one\n    ret")),
+        "store: ptr<volatile u32, private> is volatile",
+    );
+    // A register block as a struct: the field pointer is volatile too.
+    let regs = st("Regs", vec![u(32), u(32)]);
+    let m = with_structs(
+        &main_fn(&format!(
+            "{pre}    %p = inttoptr %a, ptr<volatile [u8; 9], private>\n    %q = field.addr %p, 1\n    store %q, %one\n    ret"
+        )),
+        &[(9, regs.clone())],
+    );
+    verify_err(&m, "store: ptr<volatile u32, private> is volatile");
+    let m = with_structs(
+        &main_fn(&format!(
+            "{pre}    %p = inttoptr %a, ptr<volatile [u8; 9], private>\n    %q = field.addr %p, 1\n    volatile.store %q, %one\n    ret"
+        )),
+        &[(9, regs)],
+    );
+    verify(&m).unwrap();
+}
+
+/// `heap.try_alloc_n` stores the new pointer through its destination: a plain pointer to a
+/// plain `ptr<T>`. A volatile destination (or a slot for a volatile pointer) was accepted.
+#[test]
+fn try_alloc_n_stores_through_a_plain_pointer() {
+    let pre = "    %a = const u64 1073807360\n    %n = const u32 1\n";
+    for d in [
+        "ptr<volatile ptr<u32, private>, private>",
+        "ptr<ptr<volatile u32, private>, private>",
+        "ptr<ptr<u8, private>, private>",
+    ] {
+        rejects(
+            &main_fn(&format!(
+                "{pre}    %d = inttoptr %a, {d}\n    %ok = heap.try_alloc_n u32, %n, %d\n    ret"
+            )),
+            "heap.try_alloc_n u32: the destination must be a pointer to ptr<u32>, neither volatile",
+        );
+    }
+    accepts(&main_fn(&format!(
+        "{pre}    %d = stack.alloc ptr<u32, private>\n    %ok = heap.try_alloc_n u32, %n, %d\n    ret"
+    )));
+}
+
+/// A host that answers an extern by running handlers (`wfi`) or by re-entering the program
+/// gives the call no value: an extern declared to return one got `unit` as that value.
+#[test]
+fn a_host_that_runs_handlers_gives_unit() {
+    use onuri_interp::interp::{Ext, Host, Memory, Val};
+    struct Wfi;
+    impl Host for Wfi {
+        fn call(&mut self, name: &str, _: &[Val], _: &mut Memory) -> Result<Ext, String> {
+            match name {
+                "wfi" => Ok(Ext::Interrupts(vec![])),
+                "again" => Ok(Ext::Reenter("@nop".into())),
+                _ => Ok(Ext::Ret(Val::Unit)),
+            }
+        }
+        fn mmio_read(&mut self, _: u64, _: u8) -> u64 {
+            0
+        }
+        fn mmio_write(&mut self, _: u64, _: u64) {}
+    }
+    let prog = |ext: &str, ret: &str| {
+        format!(
+            "onuri.ir 0\nextern fn @{ext}() -> {ret}\nfn @nop() -> unit {{\n^entry:\n    ret\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    %f = func.addr @nop\n    %v = call_extern @{ext}()\n    ret\n}}\n"
+        )
+    };
+    for ext in ["wfi", "again"] {
+        let m = parse(&prog(ext, "u32")).unwrap();
+        let e = Machine::new(&m, Wfi).unwrap().run_entry().unwrap_err();
+        assert!(
+            e.kind == "runtime"
+                && e.msg
+                    .contains(&format!("the host gave Unit for extern `@{ext}`")),
+            "{e:?}"
+        );
+        let m = parse(&prog(ext, "unit")).unwrap();
+        Machine::new(&m, Wfi).unwrap().run_entry().unwrap();
+    }
+}
+
+/// A module may use a struct it never allocates (a function that takes a class value, in a
+/// program that constructs none): no type writes the fields, so the module's own definition
+/// (`Module::struct_defs`) gives them. One definition per name, and every spelling agrees.
+#[test]
+fn a_module_defines_its_structs() {
+    let src = "fn @val(%n: ptr<[u8; 102], private>) -> u32 {\n^entry:\n    %f = field.addr %n, 1\n    %v = load %f\n    ret %v\n}\nentry\nfn @main() -> unit {\n^entry:\n    ret\n}\n";
+    let undefined = struct_module(src);
+    verify_err(&undefined, "field.addr 1: struct A has 0 field(s)");
+    let mut defined = struct_module(src);
+    defined.struct_defs.push(("A".into(), vec![u(32), u(32)]));
+    assert_eq!(runs(&defined), Vec::<u32>::new());
+    // The definition types the access: the loaded field is a `u32`.
+    let mut wide = struct_module(src);
+    wide.struct_defs.push(("A".into(), vec![u(32), u(64)]));
+    verify_err(&wide, "ret %v: the value is u64, the function returns u32");
+    // `ir::prune` keeps the definitions, so a backend sees them too.
+    let pruned = onuri_interp::ir::prune(&defined, &[]).unwrap();
+    assert_eq!(pruned.struct_defs, defined.struct_defs);
+    let mut twice = struct_module(src);
+    twice.struct_defs.push(("A".into(), vec![u(32), u(32)]));
+    twice.struct_defs.push(("A".into(), vec![u(32), u(32)]));
+    verify_err(&twice, "struct A is defined more than once");
+    // A type that writes other fields than the definition.
+    let mut clash = struct_module(
+        "entry\nfn @main() -> unit {\n^entry:\n    %o = stack.alloc [u8; 103]\n    ret\n}\n",
+    );
+    clash.struct_defs.push(("A".into(), vec![u(32), u(32)]));
+    verify_err(
+        &clash,
+        "struct A is written with two different field lists, {u32, u32} and {u64}",
+    );
+}

@@ -1,0 +1,16 @@
+onuri.ir 0
+; Adversarial corpus (IR verifier, value types; review round 1 of #194, ADR-0038 decision 4): control, volatile.store and volatile.load through an element of a volatile array (a register block); it was rejected
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u64 1073807360
+    %p = inttoptr %a, ptr<volatile [u32; 4], private>
+    %z = const u32 1
+    %q = elem.addr %p, %z
+    %one = const u32 1
+    volatile.store %q, %one
+    %x = volatile.load %q
+    call_extern @output(%x)
+    ret
+}

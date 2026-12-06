@@ -2652,6 +2652,18 @@ verify-reject verify line=10 msg=block argument %m to ^j(%b): the value is i32, 
 == ir/ty_call_unknown.oir
 verify-reject verify line=9 msg=call `@nowhere`: no such function
 
+== ir/ty_class_field_ref.onu
+accept
+[]: interp [49, 5] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/ty_class_fields.onu
+accept
+[]: interp [7, 9, 1207, 1010] ok | x64 same | a64 same | thumb n/a | wasm same
+
+== ir/ty_class_unallocated.onu
+accept
+[]: interp [18] ok | x64 same | a64 same | thumb n/a | wasm same
+
 == ir/ty_cmp_bool_order.oir
 verify-reject verify line=9 msg=lt: needs two integers or two floats of one type (`eq`/`ne` also two `bool`s), got bool and bool
 
@@ -2679,13 +2691,43 @@ verify-reject verify line=16 msg=copy.bytes: the count must be an integer, got b
 == ir/ty_copy_pointee.oir
 verify-reject verify line=19 msg=copy.bytes: both pointers need the same pointee type, got ptr<u8, private> and ptr<u32, private>
 
+== ir/ty_critical_exit.oir
+known-bug: #190 item 9, an unbalanced critical.exit passes the verifier when the module has no interrupt handler; the interpreter stops and the backends run on
+accept
+[]: interp [] error (runtime: critical.exit without critical.enter) | x64 DIFF [5] ok | a64 DIFF [5] ok | thumb n/a | wasm DIFF [5] ok
+
+== ir/ty_dup_extern.oir
+verify-reject verify line=0 msg=extern `@input` is declared more than once
+
+== ir/ty_dup_fn.oir
+verify-reject verify line=9 msg=function `@f` is defined more than once
+
+== ir/ty_dup_global.oir
+verify-reject verify line=0 msg=global `@g` is defined more than once
+
+== ir/ty_dup_global_rodata.oir
+verify-reject verify line=0 msg=global `@g` is defined more than once
+
 == ir/ty_elemaddr_nonptr.oir
 verify-reject verify line=9 msg=elem.addr: needs a pointer, got u64
 
-== ir/ty_extern_ret.oir
-known-bug: #190 item 6, cg-wasm does not check the signatures of its externs, so it runs what the interpreter and the native backends refuse
+== ir/ty_entry_param.oir
+verify-reject verify line=5 msg=the entry function takes no parameters: nothing passes it arguments
+
+== ir/ty_entry_result_ok.oir
 accept
-[2]: interp [] error (runtime: the host gave Int { v: 2, signed: false, bits: 32 } for extern `@input`, which is declared to return Bool) | x64 n/a | a64 n/a | thumb n/a | wasm DIFF [0] ok
+[]: interp [1] ok (ret=true) | x64 same | a64 same | thumb same | wasm same
+
+== ir/ty_entry_two.oir
+verify-reject verify line=12 msg=a module has one `entry` function, and this is a second
+
+== ir/ty_extern_bool_len.oir
+accept
+[300, 7]: interp [] error (runtime: the host gave Int { v: 2, signed: false, bits: 32 } for extern `@input_len`, which is declared to return Bool) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
+
+== ir/ty_extern_ret.oir
+accept
+[2]: interp [] error (runtime: the host gave Int { v: 2, signed: false, bits: 32 } for extern `@input`, which is declared to return Bool) | x64 n/a | a64 n/a | thumb n/a | wasm n/a
 
 == ir/ty_fbin_int.oir
 verify-reject verify line=8 msg=fadd: needs two floats of one type, got u32 and u32
@@ -2699,6 +2741,9 @@ verify-reject verify line=8 msg=fcvt.u32: converts between a float and an intege
 == ir/ty_global_init.oir
 verify-reject verify line=0 msg=global @b: `2` is not a literal of bool
 
+== ir/ty_handler_sig.oir
+verify-reject verify line=5 msg=an interrupt handler takes no parameters and returns unit: nothing passes it arguments or reads its result
+
 == ir/ty_heapfree_nonptr.oir
 verify-reject verify line=8 msg=heap.free: needs a pointer that is not volatile, got u64
 
@@ -2707,6 +2752,16 @@ verify-reject verify line=8 msg=inttoptr: makes a pointer type from an integer, 
 
 == ir/ty_load_nonptr.oir
 verify-reject verify line=8 msg=load: needs a pointer to one scalar (an integer, `bool`, float or pointer), got u64; reach a field or an element with field.addr or elem.addr
+
+== ir/ty_name_fn_extern_ok.oir
+accept
+[]: interp [3] ok | x64 same | a64 same | thumb same | wasm same
+
+== ir/ty_name_global_extern.oir
+verify-reject verify line=0 msg=`@output` is both a global and an extern
+
+== ir/ty_name_global_fn.oir
+verify-reject verify line=5 msg=`@f` is both a global and a function
 
 == ir/ty_not_float.oir
 verify-reject verify line=8 msg=not: needs an integer or a `bool`, got f64
@@ -2723,8 +2778,18 @@ verify-reject verify line=15 msg=store: the value %v is u32, the pointer %p0 poi
 == ir/ty_store_bool.oir
 verify-reject verify line=9 msg=store: the value %two is u32, the pointer %a points at bool
 
+== ir/ty_try_alloc_voldst.oir
+verify-reject verify line=10 msg=heap.try_alloc_n u32: the destination must be a pointer to ptr<u32>, neither volatile, got ptr<volatile ptr<u32, private>, private>
+
 == ir/ty_unit_value.oir
 verify-reject verify line=9 msg=`%u` has no type: this instruction gives no value, or its operands do not give it one
+
+== ir/ty_volatile_elem_ok.oir
+accept
+[]: interp [0] ok | x64 n/a | a64 n/a | thumb same | wasm n/a
+
+== ir/ty_volatile_elem_plain.oir
+verify-reject verify line=12 msg=store: ptr<volatile u32, private> is volatile; only volatile.load and volatile.store access it (E7)
 
 == ir/ty_volatile_plain.oir
 verify-reject verify line=10 msg=store: ptr<volatile u32, private> is volatile; only volatile.load and volatile.store access it (E7)

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use onuri_adversarial::{NATIVE_X64, Prog, discover, observe};
+use onuri_adversarial::{NATIVE_X64, Prog, discover, observe, observe_module};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -265,5 +265,100 @@ fn inspect() {
     }
     for p in only.split(',').filter(|s| !s.is_empty()) {
         println!("== {p}\n{}", observe(Path::new(p)));
+    }
+}
+
+/// Struct types have no text form, so the corpus cannot hold these as files: modules built
+/// here, whose struct pointers are written by name only (ADR-0038 decision 8), run on every
+/// backend and agree with the interpreter. Before review round 1 of #194, cg-wasm computed a
+/// field's offset over the name-only spelling's empty field list (always 0: `[9, 2]` where
+/// the interpreter printed `[1, 9]`) and the native backends refused the `field.addr`.
+#[test]
+fn struct_modules_agree_on_every_backend() {
+    use onuri_interp::ir::{Module, Op, Space, Ty};
+    let u32t = Ty::Int {
+        signed: false,
+        bits: 32,
+    };
+    let st = |name: &str, fs: Vec<Ty>| Ty::Struct(name.into(), fs);
+    let n_ptr = Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(st("N", vec![])),
+        space: Space::Private,
+    };
+    // `[u8; N]` in the text stands for: 101 = A {u32, u32}, 102 = A by name only,
+    // 106 = N {u32, ptr<N>} (a struct that points at itself), 107 = N by name only.
+    let defs = [
+        (101, st("A", vec![u32t.clone(), u32t.clone()])),
+        (102, st("A", vec![])),
+        (106, st("N", vec![u32t.clone(), n_ptr])),
+        (107, st("N", vec![])),
+    ];
+    fn map(t: &mut Ty, defs: &[(u64, Ty)]) {
+        match t {
+            Ty::Array(_, n) if defs.iter().any(|(k, _)| k == n) => {
+                *t = defs.iter().find(|(k, _)| k == n).unwrap().1.clone()
+            }
+            Ty::Array(e, _) => map(e, defs),
+            Ty::Ptr { pointee, .. } => map(pointee, defs),
+            _ => {}
+        }
+    }
+    let build = |body: &str| -> Module {
+        let src = format!("onuri.ir 0\nextern fn @output(u32) -> unit\n{body}");
+        let mut m = onuri_interp::parse::parse(&src).unwrap_or_else(|d| panic!("{}", d.to_json()));
+        for f in &mut m.fns {
+            f.params.iter_mut().for_each(|(_, t)| map(t, &defs));
+            for b in &mut f.blocks {
+                b.params.iter_mut().for_each(|(_, t)| map(t, &defs));
+                for i in &mut b.insts {
+                    if let Op::StackAlloc(t) | Op::HeapAlloc(t) = &mut i.op {
+                        map(t, &defs)
+                    }
+                }
+            }
+        }
+        onuri_interp::check::check(&m).unwrap_or_else(|e| panic!("{e:?}"));
+        m
+    };
+    let field1 = |alloc: &str| {
+        let free = if alloc == "heap.alloc" {
+            "    heap.free %o\n"
+        } else {
+            ""
+        };
+        build(&format!(
+            "entry\nfn @main() -> unit {{\n^entry:\n    %o = {alloc} [u8; 101]\n    %f0 = field.addr %o, 0\n    %f1 = field.addr %o, 1\n    %one = const u32 1\n    %two = const u32 2\n    store %f0, %one\n    store %f1, %two\n    br ^j(%o)\n^j(%p: ptr<[u8; 102], private>):\n    %g = field.addr %p, 1\n    br ^k(%g)\n^k(%r: ptr<u32, private>):\n    %nine = const u32 9\n    store %r, %nine\n    %a = load %f0\n    call_extern @output(%a)\n    %b = load %f1\n    call_extern @output(%b)\n{free}    ret\n}}\n"
+        ))
+    };
+    let list = build(
+        "fn @val(%n: ptr<[u8; 107], private>) -> u32 {\n^entry:\n    %f = field.addr %n, 0\n    %v = load %f\n    ret %v\n}\nentry\nfn @main() -> unit {\n^entry:\n    %a = stack.alloc [u8; 106]\n    %b = stack.alloc [u8; 106]\n    %a0 = field.addr %a, 0\n    %a1 = field.addr %a, 1\n    %b0 = field.addr %b, 0\n    %b1 = field.addr %b, 1\n    %five = const u32 5\n    %nine = const u32 9\n    store %a0, %five\n    store %b0, %nine\n    store %a1, %b\n    store %b1, %a\n    %n = load %a1\n    %nn1 = field.addr %n, 1\n    %back = load %nn1\n    %x = call @val(%n)\n    call_extern @output(%x)\n    %y = call @val(%back)\n    call_extern @output(%y)\n    ret\n}\n",
+    );
+    let node = onuri_adversarial::node().is_some();
+    let all = |out: &str, thumb: &str| {
+        mask(
+            &format!("[]: interp {out} ok | x64 same | a64 same | thumb {thumb} | wasm same"),
+            node,
+        )
+    };
+    // cg-thumb has no heap (E1): the heap object is `n/a` there, the stack one runs.
+    for (name, m, want) in [
+        (
+            "field 1 of a heap object",
+            field1("heap.alloc"),
+            all("[1, 9]", "n/a"),
+        ),
+        (
+            "field 1 of a stack object",
+            field1("stack.alloc"),
+            all("[1, 9]", "same"),
+        ),
+        (
+            "a struct that points at itself",
+            list,
+            all("[9, 5]", "same"),
+        ),
+    ] {
+        assert_eq!(mask(&observe_module(&m, &[vec![]]), node), want, "{name}");
     }
 }

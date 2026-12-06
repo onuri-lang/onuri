@@ -42,7 +42,7 @@ To revert: if IR gets aggregate values (a `load` of a struct as one value), defi
 
 ### 4. A volatile pointer is used only by `volatile.load` and `volatile.store`, on an integer
 
-Section 3 and section 8 already said so (E7); the verifier now enforces it. `volatile.store` writes a value of exactly the pointee type: the interpreter took the access width from the value and a backend from the pointer. `heap.free` and `copy.bytes` take pointers that are not volatile. `elem.addr` and `field.addr` still step through a volatile pointer (a register block).
+Section 3 and section 8 already said so (E7); the verifier now enforces it. `volatile.store` writes a value of exactly the pointee type: the interpreter took the access width from the value and a backend from the pointer. `heap.free` and `copy.bytes` take pointers that are not volatile. `elem.addr` and `field.addr` step through a volatile pointer (a register block), and their result is volatile too: before review round 1 `check::result_ty` dropped the flag, so a plain `load`/`store` through `elem.addr` of a `ptr<volatile u32>` was accepted (a runtime error on the interpreter, a crash on Thumb) and a `volatile.store` through an element of a `ptr<volatile [u32; 4]>` was rejected. The interpreter steps a volatile device pointer the same way. `heap.try_alloc_n`'s destination is a plain pointer to a plain `ptr<T>`.
 
 To revert: to allow volatile floats or `bool`s, define the access for the hosts' MMIO model (`Host::mmio_read`/`mmio_store` take a bit width) and widen `value_rules`' two `volatile.*` arms.
 
@@ -64,15 +64,31 @@ To revert: give those instructions the result type `unit` in `check::result_ty`.
 
 To revert: none intended.
 
-### 8. Struct types are nominal; one written without fields names a struct laid out elsewhere
+### 8. Struct types are nominal: one field list per name, and the name-only spelling names it
 
-The frontend types a class value (`#![memory(rc)]`, candidate C) as a pointer to `struct class:Name` with no fields, and the object it allocates as `struct class:Name` with its fields: a class may hold itself, so its pointer type cannot spell the layout. Two struct types are the same type when they have the same name and either the same fields or one of them has none. Before this ADR `store` was unchecked, and the frontend's `heap.alloc` result (the full type) reached a slot of the name-only type through one; that flow is well-typed under this rule, and so is returning or passing it.
+*Revised in review round 1 of the PR.* The frontend types a class value (`#![memory(rc)]`, candidate C) as a pointer to `struct class:Name` with no fields, and the object it allocates as `struct class:Name` with its fields: a class may hold itself, so its pointer type cannot spell the layout.
 
-A `field.addr` through a name-only struct has no static type (the fields are not known where it is written): the verifier accepts it as before, and its result and what is computed from it are not type-checked. The interpreter resolves the field from the object at run time, and cg-x64, cg-a64 and cg-thumb refuse such a `field.addr`. This is item 2 of issue #190.
+The first form of this decision made two struct types the same when they had the same name and either the same fields or one side had none. That relation is not transitive: `A {u32}` = `A` = `A {u64}`, so any slot of the name-only type (a block parameter, a `store`, a `ret`, a call argument) was a cast between layouts. A module built in Rust stored a `u64` through the `A {u64}` view of a 4-byte `A {u32}` on the stack: Thumb overwrote the neighbouring object ([4, 3]), the others printed [4, 7].
 
-To revert: give IR a module-level table of struct definitions (and a text form for struct types), type `field.addr` through it, and make equality by name alone.
+The rule now:
 
-### 9. What is not decided here
+1. **A struct name has one field list in a module.** Every spelling of a name with fields has the same fields (equal up to pointer address spaces, decision 2); `check::verify` rejects a module that writes one name with two lists (`struct_rules`). Type equality of structs is then equality of names, and `same_but_space` is an equivalence.
+2. **The spelling without fields names that definition.** The definition of a name is its entry in `ir::Module::struct_defs`, a new module-level list of (name, field list) with at most one entry per name, or, when the module has none for the name, the first type that writes the name with fields; `ir::Module::structs` is the one lookup. The list is needed because a module may use a class it never allocates (a function that takes a class value and reads its fields, in a program that never constructs one: three of the frontend's `c_*` tests), so no type in it writes the layout; the frontend now adds an entry for every class. Like struct types, the list has no text form. The name-only spelling is written only directly as the pointee of a pointer type. It has no size of its own, so `stack.alloc`/`heap.alloc` of it, an array of it, a field of it, and `elem.addr` or `copy.bytes` through a pointer to it are rejected; a producer writes the fields wherever the size matters. A name the module never gives fields is an empty struct, which may be written anywhere.
+3. **`field.addr` through the name-only spelling is typed by the definition** (closes item 2 of #190): its index is checked against the definition's field count, its result is a pointer to that field's type, and everything computed from it is checked like any other value. The interpreter (`Machine::named_struct`), cg-x64, cg-a64, cg-thumb and cg-wasm resolve the spelling through the same `Module::structs` table and compute the same offset; each refuses a `field.addr` whose resolved field list does not have the field, so none computes an offset over an empty list (cg-wasm did: every field of a class was offset 0). cg-spirv has no struct types and refuses every `field.addr`.
+
+Known limits. `ir::prune` keeps `struct_defs`, so the frontend's classes are defined in the pruned module too. A definition that exists only as a spelling (a module built by hand without a `struct_defs` entry) can be lost when `ir::prune` removes the one function that wrote it: a backend (or its own `verify` of the pruned module) then refuses the `field.addr` that needs it, where the interpreter, which keeps the whole module's table, runs it. That is an error, not a different result. The checks that look inside a type for a function pointer (`Ty::has_fnptr`: `cap(gpu)`, the foreign-signature rule, `pointer_steps`) do not look through a name-only spelling; the frontend's class fields are not function pointers at a boundary today, and #190 records it.
+
+To revert: none intended for 1 and 3. To lift 2, give struct types and `struct_defs` a text form, resolve sizes through the table in every backend, and then allow the name-only spelling by value.
+
+### 9. Names and roots (review round 1)
+
+A module defines a name once per table: a second `global`/`rodata`, function or `extern fn` of one name is rejected. The interpreter's maps kept the last definition while `verify` typed `global.addr` by the first, so `global @g: bool = true` followed by `global @g: u32 = 2` was a typed-as-`bool` load of a `u32` (interpreter, x64, a64 [4294967293]; Thumb [3]; Wasm [0]); two functions of one name ran the first on the interpreter and were refused by the backends. Across tables: a function and an extern may share a name, as section 4 of the spec already says and #168 relies on (`call` and `call_extern` name different tables, and the backends keep them apart); a global may share its name with neither. Nothing relied on a global named like a function or an extern, the instructions that name a global (`global.addr`) could not confuse them, but `ir::prune`'s root lists and the consumers' `IR_ROOTS` name symbols without their kind, so one name for two of them would be kept or required as one.
+
+The `entry` function and every interrupt handler take no parameters, a handler returns `unit`, and a module has at most one `entry` and one handler per interrupt number: nothing passes them arguments (`entry fn @main(%x: u32) -> u32` was a runtime error on the interpreter, [0] on Wasm, a refusal natively; with two `entry` functions each consumer started the first; cg-thumb already refused a handler with a signature or a second handler for one interrupt). The `entry` function keeps any result type: the frontend emits `#[entry] fn main() -> u32`, the interpreter returns the value to its caller (`Outcome::Returned`) and a backend's start code drops it, so no two implementations print different things for it. Kernels and exports take host-made arguments, which is item 7 of #190.
+
+To revert: none intended.
+
+### 10. What is not decided here
 
 Tracked in issue #190: memory is still untyped behind pointers (an in-bounds `copy.bytes` or `elem.addr` can reach a slot of another type inside one object, and `inttoptr` makes any pointer type); aggregate types as function or block parameters and results; the width of `inttoptr`'s source; pointer leaves of a `global` outside a struct; whether an extern's signature is the one the host implements (each backend checks its own list).
 
@@ -81,4 +97,4 @@ Tracked in issue #190: memory is still untyped behind pointers (an in-bounds `co
 - A module that fails these rules is a bug in whoever produced it (section 8). The producers found emitting such IR when the rules were turned on are listed in the PR, each fixed at the producer.
 - cg-spirv needs no change: it runs `check::check` before lowering, so a kernel with an ill-typed block argument is refused before `edge_stores` could emit an `OpStore` of the wrong type.
 - A `call_extern` result is typed by the declaration, which the verifier cannot compare with the host. The interpreter now checks each host result against the declared type (`Machine::extern_result`, a runtime error); before, `extern fn @input(u32) -> bool` gave the host's integer as a `bool`.
-- The interpreter keeps its dynamic checks. They are now unreachable for verified IR except through memory and through class fields (decisions 8 and 9).
+- The interpreter keeps its dynamic checks. They are now unreachable for verified IR except through memory (decision 10, #190 item 1).
