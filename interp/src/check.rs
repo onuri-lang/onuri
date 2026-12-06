@@ -1309,7 +1309,7 @@ pub fn operands(op: &Op) -> Vec<&str> {
 }
 
 /// The operands of `op`, in the order of [`operands`], to rename them.
-pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
+pub fn operands_mut(op: &mut Op) -> Vec<&mut String> {
     match op {
         Op::Bin(_, _, a, b)
         | Op::Cmp(_, a, b)
@@ -2146,7 +2146,7 @@ fn block_index(f: &Func) -> HashMap<&str, usize> {
 /// Immediate dominators over the control-flow graph (Cooper, Harvey and Kennedy, "A Simple,
 /// Fast Dominance Algorithm"). `None` for blocks unreachable from the entry block; the entry
 /// block is its own immediate dominator. Jumps to unknown labels are ignored here.
-fn idoms(f: &Func) -> Vec<Option<usize>> {
+pub(crate) fn idoms(f: &Func) -> Vec<Option<usize>> {
     let n = f.blocks.len();
     let index: HashMap<&str, usize> = f
         .blocks

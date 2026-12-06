@@ -1,0 +1,26 @@
+// Mutation base (RFC-0013 §5.9, review of #186): a global `FixedVec` of resources whose destructor pops from, pushes to and clears that global while `truncate`, `clear` and `pop` run on it.
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+global var G: FixedVec<Conn, 8> = FixedVec::new();
+fn close(c: Conn) {
+    output(c.id);
+    if c.id == 4 { critical { let p = G.pop(); let _ = p; } }
+    if c.id == 3 { critical { match G.push(Conn { id: 9 }) { Ok(_) => { } Err(x) => { let _ = x; } } } }
+    if c.id == 9 { critical { G.clear(); } }
+    if c.id == 6 { critical { G.truncate(1); } }
+}
+fn fill(k: u32) { critical { for i in 1..k + 1 { match G.push(Conn { id: i }) { Ok(_) => { } Err(x) => { let _ = x; } } } } }
+#[entry] fn main() {
+    fill(5);
+    var l = 0u32;
+    critical { G.truncate(1); l = G.len(); }
+    output(l);
+    fill(7);
+    critical { G.clear(); l = G.len(); }
+    output(l);
+    fill(6);
+    critical { let p = G.pop(); let _ = p; l = G.len(); }
+    output(l);
+    critical { G.swap(0, 1); let r = G.remove(0); let _ = r; let q = G.swap_remove(0); let _ = q; l = G.len(); }
+    output(l);
+}

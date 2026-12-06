@@ -3,6 +3,11 @@
 //!   oir-fuzz-borrow fuzz [--seed S] [--count N | --secs T] [--threads J] [--legacy]
 //!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow [--reference]]
 //!   oir-fuzz-borrow shadow PATH... [--threads J]         RFC-0013 M1 comparison per file
+//!   oir-fuzz-borrow mutate [PATH...] [--seed S] [--count N] [--per K] [--threads J]
+//!                          [--c-library] [--out DIR]  mutate the generated collection functions
+//!                                                       of accepted programs (RFC-0013 §5.9): every
+//!                                                       mutant that faults at run time must be
+//!                                                       rejected by the IR check
 //!   oir-fuzz-borrow gen SEED [--legacy] [--c-library]   print one program
 //!   oir-fuzz-borrow run FILE... [--unchecked] [--physical-only]
 //!                                                       run programs with the debug checks and
@@ -173,6 +178,85 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("fuzz") => fuzz(&args),
+        Some("mutate") => {
+            // RFC-0013 §5.9: mutants of the generated collection functions (module docs of
+            // `onuri_fuzz_borrow::mutate`). Bases: the files given, else generated programs.
+            let mut files = Vec::new();
+            let mut skip = false;
+            for a in &args[2..] {
+                if skip {
+                    skip = false;
+                } else if a.starts_with("--") {
+                    skip = !matches!(a.as_str(), "--c-library" | "--legacy" | "--no-scope-views");
+                } else {
+                    files.extend(
+                        onuri_fuzz_borrow::onu_files(std::path::Path::new(a))
+                            .into_iter()
+                            .filter(|f| f.is_file()),
+                    );
+                }
+            }
+            let seed: u64 = arg(&args, "--seed").unwrap_or(1);
+            let count: u64 = arg(&args, "--count").unwrap_or(1000);
+            let per: usize = arg(&args, "--per").unwrap_or(8);
+            let threads: usize = arg(&args, "--threads").unwrap_or(1);
+            let out: String = arg(&args, "--out").unwrap_or_else(|| "mutate-out".to_string());
+            let total = if files.is_empty() {
+                count
+            } else {
+                files.len() as u64
+            };
+            let c = cfg(&args);
+            let next = AtomicU64::new(0);
+            let all = Mutex::new((onuri_fuzz_borrow::mutate::Stats::default(), 0u64));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    std::thread::Builder::new()
+                        .stack_size(256 << 20)
+                        .spawn_scoped(s, || {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= total {
+                                    break;
+                                }
+                                let (src, what) = match files.get(i as usize) {
+                                    Some(f) => (
+                                        std::fs::read_to_string(f).unwrap_or_default(),
+                                        f.display().to_string(),
+                                    ),
+                                    None => (generate(seed + i, c), format!("seed {}", seed + i)),
+                                };
+                                let (st, holes) =
+                                    onuri_fuzz_borrow::mutate::mutate_source(&src, seed + i, per);
+                                let mut g = all.lock().unwrap();
+                                g.0.add(&st);
+                                for h in holes {
+                                    g.1 += 1;
+                                    let _ = std::fs::create_dir_all(&out);
+                                    let _ = std::fs::write(
+                                        format!("{out}/mutant-hole-{}.txt", g.1),
+                                        format!(
+                                            "// base: {what}\n// mutation: {}\n// fault: {}\n{}\n// ---- program ----\n{src}",
+                                            h.site.describe(),
+                                            h.diag,
+                                            h.ir
+                                        ),
+                                    );
+                                    eprintln!("HOLE: {what}: {}: {}", h.site.describe(), h.diag);
+                                }
+                            }
+                        })
+                        .unwrap();
+                }
+            });
+            let st = all.into_inner().unwrap().0;
+            println!("{}", st.to_json());
+            if st.holes == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("shadow") => {
             // RFC-0013 M1: the frontend against the IR borrow check, per file, one line each.
             let mut files = Vec::new();

@@ -1652,3 +1652,65 @@ fn the_loan_tracker_raises_no_false_fault_on_the_corpora() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(accepted >= 700 && clean >= 500, "{accepted} {clean}");
 }
+
+/// RFC-0013 §5.9 on mutants of the generated collection functions (review of #186; module docs
+/// of `onuri_fuzz_borrow::mutate`). The source-level fuzzer never produces a wrong generator,
+/// so on generated programs `length_loan_conflict` is never the only rule that fires. Here
+/// the IR of the generated methods and drop glue of four programs (a global `FixedVec` whose
+/// destructor re-enters it, a local `Vec` through every shrinking method, a `Map` with a
+/// destructor, a `FixedString`) is changed the way a wrong generator would: a shrinking
+/// store or call between a length load and an access, a length load hoisted out of its loop,
+/// a second load of a length dropped, a length store moved behind a destructor call.
+///
+/// The claim: **every mutant that faults at run time is rejected by the IR check.** The mode
+/// has teeth: many mutants do fault (and are rejected), and some are accepted and run clean.
+#[test]
+fn every_mutant_of_a_generated_function_that_faults_is_rejected() {
+    use fuzz::mutate;
+    let dir = repo().join("fuzz-borrow/tests/data/mutate");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert!(files.len() >= 4);
+    let mut all = mutate::Stats::default();
+    let mut holes = Vec::new();
+    for (n, f) in files.iter().enumerate() {
+        let src = std::fs::read_to_string(f).unwrap();
+        let (st, hs) = mutate::mutate_source(&src, 186_000 + n as u64, 120);
+        assert_eq!(st.bases, 1, "{}: not a base", f.display());
+        all.add(&st);
+        holes.extend(hs.into_iter().map(|h| {
+            format!(
+                "{}: {}: {}\n{}",
+                f.display(),
+                h.site.describe(),
+                h.diag,
+                h.ir
+            )
+        }));
+    }
+    eprintln!("mutation: {}", all.to_json());
+    assert!(holes.is_empty(), "{}", holes.join("\n"));
+    assert_eq!(all.holes, 0);
+    assert_eq!(all.internal, 0);
+    assert!(
+        all.mutants >= 300 && all.rejected_fault >= 30 && all.accepted_clean >= 5,
+        "{}",
+        all.to_json()
+    );
+    // Every kind of mutation was made (a dropped re-load has two sites in these programs
+    // and is not always in the sample; the campaigns of RFC-0013 §14.7 make it).
+    for k in mutate::Kind::ALL {
+        if k.name() == "drop_reload" {
+            continue;
+        }
+        assert!(
+            all.kinds.get(k.name()).is_some_and(|c| c.0 > 0),
+            "no {} mutant: {}",
+            k.name(),
+            all.to_json()
+        );
+    }
+}

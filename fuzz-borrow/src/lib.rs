@@ -23,6 +23,8 @@
 //! The generator only knows the syntax; it does not try to write programs the checker
 //! accepts. Most programs are rejected, and those are not looked at further.
 
+pub mod mutate;
+
 use onuri_interp::Diag;
 use onuri_interp::front::{Candidate, borrowck, compile_library, compile_with, ref_params};
 use onuri_interp::interp::{DebugChecks, Ext, Host, Machine, Memory, Val};

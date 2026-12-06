@@ -31,8 +31,11 @@
 //! - E8 (§8.3.1): a loan on a global shared with an interrupt handler is dead at the
 //!   `critical.exit` that unmasks interrupts;
 //! - length loans (§5.9 as §5.9.1 and ADR-0036 read it): a length loaded from a collection's
-//!   header that still bounds an access is not changed by anything but the function's own
-//!   store of a value derived from it (`length_loan_conflict`).
+//!   header that still bounds an access (through a dominating `bounds.check`, a comparison
+//!   with the index, or as the index itself) is not changed by anything but the function's
+//!   own store of that length moved by a constant; and in a generated collection method
+//!   nothing about the receiver is kept across a call that may change it by name
+//!   (`length_loan_conflict`).
 //!
 //! What it does not do yet (RFC-0013 §14.5 item 7): `#[no_reentry]`
 //! (§8.3.3), V1–V4 (§7.3, stage 4), the escape and return rules inside generated functions,
@@ -670,15 +673,21 @@ struct Fa<'a> {
     len_roots: Vec<(usize, usize)>,
     /// The length loans live across the instruction being checked.
     len_live: Vec<usize>,
-    /// The length loans the value stored by the instruction being checked is derived from: the
-    /// function's own store of such a value does not end them ([`Fa::len_conflict`]).
+    /// The length loan whose loaded value, moved by constants, the instruction being checked
+    /// stores: the function's own store of such a value does not end it
+    /// ([`Fa::len_conflict`]).
     len_exempt: Bits,
     /// The arguments of a call are being checked: their writes are checked against the
     /// length loans per field of the callee's summary, not here.
     len_off: bool,
     len_reported: FxSet<usize>,
-    /// Per `store`: the length loans its value carries.
+    /// Per `store`: the length loan its value is, moved by constants.
     len_stored: Vec<Vec<Option<Bits>>>,
+    /// In a generated collection method: each `elem.addr` (block, instruction) with the
+    /// length loans that justify it ([`Fa::len_after_reentry`]).
+    len_accesses: Vec<(usize, usize, Bits)>,
+    /// In a generated collection method: the calls that may change a global by name.
+    len_calls: Vec<(usize, usize)>,
 }
 
 /// The generated methods of the std collections: the functions whose receiver may be a whole
@@ -691,6 +700,12 @@ fn generated_collection_method(c: &str) -> bool {
             || c.starts_with("@FixedMap<")
             || c.starts_with("@FixedString<")
             || c.starts_with("@Ring<"))
+}
+
+/// A function the std generators emit (a collection method, drop glue, the text library):
+/// it has no source signature, so no check of its body against one.
+fn generated_function(c: &str) -> bool {
+    generated_collection_method(c) || c.starts_with("@drop.") || c.starts_with("@text.")
 }
 
 /// Whether E8's exit rule (§8.3.1) has anything to check in `f`.
@@ -981,6 +996,8 @@ impl<'a> Fa<'a> {
             len_off: false,
             len_reported: FxSet::default(),
             len_stored: Vec::new(),
+            len_accesses: Vec::new(),
+            len_calls: Vec::new(),
         };
         fa.init();
         if checking_e8(f, sums) {
@@ -1459,9 +1476,9 @@ impl<'a> Fa<'a> {
     }
 
     /// §5.9, as ADR-0036 reads it: a write of `at` while a length loan on an overlapping path
-    /// is live is an error, unless the write is the function's own `store` of a value derived
-    /// from that very length (the generators lower a length and then move the element at the
-    /// old length out, §7.2 rule 2: the function still knows the length it stored).
+    /// is live is an error, unless the write is the function's own `store` of that very
+    /// length moved by constants (the generators lower a length by one and then move the
+    /// element at the old length out, §7.2 rule 2: the function knows the length it stored).
     fn len_conflict(&mut self, at: &BTreeSet<u32>, line: usize, what: &str, does: &str) {
         for x in 0..self.len_live.len() {
             let r = self.len_live[x];
@@ -1527,12 +1544,27 @@ impl<'a> Fa<'a> {
     ///
     /// Every integer loaded from a field of a std collection's header is a candidate
     /// (`len_roots`): that is the memory whose integers count elements. A value *carries* the
-    /// loans of the loads it is computed from by integer arithmetic or passed from as a block
-    /// argument. A loan is live at a point when a value carrying it is still going to justify
-    /// an access: it is the index of a later `elem.addr`, or the bound of the `bounds.check`
-    /// such a value passed earlier in the access's block. A value that passed a `bounds.check`
-    /// is justified by that check's bound, not by the lengths it was computed from (`v[n - 1]`
-    /// after a `push` is checked against the length read after it).
+    /// loans of the loads it is computed from by integer arithmetic, passed from as a block
+    /// argument, or kept in one of the function's own integer slots (a loop counter: a
+    /// `stack.alloc` of an integer whose address is only loaded from and stored to).
+    ///
+    /// A loan is live at a point when a value carrying it is still going to justify a use of
+    /// the collection. The uses are an `elem.addr` and a `store` of an integer into a header
+    /// field (the function writes a length it computed from the one it read). What justifies
+    /// an `elem.addr` is found by walking back over everything that dominates it (its block,
+    /// then the dominators' blocks), starting from its index:
+    ///
+    /// - a value a justifying value was computed from justifies too;
+    /// - the bound of a `bounds.check` a justifying value passed justifies too, and it
+    ///   *replaces* the checked value (the lengths that one was computed from no longer
+    ///   matter: `v[n - 1]` after a `push` is checked against the length read after it) when
+    ///   the bound is a length of the collection accessed, or the access is not directly into
+    ///   a collection's storage (a view, an array: the bound is part of the view's value);
+    /// - what the index, or a value it was computed from, is compared with justifies too (a
+    ///   loop counter compared with a length before the access: a guard is a bound).
+    ///
+    /// Only what dominates the access counts, so the nearest dominating check of a value is
+    /// the one met first.
     fn len_analysis(&mut self) -> Vec<Vec<Vec<usize>>> {
         let f = self.f;
         let n = f.blocks.len();
@@ -1543,23 +1575,68 @@ impl<'a> Fa<'a> {
             let k = ids.len();
             *ids.entry(v).or_insert(k)
         };
-        self.len_roots.clear();
+        let fdefs = &self.defs;
+        let op_of =
+            |v: &str| -> Option<&'a Op> { fdefs.get(v).map(|&(b, k)| &f.blocks[b].insts[k].op) };
+        // The header a pointer is a field of, when that is a std collection's.
+        let header = |p: &str| -> Option<&'a str> {
+            match op_of(p)? {
+                Op::FieldAddr(h, _) if collection_type(ty.get(h.as_str())) => Some(h.as_str()),
+                _ => None,
+            }
+        };
+        let mut roots: Vec<(usize, usize)> = Vec::new();
+        let mut root_hdr: Vec<&'a str> = Vec::new();
+        let mut root_name: FxMap<&'a str, usize> = FxMap::default();
         let mut root_of: Vec<(usize, usize)> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             for (k, i) in b.insts.iter().enumerate() {
                 if let (Op::Load(p), Some(d)) = (&i.op, &i.dest)
                     && int(d)
-                    && let Some(&(pb, pk)) = self.defs.get(p.as_str())
-                    && let Op::FieldAddr(base, _) = &f.blocks[pb].insts[pk].op
-                    && collection_type(ty.get(base.as_str()))
+                    && let Some(h) = header(p)
                 {
-                    root_of.push((id(d.as_str()), self.len_roots.len()));
-                    self.len_roots.push((bi, k));
+                    root_of.push((id(d.as_str()), roots.len()));
+                    root_name.insert(d.as_str(), roots.len());
+                    roots.push((bi, k));
+                    root_hdr.push(h);
                 }
             }
         }
-        if self.len_roots.is_empty() {
+        if roots.is_empty() {
+            self.len_roots.clear();
             return Vec::new();
+        }
+        // The function's own integer slots.
+        let mut slots: FxSet<&'a str> = FxSet::default();
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let (Op::StackAlloc(Ty::Int { .. }), Some(d)) = (&i.op, &i.dest) {
+                slots.insert(d.as_str());
+            }
+        }
+        if !slots.is_empty() {
+            for b in &f.blocks {
+                for i in &b.insts {
+                    match &i.op {
+                        Op::Load(_) => {}
+                        Op::Store(_, v) => {
+                            slots.remove(v.as_str());
+                        }
+                        op => {
+                            for o in operands(op) {
+                                slots.remove(o);
+                            }
+                        }
+                    }
+                }
+                for (_, args) in targets(&b.term) {
+                    for a in args {
+                        slots.remove(a.as_str());
+                    }
+                }
+                if let Term::Ret(Some(v)) = &b.term {
+                    slots.remove(v.as_str());
+                }
+            }
         }
         let arith = |op: &Op| {
             matches!(
@@ -1567,57 +1644,54 @@ impl<'a> Fa<'a> {
                 Op::Bin(..) | Op::Zext(..) | Op::Sext(..) | Op::Trunc(..)
             )
         };
-        // Per instruction: (definition, integer operands of an arithmetic definition, the
-        // values that justify an `elem.addr`).
-        type Def = (Option<usize>, Vec<usize>, Vec<usize>);
+        // Per instruction: the value it defines (an integer result, or the content of a slot
+        // it stores to) and the values that one is computed from.
+        type Def = (Option<usize>, Vec<usize>);
         let mut defs: Vec<Vec<Def>> = Vec::with_capacity(n);
-        for b in &f.blocks {
+        // Per instruction: the (index, bound) of a `bounds.check`; the sides of a comparison
+        // of integers.
+        let mut checks: Vec<Vec<Option<(usize, usize)>>> = Vec::with_capacity(n);
+        let mut cmps: Vec<Vec<Option<(usize, usize)>>> = Vec::with_capacity(n);
+        // The block that defines each integer result.
+        let mut def_blk: FxMap<usize, usize> = FxMap::default();
+        for (bi, b) in f.blocks.iter().enumerate() {
             let mut per: Vec<Def> = Vec::with_capacity(b.insts.len());
-            // The `bounds.check`s of the block so far: (index, bound), by instruction.
-            let mut checks: Vec<Option<(usize, usize)>> = Vec::with_capacity(b.insts.len());
+            let mut ck = Vec::with_capacity(b.insts.len());
+            let mut cm = Vec::with_capacity(b.insts.len());
             for i in &b.insts {
                 let d = i.dest.as_deref().filter(|d| int(d)).map(&mut id);
-                let ops: Vec<usize> = if d.is_some() && arith(&i.op) {
-                    operands(&i.op)
-                        .into_iter()
-                        .filter(|o| int(o))
-                        .map(&mut id)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                // What justifies the access: its index, or, walking back through the block,
-                // the bound of the `bounds.check` a justifying value passed (which replaces
-                // it) and the operands a justifying value was computed from.
-                let mut just: Vec<usize> = Vec::new();
-                if let Op::ElemAddr(_, x) = &i.op {
-                    just.push(id(x.as_str()));
-                    for j in (0..per.len()).rev() {
-                        if let Some((x, m)) = checks[j] {
-                            if let Some(at) = just.iter().position(|v| *v == x) {
-                                just.swap_remove(at);
-                                if !just.contains(&m) {
-                                    just.push(m);
-                                }
-                            }
-                        } else if let (Some(d), ops, _) = &per[j]
-                            && just.contains(d)
-                        {
-                            for o in ops {
-                                if !just.contains(o) {
-                                    just.push(*o);
-                                }
-                            }
-                        }
-                    }
+                if let Some(d) = d {
+                    def_blk.insert(d, bi);
                 }
-                checks.push(match &i.op {
+                per.push(match &i.op {
+                    Op::Load(s) if d.is_some() && slots.contains(s.as_str()) => {
+                        (d, vec![id(s.as_str())])
+                    }
+                    Op::Store(s, v) if slots.contains(s.as_str()) => {
+                        (Some(id(s.as_str())), vec![id(v.as_str())])
+                    }
+                    op if d.is_some() && arith(op) => (
+                        d,
+                        operands(op)
+                            .into_iter()
+                            .filter(|o| int(o))
+                            .map(&mut id)
+                            .collect(),
+                    ),
+                    _ => (d, Vec::new()),
+                });
+                ck.push(match &i.op {
                     Op::BoundsCheck(x, m) => Some((id(x.as_str()), id(m.as_str()))),
                     _ => None,
                 });
-                per.push((d, ops, just));
+                cm.push(match &i.op {
+                    Op::Cmp(_, x, y) if int(x) && int(y) => Some((id(x.as_str()), id(y.as_str()))),
+                    _ => None,
+                });
             }
             defs.push(per);
+            checks.push(ck);
+            cmps.push(cm);
         }
         // Per block: its integer parameters, and per successor edge the arguments passed.
         let params: Vec<Vec<Option<usize>>> = f
@@ -1643,6 +1717,24 @@ impl<'a> Fa<'a> {
                     .collect()
             })
             .collect();
+        // The values the accesses and header stores name, before `ids` is final.
+        // Per block and instruction: (candidate, the checked value's name).
+        type Use<'s> = Option<(usize, Option<&'s str>)>;
+        let mut uses: Vec<Vec<Use<'a>>> = Vec::with_capacity(n);
+        for b in &f.blocks {
+            uses.push(
+                b.insts
+                    .iter()
+                    .map(|i| match &i.op {
+                        Op::ElemAddr(base, x) => Some((id(x.as_str()), Some(base.as_str()))),
+                        Op::Store(q, v) if int(v) && header(q).is_some() => {
+                            Some((id(v.as_str()), None))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
         // What each value carries.
         let mut der: Vec<Bits> = vec![Bits::default(); ids.len()];
         for (v, r) in &root_of {
@@ -1651,7 +1743,7 @@ impl<'a> Fa<'a> {
         loop {
             let mut ch = false;
             for bi in 0..n {
-                for (d, ops, _) in &defs[bi] {
+                for (d, ops) in &defs[bi] {
                     let Some(d) = d else { continue };
                     for o in ops {
                         if o != d {
@@ -1675,8 +1767,123 @@ impl<'a> Fa<'a> {
                 break;
             }
         }
+        // Two header pointers are one header: the same value, or the same single path.
+        let same_hdr = |x: &str, y: &str| {
+            x == y || {
+                let (a, b) = (self.info(x), self.info(y));
+                a.paths.len() == 1 && a.paths == b.paths
+            }
+        };
+        // The header whose storage `base` is, when it is one directly: a `Vec`'s buffer
+        // loaded from its header, or a field of the header (inline storage).
+        let storage_of = |base: &str| -> Option<&'a str> {
+            match op_of(base)? {
+                Op::Load(q) => header(q),
+                Op::FieldAddr(..) => header(base),
+                _ => None,
+            }
+        };
+        let idom = crate::check::idoms(f);
+        // What justifies the access at (`bi`, `k`) with index `x` into `base`. `idx` are the
+        // justifying values that are the index or what it was computed from; the others are
+        // bounds. A comparison makes a bound only of what an index value is compared with:
+        // a bound compared with something else (`old == nt` before the table of size `nt` is
+        // filled) says nothing about the access.
+        let justify = |bi: usize, k: usize, x: usize, base: &str| -> Vec<usize> {
+            let direct = storage_of(base);
+            let mut just = vec![x];
+            let mut idx = vec![x];
+            let (mut b, mut end) = (bi, k);
+            let mut walked: Vec<usize> = Vec::new();
+            loop {
+                for j in (0..end).rev() {
+                    if let Some((cx, m)) = checks[b][j] {
+                        if let Some(at) = just.iter().position(|v| *v == cx) {
+                            let replaces = match direct {
+                                None => true,
+                                Some(h) => der[m].iter().any(|r| same_hdr(root_hdr[r], h)),
+                            };
+                            if replaces {
+                                just.swap_remove(at);
+                                idx.retain(|v| *v != cx);
+                            }
+                            if !just.contains(&m) {
+                                just.push(m);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some((x, y)) = cmps[b][j] {
+                        match (idx.contains(&x), idx.contains(&y)) {
+                            (true, false) if !just.contains(&y) => just.push(y),
+                            (false, true) if !just.contains(&x) => just.push(x),
+                            _ => {}
+                        }
+                    }
+                    let (d, ops) = &defs[b][j];
+                    let Some(d) = d else { continue };
+                    if just.contains(d) {
+                        let index = idx.contains(d);
+                        for o in ops {
+                            if !just.contains(o) {
+                                just.push(*o);
+                            }
+                            if index && !idx.contains(o) {
+                                idx.push(*o);
+                            }
+                        }
+                    } else if matches!(f.blocks[b].insts[j].op, Op::Load(_))
+                        && ops.iter().any(|o| idx.contains(o))
+                    {
+                        // Another read of a slot whose content is the index.
+                        just.push(*d);
+                        idx.push(*d);
+                    }
+                }
+                walked.push(b);
+                // Nothing earlier names a value whose definition was passed.
+                if just
+                    .iter()
+                    .all(|v| def_blk.get(v).is_some_and(|d| walked.contains(d)))
+                {
+                    break;
+                }
+                match idom.get(b).copied().flatten() {
+                    Some(p) if p != b => {
+                        b = p;
+                        end = defs[b].len();
+                    }
+                    _ => break,
+                }
+            }
+            just
+        };
+        let method = generated_collection_method(&f.name);
+        let mut accesses: Vec<(usize, usize, Bits)> = Vec::new();
+        let mut just: Vec<Vec<Vec<usize>>> = Vec::with_capacity(n);
+        for (bi, per) in uses.iter().enumerate() {
+            let mut out = Vec::with_capacity(per.len());
+            for (k, u) in per.iter().enumerate() {
+                out.push(match u {
+                    Some((x, Some(base))) => {
+                        let j = justify(bi, k, *x, base);
+                        if method {
+                            let mut rs = Bits::default();
+                            for v in &j {
+                                rs.union(&der[*v]);
+                            }
+                            accesses.push((bi, k, rs));
+                        }
+                        j
+                    }
+                    Some((v, None)) => vec![*v],
+                    None => Vec::new(),
+                });
+            }
+            just.push(out);
+        }
         // Backward: the values that still justify an access.
-        let step = |ll: &mut Bits, (d, ops, just): &Def| {
+        let step = |ll: &mut Bits, (d, ops): &Def, just: &[usize]| {
             if let Some(d) = d
                 && ll.has(*d)
             {
@@ -1710,8 +1917,8 @@ impl<'a> Fa<'a> {
             let mut ch = false;
             for bi in (0..n).rev() {
                 let mut ll = out_of(&lin, bi);
-                for d in defs[bi].iter().rev() {
-                    step(&mut ll, d);
+                for (d, j) in defs[bi].iter().zip(&just[bi]).rev() {
+                    step(&mut ll, d, j);
                 }
                 if lin[bi] != ll {
                     lin[bi] = ll;
@@ -1727,33 +1934,125 @@ impl<'a> Fa<'a> {
             let mut ll = out_of(&lin, bi);
             let mut per: Vec<Vec<usize>> = vec![Vec::new(); block.len()];
             for (k, d) in block.iter().enumerate().rev() {
-                let mut roots = Bits::default();
+                let mut rs = Bits::default();
                 for c in ll.iter() {
-                    roots.union(&der[c]);
+                    rs.union(&der[c]);
                 }
-                per[k] = roots
-                    .iter()
-                    .filter(|r| self.len_roots[*r] != (bi, k))
-                    .collect();
-                step(&mut ll, d);
+                per[k] = rs.iter().filter(|r| roots[*r] != (bi, k)).collect();
+                step(&mut ll, d, &just[bi][k]);
             }
             live.push(per);
         }
-        // What each `store` stores, for the exemption: kept as the loans its value carries.
-        self.len_stored = f
+        // The exemption of the function's own `store` (ADR-0036 decision 1): the length it
+        // stores is the loaded one moved by constants (`len - 1` in `pop`, `truncate`,
+        // `remove`), so the function knows the stored length exactly.
+        let moved_by_constants = |v: &str| -> Option<usize> {
+            let konst = |x: &str| matches!(op_of(x), Some(Op::Const(..)));
+            let mut cur = v;
+            for _ in 0..8 {
+                if let Some(r) = root_name.get(cur) {
+                    return Some(*r);
+                }
+                cur = match op_of(cur)? {
+                    Op::Bin(crate::ir::BinOp::Add | crate::ir::BinOp::Sub, _, a, b) if konst(b) => {
+                        a
+                    }
+                    Op::Bin(crate::ir::BinOp::Add, _, a, b) if konst(a) => b,
+                    _ => return None,
+                };
+            }
+            None
+        };
+        let stored: Vec<Vec<Option<Bits>>> = f
             .blocks
             .iter()
             .map(|b| {
                 b.insts
                     .iter()
                     .map(|i| match &i.op {
-                        Op::Store(_, v) => ids.get(v.as_str()).map(|x| der[*x].clone()),
+                        Op::Store(_, v) => moved_by_constants(v).map(|r| {
+                            let mut x = Bits::default();
+                            x.set(r);
+                            x
+                        }),
                         _ => None,
                     })
                     .collect()
             })
             .collect();
+        self.len_stored = stored;
+        self.len_roots = roots;
+        self.len_accesses = accesses;
         live
+    }
+
+    /// §7.2 rule 2 for lengths, the second half ([`Fa::len_receiver`] is the first): in a
+    /// generated collection method, whose receiver may be a whole global, an access into the
+    /// receiver's storage that can come after a call which may change that global by name
+    /// must be justified by a length of the receiver. With `len_receiver`, which ends every
+    /// such length that is live across the call, that length was read after the call. An
+    /// access there that no length justifies (an index kept from before the call in a way
+    /// the analysis does not follow) is rejected.
+    fn len_after_reentry(&mut self) {
+        if self.len_calls.is_empty() || self.len_accesses.is_empty() {
+            return;
+        }
+        let f = self.f;
+        let succ = |b: usize| -> Vec<usize> {
+            targets(&f.blocks[b].term)
+                .into_iter()
+                .filter_map(|(l, _)| self.bix.get(l).copied())
+                .collect()
+        };
+        let mut found: Vec<(usize, usize, usize)> = Vec::new();
+        for &(bi, k, ref rs) in &self.len_accesses {
+            let Op::ElemAddr(base, _) = &f.blocks[bi].insts[k].op else {
+                continue;
+            };
+            let on_receiver = |paths: &BTreeSet<u32>| {
+                paths
+                    .iter()
+                    .any(|q| matches!(self.paths.root_of(*q), Root::Param(0) | Root::Ext(0, _)))
+            };
+            if !on_receiver(&self.info(base).paths) {
+                continue;
+            }
+            let justified = rs.iter().any(|r| {
+                let (b, k) = self.len_roots[r];
+                matches!(&f.blocks[b].insts[k].op, Op::Load(p) if on_receiver(&self.info(p).paths))
+            });
+            if justified {
+                continue;
+            }
+            // A call that reaches the access.
+            let call = self.len_calls.iter().find(|&&(cb, ck)| {
+                if cb == bi && ck < k {
+                    return true;
+                }
+                let (mut seen, mut work) = (vec![false; f.blocks.len()], succ(cb));
+                while let Some(x) = work.pop() {
+                    if x == bi {
+                        return true;
+                    }
+                    if !std::mem::replace(&mut seen[x], true) {
+                        work.extend(succ(x));
+                    }
+                }
+                false
+            });
+            if let Some(&(cb, ck)) = call {
+                found.push((bi, k, f.blocks[cb].insts[ck].line));
+            }
+        }
+        for (bi, k, call_line) in found {
+            let i = &f.blocks[bi].insts[k];
+            let msg = format!(
+                "`{}` reads the collection's storage after the call at line {call_line}, which may run code that changes the collection by name, and no length read after that call justifies the index",
+                crate::ir::print::inst(i)
+            );
+            self.at = Some((bi, k));
+            self.report(None, "length_loan_conflict", i.line, msg);
+        }
     }
 
     /// The loans a moved or stored value carries as values, not as reborrowed parents: the
@@ -2367,6 +2666,26 @@ impl<'a> Fa<'a> {
                 if let Some(l) = self.call_loan.get(&(bi, k)) {
                     made.set(*l);
                 }
+                // A generated function has no signature of its own to be checked against: the
+                // side table gives the kind its method has in the language (`&self`), and its
+                // body is what the generator emitted. A body that may write through an
+                // argument the caller lends as shared is an error here, at the call (found by
+                // the mutation mode, ADR-0036 decision 6: a store put into `Map.find`).
+                if let Some(c) = call
+                    && cname.is_some_and(generated_function)
+                {
+                    for j in 0..av.len() {
+                        if c.args.get(j) == Some(&ArgKind::Shared)
+                            && sum.writes_through.contains(&j)
+                            && !sum.atomics_through.contains(&j)
+                        {
+                            let msg = format!(
+                                "{what} lends its argument {j} as shared, and the generated function it calls may write through it (line {line})"
+                            );
+                            self.report(None, "generated_writes_shared", line, msg);
+                        }
+                    }
+                }
                 // §5.9: against the length loans, an argument written through is the fields the
                 // callee's summary names when the call has no source signature (a generated
                 // function calling another: `push` across `grow`), everything under it
@@ -2399,6 +2718,24 @@ impl<'a> Fa<'a> {
                 }
                 if generated_collection_method(&self.f.name) && (all || !sum.writes.is_empty()) {
                     self.len_receiver(line, &what);
+                    self.len_calls.push((bi, k));
+                    // Drop glue and destructors take what they are given as their own: the
+                    // length drop glue reads once is true only while no name reaches its
+                    // parameter. So the receiver's storage, which may be a global's, is not
+                    // handed to one (the generators move the element out first, §7.2 rule 2).
+                    let callee_is_method = cname.is_some_and(generated_collection_method);
+                    if !callee_is_method
+                        && av.iter().any(|a| {
+                            a.paths.iter().any(|q| {
+                                matches!(self.paths.root_of(*q), Root::Param(0) | Root::Ext(0, _))
+                            })
+                        })
+                    {
+                        let msg = format!(
+                            "{what} is given a pointer into the collection and may run code that changes the collection by name: what it reads there (a length kept by drop glue) is not protected (line {line})"
+                        );
+                        self.report(None, "length_loan_conflict", line, msg);
+                    }
                 }
                 self.len_off = true;
                 for a in &av {
@@ -3441,6 +3778,7 @@ impl<'a> Fa<'a> {
             load(&flat, at_k[ni], &mut a, &mut b);
             self.term(bi, &st, Some((&a, &b)));
         }
+        self.len_after_reentry();
         let a2 = self
             .a2
             .iter()
@@ -4248,6 +4586,7 @@ fn quiet(c: Mute) { }
 #[entry] fn main() -> u32 {
     var v: Vec<u32> = Vec::new();
     v.push(1); v.push(2);
+    v.swap(0, 1);
     let a = v.pop();
     v.truncate(1);
     var c: Vec<Conn> = Vec::new();
@@ -4371,6 +4710,454 @@ fn quiet(c: Mute) { }
             fields("@Vec<u32>.push"),
             Some(BTreeSet::from([vec![0], vec![1], vec![2]]))
         );
+    }
+
+    // --- Review of #186 (ADR-0036, "Review round 1"). ---
+
+    /// The errors of the IR check on `src` after `add` made a new function from the module's.
+    /// Each error must be in that function.
+    fn len_errs_added(src: &str, add: impl FnOnce(&Module) -> Func) -> Vec<Diag> {
+        let mut mk = bc::compile_marked(src, crate::front::Candidate::A)
+            .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        assert!(check(&mk).is_empty(), "the program as generated passes");
+        let f = add(&mk.module);
+        let name = f.name.clone();
+        mk.module.fns.push(f);
+        let e = check(&mk);
+        for d in &e {
+            let generated = d.extra.iter().find(|(k, _)| *k == "generated");
+            assert_eq!(
+                generated.map(|(_, v)| v.as_str()),
+                Some(name.as_str()),
+                "{d:?}"
+            );
+        }
+        e
+    }
+
+    fn all_length(e: &[Diag]) -> bool {
+        !e.is_empty() && rules(e).iter().all(|(r, _)| r == "length_loan_conflict")
+    }
+
+    fn u32c(dest: &str, v: i128) -> crate::ir::Inst {
+        crate::ir::Inst {
+            dest: Some(dest.to_string()),
+            op: Op::Const(
+                Ty::Int {
+                    signed: false,
+                    bits: 32,
+                },
+                crate::ir::Lit::Int(v),
+            ),
+            line: 0,
+        }
+    }
+
+    fn void(op: Op) -> crate::ir::Inst {
+        crate::ir::Inst {
+            dest: None,
+            op,
+            line: 0,
+        }
+    }
+
+    fn named(dest: &str, op: Op) -> crate::ir::Inst {
+        crate::ir::Inst {
+            dest: Some(dest.to_string()),
+            op,
+            line: 0,
+        }
+    }
+
+    /// H1 of the review. The shape `truncate` had before #71, which §5.9 says "is rejected":
+    /// the length is read once, a loop takes its counter from a stack slot and only
+    /// *compares* it with that length, each element is dropped where it lies, and the length
+    /// is stored at the end. The first version of the rule found no loan there (the index is
+    /// loaded from a stack slot, and a length used in a comparison "is no loan"), so with a
+    /// receiver that is a global and a destructor that pops it, an element was dropped twice.
+    /// Today's drop glue has exactly this loop, so the shape is made from it: as a method of
+    /// the collection it is rejected, with and without the final store; as the drop glue it
+    /// is, and with a destructor that changes no global, it is accepted.
+    #[test]
+    fn a_length_compared_with_a_slot_counter_is_a_loan_across_a_destructor() {
+        let as_method = |elem: &str, store_len: bool| {
+            let elem = elem.to_string();
+            move |m: &Module| {
+                let mut f = m.func(&format!("@drop.Vec<{elem}>")).unwrap().clone();
+                f.name = format!("@Vec<{elem}>.truncate_as_before_71");
+                if store_len {
+                    // `store self.len, 0` in place of the buffer's free.
+                    for b in &mut f.blocks {
+                        if let Some(k) =
+                            b.insts.iter().position(|i| matches!(i.op, Op::HeapFree(_)))
+                        {
+                            b.insts.splice(
+                                k..=k,
+                                [
+                                    u32c("%old.z", 0),
+                                    named("%old.p", Op::FieldAddr("%v".into(), 1)),
+                                    void(Op::Store("%old.p".into(), "%old.z".into())),
+                                ],
+                            );
+                        }
+                    }
+                }
+                f
+            }
+        };
+        for store_len in [true, false] {
+            let e = len_errs_added(LEN_SRC, as_method("Conn", store_len));
+            assert!(all_length(&e), "{e:?}");
+            // The length read once is live across the destructor call, through the
+            // comparison with the counter.
+            assert!(
+                e.iter().any(|d| d.msg.contains("the length read at")
+                    && d.msg
+                        .contains("may run code that changes the collection by name")),
+                "{e:?}"
+            );
+            // A destructor that changes no global cannot reach the receiver.
+            assert!(len_errs_added(LEN_SRC, as_method("Mute", store_len)).is_empty());
+        }
+    }
+
+    /// The other half of H1: drop glue is covered by what makes it safe. Drop glue keeps the
+    /// length it read across the destructors it calls, which is sound because its parameter is
+    /// its own: no name reaches it. A generated collection method, whose receiver may be a
+    /// global, therefore never hands a pointer into the receiver to drop glue or a destructor
+    /// that may change a global (the generators move the element out first).
+    #[test]
+    fn a_method_does_not_hand_the_receivers_storage_to_drop_glue() {
+        let in_place = |f: &mut Func| {
+            let (b, k) = find_inst(f, |_, i| matches!(i.op, Op::ElemAddr(..)));
+            let p = f.blocks[b].insts[k].dest.clone().unwrap();
+            let c = f.blocks[b]
+                .insts
+                .iter()
+                .position(|i| matches!(&i.op, Op::Call(c, _) if !c.starts_with("@Vec<")))
+                .unwrap();
+            let Op::Call(_, args) = &mut f.blocks[b].insts[c].op else {
+                unreachable!()
+            };
+            args[0] = p;
+        };
+        let e = len_rules(LEN_SRC, "@Vec<Conn>.truncate", in_place);
+        assert_eq!(e, vec!["length_loan_conflict".to_string()]);
+        assert!(len_rules(LEN_SRC, "@Vec<Mute>.truncate", in_place).is_empty());
+    }
+
+    /// The length is lowered before the destructor runs (§7.2 rule 2), and a store of a length
+    /// is a use of the length it was computed from: with the store moved behind the destructor
+    /// call, the length read before the call is live across it.
+    #[test]
+    fn a_length_stored_after_a_destructor_is_a_loan_across_it() {
+        let later = |f: &mut Func| {
+            let (b, k) = find_inst(f, stores_len);
+            let st = f.blocks[b].insts.remove(k);
+            let c = f.blocks[b]
+                .insts
+                .iter()
+                .position(|i| matches!(&i.op, Op::Call(c, _) if !c.starts_with("@Vec<")))
+                .unwrap();
+            assert!(c >= k);
+            f.blocks[b].insts.insert(c + 1, st);
+        };
+        assert_eq!(
+            len_rules(LEN_SRC, "@Vec<Conn>.truncate", later),
+            vec!["length_loan_conflict".to_string()]
+        );
+        assert!(len_rules(LEN_SRC, "@Vec<Mute>.truncate", later).is_empty());
+    }
+
+    /// H2 of the review. A `bounds.check` justifies an access in a later block when it
+    /// dominates it. `swap` checks both indices in its entry block and takes the elements'
+    /// addresses in the `if i != j` block; a shrinking call or store at the top of that block
+    /// was accepted, because the walk for the check looked only inside the access's block and
+    /// then found nothing to protect. The same store before the length is read is accepted.
+    #[test]
+    fn a_bounds_check_in_a_dominating_block_holds_its_length() {
+        let swap = "@Vec<u32>.swap";
+        assert!(len_rules(LEN_SRC, swap, |_| {}).is_empty());
+        let access_block = |f: &Func| {
+            let (b, _) = find_inst(f, |_, i| matches!(i.op, Op::ElemAddr(..)));
+            assert!(
+                b != 0
+                    && f.blocks[0]
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i.op, Op::BoundsCheck(..))),
+                "the checks are in the entry block, the accesses are not"
+            );
+            b
+        };
+        let call = |f: &mut Func| {
+            let b = access_block(f);
+            f.blocks[b].insts.splice(
+                0..0,
+                [
+                    u32c("%h2.z", 0),
+                    void(Op::Call(
+                        "@Vec<u32>.truncate".into(),
+                        vec!["%v".into(), "%h2.z".into()],
+                    )),
+                ],
+            );
+        };
+        let store_at = |f: &mut Func, b: usize, k: usize| {
+            f.blocks[b].insts.splice(
+                k..k,
+                [
+                    u32c("%h2.z", 0),
+                    named("%h2.p", Op::FieldAddr("%v".into(), 1)),
+                    void(Op::Store("%h2.p".into(), "%h2.z".into())),
+                ],
+            );
+        };
+        let conflict = vec!["length_loan_conflict".to_string()];
+        assert_eq!(len_rules(LEN_SRC, swap, call), conflict);
+        assert_eq!(
+            len_rules(LEN_SRC, swap, |f| {
+                let b = access_block(f);
+                store_at(f, b, 0);
+            }),
+            conflict
+        );
+        // Before the length is read (after the slots of the entry block).
+        assert!(
+            len_rules(LEN_SRC, swap, |f| {
+                let k = f.blocks[0]
+                    .insts
+                    .iter()
+                    .position(|i| !matches!(i.op, Op::StackAlloc(_)))
+                    .unwrap();
+                store_at(f, 0, k);
+            })
+            .is_empty()
+        );
+    }
+
+    /// The same across the block split of a text range: `&f.as_str()[a..b]` checks its bounds
+    /// against the string's length, calls `@text.range_ok`, and takes the address in the block
+    /// after the test of its result. A store to the length at the top of that block is
+    /// rejected; the program as lowered is accepted.
+    #[test]
+    fn a_text_range_check_holds_the_length_across_its_block_split() {
+        let src = "extern fn output(v: u32);
+#[entry] fn main() -> u32 {
+    var f: FixedString<8> = FixedString::new();
+    let _ = f.push_str(\"abcd\");
+    let s = &f.as_str()[1..3];
+    return s.byte_len();
+}";
+        let mut mk = bc::compile_marked(src, crate::front::Candidate::A)
+            .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        assert!(check(&mk).is_empty(), "the program as lowered passes");
+        let main = mk
+            .funcs
+            .iter_mut()
+            .find(|f| f.func.name.starts_with("@main"))
+            .unwrap();
+        let f = &mut main.func;
+        // The range's checks, `@text.range_ok` (whose second argument is the loaded length),
+        // and the first access after it, in another block.
+        let (cb, ck) = find_inst(
+            f,
+            |_, i| matches!(&i.op, Op::Call(c, _) if c == "@text.range_ok"),
+        );
+        let Op::Call(_, args) = f.blocks[cb].insts[ck].op.clone() else {
+            unreachable!()
+        };
+        let lenp = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|d| match &d.op {
+                Op::Load(p) if d.dest.as_deref() == Some(args[1].as_str()) => Some(p.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            f.blocks[cb].insts[..ck]
+                .iter()
+                .any(|i| matches!(i.op, Op::BoundsCheck(..))),
+            "the checks are in the block of the range test"
+        );
+        let eb = (cb + 1..f.blocks.len())
+            .find(|b| {
+                f.blocks[*b]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.op, Op::ElemAddr(..)))
+            })
+            .expect("the access is in a later block");
+        let line = f.blocks[eb].insts[0].line;
+        let mut z = u32c("%h2.z", 0);
+        z.line = line;
+        let mut st = void(Op::Store(lenp, "%h2.z".into()));
+        st.line = line;
+        f.blocks[eb].insts.splice(0..0, [z, st]);
+        let e = check(&mk);
+        assert!(all_length(&e), "{e:?}");
+    }
+
+    /// A check drops the lengths its index was computed from only when its bound is a length
+    /// of the collection accessed (review of #186). `pop` with `store len, <a constant>` before
+    /// the slot is read is rejected; adding `bounds.check last, 1048576` in front of the
+    /// access made the first version accept it. A check against the length read again after
+    /// the store is a real one, and is accepted.
+    #[test]
+    fn a_check_against_another_bound_does_not_end_a_length_loan() {
+        let pop = "@Vec<u32>.pop";
+        let to_const = |f: &mut Func| {
+            let (b, k) = find_inst(f, stores_len);
+            f.blocks[b].insts.insert(k, u32c("%nb.c", 7));
+            let Op::Store(_, v) = &mut f.blocks[b].insts[k + 1].op else {
+                unreachable!()
+            };
+            *v = "%nb.c".into();
+        };
+        // (block, instruction, index) of the access.
+        let access = |f: &Func| {
+            let (b, k) = find_inst(f, |_, i| matches!(i.op, Op::ElemAddr(..)));
+            let Op::ElemAddr(_, x) = &f.blocks[b].insts[k].op else {
+                unreachable!()
+            };
+            (b, k, x.clone())
+        };
+        let conflict = vec!["length_loan_conflict".to_string()];
+        assert_eq!(len_rules(LEN_SRC, pop, to_const), conflict);
+        let any_bound = |f: &mut Func| {
+            to_const(f);
+            let (b, k, x) = access(f);
+            f.blocks[b].insts.splice(
+                k..k,
+                [
+                    u32c("%nb.big", 1 << 20),
+                    void(Op::BoundsCheck(x, "%nb.big".into())),
+                ],
+            );
+        };
+        assert_eq!(len_rules(LEN_SRC, pop, any_bound), conflict);
+        // The same check in the function as generated changes nothing.
+        assert!(
+            len_rules(LEN_SRC, pop, |f| {
+                let (b, k, x) = access(f);
+                f.blocks[b].insts.splice(
+                    k..k,
+                    [
+                        u32c("%nb.big", 1 << 20),
+                        void(Op::BoundsCheck(x, "%nb.big".into())),
+                    ],
+                );
+            })
+            .is_empty()
+        );
+        // Checked against the length of this collection, read after the store.
+        let real_bound = |f: &mut Func| {
+            to_const(f);
+            let (b, k, x) = access(f);
+            f.blocks[b].insts.splice(
+                k..k,
+                [
+                    named("%nb.p", Op::FieldAddr("%v".into(), 1)),
+                    named("%nb.len", Op::Load("%nb.p".into())),
+                    void(Op::BoundsCheck(x, "%nb.len".into())),
+                ],
+            );
+        };
+        assert!(len_rules(LEN_SRC, pop, real_bound).is_empty());
+    }
+
+    /// The function's own store keeps a length loan only when it stores the loaded length
+    /// moved by constants, which is all the generators do (`len - 1`). `len - len` is
+    /// "derived from the load" and is zero: the first version accepted it.
+    #[test]
+    fn the_own_store_exemption_is_the_loaded_length_moved_by_a_constant() {
+        let pop = "@Vec<u32>.pop";
+        let stored = |f: &Func| {
+            let (b, k) = find_inst(f, stores_len);
+            let Op::Store(_, v) = &f.blocks[b].insts[k].op else {
+                unreachable!()
+            };
+            (b, k, v.clone())
+        };
+        // As generated: `len - 1`, a `sub` of the load and a constant.
+        let mk = bc::compile_marked(LEN_SRC, crate::front::Candidate::A).unwrap();
+        let f = mk.module.func(pop).unwrap();
+        let (_, _, v) = stored(f);
+        let def = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.dest.as_deref() == Some(v.as_str()))
+            .unwrap();
+        let Op::Bin(crate::ir::BinOp::Sub, _, len, one) = &def.op else {
+            panic!("{def:?}")
+        };
+        let (len, one) = (len.clone(), one.clone());
+        let with = |op: crate::ir::BinOp, a: &str, b: &str| {
+            let (a, b) = (a.to_string(), b.to_string());
+            move |f: &mut Func| {
+                let (bi, k, _) = stored(f);
+                f.blocks[bi].insts.insert(
+                    k,
+                    named("%os.v", Op::Bin(op, Some(crate::ir::Overflow::Wrap), a, b)),
+                );
+                let Op::Store(_, v) = &mut f.blocks[bi].insts[k + 1].op else {
+                    unreachable!()
+                };
+                *v = "%os.v".into();
+            }
+        };
+        let conflict = vec!["length_loan_conflict".to_string()];
+        use crate::ir::BinOp::{Mul, Sub};
+        assert_eq!(len_rules(LEN_SRC, pop, with(Sub, &len, &len)), conflict);
+        assert_eq!(len_rules(LEN_SRC, pop, with(Mul, &len, &len)), conflict);
+        // Two constants down: still the loaded length moved by constants.
+        assert!(len_rules(LEN_SRC, pop, with(Sub, &v, &one)).is_empty());
+    }
+
+    /// Found by the mutation mode (ADR-0036 decision 6). A generated function has no source
+    /// signature to be checked against: the call side table gives the kind its method has in
+    /// the language. A `&self` method whose body writes through `self` (here a store put into
+    /// `Map.find`, which `contains_key` calls) was accepted, and the tracker faulted with a
+    /// write through the caller's shared loan. The call now is the write its callee's summary
+    /// says it is.
+    #[test]
+    fn a_generated_reader_that_writes_is_a_write_at_its_call() {
+        let src = "extern fn output(v: u32);
+#[entry] fn main() -> u32 {
+    var m: Map<u32, u32> = Map::new();
+    let k = 1u32;
+    let s = &m;
+    if s.contains_key(&k) { return 1; }
+    return s.len();
+}";
+        let mut mk = bc::compile_marked(src, crate::front::Candidate::A)
+            .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        assert!(check(&mk).is_empty(), "the program as generated passes");
+        let find = mk
+            .module
+            .fns
+            .iter_mut()
+            .find(|f| f.name == "@Map<u32, u32>.find")
+            .unwrap();
+        let k = find.blocks[0]
+            .insts
+            .iter()
+            .position(|i| !matches!(i.op, Op::StackAlloc(_)))
+            .unwrap();
+        find.blocks[0].insts.splice(
+            k..k,
+            [
+                u32c("%w.z", 0),
+                named("%w.p", Op::FieldAddr("%m".into(), 2)),
+                void(Op::Store("%w.p".into(), "%w.z".into())),
+            ],
+        );
+        let e = check(&mk);
+        assert!(!e.is_empty(), "a write through `&self` is accepted");
+        assert!(e.iter().all(|d| d.msg.contains("contains_key")), "{e:?}");
     }
 
     /// E8's exit rule (§8.3.1) on IR, for the four tests below (the cases the review of #178

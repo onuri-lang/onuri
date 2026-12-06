@@ -1,0 +1,13 @@
+// Mutation base (RFC-0013 §5.9, review of #186): a `FixedString` filled, sliced by a range and cleared.
+extern fn output(v: u32);
+extern fn input(i: u32) -> u32;
+#[entry] fn main() {
+    var f: FixedString<16> = FixedString::new();
+    let _ = f.push_str("abcdef");
+    let a = input(1);
+    let s = &f.as_str()[a..4];
+    output(s.byte_len());
+    f.clear();
+    let _ = f.push_str("xy");
+    output(f.byte_len());
+}
