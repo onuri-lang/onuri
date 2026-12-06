@@ -144,6 +144,11 @@ struct Frame<'m> {
     block: usize,
     inst: usize,
     env: HashMap<&'m str, Val>,
+    /// Branches this frame took in a row with no instruction between them (counted only in a
+    /// metered run), and the machine's `raw` at the last of them: `raw` moves with every
+    /// instruction, so an unchanged `raw` means that none ran. See [`Machine::idle_branch`].
+    idle: usize,
+    idle_raw: u64,
 }
 
 impl<'m> Frame<'m> {
@@ -152,6 +157,8 @@ impl<'m> Frame<'m> {
             block: 0,
             inst: 0,
             env: f.params.iter().map(|(n, _)| n.as_str()).zip(args).collect(),
+            idle: 0,
+            idle_raw: 0,
         }
     }
 }
@@ -815,19 +822,26 @@ pub struct Machine<'m, H: Host> {
     /// The most steps one `call_export` (or `run_entry`) may take; past it the call fails with
     /// `step budget`. `None`: no budget. The Web tests set it so that an export that spins
     /// (W1) fails instead of hanging; the benchmark's Onuri time limits are step budgets
-    /// (ADR-0020). What a step is: see [`std_call_cost`].
+    /// (ADR-0020). What a step is: see [`std_call_cost`]. Every run of a program's own code
+    /// spends it, a loop of blocks without instructions included (ADR-0042).
     pub step_limit: Option<u64>,
     /// The shared allocation types of the memory's objects (`Obj::ty`).
     tys: TyCache,
     steps: u64,
     /// Words moved by copies and not yet charged (one step per [`WORDS_PER_STEP`]).
     moved: u64,
-    /// Instructions run in every frame while metering, to check `deadline` every
-    /// [`DEADLINE_EVERY`] of them.
+    /// The interpreter's work while metering, to check `deadline` every [`DEADLINE_EVERY`]
+    /// units of it: one per instruction run in any frame (std frames too) and per charged
+    /// branch ([`Machine::idle_branch`]), and one per slot an allocation makes or a
+    /// `copy.bytes` moves, so that instructions that are slow by size reach the check as
+    /// soon as the same time spent in small ones would. It only grows during a call, and it
+    /// grows with every instruction: a frame reads it to see whether one ran.
     raw: u64,
-    /// A wall-clock deadline for the run, checked every [`DEADLINE_EVERY`] instructions: past
-    /// it the run fails with `deadline`. Std frames are charged a fixed cost, not their
-    /// instructions, so the step budget alone does not bound their time; this does.
+    /// The `raw` at which `deadline` is read next.
+    deadline_at: u64,
+    /// A wall-clock deadline for the run, checked every [`DEADLINE_EVERY`] units of work
+    /// (`raw`): past it the run fails with `deadline`. Std frames are charged a fixed cost,
+    /// not their instructions, so the step budget alone does not bound their time; this does.
     pub deadline: Option<std::time::Instant>,
     /// The per-call step cost of each std collection function of the module, by IR name
     /// ([`std_call_cost`]).
@@ -852,7 +866,8 @@ pub const CALL_DEPTH_LIMIT: u64 = 1 << 16;
 /// (ADR-0020): a compiled `memcpy` moves about a cache line per cycle-sized step.
 pub const WORDS_PER_STEP: u64 = 8;
 
-/// A metered run checks its `deadline` every this many instructions (in every frame).
+/// A metered run checks its `deadline` every this many units of work: instructions (in every
+/// frame), charged branches, and slots allocated or copied.
 pub const DEADLINE_EVERY: u64 = 1 << 20;
 
 /// An allocation or a free inside a std function: about what a compiled allocator call costs.
@@ -872,6 +887,12 @@ pub const STD_HEAP_OP_COST: u64 = 20;
 ///   below; inside it, every stored word costs 1/[`WORDS_PER_STEP`] of a step (so the element
 ///   shift of `insert`/`remove` and the copy of a growing buffer cost by size), and every
 ///   allocation or free [`STD_HEAP_OP_COST`].
+/// - A terminator is not a step, except in a cycle of blocks that runs no instruction
+///   (`^l: br ^l`, the source `loop { }`), which would otherwise never spend a budget: a
+///   frame's branches in a row without an instruction, past the number of blocks of its
+///   function, are one step each (ADR-0042, `Machine::idle_branch`). A run that never
+///   repeats a block without running an instruction is not charged for any branch. A kernel
+///   invocation that runs no instruction is one step of its launch.
 ///
 /// The costs model what compiled code does in each call, in simple operations (an add, a
 /// compare, a load, a store), not what the interpreter does: the interpreter runs these
@@ -1109,6 +1130,7 @@ impl<'m, H: Host> Machine<'m, H> {
             steps: 0,
             moved: 0,
             raw: 0,
+            deadline_at: DEADLINE_EVERY,
             deadline: None,
             std_costs: module
                 .fns
@@ -1281,7 +1303,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 ));
             }
         }
-        (self.steps, self.moved, self.raw) = (0, 0, 0);
+        self.reset_meter();
         match self.call(&f.name, args, f.line) {
             Ok(v) => Ok(Outcome::Returned(v)),
             Err(Fault::Halt) => Ok(Outcome::Halted),
@@ -1327,7 +1349,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 ),
             ));
         }
-        (self.steps, self.moved, self.raw) = (0, 0, 0);
+        self.reset_meter();
         match self.call(&f.name, args, f.line) {
             Ok(v) => Ok(Outcome::Returned(v)),
             Err(Fault::Halt) => Ok(Outcome::Halted),
@@ -1342,6 +1364,12 @@ impl<'m, H: Host> Machine<'m, H> {
     /// benchmark's time limits are calibrated with it, ADR-0020; see [`std_call_cost`]).
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// A new call from outside (`call_export`, `call_at`): its budget starts at zero.
+    fn reset_meter(&mut self) {
+        (self.steps, self.moved, self.raw) = (0, 0, 0);
+        self.deadline_at = DEADLINE_EVERY;
     }
 
     /// The module being run.
@@ -1780,14 +1808,14 @@ impl<'m, H: Host> Machine<'m, H> {
                     fr.env.insert(d.as_str(), v);
                 }
             }
-            if let Some(stop) = self.terminate(f, fr)? {
+            if let Some(stop) = self.terminate(f, fr, metered)? {
                 return Ok(stop);
             }
         }
     }
 
     /// Charge `inst` (ADR-0020): one step in a user frame; in a std frame nothing, except a
-    /// store, which moves a word. Then the budget, and every [`DEADLINE_EVERY`] instructions
+    /// store, which moves a word. Then the budget, and every [`DEADLINE_EVERY`] units of work
     /// the deadline.
     fn meter(&mut self, inst: &Inst, std: bool) -> Result<(), Fault> {
         self.raw += 1;
@@ -1802,19 +1830,65 @@ impl<'m, H: Host> Machine<'m, H> {
                 _ => {}
             }
         }
-        if self.raw.is_multiple_of(DEADLINE_EVERY)
-            && self.deadline.is_some_and(|d| std::time::Instant::now() > d)
-        {
-            return Err(rt(inst.line, "timed out: wall-clock deadline exceeded"));
+        self.check_limits(inst.line)
+    }
+
+    /// The deadline, when [`DEADLINE_EVERY`] units of work were done since it was last read,
+    /// and the step budget.
+    #[inline]
+    fn check_limits(&mut self, line: usize) -> Result<(), Fault> {
+        if self.raw >= self.deadline_at {
+            self.deadline_at = self.raw + DEADLINE_EVERY;
+            if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                return Err(rt(line, "timed out: wall-clock deadline exceeded"));
+            }
         }
         if let Some(limit) = self.step_limit
             && self.steps > limit
         {
             return Err(rt(
-                inst.line,
+                line,
                 format!("timed out: step budget of {limit} steps exceeded"),
             ));
         }
+        Ok(())
+    }
+
+    /// One step for progress that ran no instruction (ADR-0042): a branch of a cycle of
+    /// blocks without instructions ([`Machine::idle_branch`]), or a kernel invocation that
+    /// ran none ([`Machine::launch_groups`]). Charged in std frames too: a std collection
+    /// function has no such cycle. Then the budget and the deadline, as for an instruction.
+    #[cold]
+    #[inline(never)]
+    fn idle_step(&mut self, line: usize) -> Result<(), Fault> {
+        self.raw += 1;
+        self.steps += 1;
+        self.check_limits(line)
+    }
+
+    /// A metered frame is about to branch (`br`, `cond_br`, `switch`). A terminator is not a
+    /// step (ADR-0020), so a cycle of blocks without instructions (`^l: br ^l`, the
+    /// frontend's `loop { }`) would never spend a budget or reach the deadline check
+    /// (ADR-0042, issue #191). The frame counts the branches it took in a row with no
+    /// instruction between them. Up to the function's number of blocks nothing is charged: a
+    /// path that enters no block twice is at most that long, so a run that never repeats a
+    /// block without running an instruction keeps the count it always had. Past it, some
+    /// block was entered twice with no instruction in between, and every further branch is
+    /// one step ([`Machine::idle_step`]) until the frame runs an instruction again. (Such a
+    /// cycle is not always endless: block parameters can permute values until a `switch`
+    /// leaves it. It is then charged for the turns past the first repeat.)
+    #[inline]
+    fn idle_branch(&mut self, f: &Func, fr: &mut Frame<'m>, line: usize) -> Result<(), Fault> {
+        if fr.idle_raw != self.raw {
+            // An instruction ran since this frame's last branch (in it, or in a frame it
+            // called: a call is an instruction).
+            fr.idle = 0;
+        }
+        fr.idle += 1;
+        if fr.idle > f.blocks.len() {
+            self.idle_step(line)?;
+        }
+        fr.idle_raw = self.raw;
         Ok(())
     }
 
@@ -1856,9 +1930,17 @@ impl<'m, H: Host> Machine<'m, H> {
     /// Run the terminator of `fr`'s block: the frame's result, or `None` after moving `fr` to
     /// the start of the next block. Kept out of `run_frame`, which is on the host stack once
     /// per IR call.
-    fn terminate(&mut self, f: &'m Func, fr: &mut Frame<'m>) -> Result<Option<Stop>, Fault> {
+    fn terminate(
+        &mut self,
+        f: &'m Func,
+        fr: &mut Frame<'m>,
+        metered: bool,
+    ) -> Result<Option<Stop>, Fault> {
         let b = &f.blocks[fr.block];
         let line = b.term_line;
+        if metered && !matches!(b.term, Term::Ret(_) | Term::Trap(_)) {
+            self.idle_branch(f, fr, line)?;
+        }
         let env = &fr.env;
         let get = |n: &str| {
             env.get(n)
@@ -1967,6 +2049,7 @@ impl<'m, H: Host> Machine<'m, H> {
             Fault::Err(d) => d,
             Fault::Halt => Diag::new("runtime", f.line, "halt inside a kernel"),
         };
+        let metered = self.step_limit.is_some() || self.deadline.is_some();
         // ponytail: invocations run in id order within a phase and workgroups in grid order, so a
         // data race (no barrier between conflicting accesses) is not detected; randomize or
         // track per-phase access sets when a litmus needs race detection.
@@ -1986,9 +2069,16 @@ impl<'m, H: Host> Machine<'m, H> {
                     let mut at_barrier = Vec::new();
                     for (id, fr) in ids.iter().zip(frames.iter_mut()) {
                         self.gpu.as_mut().unwrap().local = *id;
+                        let raw = self.raw;
                         match self.run_frame(f, fr, true).map_err(to_diag)? {
                             Stop::Barrier => at_barrier.push((fr.block, fr.inst)),
                             Stop::Returned(_) => {}
+                        }
+                        // An invocation that ran no instruction (an empty kernel, or the
+                        // `ret` after its last barrier) is one step, so that the grid, which
+                        // the host chooses, cannot outrun the budget or the deadline.
+                        if metered && self.raw == raw {
+                            self.idle_step(f.line).map_err(to_diag)?;
                         }
                     }
                     if at_barrier.is_empty() {
@@ -2041,6 +2131,7 @@ impl<'m, H: Host> Machine<'m, H> {
             return None;
         }
         self.heap_live = live;
+        self.raw += k;
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
         self.mem.objs[obj].ty = Some(ObjTy::Array(self.tys.get(t, self.module), n));
@@ -2053,11 +2144,10 @@ impl<'m, H: Host> Machine<'m, H> {
     }
 
     fn new_obj(&mut self, t: &'m Ty) -> Val {
+        let obj = self.mem.alloc_ty(self.tys.get(t, self.module));
+        self.raw += self.mem.objs[obj].slots.len() as u64;
         Val::Ptr {
-            loc: Loc::Obj {
-                obj: self.mem.alloc_ty(self.tys.get(t, self.module)),
-                idx: 0,
-            },
+            loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
             pointee: t.clone(),
             tag: 0,
@@ -2686,6 +2776,8 @@ impl<'m, H: Host> Machine<'m, H> {
                 if self.step_limit.is_some() || self.deadline.is_some() {
                     self.charge_moved(n);
                 }
+                // The loop ended, so `n` slots exist: no more than an object holds.
+                self.raw += n;
                 Val::Unit
             }
             Op::VolatileLoad(p) => match get(p)? {

@@ -1,0 +1,16 @@
+onuri.ir 0
+; Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+; Recursion with nothing but the call: every call is an instruction, so the budget ends it
+; long before the call-depth limit.
+; steps: 1000
+fn @f() -> unit {
+^entry:
+    %r = call @f()
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %r = call @f()
+    ret
+}

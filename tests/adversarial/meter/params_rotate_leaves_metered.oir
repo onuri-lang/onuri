@@ -1,0 +1,18 @@
+onuri.ir 0
+; Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+; params_rotate_leaves.oir under a budget: the cycle leaves, so the run ends well; the
+; branches of ^l past the function's block count are a step each.
+; steps: 1000
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u32 0
+    %b = const u32 0
+    %c = const u32 0
+    %d = const u32 1
+    br ^l(%a, %b, %c, %d)
+^l(%w: u32, %x: u32, %y: u32, %z: u32):
+    switch %w, ^l(%x, %y, %z, %w), 1: ^out
+^out:
+    ret
+}

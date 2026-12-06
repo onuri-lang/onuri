@@ -1,0 +1,10 @@
+// Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+// A control: a loop that tests a value each turn has an instruction in it, so it was always
+// ended by the budget.
+// steps: 1000
+// cases: 0
+extern fn input(i: u32) -> u32;
+#[entry] fn main() {
+    let n = input(0);
+    while n == 0 { }
+}

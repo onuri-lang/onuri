@@ -232,7 +232,9 @@ the remaining cases are not run (ADR-0008 decision 4). Every Onuri run, in a chi
 in-process (library use, tests), also has a step budget: the one its task's text states, or
 2,000,000,000 steps. A spent budget is a timeout too. A step is one IR instruction of the
 program's own code; a call of a std collection function costs a fixed amount modelled on
-compiled code, and copies cost by size (`interp::std_call_cost`, ADR-0020 decision 6). A task
+compiled code, and copies cost by size (`interp::std_call_cost`, ADR-0020 decision 6). A loop
+with nothing in it (`loop { }`) costs one step a turn, so it spends the budget like any other
+loop that does not end (ADR-0042); no other program's count is affected. A task
 text may state per-case limits
 (`**Time limit per case:** Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.`);
 the graders apply them (ADR-0020).

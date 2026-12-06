@@ -1,0 +1,4 @@
+// Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+// One line of source that hung every metered run: the frontend lowers it to `^b1: br ^b1`.
+// steps: 1000
+#[entry] fn main() { loop { } }

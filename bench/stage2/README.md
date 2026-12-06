@@ -263,7 +263,8 @@ times that language's reference on the largest case, so it measures the algorith
 runtime. For Onuri that reference is a natural one that uses the std `Map` and `Vec` (for
 `kvlog`, `pilot/reference/kvlog/a-map/`), and a step counts what compiled code would do: one
 per IR instruction of the program's own code, a fixed cost per std collection call, copies by
-size (`interp::std_call_cost`, ADR-0020 decision 6). Every Onuri run has a step budget,
+size (`interp::std_call_cost`, ADR-0020 decision 6), and one per turn of a loop with nothing
+in it, which would otherwise never spend a budget (ADR-0042). Every Onuri run has a step budget,
 in-process too (the task's, or 2,000,000,000), and a spent budget is a timeout: the remaining
 cases are not run.
 

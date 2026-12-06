@@ -1,0 +1,13 @@
+onuri.ir 0
+; Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+; An empty cycle that carries block parameters: two values swapped for ever.
+; steps: 1000
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u32 1
+    %b = const u32 2
+    br ^l(%a, %b)
+^l(%x: u32, %y: u32):
+    br ^l(%y, %x)
+}

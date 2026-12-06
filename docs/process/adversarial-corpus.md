@@ -22,6 +22,7 @@ with a header naming the scratch folder it came from:
 | `borrowck_stage3` | generated `swap` and `Map` code on every backend, views across `await`, views of a handler-shared global around `critical` | RFC-0013 stage 3 |
 | `jni_export` | `#[export(jni = …)]`: forged `Env`/`JavaVM`/handles, generated names, two targets, float natives | #171 |
 | `import_c` | `#[import(c = "lib.so")]`: a call or an address in safe code (also from a JNI native and through a helper), a dropped result, a path or two names as the library, the attribute on a function or an export or written twice, two files binding one symbol to two libraries, an import under the runtime's name across a global borrow, the `Map` seed as an import, an import under `cap(gpu)`; `ir/import_*.oir` for the IR attribute | ADR-0043 |
+| `meter` | programs that do not end, under a step budget (`// steps:`): cycles of blocks without instructions (`^l: br ^l`, the source `loop { }`, two and three blocks through `cond_br` and `switch`, block parameters swapped for ever), empty call chains; and a cycle without instructions that does end, on every backend | #191 (ADR-0042) |
 | `jni_host` | `host.jni`: raw JNI a JVM leaves undefined (stale and forged references, a call with an exception pending, 17 locals in a frame of 16, a cached `JNIEnv` on another thread, unpaired frames, bad names and buffers); copies of the `JNIEnv`; generated names in every position; a copy past a buffer that is a struct field, an array row or the rest of an array (`buffer_bounds.onu`); the JNI specification's edge cases, `GetEnv` versions (`spec_edges.onu`); safe code on `std::jni` against the same host: no call with an exception pending, counts that never pass a buffer, names and classes checked before `ThrowNew`, local frames, owned global references, `#[jni_on_load]` (`std_jni.onu`, which has no `unsafe`); the error paths of `std::jni`: run-time exception messages of any length and content, every throwing path inside a local frame of capacity 0, a native that fills its own frame (`std_errors.onu`); a `Global<T>` kept in a `global var` (`global_in_global.onu`, rejected) | RFC-0011 core steps 4 and 5 (ADR-0034, ADR-0037, ADR-0041), #177, review of #180, review of #188 (#185) |
 
 Programs that no longer parse on main (syntax the language does not have) and one incomplete
@@ -63,6 +64,10 @@ honest.
    (`;` comments after the `onuri.ir 0` line in IR text).
    Markers the runner reads:
    - `// cases: 1 2 | 3` runs the program once per input group (`input(i)`).
+   - `// steps: N` is for a program that may not end: it runs on the interpreter only, under
+     a budget of `N` steps (ADR-0042), and the observation gives the steps it counted
+     (`steps=1001 of 1000` after `timed out: step budget …`). The backends have no budget,
+     so they are only lowered (`lowered` or `n/a`), not run.
    - `// lib` compiles it in C-library mode (`compile_library`).
    - `// reenter: @fn [k]`, `// host re-enters on `output``: the interpreter host re-enters
      the program the way foreign code would (also used for any program with an `ext_call`
