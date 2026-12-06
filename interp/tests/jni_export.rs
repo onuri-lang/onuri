@@ -404,26 +404,79 @@ fn generated_names_are_reserved_and_private() {
 #[test]
 fn natives_run_on_any_thread() {
     // A native touches a plain global: Java may call it on two threads at
-    // once (RFC-0011 4.8).
+    // once (RFC-0011 4.8). The rule is applied when the library is compiled (ADR-0041
+    // decision 3), so the interpreter runs no program a native backend refuses for it.
     let src = format!(
         "global var N: u32 = 0;\n{}",
         NATIVE.replace("return Ok(s);", "N = N + 1; return Ok(s);")
     );
-    // The thread rule of a native target (`cg-a64` runs it with more than one thread).
-    let m = accepts(&src);
-    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    let d = rejects(&src, "thread_shared_global");
     assert!(
-        e.iter().any(|d| rule(d) == "thread_shared_global"
-            && d.msg.contains("`@N`")
-            && d.msg.contains("jnix_glue_0")),
-        "{e:?}"
+        d.kind == "capability" && d.msg.contains("`@N`") && d.msg.contains("jnix_glue_0"),
+        "{}",
+        d.to_json()
     );
-    // An `Atomic` is fine.
+    assert!(d.extra.iter().any(|(k, _)| *k == "fix"), "{}", d.to_json());
+    // Through a helper, in `critical` (a mask of interrupts, not a lock), and from
+    // `#[jni_on_load]`, which runs on the thread that loads the library.
+    for body in [
+        "fn bump() { N = N + 1; }\n#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { bump(); return 1; }",
+        "#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { critical { N = N + 1; } return 1; }",
+        "#[export(jni = \"dev.x.Echo.g\")]\npub fn g(env: &Env, cls: &JClass) -> i32 { return 1; }\n#[jni_on_load]\nfn load(env: &Env) -> Result<(), JniError> { N = 1; return Ok(()); }",
+    ] {
+        rejects(
+            &format!("global var N: u32 = 0;\n{body}\n"),
+            "thread_shared_global",
+        );
+    }
+    // A `Global<T>` kept in a global collection is such a global: two threads popping at
+    // once would delete one reference twice. (With the rule off, one call at a time, every
+    // drop path deletes once: `interp/tests/jni_host.rs`.)
+    for (decl, put) in [
+        (
+            "global var G: FixedVec<Global<JString>, 4> = FixedVec::new();",
+            "critical { let _ = G.push(g); }",
+        ),
+        (
+            "global var G: FixedMap<u32, Global<JString>, 4> = FixedMap::new();",
+            "critical { let _ = G.insert(1, g); }",
+        ),
+    ] {
+        let d = rejects(
+            &format!(
+                "{decl}\n{}",
+                NATIVE.replace(
+                    "return Ok(s);",
+                    &format!(
+                        "match s {{ Some(x) => {{ let g = jni::new_global_ref_string(env, x)?; {put} }} None => {{}} }} return Ok(s);"
+                    )
+                )
+            ),
+            "thread_shared_global",
+        );
+        assert!(d.msg.contains("`@G`"), "{}", d.to_json());
+    }
+    // A heap collection of them is refused as a global of any program.
+    rejects(
+        &format!(
+            "global var G: Vec<Global<JString>> = Vec::new();\n{}",
+            NATIVE
+        ),
+        "global_holds_resource",
+    );
+    // An `Atomic` is fine, and so is a global no native reaches.
     let m = accepts(&format!(
         "global N: Atomic<u32> = 0;\n{}",
         NATIVE.replace("return Ok(s);", "N.store(1); return Ok(s);")
     ));
     onuri_interp::check::threads(&m, false).unwrap();
+    accepts(&format!("global var N: u32 = 0;\n{NATIVE}"));
+    // The rule can be switched off only for tests of the host, and the native backends
+    // apply it again to what they lower.
+    let m = onuri_interp::front::jni::with_one_thread(|| accepts(&src));
+    let e = onuri_interp::check::threads(&m, false).unwrap_err();
+    assert!(e.iter().any(|d| rule(d) == "thread_shared_global"), "{e:?}");
+    rejects(&src, "thread_shared_global");
 }
 
 #[test]

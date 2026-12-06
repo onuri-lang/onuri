@@ -2547,8 +2547,7 @@ jni f s:x: String("x") locals=0 globals=1
 jni f null: L(None) locals=0 globals=1
 
 == jni_export/plain_global_via_callee.onu
-accept
-host: jni load=65542 natives=1 globals=0 | a64-so n/a
+reject capability rule=thread_shared_global line=5
 
 == jni_export/read_handle.onu
 reject type rule=unsafe_required line=6
@@ -2661,6 +2660,9 @@ jni a s:x: I(6) locals=0 globals=1
 jni a null: I(0) pending=java/lang/IllegalStateException("onuri: JniError::Detached") locals=0 globals=1
 jni a obj:java/lang/Integer: I(0) pending=java/lang/IllegalArgumentException("onuri: parameter `s` of dev.x.A.a is not a java.lang.String") locals=0 globals=1
 
+== jni_host/global_in_global.onu
+reject capability rule=thread_shared_global line=33
+
 == jni_host/name_call_on_load.onu
 reject type rule=private_item line=4
 
@@ -2752,6 +2754,52 @@ jni ver 65544: I(-3) locals=0 globals=1
 jni ver -2147483648: I(-3) locals=0 globals=1
 jni ver -1: I(-3) locals=0 globals=1
 
+== jni_host/std_errors.onu
+accept
+host: jni load=65542 natives=4 globals=1 | a64-so ok
+jni msg 0 3: I(0) pending=java/lang/IllegalArgumentException("aaa") locals=0 globals=1
+jni msg 0 511: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") locals=0 globals=1
+jni msg 0 512: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 0 600: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 0 5000: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 1 510: I(0) pending=java/lang/IllegalArgumentException("ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé") locals=0 globals=1
+jni msg 1 512: I(0) pending=java/lang/IllegalArgumentException("éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…") locals=0 globals=1
+jni msg 2 510: I(0) pending=java/lang/IllegalArgumentException("한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한") locals=0 globals=1
+jni msg 2 513: I(0) pending=java/lang/IllegalArgumentException("한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한…") locals=0 globals=1
+jni msg 3 4: I(0) pending=java/lang/IllegalArgumentException("😀") locals=0 globals=1
+jni msg 3 340: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀") locals=0 globals=1
+jni msg 3 344: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…") locals=0 globals=1
+jni msg 3 5000: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…") locals=0 globals=1
+jni msg 4 1: I(0) pending=java/lang/IllegalArgumentException("\0") locals=0 globals=1
+jni msg 4 255: I(0) pending=java/lang/IllegalArgumentException("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") locals=0 globals=1
+jni msg 4 256: I(0) pending=java/lang/IllegalArgumentException("\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0…") locals=0 globals=1
+jni msg 5 509: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀") locals=0 globals=1
+jni msg 6 512: I(0) pending=java/lang/IllegalArgumentException("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…") locals=0 globals=1
+jni msg 9 3: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni rethrow s:plain: I(0) pending=java/lang/IllegalStateException("plain") locals=0 globals=1
+jni rethrow s:한글😀: I(0) pending=java/lang/IllegalStateException("한글😀") locals=0 globals=1
+jni rethrow u:41,0,42: I(0) pending=java/lang/IllegalStateException("A\0B") locals=0 globals=1
+jni rethrow u:d83d,de00,0,d83d,de00: I(0) pending=java/lang/IllegalStateException("😀\0😀") locals=0 globals=1
+jni rethrow u:41,d800: I(0) pending=java/lang/IllegalArgumentException("not text") locals=0 globals=1
+jni rethrow null: I(-28) locals=0 globals=1
+jni frames 1 0: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 1 1: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 2 0: I(0) pending=java/lang/NegativeArraySizeException("onuri: negative array length") locals=0 globals=1
+jni frames 3 0: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni frames 4 0: I(0) pending=java/lang/ArrayIndexOutOfBoundsException("onuri: array region out of range") locals=0 globals=1
+jni frames 5 0: I(0) pending=java/lang/NoClassDefFoundError("no/Such") locals=0 globals=1
+jni frames 6 1: I(0) pending=java/lang/IllegalStateException("second") locals=0 globals=1
+jni frames 6 0: I(0) pending=java/lang/IllegalStateException("second") locals=0 globals=1
+jni frames 7 0: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 7 1: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+jni frames 8 0: I(13) locals=0 globals=1
+jni frames 9 0: error NewIntArray: local reference table overflow: the frame holds 0 references and JNI guarantees room only for the capacity it has (0); use `PushLocalFrame` or `EnsureLocalCapacity` locals=0 globals=1
+jni full 14: I(0) pending=java/lang/IllegalStateException("onuri: JniError::Version") locals=0 globals=1
+jni full 15: I(0) pending=java/lang/IllegalStateException("onuri: JniError::Version") locals=0 globals=1
+jni @thread 1
+jni msg 3 344: I(0) pending=java/lang/IllegalArgumentException("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…") locals=0 globals=1
+jni frames 1 0: I(0) pending=java/lang/IllegalArgumentException("from a frame of no capacity") locals=0 globals=1
+
 == jni_host/std_jni.onu
 accept
 host: jni load=65542 natives=3 globals=1 | a64-so ok
@@ -2764,7 +2812,7 @@ jni run 5 u:41,d800,42: I(5) locals=0 globals=1
 jni run 7 s:x: trap jni_exception_pending: std::jni stopped the program pending=java/lang/IllegalStateException("pending") locals=0 globals=1
 jni run 8 s:x: I(1) locals=0 globals=1
 jni run 9 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
-jni run 10 s:x: trap jni_bad_name: std::jni stopped the program locals=0 globals=1
+jni run 10 s:x: I(0) pending=java/lang/Error("😀") locals=0 globals=1
 jni run 11 s:x: I(0) pending=java/lang/NoClassDefFoundError("no/Such") locals=0 globals=1
 jni run 12 s:x: trap jni_not_throwable: std::jni stopped the program locals=0 globals=1
 jni run 13 s:x: I(50) locals=0 globals=1

@@ -16,7 +16,8 @@
 //   (`boundary_handle_escapes`, `frame_context_borrows`).
 // - A copy past a buffer. A count passed with a pointer is at most the length of the view or
 //   array the pointer is the first element of, checked in the lines above the call.
-// - A name that is not Modified UTF-8. `throw_new` checks and copies both strings first.
+// - A name that is not Modified UTF-8. `throw_new` checks and copies the class name and
+//   transcodes the message into a buffer of its own first.
 // - A global reference used after `DeleteGlobalRef`, or never deleted. `Global<T>` is a
 //   resource: moved, never copied, deleted once by its destructor.
 // - A JNI function this JVM's table lacks: trap `jni_no_function`.
@@ -34,10 +35,26 @@ global JNIX_VM: Atomic<u64> = 0;
 #[layout(c)] pub struct JniXVmAt { p: *JniXVmW }
 #[layout(c)] pub struct JniXInvAt { p: *JniXInvW }
 
+// Whether an exception is pending. A table without `ExceptionCheck` is a table `std` cannot
+// work with: trap `jni_no_function`, not "pending" (the glue's `jnix_n_pending` counts a
+// missing entry as pending, which would name the wrong rule here; ADR-0041 decision 6).
+fn jnix_s_pending(env: &Env) -> bool {
+    unsafe {
+        // Invariant: `env` is the `JNIEnv*` of the current native call; `ExceptionCheck` is
+        // allowed in every state.
+        let g = (*env.functions).exception_check;
+        match g {
+            Some(f) => { return f(env) != 0u8; }
+            None => { let _ = jnix_trap(16); }
+        }
+    }
+    return true;
+}
+
 // RFC-0011 4.7: a call through `Env` while an exception is pending traps. The caller handles
 // it with `jni::take_exception(env)` or returns the `Err` first.
 fn jnix_s_enter(env: &Env) {
-    if jnix_n_pending(env) {
+    if jnix_s_pending(env) {
         let _ = jnix_trap(11);
     }
 }
@@ -46,7 +63,7 @@ fn jnix_s_enter(env: &Env) {
 // what Java sees; with none pending the JVM ran out of memory without throwing
 // (`NewGlobalRef`, `NewLocalRef`).
 fn jnix_s_null(env: &Env) -> JniError {
-    if jnix_n_pending(env) {
+    if jnix_s_pending(env) {
         return JniError::Exception;
     }
     return JniError::OutOfMemory;
@@ -87,7 +104,7 @@ fn jnix_s_read(env: &Env, a0: &JString, a1: &mut [u16], a2: &mut [u8], l0: bool)
             None => { let _ = jnix_trap(16); }
         }
     }
-    if n <= 0 && jnix_n_pending(env) {
+    if n <= 0 && jnix_s_pending(env) {
         // `GetStringLength` throws nothing in the specification; a JVM that did would give
         // a failure value, and no call follows it.
         return Err(StrError::Jni(JniError::Exception));
@@ -111,7 +128,7 @@ fn jnix_s_read(env: &Env, a0: &JString, a1: &mut [u16], a2: &mut [u8], l0: bool)
                 None => { let _ = jnix_trap(16); }
             }
         }
-        if jnix_n_pending(env) {
+        if jnix_s_pending(env) {
             return Err(StrError::Jni(JniError::Exception));
         }
     }
@@ -242,7 +259,8 @@ fn jnix_p_take_exception(env: &Env) -> Option<&JThrowable> {
 // Copies `src` into `dst` with a NUL after it, if it is strict Modified UTF-8 of at most 511
 // bytes: no `00` byte, no 4-byte form, no truncated or overlong sequence, so a JVM never reads
 // past the NUL (RFC-0011 4.12, B5-3). With `c0`, it must also be a binary class name in JNI
-// form: Java identifiers joined by `/`, without `.`, `;` or `[`.
+// form: Java identifiers joined by `/`, without `.`, `;` or `[`. Used for the class name of
+// `throw_new` only; a message goes through `jnix_s_msg`.
 fn jnix_s_mutf8(dst: &mut [u8; 512], src: &[u8], c0: bool) -> bool {
     let n = src.len();
     if n > 511 || (c0 && n == 0) {
@@ -317,21 +335,146 @@ fn jnix_s_mutf8(dst: &mut [u8; 512], src: &[u8], c0: bool) -> bool {
     return true;
 }
 
+// Writes the text `src` into `dst` as a NUL-terminated Modified UTF-8 string, whatever `src`
+// holds (ADR-0041 decision 1): U+0000 becomes `C0 80`, a scalar above U+FFFF the two
+// three-byte forms of its surrogate pair, everything else is copied. What does not fit in
+// 511 bytes is cut at a scalar boundary of the output (a pair is never split) and the string
+// then ends in U+2026 `…`, so a cut message says it was cut. A `&str` is valid UTF-8 by
+// construction; a byte that is not part of a valid sequence would become U+FFFD, so this
+// function has no input it stops on and none it passes on unchecked. Every index is below a
+// bound tested in the line above it.
+fn jnix_s_msg(dst: &mut [u8; 512], src: &[u8]) {
+    let n = src.len();
+    var i = 0u32;
+    var k = 0u32;
+    // The last output length of at most 508 at a scalar boundary: where `…` and the NUL fit.
+    var t = 0u32;
+    var q0 = false;
+    while i < n {
+        let b = src[i] as u32;
+        var c = 0xFFFDu32;
+        var w0 = 1u32;
+        if b < 0x80 {
+            c = b;
+        } else if b >= 0xC2 && b < 0xE0 {
+            if n - i >= 2 && (src[i + 1] & 0xC0) == 0x80 {
+                c = ((b & 0x1F) << 6) | (src[i + 1] as u32 & 0x3F);
+                w0 = 2;
+            }
+        } else if b >= 0xE0 && b < 0xF0 {
+            if n - i >= 3 && (src[i + 1] & 0xC0) == 0x80 && (src[i + 2] & 0xC0) == 0x80 {
+                let x = ((b & 0x0F) << 12) | ((src[i + 1] as u32 & 0x3F) << 6) | (src[i + 2] as u32 & 0x3F);
+                if x >= 0x800 && (x < 0xD800 || x > 0xDFFF) {
+                    c = x;
+                    w0 = 3;
+                }
+            }
+        } else if b >= 0xF0 && b < 0xF5 {
+            if n - i >= 4 && (src[i + 1] & 0xC0) == 0x80 && (src[i + 2] & 0xC0) == 0x80 && (src[i + 3] & 0xC0) == 0x80 {
+                let x = ((b & 0x07) << 18) | ((src[i + 1] as u32 & 0x3F) << 12) | ((src[i + 2] as u32 & 0x3F) << 6) | (src[i + 3] as u32 & 0x3F);
+                if x >= 0x10000 && x <= 0x10FFFF {
+                    c = x;
+                    w0 = 4;
+                }
+            }
+        }
+        // The bytes `c` takes in Modified UTF-8.
+        var m = 3u32;
+        if c == 0 {
+            m = 2;
+        } else if c < 0x80 {
+            m = 1;
+        } else if c < 0x800 {
+            m = 2;
+        } else if c >= 0x10000 {
+            m = 6;
+        }
+        if m > 511 - k {
+            q0 = true;
+            break;
+        }
+        if m == 1 {
+            dst[k] = c as u8;
+        } else if m == 2 {
+            dst[k] = (0xC0 | (c >> 6)) as u8;
+            dst[k + 1] = (0x80 | (c & 0x3F)) as u8;
+        } else if m == 3 {
+            dst[k] = (0xE0 | (c >> 12)) as u8;
+            dst[k + 1] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+            dst[k + 2] = (0x80 | (c & 0x3F)) as u8;
+        } else {
+            // The pair D800 + (v >> 10), DC00 + (v & 0x3FF) of v = c - 0x10000, each as a
+            // three-byte form: `ED A0..AF xx`, `ED B0..BF xx`.
+            let v = c - 0x10000;
+            dst[k] = 0xEDu8;
+            dst[k + 1] = (0xA0 | (v >> 16)) as u8;
+            dst[k + 2] = (0x80 | ((v >> 10) & 0x3F)) as u8;
+            dst[k + 3] = 0xEDu8;
+            dst[k + 4] = (0xB0 | ((v >> 6) & 0x0F)) as u8;
+            dst[k + 5] = (0x80 | (v & 0x3F)) as u8;
+        }
+        k += m;
+        i += w0;
+        if k <= 508 {
+            t = k;
+        }
+    }
+    if q0 {
+        k = t;
+        dst[k] = 0xE2u8;
+        dst[k + 1] = 0x80u8;
+        dst[k + 2] = 0xA6u8;
+        k += 3;
+    }
+    while k < 512 {
+        dst[k] = 0u8;
+        k += 1;
+    }
+}
+
+// `EnsureLocalCapacity(k0)`: room for `k0` more local references in the current frame, or
+// false with `OutOfMemoryError` pending (JNI specification). `std` asks before it makes local
+// references the caller did not ask for, so its error paths work in a frame of any capacity,
+// also 0 (ADR-0041 decision 2).
+fn jnix_s_ensure(env: &Env, k0: i32) -> bool {
+    var r = -1;
+    unsafe {
+        // Invariant: no exception is pending (the caller checked); `k0` is a positive
+        // constant.
+        let g = (*env.functions).ensure_local_capacity;
+        match g {
+            Some(f) => { r = f(env, k0); }
+            None => { let _ = jnix_trap(16); }
+        }
+    }
+    return r == 0;
+}
+
 // `jni::throw_new(env, class, msg)`: throws a new `class(msg)` and gives the
 // `JniError::Exception` that leaves it pending for Java (RFC-0011 4.12):
 // `return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", "empty input"));`.
-// Both strings are checked before any JNI call (trap `jni_bad_name`); a class that is not
-// found leaves `NoClassDefFoundError` pending; a class that is not a `Throwable` traps
-// `jni_not_throwable`.
+// The class name is checked before any JNI call (trap `jni_bad_name`): it is the program's
+// own choice of class. The message is run-time text and never stops the program
+// (`jnix_s_msg`): any `&str` is thrown, cut to 511 bytes of Modified UTF-8 with a final `…`
+// when it is longer. A class that is not found leaves `NoClassDefFoundError` pending; a class
+// that is not a `Throwable` traps `jni_not_throwable`. The two class references this makes
+// are asked for with `EnsureLocalCapacity` and deleted, so the caller's frame needs no room
+// for them.
 fn jnix_p_throw_new(env: &Env, cn: &str, msg: &str) -> JniError {
     jnix_s_enter(env);
     var c = [0u8; 512];
     var m = [0u8; 512];
-    if !jnix_s_mutf8(&mut c, cn.as_bytes(), true) || !jnix_s_mutf8(&mut m, msg.as_bytes(), false) {
+    if !jnix_s_mutf8(&mut c, cn.as_bytes(), true) {
         let _ = jnix_trap(12);
     }
+    jnix_s_msg(&mut m, msg.as_bytes());
     var d = [0u8; 512];
     jnix_name(&mut d, &b"java/lang/Throwable");
+    if !jnix_s_ensure(env, 2) {
+        // `OutOfMemoryError` is pending (or nothing, on a JVM that fails without one: the
+        // export glue then throws `IllegalStateException`).
+        return jnix_s_null(env);
+    }
     var k = 0u64;
     unsafe {
         // Invariant: no exception is pending; `c` is NUL-terminated strict Modified UTF-8 and
@@ -374,7 +517,7 @@ fn jnix_p_throw_new(env: &Env, cn: &str, msg: &str) -> JniError {
     }
     unsafe {
         // Invariant: `k` is a live class that is a `Throwable`; `m` is NUL-terminated strict
-        // Modified UTF-8; no exception is pending.
+        // Modified UTF-8 that `jnix_s_msg` wrote; no exception is pending.
         let g = (*env.functions).throw_new;
         match g {
             Some(f) => { let _ = f(env, k, &m); }
@@ -653,7 +796,7 @@ fn jnix_p_get_{p}_array_region(env: &Env, a0: &J{P}Array, k0: i32, dst: &mut [{T
             None => { let _ = jnix_trap(16); }
         }
     }
-    if jnix_n_pending(env) {
+    if jnix_s_pending(env) {
         return Err(JniError::Exception);
     }
     return Ok(());
@@ -692,7 +835,7 @@ fn jnix_p_set_{p}_array_region(env: &Env, a0: &J{P}Array, k0: i32, src: &[{T}]) 
                 None => { let _ = jnix_trap(16); }
             }
         }
-        if jnix_n_pending(env) {
+        if jnix_s_pending(env) {
             return Err(JniError::Exception);
         }
         i += k;

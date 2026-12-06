@@ -1,0 +1,216 @@
+// RFC-0011 core step 5 follow-ups (ADR-0041, issue #185 items 1, 2 and 6): the error paths of
+// `std::jni` on `host.jni`. Safe code only (no `unsafe` in this file).
+//
+// Attacks:
+// - `throw_new` with a message made at run time, also from text Java supplied: a scalar above
+//   U+FFFF, U+0000, 511, 512, 600 and 5000 bytes. A JVM reads the message up to a NUL as
+//   Modified UTF-8, and what it does with anything else is undefined; `std` must give it a
+//   NUL-terminated strict Modified UTF-8 string of its own for every `&str`, and must not
+//   stop the program for a message (only for a bad class name: `msg 9`).
+// - every error path of `std` that makes local references of its own (`throw_new`, a negative
+//   array length, an array range) inside `jni::with_local_frame(env, 0, …)` and `(env, 1, …)`:
+//   the exception must be raised, not a local reference table overflow.
+// - a native that fills its own 16 entries and then returns an `Err` with nothing pending:
+//   the glue's `IllegalStateException` needs a class reference too.
+// `interp/tests/jni_host.rs` runs the same cases and checks the bytes and the JNI calls.
+// lib
+// jni: msg 0 3
+// jni: msg 0 511
+// jni: msg 0 512
+// jni: msg 0 600
+// jni: msg 0 5000
+// jni: msg 1 510
+// jni: msg 1 512
+// jni: msg 2 510
+// jni: msg 2 513
+// jni: msg 3 4
+// jni: msg 3 340
+// jni: msg 3 344
+// jni: msg 3 5000
+// jni: msg 4 1
+// jni: msg 4 255
+// jni: msg 4 256
+// jni: msg 5 509
+// jni: msg 6 512
+// jni: msg 9 3
+// jni: rethrow s:plain
+// jni: rethrow s:한글😀
+// jni: rethrow u:41,0,42
+// jni: rethrow u:d83d,de00,0,d83d,de00
+// jni: rethrow u:41,d800
+// jni: rethrow null
+// jni: frames 1 0
+// jni: frames 1 1
+// jni: frames 2 0
+// jni: frames 3 0
+// jni: frames 4 0
+// jni: frames 5 0
+// jni: frames 6 1
+// jni: frames 6 0
+// jni: frames 7 0
+// jni: frames 7 1
+// jni: frames 8 0
+// jni: frames 9 0
+// jni: full 14
+// jni: full 15
+// jni: @thread
+// jni: msg 3 344
+// jni: frames 1 0
+
+struct Cx { k: i32, n: u32 }
+
+// The message of `msg`: `n` bytes of one repeated pattern, which is valid UTF-8 when `n` is a
+// multiple of the pattern's length. Kind 9 is `a.a`: not a JNI class name.
+fn fill(kind: i32, buf: &mut [u8; 5000], n: u32) {
+    // "é", "한", "😀" and a pattern that puts a 4-byte scalar across byte 508.
+    let p1 = [0xC3u8, 0xA9u8];
+    let p2 = [0xEDu8, 0x95u8, 0x9Cu8];
+    let p3 = [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8];
+    var i = 0u32;
+    while i < n {
+        if kind == 1 { buf[i] = p1[i % 2]; }
+        else if kind == 2 { buf[i] = p2[i % 3]; }
+        else if kind == 3 { buf[i] = p3[i % 4]; }
+        else if kind == 4 { buf[i] = 0u8; }
+        else if kind == 5 {
+            // 505 `a`, then one "😀": 505 + 6 = 511 bytes of Modified UTF-8, the most that fits.
+            if i < 505 { buf[i] = 0x61u8; } else { buf[i] = p3[(i - 505) % 4]; }
+        }
+        else if kind == 6 {
+            // 508 `a`, then one "😀": 514 bytes, so the pair is left out whole.
+            if i < 508 { buf[i] = 0x61u8; } else { buf[i] = p3[(i - 508) % 4]; }
+        }
+        else if kind == 9 && i % 2 == 1 { buf[i] = 0x2Eu8; }
+        else { buf[i] = 0x61u8; }
+        i += 1;
+    }
+}
+
+// Throws `IllegalArgumentException` with a run-time message of `n` bytes.
+#[export(jni = "dev.x.Errs.msg")]
+pub fn msg(env: &Env, cls: &JClass, kind: i32, n: i32) -> Result<i32, JniError> {
+    var buf = [0u8; 5000];
+    if n < 0 || n > 5000 { return Ok(-1); }
+    let m = n as u32;
+    fill(kind, &mut buf, m);
+    match text::from_utf8(&buf[0..m]) {
+        Ok(t) => {
+            if kind == 9 {
+                // The class name is the program's choice, not data: a bad one still traps
+                // `jni_bad_name`, before any JNI call.
+                return Err(jni::throw_new(env, t, "x"));
+            }
+            return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", t));
+        }
+        Err(_) => { return Ok(-2); }
+    }
+}
+
+// Throws with the text Java gave: a caller of the library chooses the message.
+#[export(jni = "dev.x.Errs.rethrow")]
+pub fn rethrow(env: &Env, cls: &JClass, s: Option<&JString>) -> Result<i32, JniError> {
+    let js: &JString = match s { Some(x) => x, None => { return Ok(-28); } };
+    var units = [0u16; 16];
+    var bytes = [0u8; 48];
+    var n = 0u32;
+    match jni::read_str(env, js, &mut units, &mut bytes) {
+        Ok(m) => { n = m; }
+        Err(StrError::Jni(e)) => { return Err(e); }
+        Err(_) => { return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", "not text")); }
+    }
+    match text::from_utf8(&bytes[0..n]) {
+        Ok(t) => { return Err(jni::throw_new(env, "java/lang/IllegalStateException", t)); }
+        Err(_) => { return Ok(-2); }
+    }
+}
+
+// A frame callee: one error path of `std` per `cx.k`. `obj` is an array of 4 the native made
+// in its own frame, so the callee itself asks for no local reference.
+fn fails(env: &Env, obj: &JIntArray, cx: &mut Cx) -> Result<(), JniError> {
+    cx.n += 1;
+    if cx.k == 1 {
+        return Err(jni::throw_new(env, "java/lang/IllegalArgumentException", "from a frame of no capacity"));
+    }
+    if cx.k == 2 {
+        let a = jni::new_int_array(env, -1)?;
+        return Ok(());
+    }
+    if cx.k == 3 {
+        var dst = [0; 4];
+        jni::get_int_array_region(env, obj, 2, &mut dst)?;
+        return Ok(());
+    }
+    if cx.k == 4 {
+        let src = [1, 2, 3, 4];
+        jni::set_int_array_region(env, obj, 1, &src)?;
+        return Ok(());
+    }
+    if cx.k == 5 {
+        // A class that is not there: `NoClassDefFoundError`, and no reference is left.
+        return Err(jni::throw_new(env, "no/Such", "x"));
+    }
+    if cx.k == 6 {
+        // Twice in one frame, the first one handled: the two class references of each throw
+        // are deleted, and the taken exception is the one local the callee asked for. (In a
+        // frame of 0 it fits too, in the room the first throw's `EnsureLocalCapacity` left.)
+        let e = jni::throw_new(env, "java/lang/IllegalStateException", "first");
+        match jni::take_exception(env) {
+            Some(t) => {}
+            None => { return Err(JniError::Version); }
+        }
+        return Err(jni::throw_new(env, "java/lang/IllegalStateException", "second"));
+    }
+    if cx.k == 8 {
+        // The frame's own reads still work in a frame of no capacity: they make no local.
+        let l = jni::get_int_array_length(env, obj);
+        var dst = [0; 4];
+        jni::get_int_array_region(env, obj, 0, &mut dst)?;
+        cx.n += l as u32 + dst[3] as u32;
+        return Ok(());
+    }
+    return Ok(());
+}
+
+// The same one frame further in.
+fn nested(env: &Env, obj: &JIntArray, cx: &mut Cx) -> Result<(), JniError> {
+    cx.k = 1;
+    return jni::with_local_frame(env, 0, obj, cx, fails);
+}
+
+#[export(jni = "dev.x.Errs.frames")]
+pub fn frames(env: &Env, cls: &JClass, k: i32, cap: i32) -> Result<i32, JniError> {
+    let a = jni::new_int_array(env, 4)?;
+    let src = [5, 6, 7, 8];
+    jni::set_int_array_region(env, a, 0, &src)?;
+    var cx = Cx { k: k, n: 0 };
+    if k == 7 {
+        jni::with_local_frame(env, cap, a, &mut cx, nested)?;
+        return Ok(cx.n as i32);
+    }
+    if k == 9 {
+        // A frame of no capacity around a callee that makes a local of its own is still the
+        // program's defect, and the JVM's to report (RFC-0011 4.10).
+        cx.k = 2;
+        jni::with_local_frame(env, cap, a, &mut cx, wants_one)?;
+        return Ok(cx.n as i32);
+    }
+    jni::with_local_frame(env, cap, a, &mut cx, fails)?;
+    return Ok(cx.n as i32);
+}
+
+fn wants_one(env: &Env, obj: &JIntArray, cx: &mut Cx) -> Result<(), JniError> {
+    let a = jni::new_int_array(env, 1)?;
+    return Ok(());
+}
+
+// Fills the native's own frame (the class and `made` arrays), then returns an `Err` with
+// nothing pending: the glue throws `IllegalStateException` for it.
+#[export(jni = "dev.x.Errs.full")]
+pub fn full(env: &Env, cls: &JClass, made: i32) -> Result<i32, JniError> {
+    var i = 0;
+    while i < made {
+        let a = jni::new_int_array(env, 1)?;
+        i += 1;
+    }
+    return Err(JniError::Version);
+}
