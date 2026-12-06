@@ -128,20 +128,34 @@ fn the_a5_corpus_round_trips_on_the_interpreter() {
         for units in cases {
             let before = vm.host.jvm.calls.len();
             let r = echo(vm, JVal::L(Some(Obj::Str(units.clone())))).unwrap();
+            let empty = units.is_empty();
             assert_eq!(r, JVal::L(Some(Obj::Str(units))));
             let j = &vm.host.jvm;
             assert_eq!(j.pending(), None);
-            assert_eq!(
-                &j.calls[before..],
-                [
+            // `jni::read_str`, then `jni::new_str`: each starts with the check of RFC-0011
+            // 4.7 (no JNI call with an exception pending). The empty string has no region
+            // to copy; its length of 0 is checked against a failed call instead.
+            let want: &[&str] = if empty {
+                &[
                     "IsInstanceOf",
+                    "ExceptionCheck",
                     "GetStringLength",
                     "ExceptionCheck",
+                    "ExceptionCheck",
+                    "NewString",
+                ]
+            } else {
+                &[
+                    "IsInstanceOf",
+                    "ExceptionCheck",
+                    "GetStringLength",
                     "GetStringRegion",
                     "ExceptionCheck",
-                    "NewString"
+                    "ExceptionCheck",
+                    "NewString",
                 ]
-            );
+            };
+            assert_eq!(&j.calls[before..], want);
             // The receiver, the argument and the result: three locals, inside JNI's 16
             // without `EnsureLocalCapacity`; none is left when the native returns.
             assert_eq!(j.locals_at_return, 3);
@@ -224,14 +238,31 @@ fn a_jvm_that_lies_or_fails_never_gets_a_silent_result() {
             );
         });
     }
-    // A table without an entry: an exception from the glue, never a silent null.
+    // A table without an entry: `std::jni` stops the program (`jni_no_function`, ADR-0037),
+    // never a call through null and never a silent null.
     for name in ["GetStringLength", "GetStringRegion", "NewString"] {
         with_echo(move |vm| {
             vm.host.jvm.faults.push(Fault::NullEntry(name));
-            assert_eq!(echo(vm, jstr("abcd")).unwrap(), JVal::L(None), "{name}");
-            assert!(vm.host.jvm.pending().is_some(), "{name}");
+            let d = echo(vm, jstr("abcd")).unwrap_err();
+            assert!(d.msg.starts_with("jni_no_function"), "{name}: {}", d.msg);
         });
     }
+    // A JVM whose `GetStringLength` throws (the specification says it throws nothing): the
+    // `Err` goes back, and no call follows.
+    with_echo(|vm| {
+        vm.host.jvm.faults.push(Fault::Throws {
+            name: "GetStringLength",
+            nth: 0,
+            class: "java/lang/OutOfMemoryError",
+        });
+        let before = vm.host.jvm.calls.len();
+        assert_eq!(echo(vm, jstr("abcd")).unwrap(), JVal::L(None));
+        assert!(!vm.host.jvm.calls[before..].contains(&"NewString"));
+        assert_eq!(
+            vm.host.jvm.pending().unwrap().0,
+            "java/lang/OutOfMemoryError"
+        );
+    });
 }
 
 #[test]

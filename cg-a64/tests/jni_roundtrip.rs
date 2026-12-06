@@ -692,6 +692,13 @@ impl Jvm {
                     self.instance_of(&o, &c) as u64
                 }
             }
+            "IsAssignableFrom" => {
+                let (sub, sup) = (
+                    self.class_name(m.x[1], name)?,
+                    self.class_name(m.x[2], name)?,
+                );
+                self.model.is_subclass(&sub, &sup) as u64
+            }
             "NewGlobalRef" => {
                 // JNI: NULL for NULL.
                 if m.x[1] == 0 {
@@ -834,7 +841,7 @@ fn ret_kind(name: &str) -> Ret {
         | "GetJavaVM"
         | "RegisterNatives"
         | "UnregisterNatives" => Ret::Int,
-        "ExceptionCheck" | "IsSameObject" | "IsInstanceOf" => Ret::Bool,
+        "ExceptionCheck" | "IsSameObject" | "IsInstanceOf" | "IsAssignableFrom" => Ret::Bool,
         "NewString"
         | "FindClass"
         | "GetMethodID"
@@ -1598,7 +1605,19 @@ fn too_long_and_lying_lengths_throw_before_any_copy() {
     for n in [i32::MAX, i32::MIN, -1, CAP as i32 + 1, 0x10000 + 5] {
         let (r, jvm) = echo_once(&file, &[0x61; 4], Fault::LengthIs(n));
         assert_eq!(r.unwrap(), 0, "{n}");
-        iae(&jvm, "onuri: string longer than 1024 UTF-16 units");
+        if n < 0 {
+            // No string has a negative length: `jni::read_str` gives
+            // `Err(JniError::Version)` and the glue throws (RFC-0011 4.7).
+            assert_eq!(
+                pending(&jvm),
+                Some((
+                    "java/lang/IllegalStateException".to_string(),
+                    "onuri: JniError::Version".to_string()
+                ))
+            );
+        } else {
+            iae(&jvm, "onuri: string longer than 1024 UTF-16 units");
+        }
         assert!(!jvm.calls.contains(&"GetStringRegion"), "{n}");
     }
     // Shorter than the string: GetStringRegion copies that prefix.
@@ -1630,57 +1649,86 @@ fn a_pending_exception_is_left_for_java() {
 }
 
 #[test]
-fn null_table_entries_give_null() {
+fn a_null_table_entry_stops_the_program_before_the_call() {
     let file = so();
     // (A NULL entry that `JNI_OnLoad` needs fails the load first: below.)
+    // `std::jni` never calls through a NULL slot and never goes on without the
+    // function: it traps (`jni_no_function`, ADR-0037). A JVM's table has every entry;
+    // this is what a broken one gets instead of a jump to address 0.
     for e in [
         "GetStringLength",
         "GetStringRegion",
         "NewString",
+        "IsAssignableFrom",
         "ThrowNew",
     ] {
-        let units: &[u16] = if e == "ThrowNew" { &[0xDC00] } else { &[0x41] };
+        let units: &[u16] = if matches!(e, "ThrowNew" | "IsAssignableFrom") {
+            &[0xDC00]
+        } else {
+            &[0x41]
+        };
         let (r, jvm) = echo_once(&file, units, Fault::NullEntry(e));
-        assert_eq!(r.unwrap(), 0, "{e}");
+        let err = r.unwrap_err();
+        assert!(err.contains("trap"), "{e}: {err}");
         assert!(!jvm.calls.contains(&e), "{e}");
     }
 }
 
 #[test]
-fn echo_tables_use_the_jni_h_slots() {
-    // echo.onu's table puts each entry at that slot: counted from the
-    // declarations (every field is one 8-byte word or an array of them, so
-    // the C layout has no padding), and named by each line's comment.
-    let body = ECHO
-        .split("pub struct Table {")
-        .nth(1)
-        .unwrap()
-        .split("\n}")
-        .next()
-        .unwrap();
-    let mut at = 0;
-    let mut slots = HashMap::new();
-    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let (name, ty) = line.split_once(':').unwrap();
-        if let Some(n) = ty.trim().strip_prefix("[u64; ") {
-            at += n[..n.find(']').unwrap()].parse::<usize>().unwrap();
-            continue;
-        }
-        assert!(line.ends_with(&format!("// {at}")), "{line}");
-        slots.insert(name.to_string(), at);
-        at += 1;
+fn echo_is_safe_code_on_std_jni() {
+    // RFC-0011 core step 5: the 1c library has no `unsafe`, declares no part of the
+    // `JNIEnv` table and reads no handle's reference. The slots `std::jni` calls come from
+    // the frontend's table (`ENV_FNS`, compared with jni.h below), and the mock dispatches
+    // by slot, so a wrong index is a call of another function.
+    let code: String = ECHO
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for banned in ["unsafe", "layout(c)", ".raw", "functions", "jnix_", "JniX"] {
+        assert!(!code.contains(banned), "echo.onu has `{banned}`");
     }
-    for (name, k) in [
-        ("find_class", "FindClass"),
-        ("throw_new", "ThrowNew"),
-        ("new_string", "NewString"),
-        ("get_string_length", "GetStringLength"),
-        ("get_string_region", "GetStringRegion"),
-        ("exception_check", "ExceptionCheck"),
-    ] {
-        assert_eq!(slots[name], env_fn(k), "{name}");
+    for used in ["jni::read_str(", "jni::new_str(", "jni::throw_new("] {
+        assert!(code.contains(used), "echo.onu calls `{used}`");
     }
-    assert_eq!(slots.len(), 6);
+    // What one echo of text calls, in order: each `std::jni` function starts with the check
+    // of RFC-0011 4.7; the copy is checked before the bytes are decoded.
+    let (r, jvm) = echo_once(&so(), &[0xD55C, 0xAE00], Fault::None);
+    assert_ne!(r.unwrap(), 0);
+    assert_eq!(
+        jvm.calls,
+        [
+            "IsInstanceOf",
+            "ExceptionCheck",
+            "GetStringLength",
+            "GetStringRegion",
+            "ExceptionCheck",
+            "ExceptionCheck",
+            "NewString"
+        ]
+    );
+    // And one refusal: the class is looked up, checked to be a `Throwable`, thrown, and the
+    // two class references are deleted.
+    let (r, jvm) = echo_once(&so(), &[0xDC00], Fault::None);
+    assert_eq!(r.unwrap(), 0);
+    assert_eq!(
+        jvm.calls,
+        [
+            "IsInstanceOf",
+            "ExceptionCheck",
+            "GetStringLength",
+            "GetStringRegion",
+            "ExceptionCheck",
+            "ExceptionCheck",
+            "FindClass",
+            "FindClass",
+            "IsAssignableFrom",
+            "ThrowNew",
+            "DeleteLocalRef",
+            "DeleteLocalRef",
+            "ExceptionCheck"
+        ]
+    );
 }
 
 #[test]
