@@ -418,7 +418,16 @@ impl Memory {
         let (so, si) = self.resolve(src, off)?;
         let (d, di) = self.resolve_mut(dst, off)?;
         if let Some(g) = &mut self.dbg {
-            g.check(tag_of(src), so, si, dbg::Access::Copy)?;
+            let spare = g
+                .copy
+                .as_ref()
+                .is_none_or(|c| c.1.iter().any(|&(o, a, b)| o == so && (a..b).contains(&si)));
+            let how = if spare {
+                dbg::Access::Copy
+            } else {
+                dbg::Access::CopyLive
+            };
+            g.check(tag_of(src), so, si, how)?;
             g.check(tag_of(dst), d, di, dbg::Access::Write)?;
             g.copied(tag_of(dst), (so, si), (d, di));
             if g.loans
@@ -699,6 +708,134 @@ impl Memory {
     /// Debug checks: a std collection method ran on the collection at `p`. The element slots
     /// past its length are dead until written again.
     fn dbg_coll(&mut self, p: &Val) {
+        self.dbg_coll_range(p, None)
+    }
+
+    /// The slot that holds the length of the collection at `p`: (object, slot).
+    fn dbg_len_slot(&self, p: &Val) -> Option<(usize, usize)> {
+        let Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            pointee: Ty::Struct(n, fs),
+            ..
+        } = p
+        else {
+            return None;
+        };
+        let idx = *idx as usize;
+        if n.starts_with("FixedVec<") || n.starts_with("FixedString<") {
+            let Some(Ty::Array(e, cap)) = fs.first() else {
+                return None;
+            };
+            Some((*obj, idx + slots(e) as usize * *cap as usize))
+        } else if n.starts_with("Vec<") {
+            Some((*obj, idx + 1))
+        } else if n.starts_with("Map<") || n.starts_with("FixedMap<") {
+            self.dbg_len_slot(&Val::Ptr {
+                loc: Loc::Obj {
+                    obj: *obj,
+                    idx: idx as u64,
+                },
+                volatile: false,
+                pointee: fs.first()?.clone(),
+                tag: 0,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Debug checks for one `copy.bytes` of `n` slots from `s` (module docs of `interp::dbg`):
+    /// whether the copied type holds a resource (the copy then carries the values), and the
+    /// source slots that are spare capacity of a fixed collection inside the copied type.
+    fn dbg_copy_plan(&self, s: &Val, n: u64) -> (bool, Vec<(usize, usize, usize)>) {
+        fn holds(t: &Ty, res: &std::collections::HashMap<String, String>) -> bool {
+            match t {
+                Ty::Struct(n, fs) => res.contains_key(n) || fs.iter().any(|f| holds(f, res)),
+                Ty::Array(e, _) => holds(e, res),
+                _ => false,
+            }
+        }
+        fn fixed(t: &Ty) -> bool {
+            match t {
+                Ty::Struct(n, fs) => n.starts_with("Fixed") || fs.iter().any(fixed),
+                Ty::Array(e, _) => fixed(e),
+                _ => false,
+            }
+        }
+        let (
+            Some(d),
+            Val::Ptr {
+                loc: Loc::Obj { obj, idx },
+                pointee,
+                ..
+            },
+        ) = (&self.dbg, s)
+        else {
+            return (false, Vec::new());
+        };
+        let carries = !d.res_types.is_empty() && holds(pointee, &d.res_types);
+        let mut spare = Vec::new();
+        let es = slots(pointee);
+        if es > 0 && fixed(pointee) {
+            let mut at = *idx;
+            while at + es <= idx.saturating_add(n) && spare.len() < Self::MAX_RANGES {
+                self.dbg_spare(*obj, at as usize, pointee, &mut spare);
+                at += es;
+            }
+        }
+        (carries, spare)
+    }
+
+    /// The spare capacity of the fixed collections inside the value of type `t` at `at`.
+    fn dbg_spare(&self, obj: usize, at: usize, t: &Ty, out: &mut Vec<(usize, usize, usize)>) {
+        if out.len() >= Self::MAX_RANGES {
+            return;
+        }
+        match t {
+            Ty::Struct(n, fs) if n.starts_with("FixedVec<") || n.starts_with("FixedString<") => {
+                let Some(Ty::Array(e, cap)) = fs.first() else {
+                    return;
+                };
+                let (es, cap) = (slots(e) as usize, *cap as usize);
+                let len = match self.objs[obj].slots.get(at + es * cap) {
+                    Some(Some(Val::Int { v, .. })) => (*v as usize).min(cap),
+                    // No length to read (the unused payload of an enum): all of it.
+                    _ => 0,
+                };
+                out.push((obj, at + len * es, at + cap * es));
+                for k in 0..len {
+                    self.dbg_spare(obj, at + k * es, e, out);
+                }
+            }
+            Ty::Struct(_, fs) => {
+                let mut off = at;
+                for f in fs {
+                    self.dbg_spare(obj, off, f, out);
+                    off += slots(f) as usize;
+                }
+            }
+            Ty::Array(e, n) => {
+                let es = slots(e) as usize;
+                for k in 0..*n as usize {
+                    self.dbg_spare(obj, at + k * es, e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Debug checks (issue #201): a collection method stored the length `new` over `old` in
+    /// its receiver `p`. The slots the length no longer covers are dead now; a store of one
+    /// less leaves the slot at the new length to the method (the element it is moving out).
+    fn dbg_shrunk(&mut self, p: &Val, old: usize, new: usize) {
+        if old - new > 1 {
+            self.dbg_coll_range(p, Some((new, old)));
+        }
+    }
+
+    /// [`dbg_coll`](Self::dbg_coll) for the elements `range` (from, to) instead of all those
+    /// past the length.
+    fn dbg_coll_range(&mut self, p: &Val, range: Option<(usize, usize)>) {
         let Val::Ptr {
             loc: Loc::Obj { obj, idx },
             pointee: Ty::Struct(n, fs),
@@ -720,7 +857,14 @@ impl Memory {
             if let Some(len) = int(self, idx + es * cap)
                 && let Some(d) = self.dbg.as_mut()
             {
-                d.kill(by, obj, idx + len * es, idx + cap * es);
+                let (lo, hi) = range.unwrap_or((len, cap));
+                d.kill_as(
+                    by,
+                    obj,
+                    idx + lo.min(cap) * es,
+                    idx + hi.min(cap) * es,
+                    dbg::Cause::Spare,
+                );
             }
         } else if n.starts_with("Vec<") {
             let Some(Ty::Ptr { pointee: e, .. }) = fs.first() else {
@@ -740,27 +884,51 @@ impl Memory {
                 if !self.objs[b].freed
                     && let Some(d) = self.dbg.as_mut()
                 {
-                    d.kill(by, b, bi + len * es, end);
+                    let (lo, hi) = range.unwrap_or((len, cap));
+                    d.kill_as(
+                        by,
+                        b,
+                        (bi + lo * es).min(end),
+                        (bi + hi * es).min(end),
+                        dbg::Cause::Spare,
+                    );
                 }
             }
         } else if (n.starts_with("Map<") || n.starts_with("FixedMap<"))
             && let Some(st) = fs.first()
         {
-            self.dbg_coll(&Val::Ptr {
-                loc: Loc::Obj {
-                    obj,
-                    idx: idx as u64,
+            self.dbg_coll_range(
+                &Val::Ptr {
+                    loc: Loc::Obj {
+                        obj,
+                        idx: idx as u64,
+                    },
+                    volatile: false,
+                    pointee: st.clone(),
+                    tag: by,
                 },
-                volatile: false,
-                pointee: st.clone(),
-                tag: by,
-            });
+                range,
+            );
         }
     }
 
     /// Write the slot `off` places after `p`.
     pub fn write(&mut self, p: &Val, off: u64, mut v: Val) -> Result<(), String> {
         let (o, i) = self.resolve_mut(p, off)?;
+        // Debug checks (issue #201): a running collection method lowers its receiver's length.
+        let shrunk = match (&self.dbg, &v, &self.objs[o].slots[i]) {
+            (Some(d), Val::Int { v: new, .. }, Some(Val::Int { v: old, .. })) if new < old => d
+                .recv_len
+                .iter()
+                .rev()
+                .flatten()
+                .find(|r| (r.1, r.2) == (o, i))
+                .map(|r| (r.0.clone(), *old as usize, *new as usize)),
+            _ => None,
+        };
+        if let Some((recv, old, new)) = shrunk {
+            self.dbg_shrunk(&recv, old, new);
+        }
         if let Some(d) = &mut self.dbg {
             d.check(tag_of(p), o, i, dbg::Access::Write)?;
             d.wrote(tag_of(p), o, i);
@@ -1438,7 +1606,8 @@ impl<'m, H: Host> Machine<'m, H> {
 
     /// [`exec`](Self::exec) with the debug checks on.
     #[inline(never)]
-    fn exec_dbg(&mut self, f: &'m Func, mut args: Vec<Val>) -> Result<Val, Fault> {
+    fn exec_dbg(&mut self, f: &'m Func, args: Vec<Val>) -> Result<Val, Fault> {
+        let first = args.first().cloned();
         const COLLS: [&str; 5] = [
             "@Vec<",
             "@FixedVec<",
@@ -1452,6 +1621,222 @@ impl<'m, H: Host> Machine<'m, H> {
             .then(|| args.first().cloned())
             .flatten();
         let loans = self.mem.dbg.as_ref().is_some_and(|d| d.loans);
+        // Issue #201, in both modes: a receiver's length slot is watched for a lower length,
+        // and each resource value is dropped once.
+        let len_slot = recv.as_ref().and_then(|p| {
+            let (o, i) = self.mem.dbg_len_slot(p)?;
+            Some((p.clone(), o, i))
+        });
+        if recv.is_some()
+            && let Some(d) = self.mem.dbg.as_mut()
+        {
+            d.recv_len.push(len_slot);
+        }
+        // Test use only: which generated functions user destructors run under.
+        let framed = self.dbg_gen_frame(f, &first);
+        let dropping = match self.dbg_drop_enter(f, &args) {
+            Ok(k) => k,
+            Err(m) => {
+                if recv.is_some()
+                    && let Some(d) = self.mem.dbg.as_mut()
+                {
+                    d.recv_len.pop();
+                }
+                return Err(rt(f.line, m));
+            }
+        };
+        let r = self.exec_dbg_body(f, args, recv.clone(), loans);
+        if framed && let Some(g) = self.mem.dbg.as_mut().and_then(|d| d.gen_frames.as_mut()) {
+            g.pop();
+        }
+        if recv.is_some()
+            && let Some(d) = self.mem.dbg.as_mut()
+        {
+            d.recv_len.pop();
+        }
+        if r.is_ok() {
+            if let (Some(k), Some(d)) = (dropping, self.mem.dbg.as_mut()) {
+                d.drop_done(k);
+            }
+            self.dbg_lost_drop(f, &first).map_err(|m| rt(f.line, m))?;
+        }
+        r
+    }
+
+    /// Test use only ([`Machine::record_drop_sites`]): note `f` if it is a generated collection
+    /// function (a method, or the drop glue of a collection), and count a `#[drop]` function
+    /// entered under generated ones. `true` when `f` was pushed.
+    fn dbg_gen_frame(&mut self, f: &Func, first: &Option<Val>) -> bool {
+        let globals: HashSet<usize> = self.globals.values().copied().collect();
+        let Some(d) = self.mem.dbg.as_mut() else {
+            return false;
+        };
+        let is_dtor = d.is_destructor(&f.name);
+        let Some(frames) = d.gen_frames.as_mut() else {
+            return false;
+        };
+        if is_dtor && !frames.is_empty() {
+            // `[g1]`, `[g2]`: the globals of the stack, numbered in order of appearance, so
+            // the same global twice shows.
+            let mut seen: Vec<usize> = Vec::new();
+            let key = frames
+                .iter()
+                .map(|(n, g)| match g {
+                    Some(o) => {
+                        let k = seen.iter().position(|x| x == o).unwrap_or_else(|| {
+                            seen.push(*o);
+                            seen.len() - 1
+                        });
+                        format!("{n}[g{}]", k + 1)
+                    }
+                    None => n.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" > ");
+            *d.drop_sites.entry(key).or_default() += 1;
+            return false;
+        }
+        const KINDS: [&str; 6] = [
+            "Vec<",
+            "FixedVec<",
+            "FixedString<",
+            "Map<",
+            "FixedMap<",
+            "Ring<",
+        ];
+        let n = f.name.trim_start_matches('@');
+        let (glue, rest) = match n.strip_prefix("drop.") {
+            Some(r) => (true, r),
+            None => (false, n),
+        };
+        let Some(kind) = KINDS.iter().find(|k| rest.starts_with(*k)) else {
+            return false;
+        };
+        let kind = kind.trim_end_matches('<');
+        let name = if glue {
+            format!("drop.{kind}")
+        } else {
+            format!("{kind}.{}", rest.rsplit('.').next().unwrap_or(""))
+        };
+        let global = match first {
+            Some(Val::Ptr {
+                loc: Loc::Obj { obj, .. },
+                ..
+            }) if globals.contains(obj) => Some(*obj),
+            _ => None,
+        };
+        // A generated function entered on a global that an outer one is running on: the
+        // re-entry itself, whether or not a destructor runs under it.
+        if let Some(o) = global
+            && let Some((outer, _)) = frames.iter().rev().find(|(_, g)| *g == Some(o))
+        {
+            *d.drop_sites
+                .entry(format!("re-entry on the same global: {outer} > {name}"))
+                .or_default() += 1;
+        }
+        frames.push((name, global));
+        true
+    }
+
+    /// Debug checks (issue #201): `f` is a `#[drop]` function entered on its first argument.
+    fn dbg_drop_enter(&mut self, f: &Func, args: &[Val]) -> Result<Option<(u64, u32)>, String> {
+        let Some(d) = self.mem.dbg.as_mut() else {
+            return Ok(None);
+        };
+        if !d.is_destructor(&f.name) {
+            return Ok(None);
+        }
+        let Some(Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            pointee,
+            ..
+        }) = args.first()
+        else {
+            return Ok(None);
+        };
+        if slots(pointee) == 0 || *idx >= self.mem.objs[*obj].slots.len() as u64 {
+            return Ok(None);
+        }
+        d.drop_enter(&f.name, *obj, *idx as usize).map(Some)
+    }
+
+    /// Debug checks (issue #201): the drop glue `f` of a `Vec` or `FixedVec` returned. Every
+    /// element below the length must have had its destructor run; one that has not was added
+    /// while the glue ran (its length was read once) and is never dropped.
+    fn dbg_lost_drop(&mut self, f: &Func, p: &Option<Val>) -> Result<(), String> {
+        if !(f.name.starts_with("@drop.Vec<") || f.name.starts_with("@drop.FixedVec<")) {
+            return Ok(());
+        }
+        let Some(Val::Ptr {
+            loc: Loc::Obj { obj, idx },
+            pointee: Ty::Struct(n, fs),
+            ..
+        }) = p
+        else {
+            return Ok(());
+        };
+        let (obj, idx) = (*obj, *idx as usize);
+        let int = |m: &Memory, i: usize| match m.objs[obj].slots.get(i) {
+            Some(Some(Val::Int { v, .. })) => Some(*v as usize),
+            _ => None,
+        };
+        // (element type, buffer object, first slot, length)
+        let (e, b, bi, len) = if n.starts_with("FixedVec<") {
+            let Some(Ty::Array(e, cap)) = fs.first() else {
+                return Ok(());
+            };
+            let Some(len) = int(&self.mem, idx + slots(e) as usize * *cap as usize) else {
+                return Ok(());
+            };
+            (e.as_ref(), obj, idx, len.min(*cap as usize))
+        } else {
+            let (Some(Ty::Ptr { pointee: e, .. }), Some(len), Some(cap)) =
+                (fs.first(), int(&self.mem, idx + 1), int(&self.mem, idx + 2))
+            else {
+                return Ok(());
+            };
+            let Some(Some(Val::Ptr {
+                loc: Loc::Obj { obj: b, idx: bi },
+                ..
+            })) = self.mem.objs[obj].slots.get(idx)
+            else {
+                return Ok(());
+            };
+            if cap == 0 {
+                return Ok(());
+            }
+            (e.as_ref(), *b, *bi as usize, len.min(cap))
+        };
+        let (Ty::Struct(en, _), es) = (e, slots(e) as usize) else {
+            return Ok(());
+        };
+        let Some(d) = self.mem.dbg.as_mut() else {
+            return Ok(());
+        };
+        let Some(dtor) = d.res_types.get(en).cloned() else {
+            return Ok(());
+        };
+        if es == 0 {
+            return Ok(());
+        }
+        for k in 0..len {
+            if !d.was_dropped(&dtor, b, bi + k * es) {
+                return Err(format!(
+                    "debug check: lost drop: `{}` returned and element {k} of {len} was never dropped (it was put there while the elements were being dropped)",
+                    f.name.trim_start_matches('@')
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_dbg_body(
+        &mut self,
+        f: &'m Func,
+        mut args: Vec<Val>,
+        recv: Option<Val>,
+        loans: bool,
+    ) -> Result<Val, Fault> {
         if !loans {
             let (uniq, _) = self.mem.dbg_enter(f, &mut args);
             let mut fr = Frame::new(f, args);
@@ -1472,14 +1857,31 @@ impl<'m, H: Host> Machine<'m, H> {
         // stored are dead before the destructor's code runs.
         // A destructor that drop glue calls is not the end of the value: the glue drops the
         // fields after it, and the value is gone when the glue returns.
+        // A destructor that a type's own drop glue calls on the same value is not the end of
+        // the value: the glue drops the fields after it, and the value is gone when the glue
+        // returns. Called on anything else (an element of the collection the glue drops, a
+        // field), the value is gone when the destructor returns (issue #201).
         let glue = f.name.starts_with("@drop.");
+        let here = match args.first() {
+            Some(Val::Ptr {
+                loc: Loc::Obj { obj, idx },
+                pointee,
+                ..
+            }) => Some((*obj, *idx, pointee.clone())),
+            _ => None,
+        };
         let in_glue = self
             .mem
             .dbg
             .as_mut()
             .is_some_and(|d| std::mem::replace(&mut d.in_glue, glue));
+        let glue_arg = self
+            .mem
+            .dbg
+            .as_mut()
+            .and_then(|d| std::mem::replace(&mut d.glue_arg, here.clone().filter(|_| glue)));
         let destroys = self.mem.dbg.as_ref().is_some_and(|d| d.destroys(&f.name));
-        let gone = (destroys && (glue || !in_glue))
+        let gone = (destroys && (glue || !in_glue || glue_arg != here))
             .then(|| args.first().cloned())
             .flatten();
         if destroys
@@ -1519,6 +1921,7 @@ impl<'m, H: Host> Machine<'m, H> {
         self.mem.dbg_leave(&uniq);
         if let Some(d) = self.mem.dbg.as_mut() {
             d.in_glue = in_glue;
+            d.glue_arg = glue_arg;
         }
         if let (Some(_), Some(d)) = (&recv, self.mem.dbg.as_mut()) {
             d.receivers.pop();
@@ -1540,7 +1943,41 @@ impl<'m, H: Host> Machine<'m, H> {
     /// stamps on the reference parameters `cfg` names. They are off by default; a run that
     /// never calls this behaves exactly as before.
     pub fn enable_debug_checks(&mut self, cfg: DebugChecks) {
-        self.mem.dbg = Some(Box::new(dbg::Dbg::new(cfg)));
+        // Drop accounting (issue #201): the struct each `#[drop]` function takes.
+        let res_types = cfg
+            .destructors
+            .iter()
+            .filter_map(|d| match self.module.func(d)?.params.first()? {
+                (_, Ty::Ptr { pointee, .. }) => match pointee.as_ref() {
+                    Ty::Struct(n, _) => Some((n.clone(), d.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let mut d = dbg::Dbg::new(cfg);
+        d.res_types = res_types;
+        self.mem.dbg = Some(Box::new(d));
+    }
+
+    /// Test use only: with the debug checks on, count every entry of a `#[drop]` function that
+    /// happens while a generated collection function is running, by the stack of those
+    /// functions ([`Machine::drop_sites`]).
+    pub fn record_drop_sites(&mut self) {
+        if let Some(d) = self.mem.dbg.as_mut() {
+            d.gen_frames = Some(Vec::new());
+        }
+    }
+
+    /// What [`Machine::record_drop_sites`] counted: `Vec.truncate[g1] > drop.Vec` (the
+    /// generated functions running, outermost first; `[g1]`, `[g2]` when the one was called on
+    /// memory of the first, second global of the stack) and how often a destructor was entered under it.
+    pub fn drop_sites(&self) -> std::collections::BTreeMap<String, u64> {
+        self.mem
+            .dbg
+            .as_ref()
+            .map(|d| d.drop_sites.clone())
+            .unwrap_or_default()
     }
 
     /// The functions in which the loan tracker skipped a `borrow.*`, `move` or `storage.dead`
@@ -2679,8 +3116,22 @@ impl<'m, H: Host> Machine<'m, H> {
                 let Val::Int { v: n, .. } = get(n)? else {
                     return Err(rt(line, "copy.bytes needs an integer count"));
                 };
-                for k in 0..n {
-                    self.mem.copy_slot(&d, &s, k).map_err(|m| rt(line, m))?;
+                if self.mem.dbg.is_some() {
+                    // Debug checks (issue #201): which source slots may be dead, and whether
+                    // the copy moves a resource.
+                    let plan = self.mem.dbg_copy_plan(&s, n);
+                    if let Some(g) = self.mem.dbg.as_mut() {
+                        g.copy = Some(plan);
+                    }
+                    let r = (0..n).try_for_each(|k| self.mem.copy_slot(&d, &s, k));
+                    if let Some(g) = self.mem.dbg.as_mut() {
+                        g.copy = None;
+                    }
+                    r.map_err(|m| rt(line, m))?;
+                } else {
+                    for k in 0..n {
+                        self.mem.copy_slot(&d, &s, k).map_err(|m| rt(line, m))?;
+                    }
                 }
                 self.stats.byte_copies += n;
                 if self.step_limit.is_some() || self.deadline.is_some() {

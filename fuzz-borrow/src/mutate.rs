@@ -18,8 +18,32 @@
 //! - [`Kind::StoreAfterCall`]: move a store to a header field behind a later call of its block
 //!   (the length is lowered after the destructor ran, not before).
 //!
-//! **The claim a campaign checks:** every mutant that faults at run time is rejected by the IR
-//! check. A mutant that is accepted and faults is a hole ([`Stats::holes`]).
+//!
+//! Review round 2 of #186 added the kinds its eight holes were made of, and the plain mutation
+//! operators that have nothing to do with a length loan:
+//!
+//! - [`Kind::WrongField`]: a header integer loaded from another integer field of the same
+//!   header (the capacity for the length);
+//! - [`Kind::GrowCall`]: a call of the collection's own `grow(self, 64, false)`, which
+//!   reallocates, in place of the shrinking call;
+//! - [`Kind::LaunderSlot`], [`Kind::LaunderNot`], [`Kind::DetourBase`], [`Kind::CapCheck`]:
+//!   the shrinking call, and the next access of its block rewritten so that it means the same
+//!   but is harder to follow: its index read back from a stack slot, its index as
+//!   `not(not(i))`, its base one `elem.addr …, 0` step away, a `bounds.check` of its index
+//!   against the capacity put before it;
+//! - [`Kind::DropStore`]: a store to a header field deleted (the length is never lowered);
+//! - [`Kind::DropCopy`]: a write of an element deleted (a `copy.bytes`, or a `store` through
+//!   an `elem.addr`);
+//! - [`Kind::ConstBump`]: a constant one made zero or two (an off-by-one index or loop start);
+//! - [`Kind::DropCheck`]: a `bounds.check` deleted;
+//! - [`Kind::FlipCmp`]: `<` made `<=` and `>` made `>=` (a loop that runs one round more).
+//!
+//! **What a campaign shows.** For each kind: how many mutants fault at run time (the oracle of
+//! `interp::dbg` sees the wrong generator), how many the IR check rejects, and how many it
+//! accepts although they fault ([`Stats::holes`]). The first version of this module called the
+//! last number a claim ("every mutant that faults is rejected"). Review round 2 showed that
+//! the rule of §5.9.1 does not hold it, and the kinds above measure by how much (ADR-0036,
+//! "Review round 2").
 
 use std::collections::{HashMap, HashSet};
 
@@ -36,10 +60,40 @@ pub enum Kind {
     HoistLoad,
     DropReload,
     StoreAfterCall,
+    WrongField,
+    GrowCall,
+    LaunderSlot,
+    LaunderNot,
+    DetourBase,
+    CapCheck,
+    DropStore,
+    DropCopy,
+    ConstBump,
+    DropCheck,
+    FlipCmp,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 16] = [
+        Kind::ShrinkStore,
+        Kind::ShrinkCall,
+        Kind::HoistLoad,
+        Kind::DropReload,
+        Kind::StoreAfterCall,
+        Kind::WrongField,
+        Kind::GrowCall,
+        Kind::LaunderSlot,
+        Kind::LaunderNot,
+        Kind::DetourBase,
+        Kind::CapCheck,
+        Kind::DropStore,
+        Kind::DropCopy,
+        Kind::ConstBump,
+        Kind::DropCheck,
+        Kind::FlipCmp,
+    ];
+    /// The kinds of the first version: each is an edit between a length load and an access.
+    pub const LENGTH: [Kind; 5] = [
         Kind::ShrinkStore,
         Kind::ShrinkCall,
         Kind::HoistLoad,
@@ -53,6 +107,17 @@ impl Kind {
             Kind::HoistLoad => "hoist_load",
             Kind::DropReload => "drop_reload",
             Kind::StoreAfterCall => "store_after_call",
+            Kind::WrongField => "wrong_field",
+            Kind::GrowCall => "grow_call",
+            Kind::LaunderSlot => "launder_slot",
+            Kind::LaunderNot => "launder_not",
+            Kind::DetourBase => "detour_base",
+            Kind::CapCheck => "cap_check",
+            Kind::DropStore => "drop_store",
+            Kind::DropCopy => "drop_copy",
+            Kind::ConstBump => "const_bump",
+            Kind::DropCheck => "drop_check",
+            Kind::FlipCmp => "flip_cmp",
         }
     }
 }
@@ -66,7 +131,10 @@ pub struct Site {
     /// [`Kind::StoreAfterCall`] the store.
     pub load: (usize, usize),
     /// Where the mutation goes: the instruction it is inserted before (`ShrinkStore`,
-    /// `ShrinkCall`), the first load (`DropReload`), the call (`StoreAfterCall`).
+    /// `ShrinkCall`, `GrowCall` and the four laundered shrinks), the first load
+    /// (`DropReload`), the call (`StoreAfterCall`). For `WrongField` the first number is the
+    /// field loaded instead, for `ConstBump` the new constant; the other kinds change the
+    /// instruction `load` names and leave this alone.
     pub at: (usize, usize),
 }
 
@@ -171,6 +239,41 @@ fn header_loads(f: &Func) -> Vec<(usize, usize, Header, u32)> {
     out
 }
 
+/// The type a header path leads to from its parameter.
+fn header_ty<'a>(f: &'a Func, h: &Header) -> Option<&'a Ty> {
+    let mut t = &f.params.iter().find(|(n, _)| *n == h.0)?.1;
+    if let Ty::Ptr { pointee, .. } = t {
+        t = pointee.as_ref();
+    }
+    for k in &h.1 {
+        match t {
+            Ty::Struct(_, fs) => t = fs.get(*k as usize)?,
+            _ => return None,
+        }
+    }
+    Some(t)
+}
+
+/// The other fields of the header of the load `l` that hold an integer of the same type.
+fn other_int_fields(
+    f: &Func,
+    loads: &[(usize, usize, Header, u32)],
+    l: (usize, usize),
+) -> Vec<u32> {
+    let Some((_, _, h, field)) = loads.iter().find(|(b, k, ..)| (*b, *k) == l) else {
+        return Vec::new();
+    };
+    let Some(Ty::Struct(_, fs)) = header_ty(f, h) else {
+        return Vec::new();
+    };
+    let Some(want @ Ty::Int { .. }) = fs.get(*field as usize) else {
+        return Vec::new();
+    };
+    (0..fs.len() as u32)
+        .filter(|k| k != field && &fs[*k as usize] == want)
+        .collect()
+}
+
 fn successors(f: &Func, b: usize) -> Vec<usize> {
     let labels: Vec<&String> = match &f.blocks[b].term {
         Term::Br(l, _) => vec![l],
@@ -235,7 +338,25 @@ pub fn sites(m: &Module) -> Vec<Site> {
                     {
                         continue;
                     }
-                    for kind in [Kind::ShrinkStore, Kind::ShrinkCall] {
+                    for kind in [
+                        Kind::ShrinkStore,
+                        Kind::ShrinkCall,
+                        Kind::GrowCall,
+                        Kind::LaunderSlot,
+                        Kind::LaunderNot,
+                        Kind::DetourBase,
+                        Kind::CapCheck,
+                    ] {
+                        // The laundered kinds rewrite the next access of the block.
+                        let rewrites =
+                            !matches!(kind, Kind::ShrinkStore | Kind::ShrinkCall | Kind::GrowCall);
+                        if rewrites
+                            && !b.insts[k..]
+                                .iter()
+                                .any(|i| matches!(i.op, Op::ElemAddr(..)))
+                        {
+                            continue;
+                        }
                         out.push(Site {
                             func: f.name.clone(),
                             kind,
@@ -244,6 +365,14 @@ pub fn sites(m: &Module) -> Vec<Site> {
                         });
                     }
                 }
+            }
+            for other in other_int_fields(f, &loads, l) {
+                out.push(Site {
+                    func: f.name.clone(),
+                    kind: Kind::WrongField,
+                    load: l,
+                    at: (other as usize, 0),
+                });
             }
             if *lb != 0 {
                 out.push(Site {
@@ -271,11 +400,33 @@ pub fn sites(m: &Module) -> Vec<Site> {
         }
         for (bi, b) in f.blocks.iter().enumerate() {
             for (k, i) in b.insts.iter().enumerate() {
+                let one = |kind, at| Site {
+                    func: f.name.clone(),
+                    kind,
+                    load: (bi, k),
+                    at,
+                };
+                match &i.op {
+                    Op::CopyBytes(..) => out.push(one(Kind::DropCopy, (0, 0))),
+                    Op::Store(p, _) if matches!(d.get(p.as_str()), Some(Op::ElemAddr(..))) => {
+                        out.push(one(Kind::DropCopy, (0, 0)))
+                    }
+                    Op::BoundsCheck(..) => out.push(one(Kind::DropCheck, (0, 0))),
+                    Op::Cmp(onuri_interp::ir::CmpOp::Lt | onuri_interp::ir::CmpOp::Gt, ..) => {
+                        out.push(one(Kind::FlipCmp, (0, 0)))
+                    }
+                    Op::Const(Ty::Int { bits: 32, .. }, Lit::Int(1)) => {
+                        out.push(one(Kind::ConstBump, (0, 0)));
+                        out.push(one(Kind::ConstBump, (2, 0)));
+                    }
+                    _ => {}
+                }
                 let Op::Store(p, _) = &i.op else { continue };
                 if !matches!(d.get(p.as_str()), Some(Op::FieldAddr(h, _)) if header_of(f, &d, h).is_some())
                 {
                     continue;
                 }
+                out.push(one(Kind::DropStore, (0, 0)));
                 for (c, j) in b.insts.iter().enumerate().skip(k + 1) {
                     if matches!(j.op, Op::Call(..)) {
                         out.push(Site {
@@ -351,6 +502,10 @@ pub fn apply(m: &mut Module, site: &Site) -> bool {
                 .map(|c| format!("@{c}.truncate"))
         })
         .filter(|t| m.func(t).is_some_and(|g| g.params.len() == 2));
+    let grow = truncate
+        .as_ref()
+        .map(|t| t.replace(".truncate", ".grow"))
+        .filter(|t| m.func(t).is_some_and(|g| g.params.len() == 3));
     let Some(f) = m.fns.iter_mut().find(|f| f.name == site.func) else {
         return false;
     };
@@ -358,11 +513,75 @@ pub fn apply(m: &mut Module, site: &Site) -> bool {
     let (lb, lk) = site.load;
     let line = f.blocks[lb].insts.get(lk).map_or(0, |i| i.line);
     match site.kind {
-        Kind::ShrinkStore | Kind::ShrinkCall => {
+        Kind::ShrinkStore
+        | Kind::ShrinkCall
+        | Kind::GrowCall
+        | Kind::LaunderSlot
+        | Kind::LaunderNot
+        | Kind::DetourBase
+        | Kind::CapCheck => {
             let Some((_, _, h, field)) = loads.iter().find(|(b, k, ..)| (*b, *k) == site.load)
             else {
                 return false;
             };
+            let (b, k) = site.at;
+            // The laundered kinds: the next access of the block, rewritten first (it is at or
+            // after the place the call goes, so the call's position stays).
+            if !matches!(
+                site.kind,
+                Kind::ShrinkStore | Kind::ShrinkCall | Kind::GrowCall
+            ) {
+                let Some(e) = (k..f.blocks[b].insts.len())
+                    .find(|j| matches!(f.blocks[b].insts[*j].op, Op::ElemAddr(..)))
+                else {
+                    return false;
+                };
+                let Op::ElemAddr(base, idx) = f.blocks[b].insts[e].op.clone() else {
+                    unreachable!()
+                };
+                let n = |s: &str| format!("%mut.1.{s}");
+                let mut pre = Vec::new();
+                let (mut nb, mut ni) = (base.clone(), idx.clone());
+                match site.kind {
+                    Kind::LaunderSlot => {
+                        f.blocks[0]
+                            .insts
+                            .insert(0, inst(Some(n("s")), Op::StackAlloc(u32t()), line));
+                        pre.push(inst(None, Op::Store(n("s"), idx), line));
+                        pre.push(inst(Some(n("i")), Op::Load(n("s")), line));
+                        ni = n("i");
+                    }
+                    Kind::LaunderNot => {
+                        pre.push(inst(Some(n("a")), Op::Not(idx), line));
+                        pre.push(inst(Some(n("i")), Op::Not(n("a")), line));
+                        ni = n("i");
+                    }
+                    Kind::DetourBase => {
+                        pre.push(inst(Some(n("z")), Op::Const(u32t(), Lit::Int(0)), line));
+                        pre.push(inst(Some(n("d")), Op::ElemAddr(base, n("z")), line));
+                        nb = n("d");
+                    }
+                    _ => {
+                        // The capacity: field 2 of a `Vec`'s header.
+                        let Some(Ty::Struct(_, fs)) = header_ty(f, h) else {
+                            return false;
+                        };
+                        if !matches!(fs.get(2), Some(Ty::Int { bits: 32, .. })) {
+                            return false;
+                        }
+                        let (is, p) = field_again(h, 2, 1, line);
+                        pre.extend(is);
+                        pre.push(inst(Some(n("c")), Op::Load(p), line));
+                        pre.push(inst(None, Op::BoundsCheck(idx, n("c")), line));
+                    }
+                }
+                // The slot's `stack.alloc` moved every instruction of block 0 down by one.
+                let e = e + usize::from(site.kind == Kind::LaunderSlot && b == 0);
+                f.blocks[b].insts[e].op = Op::ElemAddr(nb, ni);
+                f.blocks[b].insts.splice(e..e, pre);
+            }
+            let k = k + usize::from(site.kind == Kind::LaunderSlot && b == 0);
+            let site_at = (b, k);
             let zero = "%mut.0.z".to_string();
             let mut new = vec![inst(
                 Some(zero.clone()),
@@ -373,6 +592,24 @@ pub fn apply(m: &mut Module, site: &Site) -> bool {
                 let (is, p) = field_again(h, *field, 0, line);
                 new.extend(is);
                 new.push(inst(None, Op::Store(p, zero), line));
+            } else if site.kind == Kind::GrowCall {
+                let Some(g) = grow else { return false };
+                if !h.1.is_empty() {
+                    return false;
+                }
+                new = vec![
+                    inst(Some(zero.clone()), Op::Const(u32t(), Lit::Int(64)), line),
+                    inst(
+                        Some("%mut.0.f".into()),
+                        Op::Const(Ty::Bool, Lit::Bool(false)),
+                        line,
+                    ),
+                    inst(
+                        Some("%mut.0.g".into()),
+                        Op::Call(g, vec![h.0.clone(), zero, "%mut.0.f".into()]),
+                        line,
+                    ),
+                ];
             } else {
                 let Some(t) = truncate else { return false };
                 // `truncate` takes the collection: for a `Map`'s entries the header one field
@@ -384,10 +621,50 @@ pub fn apply(m: &mut Module, site: &Site) -> bool {
                 new.extend(is);
                 new.push(inst(None, Op::Call(t, vec![p, zero]), line));
             }
-            let (b, k) = site.at;
+            let (b, k) = site_at;
             f.blocks[b].insts.splice(k..k, new);
             true
         }
+        Kind::WrongField => {
+            let Some(Op::Load(p)) = f.blocks[lb].insts.get(lk).map(|i| i.op.clone()) else {
+                return false;
+            };
+            for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                if i.dest.as_deref() == Some(p.as_str())
+                    && let Op::FieldAddr(_, k) = &mut i.op
+                {
+                    *k = site.at.0 as u32;
+                    return true;
+                }
+            }
+            false
+        }
+        Kind::DropStore | Kind::DropCopy | Kind::DropCheck => {
+            if lk >= f.blocks[lb].insts.len() {
+                return false;
+            }
+            f.blocks[lb].insts.remove(lk);
+            true
+        }
+        Kind::ConstBump => match f.blocks[lb].insts.get_mut(lk).map(|i| &mut i.op) {
+            Some(Op::Const(_, v @ Lit::Int(1))) => {
+                *v = Lit::Int(site.at.0 as i128);
+                true
+            }
+            _ => false,
+        },
+        Kind::FlipCmp => match f.blocks[lb].insts.get_mut(lk).map(|i| &mut i.op) {
+            Some(Op::Cmp(c, ..)) => {
+                use onuri_interp::ir::CmpOp;
+                *c = match c {
+                    CmpOp::Lt => CmpOp::Le,
+                    CmpOp::Gt => CmpOp::Ge,
+                    _ => return false,
+                };
+                true
+            }
+            _ => false,
+        },
         Kind::HoistLoad => {
             let Some((_, _, h, field)) = loads.iter().find(|(b, k, ..)| (*b, *k) == site.load)
             else {
@@ -471,8 +748,8 @@ pub struct Stats {
     pub internal: u64,
     /// Rejected mutants by the rule of their first error.
     pub rules: std::collections::BTreeMap<String, u64>,
-    /// Mutants by kind: (mutants, rejected, faults).
-    pub kinds: std::collections::BTreeMap<&'static str, (u64, u64, u64)>,
+    /// Mutants by kind: (mutants, rejected, faults, accepted and fault).
+    pub kinds: std::collections::BTreeMap<&'static str, (u64, u64, u64, u64)>,
 }
 
 impl Stats {
@@ -494,6 +771,7 @@ impl Stats {
             e.0 += v.0;
             e.1 += v.1;
             e.2 += v.2;
+            e.3 += v.3;
         }
     }
     pub fn rejected(&self) -> u64 {
@@ -508,8 +786,11 @@ impl Stats {
         let kinds: Vec<String> = self
             .kinds
             .iter()
-            .map(|(k, (n, r, x))| {
-                format!("{k:?}: {{\"mutants\": {n}, \"rejected\": {r}, \"faults\": {x}}}")
+            .map(|(k, (n, r, x, h))| {
+                format!(
+                    "{k:?}: {{\"mutants\": {n}, \"rejected\": {r}, \"faults\": {x}, \"accepted_and_clean\": {}, \"accepted_and_fault_holes\": {h}}}",
+                    n - r - h
+                )
             })
             .collect();
         format!(
@@ -542,6 +823,12 @@ pub struct Hole {
 /// Mutate the generated functions of `src` at up to `per` sites chosen by `seed` (all sites
 /// when there are no more than `per`), and judge each mutant.
 pub fn mutate_source(src: &str, seed: u64, per: usize) -> (Stats, Vec<Hole>) {
+    mutate_source_kinds(src, seed, per, &Kind::ALL)
+}
+
+/// [`mutate_source`] with the mutations of `kinds` only. The sites are taken kind by kind in
+/// turn, so a kind with few sites is not crowded out by one with many.
+pub fn mutate_source_kinds(src: &str, seed: u64, per: usize, kinds: &[Kind]) -> (Stats, Vec<Hole>) {
     let mut st = Stats {
         programs: 1,
         ..Stats::default()
@@ -562,11 +849,21 @@ pub fn mutate_source(src: &str, seed: u64, per: usize) -> (Stats, Vec<Hole>) {
         return (st, holes);
     }
     st.bases = 1;
-    let mut all = sites(&base.module);
     let mut rng = Rng::new(seed ^ 0x6d75_7461_7465);
-    while all.len() > per {
-        let k = rng.below(all.len());
-        all.swap_remove(k);
+    let mut by_kind: Vec<Vec<Site>> = kinds.iter().map(|_| Vec::new()).collect();
+    for s in sites(&base.module) {
+        if let Some(k) = kinds.iter().position(|k| *k == s.kind) {
+            by_kind[k].push(s);
+        }
+    }
+    let mut all = Vec::new();
+    while all.len() < per && by_kind.iter().any(|v| !v.is_empty()) {
+        for v in &mut by_kind {
+            if !v.is_empty() && all.len() < per {
+                let k = rng.below(v.len());
+                all.push(v.swap_remove(k));
+            }
+        }
     }
     for site in all {
         let mut mk = base.clone();
@@ -592,6 +889,7 @@ pub fn mutate_source(src: &str, seed: u64, per: usize) -> (Stats, Vec<Hole>) {
         kind.0 += 1;
         kind.1 += u64::from(!errs.is_empty());
         kind.2 += u64::from(fault);
+        kind.3 += u64::from(errs.is_empty() && fault);
         match (errs.first(), fault) {
             (Some(d), _) => {
                 *st.rules.entry(crate::rule_of(d)).or_default() += 1;
@@ -620,4 +918,150 @@ pub fn mutate_source(src: &str, seed: u64, per: usize) -> (Stats, Vec<Hole>) {
         }
     }
     (st, holes)
+}
+
+/// Apply a hand-written edit script to `m` (the holes of the reviews of #186 are kept as such
+/// scripts in `fuzz-borrow/tests/data/holes`). Block and instruction numbers are those of the
+/// function as the generator emitted it, so a script lists its edits from the back of a block
+/// to the front. Lines:
+///
+/// - `fn @name`: the function the next edits change;
+/// - `clone @a => @b`: a copy of `@a` named `@b`, which the next edits change;
+/// - `del B K [N]`: delete `N` (default 1) instructions of block `B` from instruction `K`;
+/// - `ins B K` and indented IR lines: insert them before instruction `K` of block `B`;
+/// - `term B` and one indented IR line: the new terminator of block `B`;
+/// - `newblock` and indented IR lines (a label first): blocks added at the end;
+/// - `callee B K @g`: instruction `K` of block `B` calls `@g` instead.
+///
+/// Gives the functions it changed. The result may be ill-formed IR; the caller checks it.
+pub fn apply_script(m: &mut Module, script: &str) -> Result<Vec<String>, String> {
+    fn snippet(lines: &[&str]) -> Result<Vec<onuri_interp::ir::Block>, String> {
+        let has_label = lines.iter().any(|l| l.trim_start().starts_with('^'));
+        let has_term = lines.last().is_some_and(|l| {
+            let t = l.trim_start();
+            ["br ", "ret", "cond_br", "trap", "switch"]
+                .iter()
+                .any(|p| t.starts_with(p))
+        });
+        let mut s = String::from("onuri.ir 0\nfn @x() -> unit {\n");
+        if !has_label {
+            s.push_str("^e:\n");
+        }
+        for l in lines {
+            s.push_str(l);
+            s.push('\n');
+        }
+        if !has_term {
+            s.push_str("  ret\n");
+        }
+        s.push_str("}\n");
+        match onuri_interp::parse::parse(&s) {
+            Ok(m) => Ok(m.fns[0].blocks.clone()),
+            Err(d) => Err(format!("edit script: {}\n{s}", d.to_json())),
+        }
+    }
+    let lines: Vec<&str> = script.lines().collect();
+    let mut cur: Option<String> = None;
+    let mut touched = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        i += 1;
+        if l.trim().is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let from = i;
+        while i < lines.len() && (lines[i].starts_with(' ') || lines[i].starts_with('\t')) {
+            i += 1;
+        }
+        let body = &lines[from..i];
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let num = |k: usize| -> Result<usize, String> {
+            w.get(k)
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(|| format!("edit script: a number is missing in `{l}`"))
+        };
+        match w[0] {
+            "fn" => {
+                let name = l[3..].trim().to_string();
+                if m.func(&name).is_none() {
+                    return Err(format!("edit script: no function {name}"));
+                }
+                touched.push(name.clone());
+                cur = Some(name);
+            }
+            "clone" => {
+                let (a, b) = l[6..]
+                    .split_once(" => ")
+                    .ok_or_else(|| format!("edit script: `{l}`"))?;
+                let mut f = m
+                    .func(a.trim())
+                    .ok_or_else(|| format!("edit script: no function {a}"))?
+                    .clone();
+                f.name = b.trim().to_string();
+                m.fns.push(f);
+                touched.push(b.trim().to_string());
+                cur = Some(b.trim().to_string());
+            }
+            d => {
+                let name = cur.clone().ok_or("edit script: `fn` comes first")?;
+                let f = m
+                    .fns
+                    .iter_mut()
+                    .find(|f| f.name == name)
+                    .ok_or("edit script: the function is gone")?;
+                let b = num(1).unwrap_or(0);
+                if d != "newblock" && b >= f.blocks.len() {
+                    return Err(format!("edit script: no block {b} in {name}"));
+                }
+                match d {
+                    "del" => {
+                        let (k, n) = (num(2)?, num(3).unwrap_or(1));
+                        if k + n > f.blocks[b].insts.len() {
+                            return Err(format!("edit script: `{l}` is past the block's end"));
+                        }
+                        f.blocks[b].insts.drain(k..k + n);
+                    }
+                    "ins" => {
+                        let k = num(2)?.min(f.blocks[b].insts.len());
+                        let line = f.blocks[b]
+                            .insts
+                            .get(k)
+                            .or(f.blocks[b].insts.last())
+                            .map_or(0, |x| x.line);
+                        let new: Vec<Inst> = snippet(body)?[0]
+                            .insts
+                            .iter()
+                            .cloned()
+                            .map(|mut x| {
+                                x.line = line;
+                                x
+                            })
+                            .collect();
+                        f.blocks[b].insts.splice(k..k, new);
+                    }
+                    "term" => f.blocks[b].term = snippet(body)?[0].term.clone(),
+                    "newblock" => f.blocks.extend(snippet(body)?),
+                    "callee" => {
+                        let k = num(2)?;
+                        match (f.blocks[b].insts.get_mut(k).map(|i| &mut i.op), w.get(3)) {
+                            (Some(Op::Call(c, _)), Some(g)) => *c = g.to_string(),
+                            _ => return Err(format!("edit script: `{l}` names no call")),
+                        }
+                    }
+                    x => return Err(format!("edit script: unknown line `{x}`")),
+                }
+            }
+        }
+    }
+    Ok(touched)
+}
+
+/// What the IR check and a run say about one module: the rule of each error, and the run's
+/// verdict under the debug checks and the loan tracker.
+pub fn judge(mk: &borrowck::Marked, src: &str) -> Result<(Vec<String>, Verdict), String> {
+    onuri_interp::check::check(&mk.module).map_err(|e| e[0].to_json())?;
+    let checks = ref_params(src).map_err(|d| d.to_json())?;
+    let errs = loans::check(mk).iter().map(crate::rule_of).collect();
+    Ok((errs, crate::run_marked(mk, checks, src)))
 }

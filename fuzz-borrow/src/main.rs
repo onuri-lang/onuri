@@ -201,6 +201,27 @@ fn main() -> ExitCode {
             let per: usize = arg(&args, "--per").unwrap_or(8);
             let threads: usize = arg(&args, "--threads").unwrap_or(1);
             let out: String = arg(&args, "--out").unwrap_or_else(|| "mutate-out".to_string());
+            // `--kinds a,b`: only these mutations (default: all).
+            let kinds: Vec<onuri_fuzz_borrow::mutate::Kind> = match arg::<String>(&args, "--kinds")
+            {
+                None => onuri_fuzz_borrow::mutate::Kind::ALL.to_vec(),
+                Some(ks) => {
+                    let mut out = Vec::new();
+                    for k in ks.split(',') {
+                        match onuri_fuzz_borrow::mutate::Kind::ALL
+                            .iter()
+                            .find(|x| x.name() == k)
+                        {
+                            Some(x) => out.push(*x),
+                            None => {
+                                eprintln!("mutate: unknown kind `{k}`");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    out
+                }
+            };
             let total = if files.is_empty() {
                 count
             } else {
@@ -226,8 +247,12 @@ fn main() -> ExitCode {
                                     ),
                                     None => (generate(seed + i, c), format!("seed {}", seed + i)),
                                 };
-                                let (st, holes) =
-                                    onuri_fuzz_borrow::mutate::mutate_source(&src, seed + i, per);
+                                let (st, holes) = onuri_fuzz_borrow::mutate::mutate_source_kinds(
+                                    &src,
+                                    seed + i,
+                                    per,
+                                    &kinds,
+                                );
                                 let mut g = all.lock().unwrap();
                                 g.0.add(&st);
                                 for h in holes {
@@ -256,6 +281,58 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::FAILURE
             }
+        }
+        Some("dropsites") => {
+            // Where user destructors run inside generated collection functions (ADR-0045): the
+            // accepted programs among the files given (or generated from `--seed`, `--count`)
+            // are run with the debug checks, and each destructor entry under a generated
+            // function is counted by the stack of generated functions.
+            let mut files = Vec::new();
+            let mut skip = false;
+            for a in &args[2..] {
+                if skip {
+                    skip = false;
+                } else if a.starts_with("--") {
+                    skip = !matches!(a.as_str(), "--c-library" | "--legacy" | "--no-scope-views");
+                } else {
+                    files.extend(
+                        onuri_fuzz_borrow::onu_files(std::path::Path::new(a))
+                            .into_iter()
+                            .filter(|f| f.is_file()),
+                    );
+                }
+            }
+            let seed: u64 = arg(&args, "--seed").unwrap_or(1);
+            let count: u64 = arg(&args, "--count").unwrap_or(1000);
+            let total = if files.is_empty() {
+                count
+            } else {
+                files.len() as u64
+            };
+            let c = cfg(&args);
+            let (mut all, mut ran) = (std::collections::BTreeMap::<String, u64>::new(), 0u64);
+            let big = std::thread::Builder::new().stack_size(256 << 20);
+            let work = || {
+                for i in 0..total {
+                    let src = match files.get(i as usize) {
+                        Some(f) => std::fs::read_to_string(f).unwrap_or_default(),
+                        None => generate(seed + i, c),
+                    };
+                    let (v, sites) = onuri_fuzz_borrow::record_drop_sites(|| run_source(&src));
+                    ran += u64::from(!matches!(v, Verdict::Rejected(_)));
+                    for (k, n) in sites {
+                        *all.entry(k).or_default() += n;
+                    }
+                }
+            };
+            std::thread::scope(|s| {
+                big.spawn_scoped(s, work).unwrap();
+            });
+            println!("programs {total}, accepted and run {ran}");
+            for (k, n) in &all {
+                println!("{n:>9}  {k}");
+            }
+            ExitCode::SUCCESS
         }
         Some("shadow") => {
             // RFC-0013 M1: the frontend against the IR borrow check, per file, one line each.

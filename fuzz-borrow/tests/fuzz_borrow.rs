@@ -98,9 +98,10 @@ fn a_view_read_after_its_collection_shrank_is_a_stale_read() {
 /// #187: a global `FixedVec` of resources assigned over whole is dropped in place by glue that
 /// read the length first. A destructor that clears that global during the drop (here by an IR
 /// edit; the frontend rejects the source form as `global_reentrant_drop`) has the glue drop
-/// elements a second time, and the debug checks see the glue read past the new length.
+/// elements a second time. The debug checks see the second destructor call on a value (issue
+/// #201; before the drop accounting they saw the glue read past the new length).
 #[test]
-fn a_destructor_that_clears_the_global_being_assigned_over_is_a_stale_read() {
+fn a_destructor_that_clears_the_global_being_assigned_over_is_a_double_drop() {
     fault(
         "#[drop(close)] resource struct Conn { id: u32 }
 global var GD: FixedVec<Conn, 4> = FixedVec::new();
@@ -110,7 +111,7 @@ fn close(c: Conn) { output(c.id); if c.id == 1u32 { nop(); } }
         "@close",
         "@nop",
         "@wipe",
-        "debug check: stale read: the slot is past",
+        "debug check: double drop",
         // Six destructor calls for three values.
         &[1, 3, 2, 1, 2, 3],
     );
