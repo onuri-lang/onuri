@@ -2132,6 +2132,10 @@ pub const TS_FLAGS: [&str; 10] = [
     "'cluster'",
 ];
 
+/// The label in `flags` of a hit of the regex-literal heuristic (`has_regex_literal`), for a
+/// task whose TypeScript words include `RegExp` (ADR-0054 amendment 5).
+pub const REGEX_LITERAL_FLAG: &str = "regex-literal";
+
 /// Flagged words that name a family by its start, so they match any continuation: `os.exec`
 /// is `os.execv`, `os.execlp`, …, and `os.spawn` is `os.spawnl`, `os.spawnvpe`, …
 const PREFIX_FLAGS: [&str; 2] = ["os.exec", "os.spawn"];
@@ -2344,6 +2348,8 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
     words.extend(task_flags(task, Lang::Ts));
     let mut g = flag(g, &src, &words);
     if task_flags(task, Lang::Ts).contains(&"RegExp") && has_regex_literal(&src) {
+        // In `flags` too, so the record sees every flag source (review of #237).
+        g.flags.push(REGEX_LITERAL_FLAG.into());
         let note = "review by hand: may use a regex literal";
         g.detail = Some(match g.detail {
             Some(d) => format!("{d}; {note}"),
@@ -2358,7 +2364,9 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
 fn task_flags(task: &str, lang: Lang) -> &'static [&'static str] {
     match (task, lang) {
         ("regex", Lang::Python) => &["import re", "from re", "re."],
-        ("regex", Lang::Ts) => &["RegExp", ".match(", ".exec("],
+        // ADR-0054 amendment 5: `RegExp` and the regex-literal heuristic; `.match(` and
+        // `.exec(` are ordinary method names, and they act on a regex only one of those makes.
+        ("regex", Lang::Ts) => &["RegExp"],
         _ => &[],
     }
 }
@@ -2431,8 +2439,9 @@ fn used_words<'w>(src: &str, words: &[&'w str]) -> Vec<&'w str> {
         .collect()
 }
 
-/// The flagged words (ADR-0054 amendment 4) a submission of `files` to `task` in the native
-/// language `lang` uses, as its grade records them. Empty for Onuri.
+/// Every flag (ADR-0054 amendments 4 and 5) a submission of `files` to `task` in the native
+/// language `lang` raises, as its grade's `flags` records them: the list's words, the task's
+/// forbidden-library words and [`REGEX_LITERAL_FLAG`]. Empty for Onuri.
 pub fn flagged_words(task: &str, lang: Lang, files: &[(String, String)]) -> Vec<&'static str> {
     let src = all_sources(files);
     match lang {
@@ -2445,7 +2454,11 @@ pub fn flagged_words(task: &str, lang: Lang, files: &[(String, String)]) -> Vec<
         Lang::Ts => {
             let mut words = TS_FLAGS.to_vec();
             words.extend(task_flags(task, Lang::Ts));
-            used_words(&src, &words)
+            let mut used = used_words(&src, &words);
+            if task_flags(task, Lang::Ts).contains(&"RegExp") && has_regex_literal(&src) {
+                used.push(REGEX_LITERAL_FLAG);
+            }
+            used
         }
         Lang::Onuri(_) => Vec::new(),
     }

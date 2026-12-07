@@ -396,6 +396,23 @@ fn regex_library_use_is_flagged_for_review() {
     if have("node") {
         let d = detail(Lang::Ts, "main.ts", "const r = /a+b/;\nhost.output(0);\n");
         assert!(d.contains("regex literal"), "{d}");
+        // The heuristic's hit is in the grade's `flags` too, with a stable label.
+        let g = grade_files(
+            "regex",
+            Lang::Ts,
+            &[(
+                "main.ts".into(),
+                "const r = /a+b/;\nhost.output(0);\n".into(),
+            )],
+            false,
+        );
+        assert!(
+            g.flags
+                .iter()
+                .any(|f| f == onuri_interp::pilot::REGEX_LITERAL_FLAG),
+            "{:?}",
+            g.flags
+        );
         let d = detail(
             Lang::Ts,
             "main.ts",
@@ -407,7 +424,14 @@ fn regex_library_use_is_flagged_for_review() {
             "main.ts",
             "const m = \"ab\".match(new RegExp(\"a\"));\nhost.output(0);\n",
         );
-        assert!(d.contains("`RegExp`") && d.contains("`.match(`"), "{d}");
+        assert!(d.contains("`RegExp`") && !d.contains("`.match(`"), "{d}");
+        // ADR-0054 amendment 5: `.match(` and `.exec(` alone are ordinary method names.
+        let d = detail(
+            Lang::Ts,
+            "main.ts",
+            "const m = { match(x: number) { return x; }, exec(x: number) { return x; } };\nhost.output(m.match(0) + m.exec(0));\n",
+        );
+        assert!(!d.contains("review by hand"), "{d}");
     }
 }
 
