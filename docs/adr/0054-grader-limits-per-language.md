@@ -114,7 +114,7 @@ Decided by: the decision agent (for Lumina).
    - Native cases get `RLIMIT_FSIZE` 256 MiB (#226).
    - The builders' PR re-runs `judge3.md`'s reproducer at the real 7 GiB under the full grading path: each directory must give the attempt's failure, never a harness failure.
 4. **`RLIMIT_AS`.** None, in any language (Amendment 1; the original text set Rust and Python 4 GiB and TypeScript 8 GiB). Shared mappings are bounded by the cgroup (net 1), and their words are flagged (net 5).
-5. **Flagged words.** These are words for review, for process creation and I/O, which `RLIMIT_CPU` counts one process at a time:
+5. **Flagged words.** *Superseded by Amendment 4's single word list (record-only); the list below is kept as the record of what was decided at first.* These were words for review, for process creation and I/O, which `RLIMIT_CPU` counts one process at a time:
    - Python: `fork`, `posix`, `import os`, `from os`, `multiprocessing`, `concurrent.futures`, `pty`, `spawn`, `open(` (plus the existing `os.`, `subprocess`, `ctypes`);
    - TypeScript: `child_process`, `cluster`, `spawn`, `node:fs`, `"fs"`;
    - Rust: `process`, `Command`, `std::fs`, `File::`, so that every import form of `std::process::Command` (such as `use std::{io, process::Command}`) is caught.
