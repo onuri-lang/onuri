@@ -752,10 +752,17 @@ The question: do such grade runs count as draws of `L` under amendment 6, or onl
 - Counting it can only raise a limit. A limit left too low is the false-pass direction.
 - Only references count, not variants. `C` is defined as the reference's time.
 
-**How a grade run becomes a draw.**
-- Its `C` is the reference's largest per-case CPU time in that run.
-- Its `S` is the smallest `S` recorded for that language in the same session (a paired `measure.py` run on the same day). If none exists, the smallest `S` recorded for that language. The smallest `S` gives the larger `L`, the safe direction.
-- The draw enters the record in time order, under amendment 6's held-out test.
+**How a grade run becomes a draw** (revised after the judge, `debates/decisions/ADR-0054/amendment-7/judge.md@791323a`):
+- **Which runs.** Only grade runs made by `measure.py grade` count: the same `unshare`/`spawn.c`/`wait4` path as `measure.py limits`, load-gated, on the probe host, with the same runtime versions. A grade made any other way is not a draw.
+- **Its `C`** is the reference's largest per-case CPU time in that run, at microsecond precision from the run's record.
+- **Its `S`** is the smallest `S` for that language among the `measure.py limits` runs made by the same method on the same day. If there is none, it is the smallest such `S` ever recorded.
+  - An `S` from another method is never paired with it: not the *first* run's wrapper, and not the reviewer's runs.
+  - Otherwise the gap between methods, multiplied by 999, would decide `L`, not the reference's CPU time.
+- **Records.** The per-case records of every counted grade run are committed. For the public references, they go under `pilot/variants/` in the follow-up PR. For the hidden ones, they go in the harness.
+- **Order.** The hidden texts (harness PR #20) merge before the probe, and so does the public follow-up if any cell rises (decision 4).
+- **The harness's near-grid Rust cell** is computed from the session's record, not from `LIMITS.md`'s rounded figures.
+- **The direction of what remains.** One run per case and no interleaved `S` can only push a draw up, the safe direction. The ratchet is bounded by the breach rule and the 500 s cap.
+- **The draw** enters the record in time order, under amendment 6's held-out test.
 
 **What changes.**
 - **Hidden cells.** Three hidden cells rise one grid step: one Python 50 → 100 s, two TypeScript 200 → 500 s. Their names and figures are recorded only in the harness (PR #20, `bench-hidden/stage2/LIMITS.md`), and harness PR #20 updates their texts and limits.
@@ -766,5 +773,6 @@ The question: do such grade runs count as draws of `L` under amendment 6, or onl
 
 ### To revert
 
-Count only paired `measure.py limits` runs. The three hidden cells, and any public cell raised by a grade run, return to their earlier limits.
+- Count only paired `measure.py limits` runs. The three hidden cells, and any public cell raised by a grade run, return to their earlier limits.
+- A multiplier raised by a breach that only a grade-run draw caused returns to the value before it, and its limits with it.
 
