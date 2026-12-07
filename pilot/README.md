@@ -250,15 +250,53 @@ loop that does not end (ADR-0042); no other program's count is affected. A run a
 a memory limit: 2^25 interpreter slots, an object's record counting one, globals included
 (the error `memory limit`), and the child process of a case 4 GiB of address space on Unix (a
 failure of that case that names the limit). Before the cases, another child process of `pilot`
-compiles and checks the submission, once, under the same address-space limit and 30 s: its
+compiles and checks the submission, once, under the same address-space limit, 30 s of CPU and a 120 s wall-clock net: its
 first error is the grade's error, as text, and a compile past a limit is `compile exceeded the
-time limit …` or `… the memory limit …`. It writes the checked module (`ir::wire`, a binary
+time limit …`, `… the CPU-time limit …` or `… the memory limit …`. It writes the checked module (`ir::wire`, a binary
 form of the whole module) that each case's child loads and verifies, so a submission is not
 compiled again per case (ADR-0042 decision 9). Every child also has a CPU-time limit (its wall
-limit plus 5 s), so it ends even if the grader is killed (decision 12). A const holds at most 2^16 values and
+limit plus 5 s; the compile child 30 s), so it ends even if the grader is killed (decision 12). A const holds at most 2^16 values and
 a type at most 2^14 parts (compile errors, decision 10). The `pilot` process itself never
 compiles a submission; grade submissions you do not trust through the `pilot` binary, not in
 process (ADR-0042 decisions 6 and 9). A task
 text may state per-case limits
 (`**Time limit per case:** Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.`);
-the graders apply them (ADR-0020).
+the graders apply them (ADR-0020), the native seconds as CPU time (ADR-0054 decision 2).
+
+**Limits per grade (ADR-0054).** An active task's text states its limits in one shared
+paragraph, word for word the one `bench::limits_paragraph(rust, python, ts)` writes (line breaks
+may fall anywhere; `bench::limits` compares the words and rejects any other text):
+
+> **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
+> together; Rust R s, Python P s and TypeScript T s of CPU time (user and system) per case. A
+> plain operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter
+> slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). The
+> cases of one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations
+> that are slow per step (front inserts into large vectors, large allocations) can reach it
+> before the steps run out. A program reads only its input and writes only its output; it
+> starts no other process. Threads are allowed. A program that breaks this rule fails after
+> review.
+
+R, P and T are whole seconds from 1 to 600 (`S + 1000 × (C − S)`, rounded up, at least 1 s).
+The grader then applies:
+
+- **Onuri:** one pool of 1.6·10^9 steps per grade; each case's budget is what the earlier cases
+  left, and the case that spends it is `timed out` and ends the grade. Each case's child reports
+  its steps, and the researchers' line lists them (`"steps": [...]`).
+- **Rust, Python, TypeScript, every case:** `RLIMIT_DATA` 2 GiB (TypeScript 3 GiB, with
+  `--max-old-space-size=2048` and `--disable-wasm-trap-handler`, without which Node.js cannot
+  strip a `.ts` file's types under the address-space limit), `RLIMIT_AS` 4 GiB (TypeScript
+  8 GiB), `RLIMIT_FSIZE` 256 MiB and `oom_score_adj` 1000; with stated limits also
+  `RLIMIT_CPU` = the stated seconds and a wall-clock net of `2 L + 30 s`.
+- **Compiles:** Onuri's compile child 30 s of CPU and a 120 s wall-clock net; `rustc`, Python's
+  compile check and `node --check` 120 s of CPU, `RLIMIT_DATA` 4 GiB and a 240 s net. A cut is
+  a compile failure.
+- **The grade's net:** the cases of every grade share 2,700 s of wall-clock time; a case cut by a
+  net, and every case after it, fails as `wall_net`, a tallied failure, never `over_time`.
+- **The record:** the researchers' line gains `"failure"` (the first failure's kind:
+  `timed_out`, `wall_net`, `memory_limit`, `crashed`, `wrong_output`, `compile_error`),
+  `"wall_net": true` when a net cut the grade, and `"flags"` (the flagged words used; a flag
+  never fails a grade). Each key appears only when it has something to say.
+- **The probe** (ADR-0042 decision 13) runs under the largest limits a child gets (CPU 2,705 s,
+  8 GiB of address space, 4 GiB of data, 256 MiB files), so a harder limit around the grader
+  fails `pilot grade` with exit 2 instead of failing a case.

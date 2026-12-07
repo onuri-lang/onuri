@@ -301,8 +301,9 @@ fn a_native_program_cannot_reach_the_grader() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The CPU-time limit of the compile child (#209 item 1): an orphaned compiler ends even if
-/// nothing waits for it. Read from the child's own `/proc/PID/limits` while it compiles.
+/// The CPU-time limit of the compile child (#209 item 1, ADR-0054 decision 1: 30 s): an
+/// orphaned compiler ends even if nothing waits for it. Read from the child's own
+/// `/proc/PID/limits` while it compiles.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_compile_child_has_a_cpu_time_limit() {
@@ -333,8 +334,8 @@ fn the_compile_child_has_a_cpu_time_limit() {
         seen
     });
     set_onuri_compile_timeout(ONURI_COMPILE_TIMEOUT);
-    // 20 s of wall clock, rounded up, plus 5 s.
-    assert_eq!(seen.as_deref(), Some("25"));
+    // 30 s of CPU time, whatever the wall-clock limit (ADR-0054 decision 1).
+    assert_eq!(seen.as_deref(), Some("30"));
 }
 
 /// Fail closed (#209 item 3): without a path to the executable, or with an executable whose

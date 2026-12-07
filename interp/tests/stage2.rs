@@ -626,6 +626,7 @@ fn time_limits_come_from_the_text_and_apply_in_process() {
         l,
         Limits {
             onuri_steps: 20000,
+            pool: false,
             rust: Duration::from_millis(500),
             python: Duration::from_secs(2),
             ts: Duration::from_secs(3),

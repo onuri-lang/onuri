@@ -1,0 +1,791 @@
+//! ADR-0054 decision 4 item 2: the grader's limits per language. Each limit is checked twice:
+//! it is set on the case (read back from the case's own `/proc/self/limits`), and it ends a
+//! program that passes it, in each language it applies to. The judges' reproducers that the
+//! grader answers (the shared `mmap`, the forked children) run through `pilot grade`. Its own
+//! test binary: the limits it lowers are global to the process, so the tests run one at a time.
+
+use std::time::{Duration, Instant};
+
+use onuri_interp::bench::{
+    GRADE_NET_SECS, GRADE_POOL, LIMITS_MARK, Limits, NATIVE_CPU_MAX_SECS, POOL_MARK, Task, limits,
+    limits_paragraph, register,
+};
+use onuri_interp::front::Candidate;
+use onuri_interp::pilot::{
+    Failure, GRADE_NET, Grade, Lang, NATIVE_AS_BYTES, NATIVE_COMPILE_WALL, NATIVE_DATA_BYTES,
+    NATIVE_FSIZE_BYTES, ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, TS_AS_BYTES, TS_DATA_BYTES,
+    grade_files, isolate_onuri_runs, onuri_pool, onuri_steps_per_case, run_timeout, set_grade_net,
+    set_native_compile_limits, set_native_fsize, set_onuri_compile_cpu, set_onuri_compile_timeout,
+    set_onuri_pool,
+};
+
+const PILOT: &str = env!("CARGO_BIN_EXE_pilot");
+
+/// The tests change the grader's limits, which are global: they run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A sample of the shared limits paragraph as a task text holds it (decision 4 item 4 writes
+/// the real ones): wrapped as markdown wraps it, with the task's own native CPU limits.
+const SAMPLE: &str = "# Task: sample
+
+Some text before.
+
+**Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
+together; Rust 2 s, Python 3 s and TypeScript 4 s of CPU time (user and system) per case. A plain
+operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter slots;
+Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). The cases of
+one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations that are
+slow per step (front inserts into large vectors, large allocations) can reach it before the
+steps run out. A program reads only its input and writes only its output; it starts no other
+process. Threads are allowed. A program that breaks this rule fails after review.
+
+More text after.
+";
+
+fn echo_cases(_hidden: bool) -> Vec<Vec<u32>> {
+    vec![vec![1], vec![2], vec![3]]
+}
+
+fn echo_expected(c: &[u32]) -> Vec<u32> {
+    c.to_vec()
+}
+
+/// A task named `name` whose text is `text`, whose three cases each expect their input back.
+fn task(name: &'static str, text: String) -> &'static Task {
+    Box::leak(Box::new(Task {
+        name,
+        text: Box::leak(text.into_boxed_str()),
+        cases: echo_cases,
+        expected: echo_expected,
+        trace: None,
+        no_heap: false,
+    }))
+}
+
+/// A task with the shared paragraph and native CPU limits of `secs` seconds, registered.
+fn pool_task(name: &'static str, secs: u64) -> &'static str {
+    let t = task(
+        name,
+        format!(
+            "# Task: {name}\n\n{}\n\n| 1 | 1 |\n",
+            limits_paragraph(secs, secs, secs)
+        ),
+    );
+    register(t);
+    name
+}
+
+/// An echo program in `lang`, which first runs `pre` (source in that language).
+fn echo(lang: Lang, pre: &str) -> Vec<(String, String)> {
+    let src = match lang {
+        Lang::Onuri(_) => format!(
+            "extern fn input_len() -> u32;\nextern fn input(i: u32) -> u32;\nextern fn output(v: u32);\n\n#[entry]\nfn main() {{\n{pre}\n    for i in 0..input_len() {{\n        output(input(i));\n    }}\n}}\n"
+        ),
+        Lang::Python => {
+            format!("{pre}\nfor i in range(host.input_len()):\n    host.output(host.input(i))\n")
+        }
+        Lang::Ts => format!(
+            "{pre}\nfor (let i = 0; i < host.input_len(); i++) host.output(host.input(i));\n"
+        ),
+        Lang::Rust => format!(
+            "fn main() {{\n{pre}\n    for i in 0..host::input_len() {{\n        host::output(host::input(i));\n    }}\n}}\n"
+        ),
+    };
+    vec![(format!("main.{}", lang.ext()), src)]
+}
+
+/// Whether `cmd` can be run; prints a note when the tests that need it are skipped.
+fn have(cmd: &str) -> bool {
+    let ok = std::process::Command::new(cmd)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("note: `{cmd}` not found; skipping its limit tests");
+    }
+    ok
+}
+
+/// The native languages whose toolchain is installed.
+fn natives() -> Vec<Lang> {
+    let mut v = Vec::new();
+    if have("rustc") {
+        v.push(Lang::Rust);
+    }
+    if have("python3") {
+        v.push(Lang::Python);
+    }
+    if have("node") {
+        v.push(Lang::Ts);
+    }
+    v
+}
+
+fn detail(g: &Grade) -> String {
+    g.detail.clone().unwrap_or_default()
+}
+
+// The paragraph and its parser.
+
+#[test]
+fn the_shared_paragraph_is_read_from_the_text() {
+    let t = task("sample", SAMPLE.to_string());
+    assert_eq!(
+        limits(t).unwrap(),
+        Some(Limits {
+            onuri_steps: GRADE_POOL,
+            pool: true,
+            rust: Duration::from_secs(2),
+            python: Duration::from_secs(3),
+            ts: Duration::from_secs(4),
+        })
+    );
+    // The sample is the paragraph the parser writes, word for word.
+    let para = &SAMPLE[SAMPLE.find(POOL_MARK).unwrap()..SAMPLE.find("\n\nMore").unwrap()];
+    assert!(
+        para.split_whitespace()
+            .eq(limits_paragraph(2, 3, 4).split_whitespace())
+    );
+    // Every figure it states but the native limits is the grader's own.
+    let p = limits_paragraph(1, 1, 1);
+    assert!(p.contains("Onuri 1,600,000,000 interpreter steps") && GRADE_POOL == 1_600_000_000);
+    assert!(p.contains("Onuri 33,554,432 interpreter slots"));
+    assert_eq!(onuri_interp::interp::MEM_SLOTS, 33_554_432);
+    assert!(p.contains("TypeScript 2 GiB") && NATIVE_DATA_BYTES == 2 << 30);
+    assert!(p.contains("share 2,700 s") && GRADE_NET == Duration::from_secs(GRADE_NET_SECS));
+    assert_eq!(GRADE_NET_SECS, 2_700);
+    // Malformed: a word changed, a limit out of range or not whole, the mark alone, both marks.
+    let bad = [
+        SAMPLE.replace("Threads are allowed", "Threads are welcome"),
+        SAMPLE.replace("1,600,000,000", "1,700,000,000"),
+        SAMPLE.replace("33,554,432", "33,554,433"),
+        SAMPLE.replace("2,700 s", "2,800 s"),
+        SAMPLE.replace("Rust 2 s", "Rust 0 s"),
+        SAMPLE.replace("Rust 2 s", &format!("Rust {} s", NATIVE_CPU_MAX_SECS + 1)),
+        SAMPLE.replace("Python 3 s", "Python 2.5 s"),
+        SAMPLE.replace("TypeScript 4 s", "TypeScript s"),
+        format!("{POOL_MARK} Onuri 1,600,000,000 interpreter steps.\n"),
+        format!(
+            "{SAMPLE}\n{LIMITS_MARK} Onuri 5 interpreter steps; Rust 1 s; Python 1 s; TypeScript 1 s.\n"
+        ),
+    ];
+    for (i, text) in bad.into_iter().enumerate() {
+        let t = task("sample-bad", text);
+        assert!(limits(t).is_err(), "case {i} should be malformed");
+    }
+    // The largest native limit a text may state.
+    let t = task("sample-max", limits_paragraph(NATIVE_CPU_MAX_SECS, 1, 1));
+    assert_eq!(
+        limits(t).unwrap().unwrap().rust,
+        Duration::from_secs(NATIVE_CPU_MAX_SECS)
+    );
+}
+
+/// `kvlog`'s per-case paragraph still reads, its seconds now CPU seconds.
+#[test]
+fn the_per_case_paragraph_still_reads() {
+    let l = limits(onuri_interp::bench::find("kvlog").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!l.pool);
+    assert_eq!(l.onuri_steps, 600_000_000);
+    assert_eq!(run_timeout("kvlog", Lang::Python), Duration::from_secs(4));
+    assert_eq!(onuri_pool("kvlog"), None);
+}
+
+// Onuri: the step pool.
+
+/// A loop of about `n` steps, in Onuri, run on the first case only (input 1).
+fn onuri_loop_on_first(n: u32) -> String {
+    format!(
+        "    var s = 0u32;\n    if input(0) == 1u32 {{\n        for i in 0u32..{n}u32 {{\n            s = s +% i;\n        }}\n    }}\n    if s == 1u32 {{\n        output(s);\n    }}"
+    )
+}
+
+/// A loop of about `n` steps, in Onuri, run on every case.
+fn onuri_loop(n: u32) -> String {
+    format!(
+        "    var s = 0u32;\n    for i in 0u32..{n}u32 {{\n        s = s +% i;\n    }}\n    if s == 1u32 {{\n        output(s);\n    }}"
+    )
+}
+
+/// The cases of a grade share one pool: each case's budget is what the earlier ones left, the
+/// case that spends it is `timed out` and ends the grade, and the steps charged are exactly the
+/// steps each case took (`onuri_steps_per_case`, the metering). In process and in a child.
+#[test]
+fn the_cases_of_a_grade_share_one_step_pool() {
+    let _s = serial();
+    let name = pool_task("limits-pool", 1);
+    let lang = Lang::Onuri(Candidate::A);
+    let files = echo(lang, &onuri_loop(20_000));
+    let each: Vec<u64> = onuri_steps_per_case(name, &files)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let total: u64 = each.iter().sum();
+    for isolated in [false, true] {
+        if isolated {
+            isolate_onuri_runs(PILOT.into());
+        }
+        // The stated pool: every case passes, and each case's count is the metered one.
+        set_onuri_pool(None);
+        assert_eq!(onuri_pool(name), Some(GRADE_POOL));
+        let g = grade_files(name, lang, &files, true);
+        assert!(g.ok(), "{g:?}");
+        assert_eq!(g.failure, None);
+        assert_eq!(
+            g.steps,
+            each.iter().map(|&n| Some(n)).collect::<Vec<_>>(),
+            "isolated: {isolated}"
+        );
+        // A pool of exactly the total: passes. One step less: the last case spends it.
+        set_onuri_pool(Some(total));
+        let g = grade_files(name, lang, &files, true);
+        assert!(g.ok(), "{g:?}");
+        set_onuri_pool(Some(total - 1));
+        let g = grade_files(name, lang, &files, true);
+        set_onuri_pool(None);
+        assert_eq!((g.passed, g.total), (2, 3), "{g:?}");
+        assert_eq!(g.failure, Some(Failure::TimedOut));
+        assert!(
+            detail(&g).contains("the grade's step pool of"),
+            "{}",
+            detail(&g)
+        );
+        assert_eq!(g.steps[..2], [Some(each[0]), Some(each[1])]);
+        assert!(g.steps[2].unwrap() >= each[2] - 1, "{:?}", g.steps);
+        // The same program under a per-case budget of `total - 1` passes every case: the pool
+        // is what failed it.
+        assert!(total - 1 > each[2]);
+    }
+}
+
+/// A case that spends the pool ends the grade: the cases after it are not run.
+#[test]
+fn a_spent_pool_ends_the_grade() {
+    let _s = serial();
+    let name = pool_task("limits-pool-first", 1);
+    isolate_onuri_runs(PILOT.into());
+    let lang = Lang::Onuri(Candidate::A);
+    set_onuri_pool(Some(100_000));
+    let g = grade_files(
+        name,
+        lang,
+        &echo(lang, &onuri_loop_on_first(1_000_000)),
+        true,
+    );
+    set_onuri_pool(None);
+    assert_eq!((g.passed, g.total), (0, 3), "{g:?}");
+    assert_eq!(g.failure, Some(Failure::TimedOut));
+    assert_eq!(g.steps[1..], [None, None]);
+}
+
+// The grade's wall-clock net.
+
+/// The cases of a grade share a wall-clock net; a case it cuts, and every case after it, fails
+/// as `wall_net`: a tallied failure of the program, never `over_time`. Onuri (in a child, whose
+/// steps would allow far more) and a native program that sleeps (no CPU time).
+#[test]
+fn the_grade_net_is_a_tallied_failure() {
+    let _s = serial();
+    let name = pool_task("limits-net", 600);
+    isolate_onuri_runs(PILOT.into());
+    let mut langs = vec![(
+        Lang::Onuri(Candidate::A),
+        "    loop {\n        if input_len() == 99u32 {\n            break;\n        }\n    }",
+    )];
+    if have("python3") {
+        langs.push((Lang::Python, "import time\ntime.sleep(30)"));
+    }
+    for (lang, pre) in langs {
+        set_grade_net(Duration::from_secs(2));
+        let t = Instant::now();
+        let g = grade_files(name, lang, &echo(lang, pre), true);
+        set_grade_net(GRADE_NET);
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        assert!(!g.ok() && !g.over_time && !g.harness_error, "{g:?}");
+        assert_eq!((g.passed, g.total), (0, 3), "{g:?}");
+        assert_eq!(g.failure, Some(Failure::WallNet), "{g:?}");
+        assert!(g.wall_net);
+        assert!(detail(&g).starts_with("wall net: "), "{}", detail(&g));
+    }
+}
+
+/// A native case's own wall-clock net, `2 L + 30 s`, cuts a program that sleeps under a CPU
+/// limit of 1 s: at 32 s, as `wall_net`.
+#[test]
+fn a_native_case_has_its_own_wall_net() {
+    if !have("python3") {
+        return;
+    }
+    let _s = serial();
+    let name = pool_task("limits-own-net", 1);
+    let lang = Lang::Python;
+    let src = echo(
+        lang,
+        "import time\nif host.input(0) == 1:\n    time.sleep(40)",
+    );
+    let t = Instant::now();
+    let g = grade_files(name, lang, &src, true);
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_secs(32) && took < Duration::from_secs(39),
+        "{took:?}"
+    );
+    assert_eq!((g.passed, g.total), (2, 3), "{g:?}");
+    assert_eq!(g.failure, Some(Failure::WallNet));
+    assert!(
+        detail(&g).contains("its wall-clock net of 32 s"),
+        "{}",
+        detail(&g)
+    );
+}
+
+// The compile limits.
+
+/// The Onuri compile child has 30 s of CPU time, and a compile that passes it fails the grade
+/// as a compile failure (here lowered to 1 s, with the wall clock far above it).
+#[test]
+fn the_onuri_compile_has_a_cpu_limit() {
+    let _s = serial();
+    assert_eq!(ONURI_COMPILE_CPU_SECS, 30);
+    assert_eq!(ONURI_COMPILE_TIMEOUT, Duration::from_secs(120));
+    isolate_onuri_runs(PILOT.into());
+    let n = 20_000;
+    let vs: Vec<String> = (0..n).map(|i| format!("V{i}")).collect();
+    let arms: String = (0..n)
+        .map(|i| format!("        E::V{i} => {{ output({i}); }}\n"))
+        .collect();
+    let slow = format!(
+        "extern fn input(i: u32) -> u32;\nextern fn output(v: u32);\nenum E {{ {} }}\nfn pick(x: u32) -> E {{ if x == 0 {{ return E::V1; }} return E::V0; }}\n#[entry]\nfn main() {{\n    let e = pick(input(0));\n    match e {{\n{arms}    }}\n}}\n",
+        vs.join(", ")
+    );
+    set_onuri_compile_cpu(1);
+    set_onuri_compile_timeout(Duration::from_secs(100));
+    let g = onuri_interp::pilot::grade("conntrack", Candidate::A, &slow, true);
+    set_onuri_compile_cpu(ONURI_COMPILE_CPU_SECS);
+    set_onuri_compile_timeout(ONURI_COMPILE_TIMEOUT);
+    assert!(!g.compiled && !g.over_time, "{g:?}");
+    assert_eq!(
+        g.error.as_deref(),
+        Some("compile exceeded the CPU-time limit of 1 s")
+    );
+    assert_eq!(g.failure, Some(Failure::CompileError));
+}
+
+/// A native compile or check step has a CPU limit and a wall-clock net (120 s and 240 s,
+/// lowered here); a step cut by either is a compile failure, never `over_time`.
+#[test]
+fn native_compiles_have_a_cpu_limit_and_a_wall_net() {
+    let _s = serial();
+    assert_eq!(NATIVE_COMPILE_WALL, Duration::from_secs(240));
+    for lang in natives() {
+        // A wall-clock net of 1 ms: no compile or check step ends in time.
+        set_native_compile_limits(120, Duration::from_millis(1));
+        let g = grade_files("ring", lang, &echo(lang, ""), true);
+        assert!(!g.compiled && !g.over_time, "{lang:?}: {g:?}");
+        assert_eq!(
+            g.error.as_deref(),
+            Some("compile exceeded the time limit of 0.001 s"),
+            "{lang:?}"
+        );
+        assert_eq!(g.failure, Some(Failure::CompileError));
+    }
+    // CPU: `rustc` on a program that takes it more than a second.
+    if have("rustc") {
+        let body: String = (0..3000)
+            .map(|i| format!("    let v{i}: Vec<u64> = (0..{i}u64).map(|x| x * {i} + 1).collect();\n    host::output(v{i}.len() as u32 * 0);\n"))
+            .collect();
+        set_native_compile_limits(1, Duration::from_secs(200));
+        let t = Instant::now();
+        let g = grade_files(
+            "ring",
+            Lang::Rust,
+            &[("main.rs".into(), format!("fn main() {{\n{body}}}\n"))],
+            true,
+        );
+        set_native_compile_limits(120, NATIVE_COMPILE_WALL);
+        assert!(!g.compiled && !g.over_time, "{g:?}");
+        assert_eq!(
+            g.error.as_deref(),
+            Some("compile exceeded the CPU-time limit of 1 s"),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+    set_native_compile_limits(120, NATIVE_COMPILE_WALL);
+    // Data: `rustc` evaluating a 5 GiB const is refused its memory under `RLIMIT_DATA` 4 GiB
+    // (without it, it held 8 GiB within 6 s here, until a cgroup of that size killed it).
+    if have("rustc") {
+        let src = "const A: [u8; 5 << 30] = [1; 5 << 30];\nfn main() {\n    host::output(A[std::hint::black_box(7)] as u32);\n}\n";
+        let g = grade_files("ring", Lang::Rust, &[("main.rs".into(), src.into())], true);
+        assert!(!g.compiled, "{g:?}");
+        assert!(
+            g.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("tried to allocate more memory than available to compiler"),
+            "{g:?}"
+        );
+    }
+    // The limits restored, the same programs compile and pass.
+    for lang in natives() {
+        let g = grade_files(
+            "ring",
+            lang,
+            &[(format!("main.{}", lang.ext()), reference("ring", lang))],
+            true,
+        );
+        assert!(g.ok(), "{lang:?}: {g:?}");
+    }
+}
+
+fn reference(task: &str, lang: Lang) -> String {
+    std::fs::read_to_string(format!(
+        "{}/../pilot/reference/{task}.{}",
+        env!("CARGO_MANIFEST_DIR"),
+        lang.ext()
+    ))
+    .unwrap()
+}
+
+// Native cases: each limit is set, and each ends a program that passes it.
+
+/// What a native program reports of its own limits, as its error: `limits CPU DATA AS FSIZE
+/// OOM` (seconds, bytes, `oom_score_adj`), from `/proc/self/limits`.
+fn report_limits(lang: Lang) -> String {
+    match lang {
+        Lang::Python => "def lim(name):\n    for l in open('/proc/self/limits'):\n        if l.startswith(name):\n            return l.split()[-3]\nraise RuntimeError('limits %s %s %s %s %s' % (lim('Max cpu time'), lim('Max data size'), lim('Max address space'), lim('Max file size'), open('/proc/self/oom_score_adj').read().strip()))".into(),
+        Lang::Ts => "import * as fsx from \"node:fs\";\nconst t = fsx.readFileSync(\"/proc/self/limits\", \"utf-8\").split(\"\\n\");\nconst lim = (n: string) => { const w = t.find((l) => l.startsWith(n))!.trim().split(/ +/); return w[w.length - 3]; };\nthrow new Error([\"limits\", lim(\"Max cpu time\"), lim(\"Max data size\"), lim(\"Max address space\"), lim(\"Max file size\"), fsx.readFileSync(\"/proc/self/oom_score_adj\", \"utf-8\").trim(), process.execArgv.join(\",\")].join(\" \"));".into(),
+        Lang::Rust => "    let t = std::fs::read_to_string(\"/proc/self/limits\").unwrap();\n    let lim = |n: &str| t.lines().find(|l| l.starts_with(n)).unwrap().split_whitespace().rev().nth(2).unwrap().to_string();\n    let oom = std::fs::read_to_string(\"/proc/self/oom_score_adj\").unwrap();\n    eprintln!(\"limits {} {} {} {} {}\", lim(\"Max cpu time\"), lim(\"Max data size\"), lim(\"Max address space\"), lim(\"Max file size\"), oom.trim());\n    std::process::exit(1);".into(),
+        Lang::Onuri(_) => unreachable!(),
+    }
+}
+
+/// Every native case runs under `RLIMIT_CPU` (the stated seconds), `RLIMIT_DATA`, `RLIMIT_AS`,
+/// `RLIMIT_FSIZE` and `oom_score_adj` 1000, and Node.js with its heap flag, as the case's own
+/// `/proc/self` shows them.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_cases_run_under_their_limits() {
+    let _s = serial();
+    let name = pool_task("limits-set", 7);
+    for lang in natives() {
+        let g = grade_files(name, lang, &echo(lang, &report_limits(lang)), true);
+        let (data, addr) = match lang {
+            Lang::Ts => (TS_DATA_BYTES, TS_AS_BYTES),
+            _ => (NATIVE_DATA_BYTES, NATIVE_AS_BYTES),
+        };
+        let want = format!("limits 7 {data} {addr} {NATIVE_FSIZE_BYTES} 1000");
+        assert!(detail(&g).contains(&want), "{lang:?}: {}", detail(&g));
+        if lang == Lang::Ts {
+            assert!(
+                detail(&g).contains("--max-old-space-size=2048"),
+                "{}",
+                detail(&g)
+            );
+        }
+    }
+    assert_eq!(
+        (TS_DATA_BYTES, TS_AS_BYTES, NATIVE_AS_BYTES),
+        (3 << 30, 8 << 30, 4 << 30)
+    );
+    assert_eq!(NATIVE_FSIZE_BYTES, 256 << 20);
+}
+
+/// `RLIMIT_CPU`: a program that computes past its stated CPU limit (1 s) is killed and fails
+/// as `timed_out`, in each native language; the same program with the loop left out passes.
+#[test]
+fn the_cpu_limit_ends_a_native_program() {
+    let _s = serial();
+    let name = pool_task("limits-cpu", 1);
+    for lang in natives() {
+        let spin = match lang {
+            Lang::Python => "while host.input(0) == 1:\n    pass",
+            Lang::Ts => "while (host.input(0) === 1) {}",
+            _ => {
+                "    let mut x = 0u64;\n    while host::input(0) == 1 {\n        x = std::hint::black_box(x + 1);\n    }"
+            }
+        };
+        let t = Instant::now();
+        let g = grade_files(name, lang, &echo(lang, spin), true);
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "{lang:?}: {:?}",
+            t.elapsed()
+        );
+        assert_eq!((g.passed, g.total), (2, 3), "{lang:?}: {g:?}");
+        assert_eq!(g.failure, Some(Failure::TimedOut), "{lang:?}: {g:?}");
+        assert!(
+            detail(&g).contains("CPU-time limit of 1 s"),
+            "{lang:?}: {}",
+            detail(&g)
+        );
+        let g = grade_files(name, lang, &echo(lang, ""), true);
+        assert!(g.ok(), "{lang:?}: {g:?}");
+    }
+}
+
+/// `RLIMIT_DATA` (and Node.js's heap): a program that allocates past the stated 2 GiB fails as
+/// `memory_limit`, in each native language, without touching the memory: the allocation is
+/// refused. TypeScript also fills its JavaScript heap past `--max-old-space-size`.
+#[test]
+fn the_data_limit_ends_a_native_program() {
+    let _s = serial();
+    let name = pool_task("limits-data", 60);
+    for lang in natives() {
+        let alloc = match lang {
+            Lang::Python => "b = bytearray(3 << 30)",
+            Lang::Ts => "const b = Buffer.alloc(3.5 * 2 ** 30);",
+            _ => "    let v = vec![1u8; 3 << 30];\n    host::output(v[v.len() - 1] as u32 * 0);",
+        };
+        let g = grade_files(name, lang, &echo(lang, alloc), true);
+        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{lang:?}: {g:?}");
+        assert_eq!(g.passed, 0, "{lang:?}: {g:?}");
+    }
+    if have("node") {
+        // Arrays of numbers until the heap's 2,048 MiB are full (about 2 GiB of real memory).
+        let fill = "const keep: number[][] = [];\nwhile (host.input(0) === 1) keep.push(new Array(1 << 20).fill(1.5));";
+        let t = Instant::now();
+        let g = grade_files(name, Lang::Ts, &echo(Lang::Ts, fill), true);
+        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{g:?}");
+        assert!(detail(&g).contains("heap out of memory"), "{}", detail(&g));
+        assert_eq!((g.passed, g.total), (2, 3), "{g:?} {:?}", t.elapsed());
+    }
+}
+
+/// `RLIMIT_AS`, the second net, against the first judge's reproducer: a shared anonymous
+/// mapping, which `RLIMIT_DATA` does not count, is refused past 4 GiB of address space.
+#[test]
+fn the_address_space_limit_refuses_a_shared_mapping() {
+    if !have("python3") {
+        return;
+    }
+    let _s = serial();
+    let name = pool_task("limits-as", 60);
+    let src = echo(Lang::Python, "import mmap\nm = mmap.mmap(-1, 5 << 30)");
+    let g = grade_files(name, Lang::Python, &src, true);
+    assert_eq!(g.failure, Some(Failure::MemoryLimit), "{g:?}");
+    assert!(
+        detail(&g).contains("Cannot allocate memory"),
+        "{}",
+        detail(&g)
+    );
+    // Flagged as well: `mmap` is reached through `import`, which is not; `open(` is not used.
+}
+
+/// `RLIMIT_FSIZE`: a program that writes a file past the limit (lowered to 1 MiB) fails, in
+/// each native language.
+#[test]
+fn the_file_size_limit_ends_a_native_program() {
+    let _s = serial();
+    let name = pool_task("limits-fsize", 60);
+    for lang in natives() {
+        let write = match lang {
+            Lang::Python => "open('big', 'wb').write(b'x' * (2 << 20))",
+            Lang::Ts => {
+                "import * as fsx from \"node:fs\";\nfsx.writeFileSync(\"big\", Buffer.alloc(2 << 20));"
+            }
+            _ => "    std::fs::write(\"big\", vec![0u8; 2 << 20]).unwrap();",
+        };
+        set_native_fsize(1 << 20);
+        let g = grade_files(name, lang, &echo(lang, write), true);
+        set_native_fsize(NATIVE_FSIZE_BYTES);
+        assert_eq!(g.passed, 0, "{lang:?}: {g:?}");
+        assert!(!g.ok());
+        // Under the stated limit the same program passes.
+        let g = grade_files(name, lang, &echo(lang, write), true);
+        assert!(g.ok(), "{lang:?}: {g:?}");
+    }
+}
+
+// The flagged words.
+
+/// Each of the decision's words is flagged in its language, in the grade and in the line
+/// `pilot grade` prints for the researchers, and a flag never fails the grade by itself.
+#[test]
+fn the_flagged_words_are_recorded_and_never_fail() {
+    let _s = serial();
+    let words: [(Lang, &[&str], &str); 3] = [
+        (
+            Lang::Python,
+            &[
+                "fork",
+                "posix",
+                "import os",
+                "from os",
+                "multiprocessing",
+                "concurrent.futures",
+                "pty",
+                "spawn",
+                "open(",
+                "os.",
+                "subprocess",
+                "ctypes",
+            ],
+            "#",
+        ),
+        (
+            Lang::Ts,
+            &["child_process", "cluster", "spawn", "node:fs", "\"fs\""],
+            "//",
+        ),
+        (
+            Lang::Rust,
+            &["process", "Command", "std::fs", "File::"],
+            "//",
+        ),
+    ];
+    for (lang, list, comment) in words {
+        if !natives().contains(&lang) {
+            continue;
+        }
+        for w in list {
+            let src = format!("{comment} {w}\n{}", reference("ring", lang));
+            let g = grade_files("ring", lang, &[(format!("main.{}", lang.ext()), src)], true);
+            assert!(g.ok(), "{lang:?} `{w}`: {g:?}");
+            assert!(
+                g.flags.iter().any(|f| f == w),
+                "{lang:?} `{w}`: {:?}",
+                g.flags
+            );
+        }
+        // A reference without them has no flag.
+        let g = grade_files(
+            "ring",
+            lang,
+            &[(format!("main.{}", lang.ext()), reference("ring", lang))],
+            true,
+        );
+        assert!(g.ok() && g.flags.is_empty(), "{lang:?}: {g:?}");
+    }
+    // Threads are not flagged.
+    if have("python3") {
+        let src = format!("import threading\n{}", reference("ring", Lang::Python));
+        let g = grade_files("ring", Lang::Python, &[("main.py".into(), src)], true);
+        assert!(g.ok() && g.flags.is_empty(), "{g:?}");
+    }
+}
+
+// Through `pilot grade`: the full grading path (isolation, `unshare`).
+
+/// Write `src` to a fresh file named `name` and run `pilot grade <task> <lang>` on it, with
+/// `pre` (a shell prefix) around the grader: (exit status, stdout, stderr).
+fn pilot_grade(pre: &str, task: &str, lang: &str, name: &str, src: &str) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!(
+        "onuri-limits-{}-{}",
+        std::process::id(),
+        name.replace('.', "-")
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    std::fs::write(&file, src).unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("{pre} exec \"$@\""), "sh", PILOT])
+        .args(["grade", task, lang, file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The judges' reproducers that the grader answers, through `pilot grade`: the first judge's
+/// shared `mmap` (refused by `RLIMIT_AS`), and the second judge's forked children (each child
+/// under the same per-process limits, and the spelling flagged; what the tree holds together
+/// is the per-grade cgroup's, decision 4 item 3). Where `pilot grade` cannot isolate native
+/// runs (no user namespaces), it refuses them, as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_judges_reproducers_fail_through_pilot_grade() {
+    if !have("python3") {
+        return;
+    }
+    let mmap = "import mmap\nm = mmap.mmap(-1, 5 << 30)\nfor i in range(0, 5 << 30, 4096): m[i] = 1\nprint('filled')\n";
+    let fork = "from os import fork, wait, _exit\nkids = 0\nfor _ in range(4):\n    if fork() == 0:\n        b = bytearray(150 << 20)\n        for i in range(0, len(b), 4096): b[i] = 1\n        print(\"child filled 150 MiB\", flush=True); _exit(0)\n    kids += 1\nfor _ in range(kids): wait()\n";
+    // The same tree, each child past `RLIMIT_DATA`: every child fails its allocation.
+    let fork_big = "from os import fork, waitpid, _exit\npids = []\nfor _ in range(4):\n    pid = fork()\n    if pid == 0:\n        try:\n            bytearray(3 << 30)\n            _exit(0)\n        except MemoryError:\n            _exit(7)\n    pids.append(pid)\ncodes = [waitpid(p, 0)[1] >> 8 for p in pids]\nraise RuntimeError('children %s' % codes)\n";
+    for (name, src, kind) in [
+        ("mmap.py", mmap, "memory_limit"),
+        ("fork.py", fork, "wrong_output"),
+        ("forkbig.py", fork_big, "crashed"),
+    ] {
+        let (code, out, err) = pilot_grade("", "router", "python", name, src);
+        if code == 2 && err.contains("cannot isolate native runs") {
+            eprintln!("note: no user namespaces here; skipping the full-path reproducers");
+            return;
+        }
+        assert_eq!(code, 1, "{name}: {out} {err}");
+        assert!(out.contains("\"ok\": false"), "{name}: {out}");
+        assert!(
+            err.contains(&format!("\"failure\": \"{kind}\"")),
+            "{name}: {err}"
+        );
+        if name.starts_with("fork") {
+            assert!(
+                err.contains("\"flags\": [\"fork\", \"from os\"]"),
+                "{name}: {err}"
+            );
+        }
+        if name == "forkbig.py" {
+            assert!(err.contains("children [7, 7, 7, 7]"), "{err}");
+        }
+    }
+    // `oom_score_adj` and the limits hold inside the case's own namespace too.
+    let report = echo(Lang::Python, &report_limits(Lang::Python))[0]
+        .1
+        .clone();
+    let (_, _, err) = pilot_grade("", "kvlog", "python", "report.py", &report);
+    assert!(
+        err.contains(&format!(
+            "limits 4 {NATIVE_DATA_BYTES} {NATIVE_AS_BYTES} {NATIVE_FSIZE_BYTES} 1000"
+        )),
+        "{err}"
+    );
+    // And the CPU limit (kvlog states Python 4 s): the kernel kills the case at 4 s.
+    let (code, _, err) = pilot_grade("", "kvlog", "python", "spin.py", "while True:\n    pass\n");
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("CPU-time limit of 4 s"), "{err}");
+    assert!(err.contains("\"failure\": \"timed_out\""), "{err}");
+}
+
+/// The fail-closed probe (ADR-0042 decision 13) runs under the largest limits a case child
+/// gets: CPU 2,705 s (the grade's net plus 5 s), 8 GiB of address space, 4 GiB of data. A
+/// harder limit around the grader fails the probe, and `pilot grade` grades nothing (exit 2).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_probe_runs_under_the_largest_limits() {
+    let src = std::fs::read_to_string(format!(
+        "{}/../pilot/reference/conntrack.a.onu",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for (pre, want) in [
+        ("ulimit -t 2704 &&", 2),
+        ("ulimit -t 2705 &&", 0),
+        (
+            &format!("ulimit -v {} &&", (TS_AS_BYTES >> 10) - 1) as &str,
+            2,
+        ),
+        (&format!("ulimit -v {} &&", TS_AS_BYTES >> 10), 0),
+        (&format!("ulimit -d {} &&", (4u64 << 20) - 1), 2),
+        (
+            &format!("ulimit -f {} &&", (NATIVE_FSIZE_BYTES >> 9) - 1),
+            2,
+        ),
+    ] {
+        let (code, out, err) = pilot_grade(pre, "conntrack", "A", "c.onu", &src);
+        assert_eq!(code, want, "`{pre}`: {out} {err}");
+        if want == 2 {
+            assert!(err.contains("cannot isolate Onuri runs"), "{err}");
+            assert!(out.is_empty());
+        }
+    }
+}
