@@ -43,11 +43,14 @@ pub struct Grade {
     pub detail: Option<String>,
     pub passed: usize,
     pub total: usize,
+    /// The grade passed its deadline ([`GRADE_DEADLINE`]) before every case ran: a limit of the
+    /// grader, not a result of the program (ADR-0042 decision 12). Never `ok`.
+    pub over_time: bool,
 }
 
 impl Grade {
     pub fn ok(&self) -> bool {
-        self.compiled && self.passed == self.total
+        self.compiled && self.passed == self.total && !self.over_time
     }
 }
 
@@ -372,9 +375,16 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         {
             break;
         }
+        if past_grade_deadline() {
+            return over_time(true, passed, cs.len());
+        }
         ran += 1;
         let input = &cs[k];
         let result = run(input);
+        // A case cut short by the grade's deadline is not the program's failure.
+        if result.is_err() && past_grade_deadline() {
+            return over_time(true, passed, cs.len());
+        }
         let want = expected(task, input);
         let want_trace = want_trace(task, input, &want);
         let runtime = result.is_err();
@@ -436,6 +446,7 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         detail,
         passed,
         total: ran,
+        over_time: false,
     }
 }
 
@@ -477,6 +488,83 @@ fn not_compiled(total: usize, e: String) -> Grade {
         detail: Some(e),
         passed: 0,
         total,
+        over_time: false,
+    }
+}
+
+/// How long one grade may take, compile and every case together, before it ends as
+/// [`over_time`]: below the 3,600 s after which `bench/stage2/sandbox.py` kills the grader,
+/// so that the grader itself reports it (ADR-0042 decision 12). The cases' own limits still
+/// apply; the deadline cuts the case in progress short.
+pub const GRADE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3000);
+
+/// The deadline of a grade started from now on; tests lower it ([`set_grade_deadline`]).
+static GRADE_DEADLINE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(GRADE_DEADLINE.as_millis() as u64);
+
+/// Set the deadline of grades started from now on. For tests of the deadline.
+pub fn set_grade_deadline(limit: std::time::Duration) {
+    GRADE_DEADLINE_MS.store(
+        limit.as_millis() as u64,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+fn grade_deadline() -> std::time::Duration {
+    std::time::Duration::from_millis(GRADE_DEADLINE_MS.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+thread_local! {
+    /// When the grade in progress on this thread must end.
+    static GRADE_END: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run the grade `f` under the grade deadline; a grade inside another keeps the outer one's.
+fn with_grade_deadline<T>(f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            GRADE_END.with(|e| e.set(None));
+        }
+    }
+    if GRADE_END.with(|e| e.get()).is_some() {
+        return f();
+    }
+    GRADE_END.with(|e| e.set(std::time::Instant::now().checked_add(grade_deadline())));
+    let _clear = Clear;
+    f()
+}
+
+/// `limit`, or less if the grade's deadline comes first.
+fn capped(limit: std::time::Duration) -> std::time::Duration {
+    match GRADE_END.with(|e| e.get()) {
+        Some(end) => limit.min(end.saturating_duration_since(std::time::Instant::now())),
+        None => limit,
+    }
+}
+
+fn past_grade_deadline() -> bool {
+    GRADE_END
+        .with(|e| e.get())
+        .is_some_and(|end| std::time::Instant::now() >= end)
+}
+
+/// The grade of a submission whose grade passed its deadline: not `ok`, and marked
+/// `over_time`, so a harness counts it as its own failure, not the program's.
+fn over_time(compiled: bool, passed: usize, total: usize) -> Grade {
+    let e = format!(
+        "grade exceeded the time limit of {} s",
+        grade_deadline().as_secs_f64()
+    );
+    Grade {
+        compiled,
+        error: Some(e.clone()),
+        detail: Some(format!(
+            "{e} ({passed} of {total} cases passed before it; a limit of the grader, not a result of the program)"
+        )),
+        passed,
+        total,
+        over_time: true,
     }
 }
 
@@ -511,8 +599,15 @@ pub fn grade(task: &str, cand: Candidate, src: &str, hidden: bool) -> Grade {
 /// After [`isolate_onuri_runs`] this process does not parse, compile or check the submission:
 /// a child process does, under the same address-space limit as a case and a wall-clock limit
 /// of its own ([`set_onuri_compile_timeout`]), and reports the first error as data (ADR-0042
-/// decision 9). The grade is the one an in-process compile gives, the same error text.
+/// decision 9). The grade is the one an in-process compile gives, the same error text. The
+/// child compiles once per grade and writes the checked module ([`crate::ir::wire`]), which
+/// each case's child loads instead of compiling again. The whole grade has a deadline
+/// ([`GRADE_DEADLINE`], ADR-0042 decision 12).
 pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidden: bool) -> Grade {
+    with_grade_deadline(|| grade_onuri_in(task, cand, files, hidden))
+}
+
+fn grade_onuri_in(task: &str, cand: Candidate, files: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
     let package = !(files.len() == 1 && files[0].0 == "main.onu");
     let steps = onuri_steps(task);
@@ -528,9 +623,14 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
             std::fs::write(&file, &files[0].1).expect("write the submission");
             file
         };
-        // Compile and check once, in a child; each case's child compiles again to run it.
-        if let Err(e) = compile_onuri_child(exe, cand, &file, &dir) {
+        // Compile and check once, in a child, which writes the checked module for the cases'
+        // children (ADR-0042 decision 9).
+        let module = dir.join(MODULE_FILE);
+        if let Err(e) = compile_onuri_child(exe, cand, &file, &module, &dir) {
             let _ = std::fs::remove_dir_all(&dir);
+            if past_grade_deadline() {
+                return over_time(false, 0, cs.len());
+            }
             return not_compiled(cs.len(), e);
         }
         let mut timed_out = false;
@@ -538,7 +638,7 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
             if timed_out {
                 return Err("not run: an earlier case timed out".into());
             }
-            let r = run_onuri_child(exe, cand, &file, input, &dir, steps, has_limits(task));
+            let r = run_onuri_child(exe, &module, input, &dir, steps, has_limits(task));
             timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
             r
         });
@@ -557,7 +657,7 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
         if timed_out {
             return Err("not run: an earlier case timed out".into());
         }
-        let r = run_onuri_case(&m, input, steps, wall);
+        let r = run_onuri_case(&m, input, steps, capped(wall));
         timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
         r
     })
@@ -605,26 +705,49 @@ fn run_onuri_case(
     steps: u64,
     wall: std::time::Duration,
 ) -> Result<Run, String> {
-    crate::interp::with_stack(|| {
-        let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
-        vm.step_limit = Some(steps);
-        vm.deadline = Some(std::time::Instant::now() + wall);
-        vm.run_entry().map_err(|d| {
-            // The budget or the deadline: a timeout (`TIMED_OUT ...`), not a runtime error.
-            if d.msg.starts_with(TIMED_OUT) {
-                d.msg.clone()
-            } else {
-                d.to_json()
-            }
-        })?;
-        vm.host.finish()?;
-        Ok(Run {
-            output: vm.host.output.clone(),
-            trace: vm.host.trace.clone(),
-            heap_ops: vm.stats.heap_ops,
-            byte_copies: vm.stats.byte_copies,
-        })
+    crate::interp::with_stack(|| run_onuri_case_here(m, input, steps, wall))
+}
+
+/// [`run_onuri_case`] on this thread's stack.
+fn run_onuri_case_here(
+    m: &crate::ir::Module,
+    input: &[u32],
+    steps: u64,
+    wall: std::time::Duration,
+) -> Result<Run, String> {
+    let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
+    vm.step_limit = Some(steps);
+    vm.deadline = Some(std::time::Instant::now() + wall);
+    vm.run_entry().map_err(|d| {
+        // The budget or the deadline: a timeout (`TIMED_OUT ...`), not a runtime error.
+        if d.msg.starts_with(TIMED_OUT) {
+            d.msg.clone()
+        } else {
+            d.to_json()
+        }
+    })?;
+    vm.host.finish()?;
+    Ok(Run {
+        output: vm.host.output.clone(),
+        trace: vm.host.trace.clone(),
+        heap_ops: vm.stats.heap_ops,
+        byte_copies: vm.stats.byte_copies,
     })
+}
+
+/// The module that the compile child wrote to `path` ([`crate::ir::wire`]), after it passed
+/// `check::check` there. The bytes are data: a malformed file is an error, never a panic, and
+/// `Machine::new` runs `check::verify` on the module before anything runs, as for every run.
+/// `check::check` is not run again: only the compile child writes the file, before any of the
+/// submission runs, in the grader's own temp directory, and a running submission reaches no
+/// file (`TaskHost` has only input, output and the trace); so the module is the one that was
+/// checked, as the module a case child compiled from source again was before (ADR-0042
+/// decision 9). Re-running it would cost about as much as the compile of a large module
+/// ("Evidence, compile once").
+fn load_module(path: &std::path::Path) -> Result<crate::ir::Module, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("the compiled module cannot be read: {e}"))?;
+    crate::ir::wire::decode(&bytes).map_err(|e| format!("the compiled module is malformed: {e}"))
 }
 
 /// The step budget of an Onuri run of a task that states no time limit: far above what any
@@ -730,6 +853,32 @@ const RUN_REPORT_BYTES: u64 = 64 << 20;
 /// The first argument of a child process that compiles and checks an Onuri submission.
 const COMPILE_ARG: &str = "__onuri-compile";
 
+/// The first argument of a child process that only answers [`PROBE_REPLY`]: proof that the
+/// grader can start its children ([`isolate_onuri_runs_checked`]).
+const PROBE_ARG: &str = "__onuri-probe";
+const PROBE_REPLY: &str = "onuri-isolation-ok\n";
+
+/// The file in a grade's temp directory where the compile child writes the checked module
+/// ([`crate::ir::wire`]) that each case's child loads.
+const MODULE_FILE: &str = "module.oirb";
+
+/// The largest checked module the compile child writes, in bytes. The file lies in the
+/// grader's temp directory, which in the benchmark sandbox is memory (a private tmpfs), and a
+/// source of a few MiB can compile to a module a hundred times larger; the largest reference
+/// module is far below a megabyte. A larger one fails the compile with
+/// `compile exceeded the size limit …` (ADR-0042 decision 9).
+pub const ONURI_MODULE_BYTES: u64 = 256 << 20;
+
+/// The size limit of the compiled module of grades started from now on, passed to the compile
+/// child; tests lower it ([`set_onuri_module_bytes`]).
+static ONURI_MODULE_LIMIT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(ONURI_MODULE_BYTES);
+
+/// Set the size limit of the compiled module of isolated grades. For tests of the limit.
+pub fn set_onuri_module_bytes(bytes: u64) {
+    ONURI_MODULE_LIMIT.store(bytes, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The most bytes of a child's results or error output the grader reads: far more than a
 /// diagnostic takes, so a well-behaved child's report is never cut.
 const CHILD_REPORT_BYTES: u64 = 1 << 20;
@@ -738,9 +887,46 @@ const TIMED_OUT: &str = "timed out";
 
 /// Run every Onuri case [`grade`] checks in a child process of `exe`. `exe` must call
 /// [`run_case_if_child`] first thing in its `main` (the `pilot` and `bench-hidden` binaries do).
-/// Only the first call has an effect.
+/// Only the first call has an effect. A binary that grades untrusted submissions uses
+/// [`isolate_onuri_runs_checked`], which refuses to go on without isolation.
 pub fn isolate_onuri_runs(exe: std::path::PathBuf) {
     let _ = CASE_RUNNER.set(exe);
+}
+
+/// [`isolate_onuri_runs`] for a binary that grades untrusted submissions, given
+/// `std::env::current_exe()`: fails, and isolates nothing, when the executable is unknown or a
+/// child of it under the grader's limits does not answer (no `/bin/sh`, an executable that
+/// does not call [`run_case_if_child`]). The caller must then not grade: grading in its own
+/// process is for the library's tests only (ADR-0042 decision 13).
+pub fn isolate_onuri_runs_checked(exe: std::io::Result<std::path::PathBuf>) -> Result<(), String> {
+    use std::io::Read;
+    let exe =
+        exe.map_err(|e| format!("cannot isolate Onuri runs: no path to this executable ({e})"))?;
+    let fail = |why: String| format!("cannot isolate Onuri runs: {why} (`{}`)", exe.display());
+    let limit = std::time::Duration::from_secs(10);
+    let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
+    let mut child = limited_command(&exe, mem, limit)
+        .arg(PROBE_ARG)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| fail(format!("a child process does not start: {e}")))?;
+    let status = wait_limited(&mut child, limit).map_err(&fail)?;
+    let mut out = String::new();
+    if let Some(o) = child.stdout.as_mut() {
+        let _ = o.take(64).read_to_string(&mut out);
+    }
+    match status {
+        Some(s) if s.success() && out == PROBE_REPLY => {}
+        _ => {
+            return Err(fail(
+                "a child process under the grader's limits did not answer".into(),
+            ));
+        }
+    }
+    isolate_onuri_runs(exe);
+    Ok(())
 }
 
 /// Lower the per-case limit of isolated Onuri runs (default: the 30 s of every language). For
@@ -752,38 +938,35 @@ pub fn set_onuri_run_timeout(limit: std::time::Duration) {
     );
 }
 
-/// If this process was started by [`grade`] to run one Onuri case, run it, write the results to
-/// stdout and give the exit code; otherwise `None`. Call it first thing in `main`.
+/// If this process was started by [`grade`] to compile a submission or run one Onuri case, do
+/// it, write the results to stdout and give the exit code; otherwise `None`. Call it first
+/// thing in `main`.
 pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some(COMPILE_ARG) {
-        return Some(compile_child(&args));
-    }
-    if args.get(1).map(String::as_str) != Some(RUN_CASE_ARG) {
-        return None;
+    match args.get(1).map(String::as_str) {
+        Some(COMPILE_ARG) => return Some(compile_child(&args)),
+        Some(PROBE_ARG) => return Some(write_out(PROBE_REPLY)),
+        Some(RUN_CASE_ARG) => {}
+        _ => return None,
     }
     let steps = args
-        .get(5)
+        .get(4)
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_ONURI_STEPS);
-    let (Some(cand), Some(file), Some(input)) = (args.get(2), args.get(3), args.get(4)) else {
+    let (Some(module), Some(input)) = (args.get(2), args.get(3)) else {
         return Some(std::process::ExitCode::from(2));
     };
-    let cand = parse_cand(cand);
     let input: Vec<u32> = input
         .split(',')
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().unwrap_or(0))
         .collect();
-    let path = std::path::Path::new(file);
-    let compiled = if path.is_dir() {
-        crate::front::modules::compile_dir(path, cand).map(|p| p.module)
-    } else {
-        compile_with(&std::fs::read_to_string(path).unwrap_or_default(), cand)
-    };
-    let result = compiled
-        .map_err(|d| d.to_json())
-        .and_then(|m| run_onuri_case(&m, &input, steps, onuri_wall_limit(true)));
+    let path = std::path::Path::new(module);
+    // Loaded, checked, run and dropped on the large stack: a module's types may nest deep.
+    let result = crate::interp::with_stack(|| {
+        load_module(path)
+            .and_then(|m| run_onuri_case_here(&m, &input, steps, onuri_wall_limit(true)))
+    });
     let mut text = String::new();
     match result {
         Err(e) => text += &format!("error {}\n", e.replace('\n', " ")),
@@ -798,13 +981,17 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
         }
     }
     text += "end\n";
+    Some(write_out(&text))
+}
+
+/// Write `text` to stdout: success, or failure if it could not be written.
+fn write_out(text: &str) -> std::process::ExitCode {
     use std::io::Write;
-    let ok = std::io::stdout().write_all(text.as_bytes()).is_ok();
-    Some(if ok {
+    if std::io::stdout().write_all(text.as_bytes()).is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
-    })
+    }
 }
 
 fn parse_cand(c: &str) -> Candidate {
@@ -816,12 +1003,17 @@ fn parse_cand(c: &str) -> Candidate {
 }
 
 /// The child process of [`compile_onuri_child`]: compile and check the submission at
-/// `args[3]` (a package directory or a single file) under candidate `args[2]`, and write
-/// `ok` or `error` and the first diagnostic to stdout, then `end`.
+/// `args[3]` (a package directory or a single file) under candidate `args[2]`, write the
+/// checked module to `args[4]` ([`crate::ir::wire`]) if it takes at most `args[5]` bytes, and
+/// write `ok`, `too large`, or `error` and the first diagnostic to stdout, then `end`.
 fn compile_child(args: &[String]) -> std::process::ExitCode {
-    let (Some(cand), Some(file)) = (args.get(2), args.get(3)) else {
+    let (Some(cand), Some(file), Some(out)) = (args.get(2), args.get(3), args.get(4)) else {
         return std::process::ExitCode::from(2);
     };
+    let max = args
+        .get(5)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(ONURI_MODULE_BYTES);
     let cand = parse_cand(cand);
     let path = std::path::Path::new(file);
     let result = if path.is_dir() {
@@ -833,27 +1025,43 @@ fn compile_child(args: &[String]) -> std::process::ExitCode {
         compile_checked(cand, &[("main.onu".into(), src)], false)
     };
     let text = match result {
-        Ok(_) => "ok\nend\n".to_string(),
+        Ok(m) => {
+            let bytes = crate::ir::wire::encode(&m);
+            if bytes.len() as u64 > max {
+                "too large\nend\n".to_string()
+            } else if std::fs::write(out, bytes).is_ok() {
+                "ok\nend\n".to_string()
+            } else {
+                // Not a diagnostic: the grader reports the compile as crashed.
+                return std::process::ExitCode::FAILURE;
+            }
+        }
         Err(e) => format!("error\n{e}\nend\n"),
     };
-    use std::io::Write;
-    if std::io::stdout().write_all(text.as_bytes()).is_ok() {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    }
+    write_out(&text)
 }
 
 /// A command that runs `exe` as a child of the grader. On Unix the child runs under an
-/// address-space limit (`ulimit -v`, RLIMIT_AS) of `mem` bytes, set by a shell that then
-/// becomes `exe`: a submission that exhausts memory ends its own process, not the machine.
+/// address-space limit (`ulimit -v`, RLIMIT_AS) of `mem` bytes and a CPU-time limit
+/// (`ulimit -t`, RLIMIT_CPU) of `wall` rounded up plus 5 s, set by a shell that then becomes
+/// `exe`: a submission that exhausts memory ends its own process, not the machine, and a child
+/// whose grader was killed before its wall-clock limit ended it still ends (#209 item 1; the
+/// interpreter and the compiler use one thread at a time, so CPU time never passes wall time).
 /// Elsewhere there is no such limit.
-fn limited_command(exe: &std::path::Path, mem: u64) -> std::process::Command {
+fn limited_command(
+    exe: &std::path::Path,
+    mem: u64,
+    wall: std::time::Duration,
+) -> std::process::Command {
     use std::process::Command;
     if cfg!(unix) {
+        let cpu = wall.as_secs() + u64::from(wall.subsec_nanos() > 0) + 5;
         let mut c = Command::new("/bin/sh");
         c.arg("-c")
-            .arg(format!("ulimit -v {} && exec \"$@\"", mem / 1024))
+            .arg(format!(
+                "ulimit -v {} && ulimit -t {cpu} && exec \"$@\"",
+                mem / 1024
+            ))
             .arg("sh")
             .arg(exe);
         c
@@ -892,13 +1100,15 @@ fn read_capped(path: &std::path::Path) -> String {
 }
 
 /// Compile and check the Onuri submission at `file` in a child process of `exe` (see
-/// [`compile_child`]), under the address-space limit of a case and the compile time limit.
-/// `Err` is the grade's error: the first diagnostic, as an in-process compile gives it, or
-/// that the compile passed a limit or crashed.
+/// [`compile_child`]), under the address-space limit of a case and the compile time limit
+/// (or the grade's deadline, if that comes first); the child writes the checked module to
+/// `module`. `Err` is the grade's error: the first diagnostic, as an in-process compile gives
+/// it, or that the compile passed a limit or crashed.
 fn compile_onuri_child(
     exe: &std::path::Path,
     cand: Candidate,
     file: &std::path::Path,
+    module: &std::path::Path,
     dir: &std::path::Path,
 ) -> Result<(), String> {
     use std::process::Stdio;
@@ -907,16 +1117,19 @@ fn compile_onuri_child(
     let limit = std::time::Duration::from_millis(
         ONURI_COMPILE_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
     );
-    let mut child = limited_command(exe, mem)
+    let max = ONURI_MODULE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
+    let mut child = limited_command(exe, mem, limit)
         .arg(COMPILE_ARG)
         .arg(format!("{cand:?}"))
         .arg(file)
+        .arg(module)
+        .arg(max.to_string())
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&results).map_err(|e| e.to_string())?)
         .stderr(std::fs::File::create(&errors).map_err(|e| e.to_string())?)
         .spawn()
         .map_err(|e| format!("cannot start the compiler process: {e}"))?;
-    let Some(status) = wait_limited(&mut child, limit)? else {
+    let Some(status) = wait_limited(&mut child, capped(limit))? else {
         return Err(format!(
             "compile exceeded the time limit of {} s",
             limit.as_secs_f64()
@@ -926,6 +1139,12 @@ fn compile_onuri_child(
     if status.success() {
         if text == "ok\nend\n" {
             return Ok(());
+        }
+        if text == "too large\nend\n" {
+            return Err(format!(
+                "compile exceeded the size limit of the compiled program ({} MiB)",
+                max >> 20
+            ));
         }
         if let Some(e) = text
             .strip_prefix("error\n")
@@ -947,11 +1166,12 @@ fn compile_onuri_child(
     ))
 }
 
-/// Run one case of the Onuri program in `file` in a child process of `exe`.
+/// Run one case of the checked module at `module` (written by [`compile_onuri_child`]) in a
+/// child process of `exe`, under the case's limits (or the grade's deadline, if that comes
+/// first).
 fn run_onuri_child(
     exe: &std::path::Path,
-    cand: Candidate,
-    file: &std::path::Path,
+    module: &std::path::Path,
     input: &[u32],
     dir: &std::path::Path,
     steps: u64,
@@ -965,10 +1185,10 @@ fn run_onuri_child(
         .collect::<Vec<_>>()
         .join(",");
     let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
-    let mut child = limited_command(exe, mem)
+    let wall = onuri_wall_limit(limited);
+    let mut child = limited_command(exe, mem, wall)
         .arg(RUN_CASE_ARG)
-        .arg(format!("{cand:?}"))
-        .arg(file)
+        .arg(module)
         .arg(input)
         .arg(steps.to_string())
         .stdin(Stdio::null())
@@ -978,7 +1198,7 @@ fn run_onuri_child(
         .map_err(|e| format!("cannot start the case runner: {e}"))?;
     // A task with stated limits is timed by its step budget, which does not depend on the
     // machine or the build; the wall clock only guards against a stuck process.
-    let Some(status) = wait_limited(&mut child, onuri_wall_limit(limited))? else {
+    let Some(status) = wait_limited(&mut child, capped(wall))? else {
         return Err(TIMED_OUT.into());
     };
     // The results grow with the program's output, which only the child's memory bounds: the
@@ -1400,6 +1620,7 @@ fn run_case(
     }
     let mut child = c.spawn().map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
+    let timeout = capped(timeout);
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
@@ -1505,13 +1726,16 @@ pub fn grade_lang(task: &str, lang: Lang, src: &str) -> Grade {
 /// Grade a submission of one or more files in `lang`: on the visible cases only, or (`hidden`)
 /// on every case. Fix rounds (ADR-0010 decision 5) use `hidden = false`, so neither the result
 /// nor its detail can contain a hidden case.
+///
+/// The grade has a deadline ([`GRADE_DEADLINE`]): past it, the case in progress is cut short
+/// and the grade is `over_time` (ADR-0042 decision 12).
 pub fn grade_files(task: &str, lang: Lang, files: &[(String, String)], hidden: bool) -> Grade {
-    match lang {
+    with_grade_deadline(|| match lang {
         Lang::Onuri(c) => grade_onuri(task, c, files, hidden),
         Lang::Rust => grade_rust_files(task, files, hidden),
         Lang::Python => grade_python_files(task, files, hidden),
         Lang::Ts => grade_ts_files(task, files, hidden),
-    }
+    })
 }
 
 /// The submission at `path`: a single file (graded as `main.<ext>`), or a directory whose
@@ -1582,18 +1806,50 @@ pub fn grade_report(
     path: &std::path::Path,
     visible_only: bool,
 ) -> Result<(String, String, bool), String> {
+    let r = grade_outcome(task, lang, path, visible_only)?;
+    Ok((r.out, r.detail, r.ok))
+}
+
+/// What [`grade_outcome`] gives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    /// The stdout line, which may be shown to the agent.
+    pub out: String,
+    /// The stderr line, for researchers.
+    pub detail: String,
+    /// Every graded case passed.
+    pub ok: bool,
+    /// The grade passed its deadline ([`GRADE_DEADLINE`]): a failure of the grader, not of the
+    /// program. Both lines then end with `"grade_timed_out": true`, which they never hold
+    /// otherwise; `pilot grade` exits with 3 (ADR-0042 decision 12).
+    pub over_time: bool,
+}
+
+/// [`grade_report`], and whether the grade passed its deadline.
+pub fn grade_outcome(
+    task: &str,
+    lang: Lang,
+    path: &std::path::Path,
+    visible_only: bool,
+) -> Result<Report, String> {
     let files = load_submission(path, lang)?;
     let g = grade_files(task, lang, &files, !visible_only);
     let opt = |s: &Option<String>| s.as_deref().map_or("null".into(), json_str);
+    // Only a grade that passed its deadline has the key: every other line is as before.
+    let late = if g.over_time {
+        ", \"grade_timed_out\": true"
+    } else {
+        ""
+    };
     let detail = format!(
-        "{{\"passed\": {}, \"total\": {}, \"detail\": {}}}",
+        "{{\"passed\": {}, \"total\": {}, \"detail\": {}{late}}}",
         g.passed,
         g.total,
         opt(&g.detail)
     );
     let out = if visible_only {
         format!(
-            "{{\"cases\": \"visible\", \"compiled\": {}, \"ok\": {}, \"passed\": {}, \"total\": {}, \"error\": {}}}",
+            "{{\"cases\": \"visible\", \"compiled\": {}, \"ok\": {}, \"passed\": {}, \"total\": {}, \"error\": {}{late}}}",
             g.compiled,
             g.ok(),
             g.passed,
@@ -1602,13 +1858,18 @@ pub fn grade_report(
         )
     } else {
         format!(
-            "{{\"compiled\": {}, \"ok\": {}, \"error\": {}}}",
+            "{{\"compiled\": {}, \"ok\": {}, \"error\": {}{late}}}",
             g.compiled,
             g.ok(),
             opt(&g.error)
         )
     };
-    Ok((out, detail, g.ok()))
+    Ok(Report {
+        out,
+        detail,
+        ok: g.ok(),
+        over_time: g.over_time,
+    })
 }
 
 /// A JSON string literal.

@@ -2,6 +2,7 @@
 
 pub mod print;
 pub mod prune;
+pub mod wire;
 
 pub use prune::prune;
 
