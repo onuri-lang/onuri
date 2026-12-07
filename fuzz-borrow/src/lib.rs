@@ -1461,6 +1461,7 @@ fn classify(d: &Diag) -> Option<String> {
         "stale read through a shared view",
         "stale read",
         "use after scope end",
+        "use after return",
         "alias of a unique borrow",
         "write through a shared view",
         "use after free",

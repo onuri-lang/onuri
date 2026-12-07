@@ -259,8 +259,13 @@ fn @main() -> u32 {
 ",
     )
     .unwrap();
+    // A normal run gives the object back when `@f` returns too (#211): the load is the
+    // interpreter's own `use after return`, where it used to read the dead object's 7.
     let mut vm = Machine::new(&m, Out(Vec::new())).unwrap();
-    assert!(vm.run_entry().is_ok());
+    assert_eq!(
+        vm.run_entry().unwrap_err().msg,
+        "use after return (a stack object of a call that returned)"
+    );
     let mut vm = Machine::new(&m, Out(Vec::new())).unwrap();
     vm.enable_debug_checks(DebugChecks::default());
     let e = vm.run_entry().unwrap_err();
