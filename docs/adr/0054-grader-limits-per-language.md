@@ -734,3 +734,45 @@ The refuted ratio trigger is not among the options. It fired on Rust's 18.55 and
 ### To revert
 
 Set the multiplier back to 2.5 and drop the reviewer's first pass. Amendment 3's table returns, and router Python is then 20 s, below a recorded draw.
+
+## Amendment 7 (2026-12-08): a reference's grade runs are draws of `L`
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the builder of the hidden variants (harness PR #20). No hidden name or figure is stated here (ADR-0008 decision 2).
+
+### Why
+
+The native references and variants were graded once each, without a paired `S`, in the public README and in the harness alike. For three hidden reference cells (one Python, two TypeScript), the largest-case CPU time of that single grade run, combined with a session's `S`, gives an `L` above what the cell's recorded maximum was. Counted, it raises those limits one grid step.
+
+The question: do such grade runs count as draws of `L` under amendment 6, or only the paired `measure.py limits` runs?
+
+### Decision
+
+**A reference's grade runs count.**
+- Amendments 3 and 6 count every recorded measurement, gated or not. A grade run of the reference is a recorded CPU time of the same program on the same case.
+- Counting it can only raise a limit. A limit left too low is the false-pass direction.
+- Only references count, not variants. `C` is defined as the reference's time.
+
+**How a grade run becomes a draw** (revised after the judge, `debates/decisions/ADR-0054/amendment-7/judge.md@791323a`):
+- **Which runs.** Only grade runs made by `measure.py grade` count: the same `unshare`/`spawn.c`/`wait4` path as `measure.py limits`, load-gated, on the probe host, with the same runtime versions. A grade made any other way is not a draw.
+- **Its `C`** is the reference's largest per-case CPU time in that run, at microsecond precision from the run's record.
+- **Its `S`** is the smallest `S` for that language among the `measure.py limits` runs made by the same method on the same day. If there is none, it is the smallest such `S` ever recorded.
+  - An `S` from another method is never paired with it: not the *first* run's wrapper, and not the reviewer's runs.
+  - Otherwise the gap between methods, multiplied by 999, would decide `L`, not the reference's CPU time.
+- **Records.** The per-case records of every counted grade run are committed. For the public references, they go under `pilot/variants/` in the follow-up PR. For the hidden ones, they go in the harness.
+- **Order.** The hidden texts (harness PR #20) merge before the probe, and so does the public follow-up if any cell rises (decision 4).
+- **The harness's near-grid Rust cell** is computed from the session's record, not from `LIMITS.md`'s rounded figures.
+- **The direction of what remains.** One run per case and no interleaved `S` can only push a draw up, the safe direction. The ratchet is bounded by the breach rule and the 500 s cap.
+- **The draw** enters the record in time order, under amendment 6's held-out test.
+
+**What changes.**
+- **Hidden cells.** Three hidden cells rise one grid step: one Python 50 → 100 s, two TypeScript 200 → 500 s. Their names and figures are recorded only in the harness (PR #20, `bench-hidden/stage2/LIMITS.md`), and harness PR #20 updates their texts and limits.
+- **Public cells.** PR #231's builder computes the draws of every public reference grade run it recorded. If any public cell rises, a public follow-up PR updates the texts, `NATIVE_LIMITS` and the README, and grades the affected variants again. The result is recorded either way.
+- **The multiplier** changes only on a breach: a draw above its cell's limit in force. The three hidden draws raise their cells' maxima but lie below the limits in force, so 3.44 stands.
+
+**Why this.** It applies amendment 6's rule as written, with no new mechanism, and moves limits only in the safe direction.
+
+### To revert
+
+- Count only paired `measure.py limits` runs. The three hidden cells, and any public cell raised by a grade run, return to their earlier limits.
+- A multiplier raised by a breach that only a grade-run draw caused returns to the value before it, and its limits with it.
+
