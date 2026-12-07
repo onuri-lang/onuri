@@ -104,6 +104,40 @@ To revert: define one layout of a struct of device registers (packed, as the int
 
 Tracked in issue #190: memory is still untyped behind pointers (an in-bounds `copy.bytes` or `elem.addr` can reach a slot of another type inside one object, and `inttoptr` makes any pointer type); aggregate types as function or block parameters and results; the width of `inttoptr`'s source; pointer leaves of a `global` outside a struct; whether an extern's signature is the one the host implements (each backend checks its own list).
 
+### 12. Memory inside a struct that holds a function pointer: no literal constant index or count out of bounds (#221)
+
+The bounds rules of `pointer_steps` (RFC-0011 section 4.2) covered memory whose own type holds a function pointer. The other direction was open with fielded structs only: `Q {[u64; 1], fnptr<() -> unit>}` and `O {[u64; 1], fnptr<() -> unit, cap(no_heap)>}`. A `cap(no_heap)` function read Q's plain function pointer as a `u64` at index 1 of Q's array, wrote it at index 1 of O's array, which is O's `cap(no_heap)` field, and called through it. `verify` and `check` accepted it. The interpreter and cg-a64 trapped `fnptr_class` (ADR-0022), so no back end called a heap-using function from `cap(no_heap)` code. cg-x64, cg-thumb and cg-wasm refuse function pointers.
+
+Decision: a pointer that a function derives from a pointer to a struct holding a function pointer in any field is "near" a function pointer. The derivation is `field.addr` from the struct, then any chain of `field.addr`, `elem.addr` and block arguments. The struct may be written by name only; its definition counts. For a near pointer, `verify` rejects two literal forms:
+
+- a literal constant `elem.addr` index (a `const` result) outside `0..len` of an array, a negative signed constant included, unless a `bounds.check` of that index against a constant no larger than the length dominates it (the frontend writes `s.arr[7]` as `bounds.check 7, 4`, then `elem.addr %field, 7`; the check traps first, review round 2 of #225, B2);
+- a literal constant `copy.bytes` count above the pointee's slots.
+
+It does not evaluate arithmetic. An index computed from constants (`add.wrap` of two `const`s) and a constant step from an element pointer are left to the run-time class check, like every dynamic index.
+
+Any field counts, before or after the array. The issue's module, ADR-0022's P2 (a constant index past a `[u64; 1]` field) and P4 (`copy.bytes` of 2 slots over a `u64` field) are early errors.
+
+A dynamic index and a step from an element pointer stay allowed. They catch nothing a constant does not, and they are how the frontend iterates and slices an array field. A view of an array is "element pointer to index 0, then step"; its bound comes from the loop condition or a dynamic `bounds.check`. The first version of this rule (PR #225, round 1) also required a constant or bounds-checked index and forbade steps. The round-1 review showed that this rejected ordinary source programs that run on main, through every back end's `verify`:
+
+- `for x in &s.arr` next to a `fn` field;
+- `sum(&s.arr[k..3])`;
+- `for x in &t.r0` in a `#[layout(c)]` table with an `Option<unsafe fn>` field;
+- `for x in &q.items` over a `FixedVec` field next to a callback;
+- a method iterating `&self.buf[0..self.n]`.
+
+Those programs are now in the adversarial corpus (`tests/adversarial/fnptr_views/`), accepted and running. Fixing the frontend instead, by indexing an array place under a constant `bounds.check`, would not cover subslices: `a[n..n]` is valid and empty, so `n` is not checked against the length.
+
+So these rules are early errors, not the soundness argument (ADR-0022 decision 4). A dynamic index or a step past an array field, a pointer laundered through a load, a call, or a callee's parameter (P3, and P4 inside a callee) still reaches the field. They still trap `fnptr_class` at the call, on the interpreter and on cg-a64. Tests:
+
+- `interp/tests/verify_types.rs`, `arrays_inside_a_struct_with_a_function_pointer_stay_in_bounds`: the constant routes are refused, the dynamic routes are accepted and trap.
+- `cg-a64/tests/fnptr.rs`, `relabelled_memory_traps_fnptr_class`: P2 and P4 are refused; P3, P4 in a callee, an element step and a dynamic index trap on a64-sim too.
+
+A constant index 0 into a zero-length array field of such a struct is refused: index 0 there is the next field.
+
+The set of struct names whose definition holds a function pointer is computed once per module (`Module::structs`), without recursion over names. `Structs::has_fnptr` looks names up in that set, and `Structs::any_inside` is a worklist with a hash set. Before, a chain of 4000 names under 4000 `elem.addr` took 462 s to verify in a debug build, and a chain of 20000 names overflowed a 2 MiB stack (#220).
+
+To revert: drop the `near` set in `check::pointer_steps` and its two uses (the constant array index and the constant `copy.bytes` count). The refused variants of `arrays_inside_a_struct_with_a_function_pointer_stay_in_bounds`, and P2 and P4 in cg-a64's `relabelled_memory_traps_fnptr_class`, are then accepted again and trap `fnptr_class` at run time; the class check still holds them. To make the rule stricter, change the frontend's array views first and keep `tests/adversarial/fnptr_views/` accepted. Keep the precomputed name set; it changes no answer.
+
 ## Consequences
 
 - A module that fails these rules is a bug in whoever produced it (section 8). The producers found emitting such IR when the rules were turned on are listed in the PR, each fixed at the producer.

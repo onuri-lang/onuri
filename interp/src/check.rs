@@ -228,23 +228,37 @@ fn slots(t: &Ty) -> u64 {
     }
 }
 
-/// Address arithmetic stays inside what a pointer points at (review of #128, H1). Without
-/// this, `elem.addr` on a field pointer, or an index past an array that is a struct field,
-/// reaches the next field, and memory of one type is used as another: a plain function
-/// pointer stored there is loaded as `cap(no_heap)`, which no flow rule can see.
+/// Address arithmetic stays inside what a pointer points at (review of #128, H1): early
+/// errors for the relabels a function writes in plain sight. Without them, `elem.addr` on a
+/// field pointer, or an index past an array that is a struct field, reaches the next field,
+/// and memory of one type is used as another: a plain function pointer's bits written over a
+/// `cap(no_heap)` field (as an element of a function-pointer array, #207, or as a `u64`
+/// through an integer array next to it, #221) and loaded as `cap(no_heap)`. These rules are
+/// not what soundness rests on (ADR-0022 decision 4): a pointer this function cannot trace (a
+/// parameter, a load, a call result) may still be stepped, as a slice is, and the class check
+/// at `call_indirect` (`fnptr_class`) catches what gets through.
 ///
 /// - **Every type:** `elem.addr` with an index that is not the constant 0 steps only from a
 ///   pointer to an array element (`elem.addr`, `heap.alloc_n`, or anything this function
 ///   cannot see, such as a slice parameter); never from a pointer to one object or one field
 ///   (`stack.alloc`, `heap.alloc`, `global.addr`, `field.addr` of a type that is not an array).
-/// - **Types that hold a function pointer,** where the memory may lie inside a struct (from
-///   `field.addr`, or a pointer this function cannot trace): `elem.addr` into an array takes a
-///   constant index below its length or an index checked by a dominating `bounds.check`
-///   against a constant no larger than the length; stepping from an element pointer is not
-///   allowed; `copy.bytes` copies a constant count of at most the pointee's slots. Past the
-///   end of a whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already
-///   an error in the interpreter and undefined natively (section 4, `elem.addr`). A struct
-///   written by name only holds what its definition holds ([`Structs::has_fnptr`], #207).
+/// - **Memory that holds a function pointer** and may lie inside a struct (from `field.addr`,
+///   or a pointer this function cannot trace): `elem.addr` into an array takes a constant
+///   index below its length or an index checked by a dominating `bounds.check` against a
+///   constant no larger than the length; stepping from an element pointer is not allowed;
+///   `copy.bytes` copies a constant count of at most the pointee's slots. Past the end of a
+///   whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already an error
+///   in the interpreter and undefined natively (section 4, `elem.addr`). A struct written by
+///   name only holds what its definition holds ([`Structs::has_fnptr`], #207).
+/// - **Memory of any type inside a struct that holds a function pointer** in some field, as
+///   far as this function derives it (`field.addr` from a pointer to such a struct, then
+///   `field.addr`, `elem.addr` and block arguments: `near` in the code; #221): only literal
+///   constants out of bounds are refused, a `const` `elem.addr` index outside `0..len` of an
+///   array that no dominating `bounds.check` guards (the frontend's `s.arr[7]`) and a `const`
+///   `copy.bytes` count above the pointee's slots. A dynamic or computed index and a step from
+///   an element pointer stay allowed: they are how the frontend iterates and slices an array
+///   field (`for x in &s.arr`, `&s.arr[k..n]`), and the class check covers them (ADR-0038
+///   decision 12).
 fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     let konst: HashMap<&str, i128> = insts(f)
         .filter_map(|i| match (&i.dest, &i.op) {
@@ -287,6 +301,38 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
         }
     }
     let of = |v: &str| prov.get(v).copied().unwrap_or(Prov::Unknown);
+    // `near`: pointers this function derives from a pointer to a struct that holds a function
+    // pointer in some field (#221), by `field.addr`, then `field.addr`, `elem.addr` and block
+    // arguments. A worklist over the derivations, linear in the function.
+    let index = block_index(f);
+    let mut derived: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut work: Vec<&str> = Vec::new();
+    for bl in &f.blocks {
+        for i in &bl.insts {
+            if let (Some(d), Op::FieldAddr(b, _) | Op::ElemAddr(b, _)) = (i.dest.as_deref(), &i.op)
+            {
+                derived.entry(b.as_str()).or_default().push(d);
+                if matches!(i.op, Op::FieldAddr(..)) && pointee(b).is_some_and(|t| st.has_fnptr(&t))
+                {
+                    work.push(d);
+                }
+            }
+        }
+        for (l, args) in jumps(&bl.term) {
+            if let Some(t) = index.get(l.as_str()).map(|&k| &f.blocks[k]) {
+                for (a, (pn, _)) in args.iter().zip(&t.params) {
+                    derived.entry(a.as_str()).or_default().push(pn.as_str());
+                }
+            }
+        }
+    }
+    let mut near: HashSet<&str> = HashSet::new();
+    while let Some(v) = work.pop() {
+        if near.insert(v) {
+            work.extend(derived.get(v).into_iter().flatten().copied());
+        }
+    }
+    let near = |v: &str| near.contains(v);
     // `bounds.check %i, %n` with a constant `%n`, by position, for the dominance test.
     let idom = idoms(f);
     let dominates = |a: usize, mut b: usize| loop {
@@ -316,15 +362,19 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
                     let zero = konst.get(x.as_str()) == Some(&0);
                     match &pt {
                         Ty::Array(e, n) => {
+                            let c = konst.get(x.as_str());
+                            let in_bounds = c.is_some_and(|c| *c >= 0 && (*c as u64) < *n);
                             if st.has_fnptr(e) && of(p).interior() {
-                                let in_bounds = konst
-                                    .get(x.as_str())
-                                    .is_some_and(|c| *c >= 0 && (*c as u64) < *n);
                                 if !in_bounds && !checked(b, k, x, *n) {
                                     bad(format!(
                                         "elem.addr {p}, {x}: an array of function pointers that may lie inside a struct needs a constant index below {n} or a dominating bounds.check, so no index reaches the next field (RFC-0011 4.2)"
                                     ));
                                 }
+                            } else if near(p) && c.is_some() && !in_bounds && !checked(b, k, x, *n)
+                            {
+                                bad(format!(
+                                    "elem.addr {p}, {x}: a constant index outside 0..{n} of an array inside a struct that holds a function pointer reaches another field (RFC-0011 4.2)"
+                                ));
                             }
                         }
                         _ if zero => {}
@@ -342,16 +392,20 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
                 Op::CopyBytes(d, s, n) => {
                     for p in [d, s] {
                         let Some(pt) = pointee(p) else { continue };
+                        let c = konst.get(n.as_str());
+                        let fits = c.is_some_and(|c| *c >= 0 && (*c as u64) <= slots(&pt));
                         if st.has_fnptr(&pt) && of(p) != (Prov::Elem { interior: false }) {
-                            let fits = konst
-                                .get(n.as_str())
-                                .is_some_and(|c| *c >= 0 && (*c as u64) <= slots(&pt));
                             if !fits {
                                 bad(format!(
                                     "copy.bytes {d}, {s}, {n}: memory that holds a function pointer is copied by a constant count of at most its {} slot(s), so the copy stays inside it (RFC-0011 4.2)",
                                     slots(&pt)
                                 ));
                             }
+                        } else if near(p) && c.is_some() && !fits {
+                            bad(format!(
+                                "copy.bytes {d}, {s}, {n}: a constant count above the {} slot(s) of memory inside a struct that holds a function pointer reaches another field (RFC-0011 4.2)",
+                                slots(&pt)
+                            ));
                         }
                     }
                 }

@@ -1,0 +1,25 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s3.onu
+// array of structs with fn fields inside a struct, nested dynamic indexing
+struct H {
+    k: u32,
+    f: fn(u32) -> u32,
+}
+struct T {
+    hs: [H; 3],
+    n: u32,
+}
+fn inc(x: u32) -> u32 { return x + 1; }
+fn dbl(x: u32) -> u32 { return x * 2; }
+#[entry]
+fn main() -> u32 {
+    var t = T { hs: [H { k: 1, f: inc }, H { k: 2, f: dbl }, H { k: 3, f: inc }], n: 3 };
+    var acc: u32 = 0;
+    var i: u32 = 0;
+    while i < t.n {
+        let g = t.hs[i].f;
+        t.hs[i].k = g(t.hs[i].k);
+        acc = acc + t.hs[i].k;
+        i = i + 1;
+    }
+    return acc;
+}

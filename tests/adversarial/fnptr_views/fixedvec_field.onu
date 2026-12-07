@@ -1,0 +1,17 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s11.onu
+// FixedVec field next to a callback, iterated in the same function
+struct Q {
+    items: FixedVec<u32, 8>,
+    cb: fn(u32) -> u32,
+}
+fn id(x: u32) -> u32 { return x; }
+#[entry]
+fn main() -> u32 {
+    var q = Q { items: FixedVec::new(), cb: id };
+    let _ = q.items.push(5);
+    let _ = q.items.push(6);
+    var t = 0u32;
+    for x in &q.items { t = t + x; }
+    let g = q.cb;
+    return g(t);
+}

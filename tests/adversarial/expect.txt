@@ -77,6 +77,56 @@ accept
 [0]: interp [1, 20, 300, 1239] ok | x64 same | a64 same | thumb same | wasm same
 [2]: interp [399] ok | x64 same | a64 same | thumb same | wasm same
 
+== fnptr_views/array_of_fn_structs.onu
+reject type line=7 msg=field `hs`: arrays of structs or enums are not supported here in v0
+
+== fnptr_views/checked_constant_index.onu
+accept
+[]: interp [] ok (ret=2) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/checked_index_loop.onu
+accept
+[]: interp [] ok (ret=28) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/checked_named_constant_index.onu
+accept
+[]: interp [] ok (ret=2) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/field_by_reference.onu
+accept
+[]: interp [] ok (ret=20) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/fixedvec_field.onu
+accept
+[]: interp [] ok (ret=11) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/fn_array_field_for.onu
+known-bug: #228, the frontend steps the element-0 pointer of an array of function pointers that is a struct field, which the verifier refuses
+check-reject verify line=13 msg=elem.addr %t17, %t26: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field (RFC-0011 4.2)
+
+== fnptr_views/for_over_field.onu
+accept
+[]: interp [] ok (ret=20) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/layout_c_table.onu
+accept
+[]: interp [] ok (ret=21) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/method_over_self.onu
+accept
+[]: interp [] ok (ret=128) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/slice_of_field.onu
+accept
+[]: interp [] ok (ret=20) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/subslice_argument.onu
+accept
+[]: interp [] ok (ret=10) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/subslice_copy.onu
+reject type line=13 msg=a projection `a[lo..hi]` can only be passed as an argument
+
 == global_drops/att187_a01.onu
 reject type rule=global_reentrant_drop line=7
 
@@ -3137,6 +3187,7 @@ jni @thread 1
 jni run 1 s:ABC: I(3) locals=0 globals=1
 jni run 16 s:kept: I(4) locals=0 globals=1
 jni mk 3 s:other: String("other") locals=0 globals=1
+
 == length_loans/destructor_clears_global_during_truncate_ok.onu
 accept
 []: interp [5, 4, 3, 9, 2, 1, 0] ok | x64 same | a64 same | thumb same | wasm same
