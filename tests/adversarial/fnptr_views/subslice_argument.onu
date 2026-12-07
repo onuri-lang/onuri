@@ -1,0 +1,16 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s6.onu
+// subslice of an array field passed as argument
+struct S {
+    arr: [u32; 4],
+    f: fn(u32) -> u32,
+}
+fn dbl(x: u32) -> u32 { return x * 2; }
+fn sum(v: &[u32]) -> u32 { var t = 0u32; for x in v { t = t + x; } return t; }
+#[entry]
+fn main() -> u32 {
+    let s = S { arr: [1, 2, 3, 4], f: dbl };
+    var k: u32 = 1;
+    let t = sum(&s.arr[k..3]);
+    let g = s.f;
+    return g(t);
+}

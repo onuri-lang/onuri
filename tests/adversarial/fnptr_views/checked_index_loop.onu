@@ -1,0 +1,20 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s1.onu
+// array field + fn-pointer field, dynamic checked index
+struct S {
+    arr: [u32; 4],
+    f: fn(u32) -> u32,
+}
+fn dbl(x: u32) -> u32 { return x * 2; }
+#[entry]
+fn main() -> u32 {
+    var s = S { arr: [1, 2, 3, 4], f: dbl };
+    var t: u32 = 0;
+    var i: u32 = 0;
+    while i < 4 {
+        s.arr[i] = s.arr[i] + 1;
+        t = t + s.arr[i];
+        i = i + 1;
+    }
+    let g = s.f;
+    return g(t);
+}

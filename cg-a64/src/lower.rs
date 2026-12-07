@@ -80,8 +80,11 @@
 //! `call_indirect` loads the pointer into X16 after the arguments are in
 //! place and calls it with `BLR`: the same AAPCS64 call as `call`. Through a
 //! type with `cap(no_heap)` or `cap(ui_thread)` the call first checks that
-//! X16 lies in that type's range (`ADR`, `SUB`, `CMP`, `B.HS`), else it
-//! traps `fnptr_class` (`udf #11`); null and any forged address fail it. A
+//! X16 lies in that type's range (`ADR`, `SUB`, `CMP`, `B.HS`) at an entry
+//! boundary (`TST #3`, `B.NE`), else it traps `fnptr_class` (`udf #11`); null
+//! and any forged address that is not a class entry fail it. (An address that
+//! is another entry of the same class calls that function, where the
+//! interpreter traps: ADR-0022 allows it, the class is what the rules read.) A
 //! plain pointer type may hold a C function, so an address outside the table
 //! is called unchecked (foreign code); an address inside the table must lie in
 //! the plain type's own range too, so a capability-typed function or one of
@@ -2796,6 +2799,16 @@ impl<'m> Cg<'m> {
                     self.alu(AddSub::Sub, false, T0, IP0, T1)?;
                     self.cmp_imm(T0, c.len)?;
                     self.trap_bc(Cond::Hs, trap::FNPTR_CLASS)?;
+                    // Entries are 4-byte `B fn`s: an address 1-3 bytes into one is in range
+                    // but would fault on `BLR` (PC alignment), not trap (#225 N1).
+                    self.e(Inst::LogicalImm {
+                        op: LogicOp::Ands,
+                        w: X,
+                        rd: Reg::ZR,
+                        rn: T0,
+                        imm: 3,
+                    })?;
+                    self.trap_bc(Cond::Ne, trap::FNPTR_CLASS)?;
                     self.bind(call)?;
                 }
                 self.e(Inst::Blr { rn: IP0 })?;

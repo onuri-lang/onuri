@@ -506,6 +506,12 @@ fn @poke(%p: ptr<u64, private>, %x: u64) -> unit {
     store %q, %x
     ret
 }
+fn @copy2(%d: ptr<u64, private>, %s: ptr<u64, private>) -> unit {
+^entry:
+    %two = const u32 2
+    copy.bytes %d, %s, %two
+    ret
+}
 fn @peek(%p: ptr<u64, private>) -> u64 {
 ^entry:
     %one = const u32 1
@@ -539,41 +545,61 @@ fn relabel(value: &str, write: &str, fields: Vec<Ty>) -> Module {
     )
 }
 
-/// P3 (a step inside a callee on a `ptr<u64>` parameter) puts integer bits in a
-/// `cap(no_heap)` field: an export's address, null, a forged address. The class check traps
-/// every call, on the interpreter and natively. The callee cannot see that its parameter
-/// points into a struct, so no address rule refuses it (ADR-0022 decision 4). P2 (a constant
-/// index past a `[u64; 1]` field) and P4 (`copy.bytes` over a `u64` field) write the same
-/// bits in the function that holds the struct: `verify` refuses them since #221.
+/// Integer bits written over a `cap(no_heap)` field: an export's address, null, a forged
+/// address. Routes the function holding the struct cannot see, or that `verify` leaves to
+/// the class check, trap `fnptr_class` at every call, on the interpreter and natively:
+/// P3 (a step inside a callee on a `ptr<u64>` parameter), P4 inside a callee (`copy.bytes` of
+/// 2 slots on two `ptr<u64>` parameters), a step from an element pointer of a `[u64; 1]`
+/// field, and a dynamic index past it (ADR-0022 decision 4; ADR-0038 decision 12). P2 (a
+/// constant index past a `[u64; 1]` field) and P4 (`copy.bytes` of 2 slots over a `u64`
+/// field) in the function that holds the struct are provably out of bounds: `verify` refuses
+/// them since #221.
 #[test]
 fn relabelled_memory_traps_fnptr_class() {
     let nh = fnptr(true, false);
     let arr = Ty::Array(Box::new(U64), 1);
     let p2 = "    %f0 = field.addr %s, 0\n    %one = const u32 1\n    %e = elem.addr %f0, %one\n    store %e, %x";
     let p3 = "    %f0 = field.addr %s, 0\n    call @poke(%f0, %x)";
-    let p4 = "    %f0 = field.addr %s, 0\n    %src = stack.alloc [u64; 2]\n    %z = const u32 1\n    %src1 = elem.addr %src, %z\n    store %src1, %x\n    %two = const u32 2\n    %i0 = const u32 0\n    %b = elem.addr %src, %i0\n    copy.bytes %f0, %b, %two";
+    let src2 = "    %src = stack.alloc [u64; 2]\n    %z = const u32 1\n    %src1 = elem.addr %src, %z\n    store %src1, %x\n    %i0 = const u32 0\n    %b = elem.addr %src, %i0";
+    let p4 = format!(
+        "    %f0 = field.addr %s, 0\n{src2}\n    %two = const u32 2\n    copy.bytes %f0, %b, %two"
+    );
+    let p4_callee = format!("    %f0 = field.addr %s, 0\n{src2}\n    call @copy2(%f0, %b)");
+    let step = "    %f0 = field.addr %s, 0\n    %zero = const u32 0\n    %e0 = elem.addr %f0, %zero\n    %one = const u32 1\n    %e = elem.addr %e0, %one\n    store %e, %x";
+    let dynamic = "    %f0 = field.addr %s, 0\n    %slot = stack.alloc u32\n    %one = const u32 1\n    store %slot, %one\n    %i = load %slot\n    %e = elem.addr %f0, %i\n    store %e, %x";
     let values = [
         ("export address", "    %x = func.addr @exp"),
         ("null", "    %x = const u64 0"),
         ("forged", "    %x = const u64 4198400"),
     ];
     for (what, value) in values {
-        let m = relabel(value, p3, vec![U64, nh.clone()]);
-        let (i, n) = both(&m);
-        assert_eq!(i, Err("fnptr_class".into()), "P3 {what} on the interpreter");
-        assert_eq!(n, Err("fnptr_class".into()), "P3 {what} on a64-sim");
+        for (name, write, fields) in [
+            ("P3", p3, vec![U64, nh.clone()]),
+            ("P4 in a callee", p4_callee.as_str(), vec![U64, nh.clone()]),
+            ("element step", step, vec![arr.clone(), nh.clone()]),
+            ("dynamic index", dynamic, vec![arr.clone(), nh.clone()]),
+        ] {
+            let m = relabel(value, write, fields);
+            let (i, n) = both(&m);
+            assert_eq!(
+                i,
+                Err("fnptr_class".into()),
+                "{name} {what} on the interpreter"
+            );
+            assert_eq!(n, Err("fnptr_class".into()), "{name} {what} on a64-sim");
+        }
         for (name, write, fields, msg) in [
             (
                 "P2",
                 p2,
                 vec![arr.clone(), nh.clone()],
-                "elem.addr %f0, %one: an array inside a struct that holds a function pointer",
+                "elem.addr %f0, %one: a constant index outside 0..1",
             ),
             (
                 "P4",
-                p4,
+                p4.as_str(),
                 vec![U64, nh.clone()],
-                "copy.bytes %f0, %b, %two: memory inside a struct that holds a function pointer",
+                "copy.bytes %f0, %b, %two: a constant count above the 1 slot(s)",
             ),
         ] {
             let m = relabel(value, write, fields);
@@ -584,6 +610,62 @@ fn relabelled_memory_traps_fnptr_class() {
             );
             assert!(lower(&m).is_err(), "{name} {what}: lowered");
         }
+    }
+}
+
+/// A class entry's real address plus 1, 2 or 3 bytes lies inside the class's range but not at
+/// an entry: it traps `fnptr_class` natively too, as on the interpreter (#225 N1; before, the
+/// range check passed it and `BLR` faulted on the misaligned PC). Plus 0 calls `@nh`.
+#[test]
+fn misaligned_class_addresses_trap_fnptr_class() {
+    let nh = fnptr(true, false);
+    let m = |delta: u64| {
+        let mut m = parse(
+            &RELABEL
+                .replace(
+                    "{VALUE}",
+                    &format!(
+                        "    %t = stack.alloc [u8; 6]\n    %tf = field.addr %t, 1\n    %g = func.addr @nh\n    store %tf, %g\n    %t0 = field.addr %t, 0\n    %raw = call @peek(%t0)\n    %d = const u64 {delta}\n    %x = add.wrap %raw, %d"
+                    ),
+                )
+                .replace("{WRITE}", "    %f0 = field.addr %s, 0\n    call @poke(%f0, %x)"),
+        );
+        let ph = |n| {
+            Ty::Array(
+                Box::new(Ty::Int {
+                    signed: false,
+                    bits: 8,
+                }),
+                n,
+            )
+        };
+        let s = Ty::Struct("S".into(), vec![U64, nh.clone()]);
+        let t = Ty::Struct("T".into(), vec![U64, nh.clone()]);
+        for f in &mut m.fns {
+            for (_, ty) in &mut f.params {
+                if let Ty::Ptr { pointee, .. } = ty
+                    && **pointee == ph(7)
+                {
+                    **pointee = s.clone();
+                }
+            }
+            for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                if let Op::StackAlloc(ty) = &mut i.op {
+                    if *ty == ph(7) {
+                        *ty = s.clone();
+                    } else if *ty == ph(6) {
+                        *ty = t.clone();
+                    }
+                }
+            }
+        }
+        m
+    };
+    assert_eq!(both(&m(0)), (Ok(vec![1]), Ok(vec![1])), "plus 0");
+    for delta in [1, 2, 3] {
+        let (i, n) = both(&m(delta));
+        assert_eq!(i, Err("fnptr_class".into()), "plus {delta}, interpreter");
+        assert_eq!(n, Err("fnptr_class".into()), "plus {delta}, a64-sim");
     }
 }
 

@@ -1569,15 +1569,20 @@ fn @main() -> unit {{
     verify(&ok).unwrap_or_else(|e| panic!("{e:?}"));
 }
 
-/// An array that holds no function pointer, inside a struct that holds one, is indexed only
-/// in bounds (#221, the direction #207 left open). Before, with fielded structs only,
+/// An array that holds no function pointer, inside a struct that holds one, is not indexed
+/// out of bounds by a constant (#221, the direction #207 left open). Before, with fielded
+/// structs only,
 /// `Q {[u64; 1], fnptr<() -> unit>}` and `O {[u64; 1], fnptr<() -> unit, cap(no_heap)>}`, a
 /// `cap(no_heap)` function read Q's plain function pointer as a `u64` at index 1 of Q's array,
 /// wrote it at index 1 of O's array over O's `cap(no_heap)` field, and called through it:
 /// `verify` and `check` accepted, the interpreter and cg-a64 trapped `fnptr_class`. Each
-/// variant below is that relabel by another route (ADR-0052 self-attack).
+/// variant below is that relabel by another route (ADR-0052 self-attack). The constant routes
+/// are verify errors; a dynamic index and a step stay allowed (they are how the frontend
+/// iterates an array field, ADR-0038 decision 12) and trap `fnptr_class` at the call.
 #[test]
 fn arrays_inside_a_struct_with_a_function_pointer_stay_in_bounds() {
+    // Accepted by `verify` and `check`; the run traps `fnptr_class` at the call.
+    const TRAP: &str = "traps fnptr_class";
     let sig = |no_heap| {
         Ty::FnPtr(Box::new(onuri_interp::ir::FnSig {
             params: vec![],
@@ -1651,7 +1656,8 @@ fn @main() -> unit {{
     let fields = "    %qa = field.addr %q, 0";
     let ofields = "    %oa = field.addr %o, 0";
     let arr_u64 = || arr(u64t.clone(), 1);
-    let in_bounds = "an array inside a struct that holds a function pointer needs a constant index below 1 or a dominating bounds.check";
+    let in_bounds =
+        "a constant index outside 0..1 of an array inside a struct that holds a function pointer";
     let cases: Vec<(&str, Module, &str)> = vec![
         // The issue's module: `[u64; 1]` next to the function-pointer field.
         (
@@ -1720,7 +1726,7 @@ fn @main() -> unit {{
                     )
                 ),
             ),
-            "stepping a pointer into a struct that holds a function pointer would reach another field",
+            TRAP,
         ),
         // `copy.bytes` of two slots across a `u64` field (no array at all).
         (
@@ -1732,7 +1738,7 @@ fn @main() -> unit {{
                 1,
                 "    %t = stack.alloc [u64; 2]\n    %z = const u32 0\n    %tb = elem.addr %t, %z\n    %qa = field.addr %q, 0\n    %two = const u32 2\n    copy.bytes %tb, %qa, %two\n    %oa = field.addr %o, 0\n    copy.bytes %oa, %tb, %two",
             ),
-            "memory inside a struct that holds a function pointer is copied by a constant count of at most its 1 slot(s)",
+            "a constant count above the 1 slot(s) of memory inside a struct that holds a function pointer",
         ),
         // The array after the function-pointer field, indexed backwards by a signed index.
         (
@@ -1789,7 +1795,7 @@ fn @main() -> unit {{
                 1,
                 &read_write(fields, ofields, "    {E} = elem.addr {A}, %i"),
             ),
-            "elem.addr %qa, %i: an array inside a struct that holds a function pointer",
+            TRAP,
         ),
     ];
     // The reviewer's pointer-array module: `G {[ptr<u64>; 1], ptr<Hs>}` read, and
@@ -1848,10 +1854,25 @@ fn @main() -> unit {
     cases.push((
         "pointer array",
         pointer_array,
-        "elem.addr %ga, %one: an array inside a struct that holds a function pointer",
+        "elem.addr %ga, %one: a constant index outside 0..1",
     ));
     let mut missed = Vec::new();
     for (name, m, what) in &cases {
+        if *what == TRAP {
+            let run = Machine::new(m, TaskHost::new(vec![]))
+                .map_err(|d| d.msg)
+                .and_then(|mut vm| vm.run_entry().map(|_| ()).map_err(|d| d.msg));
+            let ok = verify(m).is_ok()
+                && check(m).is_ok()
+                && matches!(&run, Err(e) if e.starts_with("fnptr_class"));
+            if !ok {
+                missed.push(format!(
+                    "{name}: verify {:?}, run {run:?}; expected accepted, then fnptr_class",
+                    verify(m).map_err(|e| e.len())
+                ));
+            }
+            continue;
+        }
         match verify(m) {
             Err(errs)
                 if errs

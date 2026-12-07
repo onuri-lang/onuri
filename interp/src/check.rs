@@ -242,17 +242,22 @@ fn slots(t: &Ty) -> u64 {
 ///   pointer to an array element (`elem.addr`, `heap.alloc_n`, or anything this function
 ///   cannot see, such as a slice parameter); never from a pointer to one object or one field
 ///   (`stack.alloc`, `heap.alloc`, `global.addr`, `field.addr` of a type that is not an array).
-/// - **Memory that holds a function pointer, or lies inside a struct that does** (the memory
-///   may lie inside a struct when it comes from `field.addr` or from a pointer this function
-///   cannot trace; it lies inside a struct that holds a function pointer, in any field, when
-///   this function derives it by `field.addr` from a pointer to such a struct, then by
-///   `field.addr`, `elem.addr` and block arguments: `near` in the code): `elem.addr` into an array
-///   takes a constant index in `0..len` or an index checked by a dominating `bounds.check`
-///   against a constant no larger than the length; stepping from an element pointer is not
-///   allowed; `copy.bytes` copies a constant count of at most the pointee's slots. Past the end
-///   of a whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already an
-///   error in the interpreter and undefined natively (section 4, `elem.addr`). A struct
-///   written by name only holds what its definition holds ([`Structs::has_fnptr`], #207).
+/// - **Memory that holds a function pointer** and may lie inside a struct (from `field.addr`,
+///   or a pointer this function cannot trace): `elem.addr` into an array takes a constant
+///   index below its length or an index checked by a dominating `bounds.check` against a
+///   constant no larger than the length; stepping from an element pointer is not allowed;
+///   `copy.bytes` copies a constant count of at most the pointee's slots. Past the end of a
+///   whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already an error
+///   in the interpreter and undefined natively (section 4, `elem.addr`). A struct written by
+///   name only holds what its definition holds ([`Structs::has_fnptr`], #207).
+/// - **Memory of any type inside a struct that holds a function pointer** in some field, as
+///   far as this function derives it (`field.addr` from a pointer to such a struct, then
+///   `field.addr`, `elem.addr` and block arguments: `near` in the code; #221): only what is
+///   provably out of bounds is refused, a constant `elem.addr` index outside `0..len` of an
+///   array and a constant `copy.bytes` count above the pointee's slots. A dynamic index and a
+///   step from an element pointer stay allowed: they are how the frontend iterates and slices
+///   an array field (`for x in &s.arr`, `&s.arr[k..n]`), and the class check covers them
+///   (ADR-0038 decision 12).
 fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     let konst: HashMap<&str, i128> = insts(f)
         .filter_map(|i| match (&i.dest, &i.op) {
@@ -356,22 +361,18 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
                     let zero = konst.get(x.as_str()) == Some(&0);
                     match &pt {
                         Ty::Array(e, n) => {
-                            let fnptrs = st.has_fnptr(e) && of(p).interior();
-                            if fnptrs || near(p) {
-                                let in_bounds = konst
-                                    .get(x.as_str())
-                                    .is_some_and(|c| *c >= 0 && (*c as u64) < *n);
+                            let c = konst.get(x.as_str());
+                            let in_bounds = c.is_some_and(|c| *c >= 0 && (*c as u64) < *n);
+                            if st.has_fnptr(e) && of(p).interior() {
                                 if !in_bounds && !checked(b, k, x, *n) {
-                                    bad(if fnptrs {
-                                        format!(
-                                            "elem.addr {p}, {x}: an array of function pointers that may lie inside a struct needs a constant index below {n} or a dominating bounds.check, so no index reaches the next field (RFC-0011 4.2)"
-                                        )
-                                    } else {
-                                        format!(
-                                            "elem.addr {p}, {x}: an array inside a struct that holds a function pointer needs a constant index below {n} or a dominating bounds.check, so no index reaches another field (RFC-0011 4.2)"
-                                        )
-                                    });
+                                    bad(format!(
+                                        "elem.addr {p}, {x}: an array of function pointers that may lie inside a struct needs a constant index below {n} or a dominating bounds.check, so no index reaches the next field (RFC-0011 4.2)"
+                                    ));
                                 }
+                            } else if near(p) && c.is_some() && !in_bounds {
+                                bad(format!(
+                                    "elem.addr {p}, {x}: a constant index outside 0..{n} of an array inside a struct that holds a function pointer reaches another field (RFC-0011 4.2)"
+                                ));
                             }
                         }
                         _ if zero => {}
@@ -382,9 +383,6 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
                             prov if st.has_fnptr(&pt) && prov.interior() => bad(format!(
                                 "elem.addr {p}, {x}: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field (RFC-0011 4.2)"
                             )),
-                            _ if near(p) => bad(format!(
-                                "elem.addr {p}, {x}: stepping a pointer into a struct that holds a function pointer would reach another field (RFC-0011 4.2)"
-                            )),
                             _ => {}
                         },
                     }
@@ -392,22 +390,20 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
                 Op::CopyBytes(d, s, n) => {
                     for p in [d, s] {
                         let Some(pt) = pointee(p) else { continue };
-                        let fnptrs = st.has_fnptr(&pt) && of(p) != (Prov::Elem { interior: false });
-                        if fnptrs || near(p) {
-                            let fits = konst
-                                .get(n.as_str())
-                                .is_some_and(|c| *c >= 0 && (*c as u64) <= slots(&pt));
+                        let c = konst.get(n.as_str());
+                        let fits = c.is_some_and(|c| *c >= 0 && (*c as u64) <= slots(&pt));
+                        if st.has_fnptr(&pt) && of(p) != (Prov::Elem { interior: false }) {
                             if !fits {
-                                let what = if fnptrs {
-                                    "memory that holds a function pointer"
-                                } else {
-                                    "memory inside a struct that holds a function pointer"
-                                };
                                 bad(format!(
-                                    "copy.bytes {d}, {s}, {n}: {what} is copied by a constant count of at most its {} slot(s), so the copy stays inside it (RFC-0011 4.2)",
+                                    "copy.bytes {d}, {s}, {n}: memory that holds a function pointer is copied by a constant count of at most its {} slot(s), so the copy stays inside it (RFC-0011 4.2)",
                                     slots(&pt)
                                 ));
                             }
+                        } else if near(p) && c.is_some() && !fits {
+                            bad(format!(
+                                "copy.bytes {d}, {s}, {n}: a constant count above the {} slot(s) of memory inside a struct that holds a function pointer reaches another field (RFC-0011 4.2)",
+                                slots(&pt)
+                            ));
                         }
                     }
                 }

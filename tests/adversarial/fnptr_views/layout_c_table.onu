@@ -1,0 +1,16 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s7.onu
+// for over an array field by value; Option<fn> field (JNI-table shape)
+#[layout(c)] struct Table {
+    r0: [u64; 6],
+    cb: Option<unsafe fn(u64) -> u64>,
+}
+fn id(x: u64) -> u64 { return x; }
+#[entry]
+fn main() -> u32 {
+    let t = Table { r0: [1, 2, 3, 4, 5, 6], cb: Some(id) };
+    var a: u64 = 0;
+    for x in &t.r0 { a = a + x; }
+    let c = t.cb;
+    match c { Some(g) => { a = unsafe { g(a) }; } None => {} }
+    return a as u32;
+}
