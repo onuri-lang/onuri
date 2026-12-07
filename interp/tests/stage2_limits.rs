@@ -34,7 +34,13 @@ fn limits_paragraph(rust: u64, python: u64, ts: u64) -> String {
          together; Rust {rust} s, Python {python} s and TypeScript {ts} s of CPU time (user and \
          system) per case. A plain operation costs 1 step and `Map::get` 104 steps. Memory: \
          Onuri 33,554,432 interpreter slots; Rust, Python and TypeScript 2 GiB (TypeScript's \
-         runtime start-up is not counted). The cases of one grade share 2,700 s of wall-clock \
+         runtime start-up is not counted). Stack: Rust and Python run with an 8 MiB main-thread \
+         stack that the program cannot raise (Python: about 15,000 frames after \
+         `sys.setrecursionlimit`; its default limit is 1,000). TypeScript's recursion room is set \
+         by Node.js itself, about 12,000 frames, and does not change. Threads get their runtime's \
+         default stack (Python 8 MiB, Rust 2 MiB, a Node.js `Worker` 4 MiB) unless the program \
+         sets a size, and each thread's full stack size counts toward the memory limit, used or \
+         not. Onuri allows 65,536 nested calls. The cases of one grade share 2,700 s of wall-clock \
          time, and a grade cut there fails: operations that are slow per step (front inserts \
          into large vectors, large allocations) can reach it before the steps run out. A \
          program reads only its input and writes only its output; it starts no other process. \
@@ -42,17 +48,18 @@ fn limits_paragraph(rust: u64, python: u64, ts: u64) -> String {
     )
 }
 
-/// Each active task's native per-case CPU limits, `L = S + 1000 × (C − S)` rounded up to whole
-/// seconds and at least 1 s (ADR-0054 decision 2), as measured in `pilot/variants/README.md`:
-/// (task, Rust, Python, TypeScript).
+/// Each active task's native per-case CPU limits (ADR-0054 decision 2, amendment 3): the smallest
+/// of 1, 2, 5, 10, 20, 50, 100, 200 and 500 s that is at least 2.5 times the largest recorded
+/// `S + 1000 × (C − S)` of the task and language (`pilot/variants/README.md`): (task, Rust,
+/// Python, TypeScript).
 const NATIVE_LIMITS: [(&str, u64, u64, u64); 7] = [
-    ("minidb", 1, 11, 39),
-    ("linker", 1, 8, 52),
-    ("regex", 1, 13, 53),
-    ("billing", 1, 12, 53),
-    ("router", 1, 8, 43),
-    ("transport", 1, 8, 32),
-    ("sched", 2, 12, 39),
+    ("minidb", 2, 50, 100),
+    ("linker", 5, 20, 200),
+    ("regex", 2, 50, 200),
+    ("billing", 2, 50, 200),
+    ("router", 5, 20, 500),
+    ("transport", 5, 20, 100),
+    ("sched", 5, 50, 200),
 ];
 
 /// Each active Onuri reference's steps (`pilot/reference/<task>/a`, every case): (task, the

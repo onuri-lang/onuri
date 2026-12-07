@@ -58,9 +58,23 @@ None of them changes a verdict here. Every variant concerned passes in all four 
 large margins: `linker/worse2` passes in Onuri at 381 times the reference's steps on its worst
 case.
 
-## Native limits: `S`, `C` and `L` (ADR-0054 decision 2)
+## Native limits: `S`, `C` and `L` (ADR-0054 decision 2, amendments 1 and 3)
 
-`L = S + 1000 × (C − S)`, rounded up to whole seconds, at least 1 s.
+Each run gives `L = S + 1000 × (C − S)`. **The stated limits come from ADR-0054 amendment 3**:
+for each task and language, the smallest of 1, 2, 5, 10, 20, 50, 100, 200 and 500 s that is at
+least 2.5 times the largest `L` recorded below, over all three measurements, gated or not:
+
+| Task | Largest recorded `L`, s (Rust / Python / TypeScript) | Stated limit, s (Rust / Python / TypeScript) |
+|---|---|---|
+| minidb | 0.575 / 10.592 / 38.404 | 2 / 50 / 100 |
+| linker | 1.045 / 7.228 / 64.222 | 5 / 20 / 200 |
+| regex | 0.535 / 13 (review, rounded) / 53 (review, rounded) | 2 / 50 / 200 |
+| billing | 0.540 / 11.474 / 52.307 | 2 / 50 / 200 |
+| router | 0.826 / 8 (review, rounded) / 116 (review, rounded) | 5 / 20 / 500 |
+| transport | 1.373 / 7.645 / 31.808 | 5 / 20 / 100 |
+| sched | 1.191 / 11.747 / 49.587 | 5 / 50 / 200 |
+
+The idle measurement (amendment 1) is below.
 
 **Method** (`measure.py limits`; its docstring has the details).
 - Host: the agents' machine (Pop!_OS 22.04, Intel i7-6700 with 8 threads, `powersave` governor,
@@ -88,7 +102,7 @@ case.
 |---|---|---|---|
 | `S` (median; lowest–highest run) | 1.102 ms (0.652–2.290) | 17.258 ms (16.452–46.660) | 105.358 ms (102.811–270.595) |
 
-| Task | `C` Rust (case) | `C` Python (case) | `C` TypeScript (case) | `L` unrounded, s (Rust / Python / TypeScript) | `L` stated, s | Reference peak RSS, MiB |
+| Task | `C` Rust (case) | `C` Python (case) | `C` TypeScript (case) | `L` unrounded, s (Rust / Python / TypeScript) | `L` rounded up, s (stated before amendment 3) | Reference peak RSS, MiB |
 |---|---|---|---|---|---|---|
 | minidb | 1.676 ms (16) | 27.832 ms (15) | 143.656 ms (18) | 0.575 / 10.592 / 38.404 | 1 / 11 / 39 | 1.9 / 11.2 / 73.3 |
 | linker | 1.890 ms (54) | 24.468 ms (36) | 156.257 ms (1) | 0.789 / 7.228 / 51.005 | 1 / 8 / 52 | 1.9 / 10.7 / 76.3 |
@@ -111,7 +125,7 @@ case.
 - *review*: the reviewer of #231, at load 2.3–3.3, listing only the values that changed;
 - *idle*: the run above.
 
-Each cell gives the unrounded `L`, then the stated `L` after it.
+Each cell gives the unrounded `L`, followed by that value rounded up.
 
 | Task, language | first | review | idle |
 |---|---|---|---|
@@ -147,13 +161,17 @@ Each cell gives the unrounded `L`, then the stated `L` after it.
   5.5).
 - Rust `L` stays at 1 s on six tasks, but by a slim margin. Sched sits on a rounding edge: it is
   1.035 s, stated as 2.
-- So `L` is **not stable** between sessions, even at a load below 2.
-  - `C − S` is a few milliseconds, and `L` multiplies its drift by 1,000.
-  - `C` is the largest of 39–107 noisy per-case medians.
-  - The host runs the `powersave` governor (800–4,000 MHz), so CPU time also depends on the
-    clock the core runs at, not only on the load.
-- These limits are the idle measurement that ADR-0054 amendment 1 asks for. A later measurement
-  on the same host can move them by several seconds.
+- So `L` is **not stable** between sessions, even at a load below 2. The cause is the method,
+  not the load and not the CPU governor:
+  - Load does not explain it. The loaded *first* measurement is lower than the idle one in most
+    cells (every Python task, for example), and load can only add CPU time.
+  - `C` is the largest of 39–107 per-case medians. Each median comes from a few runs of a few
+    milliseconds, so the maximum lands on whichever case was noisiest in that session.
+  - `L` multiplies that drift by 1,000. `C − S` is about 0.1–1 ms for Rust, 5–12 ms for Python
+    and 30–60 ms for TypeScript, so 1 ms of drift is about 1 s of limit.
+  - The measurement method also differed between sessions: consecutive runs per case and a
+    fork-and-exec wrapper first, round-robin with `posix_spawn` at idle.
+- Amendment 3 answers this with a margin of 2.5 over the largest recorded value and a coarse grid.
 
 ## Onuri: the references' steps and the pool
 
@@ -187,10 +205,12 @@ limits were applied by measurement:
 
   Outputs and the trace are checked against the task's expected values. A grade stops at its
   first failing case.
-  - This is `measure.py grade`: one run per variant, under the idle limits above, 2026-12-07
-    21:15–21:25.
-  - Every grade is redone if the load is 2 or more before or after it. None needed it: the load
-    stayed at 0.86–1.65.
+  - This is `measure.py grade`: one run per variant, under the stated limits (amendment 3),
+    2026-12-07 22:08–22:18.
+  - Every grade is redone if the load is 2 or more before or after it. Three were redone; the
+    kept grades ran at a load of 0.93–1.99.
+  - Under the idle limits of amendment 1 (21:15–21:25), every verdict was the same, except
+    `regex/worse2` in Rust, which failed its 1 s limit on case 88.
 
 In the table, native cells give the largest per-case CPU time of the cases run and the task's
 `L`. Onuri cells give the steps of the grade, its largest case, and the largest ratio of a
@@ -198,40 +218,44 @@ case's steps to the reference's steps on that case.
 
 | Variant | Onuri (pool 1.6·10^9) | Rust | Python | TypeScript |
 |---|---|---|---|---|
-| `minidb/worse1` | pass, 530,506 (max 21,159; 1.0×) | pass 1.8 ms / 1 s | pass 37.8 ms / 11 s | pass 154.8 ms / 39 s |
-| `minidb/rebuild` | pass, 1,243,558 (max 134,994; 6.4×) | pass 2.1 ms / 1 s | pass 25.0 ms / 11 s | pass 173.0 ms / 39 s |
-| `minidb/worse2` | pass, 532,549 (max 21,159; 1.1×) | pass 2.1 ms / 1 s | pass 43.1 ms / 11 s | pass 148.6 ms / 39 s |
-| `linker/worse1` | pass, 8,428,454 (max 1,190,425; 6.6×) | pass 2.3 ms / 1 s | pass 24.2 ms / 8 s | pass 181.7 ms / 52 s |
-| `linker/rebuild` | pass, 7,139,213 (max 433,517; 11.8×) | pass 2.4 ms / 1 s | pass 26.4 ms / 8 s | pass 149.0 ms / 52 s |
-| `linker/worse2` | pass, 225,673,069 (max 68,378,269; 381.3×) | pass 18.6 ms / 1 s | pass 79.5 ms / 8 s | pass 157.1 ms / 52 s |
-| `regex/worse1` | pass, 12,048,068 (max 5,397,857; 14.4×) | pass 6.0 ms / 1 s | pass 46.1 ms / 13 s | pass 169.2 ms / 53 s |
-| `regex/rebuild` | pass, 2,549,208 (max 425,325; 7.8×) | pass 1.8 ms / 1 s | pass 44.7 ms / 13 s | pass 165.3 ms / 53 s |
-| `regex/worse2` | **fail**: the pool ran out on case 88 (1,594,894,008 steps there, over 4,264× the reference's; cases 0–87 pass) | **fail**: CPU limit on case 88 (999 ms) / 1 s | pass 7536.6 ms / 13 s | pass 696.7 ms / 53 s |
-| `billing/worse1` | pass, 801,204 (max 35,467; 1.1×) | pass 1.9 ms / 1 s | pass 46.4 ms / 12 s | pass 169.5 ms / 53 s |
-| `billing/rebuild` | pass, 1,976,958 (max 193,167; 7.5×) | pass 2.0 ms / 1 s | pass 24.0 ms / 12 s | pass 171.1 ms / 53 s |
-| `billing/worse2` | pass, 949,242 (max 81,185; 3.2×) | pass 1.6 ms / 1 s | pass 25.9 ms / 12 s | pass 155.2 ms / 53 s |
-| `router/worse1` | pass, 778,983 (max 38,372; 1.2×) | pass 2.3 ms / 1 s | pass 39.4 ms / 8 s | pass 163.6 ms / 43 s |
-| `router/rebuild` | pass, 1,144,889 (max 73,389; 2.1×) | pass 2.0 ms / 1 s | pass 44.5 ms / 8 s | pass 149.5 ms / 43 s |
-| `router/worse2` | pass, 812,982 (max 41,058; 1.5×) | pass 1.3 ms / 1 s | pass 24.0 ms / 8 s | pass 152.0 ms / 43 s |
-| `transport/worse1` | pass, 1,731,232 (max 143,958; 1.0×) | pass 2.2 ms / 1 s | pass 25.0 ms / 8 s | pass 141.8 ms / 32 s |
-| `transport/rebuild` | pass, 1,822,958 (max 149,275; 1.2×) | pass 1.4 ms / 1 s | pass 22.6 ms / 8 s | pass 149.8 ms / 32 s |
-| `transport/worse2` | pass, 1,740,714 (max 144,442; 1.0×) | pass 2.2 ms / 1 s | pass 22.4 ms / 8 s | pass 139.3 ms / 32 s |
-| `sched/worse1` | pass, 1,984,142 (max 192,058; 1.5×) | pass 2.0 ms / 2 s | pass 28.8 ms / 12 s | pass 148.3 ms / 39 s |
-| `sched/rebuild` | pass, 12,410,144 (max 868,563; 9.5×) | pass 3.5 ms / 2 s | pass 23.2 ms / 12 s | pass 157.4 ms / 39 s |
-| `sched/worse2` | pass, 5,226,023 (max 941,005; 7.4×) | pass 4.1 ms / 2 s | pass 43.8 ms / 12 s | pass 153.9 ms / 39 s |
+| `minidb/worse1` | pass, 530,506 (max 21,159; 1.0×) | pass 1.0 ms / 2 s | pass 38.3 ms / 50 s | pass 156.8 ms / 100 s |
+| `minidb/rebuild` | pass, 1,243,558 (max 134,994; 6.4×) | pass 1.0 ms / 2 s | pass 23.0 ms / 50 s | pass 165.3 ms / 100 s |
+| `minidb/worse2` | pass, 532,549 (max 21,159; 1.1×) | pass 0.8 ms / 2 s | pass 22.2 ms / 50 s | pass 151.2 ms / 100 s |
+| `linker/worse1` | pass, 8,428,454 (max 1,190,425; 6.6×) | pass 1.0 ms / 5 s | pass 27.9 ms / 20 s | pass 154.0 ms / 200 s |
+| `linker/rebuild` | pass, 7,139,213 (max 433,517; 11.8×) | pass 1.3 ms / 5 s | pass 21.4 ms / 20 s | pass 159.9 ms / 200 s |
+| `linker/worse2` | pass, 225,673,069 (max 68,378,269; 381.3×) | pass 14.9 ms / 5 s | pass 79.5 ms / 20 s | pass 154.2 ms / 200 s |
+| `regex/worse1` | pass, 12,048,068 (max 5,397,857; 14.4×) | pass 2.6 ms / 2 s | pass 44.1 ms / 50 s | pass 161.0 ms / 200 s |
+| `regex/rebuild` | pass, 2,549,208 (max 425,325; 7.8×) | pass 0.9 ms / 2 s | pass 33.0 ms / 50 s | pass 187.5 ms / 200 s |
+| `regex/worse2` | **fail**: the pool ran out on case 88 (1,594,894,008 steps there, over 4,264× the reference's; cases 0–87 pass) | pass 1564.4 ms / 2 s | pass 7948.8 ms / 50 s | pass 697.8 ms / 200 s |
+| `billing/worse1` | pass, 801,204 (max 35,467; 1.1×) | pass 1.9 ms / 2 s | pass 42.7 ms / 50 s | pass 170.2 ms / 200 s |
+| `billing/rebuild` | pass, 1,976,958 (max 193,167; 7.5×) | pass 2.2 ms / 2 s | pass 23.8 ms / 50 s | pass 171.1 ms / 200 s |
+| `billing/worse2` | pass, 949,242 (max 81,185; 3.2×) | pass 1.7 ms / 2 s | pass 28.8 ms / 50 s | pass 177.1 ms / 200 s |
+| `router/worse1` | pass, 778,983 (max 38,372; 1.2×) | pass 2.2 ms / 5 s | pass 23.4 ms / 20 s | pass 151.9 ms / 500 s |
+| `router/rebuild` | pass, 1,144,889 (max 73,389; 2.1×) | pass 2.1 ms / 5 s | pass 25.2 ms / 20 s | pass 171.1 ms / 500 s |
+| `router/worse2` | pass, 812,982 (max 41,058; 1.5×) | pass 1.9 ms / 5 s | pass 45.1 ms / 20 s | pass 161.4 ms / 500 s |
+| `transport/worse1` | pass, 1,731,232 (max 143,958; 1.0×) | pass 2.2 ms / 5 s | pass 43.6 ms / 20 s | pass 178.4 ms / 100 s |
+| `transport/rebuild` | pass, 1,822,958 (max 149,275; 1.2×) | pass 2.4 ms / 5 s | pass 47.7 ms / 20 s | pass 156.1 ms / 100 s |
+| `transport/worse2` | pass, 1,740,714 (max 144,442; 1.0×) | pass 2.2 ms / 5 s | pass 41.4 ms / 20 s | pass 184.4 ms / 100 s |
+| `sched/worse1` | pass, 1,984,142 (max 192,058; 1.5×) | pass 2.1 ms / 5 s | pass 39.2 ms / 50 s | pass 175.5 ms / 200 s |
+| `sched/rebuild` | pass, 12,410,144 (max 868,563; 9.5×) | pass 3.3 ms / 5 s | pass 33.0 ms / 50 s | pass 153.7 ms / 200 s |
+| `sched/worse2` | pass, 5,226,023 (max 941,005; 7.4×) | pass 5.0 ms / 5 s | pass 26.7 ms / 50 s | pass 154.8 ms / 200 s |
 
 ## The residual bias, both ways (ADR-0054 decision 1)
 
-**Passes in some native language, fails in Onuri: 1 of 21.**
+**Passes in some native language, fails in Onuri: 1 of 21.** It now passes in **every** native
+language.
 - `regex/worse2`.
   - Onuri: the pool runs out on case 88, after 1,594,894,008 steps on that case alone, more
     than 4,264 times the reference's steps there.
-  - Natives, on case 88 at idle (load 1.1–1.3, 5 runs):
-    - Python passes: a median of 7.519 s (7.506–7.574) against `L` = 13 s.
-    - TypeScript passes: 0.697 s against 53 s.
-    - Rust fails: with no limit it takes a median of 1.497 s (1.481–1.510), against 1 s.
-  - The first measurement's 10.7 s for Python was inflated by load, so the pass is not narrow.
-    About 70% more CPU would be needed to fail.
+  - Rust passes all 107 cases under 2 s; its largest case is 1.564 s, on case 88.
+  - Python passes under 50 s and TypeScript under 200 s.
+  - On case 88 at idle (load 1.1–1.3, 5 runs):
+    - Python: a median of 7.519 s (7.506–7.574);
+    - TypeScript: 0.697 s;
+    - Rust: 1.497 s (1.481–1.510) with no limit.
+  - Under amendment 1's limits, Rust failed this variant (1 s). Amendment 3's 2 s turned that into
+    a pass, so the variant moved from "passes in Python and TypeScript" to "passes in all three".
+  - The first measurement's 10.7 s for Python was inflated by load.
   - The change is a nested rescan of a per-step log, a plain loop over a `Vec` in every
     language. On case 88, measured against each reference's own work on that case (less `S` for
     the natives):
@@ -253,8 +277,14 @@ ADR-0054 decision 3): none. The largest is `linker/worse2` at 381×.
 
 ## Findings for the grader
 
-- **CPU time on this host is not a stable unit at the 1,000× multiplier** (see "How stable `L`
-  is"). Rounded limits flip between sessions, even at a load below 2.
+- **Stack (ADR-0054 amendment 2).** Every case runs with a soft and hard `RLIMIT_STACK` of
+  8 MiB.
+  - Python reaches about 15,000 frames on the main thread after `sys.setrecursionlimit`. It
+    reaches more on a thread started with a larger stack size, and that stack counts toward
+    the memory limit.
+  - The texts state this in the shared paragraph.
+- **`S + 1000 × (C − S)` is not stable between sessions** (see "How stable `L` is"). The stated
+  limits therefore follow amendment 3's margin and grid.
 - **Node.js under `RLIMIT_AS`.** With `RLIMIT_AS` at 8 GiB or 9 GiB, Node.js v24.11.1 does not
   run a `.ts` file: `RangeError: WebAssembly.Instance(): Out of memory: Cannot allocate Wasm
   memory for new instance`. Its built-in type stripping is WebAssembly, which reserves address
