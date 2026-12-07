@@ -382,7 +382,7 @@ The PR #232 builder found the cause of CI's Python `MemoryError`:
 
 So a Python program's room under its stated 2 GiB depends on the host's stack limit times its thread count. That makes a failure that is the harness's, depends on the host, and is charged to one language. It also moves 4c toward a false pass for Onuri.
 
-The main thread's recursion room depends on the same inherited limit, in every native language. An agent cannot know it from the text.
+The main thread's recursion room in Rust and Python depends on the same inherited limit, and an agent cannot know it from the text. TypeScript's does not: V8 sets its own stack limit, measured at 12,545 frames under 2, 8 and 64 MiB alike (`amendment-2/judge.md@d631441`).
 
 ### Measured
 
@@ -413,7 +413,9 @@ The main thread's recursion room depends on the same inherited limit, in every n
 
 **What the texts state** (in the shared limits paragraph, PR #231 or the texts' follow-up):
 
-> "Stack: Rust, Python and TypeScript run with an 8 MiB stack limit that the program cannot raise. Threads get their runtime's default (Python 8 MiB, Rust 2 MiB) unless the program sets a size, and thread stacks count toward the memory limit. Onuri allows 65,536 nested calls."
+> "Stack: Rust and Python run with an 8 MiB main-thread stack that the program cannot raise (Python: about 15,000 frames after `sys.setrecursionlimit`; its default limit is 1,000). TypeScript's recursion room is set by Node.js itself, about 12,000 frames, and does not change. Threads get their runtime's default stack (Python 8 MiB, Rust 2 MiB, a Node.js `Worker` 4 MiB) unless the program sets a size, and each thread's full stack size counts toward the memory limit, used or not. Onuri allows 65,536 nested calls."
+
+(The judge's wording, `amendment-2/judge.md@d631441`.)
 
 The README records the measured Python figure: about 15,000 frames on the main thread, and more on a thread with a larger stack size, counted toward the memory limit.
 
