@@ -1,0 +1,64 @@
+// billing: reads commands, runs them, then reports every account.
+//
+// The input is a list of u32 words: commands, each an opcode and its operands (pkg::reader).
+// Every command outputs its status (0, or an error code from pkg::errors) and, if it
+// succeeded, its results. A cut-off command or an unknown opcode stops the reading.
+//
+// Modules:
+//   plans     rate plans: daily fee, three usage tiers, the usage charge
+//   accounts  customer accounts and the plan each one is on
+//   usage     the usage records of an account's current billing period
+//   invoices  what a period costs, and the issued invoices
+//   refunds   money paid back on an invoice
+//   commands  one function per command, with its checks
+use pkg::reader;
+use pkg::accounts;
+use pkg::invoices;
+use pkg::commands;
+use pkg::commands::Billing;
+
+extern fn output(v: u32);
+
+// The end of the output: the invoice count, then six words per account ever opened.
+fn report(b: &Billing) {
+    output(b.ledger.count);
+    for a in 1..=accounts::ACCOUNT_COUNT {
+        if b.accounts.used[a] {
+            output(a);
+            output(accounts::open_flag(&b.accounts, a));
+            output(b.accounts.plan[a]);
+            output(invoices::count_of(&b.ledger, a));
+            output(invoices::billed(&b.ledger, a));
+            output(invoices::refunded_of(&b.ledger, a));
+        }
+    }
+}
+
+#[entry]
+fn main() {
+    var b = commands::new_billing();
+    var rd = reader::new_reader();
+    var cmd = reader::new_cmd();
+    while !reader::done(&rd) {
+        let stop = reader::next(&mut rd, &mut cmd);
+        if stop != 0 {
+            output(stop);
+            break;
+        }
+        var out = commands::new_out();
+        let res = commands::run(&mut b, &cmd, &mut out);
+        invoices::rebuild(&mut b.ledger);
+        match res {
+            Ok(_) => {
+                output(0);
+                for i in 0..out.n {
+                    output(out.v[i]);
+                }
+            }
+            Err(e) => {
+                output(e);
+            }
+        }
+    }
+    report(&b);
+}

@@ -1,0 +1,155 @@
+// pkg::exec: the commands that change the database, and the dispatch of every command. Each
+// command makes its checks in the order of the task text before it changes anything.
+use pkg::errors;
+use pkg::schema;
+use pkg::schema::Db;
+use pkg::index;
+use pkg::table;
+use pkg::query;
+use pkg::query::Out;
+use pkg::reader::Cmd;
+use pkg::txn;
+use pkg::txn::Txn;
+
+fn create(db: &mut Db, t: u32, n: u32) -> Result<u32, u32> {
+    if t < 1 || t > schema::TABLES {
+        return Err(errors::BAD_TABLE);
+    }
+    if db.live[t] {
+        return Err(errors::EXISTS);
+    }
+    if n < 1 || n > 4 {
+        return Err(errors::BAD_ARG);
+    }
+    table::create(db, t, n);
+    return Ok(0);
+}
+
+fn drop(db: &mut Db, t: u32) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    table::drop_table(db, t);
+    return Ok(0);
+}
+
+fn insert(db: &mut Db, c: &Cmd) -> Result<u32, u32> {
+    let t = c.a[0];
+    schema::table(db, t)?;
+    let n = db.ncols[t];
+    if c.m != n {
+        return Err(errors::BAD_ARG);
+    }
+    if schema::has_key(db, t, c.row[0]) {
+        return Err(errors::DUPLICATE);
+    }
+    for col in 1..n {
+        if index::unique(db, t, col) && index::holds(db, t, col, c.row[col], false, 0) {
+            return Err(errors::DUPLICATE);
+        }
+    }
+    if db.nrows[t] == schema::MAX_ROWS || schema::total_rows(db) == schema::MAX_TOTAL {
+        return Err(errors::FULL);
+    }
+    table::insert(db, t, &c.row);
+    return Ok(0);
+}
+
+fn delete(db: &mut Db, t: u32, k: u32) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    let r = schema::find_row(db, t, k)?;
+    table::delete(db, t, r);
+    return Ok(0);
+}
+
+fn set(db: &mut Db, t: u32, k: u32, c: u32, v: u32) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    schema::column(db, t, c)?;
+    let r = schema::find_row(db, t, k)?;
+    if c == 0 && v != k && schema::has_key(db, t, v) {
+        return Err(errors::DUPLICATE);
+    }
+    if c != 0 && index::unique(db, t, c) && index::holds(db, t, c, v, true, k) {
+        return Err(errors::DUPLICATE);
+    }
+    table::set(db, t, r, c, v);
+    return Ok(0);
+}
+
+fn make_index(db: &mut Db, t: u32, c: u32, u: u32) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    if c == 0 || c >= db.ncols[t] || u > 1 {
+        return Err(errors::BAD_ARG);
+    }
+    if index::has(db, t, c) {
+        return Err(errors::INDEX);
+    }
+    if u == 1 && !index::distinct(db, t, c) {
+        return Err(errors::DUPLICATE);
+    }
+    index::build(db, t, c, u + 1);
+    return Ok(0);
+}
+
+fn unindex(db: &mut Db, t: u32, c: u32) -> Result<u32, u32> {
+    schema::table(db, t)?;
+    if c == 0 || c >= db.ncols[t] {
+        return Err(errors::BAD_ARG);
+    }
+    if !index::has(db, t, c) {
+        return Err(errors::INDEX);
+    }
+    index::clear(db, t, c);
+    return Ok(0);
+}
+
+// Runs command `c`; its results go into `o`. Err: the code of the first failed check.
+pub fn run(db: &mut Db, tx: &mut Txn, c: &Cmd, o: &mut Out) -> Result<u32, u32> {
+    schema::rebuild();
+    let op = c.op;
+    let a0 = c.a[0];
+    let a1 = c.a[1];
+    let a2 = c.a[2];
+    let a3 = c.a[3];
+    if op == 1 {
+        return create(db, a0, a1);
+    }
+    if op == 2 {
+        return drop(db, a0);
+    }
+    if op == 3 {
+        return insert(db, c);
+    }
+    if op == 4 {
+        return delete(db, a0, a1);
+    }
+    if op == 5 {
+        return query::get(db, a0, a1, o);
+    }
+    if op == 6 {
+        return set(db, a0, a1, a2, a3);
+    }
+    if op == 7 {
+        return make_index(db, a0, a1, a2);
+    }
+    if op == 8 {
+        return unindex(db, a0, a1);
+    }
+    if op == 9 {
+        return query::scan(db, a0, a1, a2, a3, o);
+    }
+    if op == 10 {
+        return query::sum(db, a0, a1, a2, a3, o);
+    }
+    if op == 11 {
+        return query::join(db, a0, a1, a2, o);
+    }
+    if op == 12 {
+        return query::count(db, a0, o);
+    }
+    if op == 13 {
+        return txn::begin(tx, db);
+    }
+    if op == 14 {
+        return txn::commit(tx);
+    }
+    return txn::rollback(tx, db);
+}

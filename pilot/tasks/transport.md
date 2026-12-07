@@ -23,6 +23,15 @@ cannot be inside a `match` arm or a `for` body. In other languages, use the lang
 async or an explicit state machine per connection. This is reviewed by hand; the grader
 checks only the outputs and the trace.
 
+**Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
+together; Rust 2 s, Python 5 s and TypeScript 28 s of CPU time (user and system) per case. A
+plain operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter
+slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). The
+cases of one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations
+that are slow per step (front inserts into large vectors, large allocations) can reach it
+before the steps run out. A program reads only its input and writes only its output; it starts
+no other process. Threads are allowed. A program that breaks this rule fails after review.
+
 ## Input and output
 
 The input is a list of words (`u32`), at most 200 of them. It holds **events**, one after

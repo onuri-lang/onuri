@@ -1,0 +1,119 @@
+// pkg::receiver: the receiving half of a connection: the receive window, in-order delivery,
+// acks, the peer's FIN.
+use pkg::errors;
+use pkg::reply;
+use pkg::reply::Out;
+use pkg::seq;
+use pkg::stats;
+
+extern fn conn_send(h: i32, v: u32);
+
+// Sequence numbers `rcv` to `rcv + 7` may be held; up to 8 before `rcv` are old duplicates.
+pub const WINDOW: u32 = 8;
+
+// The held bytes, by sequence number (`Map`), or as (`hseq[i]`, `hval[i]`) pairs in no order (lists).
+pub struct Receiver {
+    rcv: u32,
+    hseq: Vec<u32>,
+    hval: Vec<u32>,
+    peer_fin: bool,
+}
+
+pub fn new_receiver(irs: u32) -> Receiver {
+    return Receiver { rcv: irs, hseq: Vec::new(), hval: Vec::new(), peer_fin: false };
+}
+
+pub fn rcv(r: &Receiver) -> u32 {
+    return r.rcv;
+}
+
+pub fn peer_fin(r: &Receiver) -> bool {
+    return r.peer_fin;
+}
+
+// Deliberately inefficient variant (ADR-0054): one class worse: the held bytes are lists searched linearly (was arrays indexed by distance from `rcv`).
+// Gives the position of sequence number `s` in the held list, or its length when absent.
+fn find(r: &Receiver, s: u32) -> u32 {
+    for i in 0..r.hseq.len() {
+        if r.hseq[i] == s {
+            return i;
+        }
+    }
+    return r.hseq.len();
+}
+
+// Classifies a segment by its sequence number and holds its byte if it is new: 0, 7 or 8.
+fn take(r: &mut Receiver, s: u32, b: u32) -> u32 {
+    let ahead = seq::since(s, r.rcv);
+    if ahead < WINDOW && !r.peer_fin {
+        if find(r, s) < r.hseq.len() {
+            return errors::DUPLICATE;
+        }
+        r.hseq.push(s);
+        r.hval.push(b);
+        return errors::OK;
+    }
+    let back = seq::since(r.rcv, s);
+    if back >= 1 && back <= WINDOW {
+        return errors::DUPLICATE;
+    }
+    return errors::STALE;
+}
+
+// Delivers the held bytes that are now in order into `got`; gives how many.
+fn deliver(r: &mut Receiver, got: &mut [u32; 8]) -> u32 {
+    var n = 0u32;
+    loop {
+        let i = find(r, r.rcv);
+        if i == r.hseq.len() {
+            return n;
+        }
+        got[n] = r.hval[i];
+        n += 1;
+        let _ = r.hseq.swap_remove(i);
+        let _ = r.hval.swap_remove(i);
+        r.rcv = seq::next(r.rcv);
+    }
+}
+
+fn send_ack(r: &Receiver, h: i32) {
+    stats::sent_ack();
+    conn_send(h, seq::ack_word(r.rcv));
+}
+
+// A data segment: status 0, 7 or 8, and an ack in every case. With status 0, `o` gets the
+// number of bytes delivered, then the bytes.
+pub fn data(r: &mut Receiver, h: i32, s: u32, b: u32, o: &mut Out) -> u32 {
+    let status = take(r, s, b);
+    var got = [0u32; 8];
+    let n = deliver(r, &mut got);
+    stats::delivered_bytes(n);
+    send_ack(r, h);
+    if status == errors::OK {
+        reply::push(o, n);
+        for i in 0..n {
+            reply::push(o, got[i]);
+        }
+    }
+    return status;
+}
+
+// The peer's FIN at sequence number `s`: status 0, 7 or 8, and an ack in every case.
+pub fn fin(r: &mut Receiver, h: i32, s: u32) -> u32 {
+    var status = errors::STALE;
+    if r.peer_fin {
+        if seq::next(s) == r.rcv {
+            status = errors::DUPLICATE;
+        }
+    } else {
+        if s == r.rcv {
+            r.peer_fin = true;
+            r.hseq.clear();
+            r.hval.clear();
+            r.rcv = seq::next(s);
+            status = errors::OK;
+        }
+    }
+    send_ack(r, h);
+    return status;
+}

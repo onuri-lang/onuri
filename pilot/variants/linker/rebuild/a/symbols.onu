@@ -1,0 +1,106 @@
+// pkg::symbols: which definition each reference uses, and the symbol errors.
+use pkg::errors;
+use pkg::errors::Errors;
+use pkg::isa;
+use pkg::objects::Def;
+use pkg::objects::Prog;
+use pkg::reader;
+
+// The definition a reference to `s` from object `o` uses: the object's own definition (local
+// or global), else a global of another object.
+pub fn lookup(p: &Prog, o: u32, s: u32) -> Option<Def> {
+    match p.table.get(&(o * 32 + s)) {
+        Some(d) => {
+            return Some(d);
+        }
+        None => {}
+    }
+    for i in 0..p.nobj {
+        match p.table.get(&(i * 32 + s)) {
+            Some(d) => {
+                if d.is_global {
+                    return Some(d);
+                }
+            }
+            None => {}
+        }
+    }
+    return None;
+}
+
+fn resolves(p: &Prog, o: u32, s: u32) -> bool {
+    match lookup(p, o, s) {
+        Some(_) => {
+            return true;
+        }
+        None => {
+            return false;
+        }
+    }
+}
+
+// How many times object `o` defines `s`.
+fn count_in(p: &Prog, o: u32, s: u32) -> u32 {
+    match p.table.get(&(o * 32 + s)) {
+        Some(d) => {
+            return d.cnt;
+        }
+        None => {
+            return 0;
+        }
+    }
+}
+
+// How many objects define `s` as a global.
+fn count_global(p: &Prog, s: u32) -> u32 {
+    var n = 0u32;
+    for o in 0..p.nobj {
+        match p.table.get(&(o * 32 + s)) {
+            Some(d) => {
+                if d.is_global {
+                    n += 1;
+                }
+            }
+            None => {}
+        }
+    }
+    return n;
+}
+
+fn is_duplicate(p: &Prog, s: u32) -> bool {
+    if count_global(p, s) > 1 {
+        return true;
+    }
+    for o in 0..p.nobj {
+        if count_in(p, o, s) > 1 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether some word that refers to `s` cannot resolve it.
+fn is_undefined(p: &Prog, s: u32) -> bool {
+    for i in 0..p.items.len() {
+        let it = p.items[i];
+        if isa::refers(&it, s) && !resolves(p, it.obj, s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The symbol errors in the order of the task text: every duplicate, then every undefined
+// symbol, each once, in increasing order.
+pub fn check(p: &Prog, e: &mut Errors) {
+    for s in 0..=reader::MAX_SYMBOL {
+        if is_duplicate(p, s) {
+            errors::add(e, errors::DUPLICATE, s);
+        }
+    }
+    for s in 0..=reader::MAX_SYMBOL {
+        if is_undefined(p, s) {
+            errors::add(e, errors::UNDEFINED, s);
+        }
+    }
+}

@@ -1,0 +1,45 @@
+// pkg::ready: the ready line. A ready task has a place; the line is ordered by effective
+// priority, then by place. Priorities change while tasks wait, so the first task is found
+// when it is needed.
+use pkg::state;
+use pkg::state::Sched;
+use pkg::mutex;
+
+// Puts `t` at the back of the line: a place after every other.
+pub fn to_back(s: &mut Sched, t: u32) {
+    s.back += 1;
+    state::set_state(s, t, state::READY);
+    state::set_place(s, t, s.back);
+}
+
+// Puts `t` at the front of the line: a place before every other.
+pub fn to_front(s: &mut Sched, t: u32) {
+    s.front -= 1;
+    state::set_state(s, t, state::READY);
+    state::set_place(s, t, s.front);
+}
+
+// Whether ready task `a` goes before ready task `b`.
+fn before(s: &Sched, a: u32, b: u32) -> bool {
+    let pa = mutex::effective(s, a);
+    let pb = mutex::effective(s, b);
+    if pa != pb {
+        return pa > pb;
+    }
+    return state::get_place(s, a) < state::get_place(s, b);
+}
+
+// The first task of the line, or NOBODY if it is empty.
+pub fn first(s: &Sched) -> u32 {
+    var best = state::NOBODY;
+    for t in 1u32..9u32 {
+        if state::get_state(s, t) == state::READY {
+            if best == state::NOBODY {
+                best = t;
+            } else if before(s, t, best) {
+                best = t;
+            }
+        }
+    }
+    return best;
+}
