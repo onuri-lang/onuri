@@ -95,6 +95,7 @@ Environment:
 """
 
 import argparse
+import errno
 import ipaddress
 import json
 import os
@@ -804,12 +805,15 @@ def unreadable(sub, lang):
     found = False
     for d, _, files in os.walk(sub):
         for name in files:
-            if not name.endswith(ext):
+            # As Rust's `Path::extension()`: a file named exactly `.py` has none.
+            if os.path.splitext(name)[1] != ext:
                 continue
             found = True
+            # An OSError here is the host's (the runner made the copy): the caller's to report.
+            with open(os.path.join(d, name), "rb") as f:
+                data = f.read()
             try:
-                with open(os.path.join(d, name), "rb") as f:
-                    f.read().decode("utf-8")
+                data.decode("utf-8")
             except UnicodeDecodeError:
                 return f"{os.path.relpath(os.path.join(d, name), sub)} is not UTF-8"
     return None if found else f"no `{ext}` files in solution/"
@@ -821,7 +825,11 @@ def graded(attempt, sub):
     `final` always writes final.json. A program the grader cannot read (no source file of its
     language, or one that is not UTF-8: `pilot grade` exits with 2 on it, as on a fault of the
     harness) is the program's failure, never a harness failure: it is not graded."""
-    why = unreadable(sub, meta(attempt)["lang"])
+    try:
+        why = unreadable(sub, meta(attempt)["lang"])
+    except OSError as e:
+        why = f"the copy of the program cannot be read: {type(e).__name__}: {e}"[:500]
+        return {"ok": None, "harness_failure": why}, {"harness_failure": why}
     if why:
         g = {"compiled": False, "ok": False, "error": f"not graded: {why}"}
         return g, {"detail": g["error"]}
@@ -853,8 +861,16 @@ def grade_round(attempt, lock=threading.Lock()):
         except Exception as e:  # noqa: BLE001 - anything the sandbox causes, RecursionError too
             shutil.rmtree(snap, ignore_errors=True)
             return json.dumps({"error": f"not graded (no round used): {type(e).__name__}: {e}"[:500]})
+        # A program the grader cannot read is graded as `final` grades it (the program's
+        # failure, `graded`), so such a round is not one the harness could not grade.
         try:
-            out, err, code = run_grader(attempt, os.path.join(snap, "sub"), True)
+            why = unreadable(os.path.join(snap, "sub"), m["lang"])
+            if why:
+                out = json.dumps({"cases": "visible", "compiled": False, "ok": False, "passed": 0,
+                                  "total": 0, "error": f"not graded: {why}"})
+                err, code = "", 1
+            else:
+                out, err, code = run_grader(attempt, os.path.join(snap, "sub"), True)
         except Exception as e:  # noqa: BLE001 - a grader timeout uses the round
             out, err, code = json.dumps({"error": f"the grader failed: {type(e).__name__}"}), str(e), None
         # The exit status is kept, so `final` can tell a round the harness could not grade.
@@ -1034,6 +1050,19 @@ def parse_grade(out):
         return {"raw": out}
 
 
+# What a program left in `solution/` can cause when it is copied: a link (ELOOP), a path that
+# is gone or not a directory (ENOENT, ENOTDIR), a file that is not regular, past the limits or
+# nested too deep (ValueError, RecursionError). Anything else is the host's.
+AGENT_ERRNOS = (errno.ELOOP, errno.ENOENT, errno.ENOTDIR, errno.ENXIO, errno.EISDIR)
+
+
+def agents_doing(e):
+    """Whether copying `solution/` failed because of what the agent left there (`AGENT_ERRNOS`)."""
+    if isinstance(e, (ValueError, RecursionError)):
+        return True
+    return isinstance(e, OSError) and e.errno in AGENT_ERRNOS
+
+
 def final(args):
     return final_attempt(os.path.abspath(args.attempt))
 
@@ -1047,9 +1076,14 @@ def final_attempt(attempt):
     shutil.rmtree(fdir, ignore_errors=True)
     try:
         copy_tree(open_work(attempt, "solution"), os.path.join(fdir, "sub"))
-    except Exception as e:  # noqa: BLE001 - anything the sandbox left behind fails the attempt
+    except Exception as e:  # noqa: BLE001 - sorted below
         shutil.rmtree(fdir, ignore_errors=True)
-        res = {"final": {"ok": False, "error": f"not graded: {type(e).__name__}: {e}"[:500]}}
+        if agents_doing(e):
+            res = {"final": {"ok": False, "error": f"not graded: {type(e).__name__}: {e}"[:500]}}
+        else:
+            # A fault of the host (no space, too many open files): the harness's.
+            why = f"the program could not be copied: {type(e).__name__}: {e}"[:500]
+            res = {"final": {"ok": None, "harness_failure": why}, "final_detail": {"harness_failure": why}}
     else:
         res = dict(zip(("final", "final_detail"), graded(attempt, os.path.join(fdir, "sub"))))
     # First try: the program as the agent first submitted it to the grader, or the final one if

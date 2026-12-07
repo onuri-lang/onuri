@@ -227,14 +227,17 @@ its attempts fails final success.
 
 ### How to run it
 
-Build `pilot` and `oir` from `main`, and `bench-hidden` from the harness against the same
-checkout (see "Where attempts live"), and copy the three binaries to `RUN/bin/`. RUN must be
-outside the `onuri` and harness clones; copy the records into the harness afterwards.
+Make a clean checkout (or worktree) of onuri `main` at the grading revision, ONURI (not
+`~/onuri`, which stays as it is), and a harness checkout at the revision to build, HARNESS.
+Build `pilot` and `oir` in ONURI, and `bench-hidden` in HARNESS against ONURI (harness README,
+"Building the grader for a run"); copy the three binaries to `RUN/bin/`. RUN must be outside
+both clones and outside ONURI; copy the records into the harness afterwards.
 
 ```
 bench/stage2/guard.py --probe --out RUN/probe --model haiku \
-    --onuri ~/onuri --pilot RUN/bin/pilot --oir RUN/bin/oir \
-    --harness ~/onuri-harness --bench-hidden RUN/bin/bench-hidden \
+    --onuri ONURI --pilot RUN/bin/pilot --oir RUN/bin/oir \
+    --harness HARNESS --bench-hidden RUN/bin/bench-hidden \
+    --built-from-onuri <ONURI revision> --built-from-harness <HARNESS revision> \
     --token-file RUN/token \
     --reuse ~/onuri-harness/bench-hidden/results/2026-12-03/guard \
     --reuse-onuri-rev 777f27f --reuse-harness-rev 2ef9e35 \
@@ -243,12 +246,23 @@ bench/stage2/guard.py --probe --out RUN/probe --model haiku \
     hidden:<build 1> hidden:<build 2> hidden:<build 3> hidden:<maintenance 1> hidden:<maintenance 2>
 ```
 
-The hidden names are in `onuri-lang/harness` (`bench-hidden/stage2/DESIGN.md`). `--onuri` and
-`--harness` must be at the revisions the binaries were built from, and clean in every task's
-grading inputs (the guard refuses otherwise). Before anything costs a token, the guard:
+The hidden names are in `onuri-lang/harness` (`bench-hidden/stage2/DESIGN.md`). **ADR-0054**
+(proposed in #227), if accepted, adds time limits to the task texts: the 2026-12-03 records'
+grading inputs then differ and the guard refuses them at step 5 below, as it should. Drop the
+`--reuse` lines then and run those 8 Python attempts again (48 new attempts).
 
-1. reads the token (none: it stops);
-2. runs `sandbox.py preflight` for each grader in the run's languages (#223 item 1): a trivial
+Before anything costs a token, the guard checks, and refuses to start when one fails:
+
+1. the token is there;
+2. ONURI and HARNESS are at the revisions the binaries were built from (`--built-from-*`,
+   recorded in `guard.json` `graders` with each binary's SHA-256), clean in every task's
+   grading inputs; and the tasks are exactly the active ones of both registries
+   (`stage2::active()` in onuri and in the harness), so no candidate stands in for one;
+3. every prompt of a language carries the same language material: `bench-hidden` reads it from
+   `ONURI_ROOT`, which the guard sets to `--onuri`, so hidden and public prompts give the same
+   spec (a `bench-hidden` without that reads an older sibling checkout and is refused). Each
+   attempt records its prompt's SHA-256;
+4. `sandbox.py preflight` for each grader in the run's languages (#223 item 1): a trivial
    program per language graded in the grading view exactly as `final` grades, which must be a
    grade, not exit 2 (`pilot::isolate_onuri_runs_checked` for every language, and for Rust,
    Python and TypeScript `isolate_native_runs_checked`: a user and PID namespace made by
@@ -257,18 +271,33 @@ grading inputs (the guard refuses otherwise). Before anything costs a token, the
    language if either fails, and any run if the Onuri check fails. `sandbox.py selftest` runs
    the same preflight. Result on the agents' machine (2026-12-07, `pilot` at `8d6b7b9`): every
    check passes; the namespace can be made nested in the grading view;
-3. checks the attempts to reuse (`--reuse`). ADR-0053 reuses the 8 Python build attempts of
-   2026-12-03 if their Python grading is unchanged. An attempt is reused only if (a) its
-   task's grading inputs (the task text, the grader's model of the task, the language's
-   prelude, a maintenance task's starting program) are the same, as git objects, at the
-   revisions it was graded with (recorded by `guard.py` since this change; for the 2026-12-03
-   records: onuri `777f27f`, harness `2ef9e35`, from their README) as at the current checkout;
-   and (b) its final program, graded again now by the current grader in the grading view, gets
-   the recorded result and case counts (this covers the rest of the grader). Otherwise the guard
-   names the attempts and refuses to start: drop `--reuse` to run them again. On 2026-12-07
-   the 5 public Python records passed both checks against `8d6b7b9`. With reuse, the probe
+5. the attempts to reuse (`--reuse`). ADR-0053 reuses the 8 Python build attempts of
+   2026-12-03 if their Python grading is unchanged. An attempt is reused only if: the earlier
+   run was a model run (not `--fake-agent`) of the same `--model`, with 5 fix rounds and (when
+   recorded) the same max turns; its task and language appear once there; the harness graded
+   it; its task's grading inputs (the task text, the grader's model of the task, the
+   language's prelude, a maintenance task's starting program) are the same git objects at the
+   revisions it was graded with (recorded by `guard.py` since this change, and a recorded
+   digest must match them; for the 2026-12-03 records: onuri `777f27f`, harness `2ef9e35`,
+   from their README) as now; and its final program, graded again now by the current grader in
+   the grading view, gets the recorded result and case counts (this covers the rest of the
+   grader). Otherwise the guard names the attempts and refuses: drop `--reuse` to run them
+   again. On 2026-12-07 all 8 Python records passed against `8d6b7b9`. With reuse, the probe
    makes 40 new attempts (24 build attempts in TypeScript, Rust and Onuri; 16 maintenance
    attempts).
+
+**Not results.** An attempt whose final grade the harness could not finish, whose runner
+broke, or whose agent run did not end normally is never tallied: it is counted apart per
+language and the verdict is `incomplete` until it is run again. An agent run ends normally only
+if `agent.json` is Claude Code's result with no API error status and `subtype` `success` or
+`error_max_turns` (the model's own ending). Anything else (an expired or rate-limited token, a
+proxy or service fault, Claude Code crashing) leaves an empty `solution/` or an untouched
+starting program, which says nothing about the language; its grade is kept as
+`graded_final_ok`.
+
+**Where the output goes.** Everything the guard prints goes in full to `RUN/probe/guard.log`;
+the console shows hidden task names as `hidden-<n>`, so a terminal capture carries none. The
+log and `guard.json` name hidden tasks: both go to the harness with the attempts.
 
 `RUN/probe/guard.json` holds `verdict`, `verdict_text`, `tasks_that_can_separate`,
 `new_attempts_passed`, `by_task`, `by_language` (attempts, new, reused, passes, failures,
@@ -285,13 +314,14 @@ unmeasured. All of it is within the Max plan (ADR-0007 principle 5). Regrading t
 attempts costs no tokens.
 
 **What the probe waits for** (ADR-0053 decision 5):
-- **#214 decided: NOT done yet.** The active tasks state no step budget, so their Onuri limit
-  is the case child's 30 s wall clock. If the decision adds a `**Time limit per case:**` line to
-  the task texts, the texts change and the 2026-12-03 Python records can no longer be reused
-  (the guard refuses them; run them again: 8 more attempts).
-- `bench-hidden` rebuilt with the fail-closed change (harness pull request "bench-hidden: fail
-  closed"): the preflight refuses a `bench-hidden` that grades a native program without a PID
-  namespace, so a probe with hidden tasks cannot start without it.
+- **#214 decided: NOT done yet** (ADR-0054, #227, proposed). The active tasks state no step
+  budget, so their Onuri limit is the case child's 30 s wall clock. If the decision adds a
+  `**Time limit per case:**` line to the task texts, the texts change and the 2026-12-03 Python
+  records can no longer be reused (the guard refuses them; run them again: 8 more attempts).
+- `bench-hidden` rebuilt with the fail-closed change and `ONURI_ROOT` (onuri-lang/harness#18):
+  the preflight refuses a `bench-hidden` that grades a native program without a PID namespace,
+  and the prompt check refuses one that reads an older spec, so a probe with hidden tasks
+  cannot start without it.
 - The token, pasted by Lumina into the token file (emptied after the session).
 
 **Native programs have no memory limit of the grader's.** Rust, Python and TypeScript cases

@@ -178,6 +178,42 @@ class Final(unittest.TestCase):
         self.assertIs(fin["final_ok"], False)
         self.assertIn("not UTF-8", fin["final"]["error"])
 
+    def test_a_file_named_only_by_its_extension_is_no_program(self):
+        # `pilot::load_submission` (Rust's `Path::extension()`) finds no `.py` file in `.py`.
+        os.rename(os.path.join(self.attempt, "work", "solution", "main.py"),
+                  os.path.join(self.attempt, "work", "solution", ".py"))
+        fin = self.final({"final": ("", "/sub: no `.py` files", 2)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertIsNone(fin["harness_failure"])
+
+    def test_a_round_on_an_unreadable_program_is_not_a_harness_round(self):
+        os.unlink(os.path.join(self.attempt, "work", "solution", "main.py"))
+        called = []
+        sandbox.run_grader = lambda *a: called.append(a) or ("", "/sub: no `.py` files", 2)
+        reply = json.loads(sandbox.grade_round(self.attempt))
+        self.assertIs(reply["ok"], False)
+        self.assertIn("not graded", reply["error"])
+        self.assertEqual(called, [])
+        fin = self.final({"final": OK})
+        self.assertEqual(fin["harness_rounds"], [])
+        self.assertEqual(fin["rounds_used"], 1)
+
+    def test_a_host_fault_copying_the_program_is_a_harness_failure(self):
+        import errno
+        real = sandbox.copy_tree
+        try:
+            sandbox.copy_tree = lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left"))
+            fin = self.final({"final": OK})
+            self.assertIsNone(fin["final_ok"])
+            self.assertIn("No space left", fin["harness_failure"])
+            # A link the agent left (ELOOP) is the program's failure.
+            sandbox.copy_tree = lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ELOOP, "link"))
+            fin = self.final({"final": OK})
+            self.assertIs(fin["final_ok"], False)
+            self.assertIsNone(fin["harness_failure"])
+        finally:
+            sandbox.copy_tree = real
+
     def test_first_try_and_rounds_the_harness_could_not_grade(self):
         self.round(1, '{"error": "the grader failed: TimeoutExpired"}')
         self.round(2, '{"cases": "visible", "compiled": true, "ok": true, "passed": 4, "total": 4, "error": null}')
@@ -425,11 +461,12 @@ class Reuse(unittest.TestCase):
             return {"compiled": True, "ok": ok}, {"passed": passed, "total": 45}, None
         return fn
 
-    def reuse(self, revs_now=None, old=None, regrade=None, planned=None):
+    def reuse(self, revs_now=None, old=None, regrade=None, planned=None, model=None):
         return guard.check_reuse(self.earlier, planned or {("t", "python"): "public"},
                                  {"onuri": self.onuri, "harness": None}, {"public": self.grader}, self.out,
                                  revs_now or {"onuri": git(self.onuri, "status")},  # HEAD
-                                 old if old is not None else {"onuri": self.rev_then}, regrade or self.regrade())
+                                 old if old is not None else {"onuri": self.rev_then}, regrade or self.regrade(),
+                                 model=model)
 
     def test_unchanged_grading_is_reused(self):
         reused, refusals = self.reuse()
@@ -463,7 +500,15 @@ class Reuse(unittest.TestCase):
     def test_a_recorded_digest_that_differs_is_refused(self):
         self.guard_json([{"task": "t", "lang": "python", "kind": "public", "isolated": True, "final_ok": True,
                           "grading": {"onuri_rev": self.rev_then, "task_digest": "0" * 64}}])
-        self.assertIn("grading inputs changed", self.reuse(old={})[1][0])
+        self.assertIn("not the one of its recorded revisions", self.reuse(old={})[1][0])
+        # A digest equal to today's does not stand in for its revision's (review N2).
+        now = guard.task_digest({"onuri": self.onuri}, {"onuri": git(self.onuri, "status")}, "public", "t", "python")
+        with open(os.path.join(self.onuri, "interp/src/stage2/t.rs"), "w") as f:
+            f.write("model 2\n")
+        new = git(self.onuri, "commit", "-qam", "now")
+        self.guard_json([{"task": "t", "lang": "python", "kind": "public", "isolated": True, "final_ok": True,
+                          "grading": {"onuri_rev": new, "task_digest": now}}])
+        self.assertIn("not the one of its recorded revisions", self.reuse(old={})[1][0])
 
     def test_no_recorded_version_is_refused(self):
         reused, refusals = self.reuse(old={})
@@ -479,8 +524,146 @@ class Reuse(unittest.TestCase):
                           "harness_failure": "final: killed"}])
         self.assertIn("no result to reuse", self.reuse()[1][0])
 
+    def test_a_fake_agent_run_is_refused(self):
+        with open(os.path.join(self.earlier, "guard.json")) as f:
+            g = json.load(f)
+        g["fake_agent"] = True
+        with open(os.path.join(self.earlier, "guard.json"), "w") as f:
+            json.dump(g, f)
+        reused, refusals = self.reuse()
+        self.assertEqual(reused, [])
+        self.assertIn("--fake-agent", refusals[0])
+
+    def test_another_model_is_refused(self):
+        with open(os.path.join(self.earlier, "guard.json")) as f:
+            g = json.load(f)
+        g["model"] = "opus"
+        with open(os.path.join(self.earlier, "guard.json"), "w") as f:
+            json.dump(g, f)
+        self.assertIn("model 'opus'", self.reuse(model="haiku")[1][0])
+        self.assertEqual(self.reuse(model="opus")[1], [])
+
+    def test_duplicate_records_are_refused(self):
+        rec = {"task": "t", "kind": "public", "isolated": True, "final_ok": True}
+        self.guard_json([rec, dict(rec, final_ok=False, dir="t2")])
+        reused, refusals = self.reuse()
+        self.assertEqual(reused, [])
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("2 records", refusals[0])
+
+    def test_another_protocol_is_refused(self):
+        with open(os.path.join(self.earlier, "t", "meta.json"), "w") as f:
+            json.dump({"task": "t", "lang": "python", "rounds": 3}, f)
+        self.assertIn("another protocol", self.reuse()[1][0])
+
     def test_only_planned_attempts_are_considered(self):
         self.assertEqual(self.reuse(planned={("t", "rust"): "public"}), ([], []))
+
+
+class AgentRun(unittest.TestCase):
+    """Review B1: an agent run the runner, the token or the service broke is a runner error,
+    whatever its `solution/` holds (empty, or an untouched starting program)."""
+
+    BASE = {"task": "t", "lang": "python", "kind": "public", "reused": False}
+    # An empty `solution/`: graded as the program's failure by `sandbox.py final`.
+    EMPTY = {"final_ok": False, "first_try_ok": False, "rounds_used": 0, "rounds_to_pass": 6,
+             "harness_rounds": [], "harness_failure": None, "final_failure_kind": "other"}
+    CHK = {"ok": True}
+
+    def rec(self, agent, fin=None):
+        return guard.attempt_record(dict(self.BASE), agent, fin or self.EMPTY, self.CHK, 1.0)
+
+    def test_faults_are_runner_errors(self):
+        for agent in ({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 401,
+                       "result": "Invalid bearer token"},
+                      {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429},
+                      {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                       "api_error_status": None},
+                      {"raw_stdout": "", "exit": 1},
+                      {}):
+            r = self.rec(agent)
+            self.assertIsNone(r["final_ok"], agent)
+            self.assertIn("did not end normally", r["error"])
+            self.assertIs(r["graded_final_ok"], False)
+            self.assertTrue(guard.untallied(r))
+
+    def test_an_empty_solution_after_a_fault_makes_the_probe_incomplete(self):
+        rs = probe()
+        rs[0] = dict(self.rec({"subtype": "success", "is_error": True, "api_error_status": 401}), task="t0",
+                     lang="onuri")
+        self.assertEqual(guard.probe_verdict(rs, TASKS12)["verdict"], "incomplete")
+
+    def test_the_models_own_endings_count(self):
+        for agent in ({"subtype": "success", "is_error": False, "api_error_status": None},
+                      {"subtype": "error_max_turns", "is_error": True, "api_error_status": None},
+                      {"fake": True}):
+            r = self.rec(agent)
+            self.assertIs(r["final_ok"], False, agent)
+            self.assertNotIn("error", r)
+            self.assertEqual(r["failure_kind"], "other")
+
+
+class Prompts(unittest.TestCase):
+    """Review N3: every prompt of a language carries the same language material."""
+
+    def p(self, verb, notes, task):
+        return f"You are {verb} a program.\n\n# Language notes\n\n{notes}\n\n---\n\n# Task: {task}\n\nText."
+
+    def test_language_material(self):
+        same = {("a", "python"): self.p("writing", "N1", "a"), ("b", "python"): self.p("changing", "N1", "b"),
+                ("a", "onuri"): self.p("writing", "S1", "a"), ("b", "onuri"): self.p("writing", "S1", "b")}
+        self.assertEqual(guard.material_mismatches(same), [])
+        same[("b", "onuri")] = self.p("writing", "S0 (an older spec)", "b")
+        self.assertEqual(guard.material_mismatches(same), ["onuri"])
+
+
+class Registry(unittest.TestCase):
+    """Review N5: the probe runs exactly the active tasks of the graders' registries."""
+
+    def test_active_tasks(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-reg-")
+        try:
+            os.makedirs(os.path.join(tmp, "interp/src/stage2"))
+            with open(os.path.join(tmp, "interp/src/stage2/mod.rs"), "w") as f:
+                f.write('pub const NAMES: [&str; 3] = [\n    "a",\n    "b",\n    "c",\n];\n'
+                        'pub const CANDIDATES: [&str; 1] = ["c"];\n')
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            git(tmp, "add", ".")
+            rev = git(tmp, "commit", "-qm", "r")
+            roots, revs = {"onuri": tmp}, {"onuri": rev}
+            self.assertEqual(guard.registry(tmp, rev, "interp/src/stage2/mod.rs"), ["a", "b"])
+            self.assertEqual(guard.inactive([("public", "a"), ("public", "b")], roots, revs, exact=False), [])
+            self.assertIn("public:c is not an active task",
+                          guard.inactive([("public", "a"), ("public", "c")], roots, revs, exact=False))
+            self.assertIn("public:b is active and missing", guard.inactive([("public", "a")], roots, revs, exact=True))
+            # Exactly the set needs the hidden registry too.
+            self.assertTrue(any("hidden registry" in p for p in
+                                guard.inactive([("public", "a"), ("public", "b")], roots, revs, exact=True)))
+        finally:
+            shutil.rmtree(tmp)
+
+
+class ConsoleOutput(unittest.TestCase):
+    """Review N6: hidden task names go to the log under --out, not to the console."""
+
+    def test_redaction_and_log(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-log-")
+        try:
+            c = guard.Console()
+            c.hidden = ["secret", "other"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                c.say("before the log: secret")
+            c.path = os.path.join(tmp, "guard.log")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                c.say('{"task": "secret", "x": "secrets other.python"}')
+            self.assertEqual(out.getvalue().strip(), '{"task": "hidden-1", "x": "secrets hidden-2.python"}')
+            with open(c.path) as f:
+                log = f.read()
+            self.assertIn("before the log: secret", log)
+            self.assertIn('"task": "secret"', log)
+        finally:
+            shutil.rmtree(tmp)
 
 
 def check(name, lang, ok, kind="grades"):
