@@ -202,7 +202,9 @@ per language, in the run's record and goes to the decision agent. A program with
 stated limit can reach the deadline: `regex` (107 cases of 30 s) is bounded at 3,240 s. `guard.py` does
 (`harness_failures`, verdict `incomplete`). A program the grader cannot read (no source file
 of its language in `solution/`, or one that is not UTF-8: `pilot grade` exits with 2 on it) is
-not graded and is the program's failure (`"error": "not graded: …"`), not the harness's. A
+not graded and is the program's failure (`"error": "not graded: …"`), not the harness's. So is a `solution/` that
+cannot be copied for a reason the program can cause (a link, a mode-000 file or directory, a
+name too long); a fault of the host while copying (no space) is the harness's. A
 failed grade has `final_failure_kind` (and `first_try_failure_kind`): `timed_out`,
 `memory_limit`, `wrong_output`, `compile_error`, `crashed` or `other`, read from the first
 failing case's error in the grader's stderr line (only that case's error is recorded).
@@ -286,17 +288,22 @@ Before anything costs a token, the guard checks, and refuses to start when one f
    makes 40 new attempts (24 build attempts in TypeScript, Rust and Onuri; 16 maintenance
    attempts).
 
-**Not results.** An attempt whose final grade the harness could not finish, whose runner
-broke, or whose agent run did not end normally is never tallied: it is counted apart per
-language and the verdict is `incomplete` until it is run again. An agent run ends normally only
-if `agent.json` is Claude Code's result with no API error status and `subtype` `success` or
-`error_max_turns` (the model's own ending). Anything else (an expired or rate-limited token, a
-proxy or service fault, Claude Code crashing) leaves an empty `solution/` or an untouched
-starting program, which says nothing about the language; its grade is kept as
-`graded_final_ok`.
+**Not results.** An attempt whose final grade the harness could not finish, or whose runner
+broke, is never tallied: it is counted apart per language and the verdict is `incomplete` until
+it is run again. An agent run counts as the runner's fault only on positive evidence: an API
+error status in `agent.json` (an expired or rate-limited token, a service fault), or no result
+before the model acted (no turn in the result, no fix round used, `solution/` as it started);
+its grade is kept as `graded_final_ok`. The agent's own commands run as the same user in the
+same PID namespace as Claude Code and can end it (`kill $PPID`, `pkill node`, a program the OOM
+killer answers by ending `claude`), so a run that ends without its normal result after the
+model acted is tallied on its grade and flagged `agent_crashed`, counted per language in
+`by_language` and `public_summary`: never re-rolled. A runner's own failure (bwrap, the proxy,
+the sandbox script) is a runner error.
 
-**Where the output goes.** Everything the guard prints goes in full to `RUN/probe/guard.log`;
-the console shows hidden task names as `hidden-<n>`, so a terminal capture carries none. The
+**Where the output goes.** Everything the guard prints, refusals and tracebacks included, goes
+in full to `RUN/probe/guard.log`; the console shows hidden task names as `hidden-<n>`, so a
+terminal capture carries none. `--out` in any clone or worktree of the public repository is
+refused. The
 log and `guard.json` name hidden tasks: both go to the harness with the attempts.
 
 `RUN/probe/guard.json` holds `verdict`, `verdict_text`, `tasks_that_can_separate`,

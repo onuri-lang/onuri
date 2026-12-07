@@ -859,8 +859,11 @@ def grade_round(attempt, lock=threading.Lock()):
         try:
             copy_tree(open_work(attempt, "solution"), os.path.join(snap, "sub"))
         except Exception as e:  # noqa: BLE001 - anything the sandbox causes, RecursionError too
+            # No round is used and none is recorded, whoever caused it (`agents_doing`): it is
+            # neither a harness round nor a grade.
             shutil.rmtree(snap, ignore_errors=True)
-            return json.dumps({"error": f"not graded (no round used): {type(e).__name__}: {e}"[:500]})
+            who = "" if agents_doing(e) else " (a fault of the host)"
+            return json.dumps({"error": f"not graded (no round used){who}: {type(e).__name__}: {e}"[:500]})
         # A program the grader cannot read is graded as `final` grades it (the program's
         # failure, `graded`), so such a round is not one the harness could not grade.
         try:
@@ -1051,9 +1054,12 @@ def parse_grade(out):
 
 
 # What a program left in `solution/` can cause when it is copied: a link (ELOOP), a path that
-# is gone or not a directory (ENOENT, ENOTDIR), a file that is not regular, past the limits or
-# nested too deep (ValueError, RecursionError). Anything else is the host's.
-AGENT_ERRNOS = (errno.ELOOP, errno.ENOENT, errno.ENOTDIR, errno.ENXIO, errno.EISDIR)
+# is gone or not a directory (ENOENT, ENOTDIR, EISDIR), a file or directory it made unreadable
+# (EACCES, EPERM: mode 000), a name too long (ENAMETOOLONG), a file that is not regular, past
+# the limits or nested too deep (ValueError, RecursionError, ENXIO, EOVERFLOW). Anything else
+# (no space, too many open files) is the host's.
+AGENT_ERRNOS = (errno.ELOOP, errno.ENOENT, errno.ENOTDIR, errno.ENXIO, errno.EISDIR,
+                errno.EACCES, errno.EPERM, errno.ENAMETOOLONG, errno.EOVERFLOW)
 
 
 def agents_doing(e):

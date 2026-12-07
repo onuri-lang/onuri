@@ -214,6 +214,29 @@ class Final(unittest.TestCase):
         finally:
             sandbox.copy_tree = real
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
+    def test_a_file_the_program_made_unreadable_is_its_failure(self):
+        # Review round 2, R2-B2: a mode-000 file or directory in solution/ (EACCES).
+        sol = os.path.join(self.attempt, "work", "solution")
+        for make in ("file", "dir"):
+            p = os.path.join(sol, "locked.py" if make == "file" else "locked")
+            if make == "file":
+                open(p, "w").close()
+            else:
+                os.mkdir(p)
+            os.chmod(p, 0)
+            try:
+                fin = self.final({"final": OK})
+                self.assertIs(fin["final_ok"], False, make)
+                self.assertIsNone(fin["harness_failure"])
+                self.assertIn("PermissionError", fin["final"]["error"])
+                os.makedirs(os.path.join(self.attempt, "rounds"), exist_ok=True)
+                reply = json.loads(sandbox.grade_round(self.attempt))
+                self.assertIn("not graded (no round used): PermissionError", reply["error"])
+            finally:
+                os.chmod(p, 0o755)
+                (os.unlink if make == "file" else os.rmdir)(p)
+
     def test_first_try_and_rounds_the_harness_could_not_grade(self):
         self.round(1, '{"error": "the grader failed: TimeoutExpired"}')
         self.round(2, '{"cases": "visible", "compiled": true, "ok": true, "passed": 4, "total": 4, "error": null}')
@@ -437,6 +460,8 @@ class Reuse(unittest.TestCase):
         os.makedirs(os.path.join(self.earlier, "t", "solution"))
         with open(os.path.join(self.earlier, "t", "solution", "main.py"), "w") as f:
             f.write("print(1)\n")
+        with open(os.path.join(self.earlier, "t", "meta.json"), "w") as f:
+            json.dump({"task": "t", "lang": "python", "grader": "/x/pilot", "rounds": 5}, f)
         with open(os.path.join(self.earlier, "t", "final.json"), "w") as f:
             json.dump({"final": {"compiled": True, "ok": True, "error": None},
                        "final_detail": {"passed": 45, "total": 45, "detail": None}, "final_ok": True}, f)
@@ -556,6 +581,17 @@ class Reuse(unittest.TestCase):
             json.dump({"task": "t", "lang": "python", "rounds": 3}, f)
         self.assertIn("another protocol", self.reuse()[1][0])
 
+    def test_a_record_without_meta_json_is_refused(self):
+        os.unlink(os.path.join(self.earlier, "t", "meta.json"))
+        self.assertIn("no meta.json", self.reuse()[1][0])
+
+    def test_each_duplicate_is_refused_by_its_own_name(self):
+        # "t.python" is a substring of "tt.python": each still gets its refusal.
+        rec = {"kind": "public", "isolated": True, "final_ok": True}
+        self.guard_json([dict(rec, task="tt"), dict(rec, task="tt"), dict(rec, task="t"), dict(rec, task="t")])
+        refusals = self.reuse(planned={("t", "python"): "public", ("tt", "python"): "public"})[1]
+        self.assertEqual(sorted(r.split(":")[0] for r in refusals), ["t.python", "tt.python"])
+
     def test_only_planned_attempts_are_considered(self):
         self.assertEqual(self.reuse(planned={("t", "rust"): "public"}), ([], []))
 
@@ -570,22 +606,45 @@ class AgentRun(unittest.TestCase):
              "harness_rounds": [], "harness_failure": None, "final_failure_kind": "other"}
     CHK = {"ok": True}
 
-    def rec(self, agent, fin=None):
-        return guard.attempt_record(dict(self.BASE), agent, fin or self.EMPTY, self.CHK, 1.0)
+    def rec(self, agent, fin=None, acted=False):
+        return guard.attempt_record(dict(self.BASE), agent, fin or self.EMPTY, self.CHK, 1.0, acted)
 
-    def test_faults_are_runner_errors(self):
-        for agent in ({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 401,
-                       "result": "Invalid bearer token"},
-                      {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429},
+    def runner_error(self, r):
+        self.assertIsNone(r["final_ok"])
+        self.assertIn("did not end normally", r["error"])
+        self.assertIs(r["graded_final_ok"], False)
+        self.assertTrue(guard.untallied(r))
+
+    def test_an_api_error_is_a_runner_error_even_after_the_model_acted(self):
+        for status in (401, 429, 529):
+            for acted in (False, True):
+                self.runner_error(self.rec({"type": "result", "subtype": "success", "is_error": True,
+                                            "api_error_status": status, "num_turns": 3}, acted=acted))
+
+    def test_no_result_before_the_model_acted_is_a_runner_error(self):
+        for agent in ({"raw_stdout": "", "exit": 1}, {},
                       {"type": "result", "subtype": "error_during_execution", "is_error": True,
-                       "api_error_status": None},
-                      {"raw_stdout": "", "exit": 1},
-                      {}):
-            r = self.rec(agent)
-            self.assertIsNone(r["final_ok"], agent)
-            self.assertIn("did not end normally", r["error"])
-            self.assertIs(r["graded_final_ok"], False)
-            self.assertTrue(guard.untallied(r))
+                       "api_error_status": None, "num_turns": 0}):
+            self.runner_error(self.rec(agent, acted=False))
+
+    def test_a_crash_after_the_model_acted_is_tallied(self):
+        # Review round 2, R2-B1: the agent's own command can end Claude Code (`kill $PPID`,
+        # `pkill node`, the OOM killer); that must not re-roll a failing attempt.
+        cases = [
+            ({"raw_stdout": "", "exit": -9}, True, None),  # work in solution/
+            ({"raw_stdout": ""}, False, dict(self.EMPTY, rounds_used=2)),  # fix rounds used
+            ({"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "api_error_status": None, "num_turns": 7}, False, None),  # turns in the result
+        ]
+        for agent, acted, fin in cases:
+            r = self.rec(agent, fin=fin, acted=acted)
+            self.assertIs(r["final_ok"], False, agent)
+            self.assertNotIn("error", r)
+            self.assertIs(r["agent_crashed"], True)
+            self.assertFalse(guard.untallied(r))
+        b = guard.by_language([dict(self.rec(cases[0][0], acted=True)), self.rec({"subtype": "success"})])
+        self.assertEqual(b["python"]["agent_crashed"], 1)
+        self.assertEqual(b["python"]["failed"], 2)
 
     def test_an_empty_solution_after_a_fault_makes_the_probe_incomplete(self):
         rs = probe()
@@ -600,7 +659,29 @@ class AgentRun(unittest.TestCase):
             r = self.rec(agent)
             self.assertIs(r["final_ok"], False, agent)
             self.assertNotIn("error", r)
+            self.assertIs(r["agent_crashed"], False)
             self.assertEqual(r["failure_kind"], "other")
+
+    def test_whether_the_model_acted(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-acted-")
+        try:
+            att, start = os.path.join(tmp, "a"), os.path.join(tmp, "start")
+            os.makedirs(os.path.join(att, "final", "sub"))
+            os.makedirs(start)
+            with open(os.path.join(start, "main.py"), "w") as f:
+                f.write("old\n")
+            self.assertFalse(guard.model_acted(att, None))  # a build task, nothing written
+            self.assertTrue(guard.model_acted(att, start))  # the starting program removed
+            shutil.copy(os.path.join(start, "main.py"), os.path.join(att, "final", "sub", "main.py"))
+            self.assertFalse(guard.model_acted(att, start))  # the starting program untouched
+            self.assertTrue(guard.model_acted(att, None))
+            with open(os.path.join(att, "final", "sub", "main.py"), "w") as f:
+                f.write("new\n")
+            self.assertTrue(guard.model_acted(att, start))
+            shutil.rmtree(os.path.join(att, "final"))
+            self.assertTrue(guard.model_acted(att, None))  # something could not be copied
+        finally:
+            shutil.rmtree(tmp)
 
 
 class Prompts(unittest.TestCase):
@@ -625,7 +706,7 @@ class Registry(unittest.TestCase):
         try:
             os.makedirs(os.path.join(tmp, "interp/src/stage2"))
             with open(os.path.join(tmp, "interp/src/stage2/mod.rs"), "w") as f:
-                f.write('pub const NAMES: [&str; 3] = [\n    "a",\n    "b",\n    "c",\n];\n'
+                f.write('pub const NAMES: [&str; 3] = [\n    "a",\n    "b",\n    // "z",\n    "c", /* "y", */\n];\n'
                         'pub const CANDIDATES: [&str; 1] = ["c"];\n')
             subprocess.run(["git", "init", "-q", tmp], check=True)
             git(tmp, "add", ".")
@@ -663,6 +744,55 @@ class ConsoleOutput(unittest.TestCase):
             self.assertIn("before the log: secret", log)
             self.assertIn('"task": "secret"', log)
         finally:
+            shutil.rmtree(tmp)
+
+
+class OutputPlace(unittest.TestCase):
+    """Review N6a and N6b: the output stays out of every public work tree, and nothing leaves
+    the console unredacted."""
+
+    def test_no_output_in_a_public_work_tree(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-out-")
+        try:
+            for name, url in (("pub", "git@github.com:onuri-lang/onuri.git"),
+                              ("pub2", "https://github.com/onuri-lang/onuri"),
+                              ("priv", "git@github.com:onuri-lang/harness.git")):
+                d = os.path.join(tmp, name)
+                subprocess.run(["git", "init", "-q", d], check=True)
+                subprocess.run(["git", "-C", d, "remote", "add", "origin", url], check=True)
+            self.assertIn("public repository", guard.public_work_tree(os.path.join(tmp, "pub", "results", "x")))
+            self.assertIn("public repository", guard.public_work_tree(os.path.join(tmp, "pub2")))
+            self.assertIsNone(guard.public_work_tree(os.path.join(tmp, "priv", "results")))
+            self.assertIsNone(guard.public_work_tree(os.path.join(tmp, "plain")))
+            self.assertIn("onuri checkout", guard.public_work_tree(os.path.join(tmp, "plain", "x"),
+                                                                    [os.path.join(tmp, "plain")]))
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_any_exception_is_redacted_on_the_console(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-exc-")
+        saved = (guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending)
+        try:
+            guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending = ["secret"], os.path.join(tmp, "g.log"), []
+
+            def boom():
+                raise RuntimeError("hidden:secret has no grading inputs at harness abc")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(guard.entry(boom), 1)
+            self.assertNotIn("secret", err.getvalue())
+            self.assertIn("hidden:hidden-1 has no grading inputs", err.getvalue())
+            self.assertIn("Traceback", err.getvalue())
+            with open(guard.CONSOLE.path) as f:
+                self.assertIn("hidden:secret has no grading inputs", f.read())
+
+            def refuse():
+                sys.exit("refusing secret.python")
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(guard.entry(refuse), 1)
+            self.assertNotIn("secret", err.getvalue())
+        finally:
+            guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending = saved
             shutil.rmtree(tmp)
 
 

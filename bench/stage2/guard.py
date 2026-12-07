@@ -65,18 +65,21 @@ harness rounds), and in the probe `by_task` and `public_summary`.
 
 **Not results.** An attempt is never tallied, is counted apart per language, and makes the
 verdict `incomplete` (ADR-0042 decision 12, ADR-0053 decision 4) when: its final grade is one
-the harness could not finish (`final_ok` null); the runner broke; or the agent run did not end
-normally (`agent_fault`: agent.json is no Claude Code result, has an API error status, or ends
-otherwise than `success` or `error_max_turns`: a token, service or Claude Code fault, whose
-empty `solution/` or untouched starting program says nothing about the language; the grade is
-kept in `graded_final_ok`). `verdict_if_complete` says when the tallied attempts already decide
-the verdict however the others end.
+the harness could not finish (`final_ok` null); the runner broke; or there is positive evidence
+that the harness or the service ended the agent run (`agent_ending`: an API error status, or no
+result before the model acted; the grade is kept in `graded_final_ok`). A run that ended
+without its normal result after the model acted (the agent's own commands can end Claude Code)
+is tallied on its grade and flagged `agent_crashed`, counted per language.
+`verdict_if_complete` says when the tallied attempts already decide the verdict however the
+others end.
 
 Where results go (ADR-0008 decision 2): DIR holds per-task results, hidden ones included. It
-must be outside the onuri checkout (the guard refuses otherwise) and outside the harness clone
+must be outside every work tree of the public onuri repository (the guard refuses a path in
+any clone or worktree whose `origin` is it) and outside the harness clone
 (the sandbox's protected path); copy it into `onuri-lang/harness`
-(`bench-hidden/results/<date>/`) afterwards. Everything the guard prints goes in full to
-DIR/guard.log; the console shows hidden task names as `hidden-<n>`. The public record carries
+(`bench-hidden/results/<date>/`) afterwards. Everything the guard prints, refusals and
+tracebacks included, goes in full to DIR/guard.log; the console shows hidden task names as
+`hidden-<n>`. The public record carries
 only `public_summary` (the verdict, the count of tasks that can separate, per-language totals).
 
 `--fake-agent DIR` replaces the model with a script, for testing the pipeline without tokens:
@@ -97,6 +100,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SANDBOX = os.path.join(HERE, "sandbox.py")
@@ -231,7 +235,8 @@ def by_language(results):
     """Per language: attempts (new, reused), passes, failures, harness failures (no result:
     the grader could not finish, `harness_failures`, or the runner broke, `runner_errors`),
     failure kinds of the failures (`sandbox.FAILURE_KINDS`), and the fix rounds the harness
-    could not grade (`harness_rounds`, and the attempts with any)."""
+    could not grade (`harness_rounds`, and the attempts with any), and the tallied attempts
+    whose agent run ended without its normal result after the model acted (`agent_crashed`)."""
     out = {}
     for r in results:
         lang = r.get("lang", "python")
@@ -239,9 +244,10 @@ def by_language(results):
             "attempts": 0, "new": 0, "reused": 0, "passed": 0, "failed": 0,
             "harness_failures": 0, "runner_errors": 0,
             "failure_kinds": {k: 0 for k in sbx.FAILURE_KINDS},
-            "harness_rounds": 0, "attempts_with_harness_rounds": 0,
+            "harness_rounds": 0, "attempts_with_harness_rounds": 0, "agent_crashed": 0,
         })
         b["attempts"] += 1
+        b["agent_crashed"] += bool(r.get("agent_crashed"))
         b["reused" if r.get("reused") else "new"] += 1
         if "error" in r:
             b["runner_errors"] += 1
@@ -283,7 +289,7 @@ def public_summary(pv, results, tasks):
         "untallied_attempts": len(pv["untallied"]),
         "by_language": {k: {x: v[x] for x in ("attempts", "new", "reused", "passed", "failed",
                                               "harness_failures", "runner_errors", "failure_kinds",
-                                              "harness_rounds")}
+                                              "harness_rounds", "agent_crashed")}
                         for k, v in langs.items()},
     }
 
@@ -408,7 +414,7 @@ def check_reuse(earlier, planned, roots, graders, out_dir, revs_now, old_revs=No
         return [], [f"{earlier}: attempts of model {g.get('model')!r}, not {model!r}"]
     if max_turns is not None and g.get("max_turns") not in (None, max_turns):
         return [], [f"{earlier}: attempts with max_turns {g.get('max_turns')}, not {max_turns}"]
-    seen = {}
+    seen, refused_dups = {}, set()
     for r in g.get("attempts", []):
         key = (r["task"], r.get("lang", "python"))
         seen[key] = seen.get(key, 0) + 1
@@ -420,7 +426,8 @@ def check_reuse(earlier, planned, roots, graders, out_dir, revs_now, old_revs=No
         name = f"{r['task']}.{lang}"
         kind = planned[key]
         if seen[key] > 1:
-            if name not in " ".join(refusals):
+            if key not in refused_dups:
+                refused_dups.add(key)
                 refusals.append(f"{name}: {seen[key]} records of it in {earlier}")
             continue
         if untallied(r) or r.get("isolated") is not True:
@@ -431,7 +438,10 @@ def check_reuse(earlier, planned, roots, graders, out_dir, revs_now, old_revs=No
         if adir and os.path.exists(os.path.join(adir, "meta.json")):
             with open(os.path.join(adir, "meta.json")) as f:
                 m = json.load(f)
-        if m.get("rounds", sbx.ROUNDS) != sbx.ROUNDS or (m.get("lang") not in (None, LANGS[lang][0])):
+        if not m:
+            refusals.append(f"{name}: no meta.json in its attempt directory: its protocol is unknown")
+            continue
+        if m.get("rounds") != sbx.ROUNDS or m.get("lang") != LANGS[lang][0]:
             refusals.append(f"{name}: another protocol (rounds {m.get('rounds')}, language {m.get('lang')})")
             continue
         rec = r.get("grading") or {}
@@ -520,30 +530,42 @@ def fake_solution(base, task, lang):
 
 
 # What Claude Code's result may say for an agent run that ended because of the model (its own
-# answer, or the turn limit): anything else is a fault of the runner, the token or the service.
+# answer, or the turn limit, which is part of the protocol).
 AGENT_ENDINGS = ("success", "error_max_turns")
 
 
-def agent_fault(agent):
-    """Why `agent` (agent.json) shows a run that the runner, the token or the service broke, or
-    None when the model's run ended normally: the result parsed, no API error status, and its
-    `subtype` one the model can cause (`AGENT_ENDINGS`)."""
-    if not isinstance(agent, dict) or "raw_stdout" in agent or "subtype" not in agent:
-        return "agent.json holds no Claude Code result"
+def agent_ending(agent, acted):
+    """How the agent run of agent.json (`agent`) ended: ("normal", None), ("crashed", why) or
+    ("runner", why).
+
+    Only positive evidence of a fault of the harness or the service makes a runner error, which
+    is not tallied (review round 2, R2-B1): an API error status (an expired or revoked token, a
+    rate limit), or a run that ended without a result before the model acted (`acted`: no turn
+    in the result, no fix round used, `solution/` as it started). The agent's own commands run
+    as the same user in the same PID namespace as Claude Code, so a run can end itself (`kill
+    $PPID`, `pkill node`, a program the OOM killer answers by ending `claude`): a run that ends
+    without its normal result after the model acted is tallied on its grade and flagged
+    `agent_crashed`, never re-rolled. A failure of the runner itself (bwrap, the proxy, the
+    sandbox script) never writes agent.json: `run_attempt` records it as an error."""
+    if not isinstance(agent, dict):
+        agent = {}
     if agent.get("api_error_status") is not None:
-        return f"API error status {agent['api_error_status']}"
-    if agent["subtype"] not in AGENT_ENDINGS:
-        return f"the run ended with {agent['subtype']!r}"
-    if agent["subtype"] == "success" and agent.get("is_error") is True:
-        return "the run ended with an error result"
-    return None
+        return "runner", f"API error status {agent['api_error_status']}"
+    parsed = "subtype" in agent and "raw_stdout" not in agent
+    if parsed and agent["subtype"] in AGENT_ENDINGS and not (agent["subtype"] == "success" and agent.get("is_error")):
+        return "normal", None
+    why = (f"the run ended with {agent['subtype']!r}" + (" (an error result)" if agent.get("is_error") else "")
+           if parsed else "agent.json holds no Claude Code result")
+    if not acted and not (parsed and (agent.get("num_turns") or 0) > 0):
+        return "runner", f"{why}, before the model acted"
+    return "crashed", why
 
 
-def attempt_record(base, agent, fin, chk, wall_s):
-    """The record of a new attempt from its agent.json (`agent`), final.json and check.json. An
-    agent run that did not end normally (`agent_fault`) is a runner error: whatever was graded
-    (an empty `solution/`, an untouched starting program) says nothing about the language, so it
-    is not tallied; the grade stays in `graded_final_ok`."""
+def attempt_record(base, agent, fin, chk, wall_s, acted=True):
+    """The record of a new attempt from its agent.json (`agent`), final.json and check.json.
+    `acted`: whether the model left any sign of work (`model_acted`). A runner error
+    (`agent_ending`) is not tallied and keeps its grade in `graded_final_ok`; a run that
+    crashed after the model acted is tallied, with `agent_crashed`."""
     r = dict(base, **{
         "isolated": chk.get("ok"),
         "final_ok": fin["final_ok"],
@@ -559,12 +581,38 @@ def attempt_record(base, agent, fin, chk, wall_s):
         "num_turns": agent.get("num_turns"),
         "usage": agent.get("usage"),
         "cost_usd": agent.get("total_cost_usd"),
+        "agent_crashed": False,
     })
-    why = None if agent.get("fake") else agent_fault(agent)
-    if why:
+    if agent.get("fake"):
+        return r
+    ending, why = agent_ending(agent, acted or (fin.get("rounds_used") or 0) > 0)
+    if ending == "runner":
         r.update(error=f"the agent run did not end normally: {why}", graded_final_ok=r["final_ok"],
                  final_ok=None, first_try_ok=None, failure_kind=None)
+    elif ending == "crashed":
+        r.update(agent_crashed=True, agent_crash=why)
     return r
+
+
+def tree_of(path):
+    """{relative path: bytes} of the regular files under `path` (empty if it does not exist)."""
+    out = {}
+    for d, _, files in os.walk(path):
+        for name in files:
+            p = os.path.join(d, name)
+            with open(p, "rb") as f:
+                out[os.path.relpath(p, path)] = f.read()
+    return out
+
+
+def model_acted(attempt, start):
+    """Whether the program `final` graded differs from what the attempt started with (`start`:
+    a maintenance task's starting program, or nothing). A program that could not be copied
+    (`final/sub` missing) was left there by the agent: it acted."""
+    sub = os.path.join(attempt, "final", "sub")
+    if not os.path.isdir(sub):
+        return True
+    return tree_of(sub) != (tree_of(start) if start else {})
 
 
 def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading):
@@ -607,7 +655,8 @@ def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading
             fin = json.load(f)
         with open(os.path.join(attempt, "check.json")) as f:
             chk = json.load(f)
-        return attempt_record(base, agent, fin, chk, round(time.time() - start, 1))
+        acted = model_acted(attempt, starting_dir(kind, name, lang, roots) if maintenance else None)
+        return attempt_record(base, agent, fin, chk, round(time.time() - start, 1), acted)
     except (Exception, SystemExit) as e:  # noqa: BLE001 - one bad attempt fails, the guard goes on
         isolated = None
         try:
@@ -671,7 +720,9 @@ def material_mismatches(prompts):
 def registry(root, rev, path, every=False):
     """The active stage-2 tasks of a registry (`NAMES` without `CANDIDATES`) at `rev`; with
     `every`, all its names."""
-    src = git(root, "show", f"{rev}:{path}")
+    # Comments out: a name commented out of a list is not in it.
+    src = re.sub(r"/\*.*?\*/", "", git(root, "show", f"{rev}:{path}"), flags=re.S)
+    src = re.sub(r"//[^\n]*", "", src)
 
     def const(name):
         m = re.search(rf"pub const {name}\b[^=]*=\s*&?\[(.*?)\];", src, re.S)
@@ -706,6 +757,30 @@ def inactive(tasks, roots, revs, exact):
 
 
 # ---------------------------------------------------------------- the console
+
+
+PUBLIC_REPO = re.compile(r"onuri-lang/onuri(\.git)?/?$")
+
+
+def public_work_tree(path, checkouts=()):
+    """Why `path` must not hold the guard's output, or None: it lies in one of `checkouts`, or
+    in any git work tree (a clone or a worktree) whose `origin` is the public onuri repository."""
+    path = os.path.realpath(path)
+    for repo in checkouts:
+        repo = os.path.realpath(repo)
+        if path == repo or path.startswith(repo + "/"):
+            return f"inside the onuri checkout {repo}"
+    d = path
+    while not os.path.isdir(d):
+        d = os.path.dirname(d)
+    p = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    top = p.stdout.strip()
+    url = subprocess.run(["git", "-C", top, "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
+    if PUBLIC_REPO.search(url):
+        return f"inside {top}, a work tree of the public repository ({url})"
+    return None
 
 
 class Console:
@@ -776,10 +851,9 @@ def main():
     roots = {"onuri": os.path.abspath(a.onuri), "harness": os.path.abspath(a.harness) if a.harness else None}
     graders = {"public": os.path.realpath(a.pilot), "hidden": os.path.realpath(a.bench_hidden) if a.bench_hidden else None}
     out = os.path.realpath(a.out)
-    for repo in {roots["onuri"], git(HERE, "rev-parse", "--show-toplevel").strip()}:
-        repo = os.path.realpath(repo)
-        if out == repo or out.startswith(repo + "/"):
-            sys.exit(f"--out {out} is inside the onuri checkout {repo}: per-task results stay out of it")
+    why = public_work_tree(out, [roots["onuri"], git(HERE, "rev-parse", "--show-toplevel").strip()])
+    if why:
+        sys.exit(f"--out {out}: {why}; per-task results and the log stay out of it")
     os.makedirs(out, exist_ok=True)
     CONSOLE.path = os.path.join(out, "guard.log")
     CONSOLE.log(f"guard.py {' '.join(sys.argv[1:])}")
@@ -928,12 +1002,21 @@ def main():
     return 0
 
 
-if __name__ == "__main__":
+def entry(run=None):
+    """`main` with every way out through the console: a refusal (`sys.exit` with a text) and
+    any other exception go in full to the log, and to the console without hidden names."""
     try:
-        sys.exit(main())
+        return (run or main)()
     except SystemExit as e:
         if isinstance(e.code, str):
-            # The full message to the log, the console's without hidden names.
             say(e.code)
-            sys.exit(1)
+            return 1
         raise
+    except BaseException:  # noqa: BLE001 - nothing leaves unredacted
+        tb = traceback.format_exc()
+        say(tb.rstrip())
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(entry())
