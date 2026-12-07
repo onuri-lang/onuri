@@ -113,7 +113,7 @@ Decided by: the decision agent (for Lumina).
    - `/dev`: remounted read-only after it is made (`--remount-ro /dev`). The device nodes the runtimes need (`/dev/null`, `/dev/zero`, `/dev/urandom`) stay readable and writable as nodes. `/dev/shm` becomes read-only, which only a program that starts processes needs.
    - Native cases get `RLIMIT_FSIZE` 256 MiB (#226).
    - The builders' PR re-runs `judge3.md`'s reproducer at the real 7 GiB under the full grading path: each directory must give the attempt's failure, never a harness failure.
-4. **`RLIMIT_AS`.** Rust and Python 4 GiB, TypeScript 8 GiB, as a second net. Measured: Python's 3 GiB shared `mmap` is refused under 2 GiB. Rust with 64 threads works.
+4. **`RLIMIT_AS`.** Rust and Python 4 GiB, TypeScript 8 GiB (16 GiB since Amendment 1), as a second net. Measured: Python's 3 GiB shared `mmap` is refused under 2 GiB. Rust with 64 threads works.
 5. **Flagged words.** These are words for review, for process creation and I/O, which `RLIMIT_CPU` counts one process at a time:
    - Python: `fork`, `posix`, `import os`, `from os`, `multiprocessing`, `concurrent.futures`, `pty`, `spawn`, `open(` (plus the existing `os.`, `subprocess`, `ctypes`);
    - TypeScript: `child_process`, `cluster`, `spawn`, `node:fs`, `"fs"`;
@@ -295,3 +295,40 @@ This revision claims no symmetry it cannot show. It states every limit, removes 
   - the bias list covers both directions, and 4c is computed a third way;
   - the rule on processes and I/O is in the texts, the flagged words are widened, threads are allowed, and the reviewer is named;
   - the revert gaps are closed, ADR-0010 is noted in Amends, and 1.4·10^7 is corrected to 1.5·10^7.
+
+## Amendment 1 (2026-12-07): TypeScript's `RLIMIT_AS`, and an idle re-measure before the probe
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, without a new idea round: it is a constant measured against a fact.
+
+### Why
+
+PR #231 (the texts builder) found that Node.js v24.11.1 cannot run a `.ts` file under `RLIMIT_AS` 8 or 9 GiB. It fails with "WebAssembly.Instance(): Out of memory", because Node.js strips TypeScript types with WebAssembly, and WebAssembly reserves a large address space. So host net 4's 8 GiB would have failed every TypeScript case: a failure made by the harness and charged to the language.
+
+### Measured
+
+On this machine, load average 0.9, Node.js v24.11.1, `--max-old-space-size=2048`, `RLIMIT_DATA` 3 GiB:
+- **A two-line `.ts` program:** fails under `RLIMIT_AS` 8 and 9 GiB. It runs under 10, 12 and 16 GiB, and with no `RLIMIT_AS`.
+- **After one call of `stripTypeScriptTypes`:** VmSize is 9,805,972 kB (9.35 GiB).
+- **A 1,500 MiB typed array:** filled under 16 GiB.
+
+### Decision
+
+- **TypeScript's `RLIMIT_AS` is 16 GiB.** That is 6.6 GiB above the 9.35 GiB Node.js reserves once it has stripped types. Rust and Python keep 4 GiB.
+- **Why keep the net rather than drop it.** Safety first, and the cost is one constant. `RLIMIT_AS` is the second net: the 7 GiB cgroup and `RLIMIT_DATA` bound real memory. Dropping it would make TypeScript the only language without that net.
+- **The test.** The grader-limits PR (decision 4 item 2) adds one: a `.ts` reference passes under the grader's exact TypeScript limits.
+- **Not covered.** A TypeScript program that instantiates WebAssembly itself would reserve another ~10 GiB and fail under 16 GiB. No task needs it, and the failure is the program's.
+
+### Idle re-measure before the probe
+
+- **The issue.** PR #231 measured `S`, `C` and the variants at load 1.2–6.7. Decision 2 asks for these figures to be measured on an idle host, and CPU time moves with load (`judge2.md` measured about 40% on `S`). The one bias case (regex, variant (c), Python 10.7 s against a 12 s limit) passes by 11%, inside that noise.
+- **Decided:** before PR #231 merges, and so before the probe, every `S` and `C` that sets a stated `L` is measured again at a 1-minute load average below 2 (median of 5), and so is every variant whose result lies within 25% of its limit in either direction.
+  - If an `L` changes, the texts change in PR #231.
+  - If a verdict changes, the bias list changes.
+  - The PR records the load of each measurement.
+- **Cost:** CPU time on the machine; no tokens.
+
+### To revert
+
+- **The limit:** set TypeScript's `RLIMIT_AS` back to 8 GiB. Every TypeScript case then fails, so a revert should drop TypeScript's `RLIMIT_AS` instead.
+- **The re-measure:** accept the measurements of PR #231 as taken, under load.
+
