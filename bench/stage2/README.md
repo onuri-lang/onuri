@@ -170,7 +170,10 @@ and `harness_failure` says which and why (null otherwise); `harness_rounds` list
 rounds the harness could not grade. A grader run is a grade only if it exited with 0 or 1 and
 printed a grade line (`compiled` and `ok`); exit 2 (no isolation), 3 (`grade_timed_out`, or
 `harness_error`: a fault of the grader, such as a child it could not start), a crash or a kill
-is the harness's. Such an attempt is a failure of the harness, never of the language: report
+is the harness's; a line that is not the grader's own (more than one line, or `ok` with a
+nonzero exit) is the program's failure. Native cases run in a PID namespace of their own
+(`unshare`), so a program cannot kill or forge the grader; where none can be made, `pilot
+grade` refuses native submissions (exit 2). Such an attempt is a failure of the harness, never of the language: report
 it apart and run it again (ADR-0042 decision 12). An attempt whose grade ends past the
 deadline is not tallied: grading it again gives the same result, so it is reported by count,
 per language, in the run's record and goes to the decision agent. A program within every

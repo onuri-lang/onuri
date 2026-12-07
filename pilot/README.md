@@ -233,7 +233,10 @@ together; both lines then end with `"grade_timed_out": true`) or the grader met 
 own (a child it could not start, a compiled module it could not write or read; `"harness_error":
 true`): a failure of the grader and not of the program, which a harness counts apart (ADR-0042
 decision 12). The grade's temp directory is made new with mode 0700 (an existing one is never
-used).
+used). Each case of a Rust, Python or TypeScript submission runs in a user and PID
+namespace of its own (`unshare --user --pid --mount-proc`), so it cannot signal the grader or
+write to its output; where that namespace cannot be made, `grade` refuses such submissions
+(exit 2).
 
 Onuri cases run one per child process of `pilot`, with the same 30 s limit per case as the other
 languages: a program that never ends or overflows the stack fails that case, and after a timeout
