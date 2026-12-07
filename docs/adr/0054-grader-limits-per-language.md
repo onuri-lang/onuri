@@ -369,3 +369,66 @@ That is a failure made by the harness and charged to the language, which moves 4
 
 - **The limit.** Restore `RLIMIT_AS` 8 GiB for TypeScript, the state before this amendment. Under it every `.ts` case fails (measured: 8 and 9 GiB fail, 10 GiB runs).
 - **The re-measure.** Accept the measurements of PR #231 as taken, under load.
+
+## Amendment 2 (2026-12-07): a fixed stack limit for every case
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+
+### Why
+
+The PR #232 builder found the cause of CI's Python `MemoryError`:
+- `RLIMIT_DATA` counts thread stacks, which are private writable mappings.
+- A pthread's default stack size is the soft `RLIMIT_STACK` that the case inherits from the host.
+
+So a Python program's room under its stated 2 GiB depends on the host's stack limit times its thread count. That makes a failure that is the harness's, depends on the host, and is charged to one language. It also moves 4c toward a false pass for Onuri.
+
+The main thread's recursion room depends on the same inherited limit, in every native language. An agent cannot know it from the text.
+
+### Measured
+
+**The builder** (64 Python threads, then 512 MiB, under `RLIMIT_DATA` 2 GiB; in `ubuntu:26.04`, which is CI's image with Python 3.14.4 and glibc 2.43, and on this host with Python 3.10 and glibc 2.35):
+- **Soft `RLIMIT_STACK` 8 MiB:** passes (VmData 1.59 GB on 3.14).
+- **16 or 32 MiB:** fails on both with `MemoryError`, exactly CI's failure.
+- **Unlimited:** passes; glibc falls back to 2 MiB stacks.
+- **`MALLOC_ARENA_MAX=2`:** changes VmData by only about 8 MB; arena reservations are `PROT_NONE` and not counted.
+- **Rust:** unaffected; its std threads use 2 MiB stacks.
+
+**The decision agent, on this host** (default stack 8 MiB):
+- **64 idle Python threads + 512 MiB:** VmData 1,062,176 kB at an 8 MiB stack limit, and 1,586,464 kB at 16 MiB.
+- **Python main-thread recursion under 8 MiB** (`sys.setrecursionlimit(10**7)`): 15,000 frames run, and 20,000 crash (`SIGSEGV`).
+- **The thread idiom:** a thread with `threading.stack_size(512 << 20)` recurses 200,000 frames.
+- **With the hard limit at 8 MiB,** a Python program cannot raise its own stack limit (`resource.setrlimit` raises "not allowed to raise maximum limit").
+
+**Onuri's interpreter** runs a case on a thread whose stack size it sets itself (`interp::with_stack`, 512 MiB, `STACK_BYTES`), so `RLIMIT_STACK` does not change it. Its recursion room is `CALL_DEPTH_LIMIT` = 65,536 nested calls.
+
+### Decision: option (a)
+
+**The rule.** Every case child, in all four languages, runs with soft and hard `RLIMIT_STACK` = 8 MiB (`ulimit -s 8192`, set by the case wrapper with the other limits).
+- **Why (a).**
+  - It makes both the stated memory limit and the recursion room independent of the host, with one setting, the same for every language.
+  - 8 MiB is the common Linux default and this host's. On it the builder's reproducer passes.
+  - The hard limit stops a program from raising it.
+- **Why not (b), raise Python's data limit or exclude stacks.** It would give one language a different memory limit, and the main-thread recursion room would still depend on the host.
+- **Why not (c), leave it and record it.** It leaves a known harness-made failure that depends on the host.
+
+**What the texts state** (in the shared limits paragraph, PR #231 or the texts' follow-up):
+
+> "Stack: Rust, Python and TypeScript run with an 8 MiB stack limit that the program cannot raise. Threads get their runtime's default (Python 8 MiB, Rust 2 MiB) unless the program sets a size, and thread stacks count toward the memory limit. Onuri allows 65,536 nested calls."
+
+The README records the measured Python figure: about 15,000 frames on the main thread, and more on a thread with a larger stack size, counted toward the memory limit.
+
+**Onuri.** The rule changes nothing for Onuri. The grader-limits PR's test checks that, under the case child's limits, the interpreter gets its full 512 MiB stack: `with_stack` must not fall back to a smaller size, and a recursion of `CALL_DEPTH_LIMIT` calls reaches the limit's error, not a crash.
+
+**Tests** (the grader-limits PR, under the exact limits):
+- the builder's reproducer passes in Python: 64 threads, then 512 MiB;
+- a Rust and a Python program cannot raise `RLIMIT_STACK`;
+- the Onuri check above.
+
+**Cost:**
+- A program that relied on a host with a larger stack limit gets less recursion room. It now reads the limit in the text.
+- One `ulimit` in the wrapper.
+
+### To revert
+
+Drop `ulimit -s` from the case wrapper, and remove the stack sentence from the texts. The stated memory limit and the recursion room then depend on the host again: on CI, Python's threaded programs meet `MemoryError`.
+
