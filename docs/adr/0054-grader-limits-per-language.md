@@ -442,7 +442,7 @@ PR #231 recorded three measurements of `L = S + 1000 × (C − S)` for each task
 - *review*: the reviewer's run, load 2.3–3.3, changed values only;
 - *idle*: 2026-12-07 21:03–21:15, load 0.74–1.99, passing amendment 1's gate.
 
-They differ by up to about 2.5× in a cell. Examples: billing Python 4.78 / 11.47 s; transport Rust 1.373 / 0.554 s; router TypeScript 48.1 / 116 / 42.8 s.
+They differ by up to about 2.5× in a cell (more once the reviewer's first pass is counted; see Amendment 6). Examples: billing Python 4.78 / 11.47 s; transport Rust 1.373 / 0.554 s; router TypeScript 48.1 / 116 / 42.8 s.
 
 **The cause is not load.** Load can only add CPU time, and 13 of the 21 cells of the loaded *first* run are lower than the idle ones (`judge2.md`). The causes are:
 - the measuring method (the first run's consecutive runs and wrapper);
@@ -468,7 +468,7 @@ All three agents: ungated values can only raise a limit. And they are valid samp
 
 **The formula.** For each active task and language:
 
-  `L` = the smallest value on the grid 1, 2, 5, 10, 20, 50, 100, 200, 500 s that is at least **2.5 ×** (**3.2 ×** since Amendment 6) the largest `S + 1000 × (C − S)` among **all** recorded measurements of that cell, gated or not.
+  `L` = the smallest value on the grid 1, 2, 5, 10, 20, 50, 100, 200, 500 s that is at least **2.5 ×** (**3.44 ×** since Amendment 6) the largest `S + 1000 × (C − S)` among **all** recorded measurements of that cell, gated or not.
 
 - **Recorded values.** A cell with only a stated value (the review run's figures in parentheses) uses that stated value.
 - **A later measurement**, gated or not, can only raise a limit.
@@ -479,6 +479,8 @@ All three agents: ungated values can only raise a limit. And they are valid samp
 - **Every limit is at least 2.5 times the highest value ever recorded for its cell.** That covers the largest spread measured between sessions, even if the next session's value is that much above the highest so far.
 - **A looser native limit only biases against Onuri**, the safe direction for 4c.
 - **The most revertible option standing.** It is one constant and one input set, with no new measurement, and it can absorb (A)'s second session later without redesign.
+
+*Superseded: the limits in force are Amendment 6's table.*
 
 **The limits this gives** (PR #231's builder confirms them):
 
@@ -502,7 +504,7 @@ Each cell gives `L`, then (the largest recorded value → × 2.5).
 3. Update the bias list if a verdict changes. It can move only toward native passes. For example, `regex/worse2` in Rust (1.497 s) now passes under 2 s.
 4. State in the README that the limits come from this amendment.
 
-**Accepted risk.** (Superseded by Amendment 6: a held-out draw exceeded what 2.5 gave, and the multiplier is now 3.2.) A spread larger than 2.5× between sessions has not been seen, and would not be covered. The record keeps the CPU time of every native case that ends on its limit, so it would show.
+**Accepted risk.** (Superseded by Amendment 6: a held-out draw exceeded what 2.5 gave, and the multiplier is now 3.44.) A spread larger than 2.5× between sessions has not been seen, and would not be covered. The record keeps the CPU time of every native case that ends on its limit, so it would show.
 
 ### To revert
 
@@ -630,7 +632,7 @@ The judge scanned the graded programs at #231 `65a9679` (the tooling `measure.py
 
 ### Decision
 
-1. **Fix the reference.** That line of `nodes.ts` is rewritten without a regular expression, for example as a membership test on the six characters. The judge's re-check found the rewritten test identical for all 65,536 code units, and the variants inherit the fixed `nodes.ts`. The three TypeScript `regex` variants that inherit it get the same fix. It can go in #231 or #232, and the reference must still pass every case.
+1. **Fix the reference.** That line of `nodes.ts` is rewritten without a regular expression, for example as a membership test on the six characters. The judge's re-check found the rewritten test identical for all 65,536 code units, and the variants inherit the fixed `nodes.ts`. It can go in #231 or #232, and the reference must still pass every case.
 2. **`regex`'s TypeScript words are `RegExp` and the regex-literal heuristic.**
    - `.match(` and `.exec(` are dropped: they are ordinary method names, and they act as regex methods only on an object created by `RegExp` or a literal, which these two catch.
    - The heuristic is kept: it caught a real use.
@@ -649,9 +651,11 @@ The judge scanned the graded programs at #231 `65a9679` (the tooling `measure.py
 - Drop the zero-flag test.
 - The fixed reference line may stay: it obeys the task's rule either way.
 
-## Amendment 6 (2026-12-07): the reviewer's first pass counts, and the multiplier rises to 3.2
+## Amendment 6 (2026-12-07): the reviewer's first pass counts; the multiplier comes from a time-ordered held-out test
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief, from PR #231's round-2 review (`https://github.com/onuri-lang/onuri/pull/231#issuecomment-7484795452`). Revised once after the judge's refutation (`debates/decisions/ADR-0054/amendment-6/judge.md@f57e91c`).
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from PR #231's round-2 review (`https://github.com/onuri-lang/onuri/pull/231#issuecomment-7484795452`).
+- Revision 1 was refuted (`debates/decisions/ADR-0054/amendment-6/judge.md@f57e91c`), and so was revision 2 (`judge2.md@fe87901`).
+- After the second refutation, an idea round was run: three fresh `opus` agents, each given the same brief without the others' answers, with the judge's cure entered unmarked. Its result settles this amendment.
 
 ### Why
 
@@ -659,47 +663,73 @@ The reviewer of #231 recorded a first pass in its round-1 comment, and amendment
 - it ran at load 2.3–5.6, with a Python fork-then-exec wrapper and consecutive runs;
 - its values (unrounded `L`), as #231's round-2 comment cites them: TypeScript regex 145 s, TypeScript linker 102.8 s, TypeScript router 87 s, Python router 25.6 s.
 
-**It counts.** Amendment 3 counts every recorded measurement, gated or not, so leaving it out would contradict amendment 3's own reason.
+**It counts.** Amendment 3 counts every recorded measurement, gated or not.
 
-**It is also a held-out test of amendment 3, which it failed.** Without this pass, amendment 3's rule gave router Python 20 s. The pass recorded 25.6 s, 3.2 times the cell's previous maximum (8 s). So amendment 3's claims that 2.5 "is the largest measured spread" and "covers the next session" are false.
+**It shows that amendment 3's 2.5 was too small.**
+- The record in time order is: *first*, the reviewer's first pass, *review*, *idle*.
+- Router Python went from 5.996 s (*first*) to 25.6 s (the reviewer's pass), and 2.5 × 5.996 on the grid gives 20 s.
 
-**What drove it.** Load bursts, consecutive runs, and the maximum over many cases multiplied by 1,000. Not the wrapper: the wrapper adds only about 0.4 ms of `C − S`. This corrects the first version of this amendment, which leaned on the wrapper. Load is not the main cause across the runs (13 of 21 cells of the loaded *first* run lie below idle), but a burst can raise a single draw.
+**The raw ratios of a later value over the cell's earlier maximum,** in time order: router Python 4.27, regex TypeScript 3.69, regex Rust 5.25, minidb Rust 18.55.
+- The Rust ratios sit over millisecond bases (0.03–1.4 s), where drift is additive. The grid's 1 s floor, not the multiplier, covers them.
+
+**What drove the variation.** Load bursts, consecutive runs, and the maximum over many cases multiplied by 1,000.
+- The wrapper's own cost cancels in `C − S`. It adds only about 0.4 ms to `L`, through `S`.
+- Load is not the main cause across the runs: 13 of 21 cells of the loaded *first* run lie below idle. But a burst can raise a single draw.
 
 ### Decision
 
-**The multiplier is 3.2** in amendment 3's rule.
-- **Why 3.2.** It is the largest measured ratio of a new draw over its cell's previous maximum (router Python 25.6 ÷ 8), the statistic that matters for "does the next session fall above `L`". The min-to-max spread within a cell (up to 4.27×, router Python) does not matter here, because `L` is set from the maximum, not the minimum.
-- **Self-updating.** Whenever a new recorded measurement exceeds its cell's previous maximum by more than the current multiplier, the multiplier rises to that ratio, and every limit is recomputed in the same PR.
-- **The direction is safe.** A looser native limit biases only against Onuri. Keeping 2.5 would leave limits that a measured draw already exceeds, in the false-pass direction, so that option was not taken.
+**The statistic: a time-ordered held-out test with the grid.**
+- For each cell, each measurement is checked against the limit the rule gives from that cell's earlier measurements.
+- The multiplier must be one under which no measurement lies above that limit.
+- On the record, that needs a multiplier above 20 ÷ 5.996 = 3.336 (router Python); every other cell passes lower.
+- Any multiplier in (3.336, 3.448] gives the same 21 limits.
 
-**All 21 cells at 3.2** (largest recorded value → × 3.2 → grid):
+**The multiplier is 3.44**, the top of that range. It gives the same limits as any value in the range and the most room after any future recompute.
+
+**The update rule: on a breach, not on a ratio.**
+- A breach is a new recorded measurement above its cell's limit in force.
+- On a breach, the multiplier rises to the smallest value that passes the held-out test over the whole record (never lower than 3.44), and all 21 limits are recomputed in the same PR.
+- Every verdict given under the old limits (the variant list, the probe's tallies) is graded again under the new ones.
+- The multiplier never goes down by itself.
+- A breach in a cell already at 500 s cannot be cured by a multiplier. It goes to the decision agent (amendment 3's cap) and does not raise the multiplier.
+- **The bound.** The multiplier rises only when a native limit was actually exceeded, and only as far as covers it. Rust millisecond noise below the 1 s floor cannot trigger it, and no limit passes the 500 s cap.
+
+**The idea round:**
+
+| Option | Agents | Kept or dropped |
+|---|---|---|
+| (a) Held-out multiplier with breach-triggered recompute | 2 of 3 (one at 3.4, one at 3.44) | **Kept**, at 3.44 |
+| (b) Fixed 3.4; every breach goes to the decision agent | 1 of 3 | Dropped. A limit known to be too low stays in force until a decision. That is the unsafe direction, and (a) corrects it at once and only upward. |
+
+The refuted ratio trigger is not among the options. It fired on Rust's 18.55 and would have ratcheted every TypeScript cell to the cap.
+
+**All 21 cells** (largest recorded value → × 3.44 → grid; the same as any multiplier in (3.336, 3.448]):
 
 | Task | Rust | Python | TypeScript |
 |---|---|---|---|
-| minidb | 2 s (0.575 → 1.84) | 50 s (10.592 → 33.9) | 200 s (38.404 → 122.9) |
-| linker | 5 s (1.045 → 3.34) | 50 s (7.228 → 23.1) | 500 s (102.8 → 329) |
-| regex | 2 s (0.535 → 1.71) | 50 s (13 → 41.6) | 500 s (145 → 464) |
-| billing | 2 s (0.540 → 1.73) | 50 s (11.474 → 36.7) | 200 s (52.307 → 167.4) |
-| router | 5 s (0.826 → 2.64) | 100 s (25.6 → 81.9) | 500 s (116 → 371) |
-| transport | 5 s (1.373 → 4.39) | 50 s (7.645 → 24.5) | 200 s (31.808 → 101.8) |
-| sched | 5 s (1.191 → 3.81) | 50 s (11.747 → 37.6) | 200 s (49.587 → 158.7) |
+| minidb | 2 s (0.575 → 1.98) | 50 s (10.592 → 36.4) | 200 s (38.404 → 132.1) |
+| linker | 5 s (1.045 → 3.59) | 50 s (7.228 → 24.9) | 500 s (102.8 → 353.6) |
+| regex | 2 s (0.535 → 1.84) | 50 s (13 → 44.7) | 500 s (145 → 498.8) |
+| billing | 2 s (0.540 → 1.86) | 50 s (11.474 → 39.5) | 200 s (52.307 → 179.9) |
+| router | 5 s (0.826 → 2.84) | 100 s (25.6 → 88.1) | 500 s (116 → 399) |
+| transport | 5 s (1.373 → 4.72) | 50 s (7.645 → 26.3) | 200 s (31.808 → 109.4) |
+| sched | 5 s (1.191 → 4.10) | 50 s (11.747 → 40.4) | 200 s (49.587 → 170.6) |
 
 - **Changes from amendment 3's table:**
   - TypeScript minidb and transport 100 → 200 s;
   - Python linker and transport 20 → 50 s;
   - regex TypeScript and linker TypeScript 200 → 500 s;
   - router Python 20 → 100 s.
-- No cell is above 500 s. Rust is unchanged.
+- No cell is above 500 s. Regex TypeScript's 498.8 lies just under the cap.
 
-**The grade-net bound.** The cases of a grade share the 2,700 s wall net (decision 3). With `L` = 500 s, a program that spends its full CPU limit on more than 5 cases ends on the grade net: a tallied `wall_net` failure, regraded once on an idle machine, before it could reach a sixth case's limit. For such programs the grade net, not `L`, is the binding limit. The record's per-language `wall_net` count shows it.
+**The grade-net bound.** The cases of a grade share the 2,700 s wall net (decision 3). With `L` = 500 s, a single-threaded program that spends its full CPU limit on more than 5 cases ends on the grade net: a tallied `wall_net` failure, regraded once on an idle machine. Threads multiply the CPU time per process, so a threaded program reaches its CPU limit sooner. For such programs the grade net, not `L`, is the binding limit. The record's per-language `wall_net` count shows it.
 
 **What follows:**
-- **Amendment 3:** its rule and its "Accepted risk" now point here. Its table is not current: it shows three cells as first changed by this amendment. The table above is the one in force. Its idea-round record is kept as it was decided.
+- **Amendment 3:** its rule, its "Accepted risk" and its table now point here; the table above is the one in force.
 - **PR #231:**
   - the texts, `NATIVE_LIMITS` and the README carry this table;
   - the README's measurement table gains the reviewer's first pass as a column, citing round 2 for 102.8 and 25.6;
-  - every variant whose cell changed is graded again.
-- **No variant verdict is expected to change** (the judge checked: bias list 1 / 0 / 0).
+  - every variant whose cell changed is graded again. No verdict is expected to change (the judge checked: bias list 1 / 0 / 0).
 
 ### To revert
 
