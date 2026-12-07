@@ -1472,7 +1472,7 @@ fn classify(d: &Diag) -> Option<String> {
             return Some(h.to_string());
         }
     }
-    if d.kind == "trap" || m.contains("step budget") {
+    if d.kind == "trap" || m.contains("step budget") || m.starts_with("memory limit") {
         return None;
     }
     Some(format!("internal: {}", d.kind))

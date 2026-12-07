@@ -3773,6 +3773,67 @@ accept
 == loan_alias/reborrow_used_after_parent.onu
 reject type line=8 msg=`r` is used while `q` (a `&mut` borrow of it) is still in use
 
+== meter/alloc_free_loop.oir
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) live=65536 held=0 steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/busy_wait_on_a_value.onu
+accept
+[0]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/calls_between_empty_blocks.oir
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/empty_calls.oir
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/empty_loop.onu
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/empty_loop_after_output.onu
+accept
+[3]: interp [4] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+[0]: interp [1, 9] ok steps=9 of 1000 | x64 lowered | a64 lowered
+
+== meter/empty_while_true.onu
+accept
+[]: interp [0, 1, 2] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/many_empty_ifs.onu
+accept
+[]: interp [] error (runtime: timed out: step budget of 3000 steps exceeded) steps=3001 of 3000 | x64 lowered | a64 lowered
+
+== meter/params_cycle.oir
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/params_rotate_leaves.oir
+accept
+[]: interp [5, 5] ok | x64 same | a64 same | thumb same | wasm same
+
+== meter/params_rotate_leaves_metered.oir
+accept
+[]: interp [] ok steps=6 of 1000 | x64 lowered | a64 lowered
+
+== meter/self_loop.oir
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/std_named_spin.oir
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/three_block_cycle.oir
+accept
+[]: interp [] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
+== meter/two_block_cycle.oir
+accept
+[]: interp [7] error (runtime: timed out: step budget of 1000 steps exceeded) steps=1001 of 1000 | x64 lowered | a64 lowered
+
 == scope_drops/att122_c01.onu
 reject type rule=foreign_call_under_global_borrow line=8
 

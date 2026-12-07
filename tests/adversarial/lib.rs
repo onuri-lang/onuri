@@ -84,6 +84,14 @@ fn cases_of(src: &str) -> Vec<Vec<u32>> {
         .unwrap_or_else(|| vec![vec![]])
 }
 
+/// `// steps: N` (or `; steps:` in IR text): the program is run on the interpreter only, under
+/// a budget of `N` steps.
+fn steps_of(src: &str) -> Option<u64> {
+    src.lines()
+        .find_map(|l| l.strip_prefix("// steps:").or(l.strip_prefix("; steps:")))
+        .map(|n| n.trim().parse().expect("`steps:` takes one number"))
+}
+
 fn diag(d: &Diag) -> String {
     let rule = d
         .extra
@@ -158,7 +166,26 @@ pub fn observe(path: &Path) -> String {
     if reentrant {
         return format!("accept\n{}", host_run(&m, &src, lib));
     }
-    format!("accept\n{}", observe_module(&m, &cases_of(&src)))
+    let cases = cases_of(&src);
+    if let Some(limit) = steps_of(&src) {
+        // A program that may not end: only the interpreter has a budget (ADR-0042), so the
+        // backends are lowered and not run.
+        let mut lines = vec!["accept".to_string()];
+        let x64 = cg_x64::lower::lower(&m).ok();
+        let a64 = cg_a64::lower::lower(&m).ok();
+        let lowered = |ok: bool| if ok { "lowered" } else { "n/a" };
+        for c in &cases {
+            let (run, steps) = interp_within(&m, c, Some(limit));
+            lines.push(format!(
+                "{c:?}: interp {} steps={steps} of {limit} | x64 {} | a64 {}",
+                run.show(),
+                lowered(x64.is_some()),
+                lowered(a64.is_some())
+            ));
+        }
+        return lines.join("\n");
+    }
+    format!("accept\n{}", observe_module(&m, &cases))
 }
 
 /// The run lines of an observation for a module that passed `check`: per case, the
@@ -248,8 +275,14 @@ fn vs(want: &Run, got: Option<Run>) -> String {
 }
 
 fn interp(m: &Module, input: &[u32]) -> Run {
+    interp_within(m, input, None).0
+}
+
+/// The interpreter's run under a step budget (none: unmetered), and the steps it counted.
+fn interp_within(m: &Module, input: &[u32], limit: Option<u64>) -> (Run, u64) {
     onuri_interp::interp::with_stack(|| {
         let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).unwrap();
+        vm.step_limit = limit;
         let (end, why) = match vm.run_entry() {
             // The entry's return value is not an output the backends print: record it here.
             Ok(Outcome::Returned(Val::Int { v, .. })) => (End::Ok, Some(format!("ret={v}"))),
@@ -258,12 +291,13 @@ fn interp(m: &Module, input: &[u32]) -> Run {
             Err(d) if d.kind == "trap" => (End::Trap, None),
             Err(d) => (End::Error, Some(format!("{}: {}", d.kind, d.msg))),
         };
-        Run {
+        let run = Run {
             out: vm.host.output.iter().map(|&v| v as u64).collect(),
             end,
             heap: Some((vm.heap_live_slots(), vm.heap_held_by_globals())),
             why,
-        }
+        };
+        (run, vm.steps())
     })
 }
 

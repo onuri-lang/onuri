@@ -2,6 +2,7 @@
 
 pub mod print;
 pub mod prune;
+pub mod wire;
 
 pub use prune::prune;
 
@@ -406,6 +407,13 @@ pub struct Module {
     /// read from text cannot claim checks its source never had, and `lower_so` refuses it
     /// (fails closed). Only the frontend sets it.
     pub c_library: bool,
+    /// The frontend generated this module's std collection functions (`@Vec<T>.m`,
+    /// `@Map<K, V>.m`, their drop glue: `front::colls`). The interpreter's meter charges
+    /// those a fixed cost per call instead of their instructions (ADR-0020 decision 6), and
+    /// only in such a module: like `c_library`, the mark is not part of the IR text format,
+    /// so a function of IR text that merely has such a name is metered like any other
+    /// (ADR-0042 decision 7).
+    pub std_colls: bool,
     /// Struct definitions by name (ADR-0038 decision 8): the field list of a struct that
     /// the module may name without fields (`Ty::Struct(name, [])`, a class object behind a
     /// class value) even where no type in the module writes the fields. A struct name has

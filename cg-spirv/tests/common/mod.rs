@@ -90,10 +90,20 @@ pub fn interp(c: &Case) -> Result<Vec<Vec<u32>>, String> {
 /// As [`interp`], with a step budget: a kernel that does not end within `steps` is an error,
 /// not a hang (and so is never sent to a device). Metering makes the run slower.
 pub fn interp_within(c: &Case, steps: Option<u64>) -> Result<Vec<Vec<u32>>, String> {
+    interp_limited(c, steps, None)
+}
+
+/// [`interp_within`], and a wall-clock deadline for the interpreter's meter.
+fn interp_limited(
+    c: &Case,
+    steps: Option<u64>,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<Vec<u32>>, String> {
     let m = module(&c.src);
     let f = m.func(&format!("@{}", c.kernel)).expect("kernel").clone();
     let mut vm = Machine::new(&m, EmbeddedHost::new(0)).map_err(|e| e.to_json())?;
     vm.step_limit = steps;
+    vm.deadline = deadline;
     let mut args = Vec::new();
     let mut bufs = Vec::new();
     for ((_, t), a) in f.params.iter().zip(&c.args) {
@@ -125,53 +135,24 @@ pub fn interp_within(c: &Case, steps: Option<u64>) -> Result<Vec<Vec<u32>>, Stri
 /// in a campaign; a kernel within [`STEP_LIMIT`] takes a small part of it.
 pub const WALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Interpreter runs that [`interp_guarded`] gave up on; their threads still run.
-static ABANDONED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// After this many abandoned runs [`interp_guarded`] starts no other, so a test leaves at most
-/// this many threads spinning until its process ends.
-pub const MAX_ABANDONED: usize = 4;
-
-/// As [`interp_within`], and at most `wall` of wall-clock time. The interpreter's step meter
-/// counts instructions, not terminators, so a kernel that spins in `^l: br ^l` never spends
-/// its budget (and never reaches the meter's own deadline check). The run is therefore made on
-/// its own thread and given up after `wall`: an error, never a hang. The interpreter cannot be
-/// stopped from outside, so an abandoned thread runs on until the test process ends;
-/// [`MAX_ABANDONED`] bounds how many there can be. A panic of the run (a malformed case) is an
-/// error too.
+/// As [`interp_within`], and at most `wall` of wall-clock time: both are the interpreter's own
+/// meter (`Machine::step_limit`, `Machine::deadline`), which ends every run, a kernel that
+/// spins in `^l: br ^l` included (ADR-0042; before it this was a thread that was given up at
+/// `wall` and left running). The run is made on the calling thread and has ended when this
+/// returns: an error, never a hang. A case that does not parse and a panic of the run (a
+/// malformed case) are errors too.
 pub fn interp_guarded(
     c: &Case,
     steps: u64,
     wall: std::time::Duration,
 ) -> Result<Vec<Vec<u32>>, String> {
-    use std::sync::atomic::Ordering;
-    if ABANDONED.load(Ordering::SeqCst) >= MAX_ABANDONED {
-        return Err(format!(
-            "not run: {MAX_ABANDONED} interpreter runs were already abandoned at their wall-clock limit"
-        ));
-    }
-    // Parsed here, so a case that does not parse is an error and not a panic on the thread.
+    // Parsed here, so a case that does not parse is an error and not a panic.
     parse(&c.src).map_err(|e| e.to_json())?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let case = c.clone();
-    std::thread::Builder::new()
-        .name(format!("interp {}", c.name))
-        .spawn(move || {
-            let _ = tx.send(interp_within(&case, Some(steps)));
-        })
-        .map_err(|e| format!("interpreter thread: {e}"))?;
-    match rx.recv_timeout(wall) {
-        Ok(r) => r,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            ABANDONED.fetch_add(1, Ordering::SeqCst);
-            Err(format!(
-                "timed out: the interpreter did not end within {} s of wall-clock time",
-                wall.as_secs()
-            ))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("the interpreter run panicked".into())
-        }
-    }
+    let deadline = std::time::Instant::now() + wall;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        interp_limited(c, Some(steps), Some(deadline))
+    }))
+    .unwrap_or_else(|_| Err("the interpreter run panicked".into()))
 }
 
 /// Compares two runs buffer by buffer, word by word (NaN canonicalised); names the first

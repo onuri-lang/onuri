@@ -144,6 +144,14 @@ toolchains inside (`python3` 3.10, `node` v24.11.1, `rustc` compiling and runnin
 rounds, the round limit, the link refusals, `final`, and Claude Code inside the sandbox with an
 invalid token (above).
 
+**Mini guard (2026-12-07, ADR-0020 decision 4).** The smaller model ran the two candidates
+(one public, one hidden), Python, one attempt each: **ceiling, 2/2, both on the first grade**;
+the shape is still too easy (ADR-0053 decides what follows). Both attempts were isolated
+(`check.json` ok); `proxy.log` of both shows only `api.anthropic.com:443` (and the isolation
+check's refused `example.com:443` probe); a search of all 132 output files of the run for the
+token and for each of its 24-byte pieces found nothing; the local token file was emptied, so
+the next run needs it pasted again. The per-task record is in `onuri-lang/harness`.
+
 **Fallback (ADR-0010 decision 5).** If `bwrap` is missing or user namespaces are disabled,
 `sandbox.py` stops with an error and `check` fails. Hidden tasks then keep ADR-0008's
 protocol (no file or shell tools, first try only, graded at the end), public tasks keep fix
@@ -161,9 +169,37 @@ bench/stage2/sandbox.py agent RUN/minidb.python.1 --model haiku --token-file RUN
 bench/stage2/sandbox.py final RUN/minidb.python.1
 ```
 
+**Where attempts live.** Attempt directories (and the run's tools) must be **outside** the
+`onuri` and `onuri-lang/harness` clones: those are protected paths of the isolation check, and
+`sandbox.py agent` refuses an attempt inside one ("… is inside the protected path …; put
+attempts and tools elsewhere"; the first start of the 2026-12-07 mini guard failed this way,
+before any model call). Copy the records into the harness afterwards. To build `bench-hidden`
+against a given `onuri` checkout (its `Cargo.toml` points at a sibling `../../onuri/interp`),
+override the path in the harness's `bench-hidden/`:
+
+```
+cargo build --release --config 'paths=["<onuri checkout>/interp"]'
+```
+
 `final.json` gives `final_ok` (primary measure), `first_try_ok` (the first program sent to
 `grade`, graded on every case), `rounds_used` and `rounds_to_pass` (6 if the visible cases
-never passed). `agent.json` gives tokens, cost and turns as Claude Code reports them, and
+never passed). A grade the harness could not finish (the grader killed after
+`GRADER_TIMEOUT` = 3,600 s, a grader that cannot run, or a grade past the grader's own
+deadline of 3,000 s, `"grade_timed_out": true`) has its `final_ok` or `first_try_ok` **null**,
+and `harness_failure` says which and why (null otherwise); `harness_rounds` lists the fix
+rounds the harness could not grade. A grader run is a grade only if it exited with 0 or 1 and
+printed a grade line (`compiled` and `ok`); exit 2 (no isolation), 3 (`grade_timed_out`, or
+`harness_error`: a fault of the grader, such as a child it could not start), a crash or a kill
+is the harness's; a line that is not the grader's own (more than one line, or `ok` with a
+nonzero exit) is the program's failure. Native cases run in a PID namespace of their own
+(`unshare`), so a program cannot kill or forge the grader; where none can be made, `pilot
+grade` refuses native submissions (exit 2). Such an attempt is a failure of the harness, never of the language: report
+it apart and run it again (ADR-0042 decision 12). An attempt whose grade ends past the
+deadline is not tallied: grading it again gives the same result, so it is reported by count,
+per language, in the run's record and goes to the decision agent. A program within every
+stated limit can reach the deadline: `regex` (107 cases of 30 s) is bounded at 3,240 s. `guard.py` does
+(`harness_failures`, verdict `incomplete`). `python3 bench/stage2/test_stage2.py`
+tests this without a sandbox. `agent.json` gives tokens, cost and turns as Claude Code reports them, and
 `wall_s`. Attempts of hidden tasks are stored in the harness, as ADR-0008 decision 2 says.
 
 ## The ceiling and floor guard
@@ -250,7 +286,9 @@ an AI author meets in real programs — interacting rules, simulated interleavin
 formats with checksums, resource limits with exact error precedence, and performance limits.
 References are written by fresh agents from the text alone and must pass every case. New
 tasks are **candidates** first (`stage2::CANDIDATES`): registered and gradable, but left out of
-runs (`stage2::active()`) until the mini guard (ADR-0020 decision 4) settles the proposal.
+runs (`stage2::active()`) until the mini guard (ADR-0020 decision 4) settles the proposal. The mini guard
+(2026-12-07) gave "ceiling, 2/2": ADR-0053 keeps both candidates out of runs and replaces the guard by a 4b probe of the
+active tasks; shape A follows only a probe ceiling.
 
 | Task | What it exercises | Why first tries fail |
 |---|---|---|
@@ -263,7 +301,8 @@ times that language's reference on the largest case, so it measures the algorith
 runtime. For Onuri that reference is a natural one that uses the std `Map` and `Vec` (for
 `kvlog`, `pilot/reference/kvlog/a-map/`), and a step counts what compiled code would do: one
 per IR instruction of the program's own code, a fixed cost per std collection call, copies by
-size (`interp::std_call_cost`, ADR-0020 decision 6). Every Onuri run has a step budget,
+size (`interp::std_call_cost`, ADR-0020 decision 6), and one per turn of a loop with nothing
+in it, which would otherwise never spend a budget (ADR-0042). Every Onuri run has a step budget,
 in-process too (the task's, or 2,000,000,000), and a spent budget is a timeout: the remaining
 cases are not run.
 

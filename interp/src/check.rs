@@ -243,8 +243,9 @@ fn slots(t: &Ty) -> u64 {
 ///   against a constant no larger than the length; stepping from an element pointer is not
 ///   allowed; `copy.bytes` copies a constant count of at most the pointee's slots. Past the
 ///   end of a whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already
-///   an error in the interpreter and undefined natively (section 4, `elem.addr`).
-fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
+///   an error in the interpreter and undefined natively (section 4, `elem.addr`). A struct
+///   written by name only holds what its definition holds ([`Structs::has_fnptr`], #207).
+fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     let konst: HashMap<&str, i128> = insts(f)
         .filter_map(|i| match (&i.dest, &i.op) {
             (Some(d), Op::Const(_, Lit::Int(v))) => Some((d.as_str(), *v)),
@@ -315,7 +316,7 @@ fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
                     let zero = konst.get(x.as_str()) == Some(&0);
                     match &pt {
                         Ty::Array(e, n) => {
-                            if e.has_fnptr() && of(p).interior() {
+                            if st.has_fnptr(e) && of(p).interior() {
                                 let in_bounds = konst
                                     .get(x.as_str())
                                     .is_some_and(|c| *c >= 0 && (*c as u64) < *n);
@@ -331,7 +332,7 @@ fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
                             Prov::One { .. } => bad(format!(
                                 "elem.addr {p}, {x}: `{p}` points at one object or field, not at an array element; only an element pointer may step (spec section 4, elem.addr)"
                             )),
-                            prov if pt.has_fnptr() && prov.interior() => bad(format!(
+                            prov if st.has_fnptr(&pt) && prov.interior() => bad(format!(
                                 "elem.addr {p}, {x}: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field (RFC-0011 4.2)"
                             )),
                             _ => {}
@@ -341,7 +342,7 @@ fn pointer_steps(f: &Func, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
                 Op::CopyBytes(d, s, n) => {
                     for p in [d, s] {
                         let Some(pt) = pointee(p) else { continue };
-                        if pt.has_fnptr() && of(p) != (Prov::Elem { interior: false }) {
+                        if st.has_fnptr(&pt) && of(p) != (Prov::Elem { interior: false }) {
                             let fits = konst
                                 .get(n.as_str())
                                 .is_some_and(|c| *c >= 0 && (*c as u64) <= slots(&pt));
@@ -2608,7 +2609,7 @@ pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
         call_types(m, f, &ty, &mut errs);
         value_rules(m, &st, f, &ty, &mut errs);
         fnptr_flows(f, &ty, &mut errs);
-        pointer_steps(f, &ty, &mut errs);
+        pointer_steps(f, &st, &ty, &mut errs);
         let mut names: Vec<&&str> = ty.keys().collect();
         names.sort();
         for v in names {

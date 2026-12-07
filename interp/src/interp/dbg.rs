@@ -270,7 +270,8 @@ pub(super) struct Dbg {
     /// The innermost running call is drop glue (`@drop.T`).
     pub in_glue: bool,
     /// What the innermost running call was called on, if it is drop glue: (object, slot, type).
-    pub glue_arg: Option<(usize, u64, crate::ir::Ty)>,
+    /// The type is the pointer's shared `Arc<Ty>`; `==` on it compares the types structurally.
+    pub glue_arg: Option<(usize, u64, std::sync::Arc<crate::ir::Ty>)>,
     /// The length slot of each collection method's receiver now running (innermost last), in
     /// both modes: a lower length stored there kills the slots it uncovers at once.
     pub recv_len: Vec<Option<(super::Val, usize, usize)>>,

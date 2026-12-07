@@ -1,0 +1,12 @@
+// Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+// `while true { }` and a nested empty loop inside a loop that counts.
+// steps: 1000
+extern fn output(v: u32);
+#[entry] fn main() {
+    var i = 0u32;
+    while i < 3 {
+        output(i);
+        i += 1;
+    }
+    while true { loop { } }
+}

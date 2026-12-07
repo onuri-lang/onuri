@@ -1595,9 +1595,51 @@ fn obj_size(t: &Ty) -> Option<(u64, u64)> {
     })
 }
 
+/// The most nodes an IR type may have (ADR-0042 decision 10): its scalars, arrays, structs,
+/// pointers and function pointers, counted with every field written out, as IR spells a
+/// struct type. A struct of two fields of the previous struct doubles at each level, so
+/// twenty lines of source made a type of two million nodes, which every instruction that
+/// names it copies. The largest type in the repository has 98 nodes; a type over the limit
+/// is a compile error.
+pub const TYPE_NODES_LIMIT: u64 = 1 << 14;
+
+/// The nodes of `t`, counted until they pass `limit` (so the count costs at most that).
+fn ty_nodes(t: &Ty, limit: u64) -> u64 {
+    fn walk(t: &Ty, n: &mut u64, limit: u64) {
+        *n += 1;
+        if *n > limit {
+            return;
+        }
+        match t {
+            Ty::Array(e, _) => walk(e, n, limit),
+            Ty::Struct(_, fs) => fs.iter().for_each(|f| walk(f, n, limit)),
+            Ty::Ptr { pointee, .. } => walk(pointee, n, limit),
+            Ty::FnPtr(sig) => {
+                sig.params.iter().for_each(|p| walk(p, n, limit));
+                walk(&sig.ret, n, limit);
+            }
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    walk(t, &mut n, limit);
+    n
+}
+
 /// An object of type `t` fits the targets' 32-bit sizes: at most 2^31 bytes, nested arrays,
-/// struct fields (with padding) and fixed collections' inline storage counted in full.
+/// struct fields (with padding) and fixed collections' inline storage counted in full. Its
+/// type has at most [`TYPE_NODES_LIMIT`] nodes.
 fn fits_target(t: &Ty, line: usize) -> R<()> {
+    if ty_nodes(t, TYPE_NODES_LIMIT) > TYPE_NODES_LIMIT {
+        return Err(err(
+            line,
+            format!(
+                "`{}` is a type of more than {TYPE_NODES_LIMIT} parts (its fields, written out, as IR writes a struct type; ADR-0042): nest fewer structs by value",
+                ty_name(t)
+            ),
+        )
+        .with("rule", "type_too_large"));
+    }
     match obj_size(t) {
         Some((s, _)) if s <= OBJECT_LIMIT => Ok(()),
         s => Err(err(
@@ -13073,6 +13115,7 @@ fn lower_items(items_in: &[Item], cand: Candidate) -> R<ir::Module> {
         guard_roots(&mut m, &checked);
     }
     m.c_library = c_library();
+    m.std_colls = true;
     // Every class's object layout, by name: a class value is a pointer to the name-only
     // spelling (`class_ptr`), which the verifier and the backends resolve through these
     // definitions (ADR-0038 decision 8), also for a class the program never allocates.

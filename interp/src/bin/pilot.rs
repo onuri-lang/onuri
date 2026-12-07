@@ -11,16 +11,24 @@
 //! cases run and both lines hold only their results. `--agentic` gives the prompt of an agent
 //! that writes files and runs `grade` (ADR-0010 decision 5). Run from the repository root.
 //!
-//! Onuri submissions are graded one case per child process of this binary, with the same 30 s
-//! limit per case as the other languages, so a hang or a stack overflow fails the case instead
-//! of the grader (ADR-0008 decision 4).
+//! Onuri submissions are compiled once in a child process of this binary and graded one case
+//! per child process, with the same 30 s limit per case as the other languages, so a hang or a
+//! stack overflow fails the case instead of the grader (ADR-0008 decision 4, ADR-0042 decision
+//! 9). `grade` refuses to run (exit status 2) if it cannot start such children: it never grades
+//! in its own process (ADR-0042 decision 13).
+//!
+//! Exit status of `grade`: 0 every case passed; 1 a case failed or the program did not compile;
+//! 2 usage, an unreadable submission, or no isolation; 3 the grade passed its deadline
+//! (`pilot::GRADE_DEADLINE`, marked `"grade_timed_out": true` in both lines) or the grader met
+//! a fault of its own (`"harness_error": true`): a failure of the grader and not of the
+//! program (ADR-0042 decision 12).
 
 use std::process::ExitCode;
 
 use onuri_interp::bench::STAGE1;
 use onuri_interp::pilot::{
-    BENCH, Lang, TASKS, TASKS2, grade_report, is_task, isolate_onuri_runs, prompt, prompt_agentic,
-    run_case_if_child,
+    BENCH, Lang, TASKS, TASKS2, grade_outcome, is_task, isolate_native_runs_checked,
+    isolate_onuri_runs_checked, prompt, prompt_agentic, run_case_if_child,
 };
 
 /// Fix rounds of an agentic attempt (ADR-0010 decision 5).
@@ -30,9 +38,6 @@ fn main() -> ExitCode {
     // This process may be a child that runs one Onuri case for `grade` (ADR-0008 decision 4).
     if let Some(code) = run_case_if_child() {
         return code;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        isolate_onuri_runs(exe);
     }
     // Maintenance tasks: `<task>.start` grades a starting program on the old behaviour.
     for t in onuri_interp::bench::STAGE2 {
@@ -90,12 +95,26 @@ fn main() -> ExitCode {
             }
         }
         ("grade", [file] | [file, "--visible-only"]) => {
+            // Fail closed: no grade without isolation (ADR-0042 decision 13), and a native
+            // program never runs where it can reach the grader (decision 12).
+            if let Err(e) = isolate_onuri_runs_checked(std::env::current_exe()) {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+            if !matches!(lang, Lang::Onuri(_))
+                && let Err(e) = isolate_native_runs_checked()
+            {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
             let visible_only = rest.len() == 2;
-            match grade_report(task, lang, std::path::Path::new(file), visible_only) {
-                Ok((out, detail, ok)) => {
-                    println!("{out}");
-                    eprintln!("{detail}");
-                    if ok {
+            match grade_outcome(task, lang, std::path::Path::new(file), visible_only) {
+                Ok(r) => {
+                    println!("{}", r.out);
+                    eprintln!("{}", r.detail);
+                    if r.over_time || r.harness_error {
+                        ExitCode::from(3)
+                    } else if r.ok {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::FAILURE

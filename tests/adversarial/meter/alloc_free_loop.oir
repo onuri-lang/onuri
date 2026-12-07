@@ -1,0 +1,14 @@
+onuri.ir 0
+; Adversarial corpus (ADR-0042 decision 6): a loop that allocates and frees a buffer. The
+; freed storage is given back, so the run's memory is one buffer, and the budget ends it.
+; steps: 1000
+entry
+fn @main() -> unit {
+^entry:
+    %n = const u64 65536
+    br ^l
+^l:
+    %a = heap.alloc_n u32, %n
+    heap.free %a
+    br ^l
+}
