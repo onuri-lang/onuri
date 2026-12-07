@@ -1,0 +1,185 @@
+// pkg::invoices: what a period costs, and the invoices issued for it.
+//
+// Invoice numbers are global: 1, 2, ... in the order BILL issues them, whatever the account.
+// An invoice never changes after it is issued, except for its refunded part (pkg::refunds).
+use pkg::errors;
+use pkg::plans;
+use pkg::plans::Plans;
+use pkg::accounts::Accounts;
+use pkg::usage;
+use pkg::usage::Usage;
+
+pub const MAX_INVOICES: u32 = 24;
+pub const STATEMENT_LINES: u32 = 3;
+
+// One issued invoice.
+pub struct Inv {
+    account: u32,
+    total: u32,
+    refunded: u32,
+    credit_used: u32,
+}
+
+// The invoices, a `Map` from invoice number (1-24) to the invoice.
+pub struct Ledger {
+    count: u32,
+    map: Map<u32, Inv>,
+}
+
+pub fn new_ledger() -> Ledger {
+    return Ledger { count: 0, map: Map::new() };
+}
+
+fn no_inv() -> Inv {
+    return Inv { account: 0, total: 0, refunded: 0, credit_used: 0 };
+}
+
+// Invoice `i`, which has been issued.
+pub fn inv(lg: &Ledger, i: u32) -> Inv {
+    match lg.map.get(&i) {
+        Some(v) => {
+            return v;
+        }
+        None => {
+            return no_inv();
+        }
+    }
+}
+
+// Stores invoice `i`.
+pub fn set(lg: &mut Ledger, i: u32, v: Inv) {
+    let _ = lg.map.insert(i, v);
+}
+
+// Deliberately inefficient variant (ADR-0054): the invoice map is rebuilt from the old one,
+// every entry re-inserted, after every command.
+pub fn rebuild(lg: &mut Ledger) {
+    let old = mem::take(&mut lg.map);
+    var fresh: Map<u32, Inv> = Map::new();
+    for k in 0..old.len() {
+        match old.entry_at(k) {
+            Some(e) => {
+                let _ = fresh.insert(e.key, e.value);
+            }
+            None => {}
+        }
+    }
+    let _ = mem::replace(&mut lg.map, fresh);
+}
+
+// What the current period of account `a` costs so far, in cents: the plan's fee for the
+// whole period, plus the usage charge of every unit recorded in it (each tier's line rounded
+// on its own).
+pub fn period_amount(ps: &Plans, ac: &Accounts, us: &Usage, a: u32) -> u32 {
+    if usage::has_changes(us, a) {
+        return prorated_amount(ps, us, a);
+    }
+    let p = ac.plan[a];
+    return plans::period_fee(ps, p) + plans::usage_charge(ps, p, usage::units(us, a));
+}
+
+// A part of a period: `days` days on plan `p` and `n` units, in milli-cents.
+fn part_millicents(ps: &Plans, p: u32, days: u32, n: u32) -> u32 {
+    var mc = ps.daily[p] * days * 1000;
+    for t in 0..plans::TIERS {
+        mc += plans::line(ps, p, n, t);
+    }
+    return mc;
+}
+
+// The amount of a period with plan changes: each part's daily fees and tier lines on its own
+// plan, summed in milli-cents and rounded once.
+pub fn prorated_amount(ps: &Plans, us: &Usage, a: u32) -> u32 {
+    var p = us.start[a];
+    var from = 0u32;
+    var n = 0u32;
+    var mc = 0u32;
+    for k in 0..us.count[a] {
+        let s = usage::slot(a, k);
+        if us.plan[s] != 0 {
+            mc += part_millicents(ps, p, us.day[s] - from, n);
+            p = us.plan[s];
+            from = us.day[s];
+            n = 0;
+        } else {
+            n += us.units[s];
+        }
+    }
+    mc += part_millicents(ps, p, plans::DAYS_PER_PERIOD - from, n);
+    return plans::round_cents(mc);
+}
+
+// FULL if every invoice number has been used.
+pub fn check_room(lg: &Ledger) -> Result<u32, u32> {
+    return errors::check(lg.count < MAX_INVOICES, errors::FULL);
+}
+
+// Issues the next invoice; its number. The checks have passed.
+pub fn issue(lg: &mut Ledger, a: u32, total: u32, used: u32) -> u32 {
+    lg.count += 1;
+    let i = lg.count;
+    set(lg, i, Inv { account: a, total: total, refunded: 0, credit_used: used });
+    return i;
+}
+
+// Invoice `i`: NO_INVOICE if it has not been issued.
+pub fn get(lg: &Ledger, i: u32) -> Result<u32, u32> {
+    errors::check(i >= 1 && i <= lg.count, errors::NO_INVOICE)?;
+    return Ok(i);
+}
+
+// What may still be refunded on invoice `i`.
+pub fn refundable(lg: &Ledger, i: u32) -> u32 {
+    let v = inv(lg, i);
+    return v.total - v.refunded;
+}
+
+// How many invoices were issued for account `a`.
+pub fn count_of(lg: &Ledger, a: u32) -> u32 {
+    var n = 0u32;
+    for i in 1..=lg.count {
+        let v = inv(lg, i);
+        if v.account == a {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// The sum of the totals of account `a`'s invoices.
+pub fn billed(lg: &Ledger, a: u32) -> u32 {
+    var sum = 0u32;
+    for i in 1..=lg.count {
+        let v = inv(lg, i);
+        if v.account == a {
+            sum += v.total;
+        }
+    }
+    return sum;
+}
+
+// The sum of what was refunded on account `a`'s invoices.
+pub fn refunded_of(lg: &Ledger, a: u32) -> u32 {
+    var sum = 0u32;
+    for i in 1..=lg.count {
+        let v = inv(lg, i);
+        if v.account == a {
+            sum += v.refunded;
+        }
+    }
+    return sum;
+}
+
+// The invoice of account `a` issued last before invoice `before` (all of them for
+// lg.count + 1), if any.
+pub fn previous(lg: &Ledger, a: u32, before: u32) -> Option<u32> {
+    var i = before;
+    while i > 1 {
+        i -= 1;
+        let v = inv(lg, i);
+        if v.account == a {
+            return Some(i);
+        }
+    }
+    return None;
+}

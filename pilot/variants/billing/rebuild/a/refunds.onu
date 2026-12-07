@@ -1,0 +1,30 @@
+// pkg::refunds: money paid back on an issued invoice.
+use pkg::errors;
+use pkg::invoices;
+use pkg::invoices::Ledger;
+
+// The checks of a refund of `amount` on invoice `i`, after the invoice lookup.
+pub fn check_refund(lg: &Ledger, i: u32, amount: u32) -> Result<u32, u32> {
+    errors::check(amount > 0, errors::BAD_ARG)?;
+    return errors::check(amount <= invoices::refundable(lg, i), errors::TOO_MUCH);
+}
+
+// Records the refund; the checks have passed. Returns the credit to give back to the
+// invoice's account: the credit the invoice used, if the refund empties it, else 0.
+pub fn apply_refund(lg: &mut Ledger, i: u32, amount: u32) -> u32 {
+    var v = invoices::inv(lg, i);
+    v.refunded += amount;
+    invoices::set(lg, i, v);
+    if v.refunded == v.total {
+        return v.credit_used;
+    }
+    return 0;
+}
+
+// A refund (REFUND, or CREDIT after its own check) of `amount` on invoice `i`: the credit to
+// give back to the invoice's account.
+pub fn refund(lg: &mut Ledger, i: u32, amount: u32) -> Result<u32, u32> {
+    invoices::get(lg, i)?;
+    check_refund(lg, i, amount)?;
+    return Ok(apply_refund(lg, i, amount));
+}

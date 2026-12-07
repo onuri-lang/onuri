@@ -661,9 +661,20 @@ fn time_limits_come_from_the_text_and_apply_in_process() {
         run_timeout("limits-probe", Lang::Ts),
         Duration::from_secs(3)
     );
-    // A task that states none: the default budget, and the 30 s of every language.
-    assert_eq!(onuri_steps("minidb"), DEFAULT_ONURI_STEPS);
-    assert_eq!(run_timeout("minidb", Lang::Rust), Duration::from_secs(30));
+    // An active task states the shared paragraph (ADR-0054): the grade's pool and its native
+    // CPU limits (`stage2_limits.rs` pins every task's numbers).
+    assert_eq!(onuri_steps("minidb"), onuri_interp::bench::GRADE_POOL);
+    assert_eq!(
+        onuri_interp::pilot::onuri_pool("minidb"),
+        Some(onuri_interp::bench::GRADE_POOL)
+    );
+    assert_eq!(run_timeout("minidb", Lang::Rust), Duration::from_secs(2));
+    // A task that states none (`calc`, stage 1): the default budget, and the 30 s of every
+    // language.
+    assert!(limits(find("calc").unwrap()).unwrap().is_none());
+    assert_eq!(onuri_steps("calc"), DEFAULT_ONURI_STEPS);
+    assert_eq!(onuri_interp::pilot::onuri_pool("calc"), None);
+    assert_eq!(run_timeout("calc", Lang::Rust), Duration::from_secs(30));
     // In-process grading (no child process) stops a program at the budget: a short echo
     // passes, the same echo after a long loop fails every case on the step budget.
     let echo = "extern fn input_len() -> u32;\nextern fn input(i: u32) -> u32;\nextern fn output(v: u32);\n\n#[entry]\nfn main() {\n    var s = 0u32;\n    for i in 0u32..LOOP {\n        s = s +% i;\n    }\n    if s == 1 {\n        output(s);\n    }\n    for i in 0..input_len() {\n        output(input(i));\n    }\n}\n";

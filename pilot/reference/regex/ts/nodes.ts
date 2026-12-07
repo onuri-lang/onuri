@@ -39,7 +39,7 @@ export function classEscape(e: number): boolean[] | null {
   };
   const c = String.fromCharCode(e);
   const base = tests[c.toLowerCase()];
-  if (base === undefined || !/[dwsDWS]/.test(c)) return null;
+  if (base === undefined || !"dwsDWS".includes(c)) return null;
   const negate = c !== c.toLowerCase();
   return setOf((b) => base(b) !== negate);
 }

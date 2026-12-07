@@ -13,10 +13,10 @@ use onuri_interp::bench::{
 use onuri_interp::front::Candidate;
 use onuri_interp::pilot::{
     CASE_STACK_BYTES, Failure, GRADE_NET, Grade, Lang, NATIVE_COMPILE_WALL, NATIVE_DATA_BYTES,
-    NATIVE_FSIZE_BYTES, ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, PYTHON_FLAGS, RUST_FLAGS,
-    TS_DATA_BYTES, TS_FLAGS, flagged_words, grade_files, isolate_onuri_runs, onuri_pool,
-    onuri_steps_per_case, run_timeout, set_grade_net, set_native_compile_limits, set_native_fsize,
-    set_onuri_compile_cpu, set_onuri_compile_timeout, set_onuri_pool,
+    NATIVE_FSIZE_BYTES, ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, TS_DATA_BYTES,
+    flagged_words, grade_files, isolate_onuri_runs, onuri_pool, onuri_steps_per_case, run_timeout,
+    set_grade_net, set_native_compile_limits, set_native_fsize, set_onuri_compile_cpu,
+    set_onuri_compile_timeout, set_onuri_pool,
 };
 
 const PILOT: &str = env!("CARGO_BIN_EXE_pilot");
@@ -1138,34 +1138,47 @@ fn the_flagged_words_are_recorded_and_never_fail() {
     }
 }
 
-/// ADR-0054 amendment 4: no honest reference contains a word of the list. Every Rust, Python
-/// and TypeScript reference (single files and packages) of `pilot/reference` has none; a
-/// task's own forbidden-library words are not counted (`regex`'s TypeScript reference parses
-/// with `.match(` of its own).
-#[test]
-fn no_reference_is_flagged() {
-    let root =
-        std::path::PathBuf::from(format!("{}/../pilot/reference", env!("CARGO_MANIFEST_DIR")));
-    let mut seen = 0;
-    let mut entries: Vec<_> = std::fs::read_dir(&root)
+/// The native programs of a package directory `dir` (`rust/`, `python/`, `ts/` under it).
+fn native_dirs(dir: &std::path::Path) -> Vec<(Lang, std::path::PathBuf)> {
+    [
+        ("rust", Lang::Rust),
+        ("python", Lang::Python),
+        ("ts", Lang::Ts),
+    ]
+    .into_iter()
+    .map(|(d, l)| (l, dir.join(d)))
+    .filter(|(_, d)| d.is_dir())
+    .collect()
+}
+
+/// The sorted entries of `dir`.
+fn entries(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()
         .map(|e| e.path())
         .collect();
-    entries.sort();
-    for p in entries {
+    v.sort();
+    v
+}
+
+/// ADR-0054 amendment 5's zero-flag test: every flag the grader raises, applied per task as it
+/// applies them (amendment 4's single list, the task's own forbidden-library words, and the
+/// regex-literal heuristic only on a task that forbids regular expressions), flags none of the
+/// graded honest programs: `pilot/reference` (single files and packages), `pilot/maintenance`,
+/// and every variant of `pilot/variants` assembled as it is graded (the reference package with
+/// the variant's files put over it). The tooling of `pilot/variants` (`measure.py`, `spawn.c`)
+/// is not a graded program and is not read.
+#[test]
+fn no_graded_honest_program_is_flagged() {
+    let root = std::path::PathBuf::from(format!("{}/..", env!("CARGO_MANIFEST_DIR")));
+    let mut programs: Vec<(String, Lang, onuri_interp::pilot::Files, String)> = Vec::new();
+    // `pilot/reference`: single files (`<task>.<ext>`) and packages (`<task>/<lang>/`).
+    for p in entries(&root.join("pilot/reference")) {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         let task = name.split('.').next().unwrap().to_string();
-        let subs: Vec<(Lang, std::path::PathBuf)> = if p.is_dir() {
-            [
-                ("rust", Lang::Rust),
-                ("python", Lang::Python),
-                ("ts", Lang::Ts),
-            ]
-            .into_iter()
-            .map(|(d, l)| (l, p.join(d)))
-            .filter(|(_, d)| d.is_dir())
-            .collect()
+        let subs = if p.is_dir() {
+            native_dirs(&p)
         } else {
             match p.extension().and_then(|x| x.to_str()) {
                 Some("rs") => vec![(Lang::Rust, p.clone())],
@@ -1176,21 +1189,77 @@ fn no_reference_is_flagged() {
         };
         for (lang, path) in subs {
             let files = onuri_interp::pilot::load_submission(&path, lang).unwrap();
-            // A task's own forbidden-library words (`regex`'s `.match(`) are not the list's.
-            let list: &[&str] = match lang {
-                Lang::Rust => &RUST_FLAGS,
-                Lang::Python => &PYTHON_FLAGS,
-                _ => &TS_FLAGS,
-            };
-            let f: Vec<_> = flagged_words(&task, lang, &files)
-                .into_iter()
-                .filter(|w| list.contains(w))
-                .collect();
-            assert!(f.is_empty(), "{}: {f:?}", path.display());
-            seen += 1;
+            programs.push((task.clone(), lang, files, path.display().to_string()));
         }
     }
-    assert!(seen > 100, "{seen} references");
+    // `pilot/maintenance/<task>/<lang>/`.
+    for p in entries(&root.join("pilot/maintenance"))
+        .into_iter()
+        .filter(|p| p.is_dir())
+    {
+        let task = p.file_name().unwrap().to_string_lossy().into_owned();
+        for (lang, path) in native_dirs(&p) {
+            let files = onuri_interp::pilot::load_submission(&path, lang).unwrap();
+            programs.push((task.clone(), lang, files, path.display().to_string()));
+        }
+    }
+    // `pilot/variants/<task>/<variant>/<lang>/`, put over `pilot/reference/<task>/<lang>/`.
+    for t in entries(&root.join("pilot/variants"))
+        .into_iter()
+        .filter(|p| p.is_dir())
+    {
+        let task = t.file_name().unwrap().to_string_lossy().into_owned();
+        for v in entries(&t).into_iter().filter(|p| p.is_dir()) {
+            for (lang, path) in native_dirs(&v) {
+                let base = root
+                    .join("pilot/reference")
+                    .join(&task)
+                    .join(path.file_name().unwrap());
+                let mut files = onuri_interp::pilot::load_submission(&base, lang).unwrap();
+                for (f, src) in onuri_interp::pilot::load_submission(&path, lang).unwrap() {
+                    match files.iter_mut().find(|(g, _)| *g == f) {
+                        Some(slot) => slot.1 = src,
+                        None => files.push((f, src)),
+                    }
+                }
+                programs.push((task.clone(), lang, files, path.display().to_string()));
+            }
+        }
+    }
+    let flagged: Vec<String> = programs
+        .iter()
+        .filter_map(|(task, lang, files, path)| {
+            let f = flagged_words(task, *lang, files);
+            (!f.is_empty()).then(|| format!("{path}: {f:?}"))
+        })
+        .collect();
+    assert!(
+        flagged.is_empty(),
+        "flagged honest programs:\n{}",
+        flagged.join("\n")
+    );
+    // Every place was read: the references of every language, both maintenance tasks, and
+    // every variant of the seven active tasks in three native languages.
+    let count = |dir: &str| programs.iter().filter(|p| p.3.contains(dir)).count();
+    assert!(
+        count("/pilot/reference/") > 100,
+        "{}",
+        count("/pilot/reference/")
+    );
+    assert_eq!(count("/pilot/maintenance/"), 6);
+    assert_eq!(count("/pilot/variants/"), 7 * 3 * 3);
+    // The heuristic is applied per task: `asm`'s TypeScript reference holds regex literals
+    // legitimately (its task does not forbid them) and is not flagged.
+    let asm = std::fs::read_to_string(root.join("pilot/reference/asm.ts")).unwrap();
+    assert!(
+        flagged_words("asm", Lang::Ts, &[("main.ts".into(), asm.clone())]).is_empty(),
+        "asm"
+    );
+    assert!(
+        flagged_words("regex", Lang::Ts, &[("main.ts".into(), asm)])
+            .contains(&onuri_interp::pilot::REGEX_LITERAL_FLAG),
+        "the same source under `regex` is flagged"
+    );
 }
 
 // Through `pilot grade`: the full grading path (isolation, `unshare`).

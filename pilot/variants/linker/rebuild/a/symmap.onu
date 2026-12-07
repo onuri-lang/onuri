@@ -1,0 +1,53 @@
+// pkg::symmap: the map of global symbols, by address, then symbol.
+use pkg::layout;
+use pkg::layout::Layout;
+use pkg::objects::Prog;
+
+pub struct SymMap {
+    addrs: Vec<u32>,
+    syms: Vec<u32>,
+}
+
+fn before(m: &SymMap, i: u32, j: u32) -> bool {
+    if m.addrs[i] != m.addrs[j] {
+        return m.addrs[i] < m.addrs[j];
+    }
+    return m.syms[i] < m.syms[j];
+}
+
+pub fn build(p: &Prog, l: &Layout) -> SymMap {
+    var m = SymMap { addrs: Vec::new(), syms: Vec::new() };
+    for i in 0..p.table.len() {
+        match p.table.entry_at(i) {
+            Some(e) => {
+                if e.value.is_global {
+                    m.addrs.push(layout::def_address(l, &e.value));
+                    m.syms.push(e.value.sym);
+                }
+            }
+            None => {}
+        }
+    }
+    // Insertion sort: at most 32 globals.
+    for i in 1..m.addrs.len() {
+        var j = i;
+        while j > 0 && before(&m, j, j - 1) {
+            m.addrs.swap(j, j - 1);
+            m.syms.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    return m;
+}
+
+pub fn len(m: &SymMap) -> u32 {
+    return m.addrs.len();
+}
+
+pub fn sym(m: &SymMap, i: u32) -> u32 {
+    return m.syms[i];
+}
+
+pub fn addr(m: &SymMap, i: u32) -> u32 {
+    return m.addrs[i];
+}

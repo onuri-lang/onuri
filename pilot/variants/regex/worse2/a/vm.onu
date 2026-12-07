@@ -1,0 +1,317 @@
+// pkg::vm: the backtracking machine. One stack holds both choice points and the old values of
+// everything the program changes (captures, loop counters, iteration starts); a failure pops
+// entries, undoing changes, down to the latest choice point and resumes there. So the
+// alternatives are explored depth first, in priority order, exactly once each.
+use pkg::bytes;
+use pkg::bytes::Sets;
+use pkg::compile;
+use pkg::compile::Prog;
+use pkg::reader;
+use pkg::reader::Input;
+use pkg::tree;
+
+pub const UNSET: u32 = 4294967295;
+
+// The result of one subject, as its first output word.
+pub const NO_MATCH: u32 = 0;
+pub const MATCHED: u32 = 1;
+pub const OUT_OF_STEPS: u32 = 2;
+
+// Stack entries, 4 words each: the kind, then its values.
+const E_CHOICE: u32 = 0;
+const E_CAP: u32 = 1;
+const E_OPEN: u32 = 2;
+const E_COUNT: u32 = 3;
+const E_START: u32 = 4;
+
+pub struct Machine {
+    s: [u32; 32],
+    slen: u32,
+    // Group g's capture is caps_s[g] .. caps_e[g] (UNSET: none); opened[g]: where its current
+    // attempt began.
+    caps_s: [u32; 10],
+    caps_e: [u32; 10],
+    opened: [u32; 10],
+    count: Vec<u32>,
+    start: Vec<u32>,
+    stack: Vec<u32>,
+    log: Vec<u32>,
+    budget: u32,
+    // The match: where it starts and ends.
+    from: u32,
+    end: u32,
+    // Where `backtrack` resumes.
+    rpc: u32,
+    rpos: u32,
+}
+
+pub fn new_machine(p: &Prog, budget: u32) -> Machine {
+    var m = Machine {
+        s: [0u32; 32],
+        slen: 0,
+        caps_s: [0u32; 10],
+        caps_e: [0u32; 10],
+        opened: [0u32; 10],
+        count: Vec::new(),
+        start: Vec::new(),
+        stack: Vec::new(),
+        log: Vec::new(),
+        budget: budget,
+        from: 0,
+        end: 0,
+        rpc: 0,
+        rpos: 0,
+    };
+    for _ in 0..compile::loops(p) {
+        m.count.push(0u32);
+        m.start.push(0u32);
+    }
+    return m;
+}
+
+// Loads subject `k` and starts its step count from 0.
+pub fn load(m: &mut Machine, inp: &Input, k: u32) {
+    m.slen = inp.len[k];
+    for i in 0..m.slen {
+        m.s[i] = reader::subject_byte(inp, k, i);
+    }
+    m.log.clear();
+}
+
+// Counts one step; false once the budget is spent.
+fn take(m: &mut Machine) -> bool {
+    // Deliberately inefficient variant (ADR-0054): the steps so far are counted by a nested rescan of the step log (every entry against every entry) on every step.
+    var steps = 0u32;
+    for a in 0..m.log.len() {
+        for b in 0..m.log.len() {
+            if m.log[a] == m.log[b] {
+                steps += 1;
+            }
+        }
+    }
+    if steps == m.budget {
+        return false;
+    }
+    m.log.push(steps);
+    return true;
+}
+
+fn push(m: &mut Machine, kind: u32, a: u32, b: u32, c: u32) {
+    m.stack.push(kind);
+    m.stack.push(a);
+    m.stack.push(b);
+    m.stack.push(c);
+}
+
+fn set_cap(m: &mut Machine, g: u32, s: u32, e: u32) {
+    push(m, E_CAP, g, m.caps_s[g], m.caps_e[g]);
+    m.caps_s[g] = s;
+    m.caps_e[g] = e;
+}
+
+// Pops to the latest choice point, undoing changes, and leaves it in `rpc`, `rpos`; false
+// when there is none left.
+fn backtrack(m: &mut Machine) -> bool {
+    while m.stack.len() > 0 {
+        let top = m.stack.len() - 4;
+        let kind = m.stack[top];
+        let a = m.stack[top + 1];
+        let b = m.stack[top + 2];
+        let c = m.stack[top + 3];
+        m.stack.truncate(top);
+        if kind == E_CHOICE {
+            m.rpc = a;
+            m.rpos = b;
+            return true;
+        }
+        if kind == E_CAP {
+            m.caps_s[a] = b;
+            m.caps_e[a] = c;
+        } else if kind == E_OPEN {
+            m.opened[a] = b;
+        } else if kind == E_COUNT {
+            m.count[a] = b;
+        } else {
+            m.start[a] = b;
+        }
+    }
+    return false;
+}
+
+fn word_at(m: &Machine, i: u32) -> bool {
+    return i < m.slen && bytes::is_word(m.s[i]);
+}
+
+fn holds(m: &Machine, kind: u32, i: u32) -> bool {
+    if kind == tree::START {
+        return i == 0;
+    }
+    if kind == tree::END {
+        return i == m.slen;
+    }
+    var before = false;
+    if i > 0 {
+        before = word_at(m, i - 1);
+    }
+    let boundary = before != word_at(m, i);
+    if kind == tree::BOUNDARY {
+        return boundary;
+    }
+    return !boundary;
+}
+
+// Where a backreference to group `g` at `i` ends, or tree::NONE if it does not match.
+fn backref_end(m: &Machine, g: u32, i: u32) -> u32 {
+    let a = m.caps_s[g];
+    if a == UNSET {
+        return tree::NONE;
+    }
+    let len = m.caps_e[g] - a;
+    if i + len > m.slen {
+        return tree::NONE;
+    }
+    for k in 0..len {
+        if m.s[a + k] != m.s[i + k] {
+            return tree::NONE;
+        }
+    }
+    return i + len;
+}
+
+// Runs the program from position `from`: MATCHED (the end in `m.end`), NO_MATCH or
+// OUT_OF_STEPS. The steps go on counting from earlier starts.
+fn run(m: &mut Machine, p: &Prog, sets: &Sets, from: u32) -> u32 {
+    var pc = 0u32;
+    var pos = from;
+    loop {
+        let op = p.op[pc];
+        let a = p.a[pc];
+        var ok = true;
+        if op == compile::OP_MATCH {
+            m.end = pos;
+            return MATCHED;
+        } else if op == compile::OP_BYTES {
+            if !take(m) {
+                return OUT_OF_STEPS;
+            }
+            if pos < m.slen && bytes::contains(sets, a, m.s[pos]) {
+                pos += 1;
+                pc += 1;
+            } else {
+                ok = false;
+            }
+        } else if op == compile::OP_ASSERT {
+            if !take(m) {
+                return OUT_OF_STEPS;
+            }
+            ok = holds(m, a, pos);
+            pc += 1;
+        } else if op == compile::OP_BACKREF {
+            if !take(m) {
+                return OUT_OF_STEPS;
+            }
+            let e = backref_end(m, a, pos);
+            if e == tree::NONE {
+                ok = false;
+            } else {
+                pos = e;
+                pc += 1;
+            }
+        } else if op == compile::OP_OPEN {
+            push(m, E_OPEN, a, m.opened[a], 0);
+            m.opened[a] = pos;
+            pc += 1;
+        } else if op == compile::OP_CLOSE {
+            set_cap(m, a, m.opened[a], pos);
+            pc += 1;
+        } else if op == compile::OP_SPLIT {
+            push(m, E_CHOICE, p.b[pc], pos, 0);
+            pc = a;
+        } else if op == compile::OP_JUMP {
+            pc = a;
+        } else if op == compile::OP_REPINIT {
+            push(m, E_COUNT, a, m.count[a], 0);
+            m.count[a] = 0;
+            pc += 1;
+        } else if op == compile::OP_REPTEST {
+            pc = test(m, p, pc, pos);
+        } else if op == compile::OP_REPBEGIN {
+            if !take(m) {
+                return OUT_OF_STEPS;
+            }
+            for g in p.lfirst[a]..p.lend[a] {
+                set_cap(m, g, UNSET, UNSET);
+            }
+            push(m, E_START, a, m.start[a], 0);
+            m.start[a] = pos;
+            pc += 1;
+        } else {
+            // OP_REPEND: an iteration past the minimum must have consumed a byte.
+            let n = m.count[a];
+            if n >= p.lmin[a] && pos == m.start[a] {
+                ok = false;
+            } else {
+                push(m, E_COUNT, a, n, 0);
+                m.count[a] = n + 1;
+                pc = p.b[pc];
+            }
+        }
+        if !ok {
+            if !backtrack(m) {
+                return NO_MATCH;
+            }
+            pc = m.rpc;
+            pos = m.rpos;
+        }
+    }
+}
+
+// REPTEST at `pc`: whether to iterate, stop, or choose (greedy: iterate first).
+fn test(m: &mut Machine, p: &Prog, pc: u32, pos: u32) -> u32 {
+    let r = p.a[pc];
+    let body = p.b[pc];
+    let exit = p.c[pc];
+    let n = m.count[r];
+    if n < p.lmin[r] {
+        return body;
+    }
+    if p.lmax[r] != tree::NO_MAX && n == p.lmax[r] {
+        return exit;
+    }
+    if p.lgreedy[r] == 1 {
+        push(m, E_CHOICE, exit, pos, 0);
+        return body;
+    }
+    push(m, E_CHOICE, body, pos, 0);
+    return exit;
+}
+
+fn reset(m: &mut Machine) {
+    for g in 0u32..10u32 {
+        m.caps_s[g] = UNSET;
+        m.caps_e[g] = UNSET;
+        m.opened[g] = 0;
+    }
+    for r in 0..m.count.len() {
+        m.count[r] = 0;
+        m.start[r] = 0;
+    }
+    m.stack.clear();
+}
+
+// Searches the loaded subject from each start in turn; the first start that matches gives
+// the match (in `m.from`, `m.end` and the captures).
+pub fn search(m: &mut Machine, p: &Prog, sets: &Sets) -> u32 {
+    for from in 0..=m.slen {
+        reset(m);
+        let r = run(m, p, sets, from);
+        if r == MATCHED {
+            m.from = from;
+            return MATCHED;
+        }
+        if r == OUT_OF_STEPS {
+            return OUT_OF_STEPS;
+        }
+    }
+    return NO_MATCH;
+}

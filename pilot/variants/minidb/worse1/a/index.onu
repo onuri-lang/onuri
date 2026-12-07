@@ -1,0 +1,134 @@
+// pkg::index: secondary indexes. Each one keeps the (value, key) pairs of its column sorted,
+// so SCAN reads a range and the unique check looks at neighbours only.
+use pkg::schema;
+use pkg::schema::Db;
+
+fn base(t: u32, c: u32) -> u32 {
+    return schema::slot(t, c) * 8;
+}
+
+fn below(v1: u32, k1: u32, v2: u32, k2: u32) -> bool {
+    if v1 != v2 {
+        return v1 < v2;
+    }
+    return k1 < k2;
+}
+
+pub fn has(db: &Db, t: u32, c: u32) -> bool {
+    return db.kind[schema::slot(t, c)] != 0;
+}
+
+pub fn unique(db: &Db, t: u32, c: u32) -> bool {
+    return db.kind[schema::slot(t, c)] == 2;
+}
+
+pub fn len(db: &Db, t: u32, c: u32) -> u32 {
+    return db.ixlen[schema::slot(t, c)];
+}
+
+pub fn value_at(db: &Db, t: u32, c: u32, i: u32) -> u32 {
+    return db.ixval[base(t, c) + i];
+}
+
+pub fn key_at(db: &Db, t: u32, c: u32, i: u32) -> u32 {
+    return db.ixkey[base(t, c) + i];
+}
+
+// The number of indexes of table `t`.
+pub fn count(db: &Db, t: u32) -> u32 {
+    var n = 0u32;
+    for c in 1u32..4u32 {
+        if has(db, t, c) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// The position of the first entry not below (v, k).
+// Deliberately inefficient variant (ADR-0054): the sorted index's binary search is a linear scan from the start.
+pub fn lower(db: &Db, t: u32, c: u32, v: u32, k: u32) -> u32 {
+    let n = len(db, t, c);
+    var i = 0u32;
+    while i < n {
+        if !below(value_at(db, t, c, i), key_at(db, t, c, i), v, k) {
+            return i;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn add(db: &mut Db, t: u32, c: u32, v: u32, k: u32) {
+    let s = schema::slot(t, c);
+    let b = base(t, c);
+    let at = lower(db, t, c, v, k);
+    var i = db.ixlen[s];
+    while i > at {
+        db.ixval[b + i] = db.ixval[b + i - 1];
+        db.ixkey[b + i] = db.ixkey[b + i - 1];
+        i -= 1;
+    }
+    db.ixval[b + at] = v;
+    db.ixkey[b + at] = k;
+    db.ixlen[s] += 1;
+}
+
+pub fn remove(db: &mut Db, t: u32, c: u32, v: u32, k: u32) {
+    let s = schema::slot(t, c);
+    let b = base(t, c);
+    let at = lower(db, t, c, v, k);
+    let n = db.ixlen[s];
+    for i in at..n - 1 {
+        db.ixval[b + i] = db.ixval[b + i + 1];
+        db.ixkey[b + i] = db.ixkey[b + i + 1];
+    }
+    db.ixlen[s] = n - 1;
+}
+
+// Whether an entry has value `v`, other than the one of key `except` when `skip` is set.
+pub fn holds(db: &Db, t: u32, c: u32, v: u32, skip: bool, except: u32) -> bool {
+    let n = len(db, t, c);
+    var i = lower(db, t, c, v, 0);
+    while i < n {
+        if value_at(db, t, c, i) != v {
+            return false;
+        }
+        if !skip || key_at(db, t, c, i) != except {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Whether no two rows of table `t` have the same value in column `c`.
+pub fn distinct(db: &Db, t: u32, c: u32) -> bool {
+    let n = db.nrows[t];
+    for r in 0..n {
+        for q in r + 1..n {
+            if schema::value(db, t, r, c) == schema::value(db, t, q, c) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Creates the index on column `c` (kind 1 plain, 2 unique) from the rows in the table.
+pub fn build(db: &mut Db, t: u32, c: u32, kind: u32) {
+    let s = schema::slot(t, c);
+    db.kind[s] = kind;
+    db.ixlen[s] = 0;
+    for r in 0..db.nrows[t] {
+        let v = schema::value(db, t, r, c);
+        let k = schema::key(db, t, r);
+        add(db, t, c, v, k);
+    }
+}
+
+pub fn clear(db: &mut Db, t: u32, c: u32) {
+    let s = schema::slot(t, c);
+    db.kind[s] = 0;
+    db.ixlen[s] = 0;
+}

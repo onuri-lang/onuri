@@ -1,0 +1,194 @@
+// pkg::commands: each command checks its errors in the text's order, then does its work;
+// every step ends with step::end. A command's results go into `s.res` (for DEADLOCK, the
+// cycle).
+use pkg::errors;
+use pkg::reader;
+use pkg::reader::Cmd;
+use pkg::state;
+use pkg::state::Sched;
+use pkg::ready;
+use pkg::mutex;
+use pkg::sema;
+use pkg::step;
+
+// Error 5 unless a task runs; that task.
+fn running(s: &Sched) -> Result<u32, u32> {
+    if s.cur == state::NOBODY {
+        return Err(errors::IDLE);
+    }
+    return Ok(s.cur);
+}
+
+fn spawn(s: &mut Sched, t0: u32, p0: u32) -> Result<u32, u32> {
+    let t = errors::task_number(t0)?;
+    let p = errors::priority(p0)?;
+    if state::live(s, t) {
+        return Err(errors::LIVE);
+    }
+    state::spawn(s, t, p);
+    ready::to_back(s, t);
+    return Ok(0);
+}
+
+fn yield_cpu(s: &mut Sched) -> Result<u32, u32> {
+    let r = running(s)?;
+    s.cur = state::NOBODY;
+    ready::to_back(s, r);
+    return Ok(0);
+}
+
+fn sleep(s: &mut Sched, k0: u32) -> Result<u32, u32> {
+    let r = running(s)?;
+    let k = errors::ticks(k0)?;
+    state::set_state(s, r, state::SLEEPING);
+    state::set_wake(s, r, s.clock + k);
+    s.cur = state::NOBODY;
+    return Ok(0);
+}
+
+fn tick(s: &mut Sched, k0: u32) -> Result<u32, u32> {
+    let k = errors::ticks(k0)?;
+    for i in 0..k {
+        step::tick(s);
+    }
+    return Ok(0);
+}
+
+fn lock(s: &mut Sched, m0: u32) -> Result<u32, u32> {
+    let r = running(s)?;
+    let m = errors::object_number(m0)?;
+    let o = s.owner[m];
+    if o == r {
+        return Err(errors::RELOCK);
+    }
+    if o == state::NOBODY {
+        s.owner[m] = r;
+        return Ok(0);
+    }
+    if mutex::closes_cycle(s, r, m) {
+        s.deadlocks += 1;
+        return Err(errors::DEADLOCK);
+    }
+    step::start_wait(s, r, m, false);
+    return Ok(0);
+}
+
+fn unlock(s: &mut Sched, m0: u32) -> Result<u32, u32> {
+    let r = running(s)?;
+    let m = errors::object_number(m0)?;
+    if s.owner[m] != r {
+        return Err(errors::NOT_OWNER);
+    }
+    step::release(s, m);
+    return Ok(0);
+}
+
+fn sem(s: &mut Sched, x0: u32, n: u32) -> Result<u32, u32> {
+    let x = errors::object_number(x0)?;
+    if n > 15 {
+        return Err(errors::BAD_ARG);
+    }
+    return sema::create(s, x, n);
+}
+
+fn down(s: &mut Sched, x0: u32) -> Result<u32, u32> {
+    let r = running(s)?;
+    let x = errors::object_number(x0)?;
+    let d = sema::down(s, x)?;
+    if d == sema::WAITS {
+        step::start_wait(s, r, x, true);
+    }
+    return Ok(0);
+}
+
+fn up(s: &mut Sched, x0: u32) -> Result<u32, u32> {
+    let x = errors::object_number(x0)?;
+    let w = sema::up(s, x)?;
+    if w != state::NOBODY {
+        step::wake(s, w);
+    }
+    return Ok(0);
+}
+
+fn exit(s: &mut Sched) -> Result<u32, u32> {
+    let r = running(s)?;
+    state::free(s, r);
+    s.cur = state::NOBODY;
+    for m in 1u32..5u32 {
+        if s.owner[m] == r {
+            step::release(s, m);
+        }
+    }
+    return Ok(0);
+}
+
+fn prio(s: &mut Sched, t0: u32, p0: u32) -> Result<u32, u32> {
+    let t = errors::task_number(t0)?;
+    let p = errors::priority(p0)?;
+    if !state::live(s, t) {
+        return Err(errors::NOT_LIVE);
+    }
+    state::set_base(s, t, p);
+    return Ok(0);
+}
+
+fn stat(s: &mut Sched, t0: u32) -> Result<u32, u32> {
+    let t = errors::task_number(t0)?;
+    if !state::live(s, t) {
+        for i in 0..4 {
+            s.res.push(0u32);
+        }
+        return Ok(0);
+    }
+    s.res.push(state::get_state(s, t));
+    s.res.push(state::get_base(s, t));
+    let e = mutex::effective(s, t);
+    s.res.push(e);
+    let held = mutex::held_bits(s, t);
+    s.res.push(held);
+    return Ok(0);
+}
+
+// Runs command `c`. Ok: its log is in `s.log` and its results in `s.res`. Err: its status
+// (and for DEADLOCK the cycle in `s.res`).
+pub fn run(s: &mut Sched, c: &Cmd) -> Result<u32, u32> {
+    state::begin(s);
+    let op = c.op;
+    let a0 = c.a[0];
+    let a1 = c.a[1];
+    if op == reader::TICK {
+        return tick(s, a0);
+    }
+    if op == reader::STAT {
+        return stat(s, a0);
+    }
+    let busy = s.cur != state::NOBODY;
+    if op == reader::SPAWN {
+        let _ = spawn(s, a0, a1)?;
+    } else if op == reader::YIELD {
+        let _ = yield_cpu(s)?;
+    } else if op == reader::SLEEP {
+        let _ = sleep(s, a0)?;
+    } else if op == reader::LOCK {
+        let _ = lock(s, a0)?;
+    } else if op == reader::UNLOCK {
+        let _ = unlock(s, a0)?;
+    } else if op == reader::SEM {
+        let _ = sem(s, a0, a1)?;
+    } else if op == reader::DOWN {
+        let _ = down(s, a0)?;
+    } else if op == reader::UP {
+        let _ = up(s, a0)?;
+    } else if op == reader::EXIT {
+        let _ = exit(s)?;
+    } else if op == reader::PRIO {
+        let _ = prio(s, a0, a1)?;
+    } else {
+        // `reader` accepts only opcodes 1-12, so no other reaches here: trap (an index out
+        // of bounds) rather than run some other command.
+        let no_command = [0u32; 1];
+        return Ok(no_command[op]);
+    }
+    step::end(s, busy, false);
+    return Ok(0);
+}
