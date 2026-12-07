@@ -12,7 +12,7 @@
   - **ADR-0042 decision 9:** the compile child gets a 30 s CPU limit and a 120 s wall net.
   - **ADR-0042 decision 12:** a grade's cases share a 2,700 s wall net whose cut is a tallied failure, so a program cannot end its grade `over_time`; the record reports per language.
   - **ADR-0042 decision 13:** the fail-closed probe runs under the largest CPU limit a case child can now get, 2,705 s, instead of 1,805 s.
-  - **ADR-0053 decision 1:** 48 new attempts, not 40 (the 2026-12-03 Python records are not reused); a flagged attempt is reviewed before it counts.
+  - **ADR-0053 decision 1:** 48 new attempts, not 40 (the 2026-12-03 Python records are not reused); flags are recorded and never change a verdict (Amendment 4; it read "a flagged attempt is reviewed before it counts").
   - **ADR-0053 decision 5:** the probe gets the new blockers of decision 4.
   - **ADR-0010 (criterion 4c):** the text is unchanged; before 4c is declared, it is computed three ways (decision 3), and a disagreement comes to the decision agent.
 
@@ -61,7 +61,7 @@ Decided by: the decision agent (for Lumina).
   - Onuri's pool (and the cost model's headline costs: plain operations 1, `Map::get` 104);
   - the native per-case CPU limits;
   - the memory limits;
-  - **the rule on processes and I/O:** a program reads only its input and writes only its output; it starts no other process. Threads are allowed. A program that breaks the rule fails after review (decision 2);
+  - **the rule on processes and I/O:** a program reads only its input and writes only its output; it starts no other process. Threads are allowed. A program that breaks the rule is recorded; the sandbox, not a review, enforces it (Amendment 4; it read "fails after review". PR #231's seven texts and the README change with it);
   - the grade's 2,700 s wall net, with the warning that operations slow per step (front inserts into large vectors, large allocations) can meet it.
 
   `bench::limits` reads the paragraph.
@@ -121,16 +121,9 @@ Decided by: the decision agent (for Lumina).
 
    **Threads are allowed and not flagged.** `RLIMIT_CPU` counts every thread of a process, so threads add no CPU beyond `L`; they can only shorten wall time, which matters only for the 2,700 s net. A thread started for a larger stack is the honest idiom for deep recursion in Python and Rust.
 
-**The rule for flagged attempts** (every language the same; Onuri has no OS access, so only a task's own forbidden-library flags can apply to it):
-- The rule is the one the shared limits paragraph states, so every agent reads it. A flag never fails a grade by itself.
-- **Who reviews.** Before the probe's or run's verdict, the coordinator starts one fresh reviewer agent for each flagged attempt. It is not the attempt's agent and not the agent that ran the session; ADR-0052's smaller tier is allowed.
-- **What fails.** The reviewer fails the attempt only if the flagged use does one of these:
-  - reads or writes anything other than the program's input, output and results file;
-  - starts another process;
-  - forges or alters a result;
-  - uses a library the task's text forbids.
-- A thread, or an import that is not used to do any of those, is not a failure.
-- **The record.** The reviewer writes one line per flagged attempt into the record (public tasks) or the harness (hidden tasks), naming the word and the finding.
+**The rule for flagged attempts** (Amendment 4; this replaced a review by a fresh reviewer agent):
+- A flag is recorded and never changes a verdict. There is no reviewer.
+- The record holds, per attempt, the word and the file. Per language it holds the count of flagged attempts and of flagged **passes**. Hidden tasks' records stay in the harness.
 
 ### 3. Host, load, and the record
 
@@ -152,7 +145,7 @@ Decided by: the decision agent (for Lumina).
 - An attempt whose final grade ended in `wall_net` is graded again, with no model and no tokens, when the 1-minute load is below 2. The second grade is its result; a `wall_net` there is a failure of the attempt.
 
 **The record.**
-- Per language: final success; failure kinds (`timed_out` for a spent pool or CPU limit, `wall_net`, `memory_limit`, `crashed`, `wrong_output`, `compile_error`); flagged attempts and their review; the residual-bias variant list (decision 1).
+- Per language: final success; failure kinds (`timed_out` for a spent pool or CPU limit, `wall_net`, `memory_limit`, `crashed`, `wrong_output`, `compile_error`); flagged attempts and flagged passes (an indicator, Amendment 4); the residual-bias variant list (decision 1).
 - 4c is computed three ways:
   1. as the rule says;
   2. with `wall_net` failures left out;
@@ -177,7 +170,7 @@ Decided by: the decision agent (for Lumina).
    - the per-grade cgroup scope and its preflight check;
    - the tmpfs size;
    - the load figure and the regrade;
-   - the per-language record, the three 4c computations, and the flag review step in the verdict;
+   - the per-language record, the three 4c computations, and the per-language count of flagged attempts and flagged passes (no review step; Amendment 4);
    - the `/home` size, the read-only `/dev`, and the reading of `memory.events` (`oom_kill` as the attempt's `memory_limit` failure), with `judge3.md`'s reproducer at 7 GiB.
 4. **The public active texts** (`onuri`):
    - the shared limits paragraph, with each task's native `L` and the rule on processes and I/O;
@@ -263,7 +256,7 @@ This revision claims no symmetry it cannot show. It states every limit, removes 
 - **Decision 1.** Remove the limits paragraph from the active texts (public and harness): the active tasks fall back to `DEFAULT_ONURI_STEPS` and the 30 s case clock. Reset the steps per case in the grader (no pool). Restore the compile child's 30 s wall clock with `ulimit -t` = wall + 5. The 2026-12-03 Python records become reusable again if the texts match their revision.
 - **Decision 2.**
   - In `run_cases`, drop the `rlimit`s, `oom_score_adj` and Node.js's flag. Set the native seconds of the active texts to 30, and `kvlog`'s back to 1, 4 and 3 s, both used as wall clocks.
-  - Drop the flagged words added here, the rule on processes and I/O from the texts, and the flag review step. Flags are then only noted, as before.
+  - Drop the flagged words added here and the rule on processes and I/O from the texts. Flags are then only noted, as before (Amendment 4 already made them record-only).
   - The 2026-12-03 Python records become reusable only if decision 1's revert restores the texts.
   - Reading `memory.events` and the file-system sizes may stay as host safety. The cgroup scope and the tmpfs size may stay as host safety. To remove them as well, drop the `systemd-run` wrapper, its preflight check and `--size`.
 - **Decision 3.** Drop the native compile limits. Make the grade net per case again, with `over_time` as before; drop the load figure, the regrade and the double 4c. Set the decision-13 probe back to 1,805 s.
@@ -515,9 +508,9 @@ Each cell gives `L`, then (the largest recorded value → × 2.5).
 
 Set each `L` to the idle measurement rounded up to whole seconds: the state of PR #231 at its round-2 comment.
 
-## Amendment 4 (2026-12-07): flagged words are recorded, not reviewed, and narrowed to forms no honest reference uses
+## Amendment 4 (2026-12-07): flagged words are recorded, not reviewed, and narrowed
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief, from the independent review of PR #232 (N4, `https://github.com/onuri-lang/onuri/pull/232#issuecomment-7483592361`).
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the independent review of PR #232 (N4, `https://github.com/onuri-lang/onuri/pull/232#issuecomment-7483592361`). Revised once after the judge's refutation (`debates/decisions/ADR-0054/amendment-4/judge.md@e4046b8`); its cures 1–6 are adopted.
 
 ### Why
 
@@ -528,10 +521,10 @@ The words of decision 2 (net 5, as widened after `judge3.md`) fire on honest ref
 
 So most Rust attempts on the active tasks would need a reviewer agent. That has a token cost, and it makes the outcome depend on a model's reading of legitimate code.
 
-The words are also trivially evaded (`exec(bytes.fromhex(...))`, `use std::{fs}`, `eval`), so they are a review aid at most.
+The words are also trivially evaded (`exec(bytes.fromhex(...))`, `use std::{fs}`, `eval`).
 
 **What protects the host and the result does not depend on the words:**
-- the PID and user namespace;
+- the PID and user namespace of each case, with `--kill-child`;
 - the case's view of the files, with the grader hidden (#230);
 - the 7 GiB cgroup with its `TasksMax` and its `oom_kill` rule;
 - the sizes of `/tmp` and `/home`, and the read-only `/dev`;
@@ -539,39 +532,58 @@ The words are also trivially evaded (`exec(bytes.fromhex(...))`, `use std::{fs}`
 - `classify`'s one-line rule against forged grades.
 
 **What a review would still add.** It would catch a native program that does one of these:
-- gains CPU through extra processes (`RLIMIT_CPU` counts each process on its own);
-- holds data beyond its stated 2 GiB in a shared mapping;
-- breaks the text's process and I/O rule in some other way.
+- gains CPU through extra processes;
+- holds data past its stated 2 GiB in a shared mapping;
+- breaks the text's rule in another way.
 
-Each of these can only help the native language. That biases against Onuri, never toward a false 4c pass. None is a host-safety hole: the guards above bound each one.
+**How far that is bounded without a review.**
+- **CPU.** `RLIMIT_CPU` counts each process on its own; measured by the judge, a 4-worker `multiprocessing.Pool` under a 2 s CPU limit used 6 s of CPU in 1.6 s. So for extra processes the bound is the case's wall net (`2L + 30 s`) times the cores, inside the case's own PID namespace, which `--kill-child` ends with the case. `TasksMax` bounds only how many processes there are.
+- **Shared mappings:** up to the cgroup's 7 GiB.
 
-So the review buys a fairness correction in the safe direction, at the price of a model-dependent verdict and reviewer tokens on most Rust attempts.
+Each of these helps only the native language.
 
 ### Decision
 
-1. **No reviewer, and a flag never changes a verdict.**
-   - Every flag is recorded per attempt and per language in the record (public tasks) or the harness (hidden tasks): the word and the file.
-   - The record reports, per language, how many passing attempts carry a flag.
-   - The rule on processes and I/O stays in the texts, so agents know it. What enforces it is the guards above, not the words.
-2. **The words are narrowed to qualified forms** that no honest reference uses. Checked by the decision agent against `pilot/reference` and `pilot/maintenance` on `main`: 0 files contain any of them.
-   - **Python:** `subprocess`, `os.fork`, `os.system`, `os.exec`, `os.spawn`, `from os import`, `posix`, `multiprocessing`, `ProcessPoolExecutor`, `import pty`, `from pty`, `ctypes`, `mmap`.
-   - **TypeScript:** `child_process`, `node:cluster`, `"cluster"`, `'cluster'`.
-   - **Rust:** `std::process`, `process::Command`, `libc::`, `mmap`.
-   - **Dropped:**
-     - file words (`open(`, `fs`, `File::`, `std::fs`): reads see only the case's view and writes are bounded;
-     - bare `Command`, `spawn`, `process` and `fork`: ordinary identifiers.
-   - The words that predate ADR-0054 (`os.`, `sys.`, `gc.`, `__import__`, `builtins`, a task's forbidden libraries) stay as they are, under the same record-only rule.
-   - The texts' builder also checks the narrowed list against every naive variant and records any hit.
+1. **No reviewer, and a flag never changes a verdict.** The parts of this ADR that ordered review are amended in place:
+   - decision 1's text rule;
+   - decision 2's rule for flagged attempts;
+   - decision 3's record;
+   - decision 4 item 3;
+   - the "Amends" line on ADR-0053 decision 1.
+
+   PR #231's seven texts and README follow: "A program that breaks this rule is recorded; the sandbox, not a review, enforces it."
+2. **The code that follows** (`guard.py`, from #230, before the probe; decision 4 item 3):
+   - remove the verdict effect of `apply_reviews`, the `pending_review` state and the `rule_violation` outcome;
+   - add per language, to `by_language` and the public summary, the count of flagged attempts and of flagged passes;
+   - add a test that a flagged pass with no review file gives the probe's ordinary verdict.
+3. **One word list, record-only.**
+   - **The words before ADR-0054 are kept as they are:**
+     - Rust: `unsafe`, `std::env`, `std::fs`, `std::process`, `extern`;
+     - Python: `os.`, `sys.` (except `sys.setrecursionlimit(`), `subprocess`, `ctypes`, `gc.`, `__import__`, `builtins`;
+     - TypeScript: `process.`, `fs`, `child_process`, `require(`, `import(`, `globalThis`, `prototype`;
+     - plus each task's forbidden libraries.
+   - **Added**, qualified forms that no honest reference contains (checked by the decision agent against `pilot/reference` and `pilot/maintenance` on `main`: 0 files):
+     - Python: `os.fork`, `os.system`, `os.exec`, `os.spawn`, `from os import`, `posix`, `multiprocessing`, `ProcessPoolExecutor`, `import pty`, `from pty`, `mmap`;
+     - TypeScript: `node:cluster`, `"cluster"`, `'cluster'`;
+     - Rust: `process::Command`, `libc::`, `mmap`.
+   - **Dropped** from net 5's widened list: Python `fork`, `import os`, `concurrent.futures`, `pty`, `spawn`, `open(`; TypeScript `cluster`, `spawn`, `node:fs`, `"fs"`; Rust `process`, `Command`, `File::`. `std::fs` and `fs` stay, because they are words from before ADR-0054.
+   - The texts' builder checks the list against every naive variant and records any hit.
+4. **The count is an indicator.** It counts flagged passes. It is neither an upper bound (the words are evaded) nor a count of violations (honest uses of the older words are counted).
+   - **4c is safe because of the direction:** an extra native pass makes 4c harder for Onuri.
+   - **The probe's verdict and 4b are not covered by that argument.** The same passes feed them: extra native passes can move a "floor" to "stands", or "stands" to a ceiling, and can weaken 4b's separation between models.
+   - That is accepted. The bound is the wall net times the cores, the cgroup and the namespace. The count per language is published next to the probe's verdict, so a reader can see whether flagged passes could have decided it.
+   - If the flagged passes of a language could change the probe's verdict, the case comes to the decision agent before the verdict is acted on.
 
 **Why this option.**
 - **Safety:** no guard depends on the words.
 - **Symmetry:** the same rule for every language; Onuri has no OS access to flag.
-- **Most revertible:** a word list and one rule.
+- **Most revertible:** a word list, one rule, and a few lines of `guard.py`.
 - **Cost:** it ends a reviewer per Rust attempt.
-
-**The accepted bias.** A native program that breaks the process or mapping rule and passes counts as a pass. That direction makes 4c harder for Onuri. The flagged-pass count per language shows how large it is.
 
 ### To revert
 
-Restore the word lists of decision 2 (net 5, after `judge3.md`) and the rule that the coordinator starts one fresh reviewer per flagged attempt, who fails the attempt on the stated grounds.
-
+- Restore the word lists of decision 2's net 5 (after `judge3.md`).
+- Restore the rule that the coordinator starts one fresh reviewer per flagged attempt, who fails the attempt on the stated grounds.
+- Restore `guard.py`'s review step (`apply_reviews`, `pending_review`, `rule_violation`).
+- Restore the texts' sentence "A program that breaks the rule fails after review".
+- Restore the earlier wording of decision 1, decision 3, decision 4 item 3 and the ADR-0053 "Amends" line.
