@@ -75,6 +75,35 @@ const REFERENCE_STEPS: [(&str, u64, u64); 7] = [
     ("sched", 126_952, 1_693_617),
 ];
 
+/// The grader reads every active text (`bench::limits`, ADR-0054 decision 4 item 2): the
+/// grade's pool and this table's native CPU limits; and this file's paragraph is the grader's
+/// own, word for word (`bench::limits_paragraph`).
+#[test]
+fn the_grader_reads_every_active_text() {
+    use onuri_interp::bench::{Limits, limits, limits_paragraph as grader_paragraph};
+    use std::time::Duration;
+    for (task, rust, python, ts) in NATIVE_LIMITS {
+        assert_eq!(
+            limits(find(task).unwrap()),
+            Ok(Some(Limits {
+                onuri_steps: GRADE_POOL,
+                pool: true,
+                rust: Duration::from_secs(rust),
+                python: Duration::from_secs(python),
+                ts: Duration::from_secs(ts),
+            })),
+            "{task}"
+        );
+        assert!(
+            limits_paragraph(rust, python, ts)
+                .split_whitespace()
+                .eq(grader_paragraph(rust, python, ts).split_whitespace()),
+            "{task}"
+        );
+    }
+    assert_eq!(GRADE_POOL, onuri_interp::bench::GRADE_POOL);
+}
+
 #[test]
 fn every_active_text_states_the_limits_paragraph() {
     let active: Vec<&str> = stage2::active().collect();

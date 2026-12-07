@@ -370,7 +370,7 @@ fn every_regex_outcome_occurs_in_the_cases() {
 
 #[test]
 fn regex_library_use_is_flagged_for_review() {
-    // The regex text forbids library engines; the grader flags a use for review by hand.
+    // The regex text forbids library engines; the grader flags a use (recorded only).
     let detail = |lang: Lang, file: &str, src: &str| {
         grade_files("regex", lang, &[(file.to_string(), src.to_string())], false)
             .detail
@@ -378,14 +378,14 @@ fn regex_library_use_is_flagged_for_review() {
     };
     if have("python3") {
         let d = detail(Lang::Python, "main.py", "import re\nhost.output(0)\n");
-        assert!(d.contains("review by hand: uses `import re`"), "{d}");
+        assert!(d.contains("flagged (recorded): uses `import re`"), "{d}");
         // Raising the recursion limit alone is not flagged as `sys.`.
         let d = detail(
             Lang::Python,
             "main.py",
             "import sys\nsys.setrecursionlimit(5000)\nhost.output(0)\n",
         );
-        assert!(!d.contains("review by hand"), "{d}");
+        assert!(!d.contains("flagged"), "{d}");
         let d = detail(
             Lang::Python,
             "main.py",
@@ -396,6 +396,23 @@ fn regex_library_use_is_flagged_for_review() {
     if have("node") {
         let d = detail(Lang::Ts, "main.ts", "const r = /a+b/;\nhost.output(0);\n");
         assert!(d.contains("regex literal"), "{d}");
+        // The heuristic's hit is in the grade's `flags` too, with a stable label.
+        let g = grade_files(
+            "regex",
+            Lang::Ts,
+            &[(
+                "main.ts".into(),
+                "const r = /a+b/;\nhost.output(0);\n".into(),
+            )],
+            false,
+        );
+        assert!(
+            g.flags
+                .iter()
+                .any(|f| f == onuri_interp::pilot::REGEX_LITERAL_FLAG),
+            "{:?}",
+            g.flags
+        );
         let d = detail(
             Lang::Ts,
             "main.ts",
@@ -407,7 +424,14 @@ fn regex_library_use_is_flagged_for_review() {
             "main.ts",
             "const m = \"ab\".match(new RegExp(\"a\"));\nhost.output(0);\n",
         );
-        assert!(d.contains("`RegExp`") && d.contains("`.match(`"), "{d}");
+        assert!(d.contains("`RegExp`") && !d.contains("`.match(`"), "{d}");
+        // ADR-0054 amendment 5: `.match(` and `.exec(` alone are ordinary method names.
+        let d = detail(
+            Lang::Ts,
+            "main.ts",
+            "const m = { match(x: number) { return x; }, exec(x: number) { return x; } };\nhost.output(m.match(0) + m.exec(0));\n",
+        );
+        assert!(!d.contains("flagged"), "{d}");
     }
 }
 
@@ -626,6 +650,7 @@ fn time_limits_come_from_the_text_and_apply_in_process() {
         l,
         Limits {
             onuri_steps: 20000,
+            pool: false,
             rust: Duration::from_millis(500),
             python: Duration::from_secs(2),
             ts: Duration::from_secs(3),
@@ -636,9 +661,20 @@ fn time_limits_come_from_the_text_and_apply_in_process() {
         run_timeout("limits-probe", Lang::Ts),
         Duration::from_secs(3)
     );
-    // A task that states none: the default budget, and the 30 s of every language.
-    assert_eq!(onuri_steps("minidb"), DEFAULT_ONURI_STEPS);
-    assert_eq!(run_timeout("minidb", Lang::Rust), Duration::from_secs(30));
+    // An active task states the shared paragraph (ADR-0054): the grade's pool and its native
+    // CPU limits (`stage2_limits.rs` pins every task's numbers).
+    assert_eq!(onuri_steps("minidb"), onuri_interp::bench::GRADE_POOL);
+    assert_eq!(
+        onuri_interp::pilot::onuri_pool("minidb"),
+        Some(onuri_interp::bench::GRADE_POOL)
+    );
+    assert_eq!(run_timeout("minidb", Lang::Rust), Duration::from_secs(2));
+    // A task that states none (`calc`, stage 1): the default budget, and the 30 s of every
+    // language.
+    assert!(limits(find("calc").unwrap()).unwrap().is_none());
+    assert_eq!(onuri_steps("calc"), DEFAULT_ONURI_STEPS);
+    assert_eq!(onuri_interp::pilot::onuri_pool("calc"), None);
+    assert_eq!(run_timeout("calc", Lang::Rust), Duration::from_secs(30));
     // In-process grading (no child process) stops a program at the budget: a short echo
     // passes, the same echo after a long loop fails every case on the step budget.
     let echo = "extern fn input_len() -> u32;\nextern fn input(i: u32) -> u32;\nextern fn output(v: u32);\n\n#[entry]\nfn main() {\n    var s = 0u32;\n    for i in 0u32..LOOP {\n        s = s +% i;\n    }\n    if s == 1 {\n        output(s);\n    }\n    for i in 0..input_len() {\n        output(input(i));\n    }\n}\n";

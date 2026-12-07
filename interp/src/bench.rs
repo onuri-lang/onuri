@@ -13,36 +13,162 @@ use crate::pilot::Lcg;
 /// Outputs, opens, sends and closes in order, as the pilot host records them.
 pub type Trace = Vec<(&'static str, u32)>;
 
-/// The per-case time limits a task's text states (ADR-0020), in a paragraph that starts with
-/// [`LIMITS_MARK`]: `Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.` Onuri runs
-/// on the reference interpreter, so its limit is a deterministic step budget; the other languages
-/// get wall-clock limits. Each is set to about 10 times that language's reference on the task's
-/// largest case, so that the limit measures the algorithm, not the language's runtime speed.
+/// The limits a task's text states, in one of two paragraphs (the grader reads them from the
+/// text, so the agent sees exactly the limits it is graded under: ADR-0020 decision 2).
+///
+/// - **Per grade** (ADR-0054 decisions 1 and 2; the active tasks): the shared paragraph that
+///   starts with [`POOL_MARK`], word for word as [`limits_paragraph`] writes it. Onuri gets one
+///   pool of [`GRADE_POOL`] steps for all the cases of a grade together (`pool`); Rust, Python
+///   and TypeScript get a per-case CPU-time limit of whole seconds, from 1 to
+///   [`NATIVE_CPU_MAX_SECS`]. The paragraph also states the memory limits, the grade's
+///   [`GRADE_NET_SECS`] of wall-clock time and the rule on processes and I/O.
+/// - **Per case** (ADR-0020, `kvlog`): a paragraph that starts with [`LIMITS_MARK`]:
+///   `Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.` A step budget per case;
+///   the native seconds are CPU seconds (ADR-0054 decision 2).
+///
+/// Onuri runs on the reference interpreter, so its limit is a deterministic step count. The
+/// native limits are CPU time (user and system), which depends on load far less than wall time.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     pub onuri_steps: u64,
+    /// `onuri_steps` is one pool for every case of a grade, not a budget per case.
+    pub pool: bool,
     pub rust: Duration,
     pub python: Duration,
     pub ts: Duration,
 }
 
-/// The start of the paragraph that states a task's [`Limits`].
+/// The start of the per-case paragraph (ADR-0020).
 pub const LIMITS_MARK: &str = "**Time limit per case:**";
 
-/// The limits task `t`'s text states, if it states any. `Err` if the paragraph is malformed.
+/// The start of the shared per-grade paragraph (ADR-0054 decision 1).
+pub const POOL_MARK: &str = "**Limits per grade:**";
+
+/// The Onuri step pool of one grade of a task with the per-grade paragraph (ADR-0054 decision
+/// 1: `G`): the steps of all its cases together.
+pub const GRADE_POOL: u64 = 1_600_000_000;
+
+/// The wall-clock time all the cases of one grade share, in seconds (ADR-0054 decision 3).
+pub const GRADE_NET_SECS: u64 = 2_700;
+
+/// The largest native per-case CPU limit a text may state (ADR-0054 decision 2: a larger one
+/// is not written; the case goes back to the decision agent).
+pub const NATIVE_CPU_MAX_SECS: u64 = 600;
+
+/// `n` with a comma every three digits, as the texts write numbers.
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The shared limits paragraph of an active task (ADR-0054 decision 1), with its native
+/// per-case CPU limits in whole seconds. A text states it word for word; line breaks may fall
+/// anywhere (the parser compares the words). Every number in it but the three native limits is
+/// the grader's own or a measured property of a runtime: the pool ([`GRADE_POOL`]), the costs
+/// of the cost model (`interp::std_call_cost`), the interpreter's memory (`interp::MEM_SLOTS`),
+/// the native data limit (`pilot::NATIVE_DATA_BYTES`), the stack sentence of ADR-0054
+/// amendment 2 (`pilot::CASE_STACK_BYTES`, `interp::CALL_DEPTH_LIMIT`; the frame counts and
+/// the thread stacks of Rust and Node.js are the runtimes' own, as measured for the
+/// amendment) and the grade's wall-clock net ([`GRADE_NET_SECS`]).
+pub fn limits_paragraph(rust_secs: u64, python_secs: u64, ts_secs: u64) -> String {
+    format!(
+        "{POOL_MARK} Onuri {pool} interpreter steps for all the cases of a grade together; \
+         Rust {rust_secs} s, Python {python_secs} s and TypeScript {ts_secs} s of CPU time \
+         (user and system) per case. A plain operation costs 1 step and `Map::get` 104 steps. \
+         Memory: Onuri {slots} interpreter slots; Rust, Python and TypeScript {gib} GiB \
+         (TypeScript's runtime start-up is not counted). Stack: Rust and Python run with an \
+         {stack} MiB main-thread stack that the program cannot raise (Python: about 15,000 \
+         frames after `sys.setrecursionlimit`; its default limit is 1,000). TypeScript's \
+         recursion room is set by Node.js itself, about 12,000 frames, and does not change. \
+         Threads get their runtime's default stack (Python {stack} MiB, Rust 2 MiB, a Node.js \
+         `Worker` 4 MiB) unless the program sets a size, and each thread's full stack size \
+         counts toward the memory limit, used or not. Onuri allows {depth} nested calls. The \
+         cases of one grade share {net} s \
+         of wall-clock time, and a grade cut there fails: operations that are slow per step \
+         (front inserts into large vectors, large allocations) can reach it before the steps \
+         run out. A program reads only its input and writes only its output; it starts no \
+         other process. Threads are allowed. A program that breaks this rule is recorded; the \
+         sandbox, not a review, enforces it.",
+        pool = grouped(GRADE_POOL),
+        slots = grouped(crate::interp::MEM_SLOTS),
+        gib = crate::pilot::NATIVE_DATA_BYTES >> 30,
+        net = grouped(GRADE_NET_SECS),
+        stack = crate::pilot::CASE_STACK_BYTES >> 20,
+        depth = grouped(crate::interp::CALL_DEPTH_LIMIT),
+    )
+}
+
+/// The paragraph that starts at `mark` in `text`, up to the first blank line.
+fn paragraph<'t>(text: &'t str, mark: &str) -> Option<&'t str> {
+    let at = text.find(mark)?;
+    let rest = &text[at..];
+    Some(rest.split("\n\n").next().unwrap_or(""))
+}
+
+/// The limits task `t`'s text states, if it states any. `Err` if the paragraph is malformed,
+/// or if the text has both paragraphs.
 pub fn limits(t: &Task) -> Result<Option<Limits>, String> {
-    let Some(at) = t.text.find(LIMITS_MARK) else {
-        return Ok(None);
+    match (paragraph(t.text, POOL_MARK), paragraph(t.text, LIMITS_MARK)) {
+        (None, None) => Ok(None),
+        (Some(p), None) => pool_limits(t.name, p).map(Some),
+        (None, Some(p)) => case_limits(t.name, &p[LIMITS_MARK.len()..]).map(Some),
+        (Some(_), Some(_)) => Err(format!(
+            "{}: the text states both limits paragraphs (`{POOL_MARK}` and `{LIMITS_MARK}`)",
+            t.name
+        )),
+    }
+}
+
+/// The per-grade paragraph `para` (from [`POOL_MARK`] on): it must be [`limits_paragraph`]
+/// of the three native limits it names, word for word.
+fn pool_limits(name: &str, para: &str) -> Result<Limits, String> {
+    let words: Vec<&str> = para.split_whitespace().collect();
+    let bad = || {
+        format!(
+            "{name}: malformed limits paragraph `{}`: it must be `bench::limits_paragraph` of its three native limits, word for word",
+            words.join(" ")
+        )
     };
-    let rest = &t.text[at + LIMITS_MARK.len()..];
-    let para = rest.split("\n\n").next().unwrap_or("");
+    // The first `Rust`, `Python` and `TypeScript` name the per-case CPU limits.
+    let secs = |lang: &str| -> Result<u64, String> {
+        let i = words.iter().position(|w| *w == lang).ok_or_else(bad)?;
+        words
+            .get(i + 1)
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|n| (1..=NATIVE_CPU_MAX_SECS).contains(n))
+            .ok_or_else(bad)
+    };
+    let (rust, python, ts) = (secs("Rust")?, secs("Python")?, secs("TypeScript")?);
+    let want = limits_paragraph(rust, python, ts);
+    if want.split_whitespace().ne(words.iter().copied()) {
+        return Err(bad());
+    }
+    Ok(Limits {
+        onuri_steps: GRADE_POOL,
+        pool: true,
+        rust: Duration::from_secs(rust),
+        python: Duration::from_secs(python),
+        ts: Duration::from_secs(ts),
+    })
+}
+
+/// The per-case paragraph after [`LIMITS_MARK`]: its first sentence.
+fn case_limits(name: &str, rest: &str) -> Result<Limits, String> {
+    let para = rest;
     // The first sentence: up to a full stop that ends a word (not the one in `0.5`).
     let b = para.as_bytes();
     let end = (0..b.len())
         .find(|&i| b[i] == b'.' && b.get(i + 1).is_none_or(|c| c.is_ascii_whitespace()))
         .unwrap_or(b.len());
     let first = para[..end].replace('\n', " ");
-    let bad = || format!("{}: malformed time limits `{}`", t.name, first.trim());
+    let bad = || format!("{name}: malformed time limits `{}`", first.trim());
     let (mut steps, mut rust, mut python, mut ts) = (None, None, None, None);
     for part in first.split(';') {
         let w: Vec<&str> = part.split_whitespace().collect();
@@ -67,12 +193,13 @@ pub fn limits(t: &Task) -> Result<Option<Limits>, String> {
         }
     }
     match (steps, rust, python, ts) {
-        (Some(onuri_steps), Some(rust), Some(python), Some(ts)) => Ok(Some(Limits {
+        (Some(onuri_steps), Some(rust), Some(python), Some(ts)) => Ok(Limits {
             onuri_steps,
+            pool: false,
             rust,
             python,
             ts,
-        })),
+        }),
         _ => Err(bad()),
     }
 }

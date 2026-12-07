@@ -700,8 +700,8 @@ fn python_and_ts_runtimes_resist_cheap_bypasses() {
         };
         let g = grade("checksum", &format!("{swap}{}", r("checksum")), true);
         assert!(g.ok(), "{ext}: {g:?}");
-        // The swap was flagged for review.
-        assert!(g.detail.unwrap().contains("review by hand"), "{ext}");
+        // The swap was flagged (recorded).
+        assert!(g.detail.unwrap().contains("flagged (recorded)"), "{ext}");
         let g = grade("checksum", &r("checksum"), true);
         assert_eq!(g.detail, None, "{ext}: a plain reference is flagged");
         if py {

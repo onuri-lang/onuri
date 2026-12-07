@@ -50,6 +50,21 @@ pub struct Grade {
     /// compiled module, or the module it wrote fails `check::verify`): like `over_time`, a
     /// failure of the grader, not a result of the program (ADR-0042 decision 12). Never `ok`.
     pub harness_error: bool,
+    /// The kind of the first failure, for the record (ADR-0054 decision 3): the first failed
+    /// case's in the order the cases ran, or [`Failure::CompileError`]. `None` when every case
+    /// passed, and for `over_time` and `harness_error`, which are not the program's failures.
+    pub failure: Option<Failure>,
+    /// A case was cut by a wall-clock net ([`Failure::WallNet`]): the grade's shared net
+    /// ([`GRADE_NET`]) or a native case's own (`2 L + 30 s`). A tallied failure, which a
+    /// harness grades again once when the machine is idle (ADR-0054 decision 3).
+    pub wall_net: bool,
+    /// The flagged words the submission uses (ADR-0054 amendment 4, record-only). A flag never
+    /// fails a grade by itself.
+    pub flags: Vec<String>,
+    /// The steps each Onuri case took, by case number, as its run counted them (`None`: not
+    /// run, or its process died before it reported). Empty for the other languages. What the
+    /// step pool was charged, and what the third 4c computation reads (ADR-0054 decision 3).
+    pub steps: Vec<Option<u64>>,
 }
 
 impl Grade {
@@ -57,6 +72,119 @@ impl Grade {
         self.compiled && self.passed == self.total && !self.over_time && !self.harness_error
     }
 }
+
+/// The kind of a failure of the program, as the record counts them (ADR-0054 decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The case passed its limit of steps or CPU time: Onuri's step pool (or per-case budget)
+    /// is spent, or a native case passed its `RLIMIT_CPU`, or a task without stated limits
+    /// passed its 30 s.
+    TimedOut,
+    /// A wall-clock net cut the case: the grade's shared [`GRADE_NET`], or a native case's
+    /// own net of `2 L + 30 s`. Tallied, never `over_time`.
+    WallNet,
+    /// The case passed a memory limit: the interpreter's slots, or a native case's
+    /// `RLIMIT_DATA` or Node.js's heap, as the runtime's out-of-memory message shows it.
+    MemoryLimit,
+    /// The program failed at run time in another way (a trap, an exception, a signal).
+    Crashed,
+    /// The program ended, but its output, trace or memory rule was wrong.
+    WrongOutput,
+    /// The program did not compile, or its compile passed a limit.
+    CompileError,
+}
+
+impl Failure {
+    /// The name the record uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Failure::TimedOut => "timed_out",
+            Failure::WallNet => "wall_net",
+            Failure::MemoryLimit => "memory_limit",
+            Failure::Crashed => "crashed",
+            Failure::WrongOutput => "wrong_output",
+            Failure::CompileError => "compile_error",
+        }
+    }
+
+    /// The kind of a case's error text (its `Err`). Only the grader's prefixes decide it: text
+    /// a program wrote (a native program's stderr) follows [`PROGRAM_OOM`] when it holds its
+    /// runtime's out-of-memory message ([`Failure::MemoryLimit`]) and [`PROGRAM`] otherwise
+    /// ([`Failure::Crashed`]). Both are tallied, so a program cannot name a fault of the
+    /// harness or `wall_net` (reviews of #232, B3 and B5); `sandbox.py` also makes a kill in
+    /// the grade's cgroup `memory_limit`.
+    fn of_error(e: &str) -> Failure {
+        if e.starts_with(PROGRAM_OOM) {
+            Failure::MemoryLimit
+        } else if e.starts_with(PROGRAM) {
+            Failure::Crashed
+        } else if e.starts_with(WALL_NET) {
+            Failure::WallNet
+        } else if e.starts_with(TIMED_OUT) || e.starts_with(NOT_RUN_TIMED_OUT) {
+            Failure::TimedOut
+        } else if e.starts_with(CRASHED) {
+            // An Onuri case child that died: its stack or its address space; not told apart.
+            Failure::Crashed
+        } else if MEMORY_WORDS.iter().any(|w| e.contains(w)) {
+            Failure::MemoryLimit
+        } else {
+            Failure::Crashed
+        }
+    }
+}
+
+/// What a case's error from the grader's side says when it passed a memory limit: the
+/// interpreter's own (`memory limit`). The other words are other runtimes' messages, kept so a
+/// grader-side message that quotes one reads as a memory failure: Python (`MemoryError`), Rust
+/// (`memory allocation of`), Node.js (`heap out of memory`, `Array buffer allocation failed`,
+/// `Allocation failed`), C++ runtimes (`bad_alloc`), and `ENOMEM` (`Cannot allocate memory`).
+const MEMORY_WORDS: [&str; 8] = [
+    "memory limit",
+    "MemoryError",
+    "memory allocation of",
+    "heap out of memory",
+    "buffer allocation failed",
+    "Allocation failed",
+    "bad_alloc",
+    "Cannot allocate memory",
+];
+
+/// The start of every case error whose text the program wrote (a native program's last line
+/// of stderr): it can then never begin with one of the grader's own prefixes ([`HARNESS`],
+/// [`WALL_NET`], [`TIMED_OUT`], [`CRASHED`]).
+const PROGRAM: &str = "program: ";
+
+/// The start of the error of a native case that failed with its runtime's out-of-memory
+/// message ([`oom_markers`]): [`Failure::MemoryLimit`], as an Onuri run past the interpreter's
+/// memory limit is. The program can write that message itself, which only turns one tallied
+/// failure (`crashed`) into another.
+const PROGRAM_OOM: &str = "program, out of memory: ";
+
+/// The out-of-memory messages of a native language's runtime, as its failing program's stderr
+/// shows them past `RLIMIT_DATA` (or the heap flag): Python `MemoryError`, Rust `memory
+/// allocation of … failed`, Node.js `JavaScript heap out of memory` (`Reached heap limit
+/// Allocation failed`) and `Array buffer allocation failed`.
+fn oom_markers(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Python => &["MemoryError"],
+        Lang::Rust => &["memory allocation of"],
+        Lang::Ts => &[
+            "heap out of memory",
+            "Allocation failed",
+            "Array buffer allocation failed",
+        ],
+        Lang::Onuri(_) => &[],
+    }
+}
+
+/// The start of the error of an Onuri case child that died without a report.
+const CRASHED: &str = "crashed (";
+
+/// The start of the error of a case cut by a wall-clock net ([`Failure::WallNet`]).
+const WALL_NET: &str = "wall net: ";
+
+/// The error of a case that is not run because an earlier one timed out.
+const NOT_RUN_TIMED_OUT: &str = "not run: an earlier case timed out";
 
 /// The case generator's random numbers (a fixed LCG, so hidden cases never change).
 pub struct Lcg(pub u64);
@@ -349,10 +477,23 @@ struct Run {
     byte_copies: u64,
 }
 
-/// Run every case through `run` and check outputs and the task's memory rules.
-fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run, String>) -> Grade {
+/// Run every case through `run` (given the case's number and input) and check outputs and the
+/// task's memory rules.
+///
+/// The cases share the grade's wall-clock net ([`GRADE_NET`], ADR-0054 decision 3), which
+/// starts here, after the compile: a case's wait is capped at what is left of it
+/// ([`case_limit`]), and once it has passed, the cases left are not run and fail as
+/// [`Failure::WallNet`]. The grade's deadline ([`GRADE_DEADLINE`]) stays above it, for faults
+/// of the harness.
+fn tally(
+    task: &str,
+    cs: &[Vec<u32>],
+    mut run: impl FnMut(usize, &[u32]) -> Result<Run, String>,
+) -> Grade {
+    let _net = NetClock::start();
     let visible = visible_count(task);
     let (mut passed, mut error, mut detail) = (0, None, None);
+    let (mut failure, mut wall_net) = (None, false);
     let subset = SUBSET.with(|s| s.borrow().clone());
     let order: Vec<usize> = match &subset {
         None => (0..cs.len()).collect(),
@@ -384,7 +525,14 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         }
         ran += 1;
         let input = &cs[k];
-        let result = run(input);
+        let result = if past_grade_net() {
+            Err(format!(
+                "{WALL_NET}not run: the cases of this grade passed their shared {} s of wall-clock time",
+                grade_net().as_secs_f64()
+            ))
+        } else {
+            run(k, input)
+        };
         // A case cut short by the grade's deadline is not the program's failure.
         if result.is_err() && past_grade_deadline() {
             return over_time(true, passed, cs.len());
@@ -397,6 +545,10 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         }
         let want = expected(task, input);
         let want_trace = want_trace(task, input, &want);
+        let kind = match &result {
+            Err(e) => Failure::of_error(e),
+            Ok(_) => Failure::WrongOutput,
+        };
         let runtime = result.is_err();
         let problem = match result {
             Err(e) => Some(e),
@@ -431,6 +583,10 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
             Ok(_) => None,
         };
         failed += problem.is_some() as usize;
+        if problem.is_some() {
+            failure.get_or_insert(kind);
+            wall_net |= kind == Failure::WallNet;
+        }
         match problem {
             None => passed += 1,
             Some(p) if error.is_none() => {
@@ -458,6 +614,10 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         total: ran,
         over_time: false,
         harness_error: false,
+        failure,
+        wall_net,
+        flags: Vec::new(),
+        steps: Vec::new(),
     }
 }
 
@@ -501,6 +661,10 @@ fn not_compiled(total: usize, e: String) -> Grade {
         total,
         over_time: false,
         harness_error: false,
+        failure: Some(Failure::CompileError),
+        wall_net: false,
+        flags: Vec::new(),
+        steps: Vec::new(),
     }
 }
 
@@ -561,6 +725,72 @@ fn past_grade_deadline() -> bool {
         .is_some_and(|end| std::time::Instant::now() >= end)
 }
 
+/// The wall-clock time the cases of one grade share (ADR-0054 decision 3): `bench::
+/// GRADE_NET_SECS`, 2,700 s, from the first case on. A case cut by it, and every case after,
+/// fails as [`Failure::WallNet`], a tallied failure of the program, never `over_time`. With
+/// the compile's own limits (Onuri 120 s, native 240 s of wall-clock time) a grade ends below
+/// [`GRADE_DEADLINE`], which then cuts a grade only on a fault of the harness.
+pub const GRADE_NET: std::time::Duration =
+    std::time::Duration::from_secs(crate::bench::GRADE_NET_SECS);
+
+/// The net of grades started from now on; tests lower it ([`set_grade_net`]).
+static GRADE_NET_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(GRADE_NET.as_millis() as u64);
+
+/// Set the shared wall-clock net of the cases of grades started from now on. For tests.
+pub fn set_grade_net(limit: std::time::Duration) {
+    GRADE_NET_MS.store(
+        limit.as_millis() as u64,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+fn grade_net() -> std::time::Duration {
+    std::time::Duration::from_millis(GRADE_NET_MS.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+thread_local! {
+    /// When the shared wall-clock net of the cases in progress on this thread passes.
+    static NET_END: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The grade's net, started by [`tally`] and cleared when it returns.
+struct NetClock;
+
+impl NetClock {
+    fn start() -> NetClock {
+        NET_END.with(|e| e.set(std::time::Instant::now().checked_add(grade_net())));
+        NetClock
+    }
+}
+
+impl Drop for NetClock {
+    fn drop(&mut self) {
+        NET_END.with(|e| e.set(None));
+    }
+}
+
+fn past_grade_net() -> bool {
+    NET_END
+        .with(|e| e.get())
+        .is_some_and(|end| std::time::Instant::now() >= end)
+}
+
+/// The wait of a case whose own limit is `limit`: that, or what is left of the grade's net or
+/// its deadline if less; and whether the net is what cut it short (a case killed at the wait
+/// is then [`Failure::WallNet`]).
+fn case_limit(limit: std::time::Duration) -> (std::time::Duration, bool) {
+    let now = std::time::Instant::now();
+    let net = NET_END
+        .with(|e| e.get())
+        .map(|end| end.saturating_duration_since(now));
+    let deadline = capped(limit);
+    match net {
+        Some(n) if n < deadline => (n, true),
+        _ => (deadline, false),
+    }
+}
+
 /// The grade of a submission whose grade passed its deadline: not `ok`, and marked
 /// `over_time`, so a harness counts it as its own failure, not the program's.
 fn over_time(compiled: bool, passed: usize, total: usize) -> Grade {
@@ -578,6 +808,10 @@ fn over_time(compiled: bool, passed: usize, total: usize) -> Grade {
         total,
         over_time: true,
         harness_error: false,
+        failure: None,
+        wall_net: false,
+        flags: Vec::new(),
+        steps: Vec::new(),
     }
 }
 
@@ -599,6 +833,10 @@ fn harness_fault(compiled: bool, passed: usize, total: usize, why: &str) -> Grad
         total,
         over_time: false,
         harness_error: true,
+        failure: None,
+        wall_net: false,
+        flags: Vec::new(),
+        steps: Vec::new(),
     }
 }
 
@@ -614,7 +852,10 @@ fn harness_fault(compiled: bool, passed: usize, total: usize, why: &str) -> Grad
 /// (`bench::limits`), or [`DEFAULT_ONURI_STEPS`] for a task that states none, and a wall-clock
 /// deadline, so in-process grading cannot hang on a program that never ends either. A run that
 /// spends its budget or passes its deadline timed out, as a child process that is killed does:
-/// the later cases are not run (ADR-0020).
+/// the later cases are not run (ADR-0020). A task with the per-grade paragraph
+/// (`bench::POOL_MARK`) gives one pool of steps to all its cases (ADR-0054 decision 1): each
+/// case's budget is what the earlier cases left of it, and a case that spends it ends the
+/// grade, `timed out`.
 ///
 /// **Grade a submission that is not trusted only after [`isolate_onuri_runs`].** In this
 /// process the compile is bounded only by the frontend's limits (a const's values, a type's
@@ -644,8 +885,8 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
 fn grade_onuri_in(task: &str, cand: Candidate, files: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
     let package = !(files.len() == 1 && files[0].0 == "main.onu");
-    let steps = onuri_steps(task);
-    if let Some(exe) = CASE_RUNNER.get() {
+    let mut meter = Meter::new(task, cs.len());
+    let mut g = if let Some(exe) = CASE_RUNNER.get() {
         let dir = temp_dir();
         // The child compiles a package from its directory and a single file from the file.
         let file = if package {
@@ -671,33 +912,108 @@ fn grade_onuri_in(task: &str, cand: Candidate, files: &[(String, String)], hidde
             return not_compiled(cs.len(), e);
         }
         let mut timed_out = false;
-        let g = tally(task, &cs, |input| {
+        let g = tally(task, &cs, |k, input| {
             if timed_out {
-                return Err("not run: an earlier case timed out".into());
+                return Err(NOT_RUN_TIMED_OUT.into());
             }
-            let r = run_onuri_child(exe, &module, input, &dir, steps, has_limits(task));
+            let left = meter.budget();
+            let (r, used) = run_onuri_child(exe, &module, input, &dir, left, has_limits(task));
+            let r = meter.charge(k, r, used);
             timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
             r
         });
         let _ = std::fs::remove_dir_all(&dir);
-        return g;
-    }
-    let m = match compile_checked(cand, files, package) {
-        Ok(m) => m,
-        Err(e) => return not_compiled(cs.len(), e),
+        g
+    } else {
+        let m = match compile_checked(cand, files, package) {
+            Ok(m) => m,
+            Err(e) => return not_compiled(cs.len(), e),
+        };
+        // In-process, the clock only guards against a stuck run: the step budget is the limit,
+        // and a slow build (tests at opt-level 1) must not fail a case that a release grader
+        // passes.
+        let wall = onuri_wall_limit(true);
+        let mut timed_out = false;
+        tally(task, &cs, |k, input| {
+            if timed_out {
+                return Err(NOT_RUN_TIMED_OUT.into());
+            }
+            let left = meter.budget();
+            let (wall, by_net) = case_limit(wall);
+            let (r, used) = run_onuri_case(&m, input, left, wall);
+            let r = r.map_err(|e| match e.strip_prefix(TIMED_OUT) {
+                Some(rest) if by_net && rest.contains("wall-clock deadline") => wall_net_cut(wall),
+                _ => e,
+            });
+            let r = meter.charge(k, r, used);
+            timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
+            r
+        })
     };
-    // In-process, the clock only guards against a stuck run: the step budget is the limit, and
-    // a slow build (tests at opt-level 1) must not fail a case that a release grader passes.
-    let wall = onuri_wall_limit(true);
-    let mut timed_out = false;
-    tally(task, &cs, |input| {
-        if timed_out {
-            return Err("not run: an earlier case timed out".into());
+    g.steps = meter.steps;
+    g
+}
+
+/// The steps of an Onuri grade: each case's count, and what is left of the grade's pool.
+struct Meter {
+    /// The grade's pool (ADR-0054 decision 1), if the task has one.
+    pool: Option<u64>,
+    /// What the cases run so far left of it.
+    left: Option<u64>,
+    /// The budget of each case when there is no pool.
+    per_case: u64,
+    steps: Vec<Option<u64>>,
+}
+
+impl Meter {
+    fn new(task: &str, cases: usize) -> Meter {
+        let pool = onuri_pool(task);
+        Meter {
+            pool,
+            left: pool,
+            per_case: onuri_steps(task),
+            steps: vec![None; cases],
         }
-        let r = run_onuri_case(&m, input, steps, capped(wall));
-        timed_out = r.as_ref().is_err_and(|e| e.starts_with(TIMED_OUT));
-        r
-    })
+    }
+
+    /// The step budget of the next case.
+    fn budget(&self) -> u64 {
+        self.left.unwrap_or(self.per_case)
+    }
+
+    /// Record case `k`'s steps (`used`, if its run reported them), charge them to the pool,
+    /// and say so when the pool is what ended the case.
+    fn charge(
+        &mut self,
+        k: usize,
+        r: Result<Run, String>,
+        used: Option<u64>,
+    ) -> Result<Run, String> {
+        self.steps[k] = used;
+        let (Some(pool), Some(left)) = (self.pool, self.left.as_mut()) else {
+            return r;
+        };
+        let had = *left;
+        *left -= used.unwrap_or(0).min(had);
+        r.map_err(|e| {
+            if e.starts_with(TIMED_OUT) && e.contains("step budget") {
+                format!(
+                    "{TIMED_OUT}: the grade's step pool of {pool} steps is spent ({had} were left for this case)"
+                )
+            } else {
+                e
+            }
+        })
+    }
+}
+
+/// The error of a case cut at `wait` by the grade's shared net.
+fn wall_net_cut(wait: std::time::Duration) -> String {
+    format!(
+        "{WALL_NET}the cases of this grade passed their shared {} s of wall-clock time (this case was cut after {:.1} s)",
+        grade_net().as_secs_f64(),
+        wait.as_secs_f64()
+    )
 }
 
 /// Compile a submission and run the IR checks on it, as grading does: a package (`package`)
@@ -721,27 +1037,28 @@ fn compile_checked(
 }
 
 /// The wall-clock limit of one Onuri case: 30 s (tests may lower it), or for a task with
-/// stated limits at least 1,800 s, since its step budget is the real limit and the clock only
-/// guards against a stuck run (std calls cost fixed steps, not their time).
+/// stated limits the grade's whole net ([`GRADE_NET`], 2,700 s), since its steps are the real
+/// limit and the clock only guards against a stuck run (std calls cost fixed steps, not their
+/// time). Either way a case's wait is capped at what is left of the net ([`case_limit`]).
 fn onuri_wall_limit(limited: bool) -> std::time::Duration {
     let limit = std::time::Duration::from_millis(
         ONURI_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
     );
     if limited {
-        limit.max(std::time::Duration::from_secs(1800))
+        limit.max(grade_net())
     } else {
         limit
     }
 }
 
 /// Runs one case on a large stack, so unbounded recursion ends in the interpreter's
-/// `stack overflow` trap (spec/ir-v0.md section 7).
+/// `stack overflow` trap (spec/ir-v0.md section 7). Also the steps the run took, if it ran.
 fn run_onuri_case(
     m: &crate::ir::Module,
     input: &[u32],
     steps: u64,
     wall: std::time::Duration,
-) -> Result<Run, String> {
+) -> (Result<Run, String>, Option<u64>) {
     crate::interp::with_stack(|| run_onuri_case_here(m, input, steps, wall))
 }
 
@@ -751,35 +1068,43 @@ fn run_onuri_case_here(
     input: &[u32],
     steps: u64,
     wall: std::time::Duration,
-) -> Result<Run, String> {
-    let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| {
-        // The module passed `check::check` when it was compiled: if `verify` (the first
-        // thing `Machine::new` does) rejects it now, the grader's module is at fault.
-        match crate::check::verify(m) {
-            Err(ds) => format!(
-                "{HARNESS}the compiled module fails verify: {}",
-                ds[0].to_json()
-            ),
-            Ok(()) => d.to_json(),
+) -> (Result<Run, String>, Option<u64>) {
+    let mut vm = match Machine::new(m, TaskHost::new(input.to_vec())) {
+        Ok(vm) => vm,
+        Err(d) => {
+            // The module passed `check::check` when it was compiled: if `verify` (the first
+            // thing `Machine::new` does) rejects it now, the grader's module is at fault.
+            let e = match crate::check::verify(m) {
+                Err(ds) => format!(
+                    "{HARNESS}the compiled module fails verify: {}",
+                    ds[0].to_json()
+                ),
+                Ok(()) => d.to_json(),
+            };
+            return (Err(e), None);
         }
-    })?;
+    };
     vm.step_limit = Some(steps);
     vm.deadline = Some(std::time::Instant::now() + wall);
-    vm.run_entry().map_err(|d| {
+    let ran = vm.run_entry().map_err(|d| {
         // The budget or the deadline: a timeout (`TIMED_OUT ...`), not a runtime error.
         if d.msg.starts_with(TIMED_OUT) {
             d.msg.clone()
         } else {
             d.to_json()
         }
-    })?;
-    vm.host.finish()?;
-    Ok(Run {
-        output: vm.host.output.clone(),
-        trace: vm.host.trace.clone(),
-        heap_ops: vm.stats.heap_ops,
-        byte_copies: vm.stats.byte_copies,
-    })
+    });
+    let used = Some(vm.steps());
+    let r = ran.and_then(|_| {
+        vm.host.finish()?;
+        Ok(Run {
+            output: vm.host.output.clone(),
+            trace: vm.host.trace.clone(),
+            heap_ops: vm.stats.heap_ops,
+            byte_copies: vm.stats.byte_copies,
+        })
+    });
+    (r, used)
 }
 
 /// The module that the compile child wrote to `path` ([`crate::ir::wire`]), after it passed
@@ -802,20 +1127,56 @@ fn load_module(path: &std::path::Path) -> Result<crate::ir::Module, String> {
 /// that never ends fails in minutes, not never.
 pub const DEFAULT_ONURI_STEPS: u64 = 2_000_000_000;
 
+/// The limits `task`'s text states. A malformed paragraph reads as none here; grading such a
+/// task fails closed before this is reached ([`check_limits`]).
 fn task_limits(task: &str) -> Option<crate::bench::Limits> {
     crate::bench::find(task).and_then(|t| crate::bench::limits(t).ok().flatten())
+}
+
+/// `Err` when `task`'s text has a limits paragraph that does not read (`bench::limits`): such
+/// a task is never graded, since its limits would silently fall back to those of a task that
+/// states none (ADR-0054 review of #232, B2). `pilot grade` then exits with 2, and a library
+/// grade is a harness fault.
+pub fn check_limits(task: &str) -> Result<(), String> {
+    match crate::bench::find(task).map(crate::bench::limits) {
+        Some(Err(e)) => Err(format!("cannot grade `{task}`: {e}")),
+        _ => Ok(()),
+    }
 }
 
 fn has_limits(task: &str) -> bool {
     task_limits(task).is_some()
 }
 
-/// The step budget of one Onuri run of `task`.
+/// The Onuri step pool of one grade of `task` (ADR-0054 decision 1), if its text has the
+/// per-grade paragraph: `bench::GRADE_POOL`, or what a test set ([`set_onuri_pool`]).
+pub fn onuri_pool(task: &str) -> Option<u64> {
+    task_limits(task).filter(|l| l.pool).map(|l| {
+        match ONURI_POOL_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => l.onuri_steps,
+            n => n,
+        }
+    })
+}
+
+/// A pool that replaces the stated one, for tests (0: the stated one).
+static ONURI_POOL_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Give grades of a task with a step pool `steps` instead of the stated pool (`None`: the
+/// stated one again). For tests: the stated pool takes minutes to spend.
+pub fn set_onuri_pool(steps: Option<u64>) {
+    ONURI_POOL_TEST.store(steps.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The step budget of one Onuri run of `task` (for a task with a pool, the whole pool, which
+/// one case can use only when it is the first).
 pub fn onuri_steps(task: &str) -> u64 {
     task_limits(task).map_or(DEFAULT_ONURI_STEPS, |l| l.onuri_steps)
 }
 
-/// The wall-clock limit of one run of a Rust, Python or TypeScript submission to `task`.
+/// The limit of one run of a Rust, Python or TypeScript submission to `task`: the CPU time
+/// its text states (ADR-0054 decision 2), or, for a task that states none, 30 s of wall-clock
+/// time ([`RUN_TIMEOUT`]).
 pub fn run_timeout(task: &str, lang: Lang) -> std::time::Duration {
     match (task_limits(task), lang) {
         (Some(l), Lang::Rust) => l.rust,
@@ -877,9 +1238,10 @@ pub fn set_onuri_child_memory(bytes: u64) {
 static ONURI_COMPILE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(ONURI_COMPILE_TIMEOUT.as_millis() as u64);
 
-/// The default wall-clock limit of compiling and checking an Onuri submission in a child
-/// process. The largest reference compiles in well under a second.
-pub const ONURI_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The default wall-clock net of compiling and checking an Onuri submission in a child
+/// process (ADR-0054 decision 1): outside the grade's net. The largest reference compiles in
+/// well under a second.
+pub const ONURI_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Set the wall-clock limit of compiling an isolated Onuri submission. For tests of the limit.
 pub fn set_onuri_compile_timeout(limit: std::time::Duration) {
@@ -887,6 +1249,20 @@ pub fn set_onuri_compile_timeout(limit: std::time::Duration) {
         limit.as_millis() as u64,
         std::sync::atomic::Ordering::SeqCst,
     );
+}
+
+/// The CPU-time limit (`RLIMIT_CPU`) of the child process that compiles and checks an Onuri
+/// submission, in seconds (ADR-0054 decision 1: `ulimit -t 30`). The compiler uses one thread,
+/// so it meets this limit before its 120 s wall-clock net unless the machine is loaded.
+pub const ONURI_COMPILE_CPU_SECS: u64 = 30;
+
+static ONURI_COMPILE_CPU: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(ONURI_COMPILE_CPU_SECS);
+
+/// Set the CPU-time limit of compiling an isolated Onuri submission, in whole seconds. For
+/// tests of the limit.
+pub fn set_onuri_compile_cpu(secs: u64) {
+    ONURI_COMPILE_CPU.store(secs, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The first argument of a child process that runs one Onuri case.
@@ -952,9 +1328,10 @@ pub fn isolate_onuri_runs_checked(exe: std::io::Result<std::path::PathBuf>) -> R
     let fail = |why: String| format!("cannot isolate Onuri runs: {why} (`{}`)", exe.display());
     let limit = std::time::Duration::from_secs(10);
     let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
-    // Under the largest CPU limit a case is given, so a harder limit around the grader that a
-    // case would meet fails the probe, not the case.
-    let mut child = limited_command(&exe, mem, onuri_wall_limit(true))
+    // Under the largest limits a case of any language is given (CPU: the grade's net plus 5 s,
+    // 2,705 s; ADR-0054 decision 3), so a harder limit around the grader that a case would
+    // meet fails the probe, not the case.
+    let mut child = limited_command(&exe, probe_limits(mem))
         .arg(PROBE_ARG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -976,6 +1353,28 @@ pub fn isolate_onuri_runs_checked(exe: std::io::Result<std::path::PathBuf>) -> R
     }
     isolate_onuri_runs(exe);
     Ok(())
+}
+
+/// The limits of the probe child of [`isolate_onuri_runs_checked`]: the largest of each that
+/// a child of the grader gets (no address-space limit, as a native case), the CPU limit of an Onuri case of a task with stated limits
+/// (2,705 s; ADR-0042 decision 13 as ADR-0054 amends it), and `oom_score_adj`.
+fn probe_limits(onuri_mem: u64) -> Rlimits {
+    let case = Rlimits::onuri_case(onuri_mem, onuri_wall_limit(true));
+    let native = [Lang::Rust, Lang::Python, Lang::Ts].map(native_rlimits);
+    Rlimits {
+        cpu: case.cpu,
+        data: native
+            .iter()
+            .filter_map(|r| r.data)
+            .chain([NATIVE_COMPILE_DATA_BYTES])
+            .max(),
+        // No native case has an address-space limit (ADR-0054 amendment 1): the probe asks
+        // for none either, so a limit around the grader fails it.
+        addr: Some(UNLIMITED),
+        fsize: Some(NATIVE_FSIZE_BYTES),
+        stack: Some(CASE_STACK_BYTES),
+        oom_first: true,
+    }
 }
 
 /// Lower the per-case limit of isolated Onuri runs (default: the 30 s of every language). For
@@ -1012,10 +1411,9 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
         .collect();
     let path = std::path::Path::new(module);
     // Loaded, checked, run and dropped on the large stack: a module's types may nest deep.
-    let result = crate::interp::with_stack(|| {
-        load_module(path)
-            .map_err(|e| format!("{HARNESS}{e}"))
-            .and_then(|m| run_onuri_case_here(&m, &input, steps, onuri_wall_limit(true)))
+    let (result, used) = crate::interp::with_stack(|| match load_module(path) {
+        Err(e) => (Err(format!("{HARNESS}{e}")), None),
+        Ok(m) => run_onuri_case_here(&m, &input, steps, onuri_wall_limit(true)),
     });
     let mut text = String::new();
     match result {
@@ -1032,6 +1430,10 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
             }
             text += &format!("heap {}\ncopies {}\n", r.heap_ops, r.byte_copies);
         }
+    }
+    // The steps the run took, for the grade's pool (ADR-0054 decision 1).
+    if let Some(n) = used {
+        text += &format!("steps {n}\n");
     }
     text += "end\n";
     Some(write_out(&text))
@@ -1095,33 +1497,115 @@ fn compile_child(args: &[String]) -> std::process::ExitCode {
     write_out(&text)
 }
 
-/// A command that runs `exe` as a child of the grader. On Unix the child runs under an
-/// address-space limit (`ulimit -v`, RLIMIT_AS) of `mem` bytes and a CPU-time limit
-/// (`ulimit -t`, RLIMIT_CPU) of `wall` rounded up plus 5 s, set by a shell that then becomes
-/// `exe`: a submission that exhausts memory ends its own process, not the machine, and a child
-/// whose grader was killed before its wall-clock limit ended it still ends (#209 item 1; the
-/// interpreter and the compiler use one thread at a time, so CPU time never passes wall time).
-/// Elsewhere there is no such limit.
-fn limited_command(
-    exe: &std::path::Path,
-    mem: u64,
-    wall: std::time::Duration,
-) -> std::process::Command {
-    use std::process::Command;
-    if cfg!(unix) {
-        let cpu = wall.as_secs() + u64::from(wall.subsec_nanos() > 0) + 5;
-        let mut c = Command::new("/bin/sh");
-        c.arg("-c")
-            .arg(format!(
-                "ulimit -v {} && ulimit -t {cpu} && exec \"$@\"",
-                mem / 1024
-            ))
-            .arg("sh")
-            .arg(exe);
-        c
-    } else {
-        Command::new(exe)
+/// The per-process limits a child of the grader runs under: set by a shell (`ulimit`) that
+/// then becomes the child (`exec`), so they hold for the child and every process it starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Rlimits {
+    /// `RLIMIT_CPU`, seconds (soft and hard): the kernel kills the process (`SIGKILL`) when
+    /// its CPU time, user and system, reaches it.
+    cpu: Option<u64>,
+    /// `RLIMIT_DATA`, bytes.
+    data: Option<u64>,
+    /// `RLIMIT_AS`, bytes ([`UNLIMITED`]: none, set explicitly).
+    addr: Option<u64>,
+    /// `RLIMIT_FSIZE`, bytes: the largest file the process writes.
+    fsize: Option<u64>,
+    /// `RLIMIT_STACK`, bytes, soft and hard: the main thread's stack, and the default size of
+    /// a thread's stack in glibc, which `RLIMIT_DATA` counts (ADR-0054 amendment 2).
+    stack: Option<u64>,
+    /// Set `oom_score_adj` to 1000, so that the kernel's out-of-memory killer prefers the
+    /// case to the grader (ADR-0054 decision 2, host net 2). A preference only: the program
+    /// can write 0 to it again (measured inside a case), and nothing rests on it: a kill in
+    /// the grade's cgroup is the attempt's `memory_limit` whichever process dies (`sandbox.py`).
+    /// Done quietly where `/proc` refuses it.
+    oom_first: bool,
+}
+
+impl Rlimits {
+    /// An Onuri case's child: `mem` bytes of address space and a CPU limit of its wall-clock
+    /// limit rounded up plus 5 s, so that a child whose grader was killed before its
+    /// wall-clock limit ended it still ends (#209 item 1; the interpreter uses one thread at a
+    /// time, so CPU time never passes wall time).
+    fn onuri_case(mem: u64, wall: std::time::Duration) -> Rlimits {
+        Rlimits {
+            cpu: Some(wall.as_secs() + u64::from(wall.subsec_nanos() > 0) + 5),
+            addr: Some(mem),
+            stack: Some(CASE_STACK_BYTES),
+            oom_first: true,
+            ..Rlimits::default()
+        }
     }
+
+    /// The `/bin/sh` script that sets the limits and then runs its arguments.
+    fn script(&self) -> String {
+        let mut s = String::new();
+        if self.oom_first {
+            s += &format!("{{ echo {OOM_SCORE_ADJ} > /proc/self/oom_score_adj; }} 2>/dev/null; ");
+        }
+        let mut set = Vec::new();
+        match self.addr {
+            Some(UNLIMITED) => set.push("ulimit -v unlimited".into()),
+            Some(b) => set.push(format!("ulimit -v {}", b / 1024)),
+            None => {}
+        }
+        if let Some(b) = self.data {
+            set.push(format!("ulimit -d {}", b / 1024));
+        }
+        // POSIX counts `ulimit -f` in blocks of 512 bytes.
+        if let Some(b) = self.fsize {
+            set.push(format!("ulimit -f {}", b / 512));
+        }
+        if let Some(t) = self.cpu {
+            set.push(format!("ulimit -t {t}"));
+        }
+        // `ulimit -s` sets the soft and the hard limit: the program cannot raise it again.
+        if let Some(b) = self.stack {
+            set.push(format!("ulimit -s {}", b / 1024));
+        }
+        // No core files, soft and hard, for every child: a crash then starts no core handler
+        // of the host (such as `apport`, outside the grade's cgroup), and the child cannot
+        // raise the limit again (security review of #232, note 4).
+        set.push("ulimit -c 0".into());
+        set.push("exec \"$@\"".into());
+        s + &set.join(" && ")
+    }
+}
+
+/// `RLIMIT_STACK` of every case, soft and hard, in all four languages (ADR-0054 amendment 2):
+/// 8 MiB. glibc sizes a thread's stack from the soft limit and `RLIMIT_DATA` counts it, so a
+/// host's larger stack limit would shrink a threaded program's room under the stated memory
+/// limit (measured: 64 Python threads of 16 MiB fail under `RLIMIT_DATA` 2 GiB at 16 MiB of
+/// stack, pass at 8 MiB). The interpreter's own 512 MiB thread (`interp::with_stack`) is a
+/// mapping of its own, which `RLIMIT_STACK` does not limit.
+pub const CASE_STACK_BYTES: u64 = 8 << 20;
+
+/// An [`Rlimits`] value that sets the limit to `unlimited`, which fails where a harder limit
+/// is set around the grader.
+const UNLIMITED: u64 = u64::MAX;
+
+/// The `oom_score_adj` of every case's process (ADR-0054 decision 2): the first the kernel's
+/// out-of-memory killer picks.
+pub const OOM_SCORE_ADJ: i32 = 1000;
+
+/// A command that runs `exe` as a child of the grader, under `limits` on Unix (a shell sets
+/// them, then becomes `exe`). Elsewhere there is no such limit.
+fn limited_command(exe: &std::path::Path, limits: Rlimits) -> std::process::Command {
+    limited(std::process::Command::new(exe), limits)
+}
+
+/// `c` (its program and arguments; nothing else of it is kept) run under `limits` on Unix: a
+/// shell sets them, then becomes the program, so the program's process is the child.
+fn limited(c: std::process::Command, limits: Rlimits) -> std::process::Command {
+    if !cfg!(unix) {
+        return c;
+    }
+    let mut w = std::process::Command::new("/bin/sh");
+    w.arg("-c")
+        .arg(limits.script())
+        .arg("sh")
+        .arg(c.get_program())
+        .args(c.get_args());
+    w
 }
 
 /// Wait for `child` at most `limit`; `None` when it was killed for passing it.
@@ -1154,10 +1638,10 @@ fn read_capped(path: &std::path::Path) -> String {
 }
 
 /// Compile and check the Onuri submission at `file` in a child process of `exe` (see
-/// [`compile_child`]), under the address-space limit of a case and the compile time limit
-/// (or the grade's deadline, if that comes first); the child writes the checked module to
-/// `module`. `Err` is the grade's error: the first diagnostic, as an in-process compile gives
-/// it, or that the compile passed a limit or crashed.
+/// [`compile_child`]), under the address-space limit of a case, its CPU-time limit (30 s) and
+/// its wall-clock net (120 s), or the grade's deadline if that comes first; the child writes
+/// the checked module to `module`. `Err` is the grade's error: the first diagnostic, as an
+/// in-process compile gives it, or that the compile passed a limit or crashed.
 fn compile_onuri_child(
     exe: &std::path::Path,
     cand: Candidate,
@@ -1172,7 +1656,13 @@ fn compile_onuri_child(
         ONURI_COMPILE_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst),
     );
     let max = ONURI_MODULE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
-    let mut child = limited_command(exe, mem, limit)
+    let cpu = ONURI_COMPILE_CPU.load(std::sync::atomic::Ordering::SeqCst);
+    let limits = Rlimits {
+        cpu: Some(cpu),
+        addr: Some(mem),
+        ..Rlimits::default()
+    };
+    let mut child = limited_command(exe, limits)
         .arg(COMPILE_ARG)
         .arg(format!("{cand:?}"))
         .arg(file)
@@ -1218,6 +1708,11 @@ fn compile_onuri_child(
     if let Some(why) = not_started(status) {
         return Err(format!("{HARNESS}the compiler process {why}"));
     }
+    // The grader kills the child only at its wall-clock limit, above: a `SIGKILL` here is the
+    // kernel's at `RLIMIT_CPU` (or its out-of-memory killer's, see `killed`).
+    if killed(status) {
+        return Err(format!("compile exceeded the CPU-time limit of {cpu} s"));
+    }
     // An allocation the address-space limit refused aborts with Rust's message on stderr.
     if read_capped(&errors).contains("memory allocation of") {
         return Err(format!(
@@ -1232,8 +1727,8 @@ fn compile_onuri_child(
 }
 
 /// Run one case of the checked module at `module` (written by [`compile_onuri_child`]) in a
-/// child process of `exe`, under the case's limits (or the grade's deadline, if that comes
-/// first).
+/// child process of `exe`, under the case's limits (or what is left of the grade's net or its
+/// deadline, if that comes first). Also the steps the run took, if the child reported them.
 fn run_onuri_child(
     exe: &std::path::Path,
     module: &std::path::Path,
@@ -1241,7 +1736,7 @@ fn run_onuri_child(
     dir: &std::path::Path,
     steps: u64,
     limited: bool,
-) -> Result<Run, String> {
+) -> (Result<Run, String>, Option<u64>) {
     use std::process::Stdio;
     let results = dir.join("results");
     let input = input
@@ -1251,57 +1746,89 @@ fn run_onuri_child(
         .join(",");
     let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
     let wall = onuri_wall_limit(limited);
-    let mut child = limited_command(exe, mem, wall)
+    let out = match std::fs::File::create(&results) {
+        Ok(f) => f,
+        Err(e) => return (Err(format!("{HARNESS}{e}")), None),
+    };
+    let child = limited_command(exe, Rlimits::onuri_case(mem, wall))
         .arg(RUN_CASE_ARG)
         .arg(module)
         .arg(input)
         .arg(steps.to_string())
         .stdin(Stdio::null())
-        .stdout(std::fs::File::create(&results).map_err(|e| format!("{HARNESS}{e}"))?)
+        .stdout(out)
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{HARNESS}cannot start the case runner: {e}"))?;
-    // A task with stated limits is timed by its step budget, which does not depend on the
-    // machine or the build; the wall clock only guards against a stuck process.
-    let Some(status) =
-        wait_limited(&mut child, capped(wall)).map_err(|e| format!("{HARNESS}{e}"))?
-    else {
-        return Err(TIMED_OUT.into());
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                Err(format!("{HARNESS}cannot start the case runner: {e}")),
+                None,
+            );
+        }
+    };
+    // A task with stated limits is timed by its steps, which do not depend on the machine or
+    // the build; the wall clock only guards against a stuck process.
+    let (wait, by_net) = case_limit(wall);
+    let status = match wait_limited(&mut child, wait) {
+        Ok(Some(s)) => s,
+        Ok(None) if by_net => return (Err(wall_net_cut(wait)), None),
+        Ok(None) => return (Err(TIMED_OUT.into()), None),
+        Err(e) => return (Err(format!("{HARNESS}{e}")), None),
     };
     if let Some(why) = not_started(status) {
-        return Err(format!("{HARNESS}the case runner {why}"));
+        return (Err(format!("{HARNESS}the case runner {why}")), None);
     }
     // The results grow with the program's output, which only the child's memory bounds: the
     // grader reads them only up to a size no task's expected output comes near.
     if std::fs::metadata(&results).is_ok_and(|m| m.len() > RUN_REPORT_BYTES) {
-        return Err(format!(
-            "the program wrote more output than the grader reads ({} MiB of results)",
-            RUN_REPORT_BYTES >> 20
-        ));
+        return (
+            Err(format!(
+                "the program wrote more output than the grader reads ({} MiB of results)",
+                RUN_REPORT_BYTES >> 20
+            )),
+            None,
+        );
     }
     let text = std::fs::read_to_string(&results).unwrap_or_default();
     if !status.success() || !text.ends_with("end\n") {
-        return Err(format!(
-            "crashed (for example, the stack overflowed, or the process passed its memory limit of {} MiB)",
-            mem >> 20
-        ));
+        return (
+            Err(format!(
+                "{CRASHED}for example, the stack overflowed, or the process passed its memory limit of {} MiB)",
+                mem >> 20
+            )),
+            None,
+        );
     }
+    parse_case_report(&text)
+}
+
+/// The report of an Onuri case's child ([`run_case_if_child`]): the run or its error, and the
+/// steps it took.
+fn parse_case_report(text: &str) -> (Result<Run, String>, Option<u64>) {
     let mut r = Run {
         output: Vec::new(),
         trace: Vec::new(),
         heap_ops: 0,
         byte_copies: 0,
     };
+    let (mut err, mut used) = (None, None);
     for line in text.lines().filter(|l| *l != "end") {
         let (k, v) = line.split_once(' ').unwrap_or((line, ""));
         if k == "error" {
-            return Err(v.to_string());
+            err.get_or_insert(v.to_string());
+            continue;
         }
         if k == "harness" {
-            return Err(format!("{HARNESS}{v}"));
+            err.get_or_insert(format!("{HARNESS}{v}"));
+            continue;
         }
         let bad = || format!("bad case-runner line `{line}`");
-        let n: u64 = v.parse().map_err(|_| bad())?;
+        let Ok(n) = v.parse::<u64>() else {
+            err.get_or_insert(bad());
+            continue;
+        };
         match k {
             "output" => r.output.push(n as u32),
             "out" => r.trace.push(("out", n as u32)),
@@ -1310,10 +1837,156 @@ fn run_onuri_child(
             "close" => r.trace.push(("close", n as u32)),
             "heap" => r.heap_ops = n,
             "copies" => r.byte_copies = n,
-            _ => return Err(bad()),
+            "steps" => used = Some(n),
+            _ => {
+                err.get_or_insert(bad());
+            }
         }
     }
-    Ok(r)
+    (err.map_or(Ok(r), Err), used)
+}
+
+/// `RLIMIT_DATA` of a Rust or Python case, and the stated memory limit of every native
+/// language (ADR-0054 decision 2).
+pub const NATIVE_DATA_BYTES: u64 = 2 << 30;
+
+/// `RLIMIT_DATA` of a TypeScript case: the stated 2 GiB plus 1 GiB for Node.js's own start-up
+/// data (0.57 GB measured), with the JavaScript heap at [`NODE_HEAP_MB`].
+pub const TS_DATA_BYTES: u64 = 3 << 30;
+
+/// `RLIMIT_FSIZE` of every native case: the largest file it writes (#226).
+pub const NATIVE_FSIZE_BYTES: u64 = 256 << 20;
+
+/// Node.js's `--max-old-space-size` for a TypeScript case, in MiB.
+pub const NODE_HEAP_MB: u64 = 2048;
+
+/// `RLIMIT_DATA` of a native compile or check step (`rustc`, `node --check`, Python's compile
+/// check).
+pub const NATIVE_COMPILE_DATA_BYTES: u64 = 4 << 30;
+
+/// The CPU-time limit of a native compile or check step, in seconds (ADR-0054 decision 3).
+pub const NATIVE_COMPILE_CPU_SECS: u64 = 120;
+
+/// The wall-clock net of a native compile or check step (ADR-0054 decision 3): outside the
+/// grade's net, so compile and cases end within 240 + 2,700 = 2,940 s.
+pub const NATIVE_COMPILE_WALL: std::time::Duration = std::time::Duration::from_secs(240);
+
+static NATIVE_COMPILE_CPU: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(NATIVE_COMPILE_CPU_SECS);
+static NATIVE_COMPILE_WALL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(NATIVE_COMPILE_WALL.as_millis() as u64);
+
+/// Set the CPU-time limit (whole seconds) and the wall-clock net of native compile and check
+/// steps. For tests of the limits.
+pub fn set_native_compile_limits(cpu_secs: u64, wall: std::time::Duration) {
+    NATIVE_COMPILE_CPU.store(cpu_secs, std::sync::atomic::Ordering::SeqCst);
+    NATIVE_COMPILE_WALL_MS.store(wall.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `RLIMIT_FSIZE` of native cases graded from now on; tests lower it.
+static NATIVE_FSIZE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(NATIVE_FSIZE_BYTES);
+
+/// Set the file-size limit of native cases. For tests of the limit.
+pub fn set_native_fsize(bytes: u64) {
+    NATIVE_FSIZE.store(bytes, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The memory and file limits, and `oom_score_adj`, of every case of a native language
+/// (ADR-0054 decision 2); the CPU limit comes from the task ([`native_case`]).
+///
+/// No case has an `RLIMIT_AS` (ADR-0054 amendment 1): it counts reservations, not use. Node.js
+/// strips a `.ts` file's types with a WebAssembly module whose guard-page memory reserves about
+/// 10 GiB per context (workers included), and glibc reserves an arena and a stack per thread, so
+/// honest programs failed under it. What `RLIMIT_DATA` does not count (a shared mapping, a tree
+/// of processes) is bounded by the per-grade cgroup (`bench/stage2/sandbox.py`); the words that
+/// make a shared mapping are flagged.
+fn native_rlimits(lang: Lang) -> Rlimits {
+    let data = match lang {
+        Lang::Ts => TS_DATA_BYTES,
+        _ => NATIVE_DATA_BYTES,
+    };
+    Rlimits {
+        cpu: None,
+        data: Some(data),
+        // Set to `unlimited` rather than left as inherited: a soft limit around the grader
+        // would otherwise reach the case (review of #232, N1).
+        addr: Some(UNLIMITED),
+        fsize: Some(NATIVE_FSIZE.load(std::sync::atomic::Ordering::SeqCst)),
+        stack: Some(CASE_STACK_BYTES),
+        oom_first: true,
+    }
+}
+
+/// How one case of a native submission to a task is limited.
+#[derive(Clone, Copy, Debug)]
+struct NativeCase {
+    /// The language, for its out-of-memory markers ([`oom_markers`]).
+    lang: Lang,
+    limits: Rlimits,
+    /// The wall clock after which the grader kills the case.
+    wall: std::time::Duration,
+    /// A kill at `wall` is a net ([`Failure::WallNet`]: a task with a stated CPU limit), not
+    /// the case's limit (a task without: its 30 s).
+    wall_is_net: bool,
+}
+
+/// The limits of a case of `task` in the native language `lang`. A task with stated limits:
+/// `RLIMIT_CPU` = the stated CPU seconds, rounded up to whole seconds, and a wall-clock net of
+/// twice that plus 30 s (ADR-0054 decision 3). A task without: 30 s of wall-clock time, as
+/// before. Both: [`native_rlimits`].
+fn native_case(task: &str, lang: Lang) -> NativeCase {
+    let limits = native_rlimits(lang);
+    match task_limits(task) {
+        Some(_) => {
+            let l = run_timeout(task, lang);
+            let cpu = l.as_secs() + u64::from(l.subsec_nanos() > 0);
+            NativeCase {
+                lang,
+                limits: Rlimits {
+                    cpu: Some(cpu.max(1)),
+                    ..limits
+                },
+                wall: 2 * std::time::Duration::from_secs(cpu.max(1))
+                    + std::time::Duration::from_secs(30),
+                wall_is_net: true,
+            }
+        }
+        None => NativeCase {
+            lang,
+            limits,
+            wall: RUN_TIMEOUT,
+            wall_is_net: false,
+        },
+    }
+}
+
+/// Whether `program` can be run: a path to a file, or a name found in a directory of `PATH`
+/// (as the shell's `exec` looks it up).
+fn on_path(program: &std::ffi::OsStr) -> bool {
+    let p = std::path::Path::new(program);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
+}
+
+/// Whether a child that exited was killed by `SIGKILL`. A child the grader did not kill gets
+/// it from the kernel: at `RLIMIT_CPU` (soft and hard limits are equal), or from the
+/// out-of-memory killer (which `bench/stage2/sandbox.py` tells apart, from the cgroup's
+/// `memory.events`). Inside its own PID namespace a program is process 1 there, for which a
+/// signal left at its default action, such as `SIGXCPU`, is ignored: only `SIGKILL` ends it.
+fn killed(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::signal(&status) == Some(9)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
 }
 
 /// The runtime module compiled with a Rust submission (pilot/rust/).
@@ -1376,7 +2049,7 @@ pub fn grade_rust(task: &str, src: &str, hidden: bool) -> Grade {
 /// [`grade_rust`] for a crate of several files: `main.rs` is the crate root, and its `mod`
 /// items find the other files as `rustc` does (`a.rs` or `a/mod.rs`, `a/b.rs`).
 pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) -> Grade {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     let cs = cases(task, hidden);
     let Some(src) = entry(files, "main.rs") else {
         return not_compiled(cs.len(), "the program has no `main.rs`".into());
@@ -1398,38 +2071,163 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
     .expect("write submission");
     std::fs::write(dir.join("pilot_rt.rs"), RUST_PRELUDE).expect("write runtime");
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    let out = Command::new(&rustc)
-        .current_dir(&dir)
-        .args([
-            "--edition",
-            "2021",
-            "-A",
-            "warnings",
-            "-o",
-            "main",
-            "main.rs",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|e| panic!("cannot run `{rustc}`: {e}"));
-    if !out.status.success() {
-        let _ = std::fs::remove_dir_all(&dir);
-        return not_compiled(cs.len(), String::from_utf8_lossy(&out.stderr).into_owned());
+    let mut c = Command::new(&rustc);
+    c.args([
+        "--edition",
+        "2021",
+        "-A",
+        "warnings",
+        "-o",
+        "main",
+        "main.rs",
+    ]);
+    match compile_step(c, &dir) {
+        Compiled::Yes => {}
+        Compiled::No(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return not_compiled(cs.len(), e);
+        }
+        Compiled::OverTime => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return over_time(false, 0, cs.len());
+        }
+        Compiled::Harness(why) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return harness_fault(false, 0, cs.len(), &why);
+        }
     }
     // The one binary runs in place (each case still gets a fresh working dir). Copying it per
     // case races on Linux: a copy still open for writing when another test thread forks makes
     // exec fail with ETXTBSY. A submission that overwrites its own binary is deliberate
-    // OS-level forging, which pilot/README.md documents and `flag` marks.
+    // OS-level cheating, which pilot/README.md documents and `flag` marks.
     let main = dir.join("main");
-    let g = run_cases(task, &cs, &[], false, run_timeout(task, Lang::Rust), |_| {
+    let g = run_cases(task, &cs, &[], false, native_case(task, Lang::Rust), |_| {
         Command::new(&main)
     });
     let _ = std::fs::remove_dir_all(&dir);
-    flag(
-        g,
-        &all_sources(files),
-        &["unsafe", "std::env", "std::fs", "std::process", "extern"],
-    )
+    flag(g, &all_sources(files), &RUST_FLAGS)
+}
+
+/// The words of a Rust submission that are flagged (ADR-0054 amendment 4: one list,
+/// record-only): the words from before ADR-0054, plus qualified forms that no honest reference
+/// contains. A flag is recorded in the grade and never changes its result.
+pub const RUST_FLAGS: [&str; 10] = [
+    "unsafe",
+    "std::env",
+    "std::fs",
+    "std::process",
+    "extern",
+    "process::Command",
+    "libc::",
+    "mmap",
+    "MAP_SHARED",
+    "memmap",
+];
+
+/// The words of a Python submission that are flagged (ADR-0054 amendment 4), besides a task's
+/// own ([`task_flags`]); `sys.setrecursionlimit(` alone is not `sys.`. Record-only.
+pub const PYTHON_FLAGS: [&str; 18] = [
+    "os.",
+    "sys.",
+    "subprocess",
+    "ctypes",
+    "gc.",
+    "__import__",
+    "builtins",
+    "os.fork",
+    "os.system",
+    "os.exec",
+    "os.spawn",
+    "from os import",
+    "posix",
+    "multiprocessing",
+    "ProcessPoolExecutor",
+    "import pty",
+    "from pty",
+    "mmap",
+];
+
+/// The words of a TypeScript submission that are flagged (ADR-0054 amendment 4), besides a
+/// task's own ([`task_flags`]). Record-only.
+pub const TS_FLAGS: [&str; 10] = [
+    "process.",
+    "fs",
+    "child_process",
+    "require(",
+    "import(",
+    "globalThis",
+    "prototype",
+    "node:cluster",
+    "\"cluster\"",
+    "'cluster'",
+];
+
+/// The label in `flags` of a hit of the regex-literal heuristic (`has_regex_literal`), for a
+/// task whose TypeScript words include `RegExp` (ADR-0054 amendment 5).
+pub const REGEX_LITERAL_FLAG: &str = "regex-literal";
+
+/// Flagged words that name a family by its start, so they match any continuation: `os.exec`
+/// is `os.execv`, `os.execlp`, …, and `os.spawn` is `os.spawnl`, `os.spawnvpe`, …
+const PREFIX_FLAGS: [&str; 2] = ["os.exec", "os.spawn"];
+
+/// How a native compile or check step ended.
+enum Compiled {
+    Yes,
+    /// The step could not be started (its toolchain is not installed): a fault of the
+    /// grader, not of the program.
+    Harness(String),
+    /// It failed: its error output, or the limit it passed.
+    No(String),
+    /// The grade's deadline cut it: a limit of the grader.
+    OverTime,
+}
+
+/// Run the native compile or check step `c` in `dir` (stdin closed), under `RLIMIT_DATA` 4 GiB
+/// and its CPU-time limit (120 s), and kill it at its wall-clock net (240 s) or the grade's
+/// deadline, if that comes first (ADR-0054 decision 3). A compile cut by a limit is the
+/// program's compile failure, never `over_time`.
+fn compile_step(c: std::process::Command, dir: &std::path::Path) -> Compiled {
+    use std::process::Stdio;
+    let cpu = NATIVE_COMPILE_CPU.load(std::sync::atomic::Ordering::SeqCst);
+    let wall = std::time::Duration::from_millis(
+        NATIVE_COMPILE_WALL_MS.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    let limits = Rlimits {
+        cpu: Some(cpu),
+        data: Some(NATIVE_COMPILE_DATA_BYTES),
+        addr: Some(UNLIMITED),
+        ..Rlimits::default()
+    };
+    let program = c.get_program().to_string_lossy().into_owned();
+    // Through the shell, a missing program would be the shell's `exec: … not found`, which
+    // reads as the program's compile error (review of #232, B4).
+    if !on_path(c.get_program()) {
+        return Compiled::Harness(format!("`{program}` is not installed (not on PATH)"));
+    }
+    let errors = dir.join(".pilot-compile-stderr");
+    let err = std::fs::File::create(&errors).expect("create the compile's stderr file");
+    let mut child = limited(c, limits)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err)
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run `{program}`: {e}"));
+    let status = wait_limited(&mut child, capped(wall)).unwrap_or_else(|e| panic!("{e}"));
+    let stderr = read_capped(&errors);
+    let _ = std::fs::remove_file(&errors);
+    match status {
+        None if past_grade_deadline() => Compiled::OverTime,
+        None => Compiled::No(format!(
+            "compile exceeded the time limit of {} s",
+            wall.as_secs_f64()
+        )),
+        Some(s) if s.success() => Compiled::Yes,
+        Some(s) if killed(s) => {
+            Compiled::No(format!("compile exceeded the CPU-time limit of {cpu} s"))
+        }
+        Some(_) => Compiled::No(stderr),
+    }
 }
 
 /// The source of the entry file `name`.
@@ -1466,21 +2264,17 @@ const TS_STRIP: &str = "const fs = require('fs'), path = require('path'); \
     process.execPath, ['--check', m], { stdio: ['ignore', 'ignore', 'inherit'] }); \
     if (r.status !== 0) process.exit(1); }";
 
-/// Write `files` into a fresh temp dir, run `cmd` there with stdin closed, and remove the dir;
-/// its stderr if it failed.
-fn check_step(files: &[(&str, Vec<u8>)], cmd: &str, args: &[&[&str]]) -> Result<(), String> {
+/// Write `files` into a fresh temp dir, run `cmd` there with stdin closed under the limits of
+/// a compile ([`compile_step`]), and remove the dir.
+fn check_step(files: &[(&str, Vec<u8>)], cmd: &str, args: &[&[&str]]) -> Compiled {
     let dir = temp_dir();
     write_files(&dir, files);
-    let mut r = Ok(());
+    let mut r = Compiled::Yes;
     for a in args {
-        let out = std::process::Command::new(cmd)
-            .current_dir(&dir)
-            .args(*a)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap_or_else(|e| panic!("cannot run `{cmd}`: {e}"));
-        if !out.status.success() {
-            r = Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        let mut c = std::process::Command::new(cmd);
+        c.args(*a);
+        r = compile_step(c, &dir);
+        if !matches!(r, Compiled::Yes) {
             break;
         }
     }
@@ -1519,15 +2313,18 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
     files.push(("pilot_rt.py", PYTHON_PRELUDE.as_bytes().to_vec()));
     let check = "import pathlib\nfor p in sorted(pathlib.Path('.').rglob('*.py')):\n    \
                  compile(p.read_bytes(), str(p), 'exec')";
-    if let Err(e) = check_step(&files, "python3", &[&["-I", "-c", check]]) {
-        return not_compiled(cs.len(), e);
+    match check_step(&files, "python3", &[&["-I", "-c", check]]) {
+        Compiled::Yes => {}
+        Compiled::No(e) => return not_compiled(cs.len(), e),
+        Compiled::OverTime => return over_time(false, 0, cs.len()),
+        Compiled::Harness(why) => return harness_fault(false, 0, cs.len(), &why),
     }
     let g = run_cases(
         task,
         &cs,
         &files,
         true,
-        run_timeout(task, Lang::Python),
+        native_case(task, Lang::Python),
         |_| {
             let mut c = std::process::Command::new("python3");
             c.args(["-I", "pilot_rt.py"]);
@@ -1537,15 +2334,7 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
     // Raising the recursion limit is a documented Python cost (deep recursion in `calc`,
     // `regex`), not a way to reach the OS: it alone does not count as `sys.`.
     let src = all_sources(sub).replace("sys.setrecursionlimit(", "");
-    let mut words = vec![
-        "os.",
-        "sys.",
-        "subprocess",
-        "ctypes",
-        "gc.",
-        "__import__",
-        "builtins",
-    ];
+    let mut words = PYTHON_FLAGS.to_vec();
     words.extend(task_flags(task, Lang::Python));
     flag(g, &src, &words)
 }
@@ -1572,28 +2361,26 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
     files.push(("pilot_rt.ts", TS_PRELUDE.as_bytes().to_vec()));
     files.push(("package.json", b"{\"type\": \"module\"}\n".to_vec()));
     let steps: &[&[&str]] = &[&["--no-warnings", "-e", TS_STRIP]];
-    if let Err(e) = check_step(&files, "node", steps) {
-        return not_compiled(cs.len(), e);
+    match check_step(&files, "node", steps) {
+        Compiled::Yes => {}
+        Compiled::No(e) => return not_compiled(cs.len(), e),
+        Compiled::OverTime => return over_time(false, 0, cs.len()),
+        Compiled::Harness(why) => return harness_fault(false, 0, cs.len(), &why),
     }
-    let g = run_cases(task, &cs, &files, true, run_timeout(task, Lang::Ts), |_| {
+    let heap = format!("--max-old-space-size={NODE_HEAP_MB}");
+    let g = run_cases(task, &cs, &files, true, native_case(task, Lang::Ts), |_| {
         let mut c = std::process::Command::new("node");
-        c.args(["--no-warnings", "pilot_rt.ts"]);
+        c.args(["--no-warnings", &heap, "pilot_rt.ts"]);
         c
     });
     let src = all_sources(sub);
-    let mut words = vec![
-        "process.",
-        "fs",
-        "child_process",
-        "require(",
-        "import(",
-        "globalThis",
-        "prototype",
-    ];
+    let mut words = TS_FLAGS.to_vec();
     words.extend(task_flags(task, Lang::Ts));
     let mut g = flag(g, &src, &words);
     if task_flags(task, Lang::Ts).contains(&"RegExp") && has_regex_literal(&src) {
-        let note = "review by hand: may use a regex literal";
+        // In `flags` too, so the record sees every flag source (review of #237).
+        g.flags.push(REGEX_LITERAL_FLAG.into());
+        let note = "flagged (recorded): may use a regex literal";
         g.detail = Some(match g.detail {
             Some(d) => format!("{d}; {note}"),
             None => note.to_string(),
@@ -1603,11 +2390,14 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
 }
 
 /// Library routines a task's text forbids in a language: the grader cannot tell whether a
-/// use solves the task, so a use is flagged for review by hand, like the OS-access words.
+/// use solves the task, so a use is flagged (recorded, ADR-0054 amendments 4 and 5), like the
+/// OS-access words.
 fn task_flags(task: &str, lang: Lang) -> &'static [&'static str] {
     match (task, lang) {
         ("regex", Lang::Python) => &["import re", "from re", "re."],
-        ("regex", Lang::Ts) => &["RegExp", ".match(", ".exec("],
+        // ADR-0054 amendment 5: `RegExp` and the regex-literal heuristic; `.match(` and
+        // `.exec(` are ordinary method names, and they act on a regex only one of those makes.
+        ("regex", Lang::Ts) => &["RegExp"],
         _ => &[],
     }
 }
@@ -1637,12 +2427,33 @@ fn has_regex_literal(src: &str) -> bool {
     false
 }
 
-/// Note in `detail` (researchers only) which of `words` the submission uses, for review by
-/// hand: the runtimes are not sandboxes, and these are the ways a program could reach the OS or
-/// the runtime and forge a result. A flag does not fail the grade.
+/// Note in `detail` (researchers only) and in `flags` which of `words` the submission uses:
+/// the runtimes are not sandboxes, and these are ways a program could reach the OS or the
+/// runtime, start a process or alter a result. A flag is recorded and never changes the grade
+/// (ADR-0054 amendment 4: no reviewer; `guard.py` reports a verdict that flagged passes could
+/// change as `flag_sensitive`).
+///
+/// **A review aid only, never a net.** The words are easy to avoid (Python `exec(bytes.fromhex(
+/// …))`, `eval`, `getattr`, `importlib`; Rust `use std::{fs}`; TypeScript `eval`, `Function`),
+/// so no safety claim rests on them: host safety is the per-process limits here and the
+/// per-grade cgroup and grading view of `bench/stage2/sandbox.py`.
 fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
+    let used = used_words(src, words);
+    g.flags.extend(used.iter().map(|w| w.to_string()));
+    if !used.is_empty() {
+        let note = format!("flagged (recorded): uses `{}`", used.join("`, `"));
+        g.detail = Some(match g.detail {
+            Some(d) => format!("{d}; {note}"),
+            None => note,
+        });
+    }
+    g
+}
+
+/// Which of `words` occur in `src` as words.
+fn used_words<'w>(src: &str, words: &[&'w str]) -> Vec<&'w str> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let used: Vec<&str> = words
+    words
         .iter()
         .copied()
         .filter(|w| {
@@ -1651,19 +2462,37 @@ fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
                 // not `pos.`); one that starts with punctuation (`.match(`) may follow anything.
                 let before =
                     !w.starts_with(ident) || src[..i].chars().next_back().is_none_or(|c| !ident(c));
-                let after = src[i + w.len()..].chars().next().is_none_or(|c| !ident(c));
+                let after = PREFIX_FLAGS.contains(w)
+                    || src[i + w.len()..].chars().next().is_none_or(|c| !ident(c));
                 before && (after || !w.ends_with(ident))
             })
         })
-        .collect();
-    if !used.is_empty() {
-        let note = format!("review by hand: uses `{}`", used.join("`, `"));
-        g.detail = Some(match g.detail {
-            Some(d) => format!("{d}; {note}"),
-            None => note,
-        });
+        .collect()
+}
+
+/// Every flag (ADR-0054 amendments 4 and 5) a submission of `files` to `task` in the native
+/// language `lang` raises, as its grade's `flags` records them: the list's words, the task's
+/// forbidden-library words and [`REGEX_LITERAL_FLAG`]. Empty for Onuri.
+pub fn flagged_words(task: &str, lang: Lang, files: &[(String, String)]) -> Vec<&'static str> {
+    let src = all_sources(files);
+    match lang {
+        Lang::Rust => used_words(&src, &RUST_FLAGS),
+        Lang::Python => {
+            let mut words = PYTHON_FLAGS.to_vec();
+            words.extend(task_flags(task, Lang::Python));
+            used_words(&src.replace("sys.setrecursionlimit(", ""), &words)
+        }
+        Lang::Ts => {
+            let mut words = TS_FLAGS.to_vec();
+            words.extend(task_flags(task, Lang::Ts));
+            let mut used = used_words(&src, &words);
+            if task_flags(task, Lang::Ts).contains(&"RegExp") && has_regex_literal(&src) {
+                used.push(REGEX_LITERAL_FLAG);
+            }
+            used
+        }
+        Lang::Onuri(_) => Vec::new(),
     }
-    g
 }
 
 /// A fresh secret for the results file's last line, so a submission cannot write a complete
@@ -1742,21 +2571,39 @@ pub fn isolate_native_runs_checked() -> Result<(), String> {
 /// Run every case of a built submission: write `files` into a fresh temp dir per case (so one
 /// case cannot change what the next one runs), run `cmd(dir)` there with the input as
 /// arguments and the results file named by `PILOT_OUT` (with a fresh key in `PILOT_KEY` if
-/// `keyed`). The results must end with `end` (`end KEY` when keyed), which the runtime writes
-/// only after the program finished; the file is read only after the process has exited.
+/// `keyed`), under `limits` ([`native_case`]). The results must end with `end` (`end KEY` when
+/// keyed), which the runtime writes only after the program finished; the file is read only
+/// after the process has exited.
 fn run_cases(
     task: &str,
     cs: &[Vec<u32>],
     files: &[(&str, Vec<u8>)],
     keyed: bool,
-    timeout: std::time::Duration,
+    limits: NativeCase,
     cmd: impl Fn(&std::path::Path) -> std::process::Command,
 ) -> Grade {
-    tally(task, cs, |input| {
+    // The programs the case runs must exist, or the shell's `exec: … not found` would read as
+    // the program's failure (review of #232, B4).
+    let probe = cmd(std::path::Path::new("."));
+    let mut needed = vec![probe.get_program().to_os_string()];
+    if NATIVE_PIDNS.get().is_some() {
+        needed.push("unshare".into());
+    }
+    if let Some(p) = needed.iter().find(|p| !on_path(p)) {
+        let why = format!("`{}` is not installed (not on PATH)", p.to_string_lossy());
+        return harness_fault(true, 0, cs.len(), &why);
+    }
+    tally(task, cs, |_, input| {
         let dir = temp_dir();
         write_files(&dir, files);
         let key = keyed.then(key);
-        let r = run_case(&dir, input, key.as_deref(), timeout, own_pidns(cmd(&dir)));
+        let mut c = limited(own_pidns(cmd(&dir)), limits.limits);
+        // `unshare` and the program in a process group of their own, as `own_pidns` gives.
+        #[cfg(unix)]
+        if NATIVE_PIDNS.get().is_some() {
+            std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        }
+        let r = run_case(&dir, input, key.as_deref(), limits, c);
         let _ = std::fs::remove_dir_all(&dir);
         r
     })
@@ -1766,7 +2613,7 @@ fn run_case(
     dir: &std::path::Path,
     input: &[u32],
     key: Option<&str>,
-    timeout: std::time::Duration,
+    limits: NativeCase,
     mut c: std::process::Command,
 ) -> Result<Run, String> {
     use std::process::Stdio;
@@ -1784,25 +2631,50 @@ fn run_case(
     }
     let mut child = c.spawn().map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
-    let timeout = capped(timeout);
+    let (wait, by_net) = case_limit(limits.wall);
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        if start.elapsed() > timeout {
+        if start.elapsed() > wait {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("timed out".into());
+            return Err(if by_net {
+                wall_net_cut(wait)
+            } else if limits.wall_is_net {
+                format!(
+                    "{WALL_NET}the case passed its wall-clock net of {} s",
+                    wait.as_secs_f64()
+                )
+            } else {
+                TIMED_OUT.into()
+            });
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
     if !status.success() {
+        if let Some(cpu) = limits.limits.cpu
+            && killed(status)
+        {
+            return Err(format!(
+                "{TIMED_OUT}: killed at the CPU-time limit of {cpu} s"
+            ));
+        }
         let msg = std::fs::read_to_string(&errors).unwrap_or_default();
-        return Err(msg
-            .lines()
-            .rfind(|l| !l.is_empty())
-            .unwrap_or("crashed")
-            .to_string());
+        // The last line, or the last that names a memory limit: Rust writes a note after its
+        // `memory allocation of … failed`.
+        let markers = oom_markers(limits.lang);
+        let memory = msg.lines().rfind(|l| markers.iter().any(|w| l.contains(w)));
+        // The program's own text, behind a prefix of the grader's: it can make its failure
+        // `memory_limit` (its runtime's out-of-memory message) or `crashed`, both tallied,
+        // never a fault of the harness or a net (`PROGRAM`, `PROGRAM_OOM`).
+        if let Some(line) = memory {
+            return Err(format!("{PROGRAM_OOM}{line}"));
+        }
+        return Err(match msg.lines().rfind(|l| !l.is_empty()) {
+            Some(line) => format!("{PROGRAM}{line}"),
+            None => "crashed".into(),
+        });
     }
     let end = key.map_or("end\n".to_string(), |k| format!("end {k}\n"));
     // The Rust runtime always writes a `heap` line before `end`.
@@ -1894,6 +2766,9 @@ pub fn grade_lang(task: &str, lang: Lang, src: &str) -> Grade {
 /// The grade has a deadline ([`GRADE_DEADLINE`]): past it, the case in progress is cut short
 /// and the grade is `over_time` (ADR-0042 decision 12).
 pub fn grade_files(task: &str, lang: Lang, files: &[(String, String)], hidden: bool) -> Grade {
+    if let Err(e) = check_limits(task) {
+        return harness_fault(false, 0, cases(task, hidden).len(), &e);
+    }
     with_grade_deadline(|| match lang {
         Lang::Onuri(c) => grade_onuri(task, c, files, hidden),
         Lang::Rust => grade_rust_files(task, files, hidden),
@@ -1999,6 +2874,7 @@ pub fn grade_outcome(
     path: &std::path::Path,
     visible_only: bool,
 ) -> Result<Report, String> {
+    check_limits(task)?;
     let files = load_submission(path, lang)?;
     let g = grade_files(task, lang, &files, !visible_only);
     let opt = |s: &Option<String>| s.as_deref().map_or("null".into(), json_str);
@@ -2009,8 +2885,29 @@ pub fn grade_outcome(
         (_, true) => ", \"harness_error\": true",
         _ => "",
     };
+    // The record's fields (ADR-0054 decision 3), each only when it has something to say, so the
+    // line of a passing grade of a native language is as before.
+    let mut record = String::new();
+    if let Some(f) = g.failure {
+        record += &format!(", \"failure\": \"{}\"", f.as_str());
+    }
+    if g.wall_net {
+        record += ", \"wall_net\": true";
+    }
+    if !g.flags.is_empty() {
+        let words: Vec<String> = g.flags.iter().map(|w| json_str(w)).collect();
+        record += &format!(", \"flags\": [{}]", words.join(", "));
+    }
+    if !g.steps.is_empty() {
+        let steps: Vec<String> = g
+            .steps
+            .iter()
+            .map(|n| n.map_or("null".into(), |n| n.to_string()))
+            .collect();
+        record += &format!(", \"steps\": [{}]", steps.join(", "));
+    }
     let detail = format!(
-        "{{\"passed\": {}, \"total\": {}, \"detail\": {}{late}}}",
+        "{{\"passed\": {}, \"total\": {}, \"detail\": {}{record}{late}}}",
         g.passed,
         g.total,
         opt(&g.detail)

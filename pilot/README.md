@@ -188,7 +188,7 @@ and `grade_ts` (`node`, which strips the types). Reference solutions: `reference
   is still possible in every baseline language, Rust included**: reading the process's initial
   environment (`ps -E`, `/proc/self/environ`), finding the open file (`lsof`), starting
   subprocesses, digging through interpreter frames in Python, or `unsafe` code in Rust. The
-  grader does not reject such programs. It adds `review by hand: uses ...` to the researchers'
+  grader does not reject such programs. It adds `flagged (recorded): uses ...` to the researchers'
   `detail` field when the source mentions `os.`, `sys.`, `subprocess`, `ctypes`, `gc.`,
   `__import__`, `builtins` (Python), `process.`, `fs`, `child_process`, `require(`, `import(`,
   `globalThis`, `prototype` (TypeScript), or `unsafe`, `std::env`, `std::fs`, `std::process`,
@@ -250,15 +250,82 @@ loop that does not end (ADR-0042); no other program's count is affected. A run a
 a memory limit: 2^25 interpreter slots, an object's record counting one, globals included
 (the error `memory limit`), and the child process of a case 4 GiB of address space on Unix (a
 failure of that case that names the limit). Before the cases, another child process of `pilot`
-compiles and checks the submission, once, under the same address-space limit and 30 s: its
+compiles and checks the submission, once, under the same address-space limit, 30 s of CPU and a 120 s wall-clock net: its
 first error is the grade's error, as text, and a compile past a limit is `compile exceeded the
-time limit …` or `… the memory limit …`. It writes the checked module (`ir::wire`, a binary
+time limit …`, `… the CPU-time limit …` or `… the memory limit …`. It writes the checked module (`ir::wire`, a binary
 form of the whole module) that each case's child loads and verifies, so a submission is not
 compiled again per case (ADR-0042 decision 9). Every child also has a CPU-time limit (its wall
-limit plus 5 s), so it ends even if the grader is killed (decision 12). A const holds at most 2^16 values and
+limit plus 5 s; the compile child 30 s), so it ends even if the grader is killed (decision 12). A const holds at most 2^16 values and
 a type at most 2^14 parts (compile errors, decision 10). The `pilot` process itself never
 compiles a submission; grade submissions you do not trust through the `pilot` binary, not in
 process (ADR-0042 decisions 6 and 9). A task
 text may state per-case limits
 (`**Time limit per case:** Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.`);
-the graders apply them (ADR-0020).
+the graders apply them (ADR-0020), the native seconds as CPU time (ADR-0054 decision 2).
+
+**Limits per grade (ADR-0054).** An active task's text states its limits in one shared
+paragraph, word for word the one `bench::limits_paragraph(rust, python, ts)` writes (line breaks
+may fall anywhere; `bench::limits` compares the words and rejects any other text):
+
+> **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
+> together; Rust R s, Python P s and TypeScript T s of CPU time (user and system) per case. A
+> plain operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter
+> slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). Stack:
+> Rust and Python run with an 8 MiB main-thread stack that the program cannot raise (Python:
+> about 15,000 frames after `sys.setrecursionlimit`; its default limit is 1,000). TypeScript's
+> recursion room is set by Node.js itself, about 12,000 frames, and does not change. Threads get
+> their runtime's default stack (Python 8 MiB, Rust 2 MiB, a Node.js `Worker` 4 MiB) unless the
+> program sets a size, and each thread's full stack size counts toward the memory limit, used or
+> not. Onuri allows 65,536 nested calls. The
+> cases of one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations
+> that are slow per step (front inserts into large vectors, large allocations) can reach it
+> before the steps run out. A program reads only its input and writes only its output; it
+> starts no other process. Threads are allowed. A program that breaks this rule is recorded;
+> the sandbox, not a review, enforces it.
+
+R, P and T are whole seconds from 1 to 600 (`S + 1000 × (C − S)`, rounded up, at least 1 s). A
+text whose limits paragraph does not read is never graded: `pilot grade` exits with 2. A task
+whose text has no limits paragraph keeps the earlier defaults: Onuri `DEFAULT_ONURI_STEPS`
+(2·10^9) per case and a 30 s case clock; Rust, Python and TypeScript a 30 s wall clock and no
+`RLIMIT_CPU`; and, as for every task, the memory, file, stack and core limits, `oom_score_adj`
+and the shared 2,700 s net below.
+The grader then applies:
+
+- **Onuri:** one pool of 1.6·10^9 steps per grade; each case's budget is what the earlier cases
+  left, and the case that spends it is `timed out` and ends the grade. Each case's child reports
+  its steps, and the researchers' line lists them (`"steps": [...]`).
+- **Rust, Python, TypeScript, every case:** `RLIMIT_DATA` 2 GiB (TypeScript 3 GiB, with
+  `--max-old-space-size=2048`), no `RLIMIT_AS` (ADR-0054 amendment 1: it counts reservations,
+  which failed `.ts` type stripping and threaded Rust and Python; shared mappings are the
+  per-grade cgroup's, and their words are flagged), `RLIMIT_FSIZE` 256 MiB, no core files (soft
+  and hard) and `oom_score_adj` 1000 (a preference the program can undo); with stated limits
+  also `RLIMIT_CPU` = the stated seconds and a wall-clock net of `2 L + 30 s`. The flagged words
+  (ADR-0054 amendment 4: the words from before ADR-0054, plus qualified forms such as Python
+  `os.fork`, `os.exec…`, `from os import`, `mmap`, TypeScript `node:cluster`, Rust
+  `process::Command`, `libc::`, `mmap`; the lists are `pilot::RUST_FLAGS`, `PYTHON_FLAGS`,
+  `TS_FLAGS`) are recorded only: no reviewer reads them, they never change a result, and they
+  are easy to avoid, so no safety claim rests on them.
+- **Compiles:** Onuri's compile child 30 s of CPU and a 120 s wall-clock net; `rustc`, Python's
+  compile check and `node --check` 120 s of CPU, `RLIMIT_DATA` 4 GiB and a 240 s net. A cut is
+  a compile failure.
+- **The grade's net:** the cases of every grade share 2,700 s of wall-clock time; a case cut by a
+  net, and every case after it, fails as `wall_net`, a tallied failure, never `over_time`.
+- **Stack:** every case, in all four languages, runs with `RLIMIT_STACK` 8 MiB, soft and hard
+  (ADR-0054 amendment 2): glibc sizes a thread's stack from it and `RLIMIT_DATA` counts that
+  stack, so a host's larger stack limit would shrink a threaded program's room. Measured: Python
+  reaches about 15,000 frames on its main thread after `sys.setrecursionlimit` (more on a
+  thread given a larger stack size, which counts toward the memory limit). The interpreter's
+  own 512 MiB thread is unaffected (`interp::with_stack`; a thread's stack is a mapping of its
+  own).
+- **Kinds come from the grader's own facts:** a native program's error text is shown after
+  `program: ` and is always `crashed`, so a program cannot name its own kind (a fault of the
+  harness, `wall_net`); a native case past its memory limit is `crashed` here, and `sandbox.py`
+  makes a kill in the grade's cgroup `memory_limit`. A toolchain that is not installed is a
+  fault of the harness (exit 3), never the program's compile error.
+- **The record:** the researchers' line gains `"failure"` (the first failure's kind:
+  `timed_out`, `wall_net`, `memory_limit`, `crashed`, `wrong_output`, `compile_error`),
+  `"wall_net": true` when a net cut the grade, and `"flags"` (the flagged words used; a flag
+  never changes a grade's result). Each key appears only when it has something to say.
+- **The probe** (ADR-0042 decision 13) runs under the largest limits a child gets (CPU 2,705 s,
+  no address-space limit, 4 GiB of data, 256 MiB files), so a harder limit around the grader
+  fails `pilot grade` with exit 2 instead of failing a case.
