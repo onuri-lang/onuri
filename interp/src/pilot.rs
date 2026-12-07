@@ -1321,6 +1321,7 @@ fn probe_limits(onuri_mem: u64) -> Rlimits {
         // for none either, so a limit around the grader fails it.
         addr: Some(UNLIMITED),
         fsize: Some(NATIVE_FSIZE_BYTES),
+        stack: Some(CASE_STACK_BYTES),
         oom_first: true,
     }
 }
@@ -1458,6 +1459,9 @@ struct Rlimits {
     addr: Option<u64>,
     /// `RLIMIT_FSIZE`, bytes: the largest file the process writes.
     fsize: Option<u64>,
+    /// `RLIMIT_STACK`, bytes, soft and hard: the main thread's stack, and the default size of
+    /// a thread's stack in glibc, which `RLIMIT_DATA` counts (ADR-0054 amendment 2).
+    stack: Option<u64>,
     /// Set `oom_score_adj` to 1000, so that the kernel's out-of-memory killer prefers the
     /// case to the grader (ADR-0054 decision 2, host net 2). A preference only: the program
     /// can write 0 to it again (measured inside a case), and nothing rests on it: a kill in
@@ -1475,6 +1479,7 @@ impl Rlimits {
         Rlimits {
             cpu: Some(wall.as_secs() + u64::from(wall.subsec_nanos() > 0) + 5),
             addr: Some(mem),
+            stack: Some(CASE_STACK_BYTES),
             oom_first: true,
             ..Rlimits::default()
         }
@@ -1502,6 +1507,10 @@ impl Rlimits {
         if let Some(t) = self.cpu {
             set.push(format!("ulimit -t {t}"));
         }
+        // `ulimit -s` sets the soft and the hard limit: the program cannot raise it again.
+        if let Some(b) = self.stack {
+            set.push(format!("ulimit -s {}", b / 1024));
+        }
         // No core files, soft and hard, for every child: a crash then starts no core handler
         // of the host (such as `apport`, outside the grade's cgroup), and the child cannot
         // raise the limit again (security review of #232, note 4).
@@ -1510,6 +1519,14 @@ impl Rlimits {
         s + &set.join(" && ")
     }
 }
+
+/// `RLIMIT_STACK` of every case, soft and hard, in all four languages (ADR-0054 amendment 2):
+/// 8 MiB. glibc sizes a thread's stack from the soft limit and `RLIMIT_DATA` counts it, so a
+/// host's larger stack limit would shrink a threaded program's room under the stated memory
+/// limit (measured: 64 Python threads of 16 MiB fail under `RLIMIT_DATA` 2 GiB at 16 MiB of
+/// stack, pass at 8 MiB). The interpreter's own 512 MiB thread (`interp::with_stack`) is a
+/// mapping of its own, which `RLIMIT_STACK` does not limit.
+pub const CASE_STACK_BYTES: u64 = 8 << 20;
 
 /// An [`Rlimits`] value that sets the limit to `unlimited`, which fails where a harder limit
 /// is set around the grader.
@@ -1843,6 +1860,7 @@ fn native_rlimits(lang: Lang) -> Rlimits {
         data: Some(data),
         addr: None,
         fsize: Some(NATIVE_FSIZE.load(std::sync::atomic::Ordering::SeqCst)),
+        stack: Some(CASE_STACK_BYTES),
         oom_first: true,
     }
 }

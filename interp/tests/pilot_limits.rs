@@ -12,10 +12,11 @@ use onuri_interp::bench::{
 };
 use onuri_interp::front::Candidate;
 use onuri_interp::pilot::{
-    Failure, GRADE_NET, Grade, Lang, NATIVE_COMPILE_WALL, NATIVE_DATA_BYTES, NATIVE_FSIZE_BYTES,
-    ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, TS_DATA_BYTES, grade_files, isolate_onuri_runs,
-    onuri_pool, onuri_steps_per_case, run_timeout, set_grade_net, set_native_compile_limits,
-    set_native_fsize, set_onuri_compile_cpu, set_onuri_compile_timeout, set_onuri_pool,
+    CASE_STACK_BYTES, Failure, GRADE_NET, Grade, Lang, NATIVE_COMPILE_WALL, NATIVE_DATA_BYTES,
+    NATIVE_FSIZE_BYTES, ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, TS_DATA_BYTES, grade_files,
+    isolate_onuri_runs, onuri_pool, onuri_steps_per_case, run_timeout, set_grade_net,
+    set_native_compile_limits, set_native_fsize, set_onuri_compile_cpu, set_onuri_compile_timeout,
+    set_onuri_pool,
 };
 
 const PILOT: &str = env!("CARGO_BIN_EXE_pilot");
@@ -556,6 +557,55 @@ fn cases_cannot_dump_core() {
     assert!(detail(&g).contains("core 0 0 refused"), "{}", detail(&g));
 }
 
+/// Every case runs with an 8 MiB stack limit, soft and hard (ADR-0054 amendment 2), which it
+/// cannot raise, in each native language.
+#[cfg(target_os = "linux")]
+#[test]
+fn cases_have_a_stack_limit_they_cannot_raise() {
+    let _s = serial();
+    assert_eq!(CASE_STACK_BYTES, 8 << 20);
+    let name = pool_task("limits-stack", 60);
+    for lang in natives() {
+        let probe = match lang {
+            Lang::Python => {
+                "import resource\nl = [x.split()[-3:-1] for x in open('/proc/self/limits') if x.startswith('Max stack size')][0]\ntry:\n    resource.setrlimit(resource.RLIMIT_STACK, (16 << 20, 16 << 20))\n    raised = 'raised'\nexcept ValueError:\n    raised = 'refused'\nraise RuntimeError('stack %s %s %s' % (l[0], l[1], raised))"
+            }
+            Lang::Ts => {
+                "import * as fsx from \"node:fs\";\nconst l = fsx.readFileSync(\"/proc/self/limits\", \"utf-8\").split(\"\\n\").find((x) => x.startsWith(\"Max stack size\"))!.trim().split(/ +/);\nthrow new Error(\"stack \" + l[l.length - 3] + \" \" + l[l.length - 2]);"
+            }
+            _ => {
+                "    let t = std::fs::read_to_string(\"/proc/self/limits\").unwrap();\n    let l: Vec<&str> = t.lines().find(|l| l.starts_with(\"Max stack size\")).unwrap().split_whitespace().collect();\n    eprintln!(\"stack {} {}\", l[l.len() - 3], l[l.len() - 2]);\n    std::process::exit(1);"
+            }
+        };
+        let g = grade_files(name, lang, &echo(lang, probe), true);
+        let want = if lang == Lang::Python {
+            "stack 8388608 8388608 refused"
+        } else {
+            "stack 8388608 8388608"
+        };
+        assert!(detail(&g).contains(want), "{lang:?}: {}", detail(&g));
+    }
+}
+
+/// The interpreter still gets its 512 MiB thread stack under a case's 8 MiB `RLIMIT_STACK`
+/// (a thread's stack is a mapping of its own, which `RLIMIT_STACK` does not limit): an Onuri
+/// program that recurses 60,000 calls deep, far past what 8 MiB holds, passes in its child.
+#[test]
+fn the_interpreter_keeps_its_large_stack_in_a_case() {
+    let _s = serial();
+    let name = pool_task("limits-deep", 60);
+    isolate_onuri_runs(PILOT.into());
+    let lang = Lang::Onuri(Candidate::A);
+    let deep = "fn down(n: u32) -> u32 {\n    if n == 0u32 {\n        return 0u32;\n    }\n    return down(n - 1u32) + 1u32;\n}\n\n";
+    let mut files = echo(
+        lang,
+        "    if down(60000u32) != 60000u32 {\n        output(7u32);\n    }",
+    );
+    files[0].1 = format!("{deep}{}", files[0].1);
+    let g = grade_files(name, lang, &files, true);
+    assert!(g.ok(), "{g:?}");
+}
+
 /// The security review of #232, objection 1: a native case that runs the grader itself (an
 /// oracle that would pass without solving) gets no grade. Here this holds because the case's
 /// `RLIMIT_CPU` (60 s) is below the CPU limit the nested grader's probe asks for (2,705 s), so
@@ -656,12 +706,14 @@ fn threaded_programs_pass_under_the_exact_limits() {
     for lang in natives() {
         // The threads hold their memory together (a barrier), as the amendment judge's did:
         // under a 4 GiB `RLIMIT_AS` both fail (measured: Python cannot start them all, Rust
-        // aborts on an allocation). Python's threads hold 1 MiB each: with 16 MiB each (1 GiB
-        // in all) the CI runner's Python failed with `MemoryError` under `RLIMIT_DATA` 2 GiB,
-        // which this machine's Python 3.10 did not; the cause is not established.
+        // aborts on an allocation). Each thread holds 16 MiB (1 GiB in all). A thread's stack is
+        // a private writable mapping of `RLIMIT_STACK`'s size (glibc's default), which
+        // `RLIMIT_DATA` counts: under 16 MiB of stack this program fails (64 × 16 MiB of
+        // stacks + 1 GiB > 2 GiB; measured), under 8 MiB it passes. So every case gets
+        // `RLIMIT_STACK` 8 MiB whatever the host's (ADR-0054 amendment 2).
         let threads = match lang {
             Lang::Python => {
-                "import threading\nkeep = []\nbar = threading.Barrier(65)\ndef work(i):\n    b = bytearray(1 << 20)\n    for j in range(0, len(b), 4096): b[j] = i % 256\n    keep.append(b)\n    bar.wait(timeout=20)\nts = [threading.Thread(target=work, args=(i,)) for i in range(64)]\nfor t in ts: t.start()\nbar.wait(timeout=20)\nfor t in ts: t.join()\nassert len(keep) == 64\nbig = bytearray(512 << 20)\nfor j in range(0, len(big), 4096): big[j] = 1"
+                "import threading\nkeep = []\nbar = threading.Barrier(65)\ndef work(i):\n    b = bytearray(16 << 20)\n    for j in range(0, len(b), 4096): b[j] = i % 256\n    keep.append(b)\n    bar.wait(timeout=20)\nts = [threading.Thread(target=work, args=(i,)) for i in range(64)]\nfor t in ts: t.start()\nbar.wait(timeout=20)\nfor t in ts: t.join()\nassert len(keep) == 64\nbig = bytearray(512 << 20)\nfor j in range(0, len(big), 4096): big[j] = 1"
             }
             Lang::Rust => {
                 "    let bar = std::sync::Arc::new(std::sync::Barrier::new(64));\n    let hs: Vec<_> = (0..64u64)\n        .map(|i| {\n            let bar = bar.clone();\n            std::thread::spawn(move || {\n                let v: Vec<Vec<u64>> = (0..256).map(|k| vec![i + k; 1024]).collect();\n                bar.wait();\n                let w: Vec<Vec<u64>> = (0..256).map(|k| vec![i + k; 1024]).collect();\n                v.iter().chain(w.iter()).map(|x| x[7]).sum::<u64>()\n            })\n        })\n        .collect();\n    let s: u64 = hs.into_iter().map(|h| h.join().unwrap()).sum();\n    let big = vec![1u8; 512 << 20];\n    if s == 0 || big[big.len() - 1] != 1 {\n        return;\n    }"
@@ -669,7 +721,14 @@ fn threaded_programs_pass_under_the_exact_limits() {
             _ => continue,
         };
         let g = grade_files(name, lang, &echo(lang, threads), true);
-        assert!(g.ok(), "{lang:?}: {g:?}");
+        // The stack limit the case inherits from this process, for the failure message.
+        let stack = std::fs::read_to_string("/proc/self/limits")
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("Max stack size"))
+            .unwrap_or("")
+            .to_string();
+        assert!(g.ok(), "{lang:?} ({stack}): {g:?}");
     }
 }
 
@@ -904,6 +963,8 @@ fn the_probe_runs_under_the_largest_limits() {
         // A TypeScript case has no address-space limit, so any limit around the grader fails.
         (&format!("ulimit -v {} &&", 32u64 << 20) as &str, 2),
         (&format!("ulimit -d {} &&", (4u64 << 20) - 1), 2),
+        // Every case gets 8 MiB of stack, soft and hard (amendment 2).
+        ("ulimit -s 8191 &&", 2),
         (
             &format!("ulimit -f {} &&", (NATIVE_FSIZE_BYTES >> 9) - 1),
             2,
