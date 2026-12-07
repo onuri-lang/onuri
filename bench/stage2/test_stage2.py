@@ -973,13 +973,53 @@ class SecurityReview(unittest.TestCase):
         res = sandbox.preflight("/x", "router", ("python",), run=self.fake_run(dict(hidden, **{"list /sub": True})))
         self.assertIs(res["case_view_ok"], False)
 
+    def compile_run(self, grader_error, control_compiles=True):
+        def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
+            src = open(os.path.join(sub, "main.rs")).read()
+            if "/opt/grader/grader" in src:
+                if grader_error is None:
+                    return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "case 0"}), "{}", 1
+                return json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": grader_error}), "{}", 1
+            if control_compiles:
+                return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "case 0"}), "{}", 1
+            return json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": "mismatched types"}), "{}", 1
+        return run
+
     def test_the_compile_view_check(self):
-        refused = lambda *a, **k: (json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": "e"}), "{}", 1)
-        self.assertTrue(sandbox.compile_view_check("/x", "router", refused)["ok"])
-        read = lambda *a, **k: (json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "e"}), "{}", 1)
-        c = sandbox.compile_view_check("/x", "router", read)
+        refused = "error: couldn't read `/opt/grader/grader`: Permission denied (os error 13)"
+        self.assertTrue(sandbox.compile_view_check("/x", "router", self.compile_run(refused))["ok"])
+        # The grader read at compile time: the probe compiles.
+        c = sandbox.compile_view_check("/x", "router", self.compile_run(None))
         self.assertFalse(c["ok"])
-        self.assertIn("not refused at compile time", c["why"])
+        self.assertIn("not refused for reading the grader", c["why"])
+        # A compile failure for another reason is not a refusal (security review round 3).
+        c = sandbox.compile_view_check("/x", "router", self.compile_run("error[E0308]: mismatched types"))
+        self.assertFalse(c["ok"])
+        # A probe broken for every file: the control fails the check.
+        c = sandbox.compile_view_check("/x", "router", self.compile_run(refused, control_compiles=False))
+        self.assertFalse(c["ok"])
+        self.assertIn("the control", c["why"])
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
+                         "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (the real grading path)")
+    def test_the_compile_view_check_with_the_real_grader(self):
+        pilot = os.environ["ONURI_PILOT"]
+        for task in ("router", "bitrev"):
+            c = sandbox.compile_view_check(pilot, task, sandbox.run_grader_as)
+            self.assertTrue(c["ok"], f"{task}: {c['why']}")
+        only, control = sandbox.exec_only, sandbox.COMPILE_VIEW_CONTROL
+        try:
+            sandbox.exec_only = lambda grader, workdir: grader  # the grader readable
+            c = sandbox.compile_view_check(pilot, "router", sandbox.run_grader_as)
+            self.assertFalse(c["ok"])
+            self.assertIn("not refused for reading the grader", c["why"])
+            sandbox.exec_only = only
+            sandbox.COMPILE_VIEW_CONTROL = "/nonexistent/control"  # a probe that cannot compile
+            c = sandbox.compile_view_check(pilot, "router", sandbox.run_grader_as)
+            self.assertFalse(c["ok"])
+            self.assertIn("the control", c["why"])
+        finally:
+            sandbox.exec_only, sandbox.COMPILE_VIEW_CONTROL = only, control
 
     @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
                          "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (the real grading path)")
@@ -1295,8 +1335,10 @@ class Preflight(unittest.TestCase):
             masked = "/usr/bin/unshare" in extra
             rs = os.path.join(sub, "main.rs")
             if not masked and native_ns and onuri and os.path.exists(rs) and "include_bytes" in open(rs).read():
-                return (json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": "couldn't read"}),
-                        "{}", 1)
+                if "/opt/grader/grader" in open(rs).read():
+                    e = "error: couldn't read `/opt/grader/grader`: Permission denied (os error 13)"
+                    return json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": e}), "{}", 1
+                return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "case 0"}), "{}", 1
             main = os.path.join(sub, "main.py")
             if not masked and native_ns and onuri and os.path.exists(main) and "CASE-VIEW" in open(main).read():
                 seen = {k: False for k in ("list /opt/grader", "read the grader", "run the grader", "list /sub",

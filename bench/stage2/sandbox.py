@@ -1711,27 +1711,45 @@ def case_view_check(grader, task, run):
             "kind": "case_view", "ok": ok, "exit": code, "why": why, "stderr": err[-500:], "seen": seen}
 
 
-# A Rust submission that reads the grader at compile time (security review of #230, round 2).
-COMPILE_VIEW_PROBE = 'static G: &[u8] = include_bytes!("/opt/grader/grader");\nfn main() { host::output(G.len() as u32); }\n'
+# A Rust submission that reads a file at compile time (security review of #230, round 2). It
+# uses no host function, so it compiles the same on every task.
+COMPILE_VIEW_PROBE = 'static G: &[u8] = include_bytes!("{path}");\nfn main() {{ std::hint::black_box(G.len()); }}\n'
+# A file every grading view can read: the control.
+COMPILE_VIEW_CONTROL = "/etc/os-release"
 
 
 def compile_view_check(grader, task, run):
-    """No compile step can read the grader (`exec_only`): a Rust submission with
-    `include_bytes!("/opt/grader/grader")` must not compile. Graded as a real submission; anything
-    but `compiled: false` fails the check (fail closed)."""
-    with tempfile.TemporaryDirectory(prefix="onuri-compileview-") as sub:
-        with open(os.path.join(sub, "main.rs"), "w") as f:
-            f.write(COMPILE_VIEW_PROBE)
-        try:
-            out, err, code = run(grader, task, "rust", sub, True, timeout=PREFLIGHT_TIMEOUT)
-        except Exception as e:  # noqa: BLE001
-            out, err, code = "", f"{type(e).__name__}: {e}", None
-    g, why = classify(out, err, code)
-    ok = why is None and g.get("compiled") is False
-    return {"check": "no compile step can read the grader (Rust include_bytes!)", "lang": "rust",
-            "kind": "compile_view", "ok": ok, "exit": code,
-            "why": None if ok else f"the probe was not refused at compile time: {out[:200]} {why or ''}",
-            "stderr": err[-500:]}
+    """No compile step can read the grader (`exec_only`). A Rust submission with
+    `include_bytes!("/opt/grader/grader")` must fail to compile **because it cannot read the
+    grader** (the compiler's error names the path and the refused read), and the same probe on a
+    file the view can read (the control) must compile: a probe that fails for any other reason
+    fails the check (security review of #230, round 3). Fail closed."""
+    def grade(path):
+        with tempfile.TemporaryDirectory(prefix="onuri-compileview-") as sub:
+            with open(os.path.join(sub, "main.rs"), "w") as f:
+                f.write(COMPILE_VIEW_PROBE.format(path=path))
+            try:
+                out, err, code = run(grader, task, "rust", sub, True, timeout=PREFLIGHT_TIMEOUT)
+            except Exception as e:  # noqa: BLE001
+                out, err, code = "", f"{type(e).__name__}: {e}", None
+        g, why = classify(out, err, code)
+        text = str(g.get("error") or "") + " " + str((parse_grade(err) or {}).get("detail") or "")
+        return g, why, text, code, err
+    g, why, text, code, err = grade("/opt/grader/grader")
+    refused = (why is None and g.get("compiled") is False and "/opt/grader/grader" in text
+               and ("couldn't read" in text or "Permission denied" in text))
+    cg, cwhy, ctext, _, _ = grade(COMPILE_VIEW_CONTROL)
+    control = cwhy is None and cg.get("compiled") is True
+    ok = refused and control
+    whys = []
+    if not refused:
+        whys.append(f"the grader's probe was not refused for reading the grader: {text.strip()[:200]} {why or ''}")
+    if not control:
+        whys.append(f"the control (a readable file) did not compile, so the probe is broken: {ctext.strip()[:200]} "
+                    f"{cwhy or ''}")
+    return {"check": "no compile step can read the grader (Rust include_bytes!, with a readable control)",
+            "lang": "rust", "kind": "compile_view", "ok": ok, "exit": code,
+            "why": "; ".join(whys) or None, "stderr": err[-500:]}
 
 
 def host_nets_check(grader):
