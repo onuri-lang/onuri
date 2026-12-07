@@ -627,7 +627,13 @@ fn a_program_cannot_name_its_own_failure_kind() {
     let name = pool_task("limits-spoof", 60);
     let mut spoofs: Vec<(Lang, String)> = Vec::new();
     if have("python3") {
-        for prefix in ["harness fault", "wall net", "timed out", "crashed (x"] {
+        for prefix in [
+            "harness fault",
+            "wall net",
+            "timed out",
+            "crashed (x",
+            "memory limit",
+        ] {
             spoofs.push((
                 Lang::Python,
                 format!("X = type({prefix:?}, (Exception,), {{}})\nraise X(\"pretend\")"),
@@ -678,14 +684,15 @@ fn a_malformed_limits_paragraph_is_never_graded() {
 }
 
 /// Review of #232, B4: a toolchain that is not installed is a fault of the harness, never the
-/// program's compile error. `pilot grade` runs with a `PATH` that has `unshare` and `python3`
-/// but neither `node` nor `rustc`.
+/// program's compile error. `pilot grade` runs with a `PATH` that has `unshare`, `python3` and
+/// `cat` but neither `node` nor `rustc`.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_missing_toolchain_is_a_fault_of_the_harness() {
     let bin = std::env::temp_dir().join(format!("onuri-limits-path-{}", std::process::id()));
     std::fs::create_dir_all(&bin).unwrap();
-    for tool in ["unshare", "python3"] {
+    // `cat`: `pilot`'s namespace check reads `/proc/1/comm` with it.
+    for tool in ["unshare", "python3", "cat"] {
         let Some(found) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|d| d.join(tool))
             .find(|p| p.is_file())
