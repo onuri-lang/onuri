@@ -1164,36 +1164,177 @@ class Record(unittest.TestCase):
         # Unknown steps: the third way gives no verdict.
         self.assertIsNone(guard.criterion_4c(rs, {})["onuri_steps_rule"]["met"])
 
-    def test_flag_review(self):
-        out = tempfile.mkdtemp(prefix="stage2-review-")
+    def test_a_flagged_pass_with_no_review_gives_the_ordinary_verdict(self):
+        # ADR-0054 Amendment 4 item 2: flags are record-only; no review file, no pending state.
+        out = tempfile.mkdtemp(prefix="stage2-flags-")
         try:
-            rs = probe()
-            rs[2].update(flags=["subprocess"])   # t0.python passes, flagged
-            rs[7].update(flags=["open("])        # t1.ts passes, flagged
-            summary = {"mode": "probe", "task_names": TASKS12}
+            rs = probe(fail=[(t, "onuri") for t in TASKS12[:7]])
+            rs[2].update(flags=["subprocess"], flag_locations=[{"word": "subprocess", "file": "main.py", "line": 3}])
             with contextlib.redirect_stdout(io.StringIO()):
-                s1 = guard.summarize(dict(summary), [dict(r) for r in rs], out, {})
-            self.assertEqual(s1["verdict"], "pending_review")
-            self.assertEqual([e["status"] for e in s1["flag_review"]], ["pending", "pending"])
-            # A flag alone fails nothing.
-            self.assertTrue(all(r["final_ok"] for r in s1["attempts"]))
-            os.makedirs(os.path.join(out, "reviews"))
-            for name, verdict in (("t0.python", "fails"), ("t1.ts", "passes")):
-                with open(os.path.join(out, "reviews", f"{name}.json"), "w") as f:
-                    json.dump({"attempt": name, "verdict": verdict, "words": [], "finding": "f", "reviewer": "r"}, f)
-            with contextlib.redirect_stdout(io.StringIO()):
-                s2 = guard.recompute(out)
-            self.assertNotEqual(s2["verdict"], "pending_review")
-            t0 = next(r for r in s2["attempts"] if r["task"] == "t0" and r["lang"] == "python")
-            self.assertEqual((t0["final_ok"], t0["failure_kind"]), (False, "rule_violation"))
-            self.assertEqual(s2["by_language"]["python"]["failed_by_review"], 1)
-            self.assertIn("t0", s2["can_separate"])
-            # Recomputing again gives the same.
-            with contextlib.redirect_stdout(io.StringIO()):
-                s3 = guard.recompute(out)
-            self.assertEqual(s3["can_separate"], s2["can_separate"])
+                s1 = guard.summarize({"mode": "probe", "task_names": TASKS12}, [dict(r) for r in rs], out, {})
+            self.assertEqual(s1["verdict"], "stands")
+            self.assertEqual(s1["verdict_if_flagged_fail"], "stands")
+            self.assertTrue(all(r["final_ok"] for r in s1["attempts"] if r["lang"] != "onuri" or r["task"] not in TASKS12[:7]))
+            self.assertEqual(s1["by_language"]["python"]["flagged"], 1)
+            self.assertEqual(s1["by_language"]["python"]["flagged_passes"], 1)
+            self.assertEqual(s1["public_summary"]["by_language"]["python"]["flagged_passes"], 1)
+            self.assertEqual(s1["flagged_attempts"][0]["where"][0]["line"], 3)
+            self.assertFalse(os.path.exists(os.path.join(out, "reviews")))
         finally:
             shutil.rmtree(out)
+
+
+class FlagSensitive(unittest.TestCase):
+    """ADR-0054 Amendment 4 item 5: the verdict with every tallied flagged pass counted as a
+    failure; if it differs from the ordinary one, the verdict is `flag_sensitive`."""
+
+    def test_one_flagged_pass_decides_on_a_task_that_all_passed(self):
+        # 5 tasks separate (a ceiling); a flagged pass on a sixth task, all of whose attempts
+        # passed, would make it 6 if it failed: `stands`. Flag-sensitive.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:5]])
+        next(r for r in rs if r["task"] == "t7" and r["lang"] == "rust").update(flags=["unsafe"])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual((pv["verdict_ordinary"], pv["verdict_if_flagged_fail"]), ("ceiling", "stands"))
+        self.assertEqual(pv["verdict"], "flag_sensitive")
+
+    def test_the_same_flagged_pass_on_a_task_that_separates_changes_nothing(self):
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:5]])
+        next(r for r in rs if r["task"] == "t0" and r["lang"] == "rust").update(flags=["unsafe"])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual(pv["verdict"], "ceiling")
+        self.assertEqual(pv["verdict_if_flagged_fail"], "ceiling")
+
+    def test_every_new_pass_flagged(self):
+        # 6 tasks separate (stands); with every new pass flagged, no new attempt passes: a floor.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:6]], reused_python=True)
+        for r in rs:
+            if not r["reused"] and r["final_ok"]:
+                r["flags"] = ["os."]
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual((pv["verdict_ordinary"], pv["verdict_if_flagged_fail"]), ("stands", "floor"))
+        self.assertEqual(pv["verdict"], "flag_sensitive")
+
+    def test_a_flagged_failure_changes_nothing(self):
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:5]])
+        next(r for r in rs if r["task"] == "t0" and r["lang"] == "onuri").update(flags=["x"])
+        self.assertEqual(guard.probe_verdict(rs, TASKS12)["verdict"], "ceiling")
+
+    def test_incomplete_settles_only_when_the_flagged_ends_agree(self):
+        # 5 tasks separate, one attempt untallied on a task that cannot reach the floor or 6 by
+        # itself... and a flagged pass on an all-pass task: the ordinary ends say ceiling or
+        # stands; nothing is settled.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:5]], null=[("t9", "ts")])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual(pv["verdict"], "incomplete")
+        self.assertIsNone(pv["verdict_if_complete"])
+        # 6 separate and an untallied attempt: ordinary settles on stands; a flagged pass that
+        # could not change it keeps it settled.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:6]], null=[("t9", "ts")])
+        next(r for r in rs if r["task"] == "t0" and r["lang"] == "rust").update(flags=["unsafe"])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual((pv["verdict_if_complete"], pv["verdict_ordinary"], pv["verdict_if_flagged_fail"]),
+                         ("stands", "stands", "stands"))
+        # 5 separate, the untallied attempt on a separating task (it cannot change separation),
+        # and a flagged pass on an all-pass task: ordinary settles on ceiling, flagged on stands.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:5]], null=[("t0", "ts")])
+        next(r for r in rs if r["task"] == "t7" and r["lang"] == "rust").update(flags=["unsafe"])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual((pv["verdict_ordinary"], pv["verdict_if_flagged_fail"]), ("ceiling", "stands"))
+        self.assertIsNone(pv["verdict_if_complete"])
+        self.assertIn("flag_sensitive once complete", pv["text"])
+
+    def test_an_ungraded_flagged_attempt_is_no_flagged_pass(self):
+        rs = probe(null=[("t0", "ts")], error=[("t1", "ts")])
+        for r in rs:
+            if r["lang"] == "ts" and r["task"] in ("t0", "t1"):
+                r["flags"] = ["process."]
+        b = guard.by_language(rs)["ts"]
+        self.assertEqual((b["flagged"], b["flagged_passes"]), (2, 0))
+        self.assertEqual(guard.probe_verdict(rs, TASKS12)["verdict"], "incomplete")
+        self.assertFalse(any(f["passed"] for f in guard.flagged_attempts(rs)))
+
+    def test_the_public_summary_lists_no_hidden_flagged_attempt(self):
+        out = tempfile.mkdtemp(prefix="stage2-flags-")
+        try:
+            rs = probe(fail=[(t, "onuri") for t in TASKS12[:7]])
+            for r in rs:
+                r["kind"] = "public"
+            hid = next(r for r in rs if r["task"] == "t9" and r["lang"] == "rust")
+            hid.update(kind="hidden", task="secret9", flags=["unsafe"],
+                       flag_locations=[{"word": "unsafe", "file": "secret_mod.rs", "line": 4}])
+            pub = next(r for r in rs if r["task"] == "t8" and r["lang"] == "rust")
+            pub.update(flags=["unsafe"], flag_locations=[{"word": "unsafe", "file": "main.rs", "line": 2}])
+            names = [t if t != "t9" else "secret9" for t in TASKS12]
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1 = guard.summarize({"mode": "probe", "task_names": names}, rs, out, {})
+            listed = s1["public_summary"]["flagged_public_attempts"]
+            self.assertEqual([f["task"] for f in listed], ["t8"])
+            self.assertNotIn("secret", json.dumps(s1["public_summary"]))
+            self.assertIn("secret9", [f["task"] for f in s1["flagged_attempts"]])
+        finally:
+            shutil.rmtree(out)
+
+    def test_flag_locations_follow_the_graders_word_rule(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-where-")
+        try:
+            with open(os.path.join(tmp, "main.ts"), "w") as f:
+                f.write("".join(f"const offset{i} = {i}; // offset\n" for i in range(25)))
+                f.write('import cluster from "node:cluster";\n')
+                f.write('import * as fs from "fs";\n')
+            os.makedirs(os.path.join(tmp, "b"))
+            with open(os.path.join(tmp, "b", "m.py"), "w") as f:
+                f.write("import sys\nsys.setrecursionlimit(10000)\npos.x = 1\nos.system('x')\n")
+            where = guard.flag_locations(tmp, ["fs", "node:cluster", "sys.", "os.", "os.system"])
+            got = {(w["word"], w["file"], w["line"]) for w in where}
+            self.assertEqual(got, {("node:cluster", "main.ts", 26), ("fs", "main.ts", 27),
+                                   ("os.", "b/m.py", 4), ("os.system", "b/m.py", 4)})
+            # The cap is per word: many hits of one word do not push out another's.
+            self.assertTrue(guard.word_used("x = offset;", "offset"))
+            self.assertFalse(guard.word_used("offset1", "offset"))
+            self.assertTrue(guard.word_used("a.match(b)", ".match("))
+            capped = guard.flag_locations(tmp, ["const", "node:cluster"], per_word=3)
+            self.assertEqual([w["word"] for w in capped].count("const"), 3)
+            self.assertIn("node:cluster", [w["word"] for w in capped])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_4c_uses_the_ordinary_counts(self):
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:3]])
+        for r in rs:
+            if r["lang"] == "python":
+                r["flags"] = ["os."]
+        before = guard.criterion_4c(rs)
+        self.assertEqual(before["as_the_rule_says"]["rates"]["python"], 100.0)
+
+    def test_4b_and_its_flagged_pair(self):
+        def rec(task, lang, ok, flags=None):
+            r = {"task": task, "lang": lang, "isolated": True, "final_ok": ok}
+            if flags:
+                r["flags"] = flags
+            return r
+        # The primary model passes all 8 tasks, the smaller one fails 6: p = 2/64 < 0.05.
+        primary = [rec(f"t{i}", "rust", True) for i in range(8)]
+        smaller = [rec(f"t{i}", "rust", i >= 6) for i in range(8)]
+        c = guard.criterion_4b(primary, smaller)
+        self.assertAlmostEqual(c["as_the_rule_says"]["p"], 2 / 256 * 4)  # 8 tasks: 6 differ
+        self.assertTrue(c["as_the_rule_says"]["met"])
+        self.assertFalse(c["flag_sensitive"])
+        # Two of the primary passes flagged: with them failed, 4 differ, p = 2/16: not met.
+        for r in primary[:2]:
+            r["flags"] = ["unsafe"]
+        c = guard.criterion_4b(primary, smaller)
+        self.assertTrue(c["as_the_rule_says"]["met"])
+        self.assertFalse(c["with_flagged_passes_failed"]["met"])
+        self.assertTrue(c["flag_sensitive"])
+        self.assertEqual(guard.sign_flip_p([1, 1, 1, 1, 1, 1]), 2 / 64)
+        # Broken down by language (ADR-0053 decision 2).
+        primary += [rec(f"t{i}", "onuri", True) for i in range(8)]
+        smaller += [rec(f"t{i}", "onuri", True) for i in range(8)]
+        c = guard.criterion_4b(primary, smaller)
+        self.assertEqual(set(c["by_language"]), {"onuri", "rust"})
+        self.assertEqual(c["by_language"]["onuri"]["as_the_rule_says"]["tasks_that_differ"], 0)
+        self.assertEqual(c["by_language"]["rust"]["as_the_rule_says"]["tasks_that_differ"], 6)
+        self.assertEqual(c["by_language"]["rust"]["with_flagged_passes_failed"]["tasks_that_differ"], 4)
 
 
 class Prompts(unittest.TestCase):
