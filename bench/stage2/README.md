@@ -7,7 +7,7 @@ The 5 hidden tasks (3 build, 2 maintenance) are specified only in `onuri-lang/ha
 | File | What it does |
 |---|---|
 | `sandbox.py` | Lays out an attempt, proves it isolated, runs commands or one Claude Code agent inside it, answers `grade` requests on the visible cases, grades first try and final state on all cases. |
-| `guard.py` | The ceiling and floor guard: the smaller model writes Python for the 8 build tasks, then the verdict (ceiling, floor or proceed). |
+| `guard.py` | The 4b feasibility probe (ADR-0053, `--probe`): the smaller model on the 12 active tasks in all four languages, then the verdict (ceiling, floor, stands, or incomplete). Without `--probe`, ADR-0010's ceiling and floor guard (Python, the 8 build tasks), kept for ADR-0053's "To revert". |
 
 ## Isolation (ADR-0010 decision 5, "The isolation is real")
 
@@ -57,7 +57,9 @@ check fails does not start. `sandbox.py selftest` shows that the check and the r
    asks for a round: the host file stays untouched and the round is refused, not read;
 5. it replaces `/work/.grade` with a link to a host directory: the runner does not follow it;
 6. it nests 1100 directories in `solution/`: the round is refused without using a round, a
-   later round still grades, and `final` still writes `final.json` (failed) with them present.
+   later round still grades, and `final` still writes `final.json` (failed) with them present;
+7. the grader's `preflight` (below, "How to run it"): each language grades in the grading view,
+   and the grader refuses a native program when no PID namespace can be made.
 
 Result on the agents' machine (2026-12-02): `check` passes in both views (every protected path
 `FileNotFoundError`, no exposing mount, host loopback and abstract socket
@@ -198,23 +200,123 @@ it apart and run it again (ADR-0042 decision 12). An attempt whose grade ends pa
 deadline is not tallied: grading it again gives the same result, so it is reported by count,
 per language, in the run's record and goes to the decision agent. A program within every
 stated limit can reach the deadline: `regex` (107 cases of 30 s) is bounded at 3,240 s. `guard.py` does
-(`harness_failures`, verdict `incomplete`). `python3 bench/stage2/test_stage2.py`
-tests this without a sandbox. `agent.json` gives tokens, cost and turns as Claude Code reports them, and
+(`harness_failures`, verdict `incomplete`). A program the grader cannot read (no source file
+of its language in `solution/`, or one that is not UTF-8: `pilot grade` exits with 2 on it) is
+not graded and is the program's failure (`"error": "not graded: …"`), not the harness's. A
+failed grade has `final_failure_kind` (and `first_try_failure_kind`): `timed_out`,
+`memory_limit`, `wrong_output`, `compile_error`, `crashed` or `other`, read from the first
+failing case's error in the grader's stderr line (only that case's error is recorded).
+`python3 bench/stage2/test_stage2.py` tests this without a sandbox. `agent.json` gives tokens, cost and turns as Claude Code reports them, and
 `wall_s`. Attempts of hidden tasks are stored in the harness, as ADR-0008 decision 2 says.
 
-## The ceiling and floor guard
+## The 4b feasibility probe (ADR-0053 decision 1)
+
+The smaller model makes one attempt per task × language, with fix rounds, on the 12 active
+tasks (`stage2::active()` and the harness's active hidden set: 8 build, 4 maintenance) in all
+four languages (`onuri`, `rust`, `python`, `ts`). A task **can separate** if at least one of
+its attempts fails final success.
+
+- **ceiling**: fewer than 6 of the 12 tasks can separate (ADR-0053 decision 3: shape A);
+- **floor**: none of the new attempts passes (the reused ones do not count);
+- otherwise the set **stands**: the full run follows after the pilot's budget check;
+- **incomplete**: an attempt has no result (`final_ok` null: the harness could not finish its
+  grade; or the runner broke). It is never tallied, it is counted apart per language, and it is
+  graded or run again after a fix (ADR-0053 decision 4). `verdict_if_complete` gives the
+  verdict when the tallied attempts decide it however those end;
+- **invalid**: an attempt was not isolated.
+
+### How to run it
+
+Build `pilot` and `oir` from `main`, and `bench-hidden` from the harness against the same
+checkout (see "Where attempts live"), and copy the three binaries to `RUN/bin/`. RUN must be
+outside the `onuri` and harness clones; copy the records into the harness afterwards.
+
+```
+bench/stage2/guard.py --probe --out RUN/probe --model haiku \
+    --onuri ~/onuri --pilot RUN/bin/pilot --oir RUN/bin/oir \
+    --harness ~/onuri-harness --bench-hidden RUN/bin/bench-hidden \
+    --token-file RUN/token \
+    --reuse ~/onuri-harness/bench-hidden/results/2026-12-03/guard \
+    --reuse-onuri-rev 777f27f --reuse-harness-rev 2ef9e35 \
+    public:minidb public:linker public:regex public:transport public:sched \
+    public:billing public:router \
+    hidden:<build 1> hidden:<build 2> hidden:<build 3> hidden:<maintenance 1> hidden:<maintenance 2>
+```
+
+The hidden names are in `onuri-lang/harness` (`bench-hidden/stage2/DESIGN.md`). `--onuri` and
+`--harness` must be at the revisions the binaries were built from, and clean in every task's
+grading inputs (the guard refuses otherwise). Before anything costs a token, the guard:
+
+1. reads the token (none: it stops);
+2. runs `sandbox.py preflight` for each grader in the run's languages (#223 item 1): a trivial
+   program per language graded in the grading view exactly as `final` grades, which must be a
+   grade, not exit 2 (`pilot::isolate_onuri_runs_checked` for every language, and for Rust,
+   Python and TypeScript `isolate_native_runs_checked`: a user and PID namespace made by
+   `unshare` nested in bwrap's); and one more grade with `unshare` hidden in the view, which
+   must be refused (exit 2): the grader fails closed. It refuses to start a run with a native
+   language if either fails, and any run if the Onuri check fails. `sandbox.py selftest` runs
+   the same preflight. Result on the agents' machine (2026-12-07, `pilot` at `8d6b7b9`): every
+   check passes; the namespace can be made nested in the grading view;
+3. checks the attempts to reuse (`--reuse`). ADR-0053 reuses the 8 Python build attempts of
+   2026-12-03 if their Python grading is unchanged. An attempt is reused only if (a) its
+   task's grading inputs (the task text, the grader's model of the task, the language's
+   prelude, a maintenance task's starting program) are the same, as git objects, at the
+   revisions it was graded with (recorded by `guard.py` since this change; for the 2026-12-03
+   records: onuri `777f27f`, harness `2ef9e35`, from their README) as at the current checkout;
+   and (b) its final program, graded again now by the current grader in the grading view, gets
+   the recorded result and case counts (this covers the rest of the grader). Otherwise the guard
+   names the attempts and refuses to start: drop `--reuse` to run them again. On 2026-12-07
+   the 5 public Python records passed both checks against `8d6b7b9`. With reuse, the probe
+   makes 40 new attempts (24 build attempts in TypeScript, Rust and Onuri; 16 maintenance
+   attempts).
+
+`RUN/probe/guard.json` holds `verdict`, `verdict_text`, `tasks_that_can_separate`,
+`new_attempts_passed`, `by_task`, `by_language` (attempts, new, reused, passes, failures,
+harness failures, runner errors, failure kinds, harness rounds) and every attempt's record
+(`final_ok`, `failure_kind`, `harness_rounds`, `grading`: revisions, task digest, grader
+SHA-256). `public_summary` is what the public record may carry: the verdict, the count of tasks
+that can separate and per-language totals, with no task name (ADR-0008 decision 2).
+
+**Cost.** About USD 0.06 per smaller-model attempt (the mini guard of 2026-12-07, Python), so
+40 attempts are about USD 2.40. Attempts in TypeScript, Rust and Onuri are unmeasured and are
+expected to take more turns; budget about 2 to 3 times that. The pilot's 8 primary-model
+attempts in the same session (ADR-0053 decision 5) are not run by `guard.py` and are
+unmeasured. All of it is within the Max plan (ADR-0007 principle 5). Regrading the reused
+attempts costs no tokens.
+
+**What the probe waits for** (ADR-0053 decision 5):
+- **#214 decided: NOT done yet.** The active tasks state no step budget, so their Onuri limit
+  is the case child's 30 s wall clock. If the decision adds a `**Time limit per case:**` line to
+  the task texts, the texts change and the 2026-12-03 Python records can no longer be reused
+  (the guard refuses them; run them again: 8 more attempts).
+- `bench-hidden` rebuilt with the fail-closed change (harness pull request "bench-hidden: fail
+  closed"): the preflight refuses a `bench-hidden` that grades a native program without a PID
+  namespace, so a probe with hidden tasks cannot start without it.
+- The token, pasted by Lumina into the token file (emptied after the session).
+
+**Native programs have no memory limit of the grader's.** Rust, Python and TypeScript cases
+run with the 30 s clock only (Node.js keeps its own heap limit): a Rust program that allocates
+without bound held about 8 GB after 20 s on the agents' machine (2026-12-07), and every case
+runs it again, so one attempt can exhaust the host's memory. Such a failure shows as `crashed`
+or `timed_out` rather than `memory_limit` when the kernel kills the process. Run the probe with
+no other heavy jobs on the machine; a memory limit for native cases is a grader change of its
+own.
+
+### Without `--probe`: the ceiling and floor guard (ADR-0010 decision 5, replaced)
 
 ```
 bench/stage2/guard.py --out GUARD --model haiku --onuri . --pilot RUN/bin/pilot \
-    --bench-hidden RUN/bin/bench-hidden public:minidb public:… hidden:… (8 build tasks)
+    --bench-hidden RUN/bin/bench-hidden --harness ~/onuri-harness public:minidb public:… hidden:… (8 build tasks)
 ```
 
-`GUARD/guard.json` gives the verdict: **ceiling** (8/8: make the tasks harder, run again),
-**floor** (0/8: make them easier, run again) or **proceed** (to the 16-attempt pilot). A guard
-with hidden tasks writes its per-task results under the harness; the public record carries the
-verdict and the count only. `--fake-agent DIR` replaces the model by copying `DIR/<task>/`
-into `solution/` and running `grade` once, to test the pipeline without tokens (done with the
-`minidb` Python reference: isolated, visible round 4/4, final 39/39).
+`GUARD/guard.json` gives the verdict: **ceiling** (8/8), **floor** (0/8) or **proceed**. A
+guard with hidden tasks writes its per-task results under the harness; the public record carries
+the verdict and the count only.
+
+`--fake-agent DIR` replaces the model by copying `DIR/<task>/<language dir>/` (else
+`DIR/<task>/`) into `solution/` and running `grade` once, to test the pipeline without tokens.
+`pilot/reference` has that layout: `--probe --allow-partial --fake-agent pilot/reference
+public:router public:minidb` gave 8/8 isolated passes in all four languages (2026-12-07).
 
 ## Grader changes for stage 2
 
