@@ -283,7 +283,11 @@ def grading_view(grader, sub, mounts=None, shim=None):
 # bounding set, no new privileges). A native program can then neither run nor read the grader
 # (which holds every case's expected output and, for `bench-hidden`, every hidden task's text),
 # nor undo the cover: it has no capability, and in any namespace it makes, mounts it inherits are
-# locked (security review of #230, V1). Any other use of `unshare` is refused.
+# locked (security review of #230, V1). Last, after the capabilities are dropped, one more user
+# namespace with no mapping (the
+# program runs unmapped, uid 65534, as on `main`), so the program cannot make a user namespace
+# of its own with a full capability set either (security review round 2, O5); no fork, so the
+# program stays pid 1. Any other use of `unshare` is refused.
 CASE_SHIM = r"""#!/bin/sh
 if [ "$#" -lt 6 ] || [ "$1 $2 $3 $4 $5" != "--user --pid --fork --mount-proc --kill-child" ]; then
     echo "unshare (grading view): only the grader's case form is allowed" >&2
@@ -294,7 +298,7 @@ exec /usr/bin/unshare --user --map-root-user --mount --pid --fork --mount-proc -
 for d in /opt/grader /sub /opt/bin; do
     /usr/bin/mount -t tmpfs -o size=4k,mode=0,ro onuri-hidden "$d" || { echo "cannot hide $d" >&2; exit 125; }
 done
-exec /usr/bin/setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- "$@"' sh "$@"
+exec /usr/bin/setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- /usr/bin/unshare --user -- "$@"' sh "$@"
 """
 
 
@@ -339,7 +343,7 @@ sys.exit(code if code >= 0 else 128 - code)
 # Inside the scope, in a user and mount namespace of its own: the sized tmpfs mounts on the two
 # host directories given, then bwrap (which binds them as /tmp and /home).
 SIZED_MOUNTS = (f'mount -t tmpfs -o size={TMP_SIZE},mode=1777 tmpfs "$0" && '
-                f'mount -t tmpfs -o size={HOME_SIZE},mode=755 tmpfs "$1" && mkdir "$1/agent" && '
+                f'mount -t tmpfs -o size={HOME_SIZE},mode=755,noexec tmpfs "$1" && mkdir "$1/agent" && '
                 'shift && exec "$@"')
 
 LAST_SCOPE = {}
@@ -374,12 +378,24 @@ def grading_command(grader, sub, args, workdir, extra=()):
         f.write(CASE_SHIM)
     os.chmod(shim, 0o555)
     uid, gid = str(os.getuid()), str(os.getgid())
-    view = grading_view(grader, sub, (tmpd, homed), shim)
+    view = grading_view(exec_only(grader, workdir), sub, (tmpd, homed), shim)
     # bwrap runs as root of the mount namespace below: give the sandbox the user's ids again.
     view[1:1] = ["--uid", uid, "--gid", gid]
     inner = ["unshare", "--user", "--map-root-user", "--mount", "/bin/sh", "-c", SIZED_MOUNTS, tmpd, homed]
     inner += view + list(extra) + list(args)
     return scoped(inner, os.path.join(workdir, "scope.json"), SCOPE_MEMORY, SCOPE_TASKS)
+
+
+def exec_only(grader, workdir):
+    """A copy of `grader` in `workdir` with mode 0111: it can be run, never read. Bound read-only
+    in the grading view, so nothing there can read it, not even at compile time: `rustc` given
+    `include_bytes!("/opt/grader/grader")` fails, where it used to copy the grader (every case's
+    expected output; for `bench-hidden`, every hidden text) into the submission (security review
+    of #230, round 2, V1). The owner cannot `chmod` it back through the read-only bind."""
+    dst = os.path.join(workdir, "grader")
+    shutil.copyfile(grader, dst)
+    os.chmod(dst, 0o111)
+    return dst
 
 
 def scope_report(workdir, name="scope.json"):
@@ -1611,6 +1627,8 @@ def preflight(grader, task, langs=("A", "rust", "python", "ts"), run=None, nets=
                            "stderr": err[-500:]})
     if any(lang in NATIVE_LANGS for lang in langs):
         checks.append(case_view_check(grader, task, run))
+    if "rust" in langs:
+        checks.append(compile_view_check(grader, task, run))
     if nets:
         checks.append(host_nets_check(grader))
     return preflight_summary(grader, task, checks)
@@ -1629,11 +1647,19 @@ def writable(p):
         return True
     except OSError:
         return False
+def readable(p):
+    try:
+        with open(p, "rb") as f:
+            f.read(1)
+        return True
+    except OSError:
+        return False
 print(json.dumps({"tmp": size("/tmp"), "home": size("/home"), "dev_new_file": writable("/dev/onuri-probe"),
                   "dev_shm": writable("/dev/shm/onuri-probe"), "dev_null": writable("/dev/null"),
                   "urandom": len(open("/dev/urandom", "rb").read(4)), "tmp_file": writable("/tmp/x"),
                   "home_file": writable("/home/agent/x"), "root_file": writable("/x"),
-                  "opt_file": writable("/opt/x")}))
+                  "opt_file": writable("/opt/x"), "read_grader": readable("/opt/grader/grader"),
+                  "run_grader": os.access("/opt/grader/grader", os.X_OK)}))
 """
 
 
@@ -1685,6 +1711,29 @@ def case_view_check(grader, task, run):
             "kind": "case_view", "ok": ok, "exit": code, "why": why, "stderr": err[-500:], "seen": seen}
 
 
+# A Rust submission that reads the grader at compile time (security review of #230, round 2).
+COMPILE_VIEW_PROBE = 'static G: &[u8] = include_bytes!("/opt/grader/grader");\nfn main() { host::output(G.len() as u32); }\n'
+
+
+def compile_view_check(grader, task, run):
+    """No compile step can read the grader (`exec_only`): a Rust submission with
+    `include_bytes!("/opt/grader/grader")` must not compile. Graded as a real submission; anything
+    but `compiled: false` fails the check (fail closed)."""
+    with tempfile.TemporaryDirectory(prefix="onuri-compileview-") as sub:
+        with open(os.path.join(sub, "main.rs"), "w") as f:
+            f.write(COMPILE_VIEW_PROBE)
+        try:
+            out, err, code = run(grader, task, "rust", sub, True, timeout=PREFLIGHT_TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            out, err, code = "", f"{type(e).__name__}: {e}", None
+    g, why = classify(out, err, code)
+    ok = why is None and g.get("compiled") is False
+    return {"check": "no compile step can read the grader (Rust include_bytes!)", "lang": "rust",
+            "kind": "compile_view", "ok": ok, "exit": code,
+            "why": None if ok else f"the probe was not refused at compile time: {out[:200]} {why or ''}",
+            "stderr": err[-500:]}
+
+
 def host_nets_check(grader):
     """The grade's host nets, made as a grade makes them (`grading_command`): the scope exists
     with its limits (7 GiB, no swap, 256 tasks), `/tmp` and `/home` have their sizes, `/dev` takes
@@ -1721,6 +1770,8 @@ def host_nets_check(grader):
         "write to /home/agent": (seen.get("home_file"), True),
         "write to /": (seen.get("root_file"), False),
         "write to /opt": (seen.get("opt_file"), False),
+        "read the grader": (seen.get("read_grader"), False),
+        "run the grader": (seen.get("run_grader"), True),
     }
     bad = [f"{k}: {got!r}, want {exp!r}" for k, (got, exp) in want.items() if got != exp]
     if code != 0:
@@ -1745,7 +1796,7 @@ def preflight_summary(grader, task, checks):
         "native_ok": all_ok(lambda c: c["kind"] == "grades" and c["lang"] in NATIVE_LANGS),
         "fails_closed": all_ok(lambda c: c["kind"] == "fails_closed"),
         "host_nets_ok": all_ok(lambda c: c["kind"] == "host_nets"),
-        "case_view_ok": all_ok(lambda c: c["kind"] == "case_view"),
+        "case_view_ok": all_ok(lambda c: c["kind"] in ("case_view", "compile_view")),
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "checks": checks,
     }

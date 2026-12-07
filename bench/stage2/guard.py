@@ -742,6 +742,31 @@ def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading
 IDLE_LOAD = 2.0
 
 
+def mem_available():
+    """The host's MemAvailable, in bytes."""
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
+def wait_for_memory(need, max_wait, poll=30, avail=mem_available, sleep=time.sleep):
+    """Before an attempt: wait until the host has `need` bytes available (the agent's scope and a
+    grade's, `sandbox.AGENT_MEMORY` + `sandbox.SCOPE_MEMORY`, 11 GiB), so that the two scopes at
+    their limits cannot drive the host into a global OOM (security review of #230, round 2). If
+    the room does not come within `max_wait` seconds, the run stops before the attempt starts:
+    no token is spent on it. Returns the seconds waited."""
+    waited = 0
+    while avail() < need:
+        if waited >= max_wait:
+            sys.exit(f"the host has {avail() >> 20} MiB available, not the {need >> 20} MiB an attempt needs "
+                     f"(agent scope and grade scope), after {waited} s: pause the other lanes and start again")
+        sleep(poll)
+        waited += poll
+    return waited
+
+
 def regrade_when_idle(attempt, max_wait, poll=30, load=os.getloadavg, sleep=time.sleep, regrade=None):
     """ADR-0054 decision 3: an attempt whose final grade ended in `wall_net` is graded again, with
     no model and no tokens, once the 1-minute load is below 2; the second grade is its result
@@ -1076,6 +1101,8 @@ def main():
     ap.add_argument("--reuse-onuri-rev", help="onuri revision the reused attempts were graded with")
     ap.add_argument("--reuse-harness-rev", help="harness revision the reused hidden attempts were graded with")
     ap.add_argument("--max-turns", type=int, default=200)
+    ap.add_argument("--mem-wait", type=int, default=3600,
+                    help="seconds to wait for room for the agent's and a grade's scopes before an attempt")
     ap.add_argument("--idle-wait", type=int, default=3 * 3600,
                     help="seconds to wait for a 1-minute load below 2 before a wall-net regrade")
     ap.add_argument("--fake-agent")
@@ -1199,8 +1226,15 @@ def main():
             grading = {"onuri_rev": revs.get("onuri"), "harness_rev": revs.get("harness") if kind == "hidden" else None,
                        "task_digest": task_digest(roots, revs, kind, name, lang),
                        "grader_sha256": sha256_file(graders[kind])}
-            r = run_with_rerun(lambda suffix: run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)],
-                                                          maint[name], roots, grading, suffix))
+            need = sbx.SCOPE_MEMORY + (0 if a.fake_agent else sbx.AGENT_MEMORY)
+
+            def once(suffix, kind=kind, name=name, lang=lang, grading=grading, need=need):
+                waited = wait_for_memory(need, a.mem_wait)
+                r = run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)], maint[name], roots,
+                                grading, suffix)
+                r["memory_wait_s"] = waited
+                return r
+            r = run_with_rerun(once)
             results.append(r)
             CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "lang", "final_ok", "failure_kind",
                                                           "harness_failure", "error", "cost_usd")}))

@@ -973,33 +973,61 @@ class SecurityReview(unittest.TestCase):
         res = sandbox.preflight("/x", "router", ("python",), run=self.fake_run(dict(hidden, **{"list /sub": True})))
         self.assertIs(res["case_view_ok"], False)
 
+    def test_the_compile_view_check(self):
+        refused = lambda *a, **k: (json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": "e"}), "{}", 1)
+        self.assertTrue(sandbox.compile_view_check("/x", "router", refused)["ok"])
+        read = lambda *a, **k: (json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "e"}), "{}", 1)
+        c = sandbox.compile_view_check("/x", "router", read)
+        self.assertFalse(c["ok"])
+        self.assertIn("not refused at compile time", c["why"])
+
     @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
                          "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (the real grading path)")
     def test_the_oracle_never_passes(self):
-        # V1: a submission that runs the grader it finds in the grading view on Onuri programs
-        # of its own and reads every case's expected output. In Python, Rust and TypeScript it
-        # must grade false. With the case view's cover taken away it passes (the control), so the
-        # test tests the cover.
+        # V1: submissions that use the grader they find in the grading view as an oracle: they
+        # run it on Onuri programs of their own and read every case's expected output. In
+        # Python, Rust and TypeScript (`oracle.*`), and in Rust with the grader copied into the
+        # program at compile time (`oracle_embed.rs`, round 2), each must grade false. With the
+        # covers taken away (no case shim, the grader readable), each passes: the controls, so
+        # the test tests the covers.
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
         pilot = os.environ["ONURI_PILOT"]
 
-        def grade(lang, ext, cover=True):
-            real = sandbox.grading_view
+        def grade(lang, src, ext, cover=True):
+            view, only = sandbox.grading_view, sandbox.exec_only
             if not cover:
-                sandbox.grading_view = lambda g, s, m=None, sh=None: real(g, s, m, None)
+                sandbox.grading_view = lambda g, s, m=None, sh=None: view(g, s, m, None)
+                sandbox.exec_only = lambda grader, workdir: grader
             try:
                 with tempfile.TemporaryDirectory(prefix="stage2-oracle-") as sub:
-                    shutil.copy(os.path.join(here, f"oracle.{ext}"), os.path.join(sub, f"main.{ext}"))
+                    shutil.copy(os.path.join(here, src), os.path.join(sub, f"main.{ext}"))
                     out, err, code = sandbox.run_grader_as(pilot, "bitrev", lang, sub, False)
                     return sandbox.classify(out, err, code)
             finally:
-                sandbox.grading_view = real
-        for lang, ext in (("python", "py"), ("rust", "rs"), ("ts", "ts")):
-            g, why = grade(lang, ext)
-            self.assertIsNone(why, lang)
-            self.assertIs(g["ok"], False, f"{lang}: {g}")
-        g, why = grade("python", "py", cover=False)
-        self.assertIs(g["ok"], True, "the control: without the cover the oracle passes")
+                sandbox.grading_view, sandbox.exec_only = view, only
+        for lang, src, ext in (("python", "oracle.py", "py"), ("rust", "oracle.rs", "rs"), ("ts", "oracle.ts", "ts"),
+                               ("rust", "oracle_embed.rs", "rs")):
+            g, why = grade(lang, src, ext)
+            self.assertIsNone(why, src)
+            self.assertIs(g["ok"], False, f"{src}: {g}")
+            g, why = grade(lang, src, ext, cover=False)
+            self.assertIs(g["ok"], True, f"the control: without the covers {src} passes ({g})")
+        g, _ = grade("rust", "oracle_embed.rs", "rs")
+        self.assertIs(g["compiled"], False, "the embedding oracle does not even compile")
+
+
+class HostRoom(unittest.TestCase):
+    """Security review of #230, round 2: room for the agent's and a grade's scopes before an attempt."""
+
+    def test_wait_for_memory(self):
+        need = sandbox.AGENT_MEMORY + sandbox.SCOPE_MEMORY
+        seq, slept = [5 << 30, 9 << 30, 12 << 30], []
+        self.assertEqual(guard.wait_for_memory(need, 600, poll=30, avail=lambda: seq.pop(0), sleep=slept.append), 60)
+        self.assertEqual(slept, [30, 30])
+        with self.assertRaises(SystemExit) as cm:
+            guard.wait_for_memory(need, 60, poll=30, avail=lambda: 4 << 30, sleep=lambda s: None)
+        self.assertIn("pause the other lanes", str(cm.exception.code))
+        self.assertGreater(guard.mem_available(), 0)
 
 
 class Record(unittest.TestCase):
@@ -1265,6 +1293,10 @@ class Preflight(unittest.TestCase):
         def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
             self.assertTrue(visible_only)
             masked = "/usr/bin/unshare" in extra
+            rs = os.path.join(sub, "main.rs")
+            if not masked and native_ns and onuri and os.path.exists(rs) and "include_bytes" in open(rs).read():
+                return (json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": "couldn't read"}),
+                        "{}", 1)
             main = os.path.join(sub, "main.py")
             if not masked and native_ns and onuri and os.path.exists(main) and "CASE-VIEW" in open(main).read():
                 seen = {k: False for k in ("list /opt/grader", "read the grader", "run the grader", "list /sub",
@@ -1284,7 +1316,7 @@ class Preflight(unittest.TestCase):
     def test_a_grader_that_isolates_passes(self):
         res = sandbox.preflight("/bin/true", "router", run=self.fake())
         self.assertTrue(res["ok"])
-        self.assertEqual([c["kind"] for c in res["checks"]], ["grades"] * 4 + ["fails_closed", "case_view"])
+        self.assertEqual([c["kind"] for c in res["checks"]], ["grades"] * 4 + ["fails_closed", "case_view", "compile_view"])
 
     def test_no_namespace_in_the_grading_view_fails_native_languages_only(self):
         res = sandbox.preflight("/bin/true", "router", run=self.fake(native_ns=False))
