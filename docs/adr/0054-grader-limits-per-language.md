@@ -369,3 +369,60 @@ That is a failure made by the harness and charged to the language, which moves 4
 
 - **The limit.** Restore `RLIMIT_AS` 8 GiB for TypeScript, the state before this amendment. Under it every `.ts` case fails (measured: 8 and 9 GiB fail, 10 GiB runs).
 - **The re-measure.** Accept the measurements of PR #231 as taken, under load.
+
+## Amendment 3 (2026-12-07): native limits from the largest recorded measurement, on a coarse grid
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief. This is kept apart from Amendment 2 (stack limit, PR #234), so that each can be judged alone.
+
+### Why
+
+PR #231 re-measured idle with a committed script (`pilot/variants/measure.py`):
+- 2026-12-07 21:03–21:15, load 0.74–1.99;
+- each round kept only if the load was below 2 before and after it;
+- the results are in PR #231's round-2 comment and README table.
+
+`L = S + 1000 × (C − S)` is still unstable between sessions, even at idle:
+- **Python limits about doubled** against the first run: billing 4.78 → 11.47 s, minidb 5.05 → 10.59 s, sched 6.14 → 11.75 s.
+- **TypeScript moved by up to ±13 s:** regex 39.3 → 52.8 s, linker 64.2 → 51.0 s.
+- **Rust crosses the 1 s / 2 s rounding edge:** linker 1.045 → 0.789 s, transport 1.373 → 0.554 s, sched 1.035 s.
+
+The causes:
+- `C − S` is a few milliseconds, and the formula multiplies its drift by 1,000;
+- `C` is the largest of 39–107 noisy per-case medians;
+- the host's `intel_pstate` governor is `powersave` (800–4,000 MHz), so a run of a few milliseconds is timed while the clock may still be rising.
+
+A stated limit is a fixed number in the text, so grading under it is reproducible. What is not reproducible is its derivation. A limit that a re-measure halves can turn a verdict.
+
+### Decision
+
+**The formula.** For each active task and language:
+
+  `L` = the smallest value on the grid 1, 2, 5, 10, 20, 50, 100, 200, 500 s that is at least the largest unrounded `S + 1000 × (C − S)` among all recorded measurements of that task and language (PR #231's three: the first, the review's, and the idle one).
+
+**Why this.**
+- **It covers the measured drift.**
+  - Taking the largest recorded value covers drift between sessions. Measurements taken under load are only higher, so including them never lowers a limit.
+  - The grid's steps (at most 2.5×) cover drift beyond the measured range.
+  - New measurements can only raise a limit, never lower it.
+- **The looser direction is the safe one for 4c.**
+  - A looser native limit helps the native language, so it biases against Onuri, not toward a false pass.
+  - It also keeps the limit at or above 1000× the program's own work.
+  - Onuri's pool (1.6·10^9 steps) is a fixed constant, so this changes nothing for Onuri.
+- **No change to the CPU frequency.** Setting the governor needs root, which would be a step for Lumina's hand.
+  - The instability lies in the millisecond-scale derivation, not in the grading. A program near its limit runs for seconds, by which time the governor has raised the clock.
+  - So the frequency is left as it is, and stated as an accepted risk.
+- **The most revertible option.** It is a rule over numbers already recorded: no new measurement and no new mechanism.
+
+**The resulting limits** are computed by PR #231's builder from its three recorded measurements:
+- Rust: 1 or 2 s.
+- Python: 20 s.
+- TypeScript: 50 or 100 s.
+
+The limits #231 carries now (minidb 1/11/39, linker 1/8/52, regex 1/13/53, billing 1/12/53, router 1/8/43, transport 1/8/32, sched 2/12/39 s, Rust/Python/TypeScript) **do not stand**. They are replaced by the rule before #231 merges, and every variant is graded again under the new limits (CPU time, no tokens). If a verdict changes, the bias list changes. The current list is 1 against Onuri (`regex/worse2`) and 0 toward.
+
+**Accepted risk.** A graded program's CPU time still varies with the clock speed. A verdict within the grid's margin of `L` could differ between runs. The record keeps, for every native case that ends on its CPU limit, the CPU time used. A future amendment can add a regrade rule for near-limit cases if that ever occurs.
+
+### To revert
+
+Set each `L` to the latest idle measurement rounded up to whole seconds: the state of PR #231 at its round-2 comment.
+
