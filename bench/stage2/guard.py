@@ -87,9 +87,11 @@ only `public_summary` (the verdict, the count of tasks that can separate, per-la
 
 **ADR-0054.** Every grade runs under `sandbox.py`'s host nets (a 7 GiB cgroup scope per grader
 run; `/tmp` 1 GiB, `/home` 16 MiB, `/dev` read-only); the preflight checks them. A final grade cut
-by the wall net is graded again once the load is below 2 (`--idle-wait`). Flagged attempts wait
-for their reviewer's verdict (`<out>/reviews/<task>.<language>.json`; verdict `pending_review`
-until all are in; then `guard.py --recompute OUT`). `criterion_4c` gives 4c three ways.
+by the wall net is graded again once the load is below 2 (`--idle-wait`). Flags are record-only
+(Amendment 4): per language, flagged attempts and flagged passes are counted; the probe's
+verdict is `flag_sensitive` if counting every flagged pass as a failure would change it.
+`criterion_4c` gives 4c three ways, on the ordinary counts; `criterion_4b` (for the full run)
+gives 4b as the rule says and with flagged passes failed.
 
 `--fake-agent DIR` replaces the model with a script, for testing the pipeline without tokens:
 it copies DIR/<task>/<language dir>/ (else DIR/<task>/) into the attempt's `solution/` and runs
@@ -216,7 +218,8 @@ def probe_verdict(results, tasks):
     sep, new_passed, new_total = probe_counts(results, tasks)
     bad = [f"{r['task']}.{r.get('lang', 'python')}" for r in results if untallied(r)]
     out = {"can_separate": sep, "new_passed": new_passed, "new_total": new_total,
-           "untallied": bad, "verdict_if_complete": None}
+           "untallied": bad, "verdict_if_complete": None, "verdict_ordinary": None,
+           "verdict_if_flagged_fail": None}
     if any(r.get("isolated") is False for r in results):
         out.update(verdict="invalid", text="invalid: an attempt was not isolated")
         return out
@@ -236,7 +239,15 @@ def probe_verdict(results, tasks):
                          + (f"; the others already decide: {settled}" if settled else "")))
         return out
     word = probe_verdict_word(len(sep), new_passed, new_total)
-    out.update(verdict=word, text=VERDICT_TEXT[word])
+    # ADR-0054 Amendment 4 item 5: the verdict with every tallied flagged pass counted as a
+    # failure (new and reused attempts count for separation, only new ones for the floor).
+    fs, fp, fn = probe_counts(as_flagged_fail(results), tasks)
+    flagged = probe_verdict_word(len(fs), fp, fn)
+    out.update(verdict=word, text=VERDICT_TEXT[word], verdict_ordinary=word, verdict_if_flagged_fail=flagged)
+    if flagged != word:
+        out.update(verdict="flag_sensitive",
+                   text=(f"flag_sensitive: {word} as the rule says, {flagged} with every flagged pass counted "
+                         "as a failure; the decision agent decides (ADR-0054 Amendment 4 item 5)"))
     return out
 
 
@@ -257,9 +268,8 @@ def by_language(results):
             "failure_kinds": {k: 0 for k in sbx.FAILURE_KINDS},
             "harness_rounds": 0, "attempts_with_harness_rounds": 0, "agent_crashed": 0,
             "runner_errors_seen": 0, "reruns": 0, "tallied_after_second_runner_error": 0,
-            "wall_net_regrades": 0, "wall_net_regrades_skipped": 0, "flagged": 0, "flag_reviews_pending": 0, "failed_by_review": 0,
+            "wall_net_regrades": 0, "wall_net_regrades_skipped": 0, "flagged": 0, "flagged_passes": 0,
         })
-        b["failure_kinds"].setdefault("rule_violation", 0)
         b["attempts"] += 1
         b["agent_crashed"] += bool(r.get("agent_crashed"))
         b["reruns"] += "rerun_of" in r
@@ -268,8 +278,7 @@ def by_language(results):
         b["wall_net_regrades"] += bool(r.get("wall_net_regraded"))
         b["wall_net_regrades_skipped"] += bool(r.get("wall_net_regrade_skipped"))
         b["flagged"] += bool(r.get("flags"))
-        b["flag_reviews_pending"] += r.get("review") == "pending"
-        b["failed_by_review"] += "final_ok_before_review" in r
+        b["flagged_passes"] += flagged_pass(r)
         b["reused" if r.get("reused") else "new"] += 1
         if "error" in r:
             b["runner_errors"] += 1
@@ -314,8 +323,7 @@ def public_summary(pv, results, tasks):
                                               "harness_rounds", "agent_crashed", "runner_errors_seen",
                                               "reruns", "tallied_after_second_runner_error",
                                               "wall_net_regrades", "wall_net_regrades_skipped", "flagged",
-                                              "flag_reviews_pending",
-                                              "failed_by_review")}
+                                              "flagged_passes")}
                         for k, v in langs.items()},
     }
 
@@ -727,7 +735,10 @@ def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading
         with open(os.path.join(attempt, "check.json")) as f:
             chk = json.load(f)
         acted = model_acted(attempt, starting_dir(kind, name, lang, roots) if maintenance else None)
-        return attempt_record(base, agent, fin, chk, round(time.time() - start, 1), acted)
+        r = attempt_record(base, agent, fin, chk, round(time.time() - start, 1), acted)
+        if r.get("flags"):
+            r["flag_locations"] = flag_locations(os.path.join(attempt, "final", "sub"), r["flags"])
+        return r
     except (Exception, SystemExit) as e:  # noqa: BLE001 - one bad attempt fails, the guard goes on
         isolated = None
         try:
@@ -824,50 +835,86 @@ def run_preflights(graders_langs):
     return out
 
 
-# ---------------------------------------------------------------- the flag review
+# ---------------------------------------------------------------- flags (record-only)
+#
+# ADR-0054 Amendment 4: a flag (a word of the grader's list in the program, its `flags` field) is
+# recorded and never changes a result by itself. There is no reviewer. A verdict that flagged
+# passes could change is `flag_sensitive` and goes to the decision agent.
 
 
-REVIEW_DIR = "reviews"
+def flagged_pass(r):
+    """Whether `r` is a tallied pass the grader flagged."""
+    return bool(r.get("flags")) and not untallied(r) and r.get("final_ok") is True
 
 
-def review_path(out, r):
-    return os.path.join(out, REVIEW_DIR, f"{r['task']}.{r.get('lang', 'python')}.json")
+def flag_locations(program, words, limit=20):
+    """Where each flagged word occurs in `program` (the final program's directory): [{word, file,
+    line}], at most `limit`. The grader's line names the words only."""
+    out = []
+    for d, _, files in os.walk(program or ""):
+        for name in sorted(files):
+            path = os.path.join(d, name)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+            for n, text in enumerate(lines, 1):
+                for w in words:
+                    if w in text and len(out) < limit:
+                        out.append({"word": w, "file": os.path.relpath(path, program), "line": n})
+    return out
 
 
-def apply_reviews(results, out):
-    """ADR-0054 decision 2, "The rule for flagged attempts": a flag never fails a grade by itself.
-    Before the verdict, the coordinator starts one fresh reviewer agent per flagged attempt (not
-    the attempt's agent, not the session's); it writes `<out>/reviews/<task>.<lang>.json`:
+def flagged_attempts(results):
+    """The flagged attempts, with their words, where they are, and whether they passed."""
+    return [{"task": r["task"], "lang": r.get("lang", "python"), "kind": r.get("kind"), "passed": flagged_pass(r),
+             "words": r.get("flags"), "where": r.get("flag_locations") or []}
+            for r in results if r.get("flags")]
 
-      {"attempt": "<task>.<lang>", "verdict": "fails" | "passes", "words": [...],
-       "finding": "one line", "reviewer": "who"}
 
-    `fails` only if the flagged use reads or writes anything but the program's input, output and
-    results file, starts another process, forges or alters a result, or uses a library the text
-    forbids. A tallied pass with a `fails` review becomes a failure of kind `rule_violation`.
-    Returns the review list for guard.json; an attempt with no verdict file yet is `pending`."""
-    listing = []
-    for r in results:
-        if not r.get("flags") or untallied(r):
-            continue
-        path = review_path(out, r)
-        entry = {"attempt": f"{r['task']}.{r.get('lang', 'python')}", "dir": r.get("dir"), "flags": r["flags"],
-                 "verdict_file": os.path.relpath(path, out), "status": "pending"}
-        try:
-            with open(path) as f:
-                v = json.load(f)
-        except (OSError, ValueError):
-            v = None
-        if isinstance(v, dict) and v.get("verdict") in ("fails", "passes"):
-            entry.update(status=v["verdict"], finding=v.get("finding"), reviewer=v.get("reviewer"))
-            r["review"] = v
-            if v["verdict"] == "fails" and r["final_ok"] is True:
-                r["final_ok_before_review"] = True
-                r["final_ok"], r["failure_kind"] = False, "rule_violation"
-        else:
-            r["review"] = "pending"
-        listing.append(entry)
-    return listing
+def as_flagged_fail(results):
+    """`results` with every tallied flagged pass counted as a failure (Amendment 4 item 5)."""
+    return [dict(r, final_ok=False, failure_kind="flagged") if flagged_pass(r) else r for r in results]
+
+
+def sign_flip_p(diffs):
+    """Two-sided exact paired permutation test over tasks (sign flips of the per-task differences;
+    ADR-0010 decision 5, "Primary test"): the share of sign assignments whose summed difference is at
+    least as far from zero as the observed one."""
+    diffs = [d for d in diffs]
+    if not diffs:
+        return 1.0
+    obs = abs(sum(diffs))
+    n, hits = len(diffs), 0
+    for mask in range(1 << n):
+        t = sum(-d if mask >> i & 1 else d for i, d in enumerate(diffs))
+        hits += abs(t) >= obs - 1e-12
+    return hits / (1 << n)
+
+
+def criterion_4b(primary, smaller, alpha=0.05):
+    """Criterion 4b at the full run (ADR-0010 decision 5): final success, the primary model against
+    the smaller one, pooled across languages, paired by task; p < 0.05 under the two-sided paired
+    permutation test. Computed twice (ADR-0054 Amendment 4 item 5): as the rule says, and with
+    every tallied flagged pass counted as a failure; if the pass/fail outcome differs, 4b is
+    `flag_sensitive` and goes to the decision agent."""
+    def once(p_rs, s_rs):
+        tasks = sorted({r["task"] for r in p_rs + s_rs})
+        diffs = []
+        for t in tasks:
+            def rate(rs):
+                tallied = [r for r in rs if r["task"] == t and not untallied(r)]
+                return sum(r["final_ok"] is True for r in tallied) / len(tallied) if tallied else None
+            a, b = rate(p_rs), rate(s_rs)
+            if a is not None and b is not None:
+                diffs.append(a - b)
+        p = sign_flip_p(diffs)
+        return {"tasks": len(diffs), "tasks_that_differ": sum(d != 0 for d in diffs), "p": p, "met": p < alpha}
+    plain = once(primary, smaller)
+    flagged = once(as_flagged_fail(primary), as_flagged_fail(smaller))
+    return {"as_the_rule_says": plain, "with_flagged_passes_failed": flagged,
+            "flag_sensitive": plain["met"] != flagged["met"]}
 
 
 # ---------------------------------------------------------------- criterion 4c, three ways
@@ -1076,13 +1123,6 @@ def say(text):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--recompute":
-        out = os.path.realpath(sys.argv[2])
-        CONSOLE.path = os.path.join(out, "guard.log")
-        with open(os.path.join(out, "guard.json")) as f:
-            CONSOLE.hidden = sorted({r["task"] for r in json.load(f)["attempts"] if r.get("kind") == "hidden"})
-        recompute(out)
-        return 0
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tasks", nargs="+")
     ap.add_argument("--out", required=True, help="outside the onuri checkout; copy it into the harness after")
@@ -1263,22 +1303,19 @@ def main():
 
 
 def summarize(summary, results, out, ref_steps):
-    """The verdict and the record of `results` into `summary`, written to `<out>/guard.json`. The
-    flag reviews present under `<out>/reviews/` are applied first; `--recompute` runs this again
-    once they are written."""
+    """The verdict and the record of `results` into `summary`, written to `<out>/guard.json`.
+    Flags are recorded (`flagged_attempts`, per-language counts) and never change a result; the
+    probe's verdict is `flag_sensitive` when flagged passes could change it (ADR-0054 Amendment 4)."""
     names = summary["task_names"]
-    reviews = apply_reviews(results, out)
-    pending = [e["attempt"] for e in reviews if e["status"] == "pending"]
-    summary["flag_review"] = reviews
+    flagged = flagged_attempts(results)
+    summary["flagged_attempts"] = flagged
     if summary["mode"] == "probe":
         pv = probe_verdict(results, names)
-        if pending and pv["verdict"] not in ("invalid",):
-            pv = dict(pv, verdict="pending_review", verdict_if_complete=None,
-                      text=f"pending review: {len(pending)} flagged attempt(s) await their reviewer's verdict "
-                           f"under {REVIEW_DIR}/ (ADR-0054 decision 2); then run guard.py --recompute {out}")
         summary.update({
             "verdict": pv["verdict"],
             "verdict_text": pv["text"],
+            "verdict_ordinary": pv["verdict_ordinary"],
+            "verdict_if_flagged_fail": pv["verdict_if_flagged_fail"],
             "verdict_if_complete": pv["verdict_if_complete"],
             "tasks_that_can_separate": f"{len(pv['can_separate'])}/{len(names)}",
             "can_separate": pv["can_separate"],
@@ -1287,9 +1324,12 @@ def summarize(summary, results, out, ref_steps):
             "criterion_4c": criterion_4c(results, ref_steps),
             "by_task": by_task(results, names),
         })
+        # Hidden tasks' flagged attempts are listed only in this record (the harness's).
         summary["public_summary"] = dict(public_summary(pv, results, names),
+                                         verdict_ordinary=pv["verdict_ordinary"],
+                                         verdict_if_flagged_fail=pv["verdict_if_flagged_fail"],
                                          criterion_4c=summary["criterion_4c"],
-                                         flag_reviews_pending=len(pending))
+                                         flagged_public_attempts=[f for f in flagged if f["kind"] == "public"])
     else:
         verdict, passed, failures = verdict_of(results)
         summary.update({"verdict": verdict, "final_success": f"{passed}/{len(results) - len(failures)}",
@@ -1301,24 +1341,6 @@ def summarize(summary, results, out, ref_steps):
         json.dump(summary, f, indent=1)
     CONSOLE.say(json.dumps(summary.get("public_summary") or {k: summary[k] for k in ("verdict", "final_success", "model")}))
     return summary
-
-
-def recompute(out):
-    """`guard.py --recompute OUT`: apply the flag reviews written since, and give the verdict and
-    the record again (no model, no grade)."""
-    with open(os.path.join(out, "guard.json")) as f:
-        summary = json.load(f)
-    for r in summary["attempts"]:
-        if "final_ok_before_review" in r:  # a review applied before: start from the grade
-            r["final_ok"], r["failure_kind"] = r.pop("final_ok_before_review"), None
-        r.pop("review", None)
-    try:
-        with open(os.path.join(out, "reference_steps.json")) as f:
-            ref = json.load(f)
-    except (OSError, ValueError):
-        ref = {}
-    summary.setdefault("task_names", sorted({r["task"] for r in summary["attempts"]}))
-    return summarize(summary, summary["attempts"], out, ref)
 
 
 def entry(run=None):
