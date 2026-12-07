@@ -1,0 +1,8 @@
+# The same edit as `a1_..._tight` in the plain growth mode: 4 entries and a table of 8 grow to
+# 8 entries, and the table of 16 is refused.
+# on Map<Scalar> heap 32
+fn @Map<u32, u32>.rebuild
+ins 0 5
+    %mut.z = const u32 0
+    %mut.f = field.addr %m, 2
+    store %mut.f, %mut.z

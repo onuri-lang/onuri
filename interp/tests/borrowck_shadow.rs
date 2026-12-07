@@ -457,7 +457,9 @@ fn seed() -> u64 { return unsafe { rand_seed() }; }
 /// cleared it are rejected by both checkers, the IR check by the rules it has: the view is a
 /// pointer, and its loan conflicts with the shrinking call whatever integers exist. If the IR
 /// check accepted one of them, a safe source program could hold a stale length and ADR-0045's
-/// claim would be false. The controls (`*_ok`, `*_traps`) are accepted by both: the view's
+/// claim would be false. Each must be rejected by the IR check with `borrow_conflict` (the view's
+/// loan), and the two Fixed-type forms of §6.3 are among them (`fixed_*`, ADR-0049 entry
+/// condition 2). The controls (`*_ok`, `*_traps`) are accepted by both: the view's
 /// last use is before the shrink, an index from an old length is checked against the new one,
 /// and the generated `truncate` holds no length across a destructor that changes the global.
 #[test]
@@ -468,7 +470,7 @@ fn a_stale_length_in_source_is_rejected_by_the_pointer_rules_alone() {
         .map(|e| e.unwrap().path())
         .collect();
     files.sort();
-    let (mut rejected, mut accepted) = (0, 0);
+    let (mut rejected, mut accepted, mut fixed) = (0, 0, 0);
     let mut bad = Vec::new();
     for f in files {
         let name = f.file_name().unwrap().to_string_lossy().to_string();
@@ -485,11 +487,23 @@ fn a_stale_length_in_source_is_rejected_by_the_pointer_rules_alone() {
         } else {
             rejected += 1;
             let ir = sh.ir.clone().unwrap_or_default();
-            if sh.old.is_ok() || ir.is_empty() {
-                bad.push(format!("{name}: {:?} {ir:?}", sh.old));
+            // By the pointer rules: a loan conflict, not some other error that happens to
+            // reject the program (ADR-0049 entry condition 2).
+            if sh.old.is_ok() || !ir.iter().any(|d| rule(d) == "borrow_conflict") {
+                bad.push(format!(
+                    "{name}: old {:?}, IR check {:?}",
+                    sh.old,
+                    ir.iter().map(rule).collect::<Vec<_>>()
+                ));
+            }
+            if name.starts_with("fixed_") {
+                fixed += 1;
             }
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    assert!(rejected >= 6 && accepted >= 6, "{rejected} {accepted}");
+    assert!(rejected >= 8 && accepted >= 6, "{rejected} {accepted}");
+    // The two Fixed-type forms of RFC-0013 §6.3 (a `for` over a view of a local and of a
+    // global `FixedVec`), besides `&f[0..h(&mut f)]` (`view_bound_calls_clear`).
+    assert!(fixed >= 2, "{fixed}");
 }

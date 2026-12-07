@@ -1,0 +1,7 @@
+# The same edit as `a2_..._tight_max` on the plain growth text with an injected `max_cap`.
+# on Vec<Scalar> max 6 heap 6
+fn @Vec<u32>.grow
+ins 13 0
+    %mut.z = const u32 0
+    %mut.f = field.addr %v, 2
+    store %mut.f, %mut.z

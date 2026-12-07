@@ -342,6 +342,56 @@ fn run_native(name: &str, body: &str, limit: bool) -> (Option<i32>, Option<i32>,
     )
 }
 
+/// `grow`'s limit at each element's real maximum capacity (2^31 - 1 bytes; issue #174 item 3,
+/// ADR-0045). The interpreter refuses any object past `HEAP_OBJ_SLOTS` (2^22 slots), so on it
+/// `try_reserve(max)` fails as `try_reserve(max + 1)` does and a `grow` that compared
+/// `need >= max` would pass every interpreted test; the model validation checks the boundary
+/// on a small injected `max_cap` instead. Natively the largest buffer is a real `mmap` (never
+/// touched, so it costs address space only): `try_reserve(max)` must succeed with exactly
+/// that capacity, and `max + 1` must fail.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn try_reserve_at_the_real_maximum_capacity_succeeds() {
+    use std::os::unix::process::ExitStatusExt;
+    let src = "extern fn output(v: u32);
+fn at(n: u32) { var v: Vec<u8> = Vec::new(); match v.try_reserve(n) { Ok(_) => { output(1); } Err(_) => { output(2); } } output(v.capacity()); }
+fn at4(n: u32) { var v: Vec<u32> = Vec::new(); match v.try_reserve(n) { Ok(_) => { output(1); } Err(_) => { output(2); } } output(v.capacity()); }
+fn at8(n: u32) { var v: Vec<u64> = Vec::new(); match v.try_reserve(n) { Ok(_) => { output(1); } Err(_) => { output(2); } } output(v.capacity()); }
+#[entry] fn main() {
+    at(2147483647u32); at(2147483648u32);
+    at4(536870911); at4(536870912);
+    at8(268435455); at8(268435456);
+}";
+    let m = compile_with(src, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let path = std::env::temp_dir().join(format!("cg-x64-maxcap-{}", std::process::id()));
+    write_exe(&path, &lower(&m).unwrap());
+    let out = spawn(
+        std::process::Command::new(&path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .wait_with_output()
+    .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let lines: Vec<u32> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert_eq!(
+        (out.status.code(), out.status.signal()),
+        (Some(0), None),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        lines,
+        [1, 2147483647, 2, 0, 1, 536870911, 2, 0, 1, 268435455, 2, 0],
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// 200 rounds of a 1 MiB block, with or without `heap.free`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn rounds(free: &str) -> String {

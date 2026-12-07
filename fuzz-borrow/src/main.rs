@@ -3,17 +3,22 @@
 //!   oir-fuzz-borrow fuzz [--seed S] [--count N | --secs T] [--threads J] [--legacy]
 //!                        [--c-library] [--no-scope-views] [--out DIR] [--shadow [--reference]]
 //!   oir-fuzz-borrow shadow PATH... [--threads J]         RFC-0013 M1 comparison per file
-//!   oir-fuzz-borrow model [--n N] [--deep] [--only TEXT] [--threads J] [--scripts DIR]
+//!   oir-fuzz-borrow model [--n N] [--deep] [--only TEXT] [--shard I/M] [--threads J]
+//!                         [--scripts DIR] [--ir @FUNC] [--no-tracker]
 //!                                                       the generated collection functions
 //!                                                       against the reference model, every
 //!                                                       state up to N elements (ADR-0045);
 //!                                                       `--scripts`: which hand-written
-//!                                                       mutants (`*.ed`) the model kills
+//!                                                       mutants (`*.ed`) the model kills;
+//!                                                       `--ir`: print a generated function
+//!                                                       of the drivers, numbered for scripts
 //!   oir-fuzz-borrow mutate --model [--n N] [--deep] [--only TEXT] [--per K] [--kinds a,b]
-//!                          [--seed S] [--threads J] [--out DIR]
+//!                          [--seed S] [--threads J] [--out DIR] [--no-tracker]
 //!                                                       mutate the generated functions of the
-//!                                                       model's drivers: a mutant no case
-//!                                                       kills is a survivor (written to DIR)
+//!                                                       model's drivers: a mutant no case of
+//!                                                       any driver with its function text
+//!                                                       kills is a survivor (written to DIR,
+//!                                                       with `survivors.txt` of their keys)
 //!   oir-fuzz-borrow mutate [PATH...] [--seed S] [--count N] [--per K] [--threads J]
 //!                          [--kinds a,b] [--c-library] [--out DIR]
 //!                                                       the same mutants of accepted source
@@ -204,7 +209,12 @@ fn main() -> ExitCode {
                 } else if a.starts_with("--") {
                     skip = !matches!(
                         a.as_str(),
-                        "--c-library" | "--legacy" | "--no-scope-views" | "--model" | "--deep"
+                        "--c-library"
+                            | "--legacy"
+                            | "--no-scope-views"
+                            | "--model"
+                            | "--deep"
+                            | "--no-tracker"
                     );
                 } else {
                     files.extend(
@@ -247,6 +257,8 @@ fn main() -> ExitCode {
                 let n: u32 = arg(&args, "--n").unwrap_or(4);
                 let deep = args.iter().any(|a| a == "--deep");
                 let only: Option<String> = arg(&args, "--only");
+                // `--no-tracker`: the debug checks without the loan tracker.
+                model::set_tracker(!args.iter().any(|a| a == "--no-tracker"));
                 let families: Vec<Vec<model::Config>> = model::families(n)
                     .into_iter()
                     .filter(|f| {
@@ -254,53 +266,72 @@ fn main() -> ExitCode {
                             .is_none_or(|o| f[0].name().contains(o.as_str()))
                     })
                     .collect();
+                let t0 = std::time::Instant::now();
+                // The families with their suites (each must agree with the model as generated).
+                let tracker = model::tracker();
                 let next = AtomicU64::new(0);
-                let all = Mutex::new(onuri_fuzz_borrow::mutate::ModelStats::default());
+                let built = Mutex::new(Vec::new());
+                let failed = AtomicU64::new(0);
                 std::thread::scope(|s| {
                     for _ in 0..threads {
                         std::thread::Builder::new()
                             .stack_size(256 << 20)
                             .spawn_scoped(s, || {
+                                model::set_tracker(tracker);
                                 loop {
                                     let i = next.fetch_add(1, Ordering::Relaxed) as usize;
                                     let Some(f) = families.get(i) else { break };
-                                    let Some(family) = model::family(f, n, deep) else {
-                                        eprintln!(
-                                            "{}: the family does not agree with the model",
-                                            f[0].name()
-                                        );
-                                        all.lock().unwrap().invalid += 1_000_000;
-                                        continue;
-                                    };
-                                    let st = onuri_fuzz_borrow::mutate::mutate_model(
-                                        &family,
-                                        seed + i as u64,
-                                        per,
-                                        &kinds,
-                                    );
-                                    eprintln!(
-                                        "{} ({} drivers): {}",
-                                        f[0].name(),
-                                        f.len(),
-                                        st.to_json()
-                                    );
-                                    all.lock().unwrap().add(st);
+                                    match model::family(f, n, deep) {
+                                        Some(fam) => built.lock().unwrap().push((i, fam)),
+                                        None => {
+                                            eprintln!(
+                                                "{}: the family does not agree with the model",
+                                                f[0].name()
+                                            );
+                                            failed.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
                             })
                             .unwrap();
                     }
                 });
-                let st = all.into_inner().unwrap();
+                if failed.into_inner() != 0 {
+                    return ExitCode::FAILURE;
+                }
+                let mut built = built.into_inner().unwrap();
+                built.sort_by_key(|x| x.0);
+                let built: Vec<_> = built.into_iter().map(|x| x.1).collect();
+                eprintln!(
+                    "{} families built ({:.1}s)",
+                    built.len(),
+                    t0.elapsed().as_secs_f64()
+                );
+                let st =
+                    onuri_fuzz_borrow::mutate::mutate_model(&built, seed, per, &kinds, threads);
+                eprintln!("mutants judged ({:.1}s)", t0.elapsed().as_secs_f64());
                 let _ = std::fs::create_dir_all(&out);
-                for (k, (driver, site, ir)) in st.survivors.iter().enumerate() {
+                let mut keys = String::new();
+                for (k, sv) in st.survivors.iter().enumerate() {
+                    keys.push_str(&format!("{}\n", sv.key()));
                     let _ = std::fs::write(
                         format!("{out}/survivor-{}.txt", k + 1),
                         format!(
-                            "// drivers: {driver}\n// mutation: {}\n{ir}",
-                            site.describe()
+                            "// key: {}\n// drivers: {}\n// mutation: {}\n{}",
+                            sv.key(),
+                            sv.drivers.join(", "),
+                            sv.site.describe(),
+                            sv.ir
                         ),
                     );
                 }
+                let _ = std::fs::write(format!("{out}/survivors.txt"), keys);
+                let kills: String = st
+                    .kills
+                    .iter()
+                    .map(|(by, what)| format!("{by} | {what}\n"))
+                    .collect();
+                let _ = std::fs::write(format!("{out}/killed.txt"), kills);
                 println!("{}", st.to_json());
                 return if st.survivors.is_empty() {
                     ExitCode::SUCCESS
@@ -379,9 +410,12 @@ fn main() -> ExitCode {
             let deep = args.iter().any(|a| a == "--deep");
             let only: Option<String> = arg(&args, "--only");
             let threads: usize = arg(&args, "--threads").unwrap_or(1);
+            // `--no-tracker`: the debug checks without the loan tracker.
+            let no_tracker = args.iter().any(|a| a == "--no-tracker");
             // `--scripts DIR`: the hand-written mutants (`*.ed`) instead: which does the model
             // kill, for every number of elements up to N.
             if let Some(dir) = arg::<String>(&args, "--scripts") {
+                model::set_tracker(!no_tracker);
                 let mut files: Vec<_> = std::fs::read_dir(&dir)
                     .map(|d| d.filter_map(|e| Some(e.ok()?.path())).collect())
                     .unwrap_or_default();
@@ -416,10 +450,36 @@ fn main() -> ExitCode {
                 };
             }
             let t0 = std::time::Instant::now();
+            // `--shard I/M`: the drivers whose index in `model::configs` is I modulo M.
+            let shard: Option<(usize, usize)> = arg::<String>(&args, "--shard").and_then(|s| {
+                let (i, m) = s.split_once('/')?;
+                Some((i.parse().ok()?, m.parse().ok()?))
+            });
             let configs: Vec<model::Config> = model::configs(n)
                 .into_iter()
+                .enumerate()
+                .filter(|(k, _)| shard.is_none_or(|(i, m)| k % m == i))
+                .map(|(_, c)| c)
                 .filter(|c| only.as_ref().is_none_or(|o| c.name().contains(o.as_str())))
                 .collect();
+            // `--ir @FUNC`: print that generated function of each driver selected (the block
+            // and instruction numbers an edit script of `tests/data/holes` uses), and stop.
+            if let Some(f) = arg::<String>(&args, "--ir") {
+                for c in &configs {
+                    if let Ok(d) = model::driver(c)
+                        && let Some(func) = d.module.func(&f)
+                    {
+                        println!("// {}", c.name());
+                        for (bi, b) in func.blocks.iter().enumerate() {
+                            println!("// block {bi}: ^{}", b.label);
+                            for (k, i) in b.insts.iter().enumerate() {
+                                println!("//   {k}: {}", onuri_interp::ir::print::inst(i));
+                            }
+                        }
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
             let next = AtomicU64::new(0);
             let total = Mutex::new((0u64, 0u64));
             std::thread::scope(|s| {
@@ -428,6 +488,7 @@ fn main() -> ExitCode {
                         .stack_size(256 << 20)
                         .spawn_scoped(s, || {
                             loop {
+                                model::set_tracker(!no_tracker);
                                 let i = next.fetch_add(1, Ordering::Relaxed) as usize;
                                 let Some(c) = configs.get(i) else { break };
                                 let t = std::time::Instant::now();
@@ -440,7 +501,7 @@ fn main() -> ExitCode {
                                     }
                                 };
                                 let suite = model::suite(c, n, deep);
-                                let ok = match model::validate(&suite, &d.module, &d.checks) {
+                                let ok = match model::validate(&suite, &d.module, &d) {
                                     None => {
                                         println!(
                                             "{}: {} cases agree ({:.1}s)",

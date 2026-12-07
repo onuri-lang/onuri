@@ -1742,6 +1742,13 @@ impl<'m, H: Host> Machine<'m, H> {
         self.steps
     }
 
+    /// IR instructions run so far in every frame, std collection functions included, counted
+    /// while a `step_limit` or a `deadline` is set. Unlike [`Machine::steps`] it shows work
+    /// inside a std function (a `Map`'s probe sequence); tests read it (ADR-0045's seed test).
+    pub fn instructions(&self) -> u64 {
+        self.raw
+    }
+
     /// A new call from outside (`call_export`, `call_at`): its budget starts at zero.
     fn reset_meter(&mut self) {
         (self.steps, self.moved, self.raw) = (0, 0, 0);

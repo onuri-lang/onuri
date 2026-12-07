@@ -1071,18 +1071,64 @@ pub fn judge(mk: &borrowck::Marked, src: &str) -> Result<(Vec<String>, Verdict),
     Ok((errs, crate::run_marked(mk, checks, src)))
 }
 
-/// What the reference model says of the mutants of one driver (`crate::model`, ADR-0045).
+/// A stable hash of a function's text (FNV-1a, 64 bits, as 12 hex digits): it keys a
+/// survivor to the function text it was made from, so a listed survivor is not matched by a
+/// mutant of a changed generator at the same position.
+pub fn text_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:012x}", h >> 16)
+}
+
+/// A mutant no case of any driver with its function text kills.
+#[derive(Debug, Clone)]
+pub struct Survivor {
+    /// The drawing family's driver with that text whose name sorts first (the key's).
+    pub named: String,
+    /// The drivers that have the mutated function's text, the drawing family's first.
+    pub drivers: Vec<String>,
+    pub site: Site,
+    /// [`text_hash`] of the function as generated.
+    pub hash: String,
+    /// What the mutation changed, then the mutant.
+    pub ir: String,
+}
+
+impl Survivor {
+    /// How `tests/data/model/survivors.txt` names it: [`Survivor::named`], the mutation, the
+    /// hash of the function text.
+    pub fn key(&self) -> String {
+        format!("{} | {} | {}", self.named, self.site.describe(), self.hash)
+    }
+}
+
+/// What the reference model says of the mutants of the drivers (`crate::model`, ADR-0045).
 #[derive(Debug, Clone, Default)]
 pub struct ModelStats {
     /// Well-formed mutants run.
     pub mutants: u64,
+    /// Draws that were not well-formed IR (each is replaced by another draw), by kind.
     pub invalid: u64,
+    pub invalid_kinds: std::collections::BTreeMap<&'static str, u64>,
     /// Mutants on which some case of the suite disagrees with the model.
     pub killed: u64,
+    /// Of those, the mutants that only a driver of another family killed (a path dead in the
+    /// family the mutant was drawn from, live in another with the same function text).
+    pub killed_elsewhere: u64,
     /// By kind: (mutants, killed).
     pub kinds: std::collections::BTreeMap<&'static str, (u64, u64)>,
-    /// The mutants every case agrees on: the driver, the site and the mutated function.
-    pub survivors: Vec<(String, Site, String)>,
+    /// By mutated function (its name with the type arguments of the drawing driver):
+    /// (mutants, killed).
+    pub funcs: std::collections::BTreeMap<String, (u64, u64)>,
+    pub survivors: Vec<Survivor>,
+    /// Survivors that were listed as read and were not run again ([`mutate_model_known`]).
+    pub known: u64,
+    /// Each killed mutant: the driver whose suite killed it (the first that did, the drawing
+    /// family's cheapest drivers first), and the mutation.
+    pub kills: Vec<(String, String)>,
 }
 
 impl ModelStats {
@@ -1090,132 +1136,269 @@ impl ModelStats {
         self.mutants += o.mutants;
         self.invalid += o.invalid;
         self.killed += o.killed;
+        self.killed_elsewhere += o.killed_elsewhere;
+        self.known += o.known;
+        for (k, v) in o.invalid_kinds {
+            *self.invalid_kinds.entry(k).or_default() += v;
+        }
         for (k, v) in o.kinds {
             let e = self.kinds.entry(k).or_default();
             e.0 += v.0;
             e.1 += v.1;
         }
+        for (k, v) in o.funcs {
+            let e = self.funcs.entry(k).or_default();
+            e.0 += v.0;
+            e.1 += v.1;
+        }
         self.survivors.extend(o.survivors);
+        self.kills.extend(o.kills);
     }
     pub fn to_json(&self) -> String {
-        let kinds: Vec<String> = self
+        let table = |m: &std::collections::BTreeMap<String, (u64, u64)>| {
+            m.iter()
+                .map(|(k, (n, x))| {
+                    format!(
+                        "{k:?}: {{\"mutants\": {n}, \"killed\": {x}, \"survived\": {}}}",
+                        n - x
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let kinds = self
             .kinds
             .iter()
-            .map(|(k, (n, x))| {
-                format!(
-                    "{k:?}: {{\"mutants\": {n}, \"killed\": {x}, \"survived\": {}}}",
-                    n - x
-                )
-            })
+            .map(|(k, v)| (k.to_string(), *v))
+            .collect();
+        let invalid: Vec<String> = self
+            .invalid_kinds
+            .iter()
+            .map(|(k, n)| format!("{k:?}: {n}"))
             .collect();
         format!(
-            "{{\"mutants\": {}, \"invalid\": {}, \"killed\": {}, \"survived\": {}, \"kinds\": {{{}}}}}",
+            "{{\"mutants\": {}, \"killed\": {}, \"killed_elsewhere\": {}, \"survived\": {}, \"known_not_rerun\": {}, \"ill_formed_draws\": {}, \"ill_formed_by_kind\": {{{}}}, \"kinds\": {{{}}}, \"functions\": {{{}}}}}",
             self.mutants,
-            self.invalid,
             self.killed,
+            self.killed_elsewhere,
             self.survivors.len(),
-            kinds.join(", ")
+            self.known,
+            self.invalid,
+            invalid.join(", "),
+            table(&kinds),
+            table(&self.funcs)
         )
     }
 }
 
-/// Mutate the generated functions of a family of drivers (one collection kind with one
-/// element class, in its growth modes and limits, as locals and as globals) at up to `per`
-/// sites, taken kind by kind in turn and chosen by `seed`. A mutant is a function's IR with
-/// one change; it is run on the suite of every driver of the family that has that very
-/// function (the same text), and it is killed when some case of one of them disagrees with
-/// the reference model. So a change on a path one driver never takes (the copy loop of `grow`
-/// under a heap limit that refuses every second buffer) is judged by the drivers that take it.
+/// The function name with its type arguments made generic (`@Vec<u32>.grow` and
+/// `@Vec<Conn>.grow` are both `Vec.grow`), for the per-function table.
+fn func_class(name: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for ch in name.trim_start_matches('@').chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Mutate the generated functions of the families of drivers (one collection kind with one
+/// element class, in its growth modes and limits, as locals and as globals): from each family,
+/// up to `per` well-formed mutants, taken kind by kind in turn and chosen by `seed` plus the
+/// family's index (a draw that is not well-formed IR is counted and replaced). A mutant is a
+/// function's IR with one change; it is run on the suite of **every** driver of every family
+/// that has that very function (the same text), and it is killed when some case of one of
+/// them disagrees with the reference model. So a change on a path one driver never takes (the
+/// copy loop of the inner vectors of `Vec<Vec<u32>>`, which is the outer one of `Vec<u32>`)
+/// is judged by the drivers that take it. A mutant drawn by two families is run once.
 pub fn mutate_model(
-    family: &[(crate::model::Driver, crate::model::Suite)],
+    families: &[Vec<(crate::model::Driver, crate::model::Suite)>],
     seed: u64,
     per: usize,
     kinds: &[Kind],
+    threads: usize,
 ) -> ModelStats {
+    mutate_model_known(families, seed, per, kinds, threads, &HashSet::new())
+}
+
+/// [`mutate_model`], except that a drawn mutant whose [`Survivor::key`] is in `known` (read,
+/// and listed with its reason) is not run again: it is counted in
+/// [`ModelStats::known`] and reported as a survivor as it is. The key holds the hash of
+/// the function text, so a changed generator makes new keys, which are run.
+pub fn mutate_model_known(
+    families: &[Vec<(crate::model::Driver, crate::model::Suite)>],
+    seed: u64,
+    per: usize,
+    kinds: &[Kind],
+    threads: usize,
+    known: &HashSet<String>,
+) -> ModelStats {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let text = |m: &Module, f: &str| m.func(f).map(onuri_interp::ir::print::func);
+    // Every driver that has a function text, by that text.
+    let mut holders: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (fi, fam) in families.iter().enumerate() {
+        for (di, (d, _)) in fam.iter().enumerate() {
+            let live = reachable(&d.module);
+            for f in &d.module.fns {
+                if generated(&f.name) && live.contains(f.name.as_str()) {
+                    holders
+                        .entry(onuri_interp::ir::print::func(f))
+                        .or_default()
+                        .push((fi, di));
+                }
+            }
+        }
+    }
     let mut st = ModelStats::default();
-    let mut rng = Rng::new(seed ^ 0x006d_6f64_656c);
-    // The mutants: (function text, site) with the drivers that have that function.
-    let mut index: HashMap<(String, String), usize> = HashMap::new();
-    let mut mutants: Vec<(Site, Vec<usize>)> = Vec::new();
-    for (di, (d, _)) in family.iter().enumerate() {
-        // Only the functions the driver can reach: a mutant of one it never calls (the text
-        // library is in every module) cannot be killed and says nothing.
-        let live = reachable(&d.module);
-        for s in sites(&d.module) {
-            if !live.contains(s.func.as_str()) || !kinds.contains(&s.kind) {
-                continue;
+    // The draws: (site, function text, drawing family).
+    let mut all: Vec<(Site, String, usize)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for (fi, fam) in families.iter().enumerate() {
+        let mut rng = Rng::new((seed + fi as u64) ^ 0x006d_6f64_656c);
+        let mut index: HashSet<(String, String)> = HashSet::new();
+        let mut by_kind: Vec<Vec<(Site, String, usize)>> =
+            kinds.iter().map(|_| Vec::new()).collect();
+        for (di, (d, _)) in fam.iter().enumerate() {
+            // Only the functions the driver can reach: a mutant of one it never calls (the
+            // text library is in every module) cannot be killed and says nothing.
+            let live = reachable(&d.module);
+            for s in sites(&d.module) {
+                if !live.contains(s.func.as_str()) || !kinds.contains(&s.kind) {
+                    continue;
+                }
+                let t = text(&d.module, &s.func).unwrap_or_default();
+                if index.insert((t.clone(), s.describe())) {
+                    let k = kinds.iter().position(|k| *k == s.kind).unwrap();
+                    by_kind[k].push((s, t, di));
+                }
             }
-            let text = d
-                .module
-                .func(&s.func)
-                .map(onuri_interp::ir::print::func)
-                .unwrap_or_default();
-            let k = *index.entry((text, s.describe())).or_insert_with(|| {
-                mutants.push((s.clone(), Vec::new()));
-                mutants.len() - 1
-            });
-            mutants[k].1.push(di);
         }
-    }
-    let mut by_kind: Vec<Vec<(Site, Vec<usize>)>> = kinds.iter().map(|_| Vec::new()).collect();
-    for m in mutants {
-        let k = kinds.iter().position(|k| *k == m.0.kind).unwrap();
-        by_kind[k].push(m);
-    }
-    let mut all = Vec::new();
-    while all.len() < per && by_kind.iter().any(|v| !v.is_empty()) {
-        for v in &mut by_kind {
-            if !v.is_empty() && all.len() < per {
+        let mut taken = 0;
+        while taken < per && by_kind.iter().any(|v| !v.is_empty()) {
+            for v in &mut by_kind {
+                if v.is_empty() || taken >= per {
+                    continue;
+                }
                 let k = rng.below(v.len());
-                all.push(v.swap_remove(k));
+                let (site, t, di) = v.swap_remove(k);
+                let mut m = fam[di].0.module.clone();
+                if !apply(&mut m, &site) || onuri_interp::check::check(&m).is_err() {
+                    st.invalid += 1;
+                    *st.invalid_kinds.entry(site.kind.name()).or_default() += 1;
+                    continue;
+                }
+                taken += 1;
+                if seen.insert((t.clone(), site.describe())) {
+                    all.push((site, t, fi));
+                }
             }
         }
     }
-    for (site, drivers) in all {
-        let mut valid = false;
-        let mut killed = false;
-        let mut ir = String::new();
-        for di in &drivers {
-            let (d, suite) = &family[*di];
-            let mut m = d.module.clone();
-            if !apply(&mut m, &site) || onuri_interp::check::check(&m).is_err() {
-                continue;
-            }
-            valid = true;
-            if crate::model::validate(suite, &m, &d.checks).is_some() {
-                killed = true;
-                break;
-            }
-            if ir.is_empty() {
-                let text = |m: &Module| {
-                    m.func(&site.func)
-                        .map(onuri_interp::ir::print::func)
-                        .unwrap_or_default()
-                };
-                // What the mutation changed, line by line, then the mutant.
-                let (old, new) = (text(&d.module), text(&m));
-                for l in old.lines().filter(|l| !new.lines().any(|n| n == *l)) {
-                    ir.push_str(&format!("// - {}\n", l.trim()));
-                }
-                for l in new.lines().filter(|l| !old.lines().any(|o| o == *l)) {
-                    ir.push_str(&format!("// + {}\n", l.trim()));
-                }
-                ir.push_str(&new);
-            }
+    // Judge every mutant on every driver with its text (the workers run the loan tracker as
+    // the caller's thread does).
+    let tracker = crate::model::tracker();
+    let next = AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(s, || {
+                    crate::model::set_tracker(tracker);
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((site, t, from)) = all.get(i) else {
+                            break;
+                        };
+                        if i.is_multiple_of(250) && std::env::var_os("MUTATE_PROGRESS").is_some() {
+                            eprintln!("mutant {i} of {}", all.len());
+                        }
+                        let mut drivers = holders.get(t).cloned().unwrap_or_default();
+                        // The drawing family first.
+                        drivers.sort_by_key(|(fi, _)| *fi != *from);
+                        let mut killer = None;
+                        let mut ir = String::new();
+                        // The key names the drawing family's driver whose name sorts first
+                        // (not the cheapest suite, which moves when a suite changes).
+                        let first = drivers
+                            .iter()
+                            .filter(|(fi, _)| fi == from)
+                            .map(|(fi, di)| families[*fi][*di].0.cfg.name())
+                            .min()
+                            .unwrap_or_default();
+                        let key = format!("{first} | {} | {}", site.describe(), text_hash(t));
+                        let skip = known.contains(&key);
+                        for (fi, di) in drivers.iter().filter(|_| !skip) {
+                            let (d, suite) = &families[*fi][*di];
+                            let mut m = d.module.clone();
+                            if !apply(&mut m, site) || onuri_interp::check::check(&m).is_err() {
+                                continue;
+                            }
+                            if crate::model::validate(suite, &m, d).is_some() {
+                                killer = Some((*fi, d.cfg.name()));
+                                break;
+                            }
+                            if ir.is_empty() {
+                                // What the mutation changed, line by line, then the mutant.
+                                let new = text(&m, &site.func).unwrap_or_default();
+                                for l in t.lines().filter(|l| !new.lines().any(|n| n == *l)) {
+                                    ir.push_str(&format!("// - {}\n", l.trim()));
+                                }
+                                for l in new.lines().filter(|l| !t.lines().any(|o| o == *l)) {
+                                    ir.push_str(&format!("// + {}\n", l.trim()));
+                                }
+                                ir.push_str(&new);
+                            }
+                        }
+                        let names: Vec<String> = drivers
+                            .iter()
+                            .map(|(fi, di)| families[*fi][*di].0.cfg.name())
+                            .collect();
+                        results.lock().unwrap().push((
+                            i,
+                            killer.map(|(k, name)| (k != *from, name)),
+                            names,
+                            ir,
+                            skip,
+                            first,
+                        ));
+                    }
+                })
+                .unwrap();
         }
-        if !valid {
-            st.invalid += 1;
-            continue;
-        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|r| r.0);
+    for (i, killed, drivers, ir, skipped, named) in results {
+        let (site, t, _) = &all[i];
         st.mutants += 1;
+        st.known += u64::from(skipped);
         let kind = st.kinds.entry(site.kind.name()).or_default();
         kind.0 += 1;
-        if killed {
-            st.killed += 1;
-            kind.1 += 1;
-        } else {
-            let names: Vec<String> = drivers.iter().map(|di| family[*di].0.cfg.name()).collect();
-            st.survivors.push((names.join(", "), site, ir));
+        let func = st.funcs.entry(func_class(&site.func)).or_default();
+        func.0 += 1;
+        match killed {
+            Some((elsewhere, by)) => {
+                st.kills
+                    .push((by, format!("{} | {}", site.describe(), text_hash(t))));
+                st.killed += 1;
+                st.killed_elsewhere += u64::from(elsewhere);
+                st.kinds.get_mut(site.kind.name()).unwrap().1 += 1;
+                st.funcs.get_mut(&func_class(&site.func)).unwrap().1 += 1;
+            }
+            None => st.survivors.push(Survivor {
+                named,
+                drivers,
+                site: site.clone(),
+                hash: text_hash(t),
+                ir,
+            }),
         }
     }
     st

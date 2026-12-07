@@ -1,0 +1,6 @@
+# `a4_..._plain` on the tight growth text.
+# on Map<Scalar> tight
+fn @Map<u32, u32>.reserve_total
+del 5 1
+ins 5 1
+    %v23 = lt %v22, %need

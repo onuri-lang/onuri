@@ -3141,6 +3141,12 @@ jni mk 3 s:other: String("other") locals=0 globals=1
 accept
 []: interp [5, 4, 3, 9, 2, 1, 0] ok | x64 same | a64 same | thumb same | wasm same
 
+== length_loans/fixed_for_body_clears.onu
+reject type line=6 msg=`f` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
+== length_loans/fixed_global_for_body_callee_clears.onu
+reject type line=7 msg=`G` is borrowed by this `for` loop for the whole loop, so the body may not change it; iterate `0..n` by index instead
+
 == length_loans/global_view_then_callee_clear.onu
 reject type rule=global_borrow_call line=7
 
