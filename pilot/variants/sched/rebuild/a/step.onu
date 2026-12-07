@@ -1,0 +1,107 @@
+// pkg::step: what ends every step (logging priority changes, then the dispatch), the moves
+// of tasks on and off the CPU, and one tick.
+use pkg::state;
+use pkg::state::Sched;
+use pkg::log;
+use pkg::ready;
+use pkg::mutex;
+
+// Ticks a task runs before it lets a ready task of equal priority have the CPU.
+const SLICE: u32 = 4;
+
+// Wakes task `t`: it goes to the back of the line.
+pub fn wake(s: &mut Sched, t: u32) {
+    log::woken(s, t);
+    ready::to_back(s, t);
+}
+
+// The running task `r` starts to wait for mutex or semaphore `x` and leaves the CPU.
+pub fn start_wait(s: &mut Sched, r: u32, x: u32, sem: bool) {
+    s.waits += 1;
+    state::set_obj(s, r, x);
+    state::set_since(s, r, s.waits);
+    if sem {
+        state::set_state(s, r, state::WAIT_SEM);
+        log::waits_sem(s, r, x);
+    } else {
+        state::set_state(s, r, state::WAIT_MUTEX);
+        log::waits_mutex(s, r, x);
+    }
+    s.cur = state::NOBODY;
+}
+
+// The owner lets mutex `m` go; its first waiter, if any, takes it and is woken.
+pub fn release(s: &mut Sched, m: u32) {
+    let w = mutex::hand_over(s, m);
+    if w != state::NOBODY {
+        wake(s, w);
+    }
+}
+
+// Task `t` leaves the ready line and starts running with a fresh time slice.
+fn start(s: &mut Sched, t: u32) {
+    state::set_state(s, t, state::RUNNING);
+    s.cur = t;
+    s.used = 0;
+    log::started(s, t);
+}
+
+// Logs every effective priority that is not the one last logged, in order of task number.
+fn log_priorities(s: &mut Sched) {
+    for t in 1u32..9u32 {
+        if state::live(s, t) {
+            let e = mutex::effective(s, t);
+            if e != state::get_shown(s, t) {
+                state::set_shown(s, t, e);
+                log::priority(s, t, e);
+            }
+        }
+    }
+}
+
+// The end of a step. `busy`: a task was running when the step began; `tick`: the step is a
+// tick (only then can a time slice end).
+pub fn end(s: &mut Sched, busy: bool, tick: bool) {
+    log_priorities(s);
+    let h = ready::first(s);
+    let r = s.cur;
+    if h == state::NOBODY {
+        if busy && r == state::NOBODY {
+            log::idle(s);
+        }
+        return;
+    }
+    if r == state::NOBODY {
+        start(s, h);
+        return;
+    }
+    let eh = mutex::effective(s, h);
+    let er = mutex::effective(s, r);
+    if eh > er {
+        // Preempted: to the front of the line.
+        ready::to_front(s, r);
+        start(s, h);
+        return;
+    }
+    if tick && s.used >= SLICE && eh == er {
+        // The time slice is used up: to the back of the line.
+        ready::to_back(s, r);
+        start(s, h);
+    }
+}
+
+// One tick: the clock, the running task's slice, then the sleepers whose time has come, in
+// order of task number.
+pub fn tick(s: &mut Sched) {
+    let busy = s.cur != state::NOBODY;
+    s.clock += 1;
+    if busy {
+        s.used += 1;
+    }
+    for t in 1u32..9u32 {
+        if state::get_state(s, t) == state::SLEEPING && state::get_wake(s, t) == s.clock {
+            wake(s, t);
+        }
+    }
+    end(s, busy, true);
+}

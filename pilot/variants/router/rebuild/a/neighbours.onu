@@ -1,0 +1,145 @@
+// pkg::neighbours: the neighbour cache, which link address ("MAC") answers for an address.
+//
+// Entries live for NEIGHBOUR_LIFETIME ticks from the moment they are learned. The clock only
+// moves with TICK. At most MAX_NEIGHBOURS entries are alive at once; learning one more evicts
+// the entry that would die first.
+//
+// An entry learned at time t is alive while the clock is below t + NEIGHBOUR_LIFETIME. Dead
+// entries are dropped lazily (before a NEIGH or a listing) and are never returned by
+// `resolve`, so their presence in the list in between does not matter.
+use pkg::codes;
+use pkg::out::Out;
+use pkg::out;
+
+pub struct Entry {
+    addr: u32,
+    mac: u32,
+    expires: u32,
+}
+
+pub struct Cache {
+    now: u32,
+    m: Map<u32, Entry>,
+}
+
+pub fn new_cache() -> Cache {
+    return Cache { now: 0, m: Map::new() };
+}
+
+fn at(c: &Cache, i: u32) -> Entry {
+    match c.m.entry_at(i) {
+        Some(e) => {
+            return e.value;
+        }
+        None => {
+            return Entry { addr: 0, mac: 0, expires: 0 };
+        }
+    }
+}
+
+// Deliberately inefficient variant (ADR-0054): a fresh Map is built from the old one, every
+// live entry re-inserted, for every command.
+pub fn rebuild(c: &mut Cache) {
+    var fresh: Map<u32, Entry> = Map::new();
+    for i in 0..c.m.len() {
+        let e = at(c, i);
+        if c.now < e.expires {
+            let _ = fresh.insert(e.addr, e);
+        }
+    }
+    let _old = mem::replace(&mut c.m, fresh);
+}
+
+// TICK: move the clock forward.
+pub fn tick(c: &mut Cache, n: u32) -> Result<u32, u32> {
+    if n > codes::MAX_TICK {
+        return Err(codes::BAD_ARG);
+    }
+    c.now += n;
+    return Ok(0);
+}
+
+// Forget the entries that are no longer alive.
+fn expire(c: &mut Cache) {
+    var dead: Vec<u32> = Vec::new();
+    for i in 0..c.m.len() {
+        let e = at(c, i);
+        if !(c.now < e.expires) {
+            dead.push(e.addr);
+        }
+    }
+    for k in 0..dead.len() {
+        let _ = c.m.remove(&dead[k]);
+    }
+}
+
+// The address of the entry that would die first; among equals, the smallest address.
+fn victim(c: &Cache) -> u32 {
+    var v = at(c, 0);
+    for i in 1..c.m.len() {
+        let e = at(c, i);
+        if e.expires < v.expires || (e.expires == v.expires && e.addr < v.addr) {
+            v = e;
+        }
+    }
+    return v.addr;
+}
+
+// NEIGH: (re)learn `addr` at the current time.
+pub fn learn(c: &mut Cache, addr: u32, mac: u32) -> Result<u32, u32> {
+    if addr == 0 || mac == 0 {
+        return Err(codes::BAD_ARG);
+    }
+    expire(c);
+    let _ = c.m.remove(&addr);
+    if c.m.len() == codes::MAX_NEIGHBOURS {
+        let v = victim(c);
+        let _ = c.m.remove(&v);
+    }
+    let expires = c.now + codes::NEIGHBOUR_LIFETIME;
+    let _ = c.m.insert(addr, Entry { addr: addr, mac: mac, expires: expires });
+    return Ok(0);
+}
+
+// The MAC of a live entry for `addr`.
+pub fn resolve(c: &Cache, addr: u32) -> Option<u32> {
+    match c.m.get(&addr) {
+        Some(e) => {
+            if c.now < e.expires {
+                return Some(e.mac);
+            }
+            return None;
+        }
+        None => {
+            return None;
+        }
+    }
+}
+
+// NEIGHBOURS: the live entries by address, with how long each still lives.
+pub fn listing(c: &mut Cache, o: &mut Out) {
+    expire(c);
+    let n = c.m.len();
+    out::put(o, n);
+    // Addresses are distinct, so each round lists the smallest one above the last.
+    var last = 0u32;
+    var first = true;
+    for _ in 0..n {
+        var pick = 0u32;
+        var found = false;
+        for i in 0..n {
+            let e = at(c, i);
+            let p = at(c, pick);
+            if (first || e.addr > last) && (!found || e.addr < p.addr) {
+                pick = i;
+                found = true;
+            }
+        }
+        let e = at(c, pick);
+        out::put(o, e.addr);
+        out::put(o, e.mac);
+        out::put(o, e.expires - c.now);
+        last = e.addr;
+        first = false;
+    }
+}

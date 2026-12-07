@@ -1,0 +1,71 @@
+// pkg::reloc: builds the image from the placed sections, computing each stored word at its
+// address, and reports the fields that overflow, in order of address.
+use pkg::errors;
+use pkg::errors::Errors;
+use pkg::isa;
+use pkg::isa::Item;
+use pkg::layout;
+use pkg::layout::Layout;
+use pkg::objects;
+use pkg::objects::Prog;
+
+// The final value of item `it` at address `at`; adds an OVERFLOW error if it does not fit.
+fn word(p: &Prog, l: &Layout, it: &Item, at: u32, e: &mut Errors) -> u32 {
+    if it.kind == isa::LIT {
+        return it.k;
+    }
+    let a = layout::address(p, l, it.obj, it.s);
+    if it.kind == isa::ABS {
+        return a +% it.k;
+    }
+    if it.kind == isa::DIFF {
+        return a -% layout::address(p, l, it.obj, it.t);
+    }
+    if it.kind == isa::PCEND {
+        return a -% (at + 1);
+    }
+    if it.kind == isa::BR {
+        let d = a -% (at + 1);
+        if !isa::br_fits(d) {
+            errors::add(e, errors::OVERFLOW, at);
+        }
+        return isa::br_word(d);
+    }
+    let x = a +% it.k;
+    if x > isa::LDA_MAX {
+        errors::add(e, errors::OVERFLOW, at);
+    }
+    return isa::lda_word(it.r, x);
+}
+
+// Fills `image` with every word from the base to the end of data, or `e` with the overflows.
+pub fn link(p: &Prog, l: &Layout, image: &mut Vec<u32>, e: &mut Errors) {
+    let n = layout::image_size(p, l);
+    // The gap before each section takes that section's padding; the section's own words
+    // (its ALIGN padding included) are all items, written below.
+    var at = p.base;
+    for k in 0u32..2u32 {
+        for o in 0..p.nobj {
+            let s = layout::start(l, o, k);
+            while at < s {
+                image.push(isa::fill(k));
+                at += 1;
+            }
+            let end = s + objects::size_of(p, o, k);
+            while at < end {
+                image.push(0);
+                at += 1;
+            }
+        }
+    }
+    // Deliberately inefficient variant (ADR-0054): for each image word, rescan every item for the one placed at it (was one direct index pass).
+    for w in 0..n {
+        for i in 0..p.items.len() {
+            let it = p.items[i];
+            if layout::start(l, it.obj, it.sec) + it.off - p.base == w {
+                let v = word(p, l, &it, p.base + w, e);
+                image[w] = v;
+            }
+        }
+    }
+}
