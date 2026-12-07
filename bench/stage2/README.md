@@ -171,6 +171,10 @@ Every grader run (fix rounds, `final`, `regrade`, the preflight, reuse checks) g
 | `/tmp`: tmpfs of 1 GiB | `SIZED_MOUNTS` in a user and mount namespace (`unshare --user --map-root-user --mount`) around `bwrap`, which binds it (`bwrap` 0.6.1 has no `--size`) | `ENOSPC` past 1 GiB | `HostNets` (`tmp`); preflight |
 | `/home`: tmpfs of 16 MiB | the same | `ENOSPC` past 16 MiB | `HostNets` (`home`, `judge3.md`'s reproducer); preflight |
 | `/dev` read-only (`--remount-ro /dev`); `/dev/null`, `/dev/zero`, `/dev/urandom` still work as nodes | `base_args(grading=…)` | no new file in `/dev`, no write to `/dev/shm` | `HostNets` (`dev`, `dev_shm`); preflight |
+| `/` (and `/opt`) read-only | `grading_view`: `--remount-ro /` as the view's last mount (security review of #230, O1) | `EROFS` outside `/tmp` and `/home` | preflight `host_nets` (writes to `/` and `/opt` refused) |
+| **A native case cannot read or run the grader**, nor see `/sub` | `CASE_SHIM`, bound as `/opt/bin/unshare`, first on the grading view's `PATH`: the grader starts every native case as `unshare --user --pid --fork --mount-proc --kill-child …` (`pilot::own_pidns`); the shim makes the same namespaces, covers `/opt/grader`, `/sub` and `/opt/bin` with an empty read-only tmpfs, and drops every capability (`setpriv`) before the program runs; any other use of `unshare` is refused. Without it, a native program ran the grader in its view on Onuri programs of its own and read every case's expected output, hidden ones included, and a `bench-hidden` binary would show every hidden text (security review of #230, V1) | `EACCES` on `/opt/grader`; no capability to unmount; no nested user namespace | `SecurityReview.test_the_oracle_never_passes` (the oracle in Python, Rust and TypeScript grades false; without the cover the Python one passes); preflight `case_view` (fails closed) |
+| Only the scope's own OOM is the attempt's | `own_oom`: `memory.events` `oom` > 0 as well as `oom_kill`; an `oom_kill` by the host's global OOM killer is a harness failure (O2) | — | `SecurityReview.test_only_the_scopes_own_oom_...` |
+| The agent view in a scope of its own: 4 GiB, no swap, 512 tasks | `run_agent`: `scoped(...)`; `agent.json` `agent_scope`. With a 7 GiB grade during a fix round, at most 11 GiB of this 15 GiB host (O2) | its whole process tree | the stand-in Claude Code test (`ONURI_SANDBOX_TESTS=1`) reads the scope's limits |
 | The 1-minute load before every grade | `run_grader_as` (`LAST_SCOPE`) → `final.json` `*_detail.load_before`, `rounds/<n>/load` | — | `HostNets` |
 
 The preflight (`sandbox.py preflight`, `selftest`, and `guard.py` before any token) checks the
@@ -331,7 +335,8 @@ the sandbox script) is a runner error too, rerun once, and stays untallied if it
 **Wall-net cuts, flags and 4c (ADR-0054 decision 3).**
 - An attempt whose final grade ended in `wall_net` is graded again (`sandbox.py regrade`, no
   model, no tokens) once the 1-minute load is below 2; that grade is its result. If the load
-  does not fall below 2 within `--idle-wait` seconds (3 hours), the attempt is a runner error.
+  does not fall below 2 within `--idle-wait` seconds (3 hours), the first grade stands, tallied as
+  the `wall_net` failure (`wall_net_regrade_skipped`), never a fresh model run.
 - A flag never fails a grade by itself. `guard.json` `flag_review` lists every flagged attempt
   with the file its reviewer writes, `reviews/<task>.<language>.json`:
   `{"attempt", "verdict": "fails" | "passes", "words", "finding", "reviewer"}`. The coordinator
@@ -349,8 +354,9 @@ the sandbox script) is a runner error too, rerun once, and stays untallied if it
 
 **The runner's own bounds.** Claude Code's output is read as bytes, invalid UTF-8 replaced; a
 line is kept up to 4 MiB (`long_lines` counts longer ones), the stream file up to 64 MiB and
-`agent.stderr` up to 16 MiB (`truncated`, `stderr_truncated`); the token is redacted from each
-line as it is written. A fault of the runner itself still writes `agent.json`
+`agent.stderr` up to 16 MiB (`truncated`, `stderr_truncated`), and only the last 8,000
+characters of stderr stay in the runner's memory; the token is redacted from each line as it is
+written. A fault of the runner itself still writes `agent.json`
 (`runner_exception`) and exits with 3 (2 for a failed isolation check), which `guard.py` records
 as a runner error. `ONURI_SANDBOX_TESTS=1` also runs the installed Claude Code against a local
 stand-in of the API (`testdata/fake_api.py`: empty `HOME`, a dummy key, an environment built

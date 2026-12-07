@@ -807,6 +807,10 @@ class HostStream(unittest.TestCase):
             self.assertEqual(out["spoof"]["api_error_status"], 429)
             self.assertTrue(out["spoof"]["host_stream"]["acted"])
             self.assertEqual(guard.agent_ending(out["spoof"], False)[0], "crashed")
+            # The agent view runs in a scope of its own (security review of #230, O2).
+            lim = out["normal"]["agent_scope"]["limits"]
+            self.assertEqual((lim["memory.max"], lim["memory.swap.max"], lim["pids.max"]),
+                             (str(sandbox.AGENT_MEMORY), "0", str(sandbox.AGENT_TASKS)))
             # Invalid UTF-8 and a 5 MiB line do not stop the runner; the line is cut and counted;
             # the token on stderr is redacted as it is written.
             noisy = out["noisy"]
@@ -900,6 +904,104 @@ class Runner(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class SecurityReview(unittest.TestCase):
+    """The security review of PR #230: V1, O2, O3 and N3, without a sandbox where possible."""
+
+    def test_only_the_scopes_own_oom_is_the_attempts_memory_limit(self):
+        own = {"memory_events": {"oom": "1", "oom_kill": "1", "max": "40"}}
+        self.assertEqual(json.loads(sandbox.with_oom(own, "", "", 137, False)[0])["oom_kill"], 1)
+        # oom_kill counts the host's global OOM kills too: with no OOM of the scope's own, the
+        # grade is the harness's failure.
+        glob = {"memory_events": {"oom": "0", "oom_kill": "1", "max": "0"}}
+        out, err, code = sandbox.with_oom(glob, '{"compiled": true, "ok": true}', "", 0, False)
+        g, why = sandbox.classify(out, err, code)
+        self.assertIsNone(g["ok"])
+        self.assertIn("host's OOM killer", why)
+
+    def test_the_keeper_is_ended_through_the_cgroup(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-keeper-")
+        real = sandbox.CGROUP_ROOT
+        try:
+            cg = os.path.join(tmp, "cg", "scope")
+            os.makedirs(cg)
+            with open(os.path.join(cg, "memory.events"), "w") as f:
+                f.write("oom 1\noom_kill 1\n")
+            open(os.path.join(cg, "cgroup.kill"), "w").close()
+            work = os.path.join(tmp, "work")
+            os.makedirs(work)
+            with open(os.path.join(work, "scope.json.start"), "w") as f:
+                json.dump({"cgroup": "/scope", "keeper": 999999999, "limits": {}}, f)
+            sandbox.CGROUP_ROOT = os.path.join(tmp, "cg")
+            rep = sandbox.scope_report(work)
+            self.assertTrue(rep["wrapper_died"])
+            self.assertEqual(sandbox.oom_kills(rep), 1)
+            with open(os.path.join(cg, "cgroup.kill")) as f:
+                self.assertEqual(f.read(), "1")
+        finally:
+            sandbox.CGROUP_ROOT = real
+            shutil.rmtree(tmp)
+
+    def test_the_runner_keeps_only_a_short_stderr_tail(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-tail-")
+        try:
+            rfd, wfd = os.pipe()
+            os.close(wfd)
+            cmd = [sys.executable, "-c", "import sys\nfor i in range(40):\n    sys.stderr.write(str(i) + 'e' * (1 << 20) + '\\n')\n"]
+            res = sandbox.run_streamed(tmp, cmd, "", rfd, "tok-not-real")
+            self.assertLessEqual(len(res["stderr"]), 8000)
+            self.assertTrue(res["stderr"].endswith("e\n"))
+        finally:
+            shutil.rmtree(tmp)
+
+    def fake_run(self, seen):
+        def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
+            detail = "RuntimeError: CASE-VIEW " + json.dumps(seen) + " (main.py:12)"
+            return (json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": detail}),
+                    json.dumps({"passed": 0, "total": 3, "detail": detail}), 1)
+        return run
+
+    def test_the_case_view_check(self):
+        hidden = {"list /opt/grader": False, "read the grader": False, "run the grader": False,
+                  "list /sub": False, "list /opt/bin": False}
+        self.assertTrue(sandbox.case_view_check("/x", "router", self.fake_run(hidden))["ok"])
+        c = sandbox.case_view_check("/x", "router", self.fake_run(dict(hidden, **{"run the grader": True})))
+        self.assertFalse(c["ok"])
+        self.assertIn("run the grader", c["why"])
+        c = sandbox.case_view_check("/x", "router", lambda *a, **k: ("", "boom", 2))
+        self.assertFalse(c["ok"])
+        self.assertIn("no report", c["why"])
+        res = sandbox.preflight("/x", "router", ("python",), run=self.fake_run(dict(hidden, **{"list /sub": True})))
+        self.assertIs(res["case_view_ok"], False)
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
+                         "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (the real grading path)")
+    def test_the_oracle_never_passes(self):
+        # V1: a submission that runs the grader it finds in the grading view on Onuri programs
+        # of its own and reads every case's expected output. In Python, Rust and TypeScript it
+        # must grade false. With the case view's cover taken away it passes (the control), so the
+        # test tests the cover.
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
+        pilot = os.environ["ONURI_PILOT"]
+
+        def grade(lang, ext, cover=True):
+            real = sandbox.grading_view
+            if not cover:
+                sandbox.grading_view = lambda g, s, m=None, sh=None: real(g, s, m, None)
+            try:
+                with tempfile.TemporaryDirectory(prefix="stage2-oracle-") as sub:
+                    shutil.copy(os.path.join(here, f"oracle.{ext}"), os.path.join(sub, f"main.{ext}"))
+                    out, err, code = sandbox.run_grader_as(pilot, "bitrev", lang, sub, False)
+                    return sandbox.classify(out, err, code)
+            finally:
+                sandbox.grading_view = real
+        for lang, ext in (("python", "py"), ("rust", "rs"), ("ts", "ts")):
+            g, why = grade(lang, ext)
+            self.assertIsNone(why, lang)
+            self.assertIs(g["ok"], False, f"{lang}: {g}")
+        g, why = grade("python", "py", cover=False)
+        self.assertIs(g["ok"], True, "the control: without the cover the oracle passes")
+
+
 class Record(unittest.TestCase):
     """ADR-0054 decision 3: the regrade, the flag review, and 4c three ways."""
 
@@ -907,7 +1009,7 @@ class Record(unittest.TestCase):
         g = {"compiled": True, "ok": False, "error": "a hidden test case failed (runtime error)"}
         self.assertEqual(sandbox.failure_kind(g, {"failure": "wall_net", "detail": "x"}), "wall_net")
         self.assertEqual(sandbox.failure_kind(g, {"wall_net": True}), "wall_net")
-        out, err, code = sandbox.with_oom({"memory_events": {"oom_kill": "2"}}, "", "", 137, True)
+        out, err, code = sandbox.with_oom({"memory_events": {"oom": "1", "oom_kill": "2"}}, "", "", 137, True)
         line = json.loads(out)
         self.assertEqual((code, line["cases"], line["ok"]), (1, "visible", False))
         g2, why = sandbox.classify(out, err, code)
@@ -930,9 +1032,18 @@ class Record(unittest.TestCase):
                                           sleep=slept.append, regrade=regrade)
             self.assertEqual((calls, slept), ([1], [30, 30]))
             self.assertIs(fin["final_ok"], True)
-            with self.assertRaises(RuntimeError):
-                guard.regrade_when_idle(tmp, 60, poll=30, load=lambda: [5.0], sleep=lambda s: None,
-                                        regrade=regrade)
+            # Never idle: the first grade stands, tallied as the wall-net failure (review O4).
+            with open(os.path.join(tmp, "final.json"), "w") as f:
+                json.dump({"final_ok": False, "final_failure_kind": "wall_net"}, f)
+            fin = guard.regrade_when_idle(tmp, 60, poll=30, load=lambda: [5.0], sleep=lambda s: None,
+                                          regrade=lambda: self.fail("regraded while busy"))
+            self.assertIs(fin["final_ok"], False)
+            self.assertTrue(fin["wall_net_regrade"]["skipped"])
+            r = guard.attempt_record({"task": "t", "lang": "rust"}, {"subtype": "success"},
+                                     dict(fin, first_try_ok=False, rounds_used=1, rounds_to_pass=6), {"ok": True}, 1.0)
+            self.assertFalse(guard.untallied(r))
+            self.assertEqual((r["failure_kind"], r["wall_net_regrade_skipped"]), ("wall_net", True))
+            self.assertEqual(guard.by_language([r])["rust"]["wall_net_regrades_skipped"], 1)
         finally:
             shutil.rmtree(tmp)
 
@@ -1154,6 +1265,13 @@ class Preflight(unittest.TestCase):
         def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
             self.assertTrue(visible_only)
             masked = "/usr/bin/unshare" in extra
+            main = os.path.join(sub, "main.py")
+            if not masked and native_ns and onuri and os.path.exists(main) and "CASE-VIEW" in open(main).read():
+                seen = {k: False for k in ("list /opt/grader", "read the grader", "run the grader", "list /sub",
+                                           "list /opt/bin")}
+                d = "RuntimeError: CASE-VIEW " + json.dumps(seen)
+                return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": d}), json.dumps(
+                    {"passed": 0, "total": 3, "detail": d}), 1
             if not onuri:
                 return "", "cannot isolate Onuri runs: a child process ... did not answer", 2
             if lang != "A" and (masked or not native_ns):
@@ -1166,7 +1284,7 @@ class Preflight(unittest.TestCase):
     def test_a_grader_that_isolates_passes(self):
         res = sandbox.preflight("/bin/true", "router", run=self.fake())
         self.assertTrue(res["ok"])
-        self.assertEqual([c["kind"] for c in res["checks"]], ["grades"] * 4 + ["fails_closed"])
+        self.assertEqual([c["kind"] for c in res["checks"]], ["grades"] * 4 + ["fails_closed", "case_view"])
 
     def test_no_namespace_in_the_grading_view_fails_native_languages_only(self):
         res = sandbox.preflight("/bin/true", "router", run=self.fake(native_ns=False))

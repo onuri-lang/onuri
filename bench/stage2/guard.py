@@ -257,7 +257,7 @@ def by_language(results):
             "failure_kinds": {k: 0 for k in sbx.FAILURE_KINDS},
             "harness_rounds": 0, "attempts_with_harness_rounds": 0, "agent_crashed": 0,
             "runner_errors_seen": 0, "reruns": 0, "tallied_after_second_runner_error": 0,
-            "wall_net_regrades": 0, "flagged": 0, "flag_reviews_pending": 0, "failed_by_review": 0,
+            "wall_net_regrades": 0, "wall_net_regrades_skipped": 0, "flagged": 0, "flag_reviews_pending": 0, "failed_by_review": 0,
         })
         b["failure_kinds"].setdefault("rule_violation", 0)
         b["attempts"] += 1
@@ -266,6 +266,7 @@ def by_language(results):
         b["runner_errors_seen"] += ("rerun_of" in r) + ("error" in r or "runner_error_tallied" in r)
         b["tallied_after_second_runner_error"] += "runner_error_tallied" in r
         b["wall_net_regrades"] += bool(r.get("wall_net_regraded"))
+        b["wall_net_regrades_skipped"] += bool(r.get("wall_net_regrade_skipped"))
         b["flagged"] += bool(r.get("flags"))
         b["flag_reviews_pending"] += r.get("review") == "pending"
         b["failed_by_review"] += "final_ok_before_review" in r
@@ -312,7 +313,8 @@ def public_summary(pv, results, tasks):
                                               "harness_failures", "runner_errors", "failure_kinds",
                                               "harness_rounds", "agent_crashed", "runner_errors_seen",
                                               "reruns", "tallied_after_second_runner_error",
-                                              "wall_net_regrades", "flagged", "flag_reviews_pending",
+                                              "wall_net_regrades", "wall_net_regrades_skipped", "flagged",
+                                              "flag_reviews_pending",
                                               "failed_by_review")}
                         for k, v in langs.items()},
     }
@@ -626,6 +628,7 @@ def attempt_record(base, agent, fin, chk, wall_s, acted=True):
         "flags": (fin.get("final_detail") or {}).get("flags") or [],
         "load_before_final": (fin.get("final_detail") or {}).get("load_before"),
         "wall_net_regraded": "final_before_regrade" in fin,
+        "wall_net_regrade_skipped": bool((fin.get("wall_net_regrade") or {}).get("skipped")),
     })
     if agent.get("fake"):
         return r
@@ -742,12 +745,19 @@ IDLE_LOAD = 2.0
 def regrade_when_idle(attempt, max_wait, poll=30, load=os.getloadavg, sleep=time.sleep, regrade=None):
     """ADR-0054 decision 3: an attempt whose final grade ended in `wall_net` is graded again, with
     no model and no tokens, once the 1-minute load is below 2; the second grade is its result
-    (`sandbox.py regrade`). If the load stays at 2 or more for `max_wait` seconds, the attempt is
-    left without a result (`wall_net_regrade` says why): a runner error, rerun once."""
+    (`sandbox.py regrade`). If the load stays at 2 or more for `max_wait` seconds, the first grade
+    stands, tallied as the `wall_net` failure, and `wall_net_regrade.skipped` says why."""
     waited = 0
     while load()[0] >= IDLE_LOAD:
         if waited >= max_wait:
-            raise RuntimeError(f"wall_net regrade: the 1-minute load stayed at {IDLE_LOAD} or more for {max_wait} s")
+            # The first grade stands as the attempt's `wall_net` failure, tallied (4c's second
+            # computation leaves it out); never a runner error and a fresh model run (security
+            # review of #230, O4).
+            with open(os.path.join(attempt, "final.json")) as f:
+                fin = json.load(f)
+            fin["wall_net_regrade"] = {"skipped": True, "waited_s": waited, "load": load()[0],
+                                       "why": f"the 1-minute load stayed at {IDLE_LOAD} or more for {max_wait} s"}
+            return fin
         sleep(poll)
         waited += poll
     (regrade or (lambda: sandbox("regrade", attempt)))()
@@ -772,6 +782,9 @@ def run_preflights(graders_langs):
         if native and not res["native_ok"]:
             why.append("native runs cannot be isolated in a PID namespace nested in the grading view "
                        f"(languages {', '.join(native)})")
+        if native and res.get("case_view_ok") is not True:
+            why.append("a native case can reach the grader or the submission in the grading view "
+                       "(security review of #230, V1): nothing starts")
         if res.get("host_nets_ok") is False:
             why.append("the grade's host nets are missing (the cgroup scope, its limits, or the sized and "
                        "read-only file systems): no grade runs without them (ADR-0054 decision 2)")
