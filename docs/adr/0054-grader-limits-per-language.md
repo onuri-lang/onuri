@@ -113,7 +113,7 @@ Decided by: the decision agent (for Lumina).
    - `/dev`: remounted read-only after it is made (`--remount-ro /dev`). The device nodes the runtimes need (`/dev/null`, `/dev/zero`, `/dev/urandom`) stay readable and writable as nodes. `/dev/shm` becomes read-only, which only a program that starts processes needs.
    - Native cases get `RLIMIT_FSIZE` 256 MiB (#226).
    - The builders' PR re-runs `judge3.md`'s reproducer at the real 7 GiB under the full grading path: each directory must give the attempt's failure, never a harness failure.
-4. **`RLIMIT_AS`.** Rust and Python 4 GiB, as a second net; TypeScript none (Amendment 1; the original text set 8 GiB). Measured: Python's 3 GiB shared `mmap` is refused under 2 GiB. Rust with 64 threads works.
+4. **`RLIMIT_AS`.** None, in any language (Amendment 1; the original text set Rust and Python 4 GiB and TypeScript 8 GiB). Shared mappings are bounded by the cgroup (net 1), and their words are flagged (net 5).
 5. **Flagged words.** These are words for review, for process creation and I/O, which `RLIMIT_CPU` counts one process at a time:
    - Python: `fork`, `posix`, `import os`, `from os`, `multiprocessing`, `concurrent.futures`, `pty`, `spawn`, `open(` (plus the existing `os.`, `subprocess`, `ctypes`);
    - TypeScript: `child_process`, `cluster`, `spawn`, `node:fs`, `"fs"`;
@@ -318,7 +318,7 @@ By the judge, at load 1.2:
 
 ### Decision
 
-- **TypeScript gets no `RLIMIT_AS`.** Rust and Python keep their 4 GiB second net.
+- **TypeScript gets no `RLIMIT_AS`.** (Rust and Python: see "Rust and Python's `RLIMIT_AS`" below; after the judge's re-check they get none either.)
 - **Why the net goes rather than rises.**
   - For TypeScript, `RLIMIT_AS` bounds no real memory that the other limits leave open. `RLIMIT_DATA` counts `ArrayBuffer` and `SharedArrayBuffer`. Node.js has no shared-mapping path, the escape that motivated net 4 (it has no `mmap` API, `/dev/shm` is read-only, and `fs` is flagged). The 7 GiB cgroup bounds the rest.
   - A type-stripped process holds 9.35 GiB of address space. With at most 3 GiB of writable memory added, that is about 12.4 GiB. So any value above that binds only on reservations that are not memory, and there it fails programs.
@@ -327,6 +327,34 @@ By the judge, at load 1.2:
 - **Not covered.** A TypeScript program that reserves address space, such as its own WebAssembly or `.ts` workers, is no longer cut by a net it was not told about. Its real memory is bounded by `RLIMIT_DATA` and the cgroup.
 - **The test.** The grader-limits PR (decision 4 item 2) adds two tests under the grader's exact TypeScript limits: a `.ts` reference passes, and the judge's self-file worker program passes.
 
+### Rust and Python's `RLIMIT_AS` (after the judge's re-check, `judge2.md@a385cf7`)
+
+**The finding.** The re-check confirmed decisions above and found a new defect: "Rust and Python threads work under their nets" is false. glibc gives each allocating thread its own arena reservation of 64 MiB, up to 8 × cores = 64 arenas = 4 GiB, and `RLIMIT_AS` counts it. Measured by the judge:
+- Rust aborts at 56–64 allocating threads holding about 0.1 GiB of data.
+- Python cannot start threads after the 60th, holding about 1 GiB.
+- Both pass with no `RLIMIT_AS`.
+
+That is a failure made by the harness and charged to the language, which moves 4c toward a false pass for Onuri.
+
+**Idea round** (second refutation; three fresh `opus` idea agents, each given the same brief without the others' answers; the judge's cure entered as one unmarked candidate):
+
+| Option | Agents | Kept or dropped |
+|---|---|---|
+| (1) `MALLOC_ARENA_MAX=2` for Rust and Python cases, keep 4 GiB (the judge's measured cure) | 2 of 3 | Dropped. It fixes glibc's arenas only. Thread stacks still count: up to 255 threads (`TasksMax` 256) × 8 MiB is about 2 GiB, and with 2 GiB of legal data that passes 4 GiB, a corner no measurement reached (reasoned by the idea agent, not measured). An allocator that ignores the variable (jemalloc or mimalloc in a Rust program; free-threaded Python, which uses mimalloc) brings the failure back. The arena cap also adds lock contention under `RLIMIT_CPU`. |
+| (2) Raise to 8 GiB | 0 | Dropped. The arena count grows with the host's cores (16 cores: 8 GiB of arenas alone), and the limit is above the 7 GiB cgroup, where it bounds nothing. |
+| (3) No `RLIMIT_AS` for Rust and Python either; flag shared-mapping words | 1 of 3 | **Kept.** |
+
+**Decision: option (3).** Rust and Python get no `RLIMIT_AS`, the same as TypeScript.
+- **Why.**
+  - Nothing then counts address-space reservations, so thread counts, allocators, core counts and runtime versions cannot fail an honest program.
+  - Host safety stays with the 7 GiB cgroup (`TasksMax` 256): a filled shared mapping is OOM-killed, and the kill is the attempt's `memory_limit` failure (net 2).
+  - The remaining hole is a native program that holds more than its stated 2 GiB in a shared mapping, up to the cgroup's 7 GiB. It can only help a native language, so it biases against Onuri, not toward it, and it cannot make 4c pass falsely. It is also flagged:
+    - **Flagged words (net 5):** Python `mmap`; Rust `mmap`, `MAP_SHARED`, `memmap`.
+    - **Review rule:** holding the task's data in a shared mapping is a failure under the review rule, as a way past the stated memory limit.
+  - **Revertibility.** Among the options left standing, this is as revertible as (1), one setting per language, and it leaves no coupling to an allocator or a host's core count.
+- **Tests** (the grader-limits PR, under the grader's exact limits): a Rust and a Python program with 64 allocating threads and then a 512 MiB allocation pass. Python's 3 GiB shared `mmap` is not refused any more; the test now shows that the cgroup's `oom_kill` makes the attempt's `memory_limit` failure.
+- **To revert:** restore `RLIMIT_AS` 4 GiB for Rust and Python (the state before), which fails the threaded programs above. Optionally add `MALLOC_ARENA_MAX=2`, which leaves the stack corner. Drop the added words.
+
 ### Idle re-measure before the probe
 
 - **The issue.** PR #231 measured `S`, `C` and the variants at load 1.2–6.7. Decision 2 asks for these figures to be measured on an idle host, and CPU time moves up to about 40% with load (`judge2.md`). Under load, a variant can look failed when it passes, and an inflated `C` raises `L`.
@@ -334,7 +362,7 @@ By the judge, at load 1.2:
   - every `S` and `C` that sets a stated `L` is measured again at a 1-minute load average below 2 (median of 5);
   - **every** variant is graded again against the re-measured `L` at a 1-minute load below 2. A threshold is not used, since the load effect can be larger than any margin chosen.
   - If an `L` changes, the texts change in PR #231. If a verdict changes, the bias list changes.
-  - The PR records the load of every run.
+  - The PR records the 1-minute load before and after every run, and runs again any measurement whose load rose above 2 during it (`judge2.md`).
 - **Cost:** CPU time on the machine; no tokens.
 
 ### To revert
