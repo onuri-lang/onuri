@@ -37,7 +37,7 @@ show, and in part contradicts.
 ### (a) "The ungated measurements are not used, because load is what moved them", and "Above all, the load"
 
 Load can only add CPU time. But in the cited table the loaded *first* measurement is **lower**
-than the idle one in 9 of 21 cells:
+than the idle one in 13 of 21 cells:
 - Python, every task: minidb 5.052 against 10.592, linker 3.929 against 7.228, billing 4.781
   against 11.474, sched 6.143 against 11.747 (and regex, router, transport);
 - Rust minidb 0.031 against 0.575 and regex 0.102 against 0.535;
