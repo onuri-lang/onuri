@@ -370,67 +370,81 @@ That is a failure made by the harness and charged to the language, which moves 4
 - **The limit.** Restore `RLIMIT_AS` 8 GiB for TypeScript, the state before this amendment. Under it every `.ts` case fails (measured: 8 and 9 GiB fail, 10 GiB runs).
 - **The re-measure.** Accept the measurements of PR #231 as taken, under load.
 
-## Amendment 3 (2026-12-07): native limits from gated measurements, with a margin, on a coarse grid
+## Amendment 3 (2026-12-07): native limits that cover the measured spread between sessions
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised once after the judge's refutation (`debates/decisions/ADR-0054/amendment-3/judge.md@d2dc5dd`). This is kept apart from Amendment 2 (stack limit, PR #234), so that each can be judged alone.
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+- Revision 1 was refuted (`debates/decisions/ADR-0054/amendment-3/judge.md@d2dc5dd`), and so was revision 2 (`judge2.md@422dbb1`, count fixed at `04b15c3`).
+- After the second refutation, an idea round was run: three fresh `opus` idea agents, each given the same brief without the others' answers, with the judge's cures (A) and (B) as unmarked candidates. Under the routing, the most revertible option standing settles this amendment.
+- This is kept apart from Amendment 2 (stack limit, PR #234), so that each can be judged alone.
 
 ### Why
 
-PR #231 re-measured idle with a committed script (`pilot/variants/measure.py`):
-- 2026-12-07 21:03–21:15, load 0.74–1.99;
-- each round kept only if the 1-minute load was below 2 before and after it;
-- the results are in PR #231's round-2 comment and README table.
+PR #231 recorded three measurements of `L = S + 1000 × (C − S)` for each task and language (`pilot/variants/README.md`, "How stable `L` is"):
+- *first*: load 1.2–4.8, consecutive runs per case, a fork-and-exec wrapper;
+- *review*: the reviewer's run, load 2.3–3.3, changed values only;
+- *idle*: 2026-12-07 21:03–21:15, load 0.74–1.99, passing amendment 1's gate.
 
-Across its three recorded measurements, `L = S + 1000 × (C − S)` moved a lot:
-- **Python limits about doubled:** billing 4.78 → 11.47 s, minidb 5.05 → 10.59 s, sched 6.14 → 11.75 s.
-- **TypeScript moved by up to ±13 s:** regex 39.3 → 52.8 s, linker 64.2 → 51.0 s.
-- **Rust crosses the 1 s / 2 s edge:** linker 1.045 → 0.789 s, transport 1.373 → 0.554 s, sched 1.035 s.
+They differ by up to about 2.5× in a cell. Examples: billing Python 4.78 / 11.47 s; transport Rust 1.373 / 0.554 s; router TypeScript 48.1 / 116 / 42.8 s.
 
-**Causes.**
-- `C − S` is a few milliseconds, and the formula multiplies its noise by 1,000.
-- `C` is the largest of 39–107 noisy per-case medians.
-- Above all, the load: two of the three measurements did not pass the load gate.
-- The CPU clock explains little. The judge measured this host (`intel_pstate`, HWP, `powersave`, turbo): fixed work of about 3 ms ran at full clock from its first chunk (2.995 ms, against 2.87–3.15 ms steady, at 3.77–3.80 GHz). At full clock, CPU time still varies about 10% between runs (turbo bins and cache sharing).
+**The cause is not load.** Load can only add CPU time, and 13 of the 21 cells of the loaded *first* run are lower than the idle ones (`judge2.md`). The causes are:
+- the measuring method (the first run's consecutive runs and wrapper);
+- `C` being the largest of 39–107 noisy per-case medians;
+- the multiplier of 1,000 on a `C − S` of a few milliseconds.
+
+The CPU clock explains little: the judge measured full clock within the first 3 ms, and about 10% variance between runs at full clock.
+
+**Why it matters.** A native limit set too low fails honest native programs. That makes the worst native language look worse, which is the direction that can make 4c pass falsely for Onuri. Revision 2 set transport Rust at 1 s, below the 1.373 s already recorded.
+
+### The idea round
+
+| Candidate | Agents | Kept or dropped |
+|---|---|---|
+| (A) A second gated session, `L` from the max of both, margin raised where a cell's ratio exceeds 1.5 | 0 | Dropped. It costs a session, and two draws can still miss a 2.5× noise draw. |
+| (B) Keep 1.5 as a chosen constant, the unmeasured spread an accepted risk | 0 | Dropped. It knowingly accepts a risk in the false-pass direction. |
+| Max over **every** recorded measurement × 1.5, grid | 2 of 3 | Dropped in favour of the next. 1.5 is below the measured spread of about 2.5, so a new draw could still fall above `L`. |
+| Max over **every** recorded measurement × **2.5** (the largest measured spread), grid | 1 of 3 | **Kept.** |
+
+All three agents: ungated values can only raise a limit. And they are valid samples of the method noise, since load is not what moved them.
 
 ### Decision
 
 **The formula.** For each active task and language:
 
-  `L` = the smallest value on the grid 1, 2, 5, 10, 20, 50, 100, 200, 500 s that is at least **1.5 ×** the largest unrounded `S + 1000 × (C − S)` among the measurements that pass amendment 1's load gate.
+  `L` = the smallest value on the grid 1, 2, 5, 10, 20, 50, 100, 200, 500 s that is at least **2.5 ×** the largest `S + 1000 × (C − S)` among **all** recorded measurements of that cell, gated or not.
 
-The load gate is a 1-minute load below 2 before and after every round, as `measure.py` applies it. Today only one measurement passes it: the idle one of 2026-12-07 21:03–21:15.
+- **Recorded values.** A cell with only a stated value (the review run's figures in parentheses) uses that stated value.
+- **A later measurement**, gated or not, can only raise a limit.
+- **A limit above 500 s** comes back to the decision agent.
+- **Amendment 1's load gate.** For setting limits, this amends the gate: an ungated measurement counts, because it can only raise a limit. The gate still applies to the re-grading of variants and to the regrade of `wall_net` attempts.
 
-**Further rules.**
-- A later measurement counts only under the same gate. A gated measurement can only raise a limit.
-- A limit the rule would put above 500 s comes back to the decision agent.
-- **The margin of 1.5 is the answer to "does a limit absorb session drift".**
-  - It does: every limit is at least 1.5 times its gated measurement. That covers the steady variance of about 10% and the noise of a maximum over many per-case medians.
-  - The grid then adds up to 2.5× more.
-  - The ungated measurements are not used, because load is what moved them.
+**Why.**
+- **Every limit is at least 2.5 times the highest value ever recorded for its cell.** That covers the largest spread measured between sessions, even if the next session's value is that much above the highest so far.
+- **A looser native limit only biases against Onuri**, the safe direction for 4c.
+- **The most revertible option standing.** It is one constant and one input set, with no new measurement, and it can absorb (A)'s second session later without redesign.
 
-**The limits this gives**, from PR #231's idle unrounded values; PR #231's builder confirms them:
+**The limits this gives** (PR #231's builder confirms them):
 
-| Task | Rust (×1.5) | Python (×1.5) | TypeScript (×1.5) |
+| Task | Rust | Python | TypeScript |
 |---|---|---|---|
-| minidb | 1 s (0.86) | 20 s (15.9) | 100 s (57.6) |
-| linker | 2 s (1.18) | 20 s (10.8) | 100 s (76.5) |
-| regex | 1 s (0.80) | 20 s (19.0) | 100 s (79.2) |
-| billing | 1 s (0.33) | 20 s (17.2) | 100 s (78.5) |
-| router | 2 s (1.13) | 20 s (11.9) | 100 s (64.2) |
-| transport | 1 s (0.83) | 20 s (11.5) | 50 s (47.7) |
-| sched | 2 s (1.55) | 20 s (17.6) | 100 s (57.7) |
+| minidb | 2 s (0.575 → 1.44) | 50 s (10.592 → 26.5) | 100 s (38.404 → 96.0) |
+| linker | 5 s (1.045 → 2.61) | 20 s (7.228 → 18.1) | 200 s (64.222 → 160.6) |
+| regex | 2 s (0.535 → 1.34) | 50 s (13 → 32.5) | 200 s (53 → 132.5) |
+| billing | 2 s (0.540 → 1.35) | 50 s (11.474 → 28.7) | 200 s (52.307 → 130.8) |
+| router | 5 s (0.826 → 2.07) | 20 s (8 → 20.0) | 500 s (116 → 290) |
+| transport | 5 s (1.373 → 3.43) | 20 s (7.645 → 19.1) | 100 s (31.808 → 79.5) |
+| sched | 5 s (1.191 → 2.98) | 50 s (11.747 → 29.4) | 200 s (49.587 → 124.0) |
 
-**Why this.**
-- **The direction is safe for 4c.** A looser native limit helps the native language, so it biases against Onuri, not toward a false pass, and it keeps each limit at or above 1000× the program's own work. Onuri's pool is a fixed constant and does not change.
-- **No change to the CPU frequency setting.** It would need root (Lumina's hand), and the measurement shows the clock is not the cause.
-- **The most revertible option.** It is a rule over numbers already recorded, with one constant (1.5): no new measurement and no new mechanism.
+Each cell gives `L`, then (the largest recorded value → × 2.5).
+- Router TypeScript is 500 s, set by the reviewer's run at load 5.5. Its case net is 2 × 500 + 30 = 1,030 s, inside the grade's 2,700 s.
+- No limit is above 500 s or above decision 2's 600 s.
 
-**For PR #231.** The limits it carries now (minidb 1/11/39, linker 1/8/52, regex 1/13/53, billing 1/12/53, router 1/8/43, transport 1/8/32, sched 2/12/39 s, Rust/Python/TypeScript) **do not stand**.
-- They are replaced by the table above before #231 merges.
-- Every variant is graded again under them, at CPU-time cost only.
-- If a verdict changes, the bias list changes. The current list is 1 against Onuri (`regex/worse2`: Rust 1.497 s against 1 s; it still fails in Rust and passes in Python and TypeScript) and 0 toward.
+**For PR #231.**
+1. Replace the stated native limits in the seven texts, `NATIVE_LIMITS` and the READMEs with this table.
+2. Grade every variant again under it, at load below 2 before and after each grade.
+3. Update the bias list if a verdict changes. It can move only toward native passes. For example, `regex/worse2` in Rust (1.497 s) now passes under 2 s.
+4. State in the README that the limits come from this amendment.
 
-**Accepted risk.** At full clock a graded program's CPU time still varies about 10%. A verdict within that of `L` could differ between runs. The record keeps the CPU time of every native case that ends on its limit.
+**Accepted risk.** A spread larger than 2.5× between sessions has not been seen, and would not be covered. The record keeps the CPU time of every native case that ends on its limit, so it would show.
 
 ### To revert
 
