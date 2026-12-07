@@ -619,9 +619,10 @@ fn the_interpreter_keeps_its_large_stack_in_a_case() {
     assert!(g.ok(), "{g:?}");
 }
 
-/// Review of #232, B3: a native program cannot choose its failure's kind with its own text, in
-/// particular not a fault of the harness (untallied) or the wall net (regraded). The
-/// reviewer's spoofs, in Python and in Rust, are plain `crashed` failures.
+/// Review of #232, B3 and B5: a native program cannot choose its failure's kind with its own
+/// text beyond `crashed` and `memory_limit`, both tallied: never a fault of the harness
+/// (untallied) or the wall net (regraded). The reviewer's spoofs, in Python and in Rust, are
+/// plain `crashed` failures.
 #[test]
 fn a_program_cannot_name_its_own_failure_kind() {
     let _s = serial();
@@ -657,6 +658,27 @@ fn a_program_cannot_name_its_own_failure_kind() {
         );
         assert_eq!(g.failure, Some(Failure::Crashed), "{lang:?} {pre}: {g:?}");
         assert!(detail(&g).starts_with("program: "), "{}", detail(&g));
+    }
+    // A program that writes its runtime's out-of-memory message itself gets `memory_limit`
+    // (review of #232, B5): a tallied failure as `crashed` is, so it gains nothing.
+    let mut oom: Vec<(Lang, &str)> = Vec::new();
+    if have("python3") {
+        oom.push((Lang::Python, "raise MemoryError(\"pretend\")"));
+    }
+    if have("rustc") {
+        oom.push((
+            Lang::Rust,
+            "    eprintln!(\"memory allocation of 1 bytes failed\");\n    std::process::exit(1);",
+        ));
+    }
+    for (lang, pre) in oom {
+        let g = grade_files(name, lang, &echo(lang, pre), true);
+        assert!(
+            !g.harness_error && !g.over_time && !g.wall_net,
+            "{lang:?}: {g:?}"
+        );
+        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{lang:?}: {g:?}");
+        assert_eq!(g.passed, 0, "{lang:?}: {g:?}");
     }
 }
 
@@ -882,8 +904,8 @@ fn the_cpu_limit_ends_a_native_program() {
 
 /// `RLIMIT_DATA` (and Node.js's heap): a program that allocates past the stated 2 GiB fails, in
 /// each native language, without touching the memory: the allocation is refused. Its kind is
-/// `crashed`: the grader takes no kind from a program's own text (review of #232, B3), and the
-/// runtime's memory error is such text; the error line shows it.
+/// `memory_limit`, from the runtime's out-of-memory message (review of #232, B5), as for an
+/// Onuri run past the interpreter's memory.
 /// TypeScript also fills its JavaScript heap past `--max-old-space-size`.
 #[test]
 fn the_data_limit_ends_a_native_program() {
@@ -902,7 +924,7 @@ fn the_data_limit_ends_a_native_program() {
             ),
         };
         let g = grade_files(name, lang, &echo(lang, alloc), true);
-        assert_eq!(g.failure, Some(Failure::Crashed), "{lang:?}: {g:?}");
+        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{lang:?}: {g:?}");
         assert!(detail(&g).contains(says), "{lang:?}: {}", detail(&g));
         assert_eq!(g.passed, 0, "{lang:?}: {g:?}");
     }
@@ -911,7 +933,7 @@ fn the_data_limit_ends_a_native_program() {
         let fill = "const keep: number[][] = [];\nwhile (host.input(0) === 1) keep.push(new Array(1 << 20).fill(1.5));";
         let t = Instant::now();
         let g = grade_files(name, Lang::Ts, &echo(Lang::Ts, fill), true);
-        assert_eq!(g.failure, Some(Failure::Crashed), "{g:?}");
+        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{g:?}");
         assert!(detail(&g).contains("heap out of memory"), "{}", detail(&g));
         assert_eq!((g.passed, g.total), (2, 3), "{g:?} {:?}", t.elapsed());
     }

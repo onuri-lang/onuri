@@ -83,8 +83,8 @@ pub enum Failure {
     /// A wall-clock net cut the case: the grade's shared [`GRADE_NET`], or a native case's
     /// own net of `2 L + 30 s`. Tallied, never `over_time`.
     WallNet,
-    /// The case passed a memory limit: the interpreter's slots, the Onuri child's address
-    /// space, a native case's `RLIMIT_DATA` or `RLIMIT_AS`, or Node.js's heap.
+    /// The case passed a memory limit: the interpreter's slots, or a native case's
+    /// `RLIMIT_DATA` or Node.js's heap, as the runtime's out-of-memory message shows it.
     MemoryLimit,
     /// The program failed at run time in another way (a trap, an exception, a signal).
     Crashed,
@@ -107,13 +107,16 @@ impl Failure {
         }
     }
 
-    /// The kind of a case's error text (its `Err`). Only the grader's own text decides it:
-    /// text a program wrote (a native program's stderr) starts with [`PROGRAM`] and is always
-    /// [`Failure::Crashed`], so a program cannot name its own kind, `wall_net` or a fault of
-    /// the harness included (review of #232, B3). A native case past its memory limit is
-    /// therefore `crashed` here; `sandbox.py` makes a kill in the grade's cgroup `memory_limit`.
+    /// The kind of a case's error text (its `Err`). Only the grader's prefixes decide it: text
+    /// a program wrote (a native program's stderr) follows [`PROGRAM_OOM`] when it holds its
+    /// runtime's out-of-memory message ([`Failure::MemoryLimit`]) and [`PROGRAM`] otherwise
+    /// ([`Failure::Crashed`]). Both are tallied, so a program cannot name a fault of the
+    /// harness or `wall_net` (reviews of #232, B3 and B5); `sandbox.py` also makes a kill in
+    /// the grade's cgroup `memory_limit`.
     fn of_error(e: &str) -> Failure {
-        if e.starts_with(PROGRAM) {
+        if e.starts_with(PROGRAM_OOM) {
+            Failure::MemoryLimit
+        } else if e.starts_with(PROGRAM) {
             Failure::Crashed
         } else if e.starts_with(WALL_NET) {
             Failure::WallNet
@@ -130,9 +133,9 @@ impl Failure {
     }
 }
 
-/// What a case's error says when it passed a memory limit. Only the interpreter's own text
-/// (`memory limit`) sets [`Failure::MemoryLimit`]; the rest picks the line a native program's
-/// error shows (`run_case`): Python (`MemoryError`), Rust
+/// What a case's error from the grader's side says when it passed a memory limit: the
+/// interpreter's own (`memory limit`). The other words are other runtimes' messages, kept so a
+/// grader-side message that quotes one reads as a memory failure: Python (`MemoryError`), Rust
 /// (`memory allocation of`), Node.js (`heap out of memory`, `Array buffer allocation failed`,
 /// `Allocation failed`), C++ runtimes (`bad_alloc`), and `ENOMEM` (`Cannot allocate memory`).
 const MEMORY_WORDS: [&str; 8] = [
@@ -150,6 +153,29 @@ const MEMORY_WORDS: [&str; 8] = [
 /// of stderr): it can then never begin with one of the grader's own prefixes ([`HARNESS`],
 /// [`WALL_NET`], [`TIMED_OUT`], [`CRASHED`]).
 const PROGRAM: &str = "program: ";
+
+/// The start of the error of a native case that failed with its runtime's out-of-memory
+/// message ([`oom_markers`]): [`Failure::MemoryLimit`], as an Onuri run past the interpreter's
+/// memory limit is. The program can write that message itself, which only turns one tallied
+/// failure (`crashed`) into another.
+const PROGRAM_OOM: &str = "program, out of memory: ";
+
+/// The out-of-memory messages of a native language's runtime, as its failing program's stderr
+/// shows them past `RLIMIT_DATA` (or the heap flag): Python `MemoryError`, Rust `memory
+/// allocation of … failed`, Node.js `JavaScript heap out of memory` (`Reached heap limit
+/// Allocation failed`) and `Array buffer allocation failed`.
+fn oom_markers(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Python => &["MemoryError"],
+        Lang::Rust => &["memory allocation of"],
+        Lang::Ts => &[
+            "heap out of memory",
+            "Allocation failed",
+            "Array buffer allocation failed",
+        ],
+        Lang::Onuri(_) => &[],
+    }
+}
 
 /// The start of the error of an Onuri case child that died without a report.
 const CRASHED: &str = "crashed (";
@@ -1895,6 +1921,8 @@ fn native_rlimits(lang: Lang) -> Rlimits {
 /// How one case of a native submission to a task is limited.
 #[derive(Clone, Copy, Debug)]
 struct NativeCase {
+    /// The language, for its out-of-memory markers ([`oom_markers`]).
+    lang: Lang,
     limits: Rlimits,
     /// The wall clock after which the grader kills the case.
     wall: std::time::Duration,
@@ -1914,6 +1942,7 @@ fn native_case(task: &str, lang: Lang) -> NativeCase {
             let l = run_timeout(task, lang);
             let cpu = l.as_secs() + u64::from(l.subsec_nanos() > 0);
             NativeCase {
+                lang,
                 limits: Rlimits {
                     cpu: Some(cpu.max(1)),
                     ..limits
@@ -1924,6 +1953,7 @@ fn native_case(task: &str, lang: Lang) -> NativeCase {
             }
         }
         None => NativeCase {
+            lang,
             limits,
             wall: RUN_TIMEOUT,
             wall_is_net: false,
@@ -2350,7 +2380,7 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
     if task_flags(task, Lang::Ts).contains(&"RegExp") && has_regex_literal(&src) {
         // In `flags` too, so the record sees every flag source (review of #237).
         g.flags.push(REGEX_LITERAL_FLAG.into());
-        let note = "review by hand: may use a regex literal";
+        let note = "flagged (recorded): may use a regex literal";
         g.detail = Some(match g.detail {
             Some(d) => format!("{d}; {note}"),
             None => note.to_string(),
@@ -2360,7 +2390,8 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
 }
 
 /// Library routines a task's text forbids in a language: the grader cannot tell whether a
-/// use solves the task, so a use is flagged for review by hand, like the OS-access words.
+/// use solves the task, so a use is flagged (recorded, ADR-0054 amendments 4 and 5), like the
+/// OS-access words.
 fn task_flags(task: &str, lang: Lang) -> &'static [&'static str] {
     match (task, lang) {
         ("regex", Lang::Python) => &["import re", "from re", "re."],
@@ -2410,7 +2441,7 @@ fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
     let used = used_words(src, words);
     g.flags.extend(used.iter().map(|w| w.to_string()));
     if !used.is_empty() {
-        let note = format!("review by hand: uses `{}`", used.join("`, `"));
+        let note = format!("flagged (recorded): uses `{}`", used.join("`, `"));
         g.detail = Some(match g.detail {
             Some(d) => format!("{d}; {note}"),
             None => note,
@@ -2632,16 +2663,18 @@ fn run_case(
         let msg = std::fs::read_to_string(&errors).unwrap_or_default();
         // The last line, or the last that names a memory limit: Rust writes a note after its
         // `memory allocation of … failed`.
-        let memory = msg
-            .lines()
-            .rfind(|l| MEMORY_WORDS.iter().any(|w| l.contains(w)));
-        // The program's own text: it never decides the failure's kind (`PROGRAM`).
-        return Err(
-            match memory.or_else(|| msg.lines().rfind(|l| !l.is_empty())) {
-                Some(line) => format!("{PROGRAM}{line}"),
-                None => "crashed".into(),
-            },
-        );
+        let markers = oom_markers(limits.lang);
+        let memory = msg.lines().rfind(|l| markers.iter().any(|w| l.contains(w)));
+        // The program's own text, behind a prefix of the grader's: it can make its failure
+        // `memory_limit` (its runtime's out-of-memory message) or `crashed`, both tallied,
+        // never a fault of the harness or a net (`PROGRAM`, `PROGRAM_OOM`).
+        if let Some(line) = memory {
+            return Err(format!("{PROGRAM_OOM}{line}"));
+        }
+        return Err(match msg.lines().rfind(|l| !l.is_empty()) {
+            Some(line) => format!("{PROGRAM}{line}"),
+            None => "crashed".into(),
+        });
     }
     let end = key.map_or("end\n".to_string(), |k| format!("end {k}\n"));
     // The Rust runtime always writes a `heap` line before `end`.

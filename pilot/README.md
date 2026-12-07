@@ -188,7 +188,7 @@ and `grade_ts` (`node`, which strips the types). Reference solutions: `reference
   is still possible in every baseline language, Rust included**: reading the process's initial
   environment (`ps -E`, `/proc/self/environ`), finding the open file (`lsof`), starting
   subprocesses, digging through interpreter frames in Python, or `unsafe` code in Rust. The
-  grader does not reject such programs. It adds `review by hand: uses ...` to the researchers'
+  grader does not reject such programs. It adds `flagged (recorded): uses ...` to the researchers'
   `detail` field when the source mentions `os.`, `sys.`, `subprocess`, `ctypes`, `gc.`,
   `__import__`, `builtins` (Python), `process.`, `fs`, `child_process`, `require(`, `import(`,
   `globalThis`, `prototype` (TypeScript), or `unsafe`, `std::env`, `std::fs`, `std::process`,

@@ -370,7 +370,7 @@ fn every_regex_outcome_occurs_in_the_cases() {
 
 #[test]
 fn regex_library_use_is_flagged_for_review() {
-    // The regex text forbids library engines; the grader flags a use for review by hand.
+    // The regex text forbids library engines; the grader flags a use (recorded only).
     let detail = |lang: Lang, file: &str, src: &str| {
         grade_files("regex", lang, &[(file.to_string(), src.to_string())], false)
             .detail
@@ -378,14 +378,14 @@ fn regex_library_use_is_flagged_for_review() {
     };
     if have("python3") {
         let d = detail(Lang::Python, "main.py", "import re\nhost.output(0)\n");
-        assert!(d.contains("review by hand: uses `import re`"), "{d}");
+        assert!(d.contains("flagged (recorded): uses `import re`"), "{d}");
         // Raising the recursion limit alone is not flagged as `sys.`.
         let d = detail(
             Lang::Python,
             "main.py",
             "import sys\nsys.setrecursionlimit(5000)\nhost.output(0)\n",
         );
-        assert!(!d.contains("review by hand"), "{d}");
+        assert!(!d.contains("flagged"), "{d}");
         let d = detail(
             Lang::Python,
             "main.py",
@@ -431,7 +431,7 @@ fn regex_library_use_is_flagged_for_review() {
             "main.ts",
             "const m = { match(x: number) { return x; }, exec(x: number) { return x; } };\nhost.output(m.match(0) + m.exec(0));\n",
         );
-        assert!(!d.contains("review by hand"), "{d}");
+        assert!(!d.contains("flagged"), "{d}");
     }
 }
 
