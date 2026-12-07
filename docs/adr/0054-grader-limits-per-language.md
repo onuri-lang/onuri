@@ -485,10 +485,10 @@ All three agents: ungated values can only raise a limit. And they are valid samp
 | Task | Rust | Python | TypeScript |
 |---|---|---|---|
 | minidb | 2 s (0.575 → 1.44) | 50 s (10.592 → 26.5) | 100 s (38.404 → 96.0) |
-| linker | 5 s (1.045 → 2.61) | 20 s (7.228 → 18.1) | 200 s (64.222 → 160.6) |
-| regex | 2 s (0.535 → 1.34) | 50 s (13 → 32.5) | 200 s (53 → 132.5) |
+| linker | 5 s (1.045 → 2.61) | 20 s (7.228 → 18.1) | 500 s (103 → 257.5; Amendment 6) |
+| regex | 2 s (0.535 → 1.34) | 50 s (13 → 32.5) | 500 s (145 → 362.5; Amendment 6) |
 | billing | 2 s (0.540 → 1.35) | 50 s (11.474 → 28.7) | 200 s (52.307 → 130.8) |
-| router | 5 s (0.826 → 2.07) | 20 s (8 → 20.0) | 500 s (116 → 290) |
+| router | 5 s (0.826 → 2.07) | 100 s (26 → 65; Amendment 6) | 500 s (116 → 290) |
 | transport | 5 s (1.373 → 3.43) | 20 s (7.645 → 19.1) | 100 s (31.808 → 79.5) |
 | sched | 5 s (1.191 → 2.98) | 50 s (11.747 → 29.4) | 200 s (49.587 → 124.0) |
 
@@ -637,4 +637,42 @@ So every passing TypeScript `regex` attempt written the same way would be a flag
 ### To revert
 
 Restore `.match(` and `.exec(` to `regex`'s TypeScript words and drop the zero-flag test. Honest TypeScript `regex` attempts are then flagged passes again.
+
+## Amendment 6 (2026-12-07): the reviewer's first pass counts as a recorded measurement
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from PR #231's round-2 review (`https://github.com/onuri-lang/onuri/pull/231#issuecomment-7484795452`).
+
+### Why
+
+The reviewer of #231 recorded a first pass in its round-1 comment, and amendment 3's table left it out:
+- it used a Python fork-then-exec wrapper, which adds about 0.4 ms per run;
+- it ran at load 2.3–5.6;
+- its values: TypeScript regex 145 s, TypeScript linker 103 s, TypeScript router 87 s, Python router 26 s (unrounded `L`).
+
+Amendment 3 says limits come from all recorded measurements, gated or not, because ungated runs are samples of the method noise and can only raise a limit.
+
+### Decision
+
+**The pass counts.** Excluding it would contradict amendment 3's own reason.
+- Its wrapper bias is known and small: about 0.4 ms of `C − S`, about 0.4 s of `L`, against values tens of seconds above the idle ones.
+- The direction is safe: a looser native limit only biases against Onuri.
+
+**Three cells change in amendment 3's table** (2.5 × the largest recorded value, rounded up to the grid):
+
+| Cell | Before | After |
+|---|---|---|
+| regex TypeScript | 200 s | 500 s (145 → 362.5) |
+| linker TypeScript | 200 s | 500 s (103 → 257.5) |
+| router Python | 20 s | 100 s (26 → 65) |
+
+Router TypeScript stays 500 s (116 is still its largest value). No cell is above 500 s. A 500 s case's net is 1,030 s, inside the grade's 2,700 s.
+
+**PR #231 follows:**
+- the texts, `NATIVE_LIMITS` and the README carry the three new values;
+- the README's measurement table gains the reviewer's first pass as a column;
+- the variants of `regex`, `linker` and `router` are graded again under the new values.
+
+### To revert
+
+Drop the reviewer's first pass from the inputs. The three cells return to 200, 200 and 20 s.
 
