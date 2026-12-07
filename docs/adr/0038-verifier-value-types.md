@@ -104,14 +104,16 @@ To revert: define one layout of a struct of device registers (packed, as the int
 
 Tracked in issue #190: memory is still untyped behind pointers (an in-bounds `copy.bytes` or `elem.addr` can reach a slot of another type inside one object, and `inttoptr` makes any pointer type); aggregate types as function or block parameters and results; the width of `inttoptr`'s source; pointer leaves of a `global` outside a struct; whether an extern's signature is the one the host implements (each backend checks its own list).
 
-### 12. Memory inside a struct that holds a function pointer: constant indices stay in bounds (#221)
+### 12. Memory inside a struct that holds a function pointer: no literal constant index or count out of bounds (#221)
 
 The bounds rules of `pointer_steps` (RFC-0011 section 4.2) covered memory whose own type holds a function pointer. The other direction was open with fielded structs only: `Q {[u64; 1], fnptr<() -> unit>}` and `O {[u64; 1], fnptr<() -> unit, cap(no_heap)>}`. A `cap(no_heap)` function read Q's plain function pointer as a `u64` at index 1 of Q's array, wrote it at index 1 of O's array, which is O's `cap(no_heap)` field, and called through it. `verify` and `check` accepted it. The interpreter and cg-a64 trapped `fnptr_class` (ADR-0022), so no back end called a heap-using function from `cap(no_heap)` code. cg-x64, cg-thumb and cg-wasm refuse function pointers.
 
-Decision: a pointer that a function derives from a pointer to a struct holding a function pointer in any field is "near" a function pointer. The derivation is `field.addr` from the struct, then any chain of `field.addr`, `elem.addr` and block arguments. The struct may be written by name only; its definition counts. For a near pointer, `verify` rejects what is provably out of bounds:
+Decision: a pointer that a function derives from a pointer to a struct holding a function pointer in any field is "near" a function pointer. The derivation is `field.addr` from the struct, then any chain of `field.addr`, `elem.addr` and block arguments. The struct may be written by name only; its definition counts. For a near pointer, `verify` rejects two literal forms:
 
-- a constant `elem.addr` index outside `0..len` of an array, a negative signed constant included;
-- a constant `copy.bytes` count above the pointee's slots.
+- a literal constant `elem.addr` index (a `const` result) outside `0..len` of an array, a negative signed constant included, unless a `bounds.check` of that index against a constant no larger than the length dominates it (the frontend writes `s.arr[7]` as `bounds.check 7, 4`, then `elem.addr %field, 7`; the check traps first, review round 2 of #225, B2);
+- a literal constant `copy.bytes` count above the pointee's slots.
+
+It does not evaluate arithmetic. An index computed from constants (`add.wrap` of two `const`s) and a constant step from an element pointer are left to the run-time class check, like every dynamic index.
 
 Any field counts, before or after the array. The issue's module, ADR-0022's P2 (a constant index past a `[u64; 1]` field) and P4 (`copy.bytes` of 2 slots over a `u64` field) are early errors.
 

@@ -252,12 +252,13 @@ fn slots(t: &Ty) -> u64 {
 ///   name only holds what its definition holds ([`Structs::has_fnptr`], #207).
 /// - **Memory of any type inside a struct that holds a function pointer** in some field, as
 ///   far as this function derives it (`field.addr` from a pointer to such a struct, then
-///   `field.addr`, `elem.addr` and block arguments: `near` in the code; #221): only what is
-///   provably out of bounds is refused, a constant `elem.addr` index outside `0..len` of an
-///   array and a constant `copy.bytes` count above the pointee's slots. A dynamic index and a
-///   step from an element pointer stay allowed: they are how the frontend iterates and slices
-///   an array field (`for x in &s.arr`, `&s.arr[k..n]`), and the class check covers them
-///   (ADR-0038 decision 12).
+///   `field.addr`, `elem.addr` and block arguments: `near` in the code; #221): only literal
+///   constants out of bounds are refused, a `const` `elem.addr` index outside `0..len` of an
+///   array that no dominating `bounds.check` guards (the frontend's `s.arr[7]`) and a `const`
+///   `copy.bytes` count above the pointee's slots. A dynamic or computed index and a step from
+///   an element pointer stay allowed: they are how the frontend iterates and slices an array
+///   field (`for x in &s.arr`, `&s.arr[k..n]`), and the class check covers them (ADR-0038
+///   decision 12).
 fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<Diag>) {
     let konst: HashMap<&str, i128> = insts(f)
         .filter_map(|i| match (&i.dest, &i.op) {
@@ -369,7 +370,8 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
                                         "elem.addr {p}, {x}: an array of function pointers that may lie inside a struct needs a constant index below {n} or a dominating bounds.check, so no index reaches the next field (RFC-0011 4.2)"
                                     ));
                                 }
-                            } else if near(p) && c.is_some() && !in_bounds {
+                            } else if near(p) && c.is_some() && !in_bounds && !checked(b, k, x, *n)
+                            {
                                 bad(format!(
                                     "elem.addr {p}, {x}: a constant index outside 0..{n} of an array inside a struct that holds a function pointer reaches another field (RFC-0011 4.2)"
                                 ));

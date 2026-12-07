@@ -80,9 +80,17 @@ accept
 == fnptr_views/array_of_fn_structs.onu
 reject type line=7 msg=field `hs`: arrays of structs or enums are not supported here in v0
 
+== fnptr_views/checked_constant_index.onu
+accept
+[]: interp [] ok (ret=2) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
 == fnptr_views/checked_index_loop.onu
 accept
 []: interp [] ok (ret=28) | x64 n/a | a64 same | thumb n/a | wasm n/a
+
+== fnptr_views/checked_named_constant_index.onu
+accept
+[]: interp [] ok (ret=2) | x64 n/a | a64 same | thumb n/a | wasm n/a
 
 == fnptr_views/field_by_reference.onu
 accept

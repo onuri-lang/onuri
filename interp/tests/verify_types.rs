@@ -1931,6 +1931,25 @@ fn @main() -> unit {
             ),
         ),
     );
+    // A constant past the end under a dominating `bounds.check`, as the frontend writes
+    // `s.arr[7]` (review round 2 of #225, B2): the check traps before the step runs.
+    let checked_constant = build(
+        vec![arr_u64(), plain.clone()],
+        vec![arr_u64(), nh.clone()],
+        false,
+        1,
+        &format!(
+            "{one}\n    %n = const u32 1\n    bounds.check %one, %n\n{}",
+            read_write(fields, ofields, index)
+        ),
+    );
+    verify(&checked_constant).unwrap_or_else(|e| panic!("checked constant: {e:?}"));
+    let run = Machine::new(&checked_constant, TaskHost::new(vec![]))
+        .unwrap()
+        .run_entry()
+        .map(|_| ())
+        .map_err(|d| d.kind);
+    assert_eq!(run, Err("trap"), "the bounds.check traps first");
     let no_fnptr = with_structs(
         "onuri.ir 0
 fn @run(%o: ptr<[u8; 404], private>) -> unit {
