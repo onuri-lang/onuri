@@ -661,23 +661,51 @@ fn a_program_cannot_name_its_own_failure_kind() {
     }
     // A program that writes its runtime's out-of-memory message itself gets `memory_limit`
     // (review of #232, B5): a tallied failure as `crashed` is, so it gains nothing.
-    let mut oom: Vec<(Lang, &str)> = Vec::new();
+    let mut oom: Vec<(Lang, String)> = Vec::new();
     if have("python3") {
-        oom.push((Lang::Python, "raise MemoryError(\"pretend\")"));
+        oom.push((Lang::Python, "raise MemoryError(\"pretend\")".into()));
     }
     if have("rustc") {
         oom.push((
             Lang::Rust,
-            "    eprintln!(\"memory allocation of 1 bytes failed\");\n    std::process::exit(1);",
+            "    eprintln!(\"memory allocation of 1 bytes failed\");\n    std::process::exit(1);"
+                .into(),
         ));
     }
+    // A line that starts with a grader's prefix and holds an out-of-memory message (review of
+    // #232, N8): the grader's own prefix still comes first, so it is `memory_limit`, tallied.
+    for prefix in ["harness fault: ", "wall net: ", "timed out: "] {
+        if have("python3") {
+            let line = format!("{prefix}MemoryError\n");
+            oom.push((
+                Lang::Python,
+                format!("import sys\nsys.stderr.write({line:?})\nsys.exit(1)"),
+            ));
+        }
+        if have("rustc") {
+            let line = format!("{prefix}memory allocation of 1 bytes failed");
+            oom.push((
+                Lang::Rust,
+                format!("    eprintln!({line:?});\n    std::process::exit(1);"),
+            ));
+        }
+    }
     for (lang, pre) in oom {
-        let g = grade_files(name, lang, &echo(lang, pre), true);
+        let g = grade_files(name, lang, &echo(lang, &pre), true);
         assert!(
             !g.harness_error && !g.over_time && !g.wall_net,
-            "{lang:?}: {g:?}"
+            "{lang:?} {pre}: {g:?}"
         );
-        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{lang:?}: {g:?}");
+        assert_eq!(
+            g.failure,
+            Some(Failure::MemoryLimit),
+            "{lang:?} {pre}: {g:?}"
+        );
+        assert!(
+            detail(&g).starts_with("program, out of memory: "),
+            "{lang:?} {pre}: {}",
+            detail(&g)
+        );
         assert_eq!(g.passed, 0, "{lang:?}: {g:?}");
     }
 }
@@ -1260,6 +1288,43 @@ fn no_graded_honest_program_is_flagged() {
             .contains(&onuri_interp::pilot::REGEX_LITERAL_FLAG),
         "the same source under `regex` is flagged"
     );
+}
+
+/// Review of #232, N9: a grade's `flags` are exactly `flagged_words` of the same program (the
+/// grade paths call it): for a flagged program in each native language, the `regex` task's
+/// library word and heuristic included, and for a reference with none.
+#[test]
+fn a_grades_flags_are_flagged_words() {
+    let _s = serial();
+    let mut programs: Vec<(&str, Lang, String)> = Vec::new();
+    for lang in natives() {
+        let comment = if lang == Lang::Python { "#" } else { "//" };
+        let words = match lang {
+            Lang::Python => "os.fork from os import mmap sys. import re",
+            Lang::Ts => "child_process node:cluster RegExp",
+            _ => "process::Command libc:: unsafe",
+        };
+        let flagged = format!("{comment} {words}\n{}", reference("ring", lang));
+        programs.push(("ring", lang, flagged.clone()));
+        programs.push(("ring", lang, reference("ring", lang)));
+        programs.push(("regex", lang, flagged));
+    }
+    if have("node") {
+        programs.push((
+            "regex",
+            Lang::Ts,
+            "const r = /a+b/;\nhost.output(0);\n".into(),
+        ));
+    }
+    for (task, lang, src) in programs {
+        let files = vec![(format!("main.{}", lang.ext()), src)];
+        let g = grade_files(task, lang, &files, false);
+        let want: Vec<String> = flagged_words(task, lang, &files)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(g.flags, want, "{task} {lang:?}: {g:?}");
+    }
 }
 
 // Through `pilot grade`: the full grading path (isolation, `unshare`).
