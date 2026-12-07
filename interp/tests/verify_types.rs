@@ -1339,3 +1339,232 @@ fn function_pointer_checks_look_through_a_name_only_struct() {
     });
     verify_err(&global, "a global may not hold a function pointer");
 }
+
+/// `pointer_steps` looks through a struct written by name only into its definition (#207).
+/// Before, `Fn {fnptr<() -> unit, cap(no_heap)>}` named without fields inside
+/// `O {[ptr<Fn>; 1], ptr<Fh>}` hid the function pointer from the rule: a `cap(no_heap)`
+/// function stepped `elem.addr` to index 1 of the array, loaded the `ptr<Fh>` of the next
+/// field as a `ptr<Fn>` and called a heap-capable function through a `cap(no_heap)` type.
+/// `verify` and `check` accepted it; the interpreter and cg-a64 trapped `fnptr_class` at run
+/// time. The fielded spelling was already rejected. Each variant below is the same relabel
+/// by another route (nested struct, pointer to pointer, a chain of name-only structs, a
+/// definition given by a spelling only, a step from an element pointer, `copy.bytes`).
+#[test]
+fn pointer_steps_look_through_a_name_only_struct() {
+    let sig = |no_heap| {
+        Ty::FnPtr(Box::new(onuri_interp::ir::FnSig {
+            params: vec![],
+            ret: Ty::Unit,
+            no_heap,
+            ui_thread: false,
+            src: Default::default(),
+        }))
+    };
+    let p = |t: Ty| Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(t),
+        space: onuri_interp::ir::Space::Private,
+    };
+    let arr = |t: Ty, n| Ty::Array(Box::new(t), n);
+    let (fname, fheap) = (st("Fn", vec![]), st("Fh", vec![]));
+    // 301 = `O` (fields per case), 302 = `Fh {plain fnptr}`, 303 = `P` (fields per case).
+    let build = |o: Vec<Ty>, extra: Vec<(u64, Ty)>, defs: bool, run: &str, main: &str| {
+        let mut ds = vec![(301, st("O", o)), (302, st("Fh", vec![sig(false)]))];
+        ds.extend(extra);
+        let src = format!(
+            "onuri.ir 0
+fn @allocs() -> unit {{
+^entry:
+    %x = heap.alloc u32
+    ret
+}}
+cap(no_heap)
+fn @run(%s: ptr<[u8; 301], private>) -> unit {{
+^entry:
+{run}
+    %fp = load %f
+    call_indirect %fp()
+    ret
+}}
+entry
+fn @main() -> unit {{
+^entry:
+    %o = stack.alloc [u8; 301]
+    %h = stack.alloc [u8; 302]
+    %hf = field.addr %h, 0
+    %p = func.addr @allocs
+    store %hf, %p
+{main}
+    call @run(%o)
+    ret
+}}
+"
+        );
+        let mut m = with_structs(&src, &ds);
+        if defs {
+            m.struct_defs.push(("Fn".into(), vec![sig(true)]));
+        }
+        m.struct_defs.push(("Fh".into(), vec![sig(false)]));
+        m
+    };
+    let store_h = "    %o1 = field.addr %o, 1\n    store %o1, %h";
+    let step = "    %a = field.addr %s, 0\n    %one = const u32 1\n    %e = elem.addr %a, %one";
+    let call = "    %q = load %e\n    %f = field.addr %q, 0";
+    let index = "constant index below 1 or a dominating bounds.check";
+    let cases: Vec<(&str, Module, &str)> = vec![
+        // The issue's module.
+        (
+            "issue",
+            build(
+                vec![arr(p(fname.clone()), 1), p(fheap.clone())],
+                vec![],
+                true,
+                &format!("{step}\n{call}"),
+                store_h,
+            ),
+            index,
+        ),
+        // The array one struct deeper: `O {W {[ptr<Fn>; 1]}, ptr<Fh>}`.
+        (
+            "nested",
+            build(
+                vec![st("W", vec![arr(p(fname.clone()), 1)]), p(fheap.clone())],
+                vec![],
+                true,
+                &format!(
+                    "    %w = field.addr %s, 0\n{}\n{call}",
+                    step.replace("field.addr %s, 0", "field.addr %w, 0")
+                ),
+                store_h,
+            ),
+            index,
+        ),
+        // An array of fielded structs that hold the name-only pointer: `O {[W {ptr<Fn>}; 1], ptr<Fh>}`.
+        (
+            "array of structs",
+            build(
+                vec![arr(st("W", vec![p(fname.clone())]), 1), p(fheap.clone())],
+                vec![],
+                true,
+                &format!(
+                    "{step}\n    %e0 = field.addr %e, 0\n{}",
+                    call.replace("load %e", "load %e0")
+                ),
+                store_h,
+            ),
+            index,
+        ),
+        // Pointer to pointer: `O {[ptr<ptr<Fn>>; 1], ptr<ptr<Fh>>}`.
+        (
+            "pointer to pointer",
+            build(
+                vec![arr(p(p(fname.clone())), 1), p(p(fheap.clone()))],
+                vec![],
+                true,
+                &format!(
+                    "{step}\n    %e2 = load %e\n{}",
+                    call.replace("load %e", "load %e2")
+                ),
+                "    %hh = stack.alloc ptr<[u8; 302], private>\n    store %hh, %h\n    %o1 = field.addr %o, 1\n    store %o1, %hh",
+            ),
+            index,
+        ),
+        // A chain of names: `Fn2 {ptr<Fn>}`, `Fh2 {ptr<Fh>}`, `O {[ptr<Fn2>; 1], ptr<Fh2>}`.
+        (
+            "name chain",
+            {
+                let mut m = build(
+                    vec![arr(p(st("Fn2", vec![])), 1), p(st("Fh2", vec![]))],
+                    vec![(304, st("Fh2", vec![p(fheap.clone())]))],
+                    true,
+                    &format!(
+                        "{step}\n    %q2 = load %e\n    %f2 = field.addr %q2, 0\n    %q = load %f2\n    %f = field.addr %q, 0"
+                    ),
+                    "    %h2 = stack.alloc [u8; 304]\n    %h2f = field.addr %h2, 0\n    store %h2f, %h\n    %o1 = field.addr %o, 1\n    store %o1, %h2",
+                );
+                m.struct_defs.push(("Fn2".into(), vec![p(fname.clone())]));
+                m
+            },
+            index,
+        ),
+        // `Fn`'s definition given by a spelling with fields only (no `struct_defs` entry).
+        (
+            "definition by spelling",
+            build(
+                vec![arr(p(fname.clone()), 1), p(fheap.clone())],
+                vec![(305, st("Fn", vec![sig(true)]))],
+                false,
+                &format!("{step}\n{call}"),
+                &format!("    %unused = stack.alloc [u8; 305]\n{store_h}"),
+            ),
+            index,
+        ),
+        // A step from an element pointer instead of from the array.
+        (
+            "element step",
+            build(
+                vec![arr(p(fname.clone()), 1), p(fheap.clone())],
+                vec![],
+                true,
+                &format!(
+                    "    %a = field.addr %s, 0\n    %zero = const u32 0\n    %e0 = elem.addr %a, %zero\n    %one = const u32 1\n    %e = elem.addr %e0, %one\n{call}"
+                ),
+                store_h,
+            ),
+            "would reach the next field",
+        ),
+        // `copy.bytes` of two slots from `O`'s array into `P {[ptr<Fn>; 1], ptr<Fn>}`.
+        (
+            "copy.bytes",
+            build(
+                vec![arr(p(fname.clone()), 1), p(fheap.clone())],
+                vec![(
+                    303,
+                    st("P", vec![arr(p(fname.clone()), 1), p(fname.clone())]),
+                )],
+                true,
+                "    %d = stack.alloc [u8; 303]\n    %d0 = field.addr %d, 0\n    %s0 = field.addr %s, 0\n    %two = const u32 2\n    copy.bytes %d0, %s0, %two\n    %e = field.addr %d, 1\n    %q = load %e\n    %f = field.addr %q, 0",
+                store_h,
+            ),
+            "copy.bytes %d0, %s0, %two",
+        ),
+    ];
+    let mut missed = Vec::new();
+    for (name, m, what) in &cases {
+        match verify(m) {
+            Err(errs)
+                if errs
+                    .iter()
+                    .any(|d| d.kind == "verify" && d.msg.contains(what)) =>
+            {
+                assert!(check(m).is_err(), "{name}");
+                assert!(Machine::new(m, TaskHost::new(vec![])).is_err(), "{name}");
+            }
+            Err(errs) => missed.push(format!("{name}: {errs:?} does not mention `{what}`")),
+            Ok(()) => {
+                // Accepted: what the run does (the relabelled call traps `fnptr_class`).
+                let run = Machine::new(m, TaskHost::new(vec![]))
+                    .map_err(|d| d.msg)
+                    .and_then(|mut vm| vm.run_entry().map(|_| ()).map_err(|d| d.msg));
+                missed.push(format!(
+                    "{name}: accepted by verify (check: {}), run: {run:?}",
+                    if check(m).is_ok() {
+                        "accepted"
+                    } else {
+                        "rejected"
+                    }
+                ));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+    // In bounds, the same module is accepted: the rule does not refuse the name-only spelling.
+    let ok = build(
+        vec![arr(p(fname.clone()), 1), p(fheap.clone())],
+        vec![],
+        true,
+        &format!("{step}\n{call}").replace("const u32 1", "const u32 0"),
+        store_h,
+    );
+    verify(&ok).unwrap_or_else(|e| panic!("{e:?}"));
+}

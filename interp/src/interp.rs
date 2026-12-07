@@ -3426,7 +3426,17 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::HeapFree(p) => {
                 self.stats.heap_ops += 1;
                 let p = get(p)?;
-                let (o, i) = self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?;
+                // A free is no access of a slot: an object of zero slots (`heap.alloc_n T, 0`,
+                // `heap.alloc [T; 0]`, a struct without fields) is freed like any other (#207).
+                // Everything else (volatile, freed, out of bounds) reports what `resolve` does.
+                let (o, i) = match &p {
+                    Val::Ptr {
+                        loc: Loc::Obj { obj, idx: 0 },
+                        volatile: false,
+                        ..
+                    } if !self.mem.objs[*obj].freed => (*obj, 0),
+                    _ => self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?,
+                };
                 if i != 0 || !self.mem.objs[o].heap {
                     return Err(rt(
                         line,
