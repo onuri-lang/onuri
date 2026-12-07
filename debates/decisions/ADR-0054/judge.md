@@ -152,7 +152,7 @@ again moves 4c against Onuri.
   1,850 MiB of JS heap: the ADR's figures and its TypeScript allowance hold.
 - #212's 67× at 250 entries: not supported (point 3).
 - Hidden names and figures: none in the ADR, the log line, the commit message or the PR body (all
-  `bench-hidden/tasks` names checked; the one hit, "rows", is minidb's English word).
+  `bench-hidden/tasks` names checked; one false hit, an ordinary English word in a public task description).
 
 ## Security concern
 
