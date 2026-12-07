@@ -98,9 +98,10 @@ fn a_view_read_after_its_collection_shrank_is_a_stale_read() {
 /// #187: a global `FixedVec` of resources assigned over whole is dropped in place by glue that
 /// read the length first. A destructor that clears that global during the drop (here by an IR
 /// edit; the frontend rejects the source form as `global_reentrant_drop`) has the glue drop
-/// elements a second time, and the debug checks see the glue read past the new length.
+/// elements a second time. The debug checks see the second destructor call on a value (issue
+/// #201; before the drop accounting they saw the glue read past the new length).
 #[test]
-fn a_destructor_that_clears_the_global_being_assigned_over_is_a_stale_read() {
+fn a_destructor_that_clears_the_global_being_assigned_over_is_a_double_drop() {
     fault(
         "#[drop(close)] resource struct Conn { id: u32 }
 global var GD: FixedVec<Conn, 4> = FixedVec::new();
@@ -110,7 +111,7 @@ fn close(c: Conn) { output(c.id); if c.id == 1u32 { nop(); } }
         "@close",
         "@nop",
         "@wipe",
-        "debug check: stale read: the slot is past",
+        "debug check: double drop",
         // Six destructor calls for three values.
         &[1, 3, 2, 1, 2, 3],
     );
@@ -1750,4 +1751,108 @@ fn the_loan_tracker_raises_no_false_fault_on_the_corpora() {
     );
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(accepted >= 700 && clean >= 500, "{accepted} {clean}");
+}
+
+/// Mutants of the generated collection functions (module docs of
+/// `onuri_fuzz_borrow::mutate`; kept from #186, ADR-0045 decision 4). The source-level fuzzer
+/// never produces a wrong generator. Here the IR of the generated methods and drop glue of
+/// five programs (a global `FixedVec` whose destructor re-enters it, a local `Vec` through
+/// every shrinking method, a `Map` with a destructor, a `Map` read through `&`, a
+/// `FixedString`) is changed the way a wrong generator would.
+///
+/// No static rule judges these mutants (RFC-0013 §5.9 has none in v0): the IR check rejects
+/// the few that break a pointer rule, and the others are for the run-time oracle (the debug
+/// checks and the loan tracker here, the reference model in `tests/model.rs`). What this test
+/// pins is that the mode works: it makes every kind of mutant, many fault under the oracle,
+/// and none breaks the tool.
+#[test]
+fn the_mutation_mode_makes_wrong_generators_and_the_oracle_sees_them() {
+    use fuzz::mutate;
+    let dir = repo().join("fuzz-borrow/tests/data/mutate");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert!(files.len() >= 4);
+    let mut all = mutate::Stats::default();
+    for (n, f) in files.iter().enumerate() {
+        let src = std::fs::read_to_string(f).unwrap();
+        let (st, _) = mutate::mutate_source(&src, 186_000 + n as u64, 120);
+        assert_eq!(st.bases, 1, "{}: not a base", f.display());
+        all.add(&st);
+    }
+    eprintln!("mutation: {}", all.to_json());
+    assert_eq!(all.internal, 0);
+    assert!(
+        all.mutants >= 300 && all.rejected_fault + all.holes >= 60 && all.accepted_clean >= 5,
+        "{}",
+        all.to_json()
+    );
+    // Every kind of mutation was made (a dropped re-load has two sites in these programs
+    // and is not always in the sample; the campaigns of RFC-0013 §14.7 make it).
+    for k in mutate::Kind::ALL {
+        if k.name() == "drop_reload" {
+            continue;
+        }
+        assert!(
+            all.kinds.get(k.name()).is_some_and(|c| c.0 > 0),
+            "no {} mutant: {}",
+            k.name(),
+            all.to_json()
+        );
+    }
+}
+
+/// The run-time oracle on the holes of the two reviews of #186 (issue #201; ADR-0045 decision
+/// 5). Each script of `tests/data/holes` makes a wrong generated method of the program it is
+/// named after (`<name>.<program>.ed`). The debug checks with the loan tracker fault on every
+/// one, and the physical checks alone on the ones named here: a value dropped twice is a
+/// fault in both modes (round 2's eighth hole, a `truncate` that walks forward and drops in
+/// place, ran clean before the drop accounting).
+#[test]
+fn the_debug_checks_fault_on_the_holes_of_the_reviews() {
+    use fuzz::mutate;
+    let dir = repo().join("fuzz-borrow/tests/data/holes");
+    let mut scripts: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ed"))
+        .collect();
+    scripts.sort();
+    assert!(scripts.len() >= 17);
+    let mut bad = Vec::new();
+    for f in scripts {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let base = name.split('.').nth(1).unwrap();
+        let src = std::fs::read_to_string(dir.join(format!("{base}.onu"))).unwrap();
+        let mut mk =
+            onuri_interp::front::borrowck::compile_marked(&src, onuri_interp::front::Candidate::A)
+                .unwrap_or_else(|d| panic!("{base}: {}", d.to_json()));
+        mutate::apply_script(&mut mk.module, &std::fs::read_to_string(&f).unwrap())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        onuri_interp::check::check(&mk.module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let checks = onuri_interp::front::ref_params(&src).unwrap();
+        let class = |v: &fuzz::Verdict| match v {
+            fuzz::Verdict::Hole { class, .. } => Some(class.clone()),
+            _ => None,
+        };
+        let tracked = class(&fuzz::run_marked(&mk, checks.clone(), &src));
+        let physical = class(&fuzz::physical_checks_only(|| {
+            fuzz::run_marked(&mk, checks.clone(), &src)
+        }));
+        if tracked.is_none() {
+            bad.push(format!("{name}: runs clean under the tracker"));
+        }
+        let double = name.starts_with("r2_8_") || name.starts_with("r1_h1_");
+        if double
+            && (tracked.as_deref(), physical.as_deref())
+                != (Some("double drop"), Some("double drop"))
+        {
+            bad.push(format!(
+                "{name}: {tracked:?} {physical:?}, not a double drop in both modes"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

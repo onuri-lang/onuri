@@ -31,7 +31,9 @@
 //! - E8 (§8.3.1): a loan on a global shared with an interrupt handler is dead at the
 //!   `critical.exit` that unmasks interrupts.
 //!
-//! What it does not do yet (RFC-0013 §14.5 item 7): length loans (§5.9), `#[no_reentry]`
+//! What it does not do (RFC-0013 §14.5 item 7): length loans (§5.9; no static rule in v0,
+//! ADR-0045: the generated collection functions are validated against a reference model
+//! instead, `fuzz-borrow/src/model.rs`), `#[no_reentry]`
 //! (§8.3.3), V1–V4 (§7.3, stage 4), the escape and return rules inside generated functions,
 //! and §9's full four-part diagnostics.
 
@@ -441,13 +443,36 @@ pub struct Summary {
     /// The pointer parameters it may access atomically through, directly or through a callee
     /// (`Ring` methods through `&Ring`): the caller's shared argument there is an atomic access.
     pub atomics_through: BTreeSet<usize>,
+    /// Per pointer parameter it may write through: the fields of the parameter's pointee the
+    /// writes lie under, each as a path of at most [`FIELD_DEPTH`] field indices (the empty
+    /// path for a write not under one field: the whole pointee, an element of it, what a
+    /// borrowed field of it points to, or a field past [`MAX_FIELD`]). §5.9 was to read it: a
+    /// length loan on one field of a collection is not ended by a callee that writes the
+    /// others (`push` keeps the length across `grow`, which writes the buffer and the
+    /// capacity; `Map.insert` keeps the entries' length across `reserve_total`).
+    writes_fields: BTreeMap<usize, BTreeSet<Vec<u32>>>,
 }
+
+/// Fields past this are not told apart, and field paths are cut at [`FIELD_DEPTH`], so the
+/// summaries of a component stay bounded.
+const MAX_FIELD: u32 = 63;
+const FIELD_DEPTH: usize = 2;
 
 impl Summary {
     fn absorb(&mut self, o: &Summary) {
         self.reads.extend(o.reads.iter().cloned());
         self.writes.extend(o.writes.iter().cloned());
         self.atomics.extend(o.atomics.iter().cloned());
+    }
+    /// The per-parameter facts of `o`, which only its own analysis gives.
+    fn absorb_params(&mut self, o: Summary) {
+        self.stores_borrowed.extend(o.stores_borrowed);
+        self.ties.extend(o.ties);
+        self.writes_through.extend(o.writes_through);
+        self.atomics_through.extend(o.atomics_through);
+        for (i, fs) in o.writes_fields {
+            self.writes_fields.entry(i).or_default().extend(fs);
+        }
     }
 }
 
@@ -620,6 +645,24 @@ struct Fa<'a> {
     /// Every loan found live across a `suspend` (§8.1), whether or not it was reported (a loan
     /// is reported once, under its first rule): for the agreement test ([`a2_loans_of`]).
     a2: Vec<usize>,
+}
+
+/// The generated methods of the std collections: the functions whose receiver may be a whole
+/// global that a destructor they call changes by name (ADR-0023 decision 4; §7.2 rule 2).
+fn generated_collection_method(c: &str) -> bool {
+    !c.starts_with("@drop.")
+        && (c.starts_with("@Vec<")
+            || c.starts_with("@FixedVec<")
+            || c.starts_with("@Map<")
+            || c.starts_with("@FixedMap<")
+            || c.starts_with("@FixedString<")
+            || c.starts_with("@Ring<"))
+}
+
+/// A function the std generators emit (a collection method, drop glue, the text library):
+/// it has no source signature, so no check of its body against one.
+fn generated_function(c: &str) -> bool {
+    generated_collection_method(c) || c.starts_with("@drop.") || c.starts_with("@text.")
 }
 
 /// Whether E8's exit rule (§8.3.1) has anything to check in `f`.
@@ -1669,7 +1712,17 @@ impl<'a> Fa<'a> {
                 }
                 Root::Param(i) | Root::Ext(i, _) if acc == Acc::Write => {
                     let i = *i;
+                    let mut field: Vec<u32> = Vec::new();
+                    if matches!(self.paths.root_of(*p), Root::Param(_)) {
+                        for x in self.paths.proj(*p).iter().take(FIELD_DEPTH) {
+                            match x {
+                                Proj::F(k) if *k <= MAX_FIELD => field.push(*k),
+                                _ => break,
+                            }
+                        }
+                    }
                     self.sum.writes_through.insert(i);
+                    self.sum.writes_fields.entry(i).or_default().insert(field);
                 }
                 Root::Param(i) | Root::Ext(i, _) if acc == Acc::Atomic => {
                     let i = *i;
@@ -1982,6 +2035,26 @@ impl<'a> Fa<'a> {
                 if let Some(l) = self.call_loan.get(&(bi, k)) {
                     made.set(*l);
                 }
+                // A generated function has no signature of its own to be checked against: the
+                // side table gives the kind its method has in the language (`&self`), and its
+                // body is what the generator emitted. A body that may write through an
+                // argument the caller lends as shared is an error here, at the call (found by
+                // the mutation mode, ADR-0045 decision 4: a store put into `Map.find`).
+                if let Some(c) = call
+                    && cname.is_some_and(generated_function)
+                {
+                    for j in 0..av.len() {
+                        if c.args.get(j) == Some(&ArgKind::Shared)
+                            && sum.writes_through.contains(&j)
+                            && !sum.atomics_through.contains(&j)
+                        {
+                            let msg = format!(
+                                "{what} lends its argument {j} as shared, and the generated function it calls may write through it (line {line})"
+                            );
+                            self.report(None, "generated_writes_shared", line, msg);
+                        }
+                    }
+                }
                 for a in &av {
                     let Some(acc) = a.acc else { continue };
                     let mut origin = a.origin.clone();
@@ -2058,14 +2131,7 @@ impl<'a> Fa<'a> {
                 // global, hold nothing across them: a property of the generator (§7.2, rule 2,
                 // pinned by #121's must-run tests), not of this rule.
                 let generated = cname.is_some_and(|c| {
-                    self.sums.by_fn.contains_key(c)
-                        && !c.starts_with("@drop.")
-                        && (c.starts_with("@Vec<")
-                            || c.starts_with("@FixedVec<")
-                            || c.starts_with("@Map<")
-                            || c.starts_with("@FixedMap<")
-                            || c.starts_with("@FixedString<")
-                            || c.starts_with("@Ring<"))
+                    self.sums.by_fn.contains_key(c) && generated_collection_method(c)
                 });
                 'lend: for a in &av {
                     let Some(acc) = a.acc else { continue };
@@ -2147,8 +2213,33 @@ impl<'a> Fa<'a> {
                 self.sum.absorb(&sum);
                 for (j, a) in av.iter().enumerate() {
                     if let Some(acc) = a.acc {
-                        for (ps, ea) in &a.entries {
-                            self.summary_access(if acc == Acc::Read { Acc::Read } else { *ea }, ps);
+                        // The fields the callee writes under this argument, when its summary
+                        // names them (§5.9, `writes_fields`).
+                        let fields = sum.writes_fields.get(&j).filter(|fs| {
+                            acc == Acc::Write
+                                && call.is_none()
+                                && !all
+                                && matches!(i.op, Op::Call(..))
+                                && !a.out
+                                && !a.owned
+                                && !fs.contains(&Vec::new())
+                        });
+                        for (n, (ps, ea)) in a.entries.iter().enumerate() {
+                            let acc = if acc == Acc::Read { Acc::Read } else { *ea };
+                            match fields {
+                                Some(fs) if n == 0 => {
+                                    let mut at = BTreeSet::new();
+                                    for p in ps {
+                                        for ks in fs {
+                                            let add: Vec<Proj> =
+                                                ks.iter().map(|k| Proj::F(*k)).collect();
+                                            at.insert(self.paths.ext(*p, &add));
+                                        }
+                                    }
+                                    self.summary_access(acc, &at);
+                                }
+                                _ => self.summary_access(acc, ps),
+                            }
                         }
                     }
                     if a.acc == Some(Acc::Write)
@@ -3209,12 +3300,16 @@ fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec
         let in_c: HashSet<usize> = c.iter().copied().collect();
         // A summary only grows, and each growth adds at least one fact: a global read, written
         // or accessed atomically, or a parameter in `ties`, `stores_borrowed`, `writes_through`
-        // or `atomics_through`. So at most
+        // or `atomics_through`, or one of the boundedly many field paths of a parameter's
+        // `writes_fields`. So at most
         // `height` growths happen in the component, each re-queuing at most every member; past
         // that bound something is wrong, and the check fails closed.
         let height: usize = c
             .iter()
-            .map(|&i| 3 * nglobals + 4 * m.fns[i].params.len() + 1)
+            .map(|&i| {
+                let fields = (MAX_FIELD as usize + 1).pow(FIELD_DEPTH as u32 + 1);
+                3 * nglobals + (4 + fields) * m.fns[i].params.len() + 1
+            })
             .sum();
         let limit = c.len() * (height + 1);
         let mut queue: std::collections::VecDeque<usize> = c.iter().copied().collect();
@@ -3237,10 +3332,7 @@ fn summaries<'m>(mk: &'m Marked, check: bool) -> (Sums<'m>, HashMap<&'m str, Vec
             let name = &m.fns[i].name;
             let mut s2 = sums.by_fn[name].clone();
             s2.absorb(&s);
-            s2.stores_borrowed.extend(s.stores_borrowed);
-            s2.ties.extend(s.ties);
-            s2.writes_through.extend(s.writes_through);
-            s2.atomics_through.extend(s.atomics_through);
+            s2.absorb_params(s);
             if s2 != sums.by_fn[name] {
                 sums.by_fn.insert(name.clone(), s2);
                 if entries.contains(&i) {
@@ -3286,10 +3378,7 @@ fn reference_summaries(mk: &Marked) -> Sums<'_> {
             let s = Fa::new(m, func, mf, &sums, false).summarize();
             let mut s2 = sums.by_fn[&f.name].clone();
             s2.absorb(&s);
-            s2.stores_borrowed.extend(s.stores_borrowed);
-            s2.ties.extend(s.ties);
-            s2.writes_through.extend(s.writes_through);
-            s2.atomics_through.extend(s.atomics_through);
+            s2.absorb_params(s);
             next.insert(f.name.clone(), s2);
         }
         let foreign = Sums::foreign_of(&entries, m, &next);
@@ -3761,6 +3850,124 @@ fn @main() -> u32 {{
 "),
             vec!["e8_borrow_outlives_critical"]
         );
+    }
+
+    const LEN_SRC: &str = "extern fn output(v: u32);
+global var LOG: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { LOG = c.id; }
+#[drop(quiet)] resource struct Mute { id: u32 }
+fn quiet(c: Mute) { }
+#[entry] fn main() -> u32 {
+    var v: Vec<u32> = Vec::new();
+    v.push(1); v.push(2);
+    v.swap(0, 1);
+    let a = v.pop();
+    v.truncate(1);
+    var c: Vec<Conn> = Vec::new();
+    c.push(Conn { id: 1 }); c.push(Conn { id: 2 });
+    c.truncate(0);
+    var q: Vec<Mute> = Vec::new();
+    q.push(Mute { id: 1 });
+    q.truncate(0);
+    return v.len();
+}";
+
+    /// The summary of a function says which fields of a parameter's pointee it may write
+    /// (kept from #186; no rule reads it for lengths, ADR-0045): the generated `grow` writes
+    /// the buffer and the capacity, `truncate` the length.
+    #[test]
+    fn a_summary_names_the_fields_a_generated_callee_writes() {
+        let mk = bc::compile_marked(LEN_SRC, crate::front::Candidate::A).unwrap();
+        assert!(check(&mk).is_empty());
+        let (sums, _) = summaries(&mk, false);
+        let fields = |f: &str| sums.by_fn[f].writes_fields.get(&0).cloned();
+        assert_eq!(
+            fields("@Vec<u32>.grow"),
+            Some(BTreeSet::from([vec![0], vec![2]])),
+            "the buffer and the capacity"
+        );
+        assert_eq!(
+            fields("@Vec<u32>.truncate"),
+            Some(BTreeSet::from([vec![1]]))
+        );
+        assert_eq!(
+            fields("@Vec<u32>.push"),
+            Some(BTreeSet::from([vec![0], vec![1], vec![2]]))
+        );
+    }
+
+    fn u32c(dest: &str, v: i128) -> crate::ir::Inst {
+        crate::ir::Inst {
+            dest: Some(dest.to_string()),
+            op: Op::Const(
+                Ty::Int {
+                    signed: false,
+                    bits: 32,
+                },
+                crate::ir::Lit::Int(v),
+            ),
+            line: 0,
+        }
+    }
+
+    fn void(op: Op) -> crate::ir::Inst {
+        crate::ir::Inst {
+            dest: None,
+            op,
+            line: 0,
+        }
+    }
+
+    fn named(dest: &str, op: Op) -> crate::ir::Inst {
+        crate::ir::Inst {
+            dest: Some(dest.to_string()),
+            op,
+            line: 0,
+        }
+    }
+
+    /// Found by the mutation mode (ADR-0045 decision 4). A generated function has no source
+    /// signature to be checked against: the call side table gives the kind its method has in
+    /// the language. A `&self` method whose body writes through `self` (here a store put into
+    /// `Map.find`, which `contains_key` calls) was accepted, and the tracker faulted with a
+    /// write through the caller's shared loan. The call now is the write its callee's summary
+    /// says it is.
+    #[test]
+    fn a_generated_reader_that_writes_is_a_write_at_its_call() {
+        let src = "extern fn output(v: u32);
+#[entry] fn main() -> u32 {
+    var m: Map<u32, u32> = Map::new();
+    let k = 1u32;
+    let s = &m;
+    if s.contains_key(&k) { return 1; }
+    return s.len();
+}";
+        let mut mk = bc::compile_marked(src, crate::front::Candidate::A)
+            .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        assert!(check(&mk).is_empty(), "the program as generated passes");
+        let find = mk
+            .module
+            .fns
+            .iter_mut()
+            .find(|f| f.name == "@Map<u32, u32>.find")
+            .unwrap();
+        let k = find.blocks[0]
+            .insts
+            .iter()
+            .position(|i| !matches!(i.op, Op::StackAlloc(_)))
+            .unwrap();
+        find.blocks[0].insts.splice(
+            k..k,
+            [
+                u32c("%w.z", 0),
+                named("%w.p", Op::FieldAddr("%m".into(), 2)),
+                void(Op::Store("%w.p".into(), "%w.z".into())),
+            ],
+        );
+        let e = check(&mk);
+        assert!(!e.is_empty(), "a write through `&self` is accepted");
+        assert!(e.iter().all(|d| d.msg.contains("contains_key")), "{e:?}");
     }
 
     /// E8's exit rule (§8.3.1) on IR, for the four tests below (the cases the review of #178

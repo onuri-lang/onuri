@@ -1,0 +1,10 @@
+fn @Vec<u32>.pop
+del 2 3
+ins 2 3
+  %z = const u32 0
+  call @Vec<u32>.truncate(%v, %z)
+del 2 1
+ins 2 1
+  %n1 = not %v2
+  %l = not %n1
+  %v11 = sub.trap %l, %v10

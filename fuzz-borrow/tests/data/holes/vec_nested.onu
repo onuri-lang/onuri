@@ -1,0 +1,15 @@
+extern fn output(v: u32);
+#[entry] fn main() {
+    var x: Vec<u32> = Vec::new();
+    x.push(7);
+    x.truncate(0);
+    var w: Vec<Vec<u32>> = Vec::new();
+    var a: Vec<u32> = Vec::new();
+    a.push(1); a.push(2); a.push(3);
+    var b: Vec<u32> = Vec::new();
+    b.push(4); b.push(5); b.push(6);
+    w.push(a);
+    w.push(b);
+    w.truncate(2);
+    output(w.len());
+}

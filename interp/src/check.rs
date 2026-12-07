@@ -1319,7 +1319,7 @@ pub fn operands(op: &Op) -> Vec<&str> {
 }
 
 /// The operands of `op`, in the order of [`operands`], to rename them.
-pub(crate) fn operands_mut(op: &mut Op) -> Vec<&mut String> {
+pub fn operands_mut(op: &mut Op) -> Vec<&mut String> {
     match op {
         Op::Bin(_, _, a, b)
         | Op::Cmp(_, a, b)

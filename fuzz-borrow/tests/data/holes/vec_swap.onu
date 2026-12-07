@@ -1,0 +1,16 @@
+extern fn output(v: u32);
+global var LOG: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { LOG = LOG + c.id; output(c.id); }
+#[entry] fn main() {
+    var x: Vec<u32> = Vec::new();
+    x.push(7);
+    x.truncate(0);
+    var u: Vec<u32> = Vec::new();
+    u.push(1); u.push(2); u.push(3);
+    u.swap(0, 2);
+    output(u.len());
+    var w: Vec<Conn> = Vec::new();
+    w.push(Conn { id: 50 });
+    w.truncate(0);
+}

@@ -741,6 +741,10 @@ impl B {
 /// The largest capacity of a heap buffer of `t`: its bytes stay below 2^31, so sizes are the
 /// same on 32-bit targets (and `len + 1` never overflows `u32`).
 fn max_cap(t: &Ty) -> i128 {
+    // A test's injected limit (`borrowck::test_only_max_cap`, ADR-0045).
+    if let Some(n) = super::borrowck::max_cap_override() {
+        return n as i128;
+    }
     (((1u64 << 31) - 1) / t.size().unwrap_or(1).max(1)) as i128
 }
 

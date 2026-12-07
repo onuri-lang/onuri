@@ -1,0 +1,9 @@
+// Adversarial corpus (RFC-0013 §5.9, issue #174): a view, then `remove`, then the view is used: it would cover an element that is gone. Must be rejected (the view's own loan conflicts with the shrinking call, ADR-0036 decision 1).
+extern fn output(v: u32);
+#[entry] fn main() {
+    var f: FixedVec<u32, 4> = FixedVec::new();
+    let _ = f.push(1); let _ = f.push(2);
+    let s = &f[0..2];
+    let _ = f.remove(0);
+    output(s[1]);
+}

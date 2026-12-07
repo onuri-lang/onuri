@@ -1,0 +1,14 @@
+// Mutation base (RFC-0013 §5.9, review of #186): a `Map` whose values have a destructor that writes a global: insert over a key, remove, and the map's drop glue.
+extern fn output(v: u32);
+global var LOG: u32 = 0;
+#[drop(close)] resource struct Tok { id: u32 }
+fn close(c: Tok) { LOG = LOG + c.id; output(c.id); }
+#[entry] fn main() {
+    var m: Map<u32, Tok> = Map::new();
+    for i in 1u32..12 { let o = m.insert(i, Tok { id: i }); let _ = o; }
+    let o = m.insert(3, Tok { id: 33 });
+    let _ = o;
+    let k = 4u32; let r = m.remove(&k);
+    let _ = r;
+    output(m.len() + LOG);
+}

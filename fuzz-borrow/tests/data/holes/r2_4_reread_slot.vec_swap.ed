@@ -1,0 +1,21 @@
+fn @Vec<u32>.swap
+del 1 12
+ins 1 12
+  %v17 = elem.addr %v16, %i2
+del 1 7
+ins 1 7
+  %v13 = elem.addr %v12, %i2
+del 1 2
+ins 1 2
+  %i2 = load %si
+  %v9 = elem.addr %v8, %i2
+ins 1 0
+  %z = const u32 0
+  call @Vec<u32>.truncate(%v, %z)
+del 0 3 2
+ins 0 3
+  store %si, %i
+  %i1 = load %si
+  bounds.check %i1, %v2
+ins 0 0
+  %si = stack.alloc u32

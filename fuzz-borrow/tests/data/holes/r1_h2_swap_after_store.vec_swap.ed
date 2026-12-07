@@ -1,0 +1,7 @@
+# Review round 1 of #186, H2 with the function's own store: `store v.len, 0` between the
+# bounds checks of `swap` and its accesses.
+fn @Vec<u32>.swap
+ins 1 0
+  %z = const u32 0
+  %lp = field.addr %v, 1
+  store %lp, %z
