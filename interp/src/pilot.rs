@@ -46,11 +46,15 @@ pub struct Grade {
     /// The grade passed its deadline ([`GRADE_DEADLINE`]) before every case ran: a limit of the
     /// grader, not a result of the program (ADR-0042 decision 12). Never `ok`.
     pub over_time: bool,
+    /// The grader met a fault of its own (it could not start a child, write or read the
+    /// compiled module, or the module it wrote fails `check::verify`): like `over_time`, a
+    /// failure of the grader, not a result of the program (ADR-0042 decision 12). Never `ok`.
+    pub harness_error: bool,
 }
 
 impl Grade {
     pub fn ok(&self) -> bool {
-        self.compiled && self.passed == self.total && !self.over_time
+        self.compiled && self.passed == self.total && !self.over_time && !self.harness_error
     }
 }
 
@@ -385,6 +389,12 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         if result.is_err() && past_grade_deadline() {
             return over_time(true, passed, cs.len());
         }
+        // A fault of the grader is not the program's failure either.
+        if let Err(e) = &result
+            && let Some(why) = e.strip_prefix(HARNESS)
+        {
+            return harness_fault(true, passed, cs.len(), why);
+        }
         let want = expected(task, input);
         let want_trace = want_trace(task, input, &want);
         let runtime = result.is_err();
@@ -447,6 +457,7 @@ fn tally(task: &str, cs: &[Vec<u32>], mut run: impl FnMut(&[u32]) -> Result<Run,
         passed,
         total: ran,
         over_time: false,
+        harness_error: false,
     }
 }
 
@@ -489,6 +500,7 @@ fn not_compiled(total: usize, e: String) -> Grade {
         passed: 0,
         total,
         over_time: false,
+        harness_error: false,
     }
 }
 
@@ -565,6 +577,28 @@ fn over_time(compiled: bool, passed: usize, total: usize) -> Grade {
         passed,
         total,
         over_time: true,
+        harness_error: false,
+    }
+}
+
+/// The start of an error that is a fault of the grader, not of the program: a child it could
+/// not start, a file it could not write or read, a compiled module that fails `verify`.
+const HARNESS: &str = "harness fault: ";
+
+/// The grade of a submission whose grade met a fault of the grader (`why`): not `ok`, and
+/// marked `harness_error`, so a harness counts it as its own failure (ADR-0042 decision 12).
+fn harness_fault(compiled: bool, passed: usize, total: usize, why: &str) -> Grade {
+    let e = format!("the grader failed: {why}");
+    Grade {
+        compiled,
+        error: Some(e.clone()),
+        detail: Some(format!(
+            "{e} ({passed} of {total} cases passed before it; a fault of the grader, not a result of the program)"
+        )),
+        passed,
+        total,
+        over_time: false,
+        harness_error: true,
     }
 }
 
@@ -630,6 +664,9 @@ fn grade_onuri_in(task: &str, cand: Candidate, files: &[(String, String)], hidde
             let _ = std::fs::remove_dir_all(&dir);
             if past_grade_deadline() {
                 return over_time(false, 0, cs.len());
+            }
+            if let Some(why) = e.strip_prefix(HARNESS) {
+                return harness_fault(false, 0, cs.len(), why);
             }
             return not_compiled(cs.len(), e);
         }
@@ -715,7 +752,17 @@ fn run_onuri_case_here(
     steps: u64,
     wall: std::time::Duration,
 ) -> Result<Run, String> {
-    let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| d.to_json())?;
+    let mut vm = Machine::new(m, TaskHost::new(input.to_vec())).map_err(|d| {
+        // The module passed `check::check` when it was compiled: if `verify` (the first
+        // thing `Machine::new` does) rejects it now, the grader's module is at fault.
+        match crate::check::verify(m) {
+            Err(ds) => format!(
+                "{HARNESS}the compiled module fails verify: {}",
+                ds[0].to_json()
+            ),
+            Ok(()) => d.to_json(),
+        }
+    })?;
     vm.step_limit = Some(steps);
     vm.deadline = Some(std::time::Instant::now() + wall);
     vm.run_entry().map_err(|d| {
@@ -905,7 +952,9 @@ pub fn isolate_onuri_runs_checked(exe: std::io::Result<std::path::PathBuf>) -> R
     let fail = |why: String| format!("cannot isolate Onuri runs: {why} (`{}`)", exe.display());
     let limit = std::time::Duration::from_secs(10);
     let mem = ONURI_CHILD_MEM.load(std::sync::atomic::Ordering::SeqCst);
-    let mut child = limited_command(&exe, mem, limit)
+    // Under the largest CPU limit a case is given, so a harder limit around the grader that a
+    // case would meet fails the probe, not the case.
+    let mut child = limited_command(&exe, mem, onuri_wall_limit(true))
         .arg(PROBE_ARG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -965,10 +1014,14 @@ pub fn run_case_if_child() -> Option<std::process::ExitCode> {
     // Loaded, checked, run and dropped on the large stack: a module's types may nest deep.
     let result = crate::interp::with_stack(|| {
         load_module(path)
+            .map_err(|e| format!("{HARNESS}{e}"))
             .and_then(|m| run_onuri_case_here(&m, &input, steps, onuri_wall_limit(true)))
     });
     let mut text = String::new();
     match result {
+        Err(e) if e.starts_with(HARNESS) => {
+            text += &format!("harness {}\n", e[HARNESS.len()..].replace('\n', " "))
+        }
         Err(e) => text += &format!("error {}\n", e.replace('\n', " ")),
         Ok(r) => {
             for v in r.output {
@@ -1029,11 +1082,12 @@ fn compile_child(args: &[String]) -> std::process::ExitCode {
             let bytes = crate::ir::wire::encode(&m);
             if bytes.len() as u64 > max {
                 "too large\nend\n".to_string()
-            } else if std::fs::write(out, bytes).is_ok() {
-                "ok\nend\n".to_string()
             } else {
-                // Not a diagnostic: the grader reports the compile as crashed.
-                return std::process::ExitCode::FAILURE;
+                match std::fs::write(out, bytes) {
+                    Ok(()) => "ok\nend\n".to_string(),
+                    // Not the program's failure: the grader's file system is (ENOSPC).
+                    Err(e) => format!("harness cannot write the compiled module: {e}\nend\n"),
+                }
             }
         }
         Err(e) => format!("error\n{e}\nend\n"),
@@ -1125,11 +1179,13 @@ fn compile_onuri_child(
         .arg(module)
         .arg(max.to_string())
         .stdin(Stdio::null())
-        .stdout(std::fs::File::create(&results).map_err(|e| e.to_string())?)
-        .stderr(std::fs::File::create(&errors).map_err(|e| e.to_string())?)
+        .stdout(std::fs::File::create(&results).map_err(|e| format!("{HARNESS}{e}"))?)
+        .stderr(std::fs::File::create(&errors).map_err(|e| format!("{HARNESS}{e}"))?)
         .spawn()
-        .map_err(|e| format!("cannot start the compiler process: {e}"))?;
-    let Some(status) = wait_limited(&mut child, capped(limit))? else {
+        .map_err(|e| format!("{HARNESS}cannot start the compiler process: {e}"))?;
+    let Some(status) =
+        wait_limited(&mut child, capped(limit)).map_err(|e| format!("{HARNESS}{e}"))?
+    else {
         return Err(format!(
             "compile exceeded the time limit of {} s",
             limit.as_secs_f64()
@@ -1152,6 +1208,15 @@ fn compile_onuri_child(
         {
             return Err(e.to_string());
         }
+        if let Some(e) = text
+            .strip_prefix("harness ")
+            .and_then(|t| t.strip_suffix("\nend\n"))
+        {
+            return Err(format!("{HARNESS}{e}"));
+        }
+    }
+    if let Some(why) = not_started(status) {
+        return Err(format!("{HARNESS}the compiler process {why}"));
     }
     // An allocation the address-space limit refused aborts with Rust's message on stderr.
     if read_capped(&errors).contains("memory allocation of") {
@@ -1192,15 +1257,20 @@ fn run_onuri_child(
         .arg(input)
         .arg(steps.to_string())
         .stdin(Stdio::null())
-        .stdout(std::fs::File::create(&results).map_err(|e| e.to_string())?)
+        .stdout(std::fs::File::create(&results).map_err(|e| format!("{HARNESS}{e}"))?)
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("cannot start the case runner: {e}"))?;
+        .map_err(|e| format!("{HARNESS}cannot start the case runner: {e}"))?;
     // A task with stated limits is timed by its step budget, which does not depend on the
     // machine or the build; the wall clock only guards against a stuck process.
-    let Some(status) = wait_limited(&mut child, capped(wall))? else {
+    let Some(status) =
+        wait_limited(&mut child, capped(wall)).map_err(|e| format!("{HARNESS}{e}"))?
+    else {
         return Err(TIMED_OUT.into());
     };
+    if let Some(why) = not_started(status) {
+        return Err(format!("{HARNESS}the case runner {why}"));
+    }
     // The results grow with the program's output, which only the child's memory bounds: the
     // grader reads them only up to a size no task's expected output comes near.
     if std::fs::metadata(&results).is_ok_and(|m| m.len() > RUN_REPORT_BYTES) {
@@ -1227,6 +1297,9 @@ fn run_onuri_child(
         if k == "error" {
             return Err(v.to_string());
         }
+        if k == "harness" {
+            return Err(format!("{HARNESS}{v}"));
+        }
         let bad = || format!("bad case-runner line `{line}`");
         let n: u64 = v.parse().map_err(|_| bad())?;
         match k {
@@ -1251,17 +1324,46 @@ const RUST_PRELUDE: &str = include_str!("../../pilot/rust/prelude.rs");
 // loaded machine (macOS scans new executables), which made 10 s flaky in parallel test runs.
 const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A fresh temp dir for one graded submission.
+/// Why a child of [`limited_command`] never became the grader's executable, from its exit
+/// status: the shell exits with 126 or 127 when it cannot run `exe`, and with another status
+/// when a `ulimit` it was given fails (a harder limit set around the grader); the executable
+/// itself exits only with 0, 1, 101 (a panic) or a signal. `None` otherwise.
+fn not_started(status: std::process::ExitStatus) -> Option<String> {
+    match status.code() {
+        Some(c @ (126 | 127)) => Some(format!("could not be started (exit status {c})")),
+        // 2: a `ulimit` the shell could not set (the executable exits with 2 only when the
+        // grader passed it too few arguments, which is the grader's fault too).
+        Some(c) if c != 0 && c != 1 && c != 101 => Some(format!(
+            "could not be started under its limits (exit status {c})"
+        )),
+        _ => None,
+    }
+}
+
+/// A fresh temp dir for one graded submission, made by this call: never one that already
+/// exists (another user's, or one made to swap the compiled module), and on Unix readable by
+/// this user only (mode 0700). A name that is taken is skipped (#209 item 4).
 fn temp_dir() -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "onuri-pilot-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    dir
+    for _ in 0..10_000 {
+        let dir = std::env::temp_dir().join(format!(
+            "onuri-pilot-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        match b.create(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot make the temp dir {}: {e}", dir.display()),
+        }
+    }
+    panic!(
+        "no free temp dir name under {}",
+        std::env::temp_dir().display()
+    )
 }
 
 /// Grade a Rust submission (the reference for RFC-0001's comparison): compile it with `rustc`
@@ -1823,6 +1925,9 @@ pub struct Report {
     /// program. Both lines then end with `"grade_timed_out": true`, which they never hold
     /// otherwise; `pilot grade` exits with 3 (ADR-0042 decision 12).
     pub over_time: bool,
+    /// The grader met a fault of its own ([`Grade::harness_error`]): both lines end with
+    /// `"harness_error": true`; `pilot grade` exits with 3, as for `over_time`.
+    pub harness_error: bool,
 }
 
 /// [`grade_report`], and whether the grade passed its deadline.
@@ -1836,10 +1941,11 @@ pub fn grade_outcome(
     let g = grade_files(task, lang, &files, !visible_only);
     let opt = |s: &Option<String>| s.as_deref().map_or("null".into(), json_str);
     // Only a grade that passed its deadline has the key: every other line is as before.
-    let late = if g.over_time {
-        ", \"grade_timed_out\": true"
-    } else {
-        ""
+    // Only a grade that passed its deadline or met a fault of the grader has such a key.
+    let late = match (g.over_time, g.harness_error) {
+        (true, _) => ", \"grade_timed_out\": true",
+        (_, true) => ", \"harness_error\": true",
+        _ => "",
     };
     let detail = format!(
         "{{\"passed\": {}, \"total\": {}, \"detail\": {}{late}}}",
@@ -1869,6 +1975,7 @@ pub fn grade_outcome(
         detail,
         ok: g.ok(),
         over_time: g.over_time,
+        harness_error: g.harness_error,
     })
 }
 

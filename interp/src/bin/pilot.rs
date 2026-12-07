@@ -19,8 +19,9 @@
 //!
 //! Exit status of `grade`: 0 every case passed; 1 a case failed or the program did not compile;
 //! 2 usage, an unreadable submission, or no isolation; 3 the grade passed its deadline
-//! (`pilot::GRADE_DEADLINE`), a failure of the grader and not of the program, marked
-//! `"grade_timed_out": true` in both lines (ADR-0042 decision 12).
+//! (`pilot::GRADE_DEADLINE`, marked `"grade_timed_out": true` in both lines) or the grader met
+//! a fault of its own (`"harness_error": true`): a failure of the grader and not of the
+//! program (ADR-0042 decision 12).
 
 use std::process::ExitCode;
 
@@ -104,7 +105,7 @@ fn main() -> ExitCode {
                 Ok(r) => {
                     println!("{}", r.out);
                     eprintln!("{}", r.detail);
-                    if r.over_time {
+                    if r.over_time || r.harness_error {
                         ExitCode::from(3)
                     } else if r.ok {
                         ExitCode::SUCCESS

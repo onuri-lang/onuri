@@ -97,8 +97,9 @@ fn a_compiled_module_past_its_size_limit_fails_the_compile() {
 }
 
 /// What the case child loads is data from the compile of an untrusted program: a file that is
-/// malformed, truncated, or a module that `check::verify` rejects ends the case with an error,
-/// and nothing of it runs.
+/// malformed, truncated, or a module that `check::verify` rejects ends the case with a
+/// `harness` line (a fault of the grader, not the program's: review N2 of PR #216), and
+/// nothing of it runs.
 #[test]
 fn the_case_child_refuses_a_forged_module() {
     let dir = std::env::temp_dir().join(format!("onuri-forged-{}", std::process::id()));
@@ -132,7 +133,7 @@ fn the_case_child_refuses_a_forged_module() {
     ] {
         let out = run(bytes);
         assert!(
-            out.starts_with("error the compiled module is malformed"),
+            out.starts_with("harness the compiled module is malformed"),
             "{out}"
         );
         assert!(out.ends_with("end\n"), "{out}");
@@ -145,7 +146,7 @@ fn the_case_child_refuses_a_forged_module() {
     assert!(onuri_interp::check::verify(&bad).is_err());
     let out = run(&onuri_interp::ir::wire::encode(&bad));
     assert!(
-        out.starts_with("error {") && out.contains("verify"),
+        out.starts_with("harness the compiled module fails verify: {"),
         "{out}"
     );
     let mut bad = m.clone();
@@ -161,7 +162,7 @@ fn the_case_child_refuses_a_forged_module() {
     assert!(onuri_interp::check::verify(&bad).is_err());
     let out = run(&onuri_interp::ir::wire::encode(&bad));
     assert!(
-        out.starts_with("error {") && !out.contains("output "),
+        out.starts_with("harness the compiled module fails verify: {") && !out.contains("output "),
         "{out}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -205,6 +206,56 @@ fn a_grade_past_its_deadline_is_over_time() {
         true,
     );
     assert!(g.ok() && !g.over_time, "{g:?}");
+}
+
+/// A deadline that passes while the submission compiles ends the grade as `over_time`, not as
+/// a compile error of the program.
+#[test]
+fn a_deadline_during_the_compile_is_over_time() {
+    let _serial = setup();
+    let src = slow_to_compile(24);
+    set_grade_deadline(Duration::from_millis(300));
+    let g = grade("conntrack", Candidate::A, &src, true);
+    set_grade_deadline(GRADE_DEADLINE);
+    assert!(
+        g.over_time && !g.compiled && !g.ok() && g.passed == 0,
+        "{g:?}"
+    );
+    assert_eq!(
+        g.error.as_deref(),
+        Some("grade exceeded the time limit of 0.3 s")
+    );
+}
+
+/// `pilot grade` fails closed at the binary level: when a child under the grader's limits
+/// cannot be started (here a hard CPU limit around the grader, below the one a case is given,
+/// so the probe's `ulimit -t` fails), it exits with 2, prints no grade and grades nothing.
+#[cfg(unix)]
+#[test]
+fn pilot_grade_without_isolation_exits_2_and_grades_nothing() {
+    let file = format!(
+        "{}/../pilot/reference/conntrack.a.onu",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -t 60 && exec \"$@\"", "sh", PILOT])
+        .args(["grade", "conntrack", "A", &file])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        out.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(stderr.contains("cannot isolate Onuri runs"), "{stderr}");
+    // The same command with isolation grades.
+    let out = std::process::Command::new(PILOT)
+        .args(["grade", "conntrack", "A", &file])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
 }
 
 /// The CPU-time limit of the compile child (#209 item 1): an orphaned compiler ends even if
