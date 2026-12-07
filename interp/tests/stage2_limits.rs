@@ -267,3 +267,26 @@ fn onuri_variants_under_the_pool() {
         }
     }
 }
+
+#[test]
+#[ignore = "prints every case of the active tasks as JSON lines, for pilot/variants/measure.py"]
+fn print_active_cases() {
+    let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    for task in stage2::active() {
+        let t = find(task).unwrap();
+        for (k, input) in cases(task, true).iter().enumerate() {
+            let trace = t.trace.map_or("null".to_string(), |f| {
+                let items: Vec<String> = f(input)
+                    .iter()
+                    .map(|(kind, v)| format!("[\"{kind}\",{v}]"))
+                    .collect();
+                format!("[{}]", items.join(","))
+            });
+            println!(
+                "CASE {{\"task\":\"{task}\",\"k\":{k},\"input\":[{}],\"want\":[{}],\"trace\":{trace}}}",
+                list(input),
+                list(&expected(task, input)),
+            );
+        }
+    }
+}

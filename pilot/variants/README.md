@@ -10,7 +10,9 @@ fails in another.
 
 `pilot/variants/<task>/<variant>/<lang>/` holds **only the files that differ** from
 `pilot/reference/<task>/<lang>/` (`a` is Onuri, then `rust`, `python`, `ts`). A variant is the
-reference package with these files put over it. The same change is made in all four languages,
+reference package with these files put over it. `measure.py` (with its wrapper `spawn.c`)
+measures the native limits and grades the native variants; its docstring gives the method. The
+same change is made in all four languages,
 in each language's own style, and each changed spot carries the comment `Deliberately
 inefficient variant (ADR-0054): ...`. Every variant gives the reference's outputs on every case.
 
@@ -32,6 +34,29 @@ inefficient variant (ADR-0054): ...`. Every variant gives the reference's output
 
 The inputs of these tasks are small (at most 150–250 words), so most changes cost little in
 absolute terms. That is a property of this set, recorded as found.
+
+**Where the same code is a different change** (review of #231, N1 and N2). The variant code is
+the same algorithm in every language, but the references it replaces differ, so in these cases
+the change is not the same step down in every language:
+- **`transport/worse1` and `worse2`.**
+  - The Onuri and Rust references keep the held bytes in a fixed 8-slot array, shifted per
+    delivery. The Python and TypeScript references use a dict or `Map`.
+  - So the unordered list is a sideways move in Onuri and Rust. In Onuri, `worse1` even takes
+    fewer steps than the reference: 1,731,232 against 1,739,104.
+  - In Python and TypeScript it is a real step down from hashing.
+  - Python's versions also call `_find` twice per delivery, where Onuri calls `find` once.
+- **`minidb/worse1` and `worse2`.** The linear search replaces the C-coded `bisect` in Python,
+  but a binary search written in the language itself in Onuri, Rust and TypeScript.
+- **`linker/worse2`.**
+  - Onuri recounts each word's offset by scanning every earlier item of the whole list
+    (`q.obj == it.obj && q.sec == it.sec`).
+  - Rust, Python and TypeScript walk only the earlier words of the same section.
+  - So Onuri's inner loop is up to the number of sections times longer.
+
+The first two make the native variants relatively slower, and the third makes Onuri's slower.
+None of them changes a verdict here. Every variant concerned passes in all four languages, with
+large margins: `linker/worse2` passes in Onuri at 381 times the reference's steps on its worst
+case.
 
 ## Native limits: `S`, `C` and `L` (ADR-0054 decision 2)
 
