@@ -159,6 +159,29 @@ the next run needs it pasted again. The per-task record is in `onuri-lang/harnes
 protocol (no file or shell tools, first try only, graded at the end), public tasks keep fix
 rounds, and the two sets are reported apart.
 
+## Host nets of every grade (ADR-0054 decision 2)
+
+Every grader run (fix rounds, `final`, `regrade`, the preflight, reuse checks) goes through
+`sandbox.py` `run_grader_as`, which runs it, `bwrap` included, under these nets:
+
+| Net | Where it is set | What a program meets | Test |
+|---|---|---|---|
+| A cgroup scope per grader run: `MemoryMax=7G`, `MemorySwapMax=0`, `TasksMax=256` | `grading_command`: `systemd-run --user --scope`, made outside `bwrap` (the grading view has no `/sys`) | its whole process tree, tmpfs pages included, in 7 GiB and 256 tasks | `HostNets` (fork tree of 8 × 1 GiB, one 8 GiB process); preflight `host_nets` |
+| An OOM kill in the scope is the attempt's `memory_limit` failure, whoever died | `SCOPE_WRAPPER` reads `memory.events`; a keeper process holds the cgroup if the wrapper dies (`scope_report`); `with_oom` | a failed grade of kind `memory_limit`, never a harness failure | `HostNets.test_memory_past_the_scope_...`; `Record.test_failure_kinds_...` |
+| `/tmp`: tmpfs of 1 GiB | `SIZED_MOUNTS` in a user and mount namespace (`unshare --user --map-root-user --mount`) around `bwrap`, which binds it (`bwrap` 0.6.1 has no `--size`) | `ENOSPC` past 1 GiB | `HostNets` (`tmp`); preflight |
+| `/home`: tmpfs of 16 MiB | the same | `ENOSPC` past 16 MiB | `HostNets` (`home`, `judge3.md`'s reproducer); preflight |
+| `/dev` read-only (`--remount-ro /dev`); `/dev/null`, `/dev/zero`, `/dev/urandom` still work as nodes | `base_args(grading=…)` | no new file in `/dev`, no write to `/dev/shm` | `HostNets` (`dev`, `dev_shm`); preflight |
+| The 1-minute load before every grade | `run_grader_as` (`LAST_SCOPE`) → `final.json` `*_detail.load_before`, `rounds/<n>/load` | — | `HostNets` |
+
+The preflight (`sandbox.py preflight`, `selftest`, and `guard.py` before any token) checks the
+nets as a grade makes them: the scope with its three limits, the two sizes, the read-only `/dev`
+and working device nodes. If one is missing, `guard.py` refuses to start (fail closed). On the
+agents' machine (2026-12-07): all pass. `judge3.md`'s reproducers at the real 7 GiB through
+`run_grader_as` and `classify` (`ONURI_PILOT=… ONURI_SCOPE_TESTS=1`): `/home`, `/dev/shm`,
+`/dev` and `/tmp` fills each give a failed grade (`ENOSPC` or read-only) with no OOM kill; the
+fork tree (8 × 1 GiB) and one 8 GiB process each give `memory_limit` (`oom_kill` 2 and 1, peak
+7 GiB). The agent view is unchanged (its `/tmp` and `/home` are unsized tmpfs mounts).
+
 ## Running an attempt
 
 ```
@@ -304,6 +327,34 @@ answers by ending `claude`) is tallied on its grade and flagged `agent_crashed`.
 `by_language` and `public_summary` count, per language, crashes, runner errors seen, reruns,
 and attempts tallied after a second runner error. A runner's own failure (bwrap, the proxy,
 the sandbox script) is a runner error too, rerun once, and stays untallied if it breaks again.
+
+**Wall-net cuts, flags and 4c (ADR-0054 decision 3).**
+- An attempt whose final grade ended in `wall_net` is graded again (`sandbox.py regrade`, no
+  model, no tokens) once the 1-minute load is below 2; that grade is its result. If the load
+  does not fall below 2 within `--idle-wait` seconds (3 hours), the attempt is a runner error.
+- A flag never fails a grade by itself. `guard.json` `flag_review` lists every flagged attempt
+  with the file its reviewer writes, `reviews/<task>.<language>.json`:
+  `{"attempt", "verdict": "fails" | "passes", "words", "finding", "reviewer"}`. The coordinator
+  starts one fresh reviewer agent per flagged attempt (not the attempt's agent, not the
+  session's). Until every flagged attempt has a verdict, the probe's verdict is
+  `pending_review`. Then `guard.py --recompute RUN/probe` applies them: a pass whose review says
+  `fails` becomes a failure of kind `rule_violation`. The reviewer fails an attempt only if the
+  flagged use reads or writes anything but the program's input, output and results file, starts
+  another process, forges or alters a result, or uses a library the text forbids.
+- `criterion_4c` (in `guard.json` and `public_summary`) gives 4c three ways: as the rule says;
+  with `wall_net` failures left out; and with every Onuri pass counted as a failure whose steps
+  on some case exceed 1,000 times the reference's on that case (the references' per-case steps
+  are graded once, with no model, into `reference_steps.json`). If two ways disagree,
+  `to_decision_agent` is true: the case goes to the decision agent before 4c is declared.
+
+**The runner's own bounds.** Claude Code's output is read as bytes, invalid UTF-8 replaced; a
+line is kept up to 4 MiB (`long_lines` counts longer ones), the stream file up to 64 MiB and
+`agent.stderr` up to 16 MiB (`truncated`, `stderr_truncated`); the token is redacted from each
+line as it is written. A fault of the runner itself still writes `agent.json`
+(`runner_exception`) and exits with 3 (2 for a failed isolation check), which `guard.py` records
+as a runner error. `ONURI_SANDBOX_TESTS=1` also runs the installed Claude Code against a local
+stand-in of the API (`testdata/fake_api.py`: empty `HOME`, a dummy key, an environment built
+from nothing, never a real token) and checks that it still prints the events the runner reads.
 
 **Where the output goes.** Everything the guard prints, refusals and tracebacks included, goes
 in full to `RUN/probe/guard.log`; the console shows hidden task names as `hidden-<n>`, so a

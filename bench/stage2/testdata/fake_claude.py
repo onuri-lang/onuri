@@ -5,7 +5,9 @@ events like `claude -p --output-format stream-json`, then does what the task's `
 - normal: a tool call, a file in solution/, a normal result;
 - api401: an API error result before any tool call;
 - spoof: a tool call, then "the agent's command" writes a result with an API error status into
-  Claude Code's own stdout and kills it (review round 3 of PR #224)."""
+  Claude Code's own stdout and kills it (review round 3 of PR #224);
+- noisy: invalid UTF-8, a line longer than the runner keeps, and the token on stderr, then a
+  normal result (review round 4 of PR #224)."""
 import json
 import os
 import signal
@@ -26,6 +28,13 @@ if mode == "api401":
 ev({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {}}]}})
 with open("/work/solution/main.py", "w") as f:
     f.write("print(1)\n")
+if mode == "noisy":
+    sys.stdout.flush()
+    os.write(1, b'{"type": "system"}\n\xff\xfe broken\n')
+    os.write(1, b"x" * (5 << 20) + b"\n")
+    tok = open("/opt/secret/token").read().strip()
+    sys.stderr.write(f"line one\nthe token is {tok}\n")
+    sys.stderr.flush()
 if mode == "spoof":
     with open(f"/proc/{os.getpid()}/fd/1", "w") as f:
         f.write(json.dumps({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429}) + "\n")

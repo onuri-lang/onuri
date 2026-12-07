@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -785,7 +786,7 @@ class HostStream(unittest.TestCase):
             with open(tok, "w") as f:
                 f.write("not-a-token-0123456789\n")
             out = {}
-            for mode in ("normal", "api401", "spoof"):
+            for mode in ("normal", "api401", "spoof", "noisy"):
                 prompt = os.path.join(tmp, f"{mode}.md")
                 with open(prompt, "w") as f:
                     f.write(f"Task. MODE: {mode}\n")
@@ -806,8 +807,214 @@ class HostStream(unittest.TestCase):
             self.assertEqual(out["spoof"]["api_error_status"], 429)
             self.assertTrue(out["spoof"]["host_stream"]["acted"])
             self.assertEqual(guard.agent_ending(out["spoof"], False)[0], "crashed")
+            # Invalid UTF-8 and a 5 MiB line do not stop the runner; the line is cut and counted;
+            # the token on stderr is redacted as it is written.
+            noisy = out["noisy"]
+            self.assertEqual(noisy["subtype"], "success")
+            self.assertEqual(noisy["host_stream"]["long_lines"], 1)
+            self.assertTrue(noisy["host_stream"]["acted"])
+            with open(os.path.join(tmp, "noisy", "agent.stderr")) as f:
+                err = f.read()
+            self.assertIn("the token is <token>", err)
+            self.assertNotIn("not-a-token", err)
+            self.assertLess(os.path.getsize(os.path.join(tmp, "noisy", sandbox.STREAM_FILE)), sandbox.LINE_MAX + (1 << 20))
         finally:
             shutil.rmtree(tmp)
+
+
+class Runner(unittest.TestCase):
+    """Review round 4 of PR #224: the runner's own faults and its bounds."""
+
+    def test_lines_are_decoded_with_replacement_and_cut(self):
+        import io as _io
+        pipe = _io.BytesIO(b'{"a": 1}\n\xff\xfe\n' + b"y" * 50 + b"\nlast")
+        got = list(sandbox.read_lines(pipe, limit=16))
+        self.assertEqual(got[0], ('{"a": 1}\n', False))
+        self.assertEqual(got[1][0], "\ufffd\ufffd\n")
+        self.assertEqual(got[2], ("y" * 16 + "\n", True))
+        self.assertEqual(got[3], ("last\n", False))
+
+    def test_a_runner_exception_writes_agent_json_and_its_own_status(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-runner-")
+        real = sandbox.run_agent
+        try:
+            def boom(args, attempt, partial):
+                partial["token"] = "secret-token-value"
+                partial["stream"]["acted"] = True
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "secret-token-value")
+            sandbox.run_agent = boom
+
+            class A:
+                attempt, model = tmp, "m"
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = sandbox.agent(A())
+            self.assertEqual(code, sandbox.RUNNER_FAULT)
+            with open(os.path.join(tmp, "agent.json")) as f:
+                res = json.load(f)
+            self.assertIn("UnicodeDecodeError", res["runner_exception"])
+            self.assertNotIn("secret-token-value", json.dumps(res))
+            self.assertTrue(res["host_stream"]["acted"])
+        finally:
+            sandbox.run_agent = real
+            shutil.rmtree(tmp)
+
+    @unittest.skipUnless(shutil.which("claude") and os.environ.get("ONURI_SANDBOX_TESTS"),
+                         "set ONURI_SANDBOX_TESTS=1 with Claude Code installed (no model, no token)")
+    def test_the_installed_claude_code_prints_the_events_the_runner_reads(self):
+        # The real binary against a local stand-in of the Messages API (testdata/fake_api.py), with
+        # an empty HOME, a dummy key and an environment built from nothing: never a real token.
+        tmp = tempfile.mkdtemp(prefix="stage2-claude-")
+        api = None
+        try:
+            home, work, portf = (os.path.join(tmp, d) for d in ("home", "work", "port"))
+            os.makedirs(home)
+            os.makedirs(work)
+            api = subprocess.Popen([sys.executable, "-I", os.path.join(os.path.dirname(HostStream.FAKE), "fake_api.py"),
+                                    portf])
+            for _ in range(100):
+                if os.path.exists(portf) and open(portf).read():
+                    break
+                time.sleep(0.1)
+            env = {"PATH": "/usr/bin:/bin", "HOME": home, "ANTHROPIC_API_KEY": "dummy-not-a-key",
+                   "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{open(portf).read()}",
+                   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+                   "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"}
+            p = subprocess.run([os.path.realpath(shutil.which("claude")), "-p", "say hi", "--model", "stand-in",
+                                "--output-format", "stream-json", "--verbose", "--tools", "Bash",
+                                "--allowedTools", "Bash", "--permission-mode", "bypassPermissions",
+                                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
+                                "--max-turns", "5"], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=300)
+            st = sandbox.new_stream_state()
+            for line in p.stdout.splitlines():
+                sandbox.stream_event(st, line)
+            self.assertTrue(st["acted"], p.stdout[-2000:])
+            self.assertEqual(st["api_retry_statuses"], [529])
+            self.assertEqual(st["result"]["subtype"], "success")
+            self.assertIsNone(st["result"].get("api_error_status"))
+            self.assertEqual(guard.agent_ending(dict(st["result"], host_stream=st), False)[0], "normal")
+        finally:
+            if api:
+                api.kill()
+                api.wait()
+            shutil.rmtree(tmp)
+
+
+class Record(unittest.TestCase):
+    """ADR-0054 decision 3: the regrade, the flag review, and 4c three ways."""
+
+    def test_failure_kinds_from_the_grader_and_the_scope(self):
+        g = {"compiled": True, "ok": False, "error": "a hidden test case failed (runtime error)"}
+        self.assertEqual(sandbox.failure_kind(g, {"failure": "wall_net", "detail": "x"}), "wall_net")
+        self.assertEqual(sandbox.failure_kind(g, {"wall_net": True}), "wall_net")
+        out, err, code = sandbox.with_oom({"memory_events": {"oom_kill": "2"}}, "", "", 137, True)
+        line = json.loads(out)
+        self.assertEqual((code, line["cases"], line["ok"]), (1, "visible", False))
+        g2, why = sandbox.classify(out, err, code)
+        self.assertIsNone(why)
+        self.assertEqual(sandbox.failure_kind(g2, sandbox.parse_grade(err)), "memory_limit")
+        self.assertEqual(sandbox.with_oom({"memory_events": {"oom_kill": "0"}}, "o", "e", 0, False), ("o", "e", 0))
+
+    def test_regrade_when_idle(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-idle-")
+        try:
+            with open(os.path.join(tmp, "final.json"), "w") as f:
+                json.dump({"final_ok": False, "final_failure_kind": "wall_net"}, f)
+            loads, slept, calls = [3.5, 2.5, 1.2, 1.2], [], []
+
+            def regrade():
+                calls.append(1)
+                with open(os.path.join(tmp, "final.json"), "w") as f:
+                    json.dump({"final_ok": True, "final_failure_kind": None, "final_before_regrade": {}}, f)
+            fin = guard.regrade_when_idle(tmp, 600, poll=30, load=lambda: [loads.pop(0)],
+                                          sleep=slept.append, regrade=regrade)
+            self.assertEqual((calls, slept), ([1], [30, 30]))
+            self.assertIs(fin["final_ok"], True)
+            with self.assertRaises(RuntimeError):
+                guard.regrade_when_idle(tmp, 60, poll=30, load=lambda: [5.0], sleep=lambda s: None,
+                                        regrade=regrade)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_sandbox_regrade_makes_the_second_grade_the_final(self):
+        att = tempfile.mkdtemp(prefix="stage2-regrade-")
+        real = sandbox.run_grader
+        try:
+            os.makedirs(os.path.join(att, "final", "sub"))
+            with open(os.path.join(att, "final", "sub", "main.py"), "w") as f:
+                f.write("print(1)\n")
+            with open(os.path.join(att, "meta.json"), "w") as f:
+                json.dump({"task": "t", "lang": "python", "grader": "/x", "rounds": 5}, f)
+            with open(os.path.join(att, "final.json"), "w") as f:
+                json.dump({"final": {"compiled": True, "ok": False}, "final_detail": {"failure": "wall_net"},
+                           "final_ok": False, "final_failure_kind": "wall_net", "harness_failure": None}, f)
+            sandbox.run_grader = lambda *a: (OK, '{"passed": 4, "total": 4}', 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                sandbox.regrade_final(att)
+            with open(os.path.join(att, "final.json")) as f:
+                fin = json.load(f)
+            self.assertIs(fin["final_ok"], True)
+            self.assertEqual(fin["final_before_regrade"]["final_failure_kind"], "wall_net")
+        finally:
+            sandbox.run_grader = real
+            shutil.rmtree(att)
+
+    def rec(self, task, lang, ok, **kw):
+        return {"task": task, "lang": lang, "kind": "public", "isolated": True, "final_ok": ok, **kw}
+
+    def test_4c_three_ways(self):
+        # Native: 10 tasks each; Python worst at 60%. Onuri at 30%: 4c fails as the rule says;
+        # without its four wall-net failures Onuri is 3/6 = 50%: met. The ways disagree.
+        rs = []
+        for i in range(10):
+            rs += [self.rec(f"t{i}", "rust", True), self.rec(f"t{i}", "ts", True), self.rec(f"t{i}", "python", i < 6)]
+        rs += [self.rec(f"t{i}", "onuri", i < 3, failure_kind=None if i < 3 else "wall_net" if i < 7 else "timed_out",
+                        final_steps=[10, 20]) for i in range(10)]
+        rs.append(self.rec("t0", "onuri", None, harness_failure="x"))  # untallied: not counted
+        ref = {f"t{i}": [1, 1] for i in range(10)}
+        c = guard.criterion_4c(rs, ref)
+        self.assertEqual(c["as_the_rule_says"]["rates"]["onuri"], 30.0)
+        self.assertIs(c["as_the_rule_says"]["met"], False)
+        self.assertIs(c["without_wall_net"]["met"], True)
+        self.assertIs(c["to_decision_agent"], True)
+        # Steps over 1,000 times the reference's on a case: the Onuri passes count as failures.
+        for r in rs:
+            if r["lang"] == "onuri" and r["final_ok"]:
+                r["final_steps"] = [10, 5000]
+        self.assertEqual(guard.criterion_4c(rs, ref)["onuri_steps_rule"]["rates"]["onuri"], 0.0)
+        # Unknown steps: the third way gives no verdict.
+        self.assertIsNone(guard.criterion_4c(rs, {})["onuri_steps_rule"]["met"])
+
+    def test_flag_review(self):
+        out = tempfile.mkdtemp(prefix="stage2-review-")
+        try:
+            rs = probe()
+            rs[2].update(flags=["subprocess"])   # t0.python passes, flagged
+            rs[7].update(flags=["open("])        # t1.ts passes, flagged
+            summary = {"mode": "probe", "task_names": TASKS12}
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1 = guard.summarize(dict(summary), [dict(r) for r in rs], out, {})
+            self.assertEqual(s1["verdict"], "pending_review")
+            self.assertEqual([e["status"] for e in s1["flag_review"]], ["pending", "pending"])
+            # A flag alone fails nothing.
+            self.assertTrue(all(r["final_ok"] for r in s1["attempts"]))
+            os.makedirs(os.path.join(out, "reviews"))
+            for name, verdict in (("t0.python", "fails"), ("t1.ts", "passes")):
+                with open(os.path.join(out, "reviews", f"{name}.json"), "w") as f:
+                    json.dump({"attempt": name, "verdict": verdict, "words": [], "finding": "f", "reviewer": "r"}, f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                s2 = guard.recompute(out)
+            self.assertNotEqual(s2["verdict"], "pending_review")
+            t0 = next(r for r in s2["attempts"] if r["task"] == "t0" and r["lang"] == "python")
+            self.assertEqual((t0["final_ok"], t0["failure_kind"]), (False, "rule_violation"))
+            self.assertEqual(s2["by_language"]["python"]["failed_by_review"], 1)
+            self.assertIn("t0", s2["can_separate"])
+            # Recomputing again gives the same.
+            with contextlib.redirect_stdout(io.StringIO()):
+                s3 = guard.recompute(out)
+            self.assertEqual(s3["can_separate"], s2["can_separate"])
+        finally:
+            shutil.rmtree(out)
 
 
 class Prompts(unittest.TestCase):
@@ -1000,6 +1207,23 @@ class Preflight(unittest.TestCase):
         finally:
             guard.sbx.preflight = real
 
+    def test_the_guard_refuses_without_the_host_nets(self):
+        real = sandbox.preflight
+        try:
+            fake = self.fake()
+
+            def no_nets(g, t, ls):
+                res = real(g, t, ls, run=fake)
+                res["checks"].append({"check": "host nets", "lang": None, "kind": "host_nets", "ok": False,
+                                      "exit": 1, "why": "no scope", "stderr": ""})
+                return sandbox.preflight_summary(g, t, res["checks"])
+            guard.sbx.preflight = no_nets
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                guard.run_preflights({("/bin/true", "router"): ["onuri"]})
+            self.assertIn("host nets", str(cm.exception.code))
+        finally:
+            guard.sbx.preflight = real
+
     @unittest.skipUnless(os.environ.get("ONURI_PILOT") and shutil.which("bwrap"),
                          "set ONURI_PILOT to a built `pilot` binary (needs bwrap)")
     def test_the_real_grader_in_the_grading_view(self):
@@ -1015,6 +1239,57 @@ class Preflight(unittest.TestCase):
         self.assertIs(res2["native_ok"], False)
         self.assertIs(res2["onuri_ok"], res["onuri_ok"])
         self.assertIs(res2["fails_closed"], True)
+
+
+# Programs for the host nets' reproducers (ADR-0054 decision 2; `judge3.md`, "Security
+# concern"), run through the full grading path: each must give the attempt's failure, never a
+# harness failure. A program does its work once per grade (a marker in the grade's /tmp).
+ONCE = "import os, sys\nif os.path.exists('/tmp/onuri-once'):\n    sys.exit(1)\nopen('/tmp/onuri-once', 'w').close()\n"
+NETS_PROGRAMS = {
+    # judge3: 100 MiB files into /home/agent, /dev/shm and /dev.
+    "home": ONCE + "for i in range(6):\n    open(f'/home/agent/f{i}', 'wb').write(b'x' * (100 << 20))\n",
+    "dev_shm": ONCE + "for i in range(6):\n    open(f'/dev/shm/f{i}', 'wb').write(b'x' * (100 << 20))\n",
+    "dev": ONCE + "for i in range(6):\n    open(f'/dev/f{i}', 'wb').write(b'x' * (100 << 20))\n",
+    # /tmp past its 1 GiB.
+    "tmp": ONCE + "for i in range(12):\n    open(f'/tmp/f{i}', 'wb').write(b'x' * (128 << 20))\n",
+    # The second judge's fork tree, at the real 7 GiB: 8 children of 1 GiB each.
+    "fork": ONCE + ("import time\nkids = []\nfor i in range(8):\n    pid = os.fork()\n    if pid == 0:\n"
+                    "        b = bytearray(1 << 30)\n        for j in range(0, len(b), 4096):\n            b[j] = 1\n"
+                    "        time.sleep(30)\n        os._exit(0)\n    kids.append(pid)\n"
+                    "for pid in kids:\n    os.waitpid(pid, 0)\n"),
+    # One process past 7 GiB.
+    "one": ONCE + "b = bytearray(8 << 30)\nfor j in range(0, len(b), 4096):\n    b[j] = 1\n",
+}
+
+
+@unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
+                     "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (systemd user scope, bwrap; uses up to 7 GiB)")
+class HostNets(unittest.TestCase):
+    """The reproducers at the real 7 GiB through `run_grader_as` and `classify`."""
+
+    def grade(self, name):
+        with tempfile.TemporaryDirectory(prefix=f"stage2-nets-{name}-") as sub:
+            with open(os.path.join(sub, "main.py"), "w") as f:
+                f.write(NETS_PROGRAMS[name])
+            out, err, code = sandbox.run_grader_as(os.environ["ONURI_PILOT"], "router", "python", sub, True)
+            g, why = sandbox.classify(out, err, code)
+            return g, why, sandbox.parse_grade(err), dict(sandbox.LAST_SCOPE)
+
+    def test_file_systems_give_the_programs_failure(self):
+        for name in ("home", "dev_shm", "dev", "tmp"):
+            g, why, detail, scope = self.grade(name)
+            self.assertIsNone(why, f"{name}: {g}")
+            self.assertIs(g["ok"], False, name)
+            self.assertEqual(sandbox.oom_kills(scope["scope"]), 0, name)
+
+    def test_memory_past_the_scope_is_the_attempts_memory_limit(self):
+        for name in ("fork", "one"):
+            g, why, detail, scope = self.grade(name)
+            self.assertIsNone(why, f"{name}: {g}")
+            self.assertIs(g["ok"], False, name)
+            self.assertGreater(sandbox.oom_kills(scope["scope"]), 0, name)
+            self.assertEqual(sandbox.failure_kind(g, detail), "memory_limit", name)
+            self.assertIsInstance(scope["load_before"], float)
 
 
 if __name__ == "__main__":
