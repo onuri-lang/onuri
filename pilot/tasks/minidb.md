@@ -9,7 +9,7 @@ package; in other languages, a main file and modules it imports). Split it as yo
 one possible split is: reading commands, table storage, indexes, transactions, queries.
 
 **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
-together; Rust 1 s, Python 6 s and TypeScript 37 s of CPU time (user and system) per case. A
+together; Rust 1 s, Python 11 s and TypeScript 39 s of CPU time (user and system) per case. A
 plain operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter
 slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). The
 cases of one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations

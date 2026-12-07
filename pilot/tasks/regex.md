@@ -16,7 +16,7 @@ such library in many details (captures in repeats, empty iterations, backreferen
 groups, `$`, `.`, `]` in classes, `{,n}`, the step budget), so one would give wrong answers.
 
 **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
-together; Rust 1 s, Python 12 s and TypeScript 40 s of CPU time (user and system) per case. A
+together; Rust 1 s, Python 13 s and TypeScript 53 s of CPU time (user and system) per case. A
 plain operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter
 slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). The
 cases of one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations

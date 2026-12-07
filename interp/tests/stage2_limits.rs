@@ -46,13 +46,13 @@ fn limits_paragraph(rust: u64, python: u64, ts: u64) -> String {
 /// seconds and at least 1 s (ADR-0054 decision 2), as measured in `pilot/variants/README.md`:
 /// (task, Rust, Python, TypeScript).
 const NATIVE_LIMITS: [(&str, u64, u64, u64); 7] = [
-    ("minidb", 1, 6, 37),
-    ("linker", 2, 4, 65),
-    ("regex", 1, 12, 40),
-    ("billing", 1, 5, 50),
-    ("router", 1, 6, 49),
-    ("transport", 2, 5, 28),
-    ("sched", 2, 7, 50),
+    ("minidb", 1, 11, 39),
+    ("linker", 1, 8, 52),
+    ("regex", 1, 13, 53),
+    ("billing", 1, 12, 53),
+    ("router", 1, 8, 43),
+    ("transport", 1, 8, 32),
+    ("sched", 2, 12, 39),
 ];
 
 /// Each active Onuri reference's steps (`pilot/reference/<task>/a`, every case): (task, the
