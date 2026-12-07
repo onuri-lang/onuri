@@ -2105,7 +2105,7 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
         Command::new(&main)
     });
     let _ = std::fs::remove_dir_all(&dir);
-    flag(g, &all_sources(files), &RUST_FLAGS)
+    flag(g, &flagged_words(task, Lang::Rust, files))
 }
 
 /// The words of a Rust submission that are flagged (ADR-0054 amendment 4: one list,
@@ -2331,12 +2331,7 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
             c
         },
     );
-    // Raising the recursion limit is a documented Python cost (deep recursion in `calc`,
-    // `regex`), not a way to reach the OS: it alone does not count as `sys.`.
-    let src = all_sources(sub).replace("sys.setrecursionlimit(", "");
-    let mut words = PYTHON_FLAGS.to_vec();
-    words.extend(task_flags(task, Lang::Python));
-    flag(g, &src, &words)
+    flag(g, &flagged_words(task, Lang::Python, sub))
 }
 
 /// Grade a TypeScript submission (an ES module run by `node`, v22.18 or later, which strips the
@@ -2373,20 +2368,7 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
         c.args(["--no-warnings", &heap, "pilot_rt.ts"]);
         c
     });
-    let src = all_sources(sub);
-    let mut words = TS_FLAGS.to_vec();
-    words.extend(task_flags(task, Lang::Ts));
-    let mut g = flag(g, &src, &words);
-    if task_flags(task, Lang::Ts).contains(&"RegExp") && has_regex_literal(&src) {
-        // In `flags` too, so the record sees every flag source (review of #237).
-        g.flags.push(REGEX_LITERAL_FLAG.into());
-        let note = "flagged (recorded): may use a regex literal";
-        g.detail = Some(match g.detail {
-            Some(d) => format!("{d}; {note}"),
-            None => note.to_string(),
-        });
-    }
-    g
+    flag(g, &flagged_words(task, Lang::Ts, sub))
 }
 
 /// Library routines a task's text forbids in a language: the grader cannot tell whether a
@@ -2437,11 +2419,25 @@ fn has_regex_literal(src: &str) -> bool {
 /// …))`, `eval`, `getattr`, `importlib`; Rust `use std::{fs}`; TypeScript `eval`, `Function`),
 /// so no safety claim rests on them: host safety is the per-process limits here and the
 /// per-grade cgroup and grading view of `bench/stage2/sandbox.py`.
-fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
-    let used = used_words(src, words);
+///
+/// `used` is [`flagged_words`]'s answer: the grade paths and the zero-flag test share that one
+/// source of the flag logic (review of #232, N9). A hit of the regex-literal heuristic
+/// ([`REGEX_LITERAL_FLAG`]) gets a note of its own.
+fn flag(mut g: Grade, used: &[&str]) -> Grade {
     g.flags.extend(used.iter().map(|w| w.to_string()));
-    if !used.is_empty() {
-        let note = format!("flagged (recorded): uses `{}`", used.join("`, `"));
+    let words: Vec<&str> = used
+        .iter()
+        .copied()
+        .filter(|w| *w != REGEX_LITERAL_FLAG)
+        .collect();
+    let mut notes = Vec::new();
+    if !words.is_empty() {
+        notes.push(format!("flagged (recorded): uses `{}`", words.join("`, `")));
+    }
+    if used.contains(&REGEX_LITERAL_FLAG) {
+        notes.push("flagged (recorded): may use a regex literal".to_string());
+    }
+    for note in notes {
         g.detail = Some(match g.detail {
             Some(d) => format!("{d}; {note}"),
             None => note,
@@ -2477,6 +2473,8 @@ pub fn flagged_words(task: &str, lang: Lang, files: &[(String, String)]) -> Vec<
     let src = all_sources(files);
     match lang {
         Lang::Rust => used_words(&src, &RUST_FLAGS),
+        // Raising the recursion limit is a documented Python cost (deep recursion in `calc`,
+        // `regex`), not a way to reach the OS: it alone does not count as `sys.`.
         Lang::Python => {
             let mut words = PYTHON_FLAGS.to_vec();
             words.extend(task_flags(task, Lang::Python));
