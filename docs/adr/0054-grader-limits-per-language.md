@@ -434,3 +434,83 @@ The README records the measured Python figure: about 15,000 frames on the main t
 
 Drop `ulimit -s` from the case wrapper, and remove the stack sentence from the texts. The stated memory limit and the recursion room then depend on the host again: on CI, Python's threaded programs meet `MemoryError`.
 
+
+## Amendment 3 (2026-12-07): native limits that cover the measured spread between sessions
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+- Revision 1 was refuted (`debates/decisions/ADR-0054/amendment-3/judge.md@d2dc5dd`), and so was revision 2 (`judge2.md@422dbb1`, count fixed at `04b15c3`).
+- After the second refutation, an idea round was run: three fresh `opus` idea agents, each given the same brief without the others' answers, with the judge's cures (A) and (B) as unmarked candidates. Under the routing, the most revertible option standing settles this amendment.
+- This is kept apart from Amendment 2 (stack limit, PR #234), so that each can be judged alone.
+
+### Why
+
+PR #231 recorded three measurements of `L = S + 1000 × (C − S)` for each task and language (`pilot/variants/README.md`, "How stable `L` is"):
+- *first*: load 1.2–4.8, consecutive runs per case, a fork-and-exec wrapper;
+- *review*: the reviewer's run, load 2.3–3.3, changed values only;
+- *idle*: 2026-12-07 21:03–21:15, load 0.74–1.99, passing amendment 1's gate.
+
+They differ by up to about 2.5× in a cell. Examples: billing Python 4.78 / 11.47 s; transport Rust 1.373 / 0.554 s; router TypeScript 48.1 / 116 / 42.8 s.
+
+**The cause is not load.** Load can only add CPU time, and 13 of the 21 cells of the loaded *first* run are lower than the idle ones (`judge2.md`). The causes are:
+- the measuring method (the first run's consecutive runs and wrapper);
+- `C` being the largest of 39–107 noisy per-case medians;
+- the multiplier of 1,000 on a `C − S` of a few milliseconds.
+
+The CPU clock explains little: the judge measured full clock within the first 3 ms, and about 10% variance between runs at full clock.
+
+**Why it matters.** A native limit set too low fails honest native programs. That makes the worst native language look worse, which is the direction that can make 4c pass falsely for Onuri. Revision 2 set transport Rust at 1 s, below the 1.373 s already recorded.
+
+### The idea round
+
+| Candidate | Agents | Kept or dropped |
+|---|---|---|
+| (A) A second gated session, `L` from the max of both, margin raised where a cell's ratio exceeds 1.5 | 0 | Dropped. It costs a session, and two draws can still miss a 2.5× noise draw. |
+| (B) Keep 1.5 as a chosen constant, the unmeasured spread an accepted risk | 0 | Dropped. It knowingly accepts a risk in the false-pass direction. |
+| Max over **every** recorded measurement × 1.5, grid | 2 of 3 | Dropped in favour of the next. 1.5 is below the measured spread of about 2.5, so a new draw could still fall above `L`. |
+| Max over **every** recorded measurement × **2.5** (the largest measured spread), grid | 1 of 3 | **Kept.** |
+
+All three agents: ungated values can only raise a limit. And they are valid samples of the method noise, since load is not what moved them.
+
+### Decision
+
+**The formula.** For each active task and language:
+
+  `L` = the smallest value on the grid 1, 2, 5, 10, 20, 50, 100, 200, 500 s that is at least **2.5 ×** the largest `S + 1000 × (C − S)` among **all** recorded measurements of that cell, gated or not.
+
+- **Recorded values.** A cell with only a stated value (the review run's figures in parentheses) uses that stated value.
+- **A later measurement**, gated or not, can only raise a limit.
+- **A limit above 500 s** comes back to the decision agent.
+- **Amendment 1's load gate.** For setting limits, this amends the gate: an ungated measurement counts, because it can only raise a limit. The gate still applies to the re-grading of variants and to the regrade of `wall_net` attempts.
+
+**Why.**
+- **Every limit is at least 2.5 times the highest value ever recorded for its cell.** That covers the largest spread measured between sessions, even if the next session's value is that much above the highest so far.
+- **A looser native limit only biases against Onuri**, the safe direction for 4c.
+- **The most revertible option standing.** It is one constant and one input set, with no new measurement, and it can absorb (A)'s second session later without redesign.
+
+**The limits this gives** (PR #231's builder confirms them):
+
+| Task | Rust | Python | TypeScript |
+|---|---|---|---|
+| minidb | 2 s (0.575 → 1.44) | 50 s (10.592 → 26.5) | 100 s (38.404 → 96.0) |
+| linker | 5 s (1.045 → 2.61) | 20 s (7.228 → 18.1) | 200 s (64.222 → 160.6) |
+| regex | 2 s (0.535 → 1.34) | 50 s (13 → 32.5) | 200 s (53 → 132.5) |
+| billing | 2 s (0.540 → 1.35) | 50 s (11.474 → 28.7) | 200 s (52.307 → 130.8) |
+| router | 5 s (0.826 → 2.07) | 20 s (8 → 20.0) | 500 s (116 → 290) |
+| transport | 5 s (1.373 → 3.43) | 20 s (7.645 → 19.1) | 100 s (31.808 → 79.5) |
+| sched | 5 s (1.191 → 2.98) | 50 s (11.747 → 29.4) | 200 s (49.587 → 124.0) |
+
+Each cell gives `L`, then (the largest recorded value → × 2.5).
+- Router TypeScript is 500 s, set by the reviewer's run at load 5.5. Its case net is 2 × 500 + 30 = 1,030 s, inside the grade's 2,700 s.
+- No limit is above 500 s or above decision 2's 600 s.
+
+**For PR #231.**
+1. Replace the stated native limits in the seven texts, `NATIVE_LIMITS` and the READMEs with this table.
+2. Grade every variant again under it, at load below 2 before and after each grade.
+3. Update the bias list if a verdict changes. It can move only toward native passes. For example, `regex/worse2` in Rust (1.497 s) now passes under 2 s.
+4. State in the README that the limits come from this amendment.
+
+**Accepted risk.** A spread larger than 2.5× between sessions has not been seen, and would not be covered. The record keeps the CPU time of every native case that ends on its limit, so it would show.
+
+### To revert
+
+Set each `L` to the idle measurement rounded up to whole seconds: the state of PR #231 at its round-2 comment.
