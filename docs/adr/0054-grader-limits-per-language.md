@@ -514,3 +514,64 @@ Each cell gives `L`, then (the largest recorded value → × 2.5).
 ### To revert
 
 Set each `L` to the idle measurement rounded up to whole seconds: the state of PR #231 at its round-2 comment.
+
+## Amendment 4 (2026-12-07): flagged words are recorded, not reviewed, and narrowed to forms no honest reference uses
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the independent review of PR #232 (N4, `https://github.com/onuri-lang/onuri/pull/232#issuecomment-7483592361`).
+
+### Why
+
+The words of decision 2 (net 5, as widened after `judge3.md`) fire on honest references:
+- `Command` in 5 Rust references (billing, minidb, router, sched, kvlog), as an enum or type name;
+- `open(` in 2 Python references;
+- `spawn` in sched, in Python and TypeScript.
+
+So most Rust attempts on the active tasks would need a reviewer agent. That has a token cost, and it makes the outcome depend on a model's reading of legitimate code.
+
+The words are also trivially evaded (`exec(bytes.fromhex(...))`, `use std::{fs}`, `eval`), so they are a review aid at most.
+
+**What protects the host and the result does not depend on the words:**
+- the PID and user namespace;
+- the case's view of the files, with the grader hidden (#230);
+- the 7 GiB cgroup with its `TasksMax` and its `oom_kill` rule;
+- the sizes of `/tmp` and `/home`, and the read-only `/dev`;
+- `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_CPU`;
+- `classify`'s one-line rule against forged grades.
+
+**What a review would still add.** It would catch a native program that does one of these:
+- gains CPU through extra processes (`RLIMIT_CPU` counts each process on its own);
+- holds data beyond its stated 2 GiB in a shared mapping;
+- breaks the text's process and I/O rule in some other way.
+
+Each of these can only help the native language. That biases against Onuri, never toward a false 4c pass. None is a host-safety hole: the guards above bound each one.
+
+So the review buys a fairness correction in the safe direction, at the price of a model-dependent verdict and reviewer tokens on most Rust attempts.
+
+### Decision
+
+1. **No reviewer, and a flag never changes a verdict.**
+   - Every flag is recorded per attempt and per language in the record (public tasks) or the harness (hidden tasks): the word and the file.
+   - The record reports, per language, how many passing attempts carry a flag.
+   - The rule on processes and I/O stays in the texts, so agents know it. What enforces it is the guards above, not the words.
+2. **The words are narrowed to qualified forms** that no honest reference uses. Checked by the decision agent against `pilot/reference` and `pilot/maintenance` on `main`: 0 files contain any of them.
+   - **Python:** `subprocess`, `os.fork`, `os.system`, `os.exec`, `os.spawn`, `from os import`, `posix`, `multiprocessing`, `ProcessPoolExecutor`, `import pty`, `from pty`, `ctypes`, `mmap`.
+   - **TypeScript:** `child_process`, `node:cluster`, `"cluster"`, `'cluster'`.
+   - **Rust:** `std::process`, `process::Command`, `libc::`, `mmap`.
+   - **Dropped:**
+     - file words (`open(`, `fs`, `File::`, `std::fs`): reads see only the case's view and writes are bounded;
+     - bare `Command`, `spawn`, `process` and `fork`: ordinary identifiers.
+   - The words that predate ADR-0054 (`os.`, `sys.`, `gc.`, `__import__`, `builtins`, a task's forbidden libraries) stay as they are, under the same record-only rule.
+   - The texts' builder also checks the narrowed list against every naive variant and records any hit.
+
+**Why this option.**
+- **Safety:** no guard depends on the words.
+- **Symmetry:** the same rule for every language; Onuri has no OS access to flag.
+- **Most revertible:** a word list and one rule.
+- **Cost:** it ends a reviewer per Rust attempt.
+
+**The accepted bias.** A native program that breaks the process or mapping rule and passes counts as a pass. That direction makes 4c harder for Onuri. The flagged-pass count per language shows how large it is.
+
+### To revert
+
+Restore the word lists of decision 2 (net 5, after `judge3.md`) and the rule that the coordinator starts one fresh reviewer per flagged attempt, who fails the attempt on the stated grounds.
+
