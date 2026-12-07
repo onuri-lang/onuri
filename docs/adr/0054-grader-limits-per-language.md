@@ -607,36 +607,46 @@ Each of these helps only the native language.
 - Remove `verdict_if_flagged_fail` and `flag_sensitive` from `guard.py` (item 5); the ordinary verdict is unchanged by them.
 - Restore the "review by hand" lines in the `regex` README sentence and `transport.md`.
 
-## Amendment 5 (2026-12-07): the `regex` task's TypeScript library words, and a zero-flag test for honest code
+## Amendment 5 (2026-12-07): the `regex` task's TypeScript library words, a fixed reference, and a zero-flag test
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief, from PR #231's builder.
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from PR #231's builder. Revised once after the judge's refutation (`debates/decisions/ADR-0054/amendment-5/judge.md@54092fe`), whose cure is adopted.
 
 ### Why
 
-Amendment 4 rests on the fact that honest code flags 0, which is what keeps `flag_sensitive` (item 5) rare. That scan left out the task-specific forbidden-library words.
+Amendment 4 rests on the fact that honest code flags 0, which keeps `flag_sensitive` (item 5) rare. That scan left out the task-specific forbidden-library words.
 
-With them, the honest TypeScript `regex` reference is flagged. It calls its own matcher's method `this.match(` (`pilot/reference/regex/ts/matcher.ts`), which contains `.match(`, and it also trips the regex-literal heuristic. The three TypeScript `regex` variants inherit both.
+With them, the TypeScript `regex` reference has two hits:
+- **`.match(`** matches the reference's own matcher method, `this.match(` (`pilot/reference/regex/ts/matcher.ts`). That is a false alarm: an ordinary method name.
+- **The regex-literal heuristic** hits `pilot/reference/regex/ts/nodes.ts` line 42, which builds a regex literal (`/[dwsDWS]/`) and calls `.test(` on it. That is **a true use of a regular expression**, which the `regex` task's text forbids. The public reference breaks its own task's rule.
 
-So every passing TypeScript `regex` attempt written the same way would be a flagged pass. The probe could then become `flag_sensitive` whenever `regex` sits near a threshold, on honest code.
+The judge scanned the graded programs at #231 `65a9679` (the tooling `measure.py` and `spawn.c` excluded):
+
+| Word or heuristic | Hits |
+|---|---|
+| `RegExp` | 0 |
+| Python `import re`, `from re`, `re.` | 0 |
+| The literal heuristic | exactly 1 (the line above) |
+| Amendment 4's full single list | 0 |
 
 ### Decision
 
-1. **Narrow `regex`'s TypeScript words to what creates a regular expression.**
-   - A JavaScript regular expression exists only through `RegExp` (a constructor or type) or a regex literal.
-   - `.match(`, `.exec(`, `.test(` and the like are ordinary method names and act as regex methods only on such an object.
-   - So `task_flags("regex", Ts)` becomes `RegExp` alone, and the regex-literal heuristic stays only if it flags 0 honest files (item 2).
-   - Python's `regex` words (`import re`, `from re`, `re.`) stay, subject to item 2.
-2. **A test that honest code flags 0.**
-   - Every word of the single list, plus every task's forbidden-library words and heuristics, must flag 0 files across `pilot/reference`, `pilot/maintenance` and the naive variants (`pilot/variants`).
-   - The test is in the grader-limits code, with PR #231 or #232. A word or heuristic that fails it is narrowed or dropped in the same PR. For the regex-literal heuristic: fixed so the TypeScript reference does not trip it, or dropped.
-   - If something is dropped, the evasion it leaves is accepted: a native program using a regex literal passes and is not flagged. That helps the native language only, so it is safe for 4c. The probe's sensitivity check covers fewer cases, and the record says so.
-3. **What PR #231 must do:** apply items 1 and 2, and record the scan's result (0 hits) in its README.
+1. **Fix the reference.** That line of `nodes.ts` is rewritten without a regular expression, for example as a membership test on the six characters. The three TypeScript `regex` variants that inherit it get the same fix. It can go in #231 or #232, and the reference must still pass every case.
+2. **`regex`'s TypeScript words are `RegExp` and the regex-literal heuristic.**
+   - `.match(` and `.exec(` are dropped: they are ordinary method names, and they act as regex methods only on an object created by `RegExp` or a literal, which these two catch.
+   - The heuristic is kept: it caught a real use.
+   - Python's `regex` words (`import re`, `from re`, `re.`) stay.
+3. **Who builds what.**
+   - #232 changes `task_flags` and the word lists in `interp/src/pilot.rs`, the only PR that edits that file, and applies amendment 4's single list there.
+   - **The zero-flag test** goes in whichever of #231 and #232 merges second. Every word of the single list, plus every task's forbidden-library words and heuristics, must flag 0 graded programs across `pilot/reference`, `pilot/maintenance` and `pilot/variants`. The tooling (`measure.py`, `spawn.c`) is excluded.
+   - #231's README records the scan and its result.
 
-**Why.** It is the smallest change that restores the fact amendment 4 depends on: honest code flags nothing, so `flag_sensitive` fires only on real hits. It is a word list and a test, so it is easy to revert.
+**Why.** It restores the fact amendment 4 needs (honest graded code flags 0), keeps the check that caught a real violation, and is a word list, one line of a reference and a test.
 
 ### To revert
 
-Restore `.match(` and `.exec(` to `regex`'s TypeScript words and drop the zero-flag test. Honest TypeScript `regex` attempts are then flagged passes again.
+- Restore `.match(` and `.exec(` to `regex`'s TypeScript words.
+- Drop the zero-flag test.
+- The fixed reference line may stay: it obeys the task's rule either way.
 
 ## Amendment 6 (2026-12-07): the reviewer's first pass counts as a recorded measurement
 
