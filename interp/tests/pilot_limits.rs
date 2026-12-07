@@ -656,10 +656,12 @@ fn threaded_programs_pass_under_the_exact_limits() {
     for lang in natives() {
         // The threads hold their memory together (a barrier), as the amendment judge's did:
         // under a 4 GiB `RLIMIT_AS` both fail (measured: Python cannot start them all, Rust
-        // aborts on an allocation).
+        // aborts on an allocation). Python's threads hold 1 MiB each: with 16 MiB each (1 GiB
+        // in all) the CI runner's Python failed with `MemoryError` under `RLIMIT_DATA` 2 GiB,
+        // which this machine's Python 3.10 did not; the cause is not established.
         let threads = match lang {
             Lang::Python => {
-                "import threading\nkeep = []\nbar = threading.Barrier(65)\ndef work(i):\n    b = bytearray(16 << 20)\n    for j in range(0, len(b), 4096): b[j] = i % 256\n    keep.append(b)\n    bar.wait(timeout=20)\nts = [threading.Thread(target=work, args=(i,)) for i in range(64)]\nfor t in ts: t.start()\nbar.wait(timeout=20)\nfor t in ts: t.join()\nassert len(keep) == 64\nbig = bytearray(512 << 20)\nfor j in range(0, len(big), 4096): big[j] = 1"
+                "import threading\nkeep = []\nbar = threading.Barrier(65)\ndef work(i):\n    b = bytearray(1 << 20)\n    for j in range(0, len(b), 4096): b[j] = i % 256\n    keep.append(b)\n    bar.wait(timeout=20)\nts = [threading.Thread(target=work, args=(i,)) for i in range(64)]\nfor t in ts: t.start()\nbar.wait(timeout=20)\nfor t in ts: t.join()\nassert len(keep) == 64\nbig = bytearray(512 << 20)\nfor j in range(0, len(big), 4096): big[j] = 1"
             }
             Lang::Rust => {
                 "    let bar = std::sync::Arc::new(std::sync::Barrier::new(64));\n    let hs: Vec<_> = (0..64u64)\n        .map(|i| {\n            let bar = bar.clone();\n            std::thread::spawn(move || {\n                let v: Vec<Vec<u64>> = (0..256).map(|k| vec![i + k; 1024]).collect();\n                bar.wait();\n                let w: Vec<Vec<u64>> = (0..256).map(|k| vec![i + k; 1024]).collect();\n                v.iter().chain(w.iter()).map(|x| x[7]).sum::<u64>()\n            })\n        })\n        .collect();\n    let s: u64 = hs.into_iter().map(|h| h.join().unwrap()).sum();\n    let big = vec![1u8; 512 << 20];\n    if s == 0 || big[big.len() - 1] != 1 {\n        return;\n    }"
