@@ -1,0 +1,22 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s10.onu
+// (the struct is renamed from `Ring`, which names the std collection)
+// a ring buffer with a callback: methods iterate the array field through &self
+struct Rb {
+    buf: [u32; 8],
+    n: u32,
+    on_full: fn(u32) -> u32,
+}
+fn report(x: u32) -> u32 { return x + 100; }
+fn total(r: &Rb) -> u32 {
+    var t = 0u32;
+    for x in &r.buf[0..r.n] { t = t + x; }
+    return t;
+}
+#[entry]
+fn main() -> u32 {
+    var r = Rb { buf: [0, 0, 0, 0, 0, 0, 0, 0], n: 0, on_full: report };
+    var i = 0u32;
+    while i < 8 { r.buf[i] = i; r.n = r.n + 1; i = i + 1; }
+    let g = r.on_full;
+    return g(total(&r));
+}

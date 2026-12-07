@@ -1568,3 +1568,493 @@ fn @main() -> unit {{
     );
     verify(&ok).unwrap_or_else(|e| panic!("{e:?}"));
 }
+
+/// An array that holds no function pointer, inside a struct that holds one, is not indexed
+/// out of bounds by a constant (#221, the direction #207 left open). Before, with fielded
+/// structs only,
+/// `Q {[u64; 1], fnptr<() -> unit>}` and `O {[u64; 1], fnptr<() -> unit, cap(no_heap)>}`, a
+/// `cap(no_heap)` function read Q's plain function pointer as a `u64` at index 1 of Q's array,
+/// wrote it at index 1 of O's array over O's `cap(no_heap)` field, and called through it:
+/// `verify` and `check` accepted, the interpreter and cg-a64 trapped `fnptr_class`. Each
+/// variant below is that relabel by another route (ADR-0052 self-attack). The constant routes
+/// are verify errors; a dynamic index and a step stay allowed (they are how the frontend
+/// iterates an array field, ADR-0038 decision 12) and trap `fnptr_class` at the call.
+#[test]
+fn arrays_inside_a_struct_with_a_function_pointer_stay_in_bounds() {
+    // Accepted by `verify` and `check`; the run traps `fnptr_class` at the call.
+    const TRAP: &str = "traps fnptr_class";
+    let sig = |no_heap| {
+        Ty::FnPtr(Box::new(onuri_interp::ir::FnSig {
+            params: vec![],
+            ret: Ty::Unit,
+            no_heap,
+            ui_thread: false,
+            src: Default::default(),
+        }))
+    };
+    let p = |t: Ty| Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(t),
+        space: onuri_interp::ir::Space::Private,
+    };
+    let arr = |t: Ty, n| Ty::Array(Box::new(t), n);
+    let (plain, nh, u64t) = (sig(false), sig(true), u(64));
+    // 401 = `Q`, 402 = `O` as `@run` sees it, 403 = `O` as `@main` allocates it; `F` is the
+    // index of the function-pointer field in both.
+    let build = |q: Vec<Ty>, o: Vec<Ty>, o_by_name: bool, f: usize, run: &str| {
+        let src = format!(
+            "onuri.ir 0
+fn @allocs() -> unit {{
+^entry:
+    %x = heap.alloc u32
+    ret
+}}
+cap(no_heap)
+fn @run(%q: ptr<[u8; 401], private>, %o: ptr<[u8; 402], private>, %i: u32) -> unit {{
+^entry:
+{run}
+    %of = field.addr %o, {f}
+    %fp = load %of
+    call_indirect %fp()
+    ret
+}}
+entry
+fn @main() -> unit {{
+^entry:
+    %q = stack.alloc [u8; 401]
+    %o = stack.alloc [u8; 403]
+    %qf = field.addr %q, {f}
+    %p = func.addr @allocs
+    store %qf, %p
+    %one = const u32 1
+    call @run(%q, %o, %one)
+    ret
+}}
+"
+        );
+        let o_param = if o_by_name {
+            st("O", vec![])
+        } else {
+            st("O", o.clone())
+        };
+        let mut m = with_structs(
+            &src,
+            &[(401, st("Q", q)), (402, o_param), (403, st("O", o.clone()))],
+        );
+        m.struct_defs.push(("O".into(), o));
+        m
+    };
+    let read_write = |q: &str, o: &str, step: &str| {
+        format!(
+            "{q}\n{}\n    %bits = load %qe\n{o}\n{}\n    store %oe, %bits",
+            step.replace("{A}", "%qa").replace("{E}", "%qe"),
+            step.replace("{A}", "%oa").replace("{E}", "%oe")
+        )
+    };
+    let one = "    %one = const u32 1";
+    let index = "    {E} = elem.addr {A}, %one";
+    let fields = "    %qa = field.addr %q, 0";
+    let ofields = "    %oa = field.addr %o, 0";
+    let arr_u64 = || arr(u64t.clone(), 1);
+    let in_bounds =
+        "a constant index outside 0..1 of an array inside a struct that holds a function pointer";
+    let cases: Vec<(&str, Module, &str)> = vec![
+        // The issue's module: `[u64; 1]` next to the function-pointer field.
+        (
+            "u64 array",
+            build(
+                vec![arr_u64(), plain.clone()],
+                vec![arr_u64(), nh.clone()],
+                false,
+                1,
+                &format!("{one}\n{}", read_write(fields, ofields, index)),
+            ),
+            in_bounds,
+        ),
+        // One struct deeper: `Q {W {[u64; 1]}, fnptr}`; the array's own struct holds none.
+        (
+            "nested struct",
+            build(
+                vec![st("W", vec![arr_u64()]), plain.clone()],
+                vec![st("W", vec![arr_u64()]), nh.clone()],
+                false,
+                1,
+                &format!(
+                    "{one}\n{}",
+                    read_write(
+                        "    %qw = field.addr %q, 0\n    %qa = field.addr %qw, 0",
+                        "    %ow = field.addr %o, 0\n    %oa = field.addr %ow, 0",
+                        index
+                    )
+                ),
+            ),
+            in_bounds,
+        ),
+        // An array of structs that hold a `u64`: `Q {[V {u64}; 1], fnptr}`.
+        (
+            "array of structs",
+            build(
+                vec![arr(st("V", vec![u64t.clone()]), 1), plain.clone()],
+                vec![arr(st("V", vec![u64t.clone()]), 1), nh.clone()],
+                false,
+                1,
+                &format!(
+                    "{one}\n{}",
+                    read_write(
+                        fields,
+                        ofields,
+                        "    {E}v = elem.addr {A}, %one\n    {E} = field.addr {E}v, 0"
+                    )
+                ),
+            ),
+            in_bounds,
+        ),
+        // A step from an element pointer instead of an index into the array.
+        (
+            "element step",
+            build(
+                vec![arr_u64(), plain.clone()],
+                vec![arr_u64(), nh.clone()],
+                false,
+                1,
+                &format!(
+                    "{one}\n    %zero = const u32 0\n{}",
+                    read_write(
+                        fields,
+                        ofields,
+                        "    {E}0 = elem.addr {A}, %zero\n    {E} = elem.addr {E}0, %one"
+                    )
+                ),
+            ),
+            TRAP,
+        ),
+        // `copy.bytes` of two slots across a `u64` field (no array at all).
+        (
+            "copy.bytes",
+            build(
+                vec![u64t.clone(), plain.clone()],
+                vec![u64t.clone(), nh.clone()],
+                false,
+                1,
+                "    %t = stack.alloc [u64; 2]\n    %z = const u32 0\n    %tb = elem.addr %t, %z\n    %qa = field.addr %q, 0\n    %two = const u32 2\n    copy.bytes %tb, %qa, %two\n    %oa = field.addr %o, 0\n    copy.bytes %oa, %tb, %two",
+            ),
+            "a constant count above the 1 slot(s) of memory inside a struct that holds a function pointer",
+        ),
+        // The array after the function-pointer field, indexed backwards by a signed index.
+        (
+            "negative index",
+            build(
+                vec![plain.clone(), arr_u64()],
+                vec![nh.clone(), arr_u64()],
+                false,
+                0,
+                &format!(
+                    "    %one = const i32 -1\n{}",
+                    read_write(
+                        "    %qa = field.addr %q, 1",
+                        "    %oa = field.addr %o, 1",
+                        index
+                    )
+                ),
+            ),
+            in_bounds,
+        ),
+        // The field pointers pass through block parameters first.
+        (
+            "block argument",
+            build(
+                vec![arr_u64(), plain.clone()],
+                vec![arr_u64(), nh.clone()],
+                false,
+                1,
+                &format!(
+                    "{one}\n{fields}\n{ofields}\n    br ^b(%qa, %oa)\n^b(%qb: ptr<[u64; 1], private>, %ob: ptr<[u64; 1], private>):\n    %qe = elem.addr %qb, %one\n    %bits = load %qe\n    %oe = elem.addr %ob, %one\n    store %oe, %bits"
+                ),
+            ),
+            in_bounds,
+        ),
+        // `O` written by name only in `@run`: its definition's function pointer counts.
+        (
+            "name-only struct",
+            build(
+                vec![arr_u64(), plain.clone()],
+                vec![arr_u64(), nh.clone()],
+                true,
+                1,
+                &format!("{one}\n{}", read_write(fields, ofields, index)),
+            ),
+            in_bounds,
+        ),
+        // An index from a parameter, not checked.
+        (
+            "unchecked index",
+            build(
+                vec![arr_u64(), plain.clone()],
+                vec![arr_u64(), nh.clone()],
+                false,
+                1,
+                &read_write(fields, ofields, "    {E} = elem.addr {A}, %i"),
+            ),
+            TRAP,
+        ),
+    ];
+    // The reviewer's pointer-array module: `G {[ptr<u64>; 1], ptr<Hs>}` read, and
+    // `O {[ptr<u64>; 1], ptr<N>}` written, with `Hs {plain fnptr}` and `N {no_heap fnptr}`.
+    let pointer_array = {
+        let src = "onuri.ir 0
+fn @allocs() -> unit {
+^entry:
+    %x = heap.alloc u32
+    ret
+}
+cap(no_heap)
+fn @run(%g: ptr<[u8; 411], private>, %o: ptr<[u8; 412], private>) -> unit {
+^entry:
+    %one = const u32 1
+    %ga = field.addr %g, 0
+    %ge = elem.addr %ga, %one
+    %hp = load %ge
+    %oa = field.addr %o, 0
+    %oe = elem.addr %oa, %one
+    store %oe, %hp
+    %on = field.addr %o, 1
+    %n = load %on
+    %nf = field.addr %n, 0
+    %fp = load %nf
+    call_indirect %fp()
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    %h = stack.alloc [u8; 413]
+    %hf = field.addr %h, 0
+    %p = func.addr @allocs
+    store %hf, %p
+    %g = stack.alloc [u8; 411]
+    %g1 = field.addr %g, 1
+    store %g1, %h
+    %o = stack.alloc [u8; 412]
+    call @run(%g, %o)
+    ret
+}
+";
+        let hs = st("Hs", vec![plain.clone()]);
+        let n = st("N", vec![nh.clone()]);
+        with_structs(
+            src,
+            &[
+                (411, st("G", vec![arr(p(u64t.clone()), 1), p(hs.clone())])),
+                (412, st("O", vec![arr(p(u64t.clone()), 1), p(n)])),
+                (413, hs),
+            ],
+        )
+    };
+    let mut cases = cases;
+    cases.push((
+        "pointer array",
+        pointer_array,
+        "elem.addr %ga, %one: a constant index outside 0..1",
+    ));
+    let mut missed = Vec::new();
+    for (name, m, what) in &cases {
+        if *what == TRAP {
+            let run = Machine::new(m, TaskHost::new(vec![]))
+                .map_err(|d| d.msg)
+                .and_then(|mut vm| vm.run_entry().map(|_| ()).map_err(|d| d.msg));
+            let ok = verify(m).is_ok()
+                && check(m).is_ok()
+                && matches!(&run, Err(e) if e.starts_with("fnptr_class"));
+            if !ok {
+                missed.push(format!(
+                    "{name}: verify {:?}, run {run:?}; expected accepted, then fnptr_class",
+                    verify(m).map_err(|e| e.len())
+                ));
+            }
+            continue;
+        }
+        match verify(m) {
+            Err(errs)
+                if errs
+                    .iter()
+                    .any(|d| d.kind == "verify" && d.msg.contains(what)) =>
+            {
+                assert!(check(m).is_err(), "{name}");
+                assert!(Machine::new(m, TaskHost::new(vec![])).is_err(), "{name}");
+            }
+            Err(errs) => missed.push(format!("{name}: {errs:?} does not mention `{what}`")),
+            Ok(()) => {
+                // Accepted: what the run does (the relabelled call traps `fnptr_class`).
+                let run = Machine::new(m, TaskHost::new(vec![]))
+                    .map_err(|d| d.msg)
+                    .and_then(|mut vm| vm.run_entry().map(|_| ()).map_err(|d| d.msg));
+                missed.push(format!(
+                    "{name}: accepted by verify (check: {}), run: {run:?}",
+                    if check(m).is_ok() {
+                        "accepted"
+                    } else {
+                        "rejected"
+                    }
+                ));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+    // Accepted: a constant index in bounds, an index under a dominating `bounds.check`, and
+    // the same index past the array in a struct that holds no function pointer.
+    let ok = |name: &str, m: Module| {
+        verify(&m).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    };
+    ok(
+        "constant 0",
+        build(
+            vec![arr_u64(), plain.clone()],
+            vec![arr_u64(), nh.clone()],
+            false,
+            1,
+            &format!(
+                "    %one = const u32 0\n{}",
+                read_write(fields, ofields, index)
+            ),
+        ),
+    );
+    ok(
+        "bounds.check",
+        build(
+            vec![arr_u64(), plain.clone()],
+            vec![arr_u64(), nh.clone()],
+            false,
+            1,
+            &format!(
+                "    %n = const u32 1\n    bounds.check %i, %n\n{}",
+                read_write(fields, ofields, "    {E} = elem.addr {A}, %i")
+            ),
+        ),
+    );
+    // A constant past the end under a dominating `bounds.check`, as the frontend writes
+    // `s.arr[7]` (review round 2 of #225, B2): the check traps before the step runs.
+    let checked_constant = build(
+        vec![arr_u64(), plain.clone()],
+        vec![arr_u64(), nh.clone()],
+        false,
+        1,
+        &format!(
+            "{one}\n    %n = const u32 1\n    bounds.check %one, %n\n{}",
+            read_write(fields, ofields, index)
+        ),
+    );
+    verify(&checked_constant).unwrap_or_else(|e| panic!("checked constant: {e:?}"));
+    let run = Machine::new(&checked_constant, TaskHost::new(vec![]))
+        .unwrap()
+        .run_entry()
+        .map(|_| ())
+        .map_err(|d| d.kind);
+    assert_eq!(run, Err("trap"), "the bounds.check traps first");
+    let no_fnptr = with_structs(
+        "onuri.ir 0
+fn @run(%o: ptr<[u8; 404], private>) -> unit {
+^entry:
+    %oa = field.addr %o, 0
+    %one = const u32 1
+    %oe = elem.addr %oa, %one
+    %v = load %oe
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    ret
+}
+",
+        &[(404, st("U", vec![arr_u64(), u64t.clone()]))],
+    );
+    ok("no function pointer", no_fnptr);
+}
+
+/// A chain of `K` structs written by name only, `C0 {ptr<C1>}` … `C(K-1) {last}`, under an
+/// array `O {[ptr<C0>; 1], u32}` that `M` instructions index (#220).
+fn name_chain(k: usize, m_insts: usize, fnptr_at_end: bool) -> Module {
+    let mut body = String::from("    %a = field.addr %s, 0\n    %z = const u32 0\n");
+    for j in 0..m_insts {
+        body.push_str(&format!("    %e{j} = elem.addr %a, %z\n"));
+    }
+    let src = format!(
+        "onuri.ir 0\nfn @run(%s: ptr<[u8; 601], private>) -> unit {{\n^entry:\n{body}    ret\n}}\nentry\nfn @main() -> unit {{\n^entry:\n    ret\n}}\n"
+    );
+    let ptr = |n: String| Ty::Ptr {
+        volatile: false,
+        pointee: Box::new(st(&n, vec![])),
+        space: onuri_interp::ir::Space::Private,
+    };
+    let o = st("O", vec![Ty::Array(Box::new(ptr("C0".into())), 1), u(32)]);
+    let mut m = with_structs(&src, &[(601, o)]);
+    for i in 0..k {
+        let last = if i + 1 < k {
+            ptr(format!("C{}", i + 1))
+        } else if fnptr_at_end {
+            Ty::FnPtr(Box::new(onuri_interp::ir::FnSig {
+                params: vec![],
+                ret: Ty::Unit,
+                no_heap: false,
+                ui_thread: false,
+                src: Default::default(),
+            }))
+        } else {
+            u(32)
+        };
+        m.struct_defs.push((format!("C{i}"), vec![last]));
+    }
+    m
+}
+
+/// `verify` on a long chain of names stays fast: the names that hold a function pointer are
+/// computed once per module, not per instruction (#220: 462 s in a debug build at K = M =
+/// 4000 before).
+#[test]
+fn a_long_chain_of_struct_names_verifies_fast() {
+    for fnptr in [false, true] {
+        let m = name_chain(4000, 4000, fnptr);
+        let t = std::time::Instant::now();
+        let r = verify(&m);
+        let took = t.elapsed();
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "K = M = 4000 (fnptr at the end: {fnptr}) took {took:?}"
+        );
+    }
+}
+
+/// A chain of 20000 names does not overflow a 2 MiB thread stack (#220: it did, with one
+/// `elem.addr`, while the walk recursed once per name). The fnptr at the chain's end makes a
+/// non-constant index a verify error, so the whole chain is walked.
+#[test]
+fn a_deep_chain_of_struct_names_does_not_overflow_the_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let mut m = name_chain(20_000, 1, true);
+            // A non-constant index: the rule must look through all 20000 names.
+            for f in &mut m.fns {
+                for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                    if let Op::ElemAddr(_, x) = &mut i.op {
+                        *x = "%i".into();
+                    }
+                }
+                if f.name == "@run" {
+                    f.params.push(("%i".into(), u(32)));
+                }
+            }
+            let errs = verify(&m).expect_err("a non-constant index into fnptr memory");
+            assert!(
+                errs.iter()
+                    .any(|d| d.msg.contains("an array of function pointers")),
+                "{errs:?}"
+            );
+            let accepted = name_chain(20_000, 1, false);
+            verify(&accepted).unwrap_or_else(|e| panic!("{e:?}"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

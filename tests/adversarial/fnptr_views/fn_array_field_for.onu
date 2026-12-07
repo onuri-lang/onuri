@@ -1,0 +1,15 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s9.onu
+// pre-existing analogue: iterate an array of fn pointers that is a struct field
+struct S {
+    cbs: [fn(u32) -> u32; 2],
+    n: u32,
+}
+fn dbl(x: u32) -> u32 { return x * 2; }
+fn inc(x: u32) -> u32 { return x + 1; }
+#[entry]
+fn main() -> u32 {
+    let s = S { cbs: [dbl, inc], n: 3 };
+    var t: u32 = s.n;
+    for g in &s.cbs { t = g(t); }
+    return t;
+}

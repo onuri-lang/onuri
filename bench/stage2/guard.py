@@ -1,48 +1,134 @@
 #!/usr/bin/env python3
-"""The ceiling and floor guard of the stage-2 benchmark (ADR-0010 decision 5).
+"""The guard of the stage-2 benchmark: the ADR-0053 probe, or ADR-0010's ceiling and floor guard.
 
-It runs first, before the pilot. The smaller model writes Python for all 8 build tasks, once
-each, with fix rounds, each attempt in its own sandbox (`sandbox.py`):
+**The 4b feasibility probe** (`--probe`, ADR-0053 decision 1). The smaller model makes one
+attempt per task x language, with fix rounds, each in its own sandbox (`sandbox.py`), on the 12
+active tasks (8 build, 4 maintenance) in all four languages. Attempts of an earlier guard can be
+reused (`--reuse`) when their grading is unchanged. A task **can separate** if at least one of
+its attempts fails final success. Then:
 
-- 8/8 final success: **ceiling**. The tasks are made harder and the guard runs again.
-- 0/8 final success: **floor**. The tasks are made easier and the guard runs again.
-- otherwise: **proceed** to the pilot.
+- **ceiling**: fewer than 6 of the 12 tasks can separate (ADR-0053 decision 3's path starts);
+- **floor**: none of the new attempts (not reused) passes (the pilot's primary-model attempts
+  show whether the tasks are within reach);
+- otherwise the set **stands** (the full run follows after the pilot's budget check).
+
+**The ceiling and floor guard** (without `--probe`, ADR-0010 decision 5, replaced by the probe
+and kept as ADR-0053 "To revert" says): the 8 build tasks in Python; 8/8 ceiling, 0/8 floor,
+otherwise proceed.
 
 Usage:
 
-  guard.py --out DIR --model MODEL --onuri ONURI_ROOT --pilot PILOT_BIN \\
-           [--bench-hidden BENCH_HIDDEN_BIN] [--oir OIR_BIN] TASK...
+  guard.py --out DIR --model MODEL --onuri ONURI_CHECKOUT --pilot PILOT_BIN
+           [--bench-hidden BENCH_HIDDEN_BIN --harness HARNESS_CHECKOUT] [--oir OIR_BIN]
+           --built-from-onuri REV [--built-from-harness REV]
+           [--lang onuri,rust,python,ts] [--probe]
+           [--reuse EARLIER_DIR [--reuse-onuri-rev REV] [--reuse-harness-rev REV]]
+           [--token-file FILE | --fake-agent DIR] TASK...
 
 Each TASK is `public:<name>` (graded and prompted with `pilot`) or `hidden:<name>` (with
-`bench-hidden`). Copy the grader binaries out of the build directories first, so that the run
-uses frozen graders (the sandbox mounts them read-only in the grading view only).
+`bench-hidden`), a build or a maintenance task: a maintenance task is one whose prompt has the
+line `**Kind:** maintenance`; its attempt starts with the starting program of its language in
+`solution/` (`ONURI_CHECKOUT/pilot/maintenance/<name>/<dir>` or
+`HARNESS_CHECKOUT/bench-hidden/maintenance/<name>/<dir>`). `--lang` takes the languages `onuri`
+(the grader's `A`), `rust`, `python`, `ts`; the probe's default is all four, the old guard's
+`python`. Copy the grader binaries out of the build directories first, so that the run uses
+frozen graders (the sandbox mounts them read-only in the grading view only).
 
-The prompt is `<grader> prompt <task> python --agentic`, made outside the sandbox. Each
-attempt goes to DIR/<task>/ and the summary to DIR/guard.json.
+Before anything costs a token, the guard checks, and refuses to start when one fails:
+1. the token is there;
+2. the checkouts are the revisions the graders were built from (`--built-from-onuri`,
+   `--built-from-harness`, recorded in `guard.json` `graders`), clean in every task's grading
+   inputs; in the probe, the tasks are exactly the active ones of both registries
+   (`stage2::active()`: `NAMES` without `CANDIDATES`);
+3. every prompt of a language carries the same language material (`bench-hidden` reads it from
+   `ONURI_ROOT`, which the guard sets to `--onuri`); each attempt records its prompt's SHA-256;
+4. `sandbox.py`'s `preflight` for every grader in the run's languages (#223 item 1): a grader
+   that cannot isolate its runs in a language of the run, or grades a native program without a
+   PID namespace, stops the run;
+5. the attempts to reuse.
 
-Where results go (ADR-0008 decision 2): DIR holds per-task results, hidden ones included, so
-for a guard with hidden tasks DIR must be under `onuri-lang/harness`
-(`bench-hidden/results/<date>/guard/`). The public record carries only the verdict and the
-count (for example "proceed, 5/8").
+**Reuse** (`--reuse EARLIER_DIR`): attempts in EARLIER_DIR/guard.json whose task and language
+are in this run are taken instead of new ones, only if: the earlier run was a model run (not
+`--fake-agent`) of the same `--model`, with the same fix rounds and (when recorded) max turns;
+each task and language is there once; the harness graded it; its grading inputs (its text, the
+grader's model of it, the language's prelude, a maintenance task's starting program;
+`grading_inputs`) are the same git objects at the revisions it was graded with (recorded by
+this script, else `--reuse-onuri-rev`/`--reuse-harness-rev`; a recorded digest must match its
+recorded revisions) as now; and its final program, graded again now with the current grader in
+the grading view, gets the recorded result. Otherwise the guard names the attempts and refuses:
+rerun them instead (drop `--reuse`).
+
+Each attempt goes to DIR/<task>.<language>/ and the summary to DIR/guard.json:
+`attempts` (one record per attempt: `final_ok`, `failure_kind`, `harness_rounds`, `grading`,
+`prompt_sha256`, ...), `by_language` (passes, failures, harness failures, failure kinds,
+harness rounds), and in the probe `by_task` and `public_summary`.
+
+**Not results.** An attempt is never tallied, is counted apart per language, and makes the
+verdict `incomplete` (ADR-0042 decision 12, ADR-0053 decision 4) when its final grade is one
+the harness could not finish (`final_ok` null) or its runner broke. An agent run is the
+runner's fault only on positive evidence (`agent_ending`): no normal result while the runner's
+own record of Claude Code's stream (`agent.stream.jsonl`, host side) shows no tool call, or an
+API error status with API retries in that record. Such an attempt is run again **once**
+(`run_with_rerun`); a second runner error is tallied on what was graded (`graded_final_ok`).
+The agent's own commands share Claude Code's user and PID namespace and can end it or write
+into its stdout, so any other run without its normal result is tallied on its grade, flagged
+`agent_crashed`. Per language, `by_language` and `public_summary` count crashes, runner errors
+seen, reruns, and attempts tallied after a second runner error. `verdict_if_complete` says
+when the tallied attempts already decide the verdict however the others end.
+
+Where results go (ADR-0008 decision 2): DIR holds per-task results, hidden ones included. It
+must be outside every work tree of the public onuri repository (the guard refuses a path in
+any clone, worktree or fork's clone with a remote naming it or its root commit) and outside the harness clone
+(the sandbox's protected path); copy it into `onuri-lang/harness`
+(`bench-hidden/results/<date>/`) afterwards. Everything the guard prints, refusals and
+tracebacks included, goes in full to DIR/guard.log; the console shows hidden task names as
+`hidden-<n>`. The public record carries
+only `public_summary` (the verdict, the count of tasks that can separate, per-language totals).
+
+**ADR-0054.** Every grade runs under `sandbox.py`'s host nets (a 7 GiB cgroup scope per grader
+run; `/tmp` 1 GiB, `/home` 16 MiB, `/dev` read-only); the preflight checks them. A final grade cut
+by the wall net is graded again once the load is below 2 (`--idle-wait`). Flagged attempts wait
+for their reviewer's verdict (`<out>/reviews/<task>.<language>.json`; verdict `pending_review`
+until all are in; then `guard.py --recompute OUT`). `criterion_4c` gives 4c three ways.
 
 `--fake-agent DIR` replaces the model with a script, for testing the pipeline without tokens:
-it copies DIR/<task>/ into the attempt's `solution/` and runs `grade` once inside the sandbox.
+it copies DIR/<task>/<language dir>/ (else DIR/<task>/) into the attempt's `solution/` and runs
+`grade` once inside the sandbox; `pilot/reference` has that layout. `--built-from-*` may then be
+left out.
 
 Agent mode needs a `claude setup-token` token, in CLAUDE_CODE_OAUTH_TOKEN or --token-file
 (see sandbox.py and README.md, "The token"); emptied after; revoke if claude.ai lists it.
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SANDBOX = os.path.join(HERE, "sandbox.py")
+sys.path.insert(0, HERE)
+import sandbox as sbx  # noqa: E402
+
 BUILD_TASKS = 8
+# ADR-0053 decision 1.
+PROBE_TASKS = 12
+PROBE_BUILD = 8
+PROBE_SEPARATE = 6
+# Language names of this script: (the graders' name, the directory of references and starting
+# programs: `stage2::LANG_DIRS`).
+LANGS = {"onuri": ("A", "a"), "rust": ("rust", "rust"), "python": ("python", "python"), "ts": ("ts", "ts")}
+LANG_OF_GRADER = {g: name for name, (g, _) in LANGS.items()}
+NATIVE = ("rust", "python", "ts")
+# The language's prelude in the onuri checkout, part of its grading inputs.
+PRELUDE = {"rust": "pilot/rust/prelude.rs", "python": "pilot/python/prelude.py", "ts": "pilot/ts/prelude.ts"}
+MAINTENANCE_MARK = "**Kind:** maintenance"
 
 
 def sandbox(*args, check=True):
@@ -52,9 +138,18 @@ def sandbox(*args, check=True):
     return p
 
 
+# ---------------------------------------------------------------- verdicts
+
+
+def untallied(r):
+    """Whether attempt record `r` is not a result: the runner broke, or the harness could not
+    finish its final grade (`final_ok` null)."""
+    return "error" in r or r.get("final_ok") is None
+
+
 def verdict_of(results):
-    """The guard's verdict on the attempts' `results`, the attempts that passed, and the tasks
-    whose attempt is a harness failure.
+    """The ceiling and floor guard's verdict on the attempts' `results`, the attempts that
+    passed, and the tasks whose attempt is a harness failure.
 
     A run that broke, or a final grade the harness could not finish (`final.json`'s
     `final_ok` null, `harness_failure` says why: the grader killed at its timeout or past its
@@ -84,110 +179,1163 @@ def verdict_of(results):
     return verdict, passed, errors + harness
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("tasks", nargs="+")
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--model", required=True, help="the smaller model, e.g. haiku")
-    ap.add_argument("--onuri", required=True, help="the onuri checkout (for `pilot prompt`)")
-    ap.add_argument("--pilot", required=True)
-    ap.add_argument("--bench-hidden")
-    ap.add_argument("--oir")
-    ap.add_argument("--fake-agent")
-    ap.add_argument("--token-file")
-    ap.add_argument("--allow-partial", action="store_true",
-                    help="give a verdict with fewer than 8 tasks (testing only)")
-    a = ap.parse_args()
+def probe_counts(results, tasks):
+    """(tasks that can separate, new attempts that passed, new attempts tallied) over the tallied
+    attempts of `results`; `tasks` are the probe's task names."""
+    sep = {r["task"] for r in results if not untallied(r) and r["final_ok"] is False}
+    new = [r for r in results if not untallied(r) and not r.get("reused")]
+    return sorted(t for t in tasks if t in sep), sum(r["final_ok"] is True for r in new), len(new)
 
+
+def probe_verdict_word(separate, new_passed, new_total):
+    """ADR-0053 decision 1 on complete counts: `floor`, `ceiling` or `stands`."""
+    if new_total and new_passed == 0:
+        return "floor"
+    if separate < PROBE_SEPARATE:
+        return "ceiling"
+    return "stands"
+
+
+VERDICT_TEXT = {
+    "ceiling": "ceiling: fewer than 6 of the tasks can separate; 4b is unlikely to pass on this set "
+               "(ADR-0053 decision 3: shape A)",
+    "floor": "floor: none of the new attempts passes; the pilot's primary-model attempts show "
+             "whether the tasks are within reach (ADR-0053 decision 1)",
+    "stands": "stands: the set stands; the full run follows after the pilot's budget check "
+              "(ADR-0053 decision 1)",
+}
+
+
+def probe_verdict(results, tasks):
+    """The probe's verdict (ADR-0053 decision 1) on the attempt records `results` of the probe's
+    `tasks`. Returns a dict: `verdict` (`invalid`, `incomplete`, `ceiling`, `floor` or
+    `stands`), `text`, `can_separate` (task names), `new_passed`, `new_total` (tallied new
+    attempts), `untallied` (`task.language` of attempts that are no result), and
+    `verdict_if_complete`: for an incomplete probe, the verdict the untallied attempts cannot
+    change (the same whether all of them pass or all fail), else null."""
+    sep, new_passed, new_total = probe_counts(results, tasks)
+    bad = [f"{r['task']}.{r.get('lang', 'python')}" for r in results if untallied(r)]
+    out = {"can_separate": sep, "new_passed": new_passed, "new_total": new_total,
+           "untallied": bad, "verdict_if_complete": None}
+    if any(r.get("isolated") is False for r in results):
+        out.update(verdict="invalid", text="invalid: an attempt was not isolated")
+        return out
+    if bad:
+        # The two extremes bound every outcome: failures only add tasks that can separate,
+        # passes only add new passes, and the verdict is monotone in both.
+        ends = set()
+        for ok in (True, False):
+            filled = [dict({k: v for k, v in r.items() if k != "error"}, final_ok=ok) if untallied(r) else r
+                      for r in results]
+            s, p, n = probe_counts(filled, tasks)
+            ends.add(probe_verdict_word(len(s), p, n))
+        settled = ends.pop() if len(ends) == 1 else None
+        out.update(verdict="incomplete", verdict_if_complete=settled,
+                   text=(f"incomplete: no result for {', '.join(bad)} (harness failures, not tallied; "
+                         "grade or run them again after a fix)"
+                         + (f"; the others already decide: {settled}" if settled else "")))
+        return out
+    word = probe_verdict_word(len(sep), new_passed, new_total)
+    out.update(verdict=word, text=VERDICT_TEXT[word])
+    return out
+
+
+def by_language(results):
+    """Per language: attempts (new, reused), passes, failures, harness failures (no result:
+    the grader could not finish, `harness_failures`, or the runner broke, `runner_errors`),
+    failure kinds of the failures (`sandbox.FAILURE_KINDS`), and the fix rounds the harness
+    could not grade (`harness_rounds`, and the attempts with any), the tallied attempts whose
+    agent run ended without its normal result after the model acted (`agent_crashed`), and
+    the runner errors: all seen (a rerun's first run included), reruns, and attempts tallied
+    after a second runner error (`run_with_rerun`)."""
+    out = {}
+    for r in results:
+        lang = r.get("lang", "python")
+        b = out.setdefault(lang, {
+            "attempts": 0, "new": 0, "reused": 0, "passed": 0, "failed": 0,
+            "harness_failures": 0, "runner_errors": 0,
+            "failure_kinds": {k: 0 for k in sbx.FAILURE_KINDS},
+            "harness_rounds": 0, "attempts_with_harness_rounds": 0, "agent_crashed": 0,
+            "runner_errors_seen": 0, "reruns": 0, "tallied_after_second_runner_error": 0,
+            "wall_net_regrades": 0, "wall_net_regrades_skipped": 0, "flagged": 0, "flag_reviews_pending": 0, "failed_by_review": 0,
+        })
+        b["failure_kinds"].setdefault("rule_violation", 0)
+        b["attempts"] += 1
+        b["agent_crashed"] += bool(r.get("agent_crashed"))
+        b["reruns"] += "rerun_of" in r
+        b["runner_errors_seen"] += ("rerun_of" in r) + ("error" in r or "runner_error_tallied" in r)
+        b["tallied_after_second_runner_error"] += "runner_error_tallied" in r
+        b["wall_net_regrades"] += bool(r.get("wall_net_regraded"))
+        b["wall_net_regrades_skipped"] += bool(r.get("wall_net_regrade_skipped"))
+        b["flagged"] += bool(r.get("flags"))
+        b["flag_reviews_pending"] += r.get("review") == "pending"
+        b["failed_by_review"] += "final_ok_before_review" in r
+        b["reused" if r.get("reused") else "new"] += 1
+        if "error" in r:
+            b["runner_errors"] += 1
+        elif r.get("final_ok") is None:
+            b["harness_failures"] += 1
+        elif r["final_ok"]:
+            b["passed"] += 1
+        else:
+            b["failed"] += 1
+            b["failure_kinds"][r.get("failure_kind") or "other"] += 1
+        hr = r.get("harness_rounds") or []
+        b["harness_rounds"] += len(hr)
+        b["attempts_with_harness_rounds"] += bool(hr)
+    return out
+
+
+def by_task(results, tasks):
+    """Per task: its attempts' `final_ok` by language, and whether it can separate (harness
+    only: hidden task names)."""
+    out = {}
+    for t in tasks:
+        rs = [r for r in results if r["task"] == t]
+        out[t] = {
+            "attempts": {r.get("lang", "python"): (None if untallied(r) else r["final_ok"]) for r in rs},
+            "can_separate": any(not untallied(r) and r["final_ok"] is False for r in rs),
+        }
+    return out
+
+
+def public_summary(pv, results, tasks):
+    """What the public record may carry (ADR-0053 decision 1, ADR-0008 decision 2): the
+    verdict, the count of tasks that can separate, per-language totals; no task name."""
+    langs = by_language(results)
+    return {
+        "verdict": pv["verdict"],
+        "verdict_if_complete": pv["verdict_if_complete"],
+        "tasks_that_can_separate": f"{len(pv['can_separate'])}/{len(tasks)}",
+        "new_attempts_passed": f"{pv['new_passed']}/{pv['new_total']}",
+        "untallied_attempts": len(pv["untallied"]),
+        "by_language": {k: {x: v[x] for x in ("attempts", "new", "reused", "passed", "failed",
+                                              "harness_failures", "runner_errors", "failure_kinds",
+                                              "harness_rounds", "agent_crashed", "runner_errors_seen",
+                                              "reruns", "tallied_after_second_runner_error",
+                                              "wall_net_regrades", "wall_net_regrades_skipped", "flagged",
+                                              "flag_reviews_pending",
+                                              "failed_by_review")}
+                        for k, v in langs.items()},
+    }
+
+
+# ---------------------------------------------------------------- grading versions
+
+
+def git(root, *args):
+    p = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} in {root}: {p.stderr.strip()}")
+    return p.stdout
+
+
+def grading_inputs(kind, task, lang):
+    """The files that define how `task` is graded in `lang`, as {repository: [paths]}: the
+    task's text and the grader's model of it, the language's prelude, and a maintenance task's
+    starting program in that language. The rest of the grader (the runners in `pilot.rs`) is
+    checked by grading again (`check_reuse`)."""
+    d = LANGS[lang][1]
+    onuri = [PRELUDE[lang]] if lang in PRELUDE else []
+    if kind == "public":
+        onuri += [f"pilot/tasks/{task}.md", f"interp/src/stage2/{task}.rs", f"pilot/maintenance/{task}/{d}"]
+        return {"onuri": onuri, "harness": []}
+    return {"onuri": onuri, "harness": [f"bench-hidden/tasks/{task}.md", f"bench-hidden/src/stage2/{task}.rs",
+                                        f"bench-hidden/maintenance/{task}/{d}"]}
+
+
+def task_digest(roots, revs, kind, task, lang):
+    """SHA-256 over the git objects (`git ls-tree -r`) of `grading_inputs` at `revs`
+    ({"onuri": rev, "harness": rev}) in `roots`."""
+    h = hashlib.sha256()
+    for repo, paths in grading_inputs(kind, task, lang).items():
+        if not paths:
+            continue
+        if not roots.get(repo) or not revs.get(repo):
+            raise RuntimeError(f"the {repo} checkout and revision are needed for {kind}:{task}")
+        listing = git(roots[repo], "ls-tree", "-r", "--full-tree", revs[repo], "--", *paths)
+        if not listing.strip():
+            raise RuntimeError(f"{kind}:{task} has no grading inputs at {repo} {revs[repo]}")
+        h.update(f"{repo}\n{listing}".encode())
+    return h.hexdigest()
+
+
+def current_revs(roots, kinds):
+    """HEAD of the checkouts the run grades from; each must be clean in the paths that grade."""
+    revs = {}
+    for repo in ("onuri", "harness"):
+        if roots.get(repo) and (repo == "onuri" or "hidden" in kinds):
+            revs[repo] = git(roots[repo], "rev-parse", "HEAD").strip()
+    return revs
+
+
+def dirty_inputs(roots, kind, task, lang):
+    out = []
+    for repo, paths in grading_inputs(kind, task, lang).items():
+        if paths and roots.get(repo):
+            st = git(roots[repo], "status", "--porcelain", "--", *paths).strip()
+            if st:
+                out.append(f"{repo}: {st}")
+    return out
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- reuse
+
+
+def regrade(grader, task, lang, sub):
+    """Grade `sub` again on every case with `grader`, in the grading view: (grade, detail, why)."""
+    try:
+        out, err, code = sbx.run_grader_as(grader, task, LANGS[lang][0], sub, False)
+    except Exception as e:  # noqa: BLE001
+        return {}, {}, f"the grader failed: {type(e).__name__}: {e}"
+    g, why = sbx.classify(out, err, code)
+    return g, sbx.parse_grade(err), why
+
+
+def attempt_dir_of(base, r):
+    for name in filter(None, (r.get("dir"), f"{r['task']}.{r.get('lang', 'python')}", r["task"])):
+        d = os.path.join(base, name)
+        if os.path.isdir(d):
+            return d
+    return None
+
+
+def final_program(adir):
+    """The program `final` graded: `final/sub` of an attempt, or `solution/` of a copied record."""
+    for p in ("final/sub", "solution", "work/solution"):
+        d = os.path.join(adir, p)
+        if os.path.isdir(d):
+            return d
+    return None
+
+
+def check_reuse(earlier, planned, roots, graders, out_dir, revs_now, old_revs=None, regrade_fn=None,
+                model=None, max_turns=None):
+    """The attempts of `earlier` (a guard directory) to reuse for `planned` ({(task, lang): kind}),
+    as records, and the refusals. A record is reused only if:
+    - the earlier run was a model run (not `--fake-agent`) of the same `model`, with the same
+      fix rounds (`meta.json`) and, when it recorded them, the same `max_turns`;
+    - it is the only record of its task and language there;
+    - the harness graded it (not untallied) and it was isolated;
+    - its grading version matches: `task_digest` at the revisions it was graded with (recorded,
+      else `old_revs`) equals the digest now, and a recorded digest equals the one recomputed
+      at its recorded revisions (it is never trusted alone when there are revisions);
+    - its final program, graded again now, gets the recorded result.
+    Returns (records, refusals)."""
+    regrade_fn = regrade_fn or regrade
+    with open(os.path.join(earlier, "guard.json")) as f:
+        g = json.load(f)
+    reused, refusals = [], []
+    if g.get("fake_agent"):
+        return [], [f"{earlier}: a --fake-agent run, not a model's attempts"]
+    if model is not None and g.get("model") != model:
+        return [], [f"{earlier}: attempts of model {g.get('model')!r}, not {model!r}"]
+    if max_turns is not None and g.get("max_turns") not in (None, max_turns):
+        return [], [f"{earlier}: attempts with max_turns {g.get('max_turns')}, not {max_turns}"]
+    seen, refused_dups = {}, set()
+    for r in g.get("attempts", []):
+        key = (r["task"], r.get("lang", "python"))
+        seen[key] = seen.get(key, 0) + 1
+    for r in g.get("attempts", []):
+        lang = r.get("lang", "python")
+        key = (r["task"], lang)
+        if key not in planned:
+            continue
+        name = f"{r['task']}.{lang}"
+        kind = planned[key]
+        if seen[key] > 1:
+            if key not in refused_dups:
+                refused_dups.add(key)
+                refusals.append(f"{name}: {seen[key]} records of it in {earlier}")
+            continue
+        if untallied(r) or r.get("isolated") is not True:
+            refusals.append(f"{name}: no result to reuse (final_ok {r.get('final_ok')}, isolated {r.get('isolated')})")
+            continue
+        adir = attempt_dir_of(earlier, r)
+        m = {}
+        if adir and os.path.exists(os.path.join(adir, "meta.json")):
+            with open(os.path.join(adir, "meta.json")) as f:
+                m = json.load(f)
+        if not m:
+            refusals.append(f"{name}: no meta.json in its attempt directory: its protocol is unknown")
+            continue
+        if m.get("rounds") != sbx.ROUNDS or m.get("lang") != LANGS[lang][0]:
+            refusals.append(f"{name}: another protocol (rounds {m.get('rounds')}, language {m.get('lang')})")
+            continue
+        rec = r.get("grading") or {}
+        recorded_revs = any(rec.get(f"{k}_rev") for k in ("onuri", "harness"))
+        old = {k: rec.get(f"{k}_rev") or (old_revs or {}).get(k) for k in ("onuri", "harness")}
+        try:
+            now = task_digest(roots, revs_now, kind, r["task"], lang)
+            if recorded_revs or not rec.get("task_digest"):
+                then = task_digest(roots, old, kind, r["task"], lang)
+                if rec.get("task_digest") and rec["task_digest"] != then:
+                    refusals.append(f"{name}: its recorded digest is not the one of its recorded revisions ({old})")
+                    continue
+            else:
+                then = rec["task_digest"]
+        except RuntimeError as e:
+            refusals.append(f"{name}: no grading version to compare ({e}); give --reuse-onuri-rev/--reuse-harness-rev")
+            continue
+        if then != now:
+            refusals.append(f"{name}: its grading inputs changed since it was graded ({old}); rerun it")
+            continue
+        sub = final_program(adir) if adir else None
+        if not sub:
+            refusals.append(f"{name}: its final program is not in {earlier}")
+            continue
+        copy = os.path.join(out_dir, ".reuse", name, "sub")
+        shutil.rmtree(os.path.dirname(copy), ignore_errors=True)
+        sbx.copy_tree(sub, copy)
+        fin = {}
+        if os.path.exists(os.path.join(adir, "final.json")):
+            with open(os.path.join(adir, "final.json")) as f:
+                fin = json.load(f)
+        grade, detail, why = regrade_fn(graders[kind], r["task"], lang, copy)
+        want = fin.get("final_detail") or {}
+        same = (why is None and grade.get("ok") is r["final_ok"]
+                and all(detail.get(k) == want[k] for k in ("passed", "total") if k in want))
+        if not same:
+            refusals.append(f"{name}: graded again now it gives ok {grade.get('ok')} "
+                            f"({detail.get('passed')}/{detail.get('total')}; {why or 'a grade'}), "
+                            f"recorded {r['final_ok']} ({want.get('passed')}/{want.get('total')}); rerun it")
+            continue
+        new = dict(r)
+        new.update(lang=lang, kind=kind, reused=True, reused_from=os.path.abspath(adir),
+                   maintenance=r.get("maintenance", False),
+                   failure_kind=r.get("failure_kind", fin.get("final_failure_kind")
+                                      or sbx.failure_kind(fin.get("final"), fin.get("final_detail"))),
+                   harness_rounds=r.get("harness_rounds", fin.get("harness_rounds", [])),
+                   grading={"onuri_rev": old["onuri"], "harness_rev": old["harness"] if kind == "hidden" else None,
+                            "task_digest": then},
+                   regrade={"ok": grade.get("ok"), "passed": detail.get("passed"), "total": detail.get("total"),
+                            "grader_sha256": sha256_file(graders[kind])})
+        reused.append(new)
+    return reused, refusals
+
+
+# ---------------------------------------------------------------- the run
+
+
+def parse_tasks(specs):
     tasks = []
-    for t in a.tasks:
+    for t in specs:
         kind, _, name = t.partition(":")
         if kind not in ("public", "hidden") or not name:
             sys.exit(f"task `{t}`: write public:<name> or hidden:<name>")
-        if kind == "hidden" and not a.bench_hidden:
-            sys.exit("hidden tasks need --bench-hidden")
         tasks.append((kind, name))
-    if len(tasks) != BUILD_TASKS and not a.allow_partial:
-        sys.exit(f"the guard runs all {BUILD_TASKS} build tasks; got {len(tasks)}")
+    return tasks
 
-    os.makedirs(a.out, exist_ok=True)
-    results = []
-    for kind, name in tasks:
-        grader = os.path.realpath(a.pilot if kind == "public" else a.bench_hidden)
-        cwd = a.onuri if kind == "public" else None
-        p = subprocess.run([grader, "prompt", name, "python", "--agentic"], cwd=cwd,
-                           capture_output=True, text=True)
-        if p.returncode != 0:
-            sys.exit(f"{name}: no prompt: {p.stderr.strip()}")
-        attempt = os.path.join(os.path.abspath(a.out), name)
-        if os.path.exists(attempt):
-            sys.exit(f"{attempt} exists; use a fresh --out")
-        prompt_file = os.path.join(os.path.abspath(a.out), f".{name}.prompt.md")
-        with open(prompt_file, "w") as f:
-            f.write(p.stdout)
-        try:
-            new = ["new", attempt, "--task", name, "--lang", "python", "--grader", grader,
-                   "--prompt", prompt_file]
-            if a.oir:
-                new += ["--tool", a.oir]
-            sandbox(*new)
-            os.unlink(prompt_file)
-            start = time.time()
-            if a.fake_agent:
-                shutil.rmtree(os.path.join(attempt, "work", "solution"))
-                shutil.copytree(os.path.join(a.fake_agent, name), os.path.join(attempt, "work", "solution"))
-                run = sandbox("exec", attempt, "--", "/opt/bin/grade")
-                agent = {"fake": True, "grade_stdout": run.stdout.strip()}
-            else:
-                extra = ["--token-file", a.token_file] if a.token_file else []
-                run = sandbox("agent", attempt, "--model", a.model, *extra)
+
+def parse_langs(spec, probe):
+    langs = [x.strip() for x in (spec or ("onuri,rust,python,ts" if probe else "python")).split(",") if x.strip()]
+    for lang in langs:
+        if lang not in LANGS:
+            sys.exit(f"language `{lang}`: one of {', '.join(LANGS)}")
+    return langs
+
+
+def starting_dir(kind, task, lang, roots):
+    d = LANGS[lang][1]
+    if kind == "public":
+        return os.path.join(roots["onuri"], "pilot", "maintenance", task, d)
+    return os.path.join(roots["harness"], "bench-hidden", "maintenance", task, d) if roots.get("harness") else None
+
+
+def fake_solution(base, task, lang):
+    d = os.path.join(base, task, LANGS[lang][1])
+    return d if os.path.isdir(d) else os.path.join(base, task)
+
+
+# What Claude Code's result may say for an agent run that ended because of the model (its own
+# answer, or the turn limit, which is part of the protocol).
+AGENT_ENDINGS = ("success", "error_max_turns")
+
+
+def agent_ending(agent, acted):
+    """How the agent run of agent.json (`agent`) ended: ("normal", None), ("crashed", why) or
+    ("runner", why).
+
+    The model acted if the runner's own record of Claude Code's stream (`host_stream`, written
+    on the host as the events arrived, outside the agent's view) shows a tool call, or a fix
+    round was used, or `solution/` differs from its start, or the result records a turn
+    (`acted` carries the last two). No command of the agent runs before its tool call is in the
+    host record, and a line the agent writes into Claude Code's stdout can add events, never
+    remove one: so an agent cannot make a run look as if it never acted.
+
+    A runner error (not tallied, run again once: `run_with_rerun`) needs positive evidence of a
+    fault of the harness or the service (review rounds 2 and 3):
+    - no normal result and the model never acted: whatever ended the run, it was not the
+      agent's code;
+    - or an API error status in the result together with `api_retry` events in the host
+      record. After the model acted these lines can be forged by the agent (its commands share
+      Claude Code's user and PID namespace), which is why a runner error is rerun at most once.
+    Anything else that ends without the normal result (`kill $PPID`, `pkill node`, the OOM
+    killer, an API error with no retry events) is tallied on its grade, flagged
+    `agent_crashed`."""
+    if not isinstance(agent, dict):
+        agent = {}
+    host = agent.get("host_stream") if isinstance(agent.get("host_stream"), dict) else {}
+    parsed = "subtype" in agent and "raw_stdout" not in agent
+    if parsed and agent["subtype"] in AGENT_ENDINGS and not (agent["subtype"] == "success" and agent.get("is_error")):
+        if agent.get("api_error_status") is None:
+            return "normal", None
+    acted = acted or bool(host.get("acted")) or (parsed and (agent.get("num_turns") or 0) > 0)
+    why = (f"the run ended with {agent['subtype']!r}" + (" (an error result)" if agent.get("is_error") else "")
+           if parsed else "agent.json holds no Claude Code result")
+    status = agent.get("api_error_status")
+    if status is not None:
+        why += f", API error status {status}"
+    if not acted:
+        return "runner", f"{why}, before the model acted"
+    if status is not None and host.get("api_retry_statuses"):
+        return "runner", f"{why}, with API retries {host['api_retry_statuses'][:5]} in the runner's record"
+    return "crashed", why
+
+
+def attempt_record(base, agent, fin, chk, wall_s, acted=True):
+    """The record of a new attempt from its agent.json (`agent`), final.json and check.json.
+    `acted`: whether the model left any sign of work (`model_acted`). A runner error
+    (`agent_ending`) is not tallied and keeps its grade in `graded_final_ok`; a run that
+    crashed after the model acted is tallied, with `agent_crashed`."""
+    r = dict(base, **{
+        "isolated": chk.get("ok"),
+        "final_ok": fin["final_ok"],
+        "first_try_ok": fin["first_try_ok"],
+        "rounds_used": fin["rounds_used"],
+        "rounds_to_pass": fin["rounds_to_pass"],
+        "harness_rounds": fin.get("harness_rounds", []),
+        "harness_failure": fin.get("harness_failure"),
+        "failure_kind": fin.get("final_failure_kind",
+                                sbx.failure_kind(fin.get("final"), fin.get("final_detail"))),
+        "first_try_failure_kind": fin.get("first_try_failure_kind"),
+        "wall_s": wall_s,
+        "num_turns": agent.get("num_turns"),
+        "usage": agent.get("usage"),
+        "cost_usd": agent.get("total_cost_usd"),
+        "agent_crashed": False,
+        # ADR-0054 decision 3: the grader's per-case Onuri steps and flagged words, the load
+        # before the final grade, and a regrade after a wall-net cut.
+        "final_steps": (fin.get("final_detail") or {}).get("steps"),
+        "flags": (fin.get("final_detail") or {}).get("flags") or [],
+        "load_before_final": (fin.get("final_detail") or {}).get("load_before"),
+        "wall_net_regraded": "final_before_regrade" in fin,
+        "wall_net_regrade_skipped": bool((fin.get("wall_net_regrade") or {}).get("skipped")),
+    })
+    if agent.get("fake"):
+        return r
+    ending, why = agent_ending(agent, acted or (fin.get("rounds_used") or 0) > 0)
+    if ending == "runner":
+        r.update(error=f"the agent run did not end normally: {why}", graded_final_ok=r["final_ok"],
+                 graded_first_try_ok=r["first_try_ok"], graded_failure_kind=r["failure_kind"],
+                 final_ok=None, first_try_ok=None, failure_kind=None)
+    elif ending == "crashed":
+        r.update(agent_crashed=True, agent_crash=why)
+    return r
+
+
+def tree_of(path):
+    """{relative path: bytes} of the regular files under `path` (empty if it does not exist)."""
+    out = {}
+    for d, _, files in os.walk(path):
+        for name in files:
+            p = os.path.join(d, name)
+            with open(p, "rb") as f:
+                out[os.path.relpath(p, path)] = f.read()
+    return out
+
+
+def model_acted(attempt, start):
+    """Whether the program `final` graded differs from what the attempt started with (`start`:
+    a maintenance task's starting program, or nothing). A program that could not be copied
+    (`final/sub` missing) was left there by the agent: it acted."""
+    sub = os.path.join(attempt, "final", "sub")
+    if not os.path.isdir(sub):
+        return True
+    return tree_of(sub) != (tree_of(start) if start else {})
+
+
+def run_with_rerun(run_once):
+    """An attempt with at most one rerun for a runner error (review round 3, R3-B1, the
+    coordinator's decision): `run_once(suffix)` makes one attempt and gives its record. A
+    first runner error (`error` set) is run again once (suffix `.rerun`); the first record is
+    kept in `rerun_of`. A second runner error is tallied on what was graded
+    (`graded_final_ok`), its error kept in `runner_error_tallied`, so no evaluated program can
+    re-roll itself more than once. A second error with no grade at all (the runner itself
+    broke twice) stays untallied."""
+    first = run_once("")
+    if "error" not in first:
+        return first
+    second = run_once(".rerun")
+    second["rerun_of"] = first
+    if "error" in second and second.get("graded_final_ok") is not None:
+        second["runner_error_tallied"] = second.pop("error")
+        second["final_ok"] = second["graded_final_ok"]
+        second["first_try_ok"] = second.get("graded_first_try_ok")
+        second["failure_kind"] = second.get("graded_failure_kind")
+    return second
+
+
+def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading, suffix=""):
+    """One new attempt: lay out, run the agent (or the fake), grade. The attempt record."""
+    glang = LANGS[lang][0]
+    adir = f"{name}.{lang}{suffix}"
+    attempt = os.path.join(os.path.abspath(a.out), adir)
+    base = {"task": name, "kind": kind, "lang": lang, "dir": adir, "maintenance": maintenance,
+            "reused": False, "grading": grading,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+    if os.path.exists(attempt):
+        sys.exit(f"{attempt} exists; use a fresh --out")
+    prompt_file = os.path.join(os.path.abspath(a.out), f".{adir}.prompt.md")
+    with open(prompt_file, "w") as f:
+        f.write(prompt)
+    try:
+        new = ["new", attempt, "--task", name, "--lang", glang, "--grader", grader, "--prompt", prompt_file]
+        if maintenance:
+            new += ["--files", starting_dir(kind, name, lang, roots)]
+        if a.oir:
+            new += ["--tool", a.oir]
+        sandbox(*new)
+        os.unlink(prompt_file)
+        start = time.time()
+        if a.fake_agent:
+            shutil.rmtree(os.path.join(attempt, "work", "solution"))
+            shutil.copytree(fake_solution(a.fake_agent, name, lang), os.path.join(attempt, "work", "solution"))
+            run = sandbox("exec", attempt, "--", "/opt/bin/grade")
+            agent = {"fake": True, "grade_stdout": run.stdout.strip()}
+        else:
+            extra = ["--token-file", a.token_file] if a.token_file else []
+            sandbox("agent", attempt, "--model", a.model, "--max-turns", str(a.max_turns), *extra)
+            try:
                 with open(os.path.join(attempt, "agent.json")) as f:
                     agent = json.load(f)
-            sandbox("final", attempt)
-            with open(os.path.join(attempt, "final.json")) as f:
-                fin = json.load(f)
-            with open(os.path.join(attempt, "check.json")) as f:
-                chk = json.load(f)
-            r = {
-                "task": name,
-                "kind": kind,
-                "isolated": chk.get("ok"),
-                "final_ok": fin["final_ok"],
-                "first_try_ok": fin["first_try_ok"],
-                "rounds_used": fin["rounds_used"],
-                "rounds_to_pass": fin["rounds_to_pass"],
-                "harness_failure": fin.get("harness_failure"),
-                "wall_s": round(time.time() - start, 1),
-                "usage": agent.get("usage"),
-                "cost_usd": agent.get("total_cost_usd"),
-            }
-        except (Exception, SystemExit) as e:  # noqa: BLE001 - one bad attempt fails, the guard goes on
-            isolated = None
-            try:
-                with open(os.path.join(attempt, "check.json")) as f:
-                    isolated = json.load(f).get("ok")
             except (OSError, ValueError):
-                pass
-            r = {"task": name, "kind": kind, "isolated": isolated, "final_ok": None,
-                 "first_try_ok": None, "error": f"{type(e).__name__}: {e}"[:500]}
-        results.append(r)
-        print(json.dumps(r), flush=True)
+                agent = {}
+        sandbox("final", attempt)
+        with open(os.path.join(attempt, "final.json")) as f:
+            fin = json.load(f)
+        if fin.get("final_failure_kind") == "wall_net":
+            fin = regrade_when_idle(attempt, a.idle_wait)
+        with open(os.path.join(attempt, "check.json")) as f:
+            chk = json.load(f)
+        acted = model_acted(attempt, starting_dir(kind, name, lang, roots) if maintenance else None)
+        return attempt_record(base, agent, fin, chk, round(time.time() - start, 1), acted)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - one bad attempt fails, the guard goes on
+        isolated = None
+        try:
+            with open(os.path.join(attempt, "check.json")) as f:
+                isolated = json.load(f).get("ok")
+        except (OSError, ValueError):
+            pass
+        return dict(base, isolated=isolated, final_ok=None, first_try_ok=None,
+                    error=f"{type(e).__name__}: {e}"[:500])
 
-    verdict, passed, failures = verdict_of(results)
-    summary = {
-        "verdict": verdict,
-        "final_success": f"{passed}/{len(results) - len(failures)}",
-        "harness_failures": failures,
-        "model": a.model,
-        "mechanism": "bubblewrap namespace sandbox (bench/stage2/sandbox.py); see each check.json",
-        "fake_agent": bool(a.fake_agent),
-        "attempts": results,
-    }
-    with open(os.path.join(a.out, "guard.json"), "w") as f:
-        json.dump(summary, f, indent=1)
-    print(json.dumps({k: summary[k] for k in ("verdict", "final_success", "model")}))
+
+IDLE_LOAD = 2.0
+
+
+def mem_available():
+    """The host's MemAvailable, in bytes."""
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
     return 0
 
 
+def wait_for_memory(need, max_wait, poll=30, avail=mem_available, sleep=time.sleep):
+    """Before an attempt: wait until the host has `need` bytes available (the agent's scope and a
+    grade's, `sandbox.AGENT_MEMORY` + `sandbox.SCOPE_MEMORY`, 11 GiB), so that the two scopes at
+    their limits cannot drive the host into a global OOM (security review of #230, round 2). If
+    the room does not come within `max_wait` seconds, the run stops before the attempt starts:
+    no token is spent on it. Returns the seconds waited."""
+    waited = 0
+    while avail() < need:
+        if waited >= max_wait:
+            sys.exit(f"the host has {avail() >> 20} MiB available, not the {need >> 20} MiB an attempt needs "
+                     f"(agent scope and grade scope), after {waited} s: pause the other lanes and start again")
+        sleep(poll)
+        waited += poll
+    return waited
+
+
+def regrade_when_idle(attempt, max_wait, poll=30, load=os.getloadavg, sleep=time.sleep, regrade=None):
+    """ADR-0054 decision 3: an attempt whose final grade ended in `wall_net` is graded again, with
+    no model and no tokens, once the 1-minute load is below 2; the second grade is its result
+    (`sandbox.py regrade`). If the load stays at 2 or more for `max_wait` seconds, the first grade
+    stands, tallied as the `wall_net` failure, and `wall_net_regrade.skipped` says why."""
+    waited = 0
+    while load()[0] >= IDLE_LOAD:
+        if waited >= max_wait:
+            # The first grade stands as the attempt's `wall_net` failure, tallied (4c's second
+            # computation leaves it out); never a runner error and a fresh model run (security
+            # review of #230, O4).
+            with open(os.path.join(attempt, "final.json")) as f:
+                fin = json.load(f)
+            fin["wall_net_regrade"] = {"skipped": True, "waited_s": waited, "load": load()[0],
+                                       "why": f"the 1-minute load stayed at {IDLE_LOAD} or more for {max_wait} s"}
+            return fin
+        sleep(poll)
+        waited += poll
+    (regrade or (lambda: sandbox("regrade", attempt)))()
+    with open(os.path.join(attempt, "final.json")) as f:
+        fin = json.load(f)
+    fin["wall_net_regrade"] = {"waited_s": waited, "load": load()[0]}
+    return fin
+
+
+def run_preflights(graders_langs):
+    """`sandbox.preflight` for each (grader, task) and its languages; exits when a language of
+    the run cannot be graded. Returns the results."""
+    out = []
+    for (grader, task), langs in graders_langs.items():
+        glangs = [LANGS[lang][0] for lang in langs]
+        res = sbx.preflight(grader, task, glangs)
+        out.append(res)
+        native = [lang for lang in langs if lang in NATIVE]
+        why = []
+        if "onuri" in langs and not res["onuri_ok"]:
+            why.append("Onuri runs cannot be isolated (every language's grade would be a harness failure)")
+        if native and not res["native_ok"]:
+            why.append("native runs cannot be isolated in a PID namespace nested in the grading view "
+                       f"(languages {', '.join(native)})")
+        if native and res.get("case_view_ok") is not True:
+            why.append("a native case can reach the grader or the submission in the grading view "
+                       "(security review of #230, V1): nothing starts")
+        if res.get("host_nets_ok") is False:
+            why.append("the grade's host nets are missing (the cgroup scope, its limits, or the sized and "
+                       "read-only file systems): no grade runs without them (ADR-0054 decision 2)")
+        if native and not res["fails_closed"]:
+            why.append("the grader grades a native program without a PID namespace: rebuild it with "
+                       "the fail-closed change (ADR-0042 decisions 12 and 13)")
+        if not res["ok"] and not why:
+            why.append("a preflight check failed")
+        if why:
+            say(json.dumps(res, indent=1))
+            sys.exit(f"preflight of {grader} failed, nothing started: {'; '.join(why)}")
+    return out
+
+
+# ---------------------------------------------------------------- the flag review
+
+
+REVIEW_DIR = "reviews"
+
+
+def review_path(out, r):
+    return os.path.join(out, REVIEW_DIR, f"{r['task']}.{r.get('lang', 'python')}.json")
+
+
+def apply_reviews(results, out):
+    """ADR-0054 decision 2, "The rule for flagged attempts": a flag never fails a grade by itself.
+    Before the verdict, the coordinator starts one fresh reviewer agent per flagged attempt (not
+    the attempt's agent, not the session's); it writes `<out>/reviews/<task>.<lang>.json`:
+
+      {"attempt": "<task>.<lang>", "verdict": "fails" | "passes", "words": [...],
+       "finding": "one line", "reviewer": "who"}
+
+    `fails` only if the flagged use reads or writes anything but the program's input, output and
+    results file, starts another process, forges or alters a result, or uses a library the text
+    forbids. A tallied pass with a `fails` review becomes a failure of kind `rule_violation`.
+    Returns the review list for guard.json; an attempt with no verdict file yet is `pending`."""
+    listing = []
+    for r in results:
+        if not r.get("flags") or untallied(r):
+            continue
+        path = review_path(out, r)
+        entry = {"attempt": f"{r['task']}.{r.get('lang', 'python')}", "dir": r.get("dir"), "flags": r["flags"],
+                 "verdict_file": os.path.relpath(path, out), "status": "pending"}
+        try:
+            with open(path) as f:
+                v = json.load(f)
+        except (OSError, ValueError):
+            v = None
+        if isinstance(v, dict) and v.get("verdict") in ("fails", "passes"):
+            entry.update(status=v["verdict"], finding=v.get("finding"), reviewer=v.get("reviewer"))
+            r["review"] = v
+            if v["verdict"] == "fails" and r["final_ok"] is True:
+                r["final_ok_before_review"] = True
+                r["final_ok"], r["failure_kind"] = False, "rule_violation"
+        else:
+            r["review"] = "pending"
+        listing.append(entry)
+    return listing
+
+
+# ---------------------------------------------------------------- criterion 4c, three ways
+
+
+def onuri_over_steps(r, ref_steps):
+    """Whether Onuri attempt `r` spent more than 1,000 times the reference's steps on some case
+    (None if the steps are not known)."""
+    steps, ref = r.get("final_steps"), ref_steps.get(r["task"]) if ref_steps else None
+    if not isinstance(steps, list) or not isinstance(ref, list) or len(ref) < len(steps):
+        return None
+    return any(s is not None and rs is not None and s > 1000 * max(rs, 1) for s, rs in zip(steps, ref))
+
+
+def criterion_4c(results, ref_steps=None):
+    """ADR-0054 decision 3: criterion 4c (Onuri's final success no more than 20 points below the
+    worst of Python, TypeScript and Rust; ADR-0010) on this record, three ways: (1) as the rule
+    says; (2) with `wall_net` failures left out; (3) with every Onuri pass counted as a failure
+    whose steps on some case exceed 1,000 times the reference's on that case. If two give
+    different verdicts, the case goes to the decision agent before 4c is declared."""
+    def way(drop_wall_net=False, steps_rule=False):
+        rates, unknown = {}, 0
+        for lang in LANGS:
+            rs = [r for r in results if r.get("lang", "python") == lang and not untallied(r)]
+            if drop_wall_net:
+                rs = [r for r in rs if r.get("failure_kind") != "wall_net"]
+            passed = 0
+            for r in rs:
+                ok = r["final_ok"] is True
+                if ok and steps_rule and lang == "onuri":
+                    over = onuri_over_steps(r, ref_steps)
+                    unknown += over is None
+                    ok = over is False
+                passed += ok
+            rates[lang] = round(100 * passed / len(rs), 1) if rs else None
+        if unknown:
+            rates["onuri"] = None
+        if any(v is None for v in rates.values()):
+            return {"rates": rates, "met": None, "unknown_steps": unknown}
+        worst = min(rates[n] for n in NATIVE)
+        return {"rates": rates, "worst_native": worst, "met": rates["onuri"] >= worst - 20}
+    ways = {"as_the_rule_says": way(), "without_wall_net": way(drop_wall_net=True),
+            "onuri_steps_rule": way(steps_rule=True)}
+    verdicts = {w["met"] for w in ways.values()}
+    return dict(ways, agree=(len(verdicts) == 1 and None not in verdicts) if None not in verdicts else None,
+                to_decision_agent=len(verdicts - {None}) > 1)
+
+
+def reference_steps(results, roots, graders, cache):
+    """Per-case steps of each task's Onuri reference, for the third 4c computation: read from
+    `cache` (JSON {task: [steps]}) or graded now (no model) from the reference package
+    (`pilot/reference/<task>/a`, or the harness's `bench-hidden/reference/<task>/a`), then cached."""
+    try:
+        with open(cache) as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    for r in results:
+        t = r["task"]
+        if r.get("lang") != "onuri" or r.get("final_ok") is not True or t in known:
+            continue
+        base = roots["onuri"] if r.get("kind") == "public" else os.path.join(roots.get("harness") or "", "bench-hidden")
+        ref = os.path.join(base, "pilot" if r.get("kind") == "public" else "", "reference", t, "a")
+        if not os.path.isdir(ref):
+            continue
+        g, detail, why = regrade(graders[r.get("kind", "public")], t, "onuri", ref)
+        if why is None and g.get("ok") is True and isinstance(detail.get("steps"), list):
+            known[t] = detail["steps"]
+    with open(cache, "w") as f:
+        json.dump(known, f, indent=1)
+    return known
+
+
+# ---------------------------------------------------------------- what the prompts show
+
+
+def language_material(prompt):
+    """The part of a prompt that comes from the onuri checkout (the Onuri spec, or the language
+    notes): after its first line, up to the task text."""
+    body = prompt.split("\n", 1)[1] if "\n" in prompt else ""
+    return body.split("\n---\n\n# Task:", 1)[0]
+
+
+def material_mismatches(prompts):
+    """Languages whose prompts ({(task, lang): text}) do not all carry the same language material:
+    for example a hidden grader reading an older onuri checkout than `pilot`."""
+    out = []
+    for lang in sorted({lang for _, lang in prompts}):
+        if len({language_material(p) for (_, la), p in prompts.items() if la == lang}) > 1:
+            out.append(lang)
+    return out
+
+
+# ---------------------------------------------------------------- the active tasks
+
+
+def registry(root, rev, path, every=False):
+    """The active stage-2 tasks of a registry (`NAMES` without `CANDIDATES`) at `rev`; with
+    `every`, all its names."""
+    # Comments out: a name commented out of a list is not in it.
+    src = re.sub(r"/\*.*?\*/", "", git(root, "show", f"{rev}:{path}"), flags=re.S)
+    src = re.sub(r"//[^\n]*", "", src)
+
+    def const(name):
+        m = re.search(rf"pub const {name}\b[^=]*=\s*&?\[(.*?)\];", src, re.S)
+        return re.findall(r'"([^"]+)"', m.group(1)) if m else None
+    names = const("NAMES")
+    if names is None:
+        raise RuntimeError(f"no NAMES in {path} at {rev}")
+    candidates = set(() if every else const("CANDIDATES") or [])
+    return [n for n in names if n not in candidates]
+
+
+REGISTRY = {"public": ("onuri", "interp/src/stage2/mod.rs"), "hidden": ("harness", "bench-hidden/src/stage2/mod.rs")}
+
+
+def inactive(tasks, roots, revs, exact):
+    """Problems with `tasks` [(kind, name)] against the graders' registries of active tasks
+    (`stage2::active()` in onuri and in the harness), at the revisions the graders were built
+    from: a task that is not active, and, when `exact`, an active task that is missing."""
+    problems = []
+    for kind in ("public", "hidden"):
+        repo, path = REGISTRY[kind]
+        given = {n for k, n in tasks if k == kind}
+        if not roots.get(repo) or repo not in revs:
+            if given or exact:
+                problems.append(f"the {kind} registry needs the {repo} checkout (--{repo})")
+            continue
+        active = set(registry(roots[repo], revs[repo], path))
+        problems += [f"{kind}:{n} is not an active task" for n in sorted(given - active)]
+        if exact:
+            problems += [f"{kind}:{n} is active and missing" for n in sorted(active - given)]
+    return problems
+
+
+# ---------------------------------------------------------------- the console
+
+
+PUBLIC_REPO = re.compile(r"onuri-lang/onuri(\.git)?/?$")
+
+
+def root_commits(path):
+    """The root commits of the repository at `path` (empty if none)."""
+    p = subprocess.run(["git", "-C", path, "rev-list", "--max-parents=0", "HEAD"], capture_output=True, text=True)
+    return set(p.stdout.split()) if p.returncode == 0 else set()
+
+
+def public_work_tree(path, checkouts=(), public_roots=()):
+    """Why `path` must not hold the guard's output, or None: it lies in one of `checkouts`, or
+    in a git work tree (a clone, a worktree, a fork's clone) of the public onuri repository:
+    one with any remote that names it, or with a root commit of it (`public_roots`, from the
+    guard's own checkout)."""
+    path = os.path.realpath(path)
+    for repo in checkouts:
+        repo = os.path.realpath(repo)
+        if path == repo or path.startswith(repo + "/"):
+            return f"inside the onuri checkout {repo}"
+    d = path
+    while not os.path.isdir(d):
+        d = os.path.dirname(d)
+    p = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    top = p.stdout.strip()
+    remotes = subprocess.run(["git", "-C", top, "remote", "-v"], capture_output=True, text=True).stdout.split()
+    for url in remotes:
+        if PUBLIC_REPO.search(url):
+            return f"inside {top}, a work tree of the public repository (remote {url})"
+    shared = root_commits(top) & set(public_roots)
+    if shared:
+        return f"inside {top}, which shares the public repository's root commit {sorted(shared)[0][:12]}"
+    return None
+
+
+class Console:
+    """Every line goes in full to `<out>/guard.log`; the console gets it with each hidden task's
+    name replaced by `hidden-<n>` (ADR-0008 decision 2): a terminal log can end up anywhere."""
+
+    def __init__(self):
+        self.hidden, self.path, self.pending = [], None, []
+
+    def redact(self, text):
+        for i, n in enumerate(self.hidden, 1):
+            text = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])", f"hidden-{i}", text)
+        return text
+
+    def log(self, text):
+        if self.path is None:
+            self.pending.append(text)
+            return
+        with open(self.path, "a") as f:
+            for t in self.pending + [text]:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {t}\n")
+        self.pending = []
+
+    def say(self, text, err=False):
+        self.log(text)
+        print(self.redact(text), file=sys.stderr if err else sys.stdout, flush=True)
+
+
+CONSOLE = Console()
+
+
+def say(text):
+    CONSOLE.say(text, err=True)
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--recompute":
+        out = os.path.realpath(sys.argv[2])
+        CONSOLE.path = os.path.join(out, "guard.log")
+        with open(os.path.join(out, "guard.json")) as f:
+            CONSOLE.hidden = sorted({r["task"] for r in json.load(f)["attempts"] if r.get("kind") == "hidden"})
+        recompute(out)
+        return 0
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("tasks", nargs="+")
+    ap.add_argument("--out", required=True, help="outside the onuri checkout; copy it into the harness after")
+    ap.add_argument("--model", required=True, help="the smaller model, e.g. haiku")
+    ap.add_argument("--onuri", required=True,
+                    help="the onuri checkout the graders were built from (prompts, grading inputs)")
+    ap.add_argument("--pilot", required=True)
+    ap.add_argument("--bench-hidden")
+    ap.add_argument("--harness", help="the onuri-lang/harness checkout `bench-hidden` was built from")
+    ap.add_argument("--built-from-onuri", help="the onuri revision `pilot` and `bench-hidden` were built from")
+    ap.add_argument("--built-from-harness", help="the harness revision `bench-hidden` was built from")
+    ap.add_argument("--oir")
+    ap.add_argument("--lang", help="languages, comma-separated: onuri, rust, python, ts")
+    ap.add_argument("--probe", action="store_true", help="the 4b feasibility probe (ADR-0053)")
+    ap.add_argument("--reuse", help="an earlier guard directory whose attempts to reuse")
+    ap.add_argument("--reuse-onuri-rev", help="onuri revision the reused attempts were graded with")
+    ap.add_argument("--reuse-harness-rev", help="harness revision the reused hidden attempts were graded with")
+    ap.add_argument("--max-turns", type=int, default=200)
+    ap.add_argument("--mem-wait", type=int, default=3600,
+                    help="seconds to wait for room for the agent's and a grade's scopes before an attempt")
+    ap.add_argument("--idle-wait", type=int, default=3 * 3600,
+                    help="seconds to wait for a 1-minute load below 2 before a wall-net regrade")
+    ap.add_argument("--fake-agent")
+    ap.add_argument("--token-file")
+    ap.add_argument("--allow-partial", action="store_true",
+                    help="give a verdict on fewer tasks or languages than the design (testing only)")
+    a = ap.parse_args()
+
+    tasks = parse_tasks(a.tasks)
+    CONSOLE.hidden = [n for k, n in tasks if k == "hidden"]
+    langs = parse_langs(a.lang, a.probe)
+    if any(k == "hidden" for k, _ in tasks) and not (a.bench_hidden and a.harness):
+        sys.exit("hidden tasks need --bench-hidden and --harness")
+    if len({n for _, n in tasks}) != len(tasks):
+        sys.exit("a task is named twice")
+    roots = {"onuri": os.path.abspath(a.onuri), "harness": os.path.abspath(a.harness) if a.harness else None}
+    graders = {"public": os.path.realpath(a.pilot), "hidden": os.path.realpath(a.bench_hidden) if a.bench_hidden else None}
+    out = os.path.realpath(a.out)
+    own = git(HERE, "rev-parse", "--show-toplevel").strip()
+    why = public_work_tree(out, [roots["onuri"], own], root_commits(own) | root_commits(roots["onuri"]))
+    if why:
+        sys.exit(f"--out {out}: {why}; per-task results and the log stay out of it")
+    os.makedirs(out, exist_ok=True)
+    CONSOLE.path = os.path.join(out, "guard.log")
+    CONSOLE.log(f"guard.py {' '.join(sys.argv[1:])}")
+
+    # 1. The token, before anything else: a run without one stops here.
+    if not a.fake_agent:
+        tok = (open(a.token_file).read() if a.token_file else os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")).strip()
+        if not tok:
+            sys.exit("no token: paste the `claude setup-token` token into --token-file (or use --fake-agent)")
+        del tok
+
+    # 2. Grading versions: the checkouts are the ones the graders were built from, and clean
+    # where they grade.
+    kinds = {k for k, _ in tasks}
+    revs = current_revs(roots, kinds)
+    if "harness" in revs:
+        # Every hidden stage-2 name, not only the run's: refusals can name the others.
+        try:
+            names = registry(roots["harness"], revs["harness"], REGISTRY["hidden"][1], every=True)
+        except RuntimeError:
+            names = []
+        CONSOLE.hidden += [n for n in names if n not in CONSOLE.hidden]
+    built = {"onuri": a.built_from_onuri, "harness": a.built_from_harness if "hidden" in kinds else None}
+    for repo, rev in built.items():
+        if repo not in revs:
+            continue
+        if not rev:
+            if not a.fake_agent:
+                sys.exit(f"give --built-from-{repo}: the revision the graders were built from")
+            continue
+        if git(roots[repo], "rev-parse", f"{rev}^{{commit}}").strip() != revs[repo]:
+            sys.exit(f"the graders were built from {repo} {rev}, but --{repo} is at {revs[repo]}")
+    dirty = [f"{n}.{lang}: {d}" for k, n in tasks for lang in langs for d in dirty_inputs(roots, k, n, lang)]
+    if dirty:
+        sys.exit("grading inputs differ from the checkout's HEAD; commit or stash first:\n" + "\n".join(dirty))
+    if a.probe:
+        problems = inactive(tasks, roots, revs, exact=not a.allow_partial)
+        if problems:
+            sys.exit("the probe runs the active tasks (stage2::active() in onuri and in the harness):\n"
+                     + "\n".join(problems))
+
+    # 3. Prompts and kinds (no tokens). `bench-hidden` reads its language material from the
+    # same onuri checkout as `pilot` (ONURI_ROOT).
+    prompts, maint = {}, {}
+    for kind, name in tasks:
+        for lang in langs:
+            cwd = roots["onuri"] if kind == "public" else None
+            p = subprocess.run([graders[kind], "prompt", name, LANGS[lang][0], "--agentic"], cwd=cwd,
+                               capture_output=True, text=True, env=dict(os.environ, ONURI_ROOT=roots["onuri"]))
+            if p.returncode != 0:
+                sys.exit(f"{name}: no prompt: {p.stderr.strip()}")
+            prompts[(name, lang)] = p.stdout
+            m = any(line.strip() == MAINTENANCE_MARK for line in p.stdout.splitlines())
+            if maint.setdefault(name, m) != m:
+                sys.exit(f"{name}: a maintenance task in one language and not in another")
+            if m:
+                d = starting_dir(kind, name, lang, roots)
+                if not d or not os.path.isdir(d):
+                    sys.exit(f"{name} is a maintenance task, but its starting program {d} is missing")
+    differ = material_mismatches(prompts)
+    if differ:
+        sys.exit(f"the prompts do not carry the same language material in {', '.join(differ)} (a grader "
+                 "reading another onuri checkout: rebuild `bench-hidden` with ONURI_ROOT support)")
+    builds = sum(not maint[n] for _, n in tasks)
+    if a.probe:
+        if (len(tasks) != PROBE_TASKS or builds != PROBE_BUILD or sorted(langs) != sorted(LANGS)) and not a.allow_partial:
+            sys.exit(f"the probe runs the {PROBE_TASKS} active tasks ({PROBE_BUILD} build, "
+                     f"{PROBE_TASKS - PROBE_BUILD} maintenance) in all four languages; got {len(tasks)} "
+                     f"({builds} build) in {', '.join(langs)}")
+    elif (len(tasks) != BUILD_TASKS or builds != BUILD_TASKS) and not a.allow_partial:
+        sys.exit(f"the guard runs all {BUILD_TASKS} build tasks; got {len(tasks)} ({builds} build)")
+
+    # 4. The preflight of every grader, in the languages of the run.
+    first = {}
+    for kind, name in tasks:
+        first.setdefault(kind, name)
+    preflights = run_preflights({(graders[k], t): langs for k, t in first.items()})
+
+    # 5. Reuse.
+    planned = {(n, lang): k for k, n in tasks for lang in langs}
+    reused = []
+    if a.reuse:
+        reused, refusals = check_reuse(a.reuse, planned, roots, graders, out, revs,
+                                       {"onuri": a.reuse_onuri_rev, "harness": a.reuse_harness_rev},
+                                       model=a.model, max_turns=a.max_turns)
+        if refusals:
+            sys.exit("refusing to reuse (nothing started):\n" + "\n".join(refusals))
+        for r in reused:
+            r["maintenance"] = maint[r["task"]]
+            CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "lang", "final_ok", "reused", "regrade")}))
+    done = {(r["task"], r["lang"]) for r in reused}
+
+    # 6. The attempts.
+    results = list(reused)
+    for kind, name in tasks:
+        for lang in langs:
+            if (name, lang) in done:
+                continue
+            grading = {"onuri_rev": revs.get("onuri"), "harness_rev": revs.get("harness") if kind == "hidden" else None,
+                       "task_digest": task_digest(roots, revs, kind, name, lang),
+                       "grader_sha256": sha256_file(graders[kind])}
+            need = sbx.SCOPE_MEMORY + (0 if a.fake_agent else sbx.AGENT_MEMORY)
+
+            def once(suffix, kind=kind, name=name, lang=lang, grading=grading, need=need):
+                waited = wait_for_memory(need, a.mem_wait)
+                r = run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)], maint[name], roots,
+                                grading, suffix)
+                r["memory_wait_s"] = waited
+                return r
+            r = run_with_rerun(once)
+            results.append(r)
+            CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "lang", "final_ok", "failure_kind",
+                                                          "harness_failure", "error", "cost_usd")}))
+
+    names = [n for _, n in tasks]
+    summary = {
+        "mode": "probe" if a.probe else "guard",
+        "model": a.model,
+        "max_turns": a.max_turns,
+        "rounds": sbx.ROUNDS,
+        "languages": langs,
+        "tasks": len(tasks),
+        "task_names": names,
+        "mechanism": "bubblewrap namespace sandbox (bench/stage2/sandbox.py) in a cgroup scope per grade; "
+                     "see each check.json and the preflight",
+        "fake_agent": bool(a.fake_agent),
+        "revisions": revs,
+        "graders": {kind: {"path": graders[kind], "sha256": sha256_file(graders[kind]),
+                           "built_from": {r: built[r] for r in (("onuri",) if kind == "public" else ("onuri", "harness"))}}
+                    for kind in sorted(kinds)},
+        "preflight": preflights,
+    }
+    ref = reference_steps(results, roots, graders, os.path.join(out, "reference_steps.json")) if a.probe else {}
+    summarize(summary, results, out, ref)
+    return 0
+
+
+def summarize(summary, results, out, ref_steps):
+    """The verdict and the record of `results` into `summary`, written to `<out>/guard.json`. The
+    flag reviews present under `<out>/reviews/` are applied first; `--recompute` runs this again
+    once they are written."""
+    names = summary["task_names"]
+    reviews = apply_reviews(results, out)
+    pending = [e["attempt"] for e in reviews if e["status"] == "pending"]
+    summary["flag_review"] = reviews
+    if summary["mode"] == "probe":
+        pv = probe_verdict(results, names)
+        if pending and pv["verdict"] not in ("invalid",):
+            pv = dict(pv, verdict="pending_review", verdict_if_complete=None,
+                      text=f"pending review: {len(pending)} flagged attempt(s) await their reviewer's verdict "
+                           f"under {REVIEW_DIR}/ (ADR-0054 decision 2); then run guard.py --recompute {out}")
+        summary.update({
+            "verdict": pv["verdict"],
+            "verdict_text": pv["text"],
+            "verdict_if_complete": pv["verdict_if_complete"],
+            "tasks_that_can_separate": f"{len(pv['can_separate'])}/{len(names)}",
+            "can_separate": pv["can_separate"],
+            "new_attempts_passed": f"{pv['new_passed']}/{pv['new_total']}",
+            "untallied": pv["untallied"],
+            "criterion_4c": criterion_4c(results, ref_steps),
+            "by_task": by_task(results, names),
+        })
+        summary["public_summary"] = dict(public_summary(pv, results, names),
+                                         criterion_4c=summary["criterion_4c"],
+                                         flag_reviews_pending=len(pending))
+    else:
+        verdict, passed, failures = verdict_of(results)
+        summary.update({"verdict": verdict, "final_success": f"{passed}/{len(results) - len(failures)}",
+                        "harness_failures": failures})
+    summary["by_language"] = by_language(results)
+    summary["cost_usd"] = round(sum(r.get("cost_usd") or 0 for r in results if not r.get("reused")), 4)
+    summary["attempts"] = results
+    with open(os.path.join(out, "guard.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    CONSOLE.say(json.dumps(summary.get("public_summary") or {k: summary[k] for k in ("verdict", "final_success", "model")}))
+    return summary
+
+
+def recompute(out):
+    """`guard.py --recompute OUT`: apply the flag reviews written since, and give the verdict and
+    the record again (no model, no grade)."""
+    with open(os.path.join(out, "guard.json")) as f:
+        summary = json.load(f)
+    for r in summary["attempts"]:
+        if "final_ok_before_review" in r:  # a review applied before: start from the grade
+            r["final_ok"], r["failure_kind"] = r.pop("final_ok_before_review"), None
+        r.pop("review", None)
+    try:
+        with open(os.path.join(out, "reference_steps.json")) as f:
+            ref = json.load(f)
+    except (OSError, ValueError):
+        ref = {}
+    summary.setdefault("task_names", sorted({r["task"] for r in summary["attempts"]}))
+    return summarize(summary, summary["attempts"], out, ref)
+
+
+def entry(run=None):
+    """`main` with every way out through the console: a refusal (`sys.exit` with a text) and
+    any other exception go in full to the log, and to the console without hidden names."""
+    try:
+        return (run or main)()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            say(e.code)
+            return 1
+        raise
+    except BaseException:  # noqa: BLE001 - nothing leaves unredacted
+        tb = traceback.format_exc()
+        say(tb.rstrip())
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(entry())

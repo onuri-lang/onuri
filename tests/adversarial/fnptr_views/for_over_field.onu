@@ -1,0 +1,17 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s4.onu
+// for-in over an array field of a struct holding a fn pointer
+struct S {
+    arr: [u32; 4],
+    f: fn(u32) -> u32,
+}
+fn dbl(x: u32) -> u32 { return x * 2; }
+#[entry]
+fn main() -> u32 {
+    let s = S { arr: [1, 2, 3, 4], f: dbl };
+    var t: u32 = 0;
+    for x in &s.arr {
+        t = t + x;
+    }
+    let g = s.f;
+    return g(t);
+}

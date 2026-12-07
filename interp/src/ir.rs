@@ -6,6 +6,8 @@ pub mod wire;
 
 pub use prune::prune;
 
+use std::collections::{HashMap, HashSet};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ty {
     Int {
@@ -471,12 +473,34 @@ impl Func {
 /// writes the name with fields. `check::verify` rejects a module that gives one name two
 /// different field lists, so the first one is the one.
 #[derive(Debug, Default)]
-pub struct Structs<'m>(std::collections::HashMap<&'m str, &'m [Ty]>);
+pub struct Structs<'m> {
+    defs: HashMap<&'m str, &'m [Ty]>,
+    /// The names whose definition holds a function pointer type at any depth, through other
+    /// names too: computed once, without recursion over names ([`Structs::has_fnptr`], #220).
+    fnptr: HashSet<&'m str>,
+}
+
+/// Calls `name` on every struct written by name only inside `t`, and returns whether `t`
+/// holds a function pointer type outside them (the written type only, no definition).
+fn scan_written<'t>(t: &'t Ty, mut name: impl FnMut(&'t str)) -> bool {
+    let mut fnptr = false;
+    let mut stack = vec![t];
+    while let Some(t) = stack.pop() {
+        match t {
+            Ty::FnPtr(_) => fnptr = true,
+            Ty::Ptr { pointee: e, .. } | Ty::Array(e, _) => stack.push(e),
+            Ty::Struct(n, fs) if fs.is_empty() => name(n),
+            Ty::Struct(_, fs) => stack.extend(fs),
+            _ => {}
+        }
+    }
+    fnptr
+}
 
 impl<'m> Structs<'m> {
     /// The field list the module gives the struct `name`, when it writes one with fields.
     pub fn defined(&self, name: &str) -> Option<&'m [Ty]> {
-        self.0.get(name).copied()
+        self.defs.get(name).copied()
     }
 
     /// The fields of the struct type `Struct(name, fs)`: `fs` itself, or for the name-only
@@ -494,34 +518,60 @@ impl<'m> Structs<'m> {
 
     /// Whether `t`, or a type inside it at any depth (a field, an element, a pointee, a
     /// function pointer's signature), satisfies `f`, looking through a struct written by name
-    /// only into its definition (each name once, so a struct that points at itself ends).
+    /// only into its definition (each name once, so a struct that points at itself ends). A
+    /// worklist, not recursion over names: a long chain of names cannot overflow the stack.
     pub fn any_inside(&self, t: &Ty, f: &impl Fn(&Ty) -> bool) -> bool {
-        fn go(st: &Structs, t: &Ty, f: &impl Fn(&Ty) -> bool, seen: &mut Vec<String>) -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(t) = stack.pop() {
             if f(t) {
                 return true;
             }
             match t {
-                Ty::Ptr { pointee: e, .. } | Ty::Array(e, _) => go(st, e, f, seen),
+                Ty::Ptr { pointee: e, .. } | Ty::Array(e, _) => stack.push(e),
                 Ty::Struct(n, fs) if fs.is_empty() => {
-                    if seen.contains(n) {
-                        return false;
+                    if seen.insert(n.as_str())
+                        && let Some(fs) = self.defined(n)
+                    {
+                        stack.extend(fs);
                     }
-                    seen.push(n.clone());
-                    st.defined(n)
-                        .is_some_and(|fs| fs.iter().any(|t| go(st, t, f, seen)))
                 }
-                Ty::Struct(_, fs) => fs.iter().any(|t| go(st, t, f, seen)),
-                Ty::FnPtr(s) => s.params.iter().chain([&s.ret]).any(|t| go(st, t, f, seen)),
-                _ => false,
+                Ty::Struct(_, fs) => stack.extend(fs),
+                Ty::FnPtr(s) => stack.extend(s.params.iter().chain([&s.ret])),
+                _ => {}
             }
         }
-        go(self, t, f, &mut Vec::new())
+        false
     }
 
     /// [`Ty::has_fnptr`] that also looks through a struct written by name only: a function
-    /// pointer field of its definition counts (ADR-0038 decision 8).
+    /// pointer field of its definition counts (ADR-0038 decision 8). Walks only the written
+    /// type; a name is looked up in the set [`Module::structs`] computed once (#220).
     pub fn has_fnptr(&self, t: &Ty) -> bool {
-        self.any_inside(t, &|t| matches!(t, Ty::FnPtr(_)))
+        let mut named = false;
+        scan_written(t, |n| named |= self.fnptr.contains(n)) || named
+    }
+
+    /// Fills [`Structs::fnptr`] from the definitions: the names whose own fields hold a
+    /// function pointer, then, backwards along "is named inside the definition of", every
+    /// name that reaches one of them. Linear in the size of the definitions.
+    fn close_fnptr(&mut self) {
+        let mut users: HashMap<&'m str, Vec<&'m str>> = HashMap::new();
+        let mut work = Vec::new();
+        for (&n, &fs) in &self.defs {
+            let mut direct = false;
+            for f in fs {
+                direct |= scan_written(f, |inner| users.entry(inner).or_default().push(n));
+            }
+            if direct {
+                work.push(n);
+            }
+        }
+        while let Some(n) = work.pop() {
+            if self.fnptr.insert(n) {
+                work.extend(users.get(n).into_iter().flatten().copied());
+            }
+        }
     }
 
     /// The fields of the struct `t` points at, resolved as [`Structs::fields`]; `None` when
@@ -585,7 +635,7 @@ impl Module {
             match t {
                 Ty::Struct(n, fs) => {
                     if !fs.is_empty() {
-                        s.0.entry(n.as_str()).or_insert(fs.as_slice());
+                        s.defs.entry(n.as_str()).or_insert(fs.as_slice());
                     }
                     fs.iter().for_each(|f| walk(f, s));
                 }
@@ -601,13 +651,14 @@ impl Module {
         let mut s = Structs::default();
         for (n, fs) in &self.struct_defs {
             if !fs.is_empty() {
-                s.0.entry(n.as_str()).or_insert(fs.as_slice());
+                s.defs.entry(n.as_str()).or_insert(fs.as_slice());
             }
         }
         for (_, fs) in &self.struct_defs {
             fs.iter().for_each(|f| walk(f, &mut s));
         }
         self.each_ty(|t| walk(t, &mut s));
+        s.close_fnptr();
         s
     }
 

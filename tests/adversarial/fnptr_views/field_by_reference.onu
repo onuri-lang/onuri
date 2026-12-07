@@ -1,0 +1,15 @@
+// Adversarial corpus (#225): reviewers' scratch rev225/s8.onu
+// whole-array field passed by reference, iterated by callee (should be fine)
+struct S {
+    arr: [u32; 4],
+    f: fn(u32) -> u32,
+}
+fn dbl(x: u32) -> u32 { return x * 2; }
+fn sum(v: &[u32; 4]) -> u32 { var t = 0u32; var i = 0u32; while i < 4 { t = t + v[i]; i = i + 1; } return t; }
+#[entry]
+fn main() -> u32 {
+    let s = S { arr: [1, 2, 3, 4], f: dbl };
+    let t = sum(&s.arr);
+    let g = s.f;
+    return g(t);
+}

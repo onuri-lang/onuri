@@ -1,0 +1,12 @@
+// Adversarial corpus (#225): review round 2, B2. A constant index past the array under the
+// frontend's dominating `bounds.check 7, 4` (never reached: the branch is not taken).
+struct S { arr: [u32; 4], f: fn(u32) -> u32 }
+fn dbl(x: u32) -> u32 { return x * 2; }
+#[entry]
+fn main() -> u32 {
+    let s = S { arr: [1, 2, 3, 4], f: dbl };
+    var t: u32 = s.arr[0];
+    if t > 100 { t = s.arr[7]; }
+    let g = s.f;
+    return g(t);
+}

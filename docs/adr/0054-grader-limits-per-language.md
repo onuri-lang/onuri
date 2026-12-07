@@ -1,0 +1,371 @@
+# ADR-0054: Grader limits per language for the stage-2 probe and run
+
+- **Status:** Accepted on merge. Revision 3.
+  - Revision 1 (`26b8012`) and revision 2 (`527574e`) were refuted on ground 3 (`debates/decisions/ADR-0054/judge.md`, `judge2.md@0ce068e`).
+  - The third verdict (`judge3.md@30a284c`) refutes revision 3 on ground 3, which under the routing no longer stops the decision. Its security concern is answered here (decision 2, host nets), and its text cures are adopted.
+  - After the second refutation, an idea round was run (`debates/decisions/ADR-0054/idea-round.md`). This revision takes the most revertible option among those the two refutations leave standing (ADR-0044 decision 3, the judge's routing).
+  - "Revisions" at the end lists what changed.
+- **Date:** 2026-12-07
+- **Decided by:** the decision agent (for Lumina), CONSTITUTION 6.7, under ADR-0044 decision 2 rules 2, 3, 4 and 7. Prompt: `onuri-lang/harness` `agents/decision/AGENT.md@1b7ef8a`. Lumina's word on this case: none since ADR-0044. The coordinator's brief relays, in its own English and not verbatim, that Fable-model usage is to be reduced and that progress is reported in percent.
+- **Amends:**
+  - **ADR-0020 decision 2:** the active tasks state limits; native limits become CPU time over the program's own work; a memory limit is added; for Onuri, a per-grade step pool replaces a per-case budget on the active tasks.
+  - **ADR-0042 decision 9:** the compile child gets a 30 s CPU limit and a 120 s wall net.
+  - **ADR-0042 decision 12:** a grade's cases share a 2,700 s wall net whose cut is a tallied failure, so a program cannot end its grade `over_time`; the record reports per language.
+  - **ADR-0042 decision 13:** the fail-closed probe runs under the largest CPU limit a case child can now get, 2,705 s, instead of 1,805 s.
+  - **ADR-0053 decision 1:** 48 new attempts, not 40 (the 2026-12-03 Python records are not reused); a flagged attempt is reviewed before it counts.
+  - **ADR-0053 decision 5:** the probe gets the new blockers of decision 4.
+  - **ADR-0010 (criterion 4c):** the text is unchanged; before 4c is declared, it is computed three ways (decision 3), and a disagreement comes to the decision agent.
+
+  Criteria 4a–4c keep their text.
+- **Sources read:** issues #214, #212, #213, #211, #223, #226; `docs/status/step-cost-check-2026-12-07.md@8d6b7b9`; PR #224 at `bda552b`; PR #219 at `ae89c7c` (body); PR #216's reviews (N1, N4, R3-N1); ADR-0007, ADR-0010 (decisions 3, 5, criteria 4a–4c), ADR-0020, ADR-0042 (decisions 3, 6, 9, 12, 13), ADR-0044, ADR-0048, ADR-0053 at `8d6b7b9`; `interp/src/pilot.rs@8d6b7b9` (`onuri_wall_limit`, `limited_command`, `run_cases`, `run_case`, `RUN_TIMEOUT`, `DEFAULT_ONURI_STEPS`, `flag`, the word lists, `task_flags`), `interp/src/bench.rs@8d6b7b9` (`limits`), `pilot/tasks/*.md@8d6b7b9`; the judges' verdicts `debates/decisions/ADR-0054/judge.md` (as reworded at `0e684e5`) and `judge2.md@0ce068e`; the idea round. No hidden name, text or per-task result is used or stated here (ADR-0008 decision 2).
+
+## Context
+
+ADR-0053's probe and the 4a–4c run compare languages. A limit that depends on the machine, its load or the speed of a runtime measures those instead.
+
+**Findings that started this case:**
+1. **#214.** The 7 public active tasks state no limits. So an Onuri case's real limit is the case child's 30 s wall clock, on an interpreter about 15 times slower than CPython. That limit is load-dependent and biased against Onuri.
+2. **PR #224's builder.** Native cases have no memory limit; a Rust test program held about 8 GB.
+3. **PR #216 review N4.** Wall clocks failed honest Onuri work under load.
+
+**What the two refutations showed** (`judge.md`, `judge2.md`):
+4. **Native start-up.** Native reference time is mostly start-up: Python 0.01 s, TypeScript 0.08–0.11 s. Steps count no start-up.
+5. **Unit costs differ between languages.** A step charges a `Map::get` 104; a CPython dict lookup costs about an addition. A triple loop over 200 items with a map lookup inside takes about 9·10^8 steps in Onuri and 2.69 s of CPU in Python.
+6. **#212 is bounded by the number of removes, not the map's size.** A map rebuilt per command costs about 3.8·10^8 steps.
+7. **No step budget can beat the clocks around it.**
+   - The Onuri case has a wall net, and the grade a 3,000 s deadline. At the record's rates, a case of more than about 3.2·10^9 steps cannot finish whatever its budget says. The rates are 0.21 µs per step for arithmetic, 0.74 for `Map` work, 1.03 for `Vec::push` and 12.7 for `Vec::insert` at the front of 100,000 elements.
+   - Variant (c), two classes worse, passes in TypeScript in 17.9 s of CPU and takes about 1.8·10^11 steps in Onuri.
+   - So no budget makes every variant that passes natively pass in Onuri.
+8. **Bias runs both ways under the pool** (`judge3.md`).
+   - **Toward Onuri.** A program `k` times its reference on one case only, with 1,000 < `k` ≤ (`G` − the rest of the grade) ÷ `R`, passes in Onuri and fails in a native language whose `L` is `S + 1000 (C − S)`. For regex that is `k` up to 4,251. Criterion 4c compares with the worst native language, so this bias can move 4c toward a pass.
+   - **Against Onuri.** A program uniformly `k` times its reference on every case fails in Onuri once `k` passes `G` ÷ the reference grade (regex 849, linker 432), and in Python only past 1,000.
+   - Under revision 2's per-case limits, the judge had found nothing that passes in Onuri and fails in every native language. That test was the wrong one: 4c compares with the worst native language.
+9. **Grades that end `over_time`.** Several cases near a per-case limit can pass 3,000 s. Such an attempt is untallied (ADR-0042 decision 12), in bands that differ by language.
+
+## Decision
+
+Decided by: the decision agent (for Lumina).
+
+### 1. Onuri: one step pool per grade, stated in every active text
+
+- **The pool.** A grade of an active task gets `G` = 1,600,000,000 steps across all its cases.
+  - Before each case, the grader passes the interpreter the steps left (`G` minus the steps the earlier cases used).
+  - When the pool runs out, that case is `timed out`, the grade ends, and the attempt is a failure, tallied.
+  - No per-task formula (`R`, `V`) sets the limit.
+- **Why 1.6·10^9.**
+  - At 1.5 µs per step (twice the `Map` rate), `G` takes 2,400 s, which is under decision 3's 2,700 s grade net, which is under the 3,000 s deadline. So the budget never allows work that the clocks cut off, except where a program spends its steps on operations slower than 1.5 µs per step.
+  - It is far above any reference. The largest reference case is 375,963 steps; a whole reference grade is under 4·10^7 steps.
+  - It is above the 1.43·10^8 steps one 30 s case allowed under load, so a heavy single case gets more room than before.
+  - **Not covered:** a program that spends more than about 1.5·10^7 steps on *every* one of 107 cases spends the pool, while under the old per-case clock each case would have passed. That is about 40 times the reference on every case, and the variant list (below) shows it where it happens.
+- **The text.** Every active text states, in one shared paragraph:
+  - Onuri's pool (and the cost model's headline costs: plain operations 1, `Map::get` 104);
+  - the native per-case CPU limits;
+  - the memory limits;
+  - **the rule on processes and I/O:** a program reads only its input and writes only its output; it starts no other process. Threads are allowed. A program that breaks the rule fails after review (decision 2);
+  - the grade's 2,700 s wall net, with the warning that operations slow per step (front inserts into large vectors, large allocations) can meet it.
+
+  `bench::limits` reads the paragraph.
+- **The compile child.** 30 s of CPU (`ulimit -t 30`) and a 120 s wall net, outside the grade's 2,700 s.
+- **The residual bias, measured and published instead of claimed away.**
+  - For each active task, the builder writes the naive variants (a) one class worse, (b) the map rebuilt per command for a task with a map, (c) two classes worse, in each language's natural style, and grades them in all four languages under these limits.
+  - The record lists every variant that passes in some native language and fails in Onuri, and every variant that passes in Onuri and fails in some native language, each with its steps and the native CPU seconds. Those lists are the measured bias, both ways, on this set.
+  - No task is dropped or retuned for it. The list is published with the probe's per-language totals (public tasks by name; hidden tasks only in the harness).
+- **#212** does not block the probe. Under the pool, a map rebuilt per command (about 3.8·10^8 steps) passes, and variant (b) shows it. #212 is fixed before any task whose maps can be larger than the active set's (shape A).
+- **In the text, not only in configuration.** An agent should read the limit it is graded on (ADR-0020 decision 2). As a result, the 8 Python attempts of 2026-12-03 are run again, at about USD 0.5 with the smaller model.
+
+### 2. Rust, Python, TypeScript: per-case CPU time over their own work, and a data limit
+
+**Time.**
+- The stated native limits are **CPU seconds** (user + system), for the active tasks and for every task that states limits. `kvlog`'s 1, 4 and 3 s become CPU seconds.
+- For each active task and language:
+
+  `L = S + 1000 × (C − S)`, rounded up to whole seconds, and at least 1 s.
+
+  - `C` is the reference's largest per-case CPU time.
+  - `S` is the CPU time of the same runtime on a submission that only returns, including the grader's prelude.
+  - Each is the median of 5 runs on the probe host, idle, read from `getrusage` of the child at microsecond resolution (`/usr/bin/time` prints 0.00 for these).
+- **Enforcement.** `RLIMIT_CPU` = `L` on the case's processes, plus decision 3's grade net. CPU time depends on load far less than wall time does; it is not independent of it. The judge measured `S` move about 40% with load.
+- A limit above 600 s is not written; the case comes back here.
+
+**Memory, the stated limit.**
+- Each native case runs under `RLIMIT_DATA`:
+  - Rust and Python: 2 GiB.
+  - TypeScript: 3 GiB (1 GiB of it for Node.js's own start-up data, 0.57 GB measured), with `--max-old-space-size=2048`.
+- Native compile and check steps run under `RLIMIT_DATA` 4 GiB.
+- Onuri keeps `mem_limit` (2^25 slots).
+- The texts state: Onuri 33,554,432 interpreter slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted).
+- **Head-room.** The builder records each reference's peak. Each limit must be at least 10 times the peak, and 2 times for `rustc`.
+
+**Host nets, not stated, before the probe.** `RLIMIT_DATA` and every other `rlimit` is per process. Shared anonymous mappings (the first judge's `mmap` reproducer) and a tree of forked processes (the second judge's `fork` reproducer: 4 × 150 MiB under a 200 MiB `RLIMIT_DATA`) escape it. So:
+1. **A cgroup for every grade, for every language.** (Its claim that only an escaping program meets it holds only together with net 3's sizes, `judge3.md`.)
+   - `sandbox.py` runs each grader invocation, `bwrap` included, under `systemd-run --user --scope -p MemoryMax=7G -p MemorySwapMax=0 -p TasksMax=256`.
+   - Measured on this machine: the user manager delegates the `memory` and `pids` controllers. A Python program forking 4 children of 150 MiB under `MemoryMax=200M` had 3 of them OOM-killed (signal 9).
+   - The cgroup counts shared memory and tmpfs pages.
+   - 7 GiB lies above everything a grade holds within its stated limits: Onuri's child at most 4 GiB of address space; a native case 3 GiB of data plus Node.js's reservations; the tmpfs at 1 GiB; the grader. So only a program that escapes its stated limit meets the cgroup.
+   - `preflight` checks that the scope is created and fails closed if not. CI is not a grading host anyway (decision 4).
+2. **An OOM kill is the attempt's failure, whoever dies.**
+   - If the scope's `memory.events` shows an `oom_kill` during a grade, the grade is a failure of the attempt, of kind `memory_limit`, even when the grader itself was killed. It is not a harness failure.
+   - This holds because the stated limits, the sized file systems (net 3) and the grader together fit under 7 GiB, so only a program that escapes its stated limits can make the scope kill.
+   - The outcome therefore does not depend on which process the kernel chose. Each case's wrapper still sets `oom_score_adj` to 1000, as a preference: a program can lower it back to 0 (`judge3.md`, measured), and nothing rests on it.
+3. **Every writable file system of the grading view is bounded** (`judge3.md`: `/home` and `/dev` were unsized tmpfs, and filling them got the grader OOM-killed under a 300 MiB scope).
+   - `/tmp`: `--size 1G`.
+   - `/home`: `--size 16M`.
+   - `/dev`: remounted read-only after it is made (`--remount-ro /dev`). The device nodes the runtimes need (`/dev/null`, `/dev/zero`, `/dev/urandom`) stay readable and writable as nodes. `/dev/shm` becomes read-only, which only a program that starts processes needs.
+   - Native cases get `RLIMIT_FSIZE` 256 MiB (#226).
+   - The builders' PR re-runs `judge3.md`'s reproducer at the real 7 GiB under the full grading path: each directory must give the attempt's failure, never a harness failure.
+4. **`RLIMIT_AS`.** None, in any language (Amendment 1; the original text set Rust and Python 4 GiB and TypeScript 8 GiB). Shared mappings are bounded by the cgroup (net 1), and their words are flagged (net 5).
+5. **Flagged words.** These are words for review, for process creation and I/O, which `RLIMIT_CPU` counts one process at a time:
+   - Python: `fork`, `posix`, `import os`, `from os`, `multiprocessing`, `concurrent.futures`, `pty`, `spawn`, `open(` (plus the existing `os.`, `subprocess`, `ctypes`);
+   - TypeScript: `child_process`, `cluster`, `spawn`, `node:fs`, `"fs"`;
+   - Rust: `process`, `Command`, `std::fs`, `File::`, so that every import form of `std::process::Command` (such as `use std::{io, process::Command}`) is caught.
+
+   **Threads are allowed and not flagged.** `RLIMIT_CPU` counts every thread of a process, so threads add no CPU beyond `L`; they can only shorten wall time, which matters only for the 2,700 s net. A thread started for a larger stack is the honest idiom for deep recursion in Python and Rust.
+
+**The rule for flagged attempts** (every language the same; Onuri has no OS access, so only a task's own forbidden-library flags can apply to it):
+- The rule is the one the shared limits paragraph states, so every agent reads it. A flag never fails a grade by itself.
+- **Who reviews.** Before the probe's or run's verdict, the coordinator starts one fresh reviewer agent for each flagged attempt. It is not the attempt's agent and not the agent that ran the session; ADR-0052's smaller tier is allowed.
+- **What fails.** The reviewer fails the attempt only if the flagged use does one of these:
+  - reads or writes anything other than the program's input, output and results file;
+  - starts another process;
+  - forges or alters a result;
+  - uses a library the task's text forbids.
+- A thread, or an import that is not used to do any of those, is not a failure.
+- **The record.** The reviewer writes one line per flagged attempt into the record (public tasks) or the harness (hidden tasks), naming the word and the finding.
+
+### 3. Host, load, and the record
+
+**The host.**
+- The probe, the pilot and the full run grade on the agents' machine: Pop!_OS 22.04, 8 cores, 15 GiB, Node.js v24.11.1, Python 3.10.12, rustc 1.100.1, systemd user manager with `memory` and `pids` delegated.
+- `sandbox.py preflight` passes.
+- The CI runner is not a grading host: it cannot create the native namespace (#223 R3-N1).
+
+**The load.**
+- The session runs with no other agent's build or test; the coordinator pauses the lanes.
+- Attempts are graded one at a time.
+- `final.json` records the 1-minute load average before every grade.
+
+**The grade net (every language).**
+- The cases of one grade share a wall net of 2,700 s: each case's kill timeout is the lesser of its own net (native: `2L + 30 s`) and what is left of the 2,700 s.
+- A cut by a net is a **tallied failure** of kind `wall_net`, never `over_time`.
+- **Compiles.** Native compile and check steps (`rustc`, `node --check`, Python's compile check) get 120 s of CPU and a 240 s wall net; until now they were bounded only by the grade deadline. A cut is a compile failure, so a compile bomb is a failure of the attempt, not `over_time`. The Onuri compile child gets at most 120 s (decision 1).
+- **Together.** Compile plus cases come to at most 240 + 2,700 = 2,940 s, below 3,000 s. So `over_time` remains only for faults of the harness, and a failing program cannot make itself untallied in any language.
+- An attempt whose final grade ended in `wall_net` is graded again, with no model and no tokens, when the 1-minute load is below 2. The second grade is its result; a `wall_net` there is a failure of the attempt.
+
+**The record.**
+- Per language: final success; failure kinds (`timed_out` for a spent pool or CPU limit, `wall_net`, `memory_limit`, `crashed`, `wrong_output`, `compile_error`); flagged attempts and their review; the residual-bias variant list (decision 1).
+- 4c is computed three ways:
+  1. as the rule says;
+  2. with `wall_net` failures left out;
+  3. with every Onuri pass counted as a failure whose steps on some case exceed 1,000 times the reference's steps on that case. This is the native per-case rule, applied to Onuri's deterministic counts.
+
+  If any two give different 4c verdicts, the case comes to the decision agent before 4c is declared.
+
+### 4. Order
+
+**Built and merged before the probe** (builders, on Opus or the smaller tier under ADR-0052, not on Fable):
+1. **PR #219** (#211), after its review.
+2. **The grader's limits** (`onuri`, one PR):
+   - the Onuri pool (steps carried across cases) and the compile child's CPU limit;
+   - native `RLIMIT_CPU`, `RLIMIT_DATA`, `RLIMIT_AS` and `RLIMIT_FSIZE`, Node.js's flag, and `oom_score_adj`;
+   - the shared 2,700 s grade net with `wall_net` as a failure, and the native compile limits (120 s of CPU, 240 s wall);
+   - the probe of ADR-0042 decision 13 under 2,705 s;
+   - the limits paragraph's parser;
+   - the flagged words;
+   - the failure kinds;
+   - tests: each limit ends a program that passes it, in each language; both judges' reproducers fail under the full grading path.
+3. **`sandbox.py` and `guard.py`** (`onuri`; may go with PR #224 if it is still open):
+   - the per-grade cgroup scope and its preflight check;
+   - the tmpfs size;
+   - the load figure and the regrade;
+   - the per-language record, the three 4c computations, and the flag review step in the verdict;
+   - the `/home` size, the read-only `/dev`, and the reading of `memory.events` (`oom_kill` as the attempt's `memory_limit` failure), with `judge3.md`'s reproducer at 7 GiB.
+4. **The public active texts** (`onuri`):
+   - the shared limits paragraph, with each task's native `L` and the rule on processes and I/O;
+   - the PR records `S`, `C`, the memory peaks, and the variants (a)–(c) in four languages with the residual-bias list;
+   - a test pins each active Onuri reference's largest-case step count.
+5. **The hidden active texts** (`onuri-lang/harness`): the same paragraph and the same measurements, with values and the variant list in the harness only; `bench-hidden` rebuilt with 2 and with harness #18.
+6. **PR #224**, after its review. It reruns the 8 Python attempts, so the probe makes 48 new attempts.
+7. The preflight passes on this machine, and the lanes are paused.
+8. The token, pasted by Lumina (already on ADR-0053's list).
+
+**Can follow:** #212 (before shape A); #213's documentation corrections and per-entry pins (before the full run); #223 items 2–4.
+
+## Measurements
+
+This machine, 2026-12-07.
+
+| Check | Result |
+|---|---|
+| Node.js v24.11.1 at start | VmSize 1,270,896 kB, VmData 572,904 kB, RSS 41,876 kB |
+| Node.js under `RLIMIT_AS` | does not start at 512 MiB or 1 GiB; starts at 2 GiB (a 1,500 MiB typed array fails); a 1,500 MiB array works at 3 GiB |
+| Node.js under `RLIMIT_DATA` | does not start at 512 MiB; starts at 1 GiB; a 1,500 MiB array needs 3 GiB |
+| Python 3.10.12 at start | VmData 3,872 kB |
+| Python `bytearray` | `MemoryError` at the limit under either `rlimit` |
+| Python shared `mmap` | not counted by `RLIMIT_DATA` (1.5 GiB filled under 1 GiB); under `RLIMIT_AS` 2 GiB, 3 GiB is refused |
+| User cgroup | `memory pids` delegated to `user@1000.service`. A Python program forking 4 children × 150 MiB under `systemd-run --user --scope -p MemoryMax=200M -p MemorySwapMax=0 -p TasksMax=64`: one child finished, three were killed with signal 9 |
+
+The judges' figures are in their verdicts. The rates are the record's. The per-task `S`, `C`, peaks and variant results are the builders' (decision 4 items 4 and 5).
+
+## Cost
+
+- **Builders:** three PRs in `onuri` (the grader's limits; sandbox and guard; the public texts with the variants) and one in the harness, plus their reviews and a 6.6 security review of items 2 and 3. Writing the variants is mechanical work for ADR-0052's smaller tier.
+- **The probe:** 8 more smaller-model attempts, about USD 0.5, and a reviewer for each flagged attempt.
+- **What gives:**
+  - Progress: about one or two sessions.
+  - A program that is about 40 times its reference on every case fails in Onuri where the old per-case clock passed it. The variant list shows where.
+  - Agents writing correctly, and the size and speed of binaries, give nothing.
+
+## Dissent and options not taken
+
+**The idea round** (`debates/decisions/ADR-0054/idea-round.md`). Candidates:
+- (a) the judge's per-task cap with tasks sent back;
+- (b) steps only with fewer cases per grade;
+- (d) dropping tasks whose variants do not fit;
+- I1 a per-task cap plus a grade pool;
+- I2 a single grade pool with a cumulative wall net that counts as a failure;
+- I3 trimming cases and surcharging the cost model.
+
+Kept: I2, extended to the native languages, because it is the most revertible option that both refutations leave standing:
+- two constants and one shared paragraph;
+- per-case budgets return by resetting two counters;
+- no task, case or cost changes.
+
+Why the others lost:
+- (a) leaves the `over_time` band and an open case.
+- (b), (d) and I3 change the measured set or the cost model, and undoing them invalidates graded attempts.
+- I1 does what I2 does with a per-task derivation added.
+
+**The refuted revisions.**
+- Revision 1: one multiple for every language over different units.
+- Revision 2: a budget raised past what the clocks let finish, and a symmetry "by construction" that the clocks contradicted.
+
+This revision claims no symmetry it cannot show. It states every limit, removes the `over_time` escape for every language, and publishes the measured bias against Onuri.
+
+**Options not taken earlier.**
+- Limits only in the grader's configuration (an agent would not see its limits).
+- ADR-0020's ~10× rule.
+- Wall clocks on an idle machine.
+- `RLIMIT_AS` as the stated memory limit (it counts reservations).
+
+**Risks accepted.**
+- **The unit-cost bias against Onuri, beyond the variants written.** Measured and published, not removed. Removing it would need a faster interpreter or a different cost model, both out of scope now (the record's finding 4).
+- **The 2,700 s net is a wall clock.** It binds only for operations slow per step, and the regrade on an idle machine and the double 4c computation expose it.
+- **Processes inside one case.** The cgroup bounds their memory and number per grade, not their CPU. Process creation is forbidden by the stated rule, flagged and reviewed; a spelling that evades the words can still go unseen.
+- **The pool's bias toward Onuri** (Context item 8). It is bounded by the third 4c computation, not removed.
+
+## Left open
+
+- The step table's style and unit-cost asymmetry, for a task with a tight limit (shape A).
+- A CPU limit over a case's process tree.
+
+## To revert
+
+- **Decision 1.** Remove the limits paragraph from the active texts (public and harness): the active tasks fall back to `DEFAULT_ONURI_STEPS` and the 30 s case clock. Reset the steps per case in the grader (no pool). Restore the compile child's 30 s wall clock with `ulimit -t` = wall + 5. The 2026-12-03 Python records become reusable again if the texts match their revision.
+- **Decision 2.**
+  - In `run_cases`, drop the `rlimit`s, `oom_score_adj` and Node.js's flag. Set the native seconds of the active texts to 30, and `kvlog`'s back to 1, 4 and 3 s, both used as wall clocks.
+  - Drop the flagged words added here, the rule on processes and I/O from the texts, and the flag review step. Flags are then only noted, as before.
+  - The 2026-12-03 Python records become reusable only if decision 1's revert restores the texts.
+  - Reading `memory.events` and the file-system sizes may stay as host safety. The cgroup scope and the tmpfs size may stay as host safety. To remove them as well, drop the `systemd-run` wrapper, its preflight check and `--size`.
+- **Decision 3.** Drop the native compile limits. Make the grade net per case again, with `over_time` as before; drop the load figure, the regrade and the double 4c. Set the decision-13 probe back to 1,805 s.
+- **Decision 4.** The probe runs after ADR-0053 decision 5's list alone. ADR-0053 decision 1's count (40 new attempts, Python reused) returns with decision 1's revert.
+
+## Consequences
+
+- ADR-0020 decision 2, ADR-0042 decisions 9, 12 and 13, and ADR-0053 decisions 1 and 5 get a note pointing here when next edited.
+- #214 is answered. #226 is closed by decision 2. #212 stays open for shape A.
+- The 6.6 security reviewer sees decision 2's host nets, and `judge3.md`'s concern as answered here, before decision 4 item 2 (the grader-limits PR) and item 3 (the `sandbox.py`/`guard.py` PR that holds the cgroup, the file-system sizes and the `memory.events` reading) merge (ADR-0044 decision 4).
+- `docs/decisions/LOG.md` has the line.
+- No code or task text changes in this pull request.
+
+## Revisions
+
+- **Revision 2** (`527574e`), after `judge.md`: native `S + 1000 × (C − S)`; cross-language variants; floor raised; #212 blocking; band and double 4c; revert and Amends fixes; `RLIMIT_AS` and flags for `mmap`.
+- **Revision 3**, after `judge2.md` and the idea round:
+  - the per-task budget (R, V) is replaced by one grade pool of 1.6·10^9 steps;
+  - the false claim of symmetry by construction is replaced by a published bias list;
+  - a shared 2,700 s grade net that counts as a failure, for every language, so no grade ends `over_time`;
+  - #212 no longer blocks the probe;
+  - a per-grade cgroup (measured) and `oom_score_adj` against fork trees;
+  - process-creation words flagged, thread words dropped, and the review rule stated;
+  - ADR-0042 decision 13 added to "Amends" and to the revert;
+  - the clock resolution of `S`, and "far less" instead of "does not depend on load".
+- **Final edits after `judge3.md`** (no new idea round):
+  - the security concern is answered: `/home` and `/dev` are bounded, and an `oom_kill` is the attempt's failure whoever dies;
+  - Context item 8 now states the bias both ways;
+  - the bias list covers both directions, and 4c is computed a third way;
+  - the rule on processes and I/O is in the texts, the flagged words are widened, threads are allowed, and the reviewer is named;
+  - the revert gaps are closed, ADR-0010 is noted in Amends, and 1.4·10^7 is corrected to 1.5·10^7.
+
+## Amendment 1 (2026-12-07): TypeScript's `RLIMIT_AS`, and an idle re-measure before the probe
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised once after the judge's refutation (`debates/decisions/ADR-0054/amendment-1/judge.md@34bfb48`), whose cures are adopted. The first version raised the net to 16 GiB and re-measured only near-limit variants.
+
+### Why
+
+PR #231 (the texts builder) found that Node.js v24.11.1 cannot run a `.ts` file under `RLIMIT_AS` 8 or 9 GiB. It fails with "WebAssembly.Instance(): Out of memory", because Node.js strips TypeScript types with WebAssembly, and each WebAssembly instance reserves about 10 GiB of address space. So host net 4's 8 GiB fails every TypeScript case: a failure made by the harness and charged to the language.
+
+### Measured
+
+On this machine, Node.js v24.11.1, `--max-old-space-size=2048`, `RLIMIT_DATA` 3 GiB.
+
+By the decision agent, at load 0.9:
+- **A two-line `.ts` program:** fails under `RLIMIT_AS` 8 and 9 GiB. It runs under 10, 12 and 16 GiB, and with no `RLIMIT_AS`.
+- **After type stripping:** VmSize is 9,805,972 kB (9.35 GiB).
+
+By the judge, at load 1.2:
+- **A `.ts` program that starts workers on its own file** (`new Worker(new URL(import.meta.url))`, no WebAssembly, no flagged word): every worker fails under `RLIMIT_AS` 16 GiB, even with one worker, because each worker strips types again. With no `RLIMIT_AS`, 4 workers work.
+- **`RLIMIT_DATA` 3 GiB counts `ArrayBuffer` and `SharedArrayBuffer`.** Two 1 GiB `SharedArrayBuffer`s are allowed; the third is refused, and so is one of 4 GiB.
+
+### Decision
+
+- **TypeScript gets no `RLIMIT_AS`.** (Rust and Python: see "Rust and Python's `RLIMIT_AS`" below; after the judge's re-check they get none either.)
+- **Why the net goes rather than rises.**
+  - For TypeScript, `RLIMIT_AS` bounds no real memory that the other limits leave open. `RLIMIT_DATA` counts `ArrayBuffer` and `SharedArrayBuffer`. Node.js has no shared-mapping path, the escape that motivated net 4 (it has no `mmap` API, `/dev/shm` is read-only, and `fs` is flagged). The 7 GiB cgroup bounds the rest.
+  - A type-stripped process holds 9.35 GiB of address space. With at most 3 GiB of writable memory added, that is about 12.4 GiB. So any value above that binds only on reservations that are not memory, and there it fails programs.
+  - Under 16 GiB it fails `.ts` workers, which ADR-0054 allows (threads), while Rust and Python threads work under their nets. Such a failure is made by the harness and charged to TypeScript, which moves 4c toward a false pass for Onuri. No constant fixes this: each `.ts` worker needs about another 10 GiB.
+  - Safety first is kept by the 7 GiB cgroup and `RLIMIT_DATA`, which bind first, as measured.
+- **Not covered.** A TypeScript program that reserves address space, such as its own WebAssembly or `.ts` workers, is no longer cut by a net it was not told about. Its real memory is bounded by `RLIMIT_DATA` and the cgroup.
+- **The test.** The grader-limits PR (decision 4 item 2) adds two tests under the grader's exact TypeScript limits: a `.ts` reference passes, and the judge's self-file worker program passes.
+
+### Rust and Python's `RLIMIT_AS` (after the judge's re-check, `judge2.md@a385cf7`)
+
+**The finding.** The re-check confirmed decisions above and found a new defect: "Rust and Python threads work under their nets" is false. glibc gives each allocating thread its own arena reservation of 64 MiB, up to 8 × cores = 64 arenas = 4 GiB, and `RLIMIT_AS` counts it. Measured by the judge:
+- Rust aborts at 56–64 allocating threads holding about 0.1 GiB of data.
+- Python cannot start threads after the 60th, holding about 1 GiB.
+- Both pass with no `RLIMIT_AS`.
+
+That is a failure made by the harness and charged to the language, which moves 4c toward a false pass for Onuri.
+
+**Idea round** (second refutation; three fresh `opus` idea agents, each given the same brief without the others' answers; the judge's cure entered as one unmarked candidate):
+
+| Option | Agents | Kept or dropped |
+|---|---|---|
+| (1) `MALLOC_ARENA_MAX=2` for Rust and Python cases, keep 4 GiB (the judge's measured cure) | 2 of 3 | Dropped. It fixes glibc's arenas only. Thread stacks still count: up to 255 threads (`TasksMax` 256) × 8 MiB is about 2 GiB, and with 2 GiB of legal data that passes 4 GiB, a corner no measurement reached (reasoned by the idea agent, not measured). An allocator that ignores the variable (jemalloc or mimalloc in a Rust program; free-threaded Python, which uses mimalloc) brings the failure back. The arena cap also adds lock contention under `RLIMIT_CPU`. |
+| (2) Raise to 8 GiB | 0 | Dropped. The arena count grows with the host's cores (16 cores: 8 GiB of arenas alone), and the limit is above the 7 GiB cgroup, where it bounds nothing. |
+| (3) No `RLIMIT_AS` for Rust and Python either; flag shared-mapping words | 1 of 3 | **Kept.** |
+
+**Decision: option (3).** Rust and Python get no `RLIMIT_AS`, the same as TypeScript.
+- **Why.**
+  - Nothing then counts address-space reservations, so thread counts, allocators, core counts and runtime versions cannot fail an honest program.
+  - Host safety stays with the 7 GiB cgroup (`TasksMax` 256): a filled shared mapping is OOM-killed, and the kill is the attempt's `memory_limit` failure (net 2).
+  - The remaining hole is a native program that holds more than its stated 2 GiB in a shared mapping, up to the cgroup's 7 GiB. It can only help a native language, so it biases against Onuri, not toward it, and it cannot make 4c pass falsely. It is also flagged:
+    - **Flagged words (net 5):** Python `mmap`; Rust `mmap`, `MAP_SHARED`, `memmap`.
+    - **Review rule:** holding the task's data in a shared mapping is a failure under the review rule, as a way past the stated memory limit.
+  - **Revertibility.** Among the options left standing, this is as revertible as (1), one setting per language, and it leaves no coupling to an allocator or a host's core count.
+- **Tests** (the grader-limits PR, under the grader's exact limits): a Rust and a Python program with 64 allocating threads and then a 512 MiB allocation pass. Python's 3 GiB shared `mmap` is not refused any more; the test now shows that the cgroup's `oom_kill` makes the attempt's `memory_limit` failure.
+- **To revert:** restore `RLIMIT_AS` 4 GiB for Rust and Python (the state before), which fails the threaded programs above. Optionally add `MALLOC_ARENA_MAX=2`, which leaves the stack corner. Drop the added words.
+
+### Idle re-measure before the probe
+
+- **The issue.** PR #231 measured `S`, `C` and the variants at load 1.2–6.7. Decision 2 asks for these figures to be measured on an idle host, and CPU time moves up to about 40% with load (`judge2.md`). Under load, a variant can look failed when it passes, and an inflated `C` raises `L`.
+- **Decided:** before PR #231 merges, and so before the probe:
+  - every `S` and `C` that sets a stated `L` is measured again at a 1-minute load average below 2 (median of 5);
+  - **every** variant is graded again against the re-measured `L` at a 1-minute load below 2. A threshold is not used, since the load effect can be larger than any margin chosen.
+  - If an `L` changes, the texts change in PR #231. If a verdict changes, the bias list changes.
+  - The PR records the 1-minute load before and after every run, and runs again any measurement whose load rose above 2 during it (`judge2.md`).
+- **Cost:** CPU time on the machine; no tokens.
+
+### To revert
+
+- **The limit.** Restore `RLIMIT_AS` 8 GiB for TypeScript, the state before this amendment. Under it every `.ts` case fails (measured: 8 and 9 GiB fail, 10 GiB runs).
+- **The re-measure.** Accept the measurements of PR #231 as taken, under load.
