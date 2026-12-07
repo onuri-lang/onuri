@@ -606,3 +606,35 @@ Each of these helps only the native language.
 - Restore the earlier wording of decision 1, decision 3, decision 4 item 3, the ADR-0053 "Amends" line, Amendment 1's review rule, and the "Cost" and "Risks" lines.
 - Remove `verdict_if_flagged_fail` and `flag_sensitive` from `guard.py` (item 5); the ordinary verdict is unchanged by them.
 - Restore the "review by hand" lines in the `regex` README sentence and `transport.md`.
+
+## Amendment 5 (2026-12-07): the `regex` task's TypeScript library words, and a zero-flag test for honest code
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from PR #231's builder.
+
+### Why
+
+Amendment 4 rests on the fact that honest code flags 0, which is what keeps `flag_sensitive` (item 5) rare. That scan left out the task-specific forbidden-library words.
+
+With them, the honest TypeScript `regex` reference is flagged. It calls its own matcher's method `this.match(` (`pilot/reference/regex/ts/matcher.ts`), which contains `.match(`, and it also trips the regex-literal heuristic. The three TypeScript `regex` variants inherit both.
+
+So every passing TypeScript `regex` attempt written the same way would be a flagged pass. The probe could then become `flag_sensitive` whenever `regex` sits near a threshold, on honest code.
+
+### Decision
+
+1. **Narrow `regex`'s TypeScript words to what creates a regular expression.**
+   - A JavaScript regular expression exists only through `RegExp` (a constructor or type) or a regex literal.
+   - `.match(`, `.exec(`, `.test(` and the like are ordinary method names and act as regex methods only on such an object.
+   - So `task_flags("regex", Ts)` becomes `RegExp` alone, and the regex-literal heuristic stays only if it flags 0 honest files (item 2).
+   - Python's `regex` words (`import re`, `from re`, `re.`) stay, subject to item 2.
+2. **A test that honest code flags 0.**
+   - Every word of the single list, plus every task's forbidden-library words and heuristics, must flag 0 files across `pilot/reference`, `pilot/maintenance` and the naive variants (`pilot/variants`).
+   - The test is in the grader-limits code, with PR #231 or #232. A word or heuristic that fails it is narrowed or dropped in the same PR. For the regex-literal heuristic: fixed so the TypeScript reference does not trip it, or dropped.
+   - If something is dropped, the evasion it leaves is accepted: a native program using a regex literal passes and is not flagged. That helps the native language only, so it is safe for 4c. The probe's sensitivity check covers fewer cases, and the record says so.
+3. **What PR #231 must do:** apply items 1 and 2, and record the scan's result (0 hits) in its README.
+
+**Why.** It is the smallest change that restores the fact amendment 4 depends on: honest code flags nothing, so `flag_sensitive` fires only on real hits. It is a word list and a test, so it is easy to revert.
+
+### To revert
+
+Restore `.match(` and `.exec(` to `regex`'s TypeScript words and drop the zero-flag test. Honest TypeScript `regex` attempts are then flagged passes again.
+
